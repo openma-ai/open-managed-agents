@@ -94,7 +94,35 @@ export class SqlPersistedSessionEventStream
         yield event;
         if (isTerminal(event, threadId !== undefined)) return;
       }
+      if (events.length > 0) continue;
+      // Deleting or archiving a Session writes no terminal event (and delete
+      // removes its event rows), so an idle log alone never ends the stream.
+      // End it once the Session row is gone or archived, after draining any
+      // rows that landed between the empty read and the Session check.
+      if (!(await this.sessionRemoved(input.workspaceId, input.sessionId))) continue;
+      for (;;) {
+        const rest = await this.readAfter(
+          input.workspaceId,
+          input.sessionId,
+          threadId,
+          position,
+        );
+        if (rest.length === 0) return;
+        for (const event of rest) {
+          position = positionOf(event);
+          yield event;
+          if (isTerminal(event, threadId !== undefined)) return;
+        }
+      }
     }
+  }
+
+  private async sessionRemoved(workspaceId: string, sessionId: string): Promise<boolean> {
+    const row = await this.client.prepare(
+      `SELECT archived_at FROM managed_sessions
+        WHERE workspace_id = ? AND id = ?`,
+    ).bind(workspaceId, sessionId).first<{ archived_at: number | null }>();
+    return row === null || row.archived_at !== null;
   }
 
   private async latestPosition(

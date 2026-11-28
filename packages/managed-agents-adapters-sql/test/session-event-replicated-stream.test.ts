@@ -88,6 +88,17 @@ async function fixture(options: { rowsPerQuery?: number } = {}) {
     processed_at integer NOT NULL,
     PRIMARY KEY (workspace_id, session_id, id)
   )`);
+  await client.exec(`CREATE TABLE managed_sessions (
+    workspace_id text NOT NULL,
+    id text NOT NULL,
+    archived_at integer,
+    PRIMARY KEY (workspace_id, id)
+  )`);
+  for (const id of [session.id, "session_a", "session_empty"]) {
+    await client.prepare(
+      "INSERT INTO managed_sessions (workspace_id, id, archived_at) VALUES (?, ?, NULL)",
+    ).bind("workspace_01", id).run();
+  }
   const local = new LocalStream();
   let timers = 0;
   const stream = new SqlReplicatedSessionEventStream(client, local, {
@@ -117,7 +128,22 @@ async function fixture(options: { rowsPerQuery?: number } = {}) {
     ).run();
     return event as unknown as StreamSessionEvent;
   };
-  return { append, local, stream, timers: () => timers };
+  // Mirrors Node Session delete (event rows and Session row removed in one
+  // batch) and archive (archived_at set, no event written).
+  const deleteSession = async (sessionId = session.id) => {
+    await client.prepare(
+      "DELETE FROM managed_session_events WHERE workspace_id = ? AND session_id = ?",
+    ).bind("workspace_01", sessionId).run();
+    await client.prepare(
+      "DELETE FROM managed_sessions WHERE workspace_id = ? AND id = ?",
+    ).bind("workspace_01", sessionId).run();
+  };
+  const archiveSession = async (sessionId = session.id) => {
+    await client.prepare(
+      "UPDATE managed_sessions SET archived_at = ? WHERE workspace_id = ? AND id = ?",
+    ).bind(Date.parse("2026-09-08T00:01:00.000Z"), "workspace_01", sessionId).run();
+  };
+  return { append, archiveSession, deleteSession, local, stream, timers: () => timers };
 }
 
 function message(id: string, second: number) {
@@ -286,6 +312,56 @@ describe("SqlReplicatedSessionEventStream", () => {
     await a.close();
     expect(timers()).toBe(1);
     await empty.close();
+    expect(timers()).toBe(0);
+  });
+
+  it("ends when another replica deletes the Session, which writes no terminal event", async () => {
+    const { deleteSession, stream, timers } = await fixture();
+    const sub = await subscribe(stream);
+    await deleteSession();
+    await stream.pollOnce();
+    await settle();
+    expect(sub.finished()).toBe(true);
+    expect(timers()).toBe(0);
+  });
+
+  it("delivers events committed before an archive, then ends", async () => {
+    const { append, archiveSession, stream } = await fixture();
+    const sub = await subscribe(stream);
+    await append(message("last-word", 2));
+    await archiveSession();
+    await stream.pollOnce();
+    await settle();
+    expect(sub.ids()).toEqual(["last-word"]);
+    expect(sub.finished()).toBe(true);
+  });
+
+  it("ends a thread lane when its Session is deleted", async () => {
+    const { deleteSession, stream } = await fixture();
+    const sub = await subscribe(stream, { threadId: "thread_01", thread: {} });
+    await deleteSession();
+    await stream.pollOnce();
+    await settle();
+    expect(sub.finished()).toBe(true);
+  });
+
+  it("keeps tails of live Sessions in the same batch open", async () => {
+    const { append, deleteSession, stream, timers } = await fixture();
+    const removed = await subscribe(stream, {}, "session_a");
+    const live = await subscribe(stream, {}, "session_empty");
+    await deleteSession("session_a");
+    await stream.pollOnce();
+    await settle();
+    expect(removed.finished()).toBe(true);
+    expect(live.finished()).toBe(false);
+    expect(timers()).toBe(1);
+
+    await append(message("e1", 2), "session_empty");
+    await stream.pollOnce();
+    await settle();
+    expect(live.ids()).toEqual(["e1"]);
+    expect(live.finished()).toBe(false);
+    await live.close();
     expect(timers()).toBe(0);
   });
 });
