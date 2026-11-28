@@ -114,10 +114,14 @@ export interface OmaClient {
   /** Sessions of one Agent whose title matches `query` (server-side search). */
   findSessions(agentId: string, query: string): Promise<readonly OmaSession[]>;
   archiveSession(sessionId: string): Promise<void>;
-  /** Append events; resolves with the events as stored (with their ids). */
+  /** Append events; resolves with the events as stored (with their ids).
+   * With an `idempotencyKey`, a repeated request returns the events the key
+   * first stored instead of appending again; reusing it for different events
+   * fails with a 409 {@link OmaHttpError}. */
   sendEvents(
     sessionId: string,
     events: readonly Record<string, unknown>[],
+    options?: { readonly idempotencyKey?: string },
   ): Promise<readonly OmaEvent[]>;
   /** One page of the session's event log, oldest first. */
   listEvents(
@@ -263,11 +267,12 @@ export const createOmaClient = (options: OmaClientOptions): OmaClient => {
         allow404: true,
       });
     },
-    sendEvents: async (sessionId, events) => {
+    sendEvents: async (sessionId, events, { idempotencyKey } = {}) => {
       const sent = await json<{ data?: OmaEvent[] }>(
         await request(`/v1/sessions/${encodeURIComponent(sessionId)}/events`, {
           method: "POST",
           body: JSON.stringify({ events }),
+          ...(idempotencyKey === undefined ? {} : { headers: { "idempotency-key": idempotencyKey } }),
         }),
       );
       return sent?.data ?? [];
