@@ -1,0 +1,79 @@
+---
+title: 在 boxd 机器上自托管
+description: 通过 SANDBOX_PROVIDER=boxd 在 boxd 机器上运行 Session。每个 Session 沙箱一台隔离的 Ubuntu 虚机，经官方 SDK 创建，沙箱销毁时删除。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+[boxd](https://boxd.sh?ref=open-managed-agents) 把每个 Session 沙箱作为一台独立的机器运行：一台完整的 Ubuntu 24.04 虚机，自带 Node.js、Python、git 和免密 `sudo`。适配器使用官方 `@boxd-sh/sdk`，每台机器都以 `isolated: true` 创建，OpenMA 销毁沙箱时按 id 删除它。
+
+## 前置条件
+
+```bash
+BOXD_API_KEY=         # 必需
+BOXD_ORG=             # 可选组织
+BOXD_REGION=          # 可选区域，例如 fra 或 nyc
+BOXD_SNAPSHOT=        # 可选，从该快照启动
+```
+
+SDK 是适配器包的可选 peer 依赖，需要为部署安装：
+
+```bash
+pnpm add -w @boxd-sh/sdk
+# 或者构建 Docker 镜像时：
+SANDBOX_PROVIDERS=@boxd-sh/sdk docker compose build
+```
+
+<Aside type="note">
+  远程沙箱的 Session 输出需要共享对象存储。设置 `FILES_S3_ENDPOINT`、`FILES_S3_BUCKET`、`FILES_S3_ACCESS_KEY` 和 `FILES_S3_SECRET_KEY`。未设置时，回合会失败并报 "Managed Session runtime requires durable session outputs"。
+</Aside>
+
+## 配置
+
+在独立的 Node 服务器上，直接选择该适配器：
+
+```bash
+SANDBOX_PROVIDER=boxd
+BOXD_API_KEY=...
+```
+
+| 变量 | 默认值 | 含义 |
+|---|---|---|
+| `BOXD_API_KEY` | 必需 | API 密钥。它只留在 OpenMA 进程中，不会传入机器。 |
+| `BOXD_ORG` | 密钥所属组织 | 创建机器的组织。 |
+| `BOXD_REGION` | 密钥的默认区域 | 新机器所在区域。 |
+| `BOXD_SNAPSHOT` | 未设置 | 新机器启动所用的快照。未设置时使用 boxd 默认的 Ubuntu 镜像。 |
+| `BOXD_VCPU` | 组织默认值 | `1`、`2`、`4` 或 `8` 个 vCPU。不能与快照同时使用。 |
+| `BOXD_NAME_PREFIX` | `oma-` | 机器名前缀，随机后缀保证名称唯一。 |
+| `BOXD_LABELS` | 未设置 | 额外的机器标签，以逗号分隔的 `key=value`。 |
+| `BOXD_READY_TIMEOUT_MS` | `120000` | 创建机器到第一条命令可运行的最长等待时间。 |
+| `BOXD_EXEC_TIMEOUT_MS` | `120000` | 调用方未指定时的命令超时。 |
+
+不使用 `SANDBOX_IMAGE`。Environment 从 `SANDBOX_IMAGES` 选择目录镜像时，其 `reference` 填写 boxd 快照名。
+
+## 能力
+
+| | |
+|---|---|
+| 接入点 | 工具沙箱（`sandboxFactory`），不是托管运行时驱动 |
+| 命令 | 在 `/workspace` 中以带 `sudo` 的非特权用户执行 `exec` |
+| Environment 软件包 | 支持，包括 `apt`（适配器让 `apt-get` 经由 `sudo` 运行） |
+| 实时 stdio | `spawnDuplexProcess`，stdin、stdout、stderr 字节精确 |
+| 文件 | 二进制安全的读写 |
+| Memory Store | 文件同步（Node 默认），无原生挂载 |
+| Session 输出 | `FILES_S3_*` 共享输出，无挂载 |
+| 挂起/恢复 | 未接入；新沙箱就是新机器 |
+
+<Aside type="caution">
+  机器与组织的私有网络隔离，也不持有任何 boxd 凭据，但可以访问公网，并且每台机器都有一个公开的 HTTPS 地址（`https://<machine-name>.<region>.boxd.sh`），转发到机器内的 8000 端口。SSH 已关闭。公开的 `Environment.config.networking` 设置会被保存，但该适配器不强制执行。
+</Aside>
+
+OpenMA 销毁沙箱时会删除对应的机器。若服务器先于此停止，遗留的机器带有标签 `oma-managed=true`，可用 `boxd machine list --label oma-managed=true` 找到。
+
+## 验证
+
+包内的在线认证会创建真实机器并在结束时删除：
+
+```bash
+BOXD_API_KEY=... pnpm --filter @open-managed-agents/sandbox-adapter-boxd test:certification
+```

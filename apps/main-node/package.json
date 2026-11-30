@@ -48,6 +48,7 @@
     "@open-managed-agents/observability": "workspace:*",
     "@open-managed-agents/platform-node": "workspace:*",
     "@open-managed-agents/sandbox": "workspace:*",
+    "@open-managed-agents/sandbox-adapter-boxd": "workspace:*",
     "@open-managed-agents/sandbox-adapter-boxrun": "workspace:*",
     "@open-managed-agents/sandbox-adapter-daytona": "workspace:*",
     "@open-managed-agents/sandbox-adapter-e2b": "workspace:*",

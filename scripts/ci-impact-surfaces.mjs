@@ -83,6 +83,7 @@ const NODE_PACKAGES = new Set([
   "openai-agents-sdk-audit",
   "platform-node",
   "sandbox",
+  "sandbox-adapter-boxd",
   "sandbox-adapter-boxrun",
   "sandbox-adapter-daytona",
   "sandbox-adapter-e2b",

@@ -72,6 +72,7 @@ factory reads only its own keys (`E2B_API_KEY`, `BOXRUN_URL`, `SANDBOX_IMAGE`,
 | `daytona` | `@open-managed-agents/sandbox-adapter-daytona` |
 | `opensandbox` | `@open-managed-agents/sandbox-adapter-opensandbox` |
 | `e2b` | `@open-managed-agents/sandbox-adapter-e2b` |
+| `boxd` | `@open-managed-agents/sandbox-adapter-boxd` |
 
 An empty, unknown, or `subprocess` value throws. `OPENMA_TEST_SANDBOX_PROVIDER=local-subprocess`
 loads `@open-managed-agents/sandbox/adapters/local-subprocess` only when
@@ -321,6 +322,7 @@ Anything else must be on `PATH` (`command -v`). Success prints
 | E2B managed runtime | `SANDBOX_IMAGE` is required. The preset throws "SDK base fallback is disabled" when it is empty |
 | Daytona / BoxRun `sandboxFactory` | `SANDBOX_IMAGE`, default `node:22-slim` when unset |
 | LiteBox `sandboxFactory` | `SANDBOX_IMAGE`, default `node:22-bookworm` when unset |
+| boxd `sandboxFactory` | `BOXD_SNAPSHOT` (a boxd snapshot name), else boxd's default Ubuntu image. `SANDBOX_IMAGE` is not read |
 
 Those factory defaults apply to the tool-sandbox path. They are not a promise
 that the managed-runtime preset will fill in an image.

@@ -127,7 +127,7 @@ Wipe + restart for a clean slate.
   Provider SDKs are optional peers of the adapter packages
   (`autoInstallPeers: false`), so neither a plain `pnpm install` nor the Docker
   image installs one. Name them in `SANDBOX_PROVIDERS` and rebuild —
-  `e2b`, `@daytonaio/sdk`, `@boxlite-ai/boxlite`, `@alibaba-group/opensandbox` —
+  `e2b`, `@daytonaio/sdk`, `@boxlite-ai/boxlite`, `@alibaba-group/opensandbox`, `@boxd-sh/sdk` —
   or use `boxrun`, which is an HTTP client and needs none. Before this startup
   check existed the server booted anyway and every session turn failed three
   times with `E2B sandbox provider failed to load 'e2b' SDK` and ended in
@@ -567,6 +567,7 @@ The same demo works on the Postgres compose unchanged.
 | `OpenSandbox` | Self-hosted or remote OpenSandbox server, using the official TypeScript SDK | `SANDBOX_PROVIDER=opensandbox`, `OPENSANDBOX_DOMAIN=localhost:8080`, optional `OPENSANDBOX_API_KEY` and `OPENSANDBOX_PROTOCOL=https`. `SANDBOX_IMAGE=node:22-slim` by default. See [OpenSandbox configuration](../packages/sandbox-adapter-opensandbox/README.md) for resource limits, lifetime, endpoint routing, SDK installation, and harness image requirements. |
 | `BoxRunSandbox` | Remote BoxLite REST endpoint (no KVM on the OMA host) | `SANDBOX_PROVIDER=boxrun`, `BOXRUN_URL=http://host:8100/v1/default`, optional `BOXRUN_TOKEN`. No mount primitive — bake a custom image with s3fs preinstalled if you need `/mnt/memory`. |
 | `CloudflareSandbox` | If you happen to deploy on CF Workers + Containers | Use the regular `apps/agent` worker, not main-node. |
+| `BoxdSandbox` | One isolated boxd machine (a full Ubuntu VM) per sandbox, using the official TypeScript SDK | `SANDBOX_PROVIDER=boxd`, `BOXD_API_KEY=...`, optional `BOXD_ORG`, `BOXD_REGION`, `BOXD_SNAPSHOT` and `BOXD_VCPU`. Needs `FILES_S3_*` for Session outputs. See [boxd configuration](../packages/sandbox-adapter-boxd/README.md). |
 
 Attached Runtime sandbox placement supports the same two BoxLite modes. Leave
 `SANDBOX_PROVIDER` unset (or set it to `litebox`) for an embedded local VM. To
@@ -606,10 +607,10 @@ SANDBOX_IMAGES='{
 }'
 ```
 
-- **Aliases** are lowercase (`[a-z0-9][a-z0-9._-]*`, up to 63 characters). `reference` is required and is whatever the provider takes as an image: an OCI image for Daytona, LiteBox and BoxRun, or a template id for E2B. `label` (defaults to the alias) and `description` are optional and shown in the Console. Invalid JSON, an empty `reference` or an unknown key stops the server at startup.
+- **Aliases** are lowercase (`[a-z0-9][a-z0-9._-]*`, up to 63 characters). `reference` is required and is whatever the provider takes as an image: an OCI image for Daytona, LiteBox and BoxRun, a template id for E2B, or a snapshot name for boxd. `label` (defaults to the alias) and `description` are optional and shown in the Console. Invalid JSON, an empty `reference` or an unknown key stops the server at startup.
 - **Users choose an alias, never a reference.** An Environment carries the choice as an OpenMA extension next to the CMA fields: `POST /v1/environments` with `{"name": "...", "config": {...}, "_oma": {"sandbox_image": "analytics"}}`. An alias that is not in the catalog is rejected with `400 invalid_request_error`. On update, `"_oma": {"sandbox_image": null}` goes back to the default image, and leaving `_oma` out keeps the current choice. Responses include `_oma` only when an image is selected, so requests and responses without it look exactly like plain CMA. Self-hosted Environments cannot select an image.
 - **`GET /v1/oma/sandbox_images`** lists `alias`, `label` and `description` for the Console's Environment forms. It never returns `reference`, because image references often expose internal registry hosts and users never need them. When the catalog is empty, the Console hides the selector.
-- **At session start** the alias is looked up again. If the operator has since removed it from `SANDBOX_IMAGES`, the session fails with an error naming the alias and the Environment. It never falls back to `SANDBOX_IMAGE`. The resolved image is passed to the sandbox factory as `ctx.image = { alias, reference }`, along with `ctx.environmentId` and `ctx.workspaceId`. The e2b, daytona, litebox and boxrun adapters use it in place of `SANDBOX_IMAGE`. Sprites (a fixed runtime) and the test-only local subprocess reject a selected image instead of ignoring it. A custom factory passed to `nodeDefaults(config, { sandbox })` receives the same `ctx.image` and can map it to its provider's create options.
+- **At session start** the alias is looked up again. If the operator has since removed it from `SANDBOX_IMAGES`, the session fails with an error naming the alias and the Environment. It never falls back to `SANDBOX_IMAGE`. The resolved image is passed to the sandbox factory as `ctx.image = { alias, reference }`, along with `ctx.environmentId` and `ctx.workspaceId`. The e2b, daytona, litebox and boxrun adapters use it in place of `SANDBOX_IMAGE`, and the boxd adapter in place of `BOXD_SNAPSHOT`. Sprites (a fixed runtime) and the test-only local subprocess reject a selected image instead of ignoring it. A custom factory passed to `nodeDefaults(config, { sandbox })` receives the same `ctx.image` and can map it to its provider's create options.
 
 Recommended setup: bake the heavy, slow-to-install parts (the language runtime, analysis libraries installed into the system Python, `uv`, the ACP agent CLI) into an image. Publish it under an alias, and keep each Environment's `packages` for the few extras on top. Because of `--system-site-packages`, pip packages listed on the Environment install into `/workspace/.venv` without hiding the image's own packages, and a requirement the image already satisfies is normally not installed again. A sandbox whose `/workspace` was restored from a checkpoint reuses its existing venv only if it was set up on the same image: with a catalog image selected, the install markers include the alias, so changing an Environment's image (to another catalog image or back to the default) rebuilds its warm sandbox and, on a restored workspace, removes `/workspace/.venv` and reinstalls the listed pip packages. Packages a user installed into that venv by hand during a session are not kept across such a switch; the venv is platform-managed once a catalog image is in play. Environments that only ever used the default image keep the previous markers, which hash only the package lists, and their venv is never removed.
 
@@ -636,6 +637,7 @@ Vault credentials of type `environment_variable` are set in the sandbox of every
 | `BoxRun` | ✓ | ✓ | ✓ | ✗ (HTTP API has no mount primitive — use a custom image with s3fs preinstalled) | ✗ (same — no host-bind primitive) | ✓ (env + CA file) | ⚠ (best-effort tar via exec) |
 | `OpenSandbox` | ✓ | ✓ | ✓ | ✗ | ✗ (generic managed runtime can collect outputs) | ✓ (env + CA file) | ✗ |
 | `CloudflareSandbox` | ✓ | ✓ | ✓ | ✓ (R2 + FUSE) | ✓ | ✓ (interceptHttps + outboundHandlers) | ✓ (squashfs to R2 backup bucket) |
+| `boxd` | ✓ | ✓ | ✓ | ✗ (file sync) | ✗ (shared outputs through `FILES_S3_*`) | ✓ (env + CA file) | ✗ |
 
 Read-only memory mounts: Daytona and E2B enforce read-only on their mounted view. LiteBox honors the `readOnly` flag on its volume mount. CloudflareSandbox does not enforce ro at the FS layer — the harness's write tool checks `assertWritable` and refuses writes regardless of provider.
 

@@ -35,6 +35,7 @@ Managed Agents API 形状都不变；[托管运行时宿主](/self-host/managed-
 | `e2b` | E2B 沙箱。提供方级的挂起/恢复，外加提供方内存快照（仍不是 OpenMA 检查点）。 |
 | `daytona` | Daytona workspace：稳定名字、所有权标签、stop/start、可移植的文件系统快照、活动续租 lease。 |
 | `litebox` / `boxrun` | 见第 1 类 —— BoxLite 的保留 box 也实现了挂起/恢复，但存储是 best-effort 的宿主机本地存储。 |
+| `boxd` | `SANDBOX_PROVIDER=boxd`：通过官方 SDK 为每个 Session 沙箱创建一台隔离的 boxd 机器（完整的 Ubuntu 虚机）（`sandbox-adapter-boxd`）。它是工具沙箱，不是托管运行时驱动：未接入挂起/恢复，每个新沙箱都是一台新机器。见 [boxd](/zh-cn/self-host/sandbox/boxd/)。 |
 
 **什么时候选**：想要长期存活、可恢复的 dev box，又不想运维 Kubernetes。
 
