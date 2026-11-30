@@ -29,6 +29,7 @@ export const SANDBOX_PROVIDER_SDK_PACKAGES: Partial<Record<NodeSandboxProvider, 
   e2b: "e2b",
   groundbox: "@groundbox/sdk",
   sandboxplease: "sandboxplease",
+  boxd: "@boxd-sh/sdk",
 };
 
 export function sandboxProviderSdkMissingMessage(provider: NodeSandboxProvider, packageName: string, cause: unknown): string {

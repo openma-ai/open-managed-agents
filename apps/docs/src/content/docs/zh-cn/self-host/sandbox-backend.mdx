@@ -55,6 +55,7 @@ export type SandboxFactory = (
 | `e2b` | `@open-managed-agents/sandbox-adapter-e2b` |
 | `groundbox` | `@open-managed-agents/sandbox-adapter-groundbox` |
 | `sandboxplease` | `@open-managed-agents/sandbox-adapter-sandboxplease` |
+| `boxd` | `@open-managed-agents/sandbox-adapter-boxd` |
 
 在 Node 沙箱后端中，设置 `SANDBOX_PROVIDER=sandboxplease` 和
 `SANDBOXPLEASE_API_KEY`。在工作区根目录安装可选 SDK `sandboxplease@0.5.0`，
@@ -244,6 +245,7 @@ Scope 是 `{ workspaceId, environmentId, sessionId, workId }`。一份租约对�
 | Daytona / BoxRun `sandboxFactory` | `SANDBOX_IMAGE`，未设置时默认 `node:22-slim` |
 | Groundbox `sandboxFactory` | `GROUNDBOX_TEMPLATE`，其次 `SANDBOX_IMAGE`，否则使用 Groundbox 账户的默认模板 |
 | LiteBox `sandboxFactory` | `SANDBOX_IMAGE`，未设置时默认 `node:22-bookworm` |
+| boxd `sandboxFactory` | `BOXD_SNAPSHOT`（boxd 快照名），否则使用 boxd 默认的 Ubuntu 镜像。不读取 `SANDBOX_IMAGE` |
 
 这些 factory 默认值只属于工具沙箱路径。它们并不承诺托管运行时预设会补上一个镜像。
 

@@ -42,6 +42,7 @@ can suspend and resume it.
 | `e2b` | E2B sandboxes. Provider suspend/resume plus a provider memory snapshot (still not an OpenMA checkpoint). |
 | `daytona` | Daytona workspaces: stable names, ownership labels, stop/start, portable filesystem snapshots, activity-renewal lease. |
 | `litebox` / `boxrun` | See class 1 — BoxLite retained boxes also implement suspend/resume, but their storage is best-effort, host-local. |
+| `boxd` | `SANDBOX_PROVIDER=boxd`: one isolated boxd machine (a full Ubuntu VM) per Session sandbox through the official SDK (`sandbox-adapter-boxd`). A tool sandbox, not a managed-runtime driver: suspend/resume is not wired, and each new sandbox is a new machine. See [boxd](/self-host/sandbox/boxd/). |
 
 **Pick this when** you want long-lived, resumable dev boxes without operating
 Kubernetes.

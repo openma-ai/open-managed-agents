@@ -77,6 +77,7 @@ const PROVIDER_DEPENDENCY_PREFIXES = [
   "@boxlite-ai/",
   "@groundbox/",
   "sandboxplease",
+  "@boxd-sh/",
   "@cloudflare/sandbox",
   "@open-managed-agents/sandbox-adapter-",
   "@open-managed-agents/managed-runtime-",
