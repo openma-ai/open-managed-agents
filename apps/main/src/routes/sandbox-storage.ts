@@ -123,8 +123,7 @@ function responseHeaders(object: R2Object, contentType?: string): Headers {
   return headers;
 }
 
-function byteRange(value: string | undefined, size: number): { offset: number; length: number; end: number } | "invalid" | null {
-  if (value === undefined) return null;
+function byteRange(value: string, size: number): { offset: number; length: number; end: number } | "invalid" {
   const match = /^bytes=(\d*)-(\d*)$/u.exec(value.trim());
   if (!match || (match[1] === "" && match[2] === "")) return "invalid";
   let start: number;
