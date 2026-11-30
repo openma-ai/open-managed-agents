@@ -84,6 +84,7 @@ const NODE_PACKAGES = new Set([
   "platform-node",
   "platform-vercel",
   "sandbox",
+  "sandbox-adapter-boxd",
   "sandbox-adapter-boxrun",
   "sandbox-adapter-daytona",
   "sandbox-adapter-e2b",

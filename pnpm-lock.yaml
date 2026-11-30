@@ -830,6 +830,9 @@ importers:
       '@open-managed-agents/sandbox':
         specifier: workspace:*
         version: link:../../packages/sandbox
+      '@open-managed-agents/sandbox-adapter-boxd':
+        specifier: workspace:*
+        version: link:../../packages/sandbox-adapter-boxd
       '@open-managed-agents/sandbox-adapter-boxrun':
         specifier: workspace:*
         version: link:../../packages/sandbox-adapter-boxrun
@@ -4165,6 +4168,25 @@ importers:
         specifier: ^5.0.5
         version: 5.0.5(@opentelemetry/api@1.10.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.21.0)(yaml@2.9.1))
 
+  packages/sandbox-adapter-boxd:
+    dependencies:
+      '@open-managed-agents/runtime-resource-contract':
+        specifier: workspace:*
+        version: link:../runtime-resource-contract
+      '@open-managed-agents/sandbox':
+        specifier: workspace:*
+        version: link:../sandbox
+    devDependencies:
+      '@boxd-sh/sdk':
+        specifier: 0.3.7
+        version: 0.3.7
+      '@types/node':
+        specifier: ^26.6.6
+        version: 26.6.6
+      vitest:
+        specifier: ^5.0.5
+        version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.6)(typescript@7.0.2))(vite@7.3.6(@types/node@26.6.6)(jiti@2.6.1)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.9.1))
+
   packages/sandbox-adapter-boxrun:
     dependencies:
       '@open-managed-agents/observability':
@@ -5701,6 +5723,10 @@ packages:
 
   '@better-fetch/fetch@1.1.21':
     resolution: {integrity: sha512-/ImESw0sskqlVR94jB+5+Pxjf+xBwDZF/N5+y2/q4EqD7IARUTSpPfIo8uf39SYpCxyOCtbyYpUrZ3F/k0zT4A==}
+
+  '@boxd-sh/sdk@0.3.7':
+    resolution: {integrity: sha512-oMvJWJN92HEJ+VlDzOq81jw9l/gKiqS6wtqYZ8wOtS1WErd35Te/Ylpxtu40ibWIAzhVbWa7mDDdF4gX6NkdUw==}
+    engines: {node: '>=20'}
 
   '@boxlite-ai/boxlite-darwin-arm64@0.16.1':
     resolution: {integrity: sha512-oEhvQI0ZiIIpxW7mYHMoGgR7t9+om9AHfUjwjebipLxa185QmfRe3oF1WL7cg3T1zyHLNbtyaO+7JW0W8xXHQQ==}
@@ -16353,6 +16379,11 @@ snapshots:
       '@noble/hashes': 2.2.0
 
   '@better-fetch/fetch@1.1.21': {}
+
+  '@boxd-sh/sdk@0.3.7':
+    dependencies:
+      '@bufbuild/protobuf': 2.17.0
+      '@grpc/grpc-js': 1.14.3
 
   '@boxlite-ai/boxlite-darwin-arm64@0.16.1':
     optional: true

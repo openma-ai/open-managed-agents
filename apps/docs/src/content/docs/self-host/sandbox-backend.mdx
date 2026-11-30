@@ -73,6 +73,7 @@ factory reads only its own keys (`E2B_API_KEY`, `BOXRUN_URL`, `SANDBOX_IMAGE`,
 | `opensandbox` | `@open-managed-agents/sandbox-adapter-opensandbox` |
 | `e2b` | `@open-managed-agents/sandbox-adapter-e2b` |
 | `groundbox` | `@open-managed-agents/sandbox-adapter-groundbox` |
+| `boxd` | `@open-managed-agents/sandbox-adapter-boxd` |
 
 An empty, unknown, or `subprocess` value throws. `OPENMA_TEST_SANDBOX_PROVIDER=local-subprocess`
 loads `@open-managed-agents/sandbox/adapters/local-subprocess` only when
@@ -323,6 +324,7 @@ Anything else must be on `PATH` (`command -v`). Success prints
 | Daytona / BoxRun `sandboxFactory` | `SANDBOX_IMAGE`, default `node:22-slim` when unset |
 | Groundbox `sandboxFactory` | `GROUNDBOX_TEMPLATE`, else `SANDBOX_IMAGE`, else the Groundbox account's default template |
 | LiteBox `sandboxFactory` | `SANDBOX_IMAGE`, default `node:22-bookworm` when unset |
+| boxd `sandboxFactory` | `BOXD_SNAPSHOT` (a boxd snapshot name), else boxd's default Ubuntu image. `SANDBOX_IMAGE` is not read |
 
 Those factory defaults apply to the tool-sandbox path. They are not a promise
 that the managed-runtime preset will fill in an image.

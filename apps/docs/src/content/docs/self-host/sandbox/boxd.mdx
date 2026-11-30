@@ -1,0 +1,95 @@
+---
+title: Self-host on boxd machines
+description: Run sessions on boxd machines via SANDBOX_PROVIDER=boxd. One isolated Ubuntu VM per Session sandbox, created through the official SDK and deleted when the sandbox is destroyed.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+[boxd](https://boxd.sh?ref=open-managed-agents) runs each Session sandbox as
+its own machine: a full Ubuntu 24.04 VM with Node.js, Python, git and
+passwordless `sudo`. The adapter drives the official `@boxd-sh/sdk`, creates
+every machine with `isolated: true`, and deletes it by id when OpenMA destroys
+the sandbox.
+
+## Prerequisites
+
+```bash
+BOXD_API_KEY=         # required
+BOXD_ORG=             # optional organization
+BOXD_REGION=          # optional region, for example fra or nyc
+BOXD_SNAPSHOT=        # optional snapshot to boot from
+```
+
+Install the SDK for the deployment, because it is an optional peer of the
+adapter package:
+
+```bash
+pnpm add -w @boxd-sh/sdk
+# or, for the Docker image:
+SANDBOX_PROVIDERS=@boxd-sh/sdk docker compose build
+```
+
+<Aside type="note">
+  Session outputs from a remote sandbox need shared object storage. Set
+  `FILES_S3_ENDPOINT`, `FILES_S3_BUCKET`, `FILES_S3_ACCESS_KEY` and
+  `FILES_S3_SECRET_KEY`. Without them a turn fails with "Managed Session
+  runtime requires durable session outputs".
+</Aside>
+
+## Configuration
+
+On the standalone Node server, select the adapter directly:
+
+```bash
+SANDBOX_PROVIDER=boxd
+BOXD_API_KEY=...
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BOXD_API_KEY` | required | API key. It stays in the OpenMA process and is never passed into a machine. |
+| `BOXD_ORG` | the key's organization | Organization the machines are created in. |
+| `BOXD_REGION` | the key's default region | Region for new machines. |
+| `BOXD_SNAPSHOT` | unset | Snapshot to boot new machines from. Unset boots boxd's default Ubuntu image. |
+| `BOXD_VCPU` | the organization's default | `1`, `2`, `4` or `8` vCPUs. Not allowed together with a snapshot. |
+| `BOXD_NAME_PREFIX` | `oma-` | Machine name prefix. A random suffix makes every name unique. |
+| `BOXD_LABELS` | unset | Extra machine labels, `key=value` pairs separated by commas. |
+| `BOXD_READY_TIMEOUT_MS` | `120000` | How long creating a machine may take until the first command runs. |
+| `BOXD_EXEC_TIMEOUT_MS` | `120000` | Command timeout when the caller passes none. |
+
+`SANDBOX_IMAGE` is not used. An Environment that selects a catalog image from
+`SANDBOX_IMAGES` names a boxd snapshot as its `reference`.
+
+## Capabilities
+
+| | |
+|---|---|
+| Seam | Tool sandbox (`sandboxFactory`). Not a managed-runtime driver. |
+| Commands | `exec` in `/workspace` as an unprivileged user with `sudo` |
+| Environment packages | Yes, `apt` included (the adapter routes `apt-get` through `sudo`) |
+| Live stdio | `spawnDuplexProcess`, byte-exact stdin, stdout and stderr |
+| Files | Binary safe read and write |
+| Memory Stores | File sync (the Node default); no native mount |
+| Session outputs | `FILES_S3_*` shared outputs; no mount |
+| Suspend/resume | Not wired; a new sandbox is a new machine |
+
+<Aside type="caution">
+  Machines are isolated from your organization's private network and hold no
+  boxd credential, but they have outbound internet access, and each one has a
+  public HTTPS URL (`https://<machine-name>.<region>.boxd.sh`) that forwards
+  to port 8000 inside it. SSH is off. The public
+  `Environment.config.networking` setting is stored and not enforced by this
+  adapter.
+</Aside>
+
+A sandbox's machine is deleted when OpenMA destroys the sandbox. Machines
+left behind by a server that stopped first carry the label
+`oma-managed=true`: `boxd machine list --label oma-managed=true` finds them.
+
+## Verification
+
+The package's live certification creates real machines and deletes them:
+
+```bash
+BOXD_API_KEY=... pnpm --filter @open-managed-agents/sandbox-adapter-boxd test:certification
+```
