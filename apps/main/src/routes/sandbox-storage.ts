@@ -117,9 +117,31 @@ function responseHeaders(object: R2Object, contentType?: string): Headers {
   const headers = new Headers();
   if (contentType) headers.set("content-type", contentType);
   headers.set("content-length", String(object.size));
+  headers.set("accept-ranges", "bytes");
   headers.set("x-oma-size", String(object.size));
   headers.set("x-oma-mod-time", object.customMetadata?.oma_mod_time ?? object.uploaded.toISOString());
   return headers;
+}
+
+function byteRange(value: string | undefined, size: number): { offset: number; length: number; end: number } | "invalid" | null {
+  if (value === undefined) return null;
+  const match = /^bytes=(\d*)-(\d*)$/u.exec(value.trim());
+  if (!match || (match[1] === "" && match[2] === "")) return "invalid";
+  let start: number;
+  let end: number;
+  if (match[1] === "") {
+    const suffix = Number(match[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return "invalid";
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(match[1]);
+    end = match[2] === "" ? size - 1 : Number(match[2]);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || start >= size) return "invalid";
+    end = Math.min(end, size - 1);
+  }
+  if (size === 0 || start >= size || end < start) return "invalid";
+  return { offset: start, length: end - start + 1, end };
 }
 
 async function listObjects(resolved: ResolvedObject, prefix: string): Promise<Response> {
@@ -173,9 +195,26 @@ async function handleStorageRequest(c: import("hono").Context<StorageContext>): 
     return new Response(null, { status: 200, headers: responseHeaders(object) });
   }
   if (method === "GET") {
-    const object = await resolved.bucket.get(resolved.key);
+    const rangeHeader = c.req.header("range");
+    if (rangeHeader === undefined) {
+      const object = await resolved.bucket.get(resolved.key);
+      if (!object) return c.json({ error: "Not found" }, 404);
+      return new Response(object.body, { status: 200, headers: responseHeaders(object, object.httpMetadata?.contentType) });
+    }
+    const object = await resolved.bucket.head(resolved.key);
     if (!object) return c.json({ error: "Not found" }, 404);
-    return new Response(object.body, { status: 200, headers: responseHeaders(object, object.httpMetadata?.contentType) });
+    const range = byteRange(rangeHeader, object.size);
+    if (range === "invalid") {
+      const headers = responseHeaders(object);
+      headers.set("content-range", `bytes */${object.size}`);
+      return new Response(null, { status: 416, headers });
+    }
+    const ranged = await resolved.bucket.get(resolved.key, { range: { offset: range.offset, length: range.length } });
+    if (!ranged) return c.json({ error: "Not found" }, 404);
+    const headers = responseHeaders(ranged, ranged.httpMetadata?.contentType);
+    headers.set("content-range", `bytes ${range.offset}-${range.end}/${object.size}`);
+    headers.set("content-length", String(range.length));
+    return new Response(ranged.body, { status: 206, headers });
   }
   if (method === "PUT") {
     const modTime = c.req.header("x-oma-mod-time");

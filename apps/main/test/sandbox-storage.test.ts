@@ -39,7 +39,15 @@ function bucket(initial: Record<string, string>) {
   const port = {
     values,
     async head(key: string) { return object(key); },
-    async get(key: string) { return object(key); },
+    async get(key: string, options?: { range?: { offset?: number; length?: number } }) {
+      const result = object(key);
+      if (!result || !options?.range) return result;
+      const value = values.get(key)!;
+      const offset = options.range.offset ?? 0;
+      const end = options.range.length === undefined ? value.bytes.length : offset + options.range.length;
+      const bytes = value.bytes.slice(offset, end);
+      return { ...result, size: bytes.length, body: new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(bytes); controller.close(); } }) };
+    },
     async put(key: string, body: ReadableStream<Uint8Array>, options?: { customMetadata?: Record<string, string>; httpMetadata?: { contentType?: string } }) {
       const bytes = new Uint8Array(await new Response(body).arrayBuffer());
       values.set(key, {
@@ -138,5 +146,23 @@ describe("sandbox storage gateway", () => {
       actor_id: "sess",
     });
     expect(sent).toMatchObject([{ action: "PutObject", object: { key: "store/a.txt" }, actor: { type: "agent_session", id: "sess" } }]);
+  });
+
+  it("serves rclone-style single byte ranges", async () => {
+    const storage = bucket({ "store/a.txt": "0123456789" });
+    const { app, env } = appFor(storage);
+    const response = await app.request("/v1/oma/storage/sessions/sess/objects/memory/store/a.txt", { headers: { range: "bytes=2-5" } }, env);
+    expect(response.status).toBe(206);
+    expect(response.headers.get("content-range")).toBe("bytes 2-5/10");
+    expect(response.headers.get("accept-ranges")).toBe("bytes");
+    expect(await response.text()).toBe("2345");
+  });
+
+  it("rejects unsatisfiable ranges with rclone-compatible metadata", async () => {
+    const storage = bucket({ "store/a.txt": "0123456789" });
+    const { app, env } = appFor(storage);
+    const response = await app.request("/v1/oma/storage/sessions/sess/objects/memory/store/a.txt", { headers: { range: "bytes=20-" } }, env);
+    expect(response.status).toBe(416);
+    expect(response.headers.get("content-range")).toBe("bytes */10");
   });
 });
