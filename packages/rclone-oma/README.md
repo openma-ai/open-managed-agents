@@ -46,6 +46,23 @@ The gateway owns path and access checks. The rclone process must not be given
 parent S3 credentials or a second mount-specific token. The existing `:s3:`
 path remains available for deployments that have not selected the OMA gateway.
 
+### Read-only skill folders (Cloudflare)
+
+Use `:oma:skills/<skill-id>/<version>` to browse a pinned skill stored in the
+Worker's per-file R2 layout. For example:
+
+```sh
+rclone-oma lsf ":oma:skills/<skill-id>/<version>"
+rclone-oma cat ":oma:skills/<skill-id>/<version>/SKILL.md" --offset 0 --count 64
+```
+
+The active Session must grant the exact version. Listing reads the version
+manifest, not the ZIP or member bodies. HEAD checks the selected member's
+metadata and GET streams that member; a single range reads only those bytes
+from R2. All writes are denied. No extra authentication header is required.
+The whole-ZIP API is unchanged. Managed versions stored only as a ZIP are
+not projected by this root; they need a per-file manifest and objects first.
+
 ## Build
 
 From this directory, with Go installed:
