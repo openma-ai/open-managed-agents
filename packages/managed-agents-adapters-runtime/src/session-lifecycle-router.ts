@@ -80,11 +80,19 @@ export class EnvironmentAwareSessionLifecycleRouter
       environmentId: input.session.environmentId,
     });
     if (environment === null) {
-      throw new Error(
-        `Environment ${input.session.environmentId} was not found while stopping Session ${input.sessionId}`,
-      );
-    }
-    if (environmentExecutionAuthority(environment, input.session) === "session_execution") {
+      // The Environment can be gone before its Sessions stop: operators delete
+      // Environments that still have live Sessions, and deleteSession runs this
+      // hook after the Session row is already removed. For a deletion there is
+      // nothing left to stop through the Environment's placement, so fall
+      // through to best-effort cleanup instead of failing the DELETE. Other
+      // stop reasons keep the strict lookup: a live stop should surface the
+      // missing Environment rather than silently skip routing.
+      if (input.reason !== "deleted") {
+        throw new Error(
+          `Environment ${input.session.environmentId} was not found while stopping Session ${input.sessionId}`,
+        );
+      }
+    } else if (environmentExecutionAuthority(environment, input.session) === "session_execution") {
       await this.dependencies.runtime.sessionStopped(input);
     } else {
       const result = await this.dependencies.selfHostedWork.stop({
