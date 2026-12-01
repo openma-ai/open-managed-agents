@@ -1,10 +1,13 @@
 import { Hono } from "hono";
 import type { Env, R2EventMessage } from "@open-managed-agents/shared";
-import { fileR2Key, sessionOutputsPrefix } from "@open-managed-agents/shared";
+import { fileR2Key, sessionOutputsPrefix, skillFileR2Key } from "@open-managed-agents/shared";
+import type { Services } from "@open-managed-agents/services";
+import { kvKey } from "../kv-helpers";
 import type { SandboxTokenSession } from "@open-managed-agents/sandbox-gateway";
 
 type Variables = {
   tenant_id: string;
+  services: Pick<Services, "kv">;
   sandbox_session?: SandboxTokenSession;
 };
 
@@ -55,6 +58,50 @@ function storeAccess(session: SandboxTokenSession, storeId: string): "read_only"
   return session.memoryStores.find(store => store.memoryStoreId === storeId)?.access ?? null;
 }
 
+type SkillFile = { filename: string; size_bytes: number };
+type SkillManifest = { files: SkillFile[]; created_at: string };
+
+function skillPath(value: string): boolean {
+  return value.split("/").every(part =>
+    part !== "" && part !== "." && part !== ".." && !/[\\\u0000]/u.test(part)
+  );
+}
+
+function parseSkillManifest(raw: string, version: string): SkillManifest | null {
+  try {
+    const value = JSON.parse(raw);
+    if (value?.version !== version || !Array.isArray(value.files) ||
+      typeof value.created_at !== "string" || !Number.isFinite(Date.parse(value.created_at))) return null;
+    for (const file of value.files) {
+      if (typeof file?.filename !== "string" || !skillPath(file.filename) ||
+        !Number.isSafeInteger(file.size_bytes) || file.size_bytes < 0) return null;
+    }
+    return { files: value.files, created_at: value.created_at };
+  } catch {
+    return null;
+  }
+}
+
+function listSkillObjects(manifest: SkillManifest, prefix: string): Response {
+  if (prefix !== "" && !skillPath(prefix)) return Response.json({ error: "Unsafe prefix" }, { status: 400 });
+  const directory = prefix === "" ? "" : `${prefix}/`;
+  if (directory !== "" && !manifest.files.some(file => file.filename.startsWith(directory))) {
+    return Response.json({ error: "Not found" }, { status: 404 });
+  }
+  const entries = new Map<string, { path: string; is_dir: boolean; size: number; mod_time: string; sha256: string }>();
+  for (const file of manifest.files) {
+    if (!file.filename.startsWith(directory)) continue;
+    const rest = file.filename.slice(directory.length);
+    const slash = rest.indexOf("/");
+    const path = slash < 0 ? rest : rest.slice(0, slash);
+    entries.set(path, {
+      path, is_dir: slash >= 0, size: slash < 0 ? file.size_bytes : -1,
+      mod_time: manifest.created_at, sha256: "",
+    });
+  }
+  return Response.json({ entries: [...entries.values()] });
+}
+
 function resolveObject(
   kind: string,
   parts: string[],
@@ -74,6 +121,13 @@ function resolveObject(
     if (!env.FILES_BUCKET || parts.length !== 1 || !session.fileIds.includes(parts[0]!)) return null;
     const root = fileR2Key(tenantId, parts[0]!);
     return { bucket: env.FILES_BUCKET, key: root, root, relative: "", readOnly: true, auditMemory: false };
+  }
+
+  if (kind === "skills") {
+    if (!env.FILES_BUCKET || parts.length < 2 || !session.skills.some((s) => s.skillId === parts[0] && s.version === parts[1])) return null;
+    const root = `t/${tenantId}/skills/${parts[0]}/${parts[1]}`;
+    const relative = parts.slice(2).join("/");
+    return { bucket: env.FILES_BUCKET, key: relative === "" ? root : skillFileR2Key(tenantId, parts[0]!, parts[1]!, relative), root, relative, readOnly: true, auditMemory: false };
   }
 
   if (kind !== "memory" || !env.MEMORY_BUCKET) return null;
@@ -186,6 +240,20 @@ async function handleStorageRequest(c: import("hono").Context<StorageContext>): 
   if (!resolved) return c.json({ error: "Storage path denied" }, 403);
   const method = c.req.method;
   if (resolved.readOnly && ["PUT", "PATCH", "POST", "DELETE"].includes(method)) return c.json({ error: "Read-only storage" }, 403);
+
+  if (parts[0] === "skills" && (method === "GET" || method === "HEAD")) {
+    const raw = await c.var.services.kv.get(kvKey(tenantId, "skillver", parts[1]!, parts[2]!));
+    if (raw === null) return c.json({ error: "Not found" }, 404);
+    const manifest = parseSkillManifest(raw, parts[2]!);
+    if (!manifest) return c.json({ error: "Invalid skill manifest" }, 500);
+    const prefix = c.req.query("prefix");
+    if (method === "GET" && prefix !== undefined) {
+      if (prefix !== "" && !skillPath(prefix)) return c.json({ error: "Unsafe prefix" }, 400);
+      return listSkillObjects(manifest, [resolved.relative, prefix].filter(Boolean).join("/"));
+    }
+    if (!manifest.files.some(file => file.filename === resolved.relative)) return c.json({ error: "Not found" }, 404);
+  }
+
   if (method === "GET" && c.req.query("prefix") !== undefined) return listObjects(resolved, c.req.query("prefix") ?? "");
 
   if (method === "HEAD") {
