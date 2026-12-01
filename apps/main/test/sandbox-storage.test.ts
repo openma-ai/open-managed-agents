@@ -83,20 +83,21 @@ const session = {
   environmentId: "env",
   vaultIds: [],
   agent: { id: "agent", version: 1 },
-  skills: [],
+  skills: [{ skillId: "skill-demo", version: "1" }],
   fileIds: [],
   memoryStores: [{ memoryStoreId: "store", access: "read_write" as const }],
 } satisfies SandboxTokenSession;
 
-function appFor(storage: ReturnType<typeof bucket>, sent: R2EventMessage[] = []) {
+function appFor(storage: ReturnType<typeof bucket>, sent: R2EventMessage[] = [], manifest: string | null = null) {
   const app = new Hono();
   app.use("*", async (c, next) => {
     c.set("tenant_id", "tenant");
     c.set("sandbox_session", session);
+    c.set("services", { kv: { get: async (key: string) => key === "t:tenant:skillver:skill-demo:1" ? manifest : null } });
     await next();
   });
   app.route("/v1/oma/storage", sandboxStorageRoutes);
-  return { app, env: { MEMORY_BUCKET: storage, MEMORY_QUEUE: { send: async (event: R2EventMessage) => { sent.push(event); } } } };
+  return { app, env: { FILES_BUCKET: storage, MEMORY_BUCKET: storage, MEMORY_QUEUE: { send: async (event: R2EventMessage) => { sent.push(event); } } } };
 }
 
 describe("sandbox storage gateway", () => {
@@ -164,5 +165,71 @@ describe("sandbox storage gateway", () => {
     const response = await app.request("/v1/oma/storage/sessions/sess/objects/memory/store/a.txt", { headers: { range: "bytes=20-" } }, env);
     expect(response.status).toBe(416);
     expect(response.headers.get("content-range")).toBe("bytes */10");
+  });
+});
+
+
+describe("sandbox skills storage", () => {
+  const base = "/v1/oma/storage/sessions/sess/objects/skills/skill-demo/1";
+  const manifest = JSON.stringify({
+    version: "1",
+    created_at: "2026-01-01T00:00:00.000Z",
+    files: [{ filename: "SKILL.md", size_bytes: 5 }, { filename: "ref/a%20.bin", size_bytes: 10 }],
+  });
+  const make = (metadata: string | null = manifest) => {
+    const storage = bucket({
+      "t/tenant/skills/skill-demo/1/SKILL.md": "entry",
+      "t/tenant/skills/skill-demo/1/ref/a%20.bin": "0123456789",
+      "t/tenant/skills/skill-demo/1/internal.txt": "not in the manifest",
+    });
+    const { app, env } = appFor(storage, [], metadata);
+    return (path: string, init?: RequestInit) => app.request(path, init, env);
+  };
+
+  it("lists manifest metadata only, relative to the requested directory", async () => {
+    const request = make();
+    const root = await request(base + "?prefix=");
+    expect(root.status).toBe(200);
+    expect((await root.json()).entries).toMatchObject([
+      { path: "SKILL.md", is_dir: false, size: 5 },
+      { path: "ref", is_dir: true, size: -1 },
+    ]);
+    const nested = await request(base + "?prefix=ref");
+    expect((await nested.json()).entries).toMatchObject([{ path: "a%20.bin", is_dir: false, size: 10 }]);
+    const rooted = await request(base + "/ref?prefix=");
+    expect(rooted.status).toBe(200);
+    expect(await rooted.json()).toEqual(await (await request(base + "?prefix=ref")).json());
+    expect((await request(base + "/unknown?prefix=")).status).toBe(404);
+    expect((await request(base + "/ref?prefix=..")).status).toBe(400);
+  });
+
+  it("serves HEAD, a whole member, and one byte range without downloading the ZIP", async () => {
+    const request = make();
+    const member = base + "/ref/a%2520.bin";
+    const head = await request(member, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-length")).toBe("10");
+    expect(await head.text()).toBe("");
+    expect(await (await request(member)).text()).toBe("0123456789");
+    const part = await request(member, { headers: { Range: "bytes=2-4" } });
+    expect(part.status).toBe(206);
+    expect(part.headers.get("content-range")).toBe("bytes 2-4/10");
+    expect(await part.text()).toBe("234");
+    const invalid = await request(member, { headers: { Range: "bytes=10-" } });
+    expect(invalid.status).toBe(416);
+    expect(invalid.headers.get("content-range")).toBe("bytes */10");
+  });
+
+  it("requires exact grants, denies writes, and ignores client semantic hints", async () => {
+    const request = make();
+    const headers = { "X-OMA-Storage-Semantic": "files" };
+    expect((await request(base.replace("/1", "/2") + "?prefix=", { headers })).status).toBe(403);
+    expect((await request(base.replace("/sess/", "/other/") + "?prefix=", { headers })).status).toBe(403);
+    for (const method of ["PUT", "POST", "PATCH", "DELETE"]) {
+      expect((await request(base + "/SKILL.md", { method, headers })).status).toBe(403);
+    }
+    expect((await request(base + "/internal.txt")).status).toBe(404);
+    expect((await make(null)(base + "/SKILL.md")).status).toBe(404);
+    expect((await make("{}")(base + "?prefix=")).status).toBe(500);
   });
 });
