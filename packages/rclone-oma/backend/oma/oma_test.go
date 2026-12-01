@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 )
 
@@ -72,6 +73,39 @@ func TestRemoteUsesSessionTokenAndStreamsObjects(t *testing.T) {
 	}
 }
 
+func TestRemotePreservesSingleRangeOpenOption(t *testing.T) {
+	t.Setenv(tokenEnv, "oma_sbx_test")
+	t.Setenv(sessionEnv, "sess")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Range"); got != "bytes=2-4" {
+			t.Errorf("range = %q", got)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if got := r.URL.Path; got != "/v1/oma/storage/sessions/sess/objects/skills/demo/v1/entry.txt" {
+			t.Errorf("path = %q", got)
+		}
+		w.Header().Set("Content-Range", "bytes 2-4/5")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.WriteString(w, "llo")
+	}))
+	defer server.Close()
+	remote, err := NewFs(context.Background(), "test", "skills/demo/v1", configmap.Simple{"endpoint": server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := &Object{fs: remote.(*Fs), remote: "entry.txt", size: 5}
+	r, err := obj.Open(context.Background(), &fs.RangeOption{Start: 2, End: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil || string(b) != "llo" {
+		t.Fatalf("body=%q err=%v", b, err)
+	}
+}
+
 func TestNewFsRequiresSessionToken(t *testing.T) {
 	t.Setenv(tokenEnv, "")
 	t.Setenv(endpointEnv, "https://control.example")
@@ -104,5 +138,38 @@ func TestDirectoryOperationsRejectTraversal(t *testing.T) {
 	}
 	if err := remote.Rmdir(context.Background(), "../../outside"); err == nil {
 		t.Fatal("Rmdir accepted a path outside the remote root")
+	}
+}
+
+func TestSkillRootCanNameAFileOrDirectory(t *testing.T) {
+	t.Setenv(tokenEnv, "oma_sbx_test")
+	t.Setenv(sessionEnv, "sess")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const base = "/v1/oma/storage/sessions/sess/objects/skills/demo/v1/docs"
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == base+"/entry.txt":
+			w.Header().Set("Content-Length", "5")
+		case r.Method == http.MethodHead && r.URL.Path == base:
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodGet && r.URL.Path == base && r.URL.Query().Has("prefix"):
+			_, _ = io.WriteString(w, `{"entries":[{"path":"entry.txt","size":5}]}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	config := configmap.Simple{"endpoint": server.URL}
+	dir, err := NewFs(context.Background(), "test", "skills/demo/v1/docs", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := dir.List(context.Background(), "")
+	if err != nil || len(entries) != 1 || entries[0].Remote() != "entry.txt" {
+		t.Fatalf("entries=%v err=%v", entries, err)
+	}
+	fileParent, err := NewFs(context.Background(), "test", "skills/demo/v1/docs/entry.txt", config)
+	if err != fs.ErrorIsFile || fileParent.Root() != "skills/demo/v1/docs" {
+		t.Fatalf("file parent=%v err=%v", fileParent, err)
 	}
 }
