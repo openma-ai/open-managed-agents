@@ -53,6 +53,7 @@ beforeEach(() => {
   sdk.options.length = 0;
   delete process.env.MEMORY_BLOB_DIR;
   delete process.env.FILES_BLOB_DIR;
+  delete process.env.LITEBOX_JAILER;
 });
 
 afterEach(() => {
@@ -114,6 +115,29 @@ describe("LiteBoxSandbox", () => {
     });
     await expect(sandbox.startProcess("ignored")).resolves.toBeNull();
     await sandbox.destroy();
+  });
+
+  it("disables the jailer when LITEBOX_JAILER=0 and keeps it by default", async () => {
+    const original = process.env.LITEBOX_JAILER;
+    try {
+      process.env.LITEBOX_JAILER = "0";
+      queueBox();
+      const off = new LiteBoxSandbox({ name: "jailer-off" });
+      await expect(off.exec("one")).resolves.toBe("ok");
+      await off.destroy();
+      expect(sdk.options[0]).toMatchObject({ security: { jailerEnabled: false } });
+
+      sdk.options.length = 0;
+      sdk.instances.length = 0;
+      delete process.env.LITEBOX_JAILER;
+      queueBox();
+      const def = new LiteBoxSandbox({ name: "jailer-default" });
+      await expect(def.exec("one")).resolves.toBe("ok");
+      await def.destroy();
+      expect(sdk.options[0]).not.toHaveProperty("security");
+    } finally {
+      restore("LITEBOX_JAILER", original);
+    }
   });
 
   it("maps output, minimum/default timeouts, env, secrets, and failures", async () => {
