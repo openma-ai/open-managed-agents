@@ -12,7 +12,7 @@
     "test": "astro build && node --test tests/*.node.mjs"
   },
   "dependencies": {
-    "@astrojs/check": "^0.9.9",
+    "@astrojs/check": "^0.9.12",
     "@astrojs/rss": "^4.0.10",
     "@astrojs/sitemap": "^3.4.1",
     "@fontsource-variable/geist": "^5.3.0",
