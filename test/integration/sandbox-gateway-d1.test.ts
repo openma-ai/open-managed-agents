@@ -63,12 +63,16 @@ const d1TokenHarness: SandboxTokenStoreTestHarness = {
 sandboxTokenStoreConformance("sandbox-gateway-sql (CF tenant D1, workerd)", d1TokenHarness);
 sandboxTokenRaceConformance("sandbox-gateway-sql (CF tenant D1, workerd)", d1TokenHarness);
 
-async function claimedSession(name: string) {
+async function claimedSession(name: string, skills: Array<{ skillId: string; version: string }> = []) {
   const sql = sqlClientFromD1(env.MAIN_DB);
   const workspaceId = `ws_${name}_${runId}`;
   const sessionId = `${workspaceId}_session`;
   const environmentId = `env_${sessionId}`;
-  await seedSandboxGatewaySessionRows(sql, workspaceId, { id: sessionId, environmentId, vaultIds: [], agent: { id: "agent_01", version: 3 }, archivedAt: null });
+  const agent = { id: "agent_01", version: 3 };
+  await seedSandboxGatewaySessionRows(sql, workspaceId, {
+    id: sessionId, environmentId, vaultIds: [], agent, archivedAt: null,
+    document: { agent: { ...agent, name: "agent", skills } },
+  });
   const executions = new SqlSessionExecutionStore(sql);
   const now = new Date().toISOString();
   await executions.admit({ execution: { id: `exe_${name}_${runId}`, workspaceId, sessionId, admittedAt: now, events: [{ id: `evt_${name}_${runId}`, type: "user.message", content: [], processedAt: now }] } });
@@ -90,6 +94,32 @@ describe("Cloudflare sandbox token store", () => {
     expect((await authenticateSandboxToken(store, { sessionId: s.sessionId, token: egressToken, channel: "egress" })).type).toBe("accepted");
     expect((await authenticateSandboxToken(store, { sessionId: s.sessionId, token: egressToken, channel: "api" })).type).toBe("rejected");
   });
+});
+
+it("serves the allowlisted skill through the outer Worker and an execution egress token", async () => {
+  const skillId = "skill_worker";
+  const { sessionId, workspaceId, fence } = await claimedSession("skill_storage", [{ skillId, version: "1" }]);
+  const { issueSandboxToken } = await import("../../packages/sandbox-gateway/src/index");
+  const token = await issueSandboxToken(cfSandboxTokenStore(env), fence, { scope: "egress" });
+  const createdAt = new Date().toISOString();
+  await env.CONFIG_KV.put(`t:${workspaceId}:skillver:${skillId}:1`, JSON.stringify({
+    version: "1", created_at: createdAt, files: [{ filename: "docs/guide.txt", size_bytes: 6 }],
+  }));
+  await env.FILES_BUCKET.put(`t/${workspaceId}/skills/${skillId}/1/docs/guide.txt`, "abcdef");
+  const base = `http://localhost/v1/oma/storage/sessions/${sessionId}/objects/skills/${skillId}`;
+  const fetch = (path: string, method = "GET", range?: string) => exports.default.fetch(new Request(base + path, {
+    method, headers: { Authorization: `Bearer ${token}`, ...(range ? { Range: range } : {}) },
+  }));
+  const list = await fetch("/1?prefix=docs");
+  expect(list.status).toBe(200);
+  expect((await list.json()).entries).toMatchObject([{ path: "guide.txt", size: 6 }]);
+  expect((await fetch("/1/docs/guide.txt", "HEAD")).headers.get("x-oma-size")).toBe("6");
+  const read = await fetch("/1/docs/guide.txt", "GET", "bytes=2-3");
+  expect(read.status).toBe(206);
+  expect(read.headers.get("content-range")).toBe("bytes 2-3/6");
+  expect(await read.text()).toBe("cd");
+  expect((await fetch("/2/docs/guide.txt")).status).toBe(403);
+  expect((await fetch("/1/docs/guide.txt", "DELETE")).status).toBe(403);
 });
 
 // The CF path hands acp-sandbox-loop the card's upstream model id
