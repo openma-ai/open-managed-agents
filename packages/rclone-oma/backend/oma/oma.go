@@ -143,6 +143,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if opt.Timeout <= 0 {
 		opt.Timeout = 60
 	}
+	directoryOnly := strings.HasSuffix(root, "/")
 	root = cleanRoot(root)
 	if root == ".." || strings.HasPrefix(root, "../") || strings.ContainsAny(root, "\\\x00") {
 		return nil, fmt.Errorf("oma: unsafe remote root %q", root)
@@ -151,7 +152,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		transport.ResponseHeaderTimeout = time.Duration(opt.Timeout) * time.Second
 	})
 	client.Timeout = time.Duration(opt.Timeout) * time.Second
-	return &Fs{
+	f := &Fs{
 		name:     name,
 		root:     root,
 		session:  session,
@@ -159,7 +160,18 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		token:    token,
 		client:   client,
 		features: (&fs.Features{CanHaveEmptyDirectories: true, NoMultiThreading: true}).Fill(ctx, nil),
-	}, nil
+	}
+	// As with the HTTP backend, a path can name a file rather than a
+	// directory. Probe only explicit skill member paths, not mount roots.
+	if !directoryOnly && strings.HasPrefix(root, "skills/") && strings.Count(root, "/") >= 3 {
+		if _, err := f.NewObject(ctx, ""); err == nil {
+			f.root = path.Dir(root)
+			return f, fs.ErrorIsFile
+		} else if !errors.Is(err, fs.ErrorObjectNotFound) {
+			return nil, err
+		}
+	}
+	return f, nil
 }
 
 func (f *Fs) Name() string { return f.name }
