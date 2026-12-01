@@ -334,8 +334,12 @@ export class LiteBoxSandbox implements SandboxExecutor {
 
   private buildEnv(command: string): Record<string, string> {
     const out: Record<string, string> = { ...this.envVars };
+    // Command-scoped secrets must survive shell compound wrapping: the session
+    // repository checkout runs `(git … && git …) || git …` as a single exec, so
+    // match prefixes against the command without its leading shell syntax.
+    const normalized = command.trimStart().replace(/^\(\s*/u, "");
     for (const { prefix, secrets } of this.commandSecrets) {
-      if (command.startsWith(prefix)) Object.assign(out, secrets);
+      if (normalized.startsWith(prefix)) Object.assign(out, secrets);
     }
     return out;
   }

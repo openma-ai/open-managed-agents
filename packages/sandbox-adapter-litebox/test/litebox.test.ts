@@ -162,6 +162,18 @@ describe("LiteBoxSandbox", () => {
     await sandbox.destroy();
   });
 
+  it("injects command secrets into compound shell commands", async () => {
+    const box = queueBox();
+    const sandbox = new LiteBoxSandbox();
+    sandbox.registerCommandSecrets("git", { GIT_CONFIG_COUNT: "1" });
+    await sandbox.exec(
+      "(git -C 'repo' fetch origin 'main:refs/remotes/origin/main' 2>/dev/null && git -C 'repo' checkout 'main') || git -C 'repo' checkout -b 'main'",
+    );
+    const compoundCall = box.exec.mock.calls.find(([, args]) => String(args[1]).includes("checkout"));
+    expect(compoundCall?.[2]).toMatchObject({ GIT_CONFIG_COUNT: "1" });
+    await sandbox.destroy();
+  });
+
   it("explains a missing optional SDK", async () => {
     vi.resetModules();
     vi.doMock("@boxlite-ai/boxlite", () => { throw new Error("not installed"); });
