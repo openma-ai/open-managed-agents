@@ -296,6 +296,11 @@ export class LiteBoxSandbox implements SandboxExecutor {
         );
       })) as LiteBoxModule;
       this.logger.log(`creating box (image=${this.opts.image ?? "node:22-bookworm"})`);
+      // The default jailer wraps the VM in bwrap, which cannot mount /proc when
+      // BoxLite itself runs inside a Docker container (unprivileged user ns does
+      // not own the PID ns -> EPERM, "The VM failed to start"). LITEBOX_JAILER=0
+      // opts out of the jailer; the micro-VM kernel boundary remains active.
+      const jailerEnabled = !("0" === process.env.LITEBOX_JAILER || "false" === String(process.env.LITEBOX_JAILER).toLowerCase());
       const box = new mod.SimpleBox({
         image: this.opts.image ?? "node:22-bookworm",
         memoryMib: this.opts.memoryMib,
@@ -303,6 +308,7 @@ export class LiteBoxSandbox implements SandboxExecutor {
         name: this.opts.name,
         volumes: this.volumes,
         network: { mode: "enabled" },
+        ...(jailerEnabled ? {} : { security: { jailerEnabled: false } }),
       });
       const workspace = await box.exec("mkdir", ["-p", "/workspace"]);
       if (workspace.exitCode !== 0) {
@@ -328,8 +334,12 @@ export class LiteBoxSandbox implements SandboxExecutor {
 
   private buildEnv(command: string): Record<string, string> {
     const out: Record<string, string> = { ...this.envVars };
+    // Command-scoped secrets must survive shell compound wrapping: the session
+    // repository checkout runs `(git … && git …) || git …` as a single exec, so
+    // match prefixes against the command without its leading shell syntax.
+    const normalized = command.trimStart().replace(/^\(\s*/u, "");
     for (const { prefix, secrets } of this.commandSecrets) {
-      if (command.startsWith(prefix)) Object.assign(out, secrets);
+      if (normalized.startsWith(prefix)) Object.assign(out, secrets);
     }
     return out;
   }

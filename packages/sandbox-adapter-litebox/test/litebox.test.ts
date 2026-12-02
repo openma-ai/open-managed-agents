@@ -53,6 +53,7 @@ beforeEach(() => {
   sdk.options.length = 0;
   delete process.env.MEMORY_BLOB_DIR;
   delete process.env.FILES_BLOB_DIR;
+  delete process.env.LITEBOX_JAILER;
 });
 
 afterEach(() => {
@@ -116,6 +117,29 @@ describe("LiteBoxSandbox", () => {
     await sandbox.destroy();
   });
 
+  it("disables the jailer when LITEBOX_JAILER=0 and keeps it by default", async () => {
+    const original = process.env.LITEBOX_JAILER;
+    try {
+      process.env.LITEBOX_JAILER = "0";
+      queueBox();
+      const off = new LiteBoxSandbox({ name: "jailer-off" });
+      await expect(off.exec("one")).resolves.toBe("ok");
+      await off.destroy();
+      expect(sdk.options[0]).toMatchObject({ security: { jailerEnabled: false } });
+
+      sdk.options.length = 0;
+      sdk.instances.length = 0;
+      delete process.env.LITEBOX_JAILER;
+      queueBox();
+      const def = new LiteBoxSandbox({ name: "jailer-default" });
+      await expect(def.exec("one")).resolves.toBe("ok");
+      await def.destroy();
+      expect(sdk.options[0]).not.toHaveProperty("security");
+    } finally {
+      restore("LITEBOX_JAILER", original);
+    }
+  });
+
   it("maps output, minimum/default timeouts, env, secrets, and failures", async () => {
     const box = queueBox();
     box.exec
@@ -135,6 +159,18 @@ describe("LiteBoxSandbox", () => {
     expect(box.exec.mock.calls[2]?.[2]).toEqual({ A: "1", B: "2" });
     expect(box.exec.mock.calls[1]?.[3]).toEqual({ cwd: "/workspace", timeoutSecs: 1 });
     expect(sdk.options[0]).toMatchObject({ image: "image:1", memoryMib: 512, cpus: 2, name: "named" });
+    await sandbox.destroy();
+  });
+
+  it("injects command secrets into compound shell commands", async () => {
+    const box = queueBox();
+    const sandbox = new LiteBoxSandbox();
+    sandbox.registerCommandSecrets("git", { GIT_CONFIG_COUNT: "1" });
+    await sandbox.exec(
+      "(git -C 'repo' fetch origin 'main:refs/remotes/origin/main' 2>/dev/null && git -C 'repo' checkout 'main') || git -C 'repo' checkout -b 'main'",
+    );
+    const compoundCall = box.exec.mock.calls.find(([, args]) => String(args[1]).includes("checkout"));
+    expect(compoundCall?.[2]).toMatchObject({ GIT_CONFIG_COUNT: "1" });
     await sandbox.destroy();
   });
 

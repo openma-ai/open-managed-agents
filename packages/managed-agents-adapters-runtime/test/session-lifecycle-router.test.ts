@@ -239,6 +239,63 @@ describe("Environment-aware Session lifecycle router", () => {
       `cleanup:workspace_01:${session.id}`,
     ]);
   });
+
+  it("deletes a Session whose Environment was already removed without failing", async () => {
+    const calls: string[] = [];
+    const router = new EnvironmentAwareSessionLifecycleRouter({
+      environments: { find: async () => null },
+      runtime: {
+        sessionStarted: async () => {},
+        sessionStopped: async () => {
+          calls.push("runtime.stop");
+        },
+      },
+      selfHostedWork: {
+        enqueue: async () => ({ type: "queued", work: {} as never }),
+        stop: async () => {
+          calls.push("work.stop");
+          return { type: "not_found" };
+        },
+      },
+      cleanupSession: async ({ sessionId }) => {
+        calls.push(`cleanup:${sessionId}`);
+      },
+    });
+
+    await expect(
+      router.sessionStopped({
+        workspaceId: "workspace_01",
+        sessionId: session.id,
+        session,
+        reason: "deleted",
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(calls).toEqual([`cleanup:${session.id}`]);
+  });
+
+  it("keeps failing a non-deletion stop when the Environment is missing", async () => {
+    const router = new EnvironmentAwareSessionLifecycleRouter({
+      environments: { find: async () => null },
+      runtime: {
+        sessionStarted: async () => {},
+        sessionStopped: async () => {},
+      },
+      selfHostedWork: {
+        enqueue: async () => ({ type: "queued", work: {} as never }),
+        stop: async () => ({ type: "not_found" }),
+      },
+    });
+
+    await expect(
+      router.sessionStopped({
+        workspaceId: "workspace_01",
+        sessionId: session.id,
+        session,
+        reason: "archived",
+      }),
+    ).rejects.toThrow(/was not found while stopping Session/);
+  });
 });
 
 describe("Environment-aware Session event dispatch router", () => {
