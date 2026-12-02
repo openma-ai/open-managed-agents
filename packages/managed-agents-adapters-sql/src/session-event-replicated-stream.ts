@@ -26,7 +26,9 @@ import type {
  * events only (no token deltas), within one poll interval.
  *
  * One poll loop serves every subscriber in the process: each tick issues one
- * query per workspace chunk of subscribed Sessions, and none when idle.
+ * Session state query plus one event query per workspace chunk of subscribed
+ * Sessions, and none when idle. A tail ends once its Session is deleted or
+ * archived, after the rows committed before that are delivered.
  */
 
 interface Position {
@@ -48,6 +50,8 @@ interface Tail {
   threadId: string | undefined;
   position: Position | undefined;
   deliver(event: StreamSessionEvent): void;
+  /** End the stream after already delivered events (Session removed). */
+  end(): void;
 }
 
 type LocalStream = SessionEventStreamPort & SessionThreadEventStreamPort;
@@ -210,6 +214,14 @@ export class SqlReplicatedSessionEventStream
       queue.push(event);
       notify();
     };
+    const end = () => {
+      if (finished || tail === null) return;
+      this.#tails.delete(tail);
+      tail = null;
+      this.maybeStopTimer();
+      queue.push(END);
+      notify();
+    };
 
     const ready = (async () => {
       // Start the SQL tail at the current end of the log, so the stream stays
@@ -226,6 +238,7 @@ export class SqlReplicatedSessionEventStream
         threadId,
         position,
         deliver: push,
+        end,
       };
       this.#tails.add(tail);
       this.ensureTimer();
@@ -345,9 +358,14 @@ export class SqlReplicatedSessionEventStream
         ? { processedAt: -1, eventId: "" }
         : floor);
     }
+    // Deleting or archiving a Session writes no terminal event (and delete
+    // removes its event rows), so the log alone never ends these tails. Read
+    // Session state before draining, so rows written before the removal are
+    // still delivered ahead of the end of the stream.
+    const removed = await this.removedSessions(workspaceId, sessionIds);
     for (;;) {
       const active = [...cursors.entries()];
-      if (active.length === 0) return;
+      if (active.length === 0) break;
       const where = active
         .map(() => "(session_id = ? AND (processed_at > ? OR (processed_at = ? AND id > ?)))")
         .join(" OR ");
@@ -381,8 +399,29 @@ export class SqlReplicatedSessionEventStream
           tail.deliver(event);
         }
       }
-      if (rows.length < this.#rowsPerQuery) return;
+      if (rows.length < this.#rowsPerQuery) break;
     }
+    for (const sessionId of removed) {
+      for (const tail of bySession.get(sessionId) ?? []) {
+        if (this.#tails.has(tail)) tail.end();
+      }
+    }
+  }
+
+  private async removedSessions(
+    workspaceId: string,
+    sessionIds: string[],
+  ): Promise<string[]> {
+    const result = await this.client.prepare(
+      `SELECT id, archived_at FROM managed_sessions
+        WHERE workspace_id = ? AND id IN (${sessionIds.map(() => "?").join(", ")})`,
+    ).bind(workspaceId, ...sessionIds).all<{ id: string; archived_at: number | null }>();
+    const live = new Set(
+      (result.results ?? [])
+        .filter((row) => row.archived_at === null)
+        .map((row) => row.id),
+    );
+    return sessionIds.filter((sessionId) => !live.has(sessionId));
   }
 
   private async latestPosition(

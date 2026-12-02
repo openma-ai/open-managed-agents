@@ -33,6 +33,15 @@ async function fixture() {
     processed_at integer NOT NULL,
     PRIMARY KEY (workspace_id, session_id, id)
   )`);
+  await client.exec(`CREATE TABLE managed_sessions (
+    workspace_id text NOT NULL,
+    id text NOT NULL,
+    archived_at integer,
+    PRIMARY KEY (workspace_id, id)
+  )`);
+  await client.prepare(
+    "INSERT INTO managed_sessions (workspace_id, id, archived_at) VALUES (?, ?, NULL)",
+  ).bind("workspace_01", session.id).run();
   const sleepers: Array<() => void> = [];
   const stream = new SqlPersistedSessionEventStream(client, {
     pollIntervalMs: 1,
@@ -53,7 +62,22 @@ async function fixture() {
       Date.parse(String(event.processedAt)),
     ).run();
   };
-  return { append, sleepers, stream };
+  // Mirrors Node Session delete (event rows and Session row removed in one
+  // batch) and archive (archived_at set, no event written).
+  const deleteSession = async (sessionId = session.id) => {
+    await client.prepare(
+      "DELETE FROM managed_session_events WHERE workspace_id = ? AND session_id = ?",
+    ).bind("workspace_01", sessionId).run();
+    await client.prepare(
+      "DELETE FROM managed_sessions WHERE workspace_id = ? AND id = ?",
+    ).bind("workspace_01", sessionId).run();
+  };
+  const archiveSession = async (sessionId = session.id) => {
+    await client.prepare(
+      "UPDATE managed_sessions SET archived_at = ? WHERE workspace_id = ? AND id = ?",
+    ).bind(Date.parse("2026-09-08T00:01:00.000Z"), "workspace_01", sessionId).run();
+  };
+  return { append, archiveSession, deleteSession, sleepers, stream };
 }
 
 async function waitForSleeper(sleepers: Array<() => void>) {
@@ -124,5 +148,89 @@ describe("SqlPersistedSessionEventStream", () => {
       value: { id: "thread-idle", sessionThreadId: "thread_01" },
     });
     await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
+  });
+
+  it("ends when the Session is deleted, which writes no terminal event", async () => {
+    const { deleteSession, sleepers, stream } = await fixture();
+    const iterator = stream.subscribe({
+      workspaceId: "workspace_01",
+      sessionId: session.id,
+      session,
+    })[Symbol.asyncIterator]();
+    const next = iterator.next();
+    await waitForSleeper(sleepers);
+    await deleteSession();
+    sleepers.shift()!();
+
+    await expect(next).resolves.toEqual({ done: true, value: undefined });
+  });
+
+  it("delivers events committed before an archive, then ends", async () => {
+    const { append, archiveSession, sleepers, stream } = await fixture();
+    const iterator = stream.subscribe({
+      workspaceId: "workspace_01",
+      sessionId: session.id,
+      session,
+    })[Symbol.asyncIterator]();
+    const first = iterator.next();
+    await waitForSleeper(sleepers);
+    sleepers.shift()!();
+    await waitForSleeper(sleepers);
+    await append({
+      id: "last-word",
+      type: "agent.message",
+      processedAt: "2026-09-08T00:00:02.000Z",
+      content: [{ type: "text", text: "bye" }],
+    });
+    await archiveSession();
+    sleepers.shift()!();
+
+    await expect(first).resolves.toMatchObject({
+      done: false,
+      value: { id: "last-word" },
+    });
+    const done = iterator.next();
+    await waitForSleeper(sleepers);
+    sleepers.shift()!();
+    await expect(done).resolves.toEqual({ done: true, value: undefined });
+  });
+
+  it("ends a thread lane when its Session is deleted", async () => {
+    const { deleteSession, sleepers, stream } = await fixture();
+    const iterator = stream.subscribe({
+      workspaceId: "workspace_01",
+      sessionId: session.id,
+      session,
+      threadId: "thread_01",
+      thread: {} as never,
+    })[Symbol.asyncIterator]();
+    const next = iterator.next();
+    await waitForSleeper(sleepers);
+    await deleteSession();
+    sleepers.shift()!();
+
+    await expect(next).resolves.toEqual({ done: true, value: undefined });
+  });
+
+  it("keeps polling a live Session through empty reads", async () => {
+    const { append, sleepers, stream } = await fixture();
+    const iterator = stream.subscribe({
+      workspaceId: "workspace_01",
+      sessionId: session.id,
+      session,
+    })[Symbol.asyncIterator]();
+    const next = iterator.next();
+    await waitForSleeper(sleepers);
+    sleepers.shift()!();
+    await waitForSleeper(sleepers);
+    await append({
+      id: "idle",
+      type: "session.status_idle",
+      processedAt: "2026-09-08T00:00:02.000Z",
+      stopReason: { type: "end_turn" },
+    });
+    sleepers.shift()!();
+
+    await expect(next).resolves.toMatchObject({ value: { id: "idle" } });
   });
 });
