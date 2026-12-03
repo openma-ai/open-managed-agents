@@ -12,6 +12,7 @@ import {
 import { renderDeclarations } from "@earendil-works/pi-codemode/declarations";
 import { tool } from "ai";
 import { z } from "zod";
+import type { ToolExecutionCapability } from "./tool-capabilities";
 
 export const CODEMODE_TOOL_NAME = "codemode";
 
@@ -64,6 +65,7 @@ export interface CodemodeHostTool {
   inputSchema?: unknown;
   parameters?: unknown;
   executionMode?: "parallel" | "sequential";
+  executionCapability?: ToolExecutionCapability;
   execute?: (input: unknown, options?: { abortSignal?: AbortSignal }) => Promise<unknown>;
 }
 
@@ -119,17 +121,22 @@ class ToolScheduler {
   }
 }
 
-const PARALLEL_TOOLS = new Set([
-  "read",
-  "glob",
-  "grep",
-  "web_fetch",
-  "web_search",
-]);
-
-/** Resolve the default scheduling capability for the migrated Pi tool set. */
-export function codemodeToolExecutionMode(name: string): "parallel" | "sequential" {
-  return PARALLEL_TOOLS.has(name) ? "parallel" : "sequential";
+/**
+ * Resolve scheduling capability from an explicit tool declaration.
+ * Never guesses concurrency from tool name; undeclared tools fail closed to `"sequential"`.
+ */
+export function codemodeToolExecutionMode(
+  definition?: CodemodeHostTool | string,
+): "parallel" | "sequential" {
+  if (!definition || typeof definition === "string") return "sequential";
+  if (definition.executionMode === "parallel" || definition.executionMode === "sequential") {
+    return definition.executionMode;
+  }
+  const capability = definition.executionCapability;
+  if (capability?.concurrency === "parallel_safe" && capability.sideEffects === false) {
+    return "parallel";
+  }
+  return "sequential";
 }
 
 function jsonSchemaOf(toolDefinition: CodemodeHostTool): Record<string, unknown> | undefined {
@@ -348,7 +355,7 @@ export function createCodemodeTool(
       description: definition.description,
       inputSchema: jsonSchemaOf(definition),
       execute: (args: unknown, context: { signal: AbortSignal }) => scheduler.run(
-        definition.executionMode ?? codemodeToolExecutionMode(name),
+        codemodeToolExecutionMode(definition),
         async () => nestedToolValue(await definition.execute!(args, { abortSignal: context.signal })),
       ),
     }));

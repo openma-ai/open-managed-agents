@@ -18,7 +18,16 @@ import {
   asWireEvents,
   knownToolCallIds,
   stillPending,
+  toolResultIds,
 } from "@open-managed-agents/session-runtime-contract/requires-action";
+import {
+  openBatchToolCalls,
+} from "@open-managed-agents/session-runtime-contract/worker-continuation";
+import {
+  ToolRequestDispatcher,
+  type ToolRequest,
+  type ToolRequestStorePort,
+} from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import {
   probeSandboxLiveness,
   startSandboxHeartbeat,
@@ -31,8 +40,10 @@ import {
 import { randomUUID } from "node:crypto";
 import { SessionExecutionLostError, SessionRetriesExhaustedError } from "@open-managed-agents/session-runtime-contract/coordination";
 import {
-  parkUnknownToolRetry, requestUnknownToolRetry, type HarnessContext, type HarnessInterface,
+  parkUnknownToolRetry, requestUnknownToolRetry, resolveToolCapability,
+  type HarnessContext, type HarnessInterface,
 } from "@open-managed-agents/agent-harness";
+import { toDispatcherForbiddenSandbox } from "./node-managed-tool-worker.js";
 import type {
   Environment,
   Session,
@@ -265,6 +276,17 @@ export interface DefaultNodeManagedSessionRunnerDependencies {
   clock: { now(): Date };
   ids: { nextEventId(): string };
   runtimeGenerations?: { next(): string };
+  /** Durable CMA tool-request dispatch store & worker wake/cancel hooks. */
+  toolDispatch?: {
+    store: ToolRequestStorePort;
+    parkAfterEnqueue?: boolean;
+    onEnqueued?: (request: ToolRequest) => Promise<void> | void;
+    cancelSession?: (scope: {
+      workspaceId: string;
+      sessionId: string;
+      sessionThreadId?: string;
+    }) => Promise<void> | void;
+  };
 }
 
 function findLastMatching<T, S extends T>(
@@ -320,6 +342,104 @@ export class DefaultNodeManagedSessionRunner
   /** Returns only a prepared live runtime, scoped exactly like execution. */
   connectedSandbox(input: { workspaceId: string; sessionId: string }): SandboxExecutor | null {
     return this.sandboxes.get(input) ?? null;
+  }
+
+  /**
+   * Execute one durable tool-worker operation against the Session's prepared
+   * sandbox with liveness probing, crash replacement, lease heartbeat, and
+   * attempt-fence guarding. Keeps all SandboxPort I/O inside the tool worker.
+   */
+  async executeToolWithSandbox<T>(input: {
+    workspaceId: string;
+    session: Session;
+    environment: Environment;
+    abortSignal: AbortSignal;
+    executionFence?: SessionExecutionFence;
+    fenceActive?: () => Promise<boolean>;
+    run(sandbox: SandboxExecutor): Promise<T>;
+  }): Promise<T> {
+    const scope = { workspaceId: input.workspaceId, sessionId: input.session.id };
+    const effectiveFence = input.executionFence ?? this.workspaces.get(scope)?.fence;
+    if (this.sandboxes.get(scope) === undefined || this.sandboxStarts.get(scope) !== undefined) {
+      await this.beginSandboxStartup({
+        ...scope,
+        session: input.session,
+        environment: input.environment,
+        initialEvents: [],
+        ...(effectiveFence !== undefined ? { executionFence: effectiveFence } : {}),
+        signal: input.abortSignal,
+      });
+    } else {
+      const existing = this.sandboxes.get(scope);
+      if (existing !== undefined && await untilAborted(this.probe(existing), input.abortSignal) === "lost") {
+        await this.replaceLostSandbox(
+          {
+            ...scope,
+            session: input.session,
+            environment: input.environment,
+            initialEvents: [],
+            events: [],
+            historyEvents: [],
+            ...(effectiveFence !== undefined ? { executionFence: effectiveFence } : {}),
+            output: async () => undefined,
+          },
+          existing,
+          input.abortSignal,
+        );
+      }
+    }
+    const rawSandbox = this.sandboxes.get(scope);
+    if (rawSandbox === undefined) {
+      throw new Error(`Session ${input.session.id} sandbox was not started for tool worker`);
+    }
+    // Clear any settled SessionExecution fence left over from the parked model
+    // turn so the sandbox facade never tries to re-sign a completed attempt's
+    // token while executing a durable worker request.
+    await this.refreshSandboxEnvironment(
+      { workspaceId: input.workspaceId, session: input.session, environment: input.environment },
+      rawSandbox,
+      input.abortSignal,
+    );
+    const currentSandbox = () => this.sandboxes.get(scope) ?? rawSandbox;
+    const recovery = withSandboxRecovery({
+      current: currentSandbox,
+      probe: (candidate) => this.probe(candidate),
+      replace: (lost, cause) => {
+        console.warn(`[managed-runner] session ${input.session.id}: tool-worker sandbox lost, replacing:`, cause);
+        return this.replaceLostSandbox(
+          {
+            ...scope,
+            session: input.session,
+            environment: input.environment,
+            initialEvents: [],
+            events: [],
+            historyEvents: [],
+            ...(effectiveFence !== undefined ? { executionFence: effectiveFence } : {}),
+            output: async () => undefined,
+          },
+          lost,
+          input.abortSignal,
+        );
+      },
+      maxReplacements: this.dependencies.maxSandboxReplacements,
+    });
+    let stopHeartbeat: () => Promise<void> = async () => undefined;
+    if (this.dependencies.sandboxLease !== undefined) {
+      stopHeartbeat = startSandboxHeartbeat(currentSandbox, {
+        ...this.dependencies.sandboxLease,
+        onRenewFailed: (renewed, error) => recovery.check(renewed, error),
+      });
+    }
+    const guardedSandbox = withSandboxExecutionGuard(recovery.sandbox, {
+      signal: input.abortSignal,
+      ...(input.fenceActive !== undefined ? { isValid: input.fenceActive } : {}),
+    });
+    try {
+      return await input.run(guardedSandbox);
+    } finally {
+      await recovery.close().catch(() => undefined);
+      await stopHeartbeat();
+    }
   }
 
   async start(input: StartNodeManagedSessionRuntime): Promise<void> {
@@ -583,6 +703,10 @@ export class DefaultNodeManagedSessionRunner
 
   async stop(input: StopNodeManagedSessionRuntime): Promise<void> {
     this.startupAborts.get(input)?.abort();
+    await this.dependencies.toolDispatch?.cancelSession?.({
+      workspaceId: input.workspaceId,
+      sessionId: input.sessionId,
+    });
     await this.sandboxStarts.get(input)?.catch(() => undefined);
     await this.discardSandbox(input);
   }
@@ -670,11 +794,32 @@ export class DefaultNodeManagedSessionRunner
   async accept(input: NodeManagedSessionRunnerAcceptInput): Promise<void> {
     const turnInput = classifyTurnInput(input.events);
     if (turnInput.type === "interrupt") {
-      // Only the running turn is the runner's: it is aborted and emits its own
-      // idle end_turn. The interrupt row and fencing are the execution
-      // worker's, and the store keeps queued inputs. With no turn here the
-      // lane is idle (including idle requires_action), so nothing changes.
-      this.abortControllers.get(input)?.abort(INTERRUPT_REQUESTED);
+      // Abort any live model turn AND cancel durable worker requests for this session.
+      const activeController = this.abortControllers.get(input);
+      activeController?.abort(INTERRUPT_REQUESTED);
+      await this.dependencies.toolDispatch?.cancelSession?.({
+        workspaceId: input.workspaceId,
+        sessionId: input.sessionId,
+      });
+      // If the session was parked running on durable worker calls (no active
+      // local model turn), close the interrupted running turn with idle end_turn.
+      if (activeController === undefined) {
+        const priorPrimaryWire = asWireEvents(
+          input.historyEvents
+            .filter((candidate) => managedEventThread(candidate) === "sthr_primary")
+            .map((candidate) => encodeRuntimeHistoryEvent(candidate)),
+        );
+        if (openBatchToolCalls(priorPrimaryWire, "sthr_primary").workerIds.length > 0) {
+          const clock = (this.dependencies.sessionClocks ?? processSessionClocks)
+            .forSession(input.workspaceId, input.sessionId);
+          await input.output({
+            id: this.dependencies.ids.nextEventId(),
+            type: "session.status_idle",
+            stop_reason: { type: "end_turn" },
+            processed_at: clock.stampIso(this.dependencies.clock.now().getTime()),
+          });
+        }
+      }
       return;
     }
     const event = turnInput.trigger;
@@ -755,6 +900,8 @@ export class DefaultNodeManagedSessionRunner
         sandboxLost = true;
       },
     });
+    const useDurableToolDispatch = this.dependencies.toolDispatch !== undefined
+      && input.session.agent.openma?.harness !== "acp-sandbox";
     let sandboxReady = !deferred;
     let stopHeartbeat: () => Promise<void> = async () => undefined;
     const beginHeartbeat = () => {
@@ -764,7 +911,7 @@ export class DefaultNodeManagedSessionRunner
         onRenewFailed: (renewed, error) => recovery.check(renewed, error),
       });
     };
-    if (!deferred) beginHeartbeat();
+    if (!deferred && !useDurableToolDispatch) beginHeartbeat();
     const guardedSandbox = input.executionFence === undefined
       ? recovery.sandbox
       : withSandboxExecutionGuard(recovery.sandbox, {
@@ -785,7 +932,7 @@ export class DefaultNodeManagedSessionRunner
       }
       if (abortController.signal.aborted) throw abortedError(abortController.signal);
       sandboxReady = true;
-      beginHeartbeat();
+      if (!useDurableToolDispatch) beginHeartbeat();
     }).catch((error) => {
       acquisition = undefined;
       throw error;
@@ -796,10 +943,31 @@ export class DefaultNodeManagedSessionRunner
       writeFile: async (...args) => { await ensureSandbox(); return guardedSandbox.writeFile(...args); },
       resolveWorkspaceRoot: async () => { await ensureSandbox(); return workspaceRootOf(guardedSandbox); },
     } : guardedSandbox;
+    const dispatcherSandbox: SandboxExecutor = useDurableToolDispatch
+      ? toDispatcherForbiddenSandbox(sandbox)
+      : sandbox;
+    const primaryToolDispatcher = useDurableToolDispatch
+      ? new ToolRequestDispatcher({
+          store: this.dependencies.toolDispatch!.store,
+          workspaceId: input.workspaceId,
+          sessionId: input.sessionId,
+          sessionThreadId: "sthr_primary",
+          parkAfterEnqueue: this.dependencies.toolDispatch!.parkAfterEnqueue ?? true,
+          now: () => this.dependencies.clock.now().toISOString(),
+          onEnqueued: this.dependencies.toolDispatch!.onEnqueued,
+        })
+      : undefined;
+    const primaryHistoryEvents = input.historyEvents.filter(
+      (event) => managedEventThread(event) === "sthr_primary",
+    );
+    const priorPrimaryWire = asWireEvents(
+      primaryHistoryEvents.map((candidate) => encodeRuntimeHistoryEvent(candidate)),
+    );
     const runtime = new ManagedNodeHarnessRuntime({
       initialEvents: input.initialEvents,
-      events: input.historyEvents.filter((event) => managedEventThread(event) === "sthr_primary"),
-      sandbox,
+      events: primaryHistoryEvents,
+      sandbox: dispatcherSandbox,
+      ...(primaryToolDispatcher !== undefined ? { toolDispatcher: primaryToolDispatcher } : {}),
       abortSignal: abortController.signal,
       output: input.output,
       clock: this.dependencies.clock,
@@ -811,7 +979,13 @@ export class DefaultNodeManagedSessionRunner
       usage: input.session.usage,
     });
     const parkedStill = (remainingAfterAnswers?.length ?? 0) > 0;
-    if (!parkedStill) runtime.broadcastProducedEvent({ type: "session.status_running" });
+    const batchHasWorkerResult = input.events.some((candidate) => candidate.type === "user.tool_result");
+    const alreadyRunning = isLastPrimaryStatusRunning(priorPrimaryWire);
+    let runningEmitted = false;
+    if (!parkedStill && (!useDurableToolDispatch || (!batchHasWorkerResult && !alreadyRunning))) {
+      runtime.broadcastProducedEvent({ type: "session.status_running" });
+      runningEmitted = true;
+    }
     let budgetGate: SessionBudgetGate | null = null as SessionBudgetGate | null;
     let turnTools: HarnessContext["tools"] | undefined;
     let runFailed = false;
@@ -819,59 +993,52 @@ export class DefaultNodeManagedSessionRunner
     let failureReported = false;
     // user.interrupt ended the turn (abort reason INTERRUPT_REQUESTED).
     let interrupted = false;
+    let dispatchedConfirmedWorker = false;
     try {
-      const batchConfirmations = new Set(input.events.filter(event => event.type === "user.tool_confirmation").map(event => event.id));
-      const consumed = answeredToolCallIds(asWireEvents(input.historyEvents
-        .filter(candidate => !batchConfirmations.has(candidate.id))
-        .map(candidate => encodeRuntimeHistoryEvent(candidate))));
-      for (const event of input.events) {
-        if (event.type !== "user.tool_confirmation") continue;
-        if (consumed.has(event.toolUseId)) continue;
-        consumed.add(event.toolUseId);
-        const toolUse = findLastMatching(
-          input.historyEvents,
-          (candidate): candidate is ManagedNodeConfirmableToolUse =>
-            (candidate.type === "agent.tool_use" ||
-              candidate.type === "agent.mcp_tool_use") &&
-            candidate.id === event.toolUseId,
+      // Materialize canonical `agent.tool_result` (and any unknown-outcome
+      // warning) for incoming durable worker `user.tool_result` receipts that
+      // answer a built-in `agent.tool_use` (never client `agent.custom_tool_use`).
+      if (batchHasWorkerResult) {
+        const agentToolUseIds = new Set(
+          primaryHistoryEvents.flatMap((candidate) =>
+            candidate.type === "agent.tool_use" ? [candidate.id] : []),
         );
-        if (toolUse === undefined) {
-          throw new Error(
-            `Tool use ${event.toolUseId} was not found in session history`,
-          );
-        }
-        const result = event.result === "deny"
-          ? {
-              content: [{
-                type: "text" as const,
-                text: `Denied: ${event.denyMessage ?? "Tool execution was denied by the user."}`,
-              }],
-              isError: true,
+        const existingAgentResultIds = new Set(
+          primaryHistoryEvents.flatMap((candidate) =>
+            candidate.type === "agent.tool_result" ? [candidate.toolUseId] : []),
+        );
+        for (const incoming of input.events) {
+          if (incoming.type !== "user.tool_result") continue;
+          if (!agentToolUseIds.has(incoming.toolUseId)) continue;
+          if (existingAgentResultIds.has(incoming.toolUseId)) continue;
+          existingAgentResultIds.add(incoming.toolUseId);
+          const stored = await this.dependencies.toolDispatch?.store.find({
+            requestId: `${input.sessionId}:tool:${incoming.toolUseId}`,
+          });
+          if (stored?.result?.outcome === "dispatched_unknown") {
+            const warningExists = runtime.history.getEvents().some(
+              (candidate) => candidate.type === "session.warning"
+                && candidate.source === "tool_outcome_unknown"
+                && (candidate.details as Record<string, unknown> | undefined)?.tool_use_id === incoming.toolUseId,
+            );
+            if (!warningExists) {
+              runtime.broadcastProducedEvent({
+                type: "session.warning",
+                source: "tool_outcome_unknown",
+                message: "The tool outcome is unknown. Observe its error; another attempt at the same effect requires explicit authorization.",
+                details: { outcome: "dispatched_unknown", tool_use_id: incoming.toolUseId },
+              });
             }
-          : await this.dependencies.confirmedTools.execute({
-              workspaceId: input.workspaceId,
-              session: input.session,
-              environment: input.environment,
-              sandbox,
-              confirmation: event,
-              toolUse,
-              abortSignal: abortController.signal,
-            });
-        if (result.outcome === "dispatched_unknown") requestUnknownToolRetry(runtime,toolUse.id);
-        runtime.broadcastProducedEvent(
-          toolUse.type === "agent.mcp_tool_use"
-            ? {
-                type: "agent.mcp_tool_result",
-                mcpToolUseId: toolUse.id,
-                ...result,
-              }
-            : {
-                type: "agent.tool_result",
-                toolUseId: toolUse.id,
-                ...result,
-              },
-        );
+          }
+          runtime.broadcastProducedEvent({
+            type: "agent.tool_result",
+            toolUseId: incoming.toolUseId,
+            content: incoming.content ?? [],
+            ...(incoming.isError === true ? { isError: true } : {}),
+          });
+        }
       }
+
       const context = {
         workspaceId: input.workspaceId,
         session: input.session,
@@ -889,16 +1056,34 @@ export class DefaultNodeManagedSessionRunner
           historyEvents: input.historyEvents,
           threads: this.dependencies.subagentThreads,
           policy,
+          ...(useDurableToolDispatch
+            ? {
+                toolDispatcherForThread: (threadId: string) =>
+                  new ToolRequestDispatcher({
+                    store: this.dependencies.toolDispatch!.store,
+                    workspaceId: input.workspaceId,
+                    sessionId: input.sessionId,
+                    sessionThreadId: threadId,
+                    parkAfterEnqueue: false,
+                    pollIntervalMs: 10,
+                    now: () => this.dependencies.clock.now().toISOString(),
+                    onEnqueued: this.dependencies.toolDispatch!.onEnqueued,
+                  }),
+              }
+            : {}),
           resolveSession: this.dependencies.resolveSubagentSession === undefined ? undefined :
             (request) => this.dependencies.resolveSubagentSession!({ ...context, request }),
           run: async ({ session, runtime: childRuntime, sandbox: childSandbox, acceptedEvents }) => {
             const childContext = { ...context, session };
+            const childDispatcherSandbox = useDurableToolDispatch
+              ? toDispatcherForbiddenSandbox(childSandbox)
+              : childSandbox;
             let childTools: HarnessContext["tools"] | undefined;
             try {
               const model = await this.dependencies.buildModel(childContext);
-              childTools = await this.dependencies.buildTools({ ...childContext, sandbox: childSandbox });
+              childTools = await this.dependencies.buildTools({ ...childContext, sandbox: childDispatcherSandbox });
               const harnessContext = await this.dependencies.buildHarnessContext({
-                ...childContext, executionSession: input.session, acceptedEvents, executionFence: input.executionFence, sandbox: childSandbox,
+                ...childContext, executionSession: input.session, acceptedEvents, executionFence: input.executionFence, sandbox: childDispatcherSandbox,
                 runtime: childRuntime, model, tools: childTools,
               });
               // One session egress meter: child model calls are gated and
@@ -920,7 +1105,7 @@ export class DefaultNodeManagedSessionRunner
         };
       }
       const toolsPromise = this.dependencies
-        .buildTools({ ...context, ...subagentContext, sandbox })
+        .buildTools({ ...context, ...subagentContext, sandbox: dispatcherSandbox })
         .then((tools) => {
           turnTools = tools;
           return tools;
@@ -929,6 +1114,140 @@ export class DefaultNodeManagedSessionRunner
         this.dependencies.buildModel(context),
         toolsPromise,
       ]);
+
+      const batchConfirmations = new Set(input.events.filter(event => event.type === "user.tool_confirmation").map(event => event.id));
+      const consumed = answeredToolCallIds(asWireEvents(input.historyEvents
+        .filter(candidate => !batchConfirmations.has(candidate.id))
+        .map(candidate => encodeRuntimeHistoryEvent(candidate))));
+      for (const event of input.events) {
+        if (event.type !== "user.tool_confirmation") continue;
+        if (consumed.has(event.toolUseId)) continue;
+        consumed.add(event.toolUseId);
+        const toolUse = findLastMatching(
+          input.historyEvents,
+          (candidate): candidate is ManagedNodeConfirmableToolUse =>
+            (candidate.type === "agent.tool_use" ||
+              candidate.type === "agent.mcp_tool_use") &&
+            candidate.id === event.toolUseId,
+        );
+        if (toolUse === undefined) {
+          throw new Error(
+            `Tool use ${event.toolUseId} was not found in session history`,
+          );
+        }
+        if (event.result === "deny") {
+          runtime.broadcastProducedEvent(
+            toolUse.type === "agent.mcp_tool_use"
+              ? {
+                  type: "agent.mcp_tool_result",
+                  mcpToolUseId: toolUse.id,
+                  content: [{
+                    type: "text" as const,
+                    text: `Denied: ${event.denyMessage ?? "Tool execution was denied by the user."}`,
+                  }],
+                  isError: true,
+                }
+              : {
+                  type: "agent.tool_result",
+                  toolUseId: toolUse.id,
+                  content: [{
+                    type: "text" as const,
+                    text: `Denied: ${event.denyMessage ?? "Tool execution was denied by the user."}`,
+                  }],
+                  isError: true,
+                },
+          );
+          continue;
+        }
+        // Approved non-MCP built-in tool confirmations dispatch through the
+        // durable tool worker (never executed synchronously in the model runner).
+        if (useDurableToolDispatch && primaryToolDispatcher !== undefined && toolUse.type === "agent.tool_use") {
+          const capability = resolveToolCapability(tools[toolUse.name], toolUse.input);
+          const dispatched = await primaryToolDispatcher.dispatch(
+            {
+              toolCallId: toolUse.id,
+              toolName: toolUse.name,
+              args: toolUse.input,
+              concurrency: capability.concurrency,
+              ...(capability.resourceKey !== undefined ? { resourceKey: capability.resourceKey } : {}),
+            },
+            abortController.signal,
+          );
+          if (dispatched.pending) {
+            runtime.pendingDispatches.push(toolUse.id);
+            dispatchedConfirmedWorker = true;
+          } else {
+            if (dispatched.outcome === "dispatched_unknown") requestUnknownToolRetry(runtime, toolUse.id);
+            runtime.broadcastProducedEvent({
+              type: "agent.tool_result",
+              toolUseId: toolUse.id,
+              content: [{
+                type: "text" as const,
+                text: typeof dispatched.content === "string"
+                  ? dispatched.content
+                  : JSON.stringify(dispatched.content ?? ""),
+              }],
+              ...(dispatched.isError ? { isError: true } : {}),
+            });
+          }
+          continue;
+        }
+        const result = await this.dependencies.confirmedTools.execute({
+          workspaceId: input.workspaceId,
+          session: input.session,
+          environment: input.environment,
+          sandbox,
+          confirmation: event,
+          toolUse,
+          abortSignal: abortController.signal,
+        });
+        if (result.outcome === "dispatched_unknown") requestUnknownToolRetry(runtime, toolUse.id);
+        runtime.broadcastProducedEvent(
+          toolUse.type === "agent.mcp_tool_use"
+            ? {
+                type: "agent.mcp_tool_result",
+                mcpToolUseId: toolUse.id,
+                ...result,
+              }
+            : {
+                type: "agent.tool_result",
+                toolUseId: toolUse.id,
+                ...result,
+              },
+        );
+      }
+
+      const openBeforeHarness = openBatchToolCalls(
+        asWireEvents(runtime.history.getEvents()),
+        "sthr_primary",
+      );
+      const workerOpenBefore = useDurableToolDispatch && (
+        openBeforeHarness.workerIds.length > 0 || dispatchedConfirmedWorker
+      );
+      const clientOpenBefore = parkedStill || (useDurableToolDispatch && openBeforeHarness.clientIds.length > 0);
+      const shouldRunHarness = !workerOpenBefore && !clientOpenBefore && !parkUnknownToolRetry(runtime);
+      if (useDurableToolDispatch) {
+        if (
+          shouldRunHarness &&
+          batchHasWorkerResult &&
+          openBeforeHarness.turnCustomIds.length > 0 &&
+          !hasRequiresActionIdleInCurrentTurn(asWireEvents(runtime.history.getEvents()))
+        ) {
+          // Parity with CMA: when every custom tool in a mixed batch was answered
+          // early while a durable worker call was still running, record the
+          // requires_action boundary before resuming the model.
+          runtime.broadcastProducedEvent({
+            type: "session.status_idle",
+            stopReason: { type: "requires_action", eventIds: openBeforeHarness.turnCustomIds },
+          });
+          runtime.broadcastProducedEvent({ type: "session.status_running" });
+          runningEmitted = true;
+        } else if (!runningEmitted && !alreadyRunning && (shouldRunHarness || dispatchedConfirmedWorker)) {
+          runtime.broadcastProducedEvent({ type: "session.status_running" });
+          runningEmitted = true;
+        }
+      }
+
       const runHarness = async (): Promise<void> => {
         const harnessContext = await this.dependencies.buildHarnessContext({
           ...context,
@@ -936,7 +1255,7 @@ export class DefaultNodeManagedSessionRunner
           executionSession: input.session,
           acceptedEvents: input.events,
           executionFence: input.executionFence,
-          sandbox,
+          sandbox: dispatcherSandbox,
           runtime,
           model,
           tools,
@@ -981,8 +1300,8 @@ export class DefaultNodeManagedSessionRunner
         failureReported = result.type === "exhausted";
         throw result.error;
       };
-      if (!parkedStill && !parkUnknownToolRetry(runtime)) await runHarness();
-      if (event.type === "user.define_outcome") {
+      if (shouldRunHarness) await runHarness();
+      if (shouldRunHarness && event.type === "user.define_outcome") {
         await this.evaluateOutcome({
           input, event, runtime, runHarness, abortSignal: abortController.signal,
         });
@@ -1046,11 +1365,20 @@ export class DefaultNodeManagedSessionRunner
       } catch (error) {
         finalizationError = new Error(sessionErrorMessage(error, "tools.dispose"), { cause: error });
       }
+      const historyAfterRunWire = asWireEvents(runtime.history.getEvents());
+      const openAfterRun = openBatchToolCalls(historyAfterRunWire, "sthr_primary");
+      const closedAfterRun = toolResultIds(historyAfterRunWire);
+      const pendingDispatches = new Set(runtime.pendingDispatches);
+      const parkedOnWorker = useDurableToolDispatch && !runFailed && !interrupted &&
+        finalizationError === undefined &&
+        (openAfterRun.workerIds.length > 0 ||
+          runtime.pendingDispatches.some((id) => !closedAfterRun.has(id)));
       try {
         const barrier = executionFailed
           ? this.dependencies.failSandbox ?? this.dependencies.synchronizeSandbox
           : this.dependencies.synchronizeSandbox;
         if (
+          !parkedOnWorker &&
           sandboxReady && !sandboxLost &&
           input.executionFence !== undefined &&
           barrier !== undefined
@@ -1075,7 +1403,7 @@ export class DefaultNodeManagedSessionRunner
       // that snapshots files while tools are still writing.
       // A lost sandbox replaced mid-turn brings its own workspace binding.
       const turnWorkspace = this.workspaces.get(input) ?? workspace;
-      if (!runFailed && finalizationError === undefined && persistenceError === undefined && checkpointService !== undefined && turnWorkspace !== undefined && input.executionFence !== undefined) {
+      if (!parkedOnWorker && !runFailed && finalizationError === undefined && persistenceError === undefined && checkpointService !== undefined && turnWorkspace !== undefined && input.executionFence !== undefined) {
         const workspace = turnWorkspace;
         try {
           const active = await checkpointService.active(workspace.scope);
@@ -1139,11 +1467,16 @@ export class DefaultNodeManagedSessionRunner
           },
         });
       }
-      if (!leaseLost) {
+      if (!leaseLost && !parkedOnWorker) {
         const failed = runFailed || finalizationError !== undefined || (persistenceError !== undefined && !persistenceProviderLost);
+        const clientConfirmations = runtime.pendingConfirmations.filter((id) => !pendingDispatches.has(id));
         const parkIds = failed || interrupted ? [] : stillPending(
-          [...(parkedStill ? remainingAfterAnswers! : []), ...runtime.pendingConfirmations],
-          asWireEvents(runtime.history.getEvents()),
+          [
+            ...(parkedStill ? remainingAfterAnswers! : []),
+            ...(useDurableToolDispatch ? openAfterRun.clientIds : []),
+            ...clientConfirmations,
+          ],
+          historyAfterRunWire,
         );
         if (failed) {
           runtime.broadcastProducedEvent({ type: "session.status_idle", stopReason: { type: "retries_exhausted" } });
@@ -1172,7 +1505,7 @@ export class DefaultNodeManagedSessionRunner
       }
       try {
         await runtime.drain();
-        if (sandboxReady && !sandboxLost && persistenceError === undefined && input.executionFence !== undefined) {
+        if (!parkedOnWorker && sandboxReady && !sandboxLost && persistenceError === undefined && input.executionFence !== undefined) {
           await this.dependencies.afterExecution?.({
             workspaceId: input.workspaceId,
             session: input.session,
@@ -1377,6 +1710,28 @@ function nodeTurnFailureClass(error: Error, producedAgentEvents: boolean): TurnF
   if (error.name === "ConfigError") return "turn_dead";
   const failureClass = classifyTurnFailure(error, producedAgentEvents);
   return failureClass === "session_terminal" ? "turn_dead" : failureClass;
+}
+
+function isLastPrimaryStatusRunning(events: ReturnType<typeof asWireEvents>): boolean {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const type = events[index]?.type;
+    if (type === "session.status_running") return true;
+    if (type === "session.status_idle" || type === "session.status_terminated") return false;
+  }
+  return false;
+}
+
+function hasRequiresActionIdleInCurrentTurn(events: ReturnType<typeof asWireEvents>): boolean {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (!event) continue;
+    if (event.type === "session.status_terminated") return false;
+    if (event.type === "session.status_idle") {
+      const stop = (event.stop_reason ?? event.stopReason) as { type?: unknown } | undefined;
+      return stop?.type === "requires_action";
+    }
+  }
+  return false;
 }
 
 /** True when every event of a non-empty batch is a custom result for a tool

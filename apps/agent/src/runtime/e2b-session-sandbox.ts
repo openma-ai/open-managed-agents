@@ -103,6 +103,8 @@ export interface E2BSessionSandboxOptions {
   now(): number;
   /** The Session's current execution attempt; omitted = egress never rebinds on it. */
   fence?(): SandboxExecutionFence | undefined;
+  /** Stable sandbox fence held by the durable tool worker while parked tools execute. */
+  toolWorkerFence?(): SandboxExecutionFence | undefined;
   workAuthority?: E2BWorkAuthority;
   /** The host's idle timer (SessionDO alarm); omitted = never paused. */
   idle?: SessionSandboxIdleTimer;
@@ -132,9 +134,10 @@ export class E2BSessionSandbox extends PortsSessionSandbox<E2BSandboxExecutor> {
         execution: () => options.workAuthority!.attempt,
         isCurrent: async (execution) => execution?.attemptId === options.workAuthority!.attempt.attemptId && await options.workAuthority!.isCurrent(),
       }),
-      ...(options.workAuthority !== undefined || options.fence === undefined ? {} : {
-        execution: () => options.fence!(),
-        isCurrent: async (execution) => sandboxExecutionFenceKey(options.fence!()) === sandboxExecutionFenceKey(execution),
+      ...(options.workAuthority !== undefined || (options.fence === undefined && options.toolWorkerFence === undefined) ? {} : {
+        execution: () => options.toolWorkerFence?.() ?? options.fence?.(),
+        isCurrent: async (execution) =>
+          sandboxExecutionFenceKey(options.toolWorkerFence?.() ?? options.fence?.()) === sandboxExecutionFenceKey(execution),
       }),
       now: options.now,
     });
@@ -220,6 +223,7 @@ export function createE2BSessionSandbox(input: {
   scope(): RuntimeResourceScope;
   networking(): Promise<SessionNetworking | undefined>;
   fence(): SandboxExecutionFence | undefined;
+  toolWorkerFence?(): SandboxExecutionFence | undefined;
   /** The sandbox token for one relay delivery of `attempt` (SessionDO's
    * attemptSandboxTokens over the main worker's issueSandboxToken). */
   relayToken(attempt: SessionExecutionAttemptRef, sandbox?: object | string): Promise<string>;
@@ -307,8 +311,12 @@ export function createE2BSessionSandbox(input: {
             // token, its scope and the Session itself.
             endpoint: { get url() { return relayEndpoint(); } },
             issueToken: async ({ attempt, sandbox }) => {
-              // Warm-up (no attempt): a value the gateway always refuses.
+              // Warm-up (no attempt) or parked tool-worker drain: gateway refuses untokened egress.
               if (attempt === null) return UNFENCED_SANDBOX_TOKEN;
+              const workerFence = input.toolWorkerFence?.();
+              if (input.workAuthority === undefined && workerFence !== undefined && attempt.executionId === workerFence.executionId) {
+                return UNFENCED_SANDBOX_TOKEN;
+              }
               return input.workAuthority !== undefined ? input.workAuthority.token(sandbox ?? {}) : input.relayToken(attempt, sandbox);
             },
             authenticate: async () => null,
@@ -336,6 +344,7 @@ export function createE2BSessionSandbox(input: {
     },
     now: Date.now,
     fence: input.fence,
+    ...(input.toolWorkerFence === undefined ? {} : { toolWorkerFence: input.toolWorkerFence }),
     workAuthority: input.workAuthority,
     ...(input.idleTimer === undefined ? {} : { idle: { pauseMs: idleMs, ...input.idleTimer } }),
   });

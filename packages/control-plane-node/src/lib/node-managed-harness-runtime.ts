@@ -1,3 +1,4 @@
+import type { ToolDispatcherPort } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import { processSessionClocks, type SessionClockRegistry } from "@open-managed-agents/shared";
 import type { SessionBudgetGate } from "@open-managed-agents/domain/sessions";
 import type { ModelMessage } from "ai";
@@ -51,12 +52,22 @@ class ManagedNodeHistoryStore implements HistoryStore {
     // orphan tool_result that providers reject.
     const toolUseIds = new Set(events.flatMap((event) =>
       event.type === "agent.tool_use" || event.type === "agent.custom_tool_use" || event.type === "agent.mcp_tool_use" ? [event.id] : []));
+    const canonicalToolResultIds = new Set(events.flatMap((event) =>
+      event.type === "agent.tool_result" ? [event.toolUseId]
+        : event.type === "agent.mcp_tool_result" ? [event.mcpToolUseId]
+          : []));
     this.events = [
       ...initialEvents.map(
         (event) => encodeRuntimeSessionEvent(event) as SessionEvent,
       ),
       ...events
-        .filter((event) => event.type !== "user.custom_tool_result" || toolUseIds.has(event.customToolUseId))
+        .filter((event) => {
+          if (event.type === "user.custom_tool_result") return toolUseIds.has(event.customToolUseId);
+          if (event.type === "user.tool_result") {
+            return toolUseIds.has(event.toolUseId) && !canonicalToolResultIds.has(event.toolUseId);
+          }
+          return true;
+        })
         .map(toHarnessHistoryEvent),
     ];
   }
@@ -176,6 +187,7 @@ function toHarnessHistoryEvent(event: SessionEventView): SessionEvent {
           ? event.customToolUseId
           : event.toolUseId,
       content: (event.content ?? []).map(toHarnessToolResultContent),
+      ...(event.isError === true && { is_error: true }),
       ...(event.processedAt != null && { processed_at: event.processedAt }),
     };
     return result;
@@ -267,6 +279,8 @@ export interface ManagedNodeHarnessRuntimeInput {
    *  projected Session.usage stays cumulative across executions (as on
    *  Cloudflare). Omitted for child threads, whose totals start at 0. */
   usage?: SessionUsage | null;
+  /** Durable CMA tool dispatcher for non-MCP built-in tools. */
+  toolDispatcher?: ToolDispatcherPort;
 }
 
 /** The one meter key of a runtime: each runtime meters exactly one thread. */
@@ -300,11 +314,16 @@ export class ManagedNodeHarnessRuntime implements HarnessRuntime {
   /** Tool calls the harness left for the client (custom tools / `ask`
    * permission): the turn parks in requires_action on them. */
   pendingConfirmations: string[] = [];
+  /** Tool calls durably enqueued for the external tool worker. */
+  pendingDispatches: string[] = [];
+  /** Durable CMA tool dispatcher. */
+  readonly toolDispatcher?: ToolDispatcherPort;
   /** Advertised only when a steering source is wired (see input). */
   readonly takeSteeringInputs?: () => Promise<SessionEvent[]>;
 
   constructor(private readonly input: ManagedNodeHarnessRuntimeInput) {
     this.sessionThreadId = input.sessionThreadId ?? "sthr_primary";
+    this.toolDispatcher = input.toolDispatcher;
     const take = input.takeSteeringInputs;
     if (take !== undefined) {
       this.takeSteeringInputs = async () => {

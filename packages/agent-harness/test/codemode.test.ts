@@ -14,6 +14,7 @@ describe("codemode tool", () => {
       read: {
         description: "Read a value",
         inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+        executionCapability: { concurrency: "parallel_safe" as const, sideEffects: false },
         execute: async (input: { name: string }) => {
           const current = (active.get("read") ?? 0) + 1;
           active.set("read", current);
@@ -26,6 +27,7 @@ describe("codemode tool", () => {
       write: {
         description: "Write a value",
         inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+        executionCapability: { concurrency: "resource_serial" as const, sideEffects: true },
         execute: async (input: { name: string }) => {
           const current = (active.get("write") ?? 0) + 1;
           active.set("write", current);
@@ -33,6 +35,18 @@ describe("codemode tool", () => {
           await new Promise((resolve) => setTimeout(resolve, 10));
           active.set("write", current - 1);
           return `written:${input.name}`;
+        },
+      },
+      undeclared_read: {
+        description: "Undeclared tool fails closed to sequential",
+        inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+        execute: async (input: { name: string }) => {
+          const current = (active.get("undeclared_read") ?? 0) + 1;
+          active.set("undeclared_read", current);
+          peak.set("undeclared_read", Math.max(peak.get("undeclared_read") ?? 0, current));
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          active.set("undeclared_read", current - 1);
+          return `seq:${input.name}`;
         },
       },
     };
@@ -45,9 +59,13 @@ describe("codemode tool", () => {
     await expect(codemode.execute({
       code: "const values = await Promise.all([tools.write({name: 'a'}), tools.write({name: 'b'})]); text(values.join('|'));",
     })).resolves.toContain("written:a|written:b");
+    await expect(codemode.execute({
+      code: "const values = await Promise.all([tools.undeclared_read({name: 'a'}), tools.undeclared_read({name: 'b'})]); text(values.join('|'));",
+    })).resolves.toContain("seq:a|seq:b");
 
     expect(peak.get("read")).toBe(2);
     expect(peak.get("write")).toBe(1);
+    expect(peak.get("undeclared_read")).toBe(1);
   });
 
   it("propagates an abort into the local QuickJS runtime", async () => {

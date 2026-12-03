@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { InMemoryToolRequestStore, ToolRequestDispatcher, ToolRequestWorker } from "../src/tool-dispatch";
+import {
+  FencedResourceLockTable,
+  InMemoryToolRequestStore,
+  normalizeToolResourcePath,
+  resolveToolExecutionCapability,
+  ToolRequestDispatcher,
+  ToolRequestWorker,
+  toolResourcesOverlap,
+} from "../src/tool-dispatch";
 import type { ToolRequestInput } from "../src/tool-dispatch";
+import { openBatchToolCalls } from "../src/worker-continuation";
 
 const at = (seconds: number) => new Date(1_800_000_000_000 + seconds * 1_000).toISOString();
 
@@ -187,5 +196,228 @@ describe("tool request lifecycle contract", () => {
     });
     expect(woken).toBe(true);
     expect((await store.find({ requestId: "s1:tool:call-park" }))?.state).toBe("queued");
+  });
+
+  it("normalizes resource paths and fails closed to exclusive for undeclared or unsafe capabilities", () => {
+    expect(normalizeToolResourcePath("src/./a/../b.ts", "file", "/workspace")).toBe("file:/workspace/src/b.ts");
+    expect(normalizeToolResourcePath("/app//nested/", "dir")).toBe("dir:/app/nested");
+    expect(normalizeToolResourcePath("   ", "file")).toBeUndefined();
+    expect(toolResourcesOverlap("dir:/workspace", "file:/workspace/src/a.ts")).toBe(true);
+    expect(toolResourcesOverlap("dir:/workspace/a", "file:/workspace/ab/c.ts")).toBe(false);
+    expect(toolResourcesOverlap("file:/workspace/a.ts", "file:/workspace/b.ts")).toBe(false);
+
+    expect(resolveToolExecutionCapability(undefined, { file_path: "/a" })).toEqual({
+      concurrency: "exclusive",
+      sideEffects: true,
+    });
+    expect(resolveToolExecutionCapability({ concurrency: "parallel_safe", sideEffects: true }, {})).toEqual({
+      concurrency: "exclusive",
+      sideEffects: true,
+    });
+    expect(resolveToolExecutionCapability({
+      concurrency: "resource_serial",
+      sideEffects: true,
+      resourceKey: () => undefined,
+    }, {})).toEqual({
+      concurrency: "exclusive",
+      sideEffects: true,
+    });
+    expect(resolveToolExecutionCapability({
+      concurrency: "resource_serial",
+      sideEffects: true,
+      resourceKey: (args) => normalizeToolResourcePath((args as { file_path?: string }).file_path, "file"),
+    }, { file_path: "sub/../file.txt" })).toEqual({
+      concurrency: "resource_serial",
+      sideEffects: true,
+      resourceKey: "file:/workspace/file.txt",
+    });
+  });
+
+  it("enforces admission-order barriers so later reads cannot jump ahead of queued writes or exclusive calls", async () => {
+    const store = new InMemoryToolRequestStore();
+    await store.enqueue(request({ id: "r1", idempotencyKey: "r1", toolName: "read", concurrency: "parallel_safe", resourceKey: "file:/workspace/a.txt", createdAt: at(0) }));
+    await store.enqueue(request({ id: "w1", idempotencyKey: "w1", toolName: "write", concurrency: "resource_serial", resourceKey: "file:/workspace/a.txt", createdAt: at(1) }));
+    await store.enqueue(request({ id: "r2", idempotencyKey: "r2", toolName: "read", concurrency: "parallel_safe", resourceKey: "file:/workspace/a.txt", createdAt: at(2) }));
+    await store.enqueue(request({ id: "w2", idempotencyKey: "w2", toolName: "write", concurrency: "resource_serial", resourceKey: "file:/workspace/b.txt", createdAt: at(3) }));
+
+    // r1 and w2 touch disjoint files so they run together; w1 waits for r1; r2 MUST NOT jump over queued w1.
+    const first = await store.poll({ workerId: "worker-a", now: at(4), leaseTtlMs: 30_000, limit: 8 });
+    expect(first.type).toBe("claimed");
+    if (first.type !== "claimed") return;
+    expect(first.leases.map((lease) => lease.request.id)).toEqual(["r1", "w2"]);
+
+    // Even a second worker poll cannot jump r2 ahead of queued w1.
+    expect((await store.poll({ workerId: "worker-b", now: at(5), leaseTtlMs: 30_000, limit: 8 })).type).toBe("empty");
+
+    // Complete r1 -> now w1 is claimable, while r2 still waits behind active w1.
+    await store.complete({ fence: first.leases[0]!.fence, result: { status: "succeeded", isError: false, content: "v1", completedAt: at(6) } });
+    const second = await store.poll({ workerId: "worker-a", now: at(7), leaseTtlMs: 30_000, limit: 8 });
+    expect(second.type).toBe("claimed");
+    if (second.type !== "claimed") return;
+    expect(second.leases.map((lease) => lease.request.id)).toEqual(["w1"]);
+
+    // Complete w1 -> now r2 is claimable.
+    await store.complete({ fence: second.leases[0]!.fence, result: { status: "succeeded", isError: false, content: "wrote", completedAt: at(8) } });
+    const third = await store.poll({ workerId: "worker-a", now: at(9), leaseTtlMs: 30_000, limit: 8 });
+    expect(third.type).toBe("claimed");
+    if (third.type !== "claimed") return;
+    expect(third.leases.map((lease) => lease.request.id)).toEqual(["r2"]);
+  });
+
+  it("enforces per-session concurrency caps while allowing parallel sessions", async () => {
+    const store = new InMemoryToolRequestStore();
+    await store.enqueue(request({ id: "s1-1", idempotencyKey: "s1-1", sessionId: "s1", createdAt: at(0) }));
+    await store.enqueue(request({ id: "s1-2", idempotencyKey: "s1-2", sessionId: "s1", createdAt: at(1) }));
+    await store.enqueue(request({ id: "s1-3", idempotencyKey: "s1-3", sessionId: "s1", createdAt: at(2) }));
+    await store.enqueue(request({ id: "s2-1", idempotencyKey: "s2-1", sessionId: "s2", createdAt: at(3) }));
+
+    const claimed = await store.poll({ workerId: "w", now: at(4), leaseTtlMs: 30_000, limit: 8, maxSessionConcurrency: 2 });
+    expect(claimed.type).toBe("claimed");
+    if (claimed.type !== "claimed") return;
+    expect(claimed.leases.map((lease) => lease.request.id)).toEqual(["s1-1", "s1-2", "s2-1"]);
+  });
+
+  it("settles expired side-effecting leases as dispatched_unknown instead of blindly re-executing, and rejects stale completion even after settlement", async () => {
+    const store = new InMemoryToolRequestStore();
+    await store.enqueue(request({ id: "mut-1", idempotencyKey: "mut-1", toolName: "bash", concurrency: "exclusive" }));
+    const first = await store.poll({ workerId: "worker-a", now: at(0), leaseTtlMs: 1_000 });
+    expect(first.type).toBe("claimed");
+    if (first.type !== "claimed") return;
+
+    const reclaimed = await store.reclaimExpired({ now: at(2) });
+    expect(reclaimed.requeued).toEqual([]);
+    expect(reclaimed.unknownOutcome).toHaveLength(1);
+    expect(reclaimed.unknownOutcome[0]?.result).toMatchObject({
+      status: "failed",
+      isError: true,
+      outcome: "dispatched_unknown",
+    });
+    // Another worker cannot reclaim the mutating call.
+    expect((await store.poll({ workerId: "worker-b", now: at(3), leaseTtlMs: 1_000 })).type).toBe("empty");
+    // Late stale worker completion is rejected as lost, never replayed.
+    expect((await store.complete({
+      fence: first.leases[0]!.fence,
+      result: { status: "succeeded", isError: false, content: "late", completedAt: at(3) },
+    })).type).toBe("lost");
+  });
+
+  it("marks parallel_safe requests exhausted after maxAttempts lease expiries", async () => {
+    const store = new InMemoryToolRequestStore();
+    await store.enqueue(request({ id: "read-retry", idempotencyKey: "read-retry", concurrency: "parallel_safe" }));
+    const a1 = await store.poll({ workerId: "w1", now: at(0), leaseTtlMs: 1_000, maxAttempts: 2 });
+    expect(a1.type).toBe("claimed");
+    const a2 = await store.poll({ workerId: "w2", now: at(2), leaseTtlMs: 1_000, maxAttempts: 2 });
+    expect(a2.type).toBe("claimed");
+    if (a1.type !== "claimed" || a2.type !== "claimed") return;
+    expect(a2.leases[0]!.request.attemptCount).toBe(2);
+
+    // Third expiry exhausts the request instead of looping forever.
+    const exhausted = await store.reclaimExpired({ now: at(4), maxAttempts: 2 });
+    expect(exhausted.exhausted).toHaveLength(1);
+    expect(exhausted.exhausted[0]?.result).toMatchObject({ status: "failed", isError: true, exhausted: true });
+    expect((await store.poll({ workerId: "w3", now: at(5), leaseTtlMs: 1_000, maxAttempts: 2 })).type).toBe("empty");
+    // Stale generation-1 fence is rejected as lost after generation-2/exhaustion.
+    expect((await store.complete({
+      fence: a1.leases[0]!.fence,
+      result: { status: "succeeded", isError: false, content: "stale", completedAt: at(5) },
+    })).type).toBe("lost");
+  });
+
+  it("publishes parallel batch results strictly in admission order regardless of completion order", async () => {
+    const store = new InMemoryToolRequestStore();
+    const dispatcher = new ToolRequestDispatcher({
+      store,
+      workspaceId: "w1",
+      sessionId: "s1",
+      parkAfterEnqueue: true,
+      now: () => at(0),
+    });
+    await dispatcher.dispatch({ toolCallId: "first-slow", toolName: "read", args: { file_path: "/a" }, concurrency: "parallel_safe", resourceKey: "file:/a" }, new AbortController().signal);
+    await dispatcher.dispatch({ toolCallId: "second-fast", toolName: "read", args: { file_path: "/b" }, concurrency: "parallel_safe", resourceKey: "file:/b" }, new AbortController().signal);
+
+    const published: string[] = [];
+    const worker = new ToolRequestWorker({
+      store,
+      workerId: "worker-order",
+      leaseTtlMs: 10_000,
+      pollLimit: 4,
+      now: () => at(10),
+      execute: async (item) => {
+        await new Promise((resolve) => setTimeout(resolve, item.toolUseId === "first-slow" ? 25 : 2));
+        return { status: "succeeded", isError: false, content: item.toolUseId };
+      },
+      onCompleted: (item) => { published.push(item.toolUseId); },
+    });
+    await worker.runOnce(new AbortController().signal);
+    expect(published).toEqual(["first-slow", "second-fast"]);
+    const metrics = worker.getMetrics();
+    expect(metrics.claimedTotal).toBe(2);
+    expect(metrics.completedTotal).toBe(2);
+    expect(metrics.peakConcurrency).toBe(2);
+  });
+
+  it("releases fenced local resource locks immediately on lease loss and reports lock timeouts", async () => {
+    const locks = new FencedResourceLockTable();
+    const req = { workspaceId: "w1", sessionId: "s1", concurrency: "resource_serial" as const, resourceKey: "file:/workspace/a.ts" };
+    const first = await locks.acquire({
+      request: req,
+      fence: { attemptId: "att-1", generation: 1 },
+      timeoutMs: 500,
+      signal: new AbortController().signal,
+    });
+    await expect(locks.acquire({
+      request: req,
+      fence: { attemptId: "att-2", generation: 2 },
+      timeoutMs: 15,
+      signal: new AbortController().signal,
+    })).rejects.toThrow(/Timed out waiting/);
+
+    // Releasing stale fence immediately unblocks the next generation.
+    const pending = locks.acquire({
+      request: req,
+      fence: { attemptId: "att-3", generation: 3 },
+      timeoutMs: 500,
+      signal: new AbortController().signal,
+    });
+    locks.releaseFence(first.attemptId, first.generation);
+    const acquired = await pending;
+    expect(acquired.generation).toBe(3);
+    acquired.release();
+    expect(locks.activeCount).toBe(0);
+  });
+
+  it("cancels queued and claimed session requests and reconstructs open batch calls from canonical history", async () => {
+    const store = new InMemoryToolRequestStore();
+    await store.enqueue(request({ id: "c1", idempotencyKey: "c1", toolUseId: "tu-1", createdAt: at(0) }));
+    await store.enqueue(request({ id: "c2", idempotencyKey: "c2", toolUseId: "tu-2", createdAt: at(1) }));
+    const claimed = await store.poll({ workerId: "w", now: at(2), leaseTtlMs: 30_000, limit: 1 });
+    expect(claimed.type).toBe("claimed");
+    if (claimed.type !== "claimed") return;
+    const cancelled = await store.cancelSession({ workspaceId: "w1", sessionId: "s1", cancelledAt: at(3) });
+    expect(cancelled).toHaveLength(2);
+    expect((await store.complete({
+      fence: claimed.leases[0]!.fence,
+      result: { status: "succeeded", isError: false, content: "late", completedAt: at(4) },
+    })).type).toBe("lost");
+
+    expect(openBatchToolCalls([
+      { type: "agent.tool_use", id: "tu-run", name: "read" },
+      { type: "agent.tool_use", id: "tu-ask", name: "bash", evaluated_permission: "ask" },
+      { type: "agent.custom_tool_use", id: "tu-custom", name: "approve" },
+    ])).toEqual({
+      workerIds: ["tu-run"],
+      clientIds: ["tu-ask", "tu-custom"],
+      turnCustomIds: ["tu-custom"],
+    });
+
+    // Once tu-ask is approved, it becomes an open worker call until user.tool_result arrives.
+    expect(openBatchToolCalls([
+      { type: "agent.tool_use", id: "tu-ask", name: "bash", evaluated_permission: "ask" },
+      { type: "user.tool_confirmation", tool_use_id: "tu-ask", result: "allow" },
+    ])).toEqual({
+      workerIds: ["tu-ask"],
+      clientIds: [],
+      turnCustomIds: [],
+    });
   });
 });

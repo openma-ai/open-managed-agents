@@ -19,7 +19,7 @@ import {
   type FileResolver, HarnessLease, resolveHarness, composeSystemPrompt,
   resolveRepositoryLocalPath, createPiModelRuntime, toAiSdkLanguageModel,
   bindStoredModelCardCredentials, delegationCredentials, type ResolvedModelCardCredentials,
-  buildTools, disposeTools, mainModelToolOptions, ToolFailureError, resolveProxiedToolCall, resolveSkills,
+  buildTools, createDispatcherForbiddenSandbox, disposeTools, mainModelToolOptions, resolveProxiedToolCall, resolveSkills,
   resolveCustomSkills, resolveCustomSkillMounts, type SkillMountDescriptor, getSkillFiles,
   mountSkillFiles, agentUsesAssemblySkillMount,
   resolveSkillAssemblyConfig, skillMountsShouldFetchBodies, resolveAppendablePrompts,
@@ -162,6 +162,7 @@ import type {
   SystemUserMessageCancelledEvent,
 } from "@open-managed-agents/shared";
 import {
+  SandboxGoneError,
   supportsManagedWorkspaceLifecycle,
   supportsSessionOutputMount,
   withSandboxExecutionGuard,
@@ -200,6 +201,7 @@ import {
   SessionToolDispatchController,
   acceptToolResultEvent,
   createCodemodeRuntime,
+  executeConfirmedToolDispatch,
   type ToolDispatchHost,
   type ToolDispatchAdapters,
   type ToolResultHost,
@@ -531,7 +533,10 @@ export class SessionDO extends DurableObject<Env> {
     return createCodemodeRuntime(this.env.CODEMODE_SANDBOX, this.ctx.storage, this.state.session_id);
   }
 
-  private toolDispatcher(threadId: string): ToolDispatcherPort | undefined {
+  private toolDispatcher(
+    threadId: string,
+    options?: { parkAfterEnqueue?: boolean },
+  ): ToolDispatcherPort | undefined {
     if (!this._toolDispatchController) {
       const adapters: ToolDispatchAdapters = {
         processedNow: () => this.processedClock.nowIso(),
@@ -542,7 +547,7 @@ export class SessionDO extends DurableObject<Env> {
       };
       this._toolDispatchController = new SessionToolDispatchController(this as unknown as ToolDispatchHost, adapters);
     }
-    return this._toolDispatchController.dispatcher(threadId);
+    return this._toolDispatchController.dispatcher(threadId, options);
   }
 
   private toolResultHost(): ToolResultHost {
@@ -2892,6 +2897,11 @@ export class SessionDO extends DurableObject<Env> {
           (body as unknown as { session_thread_id?: string })
             .session_thread_id ?? "sthr_primary";
         const interrupt = body as UserInterruptEvent & { id?: string; processed_at?: string };
+        try {
+          await this._toolDispatchController?.cancelSession(targetThread);
+        } catch (err) {
+          console.warn("[interrupt] cancelling durable tool requests failed:", err);
+        }
         const result = await interruptTurn({
           activeTurn: () => {
             const ctrl = this._threadAbortControllers.get(targetThread);
@@ -3918,6 +3928,7 @@ export class SessionDO extends DurableObject<Env> {
         },
         // Sandbox egress follows a current execution attempt of this Session; none between turns (design §0.0 rule 10).
         fence: () => this._executionFences.values().next().value,
+        toolWorkerFence: () => this._toolDispatchController?.activeSandboxFence(),
         warn: (message) => { try { this.persistAndBroadcastEvent(sessionSandboxWarningEvent(message)); } catch {} },
         idleTimer: createSandboxIdleAlarm(this, "pauseIdleSandbox"),
         waitUntil: (p) => this.ctx.waitUntil(p.catch(() => undefined)),
@@ -3986,7 +3997,17 @@ export class SessionDO extends DurableObject<Env> {
         const raw_out = await raw.exec("cat /tmp/.oma-warm 2>/dev/null");
         const m = /^exit=(-?\d+)\n([\s\S]*)$/.exec(raw_out);
         probed = (m && m[1] === "0") ? m[2].trim() : "";
-      } catch { probed = null; }
+      } catch (err) {
+        if (err instanceof SandboxGoneError) {
+          this.sessionSandboxRuntime().invalidatePreparation();
+          this.currentWarmupGen = null;
+          this.hasWritableManagedMemoryMount = false;
+          this.mountedMemoryFacts = [];
+          this.mountedSessionResources = [];
+          throw err;
+        }
+        probed = null;
+      }
       if (probed === this.currentWarmupGen) return; // alive, marker matches
       // Container recycled — reset cache and re-warm now (which includes
       // restoreWorkspaceBackup) so the upcoming user call sees /workspace
@@ -4748,125 +4769,55 @@ export class SessionDO extends DurableObject<Env> {
     history: HistoryStore,
     parentSignal?: AbortSignal,
     executionFence?: SessionExecutionFence,
-  ): Promise<void> {
-    // Wrapped sandbox: per-method warmup happens inside any actual call.
-    // Confirmation handlers may not even touch the sandbox depending on
-    // tool type, so eager warmup is wasted; lazy is the right default.
-    const sandbox = this.bindSandboxToExecution(
-      await this.getOrCreateSandbox(),
-      parentSignal,
-      executionFence,
-      (confirmation as unknown as { session_thread_id?: string }).session_thread_id ?? "sthr_primary",
-    );
+  ): Promise<"answered" | "dispatched"> {
+    const tcThread = (confirmation as unknown as { session_thread_id?: string }).session_thread_id ?? "sthr_primary";
+    const sandbox = this.bindSandboxToExecution(await this.getOrCreateSandbox(), parentSignal, executionFence, tcThread);
     void this.warmUpSandbox().catch(() => { /* surfaces via tool exec */ });
 
-    // Retrieve the pending tool call from session metadata
-    const pendingCalls = this.state.pending_tool_calls;
-    const pending = pendingCalls.find(p => p.toolCallId === confirmation.tool_use_id);
-
+    const pending = this.state.pending_tool_calls.find((p) => p.toolCallId === confirmation.tool_use_id);
     if (confirmation.result === "allow" && pending) {
-      // Execute the tool
-      const agent = await this.getThreadAgentConfig(
-        (confirmation as unknown as { session_thread_id?: string }).session_thread_id ?? "sthr_primary",
-      );
-
+      const agent = await this.getThreadAgentConfig(tcThread);
       if (agent) {
-        // Fetch environment config for networking restrictions
-        const envId = this.state.environment_id;
-        let environmentConfig: { networking?: { type: string; allowed_hosts?: string[] } } | undefined;
-        if (envId) {
-          const envCfg = await this.getEnvConfig(envId);
-          if (envCfg) {
-            environmentConfig = envCfg.config;
-          }
-        }
-
-        // Tool definitions must reflect the fully prepared runtime. Resource
-        // mount failures must stop the confirmation continuation.
+        const environmentConfig = this.state.environment_id ? (await this.getEnvConfig(this.state.environment_id))?.config : undefined;
         await this.warmUpSandbox();
-
-        // Build tools with execute functions intact (not stripped for always_ask).
-        // Sub-agent tools run on this session's own model-card credentials.
-        const auxResolved = await this.resolveAuxModel(agent);
-        const confirmationCreds = await this.resolveModelCardCredentials(this.agentModelHandle(agent));
-        const allTools = await buildTools(agent, sandbox, {
-          ...delegationCredentials(confirmationCreds),
-          TAVILY_API_KEY: this.env.TAVILY_API_KEY,
-          toMarkdown: cfWorkersAiToMarkdown(this.env.AI),
-          environmentConfig,
-          mcpBinding: this.env.MAIN_MCP,
-          tenantId: this.state.tenant_id,
-          sessionId: this.state.session_id,
-          codeMode: this.codemodeRuntime(),
-          browser: this.getBrowserHarness() ?? undefined,
-          auxModel: auxResolved?.model,
-          auxModelInfo: auxResolved?.modelInfo,
-          auxProviderOptions: auxResolved?.providerOptions,
-          broadcastEvent: (event) => this.persistAndBroadcastEvent(
-            event,
-            (confirmation as unknown as { session_thread_id?: string }).session_thread_id ?? "sthr_primary",
-            executionFence,
-          ),
-          scheduleWakeup: (a) => this.scheduleWakeup(a),
-          cancelWakeup: (id) => this.cancelWakeup(id),
-          listWakeups: () => this.listWakeups(),
+        const [auxResolved, confirmationCreds] = await Promise.all([
+          this.resolveAuxModel(agent),
+          this.resolveModelCardCredentials(this.agentModelHandle(agent)),
+        ]);
+        const allTools = await buildTools(agent, createDispatcherForbiddenSandbox(), {
+          ...delegationCredentials(confirmationCreds), TAVILY_API_KEY: this.env.TAVILY_API_KEY, toMarkdown: cfWorkersAiToMarkdown(this.env.AI),
+          environmentConfig, mcpBinding: this.env.MAIN_MCP, tenantId: this.state.tenant_id, sessionId: this.state.session_id,
+          codeMode: this.codemodeRuntime(), browser: this.getBrowserHarness() ?? undefined,
+          auxModel: auxResolved?.model, auxModelInfo: auxResolved?.modelInfo, auxProviderOptions: auxResolved?.providerOptions,
+          broadcastEvent: (event) => this.persistAndBroadcastEvent(event, tcThread, executionFence),
+          scheduleWakeup: (a) => this.scheduleWakeup(a), cancelWakeup: (id) => this.cancelWakeup(id), listWakeups: () => this.listWakeups(),
+          delegateToAgent: async (agentId: string, message: string) => this.runSubAgent(agentId, message, history, sandbox, tcThread, parentSignal),
         }, { enforcePermissions: false });
-
-        // The user approved this call, so build without always_ask stripping
-        // to get the executable tool. A call proxied through mcp_invoke runs
-        // its target tool with the target's arguments.
-        const target = resolveProxiedToolCall(pending.toolName, pending.args);
-        const originalTool = allTools[target.toolName];
-        if (originalTool?.execute) {
-          try {
-            const result = await originalTool.execute(target.args, {
-              toolCallId: pending.toolCallId,
-              messages: [],
-              abortSignal: undefined,
-            });
-            const resultStr = typeof result === "string" ? result : JSON.stringify(result);
-            const toolResultEvent: SessionEvent = {
-              type: "agent.tool_result",
-              tool_use_id: pending.toolCallId,
-              content: resultStr,
-              is_error: false,
-              // v1-additive (docs/trajectory-v1-spec.md "Causality"):
-              // matching agent.tool_use's EventBase.id IS pending.toolCallId.
-              parent_event_id: pending.toolCallId,
-            };
-            history.append(toolResultEvent);
-            this.broadcastEvent(toolResultEvent);
-          } catch (e) {
-            const toolResultEvent: SessionEvent = {
-              type: "agent.tool_result",
-              tool_use_id: pending.toolCallId,
-              // ToolFailureError messages are pre-formatted model-facing
-              // text ("Error: " prefix included); use them verbatim.
-              content: e instanceof ToolFailureError ? e.message : `Error: ${e instanceof Error ? e.message : String(e)}`,
-              is_error: true,
-              parent_event_id: pending.toolCallId,
-            };
-            history.append(toolResultEvent);
-            this.broadcastEvent(toolResultEvent);
-          }
+        try {
+          return await executeConfirmedToolDispatch({
+            allTools: allTools as Parameters<typeof executeConfirmedToolDispatch>[0]["allTools"],
+            pending, dispatcher: this.toolDispatcher(tcThread), parentSignal,
+            markPendingAsWorker: () => this.setState({
+              ...this.state,
+              pending_tool_calls: (this.state.pending_tool_calls ?? []).map((item) =>
+                item.toolCallId === pending.toolCallId ? { ...item, execution: "worker" as const } : item),
+            }),
+            emitResult: (toolResultEvent) => { history.append(toolResultEvent); this.broadcastEvent(toolResultEvent); },
+          });
+        } finally {
+          await disposeTools(allTools);
         }
-        await disposeTools(allTools);
       }
-    } else {
-      // Denied or not found — inject denial result
-      const denyMsg = confirmation.deny_message || "Tool execution was denied by the user.";
-      const toolResultEvent: SessionEvent = {
-        type: "agent.tool_result",
-        tool_use_id: confirmation.tool_use_id,
-        content: `Denied: ${denyMsg}`,
-        is_error: true,
-        // v1-additive: matching agent.tool_use's EventBase.id IS the
-        // tool_use_id the confirmation references.
-        parent_event_id: confirmation.tool_use_id,
-      };
-      history.append(toolResultEvent);
-      this.broadcastEvent(toolResultEvent);
+      return "answered";
     }
+    const denyMsg = confirmation.deny_message || "Tool execution was denied by the user.";
+    const toolResultEvent: SessionEvent = {
+      type: "agent.tool_result", tool_use_id: confirmation.tool_use_id,
+      content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id,
+    };
+    history.append(toolResultEvent);
+    this.broadcastEvent(toolResultEvent);
+    return "answered";
   }
 
   /**
@@ -5080,7 +5031,8 @@ export class SessionDO extends DurableObject<Env> {
     }
     const parkedStill = (answerRemaining?.length ?? 0) > 0;
     const answeredNow = new Set<string>();
-    const runningAnnounced = !parkedStill && batch.some((event) => event.type === "user.tool_confirmation");
+    let dispatchedWorkerConfirmation = false;
+    let runningAnnounced = !parkedStill && batch.some((event) => event.type === "user.tool_confirmation");
     if (runningAnnounced) {
       const runningEvent: SessionEvent = { type: "session.status_running" };
       history.append(runningEvent); this.broadcastEvent(runningEvent, fence);
@@ -5088,9 +5040,16 @@ export class SessionDO extends DurableObject<Env> {
     for (const event of batch) {
       if (event.type === "user.tool_confirmation") {
         const confirmation = event as UserToolConfirmationEvent;
-        answeredNow.add(confirmation.tool_use_id);
-        if (this.toolUseAlreadyAnswered(confirmation.tool_use_id, history)) continue;
-        await this.applyToolConfirmation(confirmation, history, signal, fence);
+        if (this.toolUseAlreadyAnswered(confirmation.tool_use_id, history)) {
+          answeredNow.add(confirmation.tool_use_id);
+          continue;
+        }
+        const outcome = await this.applyToolConfirmation(confirmation, history, signal, fence);
+        if (outcome === "dispatched") {
+          dispatchedWorkerConfirmation = true;
+        } else {
+          answeredNow.add(confirmation.tool_use_id);
+        }
       } else if (event.type === "user.custom_tool_result") {
         const customResult = event as UserCustomToolResultEvent;
         answeredNow.add(customResult.custom_tool_use_id);
@@ -5105,6 +5064,14 @@ export class SessionDO extends DurableObject<Env> {
       const closed = toolResultIds(asWireEvents(history.getEvents()));
       this.setState({ ...this.state, pending_tool_calls: (this.state.pending_tool_calls ?? [])
         .filter((pending) => !answeredNow.has(pending.toolCallId) && !closed.has(pending.toolCallId)) });
+    }
+    if (dispatchedWorkerConfirmation) {
+      if (!runningAnnounced && this.laneLastStatus(history, "sthr_primary") !== "running") {
+        const runningEvent: SessionEvent = { type: "session.status_running" };
+        history.append(runningEvent); this.broadcastEvent(runningEvent, fence);
+        runningAnnounced = true;
+      }
+      return;
     }
     if (parkedStill) {
       const idleEvent: SessionEvent = {
@@ -5456,7 +5423,10 @@ export class SessionDO extends DurableObject<Env> {
       speed: typeof subAgent.model === "string" ? undefined : subAgent.model.speed,
     });
     const subModel = toAiSdkLanguageModel(subPiRuntime);
-    const subTools = await buildTools(subAgent, childSandbox, {
+    const subDispatcherSandbox = (subAgent.harness || "default") === "acp-sandbox"
+      ? childSandbox
+      : createDispatcherForbiddenSandbox();
+    const subTools = await buildTools(subAgent, subDispatcherSandbox, {
       ...delegationCredentials(subCreds),
       TAVILY_API_KEY: this.env.TAVILY_API_KEY,
       toMarkdown: cfWorkersAiToMarkdown(this.env.AI),
@@ -5551,7 +5521,7 @@ export class SessionDO extends DurableObject<Env> {
       },
       runtime: {
         history: subHistory,
-        sandbox: childSandbox,
+        sandbox: subDispatcherSandbox,
         broadcast: (event) => {
           subHistory.append(event);
           const taggedEvent = { ...event, session_thread_id: threadId };
@@ -5571,7 +5541,7 @@ export class SessionDO extends DurableObject<Env> {
             parentHistory, this._executionFences.get(parentThreadId), threadId,
           );
         },
-        toolDispatcher: this.toolDispatcher(threadId),
+        toolDispatcher: this.toolDispatcher(threadId, { parkAfterEnqueue: false }),
         abortSignal: abortController.signal,
         // Sub-agent runs inside supervisor's harness.run, which is
         // wrapped by adapter.beginTurn → sessions.status='running' for
@@ -5755,8 +5725,13 @@ export class SessionDO extends DurableObject<Env> {
     });
     const model = toAiSdkLanguageModel(piRuntime);
 
+    // Build tools from agent config. Non-ACP model turns receive a fail-closed
+    // SandboxPort so built-in tools execute strictly through the durable worker.
     const auxResolved = await this.resolveAuxModel(agent);
-    const allTools = await buildTools(agent, sandbox, {
+    const dispatcherSandbox = resolvedHarnessName === "acp-sandbox"
+      ? sandbox
+      : createDispatcherForbiddenSandbox();
+    const allTools = await buildTools(agent, dispatcherSandbox, {
       ...delegationCredentials(creds),
       TAVILY_API_KEY: this.env.TAVILY_API_KEY,
       toMarkdown: cfWorkersAiToMarkdown(this.env.AI),
@@ -6010,7 +5985,7 @@ export class SessionDO extends DurableObject<Env> {
         },
         runtime: {
           history,
-          sandbox,
+          sandbox: dispatcherSandbox,
           ...(agentAdvertisesSteering(agent)
             ? { takeSteeringInputs: () => this.takeSteeringInputs(turnThreadId) }
             : {}),
@@ -6086,9 +6061,11 @@ export class SessionDO extends DurableObject<Env> {
       // exists when harness.run() starts regardless of which path got here.
       await this._armLeaseWake("model_request");
 
-      // Broadcast running status
-      if (!runningAnnounced) {
-      const runningEvent: SessionEvent = { type: "session.status_running" }; history.append(runningEvent);
+      // Broadcast running status only when the lane is not already running
+      // (a durable tool worker continuation keeps the lane running continuously).
+      const alreadyRunning = this.laneLastStatus(history, turnThreadId) === "running";
+      if (!runningAnnounced && !alreadyRunning) {
+        const runningEvent: SessionEvent = { type: "session.status_running" }; history.append(runningEvent);
         this.broadcastEvent(runningEvent, activeFence);
       }
 
@@ -6158,7 +6135,7 @@ export class SessionDO extends DurableObject<Env> {
       // re-injects the verifier's `reason` as a user.message + re-runs
       // the harness on `needs_revision`.
       const outcome = this.state.outcome;
-      if (outcome) {
+      if (outcome && !internalWorkerTurn) {
         const outcomeModelId =
           typeof agent.model === "string" ? agent.model : agent.model?.id;
         const judgeModel = ctx.model;
@@ -6235,18 +6212,20 @@ export class SessionDO extends DurableObject<Env> {
       }
 
       abortController.signal.throwIfAborted();
-      // Persist Memory while this attempt still owns the fence. Persistence
-      // failure is explicit, but cannot rewrite a consumed model/tool turn.
-      try {
-        await this.synchronizeManagedMemoryStores(activeFence);
-        managedMemorySynchronized = true;
-      } catch (error) {
-        if (error instanceof Error && error.name === "ExecutionFenceLostError") throw error;
-        managedMemoryFailed = true;
-        const warning: SessionEvent = { type: "session.warning", source: "sandbox.persistence",
-          message: `Managed Memory publication failed; source runtime retained: ${this.describeError(error)}` };
-        history.append(warning);
-        this.broadcastEvent(warning, activeFence);
+      // Persist Memory while this attempt still owns the fence (skip when the
+      // turn parked mid-step waiting on a durable tool worker).
+      if (!internalWorkerTurn) {
+        try {
+          await this.synchronizeManagedMemoryStores(activeFence);
+          managedMemorySynchronized = true;
+        } catch (error) {
+          if (error instanceof Error && error.name === "ExecutionFenceLostError") throw error;
+          managedMemoryFailed = true;
+          const warning: SessionEvent = { type: "session.warning", source: "sandbox.persistence",
+            message: `Managed Memory publication failed; source runtime retained: ${this.describeError(error)}` };
+          history.append(warning);
+          this.broadcastEvent(warning, activeFence);
+        }
       }
       abortController.signal.throwIfAborted();
 
@@ -6325,7 +6304,7 @@ export class SessionDO extends DurableObject<Env> {
         reportTurnFailure({ type: "exhausted" }, this.describeError(error), failureEvents);
         completedIdleEvent = { type: "session.status_idle", stop_reason: { type: "retries_exhausted" } };
       }
-      if (!managedMemorySynchronized && !managedMemoryFailed && !abortController.signal.aborted && !isTurnCancellationError(terminalError)) {
+      if (!internalWorkerTurn && !managedMemorySynchronized && !managedMemoryFailed && !abortController.signal.aborted && !isTurnCancellationError(terminalError)) {
         try {
           // Error/cancel rescue pass. Reconciliation is idempotent, so a
           // partially committed prior attempt is safe to retry here.
@@ -6360,7 +6339,7 @@ export class SessionDO extends DurableObject<Env> {
       // CMA idle means the agent stopped, not that artifact uploads are complete.
       // Keep the runtime and execution fence until existing finalization finishes;
       // a later upload failure must not rewrite the consumed turn's outcome.
-      if (!terminalError && !managedMemoryFailed && !abortController.signal.aborted && this.portsSandbox !== null) {
+      if (!internalWorkerTurn && !terminalError && !managedMemoryFailed && !abortController.signal.aborted && this.portsSandbox !== null) {
         await this._managedProjectionChain;
         try { await this.portsSandbox.endExecution(); }
         catch (error) {
@@ -6478,6 +6457,7 @@ export class SessionDO extends DurableObject<Env> {
       ctrl.abort();
     }
     this._threadAbortControllers.clear();
+    void this._toolDispatchController?.cancelSession().catch(() => undefined);
     // Usage metering: emit session_alive_seconds covering wall-clock
     // (created_at_ms → now) on terminate. Idempotent via
     // session_alive_billed; fire-and-forget so the terminate path can
