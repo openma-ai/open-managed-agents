@@ -16,7 +16,8 @@ const heldAfterExhaustedSnapshot = "173fcc90-140f-4d11-92d5-9c8d917213e9";
 const runtimeResourceTablesSnapshot = "a569ec0b-0d55-4c2a-bd30-401b50191e4b";
 const sandboxTokenHashesSnapshot = "b328314c-2463-496b-9428-8396e54e5a8c";
 const previousWorkSnapshot = "6f23cfa4-a1c3-4c7a-8efa-040a495a1191";
-const currentSnapshot = "ea72d2bf-9ff1-4794-a1b2-b9d90ea80927";
+const toolRequestsSnapshot = "ea72d2bf-9ff1-4794-a1b2-b9d90ea80927";
+const currentSnapshot = "e60ec3de-eccb-4c9f-8347-e3e4a2788de8";
 const migrations = resolve(import.meta.dirname, "../migrations-sqlite");
 
 describe("main-node MySQL snapshot migrations", () => {
@@ -71,6 +72,20 @@ describe("main-node MySQL snapshot migrations", () => {
     const drop = sql.statements.findIndex((statement) => /DROP TABLE IF EXISTS .*runtime_resource_fences/u.test(statement));
     expect(copy).toBeGreaterThan(-1);
     expect(drop).toBeGreaterThan(copy);
+  });
+
+  it("adds published_at_ms, sandbox_token_hashes, publish index, and lock table when upgrading from 0036 (#615)", async () => {
+    const sql = new MigrationSqlClient(toolRequestsSnapshot, []);
+    sql.legacyTables.set("managed_tool_requests", 0);
+    await migrateNodeMysqlSchema(sql, migrations);
+    expect(sql.snapshotId).toBe(currentSnapshot);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_tool_requests` ADD COLUMN `published_at_ms` BIGINT/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_tool_requests` ADD COLUMN `sandbox_token_hashes` TEXT/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /CREATE INDEX `managed_tool_requests_publish_idx` ON `managed_tool_requests`/u.test(statement))).toBe(true);
+    expect(sql.createdTables).toContain("managed_tool_request_locks");
   });
 
   it.each([invitationsSnapshot, previousWorkSnapshot, currentSnapshot])(

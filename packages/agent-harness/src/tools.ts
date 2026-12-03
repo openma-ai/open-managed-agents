@@ -32,6 +32,7 @@ import {
 import { CODEMODE_TOOL_NAME, createCodemodeTool, type CodemodeRuntime } from "./codemode";
 import {
   DEFAULT_TOOL_EXECUTION_CAPABILITY,
+  DISPATCHER_WORKSPACE_ROOT_UNKNOWN,
   dirPathResourceKey,
   filePathResourceKey,
   getDeclaredToolCapability,
@@ -711,9 +712,30 @@ export async function buildTools(
      * call and needs the executable tool.
      */
     enforcePermissions?: boolean;
+    /** Explicit working directory for normalizing relative file/dir resource keys.
+     * Pass `null` when the sandbox is deferred/cold and its WORKDIR is not yet known;
+     * omit to resolve from `sandbox.resolveWorkspaceRoot()` (defaulting to `/workspace`). */
+    workspaceRoot?: string | null;
   },
 ): Promise<Record<string, any>> {
   const enabled = getEnabledTools(agentConfig.tools);
+  const workspaceRootPending =
+    (sandbox as { [DISPATCHER_WORKSPACE_ROOT_UNKNOWN]?: boolean })[
+      DISPATCHER_WORKSPACE_ROOT_UNKNOWN
+    ] === true;
+  const resourceWorkspaceRoot: string | null = options?.workspaceRoot !== undefined
+    ? options.workspaceRoot
+    : workspaceRootPending
+      ? null
+      : sandbox.resolveWorkspaceRoot !== undefined
+        ? await workspaceRootOf(sandbox)
+        : "/workspace";
+  const readResourceKey = (args: unknown) =>
+    filePathResourceKey(args, resourceWorkspaceRoot, { readFallbackDir: true });
+  const writeResourceKey = (args: unknown) =>
+    filePathResourceKey(args, resourceWorkspaceRoot);
+  const dirResourceKey = (args: unknown) =>
+    dirPathResourceKey(args, resourceWorkspaceRoot);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const tools: Record<string, any> = {};
 
@@ -839,7 +861,7 @@ export async function buildTools(
         }
         return { type: "text", value: typeof output === "string" ? output : JSON.stringify(output) };
       },
-    }), { concurrency: "parallel_safe", sideEffects: false, resourceKey: filePathResourceKey });
+    }), { concurrency: "parallel_safe", sideEffects: false, resourceKey: readResourceKey });
   }
 
   if (enabled.has("write")) {
@@ -852,7 +874,7 @@ export async function buildTools(
         content: z.string().describe("The complete file content to write"),
       }),
       execute: safe(async ({ file_path, content }) => sandbox.writeFile(file_path, content)),
-    }), { concurrency: "resource_serial", sideEffects: true, resourceKey: filePathResourceKey });
+    }), { concurrency: "resource_serial", sideEffects: true, resourceKey: writeResourceKey });
   }
 
   if (enabled.has("edit")) {
@@ -885,7 +907,7 @@ export async function buildTools(
           : content.replace(old_string, new_string);
         return sandbox.writeFile(file_path, updated);
       }),
-    }), { concurrency: "resource_serial", sideEffects: true, resourceKey: filePathResourceKey });
+    }), { concurrency: "resource_serial", sideEffects: true, resourceKey: writeResourceKey });
   }
 
   if (enabled.has("glob")) {
@@ -916,7 +938,7 @@ export async function buildTools(
         const files = out.split("\n").filter(Boolean);
         return truncateResult(`Found ${files.length} file${files.length === 1 ? "" : "s"}\n${files.join("\n")}`);
       }),
-    }), { concurrency: "parallel_safe", sideEffects: false, resourceKey: dirPathResourceKey });
+    }), { concurrency: "parallel_safe", sideEffects: false, resourceKey: dirResourceKey });
   }
 
   if (enabled.has("grep")) {
@@ -1027,7 +1049,7 @@ export async function buildTools(
         // Real error
         throw new ToolFailureError(truncateResult(`Error: grep exited with code ${code}\n${out}`));
       }),
-    }), { concurrency: "parallel_safe", sideEffects: false, resourceKey: dirPathResourceKey });
+    }), { concurrency: "parallel_safe", sideEffects: false, resourceKey: dirResourceKey });
   }
 
 

@@ -49,6 +49,8 @@ interface ToolRequestRow {
   claimed_at_ms: number | string | null;
   lease_expires_at_ms: number | string | null;
   result_json: string | null;
+  published_at_ms?: number | string | null;
+  sandbox_token_hashes?: string | null;
   cancelled_at_ms: number | string | null;
 }
 
@@ -82,9 +84,15 @@ function rowToRequest(row: ToolRequestRow): ToolRequest {
         leaseExpiresAt: iso(row.lease_expires_at_ms)!,
       }
     : null;
-  const result = row.result_json === null
+  const parsedResult = row.result_json === null
     ? null
     : parseJson<ToolRequestResult>(row.result_json, "result_json");
+  const publishedAt = iso(row.published_at_ms ?? null);
+  const result = parsedResult === null
+    ? null
+    : publishedAt !== null && !parsedResult.publishedAt
+      ? { ...parsedResult, publishedAt }
+      : parsedResult;
   return {
     id: row.id,
     idempotencyKey: row.idempotency_key,
@@ -121,7 +129,82 @@ function fingerprint(input: Pick<ToolRequestInput, "workspaceId" | "sessionId" |
 }
 
 function compareAdmissionOrder(left: ToolRequest, right: ToolRequest): number {
-  return milliseconds(left.createdAt) - milliseconds(right.createdAt) || left.id.localeCompare(right.id);
+  const created = milliseconds(left.createdAt) - milliseconds(right.createdAt);
+  if (created !== 0) return created;
+  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+}
+
+function ancestorDirKeys(path: string): string[] {
+  const keys = ["dir:/"];
+  if (path === "/") return keys;
+  const parts = path.split("/").filter(Boolean);
+  let current = "";
+  for (const part of parts) {
+    current += `/${part}`;
+    keys.push(`dir:${current}`);
+  }
+  return keys;
+}
+
+function buildSqliteResourceOverlapSql(
+  alias: string,
+  resourceKey: string,
+): { sql: string; params: unknown[] } {
+  if (resourceKey.startsWith("file:")) {
+    const path = resourceKey.slice(5);
+    const keys = [resourceKey, ...ancestorDirKeys(path)];
+    return {
+      sql: `${alias}.resource_key IN (${keys.map(() => "?").join(",")})`,
+      params: keys,
+    };
+  }
+  if (resourceKey.startsWith("dir:")) {
+    const path = resourceKey.slice(4);
+    const exactAndAncestors = [...ancestorDirKeys(path), `file:${path}`];
+    const filePrefix = path === "/" ? "file:/" : `file:${path}/`;
+    const dirPrefix = path === "/" ? "dir:/" : `dir:${path}/`;
+    return {
+      sql: `(${alias}.resource_key IN (${exactAndAncestors.map(() => "?").join(",")}) OR SUBSTR(${alias}.resource_key, 1, ?) = ? OR SUBSTR(${alias}.resource_key, 1, ?) = ?)`,
+      params: [...exactAndAncestors, filePrefix.length, filePrefix, dirPrefix.length, dirPrefix],
+    };
+  }
+  return {
+    sql: `${alias}.resource_key=?`,
+    params: [resourceKey],
+  };
+}
+
+function buildSqliteConflictClause(
+  alias: string,
+  candidate: ToolRequest,
+  sessionScopeKey: string,
+): { sql: string; params: unknown[] } {
+  if (candidate.concurrency === "exclusive") {
+    return { sql: "", params: [] };
+  }
+  const sessionWide = candidate.resourceKey === undefined || candidate.resourceKey === sessionScopeKey;
+  if (candidate.concurrency === "parallel_safe") {
+    if (sessionWide) {
+      return {
+        sql: `AND (${alias}.concurrency='exclusive' OR (${alias}.concurrency='resource_serial' AND (${alias}.resource_key IS NULL OR ${alias}.resource_key=?)))`,
+        params: [sessionScopeKey],
+      };
+    }
+    const overlap = buildSqliteResourceOverlapSql(alias, candidate.resourceKey!);
+    return {
+      sql: `AND (${alias}.concurrency='exclusive' OR (${alias}.concurrency='resource_serial' AND (${alias}.resource_key IS NULL OR ${alias}.resource_key=? OR ${overlap.sql})))`,
+      params: [sessionScopeKey, ...overlap.params],
+    };
+  }
+  // candidate.concurrency === "resource_serial"
+  if (sessionWide) {
+    return { sql: "", params: [] };
+  }
+  const overlap = buildSqliteResourceOverlapSql(alias, candidate.resourceKey!);
+  return {
+    sql: `AND (${alias}.concurrency='exclusive' OR (${alias}.concurrency='resource_serial' AND (${alias}.resource_key IS NULL OR ${alias}.resource_key=?)) OR (${alias}.resource_key IS NOT NULL AND ${overlap.sql}))`,
+    params: [sessionScopeKey, ...overlap.params],
+  };
 }
 
 function fenceMatches(request: ToolRequest, fence: ToolRequestFence): boolean {
@@ -215,7 +298,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
       availableAt,
     ).run();
     const row = await this.sql.prepare(
-      "SELECT * FROM managed_tool_requests WHERE id=? OR idempotency_key=? LIMIT 1",
+      `SELECT * FROM managed_tool_requests WHERE ${this.exactEq("id")} OR ${this.exactEq("idempotency_key")} LIMIT 1`,
     ).bind(input.id, input.idempotencyKey).first<ToolRequestRow>();
     if (row === null) throw new Error("Tool request insert was not observable");
     const request = rowToRequest(row);
@@ -238,11 +321,11 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     const conditions = ["state='claimed'", "lease_expires_at_ms<=?"];
     const bindings: unknown[] = [now];
     if (input.workspaceId !== undefined) {
-      conditions.push("workspace_id=?");
+      conditions.push(this.exactEq("workspace_id"));
       bindings.push(input.workspaceId);
     }
     if (input.sessionId !== undefined) {
-      conditions.push("session_id=?");
+      conditions.push(this.exactEq("session_id"));
       bindings.push(input.sessionId);
     }
     const expiredRows = await this.sql.prepare(
@@ -269,8 +352,9 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
         const updated = await this.sql.prepare(`
           UPDATE managed_tool_requests
           SET state='completed', revision=revision+1, owner_id=NULL, attempt_id=NULL,
-              generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, result_json=?
-          WHERE id=? AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
+              generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
+              sandbox_token_hashes=NULL, result_json=?, published_at_ms=NULL
+          WHERE ${this.exactEq("id")} AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
         `).bind(JSON.stringify(result), candidate.id, candidate.revision, now).run();
         if (updated.meta.changes === 1) {
           const settled = await this.find({ requestId: candidate.id });
@@ -289,8 +373,9 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
         const updated = await this.sql.prepare(`
           UPDATE managed_tool_requests
           SET state='completed', revision=revision+1, owner_id=NULL, attempt_id=NULL,
-              generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, result_json=?
-          WHERE id=? AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
+              generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
+              sandbox_token_hashes=NULL, result_json=?, published_at_ms=NULL
+          WHERE ${this.exactEq("id")} AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
         `).bind(JSON.stringify(result), candidate.id, candidate.revision, now).run();
         if (updated.meta.changes === 1) {
           const settled = await this.find({ requestId: candidate.id });
@@ -300,8 +385,9 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
         const updated = await this.sql.prepare(`
           UPDATE managed_tool_requests
           SET state='queued', revision=revision+1, owner_id=NULL, attempt_id=NULL,
-              generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, available_at_ms=?
-          WHERE id=? AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
+              generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
+              sandbox_token_hashes=NULL, available_at_ms=?
+          WHERE ${this.exactEq("id")} AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
         `).bind(now, candidate.id, candidate.revision, now).run();
         if (updated.meta.changes === 1) {
           const refreshed = await this.find({ requestId: candidate.id });
@@ -322,16 +408,21 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     if (input.maxSessionConcurrency !== undefined && (!Number.isSafeInteger(input.maxSessionConcurrency) || input.maxSessionConcurrency <= 0)) {
       throw new RangeError("maxSessionConcurrency must be a positive integer");
     }
-    await this.reclaimExpired({
-      now: input.now,
-      maxAttempts: input.maxAttempts,
-      workspaceId: input.workspaceId,
-      sessionId: input.sessionId,
-    });
+    if (input.skipReclaim !== true) {
+      await this.reclaimExpired({
+        now: input.now,
+        maxAttempts: input.maxAttempts,
+        workspaceId: input.workspaceId,
+        sessionId: input.sessionId,
+      });
+    }
     if (this.dialect !== "sqlite") {
       const transactions = this.sql.rowLockTransactions;
       if (!transactions) throw new Error("Tool request polling requires row-lock transactions for this SQL dialect");
-      const capability = await transactions.capability(["managed_tool_requests"]);
+      const lockTables = this.dialect === "mysql"
+        ? ["managed_tool_requests", "managed_tool_request_locks"]
+        : ["managed_tool_requests"];
+      const capability = await transactions.capability(lockTables);
       if (!capability.supported) throw new Error(`Tool request row-lock authority unavailable: ${capability.reason}`);
       return this.pollWithRowLocks(transactions, input, now, limit);
     }
@@ -391,7 +482,8 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     const written = await this.sql.prepare(`
       UPDATE managed_tool_requests
       SET state='completed', revision=revision+1, owner_id=NULL, attempt_id=NULL,
-          generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, result_json=?
+          generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
+          sandbox_token_hashes=NULL, result_json=?, published_at_ms=NULL
       WHERE ${this.exactEq("id")} AND state='claimed' AND ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")}
         AND ${this.exactEq("owner_id")} AND ${this.exactEq("attempt_id")} AND generation=? AND lease_expires_at_ms=?
         AND lease_expires_at_ms>?
@@ -434,7 +526,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     const result = await this.sql.prepare(`
       UPDATE managed_tool_requests
       SET state='cancelled', cancelled_at_ms=?, revision=revision+1, owner_id=NULL, attempt_id=NULL,
-          generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL
+          generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, sandbox_token_hashes=NULL
       WHERE ${where}
     `).bind(...bindings).run();
     if (result.meta.changes !== 1) return { type: "lost" };
@@ -450,7 +542,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
   }): Promise<ToolRequest[]> {
     const cancelledAt = sqlNow(input.cancelledAt);
     const rows = await this.sql.prepare(
-      "SELECT * FROM managed_tool_requests WHERE workspace_id=? AND session_id=? AND state IN ('queued','claimed') ORDER BY id",
+      `SELECT * FROM managed_tool_requests WHERE ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")} AND state IN ('queued','claimed') ORDER BY id`,
     ).bind(input.workspaceId, input.sessionId).all<ToolRequestRow>();
     const targets = (rows.results ?? [])
       .map(rowToRequest)
@@ -463,8 +555,8 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
       const updated = await this.sql.prepare(`
         UPDATE managed_tool_requests
         SET state='cancelled', cancelled_at_ms=?, revision=revision+1, owner_id=NULL, attempt_id=NULL,
-            generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL
-        WHERE id=? AND revision=? AND state IN ('queued','claimed')
+            generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, sandbox_token_hashes=NULL
+        WHERE ${this.exactEq("id")} AND revision=? AND state IN ('queued','claimed')
       `).bind(cancelledAt, target.id, target.revision).run();
       if (updated.meta.changes === 1) {
         const settled = await this.find({ requestId: target.id });
@@ -479,14 +571,14 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     sessionId?: string;
     limit?: number;
   } = {}): Promise<ToolRequest[]> {
-    const conditions = ["state='completed'", "(result_json IS NOT NULL AND result_json NOT LIKE ?)"];
-    const bindings: unknown[] = ['%"publishedAt":"%'];
+    const conditions = ["state='completed'", "published_at_ms IS NULL", "result_json IS NOT NULL"];
+    const bindings: unknown[] = [];
     if (input.workspaceId !== undefined) {
-      conditions.push("workspace_id=?");
+      conditions.push(this.exactEq("workspace_id"));
       bindings.push(input.workspaceId);
     }
     if (input.sessionId !== undefined) {
-      conditions.push("session_id=?");
+      conditions.push(this.exactEq("session_id"));
       bindings.push(input.sessionId);
     }
     const scopeRows = await this.sql.prepare(
@@ -495,14 +587,29 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     const ready: ToolRequest[] = [];
     for (const scope of scopeRows.results ?? []) {
       const sessionRows = await this.sql.prepare(
-        "SELECT * FROM managed_tool_requests WHERE workspace_id=? AND session_id=? AND state IN ('queued','claimed','completed') ORDER BY created_at_ms, id",
+        `SELECT * FROM managed_tool_requests
+         WHERE ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")}
+           AND (state IN ('queued','claimed') OR (state='completed' AND published_at_ms IS NULL))
+         ORDER BY created_at_ms, id`,
       ).bind(scope.workspace_id, scope.session_id).all<ToolRequestRow>();
       const ordered = (sessionRows.results ?? []).map(rowToRequest).sort(compareAdmissionOrder);
+      const byThread = new Map<string, ToolRequest[]>();
       for (const request of ordered) {
-        if (request.state === "queued" || request.state === "claimed") break;
-        if (request.state === "completed" && request.result !== null && !request.result.publishedAt) {
-          ready.push(request);
-          if (input.limit !== undefined && ready.length >= input.limit) return ready;
+        const threadKey = request.sessionThreadId ?? "sthr_primary";
+        let list = byThread.get(threadKey);
+        if (!list) {
+          list = [];
+          byThread.set(threadKey, list);
+        }
+        list.push(request);
+      }
+      for (const threadRequests of byThread.values()) {
+        for (const request of threadRequests) {
+          if (request.state === "queued" || request.state === "claimed") break;
+          if (request.state === "completed" && request.result !== null && !request.result.publishedAt) {
+            ready.push(request);
+            if (input.limit !== undefined && ready.length >= input.limit) return ready;
+          }
         }
       }
     }
@@ -510,6 +617,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
   }
 
   async markPublished(input: { requestId: string; publishedAt: string }): Promise<boolean> {
+    const publishedAtMs = milliseconds(input.publishedAt);
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const current = await this.find({ requestId: input.requestId });
       if (current === null || current.state !== "completed" || current.result === null) return false;
@@ -519,8 +627,8 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
         publishedAt: input.publishedAt,
       };
       const updated = await this.sql.prepare(
-        "UPDATE managed_tool_requests SET result_json=?, revision=revision+1 WHERE id=? AND revision=? AND state='completed'",
-      ).bind(JSON.stringify(nextResult), current.id, current.revision).run();
+        `UPDATE managed_tool_requests SET result_json=?, published_at_ms=?, revision=revision+1 WHERE ${this.exactEq("id")} AND revision=? AND state='completed'`,
+      ).bind(JSON.stringify(nextResult), publishedAtMs, current.id, current.revision).run();
       if (updated.meta.changes === 1) return true;
     }
     return false;
@@ -540,8 +648,8 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
   ): Promise<Array<{ workspaceId: string; sessionId: string }>> {
     const conditions = ["state='queued'", "available_at_ms<=?"];
     const bindings: unknown[] = [now];
-    if (input.workspaceId !== undefined) { conditions.push("workspace_id=?"); bindings.push(input.workspaceId); }
-    if (input.sessionId !== undefined) { conditions.push("session_id=?"); bindings.push(input.sessionId); }
+    if (input.workspaceId !== undefined) { conditions.push(this.exactEq("workspace_id")); bindings.push(input.workspaceId); }
+    if (input.sessionId !== undefined) { conditions.push(this.exactEq("session_id")); bindings.push(input.sessionId); }
     if (input.toolNames !== undefined && input.toolNames.length > 0) {
       conditions.push(`tool_name IN (${input.toolNames.map(() => "?").join(",")})`);
       bindings.push(...input.toolNames);
@@ -589,35 +697,34 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
         const leaseExpires = now + input.leaseTtlMs;
         const candidateCreatedAtMs = milliseconds(candidate.createdAt);
         const sessionScopeKey = `${candidate.workspaceId}/${candidate.sessionId}`;
-        const wildcardResource =
-          candidate.resourceKey === null ||
-          candidate.resourceKey === undefined ||
-          candidate.resourceKey === sessionScopeKey;
-        const activeConflictClause = wildcardResource
-          ? `AND (active.concurrency='exclusive' OR ?='exclusive'
-                OR active.concurrency='resource_serial' OR ?='resource_serial')`
-          : `AND (active.concurrency='exclusive' OR ?='exclusive'
-                OR ((active.concurrency='resource_serial' OR ?='resource_serial')
-                  AND (active.resource_key IS NULL
-                    OR active.resource_key=? OR active.resource_key=?)))`;
-        const activeConflictParams: unknown[] = wildcardResource
-          ? [candidate.concurrency, candidate.concurrency]
-          : [candidate.concurrency, candidate.concurrency, candidate.resourceKey, sessionScopeKey];
+        const activeConflict = buildSqliteConflictClause("active", candidate, sessionScopeKey);
+        const earlierConflict = buildSqliteConflictClause("earlier", candidate, sessionScopeKey);
+        const concurrencyCapSql = input.maxSessionConcurrency === undefined
+          ? ""
+          : `AND (
+              SELECT COUNT(*) FROM managed_tool_requests active_cap
+              WHERE active_cap.state='claimed' AND active_cap.workspace_id=? AND active_cap.session_id=?
+            ) < ?`;
+        const concurrencyCapParams: unknown[] = input.maxSessionConcurrency === undefined
+          ? []
+          : [candidate.workspaceId, candidate.sessionId, input.maxSessionConcurrency];
         const updated = await this.sql.prepare(`
           UPDATE managed_tool_requests
           SET state='claimed', attempt_count=attempt_count+1, revision=revision+1,
-              owner_id=?, attempt_id=?, generation=?, claimed_at_ms=?, lease_expires_at_ms=?
+              owner_id=?, attempt_id=?, generation=?, claimed_at_ms=?, lease_expires_at_ms=?,
+              sandbox_token_hashes=NULL
           WHERE id=? AND state='queued' AND revision=? AND available_at_ms<=?
+            ${concurrencyCapSql}
             AND NOT EXISTS (
               SELECT 1 FROM managed_tool_requests active
               WHERE active.state='claimed' AND active.workspace_id=? AND active.session_id=?
-                ${activeConflictClause}
+                ${activeConflict.sql}
             )
             AND NOT EXISTS (
               SELECT 1 FROM managed_tool_requests earlier
               WHERE earlier.state='queued' AND earlier.workspace_id=? AND earlier.session_id=?
                 AND (earlier.created_at_ms < ? OR (earlier.created_at_ms = ? AND earlier.id < ?))
-                AND (earlier.concurrency='exclusive' OR ?='exclusive')
+                ${earlierConflict.sql}
             )
         `).bind(
           input.workerId,
@@ -628,15 +735,16 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
           candidate.id,
           candidate.revision,
           now,
+          ...concurrencyCapParams,
           candidate.workspaceId,
           candidate.sessionId,
-          ...activeConflictParams,
+          ...activeConflict.params,
           candidate.workspaceId,
           candidate.sessionId,
           candidateCreatedAtMs,
           candidateCreatedAtMs,
           candidate.id,
-          candidate.concurrency,
+          ...earlierConflict.params,
         ).run();
         if (updated.meta.changes !== 1) {
           earlierQueued.push(candidate);
@@ -684,12 +792,22 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
       await tx.prepare(
         "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
       ).bind(`openma:tool_dispatch:${scope.workspaceId}/${scope.sessionId}`).first();
+    } else if (this.dialect === "mysql") {
+      // Under MySQL READ COMMITTED, scanning state IN ('queued','claimed') on
+      // a secondary index has no gap locks and can miss a moving row. Serialize
+      // per-session claims on a single InnoDB PK row lock released on COMMIT.
+      await tx.prepare(
+        "INSERT IGNORE INTO managed_tool_request_locks (workspace_id, session_id) VALUES (?, ?)",
+      ).bind(scope.workspaceId, scope.sessionId).run();
+      await tx.prepare(
+        `SELECT workspace_id FROM managed_tool_request_locks WHERE ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")} FOR UPDATE`,
+      ).bind(scope.workspaceId, scope.sessionId).first();
     }
     // Lock ALL non-terminal rows for this session in primary-key order so two
     // concurrent MySQL/PG workers strictly serialize on the session without
     // SKIP LOCKED jumping over earlier queued exclusive/resource_serial work.
     const rows = await tx.prepare(
-      "SELECT * FROM managed_tool_requests WHERE workspace_id=? AND session_id=? AND state IN ('queued','claimed') ORDER BY id FOR UPDATE",
+      `SELECT * FROM managed_tool_requests WHERE ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")} AND state IN ('queued','claimed') ORDER BY id FOR UPDATE`,
     ).bind(scope.workspaceId, scope.sessionId).all<ToolRequestRow>();
     const ordered = (rows.results ?? []).map(rowToRequest).sort(compareAdmissionOrder);
     const active = ordered.filter((row) => row.state === "claimed");
@@ -715,8 +833,9 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
       const updated = await tx.prepare(`
         UPDATE managed_tool_requests
         SET state='claimed', attempt_count=attempt_count+1, revision=revision+1,
-            owner_id=?, attempt_id=?, generation=?, claimed_at_ms=?, lease_expires_at_ms=?
-        WHERE id=? AND state='queued' AND revision=?
+            owner_id=?, attempt_id=?, generation=?, claimed_at_ms=?, lease_expires_at_ms=?,
+            sandbox_token_hashes=NULL
+        WHERE ${this.exactEq("id")} AND state='queued' AND revision=?
       `).bind(
         input.workerId,
         `${input.workerId}:${candidate.id}:${generation}`,
@@ -730,7 +849,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
         earlierQueued.push(candidate);
         continue;
       }
-      const row = await tx.prepare("SELECT * FROM managed_tool_requests WHERE id=?").bind(candidate.id).first<ToolRequestRow>();
+      const row = await tx.prepare(`SELECT * FROM managed_tool_requests WHERE ${this.exactEq("id")}`).bind(candidate.id).first<ToolRequestRow>();
       if (row !== null) {
         const claimed = rowToRequest(row);
         if (claimed.claim) {
@@ -766,8 +885,16 @@ CREATE TABLE IF NOT EXISTS managed_tool_requests (
   claimed_at_ms INTEGER,
   lease_expires_at_ms INTEGER,
   result_json TEXT,
+  published_at_ms INTEGER,
+  sandbox_token_hashes TEXT,
   cancelled_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS managed_tool_requests_poll_idx ON managed_tool_requests(state, available_at_ms, created_at_ms, id);
 CREATE INDEX IF NOT EXISTS managed_tool_requests_scope_idx ON managed_tool_requests(workspace_id, session_id, state, lease_expires_at_ms);
+CREATE INDEX IF NOT EXISTS managed_tool_requests_publish_idx ON managed_tool_requests(state, published_at_ms, workspace_id, session_id);
+CREATE TABLE IF NOT EXISTS managed_tool_request_locks (
+  workspace_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, session_id)
+);
 `;

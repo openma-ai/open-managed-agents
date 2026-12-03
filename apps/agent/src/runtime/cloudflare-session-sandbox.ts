@@ -97,10 +97,7 @@ export function createCloudflareSessionSandbox(deps: CloudflareSessionSandboxDep
   const sessionLifecycle = withSessionContext(adapter.lifecycle, sandbox, deps.session);
   const environmentCache = cloudflareEnvironmentCache(deps, adapter.lifecycle, sessionLifecycle);
   const activeExecution = () => deps.toolWorkerFence?.() ?? deps.fence?.();
-  const egressDeps = {
-    ...deps,
-    fence: () => (deps.toolWorkerFence?.() !== undefined ? undefined : deps.fence?.()),
-  };
+  const egressDeps = { ...deps, fence: activeExecution };
   return new PortsSessionSandbox<CloudflareSandboxRuntime>({
     async compose() {
       const { ports } = createSandboxPorts({

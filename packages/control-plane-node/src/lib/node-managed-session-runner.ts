@@ -45,7 +45,9 @@ import {
 } from "@open-managed-agents/agent-harness";
 import {
   buildDispatchedUnknownWarningEvent,
+  findActiveManagedOutcome,
   hasDispatchedUnknownWarning,
+  isHostOrchestrationTool,
   isRequiresActionIdleWireEvent,
   isSandboxPlacedHarness,
   toDispatcherForbiddenSandbox,
@@ -326,6 +328,11 @@ export class DefaultNodeManagedSessionRunner
   private readonly sandboxStarts = new ScopedSessionMap<Promise<void>>();
   private readonly subagentExecutions = new ScopedSessionMap<ManagedNodeSubagents>();
   private readonly workspaces = new ScopedSessionMap<ManagedWorkspaceState>();
+  private readonly activeToolFences = new ScopedSessionMap<{
+    holderAttemptId: string;
+    holderFence: SessionExecutionFence;
+    entries: Map<string, SessionExecutionFence>;
+  }>();
   private readonly pendingSandboxDisposals = new ScopedSessionMap<Promise<void>>();
   private readonly sandboxRefreshes = new WeakMap<SandboxExecutor, {
     sandbox: SandboxExecutor;
@@ -365,86 +372,142 @@ export class DefaultNodeManagedSessionRunner
     run(sandbox: SandboxExecutor): Promise<T>;
   }): Promise<T> {
     const scope = { workspaceId: input.workspaceId, sessionId: input.session.id };
-    const effectiveFence = input.executionFence ?? this.workspaces.get(scope)?.fence;
-    if (this.sandboxes.get(scope) === undefined || this.sandboxStarts.get(scope) !== undefined) {
-      await this.beginSandboxStartup({
-        ...scope,
-        session: input.session,
-        environment: input.environment,
-        initialEvents: [],
-        ...(effectiveFence !== undefined ? { executionFence: effectiveFence } : {}),
-        signal: input.abortSignal,
-      });
-    } else {
-      const existing = this.sandboxes.get(scope);
-      if (existing !== undefined && await untilAborted(this.probe(existing), input.abortSignal) === "lost") {
-        await this.replaceLostSandbox(
-          {
-            ...scope,
-            session: input.session,
-            environment: input.environment,
-            initialEvents: [],
-            events: [],
-            historyEvents: [],
-            ...(effectiveFence !== undefined ? { executionFence: effectiveFence } : {}),
-            output: async () => undefined,
-          },
-          existing,
-          input.abortSignal,
-        );
+    let registeredAttemptId: string | undefined;
+    if (input.executionFence !== undefined) {
+      registeredAttemptId = input.executionFence.attemptId;
+      const existingGroup = this.activeToolFences.get(scope);
+      if (existingGroup !== undefined) {
+        existingGroup.entries.set(registeredAttemptId, input.executionFence);
+      } else {
+        this.activeToolFences.set(scope, {
+          holderAttemptId: registeredAttemptId,
+          holderFence: input.executionFence,
+          entries: new Map([[registeredAttemptId, input.executionFence]]),
+        });
       }
     }
-    const rawSandbox = this.sandboxes.get(scope);
-    if (rawSandbox === undefined) {
-      throw new Error(`Session ${input.session.id} sandbox was not started for tool worker`);
-    }
-    // Clear settled SessionExecution fences left over from the parked model
-    // turn so the sandbox facade never tries to re-sign a completed attempt's
-    // token while executing a durable worker request.
-    await this.refreshSandboxEnvironment(
-      { workspaceId: input.workspaceId, session: input.session, environment: input.environment },
-      rawSandbox,
-      input.abortSignal,
-    );
-    const currentSandbox = () => this.sandboxes.get(scope) ?? rawSandbox;
-    const recovery = withSandboxRecovery({
-      current: currentSandbox,
-      probe: (candidate) => this.probe(candidate),
-      replace: (lost, cause) => {
-        console.warn(`[managed-runner] session ${input.session.id}: tool-worker sandbox lost, replacing:`, cause);
-        return this.replaceLostSandbox(
-          {
-            ...scope,
-            session: input.session,
-            environment: input.environment,
-            initialEvents: [],
-            events: [],
-            historyEvents: [],
-            ...(effectiveFence !== undefined ? { executionFence: effectiveFence } : {}),
-            output: async () => undefined,
-          },
-          lost,
-          input.abortSignal,
-        );
-      },
-      maxReplacements: this.dependencies.maxSandboxReplacements,
-    });
+    const activeToolFence = () =>
+      this.activeToolFences.get(scope)?.holderFence ?? input.executionFence ?? this.workspaces.get(scope)?.fence;
+    const effectiveFence = activeToolFence();
     let stopHeartbeat: () => Promise<void> = async () => undefined;
-    if (this.dependencies.sandboxLease !== undefined) {
-      stopHeartbeat = startSandboxHeartbeat(currentSandbox, {
-        ...this.dependencies.sandboxLease,
-        onRenewFailed: (renewed, error) => recovery.check(renewed, error),
-      });
-    }
-    const guardedSandbox = withSandboxExecutionGuard(recovery.sandbox, {
-      signal: input.abortSignal,
-      ...(input.fenceActive !== undefined ? { isValid: input.fenceActive } : {}),
-    });
+    let closeRecovery: () => Promise<void> = async () => undefined;
     try {
+      if (this.sandboxes.get(scope) === undefined || this.sandboxStarts.get(scope) !== undefined) {
+        await this.beginSandboxStartup({
+          ...scope,
+          session: input.session,
+          environment: input.environment,
+          initialEvents: [],
+          ...(effectiveFence !== undefined ? { executionFence: effectiveFence } : {}),
+          signal: input.abortSignal,
+        });
+      } else {
+        const existing = this.sandboxes.get(scope);
+        if (existing !== undefined && await untilAborted(this.probe(existing), input.abortSignal) === "lost") {
+          await this.replaceLostSandbox(
+            {
+              ...scope,
+              session: input.session,
+              environment: input.environment,
+              initialEvents: [],
+              events: [],
+              historyEvents: [],
+              ...(effectiveFence !== undefined ? { executionFence: effectiveFence } : {}),
+              output: async () => undefined,
+            },
+            existing,
+            input.abortSignal,
+          );
+        }
+      }
+      const rawSandbox = this.sandboxes.get(scope);
+      if (rawSandbox === undefined) {
+        throw new Error(`Session ${input.session.id} sandbox was not started for tool worker`);
+      }
+      const boundFence = activeToolFence();
+      const activeWorkspace = this.workspaces.get(scope);
+      if (activeWorkspace !== undefined && boundFence !== undefined) {
+        activeWorkspace.fence = boundFence;
+      }
+      await this.refreshSandboxEnvironment(
+        {
+          workspaceId: input.workspaceId,
+          session: input.session,
+          environment: input.environment,
+          ...(boundFence !== undefined ? { executionFence: boundFence } : {}),
+        },
+        rawSandbox,
+        input.abortSignal,
+      );
+      const currentSandbox = () => this.sandboxes.get(scope) ?? rawSandbox;
+      const recovery = withSandboxRecovery({
+        current: currentSandbox,
+        probe: (candidate) => this.probe(candidate),
+        replace: (lost, cause) => {
+          console.warn(`[managed-runner] session ${input.session.id}: tool-worker sandbox lost, replacing:`, cause);
+          const replacementFence = activeToolFence();
+          return this.replaceLostSandbox(
+            {
+              ...scope,
+              session: input.session,
+              environment: input.environment,
+              initialEvents: [],
+              events: [],
+              historyEvents: [],
+              ...(replacementFence !== undefined ? { executionFence: replacementFence } : {}),
+              output: async () => undefined,
+            },
+            lost,
+            input.abortSignal,
+          );
+        },
+        maxReplacements: this.dependencies.maxSandboxReplacements,
+      });
+      closeRecovery = async () => { await recovery.close().catch(() => undefined); };
+      if (this.dependencies.sandboxLease !== undefined) {
+        stopHeartbeat = startSandboxHeartbeat(currentSandbox, {
+          ...this.dependencies.sandboxLease,
+          onRenewFailed: (renewed, error) => recovery.check(renewed, error),
+        });
+      }
+      const guardedSandbox = withSandboxExecutionGuard(recovery.sandbox, {
+        signal: input.abortSignal,
+        ...(input.fenceActive !== undefined ? { isValid: input.fenceActive } : {}),
+      });
       return await input.run(guardedSandbox);
     } finally {
-      await recovery.close().catch(() => undefined);
+      await closeRecovery();
       await stopHeartbeat();
+      if (registeredAttemptId !== undefined) {
+        const group = this.activeToolFences.get(scope);
+        if (group !== undefined) {
+          group.entries.delete(registeredAttemptId);
+          if (group.entries.size === 0) {
+            this.activeToolFences.delete(scope);
+          } else if (group.holderAttemptId === registeredAttemptId) {
+            const next = group.entries.entries().next().value;
+            if (next !== undefined) {
+              group.holderAttemptId = next[0];
+              group.holderFence = next[1];
+              const ws = this.workspaces.get(scope);
+              if (ws !== undefined) ws.fence = next[1];
+              const live = this.sandboxes.get(scope);
+              if (live !== undefined) {
+                await this.refreshSandboxEnvironment(
+                  {
+                    workspaceId: input.workspaceId,
+                    session: input.session,
+                    environment: input.environment,
+                    executionFence: next[1],
+                  },
+                  live,
+                  new AbortController().signal,
+                ).catch(() => undefined);
+              }
+            }
+          }
+        }
+      }
     }
   }
 
@@ -824,6 +887,23 @@ export class DefaultNodeManagedSessionRunner
             stop_reason: { type: "end_turn" },
             processed_at: clock.stampIso(this.dependencies.clock.now().getTime()),
           });
+          const existingSandbox = this.sandboxes.get(input);
+          const existingGen = this.runtimeGenerations.get(input);
+          if (
+            existingSandbox !== undefined
+            && existingGen !== undefined
+            && input.executionFence !== undefined
+            && this.dependencies.synchronizeSandbox !== undefined
+          ) {
+            await this.dependencies.synchronizeSandbox({
+              workspaceId: input.workspaceId,
+              session: input.session,
+              environment: input.environment,
+              sandbox: existingSandbox,
+              runtimeGeneration: existingGen,
+              executionFence: input.executionFence,
+            }).catch(() => undefined);
+          }
         }
       }
       return;
@@ -949,8 +1029,10 @@ export class DefaultNodeManagedSessionRunner
       writeFile: async (...args) => { await ensureSandbox(); return guardedSandbox.writeFile(...args); },
       resolveWorkspaceRoot: async () => { await ensureSandbox(); return workspaceRootOf(guardedSandbox); },
     } : guardedSandbox;
+    const workspaceRootPending = deferred
+      && (this.sandboxes.get(input) === undefined || this.sandboxStarts.get(input) !== undefined);
     const dispatcherSandbox: SandboxExecutor = useDurableToolDispatch
-      ? toDispatcherForbiddenSandbox(sandbox)
+      ? toDispatcherForbiddenSandbox(sandbox, { workspaceRootPending })
       : sandbox;
     const primaryToolDispatcher = useDurableToolDispatch
       ? new ToolRequestDispatcher({
@@ -1157,7 +1239,12 @@ export class DefaultNodeManagedSessionRunner
         }
         // Approved non-MCP built-in tool confirmations dispatch through the
         // durable tool worker (never executed synchronously in the model runner).
-        if (useDurableToolDispatch && primaryToolDispatcher !== undefined && toolUse.type === "agent.tool_use") {
+        if (
+          useDurableToolDispatch
+          && primaryToolDispatcher !== undefined
+          && toolUse.type === "agent.tool_use"
+          && !isHostOrchestrationTool(tools[toolUse.name])
+        ) {
           const capability = resolveToolCapability(tools[toolUse.name], toolUse.input);
           const dispatched = await primaryToolDispatcher.dispatch(
             {
@@ -1296,11 +1383,38 @@ export class DefaultNodeManagedSessionRunner
         failureReported = result.type === "exhausted";
         throw result.error;
       };
+      const hasParkedWorkerCalls = (): boolean => {
+        if (!useDurableToolDispatch) return false;
+        const wire = asWireEvents(runtime.history.getEvents());
+        const closed = toolResultIds(wire);
+        return openBatchToolCalls(wire, "sthr_primary").workerIds.length > 0
+          || runtime.pendingDispatches.some((id) => !closed.has(id));
+      };
       if (shouldRunHarness) await runHarness();
-      if (shouldRunHarness && event.type === "user.define_outcome") {
-        await this.evaluateOutcome({
-          input, event, runtime, runHarness, abortSignal: abortController.signal,
-        });
+      if (
+        shouldRunHarness
+        && !hasParkedWorkerCalls()
+        && runtime.pendingConfirmations.length === 0
+        && (remainingAfterAnswers?.length ?? 0) === 0
+      ) {
+        const activeOutcome = event.type === "user.define_outcome"
+          ? { event, initialIteration: 0 }
+          : (event.type === "user.tool_result"
+            || event.type === "user.tool_confirmation"
+            || event.type === "user.custom_tool_result")
+            ? findActiveManagedOutcome(runtime.getApplicationHistoryEvents())
+            : null;
+        if (activeOutcome !== null) {
+          await this.evaluateOutcome({
+            input,
+            event: activeOutcome.event,
+            initialIteration: activeOutcome.initialIteration,
+            runtime,
+            runHarness,
+            isParkedOnWorker: hasParkedWorkerCalls,
+            abortSignal: abortController.signal,
+          });
+        }
       }
       // The turn's sandbox work is done. A sandbox replaced after the agent's
       // last operation took this turn's unpublished changes with it, and the
@@ -1547,8 +1661,10 @@ export class DefaultNodeManagedSessionRunner
   private async evaluateOutcome(turn: {
     input: NodeManagedSessionRunnerAcceptInput;
     event: ManagedNodeDefinedOutcome;
+    initialIteration?: number;
     runtime: ManagedNodeHarnessRuntime;
     runHarness(): Promise<void>;
+    isParkedOnWorker(): boolean;
     abortSignal: AbortSignal;
   }): Promise<void> {
     const { input, event, runtime } = turn;
@@ -1626,6 +1742,7 @@ export class DefaultNodeManagedSessionRunner
         revise: async ({ feedback }) => {
           runtime.appendOutcomeFeedback(feedback);
           await turn.runHarness();
+          if (turn.isParkedOnWorker()) return "parked";
         },
       },
     });
@@ -1636,6 +1753,7 @@ export class DefaultNodeManagedSessionRunner
         rubric: event.rubric,
         maxIterations: event.maxIterations,
       },
+      initialIteration: turn.initialIteration ?? 0,
       abortSignal: turn.abortSignal,
     });
   }

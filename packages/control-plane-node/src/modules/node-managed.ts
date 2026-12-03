@@ -84,7 +84,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { nanoid } from "nanoid";
 
-import { allowAllLegacyHarnessTools, toLegacyHarnessAgentConfig, toLegacyHarnessEnvironmentConfig, resolveNodeManagedAuxiliaryToolModel } from "../lib/node-managed-agent-codec.js";
+import { toLegacyHarnessAgentConfig, toLegacyHarnessEnvironmentConfig, resolveNodeManagedAuxiliaryToolModel } from "../lib/node-managed-agent-codec.js";
 import { NodeManagedConfirmedToolExecutor } from "../lib/node-managed-confirmed-tool-executor.js";
 import { NodeManagedOutcomeEvaluator } from "../lib/node-managed-outcome-evaluator.js";
 import { ManagedCredentialResolver, createCredentialEgressRelay } from "@open-managed-agents/managed-credential-resolver";
@@ -110,7 +110,8 @@ import { NodeManagedMemorySnapshotMaterializer } from "../lib/node-managed-memor
 import { NodeSessionSandboxes, sandboxIdlePauseMs, sandboxSnapshotIntervalMs } from "../lib/node-session-sandbox.js";
 import { createNodeSessionStorage } from "../lib/node-session-storage.js";
 import { NodeSessionExecutionWorker } from "../lib/node-session-execution-worker.js";
-import { createManagedNodeToolWorker } from "../lib/node-managed-tool-worker.js";
+import { createManagedNodeToolWorker, shouldAttachWorkerMcp } from "../lib/node-managed-tool-worker.js";
+import { isToolRequestSandboxFenceActive, isToolRequestSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import {
   createMcpProxyBinding,
   type InferenceProxyPorts,
@@ -241,7 +242,9 @@ export async function createManagedNodeRuntime(
   // row is the authority; a fence snapshot's own expiresAt is not.
   const managedSessionExecutionLeases = sessionExecutionLeasesFrom(input => managedSessionExecutionCoordinator.find(input));
   async function isManagedSessionExecutionFenceActive(fence: SessionExecutionAttemptRef & { expiresAt: string }): Promise<boolean> {
-    return isSessionExecutionFenceActive(managedSessionExecutionLeases, fence);
+    return isToolRequestSandboxTokenRef(fence)
+      ? isToolRequestSandboxFenceActive(sql, fence)
+      : isSessionExecutionFenceActive(managedSessionExecutionLeases, fence);
   }
 
   const managedAcpCapabilities = createNodeManagedAcpCapabilities({
@@ -325,10 +328,12 @@ export async function createManagedNodeRuntime(
     warn: nodeSessionSandboxWarning(sql, logger, foundation.dialect),
   });
   const managedToolRequestStore = new SqlToolRequestStore(sql, { dialect: foundation.dialect });
-  const buildExecutableManagedTools = async ({ workspaceId, session, environment, sandbox }: Parameters<typeof createManagedNodeToolWorker>[0]["buildExecutableTools"] extends (arg: infer T) => unknown ? T : never) => {
-    const agent = allowAllLegacyHarnessTools(toLegacyHarnessAgentConfig(session));
+  const buildExecutableManagedTools = async ({ workspaceId, session, environment, sandbox, toolName }: { workspaceId: string; session: Parameters<typeof toLegacyHarnessAgentConfig>[0]; environment: Parameters<typeof toLegacyHarnessEnvironmentConfig>[0]; sandbox: Parameters<typeof buildTools>[1]; toolName?: string }) => {
+    const rawAgent = toLegacyHarnessAgentConfig(session);
+    const attachMcp = shouldAttachWorkerMcp(toolName);
+    const agent = attachMcp ? rawAgent : { ...rawAgent, mcp_servers: [] };
     const [creds, auxiliary, codeMode] = await Promise.all([resolveNodeModelCreds(workspaceId, agent.model), resolveNodeManagedAuxiliaryToolModel(session, (m) => buildNodeLanguageModel(workspaceId, m)), getNodeCodemodeRuntime()]);
-    return buildTools(agent, sandbox, { ANTHROPIC_API_KEY: creds.apiKey, ANTHROPIC_BASE_URL: creds.baseURL, toMarkdown: toMarkdownProvider, tenantId: workspaceId, sessionId: session.id, mcpBinding: nodeMcpProxyBinding, environmentConfig: toLegacyHarnessEnvironmentConfig(environment), auxModel: auxiliary?.model, auxModelInfo: auxiliary?.modelInfo, auxProviderOptions: auxiliary?.providerOptions, codeMode }, { enforcePermissions: false });
+    return buildTools(agent, sandbox, { ANTHROPIC_API_KEY: creds.apiKey, ANTHROPIC_BASE_URL: creds.baseURL, toMarkdown: toMarkdownProvider, tenantId: workspaceId, sessionId: session.id, ...(attachMcp ? { mcpBinding: nodeMcpProxyBinding } : {}), environmentConfig: toLegacyHarnessEnvironmentConfig(environment), auxModel: auxiliary?.model, auxModelInfo: auxiliary?.modelInfo, auxProviderOptions: auxiliary?.providerOptions, codeMode }, { enforcePermissions: false });
   };
   const managedRuntimeRunner = new DefaultNodeManagedSessionRunner({
     backgroundPiSandbox: true,

@@ -244,5 +244,87 @@ export function toolDispatchSqlAuthorityConformance(
         })).resolves.toEqual({ type: "lost" });
       });
     });
+
+    it("publishes results containing nested publishedAt JSON keys and isolates threads in listPublishable", async () => {
+      await withSql(async (sql) => {
+        const store = new SqlToolRequestStore(sql, { dialect });
+        const scope = { workspaceId: `ws-${randomUUID()}`, sessionId: `s-${randomUUID()}` };
+        const child = makeRequest(scope, `child-${randomUUID()}`, "read", {
+          sessionThreadId: "sthr_child_sub",
+          createdAt: at(0),
+        });
+        const primary = makeRequest(scope, `prim-${randomUUID()}`, "read", {
+          sessionThreadId: "sthr_primary",
+          createdAt: at(1),
+        });
+        await store.enqueue(child);
+        await store.enqueue(primary);
+
+        const claimed = await store.poll({ workerId: "w1", now: at(2), leaseTtlMs: 30_000, limit: 4, ...scope });
+        expect(claimed.type).toBe("claimed");
+        if (claimed.type !== "claimed") return;
+        const primaryLease = claimed.leases.find((l) => l.request.id === primary.id)!;
+
+        // Result payload contains `"publishedAt":"..."` — must NOT trick listPublishable into skipping it!
+        await store.complete({
+          fence: primaryLease.fence,
+          result: {
+            status: "succeeded",
+            isError: false,
+            content: { article: { publishedAt: "2026-01-01T00:00:00Z", title: "Release Notes" } },
+            completedAt: at(3),
+          },
+        });
+
+        // Primary is publishable immediately even while child thread request is still claimed.
+        const ready = await store.listPublishable(scope);
+        expect(ready.map((r) => r.id)).toEqual([primary.id]);
+        expect(await store.markPublished({ requestId: primary.id, publishedAt: at(4) })).toBe(true);
+        expect(await store.listPublishable(scope)).toEqual([]);
+      });
+    });
+
+    it("allows resource-less parallel_safe calls alongside file-scoped writes and enforces dir/file containment and maxSessionConcurrency under concurrent pollers", async () => {
+      await withSql(async (sql) => {
+        const storeA = new SqlToolRequestStore(sql, { dialect });
+        const storeB = new SqlToolRequestStore(sql, { dialect });
+        const scope = { workspaceId: `ws-${randomUUID()}`, sessionId: `s-${randomUUID()}` };
+
+        // 1. web_fetch (parallel_safe, no resourceKey) runs alongside file-scoped write.
+        const writeA = makeRequest(scope, `w-a-${randomUUID()}`, "write", {
+          concurrency: "resource_serial",
+          resourceKey: "file:/workspace/sub/a.txt",
+          createdAt: at(0),
+        });
+        const webFetch = makeRequest(scope, `web-${randomUUID()}`, "web_fetch", {
+          concurrency: "parallel_safe",
+          createdAt: at(1),
+        });
+        const globDir = makeRequest(scope, `glob-${randomUUID()}`, "glob", {
+          concurrency: "parallel_safe",
+          resourceKey: "dir:/workspace",
+          createdAt: at(2),
+        });
+        const readAfterWrite = makeRequest(scope, `read-a-${randomUUID()}`, "read", {
+          concurrency: "parallel_safe",
+          resourceKey: "file:/workspace/sub/a.txt",
+          createdAt: at(3),
+        });
+        for (const req of [writeA, webFetch, globDir, readAfterWrite]) await storeA.enqueue(req);
+
+        // Concurrent pollers with maxSessionConcurrency=2:
+        // writeA + webFetch claim (disjoint); globDir (dir:/workspace contains /workspace/sub/a.txt)
+        // and readAfterWrite MUST remain blocked behind writeA!
+        const [p1, p2] = await Promise.all([
+          storeA.poll({ workerId: "w-a", now: at(4), leaseTtlMs: 30_000, limit: 4, maxSessionConcurrency: 2, ...scope }),
+          storeB.poll({ workerId: "w-b", now: at(4), leaseTtlMs: 30_000, limit: 4, maxSessionConcurrency: 2, ...scope }),
+        ]);
+        const claimedIds = [
+          ...(p1.type === "claimed" ? p1.leases : []),
+          ...(p2.type === "claimed" ? p2.leases : []),
+        ].map((l) => l.request.id).sort();
+        expect(claimedIds).toEqual([writeA.id, webFetch.id].sort());
+      });
+    });
   });
 }

@@ -1,4 +1,6 @@
 import {
+  CODEMODE_TOOL_NAME,
+  DISPATCHER_WORKSPACE_ROOT_UNKNOWN,
   createDispatcherForbiddenSandbox,
   getHarnessCatalog,
   resolveProxiedToolCall,
@@ -6,15 +8,19 @@ import {
 import type {
   Environment,
   Session,
+  SessionEventView,
   ToolResultContentBlock,
 } from "@open-managed-agents/managed-agents-application";
 import type { SandboxExecutor } from "@open-managed-agents/sandbox";
+import { toolRequestSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import type { SessionExecutionContextSourcePort } from "@open-managed-agents/session-runtime-contract/context";
+import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
 import {
   ToolRequestDispatcher,
   ToolRequestWorker,
   type ToolDispatcherPort,
   type ToolRequest,
+  type ToolRequestFence,
   type ToolRequestResult,
   type ToolRequestStorePort,
   type ToolWorkerMetricEvent,
@@ -113,8 +119,13 @@ export function toToolResultContentBlocks(value: unknown): ToolResultContentBloc
  * while forbidding every mutating/executing `SandboxPort` method so a model turn
  * can never run commands or file I/O directly.
  */
-export function toDispatcherForbiddenSandbox(sandbox: SandboxExecutor): SandboxExecutor {
-  const forbidden = createDispatcherForbiddenSandbox();
+export function toDispatcherForbiddenSandbox(
+  sandbox: SandboxExecutor,
+  options: { workspaceRootPending?: boolean } = {},
+): SandboxExecutor {
+  const forbidden = createDispatcherForbiddenSandbox(
+    options.workspaceRootPending === true ? null : undefined,
+  );
   const blocked = new Set<string | symbol>([
     "exec",
     "readFile",
@@ -125,6 +136,9 @@ export function toDispatcherForbiddenSandbox(sandbox: SandboxExecutor): SandboxE
   ]);
   return new Proxy(sandbox, {
     get(target, prop, receiver) {
+      if (prop === DISPATCHER_WORKSPACE_ROOT_UNKNOWN && options.workspaceRootPending === true) {
+        return true;
+      }
       if (blocked.has(prop)) {
         const fn = Reflect.get(forbidden, prop, forbidden);
         return typeof fn === "function" ? fn.bind(forbidden) : fn;
@@ -133,6 +147,77 @@ export function toDispatcherForbiddenSandbox(sandbox: SandboxExecutor): SandboxE
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+}
+
+/** Only codemode and proxied MCP calls need MCP server clients connected on the tool worker. */
+export function shouldAttachWorkerMcp(toolName?: string): boolean {
+  if (toolName === undefined) return true;
+  return toolName === CODEMODE_TOOL_NAME
+    || toolName === "mcp_invoke"
+    || toolName.startsWith("mcp__");
+}
+
+/** True when a built-in tool runs as host-side orchestration (`call_agent_*`) rather than in the sandbox worker. */
+export function isHostOrchestrationTool(tool: unknown): boolean {
+  if (!isObjectRecord(tool)) return false;
+  const meta = tool.metadata;
+  return isObjectRecord(meta) && meta.openmaHostOrchestration === true;
+}
+
+const TERMINAL_OUTCOME_RESULTS = new Set<string>([
+  "satisfied",
+  "max_iterations_reached",
+  "failed",
+  "interrupted",
+]);
+
+/** Locate the most recent active (unterminated) primary-thread `user.define_outcome`
+ * and its next evaluation iteration from persisted application history events. */
+export function findActiveManagedOutcome(
+  events: readonly SessionEventView[],
+): {
+  event: Extract<SessionEventView, { type: "user.define_outcome" }>;
+  initialIteration: number;
+} | null {
+  const terminated = new Set<string>();
+  const revisions = new Map<string, number>();
+  for (let idx = events.length - 1; idx >= 0; idx -= 1) {
+    const candidate = events[idx]!;
+    if (candidate.type === "span.outcome_evaluation_end") {
+      if (TERMINAL_OUTCOME_RESULTS.has(candidate.result)) {
+        terminated.add(candidate.outcomeId);
+      } else if (candidate.result === "needs_revision") {
+        revisions.set(candidate.outcomeId, (revisions.get(candidate.outcomeId) ?? 0) + 1);
+      }
+      continue;
+    }
+    if (candidate.type === "user.define_outcome") {
+      if (terminated.has(candidate.outcomeId)) return null;
+      return {
+        event: candidate,
+        initialIteration: revisions.get(candidate.outcomeId) ?? 0,
+      };
+    }
+    if (candidate.type === "user.message") {
+      // A new user message superseded any earlier outcome.
+      return null;
+    }
+  }
+  return null;
+}
+
+export function toolRequestExecutionFence(fence: ToolRequestFence): SessionExecutionFence {
+  return {
+    ...toolRequestSandboxTokenRef({
+      workspaceId: fence.workspaceId,
+      sessionId: fence.sessionId,
+      requestId: fence.requestId,
+      attemptId: fence.attemptId,
+      ownerId: fence.ownerId,
+      generation: fence.generation,
+    }),
+    expiresAt: fence.expiresAt,
+  };
 }
 
 export function hasDispatchedUnknownWarning(
@@ -187,6 +272,7 @@ export interface NodeManagedToolWorkerDependencies {
     session: Session;
     environment: Environment;
     abortSignal: AbortSignal;
+    executionFence?: SessionExecutionFence;
     fenceActive(): Promise<boolean>;
     run(sandbox: SandboxExecutor): Promise<T>;
   }): Promise<T>;
@@ -195,6 +281,7 @@ export interface NodeManagedToolWorkerDependencies {
     session: Session;
     environment: Environment;
     sandbox: SandboxExecutor;
+    toolName?: string;
   }): Promise<Record<string, unknown>>;
   disposeTools?(tools: Record<string, unknown>): Promise<void>;
   publishToolResult(input: {
@@ -299,7 +386,7 @@ export class NodeManagedToolWorker {
   private async executeRequest(
     request: ToolRequest,
     signal: AbortSignal,
-    fence: { requestId: string; attemptId: string; generation: number },
+    fence: ToolRequestFence,
   ): Promise<Pick<ToolRequestResult, "status" | "content" | "isError" | "outcome">> {
     signal.throwIfAborted();
     const context = await this.dependencies.context.find({
@@ -313,6 +400,7 @@ export class NodeManagedToolWorker {
         content: `Session ${request.sessionId} execution context was not found`,
       };
     }
+    const executionFence = toolRequestExecutionFence(fence);
     const fenceActive = async (): Promise<boolean> => {
       if (signal.aborted) return false;
       const latest = await this.dependencies.store.find({ requestId: fence.requestId });
@@ -329,17 +417,19 @@ export class NodeManagedToolWorker {
         session: context.session,
         environment: context.environment,
         abortSignal: signal,
+        executionFence,
         fenceActive,
         run: async (sandbox) => {
+          const rawArgs = isObjectRecord(request.args) ? request.args : {};
+          const resolved = resolveProxiedToolCall(request.toolName, rawArgs);
           const tools = await this.dependencies.buildExecutableTools({
             workspaceId: request.workspaceId,
             session: context.session,
             environment: context.environment,
             sandbox,
+            toolName: resolved.toolName,
           });
           try {
-            const rawArgs = isObjectRecord(request.args) ? request.args : {};
-            const resolved = resolveProxiedToolCall(request.toolName, rawArgs);
             const tool = tools[resolved.toolName] as ExecutableTool | undefined;
             if (!tool?.execute) {
               throw new Error(`Tool "${resolved.toolName}" is not executable on the tool worker`);
@@ -511,12 +601,21 @@ export function createManagedNodeToolWorker(input: {
           idempotencyKey: `tool-result:${requestId}`,
           events: [{ type: "user.tool_result", toolUseId, content, isError }],
         });
-        if (
-          sent.type === "accepted" ||
-          sent.type === "not_found" ||
-          sent.type === "invalid_request" ||
-          sent.type === "idempotency_conflict"
-        ) {
+        if (sent.type === "accepted" || sent.type === "not_found") {
+          return;
+        }
+        if (sent.type === "invalid_request" || sent.type === "idempotency_conflict") {
+          input.logger.warn(
+            {
+              op: "main-node.tool_worker.publish_rejected",
+              workspaceId,
+              sessionId,
+              requestId,
+              toolUseId,
+              resultType: sent.type,
+            },
+            "Managed tool result publication was rejected by session admission",
+          );
           return;
         }
         if (sent.type === "version_conflict" && attempt < 4) {

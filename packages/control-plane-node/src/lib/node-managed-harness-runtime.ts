@@ -1,4 +1,5 @@
 import type { ToolDispatcherPort } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
+import { outcomeFeedbackText } from "@open-managed-agents/session-outcomes";
 import { processSessionClocks, type SessionClockRegistry } from "@open-managed-agents/shared";
 import type { SessionBudgetGate } from "@open-managed-agents/domain/sessions";
 import type { ModelMessage } from "ai";
@@ -174,6 +175,21 @@ function toHarnessHistoryEvent(event: SessionEventView): SessionEvent {
       ...(event.processedAt != null && { processed_at: event.processedAt }),
     };
     return task;
+  }
+  if (
+    event.type === "span.outcome_evaluation_end" &&
+    event.result === "needs_revision"
+  ) {
+    const feedback: Extract<SessionEvent, { type: "user.message" }> = {
+      id: `${event.id}:feedback`,
+      type: "user.message",
+      content: [{
+        type: "text",
+        text: outcomeFeedbackText(event.iteration, event.explanation),
+      }],
+      ...(event.processedAt != null && { processed_at: event.processedAt }),
+    };
+    return feedback;
   }
   if (
     event.type === "user.custom_tool_result" ||

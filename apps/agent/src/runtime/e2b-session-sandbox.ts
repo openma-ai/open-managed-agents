@@ -250,7 +250,7 @@ export function createE2BSessionSandbox(input: {
             ? (sandbox as E2BSandboxExecutor).runtimeHandle().runtimeId
             : sandbox;
           if (input.workAuthority !== undefined) return input.workAuthority.token(identity ?? `oma-storage:${input.scope().sessionId}`);
-          const current = input.fence();
+          const current = input.toolWorkerFence?.() ?? input.fence();
           if (current === undefined) throw new Error("OMA gateway storage requires an active Session execution");
           const scope = input.scope();
           return input.relayToken({ workspaceId: scope.workspaceId, sessionId: scope.sessionId, ...current }, identity);
@@ -311,12 +311,8 @@ export function createE2BSessionSandbox(input: {
             // token, its scope and the Session itself.
             endpoint: { get url() { return relayEndpoint(); } },
             issueToken: async ({ attempt, sandbox }) => {
-              // Warm-up (no attempt) or parked tool-worker drain: gateway refuses untokened egress.
+              // Warm-up (no attempt): gateway refuses untokened egress.
               if (attempt === null) return UNFENCED_SANDBOX_TOKEN;
-              const workerFence = input.toolWorkerFence?.();
-              if (input.workAuthority === undefined && workerFence !== undefined && attempt.executionId === workerFence.executionId) {
-                return UNFENCED_SANDBOX_TOKEN;
-              }
               return input.workAuthority !== undefined ? input.workAuthority.token(sandbox ?? {}) : input.relayToken(attempt, sandbox);
             },
             authenticate: async () => null,

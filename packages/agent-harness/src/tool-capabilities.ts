@@ -39,8 +39,15 @@ export function resolveToolCapability(
   return resolveToolExecutionCapability(getDeclaredToolCapability(toolDefinition), args);
 }
 
-/** Derive a normalized `file:<posix-path>` resource key from standard file-tool arguments. */
-export function filePathResourceKey(args: unknown): string | undefined {
+/** Derive a normalized `file:<posix-path>` resource key from standard file-tool arguments.
+ * When `workspaceRoot` is `null` (cold deferred sandbox whose image WORKDIR is not yet known),
+ * absolute paths still normalize while relative paths fail closed (`undefined` for writes,
+ * `"dir:/"` when `readFallbackDir` is true so parallel reads remain safe against any write). */
+export function filePathResourceKey(
+  args: unknown,
+  workspaceRoot: string | null = "/workspace",
+  options: { readFallbackDir?: boolean } = {},
+): string | undefined {
   if (!args || typeof args !== "object") return undefined;
   const record = args as Record<string, unknown>;
   const raw = typeof record.file_path === "string"
@@ -48,14 +55,27 @@ export function filePathResourceKey(args: unknown): string | undefined {
     : typeof record.path === "string"
       ? record.path
       : undefined;
-  return normalizeToolResourcePath(raw, "file");
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim().replaceAll("\\", "/");
+  if (trimmed.length === 0) return undefined;
+  if (workspaceRoot === null) {
+    if (!trimmed.startsWith("/")) {
+      return options.readFallbackDir === true ? "dir:/" : undefined;
+    }
+    return normalizeToolResourcePath(trimmed, "file", "/workspace");
+  }
+  return normalizeToolResourcePath(trimmed, "file", workspaceRoot);
 }
 
 /** Derive a normalized `dir:<posix-path>` resource key for directory-scoped read tools
- * (`glob`, `grep`). Defaults to `dir:/` when `path` is omitted so directory-wide reads
- * still respect admission barriers behind queued file mutations anywhere in the sandbox
- * while remaining parallel with other `parallel_safe` reads. */
-export function dirPathResourceKey(args: unknown): string {
+ * (`glob`, `grep`). Defaults to `dir:/` when `path` is omitted or when a relative path
+ * arrives before `workspaceRoot` is known, so directory-wide reads still respect admission
+ * barriers behind queued file mutations anywhere in the sandbox while staying parallel with
+ * other `parallel_safe` reads. */
+export function dirPathResourceKey(
+  args: unknown,
+  workspaceRoot: string | null = "/workspace",
+): string {
   if (args && typeof args === "object") {
     const record = args as Record<string, unknown>;
     const raw = typeof record.path === "string"
@@ -63,8 +83,16 @@ export function dirPathResourceKey(args: unknown): string {
       : typeof record.dir === "string"
         ? record.dir
         : undefined;
-    const normalized = normalizeToolResourcePath(raw, "dir");
-    if (normalized) return normalized;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim().replaceAll("\\", "/");
+      if (trimmed.length > 0) {
+        if (workspaceRoot === null && !trimmed.startsWith("/")) {
+          return "dir:/";
+        }
+        const normalized = normalizeToolResourcePath(trimmed, "dir", workspaceRoot ?? "/workspace");
+        if (normalized) return normalized;
+      }
+    }
   }
   return "dir:/";
 }
@@ -72,12 +100,18 @@ export function dirPathResourceKey(args: unknown): string {
 const DISPATCHER_SANDBOX_ERROR =
   "Model dispatcher must not invoke SandboxPort directly; execute tools through the durable tool worker.";
 
+/** Marker symbol on a dispatcher SandboxPort indicating the sandbox is deferred/cold
+ * and its image WORKDIR is not yet known (relative paths fail closed without booting it). */
+export const DISPATCHER_WORKSPACE_ROOT_UNKNOWN = Symbol.for(
+  "openma.dispatcher.workspaceRootUnknown",
+);
+
 /**
  * Guardrail SandboxPort passed into `buildTools` on the model-dispatcher side.
  * Proves structurally that the model turn only sees tool schemas/capabilities and
  * can never execute shell commands or filesystem I/O inside the dispatcher.
  */
-export function createDispatcherForbiddenSandbox(workspaceRoot?: string): SandboxPort {
+export function createDispatcherForbiddenSandbox(workspaceRoot?: string | null): SandboxPort {
   const fail = (): Promise<never> => Promise.reject(new Error(DISPATCHER_SANDBOX_ERROR));
   return {
     exec: fail,
@@ -86,6 +120,10 @@ export function createDispatcherForbiddenSandbox(workspaceRoot?: string): Sandbo
     readFileBytes: fail,
     writeFileBytes: fail,
     startProcess: fail,
-    ...(workspaceRoot !== undefined ? { resolveWorkspaceRoot: async () => workspaceRoot } : {}),
+    ...(typeof workspaceRoot === "string"
+      ? { resolveWorkspaceRoot: async () => workspaceRoot }
+      : workspaceRoot === null
+        ? { [DISPATCHER_WORKSPACE_ROOT_UNKNOWN]: true }
+        : {}),
   };
 }

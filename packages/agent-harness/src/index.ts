@@ -78,6 +78,7 @@ export { assertRuntimeAgentSnapshot, resolvePinnedSubagent, resolveThreadAgentSn
 export { ToolFailureError, buildTools, disposeTools, mainModelToolOptions } from "./tools";
 export {
   DEFAULT_TOOL_EXECUTION_CAPABILITY,
+  DISPATCHER_WORKSPACE_ROOT_UNKNOWN,
   createDispatcherForbiddenSandbox,
   dirPathResourceKey,
   filePathResourceKey,

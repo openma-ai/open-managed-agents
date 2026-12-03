@@ -7,3 +7,11 @@ export {
   environmentWorkSandboxTokenRef,
   type EnvironmentWorkTokenClaim,
 } from "./environment-work-sandbox-token-store-sql";
+export {
+  createSqlToolRequestSandboxTokenStore,
+  isToolRequestSandboxFenceActive,
+  isToolRequestSandboxTokenRef,
+  parseToolRequestSandboxTokenRef,
+  toolRequestSandboxTokenRef,
+  type ToolRequestTokenClaim,
+} from "./tool-request-sandbox-token-store-sql";

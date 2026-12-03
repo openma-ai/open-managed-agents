@@ -19,6 +19,7 @@ function request(overrides: Partial<ToolRequestInput> = {}): ToolRequestInput {
     idempotencyKey: overrides.idempotencyKey ?? overrides.id ?? "r1-key",
     workspaceId: overrides.workspaceId ?? "w1",
     sessionId: overrides.sessionId ?? "s1",
+    ...(overrides.sessionThreadId !== undefined ? { sessionThreadId: overrides.sessionThreadId } : {}),
     toolUseId: overrides.toolUseId ?? overrides.id ?? "tool-1",
     toolName: overrides.toolName ?? "read",
     args: overrides.args ?? { path: "/tmp/a" },
@@ -419,5 +420,88 @@ describe("tool request lifecycle contract", () => {
       clientIds: [],
       turnCustomIds: [],
     });
+  });
+
+  it("serializes heartbeat renewal with completion so an in-flight renew never causes stale_result_rejected", async () => {
+    const inner = new InMemoryToolRequestStore();
+    let renewStarted!: () => void;
+    const renewEntered = new Promise<void>((resolve) => { renewStarted = resolve; });
+    let releaseRenew!: () => void;
+    const renewGate = new Promise<void>((resolve) => { releaseRenew = resolve; });
+    let renewCalls = 0;
+
+    const slowRenewStore: typeof inner = Object.assign(Object.create(Object.getPrototypeOf(inner)), inner, {
+      renew: async (input: Parameters<InMemoryToolRequestStore["renew"]>[0]) => {
+        renewCalls += 1;
+        if (renewCalls === 1) {
+          renewStarted();
+          await renewGate;
+        }
+        return inner.renew(input);
+      },
+    });
+    await inner.enqueue(request({
+      id: "hb-race-1",
+      idempotencyKey: "hb-race-1",
+      toolUseId: "tu-hb-1",
+      concurrency: "exclusive",
+      createdAt: new Date().toISOString(),
+    }));
+
+    const published: string[] = [];
+    const worker = new ToolRequestWorker({
+      store: slowRenewStore,
+      workerId: "w-hb",
+      leaseTtlMs: 30, // heartbeat fires at ~10ms
+      pollLimit: 1,
+      execute: async () => {
+        // Wait until renewal #1 is in flight, then finish execution BEFORE renew #1 commits.
+        await renewEntered;
+        setTimeout(() => releaseRenew(), 25);
+        return { status: "succeeded", isError: false, content: "ok-after-renew" };
+      },
+      onCompleted: async (req) => {
+        published.push(String(req.result?.content));
+      },
+    });
+
+    await worker.runOnce(new AbortController().signal);
+    expect(renewCalls).toBe(1);
+    expect(published).toEqual(["ok-after-renew"]);
+    const metrics = worker.getMetrics();
+    expect(metrics.completedTotal).toBe(1);
+    expect(metrics.staleResultRejections).toBe(0);
+    expect(metrics.unknownOutcomes).toBe(0);
+    const saved = await inner.find({ requestId: "hb-race-1" });
+    expect(saved?.state).toBe("completed");
+    expect(saved?.result?.content).toBe("ok-after-renew");
+  });
+
+  it("partitions listPublishable by sessionThreadId so child subagent work does not block primary publication", async () => {
+    const store = new InMemoryToolRequestStore();
+    await store.enqueue(request({
+      id: "child-slow",
+      idempotencyKey: "child-slow",
+      sessionThreadId: "sthr_child_1",
+      toolUseId: "tu-child",
+      createdAt: at(0),
+    }));
+    await store.enqueue(request({
+      id: "primary-fast",
+      idempotencyKey: "primary-fast",
+      sessionThreadId: "sthr_primary",
+      toolUseId: "tu-primary",
+      createdAt: at(1),
+    }));
+    const claimed = await store.poll({ workerId: "w1", now: at(2), leaseTtlMs: 30_000, limit: 4 });
+    expect(claimed.type).toBe("claimed");
+    if (claimed.type !== "claimed") return;
+    const primaryLease = claimed.leases.find((l) => l.request.id === "primary-fast")!;
+    await store.complete({
+      fence: primaryLease.fence,
+      result: { status: "succeeded", isError: false, content: "primary-done", completedAt: at(3) },
+    });
+    const publishable = await store.listPublishable({ workspaceId: "w1", sessionId: "s1" });
+    expect(publishable.map((r) => r.id)).toEqual(["primary-fast"]);
   });
 });

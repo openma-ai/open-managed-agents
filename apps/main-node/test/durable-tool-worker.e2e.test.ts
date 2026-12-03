@@ -33,6 +33,8 @@ interface TestRig {
 async function createRig(options: {
   wrapSandbox?: (target: any) => any;
   toolWorkerLeaseTtlMs?: number;
+  workspaceStrategy?: "ephemeral" | "checkpoint_restore";
+  publicBaseUrl?: string;
 } = {}): Promise<TestRig> {
   const dir = mkdtempSync(join(tmpdir(), "oma-durable-worker-"));
   const config = loadNodeConfig({
@@ -41,6 +43,8 @@ async function createRig(options: {
     PLATFORM_ROOT_SECRET: "durable-tool-worker-test-secret-padded",
     OPENMA_TEST_SANDBOX_PROVIDER: "local-subprocess",
     MEMORY_QUEUE: "disabled",
+    ...(options.workspaceStrategy ? { WORKSPACE_STRATEGY: options.workspaceStrategy } : {}),
+    ...(options.publicBaseUrl ? { PUBLIC_BASE_URL: options.publicBaseUrl } : {}),
     DATABASE_PATH: join(dir, "oma.db"),
     AUTH_DATABASE_PATH: join(dir, "auth.db"),
     SANDBOX_WORKDIR: join(dir, "sandboxes"),
@@ -718,6 +722,275 @@ describe("Node durable tool worker end-to-end", () => {
     } finally {
       releaseStuck();
       rwDb.close();
+      await rig.close();
+    }
+  }, 30_000);
+
+  it("supports WORKSPACE_STRATEGY=checkpoint_restore on parked durable tool-worker turns without failing on missing execution fence", async () => {
+    const rig = await createRig({ workspaceStrategy: "checkpoint_restore" });
+    try {
+      const faux = fauxProvider({ tokensPerSecond: 100_000 });
+      const seenMessages: unknown[] = [];
+      faux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("write", { file_path: "/workspace/ckpt.txt", content: "durable-checkpoint-ok" }, { id: "ckpt_write_1" }),
+        ], { stopReason: "toolUse" }),
+        fauxAssistantMessage([
+          fauxToolCall("read", { file_path: "/workspace/ckpt.txt" }, { id: "ckpt_read_1" }),
+        ], { stopReason: "toolUse" }),
+        (context) => {
+          seenMessages.push(structuredClone(context.messages));
+          return fauxAssistantMessage("Checkpoint restore tool cycle succeeded.");
+        },
+      ]);
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const harnessId = `durable-ckpt-${crypto.randomUUID()}`;
+      registerHarness(harnessId, () => ({
+        async run(ctx: HarnessContext) {
+          await new PiHarness().run({
+            ...ctx,
+            pi: { models, model: faux.getModel(), thinkingLevel: "off", speed: "standard" },
+          });
+        },
+      }));
+
+      const agent = await rig.request("/v1/agents", {
+        name: "ckpt-agent",
+        model: "durable-worker-model",
+        system: "Write then read.",
+        _oma: { harness: harnessId },
+        tools: [{ type: "agent_toolset_20260401" }],
+      });
+      const env = await rig.request("/v1/environments", { name: "ckpt-env", config: { type: "cloud" } });
+      const session = await rig.request("/v1/sessions", {
+        agent: { type: "agent", id: agent.id, version: agent.version },
+        environment_id: env.id,
+      });
+
+      await rig.request(`/v1/sessions/${session.id}/events`, {
+        events: [{ type: "user.message", content: [{ type: "text", text: "Write and read." }] }],
+      });
+      await expect.poll(
+        async () => rig.settled(session.id) && (await rig.history(session.id)).some(
+          (e) => e.type === "session.status_idle" && e.stop_reason?.type === "end_turn",
+        ),
+        { timeout: 15_000 },
+      ).toBe(true);
+
+      const events = await rig.history(session.id);
+      expect(events.filter((e) => e.type === "session.error")).toEqual([]);
+      expect(JSON.stringify(seenMessages[0])).toContain("durable-checkpoint-ok");
+    } finally {
+      await rig.close();
+    }
+  }, 30_000);
+
+  it("keeps always_ask tools excluded from codemode inside NodeManagedToolWorker (no permission bypass)", async () => {
+    const rig = await createRig();
+    try {
+      const faux = fauxProvider({ tokensPerSecond: 100_000 });
+      const seenMessages: unknown[] = [];
+      faux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("codemode", {
+            code: "let bashErr = ''; try { void tools.bash; } catch (e) { bashErr = String(e); } text(JSON.stringify({ bashErr, hasRead: typeof tools.read, names: ALL_TOOLS.map(t => t.name) }))",
+          }, { id: "cm_perm_1" }),
+        ], { stopReason: "toolUse" }),
+        (context) => {
+          seenMessages.push(structuredClone(context.messages));
+          return fauxAssistantMessage("Checked codemode permissions.");
+        },
+      ]);
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const harnessId = `durable-cm-perm-${crypto.randomUUID()}`;
+      registerHarness(harnessId, () => ({
+        async run(ctx: HarnessContext) {
+          await new PiHarness().run({
+            ...ctx,
+            pi: { models, model: faux.getModel(), thinkingLevel: "off", speed: "standard" },
+          });
+        },
+      }));
+
+      const agent = await rig.request("/v1/agents", {
+        name: "cm-perm-agent",
+        model: "durable-worker-model",
+        system: "Inspect codemode tools.",
+        _oma: { harness: harnessId },
+        tools: [{
+          type: "agent_toolset_20260401",
+          configs: [
+            { name: "codemode", enabled: true, permission_policy: { type: "always_allow" } },
+            { name: "read", enabled: true, permission_policy: { type: "always_allow" } },
+            { name: "bash", enabled: true, permission_policy: { type: "always_ask" } },
+          ],
+        }],
+      });
+      const env = await rig.request("/v1/environments", { name: "cm-env", config: { type: "cloud" } });
+      const session = await rig.request("/v1/sessions", {
+        agent: { type: "agent", id: agent.id, version: agent.version },
+        environment_id: env.id,
+      });
+
+      await rig.request(`/v1/sessions/${session.id}/events`, {
+        events: [{ type: "user.message", content: [{ type: "text", text: "Check tools." }] }],
+      });
+      await expect.poll(
+        async () => rig.settled(session.id) && (await rig.history(session.id)).some(
+          (e) => e.type === "session.status_idle" && e.stop_reason?.type === "end_turn",
+        ),
+        { timeout: 20_000 },
+      ).toBe(true);
+
+      const serialized = JSON.stringify(seenMessages[0]);
+      expect(serialized).toContain("tools.bash does not exist");
+      expect(serialized).toContain('\\"hasRead\\":\\"function\\"');
+      expect(serialized).not.toContain('\\"bash\\"');
+    } finally {
+      await rig.close();
+    }
+  }, 30_000);
+
+  it("defers user.define_outcome evaluation across parked durable tool calls and parked revision turns", async () => {
+    const rig = await createRig({
+      wrapSandbox: (target) => new Proxy(target, {
+        get(obj, key) {
+          if (key === "readFile") {
+            return async (filePath: string, ...args: any[]) => {
+              if (filePath === "/workspace/draft.txt") return "draft-v1";
+              if (filePath === "/workspace/final.txt") return "final-v2";
+              return obj.readFile(filePath, ...args);
+            };
+          }
+          const value = Reflect.get(obj, key, obj);
+          return typeof value === "function" ? value.bind(obj) : value;
+        },
+      }),
+    });
+    const originalFetch = globalThis.fetch;
+    let judgeCall = 0;
+    const revisionContexts: unknown[] = [];
+    try {
+      // Intercept judge LLM calls pointed at http://judge.invalid while passing localhost rig HTTP through.
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("http://judge.invalid")) {
+          const body = typeof init?.body === "string" ? JSON.parse(init.body) as { stream?: boolean } : {};
+          const msg = {
+            id: `msg_judge_${judgeCall}`,
+            type: "message",
+            role: "assistant",
+            model: "durable-outcome-model",
+            content: [{ type: "text", text: "ok" }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: { input_tokens: 10, output_tokens: 5 },
+          };
+          if (!body.stream) {
+            return new Response(JSON.stringify(msg), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          judgeCall += 1;
+          const verdictText = JSON.stringify(
+            judgeCall === 1
+              ? { result: "needs_revision", explanation: "Read /workspace/final.txt and include final-v2" }
+              : { result: "satisfied", explanation: "Includes final-v2" },
+          );
+          const sse = [
+            { type: "message_start", message: { ...msg, id: `msg_judge_${judgeCall}`, content: [], stop_reason: null } },
+            { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+            { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: verdictText } },
+            { type: "content_block_stop", index: 0 },
+            { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
+            { type: "message_stop" },
+          ];
+          return new Response(
+            sse.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      await rig.request("/v1/oma/model_cards", {
+        provider: "ant",
+        model_id: "durable-outcome-model",
+        api_key: "test-key",
+        base_url: "http://judge.invalid/v1",
+      });
+
+      const faux = fauxProvider({ tokensPerSecond: 100_000 });
+      faux.setResponses([
+        // Turn 1 (user.define_outcome): parks on durable read
+        fauxAssistantMessage([
+          fauxToolCall("read", { file_path: "/workspace/draft.txt" }, { id: "out_read_1" }),
+        ], { stopReason: "toolUse" }),
+        // Turn 2 (resumed after out_read_1): replies with draft -> judge returns needs_revision
+        fauxAssistantMessage("Draft content: draft-v1"),
+        // Turn 2 revision: parks on durable read of final.txt
+        fauxAssistantMessage([
+          fauxToolCall("read", { file_path: "/workspace/final.txt" }, { id: "out_read_2" }),
+        ], { stopReason: "toolUse" }),
+        // Turn 3 (resumed after out_read_2): sees reconstructed revision feedback -> answers final-v2 -> satisfied!
+        (context) => {
+          revisionContexts.push(structuredClone(context.messages));
+          return fauxAssistantMessage("Final content: final-v2");
+        },
+      ]);
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const harnessId = `durable-outcome-${crypto.randomUUID()}`;
+      registerHarness(harnessId, () => ({
+        async run(ctx: HarnessContext) {
+          await new PiHarness().run({
+            ...ctx,
+            pi: { models, model: faux.getModel(), thinkingLevel: "off", speed: "standard" },
+          });
+        },
+      }));
+
+      const agent = await rig.request("/v1/agents", {
+        name: "outcome-agent",
+        model: "durable-outcome-model",
+        system: "Satisfy the outcome.",
+        _oma: { harness: harnessId },
+        tools: [{ type: "agent_toolset_20260401" }],
+      });
+      const env = await rig.request("/v1/environments", { name: "outcome-env", config: { type: "cloud" } });
+      const session = await rig.request("/v1/sessions", {
+        agent: { type: "agent", id: agent.id, version: agent.version },
+        environment_id: env.id,
+      });
+
+      await rig.request(`/v1/sessions/${session.id}/events`, {
+        events: [{
+          type: "user.define_outcome",
+          description: "Report the final file content.",
+          rubric: { type: "text", content: "Must contain final-v2." },
+          max_iterations: 3,
+        }],
+      });
+      await expect.poll(
+        async () => rig.settled(session.id) && (await rig.history(session.id)).some(
+          (e) => e.type === "session.status_idle" && e.stop_reason?.type === "end_turn",
+        ),
+        { timeout: 20_000 },
+      ).toBe(true);
+
+      const events = await rig.history(session.id);
+      const evalEnds = events.filter((e) => e.type === "span.outcome_evaluation_end");
+      expect(evalEnds.map((e) => ({ iteration: e.iteration, result: e.result }))).toEqual([
+        { iteration: 0, result: "needs_revision" },
+        { iteration: 1, result: "satisfied" },
+      ]);
+      expect(JSON.stringify(revisionContexts[0])).toContain("outcome_feedback");
+      expect(JSON.stringify(revisionContexts[0])).toContain("final-v2");
+    } finally {
+      globalThis.fetch = originalFetch;
       await rig.close();
     }
   }, 30_000);

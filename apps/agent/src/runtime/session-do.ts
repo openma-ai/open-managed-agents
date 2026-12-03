@@ -166,6 +166,7 @@ import {
   supportsManagedWorkspaceLifecycle,
   supportsSessionOutputMount,
   withSandboxExecutionGuard,
+  workspaceRootOf,
 } from "@open-managed-agents/sandbox";
 import { resolveWorkspaceModelCredentials } from "@open-managed-agents/model-cards-store";
 import type { LanguageModel } from "ai";
@@ -525,6 +526,7 @@ export class SessionDO extends DurableObject<Env> {
   private _runtimeAdapter: RuntimeAdapter | null = null;
   private readonly _primaryHarness = new HarnessLease();
   private _toolDispatchController: SessionToolDispatchController | undefined;
+  private _toolWorkerNextWakeAtMs: number | null = null;
   private _managedProjectionChain: Promise<void> = Promise.resolve();
   private readonly _wakeupScheduler: CloudflareSessionWakeupScheduler;
   private readonly _wakeups: SessionWakeupApplication;
@@ -533,10 +535,7 @@ export class SessionDO extends DurableObject<Env> {
     return createCodemodeRuntime(this.env.CODEMODE_SANDBOX, this.ctx.storage, this.state.session_id);
   }
 
-  private toolDispatcher(
-    threadId: string,
-    options?: { parkAfterEnqueue?: boolean },
-  ): ToolDispatcherPort | undefined {
+  private ensureToolDispatchController(): SessionToolDispatchController {
     if (!this._toolDispatchController) {
       const adapters: ToolDispatchAdapters = {
         processedNow: () => this.processedClock.nowIso(),
@@ -547,7 +546,17 @@ export class SessionDO extends DurableObject<Env> {
       };
       this._toolDispatchController = new SessionToolDispatchController(this as unknown as ToolDispatchHost, adapters);
     }
-    return this._toolDispatchController.dispatcher(threadId, options);
+    return this._toolDispatchController;
+  }
+
+  private rebindSandboxEgress(): Promise<void> { return this.portsSandbox?.rebindEgress() ?? Promise.resolve(); }
+  private armToolWorkerAlarm(atMs: number): Promise<void> { this._toolWorkerNextWakeAtMs = this._toolWorkerNextWakeAtMs === null ? atMs : Math.min(this._toolWorkerNextWakeAtMs, atMs); return this._multiplexAlarm({ reason: "tool_worker", atMs }); }
+
+  private toolDispatcher(
+    threadId: string,
+    options?: { parkAfterEnqueue?: boolean },
+  ): ToolDispatcherPort | undefined {
+    return this.ensureToolDispatchController().dispatcher(threadId, options);
   }
 
   private toolResultHost(): ToolResultHost {
@@ -1147,6 +1156,7 @@ export class SessionDO extends DurableObject<Env> {
     }
     await phase("recovery_renew", () => this._applyPolicyLeaseRenewals(nowMs));
     await phase("recovery_finalize", () => inFlightFinalize ?? this._finalizeStaleTurns());
+    await phase("recovery_tool_dispatch", async () => { this._toolWorkerNextWakeAtMs = (await this.ensureToolDispatchController().recoverSession()).nextWakeAtMs; });
     await this.recoverExecutionQueue();
     if (this._recoveryFailures === failures && !["recovery_sweep", "recovery_renew", "recovery_finalize"].some(key => this._maintenanceRuns.has(key))) {
       this._recoveryFailures = 0;
@@ -1212,8 +1222,9 @@ export class SessionDO extends DurableObject<Env> {
         queuedExecutions.length > 0 ||
         policy.actions.some((action) => action.type === "requeue");
       const hasBlocked = policy.blockedQueuedRows > 0;
+      const hasToolWorkerWork = (this._toolDispatchController?.hasActiveDrain() ?? false) || (this._state?.pending_tool_calls ?? []).some((p) => p.execution === "worker");
       const hasRunning =
-        executions.some((e) => e.state === "running") || activeTurns.length > 0 || this._dispatchedLanes.size > 0 ||
+        executions.some((e) => e.state === "running") || activeTurns.length > 0 || this._dispatchedLanes.size > 0 || hasToolWorkerWork ||
         ["recovery_sweep", "recovery_renew", "recovery_finalize"].some(key => this._maintenanceRuns.has(key));
       const hasSchedule = scheduleNextMs !== null;
       // Hard invariant: queued or running work always keeps a wake armed.
@@ -1221,6 +1232,10 @@ export class SessionDO extends DurableObject<Env> {
       const mustStayArmed = hasQueued || hasRunning || hasBlocked;
 
       let nextMs = policy.nextWakeAtMs;
+      if (this._toolWorkerNextWakeAtMs !== null && hasToolWorkerWork) {
+        const toolWake = Math.max(this._toolWorkerNextWakeAtMs, nowMs);
+        nextMs = nextMs === null ? toolWake : Math.min(nextMs, toolWake);
+      } else if (!hasToolWorkerWork) { this._toolWorkerNextWakeAtMs = null; }
       if (hasBlocked) {
         const safetyAtMs = nowMs + BLOCKED_QUEUE_SAFETY_WAKE_MS;
         nextMs = nextMs === null ? safetyAtMs : Math.min(nextMs, safetyAtMs);
@@ -2898,7 +2913,7 @@ export class SessionDO extends DurableObject<Env> {
             .session_thread_id ?? "sthr_primary";
         const interrupt = body as UserInterruptEvent & { id?: string; processed_at?: string };
         try {
-          await this._toolDispatchController?.cancelSession(targetThread);
+          await this.ensureToolDispatchController().cancelSession(targetThread);
         } catch (err) {
           console.warn("[interrupt] cancelling durable tool requests failed:", err);
         }
@@ -4784,7 +4799,7 @@ export class SessionDO extends DurableObject<Env> {
           this.resolveAuxModel(agent),
           this.resolveModelCardCredentials(this.agentModelHandle(agent)),
         ]);
-        const allTools = await buildTools(agent, createDispatcherForbiddenSandbox(), {
+        const allTools = await buildTools(agent, createDispatcherForbiddenSandbox(await workspaceRootOf(sandbox)), {
           ...delegationCredentials(confirmationCreds), TAVILY_API_KEY: this.env.TAVILY_API_KEY, toMarkdown: cfWorkersAiToMarkdown(this.env.AI),
           environmentConfig, mcpBinding: this.env.MAIN_MCP, tenantId: this.state.tenant_id, sessionId: this.state.session_id,
           codeMode: this.codemodeRuntime(), browser: this.getBrowserHarness() ?? undefined,
@@ -4948,7 +4963,7 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   private laneSettleOnlyReason(history: HistoryStore, threadId: string): SettleOnlyReason | null {
-    const pending = this.state.pending_tool_calls ?? [];
+    const pending = (this.state.pending_tool_calls ?? []).filter((p) => p.execution !== "worker");
     if (pending.length > 0) return "requires_action";
     try {
       return settleOnlyReason(
@@ -5425,7 +5440,7 @@ export class SessionDO extends DurableObject<Env> {
     const subModel = toAiSdkLanguageModel(subPiRuntime);
     const subDispatcherSandbox = (subAgent.harness || "default") === "acp-sandbox" || this.portsSandbox === null
       ? childSandbox
-      : createDispatcherForbiddenSandbox();
+      : createDispatcherForbiddenSandbox(await workspaceRootOf(childSandbox));
     const subTools = await buildTools(subAgent, subDispatcherSandbox, {
       ...delegationCredentials(subCreds),
       TAVILY_API_KEY: this.env.TAVILY_API_KEY,
@@ -5730,7 +5745,7 @@ export class SessionDO extends DurableObject<Env> {
     const auxResolved = await this.resolveAuxModel(agent);
     const dispatcherSandbox = resolvedHarnessName === "acp-sandbox" || this.portsSandbox === null
       ? sandbox
-      : createDispatcherForbiddenSandbox();
+      : createDispatcherForbiddenSandbox(await workspaceRootOf(sandbox));
     const allTools = await buildTools(agent, dispatcherSandbox, {
       ...delegationCredentials(creds),
       TAVILY_API_KEY: this.env.TAVILY_API_KEY,
@@ -6090,39 +6105,32 @@ export class SessionDO extends DurableObject<Env> {
       };
       await runHarness();
       internalWorkerTurn = (ctx.runtime.pendingDispatches?.length ?? 0) > 0;
-
-      // A parked call can already be closed by the time the run returns
-      // (steer/interrupt closed it with a tool_result, or the client answered
-      // during the batch). Announcing it as requires_action would park the
-      // session on a call whose late answer is no-effect, leaving queued
-      // user.messages unprocessed forever (#398 two_clients FOREVER_NULL).
-      if (ctx.runtime.pendingConfirmations?.length) {
-        const answered = new Set<string>();
-        for (const e of history.getEvents()) {
-          if (e.type === "agent.tool_result" || e.type === "user.tool_result") {
-            const id = (e as unknown as { tool_use_id?: string }).tool_use_id;
-            if (id) answered.add(id);
+      const syncPendingCalls = () => {
+        if (ctx.runtime.pendingConfirmations?.length) {
+          const answered = new Set<string>();
+          for (const e of history.getEvents()) {
+            if (e.type === "agent.tool_result" || e.type === "user.tool_result") {
+              const id = (e as unknown as { tool_use_id?: string }).tool_use_id;
+              if (id) answered.add(id);
+            }
           }
+          ctx.runtime.pendingConfirmations = ctx.runtime.pendingConfirmations.filter((id) => !answered.has(id));
         }
-        ctx.runtime.pendingConfirmations = ctx.runtime.pendingConfirmations.filter((id) => !answered.has(id));
-      }
-
-      if (ctx.runtime.pendingConfirmations?.length) {
-        const recentEvents = history.getEvents();
-        const pendingCalls: PendingToolCall[] = [];
-        const pendingDispatches = new Set(ctx.runtime.pendingDispatches || []);
-        for (const eventId of ctx.runtime.pendingConfirmations) {
-          const event = recentEvents.find((candidate) =>
-            (candidate as { id?: string }).id === eventId);
-          const pending = event && pendingCallFromEvent(event, pendingDispatches);
-          if (pending) pendingCalls.push(pending);
+        if (ctx.runtime.pendingConfirmations?.length) {
+          const recentEvents = history.getEvents();
+          const pendingCalls: PendingToolCall[] = [];
+          const pendingDispatches = new Set(ctx.runtime.pendingDispatches || []);
+          for (const eventId of ctx.runtime.pendingConfirmations) {
+            const event = recentEvents.find((candidate) => (candidate as { id?: string }).id === eventId);
+            const pending = event && pendingCallFromEvent(event, pendingDispatches);
+            if (pending) pendingCalls.push(pending);
+          }
+          if (pendingCalls.length) this.setState({ ...this.state, pending_tool_calls: pendingCalls });
+        } else if ((this.state.pending_tool_calls?.length ?? 0) > 0) {
+          this.setState({ ...this.state, pending_tool_calls: [] });
         }
-        if (pendingCalls.length) {
-          this.setState({ ...this.state, pending_tool_calls: pendingCalls });
-        }
-      } else if ((this.state.pending_tool_calls?.length ?? 0) > 0) {
-        this.setState({ ...this.state, pending_tool_calls: [] });
-      }
+      };
+      syncPendingCalls();
 
       // Outcome self-evaluation loop. Phase 4 / AMA-aligned: delegated
       // to the standalone supervisor module which builds a Verifier
@@ -6139,7 +6147,7 @@ export class SessionDO extends DurableObject<Env> {
         const outcomeModelId =
           typeof agent.model === "string" ? agent.model : agent.model?.id;
         const judgeModel = ctx.model;
-        await runOutcomeSupervisor({
+        const outcomeReport = await runOutcomeSupervisor({
           outcome,
           initialIteration: this.state.outcome_iteration ?? 0,
           tenantId: this.state.tenant_id,
@@ -6207,8 +6215,15 @@ export class SessionDO extends DurableObject<Env> {
               : undefined;
             return { text, usage };
           },
-          runHarnessTurn: runHarness,
+          runHarnessTurn: async (msg) => {
+            await runHarness(msg);
+            if ((ctx.runtime.pendingDispatches?.length ?? 0) > 0) return "parked";
+          },
         });
+        if (outcomeReport.parked) {
+          internalWorkerTurn = true;
+          syncPendingCalls();
+        }
       }
 
       abortController.signal.throwIfAborted();
@@ -6457,7 +6472,7 @@ export class SessionDO extends DurableObject<Env> {
       ctrl.abort();
     }
     this._threadAbortControllers.clear();
-    void this._toolDispatchController?.cancelSession().catch(() => undefined);
+    void this.ensureToolDispatchController().cancelSession().catch(() => undefined);
     // Usage metering: emit session_alive_seconds covering wall-clock
     // (created_at_ms → now) on terminate. Idempotent via
     // session_alive_billed; fire-and-forget so the terminate path can
@@ -7680,7 +7695,7 @@ export class SessionDO extends DurableObject<Env> {
       listOrphanTurns: () => this.runtimeAdapter.listOrphanTurns(this.state.session_id),
       endTurn: (turnId) => this.runtimeAdapter.endTurn(this.state.session_id, turnId, "idle"),
       isTurnActive: (turnId) => this._activeTurnIds.has(turnId),
-      hasLiveWork: () => this._activeTurnIds.size > 0 || this._executionActiveLanes.size > 0 || this._draining.size > 0,
+      hasLiveWork: () => this._activeTurnIds.size > 0 || this._executionActiveLanes.size > 0 || this._draining.size > 0 || (this._toolDispatchController?.hasActiveDrain() ?? false),
       latestSessionStatus: () => this._latestSessionStatusEvent(),
       clearMarkerlessTurn: (now) => this._clearMarkerlessTurn(now),
       executions: async () => ({ store: await this.getExecutionStore(), workspaceId: this.state.tenant_id, sessionId: this.state.session_id }),

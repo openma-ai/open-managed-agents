@@ -476,6 +476,9 @@ export async function createNodeFoundation(
         workerId: `${config.execution.ownerId}:legacy-tool-worker`,
         getTools: () => mergedTools as Record<string, unknown>,
       });
+      disposables.add(`legacy_tool_dispatch:${input.sessionId}`, () => {
+        legacyToolDispatch.stop();
+      });
       const runtime = new NodeHarnessRuntime({
         sessionId: input.sessionId,
         log: input.eventLog,

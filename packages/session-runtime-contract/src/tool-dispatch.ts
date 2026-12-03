@@ -271,6 +271,8 @@ export interface PollToolRequests {
   workspaceId?: string;
   sessionId?: string;
   toolNames?: readonly string[];
+  /** Skip the internal `reclaimExpired` pass when the caller just reclaimed expired leases. */
+  skipReclaim?: boolean;
 }
 
 export interface ReclaimExpiredToolRequests {
@@ -499,7 +501,9 @@ function epoch(value: string): number {
 }
 
 function compareAdmissionOrder(left: ToolRequest, right: ToolRequest): number {
-  return epoch(left.createdAt) - epoch(right.createdAt) || left.id.localeCompare(right.id);
+  const created = epoch(left.createdAt) - epoch(right.createdAt);
+  if (created !== 0) return created;
+  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 }
 
 function sameFence(request: ToolRequest, fence: ToolRequestFence): boolean {
@@ -616,12 +620,14 @@ export class InMemoryToolRequestStore implements ToolRequestStorePort {
     if (input.maxSessionConcurrency !== undefined && (!Number.isSafeInteger(input.maxSessionConcurrency) || input.maxSessionConcurrency <= 0)) {
       throw new RangeError("maxSessionConcurrency must be a positive integer");
     }
-    await this.reclaimExpired({
-      now: input.now,
-      maxAttempts: input.maxAttempts,
-      workspaceId: input.workspaceId,
-      sessionId: input.sessionId,
-    });
+    if (input.skipReclaim !== true) {
+      await this.reclaimExpired({
+        now: input.now,
+        maxAttempts: input.maxAttempts,
+        workspaceId: input.workspaceId,
+        sessionId: input.sessionId,
+      });
+    }
     const names = input.toolNames === undefined ? null : new Set(input.toolNames);
     const allOrdered = [...this.requests.values()].sort(compareAdmissionOrder);
     const active = allOrdered.filter((request) => request.state === "claimed");
@@ -750,21 +756,21 @@ export class InMemoryToolRequestStore implements ToolRequestStorePort {
     sessionId?: string;
     limit?: number;
   } = {}): Promise<ToolRequest[]> {
-    const bySession = new Map<string, ToolRequest[]>();
+    const byThread = new Map<string, ToolRequest[]>();
     for (const request of [...this.requests.values()].sort(compareAdmissionOrder)) {
       if (request.state === "cancelled") continue;
       if (input.workspaceId !== undefined && request.workspaceId !== input.workspaceId) continue;
       if (input.sessionId !== undefined && request.sessionId !== input.sessionId) continue;
-      const scope = `${request.workspaceId}/${request.sessionId}`;
-      let list = bySession.get(scope);
+      const scope = `${request.workspaceId}/${request.sessionId}/${request.sessionThreadId ?? "sthr_primary"}`;
+      let list = byThread.get(scope);
       if (!list) {
         list = [];
-        bySession.set(scope, list);
+        byThread.set(scope, list);
       }
       list.push(request);
     }
     const ready: ToolRequest[] = [];
-    for (const requests of bySession.values()) {
+    for (const requests of byThread.values()) {
       for (const request of requests) {
         if (request.state === "queued" || request.state === "claimed") break;
         if (request.state === "completed" && request.result !== null && !request.result.publishedAt) {
@@ -1226,6 +1232,7 @@ export class ToolRequestWorker {
         limit: available,
         maxSessionConcurrency: this.options.maxSessionConcurrency,
         maxAttempts: this.options.maxAttempts,
+        skipReclaim: true,
         ...scope,
       });
       if (claimed.type === "claimed") {
@@ -1333,32 +1340,53 @@ export class ToolRequestWorker {
     });
 
     const heartbeatInterval = Math.max(1, Math.floor(this.options.leaseTtlMs / 3));
-    const heartbeat = setInterval(() => {
-      void this.options.store.renew({
-        fence,
-        renewedAt: this.now(),
-        leaseTtlMs: this.options.leaseTtlMs,
-      }).then((renewed) => {
-        if (renewed.type === "lost") {
+    let heartbeatStopped = false;
+    let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+    let renewing: Promise<void> | null = null;
+    const stopHeartbeat = (): void => {
+      heartbeatStopped = true;
+      if (heartbeatTimer !== null) {
+        clearTimeout(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+    const scheduleHeartbeat = (): void => {
+      if (heartbeatStopped || lost || executionController.signal.aborted || shutdownSignal.aborted) return;
+      heartbeatTimer = setTimeout(() => {
+        heartbeatTimer = null;
+        if (heartbeatStopped || lost || executionController.signal.aborted || shutdownSignal.aborted) return;
+        const currentFence = fence;
+        const task = this.options.store.renew({
+          fence: currentFence,
+          renewedAt: this.now(),
+          leaseTtlMs: this.options.leaseTtlMs,
+        }).then((renewed) => {
+          if (renewed.type === "lost") {
+            lost = true;
+            this.metricsState.staleResultRejections += 1;
+            this.emitMetric({
+              type: "stale_result_rejected",
+              requestId: lease.request.id,
+              sessionId: lease.request.sessionId,
+              toolName: lease.request.toolName,
+              concurrency: lease.request.concurrency,
+            });
+            stop();
+          } else {
+            fence = renewed.fence;
+            activeEntry.fence = renewed.fence;
+          }
+        }).catch(() => {
           lost = true;
-          this.metricsState.staleResultRejections += 1;
-          this.emitMetric({
-            type: "stale_result_rejected",
-            requestId: lease.request.id,
-            sessionId: lease.request.sessionId,
-            toolName: lease.request.toolName,
-            concurrency: lease.request.concurrency,
-          });
           stop();
-        } else {
-          fence = renewed.fence;
-          activeEntry.fence = renewed.fence;
-        }
-      }).catch(() => {
-        lost = true;
-        stop();
-      });
-    }, heartbeatInterval);
+        }).finally(() => {
+          if (renewing === task) renewing = null;
+          scheduleHeartbeat();
+        });
+        renewing = task;
+      }, heartbeatInterval);
+    };
+    scheduleHeartbeat();
 
     let resourceLock: FencedResourceLock | null = null;
     try {
@@ -1402,6 +1430,10 @@ export class ToolRequestWorker {
           content: error instanceof Error ? error.message : String(error),
         };
       }
+      // Stop scheduling further renewals and await any in-flight renewal so
+      // `complete()` always presents the latest post-renewal fence.
+      stopHeartbeat();
+      if (renewing !== null) await renewing;
       if (shutdownSignal.aborted || executionController.signal.aborted || lost) return;
       if (result.outcome === "dispatched_unknown") {
         this.metricsState.unknownOutcomes += 1;
@@ -1443,7 +1475,7 @@ export class ToolRequestWorker {
       });
     } finally {
       resourceLock?.release();
-      clearInterval(heartbeat);
+      stopHeartbeat();
       shutdownSignal.removeEventListener("abort", stop);
       this.activeExecutions.delete(lease.fence.attemptId);
     }

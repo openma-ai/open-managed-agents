@@ -1,4 +1,5 @@
 import {
+  CODEMODE_TOOL_NAME,
   buildTools,
   delegationCredentials,
   disposeTools,
@@ -11,6 +12,8 @@ import {
   type ResolvedModelCardCredentials,
   type SandboxExecutor,
 } from "@open-managed-agents/agent-harness";
+import type { LanguageModel } from "ai";
+import type { SharedV3ProviderOptions } from "@ai-sdk/provider";
 import type { RuntimeAgentConfig as AgentConfig } from "@open-managed-agents/api-types";
 import type { BrowserHarness } from "@open-managed-agents/browser-harness";
 import {
@@ -19,10 +22,12 @@ import {
   ToolRequestWorker,
   type ToolDispatcherPort,
   type ToolRequest,
+  type ToolRequestFence,
   type ToolRequestResult,
   type ToolWorkerMetricEvent,
 } from "@open-managed-agents/session-runtime-contract";
 import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
+import { toolRequestSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import {
   generateEventId,
   type ContentBlock,
@@ -79,6 +84,13 @@ export interface ToolDispatchHost {
     laneId: string,
   ): SandboxExecutor;
   resolveModelCardCredentials(handle: string): Promise<ResolvedModelCardCredentials>;
+  resolveAuxModel?(agent: AgentConfig): Promise<{
+    model: LanguageModel;
+    modelInfo: { model_id: string };
+    providerOptions?: SharedV3ProviderOptions;
+  } | null>;
+  rebindSandboxEgress?(): Promise<void>;
+  armToolWorkerAlarm?(atMs: number): Promise<void>;
   agentModelHandle(agent: AgentConfig): string;
   getBrowserHarness(): BrowserHarness | null;
   persistAndBroadcastEvent(event: SessionEvent, laneId?: string): void;
@@ -157,7 +169,14 @@ export class SessionToolDispatchController {
   private readonly nonParkingThreads = new Set<string>();
   private readonly activeWorkers = new Map<string, ToolRequestWorker>();
   private readonly sessionAborts = new Map<string, AbortController>();
-  private readonly activeDrainFences = new Map<string, { fence: SandboxExecutionFence; count: number }>();
+  private readonly activeDrainFences = new Map<
+    string,
+    {
+      holderRequestId: string;
+      holderFence: SandboxExecutionFence;
+      entries: Map<string, SandboxExecutionFence>;
+    }
+  >();
 
   constructor(
     private readonly host: ToolDispatchHost,
@@ -168,7 +187,47 @@ export class SessionToolDispatchController {
   activeSandboxFence(): SandboxExecutionFence | undefined {
     const sessionId = this.host.state.session_id;
     if (!sessionId) return undefined;
-    return this.activeDrainFences.get(sessionId)?.fence;
+    return this.activeDrainFences.get(sessionId)?.holderFence;
+  }
+
+  /** Whether a durable tool worker drain or sandbox execution is active in memory. */
+  hasActiveDrain(): boolean {
+    return this.runs.size > 0 || this.activeDrainFences.size > 0;
+  }
+
+  /** Cold-start / alarm recovery: inspect tenant D1 for any queued, claimed,
+   * or completed-unpublished tool requests for this Session, wake the worker
+   * drain, and return the earliest alarm timestamp needed as a lease/eviction safety net. */
+  async recoverSession(): Promise<{ hasOpenRequests: boolean; nextWakeAtMs: number | null }> {
+    const state = this.host.state;
+    if (!state.tenant_id || !state.session_id || !this.hasTenantDatabase()) {
+      return { hasOpenRequests: false, nextWakeAtMs: null };
+    }
+    const db = await buildCfTenantDbProvider(this.host.env).resolve(state.tenant_id);
+    const sql = new CfD1SqlClient(db);
+    const open = await sql
+      .prepare(
+        `SELECT state, lease_expires_at_ms
+           FROM managed_tool_requests
+          WHERE workspace_id = ? AND session_id = ?
+            AND (state IN ('queued', 'claimed') OR (state = 'completed' AND published_at_ms IS NULL))`,
+      )
+      .bind(state.tenant_id, state.session_id)
+      .all<{ state: string; lease_expires_at_ms: number | string | null }>();
+    const rows = open.results ?? [];
+    if (rows.length === 0) {
+      return { hasOpenRequests: false, nextWakeAtMs: null };
+    }
+    const now = Date.now();
+    let nextWakeAtMs: number | null = null;
+    for (const row of rows) {
+      const candidate = row.state === "claimed" && row.lease_expires_at_ms !== null
+        ? Math.max(now + 250, Number(row.lease_expires_at_ms) + 250)
+        : now + 5_000;
+      nextWakeAtMs = nextWakeAtMs === null ? candidate : Math.min(nextWakeAtMs, candidate);
+    }
+    this.wake(state.session_id);
+    return { hasOpenRequests: true, nextWakeAtMs };
   }
 
   dispatcher(
@@ -228,6 +287,7 @@ export class SessionToolDispatchController {
       workspaceId: state.tenant_id,
       sessionId: state.session_id,
     });
+    if (!this.hasTenantDatabase()) return;
     const store = await this.createStore(state.tenant_id);
     await store.cancelSession({
       workspaceId: state.tenant_id,
@@ -236,12 +296,21 @@ export class SessionToolDispatchController {
     });
   }
 
+  private hasTenantDatabase(): boolean {
+    const bag = this.host.env as unknown as Record<string, unknown>;
+    if (bag.MAIN_DB) return true;
+    return Object.keys(bag).some((key) => /^AUTH_DB_\d+$/u.test(key) && Boolean(bag[key]));
+  }
+
   private async createStore(tenantId: string): Promise<SqlToolRequestStore> {
     const db = await buildCfTenantDbProvider(this.host.env).resolve(tenantId);
     return new SqlToolRequestStore(new CfD1SqlClient(db), { dialect: "sqlite" });
   }
 
   private wake(sessionId: string): void {
+    // Arm a durable DO alarm safety net so eviction/hibernation before drain
+    // completes still reclaims and finishes open D1 tool requests.
+    void this.host.armToolWorkerAlarm?.(Date.now() + Math.min(15_000, CF_TOOL_WORKER_LEASE_TTL_MS)).catch(() => undefined);
     const existing = this.runs.get(sessionId);
     if (existing) {
       this.wakePending.add(sessionId);
@@ -298,7 +367,7 @@ export class SessionToolDispatchController {
       maxAttempts: DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
       resourceLockTimeoutMs: CF_TOOL_WORKER_RESOURCE_LOCK_TIMEOUT_MS,
       pollIntervalMs: 1,
-      execute: (request, signal) => this.execute(request, signal),
+      execute: (request, signal, fence) => this.execute(request, signal, fence),
       onCompleted: (request) => this.publish(request),
       onMetric: (event: ToolWorkerMetricEvent) => {
         if (
@@ -368,23 +437,34 @@ export class SessionToolDispatchController {
   private async execute(
     request: ToolRequest,
     signal: AbortSignal,
+    fence: ToolRequestFence,
   ): Promise<Pick<ToolRequestResult, "status" | "content" | "isError" | "outcome">> {
     const state = this.host.state;
     const threadId = request.sessionThreadId ?? "sthr_primary";
     const parkedWorkerExecution = !this.nonParkingThreads.has(threadId);
     if (parkedWorkerExecution) {
+      const ref = toolRequestSandboxTokenRef({
+        workspaceId: fence.workspaceId,
+        sessionId: fence.sessionId,
+        requestId: fence.requestId,
+        attemptId: fence.attemptId,
+        ownerId: fence.ownerId,
+        generation: fence.generation,
+      });
+      const requestFence: SandboxExecutionFence = {
+        executionId: ref.executionId,
+        attemptId: ref.attemptId,
+        ownerId: ref.ownerId,
+        generation: ref.generation,
+      };
       const existing = this.activeDrainFences.get(request.sessionId);
       if (existing) {
-        existing.count += 1;
+        existing.entries.set(request.id, requestFence);
       } else {
         this.activeDrainFences.set(request.sessionId, {
-          fence: {
-            executionId: `tool-worker:${request.sessionId}`,
-            attemptId: crypto.randomUUID(),
-            ownerId: `session-worker:${request.sessionId}`,
-            generation: 1,
-          },
-          count: 1,
+          holderRequestId: request.id,
+          holderFence: requestFence,
+          entries: new Map([[request.id, requestFence]]),
         });
       }
     }
@@ -397,20 +477,31 @@ export class SessionToolDispatchController {
         undefined,
         threadId,
       );
-      const credentials = await this.host.resolveModelCardCredentials(this.host.agentModelHandle(agent));
-      const environmentConfig = state.environment_id
-        ? (await this.host.getEnvConfig(state.environment_id))?.config
-        : undefined;
-      const tools = await buildTools(agent, sandbox, {
+      const target = resolveProxiedToolCall(request.toolName, request.args);
+      const attachMcp = target.toolName === CODEMODE_TOOL_NAME
+        || target.toolName === "mcp_invoke"
+        || target.toolName.startsWith("mcp__");
+      const effectiveAgent = attachMcp ? agent : { ...agent, mcp_servers: [] };
+      const [credentials, auxResolved, environmentConfig] = await Promise.all([
+        this.host.resolveModelCardCredentials(this.host.agentModelHandle(agent)),
+        this.host.resolveAuxModel ? this.host.resolveAuxModel(agent) : Promise.resolve(null),
+        state.environment_id
+          ? this.host.getEnvConfig(state.environment_id).then((cfg) => cfg?.config)
+          : Promise.resolve(undefined),
+      ]);
+      const tools = await buildTools(effectiveAgent, sandbox, {
         ...delegationCredentials(credentials),
         TAVILY_API_KEY: this.host.env.TAVILY_API_KEY,
         toMarkdown: cfWorkersAiToMarkdown(this.host.env.AI),
         environmentConfig,
-        mcpBinding: this.host.env.MAIN_MCP,
+        ...(attachMcp ? { mcpBinding: this.host.env.MAIN_MCP } : {}),
         tenantId: state.tenant_id,
         sessionId: state.session_id,
         codeMode: this.codemode(),
         browser: this.host.getBrowserHarness() ?? undefined,
+        auxModel: auxResolved?.model,
+        auxModelInfo: auxResolved?.modelInfo,
+        auxProviderOptions: auxResolved?.providerOptions,
         broadcastEvent: (event) => this.host.persistAndBroadcastEvent(event, threadId),
         scheduleWakeup: (args) => this.host.scheduleWakeup(args),
         cancelWakeup: (id) => this.host.cancelWakeup(id),
@@ -419,7 +510,6 @@ export class SessionToolDispatchController {
           this.adapters.delegateToAgentForTool(agentId, message, threadId, sandbox, signal),
       }, { enforcePermissions: false });
       try {
-        const target = resolveProxiedToolCall(request.toolName, request.args);
         const tool = tools[target.toolName];
         if (!tool?.execute) throw new Error(`Tool ${target.toolName} is not executable`);
         const value = await tool.execute(target.args, {
@@ -445,9 +535,16 @@ export class SessionToolDispatchController {
       if (parkedWorkerExecution) {
         const active = this.activeDrainFences.get(request.sessionId);
         if (active) {
-          active.count -= 1;
-          if (active.count <= 0) {
+          active.entries.delete(request.id);
+          if (active.entries.size === 0) {
             this.activeDrainFences.delete(request.sessionId);
+          } else if (active.holderRequestId === request.id) {
+            const next = active.entries.entries().next().value;
+            if (next !== undefined) {
+              active.holderRequestId = next[0];
+              active.holderFence = next[1];
+              await this.host.rebindSandboxEgress?.().catch(() => undefined);
+            }
           }
         }
       }

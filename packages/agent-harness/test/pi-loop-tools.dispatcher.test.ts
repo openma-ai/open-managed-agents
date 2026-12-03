@@ -7,6 +7,7 @@ import { buildTools } from "../src/tools";
 import {
   createDispatcherForbiddenSandbox,
   filePathResourceKey,
+  resolveToolCapability,
   withToolExecutionCapability,
 } from "../src/tool-capabilities";
 import { eventsToMessages } from "../src/history/events-to-messages";
@@ -261,6 +262,47 @@ describe("Pi tool dispatcher boundary", () => {
       toolCallId: "call-1",
       toolName: "read",
       output: { type: "error-json" },
+    });
+  });
+
+  it("normalizes relative file/dir resource keys against custom WORKDIR and fails closed when cold/pending", async () => {
+    const appTools = await buildTools(
+      { id: "agent-app", model: "test", tools: [{ type: "agent_toolset_20260401" }] },
+      createDispatcherForbiddenSandbox("/app"),
+    );
+    expect(resolveToolCapability(appTools.write, { file_path: "index.ts", content: "x" })).toEqual({
+      concurrency: "resource_serial",
+      sideEffects: true,
+      resourceKey: "file:/app/index.ts",
+    });
+    expect(resolveToolCapability(appTools.read, { file_path: "/app/index.ts" })).toEqual({
+      concurrency: "parallel_safe",
+      sideEffects: false,
+      resourceKey: "file:/app/index.ts",
+    });
+    expect(resolveToolCapability(appTools.glob, { pattern: "**/*.ts", path: "." })).toEqual({
+      concurrency: "parallel_safe",
+      sideEffects: false,
+      resourceKey: "dir:/app",
+    });
+
+    const coldTools = await buildTools(
+      { id: "agent-cold", model: "test", tools: [{ type: "agent_toolset_20260401" }] },
+      createDispatcherForbiddenSandbox(null),
+    );
+    expect(resolveToolCapability(coldTools.write, { file_path: "index.ts", content: "x" })).toEqual({
+      concurrency: "exclusive",
+      sideEffects: true,
+    });
+    expect(resolveToolCapability(coldTools.write, { file_path: "/app/index.ts", content: "x" })).toEqual({
+      concurrency: "resource_serial",
+      sideEffects: true,
+      resourceKey: "file:/app/index.ts",
+    });
+    expect(resolveToolCapability(coldTools.read, { file_path: "index.ts" })).toEqual({
+      concurrency: "parallel_safe",
+      sideEffects: false,
+      resourceKey: "dir:/",
     });
   });
 });
