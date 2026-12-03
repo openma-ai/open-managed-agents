@@ -286,4 +286,97 @@ describe("default harness auto permission", () => {
     expect(prompt).not.toContain("private reasoning must not be copied");
     expect(prompt).not.toContain("permission_judge");
   });
+
+  it("gates durable toolDispatcher calls on auto permission decisions", async () => {
+    const runWithDispatcher = async (decision: "allow" | "deny" | "ask") => {
+      const faux = fauxProvider({ tokensPerSecond: 100_000 });
+      faux.setResponses([
+        fauxAssistantMessage([fauxToolCall("bash", { command: "echo dispatched" }, { id: `call-${decision}` })]),
+        fauxAssistantMessage("done"),
+      ]);
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const events: SessionEvent[] = [{ type: "user.message", content: [{ type: "text", text: "run it" }] }];
+      const dispatch = vi.fn(async () => ({ status: "succeeded" as const, content: "worker-ok", isError: false }));
+      const rt = {
+        ...runtime(events),
+        pendingDispatches: [] as string[],
+        toolDispatcher: { dispatch },
+      } as unknown as HarnessRuntime;
+      const sb = sandbox();
+      const judge = vi.fn(async () => ({ decision, reason: `${decision} reason` }));
+      const tools = await buildTools(agent(), sb as never, {
+        permissionJudge: async () => judge(),
+      });
+      const ctx = {
+        agent: { id: "agent-auto-permission", model: faux.getModel().id },
+        userMessage: events[0],
+        session_id: `session-auto-dispatch-${decision}`,
+        tools,
+        model: {} as HarnessContext["model"],
+        pi: { models, model: faux.getModel(), thinkingLevel: "off", speed: "standard" },
+        systemPrompt: "Use tools when asked.",
+        env: {},
+        runtime: rt,
+      } as unknown as HarnessContext;
+      await new PiHarness().run(ctx);
+      return { dispatch, events, judge, rt, sb };
+    };
+
+    const denied = await runWithDispatcher("deny");
+    expect(denied.judge).toHaveBeenCalledTimes(1);
+    expect(denied.dispatch).not.toHaveBeenCalled();
+    expect(denied.events).toContainEqual(expect.objectContaining({
+      type: "agent.tool_result",
+      tool_use_id: "call-deny",
+      is_error: true,
+      content: [{ type: "text", text: "Error: Tool execution denied by auto permission policy: deny reason" }],
+    }));
+
+    const asked = await runWithDispatcher("ask");
+    expect(asked.judge).toHaveBeenCalledTimes(1);
+    expect(asked.dispatch).not.toHaveBeenCalled();
+    expect(asked.rt.pendingConfirmations).toEqual(["call-ask"]);
+    expect(asked.rt.pendingDispatches).toEqual([]);
+
+    const allowed = await runWithDispatcher("allow");
+    expect(allowed.judge).toHaveBeenCalledTimes(1);
+    expect(allowed.dispatch).toHaveBeenCalledTimes(1);
+    expect(allowed.sb.exec).not.toHaveBeenCalled();
+  });
+
+  it("excludes auto-gated tools from codemode host tools while allowing codemode itself to be auto-gated", async () => {
+    const sb = sandbox();
+    const seenHostTools: string[] = [];
+    const tools = await buildTools({
+      id: "agent-codemode-auto",
+      model: "test-model",
+      system: "Use tools when asked.",
+      tools: [{
+        type: "agent_toolset_20260401",
+        default_config: { enabled: false },
+        configs: [
+          { name: "read", enabled: true, permission_policy: { type: "always_allow" } },
+          { name: "bash", enabled: true, permission_policy: { type: "auto" } },
+          { name: "codemode", enabled: true, permission_policy: { type: "auto" } },
+        ],
+      }],
+    } as never, sb as never, {
+      codeMode: {
+        createSandbox: (declared) => {
+          seenHostTools.push(...declared.map((entry) => entry.name));
+          return {
+            execute: async () => ({ ok: true, value: "ok", output: [] }),
+            close: async () => undefined,
+          };
+        },
+      },
+      permissionJudge: async () => ({ decision: "allow" as const }),
+    });
+
+    expect((tools.codemode as { metadata?: { openmaPermission?: { policy?: string } } }).metadata?.openmaPermission?.policy).toBe("auto");
+    await tools.codemode.execute({ code: "return 'ok';" }, { toolCallId: "call-cm", messages: [] });
+    expect(seenHostTools).toContain("read");
+    expect(seenHostTools).not.toContain("bash");
+  });
 });
