@@ -1,5 +1,6 @@
 import {
   createDispatcherForbiddenSandbox,
+  getHarnessCatalog,
   resolveProxiedToolCall,
 } from "@open-managed-agents/agent-harness";
 import type {
@@ -132,6 +133,49 @@ export function toDispatcherForbiddenSandbox(sandbox: SandboxExecutor): SandboxE
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+}
+
+export function hasDispatchedUnknownWarning(
+  events: ReadonlyArray<{ type: string; source?: string; details?: unknown }>,
+  toolUseId: string,
+): boolean {
+  return events.some(
+    (candidate) => candidate.type === "session.warning"
+      && candidate.source === "tool_outcome_unknown"
+      && (candidate.details as Record<string, unknown> | undefined)?.tool_use_id === toolUseId,
+  );
+}
+
+export function buildDispatchedUnknownWarningEvent(toolUseId: string): {
+  type: "session.warning";
+  source: "tool_outcome_unknown";
+  message: string;
+  details: { outcome: "dispatched_unknown"; tool_use_id: string };
+} {
+  return {
+    type: "session.warning",
+    source: "tool_outcome_unknown",
+    message: "The tool outcome is unknown. Observe its error; another attempt at the same effect requires explicit authorization.",
+    details: { outcome: "dispatched_unknown", tool_use_id: toolUseId },
+  };
+}
+
+export function isSandboxPlacedHarness(harnessName?: string): boolean {
+  const id = harnessName || "default";
+  if (id === "acp-sandbox") return true;
+  return getHarnessCatalog().data.some(
+    (descriptor) => descriptor.id === id && descriptor.execution.placement === "sandbox",
+  );
+}
+
+export function isRequiresActionIdleWireEvent(event: {
+  type?: string;
+  stop_reason?: unknown;
+  stopReason?: unknown;
+}): boolean {
+  if (event.type !== "session.status_idle") return false;
+  const stop = (event.stop_reason ?? event.stopReason) as { type?: unknown } | undefined;
+  return stop?.type === "requires_action";
 }
 
 export interface NodeManagedToolWorkerDependencies {

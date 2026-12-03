@@ -5423,7 +5423,7 @@ export class SessionDO extends DurableObject<Env> {
       speed: typeof subAgent.model === "string" ? undefined : subAgent.model.speed,
     });
     const subModel = toAiSdkLanguageModel(subPiRuntime);
-    const subDispatcherSandbox = (subAgent.harness || "default") === "acp-sandbox"
+    const subDispatcherSandbox = (subAgent.harness || "default") === "acp-sandbox" || this.portsSandbox === null
       ? childSandbox
       : createDispatcherForbiddenSandbox();
     const subTools = await buildTools(subAgent, subDispatcherSandbox, {
@@ -5728,7 +5728,7 @@ export class SessionDO extends DurableObject<Env> {
     // Build tools from agent config. Non-ACP model turns receive a fail-closed
     // SandboxPort so built-in tools execute strictly through the durable worker.
     const auxResolved = await this.resolveAuxModel(agent);
-    const dispatcherSandbox = resolvedHarnessName === "acp-sandbox"
+    const dispatcherSandbox = resolvedHarnessName === "acp-sandbox" || this.portsSandbox === null
       ? sandbox
       : createDispatcherForbiddenSandbox();
     const allTools = await buildTools(agent, dispatcherSandbox, {

@@ -43,6 +43,8 @@ describe("Cloudflare durable tool worker end-to-end", () => {
   it("forbids direct SandboxPort I/O on SessionDO model turns, runs parallel reads concurrently, and publishes results in admission order", async () => {
     let inFlightReads = 0;
     let peakReads = 0;
+    let releaseBoth!: () => void;
+    const bothEntered = new Promise<void>((resolve) => { releaseBoth = resolve; });
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
     const completionOrder: string[] = [];
@@ -98,7 +100,9 @@ describe("Cloudflare durable tool worker end-to-end", () => {
               }
               inFlightReads += 1;
               peakReads = Math.max(peakReads, inFlightReads);
+              if (inFlightReads >= 2) releaseBoth();
               try {
+                await bothEntered;
                 if (filePath === "/workspace/a.txt") {
                   await firstGate;
                   completionOrder.push("a");

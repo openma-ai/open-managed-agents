@@ -122,6 +122,8 @@ describe("Node durable tool worker end-to-end", () => {
   it("forbids direct SandboxPort I/O on model dispatcher, executes parallel reads concurrently, and publishes results in admission order", async () => {
     let inFlightReads = 0;
     let peakReads = 0;
+    let releaseBothReads!: () => void;
+    const bothReadsEntered = new Promise<void>((resolve) => { releaseBothReads = resolve; });
     let releaseFirstRead!: () => void;
     const firstReadGate = new Promise<void>((resolve) => { releaseFirstRead = resolve; });
     const completionOrder: string[] = [];
@@ -137,7 +139,9 @@ describe("Node durable tool worker end-to-end", () => {
               }
               inFlightReads += 1;
               peakReads = Math.max(peakReads, inFlightReads);
+              if (inFlightReads >= 2) releaseBothReads();
               try {
+                await bothReadsEntered;
                 if (filePath.endsWith("/a.txt")) {
                   await firstReadGate;
                   completionOrder.push("a");
@@ -272,8 +276,8 @@ describe("Node durable tool worker end-to-end", () => {
     const timeline: string[] = [];
     let activeDisjointWrites = 0;
     let peakDisjointWrites = 0;
-    let releaseLeftWrite!: () => void;
-    const leftWriteGate = new Promise<void>((resolve) => { releaseLeftWrite = resolve; });
+    let releaseBothWrites!: () => void;
+    const bothWritesEntered = new Promise<void>((resolve) => { releaseBothWrites = resolve; });
     const files = new Map<string, string>([["/workspace/shared.txt", "v0"]]);
 
     const rig = await createRig({
@@ -301,12 +305,9 @@ describe("Node durable tool worker end-to-end", () => {
               if (filePath === "/workspace/left.txt" || filePath === "/workspace/right.txt") {
                 activeDisjointWrites += 1;
                 peakDisjointWrites = Math.max(peakDisjointWrites, activeDisjointWrites);
+                if (activeDisjointWrites >= 2) releaseBothWrites();
                 try {
-                  if (filePath === "/workspace/left.txt") {
-                    await leftWriteGate;
-                  } else {
-                    releaseLeftWrite();
-                  }
+                  await bothWritesEntered;
                   return obj.writeFile(filePath, content, ...args);
                 } finally {
                   activeDisjointWrites -= 1;

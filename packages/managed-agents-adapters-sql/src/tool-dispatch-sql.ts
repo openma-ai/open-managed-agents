@@ -588,6 +588,21 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
         const generation = candidate.attemptCount + 1;
         const leaseExpires = now + input.leaseTtlMs;
         const candidateCreatedAtMs = milliseconds(candidate.createdAt);
+        const sessionScopeKey = `${candidate.workspaceId}/${candidate.sessionId}`;
+        const wildcardResource =
+          candidate.resourceKey === null ||
+          candidate.resourceKey === undefined ||
+          candidate.resourceKey === sessionScopeKey;
+        const activeConflictClause = wildcardResource
+          ? `AND (active.concurrency='exclusive' OR ?='exclusive'
+                OR active.concurrency='resource_serial' OR ?='resource_serial')`
+          : `AND (active.concurrency='exclusive' OR ?='exclusive'
+                OR ((active.concurrency='resource_serial' OR ?='resource_serial')
+                  AND (active.resource_key IS NULL
+                    OR active.resource_key=? OR active.resource_key=?)))`;
+        const activeConflictParams: unknown[] = wildcardResource
+          ? [candidate.concurrency, candidate.concurrency]
+          : [candidate.concurrency, candidate.concurrency, candidate.resourceKey, sessionScopeKey];
         const updated = await this.sql.prepare(`
           UPDATE managed_tool_requests
           SET state='claimed', attempt_count=attempt_count+1, revision=revision+1,
@@ -596,10 +611,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
             AND NOT EXISTS (
               SELECT 1 FROM managed_tool_requests active
               WHERE active.state='claimed' AND active.workspace_id=? AND active.session_id=?
-                AND (active.concurrency='exclusive' OR ?='exclusive'
-                  OR ((active.concurrency='resource_serial' OR ?='resource_serial')
-                    AND (active.resource_key IS NULL OR ? IS NULL
-                      OR active.resource_key=? OR active.resource_key=? OR ?=?)))
+                ${activeConflictClause}
             )
             AND NOT EXISTS (
               SELECT 1 FROM managed_tool_requests earlier
@@ -618,13 +630,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
           now,
           candidate.workspaceId,
           candidate.sessionId,
-          candidate.concurrency,
-          candidate.concurrency,
-          candidate.resourceKey ?? null,
-          candidate.resourceKey ?? "",
-          `${candidate.workspaceId}/${candidate.sessionId}`,
-          candidate.resourceKey ?? "",
-          `${candidate.workspaceId}/${candidate.sessionId}`,
+          ...activeConflictParams,
           candidate.workspaceId,
           candidate.sessionId,
           candidateCreatedAtMs,

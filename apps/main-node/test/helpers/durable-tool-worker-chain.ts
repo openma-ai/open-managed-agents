@@ -34,6 +34,8 @@ export function registerDurableToolWorkerBackendChain(
       const dir = mkdtempSync(join(tmpdir(), `oma-tool-worker-${backend}-`));
       let inFlightReads = 0;
       let peakReads = 0;
+      let releaseBothReads!: () => void;
+      const bothReadsEntered = new Promise<void>((resolve) => { releaseBothReads = resolve; });
       let releaseFirstRead!: () => void;
       const firstReadGate = new Promise<void>((resolve) => { releaseFirstRead = resolve; });
       const dispatcherSandboxErrors: string[] = [];
@@ -62,7 +64,9 @@ export function registerDurableToolWorkerBackendChain(
               }
               inFlightReads += 1;
               peakReads = Math.max(peakReads, inFlightReads);
+              if (inFlightReads >= 2) releaseBothReads();
               try {
+                await bothReadsEntered;
                 if (filePath.endsWith("/first.txt")) {
                   await firstReadGate;
                   return `${backend}-first`;

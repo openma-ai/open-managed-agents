@@ -43,7 +43,13 @@ import {
   parkUnknownToolRetry, requestUnknownToolRetry, resolveToolCapability,
   type HarnessContext, type HarnessInterface,
 } from "@open-managed-agents/agent-harness";
-import { toDispatcherForbiddenSandbox } from "./node-managed-tool-worker.js";
+import {
+  buildDispatchedUnknownWarningEvent,
+  hasDispatchedUnknownWarning,
+  isRequiresActionIdleWireEvent,
+  isSandboxPlacedHarness,
+  toDispatcherForbiddenSandbox,
+} from "./node-managed-tool-worker.js";
 import type {
   Environment,
   Session,
@@ -392,7 +398,7 @@ export class DefaultNodeManagedSessionRunner
     if (rawSandbox === undefined) {
       throw new Error(`Session ${input.session.id} sandbox was not started for tool worker`);
     }
-    // Clear any settled SessionExecution fence left over from the parked model
+    // Clear settled SessionExecution fences left over from the parked model
     // turn so the sandbox facade never tries to re-sign a completed attempt's
     // token while executing a durable worker request.
     await this.refreshSandboxEnvironment(
@@ -794,7 +800,7 @@ export class DefaultNodeManagedSessionRunner
   async accept(input: NodeManagedSessionRunnerAcceptInput): Promise<void> {
     const turnInput = classifyTurnInput(input.events);
     if (turnInput.type === "interrupt") {
-      // Abort any live model turn AND cancel durable worker requests for this session.
+      // Abort live model turns AND cancel durable worker requests for this session.
       const activeController = this.abortControllers.get(input);
       activeController?.abort(INTERRUPT_REQUESTED);
       await this.dependencies.toolDispatch?.cancelSession?.({
@@ -901,7 +907,7 @@ export class DefaultNodeManagedSessionRunner
       },
     });
     const useDurableToolDispatch = this.dependencies.toolDispatch !== undefined
-      && input.session.agent.openma?.harness !== "acp-sandbox";
+      && !isSandboxPlacedHarness(input.session.agent.openma?.harness);
     let sandboxReady = !deferred;
     let stopHeartbeat: () => Promise<void> = async () => undefined;
     const beginHeartbeat = () => {
@@ -995,8 +1001,8 @@ export class DefaultNodeManagedSessionRunner
     let interrupted = false;
     let dispatchedConfirmedWorker = false;
     try {
-      // Materialize canonical `agent.tool_result` (and any unknown-outcome
-      // warning) for incoming durable worker `user.tool_result` receipts that
+      // Materialize canonical `agent.tool_result` (and dispatched-uncertain
+      // warnings) for incoming durable worker `user.tool_result` receipts that
       // answer a built-in `agent.tool_use` (never client `agent.custom_tool_use`).
       if (batchHasWorkerResult) {
         const agentToolUseIds = new Set(
@@ -1016,18 +1022,8 @@ export class DefaultNodeManagedSessionRunner
             requestId: `${input.sessionId}:tool:${incoming.toolUseId}`,
           });
           if (stored?.result?.outcome === "dispatched_unknown") {
-            const warningExists = runtime.history.getEvents().some(
-              (candidate) => candidate.type === "session.warning"
-                && candidate.source === "tool_outcome_unknown"
-                && (candidate.details as Record<string, unknown> | undefined)?.tool_use_id === incoming.toolUseId,
-            );
-            if (!warningExists) {
-              runtime.broadcastProducedEvent({
-                type: "session.warning",
-                source: "tool_outcome_unknown",
-                message: "The tool outcome is unknown. Observe its error; another attempt at the same effect requires explicit authorization.",
-                details: { outcome: "dispatched_unknown", tool_use_id: incoming.toolUseId },
-              });
+            if (!hasDispatchedUnknownWarning(runtime.history.getEvents(), incoming.toolUseId)) {
+              runtime.broadcastProducedEvent(buildDispatchedUnknownWarningEvent(incoming.toolUseId));
             }
           }
           runtime.broadcastProducedEvent({
@@ -1727,8 +1723,7 @@ function hasRequiresActionIdleInCurrentTurn(events: ReturnType<typeof asWireEven
     if (!event) continue;
     if (event.type === "session.status_terminated") return false;
     if (event.type === "session.status_idle") {
-      const stop = (event.stop_reason ?? event.stopReason) as { type?: unknown } | undefined;
-      return stop?.type === "requires_action";
+      return isRequiresActionIdleWireEvent(event);
     }
   }
   return false;
