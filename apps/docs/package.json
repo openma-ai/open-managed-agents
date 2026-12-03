@@ -22,6 +22,6 @@
   "devDependencies": {
     "@astrojs/check": "^0.9.12",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "wrangler": "^4.166.0"
+    "wrangler": "^4.169.0"
   }
 }
