@@ -4,6 +4,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
 import type { HarnessContext } from "./interface";
 import type { ToolExecutionConcurrency } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
+import { AUTO_PERMISSION_ASK, ToolFailureError } from "./tools";
 
 const PARALLEL_TOOL_NAMES = new Set(["read", "glob", "grep", "web_fetch", "web_search"]);
 
@@ -19,6 +20,16 @@ export function toolsToPi(ctx: HarnessContext): AgentTool[] {
       description?: string;
       inputSchema?: unknown;
       parameters?: unknown;
+      metadata?: {
+        openmaPermission?: {
+          policy?: string;
+          evaluate?: (
+            id: string,
+            args: Record<string, unknown>,
+            signal?: AbortSignal,
+          ) => Promise<{ decision: "allow" | "deny" | "ask"; reason?: string }>;
+        };
+      };
       execute?: (input: unknown, options?: unknown) => Promise<unknown>;
     };
     const schema = toJsonSchema(tool.inputSchema ?? tool.parameters);
@@ -45,6 +56,32 @@ export function toolsToPi(ctx: HarnessContext): AgentTool[] {
           // event and close exactly once. Durable worker execution is used for
           // tools whose state can be reconstructed from the durable request.
           if (ctx.runtime.toolDispatcher && !name.startsWith("mcp__")) {
+            const permission = tool.metadata?.openmaPermission;
+            if (permission?.policy === "auto" && permission.evaluate) {
+              const decision = await permission.evaluate(
+                toolCallId,
+                params && typeof params === "object" && !Array.isArray(params)
+                  ? params as Record<string, unknown>
+                  : {},
+                signal,
+              );
+              if (decision.decision === "deny") {
+                const suffix = decision.reason ? `: ${decision.reason}` : "";
+                throw new ToolFailureError(`Error: Tool execution denied by auto permission policy${suffix}`);
+              }
+              if (decision.decision === "ask") {
+                if (!ctx.runtime.pendingConfirmations?.includes(toolCallId)) {
+                  ctx.runtime.pendingConfirmations ??= [];
+                  ctx.runtime.pendingConfirmations.push(toolCallId);
+                }
+                const reason = decision.reason ?? "Permission confirmation required";
+                return {
+                  content: [{ type: "text", text: reason }],
+                  details: { openmaPendingConfirmation: true, openmaPermissionDecision: "ask", openmaPermissionReason: reason },
+                  terminate: true,
+                };
+              }
+            }
             ctx.runtime.toolDispatcher.registerExecution?.(toolCallId, tool.execute);
             const result = await ctx.runtime.toolDispatcher.dispatch({
               toolCallId,
@@ -77,6 +114,29 @@ export function toolsToPi(ctx: HarnessContext): AgentTool[] {
             };
           }
           const value = await tool.execute(params, { toolCallId, messages: [], abortSignal: signal });
+          const record = value && typeof value === "object" ? value as Record<string, any> : undefined;
+          const nestedDetails = record?.details && typeof record.details === "object"
+            ? record.details as Record<string, any>
+            : undefined;
+          if (record?.[AUTO_PERMISSION_ASK] === "ask" || nestedDetails?.openmaPendingConfirmation === true) {
+            if (!ctx.runtime.pendingConfirmations?.includes(toolCallId)) {
+              ctx.runtime.pendingConfirmations ??= [];
+              ctx.runtime.pendingConfirmations.push(toolCallId);
+            }
+            const reason = typeof record?.openmaPermissionReason === "string"
+              ? record.openmaPermissionReason
+              : typeof nestedDetails?.openmaPermissionReason === "string"
+                ? nestedDetails.openmaPermissionReason
+                : "Tool confirmation required";
+            const content = Array.isArray(record?.content)
+              ? record.content
+              : [{ type: "text", text: reason }];
+            return {
+              content,
+              details: { openmaPendingConfirmation: true, openmaPermissionDecision: "ask", openmaPermissionReason: reason },
+              terminate: true,
+            };
+          }
           return { content: valueToPiContent(value), details: value };
         } catch (error) {
           if (!isDispatchedUnknown(error)) throw error;

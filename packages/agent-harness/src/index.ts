@@ -75,7 +75,7 @@ export {
 export { resolveRuntimeSkillFiles, resolveSubagentSkillReminders } from "./runtime-skills";
 export { assertRuntimeAgentSnapshot, resolvePinnedSubagent, resolveThreadAgentSnapshot } from "./agent-snapshot";
 
-export { ToolFailureError, buildTools, disposeTools } from "./tools";
+export { ToolFailureError, buildTools, disposeTools, mainModelToolOptions } from "./tools";
 export {
   CODEMODE_TOOL_NAME,
   codemodeToolExecutionMode,
@@ -85,6 +85,7 @@ export {
   type CodemodeCheckpoint,
   type CodemodeCheckpointStore,
 } from "./codemode";
+export { buildPermissionReviewTranscript, PERMISSION_REVIEW_CONTEXT_LIMITS, type PermissionReviewContextOptions } from "./permission-review-context";
 export { parkUnknownToolRetry, requestUnknownToolRetry } from "./unknown-tool-retry";
 export { resolveProxiedToolCall } from "./tool-proxy";
 
