@@ -11,6 +11,7 @@ import {
 import type { PiModelRuntime } from "@open-managed-agents/agent-harness";
 import {
   createLocalAgent,
+  createLocalSqliteAgent,
 } from "@open-managed-agents/control-plane-node/local-agent";
 
 function makeFauxPi(responses: ReturnType<typeof fauxAssistantMessage>[]): PiModelRuntime {
@@ -129,6 +130,55 @@ describe("OMA local agent mode (zero BoxLite / zero Docker / zero server)", () =
       expect(resumed.status).toBe("idle");
       expect(resumed.openCalls).toHaveLength(0);
       expect(resumed.assistantText).toContain("42 background tests passed");
+    } finally {
+      await second.dispose();
+    }
+  });
+
+  it("runs createLocalSqliteAgent with real SQLite projection & open-call tables across restart", async () => {
+    const cwd = makeTempDir("oma-local-sqlite-");
+    const dbPath = join(cwd, ".oma", "agent.db");
+
+    const first = await createLocalSqliteAgent({
+      cwd,
+      dbPath,
+      sessionId: "sess_sqlite_1",
+      pi: makeFauxPi([
+        fauxAssistantMessage([fauxToolCall("ask_user", { prompt: "Confirm?" }, { id: "ct_sql_1" })]),
+      ]),
+      hostTools: [
+        {
+          name: "ask_user",
+          description: "Ask user",
+          inputSchema: { type: "object", properties: { prompt: { type: "string" } } },
+          mode: "client_callback",
+        },
+      ],
+    });
+
+    const paused = await first.session.prompt("Need confirmation");
+    expect(paused.status).toBe("requires_action");
+    expect(paused.openCalls[0]?.callId).toBe("ct_sql_1");
+    await first.dispose();
+
+    // Reopen brand-new SQLite agent instance -> exact projection + open call restored from SQLite!
+    const second = await createLocalSqliteAgent({
+      cwd,
+      dbPath,
+      sessionId: "sess_sqlite_1",
+      pi: makeFauxPi([fauxAssistantMessage("Confirmed and completed!")]),
+    });
+    try {
+      const openCalls = await second.ports.projectionStore.listOpenCalls({
+        workspaceId: "ws_local",
+        sessionId: "sess_sqlite_1",
+      });
+      expect(openCalls.map((c) => c.callId)).toEqual(["ct_sql_1"]);
+
+      await second.session.submitCustomToolResult("ct_sql_1", "Yes, proceed.");
+      const done = await second.session.runUntilSettled();
+      expect(done.status).toBe("idle");
+      expect(done.assistantText).toContain("Confirmed and completed!");
     } finally {
       await second.dispose();
     }

@@ -260,4 +260,75 @@ describe("OMA HarnessSession primitives (Local Agent + pi-bot + Serverless)", ()
 
     await Promise.all([sessA.dispose(), sessB.dispose()]);
   });
+
+  it("supports per-turn dynamic host tools, non-blocking background compaction, and isolated sub-threads", async () => {
+    const projectionStore = new InMemoryEventProjectionStore();
+    const wakeScheduler = new InProcessWakeScheduler();
+    const invoked: string[] = [];
+
+    const session = createHarnessSession({
+      workspaceId: "ws_ma",
+      sessionId: "sess_primitives",
+      projectionStore,
+      wakeScheduler,
+      pi: makeFauxPi([
+        fauxAssistantMessage([fauxToolCall("op_v1", { x: 1 }, { id: "tu_v1" })]),
+        fauxAssistantMessage("Turn 1 done."),
+        fauxAssistantMessage([fauxToolCall("op_v2", { y: 2 }, { id: "tu_v2" })]),
+        fauxAssistantMessage("Turn 2 done."),
+      ]),
+      resolveHostTools: ({ turnStep }) =>
+        turnStep === 1
+          ? [{
+              name: "op_v1",
+              description: "Turn 1 operation",
+              inputSchema: { type: "object", properties: { x: { type: "number" } } },
+              execute: async (a) => { invoked.push(`v1:${a.x}`); return "ok1"; },
+            }]
+          : [{
+              name: "op_v2",
+              description: "Turn 2 operation",
+              inputSchema: { type: "object", properties: { y: { type: "number" } } },
+              execute: async (a) => { invoked.push(`v2:${a.y}`); return "ok2"; },
+            }],
+      summarizeContext: async ({ events }) => `Summary of ${events.length} events.`,
+    });
+
+    const t1 = await session.prompt("Run v1");
+    expect(t1.status).toBe("idle");
+    const t2 = await session.prompt("Run v2");
+    expect(t2.status).toBe("idle");
+    expect(invoked).toEqual(["v1:1", "v2:2"]);
+
+    // Non-blocking compaction requested -> picked up cleanly by slot runner!
+    await session.requestCompaction();
+    const beforeCompact = await session.getProjection();
+    expect(beforeCompact.thread.readyKind).toBe("compact");
+
+    const runner = createHarnessSlotRunner({
+      ownerId: "compact_runner",
+      maxSlots: 1,
+      projectionStore,
+      wakeScheduler,
+      resolveSession: () => session,
+    });
+    const pass = await runner.drainOnce();
+    expect(pass.claimed).toBe(1);
+
+    const afterCompact = await session.getProjection();
+    expect(afterCompact.thread.readyKind).toBe("none");
+    expect(afterCompact.thread.lastCompactedSeq).toBeGreaterThan(0);
+
+    // Multi-thread isolation sharing the same Event Log + Projection Store
+    const sub = session.openThread("sthr_sub_1", {
+      pi: makeFauxPi([fauxAssistantMessage("Sub-thread isolated answer.")]),
+    });
+    const subRes = await sub.prompt("Work on sub-task");
+    expect(subRes.status).toBe("idle");
+    expect(subRes.assistantText).toContain("Sub-thread isolated answer.");
+    expect(sub.getEvents().every((r) => (r.event as { session_thread_id?: string }).session_thread_id === "sthr_sub_1")).toBe(true);
+
+    await sub.dispose();
+    await session.dispose();
+  });
 });

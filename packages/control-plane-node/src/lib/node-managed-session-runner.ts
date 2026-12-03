@@ -21,8 +21,8 @@ import {
   toolResultIds,
 } from "@open-managed-agents/session-runtime-contract/requires-action";
 import {
-  openBatchToolCalls,
-} from "@open-managed-agents/session-runtime-contract/worker-continuation";
+  IncrementalWireProjection,
+} from "./node-projection-helper.js";
 import {
   ToolRequestDispatcher,
   type ToolRequest,
@@ -873,12 +873,18 @@ export class DefaultNodeManagedSessionRunner
       // If the session was parked running on durable worker calls (no active
       // local model turn), close the interrupted running turn with idle end_turn.
       if (activeController === undefined) {
+        const incomingIds = new Set(input.events.map((candidate) => candidate.id));
         const priorPrimaryWire = asWireEvents(
           input.historyEvents
-            .filter((candidate) => managedEventThread(candidate) === "sthr_primary")
+            .filter((candidate) => managedEventThread(candidate) === "sthr_primary" && !incomingIds.has(candidate.id))
             .map((candidate) => encodeRuntimeHistoryEvent(candidate)),
         );
-        if (openBatchToolCalls(priorPrimaryWire, "sthr_primary").workerIds.length > 0) {
+        const priorProjection = new IncrementalWireProjection({
+          workspaceId: input.workspaceId,
+          sessionId: input.sessionId,
+        });
+        const priorOpen = priorProjection.openCalls(priorPrimaryWire);
+        if (priorOpen.workerIds.length > 0 || priorOpen.heldIds.length > 0) {
           const clock = (this.dependencies.sessionClocks ?? processSessionClocks)
             .forSession(input.workspaceId, input.sessionId);
           await input.output({
@@ -1082,6 +1088,10 @@ export class DefaultNodeManagedSessionRunner
     // user.interrupt ended the turn (abort reason INTERRUPT_REQUESTED).
     let interrupted = false;
     let dispatchedConfirmedWorker = false;
+    const turnProjection = new IncrementalWireProjection({
+      workspaceId: input.workspaceId,
+      sessionId: input.sessionId,
+    });
     try {
       // Materialize canonical `agent.tool_result` (and dispatched-uncertain
       // warnings) for incoming durable worker `user.tool_result` receipts that
@@ -1300,12 +1310,11 @@ export class DefaultNodeManagedSessionRunner
         );
       }
 
-      const openBeforeHarness = openBatchToolCalls(
+      const openBeforeHarness = turnProjection.openCalls(
         asWireEvents(runtime.history.getEvents()),
-        "sthr_primary",
       );
       const workerOpenBefore = useDurableToolDispatch && (
-        openBeforeHarness.workerIds.length > 0 || dispatchedConfirmedWorker
+        openBeforeHarness.workerIds.length > 0 || openBeforeHarness.heldIds.length > 0 || dispatchedConfirmedWorker
       );
       const clientOpenBefore = parkedStill || (useDurableToolDispatch && openBeforeHarness.clientIds.length > 0);
       const shouldRunHarness = !workerOpenBefore && !clientOpenBefore && !parkUnknownToolRetry(runtime);
@@ -1387,7 +1396,9 @@ export class DefaultNodeManagedSessionRunner
         if (!useDurableToolDispatch) return false;
         const wire = asWireEvents(runtime.history.getEvents());
         const closed = toolResultIds(wire);
-        return openBatchToolCalls(wire, "sthr_primary").workerIds.length > 0
+        const openNow = turnProjection.openCalls(wire);
+        return openNow.workerIds.length > 0
+          || openNow.heldIds.length > 0
           || runtime.pendingDispatches.some((id) => !closed.has(id));
       };
       if (shouldRunHarness) await runHarness();
@@ -1476,12 +1487,13 @@ export class DefaultNodeManagedSessionRunner
         finalizationError = new Error(sessionErrorMessage(error, "tools.dispose"), { cause: error });
       }
       const historyAfterRunWire = asWireEvents(runtime.history.getEvents());
-      const openAfterRun = openBatchToolCalls(historyAfterRunWire, "sthr_primary");
+      const openAfterRun = turnProjection.openCalls(historyAfterRunWire);
       const closedAfterRun = toolResultIds(historyAfterRunWire);
       const pendingDispatches = new Set(runtime.pendingDispatches);
       const parkedOnWorker = useDurableToolDispatch && !runFailed && !interrupted &&
         finalizationError === undefined &&
         (openAfterRun.workerIds.length > 0 ||
+          openAfterRun.heldIds.length > 0 ||
           runtime.pendingDispatches.some((id) => !closedAfterRun.has(id)));
       try {
         const barrier = executionFailed

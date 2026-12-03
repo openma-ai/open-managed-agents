@@ -256,6 +256,20 @@ export interface HarnessSessionOptions {
   toolDispatcher?: ToolDispatcherPort;
   /** Optional host-injected tools (`inline`, `client_callback`, or `holdable`). */
   hostTools?: readonly HarnessHostTool[];
+  /** Optional per-turn dynamic host tool resolver (e.g. OpenMatter per-turn grants). */
+  resolveHostTools?: (ctx: {
+    sessionId: string;
+    threadId: string;
+    turnStep: number;
+  }) => Promise<readonly HarnessHostTool[]> | readonly HarnessHostTool[];
+  /** Optional background/on-demand context summarizer for `session.compact()`. */
+  summarizeContext?: (input: {
+    sessionId: string;
+    threadId: string;
+    events: readonly SequencedSessionEvent[];
+    fromSeq: number;
+    signal?: AbortSignal;
+  }) => Promise<string | ContentBlock[]>;
   /** Optional tool approval gate (`auto`, `always_ask`, or custom callback). */
   approvalPolicy?: HarnessToolApprovalPolicy;
   /** Optional extra `buildTools` environment hooks (`scheduleWakeup`, `codeMode`, `delegateToAgent`, `browser`, `TAVILY_API_KEY`, etc.). */
@@ -299,7 +313,18 @@ export interface HarnessSession {
   resolveHeldTool(callId: string, result: { content: string | ContentBlock[]; isError?: boolean }): Promise<SessionProjectionState>;
   /** Abort any active model step and append `user.interrupt` (preserving open client requests). */
   interrupt(reason?: string): Promise<SessionProjectionState>;
-  /** Execute one bounded model/projection step (for `SessionSlotRunner` / serverless / DO alarm). */
+  /** Update host-injected tools dynamically for subsequent turns without reopening the session. */
+  setHostTools(tools: readonly HarnessHostTool[]): void;
+  /** Request non-blocking compaction via `session.compaction_requested` (picked up by `stepOnce` or slot runner). */
+  requestCompaction(): Promise<SessionProjectionState>;
+  /** Execute context compaction now, persisting `agent.thread_context_compacted` without mutating history. */
+  compact(options?: { summary?: string | ContentBlock[]; signal?: AbortSignal }): Promise<SessionProjectionState>;
+  /** Open a sibling/subagent thread sharing this session's Event Log, Projection Store, Wake Scheduler, and Sandbox. */
+  openThread(
+    childThreadId: string,
+    overrides?: Partial<Pick<HarnessSessionOptions, "system" | "agent" | "hostTools" | "resolveHostTools" | "approvalPolicy" | "pi" | "harness">>,
+  ): HarnessSession;
+  /** Execute one bounded model/compaction step (for `SessionSlotRunner` / serverless / DO alarm). */
   stepOnce(signal?: AbortSignal): Promise<SessionProjectionState>;
   /** Drive `stepOnce()` until the thread settles in `idle`, `requires_action`, `parked_worker`, or `terminated`. */
   runUntilSettled(signal?: AbortSignal): Promise<HarnessTurnResult>;
@@ -409,7 +434,9 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
   let activeRunAbort: AbortController | null = null;
   let runningStep = false;
   let turnStepCount = 0;
-  let cachedTools: Record<string, any> | null = null;
+  let currentHostTools: readonly HarnessHostTool[] = options.hostTools ?? [];
+  let cachedBaseTools: Record<string, any> | null = null;
+  let lastComposedTools: Record<string, any> | null = null;
   let projectionChain: Promise<SessionProjectionState> = Promise.resolve(
     rebuildSessionProjection(scope, eventLog.list().map((r) => toProjectionEvent(r, nowMs()))),
   );
@@ -456,20 +483,35 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
     return projectionChain;
   }
 
-  async function ensureTools(): Promise<Record<string, any>> {
-    if (cachedTools) return cachedTools;
-    const built = options.sandbox
-      ? await buildTools(agent, sandbox, {
-          ...options.toolsEnv,
-          sessionId,
-          broadcastEvent: (evt) => {
-            commitEvent(evt);
-          },
-        })
-      : {};
+  function threadEvents(afterSeq?: number): SequencedSessionEvent[] {
+    return eventLog.list(afterSeq).filter((r) => {
+      const raw = r.event as unknown as { session_thread_id?: string };
+      const tid = typeof raw.session_thread_id === "string" && raw.session_thread_id.length > 0
+        ? raw.session_thread_id
+        : PRIMARY_SESSION_THREAD_ID;
+      return tid === threadId;
+    });
+  }
+
+  async function ensureTools(stepNumber = turnStepCount): Promise<Record<string, any>> {
+    if (!cachedBaseTools) {
+      cachedBaseTools = options.sandbox
+        ? await buildTools(agent, sandbox, {
+            ...options.toolsEnv,
+            sessionId,
+            broadcastEvent: (evt) => {
+              commitEvent(evt);
+            },
+          })
+        : {};
+    }
+    const built: Record<string, any> = { ...cachedBaseTools };
+    const resolvedHostTools = options.resolveHostTools
+      ? await options.resolveHostTools({ sessionId, threadId, turnStep: stepNumber })
+      : currentHostTools;
 
     // Register host-provided tools (inline / client_callback / holdable).
-    for (const spec of options.hostTools ?? []) {
+    for (const spec of resolvedHostTools) {
       const mode = spec.mode ?? "inline";
       if (mode === "client_callback") {
         built[spec.name] = {
@@ -559,7 +601,7 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
       }
     }
 
-    cachedTools = built;
+    lastComposedTools = built;
     return built;
   }
 
@@ -569,16 +611,16 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
         commitEvent(event);
       },
       getEvents(afterSeq?: number) {
-        return eventLog.list(afterSeq).map((r) => r.event);
+        return threadEvents(afterSeq).map((r) => r.event);
       },
       getMessages() {
-        return eventsToMessages(eventLog.list().map((r) => r.event));
+        return eventsToMessages(threadEvents().map((r) => r.event));
       },
     };
   }
 
   function lastUserMessage(): UserMessageEvent {
-    const records = eventLog.list();
+    const records = threadEvents();
     for (let i = records.length - 1; i >= 0; i -= 1) {
       const evt = records[i]!.event;
       if (evt.type === "user.message") return evt as UserMessageEvent;
@@ -587,7 +629,7 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
   }
 
   function extractLatestAssistantText(): string {
-    const records = eventLog.list();
+    const records = threadEvents();
     const parts: string[] = [];
     for (let i = records.length - 1; i >= 0; i -= 1) {
       const evt = records[i]!.event as unknown as Record<string, unknown>;
@@ -604,7 +646,7 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
   }
 
   function findToolUseInput(callId: string): { name: string; input: Record<string, unknown> } | null {
-    const records = eventLog.list();
+    const records = threadEvents();
     for (let i = records.length - 1; i >= 0; i -= 1) {
       const evt = records[i]!.event as unknown as Record<string, unknown>;
       if (
@@ -640,9 +682,51 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
     };
   }
 
+  async function compactNow(compactOpts?: {
+    summary?: string | ContentBlock[];
+    signal?: AbortSignal;
+  }): Promise<SessionProjectionState> {
+    const proj = await syncProjection();
+    if (proj.openCalls.size > 0) {
+      // Never split an open tool-call batch across a compaction boundary.
+      return proj;
+    }
+    const records = threadEvents(proj.thread.lastCompactedSeq);
+    if (records.length === 0 && compactOpts?.summary === undefined) {
+      return proj;
+    }
+    let summaryBlocks: ContentBlock[];
+    if (compactOpts?.summary !== undefined) {
+      summaryBlocks = normalizeContentBlocks(compactOpts.summary);
+    } else if (options.summarizeContext) {
+      const generated = await options.summarizeContext({
+        sessionId,
+        threadId,
+        events: records,
+        fromSeq: proj.thread.lastCompactedSeq,
+        signal: compactOpts?.signal,
+      });
+      summaryBlocks = normalizeContentBlocks(generated);
+    } else {
+      const preview = records
+        .filter((r) => r.event.type === "user.message" || r.event.type === "agent.message")
+        .map((r) => `${r.event.type}(seq=${r.seq})`)
+        .join(", ");
+      summaryBlocks = [{ type: "text", text: `Compacted ${records.length} events (${preview || "empty"}).` }];
+    }
+    commitEvent({
+      type: "agent.thread_context_compacted",
+      summary: summaryBlocks,
+    } as unknown as SessionEvent);
+    return syncProjection();
+  }
+
   async function stepOnce(externalSignal?: AbortSignal): Promise<SessionProjectionState> {
     let proj = await syncProjection();
     const decision = decideSessionStep(proj);
+    if (decision.type === "compact") {
+      return compactNow({ signal: externalSignal });
+    }
     if (decision.type !== "call_model") {
       return proj;
     }
@@ -652,7 +736,7 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
       await options.beforeModelRequest({ sessionId, threadId, turnStep: turnStepCount });
     }
 
-    const tools = await ensureTools();
+    const tools = await ensureTools(turnStepCount);
     const localDispatcher = options.toolDispatcher ?? createLocalToolDispatcher(() => tools);
     const stepAbort = new AbortController();
     activeRunAbort = stepAbort;
@@ -757,8 +841,10 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
 
   async function runUntilSettled(signal?: AbortSignal): Promise<HarnessTurnResult> {
     let proj = await syncProjection();
-    while (decideSessionStep(proj).type === "call_model" && !signal?.aborted) {
+    let decision = decideSessionStep(proj);
+    while ((decision.type === "call_model" || decision.type === "compact") && !signal?.aborted) {
       proj = await stepOnce(signal);
+      decision = decideSessionStep(proj);
     }
     return toTurnResult(proj);
   }
@@ -816,14 +902,17 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
       if (!options.toolDispatcher) {
         const call = findToolUseInput(callId);
         if (call) {
-          const tools = await ensureTools();
+          const tools = lastComposedTools ?? await ensureTools();
           const target = tools[call.name] as {
             execute?: (args: unknown, opts: { toolCallId: string; messages: unknown[]; abortSignal: AbortSignal }) => Promise<unknown>;
           } | undefined;
           if (target?.execute) {
             const abort = new AbortController();
             try {
-              const hostSpec = (options.hostTools ?? []).find((t) => t.name === call.name);
+              const activeHostTools = options.resolveHostTools
+                ? await options.resolveHostTools({ sessionId, threadId, turnStep: turnStepCount })
+                : currentHostTools;
+              const hostSpec = activeHostTools.find((t) => t.name === call.name);
               const value = hostSpec?.execute
                 ? await hostSpec.execute(call.input, {
                     toolCallId: callId,
@@ -910,22 +999,49 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
       return syncProjection();
     },
 
+    setHostTools(nextTools) {
+      currentHostTools = [...nextTools];
+    },
+
+    async requestCompaction() {
+      commitEvent({ type: "session.compaction_requested" } as unknown as SessionEvent);
+      return syncProjection();
+    },
+
+    compact: compactNow,
+
+    openThread(childThreadId, overrides = {}) {
+      return createHarnessSession({
+        ...options,
+        ...overrides,
+        workspaceId,
+        sessionId,
+        threadId: childThreadId,
+        eventLog,
+        projectionStore,
+        wakeScheduler,
+        streamFanout,
+        sandbox: options.sandbox,
+      });
+    },
+
     stepOnce,
     runUntilSettled,
     getProjection: syncProjection,
 
     async rebuildProjection() {
+      const events = threadEvents().map((r) => toProjectionEvent(r, nowMs()));
       await projectionStore.clearSession({ workspaceId, sessionId });
-      const events = eventLog.list().map((r) => toProjectionEvent(r, nowMs()));
+      const allEvents = eventLog.list().map((r) => toProjectionEvent(r, nowMs()));
       const rebuilt = events.length > 0
-        ? await projectionStore.applyEvents(scope, events)
+        ? await projectionStore.applyEvents(scope, allEvents)
         : rebuildSessionProjection(scope, []);
       projectionChain = Promise.resolve(rebuilt);
       return rebuilt;
     },
 
     getEvents(afterSeq?: number) {
-      return eventLog.list(afterSeq);
+      return threadEvents(afterSeq);
     },
 
     subscribe(listener) {
@@ -937,9 +1053,10 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
 
     async dispose() {
       activeRunAbort?.abort("session.disposed");
-      if (cachedTools) {
-        const toDispose = cachedTools;
-        cachedTools = null;
+      if (cachedBaseTools) {
+        const toDispose = cachedBaseTools;
+        cachedBaseTools = null;
+        lastComposedTools = null;
         await disposeTools(toDispose);
       }
       await harness.dispose?.("shutdown");
@@ -998,7 +1115,7 @@ export function createHarnessSlotRunner(options: HarnessSlotRunnerOptions): {
         nowMs,
         leaseTtlMs,
         limit,
-        readyKinds: ["model"],
+        readyKinds: ["model", "compact"],
       });
       if (res.type === "empty") return [];
       return res.claims.map((claim) => ({

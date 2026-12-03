@@ -287,10 +287,15 @@ export class SqlManagedSessionsComposition {
         else byThread.set(tid, [projEvent]);
       }
       for (const [threadId, threadEvents] of byThread) {
-        await this.threadProjection.applyEvents(
-          { workspaceId: committed.workspaceId, sessionId: committed.sessionId, threadId },
-          threadEvents,
-        );
+        const scope = { workspaceId: committed.workspaceId, sessionId: committed.sessionId, threadId };
+        const minSeq = threadEvents[0]?.seq ?? 0;
+        const current = await this.threadProjection.load(scope);
+        const appliedSeq = current?.thread.appliedSeq ?? 0;
+        if (minSeq > appliedSeq + 1) {
+          await this.threadProjection.catchUpFromEventLog(scope);
+        } else {
+          await this.threadProjection.applyEvents(scope, threadEvents);
+        }
       }
     };
     this.sessionSource = new SqlSessionSource(client);

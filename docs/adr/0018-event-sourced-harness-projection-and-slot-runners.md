@@ -80,25 +80,24 @@ Tool execution is completely decoupled from the harness core:
 
 ## Rollout
 
-1. **Phase 1 (this PR)**: Formalize ADR 0018; implement pure `foldSessionEvent` / `decideSessionStep` / `SessionSlotRunner`; add immutable `event_seq` + `session_thread_projection` + `session_open_calls` across D1/DO SQLite, Node SQLite, PostgreSQL, and MySQL; implement `SqlSessionProjectionStore` with full dialect conformance tests; wire incremental projection into Node `SqlSessionEventStore` / runner and Cloudflare `SessionDO` hot paths.
-2. **Phase 2**: Cut over turn execution & outcome supervision to single-step `SessionSlotRunner` on Node, Cloudflare (`RunnerHostDO`), and `apps/main-vercel`; retire legacy shadow state and `managed_session_executions` payload duplication.
-3. **Phase 3**: Unify `oma worker` CLI / Worker SDK pull loop for both cloud sandboxes and personal PCs; optionally swap the pure TS reducer/prompt kernel with `crates/harness-core` (Rust → WASM + Native).
+1. **Phase 1 (completed)**: Formalize ADR 0018; implement pure `foldSessionEvent` / `decideSessionStep` / `SessionSlotRunner`; add immutable `event_seq` + `session_thread_projection` + `session_open_calls` across D1/DO SQLite, Node SQLite, PostgreSQL, and MySQL; implement `SqlSessionProjectionStore` with full dialect conformance tests; wire incremental projection into Node `SqlSessionEventStore` / composition and Cloudflare `SessionDO` hot paths.
+2. **Phase 2 (completed)**: Complete the generic **MA Primitive Layer** (`HarnessSession` dynamic per-turn host tools, non-blocking `compact` lane, multi-thread `openThread`, `agent.tool_held` parking); cut Node control plane (`IncrementalWireProjection`, `NodeProjectionSlotRunner`, shared `managedSessionsComposition.runtimeProjection`), Vercel Serverless (`createVercelProjectionDrainer` + `/api/openma/tools/held/complete`), and Cloudflare `SessionDO` (`laneSettleOnlyReason`, `agentEventCount`) onto the projection index; ship zero-BoxLite personal-PC local ports (`createLocalAgent`, `createLocalSqlitePorts`, `createLocalSqliteAgent`, `LocalPullToolWorker`) and `oma local` / `oma worker` CLI commands.
+3. **Phase 3 (future)**: Migrate external products (such as `openma-ai/pi-bot`) onto the MA primitive layer; optionally swap the pure TS reducer/projector kernel with `crates/harness-core` (Rust → WASM + Native).
 
-## 8. Standalone Local Agent Mode & `openma-ai/pi-bot` Primitives
+## 8. MA Primitive Layer & Standalone Local Mode
 
-Because `PiHarness` and the event-sourced projection kernel depend only on platform-neutral Ports (zero `node:*`, `cloudflare:*`, or SQL imports in core), plugging in lightweight local Port implementations turns the exact same OMA harness into:
-1. A **standalone local coding agent** (`@open-managed-agents/control-plane-node/local-agent` → `createLocalAgent({ cwd, stateFile, modelCard | pi, ... })`) running directly over `LocalSubprocessSandbox` + `LocalJsonlHarnessEventLog` (or SQLite) — **zero BoxLite, zero Docker, zero remote control-plane server**.
-2. The shared execution substrate for **`openma-ai/pi-bot`** (and its OpenMatter `AgentDriver`), replacing `pi-bot`'s bespoke Pi/SQLite orchestration layer 1-to-1 with OMA primitives:
+Because `PiHarness`, `HarnessSession`, and the event-sourced projection kernel depend only on platform-neutral Ports (zero `node:*`, `cloudflare:*`, or SQL imports in core), MA provides a generic, composable runtime primitive layer that powers Cloud OMA, Vercel Serverless, standalone personal-PC agents, and downstream agent products such as `openma-ai/pi-bot` without reinventing Pi/SQLite orchestration:
 
-| `openma-ai/pi-bot` hand-rolled layer | OMA Harness Primitive | Package Export |
+| Capability | MA Primitive | Package Export |
 |---|---|---|
-| `EventLog` (monotonic `seq`, replay, subscribe) | `HarnessEventLogPort` + `InMemoryHarnessEventLog` / `LocalJsonlHarnessEventLog` / `SqlSessionProjectionStore` | `@open-managed-agents/agent-harness/harness-session` |
-| `TurnTracker` (running/idle/uncertain, usage, restart recovery) | `foldSessionEvent` + `decideSessionStep` + `rebuildSessionProjection` | `@open-managed-agents/session-runtime-contract/projection` |
-| `PluginEvent` / `EventSink` / `PiConversationEvent` | `HarnessStreamFrame` + `StreamFanoutPort` / `InProcessStreamFanout` | `@open-managed-agents/agent-harness/harness-session` |
-| `piSessionFactory` + `makePiAgentDriver` (`prompt`, `steer`, `abort`, `subscribe`) | `createHarnessSession` (`prompt`, `steer`, `interrupt`, `stepOnce`, `runUntilSettled`, `subscribe`, `rebuildProjection`) | `@open-managed-agents/agent-harness/harness-session` |
-| `startJob` / `waitForJob` / `backgroundCodemode` / `codingWorkers` | `HarnessHostTool(mode: "holdable")` + `ctx.hold(externalHandle)` (`agent.tool_held`) + `resolveHeldTool(...)` | `@open-managed-agents/agent-harness/harness-session` |
-| `RequestBroker` (approvals, `ask_user`, credential forms, OpenMatter callbacks) | `HarnessHostTool(mode: "client_callback")` (`agent.custom_tool_use` → `submitCustomToolResult`) + `HarnessToolApprovalPolicy` (`evaluated_permission: "ask"` → `confirmTool`) — survives restarts! | `@open-managed-agents/agent-harness/harness-session` |
-| `BotRuntime` multi-bot scheduling & concurrency | `createHarnessSlotRunner` (`SessionSlotRunner` + `EventProjectionStorePort` + `InProcessWakeScheduler`) | `@open-managed-agents/agent-harness/harness-session` |
-| `createSandboxHost` / local bash without VM | `LocalSubprocessSandbox` (or pluggable `@anthropic-ai/sandbox-runtime` as `SandboxPort`) + `createLocalToolDispatcher` | `@open-managed-agents/sandbox/adapters/local-subprocess` |
-| `beforeProviderRequest` / budget guard | `beforeModelRequest` hook + `SessionBudgetGate` | `@open-managed-agents/agent-harness/harness-session` |
+| Monotonic Event Log + durable persistence | `HarnessEventLogPort`, `InMemoryHarnessEventLog`, `LocalJsonlHarnessEventLog`, `LocalSqliteHarnessEventLog`, `createLocalSqlitePorts` | `@open-managed-agents/agent-harness/harness-session`, `@open-managed-agents/control-plane-node/local-agent` |
+| Deterministic state projection & crash recovery | `foldSessionEvent`, `decideSessionStep`, `rebuildSessionProjection`, `SqlSessionProjectionStore`, `IncrementalWireProjection` | `@open-managed-agents/session-runtime-contract/projection`, `@open-managed-agents/managed-agents-adapters-sql` |
+| Streaming fan-out | `HarnessStreamFrame`, `StreamFanoutPort`, `InProcessStreamFanout` | `@open-managed-agents/agent-harness/harness-session` |
+| Turn lifecycle (`prompt`, `steer`, `interrupt`, multi-thread) | `createHarnessSession` (`prompt`, `steer`, `interrupt`, `stepOnce`, `runUntilSettled`, `openThread`, `subscribe`, `rebuildProjection`) | `@open-managed-agents/agent-harness/harness-session` |
+| Per-turn dynamic host tools & long-running held jobs | `setHostTools` / `resolveHostTools`, `HarnessHostTool(mode: "holdable")`, `holdToolCall(externalHandle)` (`agent.tool_held`), `resolveHeldTool` | `@open-managed-agents/agent-harness/harness-session` |
+| Restart-safe client callbacks & tool approvals | `HarnessHostTool(mode: "client_callback")` (`agent.custom_tool_use` → `submitCustomToolResult`), `HarnessToolApprovalPolicy` (`ask` → `confirmTool`) | `@open-managed-agents/agent-harness/harness-session` |
+| Non-blocking context compaction | `session.compaction_requested` → `readyKind: "compact"`, `requestCompaction()`, `compact()`, `summarizeContext` | `@open-managed-agents/agent-harness/harness-session` |
+| Multi-session slot scheduling (Node / CF / Vercel) | `SessionSlotRunner`, `createHarnessSlotRunner`, `NodeProjectionSlotRunner`, `createCloudflareRunnerHost`, `createVercelProjectionDrainer` | `@open-managed-agents/session-runtime-contract/slot-runner`, `@open-managed-agents/control-plane-node`, `@open-managed-agents/main-vercel` |
+| Zero-BoxLite personal-PC agent & pull worker | `createLocalAgent`, `createLocalSqliteAgent`, `LocalPullToolWorker`, `oma local`, `oma worker`, `LocalSubprocessSandbox` | `@open-managed-agents/control-plane-node/local-agent`, `./local-worker`, `@openma/cli`, `@open-managed-agents/sandbox/adapters/local-subprocess` |
+| Request interception & budget gating | `beforeModelRequest` hook + `SessionBudgetGate` | `@open-managed-agents/agent-harness/harness-session` |
 

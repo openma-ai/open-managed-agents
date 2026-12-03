@@ -27,11 +27,13 @@ import {
   type SessionThreadReadyKind,
 } from "@open-managed-agents/session-runtime-contract/projection";
 import type { ToolExecutionConcurrency } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
+import type { SettleOnlyReason } from "@open-managed-agents/session-runtime-contract/settle-events";
 
 const DO_PROJECTION_DDL = [
   `CREATE TABLE IF NOT EXISTS do_session_projection_cursor (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    last_indexed_seq INTEGER NOT NULL DEFAULT 0
+    last_indexed_seq INTEGER NOT NULL DEFAULT 0,
+    agent_event_count INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE TABLE IF NOT EXISTS do_session_thread_projection (
     thread_id TEXT PRIMARY KEY,
@@ -57,7 +59,10 @@ const DO_PROJECTION_DDL = [
     usage_output_tokens INTEGER NOT NULL DEFAULT 0,
     usage_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
     usage_cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-    lane_last_status TEXT
+    lane_last_status TEXT,
+    last_session_status_type TEXT,
+    last_session_idle_stop_type TEXT,
+    last_session_idle_event_ids_json TEXT NOT NULL DEFAULT '[]'
   )`,
   `CREATE TABLE IF NOT EXISTS do_session_open_calls (
     thread_id TEXT NOT NULL,
@@ -81,8 +86,17 @@ const DO_PROJECTION_DDL = [
     has_user_tool_result INTEGER NOT NULL DEFAULT 0,
     has_agent_tool_result INTEGER NOT NULL DEFAULT 0,
     has_mcp_tool_result INTEGER NOT NULL DEFAULT 0,
-    has_custom_tool_result INTEGER NOT NULL DEFAULT 0
+    has_custom_tool_result INTEGER NOT NULL DEFAULT 0,
+    has_confirmation INTEGER NOT NULL DEFAULT 0
   )`,
+];
+
+const DO_PROJECTION_MIGRATIONS = [
+  "ALTER TABLE do_session_projection_cursor ADD COLUMN agent_event_count INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE do_session_thread_projection ADD COLUMN last_session_status_type TEXT",
+  "ALTER TABLE do_session_thread_projection ADD COLUMN last_session_idle_stop_type TEXT",
+  "ALTER TABLE do_session_thread_projection ADD COLUMN last_session_idle_event_ids_json TEXT NOT NULL DEFAULT '[]'",
+  "ALTER TABLE do_session_tool_call_index ADD COLUMN has_confirmation INTEGER NOT NULL DEFAULT 0",
 ];
 
 function num(v: unknown, fallback = 0): number {
@@ -119,30 +133,45 @@ export class SessionProjectionDoIndex {
     for (const stmt of DO_PROJECTION_DDL) {
       this.sql.exec(stmt);
     }
+    for (const migration of DO_PROJECTION_MIGRATIONS) {
+      try {
+        this.sql.exec(migration);
+      } catch {
+        // Column already exists on fresh or migrated DO instances.
+      }
+    }
     this.sql.exec(
-      "INSERT OR IGNORE INTO do_session_projection_cursor (id, last_indexed_seq) VALUES (1, 0)",
+      "INSERT OR IGNORE INTO do_session_projection_cursor (id, last_indexed_seq, agent_event_count) VALUES (1, 0, 0)",
     );
     this.schemaReady = true;
   }
 
-  private getCursor(): number {
+  private getCursor(): { lastIndexedSeq: number; agentEventCount: number } {
     this.ensureSchema();
     const rows = this.sql
-      .exec("SELECT last_indexed_seq FROM do_session_projection_cursor WHERE id = 1")
+      .exec("SELECT last_indexed_seq, agent_event_count FROM do_session_projection_cursor WHERE id = 1")
       .toArray();
-    return rows.length > 0 ? num(rows[0]!.last_indexed_seq, 0) : 0;
+    if (rows.length === 0) return { lastIndexedSeq: 0, agentEventCount: 0 };
+    return {
+      lastIndexedSeq: num(rows[0]!.last_indexed_seq, 0),
+      agentEventCount: num(rows[0]!.agent_event_count, 0),
+    };
   }
 
-  private setCursor(seq: number): void {
+  private setCursor(seq: number, agentEventCount: number): void {
     this.sql.exec(
-      "UPDATE do_session_projection_cursor SET last_indexed_seq = ? WHERE id = 1",
+      "UPDATE do_session_projection_cursor SET last_indexed_seq = ?, agent_event_count = ? WHERE id = 1",
       seq,
+      agentEventCount,
     );
   }
 
   private loadThreadState(threadId: string): {
     state: SessionProjectionState;
     laneLastStatus: "running" | "idle" | null;
+    lastSessionStatusType: string | null;
+    lastSessionIdleStopType: string | null;
+    lastSessionIdleEventIds: string[];
   } {
     const ws = this.scope.workspaceId ?? "";
     const sid = this.scope.sessionId ?? "";
@@ -153,6 +182,9 @@ export class SessionProjectionDoIndex {
       return {
         state: emptySessionProjectionState({ workspaceId: ws, sessionId: sid, threadId }),
         laneLastStatus: null,
+        lastSessionStatusType: null,
+        lastSessionIdleStopType: null,
+        lastSessionIdleEventIds: [],
       };
     }
     const r = rows[0]!;
@@ -217,7 +249,13 @@ export class SessionProjectionDoIndex {
     const laneStatus = r.lane_last_status === "running" || r.lane_last_status === "idle"
       ? r.lane_last_status
       : null;
-    return { state: { thread, openCalls }, laneLastStatus: laneStatus };
+    return {
+      state: { thread, openCalls },
+      laneLastStatus: laneStatus,
+      lastSessionStatusType: typeof r.last_session_status_type === "string" ? r.last_session_status_type : null,
+      lastSessionIdleStopType: typeof r.last_session_idle_stop_type === "string" ? r.last_session_idle_stop_type : null,
+      lastSessionIdleEventIds: parseArray(r.last_session_idle_event_ids_json),
+    };
   }
 
   private persistThreadState(
@@ -225,6 +263,9 @@ export class SessionProjectionDoIndex {
     upsertedCalls: readonly SessionOpenCall[],
     deletedCallIds: readonly string[],
     laneLastStatus: "running" | "idle" | null,
+    lastSessionStatusType: string | null,
+    lastSessionIdleStopType: string | null,
+    lastSessionIdleEventIds: readonly string[],
   ): void {
     this.sql.exec(
       `INSERT INTO do_session_thread_projection (
@@ -235,8 +276,8 @@ export class SessionProjectionDoIndex {
         turn_custom_ids_json, unknown_warning_tool_ids_json,
         ready_kind, ready_at_ms, interrupt_requested_seq,
         usage_input_tokens, usage_output_tokens, usage_cache_read_tokens, usage_cache_creation_tokens,
-        lane_last_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        lane_last_status, last_session_status_type, last_session_idle_stop_type, last_session_idle_event_ids_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(thread_id) DO UPDATE SET
         applied_seq = excluded.applied_seq,
         phase = excluded.phase,
@@ -260,7 +301,10 @@ export class SessionProjectionDoIndex {
         usage_output_tokens = excluded.usage_output_tokens,
         usage_cache_read_tokens = excluded.usage_cache_read_tokens,
         usage_cache_creation_tokens = excluded.usage_cache_creation_tokens,
-        lane_last_status = excluded.lane_last_status`,
+        lane_last_status = excluded.lane_last_status,
+        last_session_status_type = excluded.last_session_status_type,
+        last_session_idle_stop_type = excluded.last_session_idle_stop_type,
+        last_session_idle_event_ids_json = excluded.last_session_idle_event_ids_json`,
       thread.threadId,
       thread.appliedSeq,
       thread.phase,
@@ -285,6 +329,9 @@ export class SessionProjectionDoIndex {
       thread.usage.cacheReadInputTokens,
       thread.usage.cacheCreationInputTokens,
       laneLastStatus,
+      lastSessionStatusType,
+      lastSessionIdleStopType,
+      JSON.stringify(lastSessionIdleEventIds),
     );
     for (const call of upsertedCalls) {
       this.sql.exec(
@@ -376,6 +423,15 @@ export class SessionProjectionDoIndex {
           id,
         );
       }
+    } else if (type === "user.tool_confirmation") {
+      const id = ev.tool_use_id ?? ev.toolUseId;
+      if (typeof id === "string" && id.length > 0) {
+        this.sql.exec(
+          `INSERT INTO do_session_tool_call_index (call_id, has_confirmation) VALUES (?, 1)
+           ON CONFLICT(call_id) DO UPDATE SET has_confirmation = 1`,
+          id,
+        );
+      }
     }
   }
 
@@ -385,19 +441,23 @@ export class SessionProjectionDoIndex {
     const rows = this.sql
       .exec(
         "SELECT seq, type, data, processed_at, session_thread_id FROM events WHERE seq > ? ORDER BY seq ASC",
-        cursor,
+        cursor.lastIndexedSeq,
       )
       .toArray();
-    if (rows.length === 0) return cursor;
+    if (rows.length === 0) return cursor.lastIndexedSeq;
 
     const loaded = new Map<string, {
       state: SessionProjectionState;
       laneLastStatus: "running" | "idle" | null;
+      lastSessionStatusType: string | null;
+      lastSessionIdleStopType: string | null;
+      lastSessionIdleEventIds: string[];
       upserted: Map<string, SessionOpenCall>;
       deleted: Set<string>;
     }>();
 
-    let maxSeq = cursor;
+    let maxSeq = cursor.lastIndexedSeq;
+    let agentEvents = cursor.agentEventCount;
     for (const row of rows) {
       const seq = num(row.seq, 0);
       if (seq > maxSeq) maxSeq = seq;
@@ -413,12 +473,16 @@ export class SessionProjectionDoIndex {
       if (row.session_thread_id != null && typeof row.session_thread_id === "string") {
         ev.session_thread_id = row.session_thread_id;
       }
+      const evType = String(ev.type ?? "");
+      if (evType.startsWith("agent.")) {
+        agentEvents += 1;
+      }
       this.indexToolCallEvent(ev);
 
       const projEvent: SessionProjectionEvent = {
         ...ev,
         seq,
-        type: String(ev.type ?? ""),
+        type: evType,
         ...(row.processed_at !== null && row.processed_at !== undefined
           ? { processedAtMs: num(row.processed_at) }
           : {}),
@@ -430,6 +494,9 @@ export class SessionProjectionDoIndex {
         entry = {
           state: current.state,
           laneLastStatus: current.laneLastStatus,
+          lastSessionStatusType: current.lastSessionStatusType,
+          lastSessionIdleStopType: current.lastSessionIdleStopType,
+          lastSessionIdleEventIds: current.lastSessionIdleEventIds,
           upserted: new Map(),
           deleted: new Set(),
         };
@@ -437,6 +504,24 @@ export class SessionProjectionDoIndex {
       }
       if (projEvent.type === "session.status_running") entry.laneLastStatus = "running";
       else if (projEvent.type === "session.status_idle") entry.laneLastStatus = "idle";
+      if (projEvent.type.startsWith("session.status_")) {
+        entry.lastSessionStatusType = projEvent.type;
+        if (projEvent.type === "session.status_idle") {
+          const rawStop = (ev.stop_reason ?? ev.stopReason) as
+            | { type?: unknown; event_ids?: unknown; eventIds?: unknown }
+            | undefined;
+          entry.lastSessionIdleStopType = typeof rawStop?.type === "string" ? rawStop.type : null;
+          const rawIds = Array.isArray(rawStop?.eventIds)
+            ? rawStop.eventIds
+            : Array.isArray(rawStop?.event_ids)
+              ? rawStop.event_ids
+              : [];
+          entry.lastSessionIdleEventIds = rawIds.filter((x): x is string => typeof x === "string");
+        } else {
+          entry.lastSessionIdleStopType = null;
+          entry.lastSessionIdleEventIds = [];
+        }
+      }
 
       const folded = foldSessionEvent(entry.state, projEvent);
       entry.state = folded.next;
@@ -456,9 +541,12 @@ export class SessionProjectionDoIndex {
         [...entry.upserted.values()],
         [...entry.deleted],
         entry.laneLastStatus,
+        entry.lastSessionStatusType,
+        entry.lastSessionIdleStopType,
+        entry.lastSessionIdleEventIds,
       );
     }
-    this.setCursor(maxSeq);
+    this.setCursor(maxSeq, agentEvents);
     return maxSeq;
   }
 
@@ -468,7 +556,7 @@ export class SessionProjectionDoIndex {
     this.sql.exec("DELETE FROM do_session_open_calls");
     this.sql.exec("DELETE FROM do_session_thread_projection");
     this.sql.exec("DELETE FROM do_session_tool_call_index");
-    this.setCursor(0);
+    this.setCursor(0, 0);
     return this.catchUp();
   }
 
@@ -524,6 +612,51 @@ export class SessionProjectionDoIndex {
     if (rows.length === 0) return null;
     const val = rows[0]!.lane_last_status;
     return val === "running" || val === "idle" ? val : null;
+  }
+
+  /** O(1) replacement for `settleOnlyReason(history.getEvents(), threadId)`. */
+  laneSettleOnlyReason(threadId: string = PRIMARY_SESSION_THREAD_ID): SettleOnlyReason | null {
+    this.catchUp();
+    const rows = this.sql
+      .exec(
+        `SELECT last_session_status_type, last_session_idle_stop_type, last_session_idle_event_ids_json
+         FROM do_session_thread_projection WHERE thread_id = ?`,
+        threadId,
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+    const r = rows[0]!;
+    if (r.last_session_status_type !== "session.status_idle") return null;
+    if (r.last_session_idle_stop_type === "budget_reached") return "budget_reached";
+    if (r.last_session_idle_stop_type !== "requires_action") return null;
+    const ids = parseArray(r.last_session_idle_event_ids_json);
+    if (ids.length === 0) return null;
+    for (const id of ids) {
+      const idx = this.sql
+        .exec(
+          `SELECT has_user_tool_result, has_agent_tool_result, has_mcp_tool_result,
+                  has_custom_tool_result, has_confirmation
+           FROM do_session_tool_call_index WHERE call_id = ?`,
+          id,
+        )
+        .toArray();
+      const row = idx[0];
+      const answered = row !== undefined && (
+        num(row.has_user_tool_result) === 1
+        || num(row.has_agent_tool_result) === 1
+        || num(row.has_mcp_tool_result) === 1
+        || num(row.has_custom_tool_result) === 1
+        || num(row.has_confirmation) === 1
+      );
+      if (!answered) return "requires_action";
+    }
+    return null;
+  }
+
+  /** O(1) replacement for `countAgentEvents(history.getEvents())`. */
+  agentEventCount(): number {
+    this.catchUp();
+    return this.getCursor().agentEventCount;
   }
 
   /** O(1) projection snapshot for one thread. */

@@ -652,6 +652,24 @@ export function foldSessionEvent(
 
     case "agent.thread_context_compacted": {
       thread.lastCompactedSeq = event.seq;
+      if (thread.readyKind === "compact") {
+        thread.readyKind = "none";
+        thread.readyAtMs = null;
+      }
+      break;
+    }
+
+    case "session.compaction_requested": {
+      if (
+        thread.phase !== "terminated"
+        && thread.openWorkerCount === 0
+        && thread.openClientCount === 0
+        && thread.readyKind === "none"
+      ) {
+        thread.readyKind = "compact";
+        thread.readyAtMs = nowMs;
+        wakeTargets.add("model");
+      }
       break;
     }
 

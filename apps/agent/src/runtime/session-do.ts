@@ -4898,18 +4898,15 @@ export class SessionDO extends DurableObject<Env> {
 
   private toolUseExists(toolUseId: string, history: HistoryStore): boolean {
     try {
-      if (history instanceof SqliteHistory && this._projectionIndex) {
-        return this._projectionIndex.toolUseExists(toolUseId);
-      }
-      return knownToolCallIds(asWireEvents(history.getEvents())).has(toolUseId);
+      return history instanceof SqliteHistory && this._projectionIndex
+        ? this._projectionIndex.toolUseExists(toolUseId)
+        : knownToolCallIds(asWireEvents(history.getEvents())).has(toolUseId);
     } catch { return true; }
   }
 
   /** The lane's last status event in the durable log (O(1) via DO projection index). */
   private laneLastStatus(history: HistoryStore, threadId: string): LaneStatus | null {
-    if (history instanceof SqliteHistory && this._projectionIndex) {
-      return this._projectionIndex.laneLastStatus(threadId);
-    }
+    if (history instanceof SqliteHistory && this._projectionIndex) return this._projectionIndex.laneLastStatus(threadId);
     let last: LaneStatus | null = null;
     for (const e of history.getEvents()) {
       if (((e as { session_thread_id?: string }).session_thread_id ?? "sthr_primary") !== threadId) continue;
@@ -4964,16 +4961,12 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   private laneSettleOnlyReason(history: HistoryStore, threadId: string): SettleOnlyReason | null {
-    const pending = (this.state.pending_tool_calls ?? []).filter((p) => p.execution !== "worker");
-    if (pending.length > 0) return "requires_action";
+    if ((this.state.pending_tool_calls ?? []).some((p) => p.execution !== "worker")) return "requires_action";
     try {
-      return settleOnlyReason(
-        history.getEvents() as Array<{ type?: string; [key: string]: unknown }>,
-        threadId,
-      );
-    } catch {
-      return null;
-    }
+      return history instanceof SqliteHistory && this._projectionIndex
+        ? this._projectionIndex.laneSettleOnlyReason(threadId)
+        : settleOnlyReason(history.getEvents() as Array<{ type?: string; [key: string]: unknown }>, threadId);
+    } catch { return null; }
   }
 
   private acceptNoEffectAnswer(event: SessionEvent, history: HistoryStore): Response {
@@ -4987,10 +4980,9 @@ export class SessionDO extends DurableObject<Env> {
 
   private toolUseAlreadyAnswered(toolUseId: string, history: HistoryStore): boolean {
     try {
-      if (history instanceof SqliteHistory && this._projectionIndex) {
-        return this._projectionIndex.toolUseAlreadyAnswered(toolUseId);
-      }
-      return toolUseIsAnswered(toolUseId, asWireEvents(history.getEvents()));
+      return history instanceof SqliteHistory && this._projectionIndex
+        ? this._projectionIndex.toolUseAlreadyAnswered(toolUseId)
+        : toolUseIsAnswered(toolUseId, asWireEvents(history.getEvents()));
     } catch { return false; }
   }
 
@@ -6089,7 +6081,9 @@ export class SessionDO extends DurableObject<Env> {
       const runHarness = async (userMessage = ctx.userMessage) => {
         const attempts = await runTurnAttempts({
           run: () => harness.run({ ...ctx, userMessage }),
-          agentEventCount: () => countAgentEvents(history.getEvents()),
+          agentEventCount: () => (history instanceof SqliteHistory && this._projectionIndex
+            ? this._projectionIndex.agentEventCount()
+            : countAgentEvents(history.getEvents())),
           // A lost execution fence is a cancellation too: the replacement owner
           // runs the turn, so this one must neither retry nor report.
           isCancelled: (error) => isTurnCancellationError(error) || abortController.signal.aborted,

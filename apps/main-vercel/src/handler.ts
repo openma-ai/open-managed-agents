@@ -1,5 +1,6 @@
 import type { ManagedEnvironmentWorker } from "@open-managed-agents/managed-runtime-host";
 import { timingSafeEqual } from "node:crypto";
+import type { VercelProjectionDrainer } from "./projection-runner.js";
 
 export interface WebFetchApplication {
   fetch(request: Request): Response | Promise<Response>;
@@ -8,8 +9,12 @@ export interface WebFetchApplication {
 export interface VercelControlPlaneHandlerOptions {
   loadApi(): Promise<WebFetchApplication>;
   loadEnvironmentWorker(): Promise<ManagedEnvironmentWorker>;
+  /** Optional ADR 0018 serverless projection drainer (for bounded drain + held-tool resume). */
+  loadProjectionDrainer?(): Promise<VercelProjectionDrainer>;
   waitUntil(promise: Promise<unknown>): void;
   cronSecret?: string;
+  /** Optional dedicated Bearer secret for held-tool completion callbacks (defaults to `cronSecret`). */
+  heldToolSecret?: string;
   pollTimeoutMs?: number;
   onError?(error: unknown): void;
 }
@@ -18,6 +23,7 @@ export interface VercelControlPlaneHandler extends WebFetchApplication {}
 
 const webhookPath = "/api/openma/environment/webhook";
 const pollPath = "/api/openma/environment/poll";
+const heldToolCompletePath = "/api/openma/tools/held/complete";
 
 function json(body: unknown, status: number, headers?: Record<string, string>): Response {
   return Response.json(body, {
@@ -80,8 +86,13 @@ export function createVercelControlPlaneHandler(
   }
   let api: Promise<WebFetchApplication> | undefined;
   let environmentWorker: Promise<ManagedEnvironmentWorker> | undefined;
+  let projectionDrainer: Promise<VercelProjectionDrainer> | undefined;
   const loadApi = () => api ??= options.loadApi();
   const loadWorker = () => environmentWorker ??= options.loadEnvironmentWorker();
+  const loadDrainer = () => {
+    if (!options.loadProjectionDrainer) return undefined;
+    return projectionDrainer ??= options.loadProjectionDrainer();
+  };
 
   return {
     async fetch(request) {
@@ -119,11 +130,88 @@ export function createVercelControlPlaneHandler(
         }
         try {
           const worker = await loadWorker();
-          await withTimeout(request.signal, pollTimeoutMs, (signal) => worker.drain(signal));
-          return json({ ok: true }, 200);
+          const drainerPromise = loadDrainer();
+          const drainer = drainerPromise ? await drainerPromise : undefined;
+          const projection = await withTimeout(request.signal, pollTimeoutMs, async (signal) => {
+            await worker.drain(signal);
+            return drainer ? drainer.drainOnce(signal) : undefined;
+          });
+          return json(
+            projection === undefined
+              ? { ok: true }
+              : { ok: true, projection: { claimed: projection.claimed, has_more: projection.hasMoreHint } },
+            200,
+          );
         } catch (error) {
           options.onError?.(error);
           return json({ error: "environment_poll_failed" }, 503);
+        }
+      }
+
+      if (path === heldToolCompletePath) {
+        if (request.method !== "POST") return methodNotAllowed("POST");
+        const secret = (options.heldToolSecret ?? options.cronSecret)?.trim();
+        if (!secret) return json({ error: "held_tool_callback_not_configured" }, 503);
+        if (!sameSecret(request.headers.get("authorization"), secret)) {
+          return json({ error: "unauthorized" }, 401, { "www-authenticate": "Bearer" });
+        }
+        const drainerPromise = loadDrainer();
+        if (!drainerPromise) {
+          return json({ error: "projection_drainer_unavailable" }, 503);
+        }
+        let body: Record<string, unknown>;
+        try {
+          const parsed: unknown = await request.json();
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+            return json({ error: "invalid_held_tool_payload" }, 400);
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          return json({ error: "invalid_held_tool_payload" }, 400);
+        }
+        const workspaceId = typeof body.workspace_id === "string" && body.workspace_id.length > 0
+          ? body.workspace_id
+          : null;
+        const sessionId = typeof body.session_id === "string" && body.session_id.length > 0
+          ? body.session_id
+          : null;
+        const toolUseId = typeof body.tool_use_id === "string" && body.tool_use_id.length > 0
+          ? body.tool_use_id
+          : null;
+        if (!workspaceId || !sessionId || !toolUseId) {
+          return json({ error: "invalid_held_tool_payload" }, 400);
+        }
+        try {
+          const drainer = await drainerPromise;
+          const result = await drainer.completeHeldTool({
+            workspaceId,
+            sessionId,
+            ...(typeof body.thread_id === "string" && body.thread_id.length > 0 ? { threadId: body.thread_id } : {}),
+            toolUseId,
+            ...(typeof body.external_handle === "string" && body.external_handle.length > 0
+              ? { externalHandle: body.external_handle }
+              : {}),
+            content: body.content ?? "",
+            ...(typeof body.is_error === "boolean" ? { isError: body.is_error } : {}),
+            ...(typeof body.next_seq === "number" && Number.isSafeInteger(body.next_seq) && body.next_seq > 0
+              ? { nextSeq: body.next_seq }
+              : {}),
+          });
+          if (result.status === "handle_mismatch") {
+            return json({ error: "external_handle_mismatch" }, 409);
+          }
+          if (result.resumed) {
+            options.waitUntil(
+              drainer.drainOnce().catch((error) => {
+                options.onError?.(error);
+              }),
+            );
+            return json({ status: "resumed", applied_seq: result.appliedSeq }, 202);
+          }
+          return json({ status: result.status }, 200);
+        } catch (error) {
+          options.onError?.(error);
+          return json({ error: "held_tool_complete_failed" }, 503);
         }
       }
 

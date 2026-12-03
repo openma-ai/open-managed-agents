@@ -6,7 +6,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./tenants": "./src/tenants.ts",
-    "./local-agent": "./src/local-agent.ts"
+    "./local-agent": "./src/local-agent.ts",
+    "./local-worker": "./src/local-worker.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

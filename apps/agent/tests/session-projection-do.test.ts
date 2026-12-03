@@ -61,6 +61,29 @@ describe("Cloudflare SessionProjectionDoIndex & RunnerHostDO (ADR 0018)", () => 
       insertEvent("session.status_idle", { id: "ev_7", type: "session.status_idle", stop_reason: { type: "end_turn" } });
       expect(index.shouldAppendWorkerAgentResult("tu_1")).toBe(false);
       expect(index.laneLastStatus()).toBe("idle");
+      expect(index.laneSettleOnlyReason()).toBeNull();
+      expect(index.agentEventCount()).toBe(3);
+
+      // requires_action settle-only gate stays active until answered, then clears in O(1)
+      insertEvent("agent.custom_tool_use", { id: "ct_gate", type: "agent.custom_tool_use", name: "approve_deploy" });
+      insertEvent("session.status_idle", {
+        id: "ev_8",
+        type: "session.status_idle",
+        stop_reason: { type: "requires_action", event_ids: ["ct_gate"] },
+      });
+      expect(index.laneSettleOnlyReason()).toBe("requires_action");
+      expect(index.agentEventCount()).toBe(4);
+
+      insertEvent("user.custom_tool_result", { id: "ev_9", type: "user.custom_tool_result", custom_tool_use_id: "ct_gate" });
+      expect(index.laneSettleOnlyReason()).toBeNull();
+
+      // budget_reached idle reports budget_reached
+      insertEvent("session.status_idle", {
+        id: "ev_10",
+        type: "session.status_idle",
+        stop_reason: { type: "budget_reached" },
+      });
+      expect(index.laneSettleOnlyReason()).toBe("budget_reached");
 
       const beforeRebuild = index.getThreadProjection();
       index.rebuild();
@@ -72,6 +95,8 @@ describe("Cloudflare SessionProjectionDoIndex & RunnerHostDO (ADR 0018)", () => 
       expect(index.toolUseAlreadyAnswered("tu_1")).toBe(true);
       expect(index.shouldAppendWorkerAgentResult("tu_1")).toBe(false);
       expect(index.laneLastStatus()).toBe("idle");
+      expect(index.laneSettleOnlyReason()).toBe("budget_reached");
+      expect(index.agentEventCount()).toBe(4);
     });
   });
 
