@@ -64,3 +64,47 @@ export type {
   SessionTurnCancelReason,
 } from "./cancellation";
 export { abortableDelay, abortedError, cancellationError, isAbortError, linkAbort, untilAborted } from "./turn-abort";
+export {
+  PRIMARY_SESSION_THREAD_ID,
+  activeOutcomeFromProjection,
+  cloneSessionProjectionState,
+  decideSessionStep,
+  emptySessionProjectionState,
+  emptySessionThreadProjection,
+  foldSessionEvent,
+  foldSessionEvents,
+  openBatchToolCallsFromProjection,
+  projectionEventThreadId,
+  rebuildSessionProjection,
+  shouldAppendWorkerAgentResultFromProjection,
+} from "./projection";
+export type {
+  ClaimReadyThreadResult,
+  ClaimedSessionThread,
+  EventProjectionStorePort,
+  ModelStreamPort,
+  RenewThreadClaimResult,
+  SessionOpenCall,
+  SessionOpenCallKind,
+  SessionOpenCallLane,
+  SessionOpenCallState,
+  SessionProjectionDelta,
+  SessionProjectionEvent,
+  SessionProjectionState,
+  SessionStepDecision,
+  SessionThreadClaimFence,
+  SessionThreadPhase,
+  SessionThreadProjection,
+  SessionThreadReadyKind,
+  SessionUsageTotals,
+  SettleThreadClaimResult,
+  StreamFanoutPort,
+  WakeSchedulerPort,
+} from "./projection";
+export { SessionSlotRunner } from "./slot-runner";
+export type {
+  SlotClaim,
+  SlotLeaseFence,
+  SlotRunnerMetrics,
+  SlotRunnerOptions,
+} from "./slot-runner";

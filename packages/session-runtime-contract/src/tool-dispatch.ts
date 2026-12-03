@@ -185,6 +185,10 @@ export interface ToolDispatchInput {
 export type ToolDispatchOutcome = Pick<ToolRequestResult, "status" | "content" | "isError" | "outcome"> & {
   /** The request was durably queued and the model turn must park. */
   pending?: boolean;
+  /** The tool call transitioned into an externally held state (`agent.tool_held`). */
+  held?: boolean;
+  /** Opaque external handle (job ID / workflow run ID / sandbox task ID) for held tools. */
+  externalHandle?: string;
   requestId?: string;
 };
 

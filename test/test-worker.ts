@@ -114,6 +114,8 @@ import customInvocationsSchema from "../apps/main/migrations/0032_custom_invocat
 import toolRequestsSchema from "../apps/main/migrations/0033_lumpy_captain_britain.sql?raw";
 // @ts-expect-error vitest resolves SQL via ?raw
 import toolRequestMetadataSchema from "../apps/main/migrations/0034_magical_wiccan.sql?raw";
+// @ts-expect-error vitest resolves SQL via ?raw
+import sessionProjectionSchema from "../apps/main/migrations/0035_flawless_doctor_doom.sql?raw";
 
 const MIGRATIONS_RAW: string[] = [
   authSchema as string,
@@ -156,6 +158,7 @@ const MIGRATIONS_RAW: string[] = [
   // "D1_ERROR: no such table: managed_tool_requests".
   toolRequestsSchema as string,
   toolRequestMetadataSchema as string,
+  sessionProjectionSchema as string,
 ];
 
 const INTEGRATIONS_MIGRATIONS_RAW: string[] = [integrationsSchema as string];

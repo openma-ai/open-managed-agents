@@ -7,6 +7,32 @@ import { getDeclaredToolCapability, resolveToolCapability } from "./tool-capabil
 import { isMcpTool } from "./tool-events";
 import { AUTO_PERMISSION_ASK, ToolFailureError } from "./tools";
 
+export const TOOL_HOLD_RESULT = Symbol.for("openma.toolHoldResult");
+
+export interface HeldToolResult {
+  readonly [TOOL_HOLD_RESULT]: true;
+  readonly externalHandle?: string;
+  readonly note?: string;
+}
+
+/**
+ * Primitive for long-running / non-blocking tools (Vercel serverless jobs,
+ * background coding workers, pi-bot durable jobs): returning `holdToolCall(...)`
+ * emits `agent.tool_held`, parks the thread in `parked_worker` releasing its
+ * runner slot immediately, and resumes durably when `agent.tool_result` lands.
+ */
+export function holdToolCall(externalHandle?: string, note?: string): HeldToolResult {
+  return {
+    [TOOL_HOLD_RESULT]: true,
+    ...(externalHandle !== undefined ? { externalHandle } : {}),
+    ...(note !== undefined ? { note } : {}),
+  };
+}
+
+export function isHeldToolResult(value: unknown): value is HeldToolResult {
+  return typeof value === "object" && value !== null && (value as Record<PropertyKey, unknown>)[TOOL_HOLD_RESULT] === true;
+}
+
 export function toolsToPi(ctx: HarnessContext): AgentTool[] {
   return Object.entries(ctx.tools).map(([name, raw]) => {
     const tool = raw as {
@@ -64,6 +90,25 @@ export function toolsToPi(ctx: HarnessContext): AgentTool[] {
           // coordinate live session threads without touching SandboxPort.
           if (isMcpTool(name) || tool.metadata?.openmaHostOrchestration === true) {
             const value = await tool.execute(params, { toolCallId, messages: [], abortSignal: signal });
+            if (isHeldToolResult(value)) {
+              ctx.runtime.pendingConfirmations ??= [];
+              if (!ctx.runtime.pendingConfirmations.includes(toolCallId)) {
+                ctx.runtime.pendingConfirmations.push(toolCallId);
+              }
+              ctx.runtime.pendingDispatches ??= [];
+              if (!ctx.runtime.pendingDispatches.includes(toolCallId)) {
+                ctx.runtime.pendingDispatches.push(toolCallId);
+              }
+              return {
+                content: [{ type: "text", text: value.note ?? "Tool execution held pending asynchronous completion." }],
+                details: {
+                  openmaPendingConfirmation: true,
+                  openmaToolHeld: true,
+                  ...(value.externalHandle !== undefined ? { externalHandle: value.externalHandle } : {}),
+                },
+                terminate: true,
+              };
+            }
             const record = value && typeof value === "object" ? value as Record<string, any> : undefined;
             const nestedDetails = record?.details && typeof record.details === "object"
               ? record.details as Record<string, any>
@@ -136,7 +181,7 @@ export function toolsToPi(ctx: HarnessContext): AgentTool[] {
             },
             signal ?? new AbortController().signal,
           );
-          if (result.pending) {
+          if (result.pending || result.held) {
             ctx.runtime.pendingConfirmations ??= [];
             if (!ctx.runtime.pendingConfirmations.includes(toolCallId)) {
               ctx.runtime.pendingConfirmations.push(toolCallId);
@@ -150,6 +195,8 @@ export function toolsToPi(ctx: HarnessContext): AgentTool[] {
               details: {
                 openmaPendingConfirmation: true,
                 openmaToolRequestId: result.requestId ?? toolCallId,
+                ...(result.held ? { openmaToolHeld: true } : {}),
+                ...(result.externalHandle !== undefined ? { externalHandle: result.externalHandle } : {}),
               },
               terminate: true,
             };

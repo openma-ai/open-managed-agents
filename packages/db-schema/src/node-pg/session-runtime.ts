@@ -109,3 +109,94 @@ export const managed_tool_request_locks = pgTable(
     primaryKey({ columns: [table.workspace_id, table.session_id] }),
   ],
 );
+
+/**
+ * Rebuildable O(1) per-thread projection derived strictly from committed
+ * `managed_session_events` (ADR 0018).
+ */
+export const session_thread_projection = pgTable(
+  "session_thread_projection",
+  {
+    workspace_id: text("workspace_id").notNull(),
+    session_id: text("session_id").notNull(),
+    thread_id: text("thread_id").notNull(),
+    applied_seq: bigint("applied_seq", { mode: "number" }).notNull().default(0),
+    phase: text("phase").notNull().default("idle"),
+    last_compacted_seq: bigint("last_compacted_seq", { mode: "number" }).notNull().default(0),
+    active_outcome_id: text("active_outcome_id"),
+    active_outcome_event_id: text("active_outcome_event_id"),
+    active_outcome_seq: bigint("active_outcome_seq", { mode: "number" }),
+    active_outcome_iteration: bigint("active_outcome_iteration", { mode: "number" }).notNull().default(0),
+    open_worker_count: bigint("open_worker_count", { mode: "number" }).notNull().default(0),
+    open_client_count: bigint("open_client_count", { mode: "number" }).notNull().default(0),
+    open_unknown_count: bigint("open_unknown_count", { mode: "number" }).notNull().default(0),
+    last_status_type: text("last_status_type"),
+    last_status_seq: bigint("last_status_seq", { mode: "number" }).notNull().default(0),
+    last_idle_stop_reason_type: text("last_idle_stop_reason_type"),
+    turn_custom_ids_json: text("turn_custom_ids_json").notNull().default("[]"),
+    unknown_warning_tool_ids_json: text("unknown_warning_tool_ids_json").notNull().default("[]"),
+    ready_kind: text("ready_kind").notNull().default("none"),
+    ready_at_ms: bigint("ready_at_ms", { mode: "number" }),
+    interrupt_requested_seq: bigint("interrupt_requested_seq", { mode: "number" }),
+    usage_input_tokens: bigint("usage_input_tokens", { mode: "number" }).notNull().default(0),
+    usage_output_tokens: bigint("usage_output_tokens", { mode: "number" }).notNull().default(0),
+    usage_cache_read_tokens: bigint("usage_cache_read_tokens", { mode: "number" }).notNull().default(0),
+    usage_cache_creation_tokens: bigint("usage_cache_creation_tokens", { mode: "number" }).notNull().default(0),
+    claim_owner_id: text("claim_owner_id"),
+    claim_attempt_id: text("claim_attempt_id"),
+    claim_generation: bigint("claim_generation", { mode: "number" }).notNull().default(0),
+    claim_expires_at_ms: bigint("claim_expires_at_ms", { mode: "number" }),
+    updated_at_ms: bigint("updated_at_ms", { mode: "number" }).notNull().default(0),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspace_id, table.session_id, table.thread_id] }),
+    index("idx_session_thread_projection_ready").on(
+      table.ready_kind,
+      table.ready_at_ms,
+      table.claim_expires_at_ms,
+    ),
+    index("idx_session_thread_projection_session").on(
+      table.workspace_id,
+      table.session_id,
+    ),
+  ],
+);
+
+/**
+ * Sparse rebuildable index of currently open tool / custom / MCP / held calls
+ * (ADR 0018). Rows are deleted immediately once the call closes.
+ */
+export const session_open_calls = pgTable(
+  "session_open_calls",
+  {
+    workspace_id: text("workspace_id").notNull(),
+    session_id: text("session_id").notNull(),
+    thread_id: text("thread_id").notNull(),
+    call_id: text("call_id").notNull(),
+    call_kind: text("call_kind").notNull(),
+    lane: text("lane").notNull(),
+    state: text("state").notNull(),
+    tool_name: text("tool_name").notNull(),
+    tool_use_seq: bigint("tool_use_seq", { mode: "number" }).notNull(),
+    batch_seq: bigint("batch_seq", { mode: "number" }).notNull(),
+    concurrency: text("concurrency").notNull(),
+    resource_key: text("resource_key"),
+    external_handle: text("external_handle"),
+    has_user_tool_result: bigint("has_user_tool_result", { mode: "number" }).notNull().default(0),
+    requires_approval: bigint("requires_approval", { mode: "number" }).notNull().default(0),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspace_id, table.session_id, table.thread_id, table.call_id] }),
+    index("idx_session_open_calls_thread_seq").on(
+      table.workspace_id,
+      table.session_id,
+      table.thread_id,
+      table.tool_use_seq,
+    ),
+    index("idx_session_open_calls_lane_state").on(
+      table.lane,
+      table.state,
+      table.tool_use_seq,
+    ),
+  ],
+);

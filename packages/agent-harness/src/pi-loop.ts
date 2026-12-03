@@ -535,8 +535,22 @@ async function translatePiEvent(
   // completes individual tools out of order.
   if (event.type === "message_end" && event.message.role === "toolResult") {
     const message = event.message;
-    const details = message.details as { openmaPendingConfirmation?: boolean; openmaDispatchedUnknown?: boolean } | undefined;
-    if (!details?.openmaPendingConfirmation) {
+    const details = message.details as {
+      openmaPendingConfirmation?: boolean;
+      openmaDispatchedUnknown?: boolean;
+      openmaToolHeld?: boolean;
+      externalHandle?: string;
+    } | undefined;
+    if (details?.openmaToolHeld) {
+      runtime.broadcast({
+        type: "agent.tool_held",
+        tool_use_id: message.toolCallId,
+        parent_event_id: message.toolCallId,
+        ...(typeof details.externalHandle === "string" && details.externalHandle.length > 0
+          ? { external_handle: details.externalHandle }
+          : {}),
+      } as unknown as SessionEvent);
+    } else if (!details?.openmaPendingConfirmation) {
       const content = piContentToWire(message.content ?? []);
       if (isMcpTool(message.toolName)) {
         runtime.broadcast({

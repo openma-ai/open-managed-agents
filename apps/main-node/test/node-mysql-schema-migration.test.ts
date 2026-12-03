@@ -17,7 +17,8 @@ const runtimeResourceTablesSnapshot = "a569ec0b-0d55-4c2a-bd30-401b50191e4b";
 const sandboxTokenHashesSnapshot = "b328314c-2463-496b-9428-8396e54e5a8c";
 const previousWorkSnapshot = "6f23cfa4-a1c3-4c7a-8efa-040a495a1191";
 const toolRequestsSnapshot = "ea72d2bf-9ff1-4794-a1b2-b9d90ea80927";
-const currentSnapshot = "e60ec3de-eccb-4c9f-8347-e3e4a2788de8";
+const toolRequestMetadataSnapshot = "e60ec3de-eccb-4c9f-8347-e3e4a2788de8";
+const currentSnapshot = "b527eb1c-e87e-4392-9fa2-8b2843424ec3";
 const migrations = resolve(import.meta.dirname, "../migrations-sqlite");
 
 describe("main-node MySQL snapshot migrations", () => {
@@ -86,6 +87,19 @@ describe("main-node MySQL snapshot migrations", () => {
     expect(sql.statements.some((statement) =>
       /CREATE INDEX `managed_tool_requests_publish_idx` ON `managed_tool_requests`/u.test(statement))).toBe(true);
     expect(sql.createdTables).toContain("managed_tool_request_locks");
+  });
+
+  it("adds event_seq and rebuildable projection tables when upgrading from 0037 (ADR 0018)", async () => {
+    const sql = new MigrationSqlClient(toolRequestMetadataSnapshot, []);
+    sql.legacyTables.set("managed_session_events", 0);
+    await migrateNodeMysqlSchema(sql, migrations);
+    expect(sql.snapshotId).toBe(currentSnapshot);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_session_events` ADD COLUMN `event_seq` BIGINT/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /CREATE INDEX `idx_managed_session_events_workspace_session_seq` ON `managed_session_events`/u.test(statement))).toBe(true);
+    expect(sql.createdTables).toContain("session_thread_projection");
+    expect(sql.createdTables).toContain("session_open_calls");
   });
 
   it.each([invitationsSnapshot, previousWorkSnapshot, currentSnapshot])(

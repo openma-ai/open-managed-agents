@@ -1,0 +1,131 @@
+import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import { ensureSchema as ensureEventLogSchema } from "@open-managed-agents/event-log/cf-do";
+import {
+  InMemoryEventProjectionStore,
+  PRIMARY_SESSION_THREAD_ID,
+} from "@open-managed-agents/session-runtime-contract/projection";
+import { SessionDO } from "../src/runtime/session-do";
+import { SessionProjectionDoIndex } from "../src/runtime/session-projection-do";
+import { createCloudflareRunnerHost } from "../src/runtime/runner-host-do";
+
+describe("Cloudflare SessionProjectionDoIndex & RunnerHostDO (ADR 0018)", () => {
+  it("folds DO SQLite events incrementally, answers O(1) lookups, and rebuilds identically from events", async () => {
+    const id = env.SESSION_DO.idFromName(`proj-do-test-${crypto.randomUUID()}`);
+    const stub = env.SESSION_DO.get(id);
+
+    await runInDurableObject(stub, async (_instance: SessionDO, state) => {
+      const sql = state.storage.sql;
+      ensureEventLogSchema(sql);
+      const index = new SessionProjectionDoIndex(sql, {
+        workspaceId: "ws_cf",
+        sessionId: "sess_cf_1",
+      });
+      index.ensureSchema();
+
+      const insertEvent = (type: string, data: Record<string, unknown>, threadId = PRIMARY_SESSION_THREAD_ID) => {
+        sql.exec(
+          "INSERT INTO events (type, data, ts, processed_at, session_thread_id) VALUES (?, ?, ?, ?, ?)",
+          type,
+          JSON.stringify(data),
+          Date.now(),
+          Date.now(),
+          threadId,
+        );
+      };
+
+      insertEvent("user.message", { id: "ev_1", type: "user.message", content: [{ type: "text", text: "go" }] });
+      insertEvent("session.status_running", { id: "ev_2", type: "session.status_running" });
+      insertEvent("agent.tool_use", { id: "tu_1", type: "agent.tool_use", name: "bash" });
+      insertEvent("agent.tool_held", { id: "ev_4", type: "agent.tool_held", tool_use_id: "tu_1", external_handle: "cf_job_1" });
+
+      expect(index.toolUseExists("tu_1")).toBe(true);
+      expect(index.toolUseExists("tu_missing")).toBe(false);
+      expect(index.toolUseAlreadyAnswered("tu_1")).toBe(false);
+      expect(index.shouldAppendWorkerAgentResult("tu_1")).toBe(false);
+      expect(index.laneLastStatus()).toBe("running");
+
+      const heldProj = index.getThreadProjection();
+      expect(heldProj.thread.phase).toBe("parked_worker");
+      expect(heldProj.openCalls.get("tu_1")?.state).toBe("held");
+      expect(heldProj.openCalls.get("tu_1")?.externalHandle).toBe("cf_job_1");
+
+      // Public worker receipt arrives before canonical agent.tool_result
+      insertEvent("user.tool_result", { id: "ev_5", type: "user.tool_result", tool_use_id: "tu_1" });
+      expect(index.toolUseAlreadyAnswered("tu_1")).toBe(true);
+      expect(index.shouldAppendWorkerAgentResult("tu_1")).toBe(true);
+
+      // Canonical agent.tool_result closes the call
+      insertEvent("agent.tool_result", { id: "ev_6", type: "agent.tool_result", tool_use_id: "tu_1" });
+      insertEvent("session.status_idle", { id: "ev_7", type: "session.status_idle", stop_reason: { type: "end_turn" } });
+      expect(index.shouldAppendWorkerAgentResult("tu_1")).toBe(false);
+      expect(index.laneLastStatus()).toBe("idle");
+
+      const beforeRebuild = index.getThreadProjection();
+      index.rebuild();
+      const afterRebuild = index.getThreadProjection();
+
+      expect(afterRebuild.thread).toEqual(beforeRebuild.thread);
+      expect([...afterRebuild.openCalls.entries()]).toEqual([...beforeRebuild.openCalls.entries()]);
+      expect(index.toolUseExists("tu_1")).toBe(true);
+      expect(index.toolUseAlreadyAnswered("tu_1")).toBe(true);
+      expect(index.shouldAppendWorkerAgentResult("tu_1")).toBe(false);
+      expect(index.laneLastStatus()).toBe("idle");
+    });
+  });
+
+  it("drives bounded slots via createCloudflareRunnerHost wake/pump and arms follow-up alarms", async () => {
+    const store = new InMemoryEventProjectionStore();
+    let now = 10_000;
+    let alarmAt: number | null = null;
+    const executed: string[] = [];
+
+    await store.applyEvents({ workspaceId: "ws_cf", sessionId: "s_1" }, [
+      { seq: 1, type: "user.message", processedAtMs: 1000 },
+    ]);
+    await store.applyEvents({ workspaceId: "ws_cf", sessionId: "s_2" }, [
+      { seq: 1, type: "user.message", processedAtMs: 1001 },
+    ]);
+    await store.applyEvents({ workspaceId: "ws_cf", sessionId: "s_3" }, [
+      { seq: 1, type: "user.message", processedAtMs: 1002 },
+    ]);
+
+    const host = createCloudflareRunnerHost({
+      ownerId: "cf_runner_host_0",
+      maxSlots: 2,
+      projectionStore: store,
+      alarmStorage: {
+        getAlarm: async () => alarmAt,
+        setAlarm: async (ts) => {
+          alarmAt = typeof ts === "number" ? ts : ts.getTime();
+        },
+      },
+      busyAlarmMs: 200,
+      idleAlarmMs: 5000,
+      nowMs: () => now,
+      executeStep: async (proj) => {
+        executed.push(proj.thread.sessionId);
+        return { nextReadyKind: "none", nextReadyAtMs: null };
+      },
+    });
+
+    // Pass 1 claims 2 of 3 -> hasMoreHint=true -> arms short busy alarm (+200ms)
+    const p1 = await host.wake();
+    expect(p1).toEqual({ claimed: 2, hasMoreHint: true });
+    expect(alarmAt).toBe(10_200);
+
+    // Pass 2 claims remaining 1 -> hasMoreHint=false -> arms idle alarm
+    now = 10_200;
+    alarmAt = null;
+    const p2 = await host.pump();
+    expect(p2).toEqual({ claimed: 1, hasMoreHint: false });
+    expect(alarmAt).toBe(15_200);
+    expect(executed.sort()).toEqual(["s_1", "s_2", "s_3"]);
+
+    // Pass 3 sees empty queue
+    const p3 = await host.pump();
+    expect(p3).toEqual({ claimed: 0, hasMoreHint: false });
+    await host.stop();
+  });
+});

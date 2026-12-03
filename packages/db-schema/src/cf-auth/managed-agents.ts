@@ -527,6 +527,8 @@ export const managed_session_events = sqliteTable(
     type: text("type").notNull(),
     document: text("document").notNull(),
     processed_at: integer("processed_at").notNull(),
+    /** Immutable per-session monotonic commit sequence (ADR 0018); never mutated by markProcessed. */
+    event_seq: integer("event_seq"),
   },
   (table) => [
     primaryKey({ columns: [table.workspace_id, table.session_id, table.id] }),
@@ -549,6 +551,11 @@ export const managed_session_events = sqliteTable(
       table.thread_id,
       table.processed_at,
       table.id,
+    ),
+    index("idx_managed_session_events_workspace_session_seq").on(
+      table.workspace_id,
+      table.session_id,
+      table.event_seq,
     ),
   ],
 );

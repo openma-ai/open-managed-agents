@@ -267,6 +267,13 @@
       "when": 1796283666477,
       "tag": "0037_condemned_thunderbolts",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1796307204698,
+      "tag": "0038_steep_gamma_corps",
+      "breakpoints": true
     }
   ]
 }

@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./tenants": "./src/tenants.ts"
+    "./tenants": "./src/tenants.ts",
+    "./local-agent": "./src/local-agent.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

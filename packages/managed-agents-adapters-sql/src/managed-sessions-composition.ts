@@ -92,6 +92,11 @@ import { SqlMemoryStoreSource } from "./memory-store-sql-source";
 import { SqlSessionPersistence } from "./sessions-sql-persistence";
 import { SqlSessionResourceStore } from "@open-managed-agents/session-resource-store-sql";
 import { SqlSessionRuntimeProjectionPersistence } from "./session-runtime-projection-sql-persistence";
+import { SqlSessionProjectionStore } from "./session-projection-sql";
+import {
+  projectionEventThreadId,
+  type SessionProjectionEvent,
+} from "@open-managed-agents/session-runtime-contract/projection";
 import { SqlSessionSource } from "./session-sql-source";
 import { SqlSessionThreadContextSource } from "./session-thread-context-sql-source";
 import { SqlSessionThreadStore } from "@open-managed-agents/session-thread-store-sql";
@@ -214,6 +219,8 @@ export class SqlManagedSessionsComposition {
   private readonly memoryStores: SqlMemoryStoreSource;
   readonly runtimeHistory: SessionRuntimeHistorySourcePort;
   readonly runtimeProjection: SqlSessionRuntimeProjectionPersistence;
+  /** Rebuildable O(1) ADR 0018 thread projection & open-calls index. */
+  readonly threadProjection: SqlSessionProjectionStore;
   private readonly executionContext: SessionExecutionContextSourcePort;
   private readonly workspaceApps: WorkspaceAppRegistry<SqlManagedSessionsWorkspaceApp>;
 
@@ -243,10 +250,54 @@ export class SqlManagedSessionsComposition {
       executionOutbox,
       canonicalBootstrap,
     });
+    const dialect = dependencies.workInputs?.dialect ?? "sqlite";
+    this.threadProjection = new SqlSessionProjectionStore(client, { dialect });
+    let projectionTablesReady: Promise<boolean> | null = null;
+    const hasProjectionTables = (): Promise<boolean> => {
+      if (!projectionTablesReady) {
+        projectionTablesReady = (async () => {
+          try {
+            await client.prepare("SELECT applied_seq FROM session_thread_projection LIMIT 0").all();
+            return true;
+          } catch {
+            return false;
+          }
+        })();
+      }
+      return projectionTablesReady;
+    };
+    const foldCommittedEvents = async (committed: {
+      workspaceId: string;
+      sessionId: string;
+      events: ReadonlyArray<{ seq: number; event: unknown; processedAtMs: number }>;
+    }): Promise<void> => {
+      if (committed.events.length === 0 || !(await hasProjectionTables())) return;
+      const byThread = new Map<string, SessionProjectionEvent[]>();
+      for (const item of committed.events) {
+        const raw = item.event as Record<string, unknown>;
+        const projEvent: SessionProjectionEvent = {
+          ...raw,
+          seq: item.seq,
+          type: String(raw.type ?? ""),
+          processedAtMs: item.processedAtMs,
+        };
+        const tid = projectionEventThreadId(projEvent);
+        const list = byThread.get(tid);
+        if (list) list.push(projEvent);
+        else byThread.set(tid, [projEvent]);
+      }
+      for (const [threadId, threadEvents] of byThread) {
+        await this.threadProjection.applyEvents(
+          { workspaceId: committed.workspaceId, sessionId: committed.sessionId, threadId },
+          threadEvents,
+        );
+      }
+    };
     this.sessionSource = new SqlSessionSource(client);
     this.sessionEvents = new SqlSessionEventPersistence(client, {
-      dialect: dependencies.workInputs?.dialect ?? "sqlite",
+      dialect,
       executionOutbox,
+      onEventsAppended: foldCommittedEvents,
     });
     this.sessionResources = new SqlSessionResourceStore(client, sealer);
     this.sessionThreads = new SqlSessionThreadStore(client);
@@ -254,7 +305,10 @@ export class SqlManagedSessionsComposition {
     this.memoryStores = new SqlMemoryStoreSource(client);
     const runtimeReaders = createSqlSessionRuntimeReaders(client);
     this.runtimeHistory = runtimeReaders.history;
-    this.runtimeProjection = new SqlSessionRuntimeProjectionPersistence(client, { dialect: dependencies.workInputs?.dialect ?? "sqlite" });
+    this.runtimeProjection = new SqlSessionRuntimeProjectionPersistence(client, {
+      dialect,
+      onEventsAppended: foldCommittedEvents,
+    });
     this.executionContext = new ComposedSessionExecutionContextSource(
       runtimeReaders.executionContext,
       this.sessions,

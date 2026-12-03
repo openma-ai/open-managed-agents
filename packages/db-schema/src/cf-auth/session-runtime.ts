@@ -116,3 +116,95 @@ export const managed_tool_request_locks = sqliteTable(
     primaryKey({ columns: [table.workspace_id, table.session_id] }),
   ],
 );
+
+/**
+ * Rebuildable O(1) per-thread projection derived strictly from committed
+ * `managed_session_events` (ADR 0018). Truncating and replaying events
+ * `seq = 1..N` reproduces every column deterministically.
+ */
+export const session_thread_projection = sqliteTable(
+  "session_thread_projection",
+  {
+    workspace_id: text("workspace_id").notNull(),
+    session_id: text("session_id").notNull(),
+    thread_id: text("thread_id").notNull(),
+    applied_seq: integer("applied_seq").notNull().default(0),
+    phase: text("phase").notNull().default("idle"),
+    last_compacted_seq: integer("last_compacted_seq").notNull().default(0),
+    active_outcome_id: text("active_outcome_id"),
+    active_outcome_event_id: text("active_outcome_event_id"),
+    active_outcome_seq: integer("active_outcome_seq"),
+    active_outcome_iteration: integer("active_outcome_iteration").notNull().default(0),
+    open_worker_count: integer("open_worker_count").notNull().default(0),
+    open_client_count: integer("open_client_count").notNull().default(0),
+    open_unknown_count: integer("open_unknown_count").notNull().default(0),
+    last_status_type: text("last_status_type"),
+    last_status_seq: integer("last_status_seq").notNull().default(0),
+    last_idle_stop_reason_type: text("last_idle_stop_reason_type"),
+    turn_custom_ids_json: text("turn_custom_ids_json").notNull().default("[]"),
+    unknown_warning_tool_ids_json: text("unknown_warning_tool_ids_json").notNull().default("[]"),
+    ready_kind: text("ready_kind").notNull().default("none"),
+    ready_at_ms: integer("ready_at_ms"),
+    interrupt_requested_seq: integer("interrupt_requested_seq"),
+    usage_input_tokens: integer("usage_input_tokens").notNull().default(0),
+    usage_output_tokens: integer("usage_output_tokens").notNull().default(0),
+    usage_cache_read_tokens: integer("usage_cache_read_tokens").notNull().default(0),
+    usage_cache_creation_tokens: integer("usage_cache_creation_tokens").notNull().default(0),
+    claim_owner_id: text("claim_owner_id"),
+    claim_attempt_id: text("claim_attempt_id"),
+    claim_generation: integer("claim_generation").notNull().default(0),
+    claim_expires_at_ms: integer("claim_expires_at_ms"),
+    updated_at_ms: integer("updated_at_ms").notNull().default(0),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspace_id, table.session_id, table.thread_id] }),
+    index("idx_session_thread_projection_ready").on(
+      table.ready_kind,
+      table.ready_at_ms,
+      table.claim_expires_at_ms,
+    ),
+    index("idx_session_thread_projection_session").on(
+      table.workspace_id,
+      table.session_id,
+    ),
+  ],
+);
+
+/**
+ * Sparse rebuildable index of currently open tool / custom / MCP / held calls
+ * (ADR 0018). Rows are deleted immediately once the call closes.
+ */
+export const session_open_calls = sqliteTable(
+  "session_open_calls",
+  {
+    workspace_id: text("workspace_id").notNull(),
+    session_id: text("session_id").notNull(),
+    thread_id: text("thread_id").notNull(),
+    call_id: text("call_id").notNull(),
+    call_kind: text("call_kind").notNull(),
+    lane: text("lane").notNull(),
+    state: text("state").notNull(),
+    tool_name: text("tool_name").notNull(),
+    tool_use_seq: integer("tool_use_seq").notNull(),
+    batch_seq: integer("batch_seq").notNull(),
+    concurrency: text("concurrency").notNull(),
+    resource_key: text("resource_key"),
+    external_handle: text("external_handle"),
+    has_user_tool_result: integer("has_user_tool_result").notNull().default(0),
+    requires_approval: integer("requires_approval").notNull().default(0),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspace_id, table.session_id, table.thread_id, table.call_id] }),
+    index("idx_session_open_calls_thread_seq").on(
+      table.workspace_id,
+      table.session_id,
+      table.thread_id,
+      table.tool_use_seq,
+    ),
+    index("idx_session_open_calls_lane_state").on(
+      table.lane,
+      table.state,
+      table.tool_use_seq,
+    ),
+  ],
+);

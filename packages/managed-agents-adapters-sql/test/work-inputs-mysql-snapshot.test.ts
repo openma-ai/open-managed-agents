@@ -8,6 +8,6 @@ it("recognizes the legal 0034 identity without re-running previous structural tr
   first:async()=> (text.includes("GET_LOCK")?{acquired:1}:text.includes("SELECT snapshot_id")?{snapshot_id:installed}:null) as never,
   all:async()=>({results:[]}),run:async()=>{if(text.includes("INSERT INTO openma_schema_metadata"))installed=String(values[1]);return {meta:{changes:1}};}};},batch:async()=>[],exec:async text=>{ddl.push(text);}};
  await expect(migrateNodeMysqlSchema(sql,fileURLToPath(new URL("../../../apps/main-node/migrations-sqlite",import.meta.url)))).resolves.toBeUndefined();
- expect(installed).toBe("e60ec3de-eccb-4c9f-8347-e3e4a2788de8");
+ expect(installed).toBe("b527eb1c-e87e-4392-9fa2-8b2843424ec3");
  expect(ddl.some(s=>s.startsWith("ALTER TABLE")||s.startsWith("DROP TABLE"))).toBe(false);
 });

@@ -71,6 +71,12 @@ export class SqlSessionRuntimeProjectionPersistence
   readonly #now: () => Date;
   readonly #dialect: "sqlite" | "postgres" | "mysql";
   readonly #warn: (entry: ReturnType<typeof projectionEventIdCollisionWarning>) => void;
+  readonly #onEventsAppended?: (committed: {
+    workspaceId: string;
+    sessionId: string;
+    events: ReadonlyArray<{ seq: number; event: RuntimeProducedSessionEvent; processedAtMs: number }>;
+  }) => Promise<void> | void;
+  #eventSeqColumnPromise: Promise<boolean> | null = null;
 
   constructor(
     private readonly client: SqlClient,
@@ -78,6 +84,11 @@ export class SqlSessionRuntimeProjectionPersistence
       now?: () => Date;
       dialect?: "sqlite" | "postgres" | "mysql";
       warn?: (entry: ReturnType<typeof projectionEventIdCollisionWarning>) => void;
+      onEventsAppended?: (committed: {
+        workspaceId: string;
+        sessionId: string;
+        events: ReadonlyArray<{ seq: number; event: RuntimeProducedSessionEvent; processedAtMs: number }>;
+      }) => Promise<void> | void;
     } = {},
   ) {
     this.#dialect = options.dialect ?? "sqlite";
@@ -85,6 +96,36 @@ export class SqlSessionRuntimeProjectionPersistence
     this.#warn = options.warn ?? ((entry) => {
       console.warn(JSON.stringify({ level: "warn", ...entry }));
     });
+    this.#onEventsAppended = options.onEventsAppended;
+  }
+
+  private hasEventSeqColumn(): Promise<boolean> {
+    if (!this.#eventSeqColumnPromise) {
+      this.#eventSeqColumnPromise = (async () => {
+        try {
+          await this.client
+            .prepare("SELECT event_seq FROM managed_session_events LIMIT 0")
+            .all();
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+    }
+    return this.#eventSeqColumnPromise;
+  }
+
+  private async nextBaseEventSeq(workspaceId: string, sessionId: string): Promise<number> {
+    const row = await this.client
+      .prepare(
+        `SELECT COALESCE(MAX(event_seq), COUNT(*)) AS base_seq
+         FROM managed_session_events
+         WHERE workspace_id = ? AND session_id = ?`,
+      )
+      .bind(workspaceId, sessionId)
+      .first<{ base_seq: number | string | null }>();
+    const parsed = Number(row?.base_seq ?? 0);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
   }
 
   async findCurrent(
@@ -402,6 +443,10 @@ export class SqlSessionRuntimeProjectionPersistence
       ? await customInvocationPublicationStatements({sql:this.client,projection:input,turnId:guarded!.turnId,dialect:this.#dialect,fenceSql,fenceBindings}) : [];
     if (invocationStatements === null) return {type:"execution_fence_lost"};
     const sourceById = new Map((input.sourceEvents ?? []).map(event => [event.id, event]));
+    const assignEventSeq = input.events.length > 0 && await this.hasEventSeqColumn();
+    const baseSeq = assignEventSeq
+      ? await this.nextBaseEventSeq(input.workspaceId, input.sessionId)
+      : 0;
     const eventStatements = input.events.map((event, index) => {
       const document = JSON.parse(encodeSessionEventDocument(event,
         { revision: input.expectedRevision + 1, index }, guarded?.turnId ?? fence?.executionId, undefined,
@@ -411,6 +456,32 @@ export class SqlSessionRuntimeProjectionPersistence
       const source = sourceById.get(event.id);
       if (environmentWorkFence !== undefined && source !== undefined) {
         document.source_position.runtime_input = source;
+      }
+      if (assignEventSeq) {
+        return this.client.prepare(
+          `INSERT INTO managed_session_events
+            (workspace_id, session_id, thread_id, id, type, document, processed_at, event_seq)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM managed_sessions
+               WHERE workspace_id = ? AND id = ? AND revision = ?
+            )
+              ${fenceSql}
+           ON CONFLICT (workspace_id, session_id, id) DO NOTHING`,
+        ).bind(
+          input.workspaceId,
+          input.sessionId,
+          "sessionThreadId" in event ? event.sessionThreadId ?? null : null,
+          event.id,
+          event.type,
+          JSON.stringify(document),
+          timestamp(event.processedAt),
+          baseSeq + index + 1,
+          input.workspaceId,
+          input.sessionId,
+          input.expectedRevision,
+          ...fenceBindings,
+        );
       }
       return this.client.prepare(
           `INSERT INTO managed_session_events
@@ -562,6 +633,17 @@ export class SqlSessionRuntimeProjectionPersistence
       throw new Error(
         `Runtime projection affected ${updateResult.meta.changes} session rows`,
       );
+    }
+    if (assignEventSeq && this.#onEventsAppended && input.events.length > 0) {
+      await this.#onEventsAppended({
+        workspaceId: input.workspaceId,
+        sessionId: input.sessionId,
+        events: input.events.map((event, index) => ({
+          seq: baseSeq + index + 1,
+          event,
+          processedAtMs: timestamp(event.processedAt),
+        })),
+      });
     }
     const projected = await this.findCurrent(input);
     if (projected === null) {
