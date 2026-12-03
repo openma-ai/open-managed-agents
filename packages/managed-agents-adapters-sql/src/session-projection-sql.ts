@@ -629,6 +629,92 @@ export class SqlSessionProjectionStore implements EventProjectionStorePort {
     const whereSql = whereClauses.join(" AND ");
 
     if (this.sql.rowLockTransactions && (this.dialect === "postgres" || this.dialect === "mysql")) {
+      const claimLockedRow = async (
+        tx: SqlTransaction,
+        row: ThreadProjectionRow,
+      ): Promise<ClaimedSessionThread> => {
+        const nextGen = num(row.claim_generation) + 1;
+        const attemptId = generateAttemptId();
+        await tx
+          .prepare(
+            `UPDATE session_thread_projection
+             SET claim_owner_id = ?, claim_attempt_id = ?, claim_generation = ?, claim_expires_at_ms = ?, updated_at_ms = ?
+             WHERE workspace_id = ? AND session_id = ? AND thread_id = ?`,
+          )
+          .bind(
+            input.ownerId,
+            attemptId,
+            nextGen,
+            expiresAtMs,
+            input.nowMs,
+            row.workspace_id,
+            row.session_id,
+            row.thread_id,
+          )
+          .run();
+        const calls = await tx
+          .prepare(
+            `SELECT * FROM session_open_calls
+             WHERE workspace_id = ? AND session_id = ? AND thread_id = ?
+             ORDER BY tool_use_seq ASC, call_id ASC`,
+          )
+          .bind(row.workspace_id, row.session_id, row.thread_id)
+          .all<OpenCallRow>();
+        const openCalls = new Map<string, SessionOpenCall>();
+        for (const c of calls.results ?? []) openCalls.set(c.call_id, rowToOpenCall(c));
+        return {
+          projection: { thread: rowToThreadProjection(row), openCalls },
+          fence: {
+            workspaceId: row.workspace_id,
+            sessionId: row.session_id,
+            threadId: row.thread_id,
+            ownerId: input.ownerId,
+            attemptId,
+            generation: nextGen,
+            leaseExpiresAtMs: expiresAtMs,
+          },
+        };
+      };
+
+      if (this.dialect === "mysql") {
+        // MySQL InnoDB acquires FOR UPDATE locks during the storage-engine scan
+        // before filesort/LIMIT, so a range + ORDER BY FOR UPDATE SKIP LOCKED
+        // query locks unrelated ready rows and starves concurrent workers.
+        // Select candidate PKs lock-free first, then acquire exact primary-key
+        // FOR UPDATE SKIP LOCKED inside the transaction.
+        const candidateLimit = Math.max(limit * 8, 32);
+        const candidateRows = await this.sql
+          .prepare(
+            `SELECT workspace_id, session_id, thread_id FROM session_thread_projection
+             WHERE ${whereSql}
+             ORDER BY COALESCE(ready_at_ms, 0) ASC, workspace_id ASC, session_id ASC, thread_id ASC
+             LIMIT ?`,
+          )
+          .bind(...params, candidateLimit)
+          .all<{ workspace_id: string; session_id: string; thread_id: string }>();
+        const candidates = candidateRows.results ?? [];
+        if (candidates.length === 0) return { type: "empty" };
+        const claims = await this.sql.rowLockTransactions.run(async (tx) => {
+          const out: ClaimedSessionThread[] = [];
+          for (const candidate of candidates) {
+            if (out.length >= limit) break;
+            const row = await tx
+              .prepare(
+                `SELECT * FROM session_thread_projection
+                 WHERE workspace_id = ? AND session_id = ? AND thread_id = ?
+                   AND ${whereSql}
+                 FOR UPDATE SKIP LOCKED`,
+              )
+              .bind(candidate.workspace_id, candidate.session_id, candidate.thread_id, ...params)
+              .first<ThreadProjectionRow>();
+            if (!row) continue;
+            out.push(await claimLockedRow(tx, row));
+          }
+          return out;
+        });
+        return claims.length === 0 ? { type: "empty" } : { type: "claimed", claims };
+      }
+
       const claims = await this.sql.rowLockTransactions.run(async (tx) => {
         const rows = await tx
           .prepare(
@@ -644,47 +730,7 @@ export class SqlSessionProjectionStore implements EventProjectionStorePort {
         if (lockedRows.length === 0) return [];
         const out: ClaimedSessionThread[] = [];
         for (const row of lockedRows) {
-          const nextGen = num(row.claim_generation) + 1;
-          const attemptId = generateAttemptId();
-          await tx
-            .prepare(
-              `UPDATE session_thread_projection
-               SET claim_owner_id = ?, claim_attempt_id = ?, claim_generation = ?, claim_expires_at_ms = ?, updated_at_ms = ?
-               WHERE workspace_id = ? AND session_id = ? AND thread_id = ?`,
-            )
-            .bind(
-              input.ownerId,
-              attemptId,
-              nextGen,
-              expiresAtMs,
-              input.nowMs,
-              row.workspace_id,
-              row.session_id,
-              row.thread_id,
-            )
-            .run();
-          const calls = await tx
-            .prepare(
-              `SELECT * FROM session_open_calls
-               WHERE workspace_id = ? AND session_id = ? AND thread_id = ?
-               ORDER BY tool_use_seq ASC, call_id ASC`,
-            )
-            .bind(row.workspace_id, row.session_id, row.thread_id)
-            .all<OpenCallRow>();
-          const openCalls = new Map<string, SessionOpenCall>();
-          for (const c of calls.results ?? []) openCalls.set(c.call_id, rowToOpenCall(c));
-          out.push({
-            projection: { thread: rowToThreadProjection(row), openCalls },
-            fence: {
-              workspaceId: row.workspace_id,
-              sessionId: row.session_id,
-              threadId: row.thread_id,
-              ownerId: input.ownerId,
-              attemptId,
-              generation: nextGen,
-              leaseExpiresAtMs: expiresAtMs,
-            },
-          });
+          out.push(await claimLockedRow(tx, row));
         }
         return out;
       });

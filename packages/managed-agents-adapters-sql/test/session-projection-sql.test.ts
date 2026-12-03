@@ -25,6 +25,7 @@ sessionProjectionSqlAuthorityConformance("sqlite", async (run) => {
     await sql.exec(sessionProjectionSchema);
     await run(sql);
   } finally {
-    await sql.close?.();
+    const closeable = sql as { close?: () => Promise<void> | void };
+    await closeable.close?.();
   }
 });
