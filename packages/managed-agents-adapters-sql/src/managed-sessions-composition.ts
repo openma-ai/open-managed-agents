@@ -92,11 +92,7 @@ import { SqlMemoryStoreSource } from "./memory-store-sql-source";
 import { SqlSessionPersistence } from "./sessions-sql-persistence";
 import { SqlSessionResourceStore } from "@open-managed-agents/session-resource-store-sql";
 import { SqlSessionRuntimeProjectionPersistence } from "./session-runtime-projection-sql-persistence";
-import { SqlSessionProjectionStore } from "./session-projection-sql";
-import {
-  projectionEventThreadId,
-  type SessionProjectionEvent,
-} from "@open-managed-agents/session-runtime-contract/projection";
+import { SqlSessionProjectionStore, createSqlSessionProjectionEventSync } from "./session-projection-sql";
 import { SqlSessionSource } from "./session-sql-source";
 import { SqlSessionThreadContextSource } from "./session-thread-context-sql-source";
 import { SqlSessionThreadStore } from "@open-managed-agents/session-thread-store-sql";
@@ -252,52 +248,10 @@ export class SqlManagedSessionsComposition {
     });
     const dialect = dependencies.workInputs?.dialect ?? "sqlite";
     this.threadProjection = new SqlSessionProjectionStore(client, { dialect });
-    let projectionTablesReady: Promise<boolean> | null = null;
-    const hasProjectionTables = (): Promise<boolean> => {
-      if (!projectionTablesReady) {
-        projectionTablesReady = (async () => {
-          try {
-            await client.prepare("SELECT applied_seq FROM session_thread_projection LIMIT 0").all();
-            return true;
-          } catch {
-            return false;
-          }
-        })();
-      }
-      return projectionTablesReady;
-    };
-    const foldCommittedEvents = async (committed: {
-      workspaceId: string;
-      sessionId: string;
-      events: ReadonlyArray<{ seq: number; event: unknown; processedAtMs: number }>;
-    }): Promise<void> => {
-      if (committed.events.length === 0 || !(await hasProjectionTables())) return;
-      const byThread = new Map<string, SessionProjectionEvent[]>();
-      for (const item of committed.events) {
-        const raw = item.event as Record<string, unknown>;
-        const projEvent: SessionProjectionEvent = {
-          ...raw,
-          seq: item.seq,
-          type: String(raw.type ?? ""),
-          processedAtMs: item.processedAtMs,
-        };
-        const tid = projectionEventThreadId(projEvent);
-        const list = byThread.get(tid);
-        if (list) list.push(projEvent);
-        else byThread.set(tid, [projEvent]);
-      }
-      for (const [threadId, threadEvents] of byThread) {
-        const scope = { workspaceId: committed.workspaceId, sessionId: committed.sessionId, threadId };
-        const minSeq = threadEvents[0]?.seq ?? 0;
-        const current = await this.threadProjection.load(scope);
-        const appliedSeq = current?.thread.appliedSeq ?? 0;
-        if (minSeq > appliedSeq + 1) {
-          await this.threadProjection.catchUpFromEventLog(scope);
-        } else {
-          await this.threadProjection.applyEvents(scope, threadEvents);
-        }
-      }
-    };
+    const foldCommittedEvents = createSqlSessionProjectionEventSync(client, {
+      dialect,
+      store: this.threadProjection,
+    });
     this.sessionSource = new SqlSessionSource(client);
     this.sessionEvents = new SqlSessionEventPersistence(client, {
       dialect,

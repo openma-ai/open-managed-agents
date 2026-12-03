@@ -25,6 +25,7 @@ import {
 } from "@open-managed-agents/managed-agents-application";
 import type { StoredSession } from "@open-managed-agents/session-store";
 import { sessionFromSourceRow } from "./session-sql-source";
+import { createSqlSessionProjectionEventSync } from "./session-projection-sql";
 
 const FAILED_ATTEMPT_SQL = `SELECT 1 FROM managed_session_executions old
       WHERE old.workspace_id = ? AND old.id = ? AND old.session_id = ?
@@ -84,11 +85,13 @@ export class SqlSessionRuntimeProjectionPersistence
       now?: () => Date;
       dialect?: "sqlite" | "postgres" | "mysql";
       warn?: (entry: ReturnType<typeof projectionEventIdCollisionWarning>) => void;
-      onEventsAppended?: (committed: {
-        workspaceId: string;
-        sessionId: string;
-        events: ReadonlyArray<{ seq: number; event: RuntimeProducedSessionEvent; processedAtMs: number }>;
-      }) => Promise<void> | void;
+      onEventsAppended?:
+        | ((committed: {
+            workspaceId: string;
+            sessionId: string;
+            events: ReadonlyArray<{ seq: number; event: RuntimeProducedSessionEvent; processedAtMs: number }>;
+          }) => Promise<void> | void)
+        | null;
     } = {},
   ) {
     this.#dialect = options.dialect ?? "sqlite";
@@ -96,7 +99,10 @@ export class SqlSessionRuntimeProjectionPersistence
     this.#warn = options.warn ?? ((entry) => {
       console.warn(JSON.stringify({ level: "warn", ...entry }));
     });
-    this.#onEventsAppended = options.onEventsAppended;
+    this.#onEventsAppended =
+      options.onEventsAppended === null
+        ? undefined
+        : (options.onEventsAppended ?? createSqlSessionProjectionEventSync(client, { dialect: this.#dialect }));
   }
 
   private hasEventSeqColumn(): Promise<boolean> {

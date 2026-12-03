@@ -1077,3 +1077,69 @@ export class SqlSessionProjectionStore implements EventProjectionStorePort {
     return targetState;
   }
 }
+
+export interface SqlCommittedProjectionEvent {
+  readonly seq: number;
+  readonly event: unknown;
+  readonly processedAtMs: number;
+}
+
+/**
+ * Shared post-commit event sync hook that keeps `session_thread_projection`
+ * and `session_open_calls` caught up after any `managed_session_events` append
+ * (including Work finalization, model-egress usage, startup failures, and
+ * direct event persistence). Lazily probes once whether projection tables
+ * exist so legacy minimal SQL fixtures remain unaffected.
+ */
+export function createSqlSessionProjectionEventSync(
+  sql: SqlClient,
+  options: { dialect?: "sqlite" | "postgres" | "mysql"; store?: SqlSessionProjectionStore } = {},
+): (committed: {
+  workspaceId: string;
+  sessionId: string;
+  events: ReadonlyArray<SqlCommittedProjectionEvent>;
+}) => Promise<void> {
+  const store = options.store ?? new SqlSessionProjectionStore(sql, { dialect: options.dialect });
+  let projectionTablesReady: Promise<boolean> | null = null;
+  const hasProjectionTables = (): Promise<boolean> => {
+    if (!projectionTablesReady) {
+      projectionTablesReady = (async () => {
+        try {
+          await sql.prepare("SELECT applied_seq FROM session_thread_projection LIMIT 0").all();
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+    }
+    return projectionTablesReady;
+  };
+  return async (committed) => {
+    if (committed.events.length === 0 || !(await hasProjectionTables())) return;
+    const byThread = new Map<string, SessionProjectionEvent[]>();
+    for (const item of committed.events) {
+      const raw = item.event as Record<string, unknown>;
+      const projEvent: SessionProjectionEvent = {
+        ...raw,
+        seq: item.seq,
+        type: String(raw.type ?? ""),
+        processedAtMs: item.processedAtMs,
+      };
+      const tid = projectionEventThreadId(projEvent);
+      const list = byThread.get(tid);
+      if (list) list.push(projEvent);
+      else byThread.set(tid, [projEvent]);
+    }
+    for (const [threadId, threadEvents] of byThread) {
+      const scope = { workspaceId: committed.workspaceId, sessionId: committed.sessionId, threadId };
+      const minSeq = threadEvents[0]?.seq ?? 0;
+      const current = await store.load(scope);
+      const appliedSeq = current?.thread.appliedSeq ?? 0;
+      if (minSeq > appliedSeq + 1) {
+        await store.catchUpFromEventLog(scope);
+      } else {
+        await store.applyEvents(scope, threadEvents);
+      }
+    }
+  };
+}

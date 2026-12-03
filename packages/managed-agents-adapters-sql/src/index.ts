@@ -60,7 +60,9 @@ export { SqlCustomToolInvocations, customInvocationSchema, customInvocationMysql
 export { SqlToolRequestStore, managedToolRequestSchema, type SqlToolRequestStoreOptions } from './tool-dispatch-sql';
 export {
   SqlSessionProjectionStore,
+  createSqlSessionProjectionEventSync,
   sessionProjectionSchema,
+  type SqlCommittedProjectionEvent,
   type SqlSessionProjectionDialect,
   type SqlSessionProjectionStoreOptions,
 } from "./session-projection-sql";
