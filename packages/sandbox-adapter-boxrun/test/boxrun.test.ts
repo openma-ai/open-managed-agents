@@ -1,14 +1,17 @@
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
 
 import { BoxRunSandbox, sandboxFactory } from "../src/boxrun";
 
 const originalFetch = globalThis.fetch;
 
-afterEach(() => {
+  afterEach(() => {
   globalThis.fetch = originalFetch;
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -222,6 +225,7 @@ describe("BoxRunSandbox", () => {
 
   it("creates an in-guest output directory while keeping host mounts unsupported", async () => {
     const sandbox = new BoxRunSandbox({ baseUrl: "http://boxrun" });
+    expect(sandbox.sessionOutputMountCapabilities()).toEqual({ durability: "best_effort" });
     await expect(sandbox.mountMemoryStore({ storeName: "m", storeId: "1", readOnly: true })).rejects.toThrow("no mount primitive");
     installFetch((url) => {
       if (url.endsWith("/boxes")) return json({ box_id: "box-1" });
@@ -276,5 +280,111 @@ describe("BoxRunSandbox", () => {
     const failedCreate = new BoxRunSandbox({ baseUrl: "http://boxrun", logger });
     await expect(failedCreate.exec("x")).rejects.toThrow();
     await expect(failedCreate.destroy()).resolves.toBeUndefined();
+  });
+
+  it("selects executionTransport from BOXRUN_EXEC_TRANSPORT and NODE_ENV", async () => {
+    const sseExplicit = await sandboxFactory(
+      { sessionId: "s", workdir: "/w" },
+      { BOXRUN_URL: "http://boxrun", BOXRUN_EXEC_TRANSPORT: "sse" },
+    );
+    expect((sseExplicit as unknown as { opts: { executionTransport?: string } }).opts.executionTransport).toBe("sse");
+
+    const wsExplicit = await sandboxFactory(
+      { sessionId: "s", workdir: "/w" },
+      { BOXRUN_URL: "http://boxrun", BOXRUN_EXEC_TRANSPORT: "websocket" },
+    );
+    expect((wsExplicit as unknown as { opts: { executionTransport?: string } }).opts.executionTransport).toBe("websocket");
+
+    vi.stubEnv("NODE_ENV", "production");
+    const prodDefault = await sandboxFactory(
+      { sessionId: "s", workdir: "/w" },
+      { BOXRUN_URL: "http://boxrun" },
+    );
+    expect((prodDefault as unknown as { opts: { executionTransport?: string } }).opts.executionTransport).toBe("websocket");
+  });
+
+  it("executes commands over WebSocket attach and handles frames, errors, and timeouts", async () => {
+    const wss = new WebSocketServer({ port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", resolve));
+    const { port } = wss.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}/v1/default/`;
+
+    let scenario:
+      | "ok"
+      | "exit-null"
+      | "invalid-json"
+      | "error-msg"
+      | "error-default"
+      | "close-early"
+      | "hang" = "ok";
+    const authHeaders: Array<string | undefined> = [];
+
+    wss.on("connection", (ws, req) => {
+      authHeaders.push(req.headers.authorization);
+      if (scenario === "ok") {
+        ws.send(Buffer.alloc(0), { binary: true });
+        ws.send(Buffer.concat([Buffer.from([1]), Buffer.from("hello\n")]), { binary: true });
+        ws.send(Buffer.concat([Buffer.from([2]), Buffer.from("warn")]), { binary: true });
+        ws.send(Buffer.concat([Buffer.from([9]), Buffer.from("ignored")]), { binary: true });
+        ws.send(JSON.stringify({ type: "keepalive" }));
+        ws.send(JSON.stringify({ type: "exit", exit_code: 0 }));
+        ws.close();
+      } else if (scenario === "exit-null") {
+        ws.send(JSON.stringify({ type: "exit" }));
+        ws.close();
+      } else if (scenario === "invalid-json") {
+        ws.send("not-json");
+      } else if (scenario === "error-msg") {
+        ws.send(JSON.stringify({ type: "error", message: "boom" }));
+      } else if (scenario === "error-default") {
+        ws.send(JSON.stringify({ type: "error" }));
+      } else if (scenario === "close-early") {
+        ws.close();
+      }
+    });
+
+    try {
+      installFetch((url) => {
+        if (url.endsWith("/boxes")) return json({ box_id: "box-ws" });
+        if (url.endsWith("/exec")) return json({ execution_id: "exec-ws" });
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const withToken = new BoxRunSandbox({ baseUrl, bearerToken: "tok", executionTransport: "websocket" });
+      await expect(withToken.exec("echo hi")).resolves.toBe("exit=0\nhello\n[stderr:warn]");
+      expect(authHeaders[0]).toBe("Bearer tok");
+
+      const withoutToken = new BoxRunSandbox({ baseUrl, executionTransport: "websocket", defaultTimeoutSecs: 10 });
+      scenario = "exit-null";
+      await expect(withoutToken.exec("x")).resolves.toBe("exit=?\n");
+      expect(authHeaders[1]).toBeUndefined();
+
+      scenario = "invalid-json";
+      await expect(withoutToken.exec("x")).rejects.toThrow("invalid control frame");
+
+      scenario = "error-msg";
+      await expect(withoutToken.exec("x")).rejects.toThrow("boxrun exec attach failed: boom");
+
+      scenario = "error-default";
+      await expect(withoutToken.exec("x")).rejects.toThrow("boxrun exec attach failed: unknown error");
+
+      scenario = "close-early";
+      await expect(withoutToken.exec("x")).rejects.toThrow("closed before exit");
+
+      scenario = "hang";
+      await expect(withoutToken.exec("x", -4.95)).rejects.toThrow("timed out after -4.95s");
+    } finally {
+      for (const client of wss.clients) client.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+
+    // Socket connection error against the now-closed port.
+    installFetch((url) => {
+      if (url.endsWith("/boxes")) return json({ box_id: "box-err" });
+      if (url.endsWith("/exec")) return json({ execution_id: "exec-err" });
+      throw new Error(`unexpected ${url}`);
+    });
+    const closedSandbox = new BoxRunSandbox({ baseUrl, executionTransport: "websocket" });
+    await expect(closedSandbox.exec("x")).rejects.toThrow();
   });
 });

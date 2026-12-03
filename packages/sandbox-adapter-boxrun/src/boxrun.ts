@@ -169,22 +169,26 @@ export class BoxRunSandbox implements SandboxExecutor {
       let stderr = "";
       let exitCode: number | null = null;
       let settled = false;
+      const timeoutSecs = timeout ?? this.opts.defaultTimeoutSecs ?? 600;
       const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
         socket.terminate();
-        reject(new Error(`boxrun exec attach timed out after ${timeout ?? this.opts.defaultTimeoutSecs ?? 600}s`));
-      }, (timeout ?? this.opts.defaultTimeoutSecs ?? 600) * 1000 + 5_000);
+        finish(new Error(`boxrun exec attach timed out after ${timeoutSecs}s`));
+      }, timeoutSecs * 1000 + 5_000);
       const finish = (error?: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (error) reject(error);
-        else resolve(formatExecResult(exitCode, stdout, stderr));
+        if (error) {
+          socket.terminate();
+          reject(error);
+        } else {
+          socket.close();
+          resolve(formatExecResult(exitCode, stdout, stderr));
+        }
       };
       socket.on("message", (data, isBinary) => {
         if (isBinary) {
-          const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+          const bytes = Buffer.from(data as Uint8Array);
           if (bytes.length < 1) return;
           const text = bytes.subarray(1).toString("utf8");
           if (bytes[0] === 1) stdout += text;
@@ -205,10 +209,8 @@ export class BoxRunSandbox implements SandboxExecutor {
           finish(new Error(`boxrun exec attach failed: ${frame.message ?? "unknown error"}`));
         }
       });
-      socket.on("error", (error) => finish(error instanceof Error ? error : new Error(String(error))));
-      socket.on("close", () => {
-        if (!settled) finish(new Error("boxrun exec attach closed before exit"));
-      });
+      socket.on("error", (error) => finish(error));
+      socket.on("close", () => finish(new Error("boxrun exec attach closed before exit")));
     });
   }
 
