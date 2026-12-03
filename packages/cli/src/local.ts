@@ -475,10 +475,13 @@ async function callModelStep(options: {
   events: readonly LocalJsonlEvent[];
   fetchImpl: typeof fetch;
 }): Promise<ProviderTurnResponse> {
+  const trimmedBase = options.baseUrl.replace(/\/+$/, "");
   if (options.provider === "anthropic") {
-    const endpoint = options.baseUrl.endsWith("/v1/messages")
-      ? options.baseUrl
-      : `${options.baseUrl.replace(/\/+$/, "")}/v1/messages`;
+    const endpoint = trimmedBase.endsWith("/messages")
+      ? trimmedBase
+      : trimmedBase.endsWith("/v1")
+        ? `${trimmedBase}/messages`
+        : `${trimmedBase}/v1/messages`;
     const res = await options.fetchImpl(endpoint, {
       method: "POST",
       headers: {
@@ -516,9 +519,11 @@ async function callModelStep(options: {
     };
   }
 
-  const endpoint = options.baseUrl.endsWith("/chat/completions")
-    ? options.baseUrl
-    : `${options.baseUrl.replace(/\/+$/, "")}/v1/chat/completions`;
+  const endpoint = trimmedBase.endsWith("/chat/completions")
+    ? trimmedBase
+    : trimmedBase.endsWith("/v1")
+      ? `${trimmedBase}/chat/completions`
+      : `${trimmedBase}/v1/chat/completions`;
   const res = await options.fetchImpl(endpoint, {
     method: "POST",
     headers: {

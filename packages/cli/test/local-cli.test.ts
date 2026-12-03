@@ -155,11 +155,13 @@ describe("oma local & oma worker CLI (zero BoxLite / zero Docker)", () => {
     expect(summarizeLocalEventLog(log.list()).heldToolCallIds).toEqual(["tu_held"]);
   });
 
-  it("supports OpenAI-compatible endpoints (--provider openai) with tool calling", async () => {
+  it("supports OpenAI-compatible endpoints (--provider openai) with tool calling and /v1 base URLs", async () => {
     const dir = makeTempDir("oma-cli-openai-");
     const stateFile = join(dir, "openai.jsonl");
+    const seenUrls: string[] = [];
     let step = 0;
-    const mockFetch: typeof fetch = async () => {
+    const mockFetch: typeof fetch = async (url) => {
+      seenUrls.push(String(url));
       step += 1;
       if (step === 1) {
         return Response.json({
@@ -193,11 +195,15 @@ describe("oma local & oma worker CLI (zero BoxLite / zero Docker)", () => {
       "--cwd", dir,
       "--state", stateFile,
       "--provider", "openai",
-      "--base-url", "http://localhost:11434",
+      "--base-url", "http://localhost:11434/v1",
       "--model", "qwen3",
       "--json",
     ], { stdout: (s) => out.push(s), stderr: () => {}, fetchImpl: mockFetch });
     expect(code).toBe(0);
+    expect(seenUrls).toEqual([
+      "http://localhost:11434/v1/chat/completions",
+      "http://localhost:11434/v1/chat/completions",
+    ]);
     expect(JSON.parse(out[0]!)).toMatchObject({ reply: "Echoed hi-openai.", steps: 2 });
   });
 
