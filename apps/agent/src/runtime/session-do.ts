@@ -1158,7 +1158,7 @@ export class SessionDO extends DurableObject<Env> {
     await phase("recovery_finalize", () => inFlightFinalize ?? this._finalizeStaleTurns());
     await phase("recovery_tool_dispatch", async () => { this._toolWorkerNextWakeAtMs = (await this.ensureToolDispatchController().recoverSession()).nextWakeAtMs; });
     await this.recoverExecutionQueue();
-    if (this._recoveryFailures === failures && !["recovery_sweep", "recovery_renew", "recovery_finalize"].some(key => this._maintenanceRuns.has(key))) {
+    if (this._recoveryFailures === failures && !["recovery_sweep", "recovery_renew", "recovery_finalize", "recovery_tool_dispatch"].some(key => this._maintenanceRuns.has(key))) {
       this._recoveryFailures = 0;
       this._recoveryRetryAtMs = null;
     }
@@ -1187,14 +1187,16 @@ export class SessionDO extends DurableObject<Env> {
         await this.ctx.storage.setAlarm(Math.min(current ?? Infinity, nowMs + KEEP_ALIVE_INTERVAL_MS));
         return; // Storage-only heartbeat before any failable external maintenance.
       }
-      const scheduleNextMs = this._nextScheduleWakeMs(nowMs);
-      const queuedInputs = this._localQueuedInputs();
       let executions: ExecutionLeaseRecord[] = [];
       try {
         executions = await this._executionLeaseRecords();
       } catch (err) {
         console.warn(`[session-do] alarm policy read failed: ${err instanceof Error ? err.message : String(err)}`);
       }
+      // Read synchronous DO SQLite schedules/queue AFTER the async D1 read so
+      // a schedule or alarm written while awaiting D1 is never clobbered by deleteAlarm().
+      const scheduleNextMs = this._nextScheduleWakeMs(nowMs);
+      const queuedInputs = this._localQueuedInputs();
       const activeTurns = this._activeTurnRecords();
       const schedules: ScheduleWakeRecord[] = scheduleNextMs === null
         ? []
@@ -1225,7 +1227,7 @@ export class SessionDO extends DurableObject<Env> {
       const hasToolWorkerWork = (this._toolDispatchController?.hasActiveDrain() ?? false) || (this._state?.pending_tool_calls ?? []).some((p) => p.execution === "worker");
       const hasRunning =
         executions.some((e) => e.state === "running") || activeTurns.length > 0 || this._dispatchedLanes.size > 0 || hasToolWorkerWork ||
-        ["recovery_sweep", "recovery_renew", "recovery_finalize"].some(key => this._maintenanceRuns.has(key));
+        ["recovery_sweep", "recovery_renew", "recovery_finalize", "recovery_tool_dispatch"].some(key => this._maintenanceRuns.has(key));
       const hasSchedule = scheduleNextMs !== null;
       // Hard invariant: queued or running work always keeps a wake armed.
       // Blocked/held rows still keep the slot, but only at a slow safety net.

@@ -195,12 +195,26 @@ export class SessionToolDispatchController {
     return this.runs.size > 0 || this.activeDrainFences.size > 0;
   }
 
+  private hasLocalToolEvidence(): boolean {
+    if (this.hasActiveDrain()) return true;
+    const pending = (this.host.state as { pending_tool_calls?: Array<{ execution?: string }> }).pending_tool_calls;
+    if (pending?.some((item) => item.execution === "worker")) return true;
+    try {
+      const row = this.host.ctx.storage.sql
+        .exec<{ present: number }>("SELECT 1 AS present FROM events WHERE type = 'agent.tool_use' LIMIT 1")
+        .toArray()[0];
+      return row !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
   /** Cold-start / alarm recovery: inspect tenant D1 for any queued, claimed,
    * or completed-unpublished tool requests for this Session, wake the worker
    * drain, and return the earliest alarm timestamp needed as a lease/eviction safety net. */
   async recoverSession(): Promise<{ hasOpenRequests: boolean; nextWakeAtMs: number | null }> {
     const state = this.host.state;
-    if (!state.tenant_id || !state.session_id || !this.hasTenantDatabase()) {
+    if (!state.tenant_id || !state.session_id || !this.hasTenantDatabase() || !this.hasLocalToolEvidence()) {
       return { hasOpenRequests: false, nextWakeAtMs: null };
     }
     const db = await buildCfTenantDbProvider(this.host.env).resolve(state.tenant_id);
