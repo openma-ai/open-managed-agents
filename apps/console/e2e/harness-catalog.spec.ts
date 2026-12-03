@@ -106,6 +106,7 @@ for (const requirement of ["appendable_prompts", "aux_model.id"]) {
     await page.getByRole("option", { name: "Form host (form-host)", exact: true }).click();
     await page.screenshot({ path: testInfo.outputPath("form-requirement-satisfied.png") });
     await save.click();
+    await page.getByRole("button", { name: "Confirm & save", exact: true }).click();
     await expect.poll(() => writes.length).toBe(1);
     expect(writes[0]._oma).toEqual({ ...agent._oma, ...(requirement === "appendable_prompts"
       ? { appendable_prompts: ["prompt_123"] } : { aux_model: { id: "tenant-model" } }) });
@@ -137,6 +138,7 @@ test("edit default clear survives code round-trip and preserves all other execut
   await page.getByRole("button", { name: "Form", exact: true }).click();
   await expect(page.getByRole("combobox", { name: "Harness", exact: true })).toHaveText("Default (team-host)");
   await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await page.getByRole("button", { name: "Confirm & save", exact: true }).click();
   await expect.poll(() => writes.length).toBe(1);
   expect(writes[0]._oma).toEqual({ ...agent._oma, harness: null });
 });

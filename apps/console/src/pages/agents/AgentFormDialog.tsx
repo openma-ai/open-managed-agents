@@ -31,6 +31,11 @@ import type { ModelCard } from "@open-managed-agents/api-types";
 import type { AgentRecord as Agent } from "../../types/agent";
 import { useI18n } from "../../i18n";
 import {
+  computeAgentUpdateDiff,
+  type AgentDiffItem,
+  type AgentUpdateDiff,
+} from "./agentUpdateDiff";
+import {
   INITIAL_FORM,
   agentToForm,
   agentToPreservedConfig,
@@ -180,6 +185,14 @@ export function AgentFormDialog({
   const [codeValue, setCodeValue] = useState("");
   const [showMcpPicker, setShowMcpPicker] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [pendingUpdate, setPendingUpdate] = useState<{
+    payload: Record<string, unknown>;
+    diff: AgentUpdateDiff;
+  } | null>(null);
+  const pendingUpdateRef = useRef(pendingUpdate);
+  pendingUpdateRef.current = pendingUpdate;
+  const savingRef = useRef(saving);
+  savingRef.current = saving;
   // Keep the wire value separately: omitted, null and explicit "default" must not collapse.
   const [harness, setHarness] = useState<unknown>();
   const [harnessCatalog, setHarnessCatalog] = useState<HarnessCatalog | null>(null);
@@ -230,8 +243,10 @@ export function AgentFormDialog({
       setCreateError("");
       setCodeValue("");
       setSaving(false);
+      setPendingUpdate(null);
     } else {
       setPreservedConfig(null);
+      setPendingUpdate(null);
     }
   }, [open, editingAgent?.id, editingAgent?.version]);
 
@@ -262,6 +277,7 @@ export function AgentFormDialog({
     setCreateMode("form");
     setCodeValue("");
     setSaving(false);
+    setPendingUpdate(null);
     onClose();
   };
 
@@ -272,6 +288,13 @@ export function AgentFormDialog({
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (pendingUpdateRef.current) {
+          if (!savingRef.current) {
+            setPendingUpdate(null);
+            setCreateError("");
+          }
+          return;
+        }
         closeCreate();
         return;
       }
@@ -318,7 +341,7 @@ export function AgentFormDialog({
     editingAgent ? materializeAgentUpdate(agentToPreservedConfig(editingAgent), payload) : payload,
   );
 
-  const persistAgent = async (payload: Record<string, unknown>): Promise<Agent> => {
+  const validateBeforePersist = (payload: Record<string, unknown>): void => {
     if (harnessLoading || !harnessCatalog) throw new Error(harnessError || "Harness catalog is not ready. Retry before saving.");
     const fields = effectiveHarnessFields(payload);
     const harnessProblem = harnessValidationError(harnessCatalog, fields.harness, fields);
@@ -331,6 +354,10 @@ export function AgentFormDialog({
         : editingAgent ? acpStoredToolPermissionError(editingAgent.tools) : "";
       if (acpProblem) throw new Error(acpProblem);
     }
+  };
+
+  const persistAgent = async (payload: Record<string, unknown>): Promise<Agent> => {
+    validateBeforePersist(payload);
     if (isEdit && editingAgent) {
       const updated = await managedApi.agents.update(editingAgent.id, {
         ...payload,
@@ -345,15 +372,41 @@ export function AgentFormDialog({
     return created as unknown as Agent;
   };
 
+  const submitEditPayload = async (payload: Record<string, unknown>) => {
+    if (!editingAgent) return;
+    validateBeforePersist(payload);
+    const diff = computeAgentUpdateDiff(editingAgent, payload);
+    if (diff.hasChanges) {
+      setPendingUpdate({ payload, diff });
+      return;
+    }
+    const updated = await persistAgent(payload);
+    closeCreate();
+    onUpdated?.(updated);
+  };
+
+  const confirmPendingUpdate = async () => {
+    if (!pendingUpdate) return;
+    setCreateError("");
+    setSaving(true);
+    try {
+      const updated = await persistAgent(pendingUpdate.payload);
+      closeCreate();
+      onUpdated?.(updated);
+    } catch (e: any) {
+      setCreateError(e?.message || "Failed to update agent");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const create = async () => {
     setCreateError("");
     setSaving(true);
     try {
       const payload = formToConfig();
       if (isEdit && editingAgent) {
-        const updated = await persistAgent(payload);
-        closeCreate();
-        onUpdated?.(updated);
+        await submitEditPayload(payload);
       } else {
         const agent = await persistAgent(payload);
         closeCreate();
@@ -545,9 +598,7 @@ export function AgentFormDialog({
         { forUpdate: isEdit },
       );
       if (isEdit && editingAgent) {
-        const updated = await persistAgent(parsed);
-        closeCreate();
-        onUpdated?.(updated);
+        await submitEditPayload(parsed);
       } else {
         const agent = await persistAgent(parsed);
         closeCreate();
@@ -687,8 +738,32 @@ export function AgentFormDialog({
             </>
           )}
 
+          {/* Confirm update step — edit only when definition changed */}
+          {createStep === "form" && isEdit && pendingUpdate && (
+            <ConfirmUpdateStep
+              diff={pendingUpdate.diff}
+              error={createError}
+              saving={saving}
+              onBack={() => {
+                setPendingUpdate(null);
+                setCreateError("");
+              }}
+              onConfirm={confirmPendingUpdate}
+              labels={{
+                title: t.agents.confirmUpdateTitle,
+                subtitle: t.agents.confirmUpdateSubtitle.replace(
+                  "{nextVersion}",
+                  String(pendingUpdate.diff.nextVersion),
+                ),
+                back: t.agents.backToEdit,
+                confirm: t.agents.confirmSave,
+                saving: t.common.saving,
+              }}
+            />
+          )}
+
           {/* Form step */}
-          {createStep === "form" && (
+          {createStep === "form" && !pendingUpdate && (
             <>
               <div className="px-6 pt-6 pb-4 border-b border-border">
                 <div className="flex items-center justify-between mb-1">
@@ -1657,6 +1732,138 @@ function AgentsTab({ value, onChange, allAgents, error }: {
         <Button variant="ghost" onClick={() => onChange(undefined)}>省略配置（保留服务端值）</Button>
         <Button variant="ghost" onClick={() => onChange(null)}>清空配置（null）</Button>
       </div>
+    </div>
+  );
+}
+
+function ConfirmUpdateStep({
+  diff,
+  error,
+  saving,
+  onBack,
+  onConfirm,
+  labels,
+}: {
+  diff: AgentUpdateDiff;
+  error: string;
+  saving: boolean;
+  onBack: () => void;
+  onConfirm: () => void;
+  labels: {
+    title: string;
+    subtitle: string;
+    back: string;
+    confirm: string;
+    saving: string;
+  };
+}) {
+  return (
+    <>
+      <div className="px-6 pt-6 pb-4 border-b border-border">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="font-display text-lg font-semibold text-fg">{labels.title}</h2>
+          <span className="inline-flex items-center rounded-md border border-border bg-bg-surface px-2 py-0.5 font-mono text-xs text-fg-muted">
+            v{diff.currentVersion} → v{diff.nextVersion}
+          </span>
+        </div>
+        <p className="text-sm text-fg-muted mt-1">{labels.subtitle}</p>
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-6 py-4 space-y-3">
+        {error && (
+          <div role="alert" className="text-sm text-danger bg-danger-subtle border border-danger/30 rounded-lg px-3 py-2">
+            {error}
+          </div>
+        )}
+        {diff.items.map((item) => (
+          <DiffItemCard key={item.key} item={item} />
+        ))}
+      </div>
+
+      <div className="px-6 py-4 border-t border-border flex justify-between items-center">
+        <div className="text-xs text-fg-subtle">
+          {diff.items.length} {diff.items.length === 1 ? "field changed" : "fields changed"}
+        </div>
+        <div className="flex gap-2">
+          <Button variant="ghost" onClick={onBack} disabled={saving}>
+            {labels.back}
+          </Button>
+          <Button onClick={onConfirm} disabled={saving}>
+            {saving ? labels.saving : labels.confirm}
+          </Button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function DiffItemCard({ item }: { item: AgentDiffItem }) {
+  return (
+    <div className="rounded-md border border-border bg-bg-surface/40 px-3.5 py-2.5 space-y-1.5">
+      <div className="text-xs font-medium text-fg-muted">{item.label}</div>
+      {item.kind === "scalar" && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="line-through text-fg-subtle break-all">{item.before}</span>
+          <span aria-hidden="true" className="text-fg-subtle">→</span>
+          <span className="font-medium text-fg break-all">{item.after}</span>
+        </div>
+      )}
+      {item.kind === "multiline" && (
+        <div className="grid grid-cols-1 gap-2">
+          <div>
+            <div className="text-xs text-fg-subtle mb-1">Before</div>
+            <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded border border-border bg-danger-subtle/40 px-2.5 py-1.5 font-mono text-xs text-fg-muted">
+              {item.before}
+            </pre>
+          </div>
+          <div>
+            <div className="text-xs text-fg-subtle mb-1">After</div>
+            <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded border border-border bg-success-subtle/40 px-2.5 py-1.5 font-mono text-xs text-fg">
+              {item.after}
+            </pre>
+          </div>
+        </div>
+      )}
+      {item.kind === "list" && (
+        <div className="space-y-1.5 text-xs">
+          {item.added && item.added.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {item.added.map((entry) => (
+                <span
+                  key={`add:${entry}`}
+                  className="inline-flex items-center rounded bg-success-subtle px-2 py-0.5 font-mono text-success break-all"
+                >
+                  + {entry}
+                </span>
+              ))}
+            </div>
+          )}
+          {item.removed && item.removed.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {item.removed.map((entry) => (
+                <span
+                  key={`rem:${entry}`}
+                  className="inline-flex items-center rounded bg-danger-subtle px-2 py-0.5 font-mono text-danger break-all"
+                >
+                  - {entry}
+                </span>
+              ))}
+            </div>
+          )}
+          {item.modified && item.modified.length > 0 && (
+            <ul className="space-y-1">
+              {item.modified.map((mod) => (
+                <li key={`mod:${mod.label}`} className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="font-mono text-fg-muted">{mod.label}:</span>
+                  <span className="line-through text-fg-subtle break-all">{mod.before}</span>
+                  <span aria-hidden="true" className="text-fg-subtle">→</span>
+                  <span className="font-medium text-fg break-all">{mod.after}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
     </div>
   );
 }

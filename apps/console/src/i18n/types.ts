@@ -192,6 +192,11 @@ export interface Messages {
     editAgentTitle: string;
     createAgent: string;
     editingVersion: string;
+    confirmUpdateTitle: string;
+    confirmUpdateSubtitle: string;
+    confirmSave: string;
+    backToEdit: string;
+    currentVersionBadge: string;
     searchAgents: string;
     noMatchingAgents: string;
     noAgentsYet: string;

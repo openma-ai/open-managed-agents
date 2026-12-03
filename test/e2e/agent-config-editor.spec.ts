@@ -263,11 +263,16 @@ test.describe("Agent config editor lossless browser contract", () => {
 
     await page.goto(`/agents/${AGENT_ID}`);
     await expect(page.getByRole("heading", { level: 1, name: before.name })).toBeVisible();
+    await expect(page.getByRole("row").filter({ hasText: `v${before.version}` }).getByText("Current")).toBeVisible();
     await page.getByRole("button", { name: "Edit", exact: true }).click();
 
     const dialog = page.getByRole("dialog", { name: "Edit Agent" });
     await dialog.locator("#agent-name").fill("Renamed in the browser");
     await dialog.getByRole("button", { name: "Save changes" }).click();
+    await expect(dialog.getByRole("heading", { name: "Confirm update" })).toBeVisible();
+    await expect(dialog.getByText(`v${before.version} → v${before.version + 1}`)).toBeVisible();
+    await expect(dialog.getByText("Renamed in the browser")).toBeVisible();
+    await dialog.getByRole("button", { name: "Confirm & save" }).click();
 
     await expect.poll(() => fixture.updates.length).toBe(1);
     const after = fixture.currentAgent();
@@ -310,6 +315,8 @@ test.describe("Agent config editor lossless browser contract", () => {
 
     await editor.fill(JSON.stringify({ description: "Patched from JSON" }, null, 2));
     await dialog.getByRole("button", { name: "Save changes" }).click();
+    await expect(dialog.getByRole("heading", { name: "Confirm update" })).toBeVisible();
+    await dialog.getByRole("button", { name: "Confirm & save" }).click();
     await expect.poll(() => fixture.updates.length).toBe(1);
 
     const after = fixture.currentAgent();
@@ -340,6 +347,8 @@ test.describe("Agent config editor lossless browser contract", () => {
     await dialog.getByRole("tab", { name: /^Multi-Agent/ }).click();
     await dialog.locator("#subagent-version-0").fill("9");
     await dialog.getByRole("button", { name: "Save changes" }).click();
+    await expect(dialog.getByRole("heading", { name: "Confirm update" })).toBeVisible();
+    await dialog.getByRole("button", { name: "Confirm & save" }).click();
     await expect.poll(() => fixture.updates.length).toBe(1);
 
     const after = fixture.currentAgent();
@@ -390,6 +399,8 @@ test.describe("Agent config editor lossless browser contract", () => {
     await dialog.locator("#mcp-args-1").fill('["--root","/workspace"]');
     await dialog.locator("#mcp-env-1").fill('{"LOG_LEVEL":"info"}');
     await dialog.getByRole("button", { name: "Save changes" }).click();
+    await expect(dialog.getByRole("heading", { name: "Confirm update" })).toBeVisible();
+    await dialog.getByRole("button", { name: "Confirm & save" }).click();
     await expect.poll(() => fixture.updates.length).toBe(1);
 
     expect(fixture.updates[0].mcp_servers).toEqual([

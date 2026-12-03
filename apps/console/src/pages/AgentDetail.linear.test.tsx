@@ -16,10 +16,20 @@ const agent = {
   updated_at: "2026-08-31T11:00:00.000Z",
 };
 
+const versions = [
+  agent,
+  {
+    ...agent,
+    version: 1,
+    system: "Initial prompt.",
+    updated_at: "2026-08-31T10:00:00.000Z",
+  },
+];
+
 vi.mock("../lib/useApiQuery", () => ({
   useApiQuery: (path: string | null) => {
     if (path === "/v1/agents/agent-1") return { data: agent };
-    if (path === "/v1/agents/agent-1/versions") return { data: { data: [agent] } };
+    if (path === "/v1/agents/agent-1/versions") return { data: { data: versions } };
     return { data: { data: [] } };
   },
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
@@ -63,5 +73,12 @@ describe("AgentDetail Linear rail", () => {
     expect(within(body).getByRole("heading", { name: "Integrations" })).toBeInTheDocument();
     expect(within(body).getByRole("heading", { name: "System Prompt" })).toBeInTheDocument();
     expect(within(body).getByRole("heading", { name: "Version History" })).toBeInTheDocument();
+
+    const rows = within(body).getAllByRole("row");
+    // Row 0 is header, row 1 is v2 (current), row 2 is v1 (historical).
+    expect(within(rows[1]).getByText("v2")).toBeInTheDocument();
+    expect(within(rows[1]).getByText("Current")).toBeInTheDocument();
+    expect(within(rows[2]).getByText("v1")).toBeInTheDocument();
+    expect(within(rows[2]).queryByText("Current")).not.toBeInTheDocument();
   });
 });
