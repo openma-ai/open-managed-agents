@@ -10,7 +10,8 @@ import { handleWorkPhysicalObservation, WORK_PHYSICAL_OBSERVATION_ROUTE } from "
 import { Hono } from "hono";
 import { configuredCfEnvironmentWorker } from "./runtime/cf-environment-worker";
 import { CF_WORK_DISPATCH_PATH, dispatchCfWorkRunnerRequest } from "./runtime/cf-work-runner-entry";
-import type { Env } from "@open-managed-agents/shared";
+import type { CfSessionWorkQueueMessage, Env } from "@open-managed-agents/shared";
+import { handleSessionWorkQueueBatch } from "./runtime/cf-work-queue-consumer";
 import { S3Gateway as CloudflareS3Gateway } from "@cloudflare/sandbox";
 import { missingS3fsFolderMarker } from "./runtime/s3-folder-marker-compat";
 
@@ -90,5 +91,9 @@ export default {
   // One bounded drain per platform tick; no custom heartbeat/timer lifecycle.
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(configuredCfEnvironmentWorker(env).drain());
+  },
+  // Stateless Queue Consumer Worker for 0-hold SessionDO Brain & Tool dispatch (ADR 0019).
+  async queue(batch: MessageBatch<CfSessionWorkQueueMessage>, env: Env, _ctx: ExecutionContext) {
+    await handleSessionWorkQueueBatch(batch, env);
   },
 };

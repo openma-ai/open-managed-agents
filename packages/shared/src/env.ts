@@ -45,6 +45,11 @@ export interface Env {
    *  `wrangler r2 bucket notification create`); this binding only exists
    *  if some code path needs to enqueue messages directly (none today). */
   MEMORY_QUEUE?: Queue<R2EventMessage>;
+  /** Optional Cloudflare Queue for 0-hold SessionDO → Stateless Brain/Tool
+   *  Queue Consumer dispatch (ADR 0019). When bound, SessionDO enqueues
+   *  work hints in ~2ms and hibernates at $0 wall-clock duration while the
+   *  Queue Consumer executes slow LLM/tool work (15-min wall-clock, $0 wait billing). */
+  SESSION_WORK_QUEUE?: Queue<CfSessionWorkQueueMessage>;
   // Cloudflare Browser Rendering — only bound on agent worker (sandbox-default)
   BROWSER?: Fetcher;
   AI?: Ai;
@@ -491,3 +496,26 @@ export interface R2EventMessage {
   eventTime: string;
   copySource?: { bucket: string; object: string };
 }
+
+/**
+ * Stateless wake/dispatch message sent by 0-hold SessionDO to the Cloudflare
+ * Queue Consumer Worker (ADR 0019). Structurally identical to
+ * `SessionWorkQueueMessage` in `@open-managed-agents/session-runtime-contract/effect-kernel`.
+ */
+export type CfSessionWorkQueueMessage =
+  | {
+      readonly kind: "session_step";
+      readonly workspaceId: string;
+      readonly sessionId: string;
+      readonly threadId: string;
+      readonly readyKind: "none" | "model" | "outcome" | "compact";
+      readonly triggeredAtMs: number;
+      readonly dedupeKey: string;
+    }
+  | {
+      readonly kind: "tool_drain";
+      readonly workspaceId: string;
+      readonly sessionId: string;
+      readonly triggeredAtMs: number;
+      readonly dedupeKey: string;
+    };

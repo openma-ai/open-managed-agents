@@ -256,6 +256,9 @@ importers:
       e2b:
         specifier: 2.63.0
         version: 2.63.0
+      effect:
+        specifier: 3.22.1
+        version: 3.22.1
       fflate:
         specifier: ^0.8.2
         version: 0.8.2

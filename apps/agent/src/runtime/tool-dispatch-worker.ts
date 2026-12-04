@@ -41,6 +41,7 @@ import { SqlToolRequestStore } from "@open-managed-agents/managed-agents-adapter
 import { buildCfTenantDbProvider } from "@open-managed-agents/services";
 import { cfWorkersAiToMarkdown } from "@open-managed-agents/markdown";
 import type { SandboxExecutionFence } from "./cloudflare-session-sandbox";
+import { buildToolDrainQueueMessage, enqueueSessionWork } from "./session-do-control-plane";
 
 export interface ToolDispatchState {
   tenant_id: string;
@@ -321,10 +322,56 @@ export class SessionToolDispatchController {
     return new SqlToolRequestStore(new CfD1SqlClient(db), { dialect: "sqlite" });
   }
 
+  /** Execute a single synchronous tool drain pass (invoked by Cloudflare Queue Consumer or internal RPC). */
+  async drainNow(sessionId: string): Promise<void> {
+    const existing = this.runs.get(sessionId);
+    if (existing) {
+      this.wakePending.add(sessionId);
+      const notify = this.wakeResolvers.get(sessionId);
+      if (notify) {
+        this.wakeResolvers.delete(sessionId);
+        notify();
+      }
+      await existing;
+      return;
+    }
+    const run = this.drainSession(sessionId);
+    this.runs.set(sessionId, run);
+    try {
+      await run;
+    } finally {
+      if (this.runs.get(sessionId) === run) {
+        this.runs.delete(sessionId);
+      }
+    }
+  }
+
   private wake(sessionId: string): void {
     // Arm a durable DO alarm safety net so eviction/hibernation before drain
     // completes still reclaims and finishes open D1 tool requests.
     void this.host.armToolWorkerAlarm?.(Date.now() + Math.min(15_000, CF_TOOL_WORKER_LEASE_TTL_MS)).catch(() => undefined);
+
+    // 0-hold Control Plane path (ADR 0019): when SESSION_WORK_QUEUE is bound,
+    // enqueue a ~2ms tool_drain hint and return immediately so SessionDO
+    // hibernates at $0 wall-clock GB-s while the Queue Consumer Worker drains.
+    const workQueue = this.host.env.SESSION_WORK_QUEUE;
+    const workspaceId = this.host.state.tenant_id;
+    if (workQueue && workspaceId && !this.runs.has(sessionId)) {
+      this.host.ctx.waitUntil(
+        enqueueSessionWork(
+          workQueue,
+          buildToolDrainQueueMessage({ workspaceId, sessionId }),
+        ).catch((error) => {
+          console.error("[session_do] SESSION_WORK_QUEUE tool_drain enqueue failed; falling back inline", error);
+          this.wakeInline(sessionId);
+        }),
+      );
+      return;
+    }
+    this.wakeInline(sessionId);
+  }
+
+  private wakeInline(sessionId: string): void {
     const existing = this.runs.get(sessionId);
     if (existing) {
       this.wakePending.add(sessionId);
@@ -345,7 +392,7 @@ export class SessionToolDispatchController {
         .finally(() => {
           if (this.runs.get(sessionId) !== run) return;
           this.runs.delete(sessionId);
-          if (this.wakePending.delete(sessionId)) this.wake(sessionId);
+          if (this.wakePending.delete(sessionId)) this.wakeInline(sessionId);
         }),
     );
   }

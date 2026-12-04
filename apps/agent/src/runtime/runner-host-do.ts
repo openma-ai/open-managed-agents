@@ -1,11 +1,12 @@
 /**
- * Thin Cloudflare `RunnerHostDO` Polling & Assembly Layer (ADR 0018 §5).
+ * Thin Cloudflare `RunnerHostDO` Polling & Assembly Layer (ADR 0018 / ADR 0019).
  *
  * Contains ZERO session business logic: a Durable Object acting purely as a
- * push-wake + `alarm()` + `SessionSlotRunner` host over `EventProjectionStorePort`
- * (D1 / SQLite / PG / MySQL). Identical execution kernel to Node and Vercel.
+ * push-wake + `alarm()` + Effect.js `EffectSlotRunner` host over
+ * `EventProjectionStorePort` (D1 / DO SQLite / PG / MySQL).
  */
 
+import { Effect, Layer } from "effect";
 import type {
   EventProjectionStorePort,
   SessionProjectionState,
@@ -13,9 +14,16 @@ import type {
   SessionThreadReadyKind,
 } from "@open-managed-agents/session-runtime-contract/projection";
 import {
-  SessionSlotRunner,
-  type SlotLeaseFence,
-} from "@open-managed-agents/session-runtime-contract/slot-runner";
+  BrainCancelledError,
+  BrainStepError,
+  BrainStepExecutorPort,
+  makeControlPlaneLayerFromProjectionStore,
+  makeEffectSlotRunner,
+  NoopEphemeralFanoutLayer,
+  runKernelEffect,
+  type EffectSlotRunner,
+} from "@open-managed-agents/session-runtime-contract/effect-kernel";
+import type { SlotRunnerMetrics } from "@open-managed-agents/session-runtime-contract/slot-runner";
 
 export interface RunnerHostAlarmStorage {
   getAlarm(): Promise<number | null>;
@@ -44,12 +52,6 @@ export interface CloudflareRunnerHostOptions {
   onError?: (error: unknown, projection?: SessionProjectionState) => void;
 }
 
-interface CfSlotFence extends SlotLeaseFence {
-  workspaceId: string;
-  sessionId: string;
-  threadId: string;
-}
-
 export interface CloudflareRunnerHost {
   /** Called by push-wake RPC/HTTP hints AND by `DO.alarm()`. Executes one bounded pass and arms the next alarm. */
   pump(): Promise<{ claimed: number; hasMoreHint: boolean }>;
@@ -57,71 +59,76 @@ export interface CloudflareRunnerHost {
   wake(): Promise<{ claimed: number; hasMoreHint: boolean }>;
   /** Ensures a fallback alarm is armed without blocking the caller. */
   ensureAlarmArmed(delayMs?: number): Promise<void>;
+  /** Current EffectSlotRunner metrics snapshot. */
+  getMetrics(): Promise<SlotRunnerMetrics>;
   /** Stop active slots gracefully during DO shutdown/eviction. */
   stop(): Promise<void>;
 }
 
 /**
- * Create a thin, stateless Cloudflare DO runner host backed by `SessionSlotRunner`
- * and `EventProjectionStorePort`.
+ * Create a thin, stateless Cloudflare DO runner host backed by Effect.js
+ * `EffectSlotRunner` and `EventProjectionStorePort`.
  */
 export function createCloudflareRunnerHost(options: CloudflareRunnerHostOptions): CloudflareRunnerHost {
   const nowMs = options.nowMs ?? (() => Date.now());
   const idleAlarmMs = Math.max(250, options.idleAlarmMs ?? 5_000);
   const busyAlarmMs = Math.max(50, options.busyAlarmMs ?? 250);
+  const stopAbort = new AbortController();
 
-  const runner = new SessionSlotRunner<SessionProjectionState, CfSlotFence>({
-    ownerId: options.ownerId,
-    maxSlots: options.maxSlots,
-    leaseTtlMs: options.leaseTtlMs ?? 30_000,
-    nowMs,
-    claim: async ({ ownerId, limit, nowMs: ts, leaseTtlMs }) => {
-      await options.projectionStore.reclaimExpiredClaims({ nowMs: ts });
-      const res = await options.projectionStore.claimReadyThreads({
-        ownerId,
-        nowMs: ts,
-        leaseTtlMs,
-        limit,
-        readyKinds: options.readyKinds,
-      });
-      if (res.type === "empty") return [];
-      return res.claims.map((c) => ({
-        item: c.projection,
-        fence: {
-          id: `${c.fence.workspaceId}:${c.fence.sessionId}:${c.fence.threadId}`,
-          ...c.fence,
-        },
-      }));
-    },
-    renew: async ({ fence, nowMs: ts, leaseTtlMs }) => {
-      const res = await options.projectionStore.renewThreadClaim({ fence, nowMs: ts, leaseTtlMs });
-      if (res.type === "lost") return { type: "lost" };
-      return { type: "renewed", fence: { id: fence.id, ...res.fence } };
-    },
-    execute: async ({ item }, { signal, currentFence }) => {
-      try {
-        const outcome = await options.executeStep(item, {
-          fence: currentFence(),
-          signal,
+  const brainLayer = Layer.succeed(BrainStepExecutorPort, {
+    executeStep: ({ claim, currentFence, signal }) =>
+      Effect.gen(function* () {
+        const fence = yield* currentFence;
+        const outcome = yield* Effect.tryPromise({
+          try: () => options.executeStep(claim.projection, { fence, signal }),
+          catch: (error) =>
+            signal.aborted
+              ? new BrainCancelledError({
+                  workspaceId: fence.workspaceId,
+                  sessionId: fence.sessionId,
+                  threadId: fence.threadId,
+                  reason: String(signal.reason ?? "aborted"),
+                })
+              : new BrainStepError({
+                  workspaceId: fence.workspaceId,
+                  sessionId: fence.sessionId,
+                  threadId: fence.threadId,
+                  reason: error instanceof Error ? error.message : String(error),
+                  cause: error,
+                  retryable: false,
+                }),
         });
-        await options.projectionStore.settleThreadClaim({
-          fence: currentFence(),
+        return {
           nextReadyKind: outcome?.nextReadyKind,
           nextReadyAtMs: outcome?.nextReadyAtMs,
-        });
-      } catch (error) {
-        await options.projectionStore.settleThreadClaim({
-          fence: currentFence(),
-          nextReadyKind: "none",
-          nextReadyAtMs: null,
-        });
-        throw error;
-      }
-    },
-    onError: (err, claim) => {
-      options.onError?.(err, claim?.item);
-    },
+        };
+      }),
   });
+
+  const layer = Layer.mergeAll(
+    makeControlPlaneLayerFromProjectionStore(options.projectionStore),
+    brainLayer,
+    NoopEphemeralFanoutLayer,
+  );
+
+  let runnerPromise: Promise<EffectSlotRunner> | null = null;
+  const getRunner = (): Promise<EffectSlotRunner> => {
+    if (!runnerPromise) {
+      runnerPromise = runKernelEffect(
+        makeEffectSlotRunner({
+          ownerId: options.ownerId,
+          maxSlots: options.maxSlots,
+          readyKinds: options.readyKinds,
+          leaseTtlMs: options.leaseTtlMs ?? 30_000,
+          nowMs,
+          onError: (err, claim) => {
+            options.onError?.(err, claim?.projection);
+          },
+        }).pipe(Effect.provide(layer)),
+      );
+    }
+    return runnerPromise;
+  };
 
   async function ensureAlarmArmed(delayMs = idleAlarmMs): Promise<void> {
     const target = nowMs() + Math.max(10, delayMs);
@@ -132,7 +139,8 @@ export function createCloudflareRunnerHost(options: CloudflareRunnerHostOptions)
   }
 
   async function pump(): Promise<{ claimed: number; hasMoreHint: boolean }> {
-    const result = await runner.drainOnce();
+    const runner = await getRunner();
+    const result = await runKernelEffect(runner.drainOnce(stopAbort.signal), stopAbort.signal);
     if (result.hasMoreHint) {
       await ensureAlarmArmed(busyAlarmMs);
     } else if (result.claimed > 0) {
@@ -145,6 +153,12 @@ export function createCloudflareRunnerHost(options: CloudflareRunnerHostOptions)
     pump,
     wake: pump,
     ensureAlarmArmed,
-    stop: () => runner.stop(),
+    async getMetrics() {
+      const runner = await getRunner();
+      return runKernelEffect(runner.getMetrics);
+    },
+    async stop() {
+      stopAbort.abort("runner_host_stopped");
+    },
   };
 }
