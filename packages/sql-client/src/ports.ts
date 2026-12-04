@@ -86,6 +86,8 @@ export interface SqlRowLockTransactions {
   run<T>(body: (transaction: SqlTransaction) => Promise<T>): Promise<T>;
 }
 
+export const SQL_CLIENT_BRAND: unique symbol = Symbol.for("@open-managed-agents/sql-client");
+
 /**
  * The port. self-host implementations live in adapters/.
  *
@@ -93,6 +95,7 @@ export interface SqlRowLockTransactions {
  * back). Returned array is per-statement meta in the same order.
  */
 export interface SqlClient {
+  readonly [SQL_CLIENT_BRAND]?: true;
   /** Absent on SQLite/D1: callers retain their atomic CAS implementation. */
   readonly rowLockTransactions?: SqlRowLockTransactions;
   prepare(sql: string): SqlStatement;
@@ -101,4 +104,9 @@ export interface SqlClient {
   batchChecked?<T = unknown>(stmts: SqlStatement[], validate: (results: Array<SqlRunResult<T>>) => void): Promise<Array<SqlRunResult<T>>>;
   /** Execute raw DDL/migration SQL. No params, no result rows. */
   exec(sql: string): Promise<void>;
+}
+
+/** True when `value` is a first-party `SqlClient` adapter instance (D1, DO SQLite, PG, MySQL, BetterSqlite3). */
+export function isSqlClient(value: unknown): value is SqlClient {
+  return typeof value === "object" && value !== null && (value as Record<symbol, unknown>)[SQL_CLIENT_BRAND] === true;
 }

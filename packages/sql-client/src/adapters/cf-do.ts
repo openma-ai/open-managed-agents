@@ -1,8 +1,9 @@
-import type {
-  SqlClient,
-  SqlRunResult,
-  SqlSelectResult,
-  SqlStatement,
+import {
+  SQL_CLIENT_BRAND,
+  type SqlClient,
+  type SqlRunResult,
+  type SqlSelectResult,
+  type SqlStatement,
 } from "../ports";
 
 type QueryResult<T> = {
@@ -61,6 +62,7 @@ class CfDoSqlStatement implements SqlStatement {
 
 /** SqlClient adapter for one Durable Object's transactional SQLite store. */
 export class CfDoSqlClient implements SqlClient {
+  readonly [SQL_CLIENT_BRAND] = true as const;
   constructor(private readonly storage: DurableObjectStorage) {}
 
   prepare(sql: string): SqlStatement {

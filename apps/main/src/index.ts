@@ -15,6 +15,7 @@ import type { Env } from "@open-managed-agents/shared";
 import { resolveAuthEmailPolicy } from "./auth-config";
 import {
   buildCfTenantDbProvider,
+  resolveTenantSql,
   servicesMiddleware,
   tenantDbMiddleware,
   getCfServicesForTenant,
@@ -140,7 +141,8 @@ import {
   SqlSessionEventPersistence,
 } from "@open-managed-agents/managed-agents-adapters-sql";
 import { BlobFileContentStore } from "@open-managed-agents/managed-agents-adapters-blob";
-import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
+import type { SqlClient } from "@open-managed-agents/sql-client";
+import { CfD1SqlClient, sqlClientFromD1 } from "@open-managed-agents/sql-client/adapters/cf-d1";
 import { authenticateSandboxEgress, authenticateSandboxEgressSha256, issueSandboxToken, sandboxHarnessPlacement, sandboxTokenScopeFor, type SessionExecutionAttemptRef } from "@open-managed-agents/sandbox-gateway";
 import { cfAcpExecutionChannels, cfAcpExecutionChannelsResult } from "./lib/cf-acp-execution-capability";
 import type { ManagedAcpExecutionChannels, ManagedAcpExecutionChannelsRequest, ManagedAcpExecutionChannelsResult } from "@open-managed-agents/shared";
@@ -439,6 +441,7 @@ type AppCtx = import("hono").Context<{
     sandbox_session?: import("@open-managed-agents/sandbox-gateway").SandboxTokenSession;
     services: import("@open-managed-agents/services").Services;
     tenantDb: D1Database;
+    tenantSql?: SqlClient;
   };
 }>;
 
@@ -472,7 +475,7 @@ const legacyAgentsRoutes = new Hono<{
       validateAgentLimits(body as Parameters<typeof validateAgentLimits>[0]),
     hasActiveSessionsByAgent: async (tenantId, agentId) =>
       await services.sessions.hasActiveByAgent({ tenantId, agentId }) ||
-      (await new CfD1SqlClient(ctx.var.tenantDb).prepare("SELECT id FROM managed_sessions WHERE workspace_id = ? AND agent_id = ? AND archived_at IS NULL LIMIT 1").bind(tenantId, agentId).first()) !== null,
+      (await resolveTenantSql(ctx.var).prepare("SELECT id FROM managed_sessions WHERE workspace_id = ? AND agent_id = ? AND archived_at IS NULL LIMIT 1").bind(tenantId, agentId).first()) !== null,
     hasActiveEvalsByAgent: (tenantId, agentId) =>
       services.evals.hasActiveByAgent({ tenantId, agentId }),
   });
@@ -482,11 +485,12 @@ const legacyAgentsRoutes = new Hono<{
 function managedCoreApplicationFor(context: { var: unknown }) {
   const request = context.var as {
     tenant_id: string;
-    tenantDb: D1Database;
+    tenantDb?: D1Database;
+    tenantSql?: SqlClient;
   };
   return createCloudflareManagedAgentsApp({
     workspaceId: request.tenant_id,
-    sql: new CfD1SqlClient(request.tenantDb),
+    sql: resolveTenantSql(request),
   }, {
     features: {
       preset: "none",
@@ -530,12 +534,12 @@ const managedEnvironmentsRoutes = buildManagedEnvironmentRoutes((context) => {
 
 function managedFilesApplicationFor(input: {
   workspaceId: string;
-  tenantDb: D1Database;
+  tenantDb: SqlClient | D1Database;
   blobs: NonNullable<import("@open-managed-agents/services").Services["filesBlob"]>;
 }) {
   return createCloudflareManagedAgentsApp({
     workspaceId: input.workspaceId,
-    sql: new CfD1SqlClient(input.tenantDb),
+    sql: sqlClientFromD1(input.tenantDb),
     fileContent: new BlobFileContentStore(input.blobs),
   }, {
     features: { preset: "none", files: true },
@@ -550,14 +554,15 @@ function managedFilesApplicationFor(input: {
 const managedFilesRoutes = buildManagedFileRoutes((context) => {
   const request = context.var as {
     tenant_id: string;
-    tenantDb: D1Database;
+    tenantDb?: D1Database;
+    tenantSql?: SqlClient;
     services: import("@open-managed-agents/services").Services;
   };
   const blobs = request.services.filesBlob;
   if (blobs === null) {
     throw new Error("FILES_BUCKET binding is required for managed Files");
   }
-  const files = managedFilesApplicationFor({ workspaceId: request.tenant_id, tenantDb: request.tenantDb, blobs });
+  const files = managedFilesApplicationFor({ workspaceId: request.tenant_id, tenantDb: resolveTenantSql(request), blobs });
   const bucket = (workerEnv as unknown as Env).FILES_BUCKET;
   if (!bucket) return files;
   return withPublishedSessionFiles(files, { workspaceId: request.tenant_id, service: request.services.files,
@@ -594,7 +599,7 @@ const managedMemoryVersionsRoutes = buildManagedMemoryVersionRoutes((context) =>
 function managedMemoriesApplicationFor(ctx: AppCtx) {
   return managedMemoriesApplication(
     ctx.var.tenant_id,
-    ctx.var.tenantDb,
+    resolveTenantSql(ctx.var),
     ctx.env.MEMORY_BUCKET,
     ctx.var.user_id,
     ctx.var.sandbox_session?.sessionId,
@@ -603,12 +608,12 @@ function managedMemoriesApplicationFor(ctx: AppCtx) {
 
 function managedMemoriesApplication(
   workspaceId: string,
-  tenantDb: D1Database,
+  tenantDb: SqlClient | D1Database,
   bucket: Env["MEMORY_BUCKET"],
   userId?: string,
   sessionId?: string,
 ) {
-  const client = new CfD1SqlClient(tenantDb);
+  const client = sqlClientFromD1(tenantDb);
   return createCloudflareManagedAgentsApp({
     workspaceId,
     sql: client,
@@ -654,9 +659,9 @@ function nextManagedSkillVersion(): string {
 }
 function managedSkillsApplication(
   workspaceId: string,
-  tenantDb: D1Database,
+  tenantDb: SqlClient | D1Database,
 ) {
-  const client = new CfD1SqlClient(tenantDb);
+  const client = sqlClientFromD1(tenantDb);
   return createCloudflareManagedAgentsApp({
     workspaceId,
     sql: client,
@@ -679,7 +684,7 @@ function managedSkillsApplication(
   });
 }
 function managedSkillsApplicationFor(ctx: AppCtx) {
-  return managedSkillsApplication(ctx.var.tenant_id, ctx.var.tenantDb);
+  return managedSkillsApplication(ctx.var.tenant_id, resolveTenantSql(ctx.var));
 }
 const managedSkillsRoutes = buildManagedSkillRoutes((context) =>
   managedSkillsApplicationFor(context as unknown as AppCtx)
@@ -699,11 +704,12 @@ const legacyVaultsRoutes = new Hono<{ Bindings: Env; Variables: { tenant_id: str
 function managedVaultsPortFor(context: AppCtx) {
   const request = context.var as {
     tenant_id: string;
-    tenantDb: D1Database;
+    tenantDb?: D1Database;
+    tenantSql?: SqlClient;
   };
   return createCloudflareManagedAgentsApp({
     workspaceId: request.tenant_id,
-    sql: new CfD1SqlClient(request.tenantDb),
+    sql: resolveTenantSql(request),
   }, {
     features: { preset: "none", vaults: true },
     clock: { now: () => new Date() },
@@ -718,10 +724,10 @@ const managedVaultsRoutes = buildManagedVaultRoutes(context => managedVaultsPort
 
 const managedCredentialValidation = new McpOAuthCredentialValidationProbe();
 function managedCredentialsPortFor(context: AppCtx) {
-  const request = context.var as { tenant_id: string; tenantDb: D1Database };
-  return managedCredentialsPortOn(context.env, request.tenant_id, request.tenantDb);
+  const request = context.var as { tenant_id: string; tenantDb?: D1Database; tenantSql?: SqlClient };
+  return managedCredentialsPortOn(context.env, request.tenant_id, resolveTenantSql(request));
 }
-function managedCredentialsPortOn(env: Env, workspaceId: string, tenantDb: D1Database) {
+function managedCredentialsPortOn(env: Env, workspaceId: string, tenantDb: SqlClient | D1Database) {
   const credentialCrypto = env.PLATFORM_ROOT_SECRET === undefined
     ? null
     : new WebCryptoAesGcm(
@@ -748,7 +754,7 @@ function managedCredentialsPortOn(env: Env, workspaceId: string, tenantDb: D1Dat
   };
   return createCloudflareManagedAgentsApp({
     workspaceId,
-    sql: new CfD1SqlClient(tenantDb),
+    sql: sqlClientFromD1(tenantDb),
     credentialCipher: cipher,
     credentialValidation: managedCredentialValidation,
   }, {
@@ -783,7 +789,7 @@ const managedCapCliDeviceFlowRoutes = buildCapCliDeviceFlowRoutes((context) => {
 });
 
 // OpenMA extension: browser MCP OAuth that ends in a managed mcp_oauth credential.
-function managedMcpOAuthOn(env: Env, workspaceId: string, tenantDb: D1Database) {
+function managedMcpOAuthOn(env: Env, workspaceId: string, tenantDb: SqlClient | D1Database) {
   const secret = env.PLATFORM_ROOT_SECRET;
   if (secret === undefined) {
     throw new Error("PLATFORM_ROOT_SECRET is required for managed Vault credentials");
@@ -805,7 +811,7 @@ function managedMcpOAuthOn(env: Env, workspaceId: string, tenantDb: D1Database) 
 }
 const managedMcpOAuthRoutes = buildMcpOAuthRoutes((context) => {
   const ctx = context as AppCtx;
-  return managedMcpOAuthOn(ctx.env, ctx.var.tenant_id, ctx.var.tenantDb);
+  return managedMcpOAuthOn(ctx.env, ctx.var.tenant_id, resolveTenantSql(ctx.var));
 }, { consoleOrigins: (context) => parseConsoleOrigins((context as AppCtx).env.CONSOLE_ORIGINS) });
 function managedMcpOAuthCliFor(env: Env) {
   if (!env.PLATFORM_ROOT_SECRET) throw new Error("PLATFORM_ROOT_SECRET is required for MCP OAuth");
@@ -915,15 +921,15 @@ const tenantsRoutes = new Hono<{
  */
 const managedSessionQueueRoutes = new Hono<{
   Bindings: Env;
-  Variables: { tenant_id: string; tenantDb: D1Database };
+  Variables: { tenant_id: string; tenantDb?: D1Database; tenantSql?: SqlClient };
 }>();
 async function forwardManagedQueueCancel(
-  c: Context<{ Bindings: Env; Variables: { tenant_id: string; tenantDb: D1Database } }>,
+  c: Context<{ Bindings: Env; Variables: { tenant_id: string; tenantDb?: D1Database; tenantSql?: SqlClient } }>,
 ): Promise<Response> {
   const sessionId = c.req.param("sessionId") ?? "";
   const eventId = c.req.param("eventId") ?? "";
   const workspaceId = c.var.tenant_id;
-  const row = await c.var.tenantDb
+  const row = await resolveTenantSql(c.var)
     .prepare("SELECT id FROM managed_sessions WHERE workspace_id = ? AND id = ? LIMIT 1")
     .bind(workspaceId, sessionId)
     .first();
@@ -968,7 +974,7 @@ const legacySessionsRoutes = new Hono<{
 });
 
 function managedSessionEnvironmentSource(
-  client: CfD1SqlClient,
+  client: SqlClient,
 ): SessionEnvironmentSourcePort {
   const persistedEnvironments = new SqlSessionEnvironmentSource(client);
   return {
@@ -995,7 +1001,7 @@ function managedSessionEnvironmentSource(
 }
 
 function managedSessionsCompositionFor(ctx: AppCtx): SqlManagedSessionsComposition {
-  const client = new CfD1SqlClient(ctx.var.tenantDb);
+  const client = resolveTenantSql(ctx.var);
   const environments = managedSessionEnvironmentSource(client);
   const runtime = new CfManagedSessionRuntimeAdapter(
     new CfManagedRuntimeFetcher(ctx.env),
@@ -1245,7 +1251,7 @@ function managedEnvironmentWorkCipherFor(
 }
 
 function managedEnvironmentWorkApplicationFor(ctx: AppCtx) {
-  const client = new CfD1SqlClient(ctx.var.tenantDb);
+  const client = resolveTenantSql(ctx.var);
   const platformRootSecret = ctx.env.PLATFORM_ROOT_SECRET;
   if (!platformRootSecret) {
     throw new Error(
@@ -1313,7 +1319,7 @@ function managedEnvironmentWorkApplicationFor(ctx: AppCtx) {
 }
 
 function managedDeploymentsApplicationFor(ctx: AppCtx) {
-  const client = new CfD1SqlClient(ctx.var.tenantDb);
+  const client = resolveTenantSql(ctx.var);
   const workspaceId = ctx.var.tenant_id;
   const sessions = managedSessionsCompositionFor(ctx).portsFor(workspaceId);
   return createCloudflareManagedAgentsApp({
@@ -1386,7 +1392,7 @@ function managedDreamCuratorFor(ctx: AppCtx) {
       });
 }
 function managedDreamsApplicationFor(ctx: AppCtx) {
-  const client = new CfD1SqlClient(ctx.var.tenantDb);
+  const client = resolveTenantSql(ctx.var);
   const workspaceId = ctx.var.tenant_id;
   const memoryStoreSource = new SqlMemoryStoreSource(client);
   return createCloudflareManagedAgentsApp({
@@ -1462,7 +1468,7 @@ const managedModelsRoutes = buildManagedModelRoutes((context) => {
   const request = context.var as AppCtx["var"];
   return createCloudflareManagedAgentsApp({
     workspaceId: request.tenant_id,
-    sql: new CfD1SqlClient(request.tenantDb),
+    sql: resolveTenantSql(request),
   }, {
     features: { preset: "none", models: true },
     modules: () => [providePort(
@@ -1494,7 +1500,7 @@ function managedTunnelsApplicationFor(ctx: AppCtx) {
       tunnelCertificates: true,
       tunnels: true,
     },
-    sql: new CfD1SqlClient(ctx.var.tenantDb),
+    sql: resolveTenantSql(ctx.var),
     clock: { now: () => new Date() },
     ids: {
       next: (namespace) =>
@@ -1628,7 +1634,7 @@ app.route("/openai", buildOpenAIAgentsProtocolApi(context => {
   });
   const sessions = createSessionsHandler({
     workspaceId, sessions: native.sessions, sessionEvents: native.sessionEvents,
-    history: new SessionRuntimeHistoryApplicationService({ workspaceId, source: new SqlSessionRuntimeHistorySource(new CfD1SqlClient(ctx.var.tenantDb)) }),
+    history: new SessionRuntimeHistoryApplicationService({ workspaceId, source: new SqlSessionRuntimeHistorySource(resolveTenantSql(ctx.var)) }),
     mapping: createManagedSessionMapping({ agents, environments, resources, secrets, runtime: createSandboxOptionalSessionMapping(environments) }),
     resources: { execute: artifacts },
   });
@@ -1652,7 +1658,7 @@ app.route("/v1/oma/sessions", buildCfManagedSandboxExecRoutes({
   },
   environmentType: async (c, environmentId) => {
     const ctx = c as unknown as AppCtx;
-    const environment = await managedSessionEnvironmentSource(new CfD1SqlClient(ctx.var.tenantDb))
+    const environment = await managedSessionEnvironmentSource(resolveTenantSql(ctx.var))
       .find({ workspaceId: ctx.var.tenant_id, environmentId });
     return environment === null ? null : environment.config.type;
   },
@@ -1816,7 +1822,7 @@ export { RuntimeRoom } from "./runtime-room";
  * revalidates this before every fenced mutation requested by a SessionDO.
  * The shared check (design §0.0 rule 10), scoped to the calling Session. */
 async function cfExecutionFenceActive(
-  client: CfD1SqlClient,
+  client: SqlClient,
   scope: { tenantId: string; sessionId: string },
   fence: import("@open-managed-agents/session-runtime-contract/coordination").SessionExecutionFence,
 ): Promise<boolean> {

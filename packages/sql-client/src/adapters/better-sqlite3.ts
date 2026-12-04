@@ -20,11 +20,12 @@
 //     any failure), different mechanism.
 
 import { driverRetry } from "../db-errors";
-import type {
-  SqlClient,
-  SqlRunResult,
-  SqlSelectResult,
-  SqlStatement,
+import {
+  SQL_CLIENT_BRAND,
+  type SqlClient,
+  type SqlRunResult,
+  type SqlSelectResult,
+  type SqlStatement,
 } from "../ports";
 import { translateBetterSqlite3Error } from "./better-sqlite3-errors";
 
@@ -115,6 +116,7 @@ class BetterSqlite3SqlStatement implements SqlStatement {
 }
 
 export class BetterSqlite3SqlClient implements SqlClient {
+  readonly [SQL_CLIENT_BRAND] = true as const;
   constructor(private readonly db: BS3Database) {}
 
   prepare(sql: string): SqlStatement {

@@ -25,15 +25,30 @@ export type {
   S3Location,
 } from "./blobs.js";
 export {
+  NODE_ROLES,
+  parseNodeRole,
   redactNodeConfig,
+  resolveNodeRoleCapabilities,
   type BlobBackendConfig,
   type DatabaseConfig,
   type NodeConfig,
   type NodeEnvironment,
   type NodeProcessMode,
+  type NodeRole,
+  type NodeRoleCapabilities,
   type RealtimeFanoutConfig,
   type RealtimeFanoutMode,
 } from "./config.js";
+export {
+  buildNodeRoleLayer,
+  createNodeRoleSupervisor,
+  NodeBrainPlaneTag,
+  NodeSchedulerPlaneTag,
+  NodeToolPlaneTag,
+  type NodeRolePlaneHandles,
+  type NodeRoleSupervisor,
+  type PlaneLifecycleHandle,
+} from "./lib/node-role-layers.js";
 export type {
   NodeAuthDatabase,
   NodeAuthDatabaseOptions,

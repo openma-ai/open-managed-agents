@@ -6,18 +6,18 @@
 
 import type { Context } from "hono";
 import type { Env } from "@open-managed-agents/shared";
-import type { Services } from "@open-managed-agents/services";
+import { resolveTenantSql, type Services } from "@open-managed-agents/services";
 import type { RouteServices } from "@open-managed-agents/http-routes";
-import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
+import type { SqlClient } from "@open-managed-agents/sql-client";
 
 interface AppContextLike {
   Bindings: Env;
-  Variables: { tenant_id: string; services: Services; tenantDb: D1Database };
+  Variables: { tenant_id: string; services: Services; tenantDb?: D1Database; tenantSql?: SqlClient };
 }
 
 export function cfRouteServices(c: Context<AppContextLike>): RouteServices {
   const services = c.var.services;
-  const sql = new CfD1SqlClient(c.var.tenantDb);
+  const sql = resolveTenantSql(c.var);
   return {
     sql,
     agents: services.agents,

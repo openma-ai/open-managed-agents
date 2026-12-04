@@ -11,6 +11,8 @@ import {
   createCfTenantShardDirectoryService,
 } from "@open-managed-agents/tenant-dbs-store";
 import * as schema from "./db/schema";
+import type { SqlClient } from "@open-managed-agents/sql-client";
+import { sqlClientFromD1 } from "@open-managed-agents/sql-client/adapters/cf-d1";
 
 /** Sender used when EMAIL_FROM is unset. Must be on a domain onboarded to
  *  Cloudflare Email Sending for the account that owns the SEND_EMAIL binding. */
@@ -199,8 +201,8 @@ export function createAuth(env: Env) {
  * multi-tenant aware code paths, prefer listMemberships() — this helper
  * only returns the user's first/default tenant.
  */
-export async function getTenantId(db: D1Database, userId: string): Promise<string | null> {
-  const result = await db
+export async function getTenantId(db: SqlClient | D1Database, userId: string): Promise<string | null> {
+  const result = await sqlClientFromD1(db)
     .prepare("SELECT tenantId FROM user WHERE id = ?")
     .bind(userId)
     .first<{ tenantId: string | null }>();
@@ -217,10 +219,10 @@ export async function getTenantId(db: D1Database, userId: string): Promise<strin
  * UI lists don't reshuffle on repeat fetches.
  */
 export async function listMemberships(
-  db: D1Database,
+  db: SqlClient | D1Database,
   userId: string,
 ): Promise<Array<{ id: string; name: string; role: string; created_at: number }>> {
-  const { results } = await db
+  const { results } = await sqlClientFromD1(db)
     .prepare(
       `SELECT t.id AS id, t.name AS name, m.role AS role, m.created_at AS created_at
          FROM membership m
@@ -239,11 +241,11 @@ export async function listMemberships(
  * that a single primary-key lookup is fine.
  */
 export async function hasMembership(
-  db: D1Database,
+  db: SqlClient | D1Database,
   userId: string,
   tenantId: string,
 ): Promise<boolean> {
-  const row = await db
+  const row = await sqlClientFromD1(db)
     .prepare("SELECT 1 AS one FROM membership WHERE user_id = ? AND tenant_id = ? LIMIT 1")
     .bind(userId, tenantId)
     .first<{ one: number }>();

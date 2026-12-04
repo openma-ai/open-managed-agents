@@ -1,14 +1,15 @@
 /**
- * Node control-plane ADR 0018 projection & slot-runner helpers.
+ * Node control-plane ADR 0018 / ADR 0019 projection & Effect.js slot-runner helpers.
  *
  * 1. `IncrementalWireProjection`: folds wire events incrementally through the
  *    pure `foldSessionEvent` reducer so `DefaultNodeManagedSessionRunner` answers
  *    open-call & held-tool queries in O(1) without repeated full-history scans.
- * 2. `NodeProjectionSlotRunner`: wires `SessionSlotRunner` directly over
- *    `EventProjectionStorePort` (`SqlSessionProjectionStore`) + push-wake hints
- *    for both long-lived Node servers (`start()`) and bounded passes (`drainOnce()`).
+ * 2. `NodeProjectionSlotRunner`: wires ADR 0019's Effect-native `EffectSlotRunner`
+ *    (`Semaphore` backpressure + `Queue.sliding(1)` wake + `Scope`/`Fiber` lease
+ *    heartbeat) directly over `EventProjectionStorePort` (`SqlSessionProjectionStore`).
  */
 
+import { Effect, Fiber, Layer } from "effect";
 import type { WireEvent } from "@open-managed-agents/session-runtime-contract/requires-action";
 import {
   PRIMARY_SESSION_THREAD_ID,
@@ -24,9 +25,16 @@ import {
   type SessionThreadReadyKind,
 } from "@open-managed-agents/session-runtime-contract/projection";
 import {
-  SessionSlotRunner,
-  type SlotLeaseFence,
-} from "@open-managed-agents/session-runtime-contract/slot-runner";
+  BrainCancelledError,
+  BrainStepError,
+  BrainStepExecutorPort,
+  makeControlPlaneLayerFromProjectionStore,
+  makeEffectSlotRunner,
+  NoopEphemeralFanoutLayer,
+  runKernelEffect,
+  type EffectSlotRunner,
+} from "@open-managed-agents/session-runtime-contract/effect-kernel";
+import type { SlotRunnerMetrics } from "@open-managed-agents/session-runtime-contract/slot-runner";
 
 export interface IncrementalOpenBatchCalls {
   workerIds: string[];
@@ -107,97 +115,113 @@ export interface NodeProjectionSlotRunnerOptions {
   onError?: (error: unknown, projection?: SessionProjectionState) => void;
 }
 
-interface NodeSlotFence extends SlotLeaseFence {
-  workspaceId: string;
-  sessionId: string;
-  threadId: string;
-}
-
 /**
- * Node host assembly of ADR 0018's `SessionSlotRunner` over `EventProjectionStorePort`.
+ * Node host assembly of ADR 0019's Effect-native `EffectSlotRunner` over `EventProjectionStorePort`.
  * Supports continuous background execution (`start()`/`stop()`), push-wake hints (`wake()`),
- * and single bounded passes (`drainOnce()`).
+ * single bounded passes (`drainOnce()`), and live `getMetrics()`.
  */
 export class NodeProjectionSlotRunner {
-  private readonly runner: SessionSlotRunner<SessionProjectionState, NodeSlotFence>;
+  private readonly runnerPromise: Promise<EffectSlotRunner>;
+  private loopFiber: Fiber.RuntimeFiber<void, never> | null = null;
+  private loopAbort: AbortController | null = null;
   private unsubWake: (() => void) | null = null;
 
   constructor(private readonly options: NodeProjectionSlotRunnerOptions) {
-    const nowMs = options.nowMs ?? (() => Date.now());
-    this.runner = new SessionSlotRunner<SessionProjectionState, NodeSlotFence>({
-      ownerId: options.ownerId,
-      maxSlots: options.maxSlots,
-      leaseTtlMs: options.leaseTtlMs ?? 30_000,
-      pollIntervalMs: options.pollIntervalMs ?? 250,
-      maxPollIntervalMs: options.maxPollIntervalMs ?? 2_000,
-      nowMs,
-      claim: async ({ ownerId, limit, nowMs: ts, leaseTtlMs }) => {
-        await options.projectionStore.reclaimExpiredClaims({ nowMs: ts });
-        const res = await options.projectionStore.claimReadyThreads({
-          ownerId,
-          nowMs: ts,
-          leaseTtlMs,
-          limit,
-          readyKinds: options.readyKinds,
-        });
-        if (res.type === "empty") return [];
-        return res.claims.map((c) => ({
-          item: c.projection,
-          fence: {
-            id: `${c.fence.workspaceId}:${c.fence.sessionId}:${c.fence.threadId}`,
-            ...c.fence,
-          },
-        }));
-      },
-      renew: async ({ fence, nowMs: ts, leaseTtlMs }) => {
-        const res = await options.projectionStore.renewThreadClaim({ fence, nowMs: ts, leaseTtlMs });
-        if (res.type === "lost") return { type: "lost" };
-        return { type: "renewed", fence: { id: fence.id, ...res.fence } };
-      },
-      execute: async ({ item }, { signal, currentFence }) => {
-        try {
-          const outcome = await options.executeStep(item, {
-            fence: currentFence(),
-            signal,
+    const brainLayer = Layer.succeed(BrainStepExecutorPort, {
+      executeStep: ({ claim, currentFence, signal }) =>
+        Effect.gen(function* () {
+          const fence = yield* currentFence;
+          const result = yield* Effect.tryPromise({
+            try: () => options.executeStep(claim.projection, { fence, signal }),
+            catch: (error) =>
+              signal.aborted
+                ? new BrainCancelledError({
+                    workspaceId: fence.workspaceId,
+                    sessionId: fence.sessionId,
+                    threadId: fence.threadId,
+                    reason: String(signal.reason ?? "aborted"),
+                  })
+                : new BrainStepError({
+                    workspaceId: fence.workspaceId,
+                    sessionId: fence.sessionId,
+                    threadId: fence.threadId,
+                    reason: error instanceof Error ? error.message : String(error),
+                    cause: error,
+                    retryable: false,
+                  }),
           });
-          await options.projectionStore.settleThreadClaim({
-            fence: currentFence(),
-            nextReadyKind: outcome?.nextReadyKind,
-            nextReadyAtMs: outcome?.nextReadyAtMs,
-          });
-        } catch (error) {
-          await options.projectionStore.settleThreadClaim({
-            fence: currentFence(),
-            nextReadyKind: "none",
-            nextReadyAtMs: null,
-          });
-          throw error;
-        }
-      },
-      onError: (err, claim) => {
-        options.onError?.(err, claim?.item);
-      },
+          return {
+            nextReadyKind: result?.nextReadyKind,
+            nextReadyAtMs: result?.nextReadyAtMs,
+          };
+        }),
     });
+
+    const layer = Layer.mergeAll(
+      makeControlPlaneLayerFromProjectionStore(options.projectionStore),
+      brainLayer,
+      NoopEphemeralFanoutLayer,
+    );
+
+    this.runnerPromise = runKernelEffect(
+      makeEffectSlotRunner({
+        ownerId: options.ownerId,
+        maxSlots: options.maxSlots,
+        readyKinds: options.readyKinds,
+        leaseTtlMs: options.leaseTtlMs ?? 30_000,
+        pollIntervalMs: options.pollIntervalMs ?? 250,
+        maxPollIntervalMs: options.maxPollIntervalMs ?? 2_000,
+        nowMs: options.nowMs ?? (() => Date.now()),
+        onError: (err, claim) => {
+          options.onError?.(err, claim?.projection);
+        },
+      }).pipe(Effect.provide(layer)),
+    );
   }
 
   start(signal?: AbortSignal): void {
-    if (this.options.wakeScheduler && !this.unsubWake) {
-      this.unsubWake = this.options.wakeScheduler.onTarget("model", () => this.runner.wake());
+    if (this.loopAbort !== null) return;
+    const abort = new AbortController();
+    this.loopAbort = abort;
+    if (signal) {
+      if (signal.aborted) abort.abort(signal.reason);
+      else signal.addEventListener("abort", () => abort.abort(signal.reason), { once: true });
     }
-    this.runner.start(signal);
+    if (this.options.wakeScheduler && !this.unsubWake) {
+      this.unsubWake = this.options.wakeScheduler.onTarget("model", () => this.wake());
+    }
+    void this.runnerPromise.then((runner) => {
+      if (this.loopAbort !== abort || abort.signal.aborted) return;
+      this.loopFiber = Effect.runFork(runner.runLoop(abort.signal));
+    });
   }
 
   async stop(): Promise<void> {
     this.unsubWake?.();
     this.unsubWake = null;
-    await this.runner.stop();
+    const abort = this.loopAbort;
+    this.loopAbort = null;
+    abort?.abort("runner_stopped");
+    const runner = await this.runnerPromise;
+    await runKernelEffect(runner.wake).catch(() => undefined);
+    const fiber = this.loopFiber;
+    this.loopFiber = null;
+    if (fiber !== null) {
+      await Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined);
+    }
   }
 
   wake(): void {
-    this.runner.wake();
+    void this.runnerPromise.then((runner) => runKernelEffect(runner.wake)).catch(() => undefined);
   }
 
-  drainOnce(): Promise<{ claimed: number; hasMoreHint: boolean }> {
-    return this.runner.drainOnce();
+  async drainOnce(signal?: AbortSignal): Promise<{ claimed: number; hasMoreHint: boolean }> {
+    const runner = await this.runnerPromise;
+    return runKernelEffect(runner.drainOnce(signal), signal);
+  }
+
+  async getMetrics(): Promise<SlotRunnerMetrics> {
+    const runner = await this.runnerPromise;
+    return runKernelEffect(runner.getMetrics);
   }
 }

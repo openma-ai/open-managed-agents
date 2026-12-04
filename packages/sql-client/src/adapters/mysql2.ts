@@ -12,11 +12,12 @@ import { driverRetry } from "../db-errors";
 import { translateMysql2Error } from "./mysql2-errors";
 
 const retryMysql = driverRetry(translateMysql2Error);
-import type {
-  SqlClient,
-  SqlRunResult,
-  SqlSelectResult,
-  SqlStatement,
+import {
+  SQL_CLIENT_BRAND,
+  type SqlClient,
+  type SqlRunResult,
+  type SqlSelectResult,
+  type SqlStatement,
 } from "../ports";
 
 type MysqlRow = Record<string, unknown>;
@@ -793,6 +794,7 @@ class Mysql2SqlStatement implements SqlStatement {
 }
 
 export class Mysql2SqlClient implements SqlClient {
+  readonly [SQL_CLIENT_BRAND] = true as const;
   private readonly owner: MysqlStatementOwner;
 
   constructor(private readonly pool: MysqlPool) {

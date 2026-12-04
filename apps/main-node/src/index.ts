@@ -50,5 +50,16 @@ export const shutdownNodeApp = (signal = "dispose"): Promise<void> => controlPla
 
 if (controlPlane.processMode === "standalone") {
   await controlPlane.start();
-  await serveNodeControlPlane(controlPlane, { ...config.http, signals: {} });
+  if (controlPlane.capabilities.http) {
+    await serveNodeControlPlane(controlPlane, { ...config.http, signals: {} });
+  } else {
+    let stopping = false;
+    for (const signal of ["SIGTERM", "SIGINT"] as const) {
+      process.on(signal, () => {
+        if (stopping) return;
+        stopping = true;
+        void controlPlane.stop(signal).then(() => process.exit(0));
+      });
+    }
+  }
 }

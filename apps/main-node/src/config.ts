@@ -17,11 +17,13 @@ import { EMPTY_SANDBOX_IMAGE_CATALOG, parseSandboxImageCatalog } from "@open-man
 
 import {
   parseAllowHosts,
+  parseNodeRole,
   type BlobBackendConfig,
   type DatabaseConfig,
   type NodeConfig,
   type NodeEnvironment,
   type NodeProcessMode,
+  type NodeRole,
   type RealtimeFanoutConfig,
 } from "@open-managed-agents/control-plane-node";
 
@@ -81,6 +83,7 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
     processMode = resolveNodeProcessMode(env);
     validateNodeProcessEnvironment(env);
   });
+  const role: NodeRole = attempt<NodeRole>("all", () => parseNodeRole(env.OMA_ROLE));
 
   const dbUrl = env.DATABASE_URL ?? "";
   const database: DatabaseConfig =
@@ -186,6 +189,7 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
 
   const config: NodeConfig = {
     processMode,
+    role,
     database,
     auth: {
       disabled: flag("AUTH_DISABLED"),
