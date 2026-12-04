@@ -2,6 +2,7 @@ declare namespace Cloudflare {
   interface Env {
     CONFIG_KV: KVNamespace;
     SESSION_DO?: DurableObjectNamespace;
+    TENANT_SHARD_DO?: DurableObjectNamespace;
     SANDBOX?: DurableObjectNamespace;
     WORKSPACE_BUCKET?: R2Bucket;
     FILES_BUCKET?: R2Bucket;

@@ -41,6 +41,7 @@
   "durable_objects": {
     "bindings": [
       { "name": "SESSION_DO", "class_name": "SessionDO" },
+      { "name": "TENANT_SHARD_DO", "class_name": "TenantShardDO" },
       { "name": "SANDBOX", "class_name": "Sandbox" },
       { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "managed-agents-codemode-sandbox" }
     ]
@@ -121,7 +122,11 @@
     // worker. Omitting them makes Wrangler replay v1 and Cloudflare rejects
     // the duplicate SessionDO migration on the next deploy.
     { "tag": "v2" },
-    { "tag": "v3" }
+    { "tag": "v3" },
+    {
+      "tag": "v4",
+      "new_sqlite_classes": ["TenantShardDO"]
+    }
   ],
 
   "limits": { "cpu_ms": 300000 },
@@ -152,6 +157,7 @@
       "durable_objects": {
         "bindings": [
           { "name": "SESSION_DO", "class_name": "SessionDO" },
+          { "name": "TENANT_SHARD_DO", "class_name": "TenantShardDO" },
           { "name": "SANDBOX", "class_name": "Sandbox" },
           { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "managed-agents-codemode-sandbox" }
         ]
@@ -213,6 +219,7 @@
       "durable_objects": {
         "bindings": [
           { "name": "SESSION_DO", "class_name": "SessionDO" },
+          { "name": "TENANT_SHARD_DO", "class_name": "TenantShardDO" },
           { "name": "SANDBOX", "class_name": "Sandbox" },
           { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "managed-agents-codemode-sandbox" }
         ]

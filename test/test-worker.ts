@@ -17,6 +17,7 @@ import { installParityModelTransport } from "./fixtures/cf-parity-outbound";
 installParityModelTransport();
 
 export { SessionDO } from "../apps/agent/src/runtime/session-do";
+export { TenantShardDO } from "../apps/agent/src/runtime/tenant-shard-do";
 // Resolve via vitest alias to test/sandbox-stub.ts (empty DO). Do NOT export
 // OmaSandbox here — it requires ctx.container, which miniflare does not provide,
 // and causes session warmup loops ("No container is configured") that leave
