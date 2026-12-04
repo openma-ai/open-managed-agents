@@ -1,0 +1,79 @@
+---
+title: 在 Groundbox 沙箱上自托管
+description: 通过 SANDBOX_PROVIDER=groundbox 在 Groundbox Linux 虚拟机上运行会话：每次分配一台虚拟机，暂停与恢复保留内存，内存快照，以及供 ACP harness 使用的实时 stdio。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+[Groundbox](https://groundbox.dev) 为每个 Session 分配一台独立的 Linux 虚拟机
+（独立内核，默认是带 Node、Python 和 git 的 Ubuntu 24.04），约一秒启动。暂停会保留
+内存和正在运行的进程，挂起的 Session 恢复后从原处继续。适配器使用官方
+`@groundbox/sdk`。
+
+## 前置条件
+
+```bash
+GROUNDBOX_API_KEY=    # 必填，在 https://app.groundbox.dev/keys 创建的 gbx_ 密钥
+```
+
+与其他提供方一样，SDK 是适配器的可选 peer 依赖：
+
+```bash
+# Docker：在 .env 中写明后重新构建
+SANDBOX_PROVIDERS=@groundbox/sdk
+docker compose build
+
+# 原生部署
+pnpm add -w @groundbox/sdk
+```
+
+## 配置
+
+```bash
+SANDBOX_PROVIDER=groundbox
+GROUNDBOX_API_KEY=gbx_...
+```
+
+| 变量 | 默认值 | 含义 |
+|---|---|---|
+| `GROUNDBOX_API_KEY` | — | API 密钥，必填。 |
+| `GROUNDBOX_API_URL` | `https://api.groundbox.dev/v1` | API 地址，以 `/v1` 结尾。 |
+| `GROUNDBOX_TEMPLATE` | 账户默认模板 | 启动所用的 Groundbox 模板（名称或 id）。 |
+| `SANDBOX_IMAGE` | — | 未设置模板时，改用此 Docker 镜像启动。Environment 选中的目录镜像（`SANDBOX_IMAGES`）优先于两者。 |
+| `GROUNDBOX_CPUS`、`GROUNDBOX_MEMORY_GB` | Groundbox 默认（2 vCPU、4 GB） | 沙箱规格。 |
+| `GROUNDBOX_TIMEOUT_MINUTES` | `30` | 无人续期时多少分钟后自动暂停（保留内存）。回合运行期间服务端会续期。 |
+| `GROUNDBOX_READY_TIMEOUT_SECONDS` | `600` | 新 Docker 镜像的第一个沙箱就绪的最长等待时间。 |
+
+命令以 root 身份在镜像声明的工作目录中运行（Groundbox 模板为 `/home/runner`），
+无需 `sudo`。从 Docker 镜像启动的沙箱始终以 root 运行并带上镜像的 `ENV`，
+不使用其 `ENTRYPOINT`、`CMD`、`USER` 和 `WORKDIR`。
+
+## 能力
+
+| | |
+|---|---|
+| 按句柄重新挂接 | 支持：`resume` 按 id 找回沙箱并原地唤醒（已暂停、暂停中或已关机） |
+| 挂起 | 暂停并保留内存和进程；下一条命令会唤醒它 |
+| 租约 | 回合运行期间 `renewLease` 设置自动暂停计时 |
+| 检查点 | 可移植的内存快照：新沙箱带着文件和运行中的进程启动 |
+| 实时 stdio | `spawnDuplexProcess`（ACP harness），连接中断后可续接 |
+| 后台进程 | `startProcess`，支持日志、状态和终止 |
+| Memory Store | 通过命令和文件读写同步（无原生挂载） |
+| 输出 | 写入沙箱的 `/mnt/session/outputs`，由服务端收集（`final_collect`） |
+| 凭据出站 | 提供方不拦截 |
+
+被限流的调用会按 API 的 `Retry-After` 重试。Groundbox 自身的错误信息不会写入
+Session 事件；拒绝会以运维者可采取的措施来说明（例如免费试用限制或密钥被拒）。
+
+<Aside type="note">
+  Groundbox 免费试用的沙箱最大 2 vCPU / 4 GB，从启动起最多存活一小时。适配器会按
+  试用允许的时长启动沙箱；更大的 `GROUNDBOX_CPUS` / `GROUNDBOX_MEMORY_GB` 会被拒绝并给出说明。
+</Aside>
+
+## 实机认证
+
+可选的认证测试会创建真实沙箱，并删除它创建的所有沙箱和快照：
+
+```bash
+GROUNDBOX_API_KEY=gbx_... pnpm --filter @open-managed-agents/sandbox-adapter-groundbox test:certification
+```

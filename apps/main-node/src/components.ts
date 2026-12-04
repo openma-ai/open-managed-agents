@@ -187,6 +187,7 @@ async function loadSessionSandboxAdapter(config: NodeConfig) {
 const SESSION_SANDBOX_PROVIDERS: Partial<Record<string, string>> = {
   "test-local-subprocess": "local-subprocess",
   opensandbox: "opensandbox",
+  groundbox: "groundbox",
 };
 
 /** The provider's v1 SandboxProviderPort, when its module exports one

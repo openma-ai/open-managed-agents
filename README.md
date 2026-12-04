@@ -54,7 +54,7 @@ Then ask: **“Deploy OpenMA on this machine.”** Your agent checks the environ
 | --- | --- |
 | **Models** | Anthropic, OpenAI, DeepSeek, OpenRouter and other Pi providers; custom endpoints through [Model Cards](packages/sdk/README.md#pi-backed-model-cards) |
 | **Harnesses** | Built-in Pi; Claude Code, Codex and other agents through [ACP adapters](packages/harness-runtime-acp/README.md); [custom harnesses](#architecture-platform-harness-sandbox) |
-| **Sandboxes** | E2B, Daytona, LiteBox, Cloudflare Sandbox and more; see [provider capabilities](apps/docs/src/content/docs/self-host/managed-runtime-host.mdx) |
+| **Sandboxes** | E2B, Daytona, Groundbox, LiteBox, Cloudflare Sandbox and more; see [provider capabilities](apps/docs/src/content/docs/self-host/managed-runtime-host.mdx) |
 | **Deployment** | Native Node.js, Docker, Fly.io, Vercel (Beta), Cloudflare; [deployment paths](#self-hosting) |
 | **Database** | SQLite, PostgreSQL, MySQL, Cloudflare D1 and Durable Object SQL adapters; [SQL client and Store interfaces](docs/v1-architecture.md) |
 | **Queue** | SQL-backed queues, Cloudflare Queues and an in-memory adapter; [Queue and dead-letter contracts](packages/queue/src/ports.ts) |
@@ -151,7 +151,7 @@ cp .env.example .env
 Edit `.env` before starting:
 
 - Generate `BETTER_AUTH_SECRET` with `openssl rand -hex 32` and `PLATFORM_ROOT_SECRET` with `openssl rand -base64 32`. Store both securely; back up the encryption root with your data.
-- Select an isolated `SANDBOX_PROVIDER` (`litebox`, `boxrun`, `daytona`, `e2b`, or [OpenSandbox](packages/sandbox-adapter-opensandbox/README.md)) and supply its configuration. The deployment does not fall back to running agent commands in an unisolated host subprocess.
+- Select an isolated `SANDBOX_PROVIDER` (`litebox`, `boxrun`, `daytona`, `e2b`, `groundbox`, or [OpenSandbox](packages/sandbox-adapter-opensandbox/README.md)) and supply its configuration. The deployment does not fall back to running agent commands in an unisolated host subprocess.
 - Configure the provider's network, storage, and credential-proxy requirements. Remote sandboxes need reachable services; a private Docker hostname alone is not enough.
 - Set `PUBLIC_BASE_URL` for your deployment. Leave authentication enabled. Configure model access through Console Model Cards, or the documented environment fallback.
 

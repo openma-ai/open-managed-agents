@@ -1,0 +1,31 @@
+{
+  "name": "@open-managed-agents/sandbox-adapter-groundbox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts",
+    "test:coverage": "vitest run --config vitest.coverage.config.ts",
+    "test:certification": "OMA_GROUNDBOX_CERTIFICATION=1 vitest run --config vitest.config.ts test/groundbox-certification.e2e.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@open-managed-agents/sandbox": "workspace:*"
+  },
+  "peerDependencies": {
+    "@groundbox/sdk": "^0.6.0"
+  },
+  "peerDependenciesMeta": {
+    "@groundbox/sdk": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@groundbox/sdk": "0.6.0",
+    "@types/node": "^26.6.11",
+    "vitest": "^5.0.5"
+  }
+}

@@ -1,0 +1,1 @@
+{"version":1,"adapter_id":"claude-code","durability":"native","resume":"native-and-acp","session_artifacts":[{"path":"/workspace/.openma/harness-state/acp/session_UrKn95izyxXXwtfChHCn2/claude-code/v1/native/projects","runtimePath":"/tmp/openma-harness-state/acp/session_UrKn95izyxXXwtfChHCn2/claude-code/v1/native/projects","kind":"directory","requiredForResume":true}]}

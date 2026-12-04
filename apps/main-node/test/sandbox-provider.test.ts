@@ -20,6 +20,10 @@ describe("main-node sandbox provider selection", () => {
       provider: "boxlite",
       modulePath: "@open-managed-agents/sandbox-adapter-litebox",
     });
+    expect(resolveSandboxProviderModule(" Groundbox ")).toEqual({
+      provider: "groundbox",
+      modulePath: "@open-managed-agents/sandbox-adapter-groundbox",
+    });
     expect(resolveSandboxProviderModule("Sprites")).toEqual({
       provider: "sprites",
       modulePath: "@open-managed-agents/managed-runtime-sprites",
@@ -52,6 +56,16 @@ describe("main-node sandbox provider selection", () => {
     expect(adapter.sandboxProvider.resume).toBeTypeOf("function");
   });
 
+  it("loads the Groundbox factory and provider port from the selected package", async () => {
+    const selection = resolveSandboxProviderModule("groundbox");
+    const adapter = await import(selection.modulePath);
+    expect(adapter.sandboxFactory).toBeTypeOf("function");
+    expect(adapter.sandboxFactory.capabilities).toEqual({ allocationIsolation: true });
+    expect(adapter.sandboxProvider.create).toBeTypeOf("function");
+    expect(adapter.sandboxProvider.resume).toBeTypeOf("function");
+    expect(adapter.sandboxProvider.restore).toBeTypeOf("function");
+  });
+
   it("does not expose subprocess as a production provider", () => {
     expect(SANDBOX_PROVIDER_PATHS).not.toHaveProperty("subprocess");
   });
@@ -73,7 +87,7 @@ describe("main-node sandbox provider selection", () => {
 
   it("lists the isolated providers when selection is invalid", () => {
     expect(() => resolveSandboxProviderModule("unknown")).toThrow(
-      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b/,
+      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b, groundbox/,
     );
   });
 });

@@ -16,7 +16,7 @@ test("provider config accepts only explicitly supported chaos providers", () => 
   assert.equal(parseProviderConfig({ OMA_CHAOS_PROVIDER: "LiTeBoX" }).provider, "litebox");
   assert.throws(
     () => parseProviderConfig({ OMA_CHAOS_PROVIDER: "subprocess" }),
-    /daytona, litebox, boxrun/,
+    /daytona, groundbox, litebox, boxrun/,
   );
 });
 
@@ -25,6 +25,11 @@ test("provider config fails closed when a remote provider is not configured", ()
     () => parseProviderConfig({ OMA_CHAOS_PROVIDER: "daytona" }),
     /DAYTONA_API_KEY/,
   );
+  assert.throws(
+    () => parseProviderConfig({ OMA_CHAOS_PROVIDER: "groundbox" }),
+    /GROUNDBOX_API_KEY/,
+  );
+  assert.equal(parseProviderConfig({ OMA_CHAOS_PROVIDER: "Groundbox", GROUNDBOX_API_KEY: "gbx_x" }).provider, "groundbox");
   assert.throws(
     () => parseProviderConfig({ OMA_CHAOS_PROVIDER: "boxrun" }),
     /BOXRUN_URL/,

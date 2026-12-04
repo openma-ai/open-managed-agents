@@ -1,0 +1,85 @@
+---
+title: Self-host on Groundbox sandboxes
+description: Run sessions on Groundbox Linux VMs via SANDBOX_PROVIDER=groundbox — one VM per allocation, pause and resume with memory kept, memory snapshots, and live stdio for ACP harnesses.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+[Groundbox](https://groundbox.dev) gives each Session allocation its own Linux
+VM (its own kernel, Ubuntu 24.04 with Node, Python and git by default) that
+starts in about a second. Pausing keeps memory and running processes, so a
+suspended Session resumes where it was. The adapter uses the official
+`@groundbox/sdk`.
+
+## Prerequisites
+
+```bash
+GROUNDBOX_API_KEY=    # required, a gbx_ key from https://app.groundbox.dev/keys
+```
+
+The SDK is an optional peer of the adapter, like every provider SDK:
+
+```bash
+# Docker: name it in .env and rebuild
+SANDBOX_PROVIDERS=@groundbox/sdk
+docker compose build
+
+# Native deployment
+pnpm add -w @groundbox/sdk
+```
+
+## Configuration
+
+```bash
+SANDBOX_PROVIDER=groundbox
+GROUNDBOX_API_KEY=gbx_...
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GROUNDBOX_API_KEY` | — | API key. Required. |
+| `GROUNDBOX_API_URL` | `https://api.groundbox.dev/v1` | API base, ending in `/v1`. |
+| `GROUNDBOX_TEMPLATE` | account default | A Groundbox template (name or id) to start from. |
+| `SANDBOX_IMAGE` | — | A Docker image to start from instead, when no template is set. An Environment's catalog image (`SANDBOX_IMAGES`) overrides both. |
+| `GROUNDBOX_CPUS`, `GROUNDBOX_MEMORY_GB` | Groundbox default (2 vCPU, 4 GB) | Sandbox size. |
+| `GROUNDBOX_TIMEOUT_MINUTES` | `30` | Minutes until a sandbox nobody renews pauses (memory kept). The server renews it while a turn runs. |
+| `GROUNDBOX_READY_TIMEOUT_SECONDS` | `600` | How long the first sandbox from a new Docker image may take to become ready. |
+
+Commands run as root in the working directory the image declares
+(`/home/runner` for Groundbox templates), so `sudo` is not needed. A sandbox
+from a Docker image always runs as root with the image's `ENV`; its
+`ENTRYPOINT`, `CMD`, `USER` and `WORKDIR` are not used.
+
+## Capabilities
+
+| | |
+|---|---|
+| Re-attach by handle | yes: `resume` finds the sandbox again by its id and wakes it in place (paused, pausing or shut down) |
+| Suspend | pause with memory and processes kept; the next command wakes it |
+| Lease | `renewLease` sets the auto-pause timer while a turn runs |
+| Checkpoints | portable memory snapshots: a new sandbox starts with the files and running processes |
+| Live stdio | `spawnDuplexProcess` (ACP harnesses), resumable across a dropped connection |
+| Background processes | `startProcess` with logs, status and kill |
+| Memory Stores | file-synced over commands and file reads (no native mount) |
+| Outputs | written to `/mnt/session/outputs` on the sandbox and collected by the server (`final_collect`) |
+| Credential egress | not intercepted by the provider |
+
+Rate-limited calls are retried with the API's `Retry-After`. Groundbox's own
+error messages are not passed to Session events; refusals are reported as what
+an operator can do (for example a free-trial limit or a rejected key).
+
+<Aside type="note">
+  A free Groundbox trial runs sandboxes of up to 2 vCPU / 4 GB that live at
+  most an hour from their start. The adapter starts a trial sandbox for as long
+  as the trial allows; a larger `GROUNDBOX_CPUS` / `GROUNDBOX_MEMORY_GB` is
+  refused with a message saying so.
+</Aside>
+
+## Live certification
+
+The opt-in certification test creates real sandboxes and deletes every
+sandbox and snapshot it makes:
+
+```bash
+GROUNDBOX_API_KEY=gbx_... pnpm --filter @open-managed-agents/sandbox-adapter-groundbox test:certification
+```

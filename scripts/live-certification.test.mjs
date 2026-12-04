@@ -356,6 +356,7 @@ test("default matrix names every supported provider and system certification lan
       "cloudflare-bridge",
       "daytona",
       "e2b",
+      "groundbox",
       "modal",
       "sprites",
       "superserve",

@@ -81,6 +81,7 @@ $EDITOR .env
 # (comma or space separated), e.g. SANDBOX_PROVIDERS=e2b:
 #    daytona -> @daytonaio/sdk    litebox -> @boxlite-ai/boxlite
 #    e2b -> e2b                   opensandbox -> @alibaba-group/opensandbox
+#    groundbox -> @groundbox/sdk
 # SANDBOX_PROVIDERS=e2b
 
 # First time builds the image; subsequent runs skip --build
@@ -214,6 +215,7 @@ The agent's `bash` / `read` / `write` / etc. tools execute in a sandbox.
 | `boxrun` | Multi-host with KVM, OMA pods on managed k8s | `SANDBOX_PROVIDER=boxrun BOXRUN_URL=http://host:8100/v1/default`. Run `boxlite serve` on a separate KVM host; OMA pods reach it over HTTP. | none — it is an HTTP client |
 | `daytona` | Production / untrusted code | `SANDBOX_PROVIDER=daytona DAYTONA_API_KEY=...` (+ optional `DAYTONA_API_URL`). Daytona-managed Linux VMs, one per session. | `@daytonaio/sdk` |
 | `e2b` | E2B SaaS / E2B Infra self-host / Aliyun Agent Sandbox (e2b-compatible) | `SANDBOX_PROVIDER=e2b E2B_API_KEY=...` (+ optional `E2B_API_URL`, `E2B_SANDBOX_URL`, and `E2B_DOMAIN` for a compatible endpoint; `SANDBOX_IMAGE` selects the template). Firecracker microVMs. | `e2b` |
+| `groundbox` | Production / untrusted code, pause and resume with memory kept | `SANDBOX_PROVIDER=groundbox GROUNDBOX_API_KEY=...` (+ optional `GROUNDBOX_TEMPLATE`, `GROUNDBOX_CPUS`, `GROUNDBOX_MEMORY_GB`). One Groundbox Linux VM per session. See [Groundbox](/self-host/sandbox/groundbox/). | `@groundbox/sdk` |
 
 Every SDK except `boxrun` is an **optional peer** of its adapter package — the
 monorepo install is deliberately provider-neutral (`autoInstallPeers: false`),
@@ -360,7 +362,7 @@ is invalid or names a missing file.
 - **The container refuses to start with `SANDBOX_PROVIDER=… requires the "…"
   SDK, which is not installed`.** Provider SDKs are optional peers, so the
   image ships none unless you name them: add `SANDBOX_PROVIDERS=e2b` (or
-  `@daytonaio/sdk`, `@boxlite-ai/boxlite`, `@alibaba-group/opensandbox`) to
+  `@daytonaio/sdk`, `@boxlite-ai/boxlite`, `@alibaba-group/opensandbox`, `@groundbox/sdk`) to
   `.env` and rebuild. Before this check existed the server started anyway and
   every session turn failed three times with
   `E2B sandbox provider failed to load 'e2b' SDK` before ending in

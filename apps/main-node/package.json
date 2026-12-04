@@ -51,6 +51,7 @@
     "@open-managed-agents/sandbox-adapter-boxrun": "workspace:*",
     "@open-managed-agents/sandbox-adapter-daytona": "workspace:*",
     "@open-managed-agents/sandbox-adapter-e2b": "workspace:*",
+    "@open-managed-agents/sandbox-adapter-groundbox": "workspace:*",
     "@open-managed-agents/sandbox-adapter-litebox": "workspace:*",
     "@open-managed-agents/sandbox-adapter-opensandbox": "workspace:*",
     "@open-managed-agents/schema": "workspace:*",

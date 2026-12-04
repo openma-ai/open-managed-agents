@@ -170,6 +170,7 @@ export default defineConfig({
               items: [
                 { label: 'E2B', slug: 'self-host/sandbox/e2b' },
                 { label: 'Daytona', slug: 'self-host/sandbox/daytona' },
+                { label: 'Groundbox', slug: 'self-host/sandbox/groundbox' },
                 { label: 'Modal', slug: 'self-host/sandbox/modal' },
                 { label: 'Sprites', slug: 'self-host/sandbox/sprites' },
                 { label: 'Vercel', slug: 'self-host/sandbox/vercel' },
