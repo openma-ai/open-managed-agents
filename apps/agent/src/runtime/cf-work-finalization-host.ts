@@ -92,7 +92,11 @@ export async function handleCfWorkFinalization(request: Request, env: Env, owner
         if (!current || JSON.stringify(current) !== JSON.stringify(claim)) return false;
         const turn = await persistence.inspect({ claim, turnId: body.turnId });
         const record = await state.load();
-        return turn.type === "current" && turn.revision === body.revision && turn.consumed
+        // Match WorkFinalizationApplication's monotonic revision fence for
+        // checkpoint and publish: queued next-turn inputs, usage events, or
+        // post-terminal archive may advance revision while I/O is in flight;
+        // SqlWorkFinalization still rejects any newer consumed turn or claim loss.
+        return turn.type === "current" && turn.revision >= body.revision && turn.consumed
           && (phase === "prepare" ? turn.terminal === null : turn.terminal?.eventId === body.terminalEventId)
           && record?.phase === "running" && record.handle.provider === "e2b" && record.handle.runtimeId === captured.handle.runtimeId;
       };
