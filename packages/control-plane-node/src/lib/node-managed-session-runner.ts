@@ -1052,7 +1052,9 @@ export class DefaultNodeManagedSessionRunner
         })
       : undefined;
     const primaryHistoryEvents = input.historyEvents.filter(
-      (event) => managedEventThread(event) === "sthr_primary",
+      (event) =>
+        managedEventThread(event) === "sthr_primary"
+        && !input.laterAnswerEventIds?.has(event.id),
     );
     const priorPrimaryWire = asWireEvents(
       primaryHistoryEvents.map((candidate) => encodeRuntimeHistoryEvent(candidate)),
