@@ -4,6 +4,7 @@ import {
   InMemoryToolRequestStore,
   normalizeToolResourcePath,
   resolveToolExecutionCapability,
+  ToolConcurrencyScheduler,
   ToolRequestDispatcher,
   ToolRequestWorker,
   toolResourcesOverlap,
@@ -503,5 +504,133 @@ describe("tool request lifecycle contract", () => {
     });
     const publishable = await store.listPublishable({ workspaceId: "w1", sessionId: "s1" });
     expect(publishable.map((r) => r.id)).toEqual(["primary-fast"]);
+  });
+
+  it("supports CC-style per-call resolveCall with strict fail-closed validation", () => {
+    const cap = {
+      concurrency: "exclusive" as const,
+      sideEffects: true,
+      resolveCall: (args: unknown) => {
+        const mode = (args as { mode?: string } | null)?.mode;
+        if (mode === "read") return { concurrency: "parallel_safe" as const, sideEffects: false, resourceKey: "dir:/" };
+        if (mode === "bad-parallel") return { concurrency: "parallel_safe" as const, sideEffects: true };
+        if (mode === "bad-serial") return { concurrency: "resource_serial" as const, sideEffects: true };
+        if (mode === "throw") throw new Error("parser crash");
+        return undefined;
+      },
+    };
+    expect(resolveToolExecutionCapability(cap, { mode: "read" })).toEqual({
+      concurrency: "parallel_safe",
+      sideEffects: false,
+      resourceKey: "dir:/",
+    });
+    expect(resolveToolExecutionCapability(cap, { mode: "bad-parallel" })).toEqual({
+      concurrency: "exclusive",
+      sideEffects: true,
+    });
+    expect(resolveToolExecutionCapability(cap, { mode: "bad-serial" })).toEqual({
+      concurrency: "exclusive",
+      sideEffects: true,
+    });
+    expect(resolveToolExecutionCapability(cap, { mode: "throw" })).toEqual({
+      concurrency: "exclusive",
+      sideEffects: true,
+    });
+    expect(resolveToolExecutionCapability(cap, { mode: "fallback" })).toEqual({
+      concurrency: "exclusive",
+      sideEffects: true,
+    });
+  });
+
+  it("partitions parallel batches, enforces FIFO exclusive/resource barriers, and caps concurrency", async () => {
+    const scheduler = new ToolConcurrencyScheduler({ maxConcurrency: 2 });
+    const events: string[] = [];
+    let active = 0;
+    let peak = 0;
+    const runOp = (label: string, ms: number) => async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      events.push(`start:${label}`);
+      await new Promise((r) => setTimeout(r, ms));
+      events.push(`end:${label}`);
+      active -= 1;
+      return label;
+    };
+
+    // 3 parallel_safe calls capped at maxConcurrency=2, then exclusive barrier, then 2 parallel_safe calls
+    const results = await Promise.all([
+      scheduler.run({ concurrency: "parallel_safe" }, runOp("r1", 20)),
+      scheduler.run({ concurrency: "parallel_safe" }, runOp("r2", 20)),
+      scheduler.run({ concurrency: "parallel_safe" }, runOp("r3", 10)),
+      scheduler.run({ concurrency: "exclusive" }, runOp("ex", 15)),
+      scheduler.run({ concurrency: "parallel_safe" }, runOp("r4", 15)),
+      scheduler.run({ concurrency: "parallel_safe" }, runOp("r5", 15)),
+    ]);
+    expect(results).toEqual(["r1", "r2", "r3", "ex", "r4", "r5"]);
+    expect(peak).toBe(2);
+    const exStart = events.indexOf("start:ex");
+    const exEnd = events.indexOf("end:ex");
+    expect(exStart).toBeGreaterThan(events.indexOf("end:r1"));
+    expect(exStart).toBeGreaterThan(events.indexOf("end:r2"));
+    expect(exStart).toBeGreaterThan(events.indexOf("end:r3"));
+    expect(events.indexOf("start:r4")).toBeGreaterThan(exEnd);
+    expect(events.indexOf("start:r5")).toBeGreaterThan(exEnd);
+
+    // Disjoint resource_serial writes run concurrently, while overlapping dir:/ read waits behind file write.
+    const resEvents: string[] = [];
+    let resActive = 0;
+    let resPeak = 0;
+    const runRes = (label: string, ms: number) => async () => {
+      resActive += 1;
+      resPeak = Math.max(resPeak, resActive);
+      resEvents.push(`start:${label}`);
+      await new Promise((r) => setTimeout(r, ms));
+      resEvents.push(`end:${label}`);
+      resActive -= 1;
+    };
+    await Promise.all([
+      scheduler.run({ concurrency: "resource_serial", resourceKey: "file:/workspace/a.ts" }, runRes("wa", 25)),
+      scheduler.run({ concurrency: "resource_serial", resourceKey: "file:/workspace/b.ts" }, runRes("wb", 25)),
+      scheduler.run({ concurrency: "parallel_safe", resourceKey: "dir:/" }, runRes("scan", 10)),
+    ]);
+    expect(resPeak).toBe(2);
+    expect(resEvents.indexOf("start:scan")).toBeGreaterThan(resEvents.indexOf("end:wa"));
+    expect(resEvents.indexOf("start:scan")).toBeGreaterThan(resEvents.indexOf("end:wb"));
+  });
+
+  it("keeps parallel calls immediately claimable under a frozen workerd clock while preserving monotonic admission order", async () => {
+    const store = new InMemoryToolRequestStore();
+    const frozenNow = "2026-01-01T00:00:00.000Z";
+    const dispatcher = new ToolRequestDispatcher({
+      store,
+      workspaceId: "ws_1",
+      sessionId: "ses_1",
+      now: () => frozenNow,
+      parkAfterEnqueue: true,
+    });
+    const signal = new AbortController().signal;
+
+    await Promise.all([
+      dispatcher.dispatch({ toolCallId: "t1", toolName: "bash", args: { command: "git status" }, concurrency: "parallel_safe", resourceKey: "dir:/" }, signal),
+      dispatcher.dispatch({ toolCallId: "t2", toolName: "bash", args: { command: "ls -la" }, concurrency: "parallel_safe", resourceKey: "dir:/" }, signal),
+      dispatcher.dispatch({ toolCallId: "t3", toolName: "bash", args: { command: "npm test" }, concurrency: "exclusive" }, signal),
+    ]);
+
+    const polled = await store.poll({
+      workerId: "w1",
+      now: frozenNow,
+      leaseTtlMs: 30_000,
+      limit: 4,
+      maxSessionConcurrency: 4,
+    });
+    expect(polled.type).toBe("claimed");
+    if (polled.type !== "claimed") return;
+    // Both parallel_safe calls must be claimable immediately at frozenNow even though
+    // `createdAt` bumped monotonically (`+0ms`, `+1ms`, `+2ms`) for admission ordering.
+    expect(polled.leases.map((l) => l.request.toolUseId)).toEqual(["t1", "t2"]);
+    expect(polled.leases[0]!.request.createdAt).toBe("2026-01-01T00:00:00.000Z");
+    expect(polled.leases[1]!.request.createdAt).toBe("2026-01-01T00:00:00.001Z");
+    expect(polled.leases[0]!.request.availableAt).toBe(frozenNow);
+    expect(polled.leases[1]!.request.availableAt).toBe(frozenNow);
   });
 });

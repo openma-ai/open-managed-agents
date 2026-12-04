@@ -100,3 +100,24 @@ it("native route rejects a forged Work holder before taking a snapshot", async (
   expect((await f.send("work-checkpoint", { turnId: "input", revision: 3 })).status).not.toBe(200);
   expect(f.native.snapshots).toBe(0);
 });
+
+it("native publish accepts monotonic revision advance from queued next-turn input", async () => {
+  const f = await fixture();
+  const finalized = await f.send("work-finalize", { turnId: "input", revision: 3, stopReason: { type: "end_turn" } });
+  expect(finalized.status, await finalized.clone().text()).toBe(200);
+  const receipt = await finalized.json() as { revision: number; terminal: { eventId: string } };
+  const now = new Date();
+  await f.sql.prepare("UPDATE managed_sessions SET revision=? WHERE workspace_id='default' AND id=?").bind(receipt.revision + 1, f.sessionId).run();
+  await f.sql.prepare("INSERT INTO managed_session_events(workspace_id,session_id,thread_id,id,type,document,processed_at) VALUES ('default',?,NULL,'input-queued','user.message',?,?)")
+    .bind(f.sessionId, JSON.stringify({ id: "input-queued", type: "user.message", content: [], processedAt: now.toISOString(), source_position: { revision: receipt.revision + 1, index: 0 } }), +now).run();
+  await runInDurableObject(f.stub, async (_instance, state) => {
+    const owner = new SessionDO(state, f.configured as never);
+    const res = await owner.fetch(new Request("https://internal/__internal/work/finalization/publish", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-oma-workspace-id": "default", "x-oma-work-holder": "owner", authorization: `Bearer ${f.token}` },
+      body: JSON.stringify({ turnId: "input", revision: receipt.revision, terminalEventId: receipt.terminal.eventId }),
+    }));
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(await res.json()).toEqual({ type: "published" });
+  });
+});

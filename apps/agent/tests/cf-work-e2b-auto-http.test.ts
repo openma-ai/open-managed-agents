@@ -55,7 +55,7 @@ it("automatic SDK poll/claim reaches E2B native Files launcher and worker-only H
  expect(requests.some(r=>r.path.endsWith("/work/poll")&&r.status===200)).toBe(true);
  const history=await client.withOptions({authToken:scoped}).beta.sessions.events.list(session.id,{types:["session.status_idle"]});expect(history.data).toContainEqual(expect.objectContaining({id:canonicalId}));
  const stub=env.SESSION_DO.get(env.SESSION_DO.idFromName(JSON.stringify(["default",session.id])));
- await runInDurableObject(stub,async(_instance,state)=>{expect(state.storage.kv.get("e2b_sandbox_state")).toMatchObject({phase:"running",handle:{provider:"e2b",runtimeId:"native-physical"}});});
+ await runInDurableObject(stub,async(_instance,state)=>{expect(state.storage.kv.get("e2b_sandbox_state")).toMatchObject({phase:"running",outputs:true,handle:{provider:"e2b",runtimeId:"native-physical"}});});
  await post("/v1/sessions/"+session.id+"/events",{events:[{type:"user.interrupt"}]});
  expect((await runtimeRequest("stale-"+canonicalId)).status).toBe(401);
  const row=await env.MAIN_DB.prepare("SELECT id,state FROM managed_environment_work WHERE workspace_id='default' AND session_id=?").bind(session.id).first<any>();expect(row).toMatchObject({id:workId,state:"stopping"});

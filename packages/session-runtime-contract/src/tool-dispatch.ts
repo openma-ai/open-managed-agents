@@ -17,6 +17,10 @@ export interface ToolExecutionCapability {
   sideEffects: boolean;
   /** Extracts a normalized resource key from validated tool arguments. */
   resourceKey?: (args: unknown) => string | undefined;
+  /** Optional per-call capability resolver (CC-style `isConcurrencySafe(input)`).
+   * Evaluated on concrete call arguments and fails closed to `exclusive` +
+   * `sideEffects: true` if it throws or returns an inconsistent capability. */
+  resolveCall?: (args: unknown) => ResolvedToolExecutionCapability | undefined;
 }
 
 export const DEFAULT_TOOL_EXECUTION_CAPABILITY: Readonly<ToolExecutionCapability> = {
@@ -57,19 +61,76 @@ export function normalizeToolResourcePath(
   return `${kind}:${normalized}`;
 }
 
+const EXCLUSIVE_FAIL_CLOSED: ResolvedToolExecutionCapability = {
+  concurrency: "exclusive",
+  sideEffects: true,
+};
+
+function validateResolvedCapability(
+  resolved: ResolvedToolExecutionCapability,
+): ResolvedToolExecutionCapability {
+  if (
+    resolved.concurrency !== "parallel_safe" &&
+    resolved.concurrency !== "resource_serial" &&
+    resolved.concurrency !== "exclusive"
+  ) {
+    return { ...EXCLUSIVE_FAIL_CLOSED };
+  }
+  const resourceKey = typeof resolved.resourceKey === "string" && resolved.resourceKey.length > 0
+    ? resolved.resourceKey
+    : undefined;
+  if (resolved.concurrency === "parallel_safe") {
+    if (resolved.sideEffects !== false) return { ...EXCLUSIVE_FAIL_CLOSED };
+    return {
+      concurrency: "parallel_safe",
+      sideEffects: false,
+      ...(resourceKey ? { resourceKey } : {}),
+    };
+  }
+  if (resolved.concurrency === "resource_serial") {
+    if (!resourceKey) return { ...EXCLUSIVE_FAIL_CLOSED };
+    return {
+      concurrency: "resource_serial",
+      sideEffects: resolved.sideEffects !== false,
+      resourceKey,
+    };
+  }
+  return {
+    concurrency: "exclusive",
+    sideEffects: resolved.sideEffects !== false,
+    ...(resourceKey ? { resourceKey } : {}),
+  };
+}
+
 /** Resolve declared tool capability for one concrete call. Fails closed to
- * `exclusive` when undeclared, side-effecting, or missing a required resource key. */
+ * `exclusive` when undeclared, side-effecting, throwing, or missing a required resource key. */
 export function resolveToolExecutionCapability(
   declared: ToolExecutionCapability | undefined,
   args: unknown,
 ): ResolvedToolExecutionCapability {
-  if (!declared) return { concurrency: "exclusive", sideEffects: true };
-  if (declared.concurrency === "parallel_safe" && declared.sideEffects) {
-    return { concurrency: "exclusive", sideEffects: true };
+  if (!declared) return { ...EXCLUSIVE_FAIL_CLOSED };
+  if (declared.resolveCall) {
+    let dynamic: ResolvedToolExecutionCapability | undefined;
+    try {
+      dynamic = declared.resolveCall(args);
+    } catch {
+      return { ...EXCLUSIVE_FAIL_CLOSED };
+    }
+    if (dynamic !== undefined) {
+      return validateResolvedCapability(dynamic);
+    }
   }
-  const resourceKey = declared.resourceKey?.(args);
+  if (declared.concurrency === "parallel_safe" && declared.sideEffects) {
+    return { ...EXCLUSIVE_FAIL_CLOSED };
+  }
+  let resourceKey: string | undefined;
+  try {
+    resourceKey = declared.resourceKey?.(args);
+  } catch {
+    return { ...EXCLUSIVE_FAIL_CLOSED };
+  }
   if (declared.concurrency === "resource_serial") {
-    if (!resourceKey) return { concurrency: "exclusive", sideEffects: true };
+    if (!resourceKey) return { ...EXCLUSIVE_FAIL_CLOSED };
     return { concurrency: "resource_serial", sideEffects: declared.sideEffects, resourceKey };
   }
   if (declared.concurrency === "parallel_safe") {
@@ -166,6 +227,91 @@ export function isIdempotentToolRequest(request: Pick<ToolRequest, "concurrency"
 
 export const DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS = 3;
 
+export const DEFAULT_MAX_TOOL_CONCURRENCY = 10;
+
+export interface ToolConcurrencySchedulerOptions {
+  /** Maximum number of concurrently running non-conflicting tool calls. Defaults to 10. */
+  maxConcurrency?: number;
+}
+
+/**
+ * Partitioned FIFO tool concurrency scheduler (CC-style Partition-Then-Gather
+ * with OMA's `parallel_safe` / `resource_serial` / `exclusive` conflict barriers).
+ *
+ * Non-conflicting calls (`parallel_safe` calls, or `resource_serial` calls on
+ * disjoint resources) execute concurrently up to `maxConcurrency`. Conflicting
+ * calls (`exclusive` or overlapping `resourceKey`) drain conflicting in-flight
+ * work and block later conflicting calls in strict admission order.
+ */
+export class ToolConcurrencyScheduler {
+  private readonly maxConcurrency: number;
+  private readonly queue: Array<{
+    scope: ToolRequestScopeLike;
+    run: () => Promise<unknown>;
+    resolve: (value: unknown) => void;
+    reject: (reason: unknown) => void;
+  }> = [];
+  private readonly active = new Set<ToolRequestScopeLike>();
+
+  constructor(options: ToolConcurrencySchedulerOptions = {}) {
+    const max = options.maxConcurrency ?? DEFAULT_MAX_TOOL_CONCURRENCY;
+    if (!Number.isSafeInteger(max) || max <= 0) {
+      throw new RangeError("maxConcurrency must be a positive integer");
+    }
+    this.maxConcurrency = max;
+  }
+
+  run<T>(
+    capability: Pick<ResolvedToolExecutionCapability, "concurrency" | "resourceKey">,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const scope: ToolRequestScopeLike = {
+      workspaceId: "local",
+      sessionId: "session",
+      concurrency: capability.concurrency,
+      ...(capability.resourceKey !== undefined ? { resourceKey: capability.resourceKey } : {}),
+    };
+    return new Promise<T>((resolve, reject) => {
+      this.queue.push({
+        scope,
+        run: run as () => Promise<unknown>,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      });
+      this.pump();
+    });
+  }
+
+  private pump(): void {
+    const activeList = [...this.active];
+    const earlierQueued: ToolRequestScopeLike[] = [];
+    for (let i = 0; i < this.queue.length; ) {
+      if (this.active.size >= this.maxConcurrency) break;
+      const item = this.queue[i]!;
+      const blockedByActive = activeList.some((running) => toolRequestsConflict(item.scope, running));
+      const blockedByEarlier = earlierQueued.some((queued) => toolRequestsConflict(item.scope, queued));
+      if (blockedByActive || blockedByEarlier) {
+        earlierQueued.push(item.scope);
+        i += 1;
+        continue;
+      }
+      this.queue.splice(i, 1);
+      this.active.add(item.scope);
+      activeList.push(item.scope);
+      let execution: Promise<unknown>;
+      try {
+        execution = Promise.resolve(item.run());
+      } catch (error) {
+        execution = Promise.reject(error);
+      }
+      void execution.then(item.resolve, item.reject).finally(() => {
+        this.active.delete(item.scope);
+        this.pump();
+      });
+    }
+  }
+}
+
 export const UNKNOWN_LEASE_EXPIRED_CONTENT =
   "Tool outcome unknown: worker lease expired after dispatch; operation may have committed and explicit authorization is required for another attempt.";
 
@@ -185,6 +331,10 @@ export interface ToolDispatchInput {
 export type ToolDispatchOutcome = Pick<ToolRequestResult, "status" | "content" | "isError" | "outcome"> & {
   /** The request was durably queued and the model turn must park. */
   pending?: boolean;
+  /** The tool call transitioned into an externally held state (`agent.tool_held`). */
+  held?: boolean;
+  /** Opaque external handle (job ID / workflow run ID / sandbox task ID) for held tools. */
+  externalHandle?: string;
   requestId?: string;
 };
 
@@ -397,8 +547,8 @@ export class ToolRequestDispatcher implements ToolDispatcherPort {
     }
   }
 
-  private nextAdmissionIso(): string {
-    const currentMs = epoch(this.now());
+  private nextAdmissionIso(nowIso: string): string {
+    const currentMs = epoch(nowIso);
     const nextMs = Math.max(currentMs, this.lastCreatedAtMs + 1);
     this.lastCreatedAtMs = nextMs;
     return new Date(nextMs).toISOString();
@@ -407,9 +557,14 @@ export class ToolRequestDispatcher implements ToolDispatcherPort {
   async dispatch(input: ToolDispatchInput, signal: AbortSignal): Promise<ToolDispatchOutcome> {
     const id = this.options.requestId?.(input) ?? `${this.options.sessionId}:tool:${input.toolCallId}`;
     const idempotencyKey = this.options.idempotencyKey?.(input) ?? id;
-    const createdAt = this.nextAdmissionIso();
+    const rawNowIso = this.now();
+    const createdAt = this.nextAdmissionIso(rawNowIso);
     // Commit enqueues in strict synchronous call order so a later parallel call
     // can never become visible to `listPublishable` before an earlier call exists.
+    // Keep `availableAt` at the real current clock (`rawNowIso`) rather than the
+    // monotonically-bumped `createdAt` so parallel tool calls admitted during a
+    // single workerd frozen-clock tick (`Date.now()` constant until I/O) remain
+    // immediately claimable (`availableAt <= now`) in both in-memory and SQL stores.
     const enqueuePromise = this.enqueueChain.then(() =>
       this.options.store.enqueue({
         id,
@@ -423,7 +578,7 @@ export class ToolRequestDispatcher implements ToolDispatcherPort {
         concurrency: input.concurrency,
         resourceKey: input.resourceKey,
         createdAt,
-        availableAt: createdAt,
+        availableAt: rawNowIso,
       }));
     this.enqueueChain = enqueuePromise.catch(() => undefined);
     const enqueued = await enqueuePromise;

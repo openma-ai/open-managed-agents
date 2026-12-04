@@ -183,6 +183,7 @@ import { ensureEnvironmentPackages, environmentCommandPath } from "@open-managed
 import { createCfBrowserHarness } from "@open-managed-agents/browser-harness/cf";
 import type { BrowserHarness, BrowserBillingHook, BrowserSession } from "@open-managed-agents/browser-harness";
 import { SqliteHistory } from "./sqlite-history";
+import { SessionProjectionDoIndex } from "./session-projection-do";
 import type { CloudflareSandboxImage } from "./sandbox";
 import { createSessionSandbox } from "./session-sandbox-adapters";
 import { createSandboxIdleAlarm } from "./sandbox-idle-alarm";
@@ -526,6 +527,7 @@ export class SessionDO extends DurableObject<Env> {
   private _runtimeAdapter: RuntimeAdapter | null = null;
   private readonly _primaryHarness = new HarnessLease();
   private _toolDispatchController: SessionToolDispatchController | undefined;
+  private _projectionIndex: SessionProjectionDoIndex | undefined;
   private _toolWorkerNextWakeAtMs: number | null = null;
   private _managedProjectionChain: Promise<void> = Promise.resolve();
   private readonly _wakeupScheduler: CloudflareSessionWakeupScheduler;
@@ -1024,6 +1026,8 @@ export class SessionDO extends DurableObject<Env> {
     // also copies any legacy pending_events rows into `events` and drops
     // the old table.
     ensureEventLogSchema(this.ctx.storage.sql);
+    this._projectionIndex = new SessionProjectionDoIndex(this.ctx.storage.sql, { workspaceId: this._state?.tenant_id, sessionId: this._state?.session_id });
+    this._projectionIndex.ensureSchema();
     this.streams = new CfDoStreamRepo(this.ctx.storage.sql);
     this._queue = new CfDoEventLog(this.ctx.storage.sql, (e) => {
       const ev = e as SessionEvent & { id?: string; processed_at?: string };
@@ -3911,7 +3915,10 @@ export class SessionDO extends DurableObject<Env> {
         if (event.type === "agent.tool_result") {
           const id = (event as unknown as { tool_use_id?: string }).tool_use_id;
           if (id && this.toolUseAlreadyAnswered(id, history)) {
-            if (!shouldAppendWorkerAgentResult(id, asWireEvents(history.getEvents()))) return;
+            const allowWorkerAppend = history instanceof SqliteHistory && this._projectionIndex
+              ? this._projectionIndex.shouldAppendWorkerAgentResult(id)
+              : shouldAppendWorkerAgentResult(id, asWireEvents(history.getEvents()));
+            if (!allowWorkerAppend) return;
           }
         }
         history.append(event);
@@ -4891,26 +4898,15 @@ export class SessionDO extends DurableObject<Env> {
 
   private toolUseExists(toolUseId: string, history: HistoryStore): boolean {
     try {
-      return knownToolCallIds(asWireEvents(history.getEvents())).has(toolUseId);
-    } catch {
-      return true;
-    }
+      return history instanceof SqliteHistory && this._projectionIndex
+        ? this._projectionIndex.toolUseExists(toolUseId)
+        : knownToolCallIds(asWireEvents(history.getEvents())).has(toolUseId);
+    } catch { return true; }
   }
 
-  /**
-   * Official CMA: "A second result for the same call is accepted and has no
-   * effect." An answer for a call that is already closed (interrupt, or a
-   * duplicate POST) is stored with processed_at stamped and echoed, but is
-   * NOT enqueued: no model-history append, no loop wake, no status change.
-   */
-  /**
-   * Official CMA settle-only window: latest status on the lane is idle with
-   * stop_reason requires_action and at least one outstanding event_id (or
-   * DO state still lists pending_tool_calls). budget_reached is not enforced
-   * here yet (emitter/gate gap — see cma-steer-coherent-turn.md).
-   */
-  /** The lane's last status event in the durable log. */
+  /** The lane's last status event in the durable log (O(1) via DO projection index). */
   private laneLastStatus(history: HistoryStore, threadId: string): LaneStatus | null {
+    if (history instanceof SqliteHistory && this._projectionIndex) return this._projectionIndex.laneLastStatus(threadId);
     let last: LaneStatus | null = null;
     for (const e of history.getEvents()) {
       if (((e as { session_thread_id?: string }).session_thread_id ?? "sthr_primary") !== threadId) continue;
@@ -4965,16 +4961,12 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   private laneSettleOnlyReason(history: HistoryStore, threadId: string): SettleOnlyReason | null {
-    const pending = (this.state.pending_tool_calls ?? []).filter((p) => p.execution !== "worker");
-    if (pending.length > 0) return "requires_action";
+    if ((this.state.pending_tool_calls ?? []).some((p) => p.execution !== "worker")) return "requires_action";
     try {
-      return settleOnlyReason(
-        history.getEvents() as Array<{ type?: string; [key: string]: unknown }>,
-        threadId,
-      );
-    } catch {
-      return null;
-    }
+      return history instanceof SqliteHistory && this._projectionIndex
+        ? this._projectionIndex.laneSettleOnlyReason(threadId)
+        : settleOnlyReason(history.getEvents() as Array<{ type?: string; [key: string]: unknown }>, threadId);
+    } catch { return null; }
   }
 
   private acceptNoEffectAnswer(event: SessionEvent, history: HistoryStore): Response {
@@ -4988,10 +4980,10 @@ export class SessionDO extends DurableObject<Env> {
 
   private toolUseAlreadyAnswered(toolUseId: string, history: HistoryStore): boolean {
     try {
-      return toolUseIsAnswered(toolUseId, asWireEvents(history.getEvents()));
-    } catch {
-      return false;
-    }
+      return history instanceof SqliteHistory && this._projectionIndex
+        ? this._projectionIndex.toolUseAlreadyAnswered(toolUseId)
+        : toolUseIsAnswered(toolUseId, asWireEvents(history.getEvents()));
+    } catch { return false; }
   }
 
   /** Pending calls named by their resolved tool: a call proxied through
@@ -6089,7 +6081,9 @@ export class SessionDO extends DurableObject<Env> {
       const runHarness = async (userMessage = ctx.userMessage) => {
         const attempts = await runTurnAttempts({
           run: () => harness.run({ ...ctx, userMessage }),
-          agentEventCount: () => countAgentEvents(history.getEvents()),
+          agentEventCount: () => (history instanceof SqliteHistory && this._projectionIndex
+            ? this._projectionIndex.agentEventCount()
+            : countAgentEvents(history.getEvents())),
           // A lost execution fence is a cancellation too: the replacement owner
           // runs the turn, so this one must neither retry nor report.
           isCancelled: (error) => isTurnCancellationError(error) || abortController.signal.aborted,

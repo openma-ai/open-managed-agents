@@ -19,4 +19,22 @@ describe("history stamp via monotonic clock", () => {
     expect(ev[0]!.processed_at).toBe(new Date(1000).toISOString());
     expect(ev[1]!.processed_at).toBe(new Date(1001).toISOString());
   });
+
+  it("preserves streamed message_id and thinking_id as canonical event.id when stamping", () => {
+    const h = new InMemoryHistory();
+    h.append({
+      type: "agent.thinking",
+      thinking_id: "sevt-think-1",
+      text: "planning",
+    } as never);
+    h.append({
+      type: "agent.message",
+      message_id: "sevt-msg-1",
+      content: [{ type: "text", text: "running tools" }],
+    } as never);
+    const ev = h.getEvents();
+    expect(ev).toHaveLength(2);
+    expect(ev[0]!.id).toBe("sevt-think-1");
+    expect(ev[1]!.id).toBe("sevt-msg-1");
+  });
 });

@@ -111,6 +111,16 @@ const toolRequestMetadataMigration = {
   publishIndexColumns: ["state", "published_at_ms", "workspace_id", "session_id"],
 } as const;
 
+/** 0038 adds immutable `event_seq` on managed_session_events and the two
+ * rebuildable ADR 0018 projection tables (session_thread_projection,
+ * session_open_calls). */
+const sessionProjectionMigration = {
+  fromSnapshot: toolRequestMetadataMigration.toSnapshot,
+  toSnapshot: "b527eb1c-e87e-4392-9fa2-8b2843424ec3",
+  eventSeqIndexName: "idx_managed_session_events_workspace_session_seq",
+  eventSeqIndexColumns: ["workspace_id", "session_id", "event_seq"],
+} as const;
+
 /**
  * Install the main-node schema in a fresh MySQL database from the canonical
  * SQLite snapshot.  The snapshot is structural input, not SQL to be
@@ -183,6 +193,7 @@ export async function migrateNodeMysqlSchema(
       workInputsMigration.toSnapshot,
       toolRequestsMigration.toSnapshot,
       toolRequestMetadataMigration.toSnapshot,
+      sessionProjectionMigration.toSnapshot,
     ];
     // Walk the known additive chain toward the journal tip. Each step is
     // idempotent so an interrupted upgrade can resume on the next boot.
@@ -213,6 +224,22 @@ export async function migrateNodeMysqlSchema(
             );
           }
           installed = { snapshot_id: toolRequestMetadataMigration.toSnapshot };
+          continue;
+        }
+        if (installed.snapshot_id === sessionProjectionMigration.fromSnapshot) {
+          const eventsTable = await sql.prepare(
+            "SELECT 1 AS present FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
+          ).bind("managed_session_events").first();
+          if (eventsTable !== null) {
+            await ensureMysqlNullableColumn(sql, "managed_session_events", "event_seq", "BIGINT");
+            await ensureMysqlIndex(
+              sql,
+              "managed_session_events",
+              sessionProjectionMigration.eventSeqIndexName,
+              sessionProjectionMigration.eventSeqIndexColumns,
+            );
+          }
+          installed = { snapshot_id: sessionProjectionMigration.toSnapshot };
           continue;
         }
         if (installed.snapshot_id === usageAttributionMigration.fromSnapshot) {

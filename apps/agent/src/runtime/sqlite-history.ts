@@ -43,7 +43,36 @@ export class SqliteHistory implements HistoryStore {
     const added: SessionEvent[] = [];
     for (const [order, event] of events.entries()) {
       if (!event.id) continue;
-      const rows = this.sql.exec("SELECT processed_at FROM events WHERE json_extract(data, '$.id') = ? LIMIT 1", event.id).toArray();
+      let rows = this.sql.exec("SELECT seq, processed_at FROM events WHERE json_extract(data, '$.id') = ? LIMIT 1", event.id).toArray();
+      const aliasPath = event.type === "agent.message"
+        ? "$.message_id"
+        : event.type === "agent.thinking"
+          ? "$.thinking_id"
+          : null;
+      if (aliasPath !== null) {
+        if (rows.length === 0) {
+          // Pre-fix local rows stamped a random $.id while canonical storage
+          // indexed them by message_id / thinking_id. Adopt the local row in
+          // place instead of duplicating it and leaving an unordered orphan.
+          rows = this.sql.exec(
+            `SELECT seq, processed_at FROM events WHERE type = ? AND json_extract(data, '${aliasPath}') = ? LIMIT 1`,
+            event.type,
+            event.id,
+          ).toArray();
+          if (rows.length > 0) {
+            this.sql.exec("UPDATE events SET data = json_set(data, '$.id', ?) WHERE seq = ?", event.id, rows[0]!.seq);
+          }
+        } else {
+          // Heal any previously stranded pre-fix alias duplicate that remained
+          // unordered after an earlier reconciliation appended a second row.
+          this.sql.exec(
+            `DELETE FROM events WHERE canonical_order IS NULL AND type = ? AND json_extract(data, '${aliasPath}') = ? AND json_extract(data, '$.id') != ?`,
+            event.type,
+            event.id,
+            event.id,
+          );
+        }
+      }
       if (rows.length === 0) { this.append(event); added.push(event); }
       const processedAt = Date.parse((event as { processed_at?: string }).processed_at ?? "");
       this.sql.exec("UPDATE events SET canonical_order = ? WHERE json_extract(data, '$.id') = ?", order, event.id);

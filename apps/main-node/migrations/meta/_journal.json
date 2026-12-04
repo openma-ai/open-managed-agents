@@ -267,6 +267,13 @@
       "when": 1796283667011,
       "tag": "0037_yielding_hercules",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1796307205315,
+      "tag": "0038_sweet_shape",
+      "breakpoints": true
     }
   ]
 }

@@ -9,6 +9,20 @@ import type { SandboxPort } from "./interface";
 
 export type { ResolvedToolExecutionCapability, ToolExecutionCapability };
 export { DEFAULT_TOOL_EXECUTION_CAPABILITY };
+export { bashToolExecutionCapability, isReadOnlyBashCommand } from "./bash-readonly";
+
+/** Resolve execution capability for an MCP tool from its MCP protocol annotations.
+ * Fails closed to `exclusive` + `sideEffects: true` unless the server explicitly
+ * marks `readOnlyHint: true` and does not mark `destructiveHint: true`. */
+export function mcpToolExecutionCapability(definition: {
+  annotations?: Record<string, unknown>;
+}): ToolExecutionCapability {
+  const annotations = definition.annotations;
+  if (annotations?.readOnlyHint === true && annotations?.destructiveHint !== true) {
+    return { concurrency: "parallel_safe", sideEffects: false };
+  }
+  return { concurrency: "exclusive", sideEffects: true };
+}
 
 export interface ToolWithExecutionCapability {
   executionCapability?: ToolExecutionCapability;

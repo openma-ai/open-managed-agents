@@ -319,6 +319,7 @@ export class AcpTranslator {
     await this.#runtime.broadcastStreamEnd(m.id, "completed");
     this.#runtime.broadcast({
       type: "agent.message",
+      id: m.id,
       message_id: m.id,
       content: [{ type: "text", text: m.text.replace(/\s+$/, "") }],
     });
@@ -363,6 +364,8 @@ export class AcpTranslator {
     await this.#runtime.broadcastThinkingEnd(t.id, "completed");
     this.#runtime.broadcast({
       type: "agent.thinking",
+      id: t.id,
+      thinking_id: t.id,
       text: t.text.replace(/\s+$/, ""),
     });
   }
