@@ -1,4 +1,4 @@
-# ADR 0019: Control Plane ↔ Brain Decoupling, Unified Runtime Kernel, and Tenant-Scoped Multi-Session Shard DOs
+# ADR 0019: Control Plane ↔ Brain Decoupling, Unified Runtime Kernel, Uniform `SqlClient`, and Legacy Relay Retirement
 
 **Status**: Accepted (2026-12-04)
 **Owner**: @openma
@@ -10,91 +10,73 @@
 
 ## Context
 
-ADR 0018 established the Event Log as sole ground truth, lightweight projection indexes (`session_thread_projection`, `session_open_calls`), CC-style per-call tool concurrency, and a platform-neutral `SessionSlotRunner`. Three structural bottlenecks remained across Cloudflare and Node:
+ADR 0018 established the Event Log as sole ground truth, lightweight projection indexes (`session_thread_projection`, `session_open_calls`), CC-style per-call tool concurrency, async sandbox tool parking, and a platform-neutral `SessionSlotRunner`. Three concrete engineering gaps remained across Node and Cloudflare:
 
-1. **1-Session-1-DO cost & coupling on Cloudflare vs composable roles on Node**:
-   - Historically, Cloudflare `SessionDO` (`apps/agent/src/runtime/session-do.ts`, >8,100 LOC) bound **1 Session = 1 Durable Object** because its legacy tables (`cf_agents_state`, `threads`, `background_tasks`) had no `session_id` scoping and held synchronous sandbox tool waits open inside each per-session DO. Under 1-Session-1-DO, every active session independently burns a full 128 MB DO Duration allocation (`$12.50 / million GB-s` = `$1.5625 / million active seconds`), scaling linearly to ~$704/month at 10M turns (45s/turn).
-   - Naively pushing LLM streaming out of 1-Session-1-DO into an asynchronous Queue Consumer Worker and calling back into the DO every 150ms eliminates DO Duration, **but introduces two hidden penalties**:
-     1. **DO Request amplification**: 15s streaming at 150ms coalescing = ~100 DO RPCs/turn → **1.04 billion DO requests at 10M turns = `$156/month`**, plus Queue ops (`$24/month`), totaling ~$183/month;
-     2. **Context I/O amplification**: every stateless turn re-reads and re-serializes the full conversation context across process boundaries and double-hops every streamed token chunk.
-   - By contrast, Cloudflare bills Durable Objects **$0 for CPU time** (whereas Workers bill `$0.02 / million CPU ms` = `$20 / million CPU seconds`, 12.8× more per active second) and **shares wall-clock Duration across all concurrent requests inside one DO instance**: a single DO running 24×7 for an entire month consumes at most `324,000 GB-s` (`$0` inside the 400k free tier, or `$4.05/month` cap per saturated shard).
-   - On Node, HTTP control-plane routes, Brain model execution, and Tool Worker execution needed composable role boundaries (`all` vs split `control-plane` / `brain` / `tool` processes).
-2. **Hand-rolled concurrency, heartbeats, cancellation, and delta fanout**:
-   - `effect@3.22.1` is pinned across the workspace, yet slot scheduling, lease heartbeats, backpressure, cancellation, and transient token streaming still relied on manual `setTimeout` + `AbortController` + mutable `Map` state machines.
-3. **Leaked D1 bindings and legacy relay debt**:
-   - `apps/main` still passed raw `D1Database` across handlers and helpers instead of the uniform `SqlClient` port (`packages/sql-client/src/ports.ts`).
-   - Legacy `RuntimeRoom` DO, `AcpProxyHarness` (`acp-proxy-loop.ts`), and `oma bridge` duplicated execution transport already superseded by CMA Environment Work (ADR 0005 / ADR 0008).
+1. **Hand-rolled concurrency, lease heartbeats, cancellation, and role assembly**:
+   - `effect@3.22.1` was already pinned across workspace packages, yet slot scheduling, lease renewal heartbeats, backpressure, cancellation, and transient token coalescing still relied on manual `setTimeout` + `AbortController` + mutable `Map` state machines prone to renew-vs-settle races.
+   - On Node, HTTP control-plane routes, Brain model execution, and Tool Worker execution lacked composable role boundaries (`OMA_ROLE=all|control-plane|brain|tool`).
+2. **Leaked `D1Database` bindings & monolithic `SessionDO` helpers**:
+   - `apps/main` and `packages/services` still passed bare `D1Database` instead of the uniform `SqlClient` port (`packages/sql-client`), obscuring parity across PostgreSQL, MySQL, D1, and DO SQLite (`CfDoSqlClient`).
+   - `apps/agent/src/runtime/session-do.ts` carried inline stream broadcast callbacks and lacked a reusable `CfDoSqlClient`-backed hot projection cache.
+3. **Legacy relay debt (~10,700 LOC)**:
+   - Legacy `RuntimeRoom` DO, `AcpProxyHarness` (`acp-proxy-loop.ts`), `apps/main/src/routes/runtimes.ts`, and `oma bridge` duplicated execution transport already superseded by CMA Environment Work (ADR 0005 / ADR 0008).
 
 ---
 
 ## Decision
 
-### 1. Three-Plane Decoupling Behind Typed Service Ports (`Context.Tag` / `Layer`)
+### 1. Unified Runtime Kernel & Brain Step Adapter
 
-Every runtime host composes decoupled Control, Brain, and Tool planes using typed service contracts and `Data.TaggedError` domain failures in `@open-managed-agents/session-runtime-contract/runtime-kernel`:
+Introduce a platform-neutral runtime kernel in `@open-managed-agents/session-runtime-contract/runtime-kernel` and harness adapter in `@open-managed-agents/agent-harness/brain-step`:
 
-1. **Control Plane (`SessionControlPlanePort` + `SessionWorkDispatcherPort`)**:
-   - Owns committed Event Log appends, `SessionProjectionState` projection updates, fenced execution claims (`claimReadyThreads` / `renewThreadClaim` / `settleThreadClaim`), and non-blocking work dispatch signals.
-2. **Brain Plane (`BrainStepExecutorPort` + `@open-managed-agents/agent-harness/brain-step`)**:
-   - Bounded single-step turn executor. Claims a fenced `(workspaceId, sessionId, threadId)` step, executes one bounded model/outcome/compaction step (hard 5-minute single-LLM timeout), emits transient token/thinking/tool-input deltas through `EphemeralFanoutPort` (local WS direct push in `TenantShardDO`, or 150ms coalesced fanout when running across remote boundaries), commits canonical events & tool dispatches, and **parks immediately** when sandbox tools or client confirmations are open.
-3. **Tool Plane (`ToolRequestWorker` / `SqlToolRequestStore`)**:
-   - Asynchronous sandbox/host tool execution with CC-style per-call concurrency (`read_only` / `exclusive` / `resource_key`). Long sandbox tools run asynchronously while the session stays parked (`parked_worker` / zero active slot / zero hot RAM held) and post `user.tool_result` receipts back to wake the next Brain step.
-
-### 2. Unified Runtime Kernel (`@open-managed-agents/session-runtime-contract/runtime-kernel`)
-
-- **Typed errors (`Data.TaggedError`)**: `ControlPlaneError`, `LeaseLostError`, `BrainStepError`, `BrainCancelledError`, `FanoutError`.
-- **`RuntimeSlotRunner`**: Replaces manual concurrency & timer orchestration with Effect primitives:
-  - `Effect.Semaphore` enforces strict `maxSlots` backpressure.
-  - `Queue.sliding(1)` coalesces push-wake signals with zero unbounded memory growth.
-  - Per-slot `Scope` + `Effect.forkScoped` + `Schedule.spaced` runs the lease heartbeat fiber and guarantees heartbeat fiber interruption & join **before** `settleThreadClaim` executes (structurally eliminating renew-vs-settle races).
-  - `LeaseLostError` immediately interrupts the step fiber and flips the bridged `AbortSignal` so in-flight HTTP/LLM/sandbox requests terminate cleanly.
-  - Supports continuous `runLoop` (Node), bounded `drainOnce` (Cloudflare `TenantShardDO` / `RunnerHostDO` / Vercel), and direct `executeClaim` (remote Queue/Worker dispatch).
+- **Explicit service ports (`Context.Tag`) and typed domain errors (`Data.TaggedError`)**:
+  - `SessionControlPlanePort`, `BrainStepExecutorPort`, `EphemeralFanoutPort`;
+  - `ControlPlaneError`, `LeaseLostError`, `BrainStepError`, `BrainCancelledError`, `FanoutError`.
+- **`RuntimeSlotRunner`**:
+  - `Effect.Semaphore` enforces strict `maxSlots` backpressure;
+  - `Queue.sliding(1)` coalesces bursty push-wake hints without unbounded queues;
+  - Per-slot `Scope` + `Effect.forkScoped` runs the lease heartbeat fiber and **explicitly interrupts & joins the heartbeat fiber before `settleThreadClaim` executes**, structurally eliminating renew-vs-settle races;
+  - `LeaseLostError` immediately interrupts the step fiber and aborts the bridged `AbortSignal`;
+  - Wired into both Node (`NodeProjectionSlotRunner`) and Cloudflare (`RunnerHostDO`).
 - **`CoalescingFanoutBuffer` (`EphemeralFanoutPort`)**:
-  - Strict FIFO transient delta coalescer for remote Brain↔Control Plane topologies (coalesces consecutive `*_delta` frames over 150ms, flushes immediately on `*_end` and `Scope` exit).
-- **Promise Boundary (`runKernelEffect`)**:
-  - Public host boundaries unwrap Effect `Exit` / `Cause` so `FiberFailure` never leaks across Promise APIs.
+  - Strict-FIFO transient delta coalescer (150ms default window, immediate flush on `*_end` boundaries and `Scope` exit) for remote Brain ↔ Control Plane deployments (e.g. split Node roles).
+- **Clean Promise boundary (`runKernelEffect`)**:
+  - Unwraps Effect `Exit`/`Cause` so `FiberFailure` never leaks across host APIs.
 
-### 3. Uniform `SqlClient` & Composable Node Roles (`OMA_ROLE`)
+### 2. Uniform `SqlClient` & Composable Node Roles (`OMA_ROLE`)
 
-- `apps/main` and `packages/services` replace bare `D1Database` parameters with `SqlClient` (`packages/sql-client`, branded via `SQL_CLIENT_BRAND` / `isSqlClient` across all 5 adapters: `CfD1`, `CfDo`, `BetterSqlite3`, `Postgres`, `Mysql2`).
-- `packages/control-plane-node` and `apps/main-node` compose Control Plane HTTP, Brain Runner, and Tool Worker via Effect `Layer`s selected by `OMA_ROLE=all|control-plane|brain|tool` with LIFO rollback on startup failure.
+- Brand all five SQL adapters (`CfD1SqlClient`, `CfDoSqlClient`, `BetterSqlite3SqlClient`, `PostgresSqlClient`, `Mysql2SqlClient`) with `SQL_CLIENT_BRAND` / `isSqlClient` and migrate `apps/main` and `packages/services` from bare `D1Database` to `resolveTenantSql` / `SqlClient`.
+- Compose Node control-plane HTTP, Brain runner, Tool worker, and scheduler via Effect `Layer`s selected by `OMA_ROLE=all|control-plane|brain|tool` (`packages/control-plane-node/src/lib/node-role-layers.ts`, `apps/main-node`), preserving single-process `OMA_ROLE=all` self-hosting while enabling independent horizontal scaling and LIFO rollback on startup failure.
 
-### 4. Tenant-Scoped Multi-Session `TenantShardDO` + Async Sandbox Tool Hold on Cloudflare
+### 3. Pragmatic Cloudflare Architecture: Keep **1 DO = 1 Session (`SessionDO`) + Async Sandbox Tool Hold**
 
-On Cloudflare, rather than forcing 1-Session-1-DO or paying Queue + 150ms DO Request amplification, we introduce **`TenantShardDO`** (`apps/agent/src/runtime/tenant-shard-do.ts`, bound as `TENANT_SHARD_DO` alongside legacy `SessionDO` for zero-downtime migration):
+We deliberately evaluated and **rejected** two more complex Cloudflare alternatives:
 
-- **Single-tenant isolation (`1 DO <= 1 Tenant`) with precision 6D auto-scaling (`@open-managed-agents/session-runtime-contract/tenant-sharding`)**:
-  - **Hard invariant**: one `TenantShardDO` instance strictly serves **at most one tenant** (`${workspaceId}#<index>`), permanently binding its `workspace_id` in DO SQLite on first touch and rejecting any cross-tenant request with HTTP `403`.
-  - **6-Dimensional Precision Auto-Scaling (`evaluateShardPressure` / `allocateTenantShard`)**: directory shard `${workspaceId}#0` tracks live 6D pressure across `activeSessions` (32), `inFlightSlots` (8), `sqliteBytes` (2 GiB soft / 6 GiB hard seal below 10 GiB DO cap), `hotCacheBytes` (24 MiB inside 32 MiB LRU / 128 MiB DO RAM), `totalSessions` (500), and `websocketCount` (256):
-    1. **Low traffic (`pressure < 0.75`) → First-Fit Packing**: packs sessions onto the lowest-index open shard (`#0` first), so small tenants stay on 1 DO and higher-index shards automatically drain and hibernate at `$0` Duration (**natural scale-to-zero**).
-    2. **Elevated burst (`0.75 <= pressure < 1.0`) → Least-Loaded Spread**: spreads bursts smoothly across open shards with headroom to prevent hot-shard queuing.
-    3. **Saturated (`pressure >= 1.0`) → Unbounded Auto Scale-Out**: mints `${workspaceId}#(maxIndex + 1)` with no static cap, plus 70% hysteresis (`reopenWatermark`) to prevent open/saturated flapping and permanent `"draining"` seal at 6 GiB SQLite.
-  - **Zero-migration birth pinning**: each session permanently retains its birth `shardKey` (`x-oma-shard-key` / `pinnedShardKey`, validated against `${workspaceId}#`), so auto-scaling from `1 -> 2 -> ... -> N` shards never moves or orphans existing sessions.
-- **Node-identical multi-session SQLite over `CfDoSqlClient`**:
-  - Runs the exact same `SqlSessionProjectionStore`, `SqlToolRequestStore`, and `managed_session_events` (strict per-session monotonic `event_seq`) used on Node PG/MySQL/SQLite — eliminating CF-only shadow tables while preserving the Rebuildability Invariant.
-- **Native per-session Hibernatable WebSockets (`session:<sessionId>` tags)**:
-  - `ctx.acceptWebSocket(ws, ["tenant:" + workspaceId, "session:" + sessionId, ...])` fans out live events and transient token chunks in O(1) strictly to that session's sockets with **$0 outgoing WS cost**, **0 cross-DO delta RPCs**, and **$0 idle hibernation cost**.
-- **In-place multiplexed `RuntimeSlotRunner` + bounded `TenantHotCache` + Async Sandbox Tool Hold**:
-  - Concurrent active LLM turns within a tenant share one 128 MB DO duration budget (capping per-shard cost at `$0–$4.05/month`, or ~$35/month across 8 saturated shards even at 10M turns/month — **-95% vs legacy 1-Session-1-DO** and **-81% vs 150ms Queue Worker**), with **zero cross-process context I/O amplification**.
-  - `TenantHotCache` enforces a strict byte-budget LRU (default 32 MiB inside 128 MiB DO RAM) and immediately evicts a session when it parks on an asynchronous sandbox tool (`parked_worker`) or client action (`requires_action`).
-  - `alarm()` caps fallback concurrency (`alarmMaxSlots = 4`) to stay safely under Cloudflare's 6 simultaneous outbound connections per invocation limit.
-  - Legacy `SessionDO` receives extracted control-plane helpers (`session-do-control-plane.ts`, zero-cold-start `/__internal/transient-deltas` fast path, optional `SESSION_WORK_QUEUE` consumer `cf-work-queue-consumer.ts`) for backwards compatibility during incremental rollout.
+1. **Rejected — Pushing LLM streaming out of 1-Session-1-DO into a Queue Consumer Worker with 150ms delta RPCs**:
+   - Eliminates DO Duration, but 15s of LLM streaming at 150ms coalescing produces ~100 DO RPCs/turn → at 10M turns/month that costs **$156/mo in DO Requests** + **$24/mo in Queue ops** (~$183/mo total), while amplifying cross-process context I/O by 10–20× on multi-turn tool loops.
+2. **Rejected — Hand-rolled multi-session sharded DOs (`TenantShardDO`) with custom auto-scaling & cold/hot tiering**:
+   - Building custom 6D shard routing, directory DOs, fan-out listing, and cold-session eviction/hydration trades away Durable Objects' native simplicity, per-session 128 MB heap isolation, per-session 10 GB SQLite ceiling, and 6-connection exclusivity just to shave ~$19/mo at 1M turns or ~$200/mo at 10M turns (<0.05% of LLM token spend).
 
-### 5. Retire Legacy Relay Stack
+Instead, **1 DO = 1 Session (`SessionDO`) + Async Sandbox Tool Hold** is the pragmatic 80/20 sweet spot:
+- **Already landed (ADR 0018 + ADR 0019)**: `ToolRequestDispatcher` durably persists calls to `managed_tool_requests` and parks the **model turn** (`parkAfterEnqueue: true`), fixing model-step timeouts, enabling per-call concurrency and crash recovery, and enabling independent `OMA_ROLE=tool` workers on Node. On Cloudflare today, `SessionToolDispatchController.wake()` still drains `managed_tool_requests` inside `SessionDO`'s `ctx.waitUntil()`, so DO Duration still covers tool waits until the Cloudflare tool drain is offloaded out of `SessionDO` (e.g., to a stateless/external Tool Worker or Container async callback).
+- **Target steady-state once Cloudflare tool drain is offloaded**: `SessionDO` holds wall-clock only for the ~15s LLM streaming step, capturing the ~67% DO Duration reduction (`$0/mo` at 100K turns, `$19/mo` at 1M turns, `$237/mo` at 10M turns vs `$704/mo`) with zero DO sharding and zero Queue delta-pushing.
+- Short LLM streaming stays inside `SessionDO` with zero context I/O amplification, zero Queue cost, $0 CPU billing (DO bills Duration only, not CPU ms), and direct $0 outgoing Hibernatable WebSocket delivery.
+- Extract modular helpers (`apps/agent/src/runtime/session-do-control-plane.ts`: `SessionDoProjectionCache` over `CfDoSqlClient` + `createSessionDoStreamMethods`), shrinking `session-do.ts` further and tightening CI ratchets with **zero new DO migrations**.
 
-- Remove `RuntimeRoom` DO (recording `{ "tag": "v6", "deleted_classes": ["RuntimeRoom"] }` in `apps/main/wrangler.jsonc`), `apps/agent/src/runtime/runtime-room-relay.ts`, `AcpProxyHarness` (`packages/agent-harness/src/acp-proxy-loop.ts`), `apps/main/src/routes/runtimes.ts`, and `oma bridge` CLI subcommands.
+### 4. Retire Legacy Relay Stack
+
+- Remove `RuntimeRoom` DO (recording `{ "tag": "v6", "deleted_classes": ["RuntimeRoom"] }` in `apps/main/wrangler.jsonc`), `apps/main/src/routes/runtimes.ts`, `apps/agent/src/runtime/runtime-room-relay.ts`, `packages/agent-harness/src/acp-proxy-loop.ts`, `packages/cli/src/bridge/`, and legacy bridge tests (net **-10,700+ LOC**).
 
 ---
 
 ## Consequences
 
 ### Positive
-- **Up to 95% Cloudflare compute cost reduction with zero I/O amplification**: Tenant-scoped `TenantShardDO` + Async Sandbox Tool Hold amortizes DO wall-clock duration across concurrent sessions, caps cost per active tenant shard at `$0–$4.05/month`, leverages DO's `$0` CPU billing, and eliminates both Queue ops and 150ms cross-DO delta RPC fees.
-- **Full storage & runtime convergence between Cloudflare and Node**: Both targets run identical `SqlClient`, `SqlSessionProjectionStore`, `SqlToolRequestStore`, and `RuntimeSlotRunner` primitives.
-- **Hard tenant blast-radius isolation**: SQLite storage, 128 MB heap, WebSockets, and concurrency slots are strictly isolated per tenant.
-- **Smaller maintenance surface**: Net removal of >10k LOC from retiring `RuntimeRoom`, `acp-proxy`, and `oma bridge`.
+- **Cleaner, race-free runtime kernel** shared across Node (`all` and split roles) and Cloudflare (`RunnerHostDO`).
+- **True storage parity** across PostgreSQL, MySQL, Cloudflare D1, and Cloudflare DO SQLite via branded `SqlClient`.
+- **Zero over-engineering on Cloudflare**: retains 1-DO-per-session isolation and zero-migration simplicity while setting up the 80/20 cost reduction from Async Sandbox Tool Hold once the Cloudflare `managed_tool_requests` drain moves out of `SessionDO`.
+- **Much smaller codebase and attack surface** after retiring `RuntimeRoom`, `acp-proxy`, and `oma bridge`.
 
-### Trade-offs & Mitigations
-- **128 MB RAM & 10 GB SQLite ceiling per shard**: Mitigated by `TenantHotCache` byte-budget LRU (32 MiB cap), immediate eviction during sandbox tool Hold, thin stateless Worker upload path streaming large binary attachments straight to R2, and elastic `OMA_TENANT_DO_SUBSHARDS` for high-volume tenants.
-- **6 simultaneous outbound connections per Cloudflare invocation**: Normal push-driven requests each carry their own 6-connection budget; `TenantShardDO.alarm()` caps fallback slot fanout at `4`.
-- **Breaking removal of legacy `oma bridge` / `RuntimeRoom`**: Superseded by CMA Environment Work (`ADR 0005` / `ADR 0008`); documented in release notes and changeset.
+### Trade-offs
+- **Per-session DO Duration**: on Cloudflare today, `SessionToolDispatchController.wake()` still drains default tools via `SessionDO.ctx.waitUntil()`, so DO Duration includes both LLM streaming and tool wait until that drain is offloaded; once offloaded, only the LLM streaming duration (~15s/turn, `~$19/mo` @ 1M turns, `~$237/mo` @ 10M turns) remains linear with turn count, which is negligible relative to LLM token spend and far simpler than custom sharding or Queue delta-pushing.
+- **Breaking removal of legacy `oma bridge` / `RuntimeRoom`**: superseded by CMA Environment Work (`ADR 0005` / `ADR 0008`), recorded via `@openma/cli` changeset.

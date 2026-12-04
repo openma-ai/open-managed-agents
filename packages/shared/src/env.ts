@@ -27,15 +27,8 @@ export interface Env {
    *  agent workers). Required on apps/main and apps/integrations. */
   INTEGRATIONS_DB?: D1Database;
   SEND_EMAIL?: SendEmail;
-  // SESSION_DO, TENANT_SHARD_DO, and SANDBOX are only in sandbox workers
+  // SESSION_DO and SANDBOX are only in sandbox workers
   SESSION_DO?: DurableObjectNamespace;
-  /** Single-tenant multi-session Control Plane & execution shard DO (ADR 0019).
-   *  Hard invariant: 1 DO serves at most 1 tenant (`${workspaceId}#<shard>`),
-   *  while each tenant owns a horizontal pool of N shards (default 4, expandable
-   *  without moving existing sessions via immutable `pinnedShardKey`). */
-  TENANT_SHARD_DO?: DurableObjectNamespace;
-  /** Shard pool size per tenant for TenantShardDO (default "4", range 1..64). */
-  OMA_TENANT_DO_SUBSHARDS?: string;
   SANDBOX?: DurableObjectNamespace;
   /** Remote QuickJS Durable Object deployed in the dedicated code-mode Worker. */
   CODEMODE_SANDBOX?: DurableObjectNamespace;
@@ -52,11 +45,6 @@ export interface Env {
    *  `wrangler r2 bucket notification create`); this binding only exists
    *  if some code path needs to enqueue messages directly (none today). */
   MEMORY_QUEUE?: Queue<R2EventMessage>;
-  /** Optional Cloudflare Queue for 0-hold SessionDO → Stateless Brain/Tool
-   *  Queue Consumer dispatch (ADR 0019). When bound, SessionDO enqueues
-   *  work hints in ~2ms and hibernates at $0 wall-clock duration while the
-   *  Queue Consumer executes slow LLM/tool work (15-min wall-clock, $0 wait billing). */
-  SESSION_WORK_QUEUE?: Queue<CfSessionWorkQueueMessage>;
   // Cloudflare Browser Rendering — only bound on agent worker (sandbox-default)
   BROWSER?: Fetcher;
   AI?: Ai;
@@ -495,26 +483,3 @@ export interface R2EventMessage {
   eventTime: string;
   copySource?: { bucket: string; object: string };
 }
-
-/**
- * Stateless wake/dispatch message sent by 0-hold SessionDO to the Cloudflare
- * Queue Consumer Worker (ADR 0019). Structurally identical to
- * `SessionWorkQueueMessage` in `@open-managed-agents/session-runtime-contract/runtime-kernel`.
- */
-export type CfSessionWorkQueueMessage =
-  | {
-      readonly kind: "session_step";
-      readonly workspaceId: string;
-      readonly sessionId: string;
-      readonly threadId: string;
-      readonly readyKind: "none" | "model" | "outcome" | "compact";
-      readonly triggeredAtMs: number;
-      readonly dedupeKey: string;
-    }
-  | {
-      readonly kind: "tool_drain";
-      readonly workspaceId: string;
-      readonly sessionId: string;
-      readonly triggeredAtMs: number;
-      readonly dedupeKey: string;
-    };

@@ -244,7 +244,6 @@ export default defineConfig({
       { find: "@open-managed-agents/session-runtime-contract/projection", replacement: "./packages/session-runtime-contract/src/projection.ts" },
       { find: "@open-managed-agents/session-runtime-contract/slot-runner", replacement: "./packages/session-runtime-contract/src/slot-runner.ts" },
       { find: "@open-managed-agents/session-runtime-contract/runtime-kernel", replacement: "./packages/session-runtime-contract/src/runtime-kernel.ts" },
-      { find: "@open-managed-agents/session-runtime-contract/tenant-sharding", replacement: "./packages/session-runtime-contract/src/tenant-sharding.ts" },
       { find: "@open-managed-agents/session-runtime-contract", replacement: "./packages/session-runtime-contract/src/index.ts" },
       { find: "@open-managed-agents/session-runtime-sql/context", replacement: "./packages/session-runtime-sql/src/context.ts" },
       { find: "@open-managed-agents/session-runtime-sql/coordination", replacement: "./packages/session-runtime-sql/src/coordination.ts" },

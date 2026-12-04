@@ -22,7 +22,6 @@
   "durable_objects": {
     "bindings": [
       { "name": "SESSION_DO", "class_name": "SessionDO" },
-      { "name": "TENANT_SHARD_DO", "class_name": "TenantShardDO" },
       { "name": "SANDBOX", "class_name": "Sandbox" },
       { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "managed-agents-codemode-sandbox" }
     ]
@@ -61,10 +60,6 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["SessionDO", "Sandbox"]
-    },
-    {
-      "tag": "v2",
-      "new_sqlite_classes": ["TenantShardDO"]
     }
   ],
 

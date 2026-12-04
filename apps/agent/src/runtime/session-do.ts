@@ -1,15 +1,8 @@
 import { hasOpenExecutionCall } from "./turn-preflight";
 import {
-  applyTransientDeltaBatch,
-  buildSessionStepQueueMessage,
-  CF_DO_QUEUE_STEP_PATH,
-  CF_DO_QUEUE_TOOL_DRAIN_PATH,
-  CF_DO_TRANSIENT_DELTAS_PATH,
   createSessionDoStreamMethods,
-  enqueueSessionWork,
   type TransientDeltaStreamSink,
 } from "./session-do-control-plane";
-import type { TransientDeltaFrame } from "@open-managed-agents/session-runtime-contract/runtime-kernel";
 import { handleWorkPhysicalObservation, isWorkPhysicalObservation } from "./work-physical-observation";
 import { handleCfWorkFinalization, CF_WORK_FINALIZATION_PREFIX } from "./cf-work-finalization-host";
 import { CfE2BWorkLease } from "./cf-work-provider-lease";
@@ -1991,23 +1984,6 @@ export class SessionDO extends DurableObject<Env> {
     if (this._recoveryRun && this._recoveryDispatchedLanes.has(threadId)) return;
     if (this._recoveryRun) this._recoveryDispatchedLanes.add(threadId);
 
-    // 0-hold Control Plane path (ADR 0019): when SESSION_WORK_QUEUE is bound,
-    // enqueue a ~2ms session_step hint and return immediately so SessionDO
-    // hibernates at $0 wall-clock GB-s while the Queue Consumer Worker runs.
-    if (this.env.SESSION_WORK_QUEUE && this.state.session_id) {
-      await this.schedule(5, "recoverEventQueue");
-      const queued = await enqueueSessionWork(
-        this.env.SESSION_WORK_QUEUE,
-        buildSessionStepQueueMessage({
-          workspaceId: this.state.tenant_id ?? "default",
-          sessionId: this.state.session_id,
-          threadId,
-          readyKind: "model",
-        }),
-      );
-      if (queued) return;
-    }
-
     this._dispatchedLanes.add(threadId);
     try {
       // Persist before starting claim/model/tool work, including synchronous failures.
@@ -2502,26 +2478,6 @@ export class SessionDO extends DurableObject<Env> {
       return handleWorkPhysicalObservation(request, this.env, { storage: this.ctx.storage, id: this.ctx.id.toString() });
     }
     this.initializeSessionState();
-    // 0-hold coalesced transient delta fanout from stateless Queue Consumer (ADR 0019).
-    // Runs in ~1-2ms without triggering cold-start D1 recovery scans or sandbox warmup.
-    if (request.method === "POST" && new URL(request.url).pathname === CF_DO_TRANSIENT_DELTAS_PATH) {
-      if (!this.streams) {
-        ensureEventLogSchema(this.ctx.storage.sql);
-        this.streams = new CfDoStreamRepo(this.ctx.storage.sql);
-      }
-      const body = (await request.json()) as {
-        frames?: TransientDeltaFrame[];
-        fence?: SessionExecutionFence;
-      };
-      const frames = Array.isArray(body?.frames) ? body.frames : [];
-      const applied = await applyTransientDeltaBatch(frames, (tid) =>
-        this.buildStreamRuntimeMethods(tid === "sthr_primary" ? undefined : tid, body?.fence),
-      );
-      return new Response(JSON.stringify({ applied }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }
     // Dedicated Work storage barrier bypasses MA recovery/init. Lease alarms
     // remain independent and continue through storage, terminal and artifacts.
     if (new URL(request.url).pathname.startsWith(CF_WORK_FINALIZATION_PREFIX)) {
@@ -2589,30 +2545,6 @@ export class SessionDO extends DurableObject<Env> {
   private async fetchInner(request: Request): Promise<Response> {
     this.ensureSchema();
     const url = new URL(request.url);
-
-    // POST /__internal/queue-step — stateless Queue Consumer execution trigger (ADR 0019)
-    if (request.method === "POST" && url.pathname === CF_DO_QUEUE_STEP_PATH) {
-      const body = (await request.json()) as { threadId?: string };
-      const threadId = body?.threadId || "sthr_primary";
-      await this.drainEventQueue(threadId);
-      return new Response(JSON.stringify({ ok: true, threadId }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }
-
-    // POST /__internal/queue-tool-drain — stateless Queue Consumer tool drain trigger (ADR 0019)
-    if (request.method === "POST" && url.pathname === CF_DO_QUEUE_TOOL_DRAIN_PATH) {
-      const body = (await request.json()) as { sessionId?: string };
-      const sessionId = body?.sessionId || this.state.session_id || "";
-      if (sessionId) {
-        await this.ensureToolDispatchController().drainNow(sessionId);
-      }
-      return new Response(JSON.stringify({ ok: true, sessionId }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }
 
     // PUT /init — initialize session
     if (request.method === "PUT" && url.pathname === "/init") {

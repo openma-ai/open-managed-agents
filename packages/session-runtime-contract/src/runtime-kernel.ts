@@ -2,12 +2,12 @@
  * Effect.js Runtime Kernel for Control Plane ↔ Stateless Brain Decoupling (ADR 0019).
  *
  * Platform-neutral (zero `node:*` or `cloudflare:*` imports; runs identically in
- * Node, Cloudflare Workers / Queue Consumers / Durable Objects, and tests).
+ * Node, Cloudflare Workers / Durable Objects, and tests).
  *
  * Provides:
  * - Typed domain errors (`Data.TaggedError`) for control plane, leases, brain steps, and fanout
  * - `Context.Tag` service ports (`SessionControlPlanePort`, `BrainStepExecutorPort`,
- *   `EphemeralFanoutPort`, `SessionWorkDispatcherPort`)
+ *   `EphemeralFanoutPort`)
  * - Pure + scoped `CoalescingFanoutBuffer` (strict FIFO, coalesces consecutive `*_delta`
  *   chunks across 100-200ms windows, flushes immediately on `*_end` and `Scope` exit)
  * - `RuntimeSlotRunner` backed by `Semaphore`, `Queue.sliding(1)`, and `Scope`/`Fiber`
@@ -264,37 +264,8 @@ export function makeCoalescingFanoutHandle(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Control Plane, Brain Plane & Work Dispatch Ports
+// 3. Control Plane and Brain Plane Ports
 // ---------------------------------------------------------------------------
-
-export type SessionWorkQueueMessage =
-  | {
-      readonly kind: "session_step";
-      readonly workspaceId: string;
-      readonly sessionId: string;
-      readonly threadId: string;
-      readonly readyKind: SessionThreadReadyKind;
-      readonly triggeredAtMs: number;
-      readonly dedupeKey: string;
-    }
-  | {
-      readonly kind: "tool_drain";
-      readonly workspaceId: string;
-      readonly sessionId: string;
-      readonly triggeredAtMs: number;
-      readonly dedupeKey: string;
-    };
-
-export interface SessionWorkDispatcherService {
-  readonly enqueue: (
-    message: SessionWorkQueueMessage,
-  ) => Effect.Effect<void, ControlPlaneError>;
-}
-
-export class SessionWorkDispatcherPort extends Context.Tag("@oma/SessionWorkDispatcherPort")<
-  SessionWorkDispatcherPort,
-  SessionWorkDispatcherService
->() {}
 
 export interface SessionControlPlaneService {
   readonly reclaimExpiredClaims: (input: {
@@ -442,7 +413,7 @@ export interface RuntimeSlotRunner {
     | { readonly status: "cancelled"; readonly reason: string }
     | { readonly status: "failed"; readonly error: unknown }
   >;
-  /** Single bounded claim-and-execute pass (Cloudflare alarm / Queue Consumer / Vercel). */
+  /** Single bounded claim-and-execute pass (Cloudflare alarm / Vercel). */
   readonly drainOnce: (
     externalSignal?: AbortSignal,
   ) => Effect.Effect<{ readonly claimed: number; readonly hasMoreHint: boolean }>;

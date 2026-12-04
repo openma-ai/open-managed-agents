@@ -2547,8 +2547,9 @@ describe("SessionDO recovery — DO-level", () => {
         deleteAlarm: () => Promise<void>;
       } } }).ctx;
       const origSet = ctx.storage.setAlarm.bind(ctx.storage);
-      // Trigger setAlarm BEFORE arming the spy so the trigger isn't counted.
-      await state.storage.setAlarm(Date.now() - 1000);
+      // Keep the seeded alarm in the future so workerd does not auto-fire
+      // alarm() and race runDurableObjectAlarm() before the spy is armed.
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
       spyArmed = true;
       ctx.storage.setAlarm = async (t: number) => {
         if (spyArmed) setAlarmInside.push(t);
@@ -2556,7 +2557,7 @@ describe("SessionDO recovery — DO-level", () => {
       };
     });
 
-    await runDurableObjectAlarm(stub);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
     await new Promise((r) => setTimeout(r, 50));
     spyArmed = false;
 
@@ -2602,7 +2603,8 @@ describe("SessionDO recovery — DO-level", () => {
       } } }).ctx;
       const origSet = ctx.storage.setAlarm.bind(ctx.storage);
       const origDel = ctx.storage.deleteAlarm.bind(ctx.storage);
-      await state.storage.setAlarm(Date.now() - 1000);
+      // Future alarm avoids workerd's timer auto-firing and racing runDurableObjectAlarm().
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
       spyArmed = true;
       ctx.storage.setAlarm = async (t: number) => {
         if (spyArmed) setAlarmInside.push(t);
@@ -2614,7 +2616,7 @@ describe("SessionDO recovery — DO-level", () => {
       };
     });
 
-    await runDurableObjectAlarm(stub);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
     await new Promise((r) => setTimeout(r, 50));
     spyArmed = false;
 
