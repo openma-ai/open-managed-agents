@@ -10,10 +10,32 @@ import { Aside } from '@astrojs/starlight/components';
 内存和正在运行的进程，挂起的 Session 恢复后从原处继续。适配器使用官方
 `@groundbox/sdk`。
 
+## 使用 Groundbox 登录
+
+在仓库根目录运行一条命令即可登录并把配置写入 `.env`，无需复制密钥：
+
+```bash
+pnpm setup:groundbox            # 登录已有账户
+pnpm setup:groundbox --signup   # 先注册 Groundbox 账户
+```
+
+它会在浏览器中打开 Groundbox。你同意后，密钥经 `127.0.0.1` 回到脚本，与
+`SANDBOX_PROVIDER=groundbox` 和 `SANDBOX_PROVIDERS=@groundbox/sdk` 一起写入
+`.env`（已列出的其他 SDK 会保留）。密钥不会被打印；新建的 `.env` 仅所有者可读。
+然后重新构建（`docker compose build`），原生部署则运行
+`pnpm add -w @groundbox/sdk`，再重启服务。
+
+浏览器必须和脚本在同一台机器上，因为 Groundbox 会把授权结果发到 `127.0.0.1`。
+`--no-open` 只打印链接不自动打开，`--env-file <path>` 写入其他文件。在没有浏览器的
+服务器上，请在自己的电脑上登录后复制密钥，或在 https://app.groundbox.dev/keys 创建。
+
+该密钥只能管理沙箱（`sandboxes:read sandboxes:write`），可在
+https://app.groundbox.dev/keys 撤销。
+
 ## 前置条件
 
 ```bash
-GROUNDBOX_API_KEY=    # 必填，在 https://app.groundbox.dev/keys 创建的 gbx_ 密钥
+GROUNDBOX_API_KEY=    # 必填：运行 pnpm setup:groundbox，或在 https://app.groundbox.dev/keys 创建 gbx_ 密钥
 ```
 
 与其他提供方一样，SDK 是适配器的可选 peer 依赖：

@@ -78,7 +78,7 @@ async function created(env: Record<string, string> = ENV) {
 
 describe("options", () => {
   it("requires an API key and points to the sign-in", () => {
-    expect(() => optionsFromEnvironment({})).toThrow(/GROUNDBOX_API_KEY.*app\.groundbox\.dev\/keys/);
+    expect(() => optionsFromEnvironment({})).toThrow(/GROUNDBOX_API_KEY \(run pnpm setup:groundbox to sign in, or create one at https:\/\/app\.groundbox\.dev\/keys\)/);
     expect(() => optionsFromEnvironment({ GROUNDBOX_API_KEY: "  " })).toThrow(/GROUNDBOX_API_KEY/);
   });
 
@@ -111,7 +111,7 @@ describe("errors", () => {
     expect(groundboxError("create", new ApiError("trial_limit", 402, "x", { limit: "sandbox_lifetime" })).message).toMatch(/a limited number of minutes/);
     expect(groundboxError("create", new ApiError("trial_limit", 402, "x", { limit: "live_sandboxes" })).message).toMatch(/\(live_sandboxes\)/);
     expect(groundboxError("create", new ApiError("trial_limit", 402)).message).toMatch(/\(unknown\)/);
-    expect(groundboxError("exec", new ApiError("unauthorized", 401)).message).toMatch(/rejected GROUNDBOX_API_KEY \(HTTP 401\)/);
+    expect(groundboxError("exec", new ApiError("unauthorized", 401)).message).toMatch(/rejected GROUNDBOX_API_KEY \(HTTP 401\); run pnpm setup:groundbox or create a new key/);
     expect(groundboxError("exec", new ApiError("forbidden", 403)).message).toMatch(/HTTP 403/);
     const generic = groundboxError("exec", new ApiError("conflict", 409, "Bearer gbx_secret in request"));
     expect(generic.message).toBe("Groundbox exec failed (HTTP 409 conflict)");

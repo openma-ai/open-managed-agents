@@ -10,7 +10,7 @@
 // installs it (`pnpm add -w @groundbox/sdk`, or SANDBOX_PROVIDERS for the
 // Docker image).
 //
-// Auth: GROUNDBOX_API_KEY (a `gbx_` key from https://app.groundbox.dev/keys).
+// Auth: GROUNDBOX_API_KEY (a `gbx_` key; `pnpm setup:groundbox` signs in and writes it to .env).
 
 import { randomUUID } from "node:crypto";
 import type {
@@ -184,7 +184,7 @@ function nonEmpty(value: string | undefined): string | undefined {
 export function optionsFromEnvironment(env: SandboxFactoryEnv, ctx?: Pick<SandboxFactoryContext, "image">): GroundboxSandboxOptions {
   const apiKey = nonEmpty(env.GROUNDBOX_API_KEY);
   if (!apiKey) {
-    throw new Error("SANDBOX_PROVIDER=groundbox requires GROUNDBOX_API_KEY (create one at https://app.groundbox.dev/keys)");
+    throw new Error("SANDBOX_PROVIDER=groundbox requires GROUNDBOX_API_KEY (run pnpm setup:groundbox to sign in, or create one at https://app.groundbox.dev/keys)");
   }
   const template = nonEmpty(env.GROUNDBOX_TEMPLATE);
   // An Environment-selected catalog image wins; then an explicit Groundbox
@@ -266,7 +266,7 @@ export function groundboxError(operation: string, error: unknown): Error {
     return new Error(`Groundbox: free-trial limit reached (${limit}); add a card at https://app.groundbox.dev`);
   }
   if (api.status === 401 || api.status === 403) {
-    return new Error(`Groundbox rejected GROUNDBOX_API_KEY (HTTP ${api.status}); create a new key at https://app.groundbox.dev/keys`);
+    return new Error(`Groundbox rejected GROUNDBOX_API_KEY (HTTP ${api.status}); run pnpm setup:groundbox or create a new key at https://app.groundbox.dev/keys`);
   }
   return new Error(`Groundbox ${operation} failed (HTTP ${api.status} ${api.code})`);
 }
