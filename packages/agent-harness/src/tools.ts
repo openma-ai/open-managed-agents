@@ -33,9 +33,11 @@ import { CODEMODE_TOOL_NAME, createCodemodeTool, type CodemodeRuntime } from "./
 import {
   DEFAULT_TOOL_EXECUTION_CAPABILITY,
   DISPATCHER_WORKSPACE_ROOT_UNKNOWN,
+  bashToolExecutionCapability,
   dirPathResourceKey,
   filePathResourceKey,
   getDeclaredToolCapability,
+  mcpToolExecutionCapability,
   withToolExecutionCapability,
 } from "./tool-capabilities";
 
@@ -782,7 +784,7 @@ export async function buildTools(
         // open and can outlive the turn when transport/status polling stalls.
         return truncateResult(await sandbox.exec(command, timeoutMs));
       }),
-    }), { concurrency: "exclusive", sideEffects: true });
+    }), { concurrency: "exclusive", sideEffects: true, resolveCall: bashToolExecutionCapability });
   }
 
   if (enabled.has("read")) {
@@ -1528,7 +1530,7 @@ export async function buildTools(
                 return result;
               },
               toModelOutput: mcpToModelOutput,
-            }), { concurrency: "exclusive", sideEffects: true });
+            }), mcpToolExecutionCapability(definition));
           }
           const clients = mcpClientsByToolSet.get(tools) ?? [];
           clients.push(mcpClient);

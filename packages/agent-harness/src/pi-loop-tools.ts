@@ -1,6 +1,7 @@
 import { isDispatchedUnknown, parkUnknownToolRetry, recordUnknownToolOutcome, requireUnknownReplayAuthorization } from "./unknown-tool-retry";
 import { Type, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
-import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
+import type { ToolConcurrencyScheduler } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import { z } from "zod";
 import type { HarnessContext } from "./interface";
 import { getDeclaredToolCapability, resolveToolCapability } from "./tool-capabilities";
@@ -33,7 +34,16 @@ export function isHeldToolResult(value: unknown): value is HeldToolResult {
   return typeof value === "object" && value !== null && (value as Record<PropertyKey, unknown>)[TOOL_HOLD_RESULT] === true;
 }
 
-export function toolsToPi(ctx: HarnessContext): AgentTool[] {
+export interface ToolsToPiOptions {
+  /** Shared CC-style partitioned concurrency scheduler. When supplied, every
+   * tool advertises `executionMode: "parallel"` to `pi-agent-core` so mixed
+   * batches never degrade to whole-batch sequential; per-call concurrency and
+   * resource/exclusive barriers are enforced by `scheduler` in admission order. */
+  scheduler?: ToolConcurrencyScheduler;
+}
+
+export function toolsToPi(ctx: HarnessContext, options?: ToolsToPiOptions): AgentTool[] {
+  const scheduler = options?.scheduler;
   return Object.entries(ctx.tools).map(([name, raw]) => {
     const tool = raw as {
       description?: string;
@@ -55,10 +65,13 @@ export function toolsToPi(ctx: HarnessContext): AgentTool[] {
     const schema = toJsonSchema(tool.inputSchema ?? tool.parameters);
     const declared = getDeclaredToolCapability(tool);
     // Undeclared tools (including MCP tools without an explicit parallel_safe
-    // declaration) fail closed to sequential execution in Pi's loop so
-    // `toolExecution: "parallel"` never overlaps unsafe or unknown tools.
-    const executionMode: "parallel" | "sequential" =
-      declared?.concurrency === "parallel_safe" && declared.sideEffects === false
+    // declaration) fail closed to sequential execution when no partitioned
+    // scheduler is supplied so `toolExecution: "parallel"` never overlaps unsafe
+    // or unknown tools. With a shared `scheduler`, `pi-agent-core` launches all
+    // thunks in admission order and `scheduler` enforces per-call barriers.
+    const executionMode: "parallel" | "sequential" = scheduler
+      ? "parallel"
+      : declared?.concurrency === "parallel_safe" && declared.sideEffects === false
         ? "parallel"
         : "sequential";
     return {
@@ -68,14 +81,14 @@ export function toolsToPi(ctx: HarnessContext): AgentTool[] {
       parameters: Type.Unsafe<Record<string, unknown>>(schema),
       executionMode,
       execute: async (toolCallId, params, signal) => {
-        if (parkUnknownToolRetry(ctx.runtime) || requireUnknownReplayAuthorization(ctx.runtime, name, params, toolCallId)) {
-          return {
-            content: [{ type: "text", text: "Execution is parked pending explicit unknown-outcome authorization." }],
-            details: { openmaPendingConfirmation: true },
-            terminate: true,
-          };
-        }
         if (!tool.execute) {
+          if (parkUnknownToolRetry(ctx.runtime) || requireUnknownReplayAuthorization(ctx.runtime, name, params, toolCallId)) {
+            return {
+              content: [{ type: "text", text: "Execution is parked pending explicit unknown-outcome authorization." }],
+              details: { openmaPendingConfirmation: true },
+              terminate: true,
+            };
+          }
           ctx.runtime.pendingConfirmations ??= [];
           ctx.runtime.pendingConfirmations.push(toolCallId);
           return {
@@ -84,13 +97,112 @@ export function toolsToPi(ctx: HarnessContext): AgentTool[] {
             terminate: true,
           };
         }
-        try {
-          // MCP clients own a live Streamable HTTP session for the lifetime of
-          // the tool set, and host-orchestration tools (subagent thread control)
-          // coordinate live session threads without touching SandboxPort.
-          if (isMcpTool(name) || tool.metadata?.openmaHostOrchestration === true) {
-            const value = await tool.execute(params, { toolCallId, messages: [], abortSignal: signal });
-            if (isHeldToolResult(value)) {
+        const capability = resolveToolCapability(tool, params);
+        const runBody = async (): Promise<AgentToolResult<any>> => {
+          if (parkUnknownToolRetry(ctx.runtime) || requireUnknownReplayAuthorization(ctx.runtime, name, params, toolCallId)) {
+            return {
+              content: [{ type: "text", text: "Execution is parked pending explicit unknown-outcome authorization." }],
+              details: { openmaPendingConfirmation: true },
+              terminate: true,
+            };
+          }
+          try {
+            // MCP clients own a live Streamable HTTP session for the lifetime of
+            // the tool set, and host-orchestration tools (subagent thread control)
+            // coordinate live session threads without touching SandboxPort.
+            if (isMcpTool(name) || tool.metadata?.openmaHostOrchestration === true) {
+              const value = await tool.execute!(params, { toolCallId, messages: [], abortSignal: signal });
+              if (isHeldToolResult(value)) {
+                ctx.runtime.pendingConfirmations ??= [];
+                if (!ctx.runtime.pendingConfirmations.includes(toolCallId)) {
+                  ctx.runtime.pendingConfirmations.push(toolCallId);
+                }
+                ctx.runtime.pendingDispatches ??= [];
+                if (!ctx.runtime.pendingDispatches.includes(toolCallId)) {
+                  ctx.runtime.pendingDispatches.push(toolCallId);
+                }
+                return {
+                  content: [{ type: "text", text: value.note ?? "Tool execution held pending asynchronous completion." }],
+                  details: {
+                    openmaPendingConfirmation: true,
+                    openmaToolHeld: true,
+                    ...(value.externalHandle !== undefined ? { externalHandle: value.externalHandle } : {}),
+                  },
+                  terminate: true,
+                };
+              }
+              const record = value && typeof value === "object" ? value as Record<string, any> : undefined;
+              const nestedDetails = record?.details && typeof record.details === "object"
+                ? record.details as Record<string, any>
+                : undefined;
+              if (record?.[AUTO_PERMISSION_ASK] === "ask" || nestedDetails?.openmaPendingConfirmation === true) {
+                if (!ctx.runtime.pendingConfirmations?.includes(toolCallId)) {
+                  ctx.runtime.pendingConfirmations ??= [];
+                  ctx.runtime.pendingConfirmations.push(toolCallId);
+                }
+                const reason = typeof record?.openmaPermissionReason === "string"
+                  ? record.openmaPermissionReason
+                  : typeof nestedDetails?.openmaPermissionReason === "string"
+                    ? nestedDetails.openmaPermissionReason
+                    : "Tool confirmation required";
+                const content = Array.isArray(record?.content)
+                  ? record.content
+                  : [{ type: "text", text: reason }];
+                return {
+                  content,
+                  details: { openmaPendingConfirmation: true, openmaPermissionDecision: "ask", openmaPermissionReason: reason },
+                  terminate: true,
+                };
+              }
+              return { content: valueToPiContent(value), details: value };
+            }
+            // Evaluate `auto` permission policies before dispatching so `deny` and
+            // `ask` short-circuit without enqueuing work on the durable worker.
+            const permission = tool.metadata?.openmaPermission;
+            if (permission?.policy === "auto" && permission.evaluate) {
+              const decision = await permission.evaluate(
+                toolCallId,
+                params && typeof params === "object" && !Array.isArray(params)
+                  ? params as Record<string, unknown>
+                  : {},
+                signal,
+              );
+              if (decision.decision === "deny") {
+                const suffix = decision.reason ? `: ${decision.reason}` : "";
+                throw new ToolFailureError(`Error: Tool execution denied by auto permission policy${suffix}`);
+              }
+              if (decision.decision === "ask") {
+                if (!ctx.runtime.pendingConfirmations?.includes(toolCallId)) {
+                  ctx.runtime.pendingConfirmations ??= [];
+                  ctx.runtime.pendingConfirmations.push(toolCallId);
+                }
+                const reason = decision.reason ?? "Permission confirmation required";
+                return {
+                  content: [{ type: "text", text: reason }],
+                  details: { openmaPendingConfirmation: true, openmaPermissionDecision: "ask", openmaPermissionReason: reason },
+                  terminate: true,
+                };
+              }
+            }
+            // Every non-MCP executable tool MUST route through the durable
+            // ToolDispatcherPort — never fall back to synchronous in-loop execution.
+            const dispatcher = ctx.runtime.toolDispatcher;
+            if (!dispatcher) {
+              throw new Error(
+                `Tool "${name}" requires a durable toolDispatcher on HarnessRuntime; synchronous in-loop execution is disabled.`,
+              );
+            }
+            const result = await dispatcher.dispatch(
+              {
+                toolCallId,
+                toolName: name,
+                args: params,
+                concurrency: capability.concurrency,
+                ...(capability.resourceKey !== undefined ? { resourceKey: capability.resourceKey } : {}),
+              },
+              signal ?? new AbortController().signal,
+            );
+            if (result.pending || result.held) {
               ctx.runtime.pendingConfirmations ??= [];
               if (!ctx.runtime.pendingConfirmations.includes(toolCallId)) {
                 ctx.runtime.pendingConfirmations.push(toolCallId);
@@ -100,130 +212,41 @@ export function toolsToPi(ctx: HarnessContext): AgentTool[] {
                 ctx.runtime.pendingDispatches.push(toolCallId);
               }
               return {
-                content: [{ type: "text", text: value.note ?? "Tool execution held pending asynchronous completion." }],
+                content: valueToPiContent(result.content),
                 details: {
                   openmaPendingConfirmation: true,
-                  openmaToolHeld: true,
-                  ...(value.externalHandle !== undefined ? { externalHandle: value.externalHandle } : {}),
+                  openmaToolRequestId: result.requestId ?? toolCallId,
+                  ...(result.held ? { openmaToolHeld: true } : {}),
+                  ...(result.externalHandle !== undefined ? { externalHandle: result.externalHandle } : {}),
                 },
                 terminate: true,
               };
             }
-            const record = value && typeof value === "object" ? value as Record<string, any> : undefined;
-            const nestedDetails = record?.details && typeof record.details === "object"
-              ? record.details as Record<string, any>
-              : undefined;
-            if (record?.[AUTO_PERMISSION_ASK] === "ask" || nestedDetails?.openmaPendingConfirmation === true) {
-              if (!ctx.runtime.pendingConfirmations?.includes(toolCallId)) {
-                ctx.runtime.pendingConfirmations ??= [];
-                ctx.runtime.pendingConfirmations.push(toolCallId);
-              }
-              const reason = typeof record?.openmaPermissionReason === "string"
-                ? record.openmaPermissionReason
-                : typeof nestedDetails?.openmaPermissionReason === "string"
-                  ? nestedDetails.openmaPermissionReason
-                  : "Tool confirmation required";
-              const content = Array.isArray(record?.content)
-                ? record.content
-                : [{ type: "text", text: reason }];
+            if (result.outcome === "dispatched_unknown") {
+              recordUnknownToolOutcome(ctx.runtime, toolCallId);
               return {
-                content,
-                details: { openmaPendingConfirmation: true, openmaPermissionDecision: "ask", openmaPermissionReason: reason },
-                terminate: true,
+                content: valueToPiContent(result.content),
+                details: {
+                  openmaDispatchedUnknown: true,
+                  result: result.content,
+                },
+                isError: true,
               };
-            }
-            return { content: valueToPiContent(value), details: value };
-          }
-          // Evaluate `auto` permission policies before dispatching so `deny` and
-          // `ask` short-circuit without enqueuing work on the durable worker.
-          const permission = tool.metadata?.openmaPermission;
-          if (permission?.policy === "auto" && permission.evaluate) {
-            const decision = await permission.evaluate(
-              toolCallId,
-              params && typeof params === "object" && !Array.isArray(params)
-                ? params as Record<string, unknown>
-                : {},
-              signal,
-            );
-            if (decision.decision === "deny") {
-              const suffix = decision.reason ? `: ${decision.reason}` : "";
-              throw new ToolFailureError(`Error: Tool execution denied by auto permission policy${suffix}`);
-            }
-            if (decision.decision === "ask") {
-              if (!ctx.runtime.pendingConfirmations?.includes(toolCallId)) {
-                ctx.runtime.pendingConfirmations ??= [];
-                ctx.runtime.pendingConfirmations.push(toolCallId);
-              }
-              const reason = decision.reason ?? "Permission confirmation required";
-              return {
-                content: [{ type: "text", text: reason }],
-                details: { openmaPendingConfirmation: true, openmaPermissionDecision: "ask", openmaPermissionReason: reason },
-                terminate: true,
-              };
-            }
-          }
-          // Every non-MCP executable tool MUST route through the durable
-          // ToolDispatcherPort — never fall back to synchronous in-loop execution.
-          const dispatcher = ctx.runtime.toolDispatcher;
-          if (!dispatcher) {
-            throw new Error(
-              `Tool "${name}" requires a durable toolDispatcher on HarnessRuntime; synchronous in-loop execution is disabled.`,
-            );
-          }
-          const capability = resolveToolCapability(tool, params);
-          const result = await dispatcher.dispatch(
-            {
-              toolCallId,
-              toolName: name,
-              args: params,
-              concurrency: capability.concurrency,
-              ...(capability.resourceKey !== undefined ? { resourceKey: capability.resourceKey } : {}),
-            },
-            signal ?? new AbortController().signal,
-          );
-          if (result.pending || result.held) {
-            ctx.runtime.pendingConfirmations ??= [];
-            if (!ctx.runtime.pendingConfirmations.includes(toolCallId)) {
-              ctx.runtime.pendingConfirmations.push(toolCallId);
-            }
-            ctx.runtime.pendingDispatches ??= [];
-            if (!ctx.runtime.pendingDispatches.includes(toolCallId)) {
-              ctx.runtime.pendingDispatches.push(toolCallId);
             }
             return {
               content: valueToPiContent(result.content),
-              details: {
-                openmaPendingConfirmation: true,
-                openmaToolRequestId: result.requestId ?? toolCallId,
-                ...(result.held ? { openmaToolHeld: true } : {}),
-                ...(result.externalHandle !== undefined ? { externalHandle: result.externalHandle } : {}),
-              },
-              terminate: true,
+              details: result.content,
+              ...(result.isError ? { isError: true } : {}),
             };
-          }
-          if (result.outcome === "dispatched_unknown") {
+          } catch (error) {
+            if (!isDispatchedUnknown(error)) throw error;
             recordUnknownToolOutcome(ctx.runtime, toolCallId);
-            return {
-              content: valueToPiContent(result.content),
-              details: {
-                openmaDispatchedUnknown: true,
-                result: result.content,
-              },
-              isError: true,
-            };
+            // Pi must see a real error result before deciding its next action.
+            // Never replay here, nor fabricate a retry request on its behalf.
+            throw error;
           }
-          return {
-            content: valueToPiContent(result.content),
-            details: result.content,
-            ...(result.isError ? { isError: true } : {}),
-          };
-        } catch (error) {
-          if (!isDispatchedUnknown(error)) throw error;
-          recordUnknownToolOutcome(ctx.runtime, toolCallId);
-          // Pi must see a real error result before deciding its next action.
-          // Never replay here, nor fabricate a retry request on its behalf.
-          throw error;
-        }
+        };
+        return await (scheduler ? scheduler.run(capability, runBody) : runBody());
       },
     };
   });

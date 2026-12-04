@@ -5,6 +5,7 @@ export { sessionExecutionId } from "./coordination";
 export type * from "./dispatch";
 export {
   canClaimToolRequest,
+  DEFAULT_MAX_TOOL_CONCURRENCY,
   DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
   DEFAULT_TOOL_EXECUTION_CAPABILITY,
   EXHAUSTED_TOOL_REQUEST_CONTENT,
@@ -13,6 +14,7 @@ export {
   isIdempotentToolRequest,
   normalizeToolResourcePath,
   resolveToolExecutionCapability,
+  ToolConcurrencyScheduler,
   ToolRequestDispatcher,
   toolRequestsConflict,
   ToolRequestWorker,

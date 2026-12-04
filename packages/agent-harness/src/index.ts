@@ -79,10 +79,13 @@ export { ToolFailureError, buildTools, disposeTools, mainModelToolOptions } from
 export {
   DEFAULT_TOOL_EXECUTION_CAPABILITY,
   DISPATCHER_WORKSPACE_ROOT_UNKNOWN,
+  bashToolExecutionCapability,
   createDispatcherForbiddenSandbox,
   dirPathResourceKey,
   filePathResourceKey,
   getDeclaredToolCapability,
+  isReadOnlyBashCommand,
+  mcpToolExecutionCapability,
   resolveToolCapability,
   withToolExecutionCapability,
   type ResolvedToolExecutionCapability,
