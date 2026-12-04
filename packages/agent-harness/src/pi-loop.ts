@@ -469,6 +469,7 @@ async function translatePiEvent(
         }
         runtime.broadcast({
           type: "agent.thinking",
+          id,
           thinking_id: id,
           text: block.thinking,
           ...(block.thinkingSignature
@@ -483,6 +484,7 @@ async function translatePiEvent(
         }
         runtime.broadcast({
           type: "agent.message",
+          id,
           message_id: id,
           content: [{ type: "text", text: block.text.replace(/\s+$/, "") }],
         });

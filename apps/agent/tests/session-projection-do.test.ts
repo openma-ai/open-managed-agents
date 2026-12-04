@@ -9,6 +9,7 @@ import {
 import { SessionDO } from "../src/runtime/session-do";
 import { SessionProjectionDoIndex } from "../src/runtime/session-projection-do";
 import { createCloudflareRunnerHost } from "../src/runtime/runner-host-do";
+import { SqliteHistory } from "../src/runtime/sqlite-history";
 
 describe("Cloudflare SessionProjectionDoIndex & RunnerHostDO (ADR 0018)", () => {
   it("folds DO SQLite events incrementally, answers O(1) lookups, and rebuilds identically from events", async () => {
@@ -152,5 +153,95 @@ describe("Cloudflare SessionProjectionDoIndex & RunnerHostDO (ADR 0018)", () => 
     const p3 = await host.pump();
     expect(p3).toEqual({ claimed: 0, hasMoreHint: false });
     await host.stop();
+  });
+
+  it("reconciles canonical agent.message/agent.thinking ids without splitting parallel tool_result batches", async () => {
+    const id = env.SESSION_DO.idFromName(`sqlite-reconcile-test-${crypto.randomUUID()}`);
+    const stub = env.SESSION_DO.get(id);
+
+    await runInDurableObject(stub, async (_instance: SessionDO, state) => {
+      const sql = state.storage.sql;
+      const history = new SqliteHistory(sql);
+
+      // Step 1: user message + streamed thinking/message + 3 parallel tool calls
+      history.append({
+        id: "sevt-u1",
+        type: "user.message",
+        content: [{ type: "text", text: "run 3 tools" }],
+        processed_at: "2026-12-04T01:10:01.000Z",
+      } as never);
+      // Simulate a legacy pre-fix local row where $.id differed from $.thinking_id
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "agent.thinking",
+        JSON.stringify({
+          id: "sevt-local-random-think",
+          type: "agent.thinking",
+          thinking_id: "sevt-canon-think",
+          text: "calling tools",
+          processed_at: "2026-12-04T01:10:17.000Z",
+        }),
+        Date.parse("2026-12-04T01:10:17.000Z"),
+        PRIMARY_SESSION_THREAD_ID,
+      );
+      // And a newly stamped agent.message where stampEvent adopts message_id as id
+      history.append({
+        type: "agent.message",
+        message_id: "sevt-canon-msg",
+        content: [{ type: "text", text: "Running all three." }],
+        processed_at: "2026-12-04T01:10:17.001Z",
+      } as never);
+      for (const toolId of ["call_1", "call_2", "call_3"]) {
+        history.append({
+          id: toolId,
+          type: "agent.tool_use",
+          name: "bash",
+          input: { command: `echo ${toolId}` },
+        } as never);
+      }
+      // First two parallel tool results reconciled from canonical store before the third lands
+      history.append({
+        id: "sevt-tr1",
+        type: "agent.tool_result",
+        tool_use_id: "call_1",
+        content: [{ type: "text", text: "ok1" }],
+      } as never);
+      history.append({
+        id: "sevt-tr2",
+        type: "agent.tool_result",
+        tool_use_id: "call_2",
+        content: [{ type: "text", text: "ok2" }],
+      } as never);
+
+      // Canonical store indexes agent.thinking and agent.message by thinking_id / message_id
+      const canonical = [
+        { id: "sevt-u1", type: "user.message", content: [{ type: "text", text: "run 3 tools" }], processed_at: "2026-12-04T01:10:01.000Z" },
+        { id: "sevt-canon-think", type: "agent.thinking", thinking_id: "sevt-canon-think", text: "calling tools", processed_at: "2026-12-04T01:10:17.000Z" },
+        { id: "sevt-canon-msg", type: "agent.message", message_id: "sevt-canon-msg", content: [{ type: "text", text: "Running all three." }], processed_at: "2026-12-04T01:10:17.001Z" },
+        { id: "call_1", type: "agent.tool_use", name: "bash", input: { command: "echo call_1" }, processed_at: "2026-12-04T01:10:17.002Z" },
+        { id: "call_2", type: "agent.tool_use", name: "bash", input: { command: "echo call_2" }, processed_at: "2026-12-04T01:10:17.003Z" },
+        { id: "call_3", type: "agent.tool_use", name: "bash", input: { command: "echo call_3" }, processed_at: "2026-12-04T01:10:17.004Z" },
+        { id: "sevt-tr1", type: "agent.tool_result", tool_use_id: "call_1", content: [{ type: "text", text: "ok1" }], processed_at: "2026-12-04T01:10:20.000Z" },
+        { id: "sevt-tr2", type: "agent.tool_result", tool_use_id: "call_2", content: [{ type: "text", text: "ok2" }], processed_at: "2026-12-04T01:10:21.000Z" },
+      ];
+      const added = await history.reconcileCanonicalEvents(canonical as never);
+      expect(added).toEqual([]);
+
+      // Third parallel tool result arrives locally (canonical_order IS NULL)
+      history.append({
+        id: "sevt-tr3",
+        type: "agent.tool_result",
+        tool_use_id: "call_3",
+        content: [{ type: "text", text: "ok3" }],
+      } as never);
+
+      // Model projection must produce exactly [user, assistant(3 tool_calls), tool(3 tool_results)]
+      const messages = history.getMessages();
+      expect(messages.map((m) => m.role)).toEqual(["user", "assistant", "tool"]);
+      const toolMsg = messages[2]!;
+      expect(Array.isArray(toolMsg.content) ? toolMsg.content.length : 0).toBe(3);
+      expect(history.getEvents().filter((e) => e.type === "agent.message")).toHaveLength(1);
+      expect(history.getEvents().filter((e) => e.type === "agent.thinking")).toHaveLength(1);
+    });
   });
 });
