@@ -100,7 +100,7 @@ SqlToolRequestStore ──► 写入 managed_tool_requests ──► 模型 Turn
                     │ hash(workspaceId[, sessionId])        │ 大附件二进制直写 R2
                     ▼                                       ▼
 ┌───────────────────────────────────────────────────┐   ┌────────────────────┐
-│  TenantShardDO (单租户独占 1 DO ≤ 1 租户；每租户拥有 N 个分片，默认 4 片) │   │  R2 / Sandbox      │
+│  TenantShardDO (单租户隔离 1 DO ≤ 1 租户；6 维压力精准自动扩缩 #0..#N)     │   │  R2 / Sandbox      │
 │  • 强租户隔离：首次绑定 workspaceId，跨租户 403 拒访  │   │  (异步长工具执行)   │
 │  • 统一 CfDoSqlClient（与 Node PG/MySQL 同套表）：  │   └─────────┬──────────┘
 │    managed_session_events / projection / tools    │             │ 异步回调
@@ -116,9 +116,12 @@ SqlToolRequestStore ──► 写入 managed_tool_requests ──► 模型 Turn
 ### 3.1 为什么用租户级共享，而不是全平台混跑？
 
 1. **硬安全边界与零邻居干扰**：每个 `TenantShardDO` 首次触达即把 `workspace_id` 持久化写入 `tenant_shard_meta`，后续任何带不同 `x-oma-workspace-id` 的请求直接 fail-closed 返回 `403`。租户 A 的 SQLite、128 MB 堆内存、WebSocket 和并发槽位与租户 B 物理隔离，单个大租户突刺绝不会波及别人。
-2. **单租户内部按需水平分片（绝不卡死在 1 租户 = 1 DO）**：
-   - 每个租户天然拥有 `N` 个单租户分片 `${workspaceId}#0..(N-1)`（默认 `OMA_TENANT_DO_SUBSHARDS=4`，支持 `1..64`），既让同租户内多会话复用同一批 DO 的 128 MB 墙钟（无活跃会话的分片自动休眠 `$0`，满载单片全月封顶 `$4.05/月`），又避免大租户撞上单 DO 10 GB SQLite / 128 MB 堆 / ~1,000 req/s 天花板；
-   - **零迁移扩容**：每个会话创建时将分配到的 `shard_key` 不可变地落盘（后续通过 `x-oma-shard-key` / `pinnedShardKey` 路由）；租户从 4 片扩到 8/16 片时，仅新会话散列到新池，老会话留在原分片，零迁移不丢数据。
+2. **6 维精准分片 + Auto-Scaling 算法（`@open-managed-agents/session-runtime-contract/tenant-sharding`）**：
+   - 彻底告别死板的静态 `hash(sessionId) % N`（低峰浪费 N 倍 DO 墙钟、改 N 必丢老会话），由单租户目录片 `${workspaceId}#0` 基于 6 维实时指标（`activeSessions` 32、`inFlightSlots` 8、`sqliteBytes` 2 GiB 软顶 / 6 GiB 硬封、`hotCacheBytes` 24 MiB、`totalSessions` 500、`websocketCount` 256）精准决策：
+     1. **低负载 First-Fit 装箱（`pressure < 0.75`）**：优先落到最小编号可用片（`#0`），让高编号分片自然空闲并在 10 秒后 Hibernation 休眠至 **`$0` Duration（自动缩容）**；
+     2. **高峰突发 Least-Loaded 均摊（`0.75 ≤ pressure < 1.0`）**：在剩余有余量的开放片里选压力最低的一片，防单热片排队；
+     3. **饱和自动扩容 Scale-Out（`pressure ≥ 1.0`）**：全片饱和自动签发 `${workspaceId}#(maxIndex + 1)`，无静态上限；配合 **70% 滞回重开（Hysteresis）**防抖动，以及 6 GiB SQLite 硬封 `draining`（永不逼近 10 GiB 硬顶）；
+   - **零迁移出生钉片（Birth Pinning）**：每个会话创建时把分配到的 `shardKey`（`x-oma-shard-key`）不可变落盘，后续请求 0 目录跳数直达原分片，扩缩容全程零数据迁移。
 3. **守住 Cloudflare 三条硬限制**：
    - **128 MB 内存红线**：`TenantHotCache` 按字节预算（默认 32 MiB）执行 LRU 驱逐，并在会话进入 `parked_worker` / `requires_action` 时立刻释放内存；图片/PDF/大附件由入口 Worker 直传 R2，绝不常驻 DO 堆内存。
    - **单调用 6 并发出站连接限制**：常规 `POST /events` 与 `/tool-result` 各自作为独立入站请求触发自己的 LLM 调用，天然不冲突；`alarm()` 兜底扫描把单次槽位上限压在 `alarmMaxSlots = 4`，留足安全余量。

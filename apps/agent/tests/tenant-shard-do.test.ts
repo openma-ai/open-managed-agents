@@ -5,10 +5,12 @@ import { PRIMARY_SESSION_THREAD_ID } from "@open-managed-agents/session-runtime-
 import { isSqlClient } from "@open-managed-agents/sql-client";
 import type { SessionEvent } from "@open-managed-agents/shared";
 import {
+  allocateTenantShardStub,
   DEFAULT_TENANT_SUBSHARDS,
   formatTenantShardKey,
   listTenantShardKeys,
   parseTenantSubShards,
+  resolveTenantDirectoryStub,
   resolveTenantShardKey,
   resolveTenantShardStub,
   TenantHotCache,
@@ -397,5 +399,110 @@ describe("TenantShardDO — tenant-scoped multi-session control plane & runtime 
       expect(proj1Final.thread.readyKind).toBe("none");
       expect(executed).toContain("sess_1:seq3");
     });
+  });
+
+  it("auto-scales single-tenant shards (#0 -> #1 -> #2) under real workerd load, repacks #0 after hysteresis reopen, and keeps pinned sessions intact", async () => {
+    const workspaceId = `ws_autoscale_${crypto.randomUUID()}`;
+    const ns = tenantShardNamespace();
+    const policy = {
+      maxActiveSessions: 2,
+      maxTotalSessions: 2,
+      packWatermark: 0.75,
+      reopenWatermark: 0.5,
+    };
+
+    // 1st session lands on #0 (no wasted extra DOs for small tenant).
+    const alloc1 = await allocateTenantShardStub(ns, { workspaceId, policy });
+    expect(alloc1.shardKey).toBe(`${workspaceId}#0`);
+    expect(alloc1.decision.reason).toBe("first_fit_pack");
+    await alloc1.stub.fetch("http://internal/sessions/s1/init", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-oma-workspace-id": workspaceId },
+      body: JSON.stringify({ title: "S1" }),
+    });
+
+    // 2nd session sees 1/2 (50% < 75% packWatermark) and packs onto #0 -> reaches 2/2 (saturated).
+    const alloc2 = await allocateTenantShardStub(ns, { workspaceId, policy });
+    expect(alloc2.shardKey).toBe(`${workspaceId}#0`);
+    await alloc2.stub.fetch("http://internal/sessions/s2/init", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-oma-workspace-id": workspaceId },
+      body: JSON.stringify({ title: "S2" }),
+    });
+
+    // 3rd session sees #0 saturated (2/2) -> auto-scales out to #1!
+    const alloc3 = await allocateTenantShardStub(ns, { workspaceId, policy });
+    expect(alloc3.shardKey).toBe(`${workspaceId}#1`);
+    expect(alloc3.decision.scaledOut).toBe(true);
+    expect(alloc3.decision.reason).toBe("auto_scale_out");
+    await alloc3.stub.fetch("http://internal/sessions/s3/init", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-oma-workspace-id": workspaceId },
+      body: JSON.stringify({ title: "S3" }),
+    });
+
+    // 4th session packs onto #1 (1/2 -> 2/2), then 5th session auto-scales out to #2!
+    const alloc4 = await allocateTenantShardStub(ns, { workspaceId, policy });
+    expect(alloc4.shardKey).toBe(`${workspaceId}#1`);
+    const alloc5 = await allocateTenantShardStub(ns, { workspaceId, policy });
+    expect(alloc5.shardKey).toBe(`${workspaceId}#2`);
+    expect(alloc5.decision.scaledOut).toBe(true);
+    expect(alloc5.decision.reason).toBe("auto_scale_out");
+
+    // Directory shard #0 tracks all 3 dynamically scaled shards + real SQLite bytes.
+    const dir = resolveTenantDirectoryStub(ns, workspaceId);
+    const shardsRes = await dir.stub.fetch("http://internal/__internal/shards", {
+      headers: { "x-oma-workspace-id": workspaceId },
+    });
+    expect(shardsRes.status).toBe(200);
+    const shardsBody = (await shardsRes.json()) as {
+      shards: Array<{ shardKey: string; shardIndex: number; load: { sqliteBytes: number } }>;
+    };
+    expect(shardsBody.shards.map((s) => s.shardKey)).toEqual([
+      `${workspaceId}#0`,
+      `${workspaceId}#1`,
+      `${workspaceId}#2`,
+    ]);
+    expect(shardsBody.shards[0]!.load.sqliteBytes).toBeGreaterThan(0);
+
+    // Pinned session s3 stays permanently routed to #1 with 0 directory hops even after scaling to #2.
+    const pinnedS3 = await allocateTenantShardStub(ns, {
+      workspaceId,
+      pinnedShardKey: `${workspaceId}#1`,
+    });
+    expect(pinnedS3.shardKey).toBe(`${workspaceId}#1`);
+    expect(pinnedS3.decision.reason).toBe("pinned");
+    const listOnOne = await pinnedS3.stub.fetch("http://internal/sessions", {
+      headers: { "x-oma-workspace-id": workspaceId },
+    });
+    const listOnOneBody = (await listOnOne.json()) as { sessions: Array<{ sessionId: string }> };
+    expect(listOnOneBody.sessions.map((s) => s.sessionId)).toEqual(["s3"]);
+
+    // Simulate #1 draining below hysteresis (0 active / 0 total reported) -> reopens cleanly!
+    const drainReport = await dir.stub.fetch("http://internal/__internal/shard-load", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-oma-workspace-id": workspaceId },
+      body: JSON.stringify({
+        shard_index: 1,
+        policy,
+        load: {
+          activeSessions: 0,
+          inFlightSlots: 0,
+          sqliteBytes: 4096,
+          hotCacheBytes: 0,
+          totalSessions: 0,
+          websocketCount: 0,
+        },
+      }),
+    });
+    expect(drainReport.status).toBe(200);
+    const drained = (await drainReport.json()) as { shard: { state: string } };
+    expect(drained.shard.state).toBe("open");
+
+    // Next new session repacks onto reopened #1 instead of spawning #3 (lets #2 hibernate at $0).
+    const alloc6 = await allocateTenantShardStub(ns, { workspaceId, policy });
+    expect(alloc6.shardKey).toBe(`${workspaceId}#1`);
+    expect(alloc6.decision.scaledOut).toBe(false);
+    expect(alloc6.decision.reason).toBe("first_fit_pack");
   });
 });

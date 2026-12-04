@@ -142,3 +142,21 @@ export type {
   SessionWorkQueueMessage,
   TransientDeltaFrame,
 } from "./runtime-kernel";
+export {
+  allocateTenantShard,
+  DEFAULT_TENANT_SHARD_AUTOSCALE_POLICY,
+  evaluateShardPressure,
+  formatTenantShardKey,
+  mergeAutoScalePolicy,
+  parseTenantShardKey,
+} from "./tenant-sharding";
+export type {
+  TenantShardAllocationDecision,
+  TenantShardAllocationReason,
+  TenantShardAutoScalePolicy,
+  TenantShardDescriptor,
+  TenantShardLoadMetrics,
+  TenantShardPressureAssessment,
+  TenantShardPressureDimension,
+  TenantShardState,
+} from "./tenant-sharding";

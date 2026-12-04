@@ -63,10 +63,13 @@ Every runtime host composes decoupled Control, Brain, and Tool planes using type
 
 On Cloudflare, rather than forcing 1-Session-1-DO or paying Queue + 150ms DO Request amplification, we introduce **`TenantShardDO`** (`apps/agent/src/runtime/tenant-shard-do.ts`, bound as `TENANT_SHARD_DO` alongside legacy `SessionDO` for zero-downtime migration):
 
-- **Single-tenant isolation (`1 DO <= 1 Tenant`) with horizontal per-tenant shard pools**:
-  - **Hard invariant**: one `TenantShardDO` instance strictly serves **at most one tenant** (`${workspaceId}#<shard>`), permanently binding its `workspace_id` in DO SQLite on first touch and rejecting any cross-tenant request with HTTP `403`.
-  - **Multiple shards per tenant**: a single tenant horizontally owns a pool of `N` `TenantShardDO` instances (`OMA_TENANT_DO_SUBSHARDS`, default `4`, range `1..64`) so one tenant never bottlenecks on a single DO's 128 MB RAM, 10 GB SQLite, or ~1,000 req/s ceiling.
-  - **Zero-migration shard growth**: new sessions persist their birth `shard_key` (`x-oma-shard-key` / `pinnedShardKey`); expanding a tenant from 4 → 8 → 16 shards only distributes newly created sessions onto the wider pool while existing sessions remain pinned to their original shard with zero resharding migration.
+- **Single-tenant isolation (`1 DO <= 1 Tenant`) with precision 6D auto-scaling (`@open-managed-agents/session-runtime-contract/tenant-sharding`)**:
+  - **Hard invariant**: one `TenantShardDO` instance strictly serves **at most one tenant** (`${workspaceId}#<index>`), permanently binding its `workspace_id` in DO SQLite on first touch and rejecting any cross-tenant request with HTTP `403`.
+  - **6-Dimensional Precision Auto-Scaling (`evaluateShardPressure` / `allocateTenantShard`)**: directory shard `${workspaceId}#0` tracks live 6D pressure across `activeSessions` (32), `inFlightSlots` (8), `sqliteBytes` (2 GiB soft / 6 GiB hard seal below 10 GiB DO cap), `hotCacheBytes` (24 MiB inside 32 MiB LRU / 128 MiB DO RAM), `totalSessions` (500), and `websocketCount` (256):
+    1. **Low traffic (`pressure < 0.75`) → First-Fit Packing**: packs sessions onto the lowest-index open shard (`#0` first), so small tenants stay on 1 DO and higher-index shards automatically drain and hibernate at `$0` Duration (**natural scale-to-zero**).
+    2. **Elevated burst (`0.75 <= pressure < 1.0`) → Least-Loaded Spread**: spreads bursts smoothly across open shards with headroom to prevent hot-shard queuing.
+    3. **Saturated (`pressure >= 1.0`) → Unbounded Auto Scale-Out**: mints `${workspaceId}#(maxIndex + 1)` with no static cap, plus 70% hysteresis (`reopenWatermark`) to prevent open/saturated flapping and permanent `"draining"` seal at 6 GiB SQLite.
+  - **Zero-migration birth pinning**: each session permanently retains its birth `shardKey` (`x-oma-shard-key` / `pinnedShardKey`, validated against `${workspaceId}#`), so auto-scaling from `1 -> 2 -> ... -> N` shards never moves or orphans existing sessions.
 - **Node-identical multi-session SQLite over `CfDoSqlClient`**:
   - Runs the exact same `SqlSessionProjectionStore`, `SqlToolRequestStore`, and `managed_session_events` (strict per-session monotonic `event_seq`) used on Node PG/MySQL/SQLite — eliminating CF-only shadow tables while preserving the Rebuildability Invariant.
 - **Native per-session Hibernatable WebSockets (`session:<sessionId>` tags)**:

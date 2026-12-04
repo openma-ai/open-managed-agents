@@ -17,7 +17,8 @@
     "./worker-continuation": "./src/worker-continuation.ts",
     "./projection": "./src/projection.ts",
     "./slot-runner": "./src/slot-runner.ts",
-    "./runtime-kernel": "./src/runtime-kernel.ts"
+    "./runtime-kernel": "./src/runtime-kernel.ts",
+    "./tenant-sharding": "./src/tenant-sharding.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

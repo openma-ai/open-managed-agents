@@ -58,6 +58,19 @@ import type {
   ToolRequestResult,
 } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import {
+  allocateTenantShard,
+  DEFAULT_TENANT_SHARD_AUTOSCALE_POLICY,
+  evaluateShardPressure,
+  formatTenantShardKey,
+  parseTenantShardKey,
+  type TenantShardAllocationDecision,
+  type TenantShardAutoScalePolicy,
+  type TenantShardDescriptor,
+  type TenantShardLoadMetrics,
+  type TenantShardPressureAssessment,
+  type TenantShardState,
+} from "@open-managed-agents/session-runtime-contract/tenant-sharding";
+import {
   SqlSessionProjectionStore,
   SqlToolRequestStore,
   sessionProjectionSchema,
@@ -86,7 +99,23 @@ function fnv1a32(value: string): number {
   return hash >>> 0;
 }
 
-/** Parse and clamp `OMA_TENANT_DO_SUBSHARDS` into `[1, 64]`. Default is `4` shards per tenant. */
+export {
+  allocateTenantShard,
+  DEFAULT_TENANT_SHARD_AUTOSCALE_POLICY,
+  evaluateShardPressure,
+  formatTenantShardKey,
+  parseTenantShardKey,
+};
+export type {
+  TenantShardAllocationDecision,
+  TenantShardAutoScalePolicy,
+  TenantShardDescriptor,
+  TenantShardLoadMetrics,
+  TenantShardPressureAssessment,
+  TenantShardState,
+};
+
+/** Parse and clamp an optional explicit shard count override into `[1, 64]`. */
 export function parseTenantSubShards(raw: string | number | undefined): number {
   if (raw === undefined || raw === null || raw === "") return DEFAULT_TENANT_SUBSHARDS;
   const parsed = typeof raw === "number" ? raw : Number.parseInt(raw, 10);
@@ -94,22 +123,13 @@ export function parseTenantSubShards(raw: string | number | undefined): number {
   return Math.min(MAX_TENANT_SUBSHARDS, Math.floor(parsed));
 }
 
-/** Build the canonical single-tenant shard key `${workspaceId}#${shardId}`. */
-export function formatTenantShardKey(workspaceId: string, shardId: number | string): string {
-  const normalizedWorkspace = workspaceId.trim();
-  if (!normalizedWorkspace) {
-    throw new Error("workspaceId is required for TenantShardDO routing");
-  }
-  return `${normalizedWorkspace}#${shardId}`;
-}
-
 /**
- * Resolve the deterministic Durable Object name for a single-tenant shard.
- *
- * Invariant: **1 DO strictly serves at most 1 tenant** (`${workspaceId}#<shard>`),
- * while a single tenant horizontally owns `N` shards (default `4`, expandable by
- * adding shards without migrating existing sessions when callers persist and pass
- * `pinnedShardKey` from session creation).
+ * Resolve a single-tenant shard key:
+ * - When `pinnedShardKey` is provided (standard path for existing sessions),
+ *   validates strict single-tenant ownership (`${workspaceId}#<index>`) and
+ *   returns it verbatim so auto-scaling never moves or orphans existing sessions.
+ * - When `pinnedShardKey` is absent and no auto-scaler directory is queried,
+ *   deterministically hashes `sessionId` within `[0, subShards-1]` (or `#0`).
  */
 export function resolveTenantShardKey(
   workspaceId: string,
@@ -123,13 +143,8 @@ export function resolveTenantShardKey(
   }
   const pinned = pinnedShardKey?.trim();
   if (pinned) {
-    const requiredPrefix = `${normalizedWorkspace}#`;
-    if (!pinned.startsWith(requiredPrefix) || pinned.length === requiredPrefix.length) {
-      throw new Error(
-        `pinnedShardKey "${pinned}" does not belong to tenant "${normalizedWorkspace}"`,
-      );
-    }
-    return pinned;
+    const parsed = parseTenantShardKey(pinned, normalizedWorkspace);
+    return formatTenantShardKey(parsed.workspaceId, parsed.shardIndex);
   }
   const count = parseTenantSubShards(subShards);
   if (!sessionId) {
@@ -139,7 +154,24 @@ export function resolveTenantShardKey(
   return formatTenantShardKey(normalizedWorkspace, bucket);
 }
 
-/** Enumerate all active shard keys (`${workspaceId}#0..N-1`) for a tenant's shard pool. */
+/** Return the directory/root shard key (`${workspaceId}#0`) for a tenant. */
+export function tenantDirectoryShardKey(workspaceId: string): string {
+  return formatTenantShardKey(workspaceId, 0);
+}
+
+/** Resolve the directory/root `TenantShardDO` stub (`${workspaceId}#0`) for a tenant. */
+export function resolveTenantDirectoryStub(
+  namespace: DurableObjectNamespace,
+  workspaceId: string,
+): { readonly shardKey: string; readonly stub: DurableObjectStub } {
+  const shardKey = tenantDirectoryShardKey(workspaceId);
+  return {
+    shardKey,
+    stub: namespace.get(namespace.idFromName(shardKey)),
+  };
+}
+
+/** Enumerate static shard keys (`${workspaceId}#0..N-1`) for fallback/bootstrap inspection. */
 export function listTenantShardKeys(
   workspaceId: string,
   subShards: number | string = DEFAULT_TENANT_SUBSHARDS,
@@ -171,6 +203,66 @@ export function resolveTenantShardStub(
   return {
     shardKey,
     stub: namespace.get(namespace.idFromName(shardKey)),
+  };
+}
+
+/**
+ * Allocate or resolve a `TenantShardDO` stub via the tenant's auto-scaling
+ * directory shard (`${workspaceId}#0`):
+ * - Existing session (`pinnedShardKey` provided): 0 directory hops, validates
+ *   tenant ownership fail-closed and returns the pinned shard directly.
+ * - New session (`pinnedShardKey` omitted): calls `${workspaceId}#0`
+ *   `POST /__internal/allocate-shard` which applies First-Fit packing,
+ *   Least-Loaded burst spreading, hysteresis, and unbounded Auto Scale-Out.
+ */
+export async function allocateTenantShardStub(
+  namespace: DurableObjectNamespace,
+  scope: {
+    readonly workspaceId: string;
+    readonly pinnedShardKey?: string;
+    readonly policy?: Partial<TenantShardAutoScalePolicy>;
+  },
+): Promise<{
+  readonly decision: TenantShardAllocationDecision;
+  readonly shardKey: string;
+  readonly stub: DurableObjectStub;
+}> {
+  if (scope.pinnedShardKey?.trim()) {
+    const parsed = parseTenantShardKey(scope.pinnedShardKey, scope.workspaceId);
+    const shardKey = formatTenantShardKey(parsed.workspaceId, parsed.shardIndex);
+    return {
+      decision: {
+        shardKey,
+        shardIndex: parsed.shardIndex,
+        scaledOut: false,
+        reason: "pinned",
+        pressure: 0,
+        activeShardCount: parsed.shardIndex + 1,
+      },
+      shardKey,
+      stub: namespace.get(namespace.idFromName(shardKey)),
+    };
+  }
+
+  const directory = resolveTenantDirectoryStub(namespace, scope.workspaceId);
+  const res = await directory.stub.fetch("http://internal/__internal/allocate-shard", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-oma-workspace-id": scope.workspaceId,
+    },
+    body: JSON.stringify({
+      ...(scope.policy ? { policy: scope.policy } : {}),
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`TenantShardDO auto-scale allocation failed with HTTP ${res.status}`);
+  }
+  const decision = (await res.json()) as TenantShardAllocationDecision;
+  return {
+    decision,
+    shardKey: decision.shardKey,
+    stub: namespace.get(namespace.idFromName(decision.shardKey)),
   };
 }
 
@@ -325,6 +417,21 @@ CREATE TABLE IF NOT EXISTS tenant_shard_meta (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   workspace_id TEXT NOT NULL,
   bound_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tenant_shard_registry (
+  workspace_id TEXT NOT NULL,
+  shard_index INTEGER NOT NULL,
+  shard_key TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'open',
+  active_sessions INTEGER NOT NULL DEFAULT 0,
+  in_flight_slots INTEGER NOT NULL DEFAULT 0,
+  sqlite_bytes INTEGER NOT NULL DEFAULT 0,
+  hot_cache_bytes INTEGER NOT NULL DEFAULT 0,
+  total_sessions INTEGER NOT NULL DEFAULT 0,
+  websocket_count INTEGER NOT NULL DEFAULT 0,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, shard_index)
 );
 
 CREATE TABLE IF NOT EXISTS tenant_shard_sessions (
@@ -490,6 +597,8 @@ export class TenantShardDO extends DurableObject<Env> {
   private stepExecutor: TenantShardStepExecutor | null = null;
   private runnerPromise: Promise<RuntimeSlotRunner> | null = null;
   private runnerMaxSlots = DEFAULT_SHARD_MAX_SLOTS;
+  private inFlightSlotCount = 0;
+  private autoScalePolicy: Partial<TenantShardAutoScalePolicy> | undefined;
   private readonly stopAbort = new AbortController();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -520,6 +629,211 @@ export class TenantShardDO extends DurableObject<Env> {
   /** Expose the bounded byte-budget hot cache (LRU). */
   cache(): TenantHotCache {
     return this.hotCache;
+  }
+
+  /** Configure auto-scaling thresholds for this tenant shard (mainly on directory shard #0). */
+  configureAutoScalePolicy(policy?: Partial<TenantShardAutoScalePolicy>): void {
+    this.autoScalePolicy = policy;
+  }
+
+  /** Collect exact live 6D resource load metrics and pressure assessment for this DO shard. */
+  getLoadSnapshot(
+    policyOverride?: Partial<TenantShardAutoScalePolicy>,
+    previousState: TenantShardState = "open",
+  ): {
+    readonly load: TenantShardLoadMetrics;
+    readonly assessment: TenantShardPressureAssessment;
+  } {
+    this.ensureSchema();
+    const counts = this.ctx.storage.sql
+      .exec<{ total_sessions: number; active_sessions: number }>(
+        `SELECT
+           COUNT(*) AS total_sessions,
+           COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS active_sessions
+         FROM tenant_shard_sessions`,
+      )
+      .toArray()[0];
+    const load: TenantShardLoadMetrics = {
+      activeSessions: Number(counts?.active_sessions ?? 0),
+      inFlightSlots: this.inFlightSlotCount,
+      sqliteBytes: Number(this.ctx.storage.sql.databaseSize ?? 0),
+      hotCacheBytes: this.hotCache.stats().usedBytes,
+      totalSessions: Number(counts?.total_sessions ?? 0),
+      websocketCount: this.ctx.getWebSockets().length,
+    };
+    const assessment = evaluateShardPressure(
+      load,
+      previousState,
+      policyOverride ?? this.autoScalePolicy,
+    );
+    return { load, assessment };
+  }
+
+  /** Upsert one shard's live load into the tenant directory (`tenant_shard_registry`) applying hysteresis. */
+  reportShardLoad(input: {
+    workspaceId: string;
+    shardIndex: number;
+    load: TenantShardLoadMetrics;
+    policy?: Partial<TenantShardAutoScalePolicy>;
+  }): TenantShardDescriptor {
+    const workspaceId = this.assertTenantScope(input.workspaceId);
+    const shardKey = formatTenantShardKey(workspaceId, input.shardIndex);
+    const now = Date.now();
+    const existing = this.ctx.storage.sql
+      .exec<{ state: TenantShardState }>(
+        "SELECT state FROM tenant_shard_registry WHERE workspace_id = ? AND shard_index = ?",
+        workspaceId,
+        input.shardIndex,
+      )
+      .toArray()[0];
+    const prevState: TenantShardState = existing?.state ?? "open";
+    const assessment = evaluateShardPressure(
+      input.load,
+      prevState,
+      input.policy ?? this.autoScalePolicy,
+    );
+    this.ctx.storage.sql.exec(
+      `INSERT INTO tenant_shard_registry (
+         workspace_id, shard_index, shard_key, state,
+         active_sessions, in_flight_slots, sqlite_bytes, hot_cache_bytes, total_sessions, websocket_count, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (workspace_id, shard_index) DO UPDATE SET
+         state = excluded.state,
+         active_sessions = excluded.active_sessions,
+         in_flight_slots = excluded.in_flight_slots,
+         sqlite_bytes = excluded.sqlite_bytes,
+         hot_cache_bytes = excluded.hot_cache_bytes,
+         total_sessions = excluded.total_sessions,
+         websocket_count = excluded.websocket_count,
+         updated_at_ms = excluded.updated_at_ms`,
+      workspaceId,
+      input.shardIndex,
+      shardKey,
+      assessment.nextState,
+      input.load.activeSessions,
+      input.load.inFlightSlots,
+      input.load.sqliteBytes,
+      input.load.hotCacheBytes,
+      input.load.totalSessions,
+      input.load.websocketCount,
+      now,
+    );
+    return {
+      workspaceId,
+      shardIndex: input.shardIndex,
+      shardKey,
+      state: assessment.nextState,
+      load: input.load,
+      updatedAtMs: now,
+    };
+  }
+
+  /** List all dynamically allocated shards for this tenant (refreshing shard #0's own live metrics). */
+  listRegisteredShards(
+    workspaceId: string,
+    policyOverride?: Partial<TenantShardAutoScalePolicy>,
+  ): TenantShardDescriptor[] {
+    const bound = this.assertTenantScope(workspaceId);
+    const existingZero = this.ctx.storage.sql
+      .exec<{ state: TenantShardState }>(
+        "SELECT state FROM tenant_shard_registry WHERE workspace_id = ? AND shard_index = 0",
+        bound,
+      )
+      .toArray()[0];
+    const { load: selfLoad } = this.getLoadSnapshot(
+      policyOverride ?? this.autoScalePolicy,
+      existingZero?.state ?? "open",
+    );
+    this.reportShardLoad({
+      workspaceId: bound,
+      shardIndex: 0,
+      load: selfLoad,
+      policy: policyOverride ?? this.autoScalePolicy,
+    });
+
+    const rows = this.ctx.storage.sql
+      .exec<{
+        workspace_id: string;
+        shard_index: number;
+        shard_key: string;
+        state: TenantShardState;
+        active_sessions: number;
+        in_flight_slots: number;
+        sqlite_bytes: number;
+        hot_cache_bytes: number;
+        total_sessions: number;
+        websocket_count: number;
+        updated_at_ms: number;
+      }>(
+        "SELECT * FROM tenant_shard_registry WHERE workspace_id = ? ORDER BY shard_index ASC",
+        bound,
+      )
+      .toArray();
+    return rows.map((row) => ({
+      workspaceId: row.workspace_id,
+      shardIndex: Number(row.shard_index),
+      shardKey: row.shard_key,
+      state: row.state,
+      load: {
+        activeSessions: Number(row.active_sessions),
+        inFlightSlots: Number(row.in_flight_slots),
+        sqliteBytes: Number(row.sqlite_bytes),
+        hotCacheBytes: Number(row.hot_cache_bytes),
+        totalSessions: Number(row.total_sessions),
+        websocketCount: Number(row.websocket_count),
+      },
+      updatedAtMs: Number(row.updated_at_ms),
+    }));
+  }
+
+  /**
+   * Precision Auto-Scaling Shard Allocator executed on directory shard `${workspaceId}#0`.
+   * Evaluates live 6D pressure across all registered shards, packs low load onto #0
+   * (allowing higher shards to hibernate at $0), spreads bursts via least-loaded,
+   * and auto-mints `${workspaceId}#(N+1)` whenever all existing shards are saturated.
+   */
+  allocateShard(input: {
+    workspaceId: string;
+    pinnedShardKey?: string;
+    policy?: Partial<TenantShardAutoScalePolicy>;
+  }): TenantShardAllocationDecision {
+    const workspaceId = this.assertTenantScope(input.workspaceId);
+    const effectivePolicy = input.policy ?? this.autoScalePolicy;
+    const shards = this.listRegisteredShards(workspaceId, effectivePolicy);
+    const decision = allocateTenantShard({
+      workspaceId,
+      shards,
+      pinnedShardKey: input.pinnedShardKey,
+      policy: effectivePolicy,
+    });
+
+    if (decision.reason !== "pinned") {
+      // Optimistically reserve 1 session slot on the chosen shard so rapid
+      // concurrent session creations smoothly spill over to the next shard.
+      const existing = shards.find((s) => s.shardIndex === decision.shardIndex);
+      const nextLoad: TenantShardLoadMetrics = existing
+        ? {
+            ...existing.load,
+            activeSessions: existing.load.activeSessions + 1,
+            totalSessions: existing.load.totalSessions + 1,
+          }
+        : {
+            activeSessions: 1,
+            inFlightSlots: 0,
+            sqliteBytes: 0,
+            hotCacheBytes: 0,
+            totalSessions: 1,
+            websocketCount: 0,
+          };
+      this.reportShardLoad({
+        workspaceId,
+        shardIndex: decision.shardIndex,
+        load: nextLoad,
+        policy: effectivePolicy,
+      });
+    }
+
+    return decision;
   }
 
   /** Install the Brain step executor invoked by `pump()` / `alarm()` slots. */
@@ -1076,7 +1390,14 @@ export class TenantShardDO extends DurableObject<Env> {
         Effect.gen(function* () {
           const fence = yield* currentFence;
           const outcome = yield* Effect.tryPromise({
-            try: () => executor(claim.projection, { shard: self, fence, signal }),
+            try: async () => {
+              self.inFlightSlotCount += 1;
+              try {
+                return await executor(claim.projection, { shard: self, fence, signal });
+              } finally {
+                self.inFlightSlotCount = Math.max(0, self.inFlightSlotCount - 1);
+              }
+            },
             catch: (error) =>
               signal.aborted
                 ? new BrainCancelledError({
@@ -1188,7 +1509,52 @@ export class TenantShardDO extends DurableObject<Env> {
           workspaceId: this.boundWorkspaceId,
           cache: this.hotCache.stats(),
           websocketCount: this.ctx.getWebSockets().length,
+          load: this.getLoadSnapshot(),
         });
+      }
+
+      if (url.pathname === "/load" && request.method === "GET") {
+        if (workspaceId) this.assertTenantScope(workspaceId);
+        return jsonResponse({
+          workspaceId: this.boundWorkspaceId,
+          ...this.getLoadSnapshot(),
+        });
+      }
+
+      if (url.pathname === "/__internal/shards" && request.method === "GET") {
+        const shards = this.listRegisteredShards(workspaceId);
+        return jsonResponse({ workspace_id: this.boundWorkspaceId, shards });
+      }
+
+      if (url.pathname === "/__internal/allocate-shard" && request.method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as {
+          pinned_shard_key?: string;
+          policy?: Partial<TenantShardAutoScalePolicy>;
+        };
+        const decision = this.allocateShard({
+          workspaceId,
+          pinnedShardKey: body.pinned_shard_key,
+          policy: body.policy,
+        });
+        return jsonResponse(decision);
+      }
+
+      if (url.pathname === "/__internal/shard-load" && request.method === "POST") {
+        const body = (await request.json()) as {
+          shard_index?: number;
+          load?: TenantShardLoadMetrics;
+          policy?: Partial<TenantShardAutoScalePolicy>;
+        };
+        if (typeof body.shard_index !== "number" || !body.load) {
+          return jsonResponse({ error: "shard_index_and_load_required" }, 400);
+        }
+        const updated = this.reportShardLoad({
+          workspaceId,
+          shardIndex: body.shard_index,
+          load: body.load,
+          policy: body.policy,
+        });
+        return jsonResponse({ shard: updated });
       }
 
       if (url.pathname === "/__internal/pump" && request.method === "POST") {
