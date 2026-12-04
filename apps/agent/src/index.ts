@@ -16,12 +16,9 @@ import { S3Gateway as CloudflareS3Gateway } from "@cloudflare/sandbox";
 import { missingS3fsFolderMarker } from "./runtime/s3-folder-marker-compat";
 
 // --- Register harnesses ---
-import {
-  registerHarness, registerCoreHarnesses, AcpProxyHarness, ACP_PROXY_HARNESS_DESCRIPTOR,
-} from "@open-managed-agents/agent-harness";
+import { registerCoreHarnesses } from "@open-managed-agents/agent-harness";
 import { reclaimCloudflareOrphanSandboxes, SANDBOX_ORPHAN_RECLAIM_PATH } from "./runtime/sandbox-orphan-reclaim";
 registerCoreHarnesses();
-registerHarness(ACP_PROXY_HARNESS_DESCRIPTOR, () => new AcpProxyHarness());
 
 // --- Export DO classes (required by wrangler) ---
 export { SessionDO } from "./runtime/session-do";

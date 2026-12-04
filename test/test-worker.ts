@@ -22,7 +22,6 @@ export { SessionDO } from "../apps/agent/src/runtime/session-do";
 // and causes session warmup loops ("No container is configured") that leave
 // sessions stuck in running across the integration suite.
 export { Sandbox } from "@cloudflare/sandbox";
-export { RuntimeRoom } from "../apps/main/src/runtime-room";
 export { outbound, outboundByHost } from "../apps/agent/src/outbound";
 
 // --- Migration bootstrap ---

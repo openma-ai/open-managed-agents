@@ -42,14 +42,7 @@
     "bindings": [
       { "name": "SESSION_DO", "class_name": "SessionDO" },
       { "name": "SANDBOX", "class_name": "Sandbox" },
-      { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "managed-agents-codemode-sandbox" },
-      // Cross-script DO binding for RuntimeRoom. The class lives in the main
-      // worker (apps/main/wrangler.jsonc), but DOs are namespace-level and
-      // any worker in the account can bind the same class via `script_name`.
-      // AcpProxyHarness uses this to attach to the daemon's RuntimeRoom
-      // directly, no service-binding hop through main and no shared secret —
-      // see packages/agent-harness/src/acp-proxy-loop.ts.
-      { "name": "RUNTIME_ROOM", "class_name": "RuntimeRoom", "script_name": "managed-agents" }
+      { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "managed-agents-codemode-sandbox" }
     ]
   },
 
@@ -160,8 +153,7 @@
         "bindings": [
           { "name": "SESSION_DO", "class_name": "SessionDO" },
           { "name": "SANDBOX", "class_name": "Sandbox" },
-          { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "managed-agents-codemode-sandbox" },
-          { "name": "RUNTIME_ROOM", "class_name": "RuntimeRoom", "script_name": "managed-agents" }
+          { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "managed-agents-codemode-sandbox" }
         ]
       },
       "kv_namespaces": [
@@ -218,14 +210,11 @@
         { "binding": "INTEGRATIONS", "service": "managed-agents-integrations-staging" },
         { "binding": "MAIN_MCP", "service": "managed-agents-staging", "entrypoint": "McpProxyRpc" }
       ],
-      // Cross-script DO binding to staging RuntimeRoom (lives in
-      // managed-agents-staging). Same shape as prod above.
       "durable_objects": {
         "bindings": [
           { "name": "SESSION_DO", "class_name": "SessionDO" },
           { "name": "SANDBOX", "class_name": "Sandbox" },
-          { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "managed-agents-codemode-sandbox" },
-          { "name": "RUNTIME_ROOM", "class_name": "RuntimeRoom", "script_name": "managed-agents-staging" }
+          { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "managed-agents-codemode-sandbox" }
         ]
       },
       "kv_namespaces": [

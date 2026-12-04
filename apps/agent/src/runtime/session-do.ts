@@ -151,7 +151,6 @@ import {
   type SessionUsageReport,
 } from "@open-managed-agents/managed-agents-application";
 import { sessionDoUsageStore } from "./session-usage-store";
-import { createRuntimeRoomRelay } from "./runtime-room-relay";
 import { cfWorkersAiToMarkdown } from "@open-managed-agents/markdown";
 import { isSpecEvent } from "@open-managed-agents/api-types";
 import type {
@@ -5009,7 +5008,7 @@ export class SessionDO extends DurableObject<Env> {
         try {
           const harness = resolveHarness(agent.harness || "default");
           const settled = await harness.interruptPending?.({ agent, session_id: this.state.session_id,
-            tenant_id: this.state.tenant_id, runnerRelay: createRuntimeRoomRelay(this.env.RUNTIME_ROOM), pendingActions });
+            tenant_id: this.state.tenant_id, pendingActions });
           settledRequests.push(...(settled ?? []).filter((id) => pendingActions.some((event) => "id" in event && event.id === id)));
         } catch {
           return null;
@@ -6022,10 +6021,6 @@ export class SessionDO extends DurableObject<Env> {
         session_id: this.state.session_id,
         tenant_id: this.state.tenant_id,
         ...(acpSessionStartCwd ? { acpSessionStartCwd } : {}),
-        // RunnerRelayPort over the cross-script RuntimeRoom DO binding, so
-        // AcpProxyHarness attaches to the user's runner directly (no HTTP hop
-        // through main). Non-acp harnesses don't read it.
-        runnerRelay: createRuntimeRoomRelay(this.env.RUNTIME_ROOM),
         tools: allTools,
         model,
         pi: piRuntime,

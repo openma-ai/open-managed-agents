@@ -29,8 +29,7 @@
       "/auth-info",
       "/health",
       "/linear/*",
-      "/linear-setup/*",
-      "/agents/runtime/*"
+      "/linear-setup/*"
     ]
   },
 
@@ -70,12 +69,6 @@
     { "binding": "INTEGRATIONS_DB", "database_name": "openma-integrations", "database_id": "<set-by-setup-cf-sh>", "migrations_dir": "migrations-integrations" }
   ],
 
-  "durable_objects": {
-    "bindings": [
-      { "name": "RUNTIME_ROOM", "class_name": "RuntimeRoom" }
-    ]
-  },
-
   // Cloudflare Email Service (public beta) — transactional email
   "send_email": [
     { "name": "SEND_EMAIL" }
@@ -110,6 +103,10 @@
     {
       "tag": "v5",
       "new_sqlite_classes": ["RuntimeRoom"]
+    },
+    {
+      "tag": "v6",
+      "deleted_classes": ["RuntimeRoom"]
     }
   ],
 
@@ -218,11 +215,6 @@
         { "binding": "AUTH_DB_03",      "database_name": "openma-auth-shard-03", "database_id": "a4f72551-7ce7-4da3-a33e-f4abb00bb86f", "migrations_dir": "migrations" },
         { "binding": "INTEGRATIONS_DB", "database_name": "openma-integrations",  "database_id": "36f67512-b0d7-4300-9d57-f265cd9d3075", "migrations_dir": "migrations-integrations" }
       ],
-      "durable_objects": {
-        "bindings": [
-          { "name": "RUNTIME_ROOM", "class_name": "RuntimeRoom" }
-        ]
-      },
       "send_email": [
         { "name": "SEND_EMAIL" }
       ],
@@ -312,11 +304,6 @@
         { "binding": "SANDBOX_sandbox_default", "service": "sandbox-default-staging" },
         { "binding": "INTEGRATIONS", "service": "managed-agents-integrations-staging" }
       ],
-      "durable_objects": {
-        "bindings": [
-          { "name": "RUNTIME_ROOM", "class_name": "RuntimeRoom" }
-        ]
-      },
       "limits": { "cpu_ms": 300000 },
       "observability": { "enabled": true },
       "analytics_engine_datasets": [

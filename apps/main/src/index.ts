@@ -224,7 +224,6 @@ import evalsRoutes from "./routes/evals";
 import costReportRoutes from "./routes/cost-report";
 import internalRoutes from "./routes/internal";
 import integrationsRoutes from "./routes/integrations";
-import { runtimesRoutes, runtimeDaemonRoutes, authenticateRuntimeToken } from "./routes/runtimes";
 import statsRoutes from "./routes/stats";
 import inferenceProxyRoutes from "./routes/inference-proxy";
 import mcpProxyRoutes, { cfMcpProxyPorts } from "./routes/mcp-proxy";
@@ -1717,7 +1716,6 @@ app.route("/v1/oma/tenants", tenantsRoutes);
 app.route("/v1/oma/evals", evalsRoutes);
 app.route("/v1/oma/cost_report", costReportRoutes);
 app.route("/v1/oma/integrations", integrationsRoutes);
-app.route("/v1/oma/runtimes", runtimesRoutes);
 app.route("/v1/oma/oauth/cli", managedMcpOAuthCliRoutes);
 app.route("/v1/oma/oauth", managedMcpOAuthRoutes);
 app.route("/v1/oma/model_cards", modelCardsRoutes);
@@ -1730,32 +1728,6 @@ app.route("/v1/oma/sandbox_images", buildSandboxImageRoutes({ list: () => worker
 // scoped to that exact prefix, and the proxy does its own session-ownership
 // check downstream. Re-mounting under /v1/oma/mcp-proxy would route through
 // the standard authMiddleware and break the ACP child's transport.
-// Daemon-facing routes — outside /v1/* so authMiddleware doesn't run.
-// Apply tenantDbMiddleware + servicesMiddleware so daemon endpoints (like
-// /agents/runtime/sessions/:sid/bundle) can use c.get("services").
-app.use("/agents/runtime/*", tenantDbMiddleware);
-app.use("/agents/runtime/*", servicesMiddleware);
-app.route("/agents/runtime", runtimeDaemonRoutes);
-
-// /agents/runtime/_attach — WebSocket upgrade for `oma bridge daemon`. We
-// validate the runtime bearer token here, then forward to the RuntimeRoom
-// DO with x-runtime-id / x-runtime-user headers it trusts.
-app.get("/agents/runtime/_attach", async (c) => {
-  if (c.req.header("Upgrade") !== "websocket") {
-    return c.text("WebSocket only", 400);
-  }
-  if (!c.env.RUNTIME_ROOM) return c.text("RUNTIME_ROOM binding missing", 503);
-  const auth = c.req.header("authorization") ?? "";
-  const ok = await authenticateRuntimeToken(c.env, auth);
-  if (!ok) return c.text("unauthorized", 401);
-  const stub = c.env.RUNTIME_ROOM.get(c.env.RUNTIME_ROOM.idFromName(ok.runtime_id));
-  const fwd = new Request(c.req.raw);
-  fwd.headers.set("x-attach-role", "daemon");
-  fwd.headers.set("x-runtime-id", ok.runtime_id);
-  fwd.headers.set("x-runtime-user", ok.user_id);
-  return stub.fetch(fwd);
-});
-
 // Internal endpoints (NOT auth-middleware'd; secured by header secret inside
 // the route file). Called only by the integrations gateway worker via service
 // binding.
@@ -1814,9 +1786,7 @@ export default {
   },
 };
 
-// DO classes must be re-exported from the worker entry so wrangler can find
-// them by class_name in durable_objects.bindings + migrations.
-export { RuntimeRoom } from "./runtime-room";
+// RuntimeRoom DO retired in ADR 0019 (replaced by CMA Environment Work).
 
 /** True while `fence` still owns its running execution in tenant D1. Main
  * revalidates this before every fenced mutation requested by a SessionDO.

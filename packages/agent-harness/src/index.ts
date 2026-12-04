@@ -41,7 +41,6 @@ export { PiHarness } from "./pi-loop";
 export { rebuildAcpContext, type AcpSemanticRecoveryReason } from "./acp-recovery";
 export { answerAcpPermission, type AcpPermissionRequest, type AcpPermissionResponse } from "./acp-permission";
 export { AcpSandboxHarness } from "./acp-sandbox-loop";
-export { AcpProxyHarness } from "./acp-proxy-loop";
 export { resolveRepositoryLocalPath } from "./acp-proxy-delivery";
 
 export { readHarnessAgentModelSettings } from "./agent-model-settings";

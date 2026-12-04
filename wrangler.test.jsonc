@@ -33,15 +33,14 @@
   "durable_objects": {
     "bindings": [
       { "name": "SESSION_DO", "class_name": "SessionDO" },
-      { "name": "SANDBOX", "class_name": "Sandbox" },
-      { "name": "RUNTIME_ROOM", "class_name": "RuntimeRoom" }
+      { "name": "SANDBOX", "class_name": "Sandbox" }
     ]
   },
 
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["SessionDO", "Sandbox", "RuntimeRoom"]
+      "new_sqlite_classes": ["SessionDO", "Sandbox"]
     }
   ]
 }

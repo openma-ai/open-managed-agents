@@ -241,7 +241,7 @@ if (/\b(prepareSandboxEgress|synchronizeManagedSessionMemoryWorkspaces|synchroni
   violations.push(`${NODE_SESSION_SANDBOX_HOST}: sandbox egress / Memory sync wired in the host (compose the Session sandbox core instead)`);
 }
 const HOST_LINE_CEILINGS = new Map([
-  ["apps/agent/src/runtime/session-do.ts", 8292],
+  ["apps/agent/src/runtime/session-do.ts", 7850],
   [NODE_SESSION_SANDBOX_HOST, 1430],
 ]);
 for (const [path, ceiling] of HOST_LINE_CEILINGS) {
