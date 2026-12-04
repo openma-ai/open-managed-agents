@@ -518,6 +518,7 @@ export default defineConfig({
       "scripts/release-check.history.test.mjs",
       "scripts/setup-cf.test.mjs",
       "scripts/setup-fly.test.mjs",
+      "scripts/setup-groundbox.test.mjs",
       "scripts/start-render.test.mjs",
       // Self-host bootstrap script; node:test, run by test:self-host.
       "scripts/bootstrap-model-card.test.mjs",
