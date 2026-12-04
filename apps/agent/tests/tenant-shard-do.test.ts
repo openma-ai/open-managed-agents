@@ -5,6 +5,9 @@ import { PRIMARY_SESSION_THREAD_ID } from "@open-managed-agents/session-runtime-
 import { isSqlClient } from "@open-managed-agents/sql-client";
 import type { SessionEvent } from "@open-managed-agents/shared";
 import {
+  DEFAULT_TENANT_SUBSHARDS,
+  formatTenantShardKey,
+  listTenantShardKeys,
   parseTenantSubShards,
   resolveTenantShardKey,
   resolveTenantShardStub,
@@ -19,23 +22,35 @@ function tenantShardNamespace(): DurableObjectNamespace {
 }
 
 describe("TenantShardDO — tenant-scoped multi-session control plane & runtime shard (ADR 0019)", () => {
-  it("routes all sessions of a tenant to 1 DO by default and deterministically sub-shards when configured", () => {
-    expect(parseTenantSubShards(undefined)).toBe(1);
-    expect(parseTenantSubShards("0")).toBe(1);
-    expect(parseTenantSubShards("4")).toBe(4);
+  it("enforces single-tenant shard pools (default 4 shards/tenant) and preserves pinnedShardKey across pool expansion", () => {
+    expect(DEFAULT_TENANT_SUBSHARDS).toBe(4);
+    expect(parseTenantSubShards(undefined)).toBe(4);
+    expect(parseTenantSubShards("0")).toBe(4);
+    expect(parseTenantSubShards("1")).toBe(1);
+    expect(parseTenantSubShards("8")).toBe(8);
     expect(parseTenantSubShards("999")).toBe(64);
 
-    // Default (1 DO per tenant): all sessions share one shard key.
-    expect(resolveTenantShardKey("ws_alpha", "sess_1")).toBe("ws_alpha");
-    expect(resolveTenantShardKey("ws_alpha", "sess_2")).toBe("ws_alpha");
-    expect(resolveTenantShardKey("ws_beta", "sess_1")).toBe("ws_beta");
-
-    // Elastic sub-sharding within one mega-tenant stays deterministic and tenant-isolated.
-    const k1 = resolveTenantShardKey("ws_mega", "sess_a", 4);
-    const k1Again = resolveTenantShardKey("ws_mega", "sess_a", 4);
+    // Every shard key is strictly single-tenant (`${workspaceId}#<shard>`), default 4 shards/tenant.
+    expect(listTenantShardKeys("ws_alpha")).toEqual([
+      "ws_alpha#0",
+      "ws_alpha#1",
+      "ws_alpha#2",
+      "ws_alpha#3",
+    ]);
+    const k1 = resolveTenantShardKey("ws_alpha", "sess_a");
+    const k1Again = resolveTenantShardKey("ws_alpha", "sess_a");
     expect(k1).toBe(k1Again);
-    expect(k1).toMatch(/^ws_mega#[0-3]$/);
-    expect(resolveTenantShardKey("ws_other", "sess_a", 4)).toMatch(/^ws_other#[0-3]$/);
+    expect(k1).toMatch(/^ws_alpha#[0-3]$/);
+    expect(resolveTenantShardKey("ws_beta", "sess_a")).toMatch(/^ws_beta#[0-3]$/);
+
+    // Scaling a tenant from 4 -> 16 shards never moves an existing session when pinnedShardKey is supplied.
+    const birthShard = formatTenantShardKey("ws_alpha", 2);
+    expect(resolveTenantShardKey("ws_alpha", "sess_a", 16, birthShard)).toBe("ws_alpha#2");
+
+    // Cross-tenant pinnedShardKey injection fails closed immediately.
+    expect(() => resolveTenantShardKey("ws_alpha", "sess_a", 4, "ws_beta#0")).toThrow(
+      /does not belong to tenant/,
+    );
   });
 
   it("enforces bounded byte-budget LRU eviction and rejects single oversized entries", () => {
@@ -90,7 +105,8 @@ describe("TenantShardDO — tenant-scoped multi-session control plane & runtime 
 
   it("multiplexes multiple sessions inside one tenant DO with strict tenant isolation and rebuildability", async () => {
     const workspaceId = `ws_tenant_${crypto.randomUUID()}`;
-    const stub = resolveTenantShardStub(tenantShardNamespace(), { workspaceId });
+    const { shardKey, stub } = resolveTenantShardStub(tenantShardNamespace(), { workspaceId });
+    expect(shardKey).toBe(`${workspaceId}#0`);
 
     // Initialize two distinct sessions inside the SAME TenantShardDO.
     const initA = await stub.fetch("http://internal/sessions/sess_a/init", {
@@ -175,7 +191,7 @@ describe("TenantShardDO — tenant-scoped multi-session control plane & runtime 
 
   it("isolates Hibernatable WebSockets per session via native session:<id> tags with zero cross-session bleed", async () => {
     const workspaceId = `ws_ws_${crypto.randomUUID()}`;
-    const stub = resolveTenantShardStub(tenantShardNamespace(), { workspaceId });
+    const { stub } = resolveTenantShardStub(tenantShardNamespace(), { workspaceId });
 
     // Open WebSocket for sess_a (with chunks) and sess_b (spec-only) on the SAME TenantShardDO.
     const resA = await stub.fetch("http://internal/sessions/sess_a/ws?include=chunks", {
@@ -242,7 +258,7 @@ describe("TenantShardDO — tenant-scoped multi-session control plane & runtime 
 
   it("multiplexes concurrent tenant sessions in RuntimeSlotRunner, evicts hot cache on async sandbox tool Hold, and resumes on tool-result callback", async () => {
     const workspaceId = `ws_mux_${crypto.randomUUID()}`;
-    const stub = resolveTenantShardStub(tenantShardNamespace(), { workspaceId });
+    const { stub } = resolveTenantShardStub(tenantShardNamespace(), { workspaceId });
 
     await runInDurableObject(stub, async (instance: TenantShardDO) => {
       // Seed two ready sessions inside the same tenant DO.

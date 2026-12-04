@@ -2,9 +2,11 @@
  * Tenant-Scoped Multi-Session Control Plane & Runtime Shard DO (ADR 0019).
  *
  * Replaces 1-Session-1-DO overhead with per-tenant multi-session multiplexing:
- * - **Strict tenant isolation**: each DO instance permanently binds to one
- *   `workspaceId` (and optional sub-shard index `0..subShards-1` for mega-tenants);
- *   requests with any other `workspaceId` fail closed with HTTP 403.
+ * - **Strict single-tenant isolation (`1 DO <= 1 Tenant`)**: a tenant owns `N`
+ *   shards (`${workspaceId}#0..N-1`, default `4`, expandable without moving
+ *   existing sessions via immutable `pinnedShardKey`), and each DO instance
+ *   permanently binds to ONE `workspaceId`; any cross-tenant request fails
+ *   closed with HTTP 403.
  * - **Unified multi-session SQLite over `CfDoSqlClient`**: runs the exact same
  *   `SqlSessionProjectionStore` (`session_thread_projection`, `session_open_calls`)
  *   and `SqlToolRequestStore` (`managed_tool_requests`) used on Node PG/MySQL/SQLite,
@@ -68,6 +70,7 @@ const DEFAULT_SHARD_MAX_SLOTS = 8;
 const DEFAULT_ALARM_MAX_SLOTS = 4; // Safe headroom under CF's 6 simultaneous outbound fetches/invocation
 const DEFAULT_IDLE_ALARM_MS = 5_000;
 const DEFAULT_BUSY_ALARM_MS = 250;
+export const DEFAULT_TENANT_SUBSHARDS = 4;
 const MAX_TENANT_SUBSHARDS = 64;
 
 /**
@@ -83,51 +86,92 @@ function fnv1a32(value: string): number {
   return hash >>> 0;
 }
 
-/** Parse and clamp `OMA_TENANT_DO_SUBSHARDS` into `[1, 64]`. Default is `1` (1 DO per tenant). */
+/** Parse and clamp `OMA_TENANT_DO_SUBSHARDS` into `[1, 64]`. Default is `4` shards per tenant. */
 export function parseTenantSubShards(raw: string | number | undefined): number {
-  if (raw === undefined || raw === null || raw === "") return 1;
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_TENANT_SUBSHARDS;
   const parsed = typeof raw === "number" ? raw : Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 1) return 1;
+  if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_TENANT_SUBSHARDS;
   return Math.min(MAX_TENANT_SUBSHARDS, Math.floor(parsed));
 }
 
+/** Build the canonical single-tenant shard key `${workspaceId}#${shardId}`. */
+export function formatTenantShardKey(workspaceId: string, shardId: number | string): string {
+  const normalizedWorkspace = workspaceId.trim();
+  if (!normalizedWorkspace) {
+    throw new Error("workspaceId is required for TenantShardDO routing");
+  }
+  return `${normalizedWorkspace}#${shardId}`;
+}
+
 /**
- * Resolve the deterministic Durable Object name for a tenant shard.
- * - Default (`subShards <= 1`): `workspaceId` — all sessions of one tenant share one DO.
- * - Large tenant (`subShards > 1`): `${workspaceId}#${hash(sessionId) % subShards}`.
+ * Resolve the deterministic Durable Object name for a single-tenant shard.
+ *
+ * Invariant: **1 DO strictly serves at most 1 tenant** (`${workspaceId}#<shard>`),
+ * while a single tenant horizontally owns `N` shards (default `4`, expandable by
+ * adding shards without migrating existing sessions when callers persist and pass
+ * `pinnedShardKey` from session creation).
  */
 export function resolveTenantShardKey(
   workspaceId: string,
   sessionId?: string,
-  subShards = 1,
+  subShards: number | string = DEFAULT_TENANT_SUBSHARDS,
+  pinnedShardKey?: string,
 ): string {
   const normalizedWorkspace = workspaceId.trim();
   if (!normalizedWorkspace) {
     throw new Error("workspaceId is required for TenantShardDO routing");
   }
+  const pinned = pinnedShardKey?.trim();
+  if (pinned) {
+    const requiredPrefix = `${normalizedWorkspace}#`;
+    if (!pinned.startsWith(requiredPrefix) || pinned.length === requiredPrefix.length) {
+      throw new Error(
+        `pinnedShardKey "${pinned}" does not belong to tenant "${normalizedWorkspace}"`,
+      );
+    }
+    return pinned;
+  }
   const count = parseTenantSubShards(subShards);
-  if (count <= 1 || !sessionId) {
-    return normalizedWorkspace;
+  if (!sessionId) {
+    return formatTenantShardKey(normalizedWorkspace, 0);
   }
   const bucket = fnv1a32(sessionId) % count;
-  return `${normalizedWorkspace}#${bucket}`;
+  return formatTenantShardKey(normalizedWorkspace, bucket);
 }
 
-/** Resolve a `TenantShardDO` stub for `(workspaceId, sessionId)` using the tenant's shard policy. */
+/** Enumerate all active shard keys (`${workspaceId}#0..N-1`) for a tenant's shard pool. */
+export function listTenantShardKeys(
+  workspaceId: string,
+  subShards: number | string = DEFAULT_TENANT_SUBSHARDS,
+): string[] {
+  const count = parseTenantSubShards(subShards);
+  const keys: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    keys.push(formatTenantShardKey(workspaceId, i));
+  }
+  return keys;
+}
+
+/** Resolve a `TenantShardDO` stub for `(workspaceId, sessionId)` respecting immutable `pinnedShardKey`. */
 export function resolveTenantShardStub(
   namespace: DurableObjectNamespace,
   scope: {
     readonly workspaceId: string;
     readonly sessionId?: string;
     readonly subShards?: number | string;
+    readonly pinnedShardKey?: string;
   },
-): DurableObjectStub {
+): { readonly shardKey: string; readonly stub: DurableObjectStub } {
   const shardKey = resolveTenantShardKey(
     scope.workspaceId,
     scope.sessionId,
-    parseTenantSubShards(scope.subShards),
+    scope.subShards,
+    scope.pinnedShardKey,
   );
-  return namespace.get(namespace.idFromName(shardKey));
+  return {
+    shardKey,
+    stub: namespace.get(namespace.idFromName(shardKey)),
+  };
 }
 
 export interface TenantHotCacheEntry<T = unknown> {

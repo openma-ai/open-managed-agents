@@ -100,7 +100,7 @@ SqlToolRequestStore ──► 写入 managed_tool_requests ──► 模型 Turn
                     │ hash(workspaceId[, sessionId])        │ 大附件二进制直写 R2
                     ▼                                       ▼
 ┌───────────────────────────────────────────────────┐   ┌────────────────────┐
-│  TenantShardDO (默认 1 租户 = 1 DO；大租户可配子分片) │   │  R2 / Sandbox      │
+│  TenantShardDO (单租户独占 1 DO ≤ 1 租户；每租户拥有 N 个分片，默认 4 片) │   │  R2 / Sandbox      │
 │  • 强租户隔离：首次绑定 workspaceId，跨租户 403 拒访  │   │  (异步长工具执行)   │
 │  • 统一 CfDoSqlClient（与 Node PG/MySQL 同套表）：  │   └─────────┬──────────┘
 │    managed_session_events / projection / tools    │             │ 异步回调
@@ -116,9 +116,9 @@ SqlToolRequestStore ──► 写入 managed_tool_requests ──► 模型 Turn
 ### 3.1 为什么用租户级共享，而不是全平台混跑？
 
 1. **硬安全边界与零邻居干扰**：每个 `TenantShardDO` 首次触达即把 `workspace_id` 持久化写入 `tenant_shard_meta`，后续任何带不同 `x-oma-workspace-id` 的请求直接 fail-closed 返回 `403`。租户 A 的 SQLite、128 MB 堆内存、WebSocket 和并发槽位与租户 B 物理隔离，单个大租户突刺绝不会波及别人。
-2. **小租户省到极致，大租户弹性子分片**：
-   - 默认 `OMA_TENANT_DO_SUBSHARDS=1`（`shardKey = workspaceId`）：中小租户的所有会话共享 1 个 DO，不活跃时休眠 `$0`，就算全月 7×24 满跑也封顶 `324,000 GB-s`（免费额度内 `$0`，超额最高 `$4.05/月`）；
-   - 超大租户接近单 DO 10 GB SQLite / 128 MB 内存 / ~1,000 req/s 时，按 FNV-1a 确定性子分片 `${workspaceId}#${hash(sessionId) % N}` 水平扩开。
+2. **单租户内部按需水平分片（绝不卡死在 1 租户 = 1 DO）**：
+   - 每个租户天然拥有 `N` 个单租户分片 `${workspaceId}#0..(N-1)`（默认 `OMA_TENANT_DO_SUBSHARDS=4`，支持 `1..64`），既让同租户内多会话复用同一批 DO 的 128 MB 墙钟（无活跃会话的分片自动休眠 `$0`，满载单片全月封顶 `$4.05/月`），又避免大租户撞上单 DO 10 GB SQLite / 128 MB 堆 / ~1,000 req/s 天花板；
+   - **零迁移扩容**：每个会话创建时将分配到的 `shard_key` 不可变地落盘（后续通过 `x-oma-shard-key` / `pinnedShardKey` 路由）；租户从 4 片扩到 8/16 片时，仅新会话散列到新池，老会话留在原分片，零迁移不丢数据。
 3. **守住 Cloudflare 三条硬限制**：
    - **128 MB 内存红线**：`TenantHotCache` 按字节预算（默认 32 MiB）执行 LRU 驱逐，并在会话进入 `parked_worker` / `requires_action` 时立刻释放内存；图片/PDF/大附件由入口 Worker 直传 R2，绝不常驻 DO 堆内存。
    - **单调用 6 并发出站连接限制**：常规 `POST /events` 与 `/tool-result` 各自作为独立入站请求触发自己的 LLM 调用，天然不冲突；`alarm()` 兜底扫描把单次槽位上限压在 `alarmMaxSlots = 4`，留足安全余量。

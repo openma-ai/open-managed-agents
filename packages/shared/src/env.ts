@@ -29,11 +29,12 @@ export interface Env {
   SEND_EMAIL?: SendEmail;
   // SESSION_DO, TENANT_SHARD_DO, and SANDBOX are only in sandbox workers
   SESSION_DO?: DurableObjectNamespace;
-  /** Tenant-scoped multi-session Control Plane & execution shard DO (ADR 0019).
-   *  All sessions for one tenant share 1..N TenantShardDO instances (default 1)
-   *  to cap DO duration billing, eliminate cross-DO delta RPCs, and isolate tenant SQLite/RAM. */
+  /** Single-tenant multi-session Control Plane & execution shard DO (ADR 0019).
+   *  Hard invariant: 1 DO serves at most 1 tenant (`${workspaceId}#<shard>`),
+   *  while each tenant owns a horizontal pool of N shards (default 4, expandable
+   *  without moving existing sessions via immutable `pinnedShardKey`). */
   TENANT_SHARD_DO?: DurableObjectNamespace;
-  /** Optional sub-shard count per tenant for TenantShardDO (default "1", range 1..64). */
+  /** Shard pool size per tenant for TenantShardDO (default "4", range 1..64). */
   OMA_TENANT_DO_SUBSHARDS?: string;
   SANDBOX?: DurableObjectNamespace;
   /** Remote QuickJS Durable Object deployed in the dedicated code-mode Worker. */

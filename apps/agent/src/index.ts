@@ -12,7 +12,10 @@ import { configuredCfEnvironmentWorker } from "./runtime/cf-environment-worker";
 import { CF_WORK_DISPATCH_PATH, dispatchCfWorkRunnerRequest } from "./runtime/cf-work-runner-entry";
 import type { CfSessionWorkQueueMessage, Env } from "@open-managed-agents/shared";
 import { handleSessionWorkQueueBatch } from "./runtime/cf-work-queue-consumer";
-import { resolveTenantShardStub } from "./runtime/tenant-shard-do";
+import {
+  listTenantShardKeys,
+  resolveTenantShardStub,
+} from "./runtime/tenant-shard-do";
 import { S3Gateway as CloudflareS3Gateway } from "@cloudflare/sandbox";
 import { missingS3fsFolderMarker } from "./runtime/s3-folder-marker-compat";
 
@@ -64,27 +67,53 @@ app.post(SANDBOX_ORPHAN_RECLAIM_PATH, async (c) =>
 // branch they fed (base_snapshot) was reverted; see apps/main/src/routes/
 // environments.ts pickStrategy for the rationale.
 
-// Multi-session tenant-scoped shard DO routing (ADR 0019):
-// All sessions for a tenant share 1..N TenantShardDO instances (default 1).
+// Multi-session single-tenant shard DO routing (ADR 0019):
+// Hard invariant: 1 DO serves at most 1 tenant (`${workspaceId}#<shard>`),
+// while each tenant owns a horizontal pool of N shards (default 4, expandable
+// without resharding via immutable `x-oma-shard-key`).
 app.all("/tenants/:workspaceId/sessions", async (c) => {
   if (!c.env.TENANT_SHARD_DO) {
     return c.json({ error: "TENANT_SHARD_DO binding is not configured" }, 503);
   }
   const workspaceId = c.req.param("workspaceId");
-  const stub = resolveTenantShardStub(c.env.TENANT_SHARD_DO, {
-    workspaceId,
-    subShards: c.env.OMA_TENANT_DO_SUBSHARDS,
-  });
+  const pinnedShardKey = c.req.header("x-oma-shard-key") ?? c.req.query("shard_key");
   const headers = new Headers(c.req.raw.headers);
   headers.set("x-oma-workspace-id", workspaceId);
   const url = new URL(c.req.url);
-  return stub.fetch(
-    new Request(`http://internal/sessions${url.search}`, {
-      method: c.req.method,
-      headers,
-      body: c.req.method !== "GET" && c.req.method !== "HEAD" ? c.req.raw.body : undefined,
+
+  if (pinnedShardKey || c.req.method !== "GET") {
+    const { shardKey, stub } = resolveTenantShardStub(c.env.TENANT_SHARD_DO, {
+      workspaceId,
+      subShards: c.env.OMA_TENANT_DO_SUBSHARDS,
+      pinnedShardKey,
+    });
+    headers.set("x-oma-shard-key", shardKey);
+    return stub.fetch(
+      new Request(`http://internal/sessions${url.search}`, {
+        method: c.req.method,
+        headers,
+        body: c.req.method !== "GET" && c.req.method !== "HEAD" ? c.req.raw.body : undefined,
+      }),
+    );
+  }
+
+  // Fan out GET /sessions across the tenant's shard pool and merge by updatedAtMs desc.
+  const shardKeys = listTenantShardKeys(workspaceId, c.env.OMA_TENANT_DO_SUBSHARDS);
+  const shardResponses = await Promise.all(
+    shardKeys.map(async (shardKey): Promise<Array<Record<string, unknown>>> => {
+      const stub = c.env.TENANT_SHARD_DO!.get(c.env.TENANT_SHARD_DO!.idFromName(shardKey));
+      const res = await stub.fetch(
+        new Request(`http://internal/sessions${url.search}`, { method: "GET", headers }),
+      );
+      if (!res.ok) return [];
+      const body = (await res.json()) as { sessions?: Array<Record<string, unknown>> };
+      return (body.sessions ?? []).map((s) => ({ ...s, shardKey }));
     }),
   );
+  const sessions = shardResponses
+    .flat()
+    .sort((a, b) => Number(b["updatedAtMs"] ?? 0) - Number(a["updatedAtMs"] ?? 0));
+  return c.json({ workspace_id: workspaceId, shard_count: shardKeys.length, sessions });
 });
 
 app.all("/tenants/:workspaceId/sessions/:sessionId/*", async (c) => {
@@ -93,13 +122,16 @@ app.all("/tenants/:workspaceId/sessions/:sessionId/*", async (c) => {
   }
   const workspaceId = c.req.param("workspaceId");
   const sessionId = c.req.param("sessionId");
-  const stub = resolveTenantShardStub(c.env.TENANT_SHARD_DO, {
+  const pinnedShardKey = c.req.header("x-oma-shard-key") ?? c.req.query("shard_key");
+  const { shardKey, stub } = resolveTenantShardStub(c.env.TENANT_SHARD_DO, {
     workspaceId,
     sessionId,
     subShards: c.env.OMA_TENANT_DO_SUBSHARDS,
+    pinnedShardKey,
   });
   const headers = new Headers(c.req.raw.headers);
   headers.set("x-oma-workspace-id", workspaceId);
+  headers.set("x-oma-shard-key", shardKey);
   const url = new URL(c.req.url);
   const prefix = `/tenants/${encodeURIComponent(workspaceId)}`;
   const rawPrefix = `/tenants/${workspaceId}`;
@@ -108,13 +140,17 @@ app.all("/tenants/:workspaceId/sessions/:sessionId/*", async (c) => {
     : url.pathname.startsWith(prefix)
       ? url.pathname.slice(prefix.length) || "/"
       : `/sessions/${encodeURIComponent(sessionId)}`;
-  return stub.fetch(
+  const res = await stub.fetch(
     new Request(`http://internal${subPath}${url.search}`, {
       method: c.req.method,
       headers,
       body: c.req.method !== "GET" && c.req.method !== "HEAD" ? c.req.raw.body : undefined,
     }),
   );
+  if (res.status === 101) return res;
+  const outHeaders = new Headers(res.headers);
+  outHeaders.set("x-oma-shard-key", shardKey);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: outHeaders });
 });
 
 app.all("/sessions/:id/*", async (c) => {

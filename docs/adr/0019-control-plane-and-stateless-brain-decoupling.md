@@ -63,9 +63,10 @@ Every runtime host composes decoupled Control, Brain, and Tool planes using type
 
 On Cloudflare, rather than forcing 1-Session-1-DO or paying Queue + 150ms DO Request amplification, we introduce **`TenantShardDO`** (`apps/agent/src/runtime/tenant-shard-do.ts`, bound as `TENANT_SHARD_DO` alongside legacy `SessionDO` for zero-downtime migration):
 
-- **Per-tenant sharing with hard tenant isolation**:
-  - Default `OMA_TENANT_DO_SUBSHARDS=1`: all sessions belonging to one tenant (`workspaceId`) share **1 `TenantShardDO`** instance; large tenants scale horizontally via deterministic FNV-1a sub-sharding (`${workspaceId}#${hash(sessionId) % subShards}`).
-  - Each shard permanently records its `workspace_id` in DO SQLite on first touch and rejects any mismatched tenant with HTTP `403`.
+- **Single-tenant isolation (`1 DO <= 1 Tenant`) with horizontal per-tenant shard pools**:
+  - **Hard invariant**: one `TenantShardDO` instance strictly serves **at most one tenant** (`${workspaceId}#<shard>`), permanently binding its `workspace_id` in DO SQLite on first touch and rejecting any cross-tenant request with HTTP `403`.
+  - **Multiple shards per tenant**: a single tenant horizontally owns a pool of `N` `TenantShardDO` instances (`OMA_TENANT_DO_SUBSHARDS`, default `4`, range `1..64`) so one tenant never bottlenecks on a single DO's 128 MB RAM, 10 GB SQLite, or ~1,000 req/s ceiling.
+  - **Zero-migration shard growth**: new sessions persist their birth `shard_key` (`x-oma-shard-key` / `pinnedShardKey`); expanding a tenant from 4 → 8 → 16 shards only distributes newly created sessions onto the wider pool while existing sessions remain pinned to their original shard with zero resharding migration.
 - **Node-identical multi-session SQLite over `CfDoSqlClient`**:
   - Runs the exact same `SqlSessionProjectionStore`, `SqlToolRequestStore`, and `managed_session_events` (strict per-session monotonic `event_seq`) used on Node PG/MySQL/SQLite — eliminating CF-only shadow tables while preserving the Rebuildability Invariant.
 - **Native per-session Hibernatable WebSockets (`session:<sessionId>` tags)**:
