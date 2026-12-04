@@ -243,7 +243,7 @@ export default defineConfig({
       { find: "@open-managed-agents/session-runtime-contract/worker-continuation", replacement: "./packages/session-runtime-contract/src/worker-continuation.ts" },
       { find: "@open-managed-agents/session-runtime-contract/projection", replacement: "./packages/session-runtime-contract/src/projection.ts" },
       { find: "@open-managed-agents/session-runtime-contract/slot-runner", replacement: "./packages/session-runtime-contract/src/slot-runner.ts" },
-      { find: "@open-managed-agents/session-runtime-contract/effect-kernel", replacement: "./packages/session-runtime-contract/src/effect-kernel.ts" },
+      { find: "@open-managed-agents/session-runtime-contract/runtime-kernel", replacement: "./packages/session-runtime-contract/src/runtime-kernel.ts" },
       { find: "@open-managed-agents/session-runtime-contract", replacement: "./packages/session-runtime-contract/src/index.ts" },
       { find: "@open-managed-agents/session-runtime-sql/context", replacement: "./packages/session-runtime-sql/src/context.ts" },
       { find: "@open-managed-agents/session-runtime-sql/coordination", replacement: "./packages/session-runtime-sql/src/coordination.ts" },
@@ -260,7 +260,7 @@ export default defineConfig({
       // subpath onto the barrel path.
       { find: "@open-managed-agents/agent-harness/codemode-node", replacement: "./packages/agent-harness/src/codemode-node.ts" },
       { find: "@open-managed-agents/agent-harness/harness-session", replacement: "./packages/agent-harness/src/harness-session.ts" },
-      { find: "@open-managed-agents/agent-harness/effect-brain", replacement: "./packages/agent-harness/src/effect-brain.ts" },
+      { find: "@open-managed-agents/agent-harness/brain-step", replacement: "./packages/agent-harness/src/brain-step.ts" },
       { find: "@open-managed-agents/agent-harness", replacement: "./packages/agent-harness/src/index.ts" },
       { find: "@open-managed-agents/session-outcomes", replacement: "./packages/session-outcomes/src/index.ts" },
       { find: "@open-managed-agents/session-subagents", replacement: "./packages/session-subagents/src/index.ts" },

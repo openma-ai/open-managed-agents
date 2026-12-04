@@ -2,7 +2,7 @@
  * Thin Cloudflare `RunnerHostDO` Polling & Assembly Layer (ADR 0018 / ADR 0019).
  *
  * Contains ZERO session business logic: a Durable Object acting purely as a
- * push-wake + `alarm()` + Effect.js `EffectSlotRunner` host over
+ * push-wake + `alarm()` + `RuntimeSlotRunner` host over
  * `EventProjectionStorePort` (D1 / DO SQLite / PG / MySQL).
  */
 
@@ -18,11 +18,11 @@ import {
   BrainStepError,
   BrainStepExecutorPort,
   makeControlPlaneLayerFromProjectionStore,
-  makeEffectSlotRunner,
+  makeRuntimeSlotRunner,
   NoopEphemeralFanoutLayer,
   runKernelEffect,
-  type EffectSlotRunner,
-} from "@open-managed-agents/session-runtime-contract/effect-kernel";
+  type RuntimeSlotRunner,
+} from "@open-managed-agents/session-runtime-contract/runtime-kernel";
 import type { SlotRunnerMetrics } from "@open-managed-agents/session-runtime-contract/slot-runner";
 
 export interface RunnerHostAlarmStorage {
@@ -59,15 +59,15 @@ export interface CloudflareRunnerHost {
   wake(): Promise<{ claimed: number; hasMoreHint: boolean }>;
   /** Ensures a fallback alarm is armed without blocking the caller. */
   ensureAlarmArmed(delayMs?: number): Promise<void>;
-  /** Current EffectSlotRunner metrics snapshot. */
+  /** Current RuntimeSlotRunner metrics snapshot. */
   getMetrics(): Promise<SlotRunnerMetrics>;
   /** Stop active slots gracefully during DO shutdown/eviction. */
   stop(): Promise<void>;
 }
 
 /**
- * Create a thin, stateless Cloudflare DO runner host backed by Effect.js
- * `EffectSlotRunner` and `EventProjectionStorePort`.
+ * Create a thin, stateless Cloudflare DO runner host backed by
+ * `RuntimeSlotRunner` and `EventProjectionStorePort`.
  */
 export function createCloudflareRunnerHost(options: CloudflareRunnerHostOptions): CloudflareRunnerHost {
   const nowMs = options.nowMs ?? (() => Date.now());
@@ -111,11 +111,11 @@ export function createCloudflareRunnerHost(options: CloudflareRunnerHostOptions)
     NoopEphemeralFanoutLayer,
   );
 
-  let runnerPromise: Promise<EffectSlotRunner> | null = null;
-  const getRunner = (): Promise<EffectSlotRunner> => {
+  let runnerPromise: Promise<RuntimeSlotRunner> | null = null;
+  const getRunner = (): Promise<RuntimeSlotRunner> => {
     if (!runnerPromise) {
       runnerPromise = runKernelEffect(
-        makeEffectSlotRunner({
+        makeRuntimeSlotRunner({
           ownerId: options.ownerId,
           maxSlots: options.maxSlots,
           readyKinds: options.readyKinds,

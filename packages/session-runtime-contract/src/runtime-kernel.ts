@@ -10,7 +10,7 @@
  *   `EphemeralFanoutPort`, `SessionWorkDispatcherPort`)
  * - Pure + scoped `CoalescingFanoutBuffer` (strict FIFO, coalesces consecutive `*_delta`
  *   chunks across 100-200ms windows, flushes immediately on `*_end` and `Scope` exit)
- * - `EffectSlotRunner` backed by `Semaphore`, `Queue.sliding(1)`, and `Scope`/`Fiber`
+ * - `RuntimeSlotRunner` backed by `Semaphore`, `Queue.sliding(1)`, and `Scope`/`Fiber`
  *   lease heartbeats (structurally eliminates renew-vs-settle races)
  * - `runKernelEffect` Promise boundary helper (never leaks `FiberFailure`)
  */
@@ -416,7 +416,7 @@ export class BrainStepExecutorPort extends Context.Tag("@oma/BrainStepExecutorPo
 // 4. Effect-Native Slot Runner (Semaphore + Queue.sliding(1) + Scoped Heartbeat)
 // ---------------------------------------------------------------------------
 
-export interface EffectSlotRunnerConfig {
+export interface RuntimeSlotRunnerConfig {
   readonly ownerId: string;
   readonly maxSlots: number;
   readonly readyKinds?: readonly SessionThreadReadyKind[];
@@ -429,7 +429,7 @@ export interface EffectSlotRunnerConfig {
   readonly onError?: (error: unknown, claim?: ClaimedSessionThread) => void;
 }
 
-export interface EffectSlotRunner {
+export interface RuntimeSlotRunner {
   /** Push-wake latency hint: coalesced into a sliding(1) queue. */
   readonly wake: Effect.Effect<void>;
   /** Execute one specific pre-claimed step with scoped lease heartbeat + coalescing fanout + settle. */
@@ -467,13 +467,13 @@ function linkExternalSignal(
 }
 
 /**
- * Construct an Effect-native `EffectSlotRunner` backed by `SessionControlPlanePort`,
+ * Construct a `RuntimeSlotRunner` backed by `SessionControlPlanePort`,
  * `BrainStepExecutorPort`, and `EphemeralFanoutPort`.
  */
-export function makeEffectSlotRunner(
-  config: EffectSlotRunnerConfig,
+export function makeRuntimeSlotRunner(
+  config: RuntimeSlotRunnerConfig,
 ): Effect.Effect<
-  EffectSlotRunner,
+  RuntimeSlotRunner,
   never,
   SessionControlPlanePort | BrainStepExecutorPort | EphemeralFanoutPort
 > {
@@ -512,7 +512,7 @@ export function makeEffectSlotRunner(
       yield* Queue.offer(wakeQueue, undefined);
     });
 
-    const executeClaim: EffectSlotRunner["executeClaim"] = (claim, externalSignal) =>
+    const executeClaim: RuntimeSlotRunner["executeClaim"] = (claim, externalSignal) =>
       semaphore.withPermits(1)(
         Effect.scoped(
           Effect.gen(function* () {
@@ -743,7 +743,7 @@ export function makeEffectSlotRunner(
         return Option.some(fiber);
       });
 
-    const drainOnce: EffectSlotRunner["drainOnce"] = (externalSignal) =>
+    const drainOnce: RuntimeSlotRunner["drainOnce"] = (externalSignal) =>
       Effect.gen(function* () {
         if (externalSignal?.aborted) {
           return { claimed: 0, hasMoreHint: false };
@@ -770,7 +770,7 @@ export function makeEffectSlotRunner(
         };
       });
 
-    const runLoop: EffectSlotRunner["runLoop"] = (externalSignal) =>
+    const runLoop: RuntimeSlotRunner["runLoop"] = (externalSignal) =>
       Effect.gen(function* () {
         const runningFibers = yield* Ref.make<Set<Fiber.RuntimeFiber<void, never>>>(new Set());
         let backoffMs = basePollIntervalMs;

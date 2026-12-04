@@ -150,7 +150,7 @@ describe("Node role Effect layers & SqlClient unification (ADR 0019)", () => {
     expect(log).toEqual(["start:tool", "start:brain_exec", "stop:tool"]);
   });
 
-  it("runs NodeProjectionSlotRunner on EffectSlotRunner over real SQLite projection store", async () => {
+  it("runs NodeProjectionSlotRunner on RuntimeSlotRunner over real SQLite projection store", async () => {
     const sql = await createBetterSqlite3SqlClient(":memory:");
     expect(isSqlClient(sql)).toBe(true);
 

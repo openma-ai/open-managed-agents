@@ -17,7 +17,7 @@
     "./worker-continuation": "./src/worker-continuation.ts",
     "./projection": "./src/projection.ts",
     "./slot-runner": "./src/slot-runner.ts",
-    "./effect-kernel": "./src/effect-kernel.ts"
+    "./runtime-kernel": "./src/runtime-kernel.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

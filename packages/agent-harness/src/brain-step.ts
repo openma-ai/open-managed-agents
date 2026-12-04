@@ -2,15 +2,15 @@
  * Effect.js Stateless Brain Kernel & Harness Layer Adapters (ADR 0019).
  *
  * Bridges any `HarnessInterface` (e.g. `PiHarness`) and `HarnessRuntime` into
- * `@open-managed-agents/session-runtime-contract/effect-kernel`:
+ * `@open-managed-agents/session-runtime-contract/runtime-kernel`:
  * - `makeCoalescedHarnessStreamBridge`: maps `HarnessRuntime`'s 9 transient
  *   `broadcast*` streaming callbacks into `TransientDeltaFrame` emissions so
  *   100-200ms of token deltas coalesce into a single Control Plane RPC batch.
  * - `makeBrainStepExecutorLayer`: wraps host step preparation + `HarnessInterface.run`
  *   behind `BrainStepExecutorPort`, enforcing pure `decideSessionStep` guards,
  *   structured cancellation (`BrainCancelledError`), and typed step errors (`BrainStepError`).
- * - `runStatelessBrainStep`: runs one fenced Brain step end-to-end inside an
- *   `EffectSlotRunner` with scoped lease heartbeat, coalesced fanout, and deterministic settle.
+ * - `runStatelessBrainStep`: runs one fenced Brain step end-to-end inside a
+ *   `RuntimeSlotRunner` with scoped lease heartbeat, coalesced fanout, and deterministic settle.
  */
 
 import { Effect, Layer } from "effect";
@@ -27,13 +27,13 @@ import {
   BrainStepExecutorPort,
   EphemeralFanoutPort,
   LeaseLostError,
-  makeEffectSlotRunner,
+  makeRuntimeSlotRunner,
   runKernelEffect,
   SessionControlPlanePort,
   type BrainStepContext,
   type BrainStepOutcome,
   type TransientDeltaFrame,
-} from "@open-managed-agents/session-runtime-contract/effect-kernel";
+} from "@open-managed-agents/session-runtime-contract/runtime-kernel";
 import type { HarnessRuntime } from "./interface";
 
 export type HarnessStreamCallbacks = Pick<
@@ -245,7 +245,7 @@ export function runStatelessBrainStep(input: {
   SessionControlPlanePort | BrainStepExecutorPort | EphemeralFanoutPort
 > {
   return Effect.gen(function* () {
-    const runner = yield* makeEffectSlotRunner({
+    const runner = yield* makeRuntimeSlotRunner({
       ownerId: input.ownerId,
       maxSlots: 1,
       leaseTtlMs: input.leaseTtlMs,

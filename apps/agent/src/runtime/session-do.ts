@@ -9,7 +9,7 @@ import {
   enqueueSessionWork,
   type TransientDeltaStreamSink,
 } from "./session-do-control-plane";
-import type { TransientDeltaFrame } from "@open-managed-agents/session-runtime-contract/effect-kernel";
+import type { TransientDeltaFrame } from "@open-managed-agents/session-runtime-contract/runtime-kernel";
 import { handleWorkPhysicalObservation, isWorkPhysicalObservation } from "./work-physical-observation";
 import { handleCfWorkFinalization, CF_WORK_FINALIZATION_PREFIX } from "./cf-work-finalization-host";
 import { CfE2BWorkLease } from "./cf-work-provider-lease";

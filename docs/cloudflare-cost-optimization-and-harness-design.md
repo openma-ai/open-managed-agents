@@ -1,6 +1,6 @@
 # 在 Cloudflare 上把 AI Agent 平台成本打掉 90%：0-Hold Control Plane、无状态 Brain 与 Meta-Harness 架构实践
 
-> 本文基于 **Open Managed Agents（OMA）** 从 [ADR 0018](./adr/0018-event-sourced-harness-projection-and-slot-runners.md) 到 [ADR 0019](./adr/0019-effect-control-plane-and-stateless-brain-decoupling.md) 的真实生产重构写就。我们系统拆解了 AI Agent 运行时在 Cloudflare Durable Objects / Workers / Queues / D1 上的计费结构，给出了一套**控制面 / Brain / 工具面三层解耦 + Effect.js 统一运行时内核 + Event Log 唯一真相源**的 Meta-Harness 架构，并复盘了重构过程中在真实 workerd 与 PostgreSQL/MySQL 上踩出的几个隐蔽分布式竞态。
+> 本文基于 **Open Managed Agents（OMA）** 从 [ADR 0018](./adr/0018-event-sourced-harness-projection-and-slot-runners.md) 到 [ADR 0019](./adr/0019-control-plane-and-stateless-brain-decoupling.md) 的真实生产重构写就。我们系统拆解了 AI Agent 运行时在 Cloudflare Durable Objects / Workers / Queues / D1 上的计费结构，给出了一套**控制面 / Brain / 工具面三层解耦 + Effect.js 统一运行时内核 + Event Log 唯一真相源**的 Meta-Harness 架构，并复盘了重构过程中在真实 workerd 与 PostgreSQL/MySQL 上踩出的几个隐蔽分布式竞态。
 
 ---
 
@@ -135,7 +135,7 @@ ToolRequestDispatcher ──► 写入 managed_tool_requests (SQL) ──► 模
 │            Stateless Brain & Tool Plane (CF Queue Worker / Node Role)       │
 │  • Cloudflare Queue Consumer: 15 min wall-clock, 5 min CPU, $0 wait billing │
 │  • Node Roles: OMA_ROLE = all | control-plane | brain | tool (Effect Layer) │
-│  • EffectSlotRunner: Semaphore + Queue.sliding(1) + Scope 心跳防竞态        │
+│  • RuntimeSlotRunner: Semaphore + Queue.sliding(1) + Scope 心跳防竞态       │
 │  • CoalescingFanoutBuffer: 150ms 合并连续 delta，边界 *_end 立即 FIFO Flush  │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -144,13 +144,13 @@ ToolRequestDispatcher ──► 写入 managed_tool_requests (SQL) ──► 模
 
 在重构前，Slot 并发控制、Push-Wake 唤醒、租约心跳续期、超时取消和错误分类散落在 `setTimeout`、`AbortController` 和手写 `Map` 里，极易出现「心跳回调在 `settle` 之后触发」或「部分启动失败导致资源泄漏」的幽灵 bug。
 
-在 `@open-managed-agents/session-runtime-contract/effect-kernel` 与 `@open-managed-agents/agent-harness/effect-brain` 中，我们用 Effect.js 原语从结构上消除了这些问题：
+在 `@open-managed-agents/session-runtime-contract/runtime-kernel` 与 `@open-managed-agents/agent-harness/brain-step` 中，我们用 Effect.js 原语从结构上消除了这些问题：
 
 1. **三类显式服务契约（`Context.Tag`）与类型化错误（`Data.TaggedError`）**：
    - `SessionControlPlanePort`、`BrainStepExecutorPort`、`EphemeralFanoutPort`、`SessionWorkDispatcherPort`；
    - `ControlPlaneError`、`LeaseLostError`、`BrainStepError`、`BrainCancelledError`、`FanoutError`；
    - 宿主对外 Promise 边界通过 `runKernelEffect` 统一解包 `Exit/Cause`，绝不向外部调用方泄漏 `FiberFailure`。
-2. **`EffectSlotRunner` 从结构上消灭「续租 vs 结算」竞态**：
+  - **`RuntimeSlotRunner`** 从结构上消灭「续租 vs 结算」竞态：
    - `Effect.makeSemaphore(maxSlots)` 严格执行槽位背压；
    - `Queue.sliding(1)` 无界安全地合并突发 Push-Wake 信号；
    - 每个 Slot 在独立 `Effect.scoped` 内同时 fork `stepFiber` 与 `heartbeatFiber`：

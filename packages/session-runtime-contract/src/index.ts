@@ -122,23 +122,23 @@ export {
   LeaseLostError,
   makeCoalescingFanoutHandle,
   makeControlPlaneLayerFromProjectionStore,
-  makeEffectSlotRunner,
+  makeRuntimeSlotRunner,
   NoopEphemeralFanoutLayer,
   runKernelEffect,
   SessionControlPlanePort,
   SessionWorkDispatcherPort,
-} from "./effect-kernel";
+} from "./runtime-kernel";
 export type {
   BrainStepContext,
   BrainStepExecutorService,
   BrainStepOutcome,
   CoalescingFanoutHandle,
   CoalescingFanoutOptions,
-  EffectSlotRunner,
-  EffectSlotRunnerConfig,
   EphemeralFanoutService,
+  RuntimeSlotRunner,
+  RuntimeSlotRunnerConfig,
   SessionControlPlaneService,
   SessionWorkDispatcherService,
   SessionWorkQueueMessage,
   TransientDeltaFrame,
-} from "./effect-kernel";
+} from "./runtime-kernel";

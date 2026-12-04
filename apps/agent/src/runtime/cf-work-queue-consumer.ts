@@ -27,7 +27,7 @@ import {
   runKernelEffect,
   type CoalescingFanoutHandle,
   type TransientDeltaFrame,
-} from "@open-managed-agents/session-runtime-contract/effect-kernel";
+} from "@open-managed-agents/session-runtime-contract/runtime-kernel";
 import {
   CF_DO_QUEUE_STEP_PATH,
   CF_DO_QUEUE_TOOL_DRAIN_PATH,

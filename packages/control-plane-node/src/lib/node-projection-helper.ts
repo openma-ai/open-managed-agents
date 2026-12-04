@@ -4,7 +4,7 @@
  * 1. `IncrementalWireProjection`: folds wire events incrementally through the
  *    pure `foldSessionEvent` reducer so `DefaultNodeManagedSessionRunner` answers
  *    open-call & held-tool queries in O(1) without repeated full-history scans.
- * 2. `NodeProjectionSlotRunner`: wires ADR 0019's Effect-native `EffectSlotRunner`
+ * 2. `NodeProjectionSlotRunner`: wires ADR 0019's `RuntimeSlotRunner`
  *    (`Semaphore` backpressure + `Queue.sliding(1)` wake + `Scope`/`Fiber` lease
  *    heartbeat) directly over `EventProjectionStorePort` (`SqlSessionProjectionStore`).
  */
@@ -29,11 +29,11 @@ import {
   BrainStepError,
   BrainStepExecutorPort,
   makeControlPlaneLayerFromProjectionStore,
-  makeEffectSlotRunner,
+  makeRuntimeSlotRunner,
   NoopEphemeralFanoutLayer,
   runKernelEffect,
-  type EffectSlotRunner,
-} from "@open-managed-agents/session-runtime-contract/effect-kernel";
+  type RuntimeSlotRunner,
+} from "@open-managed-agents/session-runtime-contract/runtime-kernel";
 import type { SlotRunnerMetrics } from "@open-managed-agents/session-runtime-contract/slot-runner";
 
 export interface IncrementalOpenBatchCalls {
@@ -116,12 +116,12 @@ export interface NodeProjectionSlotRunnerOptions {
 }
 
 /**
- * Node host assembly of ADR 0019's Effect-native `EffectSlotRunner` over `EventProjectionStorePort`.
+ * Node host assembly of ADR 0019's `RuntimeSlotRunner` over `EventProjectionStorePort`.
  * Supports continuous background execution (`start()`/`stop()`), push-wake hints (`wake()`),
  * single bounded passes (`drainOnce()`), and live `getMetrics()`.
  */
 export class NodeProjectionSlotRunner {
-  private readonly runnerPromise: Promise<EffectSlotRunner>;
+  private readonly runnerPromise: Promise<RuntimeSlotRunner>;
   private loopFiber: Fiber.RuntimeFiber<void, never> | null = null;
   private loopAbort: AbortController | null = null;
   private unsubWake: (() => void) | null = null;
@@ -164,7 +164,7 @@ export class NodeProjectionSlotRunner {
     );
 
     this.runnerPromise = runKernelEffect(
-      makeEffectSlotRunner({
+      makeRuntimeSlotRunner({
         ownerId: options.ownerId,
         maxSlots: options.maxSlots,
         readyKinds: options.readyKinds,

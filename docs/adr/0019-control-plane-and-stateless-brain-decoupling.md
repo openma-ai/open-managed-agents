@@ -27,20 +27,20 @@ ADR 0018 established the Event Log as sole ground truth, lightweight projection 
 
 ### 1. Three-Plane Decoupling Behind Effect.js Services (`Context.Tag` / `Layer`)
 
-Every runtime host composes three decoupled planes using Effect.js `Context.Tag` services and `Data.TaggedError` domain failures in `@open-managed-agents/session-runtime-contract/effect-kernel`:
+Every runtime host composes three decoupled planes using `Context.Tag` services and `Data.TaggedError` domain failures in `@open-managed-agents/session-runtime-contract/runtime-kernel`:
 
 1. **Control Plane (`SessionControlPlanePort` + `SessionWorkDispatcherPort`)**:
    - Owns committed Event Log appends, `SessionProjectionState` projection updates, fenced execution claims (`claimReadyThreads` / `renewThreadClaim` / `settleThreadClaim`), and non-blocking work dispatch signals (`SessionWorkQueueMessage`).
    - Executes only short atomic storage operations (e.g. ~5ms SQLite/PG/MySQL transactions) and **never holds slow LLM or sandbox I/O**.
-2. **Brain Plane (`BrainStepExecutorPort` + `@open-managed-agents/agent-harness/effect-brain`)**:
+2. **Brain Plane (`BrainStepExecutorPort` + `@open-managed-agents/agent-harness/brain-step`)**:
    - Stateless single-step turn executor. Claims or receives a fenced `(workspaceId, sessionId, threadId)` step, reads committed history (`seq >= lastCompactedSeq`), executes one bounded model/outcome/compaction step, emits transient token/thinking/tool-input deltas through `EphemeralFanoutPort`, commits canonical events & tool dispatches back to the Control Plane, and parks immediately when worker tools or client confirmations are open.
 3. **Tool Plane (`ToolRequestWorker` / `SqlToolRequestStore`)**:
    - Stateless fenced tool worker executing sandbox/host tools with CC-style per-call concurrency (`read_only` / `exclusive` / `resource_key`) and posting canonical `user.tool_result` receipts back to the Control Plane.
 
-### 2. Effect.js Runtime Kernel (`@open-managed-agents/session-runtime-contract/effect-kernel`)
+### 2. Unified Runtime Kernel (`@open-managed-agents/session-runtime-contract/runtime-kernel`)
 
 - **Typed errors (`Data.TaggedError`)**: `ControlPlaneError`, `LeaseLostError`, `BrainStepError`, `BrainCancelledError`, `FanoutError`.
-- **`EffectSlotRunner`**: Replaces manual concurrency & timer orchestration with Effect primitives:
+- **`RuntimeSlotRunner`**: Replaces manual concurrency & timer orchestration with Effect primitives:
   - `Effect.Semaphore` enforces strict `maxSlots` backpressure.
   - `Queue.sliding(1)` coalesces push-wake signals with zero unbounded memory growth.
   - Per-slot `Scope` + `Effect.forkScoped` + `Schedule.spaced` runs the lease heartbeat fiber and guarantees heartbeat fiber interruption & join **before** `settleThreadClaim` executes (structurally eliminating renew-vs-settle races).

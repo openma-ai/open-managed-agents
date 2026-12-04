@@ -19,7 +19,7 @@ import type {
   SessionThreadReadyKind,
 } from "@open-managed-agents/session-runtime-contract/projection";
 import { PRIMARY_SESSION_THREAD_ID } from "@open-managed-agents/session-runtime-contract/projection";
-import type { TransientDeltaFrame } from "@open-managed-agents/session-runtime-contract/effect-kernel";
+import type { TransientDeltaFrame } from "@open-managed-agents/session-runtime-contract/runtime-kernel";
 import { sqlClientFromDurableObjectStorage } from "@open-managed-agents/sql-client/adapters/cf-do";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type { SessionProjectionDoIndex } from "./session-projection-do";

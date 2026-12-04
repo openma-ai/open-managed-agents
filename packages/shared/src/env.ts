@@ -492,7 +492,7 @@ export interface R2EventMessage {
 /**
  * Stateless wake/dispatch message sent by 0-hold SessionDO to the Cloudflare
  * Queue Consumer Worker (ADR 0019). Structurally identical to
- * `SessionWorkQueueMessage` in `@open-managed-agents/session-runtime-contract/effect-kernel`.
+ * `SessionWorkQueueMessage` in `@open-managed-agents/session-runtime-contract/runtime-kernel`.
  */
 export type CfSessionWorkQueueMessage =
   | {

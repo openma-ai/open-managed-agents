@@ -19,11 +19,11 @@ import {
   LeaseLostError,
   makeCoalescingFanoutHandle,
   makeControlPlaneLayerFromProjectionStore,
-  makeEffectSlotRunner,
+  makeRuntimeSlotRunner,
   NoopEphemeralFanoutLayer,
   runKernelEffect,
   type TransientDeltaFrame,
-} from "../src/effect-kernel";
+} from "../src/runtime-kernel";
 
 function makeReadyClaim(
   sessionId: string,
@@ -111,7 +111,7 @@ function makeFakeProjectionStore(claimsQueue: ClaimedSessionThread[]) {
   };
 }
 
-describe("effect-kernel (ADR 0019)", () => {
+describe("runtime-kernel (ADR 0019)", () => {
   it("coalesces consecutive matching delta frames while preserving lifecycle boundaries", () => {
     const frames: TransientDeltaFrame[] = [
       { type: "message_start", messageId: "m1", threadId: "t1" },
@@ -211,7 +211,7 @@ describe("effect-kernel (ADR 0019)", () => {
 
     const result = await runKernelEffect(
       Effect.gen(function* () {
-        const runner = yield* makeEffectSlotRunner({
+        const runner = yield* makeRuntimeSlotRunner({
           ownerId: "worker_1",
           maxSlots: 2,
           leaseTtlMs: 30_000,
@@ -273,7 +273,7 @@ describe("effect-kernel (ADR 0019)", () => {
 
     const outcome = await runKernelEffect(
       Effect.gen(function* () {
-        const runner = yield* makeEffectSlotRunner({
+        const runner = yield* makeRuntimeSlotRunner({
           ownerId: "worker_1",
           maxSlots: 1,
           // leaseTtlMs=300 => heartbeatIntervalMs=100ms
@@ -316,7 +316,7 @@ describe("effect-kernel (ADR 0019)", () => {
 
     await runKernelEffect(
       Effect.gen(function* () {
-        const runner = yield* makeEffectSlotRunner({
+        const runner = yield* makeRuntimeSlotRunner({
           ownerId: "worker_1",
           maxSlots: 2,
           pollIntervalMs: 5_000,

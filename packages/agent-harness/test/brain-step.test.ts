@@ -13,11 +13,11 @@ import {
   NoopEphemeralFanoutLayer,
   runKernelEffect,
   type TransientDeltaFrame,
-} from "@open-managed-agents/session-runtime-contract/effect-kernel";
+} from "@open-managed-agents/session-runtime-contract/runtime-kernel";
 import {
   makeBrainStepExecutorLayer,
   runStatelessBrainStep,
-} from "../src/effect-brain";
+} from "../src/brain-step";
 
 function makeClaimFromEvents(
   sessionId: string,
@@ -69,7 +69,7 @@ function makeStubStore() {
   return { store, settled };
 }
 
-describe("effect-brain (ADR 0019)", () => {
+describe("brain-step (ADR 0019)", () => {
   it("streams coalesced harness deltas through EphemeralFanoutPort and parks on pendingDispatches", async () => {
     const claim = makeClaimFromEvents("sess_brain_1", [
       { seq: 1, id: "e1", type: "user.message", processedAtMs: 1_000 },
