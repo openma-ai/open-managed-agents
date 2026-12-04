@@ -18,6 +18,7 @@ export function createMcpInvokeTool(options: {
   return {
     name: MCP_INVOKE_TOOL_NAME,
     label: MCP_INVOKE_TOOL_NAME,
+    executionMode: "sequential",
     description:
       "Call a deferred MCP tool found with tool_search. Pass the exact tool name from the search "
       + "result and arguments matching its JSON schema. Use tool_search first if you do not know a "

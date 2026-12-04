@@ -12,8 +12,15 @@ import { createNodeManagedAcpCapabilities } from "../../../packages/control-plan
 import { isCurrentEnvironmentWorkClaim } from "../../../packages/environment-work-store/src/index";
 import { SqlEnvironmentWorkStore } from "../../../packages/environment-work-store-sql/src/index";
 import { EnvironmentWorkApplicationService } from "../../../packages/managed-agents-application/src/environment-work/application";
-import { issueSandboxToken } from "../../../packages/sandbox-gateway/src/index";
-import { createSqlEnvironmentWorkSandboxTokenStore, environmentWorkSandboxTokenRef } from "../../../packages/sandbox-gateway-sql/src/index";
+import { authenticateSandboxEgress, issueSandboxToken } from "../../../packages/sandbox-gateway/src/index";
+import {
+  createSqlEnvironmentWorkSandboxTokenStore,
+  createSqlGatewaySandboxTokenStore,
+  environmentWorkSandboxTokenRef,
+  isToolRequestSandboxFenceActive,
+  toolRequestSandboxTokenRef,
+} from "../../../packages/sandbox-gateway-sql/src/index";
+import { managedToolRequestSchema, SqlToolRequestStore } from "../../../packages/managed-agents-adapters-sql/src/tool-dispatch-sql";
 import { seedSandboxGatewaySessionRows } from "../../../packages/sandbox-gateway/test/gateway-store-conformance";
 
 const workspaceId = "ws_self_hosted";
@@ -25,6 +32,7 @@ const mcp = `/v1/oma/mcp-proxy/${sessionId}/server`;
 async function database(): Promise<SqlClient> {
   const sql = await createBetterSqlite3SqlClient(":memory:");
   await ensureSessionExecutionCoordinatorSchema(sql);
+  await sql.exec(managedToolRequestSchema);
   await sql.exec(`CREATE TABLE managed_sessions (
       workspace_id text NOT NULL, id text NOT NULL, document text NOT NULL, revision integer NOT NULL,
       agent_id text NOT NULL, agent_version integer NOT NULL, environment_id text NOT NULL, status text NOT NULL,
@@ -254,5 +262,48 @@ describe("Node verifies a Session's sandbox token on either lane through one sto
         (SELECT sandbox_token_hashes FROM managed_session_executions WHERE workspace_id = ? AND id = ?)
       WHERE workspace_id = ? AND id = ?`).bind(workspaceId, claimed.fence.executionId, workspaceId, workId).run();
     expect(await f.status(attempt)).toBe(503);
+  });
+
+  it("issues egress-only sandbox tokens bound to active durable tool-request leases and revokes them on complete/cancel", async () => {
+    const f = await fixture();
+    const store = new SqlToolRequestStore(f.sql, { dialect: "sqlite" });
+    const gatewayTokens = createSqlGatewaySandboxTokenStore(f.sql);
+    const nowIso = new Date(f.clock.now).toISOString();
+    await store.enqueue({
+      id: "treq_egress_1",
+      idempotencyKey: "idem_egress_1",
+      workspaceId,
+      sessionId,
+      toolUseId: "tu_egress_1",
+      toolName: "bash",
+      args: { command: "curl https://api.github.com" },
+      concurrency: "exclusive",
+      createdAt: nowIso,
+    });
+    const polled = await store.poll({ workerId: "worker-egress", now: nowIso, leaseTtlMs: 60_000, workspaceId, sessionId });
+    expect(polled.type).toBe("claimed");
+    if (polled.type !== "claimed") return;
+    const ref = toolRequestSandboxTokenRef(polled.leases[0]!.fence);
+    expect(await isToolRequestSandboxFenceActive(f.sql, ref, f.clock.now)).toBe(true);
+
+    // Durable tool-worker tokens are strictly egress-only (scope "all" is rejected).
+    await expect(issueSandboxToken(gatewayTokens, ref, { scope: "all", now: () => f.clock.now }))
+      .rejects.toThrow(/scope/u);
+
+    const token = await f.capabilities.issueEgress(ref, "default");
+    const basicAuth = `Basic ${Buffer.from(`${sessionId}:${token}`).toString("base64")}`;
+    // Accepted on the egress channel, rejected on MCP/model ("all") channels.
+    const egressDecision = await authenticateSandboxEgress(gatewayTokens, basicAuth, { now: () => f.clock.now });
+    expect(egressDecision.type).toBe("accepted");
+    expect(await f.status(token)).toBe(401);
+
+    // Completing the tool request clears sandbox_token_hashes and immediately revokes egress.
+    await store.complete({
+      fence: polled.leases[0]!.fence,
+      result: { status: "succeeded", isError: false, content: "ok", completedAt: new Date(f.clock.now + 1_000).toISOString() },
+    });
+    expect(await isToolRequestSandboxFenceActive(f.sql, ref, f.clock.now + 1_000)).toBe(false);
+    const afterComplete = await authenticateSandboxEgress(gatewayTokens, basicAuth, { now: () => f.clock.now + 1_000 });
+    expect(afterComplete.type).toBe("rejected");
   });
 });

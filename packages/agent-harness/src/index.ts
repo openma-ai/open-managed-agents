@@ -77,6 +77,19 @@ export { assertRuntimeAgentSnapshot, resolvePinnedSubagent, resolveThreadAgentSn
 
 export { ToolFailureError, buildTools, disposeTools, mainModelToolOptions } from "./tools";
 export {
+  DEFAULT_TOOL_EXECUTION_CAPABILITY,
+  DISPATCHER_WORKSPACE_ROOT_UNKNOWN,
+  createDispatcherForbiddenSandbox,
+  dirPathResourceKey,
+  filePathResourceKey,
+  getDeclaredToolCapability,
+  resolveToolCapability,
+  withToolExecutionCapability,
+  type ResolvedToolExecutionCapability,
+  type ToolExecutionCapability,
+  type ToolWithExecutionCapability,
+} from "./tool-capabilities";
+export {
   CODEMODE_TOOL_NAME,
   codemodeToolExecutionMode,
   createCodemodeTool,

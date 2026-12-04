@@ -530,25 +530,29 @@ async function translatePiEvent(
     };
   }
 
-  if (event.type === "tool_execution_end") {
-    const details = event.result?.details as { openmaPendingConfirmation?: boolean; openmaDispatchedUnknown?: boolean } | undefined;
+  // Emit tool results on `message_end` (`role === "toolResult"`), which Pi fires
+  // strictly in assistant source (admission) order even when `toolExecution: "parallel"`
+  // completes individual tools out of order.
+  if (event.type === "message_end" && event.message.role === "toolResult") {
+    const message = event.message;
+    const details = message.details as { openmaPendingConfirmation?: boolean; openmaDispatchedUnknown?: boolean } | undefined;
     if (!details?.openmaPendingConfirmation) {
-      const content = piContentToWire(event.result?.content ?? []);
-      if (isMcpTool(event.toolName)) {
+      const content = piContentToWire(message.content ?? []);
+      if (isMcpTool(message.toolName)) {
         runtime.broadcast({
           type: "agent.mcp_tool_result",
-          mcp_tool_use_id: event.toolCallId,
+          mcp_tool_use_id: message.toolCallId,
           content,
-          parent_event_id: event.toolCallId,
-          ...((event.isError || details?.openmaDispatchedUnknown) && { is_error: true }),
+          parent_event_id: message.toolCallId,
+          ...((message.isError || details?.openmaDispatchedUnknown) && { is_error: true }),
         } as SessionEvent);
       } else {
         runtime.broadcast({
           type: "agent.tool_result",
-          tool_use_id: event.toolCallId,
+          tool_use_id: message.toolCallId,
           content,
-          parent_event_id: event.toolCallId,
-          is_error: event.isError || details?.openmaDispatchedUnknown,
+          parent_event_id: message.toolCallId,
+          is_error: message.isError || details?.openmaDispatchedUnknown,
         } as SessionEvent);
       }
     }

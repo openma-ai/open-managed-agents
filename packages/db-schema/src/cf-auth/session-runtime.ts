@@ -78,6 +78,9 @@ export const managed_tool_requests = sqliteTable(
     claimed_at_ms: integer("claimed_at_ms"),
     lease_expires_at_ms: integer("lease_expires_at_ms"),
     result_json: text("result_json"),
+    published_at_ms: integer("published_at_ms"),
+    /** JSON array of the active tool-request claim's sandbox token SHA-256s; reset with the claim. */
+    sandbox_token_hashes: text("sandbox_token_hashes"),
     cancelled_at_ms: integer("cancelled_at_ms"),
   },
   (table) => [
@@ -93,5 +96,23 @@ export const managed_tool_requests = sqliteTable(
       table.state,
       table.lease_expires_at_ms,
     ),
+    index("managed_tool_requests_publish_idx").on(
+      table.state,
+      table.published_at_ms,
+      table.workspace_id,
+      table.session_id,
+    ),
+  ],
+);
+
+/** Per-session row-lock anchor for serializing concurrent tool-request claims on MySQL READ COMMITTED. */
+export const managed_tool_request_locks = sqliteTable(
+  "managed_tool_request_locks",
+  {
+    workspace_id: text("workspace_id").notNull(),
+    session_id: text("session_id").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspace_id, table.session_id] }),
   ],
 );

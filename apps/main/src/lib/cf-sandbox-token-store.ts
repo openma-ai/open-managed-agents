@@ -11,7 +11,7 @@
 
 import type { Env } from "@open-managed-agents/shared";
 import type { SandboxTokenStore } from "@open-managed-agents/sandbox-gateway";
-import { createSqlGatewaySandboxTokenStore, createSqlSandboxTokenStore } from "@open-managed-agents/sandbox-gateway-sql";
+import { createSqlGatewaySandboxTokenStore } from "@open-managed-agents/sandbox-gateway-sql";
 import { buildCfTenantDbProvider } from "@open-managed-agents/services";
 import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
 
@@ -27,7 +27,7 @@ export function cfTenantDatabases(env: Env): D1Database[] {
 
 export function cfSandboxTokenStore(env: Env): SandboxTokenStore {
   const tenant = async (workspaceId: string) =>
-    createSqlSandboxTokenStore(new CfD1SqlClient(await buildCfTenantDbProvider(env).resolve(workspaceId)));
+    createSqlGatewaySandboxTokenStore(new CfD1SqlClient(await buildCfTenantDbProvider(env).resolve(workspaceId)));
   return {
     async find(input) {
       const results = await Promise.all(cfTenantDatabases(env).map((db) => createSqlGatewaySandboxTokenStore(new CfD1SqlClient(db)).find(input)));

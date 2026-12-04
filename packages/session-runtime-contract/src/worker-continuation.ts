@@ -197,10 +197,22 @@ export function planWorkerContinuation<T extends WorkerPendingCall>(
     .filter((id): id is string => typeof id === "string"));
   const pendingAfter = pending.filter((call) => !answered.has(call.toolCallId));
   const action = workerContinuationAction(events, pendingAfter);
+  let turnStart = 0;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const candidate = events[index];
+    if (
+      candidate?.type === "session.status_idle" ||
+      candidate?.type === "session.status_terminated"
+    ) {
+      turnStart = index + 1;
+      break;
+    }
+  }
+  const currentTurnEvents = events.slice(turnStart);
   const plan = {
     pending: pendingAfter,
     action,
-    customCallIds: events
+    customCallIds: currentTurnEvents
       .filter((event) => event.type === "agent.custom_tool_use")
       .map((event) => event.id)
       .filter((id): id is string => typeof id === "string"),
@@ -266,4 +278,137 @@ export function pendingCallFromEvent(
     args: event.input ?? {},
     execution: pendingDispatches.has(event.id) ? "worker" : "client",
   };
+}
+
+function eventThreadId(event: WireEvent): string {
+  const camel = event.sessionThreadId;
+  const snake = event.session_thread_id;
+  if (typeof camel === "string" && camel.length > 0) return camel;
+  if (typeof snake === "string" && snake.length > 0) return snake;
+  return "sthr_primary";
+}
+
+function stopReasonType(event: WireEvent): string | undefined {
+  const stop = (event.stop_reason ?? event.stopReason) as { type?: unknown } | undefined;
+  return typeof stop?.type === "string" ? stop.type : undefined;
+}
+
+export interface OpenBatchToolCalls {
+  /** Built-in tool calls currently awaiting a durable worker `user.tool_result`. */
+  workerIds: string[];
+  /** Custom tools or unconfirmed `ask` calls awaiting client input. */
+  clientIds: string[];
+  /** All custom tool call ids emitted in the current open turn (for CMA requires_action parity). */
+  turnCustomIds: string[];
+}
+
+/**
+ * Derive open worker and client tool calls purely from canonical Session events
+ * for `threadId`. Survives control-plane restarts without in-memory pending maps.
+ */
+export function openBatchToolCalls(
+  events: readonly WireEvent[],
+  threadId = "sthr_primary",
+): OpenBatchToolCalls {
+  const lane = events.filter((event) => eventThreadId(event) === threadId);
+  let startIndex = 0;
+  for (let index = lane.length - 1; index >= 0; index -= 1) {
+    const event = lane[index]!;
+    if (event.type === "session.status_idle" || event.type === "session.thread_status_idle") {
+      const stopType = stopReasonType(event);
+      if (stopType !== "requires_action") {
+        startIndex = index + 1;
+        break;
+      }
+    }
+    if (event.type === "session.status_terminated" || event.type === "session.thread_status_terminated") {
+      startIndex = index + 1;
+      break;
+    }
+  }
+  const active = lane.slice(startIndex);
+  const closedByResult = new Set<string>();
+  const confirmedAllow = new Set<string>();
+  const confirmedDeny = new Set<string>();
+  const unknownRetryIds = new Set<string>();
+  const turnCustomIds: string[] = [];
+  const calls: Array<{ id: string; kind: "tool" | "custom" | "mcp"; ask: boolean }> = [];
+  const seenIds = new Set<string>();
+
+  for (const event of active) {
+    if (event.type === "session.warning" && event.source === "tool_outcome_unknown") {
+      const details = event.details as Record<string, unknown> | undefined;
+      const retryId = details?.retry_request_id ?? details?.retryRequestId;
+      if (typeof retryId === "string" && details?.outcome === "dispatched_unknown") {
+        unknownRetryIds.add(retryId);
+      }
+      continue;
+    }
+    if (event.type === "agent.tool_result" || event.type === "user.tool_result") {
+      const id = event.tool_use_id ?? event.toolUseId;
+      if (typeof id === "string") closedByResult.add(id);
+    } else if (event.type === "agent.mcp_tool_result") {
+      const id = event.mcp_tool_use_id ?? event.mcpToolUseId;
+      if (typeof id === "string") closedByResult.add(id);
+    } else if (event.type === "user.custom_tool_result") {
+      const id = event.custom_tool_use_id ?? event.customToolUseId;
+      if (typeof id === "string") closedByResult.add(id);
+    } else if (event.type === "user.tool_confirmation") {
+      const id = event.tool_use_id ?? event.toolUseId;
+      if (typeof id === "string") {
+        if (event.result === "allow") confirmedAllow.add(id);
+        else if (event.result === "deny") confirmedDeny.add(id);
+      }
+    } else if (event.type === "agent.tool_use" && typeof event.id === "string") {
+      if (!seenIds.has(event.id)) {
+        seenIds.add(event.id);
+        const perm = event.evaluated_permission ?? event.evaluatedPermission;
+        calls.push({ id: event.id, kind: "tool", ask: perm === "ask" });
+      }
+    } else if (event.type === "agent.custom_tool_use" && typeof event.id === "string") {
+      if (!seenIds.has(event.id)) {
+        seenIds.add(event.id);
+        turnCustomIds.push(event.id);
+        calls.push({ id: event.id, kind: "custom", ask: true });
+      }
+    } else if (event.type === "agent.mcp_tool_use" && typeof event.id === "string") {
+      if (!seenIds.has(event.id)) {
+        seenIds.add(event.id);
+        const perm = event.evaluated_permission ?? event.evaluatedPermission;
+        calls.push({ id: event.id, kind: "mcp", ask: perm === "ask" });
+      }
+    }
+  }
+
+  const workerIds: string[] = [];
+  const clientIds: string[] = [];
+  for (const call of calls) {
+    if (closedByResult.has(call.id) || confirmedDeny.has(call.id)) continue;
+    const requiresClientApproval = call.ask || unknownRetryIds.has(call.id);
+    if (call.kind === "custom") {
+      clientIds.push(call.id);
+    } else if (call.kind === "tool") {
+      if (requiresClientApproval && !confirmedAllow.has(call.id)) clientIds.push(call.id);
+      else workerIds.push(call.id);
+    } else if (call.kind === "mcp") {
+      if (requiresClientApproval && !confirmedAllow.has(call.id)) clientIds.push(call.id);
+    }
+  }
+  return { workerIds, clientIds, turnCustomIds };
+}
+
+/** Open built-in / approved tool calls waiting on a durable worker result. */
+export function openWorkerToolCallIds(
+  events: readonly WireEvent[],
+  threadId = "sthr_primary",
+): string[] {
+  return openBatchToolCalls(events, threadId).workerIds;
+}
+
+/** Open client-owned tool calls (custom tools or unconfirmed `ask` calls). */
+export function openClientActionIds(
+  events: readonly WireEvent[],
+  threadId = "sthr_primary",
+): string[] {
+  return openBatchToolCalls(events, threadId).clientIds;
 }

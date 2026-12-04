@@ -155,6 +155,7 @@ export function createPiToolAssembly(ctx: HarnessContext): PiToolAssembly {
     ? {
       name: SKILL_TOOL_NAME,
       label: SKILL_TOOL_NAME,
+      executionMode: "sequential",
       description:
         "Load a skill's SKILL.md for the next turn. "
         + skillMounts.map((m) => `${m.name} (${m.skillId})`).join("; "),
@@ -188,6 +189,7 @@ export function createPiToolAssembly(ctx: HarnessContext): PiToolAssembly {
   const toolSearchPiTool: AgentTool = {
     name: TOOL_SEARCH_NAME,
     label: TOOL_SEARCH_NAME,
+    executionMode: "sequential",
     description:
       "Search deferred MCP tools and deferred skills by keyword, server name, +required terms, or select:name1,name2. "
       + (nativeToolLoading

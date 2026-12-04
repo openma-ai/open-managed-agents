@@ -4,6 +4,7 @@ import { Parser } from "tar";
 import type { BlobStore } from "@open-managed-agents/blob-store";
 import { DEFAULT_WORKSPACE_ROOT, PLATFORM_ROOT, workspaceRootOf, type SandboxExecutor } from "@open-managed-agents/sandbox";
 import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
+import { parseToolRequestSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type {
   RuntimeResourceFence,
@@ -398,24 +399,31 @@ export class NodeManagedWorkspaceCheckpoints {
     const now = this.nowMs();
     archiveKey(candidate, { ...fence, environmentId: "", workId: fence.executionId });
     if (!/^sha256:[a-f0-9]{64}$/u.test(candidate.contentHash)) throw new Error("Invalid workspace checkpoint hash");
-    const current = `workspace_id = ? AND id = ? AND session_id = ? AND state = 'running'
+    const toolClaim = parseToolRequestSandboxTokenRef(fence);
+    const fenceTable = toolClaim !== null ? "managed_tool_requests" : "managed_session_executions";
+    const current = toolClaim !== null
+      ? `workspace_id = ? AND id = ? AND session_id = ? AND state = 'claimed'
+      AND attempt_id = ? AND owner_id = ? AND generation = ? AND lease_expires_at_ms > ?`
+      : `workspace_id = ? AND id = ? AND session_id = ? AND state = 'running'
       AND attempt_id = ? AND owner_id = ? AND generation = ? AND lease_expires_at_ms > ?`;
-    const args = [fence.workspaceId, fence.executionId, fence.sessionId, fence.attemptId, fence.ownerId, fence.generation, now];
-    // batch() is an atomic transaction. Touching the execution row first
+    const args = toolClaim !== null
+      ? [toolClaim.workspaceId, toolClaim.requestId, toolClaim.sessionId, toolClaim.attemptId, toolClaim.ownerId, toolClaim.generation, now]
+      : [fence.workspaceId, fence.executionId, fence.sessionId, fence.attemptId, fence.ownerId, fence.generation, now];
+    // batch() is an atomic transaction. Touching the execution/tool row first
     // acquires its write lock, serializing publication with claim/settle.
     const results = await this.deps.sql.batch([
-      this.deps.sql.prepare(`UPDATE managed_session_executions SET revision = revision + 1 WHERE ${current}`).bind(...args),
+      this.deps.sql.prepare(`UPDATE ${fenceTable} SET revision = revision + 1 WHERE ${current}`).bind(...args),
       this.deps.sql.prepare(`INSERT INTO managed_session_workspace_checkpoints
         (workspace_id, session_id, candidate_id, candidate_json, published_at_ms, revision)
         SELECT ?, ?, NULL, NULL, NULL, 0 WHERE EXISTS
-          (SELECT 1 FROM managed_session_executions WHERE ${current})
+          (SELECT 1 FROM ${fenceTable} WHERE ${current})
         ON CONFLICT (workspace_id, session_id) DO NOTHING`)
         .bind(fence.workspaceId, fence.sessionId, ...args),
       this.deps.sql.prepare(`UPDATE managed_session_workspace_checkpoints
         SET candidate_id = ?, candidate_json = ?, published_at_ms = ?, revision = revision + 1
         WHERE workspace_id = ? AND session_id = ?
           AND ((? = 1 AND candidate_id IS NULL) OR candidate_id = ?)
-          AND EXISTS (SELECT 1 FROM managed_session_executions WHERE ${current})`)
+          AND EXISTS (SELECT 1 FROM ${fenceTable} WHERE ${current})`)
         .bind(candidate.id, JSON.stringify(candidate), now,
           fence.workspaceId, fence.sessionId, expectedId === null ? 1 : 0, expectedId, ...args),
     ]);

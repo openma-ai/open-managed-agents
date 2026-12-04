@@ -54,6 +54,8 @@ export interface CloudflareSessionSandboxDeps {
   session(): { tenantId: string; environmentId: string; sessionId: string; agentId: string | null };
   /** The Session's current execution attempt (SessionDO's fence); undefined between turns. */
   fence(): SandboxExecutionFence | undefined;
+  /** Stable sandbox fence held by the durable tool worker while parked tools execute. */
+  toolWorkerFence?(): SandboxExecutionFence | undefined;
   /** The sandbox token for one egress binding of `attempt` (#561). */
   relayToken(attempt: SessionExecutionAttemptRef, sandbox?: object | string): Promise<string>;
   warn(message: string): void;
@@ -94,12 +96,14 @@ export function createCloudflareSessionSandbox(deps: CloudflareSessionSandboxDep
   });
   const sessionLifecycle = withSessionContext(adapter.lifecycle, sandbox, deps.session);
   const environmentCache = cloudflareEnvironmentCache(deps, adapter.lifecycle, sessionLifecycle);
+  const activeExecution = () => deps.toolWorkerFence?.() ?? deps.fence?.();
+  const egressDeps = { ...deps, fence: activeExecution };
   return new PortsSessionSandbox<CloudflareSandboxRuntime>({
     async compose() {
       const { ports } = createSandboxPorts({
         ...adapter,
         lifecycle: sessionLifecycle,
-        native: { ...adapter.native, egress: () => ({ port: executionEgress(deps), tokenBinding: "native" }) },
+        native: { ...adapter.native, egress: () => ({ port: executionEgress(egressDeps), tokenBinding: "native" }) },
       }, { storage: {} as never, egress: { gateway: {
         endpoint: { url: deps.env.PUBLIC_BASE_URL ?? "https://unconfigured.invalid" },
         issueToken: ({ attempt, sandbox }) => {
@@ -139,8 +143,8 @@ export function createCloudflareSessionSandbox(deps: CloudflareSessionSandboxDep
     // the execution attempt changes. The attempt is the Port fence (design
     // §0.0 rule 10); the one SessionDO holds now is the current one.
     egressRenewMs: null,
-    execution: () => deps.fence?.(),
-    isCurrent: async (execution) => sandboxExecutionFenceKey(deps.fence?.()) === sandboxExecutionFenceKey(execution),
+    execution: activeExecution,
+    isCurrent: async (execution) => sandboxExecutionFenceKey(activeExecution()) === sandboxExecutionFenceKey(execution),
     idle: { pauseMs: idleMs, ...deps.idleTimer },
     ...(environmentCache === undefined ? {} : { environmentCache }),
   });

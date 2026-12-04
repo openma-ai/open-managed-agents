@@ -44,13 +44,38 @@ it.each<[string, Step[], "while-blocked" | "after-end"]>([
   const models = createModels(); models.setProvider(faux.provider);
   const harnessId = "early-dup-" + Math.random().toString(36).slice(2);
   registerHarness(harnessId, () => ({ async run(ctx: HarnessContext) {
-    await new PiHarness().run({ ...ctx, pi: { models, model: faux.getModel(), thinkingLevel: "off", speed: "standard" },
-      tools: { ...ctx.tools, bash: { ...ctx.tools.bash!, execute: async () => { bashRuns++; entered = true; await latch; return "slow done"; } } } });
+    await new PiHarness().run({ ...ctx, pi: { models, model: faux.getModel(), thinkingLevel: "off", speed: "standard" } });
   } }));
   const config = loadNodeConfig({ NODE_ENV: "test", AUTH_DISABLED: "1", PLATFORM_ROOT_SECRET: "test-platform-root-secret-padded-to-thirtytwo",
     OPENMA_TEST_SANDBOX_PROVIDER: "local-subprocess", MEMORY_QUEUE: "disabled", DATABASE_PATH: join(dir, "oma.db"), AUTH_DATABASE_PATH: join(dir, "auth.db"),
     SANDBOX_WORKDIR: join(dir, "sandboxes"), MEMORY_BLOB_DIR: join(dir, "memories"), FILES_BLOB_DIR: join(dir, "files"), SESSION_OUTPUTS_DIR: join(dir, "outputs") });
-  const cp = await createNodeControlPlane(await nodeDefaults(config)); await cp.start();
+  const components = await nodeDefaults(config);
+  const wrap = (target: any) => new Proxy(target, {
+    get(obj, key) {
+      if (key === "exec") {
+        return async (command: string, ...args: any[]) => {
+          if (command !== "slow") return obj.exec(command, ...args);
+          bashRuns++; entered = true; await latch; return "slow done";
+        };
+      }
+      const value = Reflect.get(obj, key, obj);
+      return typeof value === "function" ? value.bind(obj) : value;
+    },
+  });
+  const factory = components.sandbox;
+  components.sandbox = async (...args: Parameters<typeof factory>) => wrap(await factory(...args));
+  if (components.sessionSandboxProvider) {
+    const provider = components.sessionSandboxProvider.provider;
+    components.sessionSandboxProvider = {
+      ...components.sessionSandboxProvider,
+      provider: {
+        ...provider,
+        create: async (...args: Parameters<typeof provider.create>) => wrap(await provider.create(...args)),
+        resume: async (...args: Parameters<typeof provider.resume>) => wrap(await provider.resume(...args)),
+      },
+    };
+  }
+  const cp = await createNodeControlPlane(components); await cp.start();
   const db = new Database(join(dir, "oma.db"), { readonly: true });
   const server = serve({ fetch: r => cp.fetch(r), hostname: "127.0.0.1", port: 0 });
   if (!server.listening) await new Promise<void>(r => server.once("listening", r));

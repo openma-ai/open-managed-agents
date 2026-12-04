@@ -1,5 +1,5 @@
 import { env, exports } from "cloudflare:workers";
-import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import mainApp from "../../apps/main/src/index";
 import { beforeAll, expect, it } from "vitest";
 import { earlyCustomModel } from "../../packages/agent-harness/test/early-custom-model";
@@ -22,10 +22,6 @@ it.each([false, true])("Cloudflare earlyAll=%s accepts early custom replies on t
   registerHarness(harnessId, () => ({ async run(ctx: HarnessContext) {
     await new PiHarness().run({ ...ctx,
       pi: { models, model: faux.getModel(), thinkingLevel: "off", speed: "standard" },
-      tools: { ...ctx.tools, bash: { ...ctx.tools.bash!, execute: async () => {
-        effects++; entered = true;
-        await latch; completed = true; return "ordinary completed";
-      } } },
     });
   } }));
   const base = "http://localhost";
@@ -67,6 +63,31 @@ it.each([false, true])("Cloudflare earlyAll=%s accepts early custom replies on t
         input_schema: { type: "object", properties: { ticket: { type: "string" } }, required: ["ticket"] } }] });
     const environment = await request("/v1/environments", { name: "early", config: { type: "cloud", networking: { type: "unrestricted" } } });
     const session = await request("/v1/sessions", { agent: { type: "agent", id: agent.id, version: agent.version }, environment_id: environment.id });
+    const stub = env.SESSION_DO.get(env.SESSION_DO.idFromName(JSON.stringify(["default", session.id])));
+    await runInDurableObject(stub, async (instance: any) => {
+      await instance._sandboxWarm;
+      instance.ensureSandboxCreated();
+      const state = instance.portsSandbox.state;
+      const original = state.options.executor;
+      const wrap = (target: any) => new Proxy(target, {
+        get(obj, key) {
+          if (key === "exec") {
+            return async (command: string, ...args: any[]) => {
+              if (command !== "controlled side effect") return obj.exec(command, ...args);
+              effects++;
+              entered = true;
+              await latch;
+              completed = true;
+              return "ordinary completed";
+            };
+          }
+          const value = Reflect.get(obj, key, obj);
+          return typeof value === "function" ? value.bind(obj) : value;
+        },
+      });
+      state.options.executor = (...args: any[]) => wrap(original(...args));
+      if (state.current) state.current.executor = wrap(state.current.executor);
+    });
     const eventsPath = `/v1/sessions/${session.id}/events`;
     const history = async () => (await request(eventsPath)).data as any[];
     const stream = await openStream(session.id); // MUST precede input.

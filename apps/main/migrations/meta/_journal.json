@@ -239,6 +239,13 @@
       "when": 1795286539740,
       "tag": "0033_lumpy_captain_britain",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1796283665890,
+      "tag": "0034_magical_wiccan",
+      "breakpoints": true
     }
   ]
 }

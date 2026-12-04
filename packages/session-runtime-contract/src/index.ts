@@ -4,9 +4,20 @@ export type * from "./coordination";
 export { sessionExecutionId } from "./coordination";
 export type * from "./dispatch";
 export {
+  canClaimToolRequest,
+  DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
+  DEFAULT_TOOL_EXECUTION_CAPABILITY,
+  EXHAUSTED_TOOL_REQUEST_CONTENT,
+  FencedResourceLockTable,
   InMemoryToolRequestStore,
+  isIdempotentToolRequest,
+  normalizeToolResourcePath,
+  resolveToolExecutionCapability,
   ToolRequestDispatcher,
+  toolRequestsConflict,
   ToolRequestWorker,
+  toolResourcesOverlap,
+  UNKNOWN_LEASE_EXPIRED_CONTENT,
 } from "./tool-dispatch";
 export type * from "./tool-dispatch";
 export type * from "./history";
@@ -23,6 +34,9 @@ export type { SettleOnlyReason } from "./settle-events";
 export {
   acceptedEarlyCustomToolResults,
   historyForRequiresAction,
+  openBatchToolCalls,
+  openClientActionIds,
+  openWorkerToolCallIds,
   pendingCallFromEvent,
   planAcceptedWorkerBatch,
   planEarlyCustomContinuation,
@@ -32,6 +46,7 @@ export {
   workerContinuationStopIds,
   workerContinuationAction,
   workerToolResultTranscript,
+  type OpenBatchToolCalls,
   type PendingWorkerCallEvent,
   type EarlyCustomToolResultEvent,
   type EarlyCustomContinuationPlan,

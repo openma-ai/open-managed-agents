@@ -71,6 +71,9 @@ export const managed_tool_requests = pgTable(
     claimed_at_ms: bigint("claimed_at_ms", { mode: "number" }),
     lease_expires_at_ms: bigint("lease_expires_at_ms", { mode: "number" }),
     result_json: text("result_json"),
+    published_at_ms: bigint("published_at_ms", { mode: "number" }),
+    /** JSON array of the active tool-request claim's sandbox token SHA-256s; reset with the claim. */
+    sandbox_token_hashes: text("sandbox_token_hashes"),
     cancelled_at_ms: bigint("cancelled_at_ms", { mode: "number" }),
   },
   (table) => [
@@ -86,5 +89,23 @@ export const managed_tool_requests = pgTable(
       table.state,
       table.lease_expires_at_ms,
     ),
+    index("managed_tool_requests_publish_idx").on(
+      table.state,
+      table.published_at_ms,
+      table.workspace_id,
+      table.session_id,
+    ),
+  ],
+);
+
+/** Per-session row-lock anchor for serializing concurrent tool-request claims on MySQL READ COMMITTED. */
+export const managed_tool_request_locks = pgTable(
+  "managed_tool_request_locks",
+  {
+    workspace_id: text("workspace_id").notNull(),
+    session_id: text("session_id").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspace_id, table.session_id] }),
   ],
 );

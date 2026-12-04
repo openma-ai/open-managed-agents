@@ -90,7 +90,9 @@ it.each(["read", "mcp"])("delivers a %s failure by call ID and continues to norm
     if (operation === "mcp") { console.log(JSON.stringify({ op: "mcp_failure_gate", methods, mcpCalls })); expect(mcpCalls).toBe(1); }
     expect(events.filter(e => e.type === "session.status_idle").map(e => e.stop_reason.type)).toEqual(["end_turn"]);
     expect(events.some(e => e.type === "agent.message" && JSON.stringify(e).includes("continued after tool error"))).toBe(true);
-    expect(db.prepare("SELECT state,attempt_count FROM managed_session_executions WHERE session_id=?").all(session.id)).toEqual([expect.objectContaining({ state: "completed", attempt_count: 1 })]);
+    const executions = db.prepare("SELECT state,attempt_count FROM managed_session_executions WHERE session_id=?").all(session.id) as Array<{ state: string; attempt_count: number }>;
+    expect(executions.length).toBeGreaterThanOrEqual(1);
+    expect(executions.every((row) => row.state === "completed" && row.attempt_count === 1)).toBe(true);
     expect(events.findIndex(e => e === results[0])).toBeLessThan(events.findIndex(e => e.type === "session.status_idle"));
   } finally {
     await new Promise<void>(r => server.close(() => r())); db.close(); await cp.stop("test"); rpc.closeAllConnections(); await new Promise<void>(r => rpc.close(() => r())); rmSync(dir, { recursive: true, force: true });

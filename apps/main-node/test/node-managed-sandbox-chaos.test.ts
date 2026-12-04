@@ -24,6 +24,7 @@ import { join } from "node:path";
 import { InMemoryBlobStore } from "@open-managed-agents/blob-store";
 import { createBetterSqlite3SqlClient } from "@open-managed-agents/sql-client";
 import { ensureSessionExecutionCoordinatorSchema, SqlSessionExecutionCoordinator } from "@open-managed-agents/session-runtime-sql";
+import { InMemoryToolRequestStore, ToolRequestWorker } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import type { SandboxExecutor } from "@open-managed-agents/sandbox";
 import { NodeManagedWorkspaceCheckpoints } from "../../../packages/control-plane-node/src/lib/node-managed-workspace-checkpoints.js";
 import { DefaultNodeManagedSessionRunner } from "../../../packages/control-plane-node/src/lib/node-managed-session-runner.js";
@@ -492,6 +493,22 @@ it("Pi continues after provider heartbeat loss and exhausted replacement without
   const models = createModels(); models.setProvider(faux.provider);
   const effects = await mkdtemp(join(tmpdir(), "oma-lease-effect-")); roots.push(effects);
   const frames: any[] = [];
+  const toolStore = new InMemoryToolRequestStore();
+  const base = { workspaceId: scope.workspaceId, sessionId: scope.sessionId,
+    session: { id: scope.sessionId, resources: [], agent: { skills: [] } } as never,
+    environment: { id: scope.environmentId, config: {} } as never, initialEvents: [], executionFence: fence };
+  const buildLeaseTools = (guarded: SandboxExecutor) => ({
+    read: { description: "pending provider read", inputSchema: z.object({}), execute: async () => {
+      reading = true;
+      await expect.poll(() => renewFailed, { timeout: 3000 }).toBe(true);
+      return guarded.readFile("/workspace/probe");
+    } },
+    mcp__peer__effect: { description: "independent durable side effect", inputSchema: z.object({}), execute: async () => {
+      await writeFile(join(effects, "completed"), "once"); return "done";
+    } },
+  });
+  let worker!: ToolRequestWorker;
+  const workerAbort = new AbortController();
   const runner = new DefaultNodeManagedSessionRunner({
     workspaceCheckpoints: checkpoints, sandboxLease: { ttlMs: 60_000, intervalMs: 5 },
     probeSandbox: async () => sandbox.dead ? "lost" : "alive",
@@ -499,19 +516,19 @@ it("Pi continues after provider heartbeat loss and exhausted replacement without
       if (++acquisitions > 1) throw new Error("provider replacement refused after lease loss");
       return sandbox as unknown as SandboxExecutor;
     },
+    toolDispatch: {
+      store: toolStore,
+      parkAfterEnqueue: false,
+      onEnqueued: () => {
+        queueMicrotask(() => {
+          void worker.pollAndStart(workerAbort.signal, { workspaceId: scope.workspaceId, sessionId: scope.sessionId });
+        });
+      },
+    },
     outcomes: { evaluate: async () => { throw new Error("unexpected evaluation"); } },
     confirmedTools: { execute: async () => { throw new Error("unexpected confirmation"); } },
     buildModel: async () => ({} as never),
-    buildTools: async ({ sandbox: guarded }) => ({
-      read: { description: "pending provider read", inputSchema: z.object({}), execute: async () => {
-        reading = true;
-        await expect.poll(() => renewFailed, { timeout: 3000 }).toBe(true);
-        return guarded.readFile("/workspace/probe");
-      } },
-      mcp__peer__effect: { description: "independent durable side effect", inputSchema: z.object({}), execute: async () => {
-        await writeFile(join(effects, "completed"), "once"); return "done";
-      } },
-    }),
+    buildTools: async ({ sandbox: guarded }) => buildLeaseTools(guarded),
     buildHarness: () => new PiHarness(),
     buildHarnessContext: async input => ({ ...input,
       agent: { id: "lease-agent", model: faux.getModel().id }, session_id: scope.sessionId,
@@ -520,9 +537,25 @@ it("Pi continues after provider heartbeat loss and exhausted replacement without
     } as unknown as HarnessContext),
     clock: { now: () => new Date() }, ids: { nextEventId: () => crypto.randomUUID() },
   });
-  const base = { workspaceId: scope.workspaceId, sessionId: scope.sessionId,
-    session: { id: scope.sessionId, resources: [], agent: { skills: [] } } as never,
-    environment: { id: scope.environmentId, config: {} } as never, initialEvents: [], executionFence: fence };
+  worker = new ToolRequestWorker({
+    store: toolStore,
+    workerId: "chaos-tool-worker",
+    leaseTtlMs: 30_000,
+    execute: async (request, signal) => {
+      const value = await runner.executeToolWithSandbox({
+        workspaceId: scope.workspaceId,
+        session: base.session,
+        environment: base.environment,
+        executionFence: fence,
+        abortSignal: signal,
+        run: async (guarded) => {
+          const tools = buildLeaseTools(guarded) as Record<string, { execute: (args: unknown) => Promise<unknown> }>;
+          return tools[request.toolName]!.execute(request.args);
+        },
+      });
+      return { status: "succeeded", isError: false, content: value };
+    },
+  });
   await runner.start(base);
   const message = { id: "lease-input", type: "user.message", content: [{ type: "text", text: "go" }] };
   try {
@@ -535,5 +568,5 @@ it("Pi continues after provider heartbeat loss and exhausted replacement without
     expect(frames.filter(event => event.type === "agent.tool_result" && event.tool_use_id === "lost-call")).toHaveLength(1);
     expect(frames.filter(event => event.type === "session.error")).toEqual([]);
     expect(frames.filter(event => event.type === "session.status_idle").map(event => event.stopReason?.type ?? event.stop_reason?.type)).toEqual(["end_turn"]);
-  } finally { await runner.stop(base); }
+  } finally { workerAbort.abort(); await runner.stop(base); }
 }, 15_000);
