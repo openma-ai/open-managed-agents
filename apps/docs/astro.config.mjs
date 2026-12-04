@@ -145,6 +145,7 @@ export default defineConfig({
             },
             { label: 'CLI & SDK', slug: 'build/cli-sdk' },
             { label: 'Skills & Tools', slug: 'build/skills-and-tools' },
+            { label: 'Browser Automation', slug: 'build/browser-automation' },
             { label: 'Vault & MCP', slug: 'build/vault-and-mcp' },
             { label: 'Custom Integrations', slug: 'build/integrations' },
             { label: 'Evals', slug: 'build/evals' },

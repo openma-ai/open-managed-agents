@@ -239,6 +239,20 @@
       "when": 1795286539740,
       "tag": "0033_lumpy_captain_britain",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1796283665890,
+      "tag": "0034_magical_wiccan",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1796307204131,
+      "tag": "0035_flawless_doctor_doom",
+      "breakpoints": true
     }
   ]
 }

@@ -5,9 +5,11 @@
     "span.model_request_start",
     "agent.tool_use",
     "span.model_request_end",
+    "user.tool_result",
     "span.model_request_start",
     "agent.tool_use",
     "span.model_request_end",
+    "user.tool_result",
     "span.model_request_start",
     "agent.message",
     "span.model_request_end",
@@ -238,6 +240,34 @@
         "id": "<id>",
         "processed_at": "<time>",
         "type": "user.message"
+      }
+    ],
+    "user.tool_result": [
+      {
+        "content": [
+          {
+            "text": "seeded by the parity scenario",
+            "type": "text"
+          }
+        ],
+        "id": "<id>",
+        "is_error": false,
+        "processed_at": "<time>",
+        "tool_use_id": "parity_read_1",
+        "type": "user.tool_result"
+      },
+      {
+        "content": [
+          {
+            "text": "<host-workdir>/sandboxes/<session>/.mnt/memory/<memory_store_name>/learned.md",
+            "type": "text"
+          }
+        ],
+        "id": "<id>",
+        "is_error": false,
+        "processed_at": "<time>",
+        "tool_use_id": "parity_write_1",
+        "type": "user.tool_result"
       }
     ]
   },

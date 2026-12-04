@@ -92,6 +92,7 @@ import { SqlMemoryStoreSource } from "./memory-store-sql-source";
 import { SqlSessionPersistence } from "./sessions-sql-persistence";
 import { SqlSessionResourceStore } from "@open-managed-agents/session-resource-store-sql";
 import { SqlSessionRuntimeProjectionPersistence } from "./session-runtime-projection-sql-persistence";
+import { SqlSessionProjectionStore, createSqlSessionProjectionEventSync } from "./session-projection-sql";
 import { SqlSessionSource } from "./session-sql-source";
 import { SqlSessionThreadContextSource } from "./session-thread-context-sql-source";
 import { SqlSessionThreadStore } from "@open-managed-agents/session-thread-store-sql";
@@ -214,6 +215,8 @@ export class SqlManagedSessionsComposition {
   private readonly memoryStores: SqlMemoryStoreSource;
   readonly runtimeHistory: SessionRuntimeHistorySourcePort;
   readonly runtimeProjection: SqlSessionRuntimeProjectionPersistence;
+  /** Rebuildable O(1) ADR 0018 thread projection & open-calls index. */
+  readonly threadProjection: SqlSessionProjectionStore;
   private readonly executionContext: SessionExecutionContextSourcePort;
   private readonly workspaceApps: WorkspaceAppRegistry<SqlManagedSessionsWorkspaceApp>;
 
@@ -243,10 +246,17 @@ export class SqlManagedSessionsComposition {
       executionOutbox,
       canonicalBootstrap,
     });
+    const dialect = dependencies.workInputs?.dialect ?? "sqlite";
+    this.threadProjection = new SqlSessionProjectionStore(client, { dialect });
+    const foldCommittedEvents = createSqlSessionProjectionEventSync(client, {
+      dialect,
+      store: this.threadProjection,
+    });
     this.sessionSource = new SqlSessionSource(client);
     this.sessionEvents = new SqlSessionEventPersistence(client, {
-      dialect: dependencies.workInputs?.dialect ?? "sqlite",
+      dialect,
       executionOutbox,
+      onEventsAppended: foldCommittedEvents,
     });
     this.sessionResources = new SqlSessionResourceStore(client, sealer);
     this.sessionThreads = new SqlSessionThreadStore(client);
@@ -254,7 +264,10 @@ export class SqlManagedSessionsComposition {
     this.memoryStores = new SqlMemoryStoreSource(client);
     const runtimeReaders = createSqlSessionRuntimeReaders(client);
     this.runtimeHistory = runtimeReaders.history;
-    this.runtimeProjection = new SqlSessionRuntimeProjectionPersistence(client, { dialect: dependencies.workInputs?.dialect ?? "sqlite" });
+    this.runtimeProjection = new SqlSessionRuntimeProjectionPersistence(client, {
+      dialect,
+      onEventsAppended: foldCommittedEvents,
+    });
     this.executionContext = new ComposedSessionExecutionContextSource(
       runtimeReaders.executionContext,
       this.sessions,

@@ -2390,6 +2390,15 @@ function usage() {
     console.log(`    ${c.usage.padEnd(42)} ${c.desc}`);
   }
   console.log(`
+  Local Agent & Pull Worker (personal PC, zero BoxLite / zero Docker):
+    oma local run "<prompt>" [--cwd .] [--state .oma/local-session.jsonl]
+                                                 Run a resumable local agent turn
+    oma local chat [--cwd .] [--state …]         Interactive local agent REPL
+    oma local exec <tool> '<json>' [--cwd .]     Execute bash/read/write/edit/glob/grep locally
+    oma local inspect <state.jsonl>              Fold & inspect a local OMA JSONL Event Log
+    oma worker run --poll-url <url> --complete-url <url> [--once] [--cwd .]
+                                                 Zero-BoxLite pull tool worker in local cwd
+
   Bridge (local runtime):
     oma bridge setup [--force] [--no-service]    Pair this machine with OMA + start daemon
     oma bridge setup --token <omrp_…>            Headless pairing (token from \`oma runtime pair\`)
@@ -2454,6 +2463,20 @@ async function main() {
   // not-found at first cred lookup. currentProfile() throws on invalid.
   try { currentProfile(); }
   catch (e) { console.error(`Error: ${(e as Error).message}`); process.exit(2); }
+
+  // Standalone local agent & zero-BoxLite pull tool worker (no cloud API key required).
+  if (args[0] === "local") {
+    const { runLocalCommand } = await import("./local.js");
+    const code = await runLocalCommand(args.slice(1));
+    if (code !== 0) process.exit(code);
+    return;
+  }
+  if (args[0] === "worker") {
+    const { runWorkerCommand } = await import("./local.js");
+    const code = await runWorkerCommand(args.slice(1));
+    if (code !== 0) process.exit(code);
+    return;
+  }
 
   // Bridge subcommands (oma bridge {setup,daemon,status,uninstall}) are
   // self-contained — they don't need the api-key config and have their own

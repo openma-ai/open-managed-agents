@@ -70,6 +70,8 @@ export function buildOpenAISubagentTools(control: ManagedNodeSubagentControl): T
       execute: async input => state(await control.resume({ threadId: input.id, message: input.message })),
     }),
   };
-  for (const definition of Object.values(tools)) definition.metadata = { ...definition.metadata, openmaBuiltin: true };
+  for (const definition of Object.values(tools)) {
+    definition.metadata = { ...definition.metadata, openmaBuiltin: true, openmaHostOrchestration: true };
+  }
   return tools;
 }

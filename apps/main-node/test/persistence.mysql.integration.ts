@@ -307,13 +307,19 @@ describe("real MySQL + MinIO, independent process and sandbox storage chaos", ()
       const outputs = await fetch(`${b.url}/v1/sessions/${session.id}/outputs/result.txt`, { headers: beta });
       expect(outputs.status, await outputs.clone().text()).toBe(200);
       expect(await outputs.text()).toBe("OUTPUT_FROM_A");
+      const idleBeforeSecondTurn = Number((await sql.prepare("SELECT COUNT(*) AS count FROM managed_session_events WHERE workspace_id = ? AND session_id = ? AND type = 'session.status_idle'")
+        .bind("default", session.id).first<{ count: number | string }>())?.count ?? 0);
       await otherClient.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "READ_MARKER" }] }] });
       await wait(async () => {
-        const rows = await sql.prepare("SELECT events_json FROM managed_session_executions WHERE workspace_id = ? AND session_id = ? ORDER BY admitted_at_ms DESC LIMIT 1")
-          .bind("default", session.id).first<{ events_json: string }>();
-        const latest = await sql.prepare("SELECT state FROM managed_session_executions WHERE workspace_id = ? AND session_id = ? ORDER BY admitted_at_ms DESC LIMIT 1")
-          .bind("default", session.id).first<{ state: string }>();
-        return !!rows && latest?.state === "completed";
+        // Durable tool dispatch settles the model-dispatch turn before the tool
+        // worker publishes `user.tool_result` and the continuation turn reaches
+        // `session.status_idle` + uploads the second checkpoint/output snapshot.
+        const idleCount = Number((await sql.prepare("SELECT COUNT(*) AS count FROM managed_session_events WHERE workspace_id = ? AND session_id = ? AND type = 'session.status_idle'")
+          .bind("default", session.id).first<{ count: number | string }>())?.count ?? 0);
+        if (idleCount <= idleBeforeSecondTurn) return false;
+        const active = Number((await sql.prepare("SELECT COUNT(*) AS count FROM managed_session_executions WHERE workspace_id = ? AND session_id = ? AND state IN ('queued', 'running')")
+          .bind("default", session.id).first<{ count: number | string }>())?.count ?? 0);
+        return active === 0;
       }, "second turn");
       const history = await fetch(`${b.url}/v1/sessions/${session.id}/events`, { headers: beta }).then((res) => res.text());
       expect(history).toContain(marker);

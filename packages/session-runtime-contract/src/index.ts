@@ -4,9 +4,22 @@ export type * from "./coordination";
 export { sessionExecutionId } from "./coordination";
 export type * from "./dispatch";
 export {
+  canClaimToolRequest,
+  DEFAULT_MAX_TOOL_CONCURRENCY,
+  DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
+  DEFAULT_TOOL_EXECUTION_CAPABILITY,
+  EXHAUSTED_TOOL_REQUEST_CONTENT,
+  FencedResourceLockTable,
   InMemoryToolRequestStore,
+  isIdempotentToolRequest,
+  normalizeToolResourcePath,
+  resolveToolExecutionCapability,
+  ToolConcurrencyScheduler,
   ToolRequestDispatcher,
+  toolRequestsConflict,
   ToolRequestWorker,
+  toolResourcesOverlap,
+  UNKNOWN_LEASE_EXPIRED_CONTENT,
 } from "./tool-dispatch";
 export type * from "./tool-dispatch";
 export type * from "./history";
@@ -23,6 +36,9 @@ export type { SettleOnlyReason } from "./settle-events";
 export {
   acceptedEarlyCustomToolResults,
   historyForRequiresAction,
+  openBatchToolCalls,
+  openClientActionIds,
+  openWorkerToolCallIds,
   pendingCallFromEvent,
   planAcceptedWorkerBatch,
   planEarlyCustomContinuation,
@@ -32,6 +48,7 @@ export {
   workerContinuationStopIds,
   workerContinuationAction,
   workerToolResultTranscript,
+  type OpenBatchToolCalls,
   type PendingWorkerCallEvent,
   type EarlyCustomToolResultEvent,
   type EarlyCustomContinuationPlan,
@@ -49,3 +66,47 @@ export type {
   SessionTurnCancelReason,
 } from "./cancellation";
 export { abortableDelay, abortedError, cancellationError, isAbortError, linkAbort, untilAborted } from "./turn-abort";
+export {
+  PRIMARY_SESSION_THREAD_ID,
+  activeOutcomeFromProjection,
+  cloneSessionProjectionState,
+  decideSessionStep,
+  emptySessionProjectionState,
+  emptySessionThreadProjection,
+  foldSessionEvent,
+  foldSessionEvents,
+  openBatchToolCallsFromProjection,
+  projectionEventThreadId,
+  rebuildSessionProjection,
+  shouldAppendWorkerAgentResultFromProjection,
+} from "./projection";
+export type {
+  ClaimReadyThreadResult,
+  ClaimedSessionThread,
+  EventProjectionStorePort,
+  ModelStreamPort,
+  RenewThreadClaimResult,
+  SessionOpenCall,
+  SessionOpenCallKind,
+  SessionOpenCallLane,
+  SessionOpenCallState,
+  SessionProjectionDelta,
+  SessionProjectionEvent,
+  SessionProjectionState,
+  SessionStepDecision,
+  SessionThreadClaimFence,
+  SessionThreadPhase,
+  SessionThreadProjection,
+  SessionThreadReadyKind,
+  SessionUsageTotals,
+  SettleThreadClaimResult,
+  StreamFanoutPort,
+  WakeSchedulerPort,
+} from "./projection";
+export { SessionSlotRunner } from "./slot-runner";
+export type {
+  SlotClaim,
+  SlotLeaseFence,
+  SlotRunnerMetrics,
+  SlotRunnerOptions,
+} from "./slot-runner";

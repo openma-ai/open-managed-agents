@@ -30,6 +30,16 @@ import {
   type WebFetchNetworking,
 } from "./web-fetch-http";
 import { CODEMODE_TOOL_NAME, createCodemodeTool, type CodemodeRuntime } from "./codemode";
+import {
+  DEFAULT_TOOL_EXECUTION_CAPABILITY,
+  DISPATCHER_WORKSPACE_ROOT_UNKNOWN,
+  bashToolExecutionCapability,
+  dirPathResourceKey,
+  filePathResourceKey,
+  getDeclaredToolCapability,
+  mcpToolExecutionCapability,
+  withToolExecutionCapability,
+} from "./tool-capabilities";
 
 // Source of truth for which tool names are part of the agent_toolset_20260401
 // built-in suite. Used by buildTools() below to decide which tool entries to
@@ -704,9 +714,30 @@ export async function buildTools(
      * call and needs the executable tool.
      */
     enforcePermissions?: boolean;
+    /** Explicit working directory for normalizing relative file/dir resource keys.
+     * Pass `null` when the sandbox is deferred/cold and its WORKDIR is not yet known;
+     * omit to resolve from `sandbox.resolveWorkspaceRoot()` (defaulting to `/workspace`). */
+    workspaceRoot?: string | null;
   },
 ): Promise<Record<string, any>> {
   const enabled = getEnabledTools(agentConfig.tools);
+  const workspaceRootPending =
+    (sandbox as { [DISPATCHER_WORKSPACE_ROOT_UNKNOWN]?: boolean })[
+      DISPATCHER_WORKSPACE_ROOT_UNKNOWN
+    ] === true;
+  const resourceWorkspaceRoot: string | null = options?.workspaceRoot !== undefined
+    ? options.workspaceRoot
+    : workspaceRootPending
+      ? null
+      : sandbox.resolveWorkspaceRoot !== undefined
+        ? await workspaceRootOf(sandbox)
+        : "/workspace";
+  const readResourceKey = (args: unknown) =>
+    filePathResourceKey(args, resourceWorkspaceRoot, { readFallbackDir: true });
+  const writeResourceKey = (args: unknown) =>
+    filePathResourceKey(args, resourceWorkspaceRoot);
+  const dirResourceKey = (args: unknown) =>
+    dirPathResourceKey(args, resourceWorkspaceRoot);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const tools: Record<string, any> = {};
 
@@ -717,11 +748,18 @@ export async function buildTools(
   // an LLM-readable install-instructions message.
   if (env?.browser && enabled.has("browser")) {
     const { buildBrowserTools } = await import("@open-managed-agents/browser-harness");
-    Object.assign(tools, buildBrowserTools(env.browser, env.browserBillingHook ?? null));
+    for (const [browserToolName, browserTool] of Object.entries(
+      buildBrowserTools(env.browser, env.browserBillingHook ?? null),
+    )) {
+      tools[browserToolName] = withToolExecutionCapability(browserTool as object, {
+        concurrency: "exclusive",
+        sideEffects: true,
+      });
+    }
   }
 
   if (enabled.has("bash")) {
-    tools.bash = tool({
+    tools.bash = withToolExecutionCapability(tool({
       description:
         "Execute a bash command in the sandbox. Returns exit code + stdout/stderr. " +
         "Bounded by `timeout` (default 120s, max 600s) — on timeout the process is " +
@@ -746,11 +784,11 @@ export async function buildTools(
         // open and can outlive the turn when transport/status polling stalls.
         return truncateResult(await sandbox.exec(command, timeoutMs));
       }),
-    });
+    }), { concurrency: "exclusive", sideEffects: true, resolveCall: bashToolExecutionCapability });
   }
 
   if (enabled.has("read")) {
-    tools.read = tool({
+    tools.read = withToolExecutionCapability(tool({
       description:
         "Read a file from the sandbox filesystem. Supports text files (with optional " +
         "offset/limit for chunked reads), image files (PNG, JPG, JPEG, GIF, WEBP), and " +
@@ -825,11 +863,11 @@ export async function buildTools(
         }
         return { type: "text", value: typeof output === "string" ? output : JSON.stringify(output) };
       },
-    });
+    }), { concurrency: "parallel_safe", sideEffects: false, resourceKey: readResourceKey });
   }
 
   if (enabled.has("write")) {
-    tools.write = tool({
+    tools.write = withToolExecutionCapability(tool({
       description:
         "Write content to a file in the sandbox. Creates parent directories automatically. " +
         "Overwrites the file if it already exists.",
@@ -838,11 +876,11 @@ export async function buildTools(
         content: z.string().describe("The complete file content to write"),
       }),
       execute: safe(async ({ file_path, content }) => sandbox.writeFile(file_path, content)),
-    });
+    }), { concurrency: "resource_serial", sideEffects: true, resourceKey: writeResourceKey });
   }
 
   if (enabled.has("edit")) {
-    tools.edit = tool({
+    tools.edit = withToolExecutionCapability(tool({
       description:
         "Performs exact string replacements in files. " +
         "old_string must be unique in the file unless replace_all is true. " +
@@ -871,11 +909,11 @@ export async function buildTools(
           : content.replace(old_string, new_string);
         return sandbox.writeFile(file_path, updated);
       }),
-    });
+    }), { concurrency: "resource_serial", sideEffects: true, resourceKey: writeResourceKey });
   }
 
   if (enabled.has("glob")) {
-    tools.glob = tool({
+    tools.glob = withToolExecutionCapability(tool({
       description:
         "Fast file pattern matching tool. Supports glob patterns like \"**/*.js\" or \"src/**/*.ts\". " +
         "Returns matching file paths sorted by modification time (most recent first).",
@@ -902,11 +940,11 @@ export async function buildTools(
         const files = out.split("\n").filter(Boolean);
         return truncateResult(`Found ${files.length} file${files.length === 1 ? "" : "s"}\n${files.join("\n")}`);
       }),
-    });
+    }), { concurrency: "parallel_safe", sideEffects: false, resourceKey: dirResourceKey });
   }
 
   if (enabled.has("grep")) {
-    tools.grep = tool({
+    tools.grep = withToolExecutionCapability(tool({
       description:
         "A powerful search tool built on ripgrep (falls back to grep if rg unavailable). " +
         "Supports full regex syntax, file type / glob filters, three output modes, multiline matching, and context lines. " +
@@ -1013,12 +1051,12 @@ export async function buildTools(
         // Real error
         throw new ToolFailureError(truncateResult(`Error: grep exited with code ${code}\n${out}`));
       }),
-    });
+    }), { concurrency: "parallel_safe", sideEffects: false, resourceKey: dirResourceKey });
   }
 
 
   if (enabled.has("web_fetch")) {
-    tools.web_fetch = tool({
+    tools.web_fetch = withToolExecutionCapability(tool({
       description:
         "Fetch a URL and return clean markdown — strips boilerplate (nav/ads/scripts), " +
         "preserves headings and links. Use this as the default way to read web pages; " +
@@ -1190,7 +1228,7 @@ export async function buildTools(
         // ── Step 3: No aux configured (or content too small) — return raw ──
         return truncate(markdown);
       }),
-    });
+    }), { concurrency: "parallel_safe", sideEffects: false });
   }
 
   // --- Schedule (self-wakeup) ---
@@ -1199,7 +1237,7 @@ export async function buildTools(
   // framework's durable scheduler on SessionDO. Reminder flows, follow-ups,
   // periodic monitors. Cron schedules recur until cancel_schedule.
   if (env?.scheduleWakeup && enabled.has("schedule")) {
-    tools.schedule = tool({
+    tools.schedule = withToolExecutionCapability(tool({
       description:
         "Schedule THIS session to wake up later. Provide exactly one of delay_seconds, at (ISO-8601 timestamp), or cron (5-field cron). " +
         "When the timer fires, `prompt` is injected as a user message and the agent loop resumes from there. " +
@@ -1238,11 +1276,11 @@ export async function buildTools(
           "Provide exactly one of delay_seconds | at | cron",
         ),
       execute: safe(async (args) => env.scheduleWakeup!(args)),
-    });
+    }), { concurrency: "exclusive", sideEffects: true });
   }
 
   if (env?.cancelWakeup && enabled.has("cancel_schedule")) {
-    tools.cancel_schedule = tool({
+    tools.cancel_schedule = withToolExecutionCapability(tool({
       description:
         "Cancel a previously scheduled wakeup by id. Returns { cancelled: true } if a wakeup row was removed, " +
         "or false if the id is unknown / already fired / not a wakeup schedule.",
@@ -1250,16 +1288,16 @@ export async function buildTools(
         id: z.string().min(1).describe("Schedule id returned by the schedule tool"),
       }),
       execute: safe(async ({ id }) => env.cancelWakeup!(id)),
-    });
+    }), { concurrency: "exclusive", sideEffects: true });
   }
 
   if (env?.listWakeups && enabled.has("list_schedules")) {
-    tools.list_schedules = tool({
+    tools.list_schedules = withToolExecutionCapability(tool({
       description:
         "List all pending wakeup schedules for THIS session: id, fire_at, cron (if recurring), prompt, kind.",
       inputSchema: z.object({}),
       execute: safe(async () => ({ schedules: env.listWakeups!() })),
-    });
+    }), { concurrency: "parallel_safe", sideEffects: false });
   }
 
   // --- Web search ---
@@ -1269,10 +1307,13 @@ export async function buildTools(
   const toolTypes = new Set((agentConfig.tools || []).map(t => t.type));
 
   if (toolTypes.has("web_search_20250305")) {
-    tools.web_search = anthropic.tools.webSearch_20250305();
+    tools.web_search = withToolExecutionCapability(
+      anthropic.tools.webSearch_20250305(),
+      { concurrency: "parallel_safe", sideEffects: false },
+    );
   } else if (toolTypes.has("web_search_ddg") || enabled.has("web_search")) {
     // DuckDuckGo — default web search, free, no API key
-    tools.web_search = tool({
+    tools.web_search = withToolExecutionCapability(tool({
       description:
         "Search the web using DuckDuckGo. Returns titles, URLs, and descriptions.",
       inputSchema: z.object({
@@ -1325,12 +1366,12 @@ export async function buildTools(
 
         return JSON.stringify(results);
       }),
-    });
+    }), { concurrency: "parallel_safe", sideEffects: false });
   }
 
   if (toolTypes.has("web_search_tavily")) {
     const tavilyKey = env?.TAVILY_API_KEY;
-    tools.web_search = tool({
+    tools.web_search = withToolExecutionCapability(tool({
       description:
         "Search the web for information. Returns relevant search results.",
       inputSchema: z.object({
@@ -1364,7 +1405,7 @@ export async function buildTools(
           })) || data
         );
       }),
-    });
+    }), { concurrency: "parallel_safe", sideEffects: false });
   }
 
   // Custom tools — convert JSON Schema to Zod for proper parameter definitions
@@ -1374,11 +1415,11 @@ export async function buildTools(
       const params = ct.input_schema && typeof ct.input_schema === "object" && Object.keys(ct.input_schema).length > 0
         ? jsonSchemaToZod(ct.input_schema)
         : z.object({});
-      tools[ct.name] = tool({
+      tools[ct.name] = withToolExecutionCapability(tool({
         description: ct.description,
         inputSchema: params,
         // No execute — custom tools are handled by the client
-      });
+      }), { concurrency: "exclusive", sideEffects: true });
     }
   }
 
@@ -1458,7 +1499,7 @@ export async function buildTools(
           for (const definition of remoteTools) {
             const toolName = definition.name;
             if (!isMcpToolEnabled(agentConfig, server.name, toolName)) continue;
-            tools[`mcp__${server.name}__${toolName}`] = dynamicTool({
+            tools[`mcp__${server.name}__${toolName}`] = withToolExecutionCapability(dynamicTool({
               title: definition.title,
               description: definition.description,
               inputSchema: jsonSchema(definition.inputSchema),
@@ -1489,7 +1530,7 @@ export async function buildTools(
                 return result;
               },
               toModelOutput: mcpToModelOutput,
-            });
+            }), mcpToolExecutionCapability(definition));
           }
           const clients = mcpClientsByToolSet.get(tools) ?? [];
           clients.push(mcpClient);
@@ -1521,7 +1562,7 @@ export async function buildTools(
     for (const ca of subagents.predefined_agents) {
       const toolName = `call_agent_${ca.id.replace(/[^a-zA-Z0-9_]/g, '_')}`;
 
-      tools[toolName] = tool({
+      tools[toolName] = withToolExecutionCapability(Object.assign(tool({
         description: `Delegate a task to sub-agent ${ca.id}. The sub-agent will process the message independently and return its response.`,
         inputSchema: z.object({
           message: z.string().describe("The task to delegate"),
@@ -1536,14 +1577,14 @@ export async function buildTools(
             return `Sub-agent error: ${e instanceof Error ? e.message : String(e)}`;
           }
         }),
-      });
+      }), { metadata: { openmaHostOrchestration: true } }), { concurrency: "exclusive", sideEffects: true });
     }
   }
 
   // Inline children inherit the pinned parent configuration and share its
   // sandbox, but have their own conversation and cannot delegate again.
   if (subagents?.type === "enabled" && subagents.inline_agents.type === "enabled" && env?.delegateToAgent) {
-    tools.general_subagent = tool({
+    tools.general_subagent = withToolExecutionCapability(Object.assign(tool({
       description:
         "Delegate a focused, well-scoped sub-task to a fresh general sub-agent. " +
         "The sub-agent runs in an isolated thread with its own conversation history " +
@@ -1569,14 +1610,14 @@ export async function buildTools(
           return `general sub-agent error: ${e instanceof Error ? e.message : String(e)}`;
         }
       }),
-    });
+    }), { metadata: { openmaHostOrchestration: true } }), { concurrency: "exclusive", sideEffects: true });
   }
 
   // Host-only installation retry. It remains available when the ACP agent
   // disables ordinary bash, and validates the pinned command rather than
   // accepting a general-purpose shell capability.
   if (agentConfig.harness === "acp-sandbox" && options?.enforcePermissions === false) {
-    tools.acp_install = tool({
+    tools.acp_install = withToolExecutionCapability(tool({
       description: "Retry the exact pinned ACP installation after explicit confirmation.",
       inputSchema: z.object({ registry: z.string(), command: z.string(), timeout: z.number() }),
       execute: async ({ registry, command, timeout }) => {
@@ -1588,7 +1629,7 @@ export async function buildTools(
         } }, prepareAcpSandboxAgent({ sessionId: env?.sessionId ?? "install-retry", agent: { registry } }));
         return output;
       },
-    });
+    }), { concurrency: "exclusive", sideEffects: true });
   }
 
   if (enabled.has(CODEMODE_TOOL_NAME)) {
@@ -1604,7 +1645,10 @@ export async function buildTools(
         return policy !== "always_ask" && policy !== "auto";
       }),
     );
-    tools[CODEMODE_TOOL_NAME] = createCodemodeTool(codemodeHostTools, env.codeMode);
+    tools[CODEMODE_TOOL_NAME] = withToolExecutionCapability(
+      createCodemodeTool(codemodeHostTools, env.codeMode),
+      { concurrency: "exclusive", sideEffects: true },
+    );
   }
 
   // `auto` is a real server-side policy in the default harness. Evaluate once
@@ -1654,13 +1698,13 @@ export async function buildTools(
   if (options?.enforcePermissions === false) return tools;
   for (const [name, t] of Object.entries(tools)) {
     if (getToolPermission(agentConfig, name) === "always_ask") {
-      tools[name] = tool({
+      tools[name] = withToolExecutionCapability(tool({
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         description: (t as any).description,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         inputSchema: (t as any).parameters || (t as any).inputSchema,
         // No execute — AI SDK treats this as a pending tool call
-      });
+      }), getDeclaredToolCapability(t) ?? DEFAULT_TOOL_EXECUTION_CAPABILITY);
     }
   }
 

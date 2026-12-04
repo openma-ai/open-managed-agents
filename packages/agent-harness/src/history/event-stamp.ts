@@ -20,7 +20,17 @@ function stampWith(
   pendingUntilDrain: boolean,
 ): SessionEvent {
   if (!event.id) {
-    event.id = generateEventId();
+    // Match decodeRuntimeEvent's canonical id rule so streamed block ids
+    // stay identical across local history, live deltas, and canonical storage.
+    const blockId =
+      event.type === "agent.message"
+        ? (event as { message_id?: unknown }).message_id
+        : event.type === "agent.thinking"
+          ? (event as { thinking_id?: unknown }).thinking_id
+          : undefined;
+    event.id = typeof blockId === "string" && blockId.length > 0
+      ? blockId
+      : generateEventId();
   }
   if (!event.processed_at && !pendingUntilDrain) {
     event.processed_at = clock ? clock.nowIso() : new Date().toISOString();

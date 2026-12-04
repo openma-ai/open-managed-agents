@@ -12,6 +12,11 @@ import {
 import { renderDeclarations } from "@earendil-works/pi-codemode/declarations";
 import { tool } from "ai";
 import { z } from "zod";
+import {
+  DEFAULT_MAX_TOOL_CONCURRENCY,
+  ToolConcurrencyScheduler,
+} from "@open-managed-agents/session-runtime-contract/tool-dispatch";
+import { resolveToolCapability, type ResolvedToolExecutionCapability, type ToolExecutionCapability } from "./tool-capabilities";
 
 export const CODEMODE_TOOL_NAME = "codemode";
 
@@ -64,72 +69,39 @@ export interface CodemodeHostTool {
   inputSchema?: unknown;
   parameters?: unknown;
   executionMode?: "parallel" | "sequential";
+  executionCapability?: ToolExecutionCapability;
   execute?: (input: unknown, options?: { abortSignal?: AbortSignal }) => Promise<unknown>;
 }
 
-interface ToolSchedulerJob<T> {
-  mode: "parallel" | "sequential";
-  run: () => Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason: unknown) => void;
+function codemodeCallCapability(
+  definition?: CodemodeHostTool | string,
+  args?: unknown,
+): ResolvedToolExecutionCapability {
+  if (!definition || typeof definition === "string") {
+    return { concurrency: "exclusive", sideEffects: true };
+  }
+  if (definition.executionCapability) {
+    return resolveToolCapability(definition, args);
+  }
+  if (definition.executionMode === "parallel") {
+    return { concurrency: "parallel_safe", sideEffects: false };
+  }
+  return { concurrency: "exclusive", sideEffects: true };
 }
 
 /**
- * Schedules a codemode script's nested calls without allowing a side-effecting
- * tool to overlap a parallel batch. Jobs before the first sequential job may
- * run together. Jobs after it wait until that sequential job finishes.
+ * Resolve scheduling capability from an explicit tool declaration (optionally
+ * refined per call on `args`, e.g., read-only `bash`). Never guesses concurrency
+ * from tool name; undeclared tools fail closed to `"sequential"`.
  */
-class ToolScheduler {
-  private readonly queue: ToolSchedulerJob<unknown>[] = [];
-  private activeParallel = 0;
-  private activeSequential = false;
-
-  run<T>(mode: "parallel" | "sequential", run: () => Promise<T>): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      this.queue.push({ mode, run, resolve: resolve as (value: unknown) => void, reject });
-      this.pump();
-    });
-  }
-
-  private pump(): void {
-    if (this.activeSequential) return;
-    const first = this.queue[0];
-    if (!first) return;
-
-    if (first.mode === "sequential") {
-      if (this.activeParallel > 0) return;
-      this.queue.shift();
-      this.activeSequential = true;
-      void first.run().then(first.resolve, first.reject).finally(() => {
-        this.activeSequential = false;
-        this.pump();
-      });
-      return;
-    }
-
-    while (this.queue[0]?.mode === "parallel") {
-      const job = this.queue.shift();
-      if (!job) break;
-      this.activeParallel += 1;
-      void job.run().then(job.resolve, job.reject).finally(() => {
-        this.activeParallel -= 1;
-        this.pump();
-      });
-    }
-  }
-}
-
-const PARALLEL_TOOLS = new Set([
-  "read",
-  "glob",
-  "grep",
-  "web_fetch",
-  "web_search",
-]);
-
-/** Resolve the default scheduling capability for the migrated Pi tool set. */
-export function codemodeToolExecutionMode(name: string): "parallel" | "sequential" {
-  return PARALLEL_TOOLS.has(name) ? "parallel" : "sequential";
+export function codemodeToolExecutionMode(
+  definition?: CodemodeHostTool | string,
+  args?: unknown,
+): "parallel" | "sequential" {
+  const resolved = codemodeCallCapability(definition, args);
+  return resolved.concurrency === "parallel_safe" && resolved.sideEffects === false
+    ? "parallel"
+    : "sequential";
 }
 
 function jsonSchemaOf(toolDefinition: CodemodeHostTool): Record<string, unknown> | undefined {
@@ -343,12 +315,12 @@ export function createCodemodeTool(
 ) {
   const hostToolEntries = Object.entries(hostTools)
     .filter(([name, definition]) => name !== CODEMODE_TOOL_NAME && typeof definition.execute === "function");
-  const makeCodemodeTools = (scheduler: ToolScheduler): CodemodeTool[] => hostToolEntries.map(([name, definition]) => ({
+  const makeCodemodeTools = (scheduler: ToolConcurrencyScheduler): CodemodeTool[] => hostToolEntries.map(([name, definition]) => ({
       name,
       description: definition.description,
       inputSchema: jsonSchemaOf(definition),
       execute: (args: unknown, context: { signal: AbortSignal }) => scheduler.run(
-        definition.executionMode ?? codemodeToolExecutionMode(name),
+        codemodeCallCapability(definition, args),
         async () => nestedToolValue(await definition.execute!(args, { abortSignal: context.signal })),
       ),
     }));
@@ -370,7 +342,7 @@ export function createCodemodeTool(
       code: z.string().min(1).describe("JavaScript code to run in the isolated QuickJS sandbox"),
     }),
     execute: async ({ code }, options) => {
-      const scheduler = new ToolScheduler();
+      const scheduler = new ToolConcurrencyScheduler({ maxConcurrency: DEFAULT_MAX_TOOL_CONCURRENCY });
       const codemodeTools = makeCodemodeTools(scheduler);
       const sandbox = runtime.createSandbox
         ? runtime.createSandbox(codemodeTools)

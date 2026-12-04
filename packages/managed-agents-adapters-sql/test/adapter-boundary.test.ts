@@ -37,6 +37,7 @@ describe("Managed Agents SQL adapter boundary", () => {
       "../src/session-event-replicated-stream.ts",
       "../src/session-events-sql-persistence.ts",
       "../src/session-execution-context-sql-source.ts",
+      "../src/session-projection-sql.ts",
       "../src/session-resource-secret-sealer.ts",
       "../src/session-resources-sql-persistence.ts",
       "../src/session-runtime-history-sql-source.ts",

@@ -19,7 +19,7 @@ import {
   type FileResolver, HarnessLease, resolveHarness, composeSystemPrompt,
   resolveRepositoryLocalPath, createPiModelRuntime, toAiSdkLanguageModel,
   bindStoredModelCardCredentials, delegationCredentials, type ResolvedModelCardCredentials,
-  buildTools, disposeTools, mainModelToolOptions, ToolFailureError, resolveProxiedToolCall, resolveSkills,
+  buildTools, createDispatcherForbiddenSandbox, disposeTools, mainModelToolOptions, resolveProxiedToolCall, resolveSkills,
   resolveCustomSkills, resolveCustomSkillMounts, type SkillMountDescriptor, getSkillFiles,
   mountSkillFiles, agentUsesAssemblySkillMount,
   resolveSkillAssemblyConfig, skillMountsShouldFetchBodies, resolveAppendablePrompts,
@@ -162,9 +162,11 @@ import type {
   SystemUserMessageCancelledEvent,
 } from "@open-managed-agents/shared";
 import {
+  SandboxGoneError,
   supportsManagedWorkspaceLifecycle,
   supportsSessionOutputMount,
   withSandboxExecutionGuard,
+  workspaceRootOf,
 } from "@open-managed-agents/sandbox";
 import { resolveWorkspaceModelCredentials } from "@open-managed-agents/model-cards-store";
 import type { LanguageModel } from "ai";
@@ -181,6 +183,7 @@ import { ensureEnvironmentPackages, environmentCommandPath } from "@open-managed
 import { createCfBrowserHarness } from "@open-managed-agents/browser-harness/cf";
 import type { BrowserHarness, BrowserBillingHook, BrowserSession } from "@open-managed-agents/browser-harness";
 import { SqliteHistory } from "./sqlite-history";
+import { SessionProjectionDoIndex } from "./session-projection-do";
 import type { CloudflareSandboxImage } from "./sandbox";
 import { createSessionSandbox } from "./session-sandbox-adapters";
 import { createSandboxIdleAlarm } from "./sandbox-idle-alarm";
@@ -200,6 +203,7 @@ import {
   SessionToolDispatchController,
   acceptToolResultEvent,
   createCodemodeRuntime,
+  executeConfirmedToolDispatch,
   type ToolDispatchHost,
   type ToolDispatchAdapters,
   type ToolResultHost,
@@ -523,6 +527,8 @@ export class SessionDO extends DurableObject<Env> {
   private _runtimeAdapter: RuntimeAdapter | null = null;
   private readonly _primaryHarness = new HarnessLease();
   private _toolDispatchController: SessionToolDispatchController | undefined;
+  private _projectionIndex: SessionProjectionDoIndex | undefined;
+  private _toolWorkerNextWakeAtMs: number | null = null;
   private _managedProjectionChain: Promise<void> = Promise.resolve();
   private readonly _wakeupScheduler: CloudflareSessionWakeupScheduler;
   private readonly _wakeups: SessionWakeupApplication;
@@ -531,7 +537,7 @@ export class SessionDO extends DurableObject<Env> {
     return createCodemodeRuntime(this.env.CODEMODE_SANDBOX, this.ctx.storage, this.state.session_id);
   }
 
-  private toolDispatcher(threadId: string): ToolDispatcherPort | undefined {
+  private ensureToolDispatchController(): SessionToolDispatchController {
     if (!this._toolDispatchController) {
       const adapters: ToolDispatchAdapters = {
         processedNow: () => this.processedClock.nowIso(),
@@ -542,7 +548,17 @@ export class SessionDO extends DurableObject<Env> {
       };
       this._toolDispatchController = new SessionToolDispatchController(this as unknown as ToolDispatchHost, adapters);
     }
-    return this._toolDispatchController.dispatcher(threadId);
+    return this._toolDispatchController;
+  }
+
+  private rebindSandboxEgress(): Promise<void> { return this.portsSandbox?.rebindEgress() ?? Promise.resolve(); }
+  private armToolWorkerAlarm(atMs: number): Promise<void> { this._toolWorkerNextWakeAtMs = this._toolWorkerNextWakeAtMs === null ? atMs : Math.min(this._toolWorkerNextWakeAtMs, atMs); return this._multiplexAlarm({ reason: "tool_worker", atMs }); }
+
+  private toolDispatcher(
+    threadId: string,
+    options?: { parkAfterEnqueue?: boolean },
+  ): ToolDispatcherPort | undefined {
+    return this.ensureToolDispatchController().dispatcher(threadId, options);
   }
 
   private toolResultHost(): ToolResultHost {
@@ -1010,6 +1026,8 @@ export class SessionDO extends DurableObject<Env> {
     // also copies any legacy pending_events rows into `events` and drops
     // the old table.
     ensureEventLogSchema(this.ctx.storage.sql);
+    this._projectionIndex = new SessionProjectionDoIndex(this.ctx.storage.sql, { workspaceId: this._state?.tenant_id, sessionId: this._state?.session_id });
+    this._projectionIndex.ensureSchema();
     this.streams = new CfDoStreamRepo(this.ctx.storage.sql);
     this._queue = new CfDoEventLog(this.ctx.storage.sql, (e) => {
       const ev = e as SessionEvent & { id?: string; processed_at?: string };
@@ -1142,8 +1160,9 @@ export class SessionDO extends DurableObject<Env> {
     }
     await phase("recovery_renew", () => this._applyPolicyLeaseRenewals(nowMs));
     await phase("recovery_finalize", () => inFlightFinalize ?? this._finalizeStaleTurns());
+    await phase("recovery_tool_dispatch", async () => { this._toolWorkerNextWakeAtMs = (await this.ensureToolDispatchController().recoverSession()).nextWakeAtMs; });
     await this.recoverExecutionQueue();
-    if (this._recoveryFailures === failures && !["recovery_sweep", "recovery_renew", "recovery_finalize"].some(key => this._maintenanceRuns.has(key))) {
+    if (this._recoveryFailures === failures && !["recovery_sweep", "recovery_renew", "recovery_finalize", "recovery_tool_dispatch"].some(key => this._maintenanceRuns.has(key))) {
       this._recoveryFailures = 0;
       this._recoveryRetryAtMs = null;
     }
@@ -1172,14 +1191,16 @@ export class SessionDO extends DurableObject<Env> {
         await this.ctx.storage.setAlarm(Math.min(current ?? Infinity, nowMs + KEEP_ALIVE_INTERVAL_MS));
         return; // Storage-only heartbeat before any failable external maintenance.
       }
-      const scheduleNextMs = this._nextScheduleWakeMs(nowMs);
-      const queuedInputs = this._localQueuedInputs();
       let executions: ExecutionLeaseRecord[] = [];
       try {
         executions = await this._executionLeaseRecords();
       } catch (err) {
         console.warn(`[session-do] alarm policy read failed: ${err instanceof Error ? err.message : String(err)}`);
       }
+      // Read synchronous DO SQLite schedules/queue AFTER the async D1 read so
+      // a schedule or alarm written while awaiting D1 is never clobbered by deleteAlarm().
+      const scheduleNextMs = this._nextScheduleWakeMs(nowMs);
+      const queuedInputs = this._localQueuedInputs();
       const activeTurns = this._activeTurnRecords();
       const schedules: ScheduleWakeRecord[] = scheduleNextMs === null
         ? []
@@ -1207,15 +1228,20 @@ export class SessionDO extends DurableObject<Env> {
         queuedExecutions.length > 0 ||
         policy.actions.some((action) => action.type === "requeue");
       const hasBlocked = policy.blockedQueuedRows > 0;
+      const hasToolWorkerWork = (this._toolDispatchController?.hasActiveDrain() ?? false) || (this._state?.pending_tool_calls ?? []).some((p) => p.execution === "worker");
       const hasRunning =
-        executions.some((e) => e.state === "running") || activeTurns.length > 0 || this._dispatchedLanes.size > 0 ||
-        ["recovery_sweep", "recovery_renew", "recovery_finalize"].some(key => this._maintenanceRuns.has(key));
+        executions.some((e) => e.state === "running") || activeTurns.length > 0 || this._dispatchedLanes.size > 0 || hasToolWorkerWork ||
+        ["recovery_sweep", "recovery_renew", "recovery_finalize", "recovery_tool_dispatch"].some(key => this._maintenanceRuns.has(key));
       const hasSchedule = scheduleNextMs !== null;
       // Hard invariant: queued or running work always keeps a wake armed.
       // Blocked/held rows still keep the slot, but only at a slow safety net.
       const mustStayArmed = hasQueued || hasRunning || hasBlocked;
 
       let nextMs = policy.nextWakeAtMs;
+      if (this._toolWorkerNextWakeAtMs !== null && hasToolWorkerWork) {
+        const toolWake = Math.max(this._toolWorkerNextWakeAtMs, nowMs);
+        nextMs = nextMs === null ? toolWake : Math.min(nextMs, toolWake);
+      } else if (!hasToolWorkerWork) { this._toolWorkerNextWakeAtMs = null; }
       if (hasBlocked) {
         const safetyAtMs = nowMs + BLOCKED_QUEUE_SAFETY_WAKE_MS;
         nextMs = nextMs === null ? safetyAtMs : Math.min(nextMs, safetyAtMs);
@@ -2892,6 +2918,11 @@ export class SessionDO extends DurableObject<Env> {
           (body as unknown as { session_thread_id?: string })
             .session_thread_id ?? "sthr_primary";
         const interrupt = body as UserInterruptEvent & { id?: string; processed_at?: string };
+        try {
+          await this.ensureToolDispatchController().cancelSession(targetThread);
+        } catch (err) {
+          console.warn("[interrupt] cancelling durable tool requests failed:", err);
+        }
         const result = await interruptTurn({
           activeTurn: () => {
             const ctrl = this._threadAbortControllers.get(targetThread);
@@ -3884,7 +3915,10 @@ export class SessionDO extends DurableObject<Env> {
         if (event.type === "agent.tool_result") {
           const id = (event as unknown as { tool_use_id?: string }).tool_use_id;
           if (id && this.toolUseAlreadyAnswered(id, history)) {
-            if (!shouldAppendWorkerAgentResult(id, asWireEvents(history.getEvents()))) return;
+            const allowWorkerAppend = history instanceof SqliteHistory && this._projectionIndex
+              ? this._projectionIndex.shouldAppendWorkerAgentResult(id)
+              : shouldAppendWorkerAgentResult(id, asWireEvents(history.getEvents()));
+            if (!allowWorkerAppend) return;
           }
         }
         history.append(event);
@@ -3918,6 +3952,7 @@ export class SessionDO extends DurableObject<Env> {
         },
         // Sandbox egress follows a current execution attempt of this Session; none between turns (design §0.0 rule 10).
         fence: () => this._executionFences.values().next().value,
+        toolWorkerFence: () => this._toolDispatchController?.activeSandboxFence(),
         warn: (message) => { try { this.persistAndBroadcastEvent(sessionSandboxWarningEvent(message)); } catch {} },
         idleTimer: createSandboxIdleAlarm(this, "pauseIdleSandbox"),
         waitUntil: (p) => this.ctx.waitUntil(p.catch(() => undefined)),
@@ -3986,7 +4021,17 @@ export class SessionDO extends DurableObject<Env> {
         const raw_out = await raw.exec("cat /tmp/.oma-warm 2>/dev/null");
         const m = /^exit=(-?\d+)\n([\s\S]*)$/.exec(raw_out);
         probed = (m && m[1] === "0") ? m[2].trim() : "";
-      } catch { probed = null; }
+      } catch (err) {
+        if (err instanceof SandboxGoneError) {
+          this.sessionSandboxRuntime().invalidatePreparation();
+          this.currentWarmupGen = null;
+          this.hasWritableManagedMemoryMount = false;
+          this.mountedMemoryFacts = [];
+          this.mountedSessionResources = [];
+          throw err;
+        }
+        probed = null;
+      }
       if (probed === this.currentWarmupGen) return; // alive, marker matches
       // Container recycled — reset cache and re-warm now (which includes
       // restoreWorkspaceBackup) so the upcoming user call sees /workspace
@@ -4748,125 +4793,55 @@ export class SessionDO extends DurableObject<Env> {
     history: HistoryStore,
     parentSignal?: AbortSignal,
     executionFence?: SessionExecutionFence,
-  ): Promise<void> {
-    // Wrapped sandbox: per-method warmup happens inside any actual call.
-    // Confirmation handlers may not even touch the sandbox depending on
-    // tool type, so eager warmup is wasted; lazy is the right default.
-    const sandbox = this.bindSandboxToExecution(
-      await this.getOrCreateSandbox(),
-      parentSignal,
-      executionFence,
-      (confirmation as unknown as { session_thread_id?: string }).session_thread_id ?? "sthr_primary",
-    );
+  ): Promise<"answered" | "dispatched"> {
+    const tcThread = (confirmation as unknown as { session_thread_id?: string }).session_thread_id ?? "sthr_primary";
+    const sandbox = this.bindSandboxToExecution(await this.getOrCreateSandbox(), parentSignal, executionFence, tcThread);
     void this.warmUpSandbox().catch(() => { /* surfaces via tool exec */ });
 
-    // Retrieve the pending tool call from session metadata
-    const pendingCalls = this.state.pending_tool_calls;
-    const pending = pendingCalls.find(p => p.toolCallId === confirmation.tool_use_id);
-
+    const pending = this.state.pending_tool_calls.find((p) => p.toolCallId === confirmation.tool_use_id);
     if (confirmation.result === "allow" && pending) {
-      // Execute the tool
-      const agent = await this.getThreadAgentConfig(
-        (confirmation as unknown as { session_thread_id?: string }).session_thread_id ?? "sthr_primary",
-      );
-
+      const agent = await this.getThreadAgentConfig(tcThread);
       if (agent) {
-        // Fetch environment config for networking restrictions
-        const envId = this.state.environment_id;
-        let environmentConfig: { networking?: { type: string; allowed_hosts?: string[] } } | undefined;
-        if (envId) {
-          const envCfg = await this.getEnvConfig(envId);
-          if (envCfg) {
-            environmentConfig = envCfg.config;
-          }
-        }
-
-        // Tool definitions must reflect the fully prepared runtime. Resource
-        // mount failures must stop the confirmation continuation.
+        const environmentConfig = this.state.environment_id ? (await this.getEnvConfig(this.state.environment_id))?.config : undefined;
         await this.warmUpSandbox();
-
-        // Build tools with execute functions intact (not stripped for always_ask).
-        // Sub-agent tools run on this session's own model-card credentials.
-        const auxResolved = await this.resolveAuxModel(agent);
-        const confirmationCreds = await this.resolveModelCardCredentials(this.agentModelHandle(agent));
-        const allTools = await buildTools(agent, sandbox, {
-          ...delegationCredentials(confirmationCreds),
-          TAVILY_API_KEY: this.env.TAVILY_API_KEY,
-          toMarkdown: cfWorkersAiToMarkdown(this.env.AI),
-          environmentConfig,
-          mcpBinding: this.env.MAIN_MCP,
-          tenantId: this.state.tenant_id,
-          sessionId: this.state.session_id,
-          codeMode: this.codemodeRuntime(),
-          browser: this.getBrowserHarness() ?? undefined,
-          auxModel: auxResolved?.model,
-          auxModelInfo: auxResolved?.modelInfo,
-          auxProviderOptions: auxResolved?.providerOptions,
-          broadcastEvent: (event) => this.persistAndBroadcastEvent(
-            event,
-            (confirmation as unknown as { session_thread_id?: string }).session_thread_id ?? "sthr_primary",
-            executionFence,
-          ),
-          scheduleWakeup: (a) => this.scheduleWakeup(a),
-          cancelWakeup: (id) => this.cancelWakeup(id),
-          listWakeups: () => this.listWakeups(),
+        const [auxResolved, confirmationCreds] = await Promise.all([
+          this.resolveAuxModel(agent),
+          this.resolveModelCardCredentials(this.agentModelHandle(agent)),
+        ]);
+        const allTools = await buildTools(agent, createDispatcherForbiddenSandbox(await workspaceRootOf(sandbox)), {
+          ...delegationCredentials(confirmationCreds), TAVILY_API_KEY: this.env.TAVILY_API_KEY, toMarkdown: cfWorkersAiToMarkdown(this.env.AI),
+          environmentConfig, mcpBinding: this.env.MAIN_MCP, tenantId: this.state.tenant_id, sessionId: this.state.session_id,
+          codeMode: this.codemodeRuntime(), browser: this.getBrowserHarness() ?? undefined,
+          auxModel: auxResolved?.model, auxModelInfo: auxResolved?.modelInfo, auxProviderOptions: auxResolved?.providerOptions,
+          broadcastEvent: (event) => this.persistAndBroadcastEvent(event, tcThread, executionFence),
+          scheduleWakeup: (a) => this.scheduleWakeup(a), cancelWakeup: (id) => this.cancelWakeup(id), listWakeups: () => this.listWakeups(),
+          delegateToAgent: async (agentId: string, message: string) => this.runSubAgent(agentId, message, history, sandbox, tcThread, parentSignal),
         }, { enforcePermissions: false });
-
-        // The user approved this call, so build without always_ask stripping
-        // to get the executable tool. A call proxied through mcp_invoke runs
-        // its target tool with the target's arguments.
-        const target = resolveProxiedToolCall(pending.toolName, pending.args);
-        const originalTool = allTools[target.toolName];
-        if (originalTool?.execute) {
-          try {
-            const result = await originalTool.execute(target.args, {
-              toolCallId: pending.toolCallId,
-              messages: [],
-              abortSignal: undefined,
-            });
-            const resultStr = typeof result === "string" ? result : JSON.stringify(result);
-            const toolResultEvent: SessionEvent = {
-              type: "agent.tool_result",
-              tool_use_id: pending.toolCallId,
-              content: resultStr,
-              is_error: false,
-              // v1-additive (docs/trajectory-v1-spec.md "Causality"):
-              // matching agent.tool_use's EventBase.id IS pending.toolCallId.
-              parent_event_id: pending.toolCallId,
-            };
-            history.append(toolResultEvent);
-            this.broadcastEvent(toolResultEvent);
-          } catch (e) {
-            const toolResultEvent: SessionEvent = {
-              type: "agent.tool_result",
-              tool_use_id: pending.toolCallId,
-              // ToolFailureError messages are pre-formatted model-facing
-              // text ("Error: " prefix included); use them verbatim.
-              content: e instanceof ToolFailureError ? e.message : `Error: ${e instanceof Error ? e.message : String(e)}`,
-              is_error: true,
-              parent_event_id: pending.toolCallId,
-            };
-            history.append(toolResultEvent);
-            this.broadcastEvent(toolResultEvent);
-          }
+        try {
+          return await executeConfirmedToolDispatch({
+            allTools: allTools as Parameters<typeof executeConfirmedToolDispatch>[0]["allTools"],
+            pending, dispatcher: this.toolDispatcher(tcThread), parentSignal,
+            markPendingAsWorker: () => this.setState({
+              ...this.state,
+              pending_tool_calls: (this.state.pending_tool_calls ?? []).map((item) =>
+                item.toolCallId === pending.toolCallId ? { ...item, execution: "worker" as const } : item),
+            }),
+            emitResult: (toolResultEvent) => { history.append(toolResultEvent); this.broadcastEvent(toolResultEvent); },
+          });
+        } finally {
+          await disposeTools(allTools);
         }
-        await disposeTools(allTools);
       }
-    } else {
-      // Denied or not found — inject denial result
-      const denyMsg = confirmation.deny_message || "Tool execution was denied by the user.";
-      const toolResultEvent: SessionEvent = {
-        type: "agent.tool_result",
-        tool_use_id: confirmation.tool_use_id,
-        content: `Denied: ${denyMsg}`,
-        is_error: true,
-        // v1-additive: matching agent.tool_use's EventBase.id IS the
-        // tool_use_id the confirmation references.
-        parent_event_id: confirmation.tool_use_id,
-      };
-      history.append(toolResultEvent);
-      this.broadcastEvent(toolResultEvent);
+      return "answered";
     }
+    const denyMsg = confirmation.deny_message || "Tool execution was denied by the user.";
+    const toolResultEvent: SessionEvent = {
+      type: "agent.tool_result", tool_use_id: confirmation.tool_use_id,
+      content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id,
+    };
+    history.append(toolResultEvent);
+    this.broadcastEvent(toolResultEvent);
+    return "answered";
   }
 
   /**
@@ -4923,26 +4898,15 @@ export class SessionDO extends DurableObject<Env> {
 
   private toolUseExists(toolUseId: string, history: HistoryStore): boolean {
     try {
-      return knownToolCallIds(asWireEvents(history.getEvents())).has(toolUseId);
-    } catch {
-      return true;
-    }
+      return history instanceof SqliteHistory && this._projectionIndex
+        ? this._projectionIndex.toolUseExists(toolUseId)
+        : knownToolCallIds(asWireEvents(history.getEvents())).has(toolUseId);
+    } catch { return true; }
   }
 
-  /**
-   * Official CMA: "A second result for the same call is accepted and has no
-   * effect." An answer for a call that is already closed (interrupt, or a
-   * duplicate POST) is stored with processed_at stamped and echoed, but is
-   * NOT enqueued: no model-history append, no loop wake, no status change.
-   */
-  /**
-   * Official CMA settle-only window: latest status on the lane is idle with
-   * stop_reason requires_action and at least one outstanding event_id (or
-   * DO state still lists pending_tool_calls). budget_reached is not enforced
-   * here yet (emitter/gate gap — see cma-steer-coherent-turn.md).
-   */
-  /** The lane's last status event in the durable log. */
+  /** The lane's last status event in the durable log (O(1) via DO projection index). */
   private laneLastStatus(history: HistoryStore, threadId: string): LaneStatus | null {
+    if (history instanceof SqliteHistory && this._projectionIndex) return this._projectionIndex.laneLastStatus(threadId);
     let last: LaneStatus | null = null;
     for (const e of history.getEvents()) {
       if (((e as { session_thread_id?: string }).session_thread_id ?? "sthr_primary") !== threadId) continue;
@@ -4997,16 +4961,12 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   private laneSettleOnlyReason(history: HistoryStore, threadId: string): SettleOnlyReason | null {
-    const pending = this.state.pending_tool_calls ?? [];
-    if (pending.length > 0) return "requires_action";
+    if ((this.state.pending_tool_calls ?? []).some((p) => p.execution !== "worker")) return "requires_action";
     try {
-      return settleOnlyReason(
-        history.getEvents() as Array<{ type?: string; [key: string]: unknown }>,
-        threadId,
-      );
-    } catch {
-      return null;
-    }
+      return history instanceof SqliteHistory && this._projectionIndex
+        ? this._projectionIndex.laneSettleOnlyReason(threadId)
+        : settleOnlyReason(history.getEvents() as Array<{ type?: string; [key: string]: unknown }>, threadId);
+    } catch { return null; }
   }
 
   private acceptNoEffectAnswer(event: SessionEvent, history: HistoryStore): Response {
@@ -5020,10 +4980,10 @@ export class SessionDO extends DurableObject<Env> {
 
   private toolUseAlreadyAnswered(toolUseId: string, history: HistoryStore): boolean {
     try {
-      return toolUseIsAnswered(toolUseId, asWireEvents(history.getEvents()));
-    } catch {
-      return false;
-    }
+      return history instanceof SqliteHistory && this._projectionIndex
+        ? this._projectionIndex.toolUseAlreadyAnswered(toolUseId)
+        : toolUseIsAnswered(toolUseId, asWireEvents(history.getEvents()));
+    } catch { return false; }
   }
 
   /** Pending calls named by their resolved tool: a call proxied through
@@ -5080,7 +5040,8 @@ export class SessionDO extends DurableObject<Env> {
     }
     const parkedStill = (answerRemaining?.length ?? 0) > 0;
     const answeredNow = new Set<string>();
-    const runningAnnounced = !parkedStill && batch.some((event) => event.type === "user.tool_confirmation");
+    let dispatchedWorkerConfirmation = false;
+    let runningAnnounced = !parkedStill && batch.some((event) => event.type === "user.tool_confirmation");
     if (runningAnnounced) {
       const runningEvent: SessionEvent = { type: "session.status_running" };
       history.append(runningEvent); this.broadcastEvent(runningEvent, fence);
@@ -5088,9 +5049,16 @@ export class SessionDO extends DurableObject<Env> {
     for (const event of batch) {
       if (event.type === "user.tool_confirmation") {
         const confirmation = event as UserToolConfirmationEvent;
-        answeredNow.add(confirmation.tool_use_id);
-        if (this.toolUseAlreadyAnswered(confirmation.tool_use_id, history)) continue;
-        await this.applyToolConfirmation(confirmation, history, signal, fence);
+        if (this.toolUseAlreadyAnswered(confirmation.tool_use_id, history)) {
+          answeredNow.add(confirmation.tool_use_id);
+          continue;
+        }
+        const outcome = await this.applyToolConfirmation(confirmation, history, signal, fence);
+        if (outcome === "dispatched") {
+          dispatchedWorkerConfirmation = true;
+        } else {
+          answeredNow.add(confirmation.tool_use_id);
+        }
       } else if (event.type === "user.custom_tool_result") {
         const customResult = event as UserCustomToolResultEvent;
         answeredNow.add(customResult.custom_tool_use_id);
@@ -5105,6 +5073,14 @@ export class SessionDO extends DurableObject<Env> {
       const closed = toolResultIds(asWireEvents(history.getEvents()));
       this.setState({ ...this.state, pending_tool_calls: (this.state.pending_tool_calls ?? [])
         .filter((pending) => !answeredNow.has(pending.toolCallId) && !closed.has(pending.toolCallId)) });
+    }
+    if (dispatchedWorkerConfirmation) {
+      if (!runningAnnounced && this.laneLastStatus(history, "sthr_primary") !== "running") {
+        const runningEvent: SessionEvent = { type: "session.status_running" };
+        history.append(runningEvent); this.broadcastEvent(runningEvent, fence);
+        runningAnnounced = true;
+      }
+      return;
     }
     if (parkedStill) {
       const idleEvent: SessionEvent = {
@@ -5456,7 +5432,10 @@ export class SessionDO extends DurableObject<Env> {
       speed: typeof subAgent.model === "string" ? undefined : subAgent.model.speed,
     });
     const subModel = toAiSdkLanguageModel(subPiRuntime);
-    const subTools = await buildTools(subAgent, childSandbox, {
+    const subDispatcherSandbox = (subAgent.harness || "default") === "acp-sandbox" || this.portsSandbox === null
+      ? childSandbox
+      : createDispatcherForbiddenSandbox(await workspaceRootOf(childSandbox));
+    const subTools = await buildTools(subAgent, subDispatcherSandbox, {
       ...delegationCredentials(subCreds),
       TAVILY_API_KEY: this.env.TAVILY_API_KEY,
       toMarkdown: cfWorkersAiToMarkdown(this.env.AI),
@@ -5551,7 +5530,7 @@ export class SessionDO extends DurableObject<Env> {
       },
       runtime: {
         history: subHistory,
-        sandbox: childSandbox,
+        sandbox: subDispatcherSandbox,
         broadcast: (event) => {
           subHistory.append(event);
           const taggedEvent = { ...event, session_thread_id: threadId };
@@ -5571,7 +5550,7 @@ export class SessionDO extends DurableObject<Env> {
             parentHistory, this._executionFences.get(parentThreadId), threadId,
           );
         },
-        toolDispatcher: this.toolDispatcher(threadId),
+        toolDispatcher: this.toolDispatcher(threadId, { parkAfterEnqueue: false }),
         abortSignal: abortController.signal,
         // Sub-agent runs inside supervisor's harness.run, which is
         // wrapped by adapter.beginTurn → sessions.status='running' for
@@ -5755,8 +5734,13 @@ export class SessionDO extends DurableObject<Env> {
     });
     const model = toAiSdkLanguageModel(piRuntime);
 
+    // Build tools from agent config. Non-ACP model turns receive a fail-closed
+    // SandboxPort so built-in tools execute strictly through the durable worker.
     const auxResolved = await this.resolveAuxModel(agent);
-    const allTools = await buildTools(agent, sandbox, {
+    const dispatcherSandbox = resolvedHarnessName === "acp-sandbox" || this.portsSandbox === null
+      ? sandbox
+      : createDispatcherForbiddenSandbox(await workspaceRootOf(sandbox));
+    const allTools = await buildTools(agent, dispatcherSandbox, {
       ...delegationCredentials(creds),
       TAVILY_API_KEY: this.env.TAVILY_API_KEY,
       toMarkdown: cfWorkersAiToMarkdown(this.env.AI),
@@ -6010,7 +5994,7 @@ export class SessionDO extends DurableObject<Env> {
         },
         runtime: {
           history,
-          sandbox,
+          sandbox: dispatcherSandbox,
           ...(agentAdvertisesSteering(agent)
             ? { takeSteeringInputs: () => this.takeSteeringInputs(turnThreadId) }
             : {}),
@@ -6086,16 +6070,20 @@ export class SessionDO extends DurableObject<Env> {
       // exists when harness.run() starts regardless of which path got here.
       await this._armLeaseWake("model_request");
 
-      // Broadcast running status
-      if (!runningAnnounced) {
-      const runningEvent: SessionEvent = { type: "session.status_running" }; history.append(runningEvent);
+      // Broadcast running status only when the lane is not already running
+      // (a durable tool worker continuation keeps the lane running continuously).
+      const alreadyRunning = this.laneLastStatus(history, turnThreadId) === "running";
+      if (!runningAnnounced && !alreadyRunning) {
+        const runningEvent: SessionEvent = { type: "session.status_running" }; history.append(runningEvent);
         this.broadcastEvent(runningEvent, activeFence);
       }
 
       const runHarness = async (userMessage = ctx.userMessage) => {
         const attempts = await runTurnAttempts({
           run: () => harness.run({ ...ctx, userMessage }),
-          agentEventCount: () => countAgentEvents(history.getEvents()),
+          agentEventCount: () => (history instanceof SqliteHistory && this._projectionIndex
+            ? this._projectionIndex.agentEventCount()
+            : countAgentEvents(history.getEvents())),
           // A lost execution fence is a cancellation too: the replacement owner
           // runs the turn, so this one must neither retry nor report.
           isCancelled: (error) => isTurnCancellationError(error) || abortController.signal.aborted,
@@ -6113,39 +6101,32 @@ export class SessionDO extends DurableObject<Env> {
       };
       await runHarness();
       internalWorkerTurn = (ctx.runtime.pendingDispatches?.length ?? 0) > 0;
-
-      // A parked call can already be closed by the time the run returns
-      // (steer/interrupt closed it with a tool_result, or the client answered
-      // during the batch). Announcing it as requires_action would park the
-      // session on a call whose late answer is no-effect, leaving queued
-      // user.messages unprocessed forever (#398 two_clients FOREVER_NULL).
-      if (ctx.runtime.pendingConfirmations?.length) {
-        const answered = new Set<string>();
-        for (const e of history.getEvents()) {
-          if (e.type === "agent.tool_result" || e.type === "user.tool_result") {
-            const id = (e as unknown as { tool_use_id?: string }).tool_use_id;
-            if (id) answered.add(id);
+      const syncPendingCalls = () => {
+        if (ctx.runtime.pendingConfirmations?.length) {
+          const answered = new Set<string>();
+          for (const e of history.getEvents()) {
+            if (e.type === "agent.tool_result" || e.type === "user.tool_result") {
+              const id = (e as unknown as { tool_use_id?: string }).tool_use_id;
+              if (id) answered.add(id);
+            }
           }
+          ctx.runtime.pendingConfirmations = ctx.runtime.pendingConfirmations.filter((id) => !answered.has(id));
         }
-        ctx.runtime.pendingConfirmations = ctx.runtime.pendingConfirmations.filter((id) => !answered.has(id));
-      }
-
-      if (ctx.runtime.pendingConfirmations?.length) {
-        const recentEvents = history.getEvents();
-        const pendingCalls: PendingToolCall[] = [];
-        const pendingDispatches = new Set(ctx.runtime.pendingDispatches || []);
-        for (const eventId of ctx.runtime.pendingConfirmations) {
-          const event = recentEvents.find((candidate) =>
-            (candidate as { id?: string }).id === eventId);
-          const pending = event && pendingCallFromEvent(event, pendingDispatches);
-          if (pending) pendingCalls.push(pending);
+        if (ctx.runtime.pendingConfirmations?.length) {
+          const recentEvents = history.getEvents();
+          const pendingCalls: PendingToolCall[] = [];
+          const pendingDispatches = new Set(ctx.runtime.pendingDispatches || []);
+          for (const eventId of ctx.runtime.pendingConfirmations) {
+            const event = recentEvents.find((candidate) => (candidate as { id?: string }).id === eventId);
+            const pending = event && pendingCallFromEvent(event, pendingDispatches);
+            if (pending) pendingCalls.push(pending);
+          }
+          if (pendingCalls.length) this.setState({ ...this.state, pending_tool_calls: pendingCalls });
+        } else if ((this.state.pending_tool_calls?.length ?? 0) > 0) {
+          this.setState({ ...this.state, pending_tool_calls: [] });
         }
-        if (pendingCalls.length) {
-          this.setState({ ...this.state, pending_tool_calls: pendingCalls });
-        }
-      } else if ((this.state.pending_tool_calls?.length ?? 0) > 0) {
-        this.setState({ ...this.state, pending_tool_calls: [] });
-      }
+      };
+      syncPendingCalls();
 
       // Outcome self-evaluation loop. Phase 4 / AMA-aligned: delegated
       // to the standalone supervisor module which builds a Verifier
@@ -6158,11 +6139,11 @@ export class SessionDO extends DurableObject<Env> {
       // re-injects the verifier's `reason` as a user.message + re-runs
       // the harness on `needs_revision`.
       const outcome = this.state.outcome;
-      if (outcome) {
+      if (outcome && !internalWorkerTurn) {
         const outcomeModelId =
           typeof agent.model === "string" ? agent.model : agent.model?.id;
         const judgeModel = ctx.model;
-        await runOutcomeSupervisor({
+        const outcomeReport = await runOutcomeSupervisor({
           outcome,
           initialIteration: this.state.outcome_iteration ?? 0,
           tenantId: this.state.tenant_id,
@@ -6230,23 +6211,32 @@ export class SessionDO extends DurableObject<Env> {
               : undefined;
             return { text, usage };
           },
-          runHarnessTurn: runHarness,
+          runHarnessTurn: async (msg) => {
+            await runHarness(msg);
+            if ((ctx.runtime.pendingDispatches?.length ?? 0) > 0) return "parked";
+          },
         });
+        if (outcomeReport.parked) {
+          internalWorkerTurn = true;
+          syncPendingCalls();
+        }
       }
 
       abortController.signal.throwIfAborted();
-      // Persist Memory while this attempt still owns the fence. Persistence
-      // failure is explicit, but cannot rewrite a consumed model/tool turn.
-      try {
-        await this.synchronizeManagedMemoryStores(activeFence);
-        managedMemorySynchronized = true;
-      } catch (error) {
-        if (error instanceof Error && error.name === "ExecutionFenceLostError") throw error;
-        managedMemoryFailed = true;
-        const warning: SessionEvent = { type: "session.warning", source: "sandbox.persistence",
-          message: `Managed Memory publication failed; source runtime retained: ${this.describeError(error)}` };
-        history.append(warning);
-        this.broadcastEvent(warning, activeFence);
+      // Persist Memory while this attempt still owns the fence (skip when the
+      // turn parked mid-step waiting on a durable tool worker).
+      if (!internalWorkerTurn) {
+        try {
+          await this.synchronizeManagedMemoryStores(activeFence);
+          managedMemorySynchronized = true;
+        } catch (error) {
+          if (error instanceof Error && error.name === "ExecutionFenceLostError") throw error;
+          managedMemoryFailed = true;
+          const warning: SessionEvent = { type: "session.warning", source: "sandbox.persistence",
+            message: `Managed Memory publication failed; source runtime retained: ${this.describeError(error)}` };
+          history.append(warning);
+          this.broadcastEvent(warning, activeFence);
+        }
       }
       abortController.signal.throwIfAborted();
 
@@ -6325,7 +6315,7 @@ export class SessionDO extends DurableObject<Env> {
         reportTurnFailure({ type: "exhausted" }, this.describeError(error), failureEvents);
         completedIdleEvent = { type: "session.status_idle", stop_reason: { type: "retries_exhausted" } };
       }
-      if (!managedMemorySynchronized && !managedMemoryFailed && !abortController.signal.aborted && !isTurnCancellationError(terminalError)) {
+      if (!internalWorkerTurn && !managedMemorySynchronized && !managedMemoryFailed && !abortController.signal.aborted && !isTurnCancellationError(terminalError)) {
         try {
           // Error/cancel rescue pass. Reconciliation is idempotent, so a
           // partially committed prior attempt is safe to retry here.
@@ -6360,7 +6350,7 @@ export class SessionDO extends DurableObject<Env> {
       // CMA idle means the agent stopped, not that artifact uploads are complete.
       // Keep the runtime and execution fence until existing finalization finishes;
       // a later upload failure must not rewrite the consumed turn's outcome.
-      if (!terminalError && !managedMemoryFailed && !abortController.signal.aborted && this.portsSandbox !== null) {
+      if (!internalWorkerTurn && !terminalError && !managedMemoryFailed && !abortController.signal.aborted && this.portsSandbox !== null) {
         await this._managedProjectionChain;
         try { await this.portsSandbox.endExecution(); }
         catch (error) {
@@ -6478,6 +6468,7 @@ export class SessionDO extends DurableObject<Env> {
       ctrl.abort();
     }
     this._threadAbortControllers.clear();
+    void this.ensureToolDispatchController().cancelSession().catch(() => undefined);
     // Usage metering: emit session_alive_seconds covering wall-clock
     // (created_at_ms → now) on terminate. Idempotent via
     // session_alive_billed; fire-and-forget so the terminate path can
@@ -7700,7 +7691,7 @@ export class SessionDO extends DurableObject<Env> {
       listOrphanTurns: () => this.runtimeAdapter.listOrphanTurns(this.state.session_id),
       endTurn: (turnId) => this.runtimeAdapter.endTurn(this.state.session_id, turnId, "idle"),
       isTurnActive: (turnId) => this._activeTurnIds.has(turnId),
-      hasLiveWork: () => this._activeTurnIds.size > 0 || this._executionActiveLanes.size > 0 || this._draining.size > 0,
+      hasLiveWork: () => this._activeTurnIds.size > 0 || this._executionActiveLanes.size > 0 || this._draining.size > 0 || (this._toolDispatchController?.hasActiveDrain() ?? false),
       latestSessionStatus: () => this._latestSessionStatusEvent(),
       clearMarkerlessTurn: (now) => this._clearMarkerlessTurn(now),
       executions: async () => ({ store: await this.getExecutionStore(), workspaceId: this.state.tenant_id, sessionId: this.state.session_id }),
