@@ -16,12 +16,14 @@
     "./requires-action": "./src/requires-action.ts",
     "./worker-continuation": "./src/worker-continuation.ts",
     "./projection": "./src/projection.ts",
-    "./slot-runner": "./src/slot-runner.ts"
+    "./slot-runner": "./src/slot-runner.ts",
+    "./effect-kernel": "./src/effect-kernel.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@open-managed-agents/domain": "workspace:*"
+    "@open-managed-agents/domain": "workspace:*",
+    "effect": "3.22.1"
   }
 }

@@ -6,7 +6,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./codemode-node": "./src/codemode-node.ts",
-    "./harness-session": "./src/harness-session.ts"
+    "./harness-session": "./src/harness-session.ts",
+    "./effect-brain": "./src/effect-brain.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.111",
@@ -31,6 +32,7 @@
     "@open-managed-agents/shared": "workspace:*",
     "@openma/common": "^0.14.0",
     "ai": "^7.0.184",
+    "effect": "3.22.1",
     "fflate": "^0.8.2",
     "nanoid": "^5.1.0",
     "zod": "4.3.6"

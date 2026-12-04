@@ -1271,6 +1271,9 @@ importers:
       ai:
         specifier: ^7.0.184
         version: 7.0.184(zod@4.3.6)
+      effect:
+        specifier: 3.22.1
+        version: 3.22.1
       fflate:
         specifier: ^0.8.2
         version: 0.8.3
@@ -4541,6 +4544,9 @@ importers:
       '@open-managed-agents/domain':
         specifier: workspace:*
         version: link:../managed-agents-domain
+      effect:
+        specifier: 3.22.1
+        version: 3.22.1
 
   packages/session-runtime-sql:
     dependencies:
