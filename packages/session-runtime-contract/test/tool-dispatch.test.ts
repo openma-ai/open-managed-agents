@@ -597,4 +597,40 @@ describe("tool request lifecycle contract", () => {
     expect(resEvents.indexOf("start:scan")).toBeGreaterThan(resEvents.indexOf("end:wa"));
     expect(resEvents.indexOf("start:scan")).toBeGreaterThan(resEvents.indexOf("end:wb"));
   });
+
+  it("keeps parallel calls immediately claimable under a frozen workerd clock while preserving monotonic admission order", async () => {
+    const store = new InMemoryToolRequestStore();
+    const frozenNow = "2026-01-01T00:00:00.000Z";
+    const dispatcher = new ToolRequestDispatcher({
+      store,
+      workspaceId: "ws_1",
+      sessionId: "ses_1",
+      now: () => frozenNow,
+      parkAfterEnqueue: true,
+    });
+    const signal = new AbortController().signal;
+
+    await Promise.all([
+      dispatcher.dispatch({ toolCallId: "t1", toolName: "bash", args: { command: "git status" }, concurrency: "parallel_safe", resourceKey: "dir:/" }, signal),
+      dispatcher.dispatch({ toolCallId: "t2", toolName: "bash", args: { command: "ls -la" }, concurrency: "parallel_safe", resourceKey: "dir:/" }, signal),
+      dispatcher.dispatch({ toolCallId: "t3", toolName: "bash", args: { command: "npm test" }, concurrency: "exclusive" }, signal),
+    ]);
+
+    const polled = await store.poll({
+      workerId: "w1",
+      now: frozenNow,
+      leaseTtlMs: 30_000,
+      limit: 4,
+      maxSessionConcurrency: 4,
+    });
+    expect(polled.type).toBe("claimed");
+    if (polled.type !== "claimed") return;
+    // Both parallel_safe calls must be claimable immediately at frozenNow even though
+    // `createdAt` bumped monotonically (`+0ms`, `+1ms`, `+2ms`) for admission ordering.
+    expect(polled.leases.map((l) => l.request.toolUseId)).toEqual(["t1", "t2"]);
+    expect(polled.leases[0]!.request.createdAt).toBe("2026-01-01T00:00:00.000Z");
+    expect(polled.leases[1]!.request.createdAt).toBe("2026-01-01T00:00:00.001Z");
+    expect(polled.leases[0]!.request.availableAt).toBe(frozenNow);
+    expect(polled.leases[1]!.request.availableAt).toBe(frozenNow);
+  });
 });

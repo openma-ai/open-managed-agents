@@ -547,8 +547,8 @@ export class ToolRequestDispatcher implements ToolDispatcherPort {
     }
   }
 
-  private nextAdmissionIso(): string {
-    const currentMs = epoch(this.now());
+  private nextAdmissionIso(nowIso: string): string {
+    const currentMs = epoch(nowIso);
     const nextMs = Math.max(currentMs, this.lastCreatedAtMs + 1);
     this.lastCreatedAtMs = nextMs;
     return new Date(nextMs).toISOString();
@@ -557,9 +557,14 @@ export class ToolRequestDispatcher implements ToolDispatcherPort {
   async dispatch(input: ToolDispatchInput, signal: AbortSignal): Promise<ToolDispatchOutcome> {
     const id = this.options.requestId?.(input) ?? `${this.options.sessionId}:tool:${input.toolCallId}`;
     const idempotencyKey = this.options.idempotencyKey?.(input) ?? id;
-    const createdAt = this.nextAdmissionIso();
+    const rawNowIso = this.now();
+    const createdAt = this.nextAdmissionIso(rawNowIso);
     // Commit enqueues in strict synchronous call order so a later parallel call
     // can never become visible to `listPublishable` before an earlier call exists.
+    // Keep `availableAt` at the real current clock (`rawNowIso`) rather than the
+    // monotonically-bumped `createdAt` so parallel tool calls admitted during a
+    // single workerd frozen-clock tick (`Date.now()` constant until I/O) remain
+    // immediately claimable (`availableAt <= now`) in both in-memory and SQL stores.
     const enqueuePromise = this.enqueueChain.then(() =>
       this.options.store.enqueue({
         id,
@@ -573,7 +578,7 @@ export class ToolRequestDispatcher implements ToolDispatcherPort {
         concurrency: input.concurrency,
         resourceKey: input.resourceKey,
         createdAt,
-        availableAt: createdAt,
+        availableAt: rawNowIso,
       }));
     this.enqueueChain = enqueuePromise.catch(() => undefined);
     const enqueued = await enqueuePromise;
