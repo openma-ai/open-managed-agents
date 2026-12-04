@@ -401,6 +401,14 @@ app.all("/v1/oma/sessions/:sessionId/custom-tools/:turnId/mcp", async c => {
 // API routes (require authentication)
 // Observation authenticates independently, before cookie auth can self-heal.
 app.all(WORK_PHYSICAL_OBSERVATION_ROUTE, c => handleWorkPhysicalObservation(c.req.raw, c.env));
+for (const action of ["claim", "heartbeat", "complete"] as const) {
+  app.post("/v1/oma/sessions/:sessionId/tool-requests/" + action, async c => {
+    const { cfToolRequestRoutes } = await import("./lib/cf-tool-requests");
+    const url = new URL(c.req.url);
+    url.pathname = "/" + encodeURIComponent(c.req.param("sessionId") ?? "") + "/tool-requests/" + action;
+    return cfToolRequestRoutes(c.env).fetch(new Request(url, c.req.raw));
+  });
+}
 app.use("/v1/*", authMiddleware);
 app.use("/v1/*", rateLimitMiddleware);
 // Resolve the per-tenant D1 database for this request. Phase 1: returns the

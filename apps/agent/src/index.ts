@@ -10,7 +10,8 @@ import { handleWorkPhysicalObservation, WORK_PHYSICAL_OBSERVATION_ROUTE } from "
 import { Hono } from "hono";
 import { configuredCfEnvironmentWorker } from "./runtime/cf-environment-worker";
 import { CF_WORK_DISPATCH_PATH, dispatchCfWorkRunnerRequest } from "./runtime/cf-work-runner-entry";
-import type { Env } from "@open-managed-agents/shared";
+import type { Env, HostToolQueueMessage } from "@open-managed-agents/shared";
+import { handleHostToolQueueBatch } from "./runtime/cf-host-tool-queue";
 import { S3Gateway as CloudflareS3Gateway } from "@cloudflare/sandbox";
 import { missingS3fsFolderMarker } from "./runtime/s3-folder-marker-compat";
 
@@ -87,5 +88,9 @@ export default {
   // One bounded drain per platform tick; no custom heartbeat/timer lifecycle.
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(configuredCfEnvironmentWorker(env).drain());
+  },
+  // Stateless host_io tool execution consumer (web_search, web_fetch, codemode, mcp_*).
+  async queue(batch: MessageBatch<HostToolQueueMessage>, env: Env, _ctx: ExecutionContext) {
+    await handleHostToolQueueBatch(batch, env);
   },
 };

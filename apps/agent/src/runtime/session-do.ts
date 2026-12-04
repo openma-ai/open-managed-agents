@@ -2695,6 +2695,8 @@ export class SessionDO extends DurableObject<Env> {
       return new Response("ok");
     }
 
+    if (request.method === "POST" && url.pathname === "/__internal/tool-requests/wake") { await this.ensureToolDispatchController().wakeFromExternal(); return new Response(null, { status: 204 }); }
+
     // POST /event — receive user event, kick off harness
     if (request.method === "POST" && url.pathname === "/event") {
       // AMA semantics: a terminated session is one-way; reject new
@@ -3825,8 +3827,9 @@ export class SessionDO extends DurableObject<Env> {
         // synthetic interrupted result. Drop it so the model history
         // never gets two results for one tool_use (Codex/Claude SDK: output
         // of an aborted tool is discarded).
-        if (event.type === "agent.tool_result") {
-          const id = (event as unknown as { tool_use_id?: string }).tool_use_id;
+        if (event.type === "agent.tool_result" || event.type === "agent.mcp_tool_result") {
+          const id = (event as unknown as { tool_use_id?: string; mcp_tool_use_id?: string }).tool_use_id
+            ?? (event as unknown as { mcp_tool_use_id?: string }).mcp_tool_use_id;
           if (id && this.toolUseAlreadyAnswered(id, history)) {
             const allowWorkerAppend = history instanceof SqliteHistory && this._projectionIndex
               ? this._projectionIndex.shouldAppendWorkerAgentResult(id)
@@ -4748,10 +4751,10 @@ export class SessionDO extends DurableObject<Env> {
       return "answered";
     }
     const denyMsg = confirmation.deny_message || "Tool execution was denied by the user.";
-    const toolResultEvent: SessionEvent = {
-      type: "agent.tool_result", tool_use_id: confirmation.tool_use_id,
-      content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id,
-    };
+    const isMcp = pending?.toolName.startsWith("mcp_") && pending.toolName !== "mcp_invoke";
+    const toolResultEvent: SessionEvent = (isMcp
+      ? { type: "agent.mcp_tool_result", mcp_tool_use_id: confirmation.tool_use_id, content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id }
+      : { type: "agent.tool_result", tool_use_id: confirmation.tool_use_id, content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id }) as SessionEvent;
     history.append(toolResultEvent);
     this.broadcastEvent(toolResultEvent);
     return "answered";
@@ -4771,31 +4774,25 @@ export class SessionDO extends DurableObject<Env> {
       const events = history.getEvents();
       const answered = new Set<string>();
       for (const e of events) {
-        if (e.type === "agent.tool_result") {
-          const id = (e as unknown as { tool_use_id?: string }).tool_use_id;
+        if (e.type === "agent.tool_result" || e.type === "agent.mcp_tool_result") {
+          const id = (e as unknown as { tool_use_id?: string; mcp_tool_use_id?: string }).tool_use_id ?? (e as unknown as { mcp_tool_use_id?: string }).mcp_tool_use_id;
           if (id) answered.add(id);
         }
       }
       for (const e of events) {
-        if (e.type !== "agent.tool_use" && e.type !== "agent.custom_tool_use") continue;
+        if (e.type !== "agent.tool_use" && e.type !== "agent.custom_tool_use" && e.type !== "agent.mcp_tool_use") continue;
         if (((e as { session_thread_id?: string }).session_thread_id ?? "sthr_primary") !== threadId) continue;
         const id = (e as unknown as { id?: string }).id;
         if (!id || answered.has(id)) continue;
         closedIds.add(id);
-        // Same shape as the existing interruptPending settle path above
-        // (agent.tool_result, is_error, interrupted); openma-common
-        // decodes it to the existing OpenMA `tool.failed`. No new fields.
         const thread = (e as { session_thread_id?: string }).session_thread_id;
-        const closed = {
-          type: "agent.tool_result",
-          tool_use_id: id,
-          content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }],
-          is_error: true,
-          ...(thread && thread !== "sthr_primary" ? { session_thread_id: thread } : {}),
-        } as unknown as SessionEvent;
-        history.append(closed);
-        if (fence === undefined) this.broadcastEventIgnoringExecutionFence(closed);
-        else this.broadcastEvent(closed, fence);
+        const closed = (e.type === "agent.mcp_tool_use"
+          ? { type: "agent.mcp_tool_result", mcp_tool_use_id: id, content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }], is_error: true }
+          : { type: "agent.tool_result", tool_use_id: id, content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }], is_error: true }) as Record<string, unknown>;
+        if (thread && thread !== "sthr_primary") closed.session_thread_id = thread;
+        history.append(closed as unknown as SessionEvent);
+        if (fence === undefined) this.broadcastEventIgnoringExecutionFence(closed as unknown as SessionEvent);
+        else this.broadcastEvent(closed as unknown as SessionEvent, fence);
         closedCount++;
       }
       const before = this.state.pending_tool_calls ?? [];
@@ -6014,8 +6011,8 @@ export class SessionDO extends DurableObject<Env> {
         if (ctx.runtime.pendingConfirmations?.length) {
           const answered = new Set<string>();
           for (const e of history.getEvents()) {
-            if (e.type === "agent.tool_result" || e.type === "user.tool_result") {
-              const id = (e as unknown as { tool_use_id?: string }).tool_use_id;
+            if (e.type === "agent.tool_result" || e.type === "user.tool_result" || e.type === "agent.mcp_tool_result") {
+              const id = (e as unknown as { tool_use_id?: string; mcp_tool_use_id?: string }).tool_use_id ?? (e as unknown as { mcp_tool_use_id?: string }).mcp_tool_use_id;
               if (id) answered.add(id);
             }
           }

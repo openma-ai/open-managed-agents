@@ -94,7 +94,7 @@ function toContentBlock(item: unknown): ToolResultContentBlock | null {
   return null;
 }
 
-/** Convert an arbitrary tool execution return value into CMA `ToolResultContentBlock[]`. */
+/** Convert an arbitrary tool execution return value (including MCP CallToolResult payloads) into CMA `ToolResultContentBlock[]`. */
 export function toToolResultContentBlocks(value: unknown): ToolResultContentBlock[] {
   if (typeof value === "string") return [{ type: "text", text: value }];
   if (value === undefined) return [{ type: "text", text: "" }];
@@ -105,6 +105,25 @@ export function toToolResultContentBlocks(value: unknown): ToolResultContentBloc
     if (mapped.every((entry): entry is ToolResultContentBlock => entry !== null)) {
       return mapped;
     }
+  }
+  if (isObjectRecord(value) && Array.isArray(value.content)) {
+    const blocks = value.content.map((item) => {
+      if (isObjectRecord(item) && item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
+        return { type: "image", source: { type: "base64", data: item.data, mediaType: item.mimeType } } as ToolResultContentBlock;
+      }
+      const mapped = toContentBlock(item);
+      if (mapped !== null) return mapped;
+      try {
+        return { type: "text", text: JSON.stringify(item) ?? String(item) } as ToolResultContentBlock;
+      } catch {
+        return { type: "text", text: String(item) } as ToolResultContentBlock;
+      }
+    });
+    if (blocks.length > 0) return blocks;
+    if ("structuredContent" in value && value.structuredContent !== undefined) {
+      return [{ type: "text", text: JSON.stringify(value.structuredContent) ?? "" }];
+    }
+    return [{ type: "text", text: "" }];
   }
   try {
     return [{ type: "text", text: JSON.stringify(value) ?? String(value) }];

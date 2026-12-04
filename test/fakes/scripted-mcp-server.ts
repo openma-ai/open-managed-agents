@@ -88,6 +88,7 @@ export function createScriptedMcpServer(options: ScriptedMcpServerOptions = {}) 
     closedRequestCount: 0,
     closed: false,
   };
+  let openSessions = 0;
 
   function count(method: string) {
     state.counts[method] = (state.counts[method] ?? 0) + 1;
@@ -115,12 +116,11 @@ export function createScriptedMcpServer(options: ScriptedMcpServerOptions = {}) 
     const request = new Request(input, init);
     state.requests.push(request.clone());
 
-    if (state.closed) {
-      state.closedRequestCount += 1;
-      return new Response("MCP session is closed", { status: 404 });
-    }
-
     if (request.method === "DELETE") {
+      if (state.closed) {
+        state.closedRequestCount += 1;
+        return new Response("MCP session is closed", { status: 404 });
+      }
       count("DELETE");
       if (requireSession && request.headers.get("mcp-session-id") !== sessionId) {
         state.invalidSessionCount += 1;
@@ -128,11 +128,16 @@ export function createScriptedMcpServer(options: ScriptedMcpServerOptions = {}) 
       }
       const planned = await plannedResponse("DELETE");
       if (planned) return planned;
-      state.closed = true;
+      if (openSessions > 0) openSessions -= 1;
+      if (openSessions === 0) state.closed = true;
       return new Response(null, { status: 200 });
     }
 
     if (request.method === "GET") {
+      if (state.closed) {
+        state.closedRequestCount += 1;
+        return new Response("MCP session is closed", { status: 404 });
+      }
       count("GET");
       if (requireSession && request.headers.get("mcp-session-id") !== sessionId) {
         state.invalidSessionCount += 1;
@@ -146,17 +151,29 @@ export function createScriptedMcpServer(options: ScriptedMcpServerOptions = {}) 
     try {
       message = await request.json() as JsonRpcMessage;
     } catch {
+      if (state.closed) {
+        state.closedRequestCount += 1;
+        return new Response("MCP session is closed", { status: 404 });
+      }
       return jsonRpcError(undefined, -32700, "Parse error");
     }
-    state.messages.push(message);
     const method = message.method ?? "<missing>";
+    const isPreSession = method === "initialize" || method === "server/discover";
+    const incomingSessionId = request.headers.get("mcp-session-id");
+    // Streamable HTTP DELETE terminates only the addressed session; a new client
+    // performing pre-session discovery/initialize without an mcp-session-id starts
+    // a new session cleanly, while calls against the terminated session fail 404.
+    if (state.closed && !(isPreSession && !incomingSessionId)) {
+      state.closedRequestCount += 1;
+      return new Response("MCP session is closed", { status: 404 });
+    }
+    state.messages.push(message);
     count(method);
 
-    const isPreSession = method === "initialize" || method === "server/discover";
     if (
       requireSession
       && !isPreSession
-      && request.headers.get("mcp-session-id") !== sessionId
+      && incomingSessionId !== sessionId
     ) {
       state.invalidSessionCount += 1;
       return new Response("unknown MCP session", { status: 404 });
@@ -169,6 +186,8 @@ export function createScriptedMcpServer(options: ScriptedMcpServerOptions = {}) 
       return jsonRpcError(message.id, -32601, "Method not found");
     }
     if (method === "initialize") {
+      openSessions += 1;
+      state.closed = false;
       return jsonRpcResult(message.id!, {
         protocolVersion: String(message.params?.protocolVersion ?? "2025-06-18"),
         capabilities: { tools: {} },

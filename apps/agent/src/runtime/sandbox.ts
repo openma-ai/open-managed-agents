@@ -90,6 +90,12 @@ export class CloudflareSandbox
   private processEnv: Record<string, string> = {};
   private outboundRequired = false;
   private controlPlaneHostname: string | null = null;
+  private lastOutboundOpts: {
+    environmentId?: string;
+    workId?: string;
+    tokenSha256?: string;
+    required?: boolean;
+  } | null = null;
   private readonly image: CloudflareSandboxImage | null;
   private readonly namespace: unknown;
   private readonly namespaceError: unknown;
@@ -713,6 +719,75 @@ export class CloudflareSandbox
     }
   }
 
+  /**
+   * Launch an installed `OPENMA_WORK_MODE=tool-worker` process inside the container
+   * so `sandbox_local` tools execute without blocking SessionDO or exposing Vault secrets.
+   */
+  async startToolWorker(input: {
+    workspaceId: string;
+    sessionId: string;
+    controlPlaneBaseUrl: string;
+    token: string;
+    command?: string;
+    workspacePath?: string;
+    leaseTtlMs?: number;
+    idleMs?: number;
+  }): Promise<Pick<ProcessHandle, "id" | "pid" | "kill" | "getStatus"> | null> {
+    if (!input.workspaceId || !input.sessionId) {
+      throw new TypeError("Tool worker requires workspaceId and sessionId");
+    }
+    if (!input.token.startsWith("oma_tw_v1.")) {
+      throw new TypeError("Tool worker requires an oma_tw_v1. session token");
+    }
+    let origin: URL;
+    try {
+      origin = new URL(input.controlPlaneBaseUrl);
+      if ((origin.protocol !== "http:" && origin.protocol !== "https:") || origin.username || origin.password) {
+        throw new Error("invalid protocol or credentials");
+      }
+    } catch {
+      throw new TypeError("Tool worker controlPlaneBaseUrl must be an HTTP(S) origin");
+    }
+    const command = input.command ?? this.env.OPENMA_WORK_RUNNER_COMMAND ?? "/opt/openma/bin/openma-acp-work-item";
+    if (!/^\/[A-Za-z0-9_./-]+$/u.test(command) || command.split("/").includes("..")) {
+      throw new TypeError("Tool worker command must be an installed absolute path");
+    }
+    if (this.controlPlaneHostname !== origin.hostname) {
+      await this.setOutboundContext({
+        ...(this.lastOutboundOpts ?? {}),
+        tenantId: input.workspaceId,
+        sessionId: input.sessionId,
+        controlPlaneBaseUrl: origin.origin,
+      });
+    }
+    const sandbox = await this.getSandbox();
+    if (typeof sandbox.startProcess !== "function") return null;
+    try {
+      const workspacePath = input.workspacePath ?? this.workdir ?? CLOUDFLARE_DEFAULT_WORKSPACE_ROOT;
+      const proc = await sandbox.startProcess("exec " + shellQuote(command), {
+        env: {
+          OPENMA_WORK_MODE: "tool-worker",
+          OPENMA_CONTROL_PLANE_URL: origin.origin,
+          OPENMA_SESSION_ID: input.sessionId,
+          OPENMA_TOOL_WORKER_TOKEN: input.token,
+          OPENMA_WORKSPACE_PATH: workspacePath,
+          ...(input.leaseTtlMs !== undefined ? { OPENMA_TOOL_WORKER_LEASE_TTL_MS: String(input.leaseTtlMs) } : {}),
+          ...(input.idleMs !== undefined ? { OPENMA_TOOL_WORKER_IDLE_MS: String(input.idleMs) } : {}),
+        },
+        cwd: workspacePath,
+      });
+      if (!proc?.id || typeof proc.kill !== "function" || typeof proc.getStatus !== "function") return null;
+      return {
+        id: proc.id,
+        pid: proc.pid,
+        kill: (signal: string) => proc.kill(signal),
+        getStatus: () => proc.getStatus(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async spawnDuplexProcess(
     spec: SandboxDuplexProcessSpec,
   ): Promise<SandboxDuplexProcess> {
@@ -1008,6 +1083,12 @@ export class CloudflareSandbox
       }
     }
     this.controlPlaneHostname = controlPlane?.hostname ?? null;
+    this.lastOutboundOpts = {
+      environmentId: opts.environmentId,
+      workId: opts.workId,
+      tokenSha256: opts.tokenSha256,
+      required: this.outboundRequired,
+    };
     try {
       const sandbox = await this.getSandbox();
       const hasFn = typeof sandbox.setOutboundHandler === "function";
@@ -1103,6 +1184,7 @@ export class CloudflareSandbox
         await Promise.all(bindings);
       }
       this.controlPlaneHostname = null;
+      this.lastOutboundOpts = null;
     } catch (err) {
       console.error(
         `[sandbox] revokeOutboundContext failed work=${opts.workId.slice(0, 12)} generation=${opts.generation}: ${(err as Error).message ?? err}`,

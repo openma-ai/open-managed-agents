@@ -87,3 +87,4 @@ export { buildWorkFinalizationRoutes } from "./work-finalization";
 
 export * from "./work-bootstrap";
 export { buildCoreCustomToolsRoutes } from './core-custom-tools';
+export * from "./tool-requests";

@@ -250,4 +250,11 @@
       ]
     }
   }
+  // Optional Cloudflare Queue offload for stateless `host_io` tools (`web_search`, `web_fetch`,
+  // `codemode`, `mcp_*`). Provision the queue first with `wrangler queues create managed-agents-host-tools`,
+  // then uncomment the binding inside the target env block:
+  // "queues": {
+  //   "producers": [{ "binding": "HOST_TOOL_QUEUE", "queue": "managed-agents-host-tools" }],
+  //   "consumers": [{ "queue": "managed-agents-host-tools", "max_batch_size": 10, "max_concurrency": 20 }]
+  // }
 }

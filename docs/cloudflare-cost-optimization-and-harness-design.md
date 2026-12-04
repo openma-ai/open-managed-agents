@@ -37,7 +37,11 @@
 2. **方案 4（手搓多 Session 分片 DO）是过度设计的奇技淫巧**：
    - 在 1,000 万 Turns/月这种体量下，光上游 LLM Token 成本就高达 **$10 万–$50 万/月**，方案 2 的 `$237/月` 连总账单的 **0.05%** 都不到；
    - 为了省几十到两百美元，自己去维护分片目录、6 维负载汇报、跨片扇出查询、冷热数据淘汰回 R2、128 MB 共享内存 OOM 爆炸半径、单 DO 10 GB SQLite 上限与单调用 6 并发出站连接争抢，完全得不偿失。
-> **现状边界说明**：当前分支已落地 `managed_tool_requests` 持久化与模型轮次 Park（`parkAfterEnqueue: true`）、同轮工具并发、崩溃恢复以及 Node 侧 `OMA_ROLE=tool` 独立进程拆出；在 Cloudflare 侧，当前默认工具仍由 `SessionToolDispatchController.wake()` 在同一个 `SessionDO` 的 `ctx.waitUntil()` 内执行 drain，因此当前 Cloudflare DO Duration 仍会覆盖工具等待时长。下表中的**方案 2** 展示的是后续把 Cloudflare `managed_tool_requests` drain 从 `SessionDO.ctx.waitUntil()` 卸到无状态/外部 Tool Worker 或容器异步回调后的目标稳态账单。
+> **三平面执行与实现现状说明**：Cloudflare 与 Node 现已完整落地 `managed_tool_requests` 持久化、模型轮次 Park（`parkAfterEnqueue: true`）、同轮工具并发、崩溃恢复以及 **0 DO 挂起墙钟的三平面拆分**：
+> 1. **`sandbox_local`**（仅 `bash`/`read`/`write`/`edit`/`glob`/`grep`）：直接在沙箱容器内通过现有 ACP work 二进制（`OPENMA_WORK_MODE=tool-worker`）拉取 `/v1/oma/sessions/:sessionId/tool-requests/{claim,heartbeat,complete}` 执行，使用受 `oma-sandbox` 严格 6 段路径放行约束的加密短令牌 `oma_tw_v1.`，Vault 凭证永不进沙箱。
+> 2. **`host_io`**（`web_search`/`web_fetch`/`codemode`/`mcp_invoke`/`mcp__*`）：**绝对不进沙箱容器**，由无状态 Cloudflare Worker Queue（`HOST_TOOL_QUEUE`，只计 CPU、15 分钟墙钟上限）在主控/边缘无状态执行并把 `user.tool_result` 推回 `SessionDO`；若未配置 `HOST_TOOL_QUEUE` 绑定则安全回退本地 drain。
+> 3. **`session_local`**（`schedule*`/`browser_*`/`call_agent_*`/`general_subagent`/`acp_install`/未知工具）：保留在 `SessionDO` 本地。
+> Node 侧同步支持通过 `OMA_ROLE=tool` 独立进程或沙箱 Pull 路由协同执行（统一适配 D1/SQLite/PostgreSQL/MySQL），使 `SessionDO` 真正进入下表**方案 2** 稳态。
 
 3. **方案 2（1 DO = 1 Session + 工具异步 Hold 目标稳态）赢在克制**：
    - **当 Cloudflare 工具 drain 移出 `SessionDO` 后，即可砍掉约 67% DO 时长**（10 万 turns `$0`，100 万 turns `$19/月`，1,000 万 turns `$236.7/月` vs 方案 1 `$704.0/月`），因为静默等 30–600 秒的沙箱命令不再占住 DO；
@@ -65,10 +69,10 @@ Model Step (在 SessionDO / Node Brain 内单步执行，硬超时 ≤ 5min)
   ▼
 ToolRequestDispatcher ──► 写入 managed_tool_requests ──► 模型 Turn 立刻 Park!
                                        │
-                                       ▼ (不再阻塞模型循环；Node OMA_ROLE=tool 已解耦进程，
-                                          CF 当前由 SessionDO.ctx.waitUntil() 驱动 drain，
-                                          后续卸出 SessionDO 即释放 DO 工具等待墙钟)
-                        Durable Tool Worker / Sandbox
+                                       ▼ (三平面零 DO 挂起异步执行：Node 支持 OMA_ROLE=tool 与 Pull Worker；
+                                          CF `sandbox_local` 进容器 pull worker，
+                                          `host_io` 走无状态 HOST_TOOL_QUEUE，DO 挂起时长为 0)
+                        Durable Tool Worker / Sandbox / HOST_TOOL_QUEUE
                          ├── read(a.ts)  [parallel_safe] ──┐ 并发执行
                          ├── read(b.ts)  [parallel_safe] ──┘
                          ├── edit(a.ts)  [resource_serial: file:/a.ts]
@@ -100,6 +104,6 @@ ToolRequestDispatcher ──► 写入 managed_tool_requests ──► 模型 Tu
 ## 三、四条克制的工程结论
 
 1. **先算宏观比例，再谈极致省钱**：当某项基础设施只占总业务成本不到 0.1%（例如 100 万 Turns `$19/月`），任何需要自研分布式分片/迁移机制的优化都是负收益。
-2. **把长等待拆异步（80/20），让短流式就地跑**：先通过 `managed_tool_requests` 与模型 Turn Park 解决超时、并发与可恢复性（Node 侧已支持 `OMA_ROLE=tool` 独立进程）；Cloudflare 侧后续再把工具 drain 移出 `SessionDO.ctx.waitUntil()` 后即可拿走约 67% 的 DO 时长账单。同时让短流式留在 `SessionDO` 本地直推 Hibernatable WS，避免 DO Request 费和上下文 I/O 放大。
+2. **把长等待拆异步（80/20），让短流式就地跑**：通过 `managed_tool_requests` 模型 Turn Park 与三平面异步执行拆分（Node 支持 `OMA_ROLE=tool` 与 Pull Worker；Cloudflare 上 `sandbox_local` 由容器内 pull worker 执行、`host_io` 走无状态 `HOST_TOOL_QUEUE` 不进沙箱、`session_local` 留 DO），彻底拿走约 67% 的 DO 时长账单。同时让短流式留在 `SessionDO` 本地直推 Hibernatable WS，避免 DO Request 费和上下文 I/O 放大。
 3. **用不可变事件日志和统一 `SqlClient` 换长期演进自由**：核心领域不绑死 D1 或某家云厂商，PostgreSQL / MySQL / D1 / DO SQLite 跑同一套归约与调度内核。
 4. **删代码比加代码更值钱**：清掉 10,700 行不再需要的 `RuntimeRoom` / `oma bridge` 中继栈，比新造任何酷炫抽象都更能提升系统可靠性。

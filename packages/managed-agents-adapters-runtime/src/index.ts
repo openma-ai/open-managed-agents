@@ -47,6 +47,7 @@ export * from "./environment-work-webhook-wakeup";
 export { OpaqueEnvironmentWorkSessionCredentialIssuer } from "./environment-work-session-credential-issuer";
 export * from "./environment-work-session-token";
 export * from "./environment-work-runtime-ingress";
+export * from "./tool-worker-token";
 export {
   InProcessDreamExecutionScheduler,
   inProcessDreamExecutionSchedulerModule,

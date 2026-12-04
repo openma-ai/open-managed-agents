@@ -45,6 +45,8 @@ export interface Env {
    *  `wrangler r2 bucket notification create`); this binding only exists
    *  if some code path needs to enqueue messages directly (none today). */
   MEMORY_QUEUE?: Queue<R2EventMessage>;
+  HOST_TOOL_QUEUE?: Queue<HostToolQueueMessage>;
+  OPENMA_WORK_RUNNER_COMMAND?: string;
   // Cloudflare Browser Rendering — only bound on agent worker (sandbox-default)
   BROWSER?: Fetcher;
   AI?: Ai;
@@ -460,6 +462,15 @@ export interface Env {
  * The shape mirrors the public R2 events spec; if/when @cloudflare/workers-types
  * exports an official type for this, switch to it.
  */
+export interface HostToolQueueMessage {
+  workspaceId: string;
+  sessionId: string;
+  doNameKind: "scoped" | "legacy";
+  sandboxId?: string;
+  requestId?: string;
+  sessionThreadId?: string;
+}
+
 export interface R2EventMessage {
   account: string;
   action:

@@ -7,7 +7,8 @@
     ".": "./src/index.ts",
     "./codemode-node": "./src/codemode-node.ts",
     "./harness-session": "./src/harness-session.ts",
-    "./brain-step": "./src/brain-step.ts"
+    "./brain-step": "./src/brain-step.ts",
+    "./sandbox-local-tools": "./src/sandbox-local-tools.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.111",

@@ -5,7 +5,6 @@ import type { ToolConcurrencyScheduler } from "@open-managed-agents/session-runt
 import { z } from "zod";
 import type { HarnessContext } from "./interface";
 import { getDeclaredToolCapability, resolveToolCapability } from "./tool-capabilities";
-import { isMcpTool } from "./tool-events";
 import { AUTO_PERMISSION_ASK, ToolFailureError } from "./tools";
 
 export const TOOL_HOLD_RESULT = Symbol.for("openma.toolHoldResult");
@@ -107,10 +106,10 @@ export function toolsToPi(ctx: HarnessContext, options?: ToolsToPiOptions): Agen
             };
           }
           try {
-            // MCP clients own a live Streamable HTTP session for the lifetime of
-            // the tool set, and host-orchestration tools (subagent thread control)
-            // coordinate live session threads without touching SandboxPort.
-            if (isMcpTool(name) || tool.metadata?.openmaHostOrchestration === true) {
+            // Host-orchestration tools (subagent thread control) coordinate live
+            // session threads without touching SandboxPort. MCP and sandbox/IO
+            // tools route through the durable ToolDispatcherPort.
+            if (tool.metadata?.openmaHostOrchestration === true) {
               const value = await tool.execute!(params, { toolCallId, messages: [], abortSignal: signal });
               if (isHeldToolResult(value)) {
                 ctx.runtime.pendingConfirmations ??= [];
@@ -273,6 +272,9 @@ function toPiContentBlock(item: unknown): TextContent | ImageContent | null {
   if (block.type === "text" && typeof block.text === "string") {
     return { type: "text", text: block.text };
   }
+  if (block.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string") {
+    return { type: "image", mimeType: block.mimeType, data: block.data };
+  }
   if (block.type === "image" && block.source && typeof block.source === "object") {
     const source = block.source as Record<string, unknown>;
     if (
@@ -294,6 +296,19 @@ export function valueToPiContent(value: unknown): Array<TextContent | ImageConte
     const mapped = value.map(toPiContentBlock);
     if (mapped.every((entry): entry is TextContent | ImageContent => entry !== null)) {
       return mapped;
+    }
+  }
+  if (value && typeof value === "object" && !Array.isArray(value) && "content" in value) {
+    const mcp = value as { content?: unknown; structuredContent?: unknown };
+    if (Array.isArray(mcp.content)) {
+      const blocks = mcp.content.map((part) =>
+        toPiContentBlock(part) ?? { type: "text" as const, text: JSON.stringify(part) ?? String(part) },
+      );
+      if (blocks.length > 0) return blocks;
+      if (mcp.structuredContent !== undefined) {
+        return [{ type: "text", text: JSON.stringify(mcp.structuredContent) ?? "" }];
+      }
+      return [{ type: "text", text: "" }];
     }
   }
   return [{ type: "text", text: JSON.stringify(value) ?? String(value) }];

@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { SqlClient } from "@open-managed-agents/sql-client";
-import type { ToolRequestInput } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
+import {
+  HOST_IO_TOOL_NAMES,
+  MCP_TOOL_NAME_PREFIX,
+  SANDBOX_LOCAL_TOOL_NAMES,
+  type ToolRequestInput,
+} from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import { SqlToolRequestStore } from "../src/tool-dispatch-sql";
 
 const t0 = "2026-11-21T00:00:00.000Z";
@@ -324,6 +329,87 @@ export function toolDispatchSqlAuthorityConformance(
           ...(p2.type === "claimed" ? p2.leases : []),
         ].map((l) => l.request.id).sort();
         expect(claimedIds).toEqual([writeA.id, webFetch.id].sort());
+      });
+    });
+
+    it("filters by multi-plane tool name/prefix rules while preserving cross-plane admission barriers", async () => {
+      await withSql(async (sql) => {
+        const store = new SqlToolRequestStore(sql, { dialect });
+        const scope = { workspaceId: `ws-${randomUUID()}`, sessionId: `s-${randomUUID()}` };
+        const hostFilter = { toolNames: HOST_IO_TOOL_NAMES, toolNamePrefixes: [MCP_TOOL_NAME_PREFIX] };
+        const sessionLocalFilter = {
+          excludeToolNames: [...SANDBOX_LOCAL_TOOL_NAMES, ...HOST_IO_TOOL_NAMES],
+          excludeToolNamePrefixes: [MCP_TOOL_NAME_PREFIX],
+        };
+
+        // 1. Prefix matching treats "_" literally (mcpXX must NOT match "mcp__"), and
+        // sandbox vs host vs session_local pools stay cleanly partitioned when non-conflicting.
+        const rRead = makeRequest(scope, `read-${randomUUID()}`, "read", { concurrency: "parallel_safe", createdAt: at(0) });
+        const rWeb = makeRequest(scope, `web-${randomUUID()}`, "web_search", { concurrency: "parallel_safe", createdAt: at(1) });
+        const rMcp = makeRequest(scope, `mcp-${randomUUID()}`, "mcp__gh__create_issue", { concurrency: "exclusive", createdAt: at(2) });
+        const rLookalike = makeRequest(scope, `fake-${randomUUID()}`, "mcpXXfake", { concurrency: "parallel_safe", createdAt: at(3) });
+        const rSched = makeRequest(scope, `sched-${randomUUID()}`, "schedule", { concurrency: "parallel_safe", createdAt: at(4) });
+        for (const req of [rRead, rWeb, rLookalike, rSched]) await store.enqueue(req);
+
+        const sClaim = await store.poll({ workerId: "sbx", now: at(5), leaseTtlMs: 30_000, limit: 4, toolNames: SANDBOX_LOCAL_TOOL_NAMES, ...scope });
+        expect(sClaim.type === "claimed" ? sClaim.leases.map((l) => l.request.id) : []).toEqual([rRead.id]);
+
+        const hClaim = await store.poll({ workerId: "host", now: at(5), leaseTtlMs: 30_000, limit: 4, ...hostFilter, ...scope });
+        expect(hClaim.type === "claimed" ? hClaim.leases.map((l) => l.request.id) : []).toEqual([rWeb.id]);
+
+        const lClaim = await store.poll({ workerId: "do", now: at(5), leaseTtlMs: 30_000, limit: 4, ...sessionLocalFilter, ...scope });
+        expect(lClaim.type === "claimed" ? lClaim.leases.map((l) => l.request.id) : []).toEqual([rLookalike.id, rSched.id]);
+
+        // Settle initial calls before testing exclusive cross-plane barriers.
+        for (const lease of [
+          ...(sClaim.type === "claimed" ? sClaim.leases : []),
+          ...(hClaim.type === "claimed" ? hClaim.leases : []),
+          ...(lClaim.type === "claimed" ? lClaim.leases : []),
+        ]) {
+          await store.complete({ fence: lease.fence, result: { status: "succeeded", isError: false, content: "ok", completedAt: at(6) } });
+        }
+
+        // 2. Exclusive bash blocks a later parallel_safe web_search until bash completes.
+        const bash1 = makeRequest(scope, `bash-${randomUUID()}`, "bash", { concurrency: "exclusive", createdAt: at(10) });
+        const webAfterBash = makeRequest(scope, `web2-${randomUUID()}`, "web_search", { concurrency: "parallel_safe", createdAt: at(11) });
+        await store.enqueue(bash1);
+        await store.enqueue(webAfterBash);
+
+        await expect(store.poll({ workerId: "host", now: at(12), leaseTtlMs: 30_000, limit: 4, ...hostFilter, ...scope }))
+          .resolves.toEqual({ type: "empty" });
+        const bashClaim = await store.poll({ workerId: "sbx", now: at(12), leaseTtlMs: 30_000, limit: 4, toolNames: SANDBOX_LOCAL_TOOL_NAMES, ...scope });
+        expect(bashClaim.type).toBe("claimed");
+        if (bashClaim.type !== "claimed") return;
+        await expect(store.poll({ workerId: "host", now: at(13), leaseTtlMs: 30_000, limit: 4, ...hostFilter, ...scope }))
+          .resolves.toEqual({ type: "empty" });
+        await store.complete({ fence: bashClaim.leases[0]!.fence, result: { status: "succeeded", isError: false, content: "ok", completedAt: at(14) } });
+
+        // 3. Enqueue exclusive mcp__ before parallel_safe read: complete webAfterBash, then host claims mcp__, and sandbox CANNOT claim read until mcp__ completes.
+        await store.enqueue({ ...rMcp, createdAt: at(15) });
+        const readAfterMcp = makeRequest(scope, `read2-${randomUUID()}`, "read", { concurrency: "parallel_safe", createdAt: at(16) });
+        await store.enqueue(readAfterMcp);
+
+        const web2Claim = await store.poll({ workerId: "host", now: at(17), leaseTtlMs: 30_000, limit: 4, ...hostFilter, ...scope });
+        expect(web2Claim.type === "claimed" ? web2Claim.leases.map((l) => l.request.id) : []).toEqual([webAfterBash.id]);
+        if (web2Claim.type === "claimed") {
+          await store.complete({ fence: web2Claim.leases[0]!.fence, result: { status: "succeeded", isError: false, content: "ok", completedAt: at(18) } });
+        }
+        // Even while rMcp is still queued ahead of readAfterMcp, sandbox cannot claim readAfterMcp.
+        await expect(store.poll({ workerId: "sbx", now: at(18), leaseTtlMs: 30_000, limit: 4, toolNames: SANDBOX_LOCAL_TOOL_NAMES, ...scope }))
+          .resolves.toEqual({ type: "empty" });
+        const mcpClaim = await store.poll({ workerId: "host", now: at(19), leaseTtlMs: 30_000, limit: 4, ...hostFilter, ...scope });
+        expect(mcpClaim.type === "claimed" ? mcpClaim.leases.map((l) => l.request.id) : []).toEqual([rMcp.id]);
+        await expect(store.poll({ workerId: "sbx", now: at(19), leaseTtlMs: 30_000, limit: 4, toolNames: SANDBOX_LOCAL_TOOL_NAMES, ...scope }))
+          .resolves.toEqual({ type: "empty" });
+        if (mcpClaim.type === "claimed") {
+          await store.complete({ fence: mcpClaim.leases[0]!.fence, result: { status: "succeeded", isError: false, content: "ok", completedAt: at(20) } });
+        }
+        const readUnblocked = await store.poll({ workerId: "sbx", now: at(21), leaseTtlMs: 30_000, limit: 4, toolNames: SANDBOX_LOCAL_TOOL_NAMES, ...scope });
+        expect(readUnblocked.type === "claimed" ? readUnblocked.leases.map((l) => l.request.id) : []).toEqual([readAfterMcp.id]);
+
+        // Empty include arrays fail closed.
+        await expect(store.poll({ workerId: "none", now: at(22), leaseTtlMs: 30_000, toolNames: [], ...scope }))
+          .resolves.toEqual({ type: "empty" });
       });
     });
   });

@@ -62,7 +62,7 @@ describe("ADR 0018 pure session projection kernel", () => {
         ],
       },
       {
-        name: "mcp tool with ask permission -> allow leaves neither worker nor client open",
+        name: "mcp tool with ask permission -> allow dispatches through worker",
         events: [
           { seq: 1, type: "user.message", processedAtMs: 1000 },
           { seq: 2, id: "mcp_1", type: "agent.mcp_tool_use", name: "mcp_github_issue", evaluated_permission: "ask" },
