@@ -616,11 +616,11 @@ describe("SessionDO recovery — DO-level", () => {
       )
       .run();
 
-    // Trigger the alarm() callback. runDurableObjectAlarm only fires
-    // if a storage alarm is set, so set one in the past first; the
-    // workerd runtime then runs alarm() the moment we call.
+    // Trigger the alarm() callback. runDurableObjectAlarm fires any armed
+    // storage alarm immediately, so keep it in the future to avoid workerd
+    // auto-firing and racing runDurableObjectAlarm().
     await runInDurableObject(stub, async (_inst, state) => {
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
     await runDurableObjectAlarm(stub);
     await new Promise((r) => setTimeout(r, 100));
@@ -653,7 +653,7 @@ describe("SessionDO recovery — DO-level", () => {
     expect(before.status).toBe("idle");
 
     await runInDurableObject(stub, async (_inst, state) => {
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
     await runDurableObjectAlarm(stub);
     await new Promise((r) => setTimeout(r, 50));
@@ -686,7 +686,7 @@ describe("SessionDO recovery — DO-level", () => {
       .run();
 
     await runInDurableObject(stub, async (_inst, state) => {
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
     await runDurableObjectAlarm(stub);
     await new Promise((r) => setTimeout(r, 100));
@@ -718,7 +718,7 @@ describe("SessionDO recovery — DO-level", () => {
         id: "tu_combined",
         name: "bash",
       });
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
     // Plant the orphan-turn marker in D1.
@@ -778,7 +778,7 @@ describe("SessionDO recovery — DO-level", () => {
     await runInDurableObject(stub, async (instance, state) => {
       const set = (instance as { _activeTurnIds: Set<string> })._activeTurnIds;
       set.add(ownTurnId);
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
     await runDurableObjectAlarm(stub);
     await new Promise((r) => setTimeout(r, 100));
@@ -824,7 +824,7 @@ describe("SessionDO recovery — DO-level", () => {
     // Deliberately do NOT add to _activeTurnIds — that's the whole
     // point of "real orphan from a previous incarnation".
     await runInDurableObject(stub, async (_inst, state) => {
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
     await runDurableObjectAlarm(stub);
     await new Promise((r) => setTimeout(r, 100));
@@ -921,7 +921,7 @@ describe("SessionDO recovery — DO-level", () => {
       for (let i = 0; i < 10; i++) {
         history.append({ type: "agent.tool_use", id: `tu_${i}`, name: "noop", input: {} });
       }
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
     // Plant the orphan-turn marker in D1 (after seed; matches
     // orphan_combined).
@@ -978,7 +978,7 @@ describe("SessionDO recovery — DO-level", () => {
     });
 
     await runInDurableObject(stub, async (_inst, state) => {
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
     await runDurableObjectAlarm(stub);
     await new Promise((r) => setTimeout(r, 100));
@@ -1080,7 +1080,7 @@ describe("SessionDO recovery — DO-level", () => {
       anyInstance._draining.clear();
       anyInstance._instanceStartedAt = Date.now() + 1;
       anyInstance._coldStartFlushDone = true;
-      await state.storage.setAlarm(Date.now() - 1_000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
     await runDurableObjectAlarm(stub);
@@ -1165,7 +1165,7 @@ describe("SessionDO recovery — DO-level", () => {
         name: "run_tests",
         input: {},
       });
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
     await runDurableObjectAlarm(stub);
@@ -1279,7 +1279,7 @@ describe("SessionDO recovery — DO-level", () => {
           session_thread_id: "sthr_primary",
         });
       await state.storage.deleteAlarm();
-      await state.storage.setAlarm(Date.now() - 1_000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
 
       const ctx = (instance as unknown as { ctx: { storage: {
         setAlarm: (t: number) => Promise<void>;
@@ -1489,7 +1489,7 @@ describe("SessionDO recovery — DO-level", () => {
         name: "bash",
         input: { command: "sleep 60" },
       });
-      await state.storage.setAlarm(Date.now() - 1_000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
     await runDurableObjectAlarm(stub);
@@ -1569,7 +1569,7 @@ describe("SessionDO recovery — DO-level", () => {
       // the sweep decision and that queued work keeps the alarm armed.
       (instance as { drainEventQueue(threadId: string): Promise<void> })
         .drainEventQueue = async () => {};
-      await state.storage.setAlarm(Date.now() - 1_000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
     await runDurableObjectAlarm(stub);
@@ -1732,7 +1732,7 @@ describe("SessionDO recovery — DO-level", () => {
           reasons.push(reason);
           return original(reason);
         };
-        if (trigger === "alarm") await state.storage.setAlarm(Date.now() - 1_000);
+        if (trigger === "alarm") await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
       });
 
       if (trigger === "cold") {
@@ -1809,7 +1809,7 @@ describe("SessionDO recovery — DO-level", () => {
         message_id: "msg_applied_partial",
         content: [{ type: "text", text: "partial output reused" }],
       });
-      await state.storage.setAlarm(Date.now() - 1_000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
     await runDurableObjectAlarm(stub);
@@ -1870,7 +1870,7 @@ describe("SessionDO recovery — DO-level", () => {
         name: "bash",
         input: { command: "sleep 60" },
       });
-      await state.storage.setAlarm(Date.now() - 1_000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
     await runDurableObjectAlarm(stub);
@@ -1910,7 +1910,7 @@ describe("SessionDO recovery — DO-level", () => {
       instance._recoveryFailures = 0;
       instance._recoveryRetryAtMs = null;
       await state.storage.deleteAlarm();
-      await state.storage.setAlarm(Date.now() - 1_000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
     await runDurableObjectAlarm(stub);
@@ -2019,7 +2019,7 @@ describe("SessionDO recovery — DO-level", () => {
       // Trigger the alarm BEFORE installing spies so the trigger
       // setAlarm/deleteAlarm calls aren't counted.
       await state.storage.deleteAlarm();
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
 
       spyArmed = true;
       ctx.storage.setAlarm = async (t: number) => {
@@ -2360,13 +2360,12 @@ describe("SessionDO recovery — DO-level", () => {
          VALUES (?, ?, ?, 'scheduled', ?)`,
         "sched_nuke", "_oma_test_nuke", "{}", past,
       );
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
-    // Alarm must run to completion without throwing — return value is
-    // false when the post-handler alarm slot is empty (no rearm), true
-    // when one was set; either way the loop has to complete cleanly.
-    await expect(runDurableObjectAlarm(stub)).resolves.not.toThrow();
+    // Alarm must fire once via runDurableObjectAlarm and run to completion
+    // without throwing (returns true because a future alarm was armed).
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
 
     // The schedule row was deleted by the callback. The post-loop
     // _scheduleNextAlarm reads the empty table and falls through to
@@ -2403,10 +2402,10 @@ describe("SessionDO recovery — DO-level", () => {
          VALUES (?, ?, ?, 'cron', ?, ?)`,
         "sched_cron", "_oma_test_cron", "{}", "* * * * *", past,
       );
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
-    await runDurableObjectAlarm(stub);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
     // Do not sleep here: `_scheduleNextAlarm` may re-arm at now+1ms when the
     // cron row is still due, and workerd will fire a chained alarm that
     // invokes the callback again. Read the count from DO state — the test
@@ -2456,11 +2455,11 @@ describe("SessionDO recovery — DO-level", () => {
          VALUES (?, ?, ?, 'scheduled', ?)`,
         "sched_bad", "_oma_test_payload_target", "<not json>", past,
       );
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
-    // Alarm must run to completion without throwing.
-    await expect(runDurableObjectAlarm(stub)).resolves.not.toThrow();
+    // Alarm must fire once and run to completion without throwing.
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
 
     // Row should be GONE — the poisoned-payload branch deletes it so
     // the alarm doesn't re-fire on the same broken row forever.
@@ -2497,10 +2496,10 @@ describe("SessionDO recovery — DO-level", () => {
          VALUES (?, ?, ?, 'scheduled', ?)`,
         "sched_good", "_oma_test_good", "{}", past,
       );
-      await state.storage.setAlarm(Date.now() - 1000);
+      await state.storage.setAlarm(Date.now() + 60 * 60 * 1_000);
     });
 
-    await expect(runDurableObjectAlarm(stub)).resolves.not.toThrow();
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
     await new Promise((r) => setTimeout(r, 50));
 
     expect(goodFiredCount).toBe(1);
