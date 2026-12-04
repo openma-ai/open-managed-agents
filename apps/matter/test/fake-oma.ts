@@ -42,6 +42,8 @@ export class FakeOma {
       tools?: Record<string, unknown>[];
     }
   >();
+  /** Events stored under each session-scoped Idempotency-Key. */
+  private readonly idempotent = new Map<string, { fingerprint: string; sent: StoredEvent[] }>();
   readonly requests: { method: string; path: string; body?: unknown; tenant?: string }[] = [];
   /** Accept the control plane's trusted-proxy headers with this secret. */
   trustSecret: string | undefined;
@@ -210,6 +212,24 @@ export class FakeOma {
     }
     if (action === "events" && method === "POST") {
       const events = (body as { events: FakeEvent[] }).events;
+      // Like OpenMA: a repeated Idempotency-Key returns the events it first
+      // stored without appending or dispatching them again; different input
+      // under the same key is a conflict.
+      const key = headers.get("idempotency-key");
+      const scoped = key === null ? null : `${id}\u0000${key}`;
+      const fingerprint = JSON.stringify(events);
+      if (scoped !== null) {
+        const previous = this.idempotent.get(scoped);
+        if (previous !== undefined) {
+          if (previous.fingerprint !== fingerprint) {
+            return Response.json(
+              { type: "error", error: { type: "conflict_error", message: "Idempotency key was already used with different input" } },
+              { status: 409 },
+            );
+          }
+          return Response.json({ data: previous.sent });
+        }
+      }
       const sent: StoredEvent[] = [];
       for (const event of events) {
         sent.push(this.append(id, event));
@@ -219,6 +239,7 @@ export class FakeOma {
           for (const reply of replies) this.append(id, reply);
         });
       }
+      if (scoped !== null) this.idempotent.set(scoped, { fingerprint, sent });
       return Response.json({ data: sent });
     }
     if (action === "events" && method === "GET") {
