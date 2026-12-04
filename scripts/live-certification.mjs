@@ -75,6 +75,11 @@ const PROVIDER_LANES = [
     command: ["pnpm", "--filter", "@open-managed-agents/sandbox-adapter-e2b", "test:certification"],
   },
   {
+    provider: "groundbox",
+    credentialRequirements: [{ anyOf: ["GROUNDBOX_API_KEY"] }],
+    command: ["pnpm", "--filter", "@open-managed-agents/sandbox-adapter-groundbox", "test:certification"],
+  },
+  {
     provider: "modal",
     credentialRequirements: [
       { anyOf: ["MODAL_TOKEN_ID"] },
