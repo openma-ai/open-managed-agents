@@ -8,7 +8,9 @@ import {
 import type { SessionEvent } from "@open-managed-agents/shared";
 import type { HarnessContext, HarnessRuntime } from "../src/interface";
 import { PiHarness } from "../src/pi-loop";
+import { createDispatcherForbiddenSandbox } from "../src/tool-capabilities";
 import { buildTools } from "../src/tools";
+import { createInMemoryToolDispatcher } from "./helpers/in-memory-tool-dispatcher";
 
 function runtime(events: SessionEvent[]): HarnessRuntime {
   return {
@@ -70,7 +72,7 @@ async function runPi(judge: (input: {
   const events: SessionEvent[] = [{ type: "user.message", content: [{ type: "text", text: "run it" }] }];
   const rt = runtime(events);
   const sb = sandbox();
-  const tools = await buildTools(agent(), sb as never, {
+  const tools = await buildTools(agent(), createDispatcherForbiddenSandbox() as never, {
     permissionJudge: async (input) => judge({
       toolCallId: input.toolCallId,
       toolName: input.toolName,
@@ -78,6 +80,10 @@ async function runPi(judge: (input: {
       history: input.history,
     }),
   });
+  const workerTools = await buildTools(agent(), sb as never, undefined, { enforcePermissions: false });
+  rt.toolDispatcher = createInMemoryToolDispatcher(() => workerTools as never, {
+    sessionId: "session-auto-permission",
+  }).dispatcher;
   const ctx = {
     agent: { id: "agent-auto-permission", model: faux.getModel().id },
     userMessage: events[0],

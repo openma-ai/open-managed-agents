@@ -15,9 +15,10 @@ import type {
 } from "@open-managed-agents/shared";
 import { LocalSubprocessSandbox } from "@open-managed-agents/sandbox/adapters/local-subprocess";
 import {
-  buildTools, PiHarness, registerCoreHarnesses, resolveHarness, type HarnessContext,
+  buildTools, createDispatcherForbiddenSandbox, PiHarness, registerCoreHarnesses, resolveHarness, type HarnessContext,
   type HarnessRuntime,
 } from "@open-managed-agents/agent-harness";
+import { createInMemoryToolDispatcher } from "../../../packages/agent-harness/test/helpers/in-memory-tool-dispatcher";
 import type {
   Environment,
   Session,
@@ -76,13 +77,18 @@ describe(
         const models = createModels();
         models.setProvider(faux.provider);
 
+        const tools = await buildTools(agent, sandbox);
+        const { dispatcher } = createInMemoryToolDispatcher(() => tools, {
+          sessionId: "session_pi_sandbox",
+        });
         const runtime = {
           history: {
             getEvents: () => events,
             getMessages: () => [],
             append: (event: SessionEvent) => events.push(event),
           },
-          sandbox,
+          sandbox: createDispatcherForbiddenSandbox(),
+          toolDispatcher: dispatcher,
           broadcast: (event: SessionEvent) => events.push(event),
           broadcastStreamStart: vi.fn(async () => {}),
           broadcastChunk: vi.fn(async () => {}),
@@ -97,7 +103,6 @@ describe(
           pendingConfirmations: [],
         } as unknown as HarnessRuntime;
 
-        const tools = await buildTools(agent, sandbox);
         const context = {
           agent,
           userMessage,
@@ -186,13 +191,27 @@ describe(
           ]);
           const models = createModels();
           models.setProvider(faux.provider);
+          const judge = vi.fn(async () => ({
+            decision: input.decision,
+            reason: `${input.decision} by test judge`,
+          }));
+          const tools = await buildTools(agent, createDispatcherForbiddenSandbox(), {
+            permissionJudge: judge,
+          });
+          const workerTools = await buildTools(agent, sandbox, undefined, {
+            enforcePermissions: false,
+          });
+          const { dispatcher } = createInMemoryToolDispatcher(() => workerTools, {
+            sessionId: `session_auto_${input.id}`,
+          });
           const runtime = {
             history: {
               getEvents: () => events,
               getMessages: () => [],
               append: (event: SessionEvent) => events.push(event),
             },
-            sandbox,
+            sandbox: createDispatcherForbiddenSandbox(),
+            toolDispatcher: dispatcher,
             broadcast: (event: SessionEvent) => events.push(event),
             broadcastStreamStart: vi.fn(async () => {}),
             broadcastChunk: vi.fn(async () => {}),
@@ -206,13 +225,6 @@ describe(
             reportUsage: vi.fn(async () => {}),
             pendingConfirmations: [],
           } as unknown as HarnessRuntime;
-          const judge = vi.fn(async () => ({
-            decision: input.decision,
-            reason: `${input.decision} by test judge`,
-          }));
-          const tools = await buildTools(agent, sandbox, {
-            permissionJudge: judge,
-          });
           const context = {
             agent,
             userMessage,

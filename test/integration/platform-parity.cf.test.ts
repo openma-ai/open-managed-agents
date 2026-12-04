@@ -127,27 +127,15 @@ const stub = (scenario: string, paths: string[]): KnownDifference => ({
   cause: STUB_CAUSE,
 });
 const FIRST_RESULT_TEXT = "/events/agent.tool_result/0/content/0/text";
-const durableWorker = (scenario: string): KnownDifference => ({
-  scenario,
-  title: "Cloudflare durable worker receipt",
-  paths: ["/events/session.status_running", "/events/user.tool_result"],
-  eventTypes: ["user.tool_result", "session.status_running"],
-  cause: "Cloudflare executes built-in tools through the durable worker request queue, so the public "
-    + "user.tool_result receipt and the continuation running marker are present in the event log. Node runs "
-    + "the same tool loop inline and has no worker receipt event",
-});
+const FIRST_USER_RESULT_TEXT = "/events/user.tool_result/0/content/0/text";
+const FIRST_TOOL_TEXTS = [FIRST_RESULT_TEXT, FIRST_USER_RESULT_TEXT];
 
 const KNOWN_DIFFERENCES: KnownDifference[] = [
-  stub("tool-call", [FIRST_RESULT_TEXT]),
-  durableWorker("tool-call"),
-  stub("budget-usage", [FIRST_RESULT_TEXT]),
-  durableWorker("budget-usage"),
-  stub("interrupt", [FIRST_RESULT_TEXT]),
-  durableWorker("interrupt"),
-  stub("session-outputs", [FIRST_RESULT_TEXT]),
-  durableWorker("session-outputs"),
-  stub("mixed-custom-tools", [FIRST_RESULT_TEXT]),
-  durableWorker("mixed-custom-tools"),
+  stub("tool-call", FIRST_TOOL_TEXTS),
+  stub("budget-usage", FIRST_TOOL_TEXTS),
+  stub("interrupt", FIRST_TOOL_TEXTS),
+  stub("session-outputs", FIRST_TOOL_TEXTS),
+  stub("mixed-custom-tools", FIRST_TOOL_TEXTS),
   {
     scenario: "memory-read-write",
     title: "managed memory unavailable in the CF fixture",
@@ -182,7 +170,6 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
       + "(apps/agent/src/runtime/sandbox.ts:463-467). This masks the complete scenario result; the targeted memory authority "
       + "and Node parity paths provide the positive storage evidence",
   },
-  durableWorker("subagent-call"),
   {
     scenario: "session-outputs",
     title: "outputs not published",
@@ -191,7 +178,7 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
       + "mountSessionOutputs uses a local directory (apps/agent/src/runtime/sandbox.ts:540-570), so nothing is published. "
       + "Test environment, not product behaviour: the workerd suite has no R2 FUSE credentials; kept",
   },
-  stub("requires-action", [FIRST_RESULT_TEXT]),
+  stub("requires-action", FIRST_TOOL_TEXTS),
   {
     scenario: "interrupt",
     title: "user.interrupt listed after the aborted model span",

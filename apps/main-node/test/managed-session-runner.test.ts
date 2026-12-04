@@ -1945,4 +1945,91 @@ describe("DefaultNodeManagedSessionRunner", () => {
     runner.cancel({ workspaceId: "workspace_01", sessionId: session.id, reason: "session_stopped" });
     await expect(pending).rejects.toThrow("session_stopped");
   });
+
+  it("executes approved always_ask host-orchestration tools (call_agent_*) in-turn instead of routing to the durable tool worker", async () => {
+    const modulePath = new URL("../../../packages/control-plane-node/src/lib/node-managed-session-runner.ts", import.meta.url).href;
+    const runnerModule = await import(/* @vite-ignore */ modulePath) as {
+      DefaultNodeManagedSessionRunner: RunnerConstructor;
+    };
+    const { InMemoryToolRequestStore } = await import("@open-managed-agents/session-runtime-contract/tool-dispatch");
+    const toolStore = new InMemoryToolRequestStore();
+    const confirmedCalls: string[] = [];
+    const emitted: Array<{ type?: string; tool_use_id?: string }> = [];
+    const runner = new runnerModule.DefaultNodeManagedSessionRunner({
+      sessionClocks: createSessionClockRegistry(),
+      outcomes: { evaluate: async () => { throw new Error("unexpected outcome evaluation"); } },
+      confirmedTools: {
+        execute: async ({ toolUse }) => {
+          confirmedCalls.push(toolUse.name);
+          return { content: "delegated-ok", isError: false };
+        },
+      },
+      toolDispatch: { store: toolStore, parkAfterEnqueue: true },
+      buildSandbox: async () => ({
+        exec: async () => "exit=0\n",
+        readFile: async () => "",
+        writeFile: async () => "",
+      }) as SandboxExecutor,
+      buildModel: async () => ({}),
+      buildTools: async () => ({
+        call_agent_helper: {
+          metadata: { openmaHostOrchestration: true },
+          execute: async () => "delegated-ok",
+        },
+      }),
+      buildHarness: () => ({ run: async () => {} }),
+      buildHarnessContext: async (input) => input,
+      clock: { now: () => new Date("2026-08-26T04:00:00.000Z") },
+      ids: (() => { let n = 0; return { nextEventId: () => `evt_host_orch_${++n}` }; })(),
+    });
+    const historyEvents: SessionEventView[] = [
+      {
+        id: "evt_u1",
+        type: "user.message",
+        content: [{ type: "text", text: "delegate" }],
+        processedAt: "2026-08-26T04:00:00.000Z",
+      },
+      {
+        id: "tu_call_agent_1",
+        type: "agent.tool_use",
+        name: "call_agent_helper",
+        input: { message: "hi" },
+        evaluatedPermission: "ask",
+        processedAt: "2026-08-26T04:00:01.000Z",
+      },
+      {
+        id: "evt_idle_ask",
+        type: "session.status_idle",
+        stopReason: { type: "requires_action", eventIds: ["tu_call_agent_1"] },
+        processedAt: "2026-08-26T04:00:02.000Z",
+      },
+    ];
+    const confirmEvent: SessionEventView = {
+      id: "evt_confirm_1",
+      type: "user.tool_confirmation",
+      toolUseId: "tu_call_agent_1",
+      result: "allow",
+      processedAt: "2026-08-26T04:00:03.000Z",
+    };
+    await runner.start({
+      workspaceId: "workspace_01",
+      sessionId: session.id,
+      session,
+      environment,
+      initialEvents: [],
+    });
+    await runner.accept({
+      workspaceId: "workspace_01",
+      sessionId: session.id,
+      session,
+      environment,
+      initialEvents: [],
+      events: [confirmEvent],
+      historyEvents: [...historyEvents, confirmEvent],
+      output: async (frame) => { emitted.push(frame as { type?: string; tool_use_id?: string }); },
+    });
+    expect(confirmedCalls).toEqual(["call_agent_helper"]);
+    expect(await toolStore.listPublishable({ workspaceId: "workspace_01", sessionId: session.id })).toEqual([]);
+    expect(emitted.some((e) => e.type === "agent.tool_result" && e.tool_use_id === "tu_call_agent_1")).toBe(true);
+  });
 });

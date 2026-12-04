@@ -7,6 +7,7 @@
     "agent.tool_use",
     "agent.custom_tool_use",
     "span.model_request_end",
+    "user.tool_result",
     "session.status_idle",
     "user.custom_tool_result",
     "session.status_idle",
@@ -263,6 +264,21 @@
         "id": "<id>",
         "processed_at": "<time>",
         "type": "user.message"
+      }
+    ],
+    "user.tool_result": [
+      {
+        "content": [
+          {
+            "text": "mixed",
+            "type": "text"
+          }
+        ],
+        "id": "<id>",
+        "is_error": false,
+        "processed_at": "<time>",
+        "tool_use_id": "parity_bash_1",
+        "type": "user.tool_result"
       }
     ]
   },

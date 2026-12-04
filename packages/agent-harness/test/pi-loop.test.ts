@@ -17,6 +17,7 @@ import { createPiModelRuntime } from "../src/pi-provider";
 import { TOOL_ASSEMBLY_WARNING_SOURCE } from "../src/assembly/loaded-tools-state";
 import { SKILL_ASSEMBLY_WARNING_SOURCE } from "../src/assembly/loaded-skills-state";
 import { CONTEXT_REASSEMBLED_WARNING_SOURCE } from "../src/assembly/context-reassembled-state";
+import { createInMemoryToolDispatcher } from "./helpers/in-memory-tool-dispatcher";
 
 function makeContext(responses: ReturnType<typeof fauxAssistantMessage>[]) {
   const faux = fauxProvider({ tokensPerSecond: 100_000 });
@@ -76,6 +77,7 @@ function makeContext(responses: ReturnType<typeof fauxAssistantMessage>[]) {
     env: { ANTHROPIC_API_KEY: "unused" },
     runtime,
   } as unknown as HarnessContext;
+  runtime.toolDispatcher = createInMemoryToolDispatcher(() => ctx.tools).dispatcher;
 
   return { ctx, events, streamCalls, echo, faux };
 }

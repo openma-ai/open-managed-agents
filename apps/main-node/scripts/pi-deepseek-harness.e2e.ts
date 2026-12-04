@@ -3,9 +3,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-  createPiModelRuntime, PiHarness, buildTools, type HarnessRuntime,
+  createDispatcherForbiddenSandbox,
+  createPiModelRuntime,
+  PiHarness,
+  buildTools,
+  type HarnessRuntime,
 } from "@open-managed-agents/agent-harness";
 import { LocalSubprocessSandbox } from "@open-managed-agents/sandbox/adapters/local-subprocess";
+import {
+  InMemoryToolRequestStore,
+  ToolRequestDispatcher,
+  ToolRequestWorker,
+} from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import type { AgentConfig, SessionEvent, UserMessageEvent } from "@open-managed-agents/shared";
 
 const apiKey = process.env.DEEPSEEK_API_KEY;
@@ -52,13 +61,71 @@ try {
     apiKey,
     baseURL: process.env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com",
   });
+  const sessionId = `session_pi_deepseek_${Date.now().toString(36)}`;
+  const dispatcherSandbox = createDispatcherForbiddenSandbox();
+  const tools = await buildTools(agent, dispatcherSandbox);
+  const workerTools = await buildTools(agent, sandbox, undefined, { enforcePermissions: false });
+  const store = new InMemoryToolRequestStore();
+  const worker = new ToolRequestWorker({
+    store,
+    workerId: "pi-deepseek-live-worker",
+    leaseTtlMs: 30_000,
+    execute: async (request, signal) => {
+      const tool = workerTools[request.toolName];
+      if (!tool?.execute) {
+        return { status: "failed", isError: true, content: `Tool ${request.toolName} has no executable handler` };
+      }
+      const value = await tool.execute(request.args, {
+        toolCallId: request.toolUseId,
+        messages: [],
+        abortSignal: signal,
+      });
+      return { status: "succeeded", isError: false, content: value };
+    },
+  });
+  const workerAbort = new AbortController();
+  let pumping = false;
+  let dirty = false;
+  const pumpWorker = (): void => {
+    if (pumping) {
+      dirty = true;
+      return;
+    }
+    pumping = true;
+    void (async () => {
+      try {
+        do {
+          dirty = false;
+          const { started } = await worker.pollAndStart(workerAbort.signal, {
+            workspaceId: "live",
+            sessionId,
+          });
+          for (const task of started) {
+            void task.finally(() => pumpWorker());
+          }
+        } while (dirty);
+      } finally {
+        pumping = false;
+      }
+    })();
+  };
+  const toolDispatcher = new ToolRequestDispatcher({
+    store,
+    workspaceId: "live",
+    sessionId,
+    pollIntervalMs: 5,
+    parkAfterEnqueue: false,
+    onEnqueued: () => queueMicrotask(pumpWorker),
+  });
+
   const runtime = {
     history: {
       getEvents: () => events,
       getMessages: () => [],
       append: (event: SessionEvent) => events.push(event),
     },
-    sandbox,
+    sandbox: dispatcherSandbox,
+    toolDispatcher,
     broadcast: (event: SessionEvent) => events.push(event),
     broadcastStreamStart: async () => {},
     broadcastChunk: async () => {},
@@ -73,18 +140,21 @@ try {
     pendingConfirmations: [],
   } as unknown as HarnessRuntime;
 
-  const tools = await buildTools(agent, sandbox);
-  await new PiHarness().run({
-    agent,
-    userMessage,
-    session_id: `session_pi_deepseek_${Date.now().toString(36)}`,
-    tools,
-    model: {} as never,
-    pi,
-    systemPrompt: agent.system,
-    env: {},
-    runtime,
-  });
+  try {
+    await new PiHarness().run({
+      agent,
+      userMessage,
+      session_id: sessionId,
+      tools,
+      model: {} as never,
+      pi,
+      systemPrompt: agent.system,
+      env: {},
+      runtime,
+    });
+  } finally {
+    workerAbort.abort();
+  }
 
   const actualMarker = await sandbox.readFile(markerPath);
   if (actualMarker !== marker) {

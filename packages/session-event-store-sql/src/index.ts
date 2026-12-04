@@ -83,15 +83,71 @@ export interface SqlSessionEventStoreOptions {
     maxAttempts: number;
     timeoutMs: number;
   };
+  /** Optional post-commit hook (e.g. incremental fold into `SqlSessionProjectionStore`). */
+  onEventsAppended?: (committed: {
+    workspaceId: string;
+    sessionId: string;
+    events: ReadonlyArray<{ seq: number; event: SentSessionEvent; processedAtMs: number }>;
+  }) => Promise<void> | void;
 }
 
 export class SqlSessionEventStore
   implements SessionEventStore, SessionEventProcessingStore
 {
+  private eventSeqColumnPromise: Promise<boolean> | null = null;
+
   constructor(
     private readonly client: SqlClient,
     private readonly options: SqlSessionEventStoreOptions = {},
   ) {}
+
+  private hasEventSeqColumn(): Promise<boolean> {
+    if (!this.eventSeqColumnPromise) {
+      this.eventSeqColumnPromise = (async () => {
+        try {
+          await this.client
+            .prepare("SELECT event_seq FROM managed_session_events LIMIT 0")
+            .all();
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+    }
+    return this.eventSeqColumnPromise;
+  }
+
+  private async nextBaseEventSeq(workspaceId: string, sessionId: string): Promise<number> {
+    const row = await this.client
+      .prepare(
+        `SELECT COALESCE(MAX(event_seq), COUNT(*)) AS base_seq
+         FROM managed_session_events
+         WHERE workspace_id = ? AND session_id = ?`,
+      )
+      .bind(workspaceId, sessionId)
+      .first<{ base_seq: number | string | null }>();
+    const parsed = Number(row?.base_seq ?? 0);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  }
+
+  private async notifyAppended(
+    workspaceId: string,
+    sessionId: string,
+    baseSeq: number,
+    events: readonly SentSessionEvent[],
+    acceptedAt: string,
+  ): Promise<void> {
+    if (!this.options.onEventsAppended || events.length === 0) return;
+    await this.options.onEventsAppended({
+      workspaceId,
+      sessionId,
+      events: events.map((event, index) => ({
+        seq: baseSeq + index + 1,
+        event,
+        processedAtMs: timestamp(sortTime(event, acceptedAt)),
+      })),
+    });
+  }
 
   async append(input: AppendSessionEvents): Promise<AppendSessionEventsResult> {
     if (input.nextSession.id !== input.sessionId) {
@@ -114,30 +170,59 @@ export class SqlSessionEventStore
       if (batch) document.source_position.input_batch = {rootId:batch.id,ids:batch.events.map(member=>member.id)};
       return JSON.stringify(document);
     };
+    const assignEventSeq = input.events.length > 0 && await this.hasEventSeqColumn();
+    const baseSeq = assignEventSeq
+      ? await this.nextBaseEventSeq(input.workspaceId, input.sessionId)
+      : 0;
     const eventStatements = input.events.map((event, index) =>
-        this.client
-          .prepare(
-            `INSERT INTO managed_session_events
-              (workspace_id, session_id, thread_id, id, type, document, processed_at)
-             SELECT ?, ?, ?, ?, ?, ?, ?
-              WHERE EXISTS (
-                SELECT 1 FROM managed_sessions
-                 WHERE workspace_id = ? AND id = ? AND revision = ?
-              )
-             ON CONFLICT (workspace_id, session_id, id) DO NOTHING`,
-          )
-          .bind(
-            input.workspaceId,
-            input.sessionId,
-            relatedThreadId(event),
-            event.id,
-            event.type,
-            workDocument(event, index),
-            timestamp(sortTime(event, input.nextSession.updatedAt)),
-            input.workspaceId,
-            input.sessionId,
-            input.expectedRevision,
-          ),
+      assignEventSeq
+        ? this.client
+            .prepare(
+              `INSERT INTO managed_session_events
+                (workspace_id, session_id, thread_id, id, type, document, processed_at, event_seq)
+               SELECT ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE EXISTS (
+                  SELECT 1 FROM managed_sessions
+                   WHERE workspace_id = ? AND id = ? AND revision = ?
+                )
+               ON CONFLICT (workspace_id, session_id, id) DO NOTHING`,
+            )
+            .bind(
+              input.workspaceId,
+              input.sessionId,
+              relatedThreadId(event),
+              event.id,
+              event.type,
+              workDocument(event, index),
+              timestamp(sortTime(event, input.nextSession.updatedAt)),
+              baseSeq + index + 1,
+              input.workspaceId,
+              input.sessionId,
+              input.expectedRevision,
+            )
+        : this.client
+            .prepare(
+              `INSERT INTO managed_session_events
+                (workspace_id, session_id, thread_id, id, type, document, processed_at)
+               SELECT ?, ?, ?, ?, ?, ?, ?
+                WHERE EXISTS (
+                  SELECT 1 FROM managed_sessions
+                   WHERE workspace_id = ? AND id = ? AND revision = ?
+                )
+               ON CONFLICT (workspace_id, session_id, id) DO NOTHING`,
+            )
+            .bind(
+              input.workspaceId,
+              input.sessionId,
+              relatedThreadId(event),
+              event.id,
+              event.type,
+              workDocument(event, index),
+              timestamp(sortTime(event, input.nextSession.updatedAt)),
+              input.workspaceId,
+              input.sessionId,
+              input.expectedRevision,
+            ),
     );
     const update = this.client
       .prepare(
@@ -182,6 +267,15 @@ export class SqlSessionEventStore
     if (updateResult.meta.changes !== 1) {
       throw new Error(
         `Session event append updated ${updateResult.meta.changes} Session rows`,
+      );
+    }
+    if (assignEventSeq) {
+      await this.notifyAppended(
+        input.workspaceId,
+        input.sessionId,
+        baseSeq,
+        input.events,
+        input.nextSession.updatedAt,
       );
     }
     return {
@@ -253,28 +347,55 @@ export class SqlSessionEventStore
       input.sessionId,
       input.expectedRevision,
     );
+    const assignEventSeq = input.events.length > 0 && await this.hasEventSeqColumn();
+    const baseSeq = assignEventSeq
+      ? await this.nextBaseEventSeq(input.workspaceId, input.sessionId)
+      : 0;
     const eventStatements = input.events.map((event, index) =>
-      this.client.prepare(
-        `INSERT INTO managed_session_events
-          (workspace_id, session_id, thread_id, id, type, document, processed_at)
-         SELECT ?, ?, ?, ?, ?, ?, ?
-          WHERE EXISTS (
-            SELECT 1 FROM managed_sessions
-             WHERE workspace_id = ? AND id = ? AND revision = ?
+      assignEventSeq
+        ? this.client.prepare(
+            `INSERT INTO managed_session_events
+              (workspace_id, session_id, thread_id, id, type, document, processed_at, event_seq)
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?
+              WHERE EXISTS (
+                SELECT 1 FROM managed_sessions
+                 WHERE workspace_id = ? AND id = ? AND revision = ?
+              )
+             ON CONFLICT (workspace_id, session_id, id) DO NOTHING`,
+          ).bind(
+            input.workspaceId,
+            input.sessionId,
+            relatedThreadId(event),
+            event.id,
+            event.type,
+            encodeSessionEventDocument(event, { revision: input.expectedRevision + 1, index }, executionBatches.find(batch => batch.events.some(input => input.id === event.id))?.id),
+            timestamp(sortTime(event, input.nextSession.updatedAt)),
+            baseSeq + index + 1,
+            input.workspaceId,
+            input.sessionId,
+            input.expectedRevision,
           )
-         ON CONFLICT (workspace_id, session_id, id) DO NOTHING`,
-      ).bind(
-        input.workspaceId,
-        input.sessionId,
-        relatedThreadId(event),
-        event.id,
-        event.type,
-        encodeSessionEventDocument(event, { revision: input.expectedRevision + 1, index }, executionBatches.find(batch => batch.events.some(input => input.id === event.id))?.id),
-        timestamp(sortTime(event, input.nextSession.updatedAt)),
-        input.workspaceId,
-        input.sessionId,
-        input.expectedRevision,
-      )
+        : this.client.prepare(
+            `INSERT INTO managed_session_events
+              (workspace_id, session_id, thread_id, id, type, document, processed_at)
+             SELECT ?, ?, ?, ?, ?, ?, ?
+              WHERE EXISTS (
+                SELECT 1 FROM managed_sessions
+                 WHERE workspace_id = ? AND id = ? AND revision = ?
+              )
+             ON CONFLICT (workspace_id, session_id, id) DO NOTHING`,
+          ).bind(
+            input.workspaceId,
+            input.sessionId,
+            relatedThreadId(event),
+            event.id,
+            event.type,
+            encodeSessionEventDocument(event, { revision: input.expectedRevision + 1, index }, executionBatches.find(batch => batch.events.some(input => input.id === event.id))?.id),
+            timestamp(sortTime(event, input.nextSession.updatedAt)),
+            input.workspaceId,
+            input.sessionId,
+            input.expectedRevision,
+          ),
     );
     const outbox = executionBatches.map((batch) => {
       const admittedAt = sortTime(
@@ -388,6 +509,15 @@ export class SqlSessionEventStore
     if (updateResult.meta.changes !== 1) {
       throw new Error(
         `Session event outbox append updated ${updateResult.meta.changes} Session rows`,
+      );
+    }
+    if (assignEventSeq) {
+      await this.notifyAppended(
+        input.workspaceId,
+        input.sessionId,
+        baseSeq,
+        input.events,
+        input.nextSession.updatedAt,
       );
     }
     return {

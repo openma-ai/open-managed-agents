@@ -13,7 +13,7 @@ it("Node Session passes mounted facts to complete process composition without st
  const harnessId="resource-env-"+Date.now();
  let observed: { facts: HarnessContext["resourceFacts"]; environment: Record<string,string>; prompt: string }|undefined;
  let failure: unknown;
- registerHarness(harnessId,()=>({async run(ctx){try {
+ registerHarness({id:harnessId,label:harnessId,description:"",execution:{placement:"sandbox"},capabilities:{runtime_binding:null},requirements:[]},()=>({async run(ctx){try {
   const sandbox=ctx.runtime.sandbox;
   await sandbox.setEnvVars!({OMA_MEMORY_LEFTOVER:"/retired",UNRELATED:"keep"});
   console.log("node.session.resource.facts",JSON.stringify(ctx.resourceFacts));

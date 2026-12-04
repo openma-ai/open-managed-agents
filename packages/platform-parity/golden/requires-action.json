@@ -14,6 +14,7 @@
     "session.status_idle",
     "user.tool_confirmation",
     "session.status_running",
+    "user.tool_result",
     "span.model_request_start",
     "agent.message",
     "span.model_request_end",
@@ -53,7 +54,6 @@
           }
         ],
         "id": "<id>",
-        "is_error": false,
         "processed_at": "<time>",
         "tool_use_id": "parity_bash_1",
         "type": "agent.tool_result"
@@ -290,6 +290,21 @@
         "result": "allow",
         "tool_use_id": "parity_bash_1",
         "type": "user.tool_confirmation"
+      }
+    ],
+    "user.tool_result": [
+      {
+        "content": [
+          {
+            "text": "confirmed",
+            "type": "text"
+          }
+        ],
+        "id": "<id>",
+        "is_error": false,
+        "processed_at": "<time>",
+        "tool_use_id": "parity_bash_1",
+        "type": "user.tool_result"
       }
     ]
   },

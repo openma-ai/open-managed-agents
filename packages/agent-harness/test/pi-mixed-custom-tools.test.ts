@@ -19,6 +19,7 @@ import type { SessionEvent } from "@open-managed-agents/shared";
 import { planRequiresActionAnswers } from "@open-managed-agents/session-runtime";
 import type { HarnessContext, HarnessRuntime } from "../src/interface";
 import { PiHarness } from "../src/pi-loop";
+import { createInMemoryToolDispatcher } from "./helpers/in-memory-tool-dispatcher";
 
 type Call = { name: "approve" | "sign" | "bash" | "mcp_docs_lookup"; id: string };
 const CUSTOM = new Set(["approve", "sign"]);
@@ -66,6 +67,7 @@ function harness(log: SessionEvent[], responses: FauxResponseStep[], fx: ReturnT
     env: {},
     runtime,
   } as unknown as HarnessContext;
+  runtime.toolDispatcher = createInMemoryToolDispatcher(() => ctx.tools).dispatcher;
   return { ctx, faux, runtime };
 }
 

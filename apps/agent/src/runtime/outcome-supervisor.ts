@@ -83,8 +83,9 @@ export interface OutcomeSupervisorDeps {
   makeJudgeFn: () => JudgeFn;
   /** Optional model identifier used for the verifier id (logs / metadata). */
   judgeModelId?: string;
-  /** Run another harness turn after a needs_revision verdict. */
-  runHarnessTurn: (msg: UserMessageEvent) => Promise<void>;
+  /** Run another harness turn after a needs_revision verdict. Return `"parked"`
+   * when the revision parked on durable tool dispatch so the supervisor yields. */
+  runHarnessTurn: (msg: UserMessageEvent) => Promise<void | "parked">;
   /** Persist a delta back to SessionState. Caller decides what to merge. */
   persistState: (delta: {
     outcome?: ActiveOutcomeState | null;
@@ -99,8 +100,10 @@ export interface OutcomeSupervisorDeps {
 
 export interface OutcomeSupervisorReport {
   iterations: OutcomeEvaluationRecord[];
-  /** null when an interrupt before an iteration's start span ended the loop. */
+  /** null when an interrupt before an iteration's start span ended the loop or a revision parked on durable tools. */
   terminal: OutcomeEvaluationRecord | null;
+  /** True when a revision turn parked on asynchronous durable tool execution. */
+  parked?: boolean;
 }
 
 function toSessionOutcome(outcome: ActiveOutcomeState): SessionOutcome {
@@ -230,7 +233,7 @@ export async function runOutcomeSupervisor(
           content: [{ type: "text", text: feedback }],
         };
         deps.appendAndBroadcast(message);
-        await deps.runHarnessTurn(message);
+        return await deps.runHarnessTurn(message);
       },
     },
   });
@@ -243,5 +246,6 @@ export async function runOutcomeSupervisor(
   return {
     iterations: report.iterations.map(toRecord),
     terminal: report.terminal === null ? null : toRecord(report.terminal),
+    ...(report.parked ? { parked: true } : {}),
   };
 }

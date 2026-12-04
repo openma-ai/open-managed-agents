@@ -51,6 +51,13 @@ describe("mcp_invoke", () => {
     await expect(invoke.execute("call-4", { tool_name: TARGET, arguments: {} })).rejects.toThrow(/title/);
     expect(execute).not.toHaveBeenCalled();
   });
+
+  it("defaults executionMode to sequential and switches to parallel when parallelDispatch is enabled", () => {
+    const seq = createMcpInvokeTool({ resolveTarget: () => undefined });
+    const par = createMcpInvokeTool({ resolveTarget: () => undefined, parallelDispatch: true });
+    expect(seq.executionMode).toBe("sequential");
+    expect(par.executionMode).toBe("parallel");
+  });
 });
 
 describe("resolveProxiedToolCall", () => {

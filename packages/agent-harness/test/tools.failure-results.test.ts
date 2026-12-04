@@ -4,6 +4,7 @@ import type { SessionEvent } from "@open-managed-agents/shared";
 import type { HarnessContext, HarnessRuntime } from "../src/interface";
 import { PiHarness } from "../src/pi-loop";
 import { buildTools } from "../src/tools";
+import { createInMemoryToolDispatcher } from "./helpers/in-memory-tool-dispatcher";
 
 // Regression tests for #359: a built-in tool failure (web_fetch/web_search
 // network failure, an aborted bash command) used to reach the canonical
@@ -75,6 +76,8 @@ describe("tool failure results (Pi harness)", () => {
       fauxAssistantMessage("done", { responseId: "r2" }),
     ]);
     const events: SessionEvent[] = [{ type: "user.message", content: [{ type: "text", text: "go" }] }];
+    const runtime = makeRuntime(events);
+    runtime.toolDispatcher = createInMemoryToolDispatcher(() => tools).dispatcher;
     const ctx = {
       agent: { id: "agent-test", model: faux.getModel().id },
       userMessage: events[0],
@@ -84,7 +87,7 @@ describe("tool failure results (Pi harness)", () => {
       pi: { models, model: faux.getModel(), thinkingLevel: "off", speed: "standard" },
       systemPrompt: "You are concise.",
       env: {},
-      runtime: makeRuntime(events),
+      runtime,
     } as unknown as HarnessContext;
     await new PiHarness().run(ctx);
     return events.find((event) => event.type === "agent.tool_result");

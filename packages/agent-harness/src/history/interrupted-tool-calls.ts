@@ -91,9 +91,17 @@ export function normalizeInterruptedToolCalls(events: SessionEvent[]): SessionEv
     sample.push(...(delayed.get(index) ?? []));
   }
   if (delayed.size) events = sample;
+  const canonicalResultIds = new Set<string>();
   const laterResultAt = new Map<string, number>();
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
+    if (e.type === "agent.tool_result") {
+      const id = (e as { tool_use_id?: string }).tool_use_id;
+      if (id) canonicalResultIds.add(id);
+    } else if (e.type === "agent.mcp_tool_result") {
+      const id = (e as { mcp_tool_use_id?: string }).mcp_tool_use_id;
+      if (id) canonicalResultIds.add(id);
+    }
     if (e.type === "agent.tool_result" || e.type === "agent.mcp_tool_result" || e.type === "user.tool_result") {
       const id = (e as { tool_use_id?: string; mcp_tool_use_id?: string }).tool_use_id
         ?? (e as { mcp_tool_use_id?: string }).mcp_tool_use_id;
@@ -150,6 +158,10 @@ export function normalizeInterruptedToolCalls(events: SessionEvent[]): SessionEv
     if (e.type === "agent.tool_result" || e.type === "agent.mcp_tool_result" || e.type === "user.tool_result") {
       const id = (e as { tool_use_id?: string; mcp_tool_use_id?: string }).tool_use_id
         ?? (e as { mcp_tool_use_id?: string }).mcp_tool_use_id;
+      if (e.type === "user.tool_result" && id && canonicalResultIds.has(id)) {
+        changed = true;
+        continue;
+      }
       if (id && answered.has(id)) {
         changed = true;
         continue;

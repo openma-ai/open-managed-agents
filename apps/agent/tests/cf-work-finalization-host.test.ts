@@ -237,3 +237,77 @@ it.each(["omitted-access", "readonly-mode"])("refuses canonical resource disagre
  const result=await f.send("work-checkpoint",{turnId:"input",revision:3});
  expect(result.status).toBe(502);expect(remote.snapshots).toBe(0);
 });
+
+it("reuses completed E2B preparation across bounded checkpoint retries and finalize, then clears on publish",async()=>{
+ const f=await fixture();nativeConfig(f);
+ // First work-checkpoint runs drain + memory snapshot (response may drop while guest VM is paused).
+ expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(200);
+ expect(remote.snapshots).toBe(1);
+ // Bounded retry of work-checkpoint for exact same turn/holder reuses preparation without re-snapshotting.
+ expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(200);
+ expect(remote.snapshots).toBe(1);
+ // work-finalize also reuses preparation, commits terminal, and work-publish clears cached preparation.
+ const finalized=await f.send("work-finalize",{turnId:"input",revision:3,stopReason:{type:"end_turn"}});
+ expect(finalized.status,await finalized.clone().text()).toBe(200);
+ expect(remote.snapshots).toBe(1);
+ const receipt=await finalized.json() as {revision:number;terminal:{eventId:string}};
+ expect((await f.send("work-publish",{turnId:"input",revision:receipt.revision,terminalEventId:receipt.terminal.eventId})).status).toBe(200);
+ await runInDurableObject(f.stub,async(_instance,state)=>{expect(state.storage.kv.get("e2b_work_prepared")).toBeUndefined();});
+ // A subsequent turn snapshots fresh.
+ const now=new Date();
+ const nextRevision=receipt.revision+2;
+ await f.sql.prepare("UPDATE managed_sessions SET revision=?,status='running' WHERE workspace_id='default' AND id=?").bind(nextRevision,f.sessionId).run();
+ await f.sql.prepare("INSERT INTO managed_session_events(workspace_id,session_id,thread_id,id,type,document,processed_at) VALUES ('default',?,NULL,'input-2','user.message',?,?)")
+  .bind(f.sessionId,JSON.stringify({id:"input-2",type:"user.message",content:[],processedAt:now.toISOString(),source_position:{revision:receipt.revision+1,index:0,consumed_by_execution_id:"input-2"}}),+now).run();
+ expect((await f.send("work-checkpoint",{turnId:"input-2",revision:nextRevision})).status).toBe(200);
+ expect(remote.snapshots).toBe(2);
+});
+
+it("refuses cached E2B preparation reuse when claim generation or persisted snapshot changes",async()=>{
+ const f=await fixture();nativeConfig(f);
+ expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(200);
+ expect(remote.snapshots).toBe(1);
+ // Mutating latestSnapshot invalidates cached preparation and forces a fresh snapshot.
+ await runInDurableObject(f.stub,async(_instance,state)=>{
+  const prior=state.storage.kv.get("e2b_sandbox_state") as Record<string,unknown>;
+  state.storage.kv.put("e2b_sandbox_state",{...prior,latestSnapshot:{status:"taken",ref:{provider:"e2b",kind:"snapshot",ref:"other-snapshot"}}});
+ });
+ expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(200);
+ expect(remote.snapshots).toBe(2);
+ // Stale Work claim generation still rejects immediately on retry without bypassing fences.
+ await f.sql.prepare("UPDATE managed_environment_work SET claim_generation=3 WHERE id=?").bind(f.workId).run();
+ expect([401,409]).toContain((await f.send("work-checkpoint",{turnId:"input",revision:3})).status);
+ expect(remote.snapshots).toBe(2);
+});
+
+it("accepts monotonic revision advance from queued next-turn input during in-flight work-publish",async()=>{
+ const f=await fixture();nativeConfig(f);
+ const finalized=await f.send("work-finalize",{turnId:"input",revision:3,stopReason:{type:"end_turn"}});
+ expect(finalized.status,await finalized.clone().text()).toBe(200);
+ const receipt=await finalized.json() as {revision:number;terminal:{eventId:string}};
+ // Simulate a client queueing Turn 2 immediately after observing session.status_idle
+ // while work-publish is already in flight inside SessionDO.
+ const now=new Date();
+ await runInDurableObject(f.stub,async(_instance,state)=>{
+  const owner=new SessionDO(state,f.configured as never);
+  await f.sql.prepare("UPDATE managed_sessions SET revision=? WHERE workspace_id='default' AND id=?").bind(receipt.revision+1,f.sessionId).run();
+  await f.sql.prepare("INSERT INTO managed_session_events(workspace_id,session_id,thread_id,id,type,document,processed_at) VALUES ('default',?,NULL,'input-queued','user.message',?,?)")
+   .bind(f.sessionId,JSON.stringify({id:"input-queued",type:"user.message",content:[],processedAt:now.toISOString(),source_position:{revision:receipt.revision+1,index:0}}),+now).run();
+  const res=await owner.fetch(new Request("https://internal/__internal/work/finalization/publish",{
+   method:"POST",
+   headers:{"content-type":"application/json","x-oma-workspace-id":"default","x-oma-work-holder":"owner",authorization:`Bearer ${f.token}`},
+   body:JSON.stringify({turnId:"input",revision:receipt.revision,terminalEventId:receipt.terminal.eventId}),
+  }));
+  expect(res.status,await res.clone().text()).toBe(200);
+  expect(await res.json()).toEqual({type:"published"});
+  // Once a newer turn has actually been consumed, old-turn publish must still be refused.
+  await f.sql.prepare("UPDATE managed_session_events SET document=? WHERE session_id=? AND id='input-queued'")
+   .bind(JSON.stringify({id:"input-queued",type:"user.message",content:[],processedAt:now.toISOString(),source_position:{revision:receipt.revision+1,index:0,consumed_by_execution_id:"input-queued"}}),f.sessionId).run();
+  const refused=await owner.fetch(new Request("https://internal/__internal/work/finalization/publish",{
+   method:"POST",
+   headers:{"content-type":"application/json","x-oma-workspace-id":"default","x-oma-work-holder":"owner",authorization:`Bearer ${f.token}`},
+   body:JSON.stringify({turnId:"input",revision:receipt.revision,terminalEventId:receipt.terminal.eventId}),
+  }));
+  expect(refused.status).toBe(409);
+ });
+});

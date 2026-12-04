@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { createBetterSqlite3SqlClient, type SqlClient, type SqlStatement } from "@open-managed-agents/sql-client";
 import { WorkFinalizationApplication } from "../../managed-agents-application/src/work-finalization/application";
 import { SqlWorkFinalization } from "../src/work-finalization";
+import { SqlSessionProjectionStore, sessionProjectionSchema } from "../src/session-projection-sql";
 import type { WorkFinalizationHostPort } from "../../managed-agents-application/src/work-finalization/ports";
 
 const claim = {workspaceId:"ws",environmentId:"env",sessionId:"s",workId:"w",generation:2,holder:"worker"};
@@ -322,4 +323,19 @@ it("commits the first custom pause from canonical calls without granting resume 
  expect(await f.app.recover({claim,turnId:"input"})).toMatchObject({type:"gap",reason:"requires_action_pending"});
  expect(await f.app.finalize({...request,revision:5})).toMatchObject({type:"gap",reason:"requires_action_pending"});
  expect((await events(f.sql)).length).toBe(1);
+});
+
+it("advances session_thread_projection to idle immediately on work-terminal commit", async () => {
+ const f = await fixture();
+ await f.sql.exec(`ALTER TABLE managed_session_events ADD COLUMN event_seq INTEGER; ${sessionProjectionSchema}`);
+ await f.sql.prepare("UPDATE managed_session_events SET event_seq = 1 WHERE id = 'input'").run();
+ const projection = new SqlSessionProjectionStore(f.sql);
+ await projection.catchUpFromEventLog({ workspaceId: "ws", sessionId: "s" });
+ const before = await projection.load({ workspaceId: "ws", sessionId: "s" });
+ expect(before?.thread).toMatchObject({ appliedSeq: 1, phase: "running" });
+
+ expect(await f.app.finalize(request)).toMatchObject({ type: "committed", terminal: { turnId: "input" } });
+
+ const after = await projection.load({ workspaceId: "ws", sessionId: "s" });
+ expect(after?.thread).toMatchObject({ appliedSeq: 2, phase: "idle", readyKind: "none" });
 });

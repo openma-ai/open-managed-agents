@@ -237,6 +237,17 @@ function buildMessages(
   const messages: ModelMessage[] = [];
   let pendingAssistantContent: Exclude<AssistantModelMessage["content"], string> = [];
   let pendingToolContent: ToolModelMessage["content"] = [];
+  const canonicalResultIds = new Set<string>();
+  for (let i = fromIdx; i < toIdx; i++) {
+    const candidate = events[i];
+    if (!candidate || !isRuntimeHistoryEventVisible(candidate)) continue;
+    if (candidate.type === "agent.tool_result") {
+      canonicalResultIds.add((candidate as AgentToolResultEvent).tool_use_id);
+    } else if (candidate.type === "agent.mcp_tool_result") {
+      canonicalResultIds.add((candidate as AgentMcpToolResultEvent).mcp_tool_use_id);
+    }
+  }
+  const emittedResultIds = new Set<string>();
 
   const flushAssistant = () => {
     if (pendingAssistantContent.length > 0) {
@@ -325,7 +336,6 @@ function buildMessages(
       case "agent.tool_result":
       case "agent.mcp_tool_result":
       case "user.tool_result": {
-        flushAssistant();
         const e = event as {
           content?: string | ContentBlock[];
           is_error?: boolean;
@@ -334,6 +344,13 @@ function buildMessages(
         const toolCallId = event.type === "agent.mcp_tool_result"
           ? (event as AgentMcpToolResultEvent).mcp_tool_use_id
           : (event as AgentToolResultEvent).tool_use_id;
+        // When both worker-published `user.tool_result` and materialized
+        // canonical `agent.tool_result` exist in the log, emit only the
+        // canonical result and never duplicate a `toolCallId`.
+        if (event.type === "user.tool_result" && canonicalResultIds.has(toolCallId)) break;
+        if (emittedResultIds.has(toolCallId)) break;
+        emittedResultIds.add(toolCallId);
+        flushAssistant();
         const toolName = toolNameById.get(toolCallId) ?? "unknown";
         const contentOutput = wireContentToToolOutput(e.content ?? "");
         const output = (e.is_error || e.isError)
@@ -371,6 +388,17 @@ async function buildMessagesAsync(
   const messages: ModelMessage[] = [];
   let pendingAssistantContent: Exclude<AssistantModelMessage["content"], string> = [];
   let pendingToolContent: ToolModelMessage["content"] = [];
+  const canonicalResultIds = new Set<string>();
+  for (let i = fromIdx; i < toIdx; i++) {
+    const candidate = events[i];
+    if (!candidate || !isRuntimeHistoryEventVisible(candidate)) continue;
+    if (candidate.type === "agent.tool_result") {
+      canonicalResultIds.add((candidate as AgentToolResultEvent).tool_use_id);
+    } else if (candidate.type === "agent.mcp_tool_result") {
+      canonicalResultIds.add((candidate as AgentMcpToolResultEvent).mcp_tool_use_id);
+    }
+  }
+  const emittedResultIds = new Set<string>();
 
   const flushAssistant = () => {
     if (pendingAssistantContent.length > 0) {
@@ -451,7 +479,6 @@ async function buildMessagesAsync(
       case "agent.tool_result":
       case "agent.mcp_tool_result":
       case "user.tool_result": {
-        flushAssistant();
         const e = event as {
           content?: string | ContentBlock[];
           is_error?: boolean;
@@ -460,6 +487,13 @@ async function buildMessagesAsync(
         const toolCallId = event.type === "agent.mcp_tool_result"
           ? (event as AgentMcpToolResultEvent).mcp_tool_use_id
           : (event as AgentToolResultEvent).tool_use_id;
+        // When both worker-published `user.tool_result` and materialized
+        // canonical `agent.tool_result` exist in the log, emit only the
+        // canonical result and never duplicate a `toolCallId`.
+        if (event.type === "user.tool_result" && canonicalResultIds.has(toolCallId)) break;
+        if (emittedResultIds.has(toolCallId)) break;
+        emittedResultIds.add(toolCallId);
+        flushAssistant();
         const toolName = toolNameById.get(toolCallId) ?? "unknown";
         const contentOutput = wireContentToToolOutput(e.content ?? "");
         const output = (e.is_error || e.isError)

@@ -13,10 +13,14 @@ function check(files) {
       mkdirSync(resolve(root, path, '..'), { recursive: true });
       writeFileSync(join(root, path), content);
     }
-    for (const args of [['init', '-q'], ['add', '.']]) {
-      assert.equal(spawnSync('git', args, { cwd: root }).status, 0);
+    const cleanEnv = { ...process.env };
+    for (const key of Object.keys(cleanEnv)) {
+      if (key.startsWith('GIT_')) delete cleanEnv[key];
     }
-    return spawnSync(process.execPath, [script], { cwd: root, encoding: 'utf8' });
+    for (const args of [['init', '-q'], ['add', '.']]) {
+      assert.equal(spawnSync('git', args, { cwd: root, env: cleanEnv }).status, 0);
+    }
+    return spawnSync(process.execPath, [script], { cwd: root, env: cleanEnv, encoding: 'utf8' });
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 

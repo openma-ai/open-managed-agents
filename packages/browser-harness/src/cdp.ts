@@ -3,7 +3,7 @@
 // BROWSER_REMOTE_URL) so operators can self-host without bundling chromium.
 //
 // Single env var to enable. The same playwright-core peer is required —
-// chromium.connect() is the only thing we call on it.
+// chromium.connectOverCDP() is the only thing we call on it.
 
 import type {
   BrowserHarness,
@@ -15,18 +15,21 @@ import type {
 export interface CdpBrowserHarnessOpts {
   /** Full ws:// or wss:// URL to the remote chromium endpoint. */
   url: string;
+  /** Test seam for loading the optional playwright-core peer. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  connect?: (url: string) => Promise<any>;
 }
 
 export function createCdpBrowserHarness(opts: CdpBrowserHarnessOpts): BrowserHarness {
   return {
     async launch(launchOpts?: BrowserSessionOpts): Promise<BrowserSession> {
-      return createCdpBrowserSession(opts.url, launchOpts?.hook ?? null);
+      return createCdpBrowserSession(opts, launchOpts?.hook ?? null);
     },
   };
 }
 
 function createCdpBrowserSession(
-  url: string,
+  opts: CdpBrowserHarnessOpts,
   hook: BrowserSessionOpts["hook"] | null | undefined,
 ): BrowserSession {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -36,14 +39,20 @@ function createCdpBrowserSession(
 
   async function ensure(): Promise<BrowserPage> {
     if (page) return page;
-    const importer = Function("p", "return import(p)") as (
-      p: string,
-    ) => Promise<{
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      chromium: { connect: (url: string) => Promise<any> };
-    }>;
-    const pw = await importer("playwright-core");
-    browser = await pw.chromium.connect(url);
+    if (opts.connect) {
+      browser = await opts.connect(opts.url);
+    } else {
+      const importer = Function("p", "return import(p)") as (
+        p: string,
+      ) => Promise<{
+        chromium: {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          connectOverCDP: (url: string) => Promise<any>;
+        };
+      }>;
+      const pw = await importer("playwright-core");
+      browser = await pw.chromium.connectOverCDP(opts.url);
+    }
     const context = await browser.newContext();
     page = (await context.newPage()) as BrowserPage;
     openedAtMs = Date.now();

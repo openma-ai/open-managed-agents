@@ -102,6 +102,25 @@ const toolRequestsMigration = {
   toSnapshot: "ea72d2bf-9ff1-4794-a1b2-b9d90ea80927",
 } as const;
 
+/** 0037 adds published_at_ms, sandbox_token_hashes, publish index, and the
+ * per-session lock anchor table for managed_tool_requests. */
+const toolRequestMetadataMigration = {
+  fromSnapshot: toolRequestsMigration.toSnapshot,
+  toSnapshot: "e60ec3de-eccb-4c9f-8347-e3e4a2788de8",
+  publishIndexName: "managed_tool_requests_publish_idx",
+  publishIndexColumns: ["state", "published_at_ms", "workspace_id", "session_id"],
+} as const;
+
+/** 0038 adds immutable `event_seq` on managed_session_events and the two
+ * rebuildable ADR 0018 projection tables (session_thread_projection,
+ * session_open_calls). */
+const sessionProjectionMigration = {
+  fromSnapshot: toolRequestMetadataMigration.toSnapshot,
+  toSnapshot: "b527eb1c-e87e-4392-9fa2-8b2843424ec3",
+  eventSeqIndexName: "idx_managed_session_events_workspace_session_seq",
+  eventSeqIndexColumns: ["workspace_id", "session_id", "event_seq"],
+} as const;
+
 /**
  * Install the main-node schema in a fresh MySQL database from the canonical
  * SQLite snapshot.  The snapshot is structural input, not SQL to be
@@ -173,6 +192,8 @@ export async function migrateNodeMysqlSchema(
       workClaimPublicationMigration.toSnapshot,
       workInputsMigration.toSnapshot,
       toolRequestsMigration.toSnapshot,
+      toolRequestMetadataMigration.toSnapshot,
+      sessionProjectionMigration.toSnapshot,
     ];
     // Walk the known additive chain toward the journal tip. Each step is
     // idempotent so an interrupted upgrade can resume on the next boot.
@@ -186,6 +207,39 @@ export async function migrateNodeMysqlSchema(
         }
         if (installed.snapshot_id === toolRequestsMigration.fromSnapshot) {
           installed = { snapshot_id: toolRequestsMigration.toSnapshot };
+          continue;
+        }
+        if (installed.snapshot_id === toolRequestMetadataMigration.fromSnapshot) {
+          const toolTable = await sql.prepare(
+            "SELECT 1 AS present FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
+          ).bind("managed_tool_requests").first();
+          if (toolTable !== null) {
+            await ensureMysqlNullableColumn(sql, "managed_tool_requests", "published_at_ms", "BIGINT");
+            await ensureMysqlNullableColumn(sql, "managed_tool_requests", "sandbox_token_hashes", "TEXT");
+            await ensureMysqlIndex(
+              sql,
+              "managed_tool_requests",
+              toolRequestMetadataMigration.publishIndexName,
+              toolRequestMetadataMigration.publishIndexColumns,
+            );
+          }
+          installed = { snapshot_id: toolRequestMetadataMigration.toSnapshot };
+          continue;
+        }
+        if (installed.snapshot_id === sessionProjectionMigration.fromSnapshot) {
+          const eventsTable = await sql.prepare(
+            "SELECT 1 AS present FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
+          ).bind("managed_session_events").first();
+          if (eventsTable !== null) {
+            await ensureMysqlNullableColumn(sql, "managed_session_events", "event_seq", "BIGINT");
+            await ensureMysqlIndex(
+              sql,
+              "managed_session_events",
+              sessionProjectionMigration.eventSeqIndexName,
+              sessionProjectionMigration.eventSeqIndexColumns,
+            );
+          }
+          installed = { snapshot_id: sessionProjectionMigration.toSnapshot };
           continue;
         }
         if (installed.snapshot_id === usageAttributionMigration.fromSnapshot) {
@@ -302,6 +356,29 @@ async function ensureMysqlNullableColumn(
   if (exists) return;
   await sql.exec(
     `ALTER TABLE ${quote(table)} ADD COLUMN ${quote(column)} ${definition}`,
+  );
+}
+
+async function ensureMysqlIndex(
+  sql: SqlClient,
+  table: string,
+  indexName: string,
+  columns: readonly string[],
+): Promise<void> {
+  const existing = await sql
+    .prepare(
+      `SELECT column_name AS name
+         FROM information_schema.statistics
+        WHERE table_schema = DATABASE()
+          AND table_name = ?
+          AND index_name = ?
+        ORDER BY seq_in_index`,
+    )
+    .bind(table, indexName)
+    .all<{ name: string }>();
+  if ((existing.results?.length ?? 0) > 0) return;
+  await sql.exec(
+    `CREATE INDEX ${quote(indexName)} ON ${quote(table)} (${columns.map(quote).join(", ")})`,
   );
 }
 

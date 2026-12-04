@@ -8,6 +8,7 @@
 import {
   answeredToolCallIds,
   outstandingRequiresAction,
+  toolResultIds,
 } from "@open-managed-agents/session-runtime-contract/requires-action";
 
 type WireEvent = { type?: string; [key: string]: unknown };
@@ -45,9 +46,27 @@ export function planRequiresActionAnswers(
   if (actionable.some((event) => answeredCallId(event) === undefined)) {
     return { type: "proceed", remaining: outstanding?.filter(id => !answeredNow.has(id)) ?? null };
   }
+  // A durable worker `user.tool_result` may arrive for a call that was already
+  // approved by `user.tool_confirmation(allow)`. Only an actual tool result (or
+  // a prior `deny`) closes a `user.tool_result`; confirmations/custom answers
+  // remain closed by `answeredToolCallIds`.
+  const closedByResult = toolResultIds(prior);
+  const deniedBefore = new Set(prior
+    .filter((event) => event.type === "user.tool_confirmation" && event.result === "deny")
+    .map((event) => event.tool_use_id)
+    .filter((id): id is string => typeof id === "string"));
   const closedBefore = answeredToolCallIds(prior);
-  if ([...answeredNow].every((id) => closedBefore.has(id))) return { type: "no_effect" };
+  const allClosed = actionable.every((event) => {
+    const id = answeredCallId(event);
+    if (typeof id !== "string") return false;
+    if (event.type === "user.tool_result") {
+      return closedByResult.has(id) || deniedBefore.has(id);
+    }
+    return closedBefore.has(id);
+  });
+  if (allClosed) return { type: "no_effect" };
   if (outstanding === null) return { type: "proceed", remaining: null };
-  if (!outstanding.some((id) => answeredNow.has(id))) return { type: "no_effect" };
+  const hasWorkerResult = actionable.some((event) => event.type === "user.tool_result");
+  if (!hasWorkerResult && !outstanding.some((id) => answeredNow.has(id))) return { type: "no_effect" };
   return { type: "proceed", remaining: outstanding.filter((id) => !answeredNow.has(id)) };
 }

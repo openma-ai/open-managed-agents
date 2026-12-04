@@ -7,6 +7,7 @@
 // register sandbox-dependent tools (bash, read, write, edit, glob, grep).
 // Phase C-sandbox swaps the stub for E2B / docker / whatever.
 
+import type { ToolDispatcherPort } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import type { ModelMessage } from "ai";
 import {
   type HarnessRuntime, type HistoryStore, type SandboxExecutor, eventsToMessages,
@@ -67,12 +68,16 @@ export interface NodeHarnessRuntimeOptions {
   /** Per-session accumulator updated by reportUsage + span.model_request_end
    *  cache fields. Owned by SessionRegistry for the session lifetime. */
   usageLedger?: NodeHarnessUsageLedger;
+  /** Durable tool dispatcher for non-MCP built-in tools. */
+  toolDispatcher?: ToolDispatcherPort;
 }
 
 export class NodeHarnessRuntime implements HarnessRuntime {
   history: SqlHistoryStore;
   sandbox: SandboxExecutor;
   pendingConfirmations?: string[];
+  pendingDispatches?: string[];
+  toolDispatcher?: ToolDispatcherPort;
   /**
    * Per-runtime serial chain for SqlEventLog writes. The harness fires
    * many `broadcast()` calls in close succession (span_start, span_first_
@@ -91,6 +96,7 @@ export class NodeHarnessRuntime implements HarnessRuntime {
   constructor(private opts: NodeHarnessRuntimeOptions) {
     this.history = new SqlHistoryStore(opts.log);
     this.sandbox = opts.sandbox;
+    this.toolDispatcher = opts.toolDispatcher;
   }
 
   /** Call before each harness.run() so getEvents reflects DB state. */

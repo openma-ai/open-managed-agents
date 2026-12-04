@@ -14,7 +14,7 @@ import type {
 
 export const DEFAULT_DISABLED_MESSAGE =
   "browser tool requires playwright-core to be installed in main-node, " +
-  "or BROWSERLESS_URL to point at a remote pool";
+  "or BROWSER_REMOTE_URL to point at a browser-level CDP endpoint";
 
 export function createDisabledBrowserHarness(message = DEFAULT_DISABLED_MESSAGE): BrowserHarness {
   return {

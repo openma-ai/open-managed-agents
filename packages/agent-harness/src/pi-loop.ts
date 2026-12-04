@@ -469,6 +469,7 @@ async function translatePiEvent(
         }
         runtime.broadcast({
           type: "agent.thinking",
+          id,
           thinking_id: id,
           text: block.thinking,
           ...(block.thinkingSignature
@@ -483,6 +484,7 @@ async function translatePiEvent(
         }
         runtime.broadcast({
           type: "agent.message",
+          id,
           message_id: id,
           content: [{ type: "text", text: block.text.replace(/\s+$/, "") }],
         });
@@ -530,25 +532,43 @@ async function translatePiEvent(
     };
   }
 
-  if (event.type === "tool_execution_end") {
-    const details = event.result?.details as { openmaPendingConfirmation?: boolean; openmaDispatchedUnknown?: boolean } | undefined;
-    if (!details?.openmaPendingConfirmation) {
-      const content = piContentToWire(event.result?.content ?? []);
-      if (isMcpTool(event.toolName)) {
+  // Emit tool results on `message_end` (`role === "toolResult"`), which Pi fires
+  // strictly in assistant source (admission) order even when `toolExecution: "parallel"`
+  // completes individual tools out of order.
+  if (event.type === "message_end" && event.message.role === "toolResult") {
+    const message = event.message;
+    const details = message.details as {
+      openmaPendingConfirmation?: boolean;
+      openmaDispatchedUnknown?: boolean;
+      openmaToolHeld?: boolean;
+      externalHandle?: string;
+    } | undefined;
+    if (details?.openmaToolHeld) {
+      runtime.broadcast({
+        type: "agent.tool_held",
+        tool_use_id: message.toolCallId,
+        parent_event_id: message.toolCallId,
+        ...(typeof details.externalHandle === "string" && details.externalHandle.length > 0
+          ? { external_handle: details.externalHandle }
+          : {}),
+      } as unknown as SessionEvent);
+    } else if (!details?.openmaPendingConfirmation) {
+      const content = piContentToWire(message.content ?? []);
+      if (isMcpTool(message.toolName)) {
         runtime.broadcast({
           type: "agent.mcp_tool_result",
-          mcp_tool_use_id: event.toolCallId,
+          mcp_tool_use_id: message.toolCallId,
           content,
-          parent_event_id: event.toolCallId,
-          ...((event.isError || details?.openmaDispatchedUnknown) && { is_error: true }),
+          parent_event_id: message.toolCallId,
+          ...((message.isError || details?.openmaDispatchedUnknown) && { is_error: true }),
         } as SessionEvent);
       } else {
         runtime.broadcast({
           type: "agent.tool_result",
-          tool_use_id: event.toolCallId,
+          tool_use_id: message.toolCallId,
           content,
-          parent_event_id: event.toolCallId,
-          is_error: event.isError || details?.openmaDispatchedUnknown,
+          parent_event_id: message.toolCallId,
+          is_error: message.isError || details?.openmaDispatchedUnknown,
         } as SessionEvent);
       }
     }

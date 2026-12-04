@@ -112,6 +112,10 @@ export class PortsSessionSandbox<R> implements SandboxExecutor {
   /** Session creation: acquire the sandbox and record its handle, without
    * an egress token or storage; the first execution attaches it. */
   warm(): Promise<void> { return warmSandbox(this.state); }
+  /** Re-attach egress if the active execution or tool-worker fence changed while open. */
+  async rebindEgress(): Promise<void> {
+    if (this.state.current !== null) await renewAtExecBoundary(this.state, this.state.current);
+  }
   /** The Environment setup succeeded on this sandbox (environment cache). */
   environmentPrepared(): void { this.state.options.environmentCache?.prepared(this.state.scope()); }
   /** Turn end / before stop write-back (session-sandbox-storage-egress). */

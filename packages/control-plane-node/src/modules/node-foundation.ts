@@ -63,6 +63,8 @@ import type { NodeSessionSandboxOptions } from "../lib/node-session-sandbox.js";
 
 import type { EventStreamHub } from "../lib/event-stream-hub";
 import { NodeHarnessRuntime } from "../lib/node-harness-runtime";
+import { createLegacySqlToolDispatcher } from "../lib/node-managed-tool-worker.js";
+import { SqlToolRequestStore } from "@open-managed-agents/managed-agents-adapters-sql";
 import { SessionRegistry } from "../registry.js";
 
 import { redactNodeConfig } from "../config.js";
@@ -461,28 +463,37 @@ export async function createNodeFoundation(
             ? undefined
             : input.agent.model.speed === "fast" ? "fast" : "standard",
       });
+      const legacyToolRequestStore = new SqlToolRequestStore(sql, { dialect });
+      const feishuTools = await resolveFeishuAgentTools(input.sessionId);
+      const mergedTools = {
+        ...(input.tools as Record<string, unknown>),
+        ...feishuTools,
+      } as HarnessContext["tools"];
+      const legacyToolDispatch = createLegacySqlToolDispatcher({
+        store: legacyToolRequestStore,
+        workspaceId: input.tenantId,
+        sessionId: input.sessionId,
+        workerId: `${config.execution.ownerId}:legacy-tool-worker`,
+        getTools: () => mergedTools as Record<string, unknown>,
+      });
+      disposables.add(`legacy_tool_dispatch:${input.sessionId}`, () => {
+        legacyToolDispatch.stop();
+      });
       const runtime = new NodeHarnessRuntime({
         sessionId: input.sessionId,
         log: input.eventLog,
         hub,
         sandbox: input.sandbox,
         usageLedger: input.usageLedger,
+        toolDispatcher: legacyToolDispatch.dispatcher,
       });
       await runtime.refreshHistory();
       const rawSystemPrompt = input.agent.system ?? "";
-      // Feishu-backed sessions get two live tools (mcp__feishu__im_message_send,
-      // mcp__feishu__im_chat_read) wired straight to FeishuApiClient. Non-Feishu
-      // sessions resolve to {} (a safe no-op spread). Token handling lives inside
-      // FeishuApiClient — see lib/feishu-agent-tools.ts.
-      const feishuTools = await resolveFeishuAgentTools(input.sessionId);
       return {
         agent: input.agent,
         userMessage: input.userMessage,
         session_id: input.sessionId,
-        tools: {
-          ...(input.tools as Record<string, unknown>),
-          ...feishuTools,
-        } as HarnessContext["tools"],
+        tools: mergedTools,
         model: input.model,
         pi,
         systemPrompt: composeSystemPrompt(rawSystemPrompt),

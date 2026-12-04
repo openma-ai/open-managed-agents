@@ -1,0 +1,40 @@
+---
+title: Browser Automation
+description: Connect the built-in browser tools to a local Chromium or an externally managed browser-level CDP endpoint.
+---
+
+import { Aside, LinkCard } from '@astrojs/starlight/components';
+
+OpenMA's browser tools can run against a local Chromium process or a browser managed by another service. The remote adapter uses Playwright's `connectOverCDP()` and attaches to the browser-level WebSocket supplied by the provider.
+
+## Choose a backend
+
+| Backend | Selection | Notes |
+|---|---|---|
+| Cloudflare Browser Rendering | `BROWSER` binding | Uses the Cloudflare Playwright binding when the application runs in a Worker. |
+| Local Chromium | `BROWSER_EXECUTABLE_PATH` or the bundled `playwright-core` browser | Starts a browser per OpenMA browser session. |
+| Remote Chrome | `BROWSER_REMOTE_URL` | Connects to a browser-level `ws://` or `wss://` endpoint. `BROWSERLESS_URL` is accepted as an alias. |
+
+The remote URL must be a Chrome DevTools Protocol browser endpoint. It is not a Playwright server endpoint. Interactive services commonly put the credential in the query string, so keep the complete URL in a secret manager and do not print it during startup or request logging.
+
+## Use Cloudbrowser
+
+Create a browser and browser-level CDP link with the Cloudbrowser CLI, then export only the resulting URL to the OpenMA process:
+
+```bash
+export CLOUDBROWSER_BROWSER_ID="$(cloudbrowser create -name openma-browser -output json | jq -r .browserId)"
+export BROWSER_REMOTE_URL="$(cloudbrowser links create "$CLOUDBROWSER_BROWSER_ID" -audience cdp -permission control -output url)"
+pnpm dev:main
+```
+
+The browser remains managed by Cloudbrowser. OpenMA creates a new page in the attached browser, and the `browser_close` tool disconnects the browser session. Pause or delete the hosted browser with Cloudbrowser when the task is complete.
+
+<Aside title="Profile state is provider-owned">
+  A CDP connection is transport, not proof that cookies or a site login remain valid. Test profile restoration and the target site's server-side session separately when a workflow spans browser restarts.
+</Aside>
+
+<LinkCard
+  title="Cloudbrowser connection guide"
+  href="https://cloudbrowser.tv/docs/connections"
+  description="Create a persistent browser, issue a CDP link, and reconnect after pause or resume."
+/>

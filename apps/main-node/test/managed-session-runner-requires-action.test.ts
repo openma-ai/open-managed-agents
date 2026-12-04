@@ -295,4 +295,72 @@ describe("Node requires_action: calls closed mid-batch (#398)", () => {
     });
     expect(idleOf(out)).toEqual([{ type: "requires_action", event_ids: ["c3"] }]);
   });
+
+  it("excludes laterAnswerEventIds from primaryHistoryEvents so an earlier user.tool_result batch does not resume the model prematurely", async () => {
+    let nextId = 0;
+    let harnessRuns = 0;
+    const runner = new DefaultNodeManagedSessionRunner({
+      sessionClocks: createSessionClockRegistry(),
+      outcomes: { evaluate: async () => { throw new Error("unexpected"); } },
+      confirmedTools: { execute: async () => ({ content: [], isError: false }) },
+      toolDispatch: {
+        store: {
+          find: async () => null,
+        },
+        parkAfterEnqueue: true,
+      },
+      buildSandbox: async () => ({}) as SandboxExecutor,
+      buildModel: async () => ({}),
+      buildTools: async () => ({}),
+      buildHarness: () => ({
+        run: async () => {
+          harnessRuns += 1;
+        },
+      }),
+      buildHarnessContext: async (input: unknown) => input,
+      clock: { now: () => new Date(T0) },
+      ids: { nextEventId: () => `sevt_${++nextId}` },
+    } as unknown as ConstructorParameters<typeof DefaultNodeManagedSessionRunner>[0]);
+    await runner.start({ workspaceId: "workspace_01", sessionId: session.id, session, environment, initialEvents: [] });
+
+    const res1 = { id: "u_res_1", type: "user.tool_result", toolUseId: "r1", content: [{ type: "text", text: "first" }], processedAt: at(2) } as unknown as SessionEventView;
+    const res2 = { id: "u_res_2", type: "user.tool_result", toolUseId: "r2", content: [{ type: "text", text: "second" }], processedAt: at(3) } as unknown as SessionEventView;
+    const baseHistory: SessionEventView[] = [
+      msg("u1") as SessionEventView,
+      { id: "s_run", type: "session.status_running", processedAt: at(0) } as unknown as SessionEventView,
+      { id: "r1", type: "agent.tool_use", name: "read", input: { file_path: "/workspace/a.txt" }, processedAt: at(1) } as unknown as SessionEventView,
+      { id: "r2", type: "agent.tool_use", name: "read", input: { file_path: "/workspace/b.txt" }, processedAt: at(1) } as unknown as SessionEventView,
+      res1,
+      res2,
+    ];
+
+    // Execution #1 consumes res1 while res2 is already admitted later on the lane:
+    // res2 must NOT close r2 yet, so the model must remain parked.
+    const out1: Frame[] = [];
+    await runner.accept({
+      workspaceId: "workspace_01", sessionId: session.id, session, environment,
+      events: [res1],
+      initialEvents: [],
+      historyEvents: baseHistory,
+      laterAnswerEventIds: new Set(["u_res_2"]),
+      output: async (frame) => { out1.push(frame as Frame); },
+    });
+    expect(harnessRuns).toBe(0);
+    expect(out1.filter((f) => f.type === "agent.tool_result").map((f) => f.tool_use_id)).toEqual(["r1"]);
+
+    // Execution #2 now consumes res2 with no later answers: r2 closes and the model resumes once.
+    const out2: Frame[] = [];
+    await runner.accept({
+      workspaceId: "workspace_01", sessionId: session.id, session, environment,
+      events: [res2],
+      initialEvents: [],
+      historyEvents: [
+        ...baseHistory,
+        { id: "atr_1", type: "agent.tool_result", toolUseId: "r1", content: [{ type: "text", text: "first" }], processedAt: at(4) } as unknown as SessionEventView,
+      ],
+      output: async (frame) => { out2.push(frame as Frame); },
+    });
+    expect(harnessRuns).toBe(1);
+    expect(out2.filter((f) => f.type === "agent.tool_result").map((f) => f.tool_use_id)).toEqual(["r2"]);
+  });
 });

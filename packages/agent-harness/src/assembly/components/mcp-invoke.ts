@@ -14,10 +14,15 @@ import { MCP_INVOKE_TOOL_NAME, type McpInvokeArgs } from "../../tool-proxy";
 export function createMcpInvokeTool(options: {
   /** The tool `mcp_invoke` may call under this name, or undefined when it is not reachable. */
   resolveTarget: (toolName: string) => AgentTool | undefined;
+  /** When true, targets already run under the shared partitioned concurrency
+   * scheduler, so `mcp_invoke` advertises `executionMode: "parallel"` and lets
+   * each target enforce its own per-call capability (e.g. `readOnlyHint`). */
+  parallelDispatch?: boolean;
 }): AgentTool {
   return {
     name: MCP_INVOKE_TOOL_NAME,
     label: MCP_INVOKE_TOOL_NAME,
+    executionMode: options.parallelDispatch ? "parallel" : "sequential",
     description:
       "Call a deferred MCP tool found with tool_search. Pass the exact tool name from the search "
       + "result and arguments matching its JSON schema. Use tool_search first if you do not know a "

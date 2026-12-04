@@ -51,6 +51,16 @@ export {
   type EventWriter,
 } from "./lib/event-stream-hub.js";
 export { SqlPollingEventStreamHub, type SqlPollingEventStreamHubOptions } from "./lib/sql-polling-event-stream-hub.js";
+export {
+  IncrementalWireProjection,
+  NodeProjectionSlotRunner,
+  type IncrementalOpenBatchCalls,
+  type NodeProjectionSlotRunnerOptions,
+} from "./lib/node-projection-helper.js";
+export {
+  LocalPullToolWorker,
+  type LocalPullToolWorkerOptions,
+} from "./local-worker.js";
 export { parseAllowHosts } from "./lib/skill-sources.js";
 
 // Deployment composition: register code-owned harnesses before creating sessions.

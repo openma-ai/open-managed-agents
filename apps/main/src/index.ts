@@ -149,6 +149,7 @@ import { issueCfSandboxTokenResult } from "./lib/cf-sandbox-token-rpc";
 import type { SandboxTokenIssueRequest, SandboxTokenIssueResult } from "@open-managed-agents/shared";
 import { isSessionExecutionFenceActive } from "@open-managed-agents/session-runtime/execution-lease";
 import { createSqlSessionExecutionLeases } from "@open-managed-agents/session-runtime-sql/execution-lease";
+import { isToolRequestSandboxFenceActive, isToolRequestSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import {
   createCfShardPoolService,
   createCfTenantShardDirectoryService,
@@ -2118,7 +2119,12 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
           const session = await services.sessions.get({ tenantId: input.tenantId, sessionId: input.sessionId });
           return session === null ? null : { archivedAt: session.archived_at };
         },
-        legacyFenceActive: async (input) => isSessionExecutionFenceActive(createSqlSessionExecutionLeases(new CfD1SqlClient(await buildCfTenantDbProvider(this.env).resolve(input.tenantId))), input.attempt),
+        legacyFenceActive: async (input) => {
+          const sql = new CfD1SqlClient(await buildCfTenantDbProvider(this.env).resolve(input.tenantId));
+          return isToolRequestSandboxTokenRef(input.attempt)
+            ? isToolRequestSandboxFenceActive(sql, input.attempt)
+            : isSessionExecutionFenceActive(createSqlSessionExecutionLeases(sql), input.attempt);
+        },
         report: (error) => console.error("sandbox_token_authority_unavailable", error),
       }, opts);
     }

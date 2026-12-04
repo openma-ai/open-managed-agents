@@ -1,17 +1,24 @@
 import type { SqlClient, SqlTransaction } from "@open-managed-agents/sql-client";
-import type {
-  CancelToolRequestResult,
-  CompleteToolRequestResult,
-  PollToolRequests,
-  PollToolRequestsResult,
-  RenewToolRequestResult,
-  ToolExecutionConcurrency,
-  ToolRequest,
-  ToolRequestClaim,
-  ToolRequestFence,
-  ToolRequestInput,
-  ToolRequestResult,
-  ToolRequestStorePort,
+import {
+  canClaimToolRequest,
+  DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
+  EXHAUSTED_TOOL_REQUEST_CONTENT,
+  isIdempotentToolRequest,
+  UNKNOWN_LEASE_EXPIRED_CONTENT,
+  type CancelToolRequestResult,
+  type CompleteToolRequestResult,
+  type PollToolRequests,
+  type PollToolRequestsResult,
+  type ReclaimExpiredToolRequests,
+  type ReclaimExpiredToolRequestsResult,
+  type RenewToolRequestResult,
+  type ToolExecutionConcurrency,
+  type ToolRequest,
+  type ToolRequestClaim,
+  type ToolRequestFence,
+  type ToolRequestInput,
+  type ToolRequestResult,
+  type ToolRequestStorePort,
 } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 
 type SqlToolDispatchDialect = "sqlite" | "postgres" | "mysql";
@@ -42,6 +49,8 @@ interface ToolRequestRow {
   claimed_at_ms: number | string | null;
   lease_expires_at_ms: number | string | null;
   result_json: string | null;
+  published_at_ms?: number | string | null;
+  sandbox_token_hashes?: string | null;
   cancelled_at_ms: number | string | null;
 }
 
@@ -75,9 +84,15 @@ function rowToRequest(row: ToolRequestRow): ToolRequest {
         leaseExpiresAt: iso(row.lease_expires_at_ms)!,
       }
     : null;
-  const result = row.result_json === null
+  const parsedResult = row.result_json === null
     ? null
     : parseJson<ToolRequestResult>(row.result_json, "result_json");
+  const publishedAt = iso(row.published_at_ms ?? null);
+  const result = parsedResult === null
+    ? null
+    : publishedAt !== null && !parsedResult.publishedAt
+      ? { ...parsedResult, publishedAt }
+      : parsedResult;
   return {
     id: row.id,
     idempotencyKey: row.idempotency_key,
@@ -113,25 +128,83 @@ function fingerprint(input: Pick<ToolRequestInput, "workspaceId" | "sessionId" |
   });
 }
 
-function scopeKey(request: ToolRequest): string {
-  return `${request.workspaceId}/${request.sessionId}`;
+function compareAdmissionOrder(left: ToolRequest, right: ToolRequest): number {
+  const created = milliseconds(left.createdAt) - milliseconds(right.createdAt);
+  if (created !== 0) return created;
+  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 }
 
-function resourceKey(request: ToolRequest): string {
-  return request.resourceKey ?? scopeKey(request);
+function ancestorDirKeys(path: string): string[] {
+  const keys = ["dir:/"];
+  if (path === "/") return keys;
+  const parts = path.split("/").filter(Boolean);
+  let current = "";
+  for (const part of parts) {
+    current += `/${part}`;
+    keys.push(`dir:${current}`);
+  }
+  return keys;
 }
 
-function canClaim(candidate: ToolRequest, active: readonly ToolRequest[]): boolean {
-  const candidateScope = scopeKey(candidate);
-  const candidateResource = resourceKey(candidate);
-  return active.every((request) => {
-    if (scopeKey(request) !== candidateScope) return true;
-    if (candidate.concurrency === "exclusive" || request.concurrency === "exclusive") return false;
-    if (candidate.concurrency === "resource_serial" || request.concurrency === "resource_serial") {
-      return resourceKey(request) !== candidateResource;
+function buildSqliteResourceOverlapSql(
+  alias: string,
+  resourceKey: string,
+): { sql: string; params: unknown[] } {
+  if (resourceKey.startsWith("file:")) {
+    const path = resourceKey.slice(5);
+    const keys = [resourceKey, ...ancestorDirKeys(path)];
+    return {
+      sql: `${alias}.resource_key IN (${keys.map(() => "?").join(",")})`,
+      params: keys,
+    };
+  }
+  if (resourceKey.startsWith("dir:")) {
+    const path = resourceKey.slice(4);
+    const exactAndAncestors = [...ancestorDirKeys(path), `file:${path}`];
+    const filePrefix = path === "/" ? "file:/" : `file:${path}/`;
+    const dirPrefix = path === "/" ? "dir:/" : `dir:${path}/`;
+    return {
+      sql: `(${alias}.resource_key IN (${exactAndAncestors.map(() => "?").join(",")}) OR SUBSTR(${alias}.resource_key, 1, ?) = ? OR SUBSTR(${alias}.resource_key, 1, ?) = ?)`,
+      params: [...exactAndAncestors, filePrefix.length, filePrefix, dirPrefix.length, dirPrefix],
+    };
+  }
+  return {
+    sql: `${alias}.resource_key=?`,
+    params: [resourceKey],
+  };
+}
+
+function buildSqliteConflictClause(
+  alias: string,
+  candidate: ToolRequest,
+  sessionScopeKey: string,
+): { sql: string; params: unknown[] } {
+  if (candidate.concurrency === "exclusive") {
+    return { sql: "", params: [] };
+  }
+  const sessionWide = candidate.resourceKey === undefined || candidate.resourceKey === sessionScopeKey;
+  if (candidate.concurrency === "parallel_safe") {
+    if (sessionWide) {
+      return {
+        sql: `AND (${alias}.concurrency='exclusive' OR (${alias}.concurrency='resource_serial' AND (${alias}.resource_key IS NULL OR ${alias}.resource_key=?)))`,
+        params: [sessionScopeKey],
+      };
     }
-    return true;
-  });
+    const overlap = buildSqliteResourceOverlapSql(alias, candidate.resourceKey!);
+    return {
+      sql: `AND (${alias}.concurrency='exclusive' OR (${alias}.concurrency='resource_serial' AND (${alias}.resource_key IS NULL OR ${alias}.resource_key=? OR ${overlap.sql})))`,
+      params: [sessionScopeKey, ...overlap.params],
+    };
+  }
+  // candidate.concurrency === "resource_serial"
+  if (sessionWide) {
+    return { sql: "", params: [] };
+  }
+  const overlap = buildSqliteResourceOverlapSql(alias, candidate.resourceKey!);
+  return {
+    sql: `AND (${alias}.concurrency='exclusive' OR (${alias}.concurrency='resource_serial' AND (${alias}.resource_key IS NULL OR ${alias}.resource_key=?)) OR (${alias}.resource_key IS NOT NULL AND ${overlap.sql}))`,
+    params: [sessionScopeKey, ...overlap.params],
+  };
 }
 
 function fenceMatches(request: ToolRequest, fence: ToolRequestFence): boolean {
@@ -140,6 +213,14 @@ function fenceMatches(request: ToolRequest, fence: ToolRequestFence): boolean {
     request.sessionId === fence.sessionId && request.claim.ownerId === fence.ownerId &&
     request.claim.attemptId === fence.attemptId && request.claim.generation === fence.generation &&
     request.claim.leaseExpiresAt === fence.expiresAt;
+}
+
+function isSameCompletedFence(request: ToolRequest, fence: ToolRequestFence): boolean {
+  return request.state === "completed" && request.result !== null &&
+    request.id === fence.requestId && request.workspaceId === fence.workspaceId &&
+    request.sessionId === fence.sessionId &&
+    request.result.completedByAttemptId === fence.attemptId &&
+    request.result.completedByGeneration === fence.generation;
 }
 
 function fenceFrom(request: ToolRequest): ToolRequestFence {
@@ -165,10 +246,18 @@ function sqlNow(value: string): number {
   return milliseconds(value);
 }
 
-/** SQL implementation of the dispatcher contract. SQLite/D1 uses atomic
- * compare-and-set updates. PostgreSQL and MySQL use the repository's row-lock
- * transaction port for poll/claim so two workers cannot admit conflicting
- * leases for the same session. */
+/**
+ * SQL implementation of the durable tool-dispatch contract across Cloudflare D1
+ * (SQLite), Node PostgreSQL, and Node MySQL.
+ *
+ * - SQLite/D1 uses per-session admission evaluation + atomic CAS updates.
+ * - PostgreSQL serializes per-session claims with transaction-scoped advisory
+ *   locks (`pg_advisory_xact_lock`) plus ordered row locks.
+ * - MySQL serializes per-session claims with deterministic primary-key ordered
+ *   `FOR UPDATE` over active/queued session rows (avoiding `SKIP LOCKED`
+ *   cross-request race windows) and uses primary-key CAS for expiry/cancel to
+ *   prevent secondary-index range-lock deadlocks.
+ */
 export class SqlToolRequestStore implements ToolRequestStorePort {
   private readonly dialect: SqlToolDispatchDialect;
 
@@ -177,6 +266,10 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     options: SqlToolRequestStoreOptions = {},
   ) {
     this.dialect = options.dialect ?? "sqlite";
+  }
+
+  private exactEq(column: string): string {
+    return this.dialect === "mysql" ? `BINARY ${column}=BINARY ?` : `${column}=?`;
   }
 
   async enqueue(input: ToolRequestInput) {
@@ -205,17 +298,104 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
       availableAt,
     ).run();
     const row = await this.sql.prepare(
-      "SELECT * FROM managed_tool_requests WHERE id=? OR idempotency_key=? LIMIT 1",
+      `SELECT * FROM managed_tool_requests WHERE ${this.exactEq("id")} OR ${this.exactEq("idempotency_key")} LIMIT 1`,
     ).bind(input.id, input.idempotencyKey).first<ToolRequestRow>();
     if (row === null) throw new Error("Tool request insert was not observable");
     const request = rowToRequest(row);
-    if (request.id === input.id && request.idempotencyKey !== input.idempotencyKey) {
+    if (request.id !== input.id || request.idempotencyKey !== input.idempotencyKey) {
       return { type: "conflict" as const, request };
     }
     if (fingerprint(request) !== fingerprint(input)) return { type: "conflict" as const, request };
     return inserted.meta.changes === 1
       ? { type: "enqueued" as const, request }
       : { type: "replayed" as const, request };
+  }
+
+  async reclaimExpired(input: ReclaimExpiredToolRequests): Promise<ReclaimExpiredToolRequestsResult> {
+    const now = sqlNow(input.now);
+    const nowIso = new Date(now).toISOString();
+    const maxAttempts = input.maxAttempts ?? DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS;
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts <= 0) {
+      throw new RangeError("maxAttempts must be a positive integer");
+    }
+    const conditions = ["state='claimed'", "lease_expires_at_ms<=?"];
+    const bindings: unknown[] = [now];
+    if (input.workspaceId !== undefined) {
+      conditions.push(this.exactEq("workspace_id"));
+      bindings.push(input.workspaceId);
+    }
+    if (input.sessionId !== undefined) {
+      conditions.push(this.exactEq("session_id"));
+      bindings.push(input.sessionId);
+    }
+    const expiredRows = await this.sql.prepare(
+      `SELECT * FROM managed_tool_requests WHERE ${conditions.join(" AND ")} ORDER BY id LIMIT 200`,
+    ).bind(...bindings).all<ToolRequestRow>();
+    const expired = (expiredRows.results ?? []).map(rowToRequest).sort(compareAdmissionOrder);
+    const requeued: ToolRequest[] = [];
+    const unknownOutcome: ToolRequest[] = [];
+    const exhausted: ToolRequest[] = [];
+
+    // Update row-by-row using primary key + revision CAS so MySQL never takes
+    // secondary-index range locks that can deadlock with renew/complete.
+    for (const candidate of expired) {
+      if (!isIdempotentToolRequest(candidate)) {
+        const result: ToolRequestResult = {
+          status: "failed",
+          isError: true,
+          outcome: "dispatched_unknown",
+          content: UNKNOWN_LEASE_EXPIRED_CONTENT,
+          completedAt: nowIso,
+          idempotencyKey: candidate.idempotencyKey,
+          publishedAt: null,
+        };
+        const updated = await this.sql.prepare(`
+          UPDATE managed_tool_requests
+          SET state='completed', revision=revision+1, owner_id=NULL, attempt_id=NULL,
+              generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
+              sandbox_token_hashes=NULL, result_json=?, published_at_ms=NULL
+          WHERE ${this.exactEq("id")} AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
+        `).bind(JSON.stringify(result), candidate.id, candidate.revision, now).run();
+        if (updated.meta.changes === 1) {
+          const settled = await this.find({ requestId: candidate.id });
+          if (settled !== null) unknownOutcome.push(settled);
+        }
+      } else if (candidate.attemptCount >= maxAttempts) {
+        const result: ToolRequestResult = {
+          status: "failed",
+          isError: true,
+          exhausted: true,
+          content: EXHAUSTED_TOOL_REQUEST_CONTENT,
+          completedAt: nowIso,
+          idempotencyKey: candidate.idempotencyKey,
+          publishedAt: null,
+        };
+        const updated = await this.sql.prepare(`
+          UPDATE managed_tool_requests
+          SET state='completed', revision=revision+1, owner_id=NULL, attempt_id=NULL,
+              generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
+              sandbox_token_hashes=NULL, result_json=?, published_at_ms=NULL
+          WHERE ${this.exactEq("id")} AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
+        `).bind(JSON.stringify(result), candidate.id, candidate.revision, now).run();
+        if (updated.meta.changes === 1) {
+          const settled = await this.find({ requestId: candidate.id });
+          if (settled !== null) exhausted.push(settled);
+        }
+      } else {
+        const updated = await this.sql.prepare(`
+          UPDATE managed_tool_requests
+          SET state='queued', revision=revision+1, owner_id=NULL, attempt_id=NULL,
+              generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
+              sandbox_token_hashes=NULL, available_at_ms=?
+          WHERE ${this.exactEq("id")} AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
+        `).bind(now, candidate.id, candidate.revision, now).run();
+        if (updated.meta.changes === 1) {
+          const refreshed = await this.find({ requestId: candidate.id });
+          if (refreshed !== null) requeued.push(refreshed);
+        }
+      }
+    }
+    return { requeued, unknownOutcome, exhausted };
   }
 
   async poll(input: PollToolRequests): Promise<PollToolRequestsResult> {
@@ -225,13 +405,26 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     }
     const limit = input.limit ?? 1;
     if (!Number.isSafeInteger(limit) || limit <= 0) throw new RangeError("limit must be a positive integer");
-    await this.requeueExpired(now);
+    if (input.maxSessionConcurrency !== undefined && (!Number.isSafeInteger(input.maxSessionConcurrency) || input.maxSessionConcurrency <= 0)) {
+      throw new RangeError("maxSessionConcurrency must be a positive integer");
+    }
+    if (input.skipReclaim !== true) {
+      await this.reclaimExpired({
+        now: input.now,
+        maxAttempts: input.maxAttempts,
+        workspaceId: input.workspaceId,
+        sessionId: input.sessionId,
+      });
+    }
     if (this.dialect !== "sqlite") {
       const transactions = this.sql.rowLockTransactions;
       if (!transactions) throw new Error("Tool request polling requires row-lock transactions for this SQL dialect");
-      const capability = await transactions.capability(["managed_tool_requests"]);
+      const lockTables = this.dialect === "mysql"
+        ? ["managed_tool_requests", "managed_tool_request_locks"]
+        : ["managed_tool_requests"];
+      const capability = await transactions.capability(lockTables);
       if (!capability.supported) throw new Error(`Tool request row-lock authority unavailable: ${capability.reason}`);
-      return transactions.run((tx) => this.pollLocked(tx, input, now, limit));
+      return this.pollWithRowLocks(transactions, input, now, limit);
     }
     return this.pollSqlite(input, now, limit);
   }
@@ -245,8 +438,8 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     const result = await this.sql.prepare(`
       UPDATE managed_tool_requests
       SET lease_expires_at_ms=?, revision=revision+1
-      WHERE id=? AND state='claimed' AND workspace_id=? AND session_id=?
-        AND owner_id=? AND attempt_id=? AND generation=? AND lease_expires_at_ms=?
+      WHERE ${this.exactEq("id")} AND state='claimed' AND ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")}
+        AND ${this.exactEq("owner_id")} AND ${this.exactEq("attempt_id")} AND generation=? AND lease_expires_at_ms=?
         AND lease_expires_at_ms>?
     `).bind(
       expiresAt,
@@ -266,19 +459,33 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     };
   }
 
-  async complete(input: { fence: ToolRequestFence; result: Omit<ToolRequestResult, "idempotencyKey"> }): Promise<CompleteToolRequestResult> {
+  async complete(input: {
+    fence: ToolRequestFence;
+    result: Omit<ToolRequestResult, "idempotencyKey" | "completedByAttemptId" | "completedByGeneration" | "publishedAt">;
+  }): Promise<CompleteToolRequestResult> {
     const current = await this.find({ requestId: input.fence.requestId });
     if (current === null) return { type: "lost" };
-    if (current.state === "completed" && current.result !== null) return { type: "replayed", request: current };
+    if (current.state === "completed" && current.result !== null) {
+      return isSameCompletedFence(current, input.fence)
+        ? { type: "replayed", request: current }
+        : { type: "lost" };
+    }
     const completedAt = sqlNow(input.result.completedAt);
     if (!fenceMatches(current, input.fence) || milliseconds(input.fence.expiresAt) <= completedAt) return { type: "lost" };
-    const result: ToolRequestResult = { ...input.result, idempotencyKey: current.idempotencyKey };
+    const result: ToolRequestResult = {
+      ...input.result,
+      idempotencyKey: current.idempotencyKey,
+      completedByAttemptId: input.fence.attemptId,
+      completedByGeneration: input.fence.generation,
+      publishedAt: null,
+    };
     const written = await this.sql.prepare(`
       UPDATE managed_tool_requests
       SET state='completed', revision=revision+1, owner_id=NULL, attempt_id=NULL,
-          generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, result_json=?
-      WHERE id=? AND state='claimed' AND workspace_id=? AND session_id=?
-        AND owner_id=? AND attempt_id=? AND generation=? AND lease_expires_at_ms=?
+          generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
+          sandbox_token_hashes=NULL, result_json=?, published_at_ms=NULL
+      WHERE ${this.exactEq("id")} AND state='claimed' AND ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")}
+        AND ${this.exactEq("owner_id")} AND ${this.exactEq("attempt_id")} AND generation=? AND lease_expires_at_ms=?
         AND lease_expires_at_ms>?
     `).bind(
       JSON.stringify(result),
@@ -291,7 +498,13 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
       milliseconds(input.fence.expiresAt),
       completedAt,
     ).run();
-    if (written.meta.changes !== 1) return { type: "lost" };
+    if (written.meta.changes !== 1) {
+      const after = await this.find({ requestId: input.fence.requestId });
+      if (after !== null && isSameCompletedFence(after, input.fence)) {
+        return { type: "replayed", request: after };
+      }
+      return { type: "lost" };
+    }
     const settled = await this.find({ requestId: input.fence.requestId });
     return settled === null ? { type: "lost" } : { type: "completed", request: settled };
   }
@@ -305,15 +518,15 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
       if (!input.fence || !fenceMatches(current, input.fence) || milliseconds(input.fence.expiresAt) <= cancelledAt) return { type: "lost" };
     }
     const bindings: unknown[] = [cancelledAt, input.requestId, current.revision];
-    let where = "id=? AND revision=? AND state IN ('queued','claimed')";
+    let where = `${this.exactEq("id")} AND revision=? AND state IN ('queued','claimed')`;
     if (current.state === "claimed" && input.fence) {
-      where += " AND owner_id=? AND attempt_id=? AND generation=? AND lease_expires_at_ms=? AND lease_expires_at_ms>?";
+      where += ` AND ${this.exactEq("owner_id")} AND ${this.exactEq("attempt_id")} AND generation=? AND lease_expires_at_ms=? AND lease_expires_at_ms>?`;
       bindings.push(input.fence.ownerId, input.fence.attemptId, input.fence.generation, milliseconds(input.fence.expiresAt), cancelledAt);
     }
     const result = await this.sql.prepare(`
       UPDATE managed_tool_requests
       SET state='cancelled', cancelled_at_ms=?, revision=revision+1, owner_id=NULL, attempt_id=NULL,
-          generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL
+          generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, sandbox_token_hashes=NULL
       WHERE ${where}
     `).bind(...bindings).run();
     if (result.meta.changes !== 1) return { type: "lost" };
@@ -321,74 +534,308 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     return settled === null ? { type: "lost" } : { type: "cancelled", request: settled };
   }
 
+  async cancelSession(input: {
+    workspaceId: string;
+    sessionId: string;
+    sessionThreadId?: string;
+    cancelledAt: string;
+  }): Promise<ToolRequest[]> {
+    const cancelledAt = sqlNow(input.cancelledAt);
+    const rows = await this.sql.prepare(
+      `SELECT * FROM managed_tool_requests WHERE ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")} AND state IN ('queued','claimed') ORDER BY id`,
+    ).bind(input.workspaceId, input.sessionId).all<ToolRequestRow>();
+    const targets = (rows.results ?? [])
+      .map(rowToRequest)
+      .filter((request) =>
+        input.sessionThreadId === undefined || (request.sessionThreadId ?? "sthr_primary") === input.sessionThreadId,
+      )
+      .sort(compareAdmissionOrder);
+    const cancelled: ToolRequest[] = [];
+    for (const target of targets) {
+      const updated = await this.sql.prepare(`
+        UPDATE managed_tool_requests
+        SET state='cancelled', cancelled_at_ms=?, revision=revision+1, owner_id=NULL, attempt_id=NULL,
+            generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, sandbox_token_hashes=NULL
+        WHERE ${this.exactEq("id")} AND revision=? AND state IN ('queued','claimed')
+      `).bind(cancelledAt, target.id, target.revision).run();
+      if (updated.meta.changes === 1) {
+        const settled = await this.find({ requestId: target.id });
+        if (settled !== null) cancelled.push(settled);
+      }
+    }
+    return cancelled;
+  }
+
+  async listPublishable(input: {
+    workspaceId?: string;
+    sessionId?: string;
+    limit?: number;
+  } = {}): Promise<ToolRequest[]> {
+    const conditions = ["state='completed'", "published_at_ms IS NULL", "result_json IS NOT NULL"];
+    const bindings: unknown[] = [];
+    if (input.workspaceId !== undefined) {
+      conditions.push(this.exactEq("workspace_id"));
+      bindings.push(input.workspaceId);
+    }
+    if (input.sessionId !== undefined) {
+      conditions.push(this.exactEq("session_id"));
+      bindings.push(input.sessionId);
+    }
+    const scopeRows = await this.sql.prepare(
+      `SELECT DISTINCT workspace_id, session_id FROM managed_tool_requests WHERE ${conditions.join(" AND ")} ORDER BY workspace_id, session_id LIMIT 128`,
+    ).bind(...bindings).all<{ workspace_id: string; session_id: string }>();
+    const ready: ToolRequest[] = [];
+    for (const scope of scopeRows.results ?? []) {
+      const sessionRows = await this.sql.prepare(
+        `SELECT * FROM managed_tool_requests
+         WHERE ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")}
+           AND (state IN ('queued','claimed') OR (state='completed' AND published_at_ms IS NULL))
+         ORDER BY created_at_ms, id`,
+      ).bind(scope.workspace_id, scope.session_id).all<ToolRequestRow>();
+      const ordered = (sessionRows.results ?? []).map(rowToRequest).sort(compareAdmissionOrder);
+      const byThread = new Map<string, ToolRequest[]>();
+      for (const request of ordered) {
+        const threadKey = request.sessionThreadId ?? "sthr_primary";
+        let list = byThread.get(threadKey);
+        if (!list) {
+          list = [];
+          byThread.set(threadKey, list);
+        }
+        list.push(request);
+      }
+      for (const threadRequests of byThread.values()) {
+        for (const request of threadRequests) {
+          if (request.state === "queued" || request.state === "claimed") break;
+          if (request.state === "completed" && request.result !== null && !request.result.publishedAt) {
+            ready.push(request);
+            if (input.limit !== undefined && ready.length >= input.limit) return ready;
+          }
+        }
+      }
+    }
+    return ready;
+  }
+
+  async markPublished(input: { requestId: string; publishedAt: string }): Promise<boolean> {
+    const publishedAtMs = milliseconds(input.publishedAt);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const current = await this.find({ requestId: input.requestId });
+      if (current === null || current.state !== "completed" || current.result === null) return false;
+      if (current.result.publishedAt) return true;
+      const nextResult: ToolRequestResult = {
+        ...current.result,
+        publishedAt: input.publishedAt,
+      };
+      const updated = await this.sql.prepare(
+        `UPDATE managed_tool_requests SET result_json=?, published_at_ms=?, revision=revision+1 WHERE ${this.exactEq("id")} AND revision=? AND state='completed'`,
+      ).bind(JSON.stringify(nextResult), publishedAtMs, current.id, current.revision).run();
+      if (updated.meta.changes === 1) return true;
+    }
+    return false;
+  }
+
   async find(input: { requestId: string }): Promise<ToolRequest | null> {
-    const row = await this.sql.prepare("SELECT * FROM managed_tool_requests WHERE id=?").bind(input.requestId).first<ToolRequestRow>();
+    const row = await this.sql.prepare(
+      `SELECT * FROM managed_tool_requests WHERE ${this.exactEq("id")}`,
+    ).bind(input.requestId).first<ToolRequestRow>();
     return row === null ? null : rowToRequest(row);
   }
 
-  private async requeueExpired(now: number, client: SqlClient | SqlTransaction = this.sql): Promise<void> {
-    await client.prepare(`
-      UPDATE managed_tool_requests
-      SET state='queued', revision=revision+1, owner_id=NULL, attempt_id=NULL, generation=NULL,
-          claimed_at_ms=NULL, lease_expires_at_ms=NULL, available_at_ms=?
-      WHERE state='claimed' AND lease_expires_at_ms<=?
-    `).bind(now, now).run();
+  private async selectCandidateScopes(
+    input: PollToolRequests,
+    now: number,
+    limit: number,
+  ): Promise<Array<{ workspaceId: string; sessionId: string }>> {
+    const conditions = ["state='queued'", "available_at_ms<=?"];
+    const bindings: unknown[] = [now];
+    if (input.workspaceId !== undefined) { conditions.push(this.exactEq("workspace_id")); bindings.push(input.workspaceId); }
+    if (input.sessionId !== undefined) { conditions.push(this.exactEq("session_id")); bindings.push(input.sessionId); }
+    if (input.toolNames !== undefined && input.toolNames.length > 0) {
+      conditions.push(`tool_name IN (${input.toolNames.map(() => "?").join(",")})`);
+      bindings.push(...input.toolNames);
+    }
+    const rows = await this.sql.prepare(
+      `SELECT workspace_id, session_id, MIN(created_at_ms) AS earliest_ms
+       FROM managed_tool_requests
+       WHERE ${conditions.join(" AND ")}
+       GROUP BY workspace_id, session_id
+       ORDER BY earliest_ms, workspace_id, session_id
+       LIMIT ?`,
+    ).bind(...bindings, Math.max(limit * 4, 32)).all<{ workspace_id: string; session_id: string }>();
+    return (rows.results ?? []).map((row) => ({
+      workspaceId: row.workspace_id,
+      sessionId: row.session_id,
+    }));
   }
 
   private async pollSqlite(input: PollToolRequests, now: number, limit: number): Promise<PollToolRequestsResult> {
-    const candidates = await this.selectCandidates(this.sql, input, now, limit * 4);
+    const scopes = await this.selectCandidateScopes(input, now, limit);
+    const names = input.toolNames === undefined ? null : new Set(input.toolNames);
     const leases: Array<{ request: ToolRequest; fence: ToolRequestFence }> = [];
-    for (const candidate of candidates) {
+    for (const scope of scopes) {
       if (leases.length >= limit) break;
-      const generation = candidate.attemptCount + 1;
-      const leaseExpires = now + input.leaseTtlMs;
-      const conflict = this.conflictPredicate(candidate);
-      const updated = await this.sql.prepare(`
-        UPDATE managed_tool_requests
-        SET state='claimed', attempt_count=attempt_count+1, revision=revision+1,
-            owner_id=?, attempt_id=?, generation=?, claimed_at_ms=?, lease_expires_at_ms=?
-        WHERE id=? AND state='queued' AND available_at_ms<=?
-          AND NOT EXISTS (${conflict.sql})
-      `).bind(
-        input.workerId,
-        `${input.workerId}:${candidate.id}:${generation}`,
-        generation,
-        now,
-        leaseExpires,
-        candidate.id,
-        now,
-        ...conflict.bindings,
-      ).run();
-      if (updated.meta.changes !== 1) continue;
-      const request = await this.find({ requestId: candidate.id });
-      if (request?.claim) leases.push({ request, fence: fenceFrom(request) });
+      const rows = await this.sql.prepare(
+        "SELECT * FROM managed_tool_requests WHERE workspace_id=? AND session_id=? AND state IN ('queued','claimed') ORDER BY created_at_ms, id",
+      ).bind(scope.workspaceId, scope.sessionId).all<ToolRequestRow>();
+      const ordered = (rows.results ?? []).map(rowToRequest).sort(compareAdmissionOrder);
+      const active = ordered.filter((row) => row.state === "claimed");
+      const queued = ordered.filter((row) => row.state === "queued");
+      const earlierQueued: ToolRequest[] = [];
+      for (const candidate of queued) {
+        const eligible =
+          (names === null || names.has(candidate.toolName)) &&
+          milliseconds(candidate.availableAt ?? candidate.createdAt) <= now;
+        if (
+          !eligible ||
+          leases.length >= limit ||
+          !canClaimToolRequest(candidate, active, earlierQueued, input.maxSessionConcurrency)
+        ) {
+          earlierQueued.push(candidate);
+          continue;
+        }
+        const generation = candidate.attemptCount + 1;
+        const leaseExpires = now + input.leaseTtlMs;
+        const candidateCreatedAtMs = milliseconds(candidate.createdAt);
+        const sessionScopeKey = `${candidate.workspaceId}/${candidate.sessionId}`;
+        const activeConflict = buildSqliteConflictClause("active", candidate, sessionScopeKey);
+        const earlierConflict = buildSqliteConflictClause("earlier", candidate, sessionScopeKey);
+        const concurrencyCapSql = input.maxSessionConcurrency === undefined
+          ? ""
+          : `AND (
+              SELECT COUNT(*) FROM managed_tool_requests active_cap
+              WHERE active_cap.state='claimed' AND active_cap.workspace_id=? AND active_cap.session_id=?
+            ) < ?`;
+        const concurrencyCapParams: unknown[] = input.maxSessionConcurrency === undefined
+          ? []
+          : [candidate.workspaceId, candidate.sessionId, input.maxSessionConcurrency];
+        const updated = await this.sql.prepare(`
+          UPDATE managed_tool_requests
+          SET state='claimed', attempt_count=attempt_count+1, revision=revision+1,
+              owner_id=?, attempt_id=?, generation=?, claimed_at_ms=?, lease_expires_at_ms=?,
+              sandbox_token_hashes=NULL
+          WHERE id=? AND state='queued' AND revision=? AND available_at_ms<=?
+            ${concurrencyCapSql}
+            AND NOT EXISTS (
+              SELECT 1 FROM managed_tool_requests active
+              WHERE active.state='claimed' AND active.workspace_id=? AND active.session_id=?
+                ${activeConflict.sql}
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM managed_tool_requests earlier
+              WHERE earlier.state='queued' AND earlier.workspace_id=? AND earlier.session_id=?
+                AND (earlier.created_at_ms < ? OR (earlier.created_at_ms = ? AND earlier.id < ?))
+                ${earlierConflict.sql}
+            )
+        `).bind(
+          input.workerId,
+          `${input.workerId}:${candidate.id}:${generation}`,
+          generation,
+          now,
+          leaseExpires,
+          candidate.id,
+          candidate.revision,
+          now,
+          ...concurrencyCapParams,
+          candidate.workspaceId,
+          candidate.sessionId,
+          ...activeConflict.params,
+          candidate.workspaceId,
+          candidate.sessionId,
+          candidateCreatedAtMs,
+          candidateCreatedAtMs,
+          candidate.id,
+          ...earlierConflict.params,
+        ).run();
+        if (updated.meta.changes !== 1) {
+          earlierQueued.push(candidate);
+          continue;
+        }
+        const claimed = await this.find({ requestId: candidate.id });
+        if (claimed?.claim) {
+          active.push(claimed);
+          leases.push({ request: claimed, fence: fenceFrom(claimed) });
+        }
+      }
     }
     return leases.length === 0 ? { type: "empty" } : { type: "claimed", leases };
   }
 
-  private async pollLocked(tx: SqlTransaction, input: PollToolRequests, now: number, limit: number): Promise<PollToolRequestsResult> {
-    const candidates = await this.selectCandidates(tx, input, now, limit * 4, true);
+  private async pollWithRowLocks(
+    transactions: NonNullable<SqlClient["rowLockTransactions"]>,
+    input: PollToolRequests,
+    now: number,
+    limit: number,
+  ): Promise<PollToolRequestsResult> {
+    const scopes = await this.selectCandidateScopes(input, now, limit);
     const leases: Array<{ request: ToolRequest; fence: ToolRequestFence }> = [];
-    const activeCache = new Map<string, ToolRequest[]>();
-    for (const candidate of candidates) {
+    for (const scope of scopes) {
       if (leases.length >= limit) break;
-      const key = scopeKey(candidate);
-      let active = activeCache.get(key);
-      if (!active) {
-        const rows = await tx.prepare(
-          "SELECT * FROM managed_tool_requests WHERE workspace_id=? AND session_id=? AND state='claimed' FOR UPDATE",
-        ).bind(candidate.workspaceId, candidate.sessionId).all<ToolRequestRow>();
-        active = (rows.results ?? []).map(rowToRequest);
-        activeCache.set(key, active);
+      const remaining = limit - leases.length;
+      const sessionLeases = await transactions.run((tx) =>
+        this.pollSessionLocked(tx, scope, input, now, remaining),
+      );
+      leases.push(...sessionLeases);
+    }
+    return leases.length === 0 ? { type: "empty" } : { type: "claimed", leases };
+  }
+
+  private async pollSessionLocked(
+    tx: SqlTransaction,
+    scope: { workspaceId: string; sessionId: string },
+    input: PollToolRequests,
+    now: number,
+    limit: number,
+  ): Promise<Array<{ request: ToolRequest; fence: ToolRequestFence }>> {
+    if (this.dialect === "postgres") {
+      // Serialize concurrent pollers targeting the same Session even when zero
+      // claimed rows exist yet (prevents phantom-read double exclusive claims).
+      await tx.prepare(
+        "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+      ).bind(`openma:tool_dispatch:${scope.workspaceId}/${scope.sessionId}`).first();
+    } else if (this.dialect === "mysql") {
+      // Under MySQL READ COMMITTED, scanning state IN ('queued','claimed') on
+      // a secondary index has no gap locks and can miss a moving row. Serialize
+      // per-session claims on a single InnoDB PK row lock released on COMMIT.
+      await tx.prepare(
+        "INSERT IGNORE INTO managed_tool_request_locks (workspace_id, session_id) VALUES (?, ?)",
+      ).bind(scope.workspaceId, scope.sessionId).run();
+      await tx.prepare(
+        `SELECT workspace_id FROM managed_tool_request_locks WHERE ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")} FOR UPDATE`,
+      ).bind(scope.workspaceId, scope.sessionId).first();
+    }
+    // Lock ALL non-terminal rows for this session in primary-key order so two
+    // concurrent MySQL/PG workers strictly serialize on the session without
+    // SKIP LOCKED jumping over earlier queued exclusive/resource_serial work.
+    const rows = await tx.prepare(
+      `SELECT * FROM managed_tool_requests WHERE ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")} AND state IN ('queued','claimed') ORDER BY id FOR UPDATE`,
+    ).bind(scope.workspaceId, scope.sessionId).all<ToolRequestRow>();
+    const ordered = (rows.results ?? []).map(rowToRequest).sort(compareAdmissionOrder);
+    const active = ordered.filter((row) => row.state === "claimed");
+    const queued = ordered.filter((row) => row.state === "queued");
+    const names = input.toolNames === undefined ? null : new Set(input.toolNames);
+    const earlierQueued: ToolRequest[] = [];
+    const leases: Array<{ request: ToolRequest; fence: ToolRequestFence }> = [];
+
+    for (const candidate of queued) {
+      const eligible =
+        (names === null || names.has(candidate.toolName)) &&
+        milliseconds(candidate.availableAt ?? candidate.createdAt) <= now;
+      if (
+        !eligible ||
+        leases.length >= limit ||
+        !canClaimToolRequest(candidate, active, earlierQueued, input.maxSessionConcurrency)
+      ) {
+        earlierQueued.push(candidate);
+        continue;
       }
-      if (!canClaim(candidate, active)) continue;
       const generation = candidate.attemptCount + 1;
       const leaseExpires = now + input.leaseTtlMs;
       const updated = await tx.prepare(`
         UPDATE managed_tool_requests
         SET state='claimed', attempt_count=attempt_count+1, revision=revision+1,
-            owner_id=?, attempt_id=?, generation=?, claimed_at_ms=?, lease_expires_at_ms=?
-        WHERE id=? AND state='queued'
+            owner_id=?, attempt_id=?, generation=?, claimed_at_ms=?, lease_expires_at_ms=?,
+            sandbox_token_hashes=NULL
+        WHERE ${this.exactEq("id")} AND state='queued' AND revision=?
       `).bind(
         input.workerId,
         `${input.workerId}:${candidate.id}:${generation}`,
@@ -396,52 +843,22 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
         now,
         leaseExpires,
         candidate.id,
+        candidate.revision,
       ).run();
-      if (updated.meta.changes !== 1) continue;
-      const request = rowToRequest((await tx.prepare("SELECT * FROM managed_tool_requests WHERE id=?").bind(candidate.id).first<ToolRequestRow>())!);
-      const fence = fenceFrom(request);
-      leases.push({ request, fence });
-      active.push(request);
+      if (updated.meta.changes !== 1) {
+        earlierQueued.push(candidate);
+        continue;
+      }
+      const row = await tx.prepare(`SELECT * FROM managed_tool_requests WHERE ${this.exactEq("id")}`).bind(candidate.id).first<ToolRequestRow>();
+      if (row !== null) {
+        const claimed = rowToRequest(row);
+        if (claimed.claim) {
+          active.push(claimed);
+          leases.push({ request: claimed, fence: fenceFrom(claimed) });
+        }
+      }
     }
-    return leases.length === 0 ? { type: "empty" } : { type: "claimed", leases };
-  }
-
-  private async selectCandidates(
-    client: SqlClient | SqlTransaction,
-    input: PollToolRequests,
-    now: number,
-    limit: number,
-    locked = false,
-  ): Promise<ToolRequest[]> {
-    const conditions = ["state='queued'", "available_at_ms<=?"];
-    const bindings: unknown[] = [now];
-    if (input.workspaceId !== undefined) { conditions.push("workspace_id=?"); bindings.push(input.workspaceId); }
-    if (input.sessionId !== undefined) { conditions.push("session_id=?"); bindings.push(input.sessionId); }
-    if (input.toolNames !== undefined && input.toolNames.length > 0) {
-      conditions.push(`tool_name IN (${input.toolNames.map(() => "?").join(",")})`);
-      bindings.push(...input.toolNames);
-    }
-    const lock = locked ? " FOR UPDATE SKIP LOCKED" : "";
-    const rows = await client.prepare(
-      `SELECT * FROM managed_tool_requests WHERE ${conditions.join(" AND ")} ORDER BY created_at_ms,id LIMIT ?${lock}`,
-    ).bind(...bindings, limit).all<ToolRequestRow>();
-    return (rows.results ?? []).map(rowToRequest);
-  }
-
-  private conflictPredicate(candidate: ToolRequest): { sql: string; bindings: unknown[] } {
-    const scope = `${candidate.workspaceId}`;
-    const resource = resourceKey(candidate);
-    const sql = `
-      SELECT 1 FROM managed_tool_requests active
-      WHERE active.state='claimed' AND active.workspace_id=? AND active.session_id=?
-        AND (active.concurrency='exclusive' OR ?='exclusive'
-          OR ((active.concurrency='resource_serial' OR ?='resource_serial')
-            AND (active.resource_key=COALESCE(?, active.workspace_id||'/'||active.session_id)
-              OR ?=COALESCE(active.resource_key, active.workspace_id||'/'||active.session_id))))`;
-    return {
-      sql,
-      bindings: [candidate.workspaceId, candidate.sessionId, candidate.concurrency, candidate.concurrency, candidate.resourceKey ?? null, resource],
-    };
+    return leases;
   }
 }
 
@@ -468,8 +885,16 @@ CREATE TABLE IF NOT EXISTS managed_tool_requests (
   claimed_at_ms INTEGER,
   lease_expires_at_ms INTEGER,
   result_json TEXT,
+  published_at_ms INTEGER,
+  sandbox_token_hashes TEXT,
   cancelled_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS managed_tool_requests_poll_idx ON managed_tool_requests(state, available_at_ms, created_at_ms, id);
 CREATE INDEX IF NOT EXISTS managed_tool_requests_scope_idx ON managed_tool_requests(workspace_id, session_id, state, lease_expires_at_ms);
+CREATE INDEX IF NOT EXISTS managed_tool_requests_publish_idx ON managed_tool_requests(state, published_at_ms, workspace_id, session_id);
+CREATE TABLE IF NOT EXISTS managed_tool_request_locks (
+  workspace_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, session_id)
+);
 `;

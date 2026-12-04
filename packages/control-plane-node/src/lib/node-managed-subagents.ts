@@ -22,6 +22,7 @@ import {
   type SubagentThread,
   type SubagentTurnResult,
 } from "@open-managed-agents/session-subagents";
+import type { ToolDispatcherPort } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import { createStrictlyIncreasingEventStamp, ManagedNodeHarnessRuntime } from "./node-managed-harness-runtime.js";
 import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
 
@@ -101,6 +102,7 @@ interface SubagentsInput {
    */
   threadStartAdmission?: SessionWorkAdmissionPort;
   resolveSession?(request: ManagedNodeCreateSubagent): Promise<Session>;
+  toolDispatcherForThread?(threadId: string): ToolDispatcherPort | undefined;
   run(input: { session: Session; runtime: ManagedNodeHarnessRuntime; sandbox: SandboxExecutor; acceptedEvents: Extract<SessionEventView, { type: "user.message" }>[] }): Promise<void>;
   output(frame: unknown): Promise<void>;
   clock: { now(): Date };
@@ -290,8 +292,10 @@ export class ManagedNodeSubagents implements ManagedNodeSubagentControl {
     const log = this.threadLog(thread.id);
     const before = log.length;
     const sandbox = withSandboxExecutionGuard(this.input.sandbox, { signal: abortSignal });
+    const toolDispatcher = this.input.toolDispatcherForThread?.(thread.id);
     const runtime = new ManagedNodeHarnessRuntime({ sessionThreadId: thread.id, initialEvents: [], events: childHistory(log),
       sandbox, abortSignal, clock: this.input.clock, ids: this.input.ids,
+      ...(toolDispatcher !== undefined ? { toolDispatcher } : {}),
       output: (raw) => {
         const frame = raw as Record<string, unknown>;
         const type = typeof frame.type === "string" && frame.type.startsWith("session.status_")

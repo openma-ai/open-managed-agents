@@ -260,6 +260,20 @@
       "when": 1795286539800,
       "tag": "0036_overconfident_shotgun",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1796283667011,
+      "tag": "0037_yielding_hercules",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1796307205315,
+      "tag": "0038_sweet_shape",
+      "breakpoints": true
     }
   ]
 }

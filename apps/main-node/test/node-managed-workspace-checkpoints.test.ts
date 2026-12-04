@@ -11,6 +11,8 @@ import type { SessionExecutionFence } from "@open-managed-agents/session-runtime
 import type { SandboxExecutor } from "@open-managed-agents/sandbox";
 import { NodeManagedWorkspaceCheckpoints } from "../../../packages/control-plane-node/src/lib/node-managed-workspace-checkpoints.js";
 import { DefaultNodeManagedSessionRunner } from "../../../packages/control-plane-node/src/lib/node-managed-session-runner.js";
+import { toolRequestSandboxTokenRef } from "../../../packages/sandbox-gateway-sql/src/index";
+import { managedToolRequestSchema, SqlToolRequestStore } from "../../../packages/managed-agents-adapters-sql/src/tool-dispatch-sql";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -578,5 +580,59 @@ describe("official Node Managed Session workspace checkpoints", () => {
     await expect(port.materialize({ scope, fence: runtimeFence, strategy: "durable_mount",
       activeCheckpoint: null, idempotencyKey: "wrong", signal: new AbortController().signal }))
       .rejects.toThrow(/does not support/);
+  });
+
+  it("publishes checkpoints under a live durable tool-request fence and rejects once completed", async () => {
+    const { sql, checkpoints } = await fixture();
+    await sql.exec(managedToolRequestSchema);
+    const toolStore = new SqlToolRequestStore(sql, { dialect: "sqlite" });
+    const nowIso = new Date().toISOString();
+    await toolStore.enqueue({
+      id: "treq_ckpt_1",
+      idempotencyKey: "idem_ckpt_1",
+      workspaceId: scope.workspaceId,
+      sessionId: scope.sessionId,
+      toolUseId: "tu_ckpt_1",
+      toolName: "write",
+      args: { file_path: "/workspace/tool.txt", content: "from-worker" },
+      concurrency: "resource_serial",
+      resourceKey: "file:/workspace/tool.txt",
+      createdAt: nowIso,
+    });
+    const polled = await toolStore.poll({
+      workerId: "worker-ckpt",
+      now: nowIso,
+      leaseTtlMs: 60_000,
+      workspaceId: scope.workspaceId,
+      sessionId: scope.sessionId,
+    });
+    expect(polled.type).toBe("claimed");
+    if (polled.type !== "claimed") return;
+    const toolFence = {
+      ...toolRequestSandboxTokenRef(polled.leases[0]!.fence),
+      expiresAt: polled.leases[0]!.fence.expiresAt,
+    };
+
+    const sb = await sandbox();
+    await sb.writeFile("/workspace/tool.txt", "from-worker");
+    const port = checkpoints.port(sb);
+    const toolScope = { ...scope, workId: toolFence.executionId };
+    const runtimeFence = checkpoints.runtimeFence(toolFence, scope.environmentId);
+    const binding = await port.materialize({
+      scope: toolScope, fence: runtimeFence, strategy: "checkpoint_restore",
+      activeCheckpoint: null, idempotencyKey: "tool-prepare", signal: new AbortController().signal,
+    });
+    const candidate = await port.checkpoint({
+      scope: toolScope, fence: runtimeFence, strategy: "checkpoint_restore",
+      binding, sandbox: { provider: "node", runtimeId: "sandbox_tool" },
+      idempotencyKey: "tool-ckpt", signal: new AbortController().signal,
+    });
+    expect(await checkpoints.publish({ fence: toolFence, candidate, expectedId: null })).toBe(true);
+
+    await toolStore.complete({
+      fence: polled.leases[0]!.fence,
+      result: { status: "succeeded", isError: false, content: "ok", completedAt: new Date(Date.now() + 100).toISOString() },
+    });
+    expect(await checkpoints.publish({ fence: toolFence, candidate, expectedId: candidate.id })).toBe(false);
   });
 });

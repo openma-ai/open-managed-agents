@@ -45,7 +45,7 @@ export { AcpProxyHarness } from "./acp-proxy-loop";
 export { resolveRepositoryLocalPath } from "./acp-proxy-delivery";
 
 export { readHarnessAgentModelSettings } from "./agent-model-settings";
-export { createPiModelRuntime, toAiSdkLanguageModel, type PiModelConfig, type PiModelRuntime } from "./pi-provider";
+export { createPiModelRuntime, toAiSdkLanguageModel, type PiModelCardBinding, type PiModelConfig, type PiModelRuntime } from "./pi-provider";
 export type { PiCompactionPolicy } from "./pi-compaction";
 export {
   bindStoredModelCardCredentials,
@@ -77,6 +77,22 @@ export { assertRuntimeAgentSnapshot, resolvePinnedSubagent, resolveThreadAgentSn
 
 export { ToolFailureError, buildTools, disposeTools, mainModelToolOptions } from "./tools";
 export {
+  DEFAULT_TOOL_EXECUTION_CAPABILITY,
+  DISPATCHER_WORKSPACE_ROOT_UNKNOWN,
+  bashToolExecutionCapability,
+  createDispatcherForbiddenSandbox,
+  dirPathResourceKey,
+  filePathResourceKey,
+  getDeclaredToolCapability,
+  isReadOnlyBashCommand,
+  mcpToolExecutionCapability,
+  resolveToolCapability,
+  withToolExecutionCapability,
+  type ResolvedToolExecutionCapability,
+  type ToolExecutionCapability,
+  type ToolWithExecutionCapability,
+} from "./tool-capabilities";
+export {
   CODEMODE_TOOL_NAME,
   codemodeToolExecutionMode,
   createCodemodeTool,
@@ -91,5 +107,27 @@ export { resolveProxiedToolCall } from "./tool-proxy";
 
 export { eventsToMessages, eventsToMessagesAsync } from "./history/events-to-messages";
 export { INTERRUPTED_TOOL_RESULT_TEXT, interruptRequiresActionClosure } from "./history/interrupted-tool-calls";
-export { stampEvent, type HistoryStampClock } from "./history/event-stamp";
+export { stampEvent, stampEventImmediate, type HistoryStampClock } from "./history/event-stamp";
 export { InMemoryHistory } from "./history/in-memory-history";
+
+export {
+  InMemoryHarnessEventLog,
+  createHarnessSession,
+  createHarnessSlotRunner,
+  createLocalToolDispatcher,
+  holdToolCall,
+  isHeldToolResult,
+  type HarnessEventLogPort,
+  type HarnessHostTool,
+  type HarnessHostToolContext,
+  type HarnessHostToolMode,
+  type HarnessSession,
+  type HarnessSessionOptions,
+  type HarnessSlotRunnerOptions,
+  type HarnessStreamFrame,
+  type HarnessToolApprovalDecision,
+  type HarnessToolApprovalPolicy,
+  type HarnessTurnResult,
+  type HeldToolResult,
+  type SequencedSessionEvent,
+} from "./harness-session";

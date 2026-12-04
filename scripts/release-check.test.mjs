@@ -411,10 +411,14 @@ function rm(cwd, file) {
 }
 
 function git(cwd, args) {
+  const cleanEnv = { ...process.env };
+  for (const key of Object.keys(cleanEnv)) {
+    if (key.startsWith("GIT_")) delete cleanEnv[key];
+  }
   execFileSync("git", [
     "-c", "user.email=release-check@example.com",
     "-c", "user.name=release-check",
     "-c", "commit.gpgsign=false",
     ...args,
-  ], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+  ], { cwd, env: cleanEnv, stdio: ["ignore", "pipe", "pipe"] });
 }

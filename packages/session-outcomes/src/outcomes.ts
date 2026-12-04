@@ -107,8 +107,10 @@ export interface SessionOutcomeProgressPort {
 }
 
 export interface SessionOutcomeRevisionPort {
-  /** Record the feedback user turn and run the harness again. */
-  revise(input: { iteration: number; feedback: string }): Promise<void>;
+  /** Record the feedback user turn and run the harness again.
+   * Return `"parked"` when the revision turn parked on asynchronous durable
+   * tool dispatch so the supervisor suspends and resumes after tool results arrive. */
+  revise(input: { iteration: number; feedback: string }): Promise<void | "parked">;
 }
 
 export interface SessionOutcomeDependencies<Snapshot = unknown> {
@@ -122,8 +124,10 @@ export interface SessionOutcomeDependencies<Snapshot = unknown> {
 
 export interface SessionOutcomeReport {
   iterations: SessionOutcomeVerdict[];
-  /** null when an abort before an iteration ended the loop silently. */
+  /** null when an abort before an iteration ended the loop silently or a revision parked on durable tools. */
   terminal: SessionOutcomeVerdict | null;
+  /** True when a revision turn parked on asynchronous durable tool execution and will resume later. */
+  parked?: boolean;
 }
 
 export interface SessionOutcomesApplication {
@@ -243,10 +247,13 @@ export function createSessionOutcomes<Snapshot = unknown>(
         iteration += 1;
         await dependencies.progress.persist({ outcome, iteration });
         try {
-          await dependencies.revision.revise({
+          const revisionState = await dependencies.revision.revise({
             iteration,
             feedback: outcomeFeedbackText(iteration - 1, explanation),
           });
+          if (revisionState === "parked") {
+            return { iterations, terminal: null, parked: true };
+          }
         } catch (error) {
           if (abortSignal.aborted) throw error;
           const failed = await finish(outcome, {

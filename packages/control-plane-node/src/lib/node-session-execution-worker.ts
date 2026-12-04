@@ -75,6 +75,8 @@ export interface NodeSessionExecutionWorkerDependencies {
   pollIntervalMs?: number;
   maxConcurrent?: number;
   onError?(error: Error): void;
+  /** Invoked on user.interrupt or cancelSession so durable tool requests cancel immediately. */
+  onSessionCancelled?(scope: { workspaceId: string; sessionId: string; laneId?: string }): Promise<void> | void;
   eventProcessing?: {
     storeFor(workspaceId: string): SessionEventProcessingStore;
   };
@@ -190,6 +192,11 @@ export class NodeSessionExecutionWorker implements SessionEventDispatchPort {
         ...(laneId !== undefined && { laneId }),
         requestedAt,
       });
+      await this.dependencies.onSessionCancelled?.({
+        workspaceId: input.workspaceId,
+        sessionId: input.sessionId,
+        ...(laneId !== undefined && { laneId }),
+      });
       for (const active of this.#active.values()) {
         if (
           active.execution.workspaceId === input.workspaceId &&
@@ -261,6 +268,10 @@ export class NodeSessionExecutionWorker implements SessionEventDispatchPort {
     await this.dependencies.coordinator.cancelSession({
       ...input,
       cancelledAt: this.dependencies.clock.now().toISOString(),
+    });
+    await this.dependencies.onSessionCancelled?.({
+      workspaceId: input.workspaceId,
+      sessionId: input.sessionId,
     });
     for (const active of this.#active.values()) {
       if (

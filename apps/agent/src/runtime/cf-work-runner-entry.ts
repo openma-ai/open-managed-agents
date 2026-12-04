@@ -108,6 +108,7 @@ export async function dispatchCfWorkRunnerRequest(request: Request, env: Env, ow
           },
           workAuthority: { attempt, async isCurrent() { await authority.assertCurrent(); return true; }, token },
         });
+        await sandbox.mountSessionOutputs();
         const runtime = await sandbox.runtime();
         log({ ...diagnostic, op: "work.e2b.resources.bootstrap", stores: (owner.storage.kv.get("e2b_sandbox_state") as { stores?: unknown } | undefined)?.stores }, "E2B Work mounted resource observation");
         await authority.assertCurrent();

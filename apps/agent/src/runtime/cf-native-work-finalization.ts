@@ -31,7 +31,7 @@ export async function finalizeCfNativeWork(input: {
       const current = await input.auth();
       if (!current || JSON.stringify(current) !== JSON.stringify(claim)) return false;
       const turn = await persistence.inspect({ claim, turnId: body.turnId });
-      if (turn.type !== "current" || turn.revision !== body.revision || !turn.consumed
+      if (turn.type !== "current" || turn.revision < body.revision || !turn.consumed
         || (phase === "prepare" ? turn.terminal !== null : turn.terminal?.eventId !== body.terminalEventId)) return false;
       const row = await sql.prepare("SELECT sandbox_token_hashes FROM managed_environment_work WHERE workspace_id=? AND environment_id=? AND session_id=? AND id=? AND claim_generation=? AND claim_worker_id=?")
         .bind(claim.workspaceId, claim.environmentId, claim.sessionId, claim.workId, claim.generation, claim.holder).first<{ sandbox_token_hashes: string | null }>();

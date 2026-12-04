@@ -38,7 +38,7 @@ export function parkUnknownToolRetry(runtime: HarnessRuntime, laneId = runtime.s
     const event = events[index];
     if (event?.type !== "session.warning" || event.source !== "tool_outcome_unknown") continue;
     const details = event.details as Record<string, unknown> | undefined;
-    const id = details?.retry_request_id;
+    const id = details?.retry_request_id ?? details?.retryRequestId;
     if (typeof id !== "string" || details?.outcome !== "dispatched_unknown") continue;
     // Consume in canonical order. A later raw allow is no authority once a
     // denial, interrupt or closing result consumed the request.
@@ -84,7 +84,10 @@ export function requireUnknownReplayAuthorization(runtime: HarnessRuntime, name:
   const lane = runtime.sessionThreadId ?? "sthr_primary";
   const events = asWireEvents(runtime.history.getEvents()).filter(e => (e.session_thread_id ?? "sthr_primary") === lane);
   const uncertain = new Set(events.filter(e => e.type === "session.warning" && e.source === "tool_outcome_unknown" && (e.details as Record<string, unknown> | undefined)?.outcome === "dispatched_unknown")
-    .map(e => (e.details as Record<string, unknown>).tool_use_id));
+    .map(e => {
+      const d = e.details as Record<string, unknown>;
+      return d.tool_use_id ?? d.toolUseId;
+    }));
   const original = events.find(e => uncertain.has(e.id) && (e.type === "agent.tool_use" || e.type === "agent.mcp_tool_use") && e.name === name && canonicalInput(e.input) === canonicalInput(input));
   if (!original) return false;
   runtime.broadcast({ type: "session.warning", source: "tool_outcome_unknown",

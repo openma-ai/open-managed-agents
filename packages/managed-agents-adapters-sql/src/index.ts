@@ -58,4 +58,12 @@ export { SqlWorkFinalization } from "./work-finalization";
 export * from "./work-bootstrap";
 export { SqlCustomToolInvocations, customInvocationSchema, customInvocationMysqlSchema, ensureMysqlCustomInvocationSchema } from './custom-tool-invocations';
 export { SqlToolRequestStore, managedToolRequestSchema, type SqlToolRequestStoreOptions } from './tool-dispatch-sql';
+export {
+  SqlSessionProjectionStore,
+  createSqlSessionProjectionEventSync,
+  sessionProjectionSchema,
+  type SqlCommittedProjectionEvent,
+  type SqlSessionProjectionDialect,
+  type SqlSessionProjectionStoreOptions,
+} from "./session-projection-sql";
 export { resolveSqlCoreCustomTools } from './core-custom-tools';

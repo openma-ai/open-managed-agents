@@ -69,7 +69,7 @@ async function buildNodeControlPlane(
   const {
     config, processMode, logger, metrics, backendDescription, platformRootSecret, sql,
     evalsService, kv,
-    memoryService, managedSessionExecutionWorker, managedEnvironmentWorkWorker, sharedSessionOutputs,
+    memoryService, managedSessionExecutionWorker, managedToolWorker, managedEnvironmentWorkWorker, sharedSessionOutputs,
   } = runtime;
   setDbBoundaryLogger((record) => {
     const level = record.outcome === "error" ? "error" : record.retryCount > 0 ? "warn" : "info";
@@ -93,6 +93,7 @@ async function buildNodeControlPlane(
   });
   disposables.add("scheduler", () => scheduler.stop());
   // Registered last so it stops first: it drives the Session compositions above.
+  disposables.add("managed_tool_worker", () => managedToolWorker.stop());
   disposables.add("managed_session_execution_worker", () => managedSessionExecutionWorker.stop());
   disposables.add("managed_environment_work_worker", () => managedEnvironmentWorkWorker.stop());
 
@@ -119,6 +120,7 @@ async function buildNodeControlPlane(
       }
       // Start the execution poller only after every runtime dependency above
       // (Managed Memory/Skill applications included) has initialized.
+      managedToolWorker.start();
       managedSessionExecutionWorker.start();
       await managedEnvironmentWorkWorker.start();
       await scheduler.start();

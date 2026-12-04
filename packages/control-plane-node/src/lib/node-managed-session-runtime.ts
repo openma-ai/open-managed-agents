@@ -55,6 +55,7 @@ import { processSessionClocks, type SessionClockRegistry } from "./session-clock
 import { ScopedSessionMap } from "./scoped-session-map.js";
 import { managedEventThread } from "./node-managed-subagents.js";
 import { outstandingRequiresAction, rejectMessageForRequiresActionBatch } from "@open-managed-agents/session-runtime-contract/requires-action";
+import { openBatchToolCalls } from "@open-managed-agents/session-runtime-contract/worker-continuation";
 import { encodeRuntimeHistoryEvent } from "@open-managed-agents/managed-agents-adapters-runtime";
 import type { NodeSessionExecutionRuntime } from "./node-session-execution-worker.js";
 
@@ -990,8 +991,11 @@ function isNonRetryableStartError(error: unknown): boolean {
 
 type PlanWireEvent = { type?: string; id?: string; [key: string]: unknown };
 
-/** Pure planner for requires_action settle window over the primary thread.
- * Official CMA: while parked, user.message is rejected (400) — not deferred. */
+/** Pure planner for requires_action settle window and active durable-worker
+ * tool batches over the primary thread.
+ * - While a durable worker tool batch is open (Session still `running`), new
+ *   `user.message` inputs are deferred until the open batch settles.
+ * - While parked in `requires_action` idle, `user.message` is rejected (400). */
 export function planRequiresActionQueue(
   history: readonly unknown[],
   batch: AcceptNodeManagedSessionEvents["events"],
@@ -1009,12 +1013,56 @@ export function planRequiresActionQueue(
     if (reject !== null) return { defer: [], release: [], reject };
     return { defer: [], release: [] };
   }
+
+  const builtInToolUseIds = new Set(
+    prior
+      .filter((event) => event.type === "agent.tool_use" && typeof event.id === "string")
+      .map((event) => event.id as string),
+  );
+  const openPrior = openBatchToolCalls(prior, "sthr_primary");
+  if (openPrior.workerIds.length > 0) {
+    const interrupting = batch.some((event) => event.type === "user.interrupt");
+    if (interrupting) {
+      const release = primary.filter((event) =>
+        event.type === "user.message" && !("deferredUntilToolResults" in event) && !("cancelled_at_ms" in event) && !batchIds.has(event.id) &&
+        (event.processedAt === null || event.processedAt === undefined));
+      return { defer: [], release: release as unknown as AcceptNodeManagedSessionEvents["events"] };
+    }
+    const workerAnswered = new Set(batch.flatMap((event) => {
+      const e = event as { type: string; toolUseId?: string };
+      return e.type === "user.tool_result" && e.toolUseId ? [e.toolUseId] : [];
+    }));
+    const clientAnswered = new Set(batch.flatMap((event) => {
+      const e = event as { type: string; customToolUseId?: string; toolUseId?: string };
+      return e.type === "user.custom_tool_result" && e.customToolUseId ? [e.customToolUseId]
+        : e.type === "user.tool_confirmation" && e.toolUseId ? [e.toolUseId] : [];
+    }));
+    const newlyDispatchedWorker = batch.some((event) => {
+      const e = event as { type: string; result?: string; toolUseId?: string };
+      return e.type === "user.tool_confirmation" && e.result === "allow" &&
+        typeof e.toolUseId === "string" && builtInToolUseIds.has(e.toolUseId);
+    });
+    const remainingWorker = openPrior.workerIds.filter((id) => !workerAnswered.has(id));
+    const remainingClient = openPrior.clientIds.filter((id) => !clientAnswered.has(id));
+    if (remainingWorker.length > 0 || remainingClient.length > 0 || newlyDispatchedWorker) {
+      const defer = batch
+        .filter((event) => event.type === "user.message")
+        .map((event) => event.id);
+      return { defer, release: [] };
+    }
+    const release = primary.filter((event) =>
+      event.type === "user.message" && !("deferredUntilToolResults" in event) && !("cancelled_at_ms" in event) && !batchIds.has(event.id) &&
+      (event.processedAt === null || event.processedAt === undefined));
+    return { defer: [], release: release as unknown as AcceptNodeManagedSessionEvents["events"] };
+  }
+
   const before = outstandingRequiresAction(prior);
   if (before === null) return { defer: [], release: [] };
   const answered = new Set(batch.flatMap((event) => {
     const e = event as { type: string; customToolUseId?: string; toolUseId?: string };
     return e.type === "user.custom_tool_result" && e.customToolUseId ? [e.customToolUseId]
-      : e.type === "user.tool_confirmation" && e.toolUseId ? [e.toolUseId] : [];
+      : e.type === "user.tool_confirmation" && e.toolUseId ? [e.toolUseId]
+      : e.type === "user.tool_result" && e.toolUseId ? [e.toolUseId] : [];
   }));
   const remaining = before.filter((id) => !answered.has(id));
   // Official CMA: an interrupt against an already-idle session is normally a
@@ -1031,6 +1079,14 @@ export function planRequiresActionQueue(
     }
     // Settle-only answers: do not release earlier queued messages (none should
     // exist under the 400 gate). Keep release empty until the park clears.
+    return { defer: [], release: [] };
+  }
+  const newlyDispatchedWorker = batch.some((event) => {
+    const e = event as { type: string; result?: string; toolUseId?: string };
+    return e.type === "user.tool_confirmation" && e.result === "allow" &&
+      typeof e.toolUseId === "string" && builtInToolUseIds.has(e.toolUseId);
+  });
+  if (newlyDispatchedWorker) {
     return { defer: [], release: [] };
   }
   const release = primary.filter((event) =>
