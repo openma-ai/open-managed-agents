@@ -27,7 +27,7 @@ import net from "node:net";
 import { bootstrapModelCards, parseBootstrapConfig } from "./bootstrap-model-card.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const SUPPORTED_PROVIDERS = new Set(["daytona", "litebox", "boxrun"]);
+const SUPPORTED_PROVIDERS = new Set(["daytona", "groundbox", "litebox", "boxrun"]);
 const SECRET_ENV = /(key|token|secret|password|credential)/i;
 const MODEL_KEY_ENV = new Set(["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS"]);
 export const CHAOS_MODEL_ID = "claude-chaos-local";
@@ -54,13 +54,18 @@ export function parseProviderConfig(env = process.env) {
   const provider = (raw ?? "").trim().toLowerCase().replace(/^boxlite$/, "litebox");
   if (!SUPPORTED_PROVIDERS.has(provider)) {
     throw new Error(
-      `OMA_CHAOS_PROVIDER must be one of daytona, litebox, boxrun (received ${raw ?? "<unset>"})`,
+      `OMA_CHAOS_PROVIDER must be one of daytona, groundbox, litebox, boxrun (received ${raw ?? "<unset>"})`,
     );
   }
 
   if (provider === "daytona" && !env.DAYTONA_API_KEY) {
     throw new Error(
       "Daytona chaos requires DAYTONA_API_KEY; refusing to start without an explicit provider credential",
+    );
+  }
+  if (provider === "groundbox" && !env.GROUNDBOX_API_KEY) {
+    throw new Error(
+      "Groundbox chaos requires GROUNDBOX_API_KEY; refusing to start without an explicit provider credential",
     );
   }
   if (provider === "boxrun" && !env.BOXRUN_URL) {
@@ -72,6 +77,7 @@ export function parseProviderConfig(env = process.env) {
   return {
     provider,
     ...(provider === "daytona" && { apiUrl: env.DAYTONA_API_URL }),
+    ...(provider === "groundbox" && { apiUrl: env.GROUNDBOX_API_URL }),
     ...(provider === "boxrun" && { baseUrl: env.BOXRUN_URL }),
   };
 }

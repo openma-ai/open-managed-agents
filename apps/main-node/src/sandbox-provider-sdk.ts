@@ -26,6 +26,7 @@ export const SANDBOX_PROVIDER_SDK_PACKAGES: Partial<Record<NodeSandboxProvider, 
   daytona: "@daytonaio/sdk",
   opensandbox: "@alibaba-group/opensandbox",
   e2b: "e2b",
+  groundbox: "@groundbox/sdk",
 };
 
 export function sandboxProviderSdkMissingMessage(provider: NodeSandboxProvider, packageName: string, cause: unknown): string {

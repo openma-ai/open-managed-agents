@@ -27,6 +27,7 @@ describe("assertSandboxProviderSdk", () => {
       boxlite: "@boxlite-ai/boxlite",
       opensandbox: "@alibaba-group/opensandbox",
       sprites: "@fly/sprites",
+      groundbox: "@groundbox/sdk",
     });
   });
 
