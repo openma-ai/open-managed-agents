@@ -12,7 +12,8 @@
  *    so `SessionDO` returns immediately and hibernates at $0 wall-clock cost.
  */
 
-import type { CfSessionWorkQueueMessage } from "@open-managed-agents/shared";
+import type { CfSessionWorkQueueMessage, SessionEvent } from "@open-managed-agents/shared";
+import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
 import type {
   SessionProjectionState,
   SessionThreadReadyKind,
@@ -41,6 +42,104 @@ export interface TransientDeltaStreamSink {
   broadcastToolInputStart(toolUseId: string, toolName?: string): Promise<void>;
   broadcastToolInputChunk(toolUseId: string, delta: string): Promise<void>;
   broadcastToolInputEnd(toolUseId: string, status: "completed" | "aborted"): Promise<void>;
+}
+
+export interface SessionDoStreamHost {
+  isExecutionFenceCurrent(fence: SessionExecutionFence): boolean;
+  ensureStreams(): {
+    start(messageId: string, nowMs: number): Promise<unknown>;
+    appendChunk(messageId: string, delta: string): Promise<unknown>;
+    get(messageId: string): Promise<{ chunks?: string[] } | null>;
+    finalize(messageId: string, status: "completed" | "aborted", errorText?: string): Promise<unknown>;
+  };
+  broadcastEvent(event: SessionEvent, executionFence?: SessionExecutionFence): void;
+  fanOutToHooks(event: SessionEvent): void;
+  hasBroadcastedMessage(messageId: string): boolean;
+  markBroadcastedMessage(messageId: string): void;
+  appendAbortedPartial(event: SessionEvent, executionFence?: SessionExecutionFence): void;
+}
+
+/**
+ * Build the 9 transient stream callbacks bound to `SessionDO` (used both by
+ * in-DO harness runs and by `POST /__internal/transient-deltas` from the
+ * stateless Queue Consumer Worker).
+ */
+export function createSessionDoStreamMethods(
+  host: SessionDoStreamHost,
+  threadId?: string,
+  executionFence?: SessionExecutionFence,
+): TransientDeltaStreamSink {
+  const tag = (event: SessionEvent): SessionEvent =>
+    threadId ? ({ ...event, session_thread_id: threadId } as SessionEvent) : event;
+  const assertCurrentFence = () => {
+    if (executionFence !== undefined && !host.isExecutionFenceCurrent(executionFence)) {
+      const error = new Error("session execution fence is no longer valid");
+      error.name = "ExecutionFenceLostError";
+      throw error;
+    }
+  };
+  const fire = (event: SessionEvent) => {
+    assertCurrentFence();
+    host.broadcastEvent(event, executionFence);
+    host.fanOutToHooks(event);
+  };
+  return {
+    broadcastStreamStart: async (messageId: string) => {
+      assertCurrentFence();
+      await host.ensureStreams().start(messageId, Date.now());
+      fire(tag({ type: "agent.message_stream_start", message_id: messageId } as SessionEvent));
+    },
+    broadcastChunk: async (messageId: string, delta: string) => {
+      assertCurrentFence();
+      await host.ensureStreams().appendChunk(messageId, delta);
+      fire(tag({ type: "agent.message_chunk", message_id: messageId, delta } as SessionEvent));
+    },
+    broadcastStreamEnd: async (messageId: string, status, errorText?: string) => {
+      assertCurrentFence();
+      const streams = host.ensureStreams();
+      if (status === "aborted" && !host.hasBroadcastedMessage(messageId)) {
+        const row = await streams.get(messageId);
+        const partial = row?.chunks?.join("") ?? "";
+        const partialEvent = tag({
+          type: "agent.message",
+          id: messageId,
+          content: [{ type: "text", text: partial || "(interrupted before any tokens streamed)" }],
+        } as unknown as SessionEvent);
+        host.appendAbortedPartial(partialEvent, executionFence);
+        host.markBroadcastedMessage(messageId);
+        fire(partialEvent);
+      }
+      await streams.finalize(messageId, status, errorText);
+      fire(tag({
+        type: "agent.message_stream_end",
+        message_id: messageId,
+        status,
+        error_text: errorText,
+      } as SessionEvent));
+    },
+    broadcastThinkingStart: async (thinkingId: string) => {
+      fire(tag({ type: "agent.thinking_stream_start", thinking_id: thinkingId } as SessionEvent));
+    },
+    broadcastThinkingChunk: async (thinkingId: string, delta: string) => {
+      fire(tag({ type: "agent.thinking_chunk", thinking_id: thinkingId, delta } as SessionEvent));
+    },
+    broadcastThinkingEnd: async (thinkingId: string, status) => {
+      fire(tag({ type: "agent.thinking_stream_end", thinking_id: thinkingId, status } as SessionEvent));
+    },
+    broadcastToolInputStart: async (toolUseId: string, toolName?: string) => {
+      fire(tag({
+        type: "agent.tool_use_input_stream_start",
+        tool_use_id: toolUseId,
+        tool_name: toolName,
+      } as SessionEvent));
+    },
+    broadcastToolInputChunk: async (toolUseId: string, delta: string) => {
+      fire(tag({ type: "agent.tool_use_input_chunk", tool_use_id: toolUseId, delta } as SessionEvent));
+    },
+    broadcastToolInputEnd: async (toolUseId: string, status) => {
+      fire(tag({ type: "agent.tool_use_input_stream_end", tool_use_id: toolUseId, status } as SessionEvent));
+    },
+  };
 }
 
 /**
