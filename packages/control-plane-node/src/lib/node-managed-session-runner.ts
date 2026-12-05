@@ -29,6 +29,7 @@ import {
   type ToolRequestStorePort,
 } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import {
+  isNoEnvironmentSandbox,
   probeSandboxLiveness,
   startSandboxHeartbeat,
   withSandboxExecutionGuard,
@@ -616,6 +617,7 @@ export class DefaultNodeManagedSessionRunner
     sandbox: SandboxExecutor,
     signal: AbortSignal,
   ): Promise<void> {
+    if (isNoEnvironmentSandbox(sandbox)) return;
     let refresh = this.sandboxRefreshes.get(sandbox);
     if (refresh === undefined) {
       const revoke = new AbortController();
@@ -1099,17 +1101,23 @@ export class DefaultNodeManagedSessionRunner
       // warnings) for incoming durable worker `user.tool_result` receipts that
       // answer a built-in `agent.tool_use` (never client `agent.custom_tool_use`).
       if (batchHasWorkerResult) {
-        const agentToolUseIds = new Set(
-          primaryHistoryEvents.flatMap((candidate) =>
-            candidate.type === "agent.tool_use" ? [candidate.id] : []),
-        );
+        const useKinds = new Map<string, "tool" | "mcp">();
+        for (const candidate of primaryHistoryEvents) {
+          if (candidate.type === "agent.tool_use") useKinds.set(candidate.id, "tool");
+          else if (candidate.type === "agent.mcp_tool_use") useKinds.set(candidate.id, "mcp");
+        }
         const existingAgentResultIds = new Set(
           primaryHistoryEvents.flatMap((candidate) =>
-            candidate.type === "agent.tool_result" ? [candidate.toolUseId] : []),
+            candidate.type === "agent.tool_result"
+              ? [candidate.toolUseId]
+              : candidate.type === "agent.mcp_tool_result"
+                ? [candidate.mcpToolUseId]
+                : []),
         );
         for (const incoming of input.events) {
           if (incoming.type !== "user.tool_result") continue;
-          if (!agentToolUseIds.has(incoming.toolUseId)) continue;
+          const kind = useKinds.get(incoming.toolUseId);
+          if (!kind) continue;
           if (existingAgentResultIds.has(incoming.toolUseId)) continue;
           existingAgentResultIds.add(incoming.toolUseId);
           const stored = await this.dependencies.toolDispatch?.store.find({
@@ -1120,12 +1128,21 @@ export class DefaultNodeManagedSessionRunner
               runtime.broadcastProducedEvent(buildDispatchedUnknownWarningEvent(incoming.toolUseId));
             }
           }
-          runtime.broadcastProducedEvent({
-            type: "agent.tool_result",
-            toolUseId: incoming.toolUseId,
-            content: incoming.content ?? [],
-            ...(incoming.isError === true ? { isError: true } : {}),
-          });
+          runtime.broadcastProducedEvent(
+            kind === "mcp"
+              ? {
+                  type: "agent.mcp_tool_result",
+                  mcpToolUseId: incoming.toolUseId,
+                  content: incoming.content ?? [],
+                  ...(incoming.isError === true ? { isError: true } : {}),
+                }
+              : {
+                  type: "agent.tool_result",
+                  toolUseId: incoming.toolUseId,
+                  content: incoming.content ?? [],
+                  ...(incoming.isError === true ? { isError: true } : {}),
+                },
+          );
         }
       }
 
@@ -1249,12 +1266,12 @@ export class DefaultNodeManagedSessionRunner
           );
           continue;
         }
-        // Approved non-MCP built-in tool confirmations dispatch through the
+        // Approved built-in and MCP tool confirmations dispatch through the
         // durable tool worker (never executed synchronously in the model runner).
         if (
           useDurableToolDispatch
           && primaryToolDispatcher !== undefined
-          && toolUse.type === "agent.tool_use"
+          && (toolUse.type === "agent.tool_use" || toolUse.type === "agent.mcp_tool_use")
           && !isHostOrchestrationTool(tools[toolUse.name])
         ) {
           const capability = resolveToolCapability(tools[toolUse.name], toolUse.input);
@@ -1273,17 +1290,17 @@ export class DefaultNodeManagedSessionRunner
             dispatchedConfirmedWorker = true;
           } else {
             if (dispatched.outcome === "dispatched_unknown") requestUnknownToolRetry(runtime, toolUse.id);
-            runtime.broadcastProducedEvent({
-              type: "agent.tool_result",
-              toolUseId: toolUse.id,
-              content: [{
-                type: "text" as const,
-                text: typeof dispatched.content === "string"
-                  ? dispatched.content
-                  : JSON.stringify(dispatched.content ?? ""),
-              }],
-              ...(dispatched.isError ? { isError: true } : {}),
-            });
+            const content = [{
+              type: "text" as const,
+              text: typeof dispatched.content === "string"
+                ? dispatched.content
+                : JSON.stringify(dispatched.content ?? ""),
+            }];
+            runtime.broadcastProducedEvent(
+              toolUse.type === "agent.mcp_tool_use"
+                ? { type: "agent.mcp_tool_result", mcpToolUseId: toolUse.id, content, ...(dispatched.isError ? { isError: true } : {}) }
+                : { type: "agent.tool_result", toolUseId: toolUse.id, content, ...(dispatched.isError ? { isError: true } : {}) },
+            );
           }
           continue;
         }

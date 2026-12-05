@@ -94,7 +94,7 @@ function toContentBlock(item: unknown): ToolResultContentBlock | null {
   return null;
 }
 
-/** Convert an arbitrary tool execution return value into CMA `ToolResultContentBlock[]`. */
+/** Convert an arbitrary tool execution return value (including MCP CallToolResult payloads) into CMA `ToolResultContentBlock[]`. */
 export function toToolResultContentBlocks(value: unknown): ToolResultContentBlock[] {
   if (typeof value === "string") return [{ type: "text", text: value }];
   if (value === undefined) return [{ type: "text", text: "" }];
@@ -105,6 +105,25 @@ export function toToolResultContentBlocks(value: unknown): ToolResultContentBloc
     if (mapped.every((entry): entry is ToolResultContentBlock => entry !== null)) {
       return mapped;
     }
+  }
+  if (isObjectRecord(value) && Array.isArray(value.content)) {
+    const blocks = value.content.map((item) => {
+      if (isObjectRecord(item) && item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
+        return { type: "image", source: { type: "base64", data: item.data, mediaType: item.mimeType } } as ToolResultContentBlock;
+      }
+      const mapped = toContentBlock(item);
+      if (mapped !== null) return mapped;
+      try {
+        return { type: "text", text: JSON.stringify(item) ?? String(item) } as ToolResultContentBlock;
+      } catch {
+        return { type: "text", text: String(item) } as ToolResultContentBlock;
+      }
+    });
+    if (blocks.length > 0) return blocks;
+    if ("structuredContent" in value && value.structuredContent !== undefined) {
+      return [{ type: "text", text: JSON.stringify(value.structuredContent) ?? "" }];
+    }
+    return [{ type: "text", text: "" }];
   }
   try {
     return [{ type: "text", text: JSON.stringify(value) ?? String(value) }];
@@ -411,39 +430,46 @@ export class NodeManagedToolWorker {
         && latest.claim.generation === fence.generation;
     };
 
-    try {
-      const value = await this.dependencies.executeInSandbox({
+    const rawArgs = isObjectRecord(request.args) ? request.args : {};
+    const resolved = resolveProxiedToolCall(request.toolName, rawArgs);
+    const bypassSandbox = resolved.toolName === "web_search"
+      || resolved.toolName === "mcp_invoke"
+      || resolved.toolName.startsWith("mcp__");
+    const runTool = async (sandbox: SandboxExecutor): Promise<unknown> => {
+      const tools = await this.dependencies.buildExecutableTools({
         workspaceId: request.workspaceId,
         session: context.session,
         environment: context.environment,
-        abortSignal: signal,
-        executionFence,
-        fenceActive,
-        run: async (sandbox) => {
-          const rawArgs = isObjectRecord(request.args) ? request.args : {};
-          const resolved = resolveProxiedToolCall(request.toolName, rawArgs);
-          const tools = await this.dependencies.buildExecutableTools({
+        sandbox,
+        toolName: resolved.toolName,
+      });
+      try {
+        const tool = tools[resolved.toolName] as ExecutableTool | undefined;
+        if (!tool?.execute) {
+          throw new Error(`Tool "${resolved.toolName}" is not executable on the tool worker`);
+        }
+        return await tool.execute(resolved.args, {
+          abortSignal: signal,
+          messages: [],
+          toolCallId: request.toolUseId,
+        });
+      } finally {
+        await this.dependencies.disposeTools?.(tools);
+      }
+    };
+
+    try {
+      const value = bypassSandbox
+        ? await runTool(createDispatcherForbiddenSandbox() as unknown as SandboxExecutor)
+        : await this.dependencies.executeInSandbox({
             workspaceId: request.workspaceId,
             session: context.session,
             environment: context.environment,
-            sandbox,
-            toolName: resolved.toolName,
+            abortSignal: signal,
+            executionFence,
+            fenceActive,
+            run: runTool,
           });
-          try {
-            const tool = tools[resolved.toolName] as ExecutableTool | undefined;
-            if (!tool?.execute) {
-              throw new Error(`Tool "${resolved.toolName}" is not executable on the tool worker`);
-            }
-            return await tool.execute(resolved.args, {
-              abortSignal: signal,
-              messages: [],
-              toolCallId: request.toolUseId,
-            });
-          } finally {
-            await this.dependencies.disposeTools?.(tools);
-          }
-        },
-      });
       return {
         status: "succeeded",
         isError: false,

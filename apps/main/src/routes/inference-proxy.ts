@@ -10,7 +10,7 @@
 import type { Env } from "@open-managed-agents/shared";
 import type { ApiKeyResolution } from "@open-managed-agents/auth";
 import { admitViaSessionAdmissionHook, logWarn } from "@open-managed-agents/shared";
-import type { Services } from "@open-managed-agents/services";
+import { resolveTenantSql, type Services } from "@open-managed-agents/services";
 import type { HostedInferenceEgress } from "@open-managed-agents/inference-proxy";
 import { createInferenceProxyRoutes, type InferenceProxyPorts } from "@open-managed-agents/http-routes/proxy";
 import { authenticateSandboxToken } from "@open-managed-agents/sandbox-gateway";
@@ -18,7 +18,8 @@ import { cfSandboxTokenStore } from "../lib/cf-sandbox-token-store";
 import { extractHostedInferenceProxyToken } from "@open-managed-agents/inference-proxy";
 import { SqlWorkModelEgress } from "@open-managed-agents/managed-agents-adapters-sql";
 import { SqlSessionSource } from "@open-managed-agents/managed-agents-adapters-sql";
-import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
+import type { SqlClient } from "@open-managed-agents/sql-client";
+import { sqlClientFromD1 } from "@open-managed-agents/sql-client/adapters/cf-d1";
 import { resolveSessionSandboxFetcher } from "../lib/cf-session-router";
 
 /** Session DO HTTP adapter → domain ModelEgress (begin/complete). */
@@ -53,10 +54,11 @@ async function cfSessionModelEgress(
   };
 }
 
-function cfInferenceProxyPorts(env: Env, tenantDb: D1Database, services: Services): InferenceProxyPorts {
+function cfInferenceProxyPorts(env: Env, tenantSql: SqlClient | D1Database, services: Services): InferenceProxyPorts {
   const admission = env.SESSION_ADMISSION;
+  const sql = sqlClientFromD1(tenantSql);
   return {
-    sessions: { managed: new SqlSessionSource(new CfD1SqlClient(tenantDb)), legacy: services.sessions },
+    sessions: { managed: new SqlSessionSource(sql), legacy: services.sessions },
     modelCards: services.modelCards,
     log: { warn: logWarn },
     budget: (sessionId) => cfSessionModelEgress(env, sessionId),
@@ -73,16 +75,16 @@ function cfInferenceProxyPorts(env: Env, tenantDb: D1Database, services: Service
 
 export default createInferenceProxyRoutes<{
   Bindings: Env;
-  Variables: { services: Services; tenantDb: D1Database; auth_credential?: ApiKeyResolution["credential"] };
+  Variables: { services: Services; tenantDb?: D1Database; tenantSql?: SqlClient; auth_credential?: ApiKeyResolution["credential"] };
 }>(async (workspaceId, context) => {
-  const ports = cfInferenceProxyPorts(context.env, context.var.tenantDb, context.var.services);
+  const sql = resolveTenantSql(context.var);
+  const ports = cfInferenceProxyPorts(context.env, sql, context.var.services);
   // Workspace credentials already passed parent auth. Only Work credentials
   // use the claim-scoped meter; do not reinterpret an API key as a sandbox token.
   if (context.var.auth_credential?.type !== "environment_work_session") return ports;
   const sessionId = context.req.param("sessionId") ?? "";
   const presented = extractHostedInferenceProxyToken(context.req.raw.headers);
   if (presented.status !== "ok") return ports;
-  const sql = new CfD1SqlClient(context.var.tenantDb);
   const work = await authenticateSandboxToken(cfSandboxTokenStore(context.env),{sessionId,token:presented.token,channel:"api"});
   if (work.type === "unavailable") throw new Error("Work model authority unavailable");
   if (work.type !== "accepted") return {...ports,budget:()=>({begin:()=>false,complete:()=>{}})};

@@ -1,4 +1,8 @@
 import { hasOpenExecutionCall } from "./turn-preflight";
+import {
+  createSessionDoStreamMethods,
+  type TransientDeltaStreamSink,
+} from "./session-do-control-plane";
 import { handleWorkPhysicalObservation, isWorkPhysicalObservation } from "./work-physical-observation";
 import { handleCfWorkFinalization, CF_WORK_FINALIZATION_PREFIX } from "./cf-work-finalization-host";
 import { CfE2BWorkLease } from "./cf-work-provider-lease";
@@ -142,7 +146,6 @@ import {
   type SessionUsageReport,
 } from "@open-managed-agents/managed-agents-application";
 import { sessionDoUsageStore } from "./session-usage-store";
-import { createRuntimeRoomRelay } from "./runtime-room-relay";
 import { cfWorkersAiToMarkdown } from "@open-managed-agents/markdown";
 import { isSpecEvent } from "@open-managed-agents/api-types";
 import type {
@@ -1395,116 +1398,25 @@ export class SessionDO extends DurableObject<Env> {
   private buildStreamRuntimeMethods(
     threadId?: string,
     executionFence?: SessionExecutionFence,
-  ): {
-    broadcastStreamStart: (messageId: string) => Promise<void>;
-    broadcastChunk: (messageId: string, delta: string) => Promise<void>;
-    broadcastStreamEnd: (
-      messageId: string,
-      status: "completed" | "aborted",
-      errorText?: string,
-    ) => Promise<void>;
-    broadcastThinkingStart: (thinkingId: string) => Promise<void>;
-    broadcastThinkingChunk: (thinkingId: string, delta: string) => Promise<void>;
-    broadcastThinkingEnd: (thinkingId: string, status: "completed" | "aborted") => Promise<void>;
-    broadcastToolInputStart: (toolUseId: string, toolName?: string) => Promise<void>;
-    broadcastToolInputChunk: (toolUseId: string, delta: string) => Promise<void>;
-    broadcastToolInputEnd: (toolUseId: string, status: "completed" | "aborted") => Promise<void>;
-  } {
-    const tag = (event: SessionEvent): SessionEvent =>
-      threadId ? ({ ...event, session_thread_id: threadId } as SessionEvent) : event;
-    const assertCurrentFence = () => {
-      if (executionFence !== undefined && !this.isExecutionFenceCurrent(executionFence)) {
-        const error = new Error("session execution fence is no longer valid");
-        error.name = "ExecutionFenceLostError";
-        throw error;
-      }
-    };
-    const fire = (event: SessionEvent) => {
-      assertCurrentFence();
-      this.broadcastEvent(event, executionFence);
-      this.fanOutToHooks(event);
-    };
-    return {
-      broadcastStreamStart: async (messageId: string) => {
-        assertCurrentFence();
-        if (!this.streams) this.ensureSchema();
-        await this.streams!.start(messageId, Date.now());
-        fire(tag({ type: "agent.message_stream_start", message_id: messageId } as SessionEvent));
+  ): TransientDeltaStreamSink {
+    return createSessionDoStreamMethods(
+      {
+        isExecutionFenceCurrent: (fence) => this.isExecutionFenceCurrent(fence),
+        ensureStreams: () => {
+          if (!this.streams) this.ensureSchema();
+          return this.streams!;
+        },
+        broadcastEvent: (event, fence) => this.broadcastEvent(event, fence),
+        fanOutToHooks: (event) => this.fanOutToHooks(event),
+        hasBroadcastedMessage: (id) => this.broadcastedMessageIds.has(id),
+        markBroadcastedMessage: (id) => { this.broadcastedMessageIds.add(id); },
+        appendAbortedPartial: (event, fence) => {
+          this.guardHistoryForExecution(this.openHistory(), fence).append(event);
+        },
       },
-      broadcastChunk: async (messageId: string, delta: string) => {
-        assertCurrentFence();
-        if (!this.streams) this.ensureSchema();
-        await this.streams!.appendChunk(messageId, delta);
-        fire(tag({ type: "agent.message_chunk", message_id: messageId, delta } as SessionEvent));
-      },
-      broadcastStreamEnd: async (messageId: string, status, errorText?: string) => {
-        assertCurrentFence();
-        if (!this.streams) this.ensureSchema();
-        // Aborted streams need their partial text persisted as a
-        // canonical agent.message before we lose access to the
-        // streams row. Without this, mid-stream aborts (user.interrupt,
-        // model timeout, MCP cancel) leave the streams row stuck at
-        // status='streaming' until cold-start recovery — meanwhile
-        // eventsToMessages doesn't see the partial text and the next
-        // turn's LLM context is missing what the model just said.
-        //
-        // Mirrors recovery.ts:69-78. Same dedup + placeholder fallback.
-        // Done before finalize so a concurrent reader never observes
-        // a stream that's both finalized AND missing from history.
-        if (status === "aborted" && !this.broadcastedMessageIds.has(messageId)) {
-          const row = await this.streams!.get(messageId);
-          const partial = row?.chunks?.join("") ?? "";
-          const partialEvent = tag({
-            type: "agent.message",
-            id: messageId,
-            content: [{ type: "text", text: partial || "(interrupted before any tokens streamed)" }],
-          } as unknown as SessionEvent);
-          // Append directly to the events table — broadcastEvent's
-          // dedup hits the broadcastedMessageIds set, but the persist
-          // path is what matters most (Console replay, LLM context).
-          const history = this.guardHistoryForExecution(
-            this.openHistory(),
-            executionFence,
-          );
-          history.append(partialEvent);
-          this.broadcastedMessageIds.add(messageId);
-          fire(partialEvent);
-        }
-        await this.streams!.finalize(messageId, status, errorText);
-        fire(tag({
-          type: "agent.message_stream_end",
-          message_id: messageId,
-          status,
-          error_text: errorText,
-        } as SessionEvent));
-      },
-      // Thinking + tool-input streams are broadcast-only — see notes
-      // in interface.ts. No streams-table writes; if the runtime dies
-      // before the canonical event lands, the harness retry path
-      // produces a fresh attempt with new ids.
-      broadcastThinkingStart: async (thinkingId: string) => {
-        fire(tag({ type: "agent.thinking_stream_start", thinking_id: thinkingId } as SessionEvent));
-      },
-      broadcastThinkingChunk: async (thinkingId: string, delta: string) => {
-        fire(tag({ type: "agent.thinking_chunk", thinking_id: thinkingId, delta } as SessionEvent));
-      },
-      broadcastThinkingEnd: async (thinkingId: string, status) => {
-        fire(tag({ type: "agent.thinking_stream_end", thinking_id: thinkingId, status } as SessionEvent));
-      },
-      broadcastToolInputStart: async (toolUseId: string, toolName?: string) => {
-        fire(tag({
-          type: "agent.tool_use_input_stream_start",
-          tool_use_id: toolUseId,
-          tool_name: toolName,
-        } as SessionEvent));
-      },
-      broadcastToolInputChunk: async (toolUseId: string, delta: string) => {
-        fire(tag({ type: "agent.tool_use_input_chunk", tool_use_id: toolUseId, delta } as SessionEvent));
-      },
-      broadcastToolInputEnd: async (toolUseId: string, status) => {
-        fire(tag({ type: "agent.tool_use_input_stream_end", tool_use_id: toolUseId, status } as SessionEvent));
-      },
-    };
+      threadId,
+      executionFence,
+    );
   }
 
   /**
@@ -2071,6 +1983,7 @@ export class SessionDO extends DurableObject<Env> {
     if (this._dispatchedLanes.has(threadId) || this._draining.has(threadId)) return;
     if (this._recoveryRun && this._recoveryDispatchedLanes.has(threadId)) return;
     if (this._recoveryRun) this._recoveryDispatchedLanes.add(threadId);
+
     this._dispatchedLanes.add(threadId);
     try {
       // Persist before starting claim/model/tool work, including synchronous failures.
@@ -2781,6 +2694,8 @@ export class SessionDO extends DurableObject<Env> {
 
       return new Response("ok");
     }
+
+    if (request.method === "POST" && url.pathname === "/__internal/tool-requests/wake") { await this.ensureToolDispatchController().wakeFromExternal(); return new Response(null, { status: 204 }); }
 
     // POST /event — receive user event, kick off harness
     if (request.method === "POST" && url.pathname === "/event") {
@@ -3912,8 +3827,9 @@ export class SessionDO extends DurableObject<Env> {
         // synthetic interrupted result. Drop it so the model history
         // never gets two results for one tool_use (Codex/Claude SDK: output
         // of an aborted tool is discarded).
-        if (event.type === "agent.tool_result") {
-          const id = (event as unknown as { tool_use_id?: string }).tool_use_id;
+        if (event.type === "agent.tool_result" || event.type === "agent.mcp_tool_result") {
+          const id = (event as unknown as { tool_use_id?: string; mcp_tool_use_id?: string }).tool_use_id
+            ?? (event as unknown as { mcp_tool_use_id?: string }).mcp_tool_use_id;
           if (id && this.toolUseAlreadyAnswered(id, history)) {
             const allowWorkerAppend = history instanceof SqliteHistory && this._projectionIndex
               ? this._projectionIndex.shouldAppendWorkerAgentResult(id)
@@ -4835,10 +4751,10 @@ export class SessionDO extends DurableObject<Env> {
       return "answered";
     }
     const denyMsg = confirmation.deny_message || "Tool execution was denied by the user.";
-    const toolResultEvent: SessionEvent = {
-      type: "agent.tool_result", tool_use_id: confirmation.tool_use_id,
-      content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id,
-    };
+    const isMcp = pending?.toolName.startsWith("mcp_") && pending.toolName !== "mcp_invoke";
+    const toolResultEvent: SessionEvent = (isMcp
+      ? { type: "agent.mcp_tool_result", mcp_tool_use_id: confirmation.tool_use_id, content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id }
+      : { type: "agent.tool_result", tool_use_id: confirmation.tool_use_id, content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id }) as SessionEvent;
     history.append(toolResultEvent);
     this.broadcastEvent(toolResultEvent);
     return "answered";
@@ -4858,31 +4774,25 @@ export class SessionDO extends DurableObject<Env> {
       const events = history.getEvents();
       const answered = new Set<string>();
       for (const e of events) {
-        if (e.type === "agent.tool_result") {
-          const id = (e as unknown as { tool_use_id?: string }).tool_use_id;
+        if (e.type === "agent.tool_result" || e.type === "agent.mcp_tool_result") {
+          const id = (e as unknown as { tool_use_id?: string; mcp_tool_use_id?: string }).tool_use_id ?? (e as unknown as { mcp_tool_use_id?: string }).mcp_tool_use_id;
           if (id) answered.add(id);
         }
       }
       for (const e of events) {
-        if (e.type !== "agent.tool_use" && e.type !== "agent.custom_tool_use") continue;
+        if (e.type !== "agent.tool_use" && e.type !== "agent.custom_tool_use" && e.type !== "agent.mcp_tool_use") continue;
         if (((e as { session_thread_id?: string }).session_thread_id ?? "sthr_primary") !== threadId) continue;
         const id = (e as unknown as { id?: string }).id;
         if (!id || answered.has(id)) continue;
         closedIds.add(id);
-        // Same shape as the existing interruptPending settle path above
-        // (agent.tool_result, is_error, interrupted); openma-common
-        // decodes it to the existing OpenMA `tool.failed`. No new fields.
         const thread = (e as { session_thread_id?: string }).session_thread_id;
-        const closed = {
-          type: "agent.tool_result",
-          tool_use_id: id,
-          content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }],
-          is_error: true,
-          ...(thread && thread !== "sthr_primary" ? { session_thread_id: thread } : {}),
-        } as unknown as SessionEvent;
-        history.append(closed);
-        if (fence === undefined) this.broadcastEventIgnoringExecutionFence(closed);
-        else this.broadcastEvent(closed, fence);
+        const closed = (e.type === "agent.mcp_tool_use"
+          ? { type: "agent.mcp_tool_result", mcp_tool_use_id: id, content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }], is_error: true }
+          : { type: "agent.tool_result", tool_use_id: id, content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }], is_error: true }) as Record<string, unknown>;
+        if (thread && thread !== "sthr_primary") closed.session_thread_id = thread;
+        history.append(closed as unknown as SessionEvent);
+        if (fence === undefined) this.broadcastEventIgnoringExecutionFence(closed as unknown as SessionEvent);
+        else this.broadcastEvent(closed as unknown as SessionEvent, fence);
         closedCount++;
       }
       const before = this.state.pending_tool_calls ?? [];
@@ -4938,7 +4848,7 @@ export class SessionDO extends DurableObject<Env> {
         try {
           const harness = resolveHarness(agent.harness || "default");
           const settled = await harness.interruptPending?.({ agent, session_id: this.state.session_id,
-            tenant_id: this.state.tenant_id, runnerRelay: createRuntimeRoomRelay(this.env.RUNTIME_ROOM), pendingActions });
+            tenant_id: this.state.tenant_id, pendingActions });
           settledRequests.push(...(settled ?? []).filter((id) => pendingActions.some((event) => "id" in event && event.id === id)));
         } catch {
           return null;
@@ -5951,10 +5861,6 @@ export class SessionDO extends DurableObject<Env> {
         session_id: this.state.session_id,
         tenant_id: this.state.tenant_id,
         ...(acpSessionStartCwd ? { acpSessionStartCwd } : {}),
-        // RunnerRelayPort over the cross-script RuntimeRoom DO binding, so
-        // AcpProxyHarness attaches to the user's runner directly (no HTTP hop
-        // through main). Non-acp harnesses don't read it.
-        runnerRelay: createRuntimeRoomRelay(this.env.RUNTIME_ROOM),
         tools: allTools,
         model,
         pi: piRuntime,
@@ -6105,8 +6011,8 @@ export class SessionDO extends DurableObject<Env> {
         if (ctx.runtime.pendingConfirmations?.length) {
           const answered = new Set<string>();
           for (const e of history.getEvents()) {
-            if (e.type === "agent.tool_result" || e.type === "user.tool_result") {
-              const id = (e as unknown as { tool_use_id?: string }).tool_use_id;
+            if (e.type === "agent.tool_result" || e.type === "user.tool_result" || e.type === "agent.mcp_tool_result") {
+              const id = (e as unknown as { tool_use_id?: string; mcp_tool_use_id?: string }).tool_use_id ?? (e as unknown as { mcp_tool_use_id?: string }).mcp_tool_use_id;
               if (id) answered.add(id);
             }
           }

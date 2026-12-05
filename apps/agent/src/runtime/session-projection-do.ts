@@ -594,13 +594,13 @@ export class SessionProjectionDoIndex {
     this.catchUp();
     const rows = this.sql
       .exec(
-        "SELECT has_user_tool_result, has_agent_tool_result FROM do_session_tool_call_index WHERE call_id = ?",
+        "SELECT has_user_tool_result, has_agent_tool_result, has_mcp_tool_result FROM do_session_tool_call_index WHERE call_id = ?",
         toolUseId,
       )
       .toArray();
     if (rows.length === 0) return false;
     const r = rows[0]!;
-    return num(r.has_user_tool_result) === 1 && num(r.has_agent_tool_result) === 0;
+    return num(r.has_user_tool_result) === 1 && num(r.has_agent_tool_result) === 0 && num(r.has_mcp_tool_result) === 0;
   }
 
   /** O(1) replacement for scanning full history for latest `session.status_running | session.status_idle`. */

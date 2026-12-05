@@ -3,30 +3,31 @@ import {
   type AccessLossRuntime,
 } from "@open-managed-agents/mcp-access-loss";
 import type { Env } from "@open-managed-agents/shared";
-import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
+import type { SqlClient } from "@open-managed-agents/sql-client";
+import { sqlClientFromD1 } from "@open-managed-agents/sql-client/adapters/cf-d1";
 
 /**
  * Cloudflare managed-MCP access-loss runtime. Scope rows live in
  * INTEGRATIONS_DB. Wakeups live on the session's Durable Object, not in D1.
  */
-const runtimes = new WeakMap<D1Database, AccessLossRuntime>();
+const runtimes = new WeakMap<SqlClient, AccessLossRuntime>();
 
 export function createCloudflareAccessLossRuntime(
   env: Env,
-  tenantDb: D1Database,
+  tenantDb: SqlClient | D1Database,
 ): AccessLossRuntime {
-  const existing = runtimes.get(tenantDb);
+  const tenantSql = sqlClientFromD1(tenantDb);
+  const existing = runtimes.get(tenantSql);
   if (existing) return existing;
-  const tenantSql = new CfD1SqlClient(tenantDb);
   const integrationsSql = env.INTEGRATIONS_DB
-    ? new CfD1SqlClient(env.INTEGRATIONS_DB)
+    ? sqlClientFromD1(env.INTEGRATIONS_DB)
     : tenantSql;
   const runtime = createAccessLossRuntime({
     tenantSql,
     integrationsSql,
     cancelWakeups: (input) => cancelSessionWakeups(env, input.sessionId),
   });
-  runtimes.set(tenantDb, runtime);
+  runtimes.set(tenantSql, runtime);
   return runtime;
 }
 

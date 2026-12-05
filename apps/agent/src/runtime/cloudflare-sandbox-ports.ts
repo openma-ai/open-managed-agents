@@ -25,7 +25,7 @@ export type CloudflareSandboxRuntime = Pick<
   | "describeSandbox" | "provisionSandbox" | "createContainerSnapshot"
   | "memoryStoreMount" | "sessionOutputsMount" | "setOutboundContext" | "revokeOutboundContext"
   | "destroy" | "renewActivityTimeout" | "exec" | "writeFileBytes" | "setEnvVars"
-  | "snapshotEnvironment" | "restrictOutboundToHosts"
+  | "snapshotEnvironment" | "restrictOutboundToHosts" | "startToolWorker"
 >;
 
 /** The adapter name in environment snapshot refs and cache keys. */

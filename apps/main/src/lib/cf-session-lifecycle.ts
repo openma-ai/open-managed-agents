@@ -69,21 +69,8 @@ export function cfSessionLifecycle(c: Context): SessionLifecycleHooks {
     githubBindingFastPath: async ({ tenantId, repoUrl }) => {
       return tryGitHubBindingFastPath(env, tenantId, repoUrl);
     },
-    notifyDaemonDispose: async ({ runtimeId, sessionId }) => {
-      if (!env.RUNTIME_ROOM) return;
-      try {
-        const stub = env.RUNTIME_ROOM.get(env.RUNTIME_ROOM.idFromName(runtimeId));
-        await (
-          stub as unknown as {
-            sendToDaemon(msg: Record<string, unknown>): Promise<boolean>;
-          }
-        ).sendToDaemon({ type: "session.dispose", session_id: sessionId });
-      } catch (err) {
-        logWarn(
-          { op: "session.delete.daemon_dispose", session_id: sessionId, runtime_id: runtimeId, err },
-          "daemon dispose forward failed",
-        );
-      }
+    notifyDaemonDispose: async () => {
+      // Legacy RuntimeRoom daemon relay retired in ADR 0019.
     },
     resolveFileIds: async ({ tenantId, blocks }) => {
       const bucket = services.filesBlob;

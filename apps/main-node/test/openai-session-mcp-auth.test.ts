@@ -138,7 +138,8 @@ describe("Session MCP responses with real workspace authentication (#540)", () =
         await expect.poll(async () => (await f.owner.sessions.turns.list(session.id)).data, { timeout: 30_000 }).toEqual([expect.objectContaining({ status: "completed" })]);
         const items = (await f.owner.sessions.items.list(session.id)).data;
         expect(items.filter(item => item.type === "message" && item.role === "user")).toEqual([expect.objectContaining({ content: [{ type: "input_text", text: body.input }] })]);
-        expect(await counts()).toEqual(before.map(n => n + 1));
+        // Durable MCP tool dispatch runs an initial turn plus a post-tool continuation execution.
+        expect(await counts()).toEqual([before[0]! + 1, before[1]! + 1, before[2]! + 2]);
         expect((f.mcp.state.counts["tools/call"] ?? 0) - beforeCalls).toBe(1);
         expect(f.modelCalls()).toBe(2); // One tool call, then one final response.
         // HTTP requests may also include non-RPC traffic; do not assume the

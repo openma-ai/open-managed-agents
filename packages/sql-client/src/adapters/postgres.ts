@@ -35,11 +35,12 @@ import { driverRetry } from "../db-errors";
 import { translatePostgresError } from "./postgres-errors";
 
 const retryPostgres = driverRetry(translatePostgresError);
-import type {
-  SqlClient,
-  SqlRunResult,
-  SqlSelectResult,
-  SqlStatement,
+import {
+  SQL_CLIENT_BRAND,
+  type SqlClient,
+  type SqlRunResult,
+  type SqlSelectResult,
+  type SqlStatement,
 } from "../ports";
 
 // Minimal structural type for the postgres.js callable. Matches:
@@ -164,6 +165,7 @@ class PostgresSqlStatement implements SqlStatement {
 }
 
 export class PostgresSqlClient implements SqlClient {
+  readonly [SQL_CLIENT_BRAND] = true as const;
   constructor(private readonly sql: PgSql) {}
 
   readonly rowLockTransactions: SqlRowLockTransactions = {

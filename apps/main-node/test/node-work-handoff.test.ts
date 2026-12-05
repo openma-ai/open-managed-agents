@@ -9,7 +9,7 @@ import {createNodeControlPlane} from "../src/control-plane";
 import {LocalSubprocessSandbox} from "../../../packages/sandbox/src/adapters/local-subprocess";
 
 const pause=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean,ms=4000){const end=Date.now()+ms;while(!check()&&Date.now()<end)await pause(20);expect(check()).toBe(true);}
+async function until(check:()=>boolean|Promise<boolean>,ms=4000){const end=Date.now()+ms;while(!(await check())&&Date.now()<end)await pause(20);expect(await check()).toBe(true);}
 
 it.each(["kill", "status", "running", "late-kill", "late-status"] as const)("isolates a %s cleanup fault and bounds shutdown without cancelling native RPC",async mode=>{
  const kind=mode.replace("late-", "");
@@ -41,7 +41,7 @@ it.each(["kill", "status", "running", "late-kill", "late-status"] as const)("iso
   const agent=await api("/v1/agents",{name:"installed",model:"test",tools:[],_oma:{harness:"acp-sandbox",acp:{agent:{id:"codex-acp",command:process.execPath}}}});
   const create=async(name:string)=>{const env=await api("/v1/environments",{name,config:{type:"cloud",networking:{type:"unrestricted"}}});const session=await api("/v1/sessions",{agent:agent.id,environment_id:env.id});await api('/v1/sessions/'+session.id+'/events',{events:[{type:"user.message",content:[{type:"text",text:name}]}]});return session;};
   const first=await create("first");await cp.start();await until(()=>launches.length===1);
-  await pause(100);
+  await until(async()=>{const row=await components.database.sql.prepare("SELECT state FROM managed_environment_work WHERE session_id = ?").bind(first.id).first<{state:string}>();return row?.state==="starting"||row?.state==="active";});
   await components.database.sql.prepare("UPDATE managed_environment_work SET claim_at = ? WHERE session_id = ?").bind(Date.now()-100_000,first.id).run();
   await until(()=>entered);
   // New environment is created only AFTER cleanup is stuck; discovery must not starve.

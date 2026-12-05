@@ -422,13 +422,11 @@ describe("managed turn MCP E2E", () => {
         staleBearerCount: 1,
         sawSessionOnToolCall: true,
       });
-      expect(external.mcp.state.counts).toMatchObject({
-        "server/discover": 1,
-        initialize: 1,
-        "tools/list": 1,
-        "tools/call": 1,
-        DELETE: 1,
-      });
+      expect(external.mcp.state.counts["tools/call"]).toBe(1);
+      expect(external.mcp.state.counts.DELETE).toBe(external.mcp.state.counts.initialize);
+      expect(external.mcp.state.counts.initialize).toBeGreaterThanOrEqual(2);
+      expect(external.mcp.state.counts["tools/list"]).toBe(2);
+      expect(external.mcp.state.counts["server/discover"]).toBeGreaterThanOrEqual(1);
       expect(turnModel.callCount).toBe(2);
       expect(turnModel.assertExhausted).not.toThrow();
     } finally {

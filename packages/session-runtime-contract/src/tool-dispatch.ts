@@ -4,6 +4,49 @@
  * types. Storage adapters implement these CAS operations for their backend.
  */
 
+export const SANDBOX_LOCAL_TOOL_NAMES = [
+  "bash",
+  "read",
+  "write",
+  "edit",
+  "glob",
+  "grep",
+] as const;
+
+export type SandboxLocalToolName = (typeof SANDBOX_LOCAL_TOOL_NAMES)[number];
+
+export const HOST_IO_TOOL_NAMES = [
+  "web_search",
+  "web_fetch",
+  "codemode",
+  "mcp_invoke",
+] as const;
+
+export const MCP_TOOL_NAME_PREFIX = "mcp__";
+
+export type ToolExecutionPlane = "sandbox_local" | "host_io" | "session_local";
+
+const SANDBOX_LOCAL_TOOL_SET = new Set<string>(SANDBOX_LOCAL_TOOL_NAMES);
+const HOST_IO_TOOL_SET = new Set<string>(HOST_IO_TOOL_NAMES);
+
+/** True only for built-in tools that operate directly on the container filesystem/shell. */
+export function isSandboxLocalToolName(toolName: string): boolean {
+  return SANDBOX_LOCAL_TOOL_SET.has(toolName);
+}
+
+/** True for stateless host network/I/O tools (`web_search`, `web_fetch`, `codemode`, `mcp_invoke`, `mcp__*`).
+ * These must never enter or execute inside the sandbox container. */
+export function isHostIoToolName(toolName: string): boolean {
+  return HOST_IO_TOOL_SET.has(toolName) || toolName.startsWith(MCP_TOOL_NAME_PREFIX);
+}
+
+/** Classify a tool name into its execution plane. */
+export function classifyToolExecutionPlane(toolName: string): ToolExecutionPlane {
+  if (isSandboxLocalToolName(toolName)) return "sandbox_local";
+  if (isHostIoToolName(toolName)) return "host_io";
+  return "session_local";
+}
+
 export type ToolExecutionConcurrency =
   | "parallel_safe"
   | "resource_serial"
@@ -409,6 +452,24 @@ export interface ToolRequestFence {
   expiresAt: string;
 }
 
+export type ToolNameFilter = Pick<
+  PollToolRequests,
+  "toolNames" | "excludeToolNames" | "toolNamePrefixes" | "excludeToolNamePrefixes"
+>;
+
+/** Pure tool-name filter shared across InMemoryToolRequestStore and SqlToolRequestStore. */
+export function matchesToolNameFilter(toolName: string, filter: ToolNameFilter): boolean {
+  const hasInclude = filter.toolNames !== undefined || filter.toolNamePrefixes !== undefined;
+  if (hasInclude) {
+    const exactHit = filter.toolNames?.includes(toolName) ?? false;
+    const prefixHit = filter.toolNamePrefixes?.some((prefix) => toolName.startsWith(prefix)) ?? false;
+    if (!exactHit && !prefixHit) return false;
+  }
+  if (filter.excludeToolNames?.includes(toolName)) return false;
+  if (filter.excludeToolNamePrefixes?.some((prefix) => toolName.startsWith(prefix))) return false;
+  return true;
+}
+
 export interface PollToolRequests {
   workerId: string;
   now: string;
@@ -421,6 +482,9 @@ export interface PollToolRequests {
   workspaceId?: string;
   sessionId?: string;
   toolNames?: readonly string[];
+  excludeToolNames?: readonly string[];
+  toolNamePrefixes?: readonly string[];
+  excludeToolNamePrefixes?: readonly string[];
   /** Skip the internal `reclaimExpired` pass when the caller just reclaimed expired leases. */
   skipReclaim?: boolean;
 }
@@ -783,7 +847,6 @@ export class InMemoryToolRequestStore implements ToolRequestStorePort {
         sessionId: input.sessionId,
       });
     }
-    const names = input.toolNames === undefined ? null : new Set(input.toolNames);
     const allOrdered = [...this.requests.values()].sort(compareAdmissionOrder);
     const active = allOrdered.filter((request) => request.state === "claimed");
     const queued = allOrdered.filter((request) => request.state === "queued");
@@ -799,7 +862,7 @@ export class InMemoryToolRequestStore implements ToolRequestStorePort {
       const eligible =
         (input.workspaceId === undefined || request.workspaceId === input.workspaceId) &&
         (input.sessionId === undefined || request.sessionId === input.sessionId) &&
-        (names === null || names.has(request.toolName)) &&
+        matchesToolNameFilter(request.toolName, input) &&
         epoch(request.availableAt ?? request.createdAt) <= now;
       if (
         !eligible ||
@@ -1334,7 +1397,10 @@ export class ToolRequestWorker {
    * already-publishable results. */
   async pollAndStart(
     signal: AbortSignal,
-    scope: Pick<PollToolRequests, "workspaceId" | "sessionId" | "toolNames"> = {},
+    scope: Pick<
+      PollToolRequests,
+      "workspaceId" | "sessionId" | "toolNames" | "excludeToolNames" | "toolNamePrefixes" | "excludeToolNamePrefixes"
+    > = {},
   ): Promise<{ didWork: boolean; started: Promise<void>[] }> {
     if (signal.aborted) return { didWork: false, started: [] };
     let didWork = false;
@@ -1406,7 +1472,10 @@ export class ToolRequestWorker {
    * the leases started by this tick. */
   async runOnce(
     signal: AbortSignal,
-    scope: Pick<PollToolRequests, "workspaceId" | "sessionId" | "toolNames"> = {},
+    scope: Pick<
+      PollToolRequests,
+      "workspaceId" | "sessionId" | "toolNames" | "excludeToolNames" | "toolNamePrefixes" | "excludeToolNamePrefixes"
+    > = {},
   ): Promise<boolean> {
     const { didWork, started } = await this.pollAndStart(signal, scope);
     if (started.length > 0) {

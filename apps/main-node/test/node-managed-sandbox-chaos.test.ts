@@ -15,7 +15,7 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import { PiHarness, type HarnessContext } from "@open-managed-agents/agent-harness";
+import { createDispatcherForbiddenSandbox, PiHarness, type HarnessContext } from "@open-managed-agents/agent-harness";
 import { z } from "zod";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -542,6 +542,16 @@ it("Pi continues after provider heartbeat loss and exhausted replacement without
     workerId: "chaos-tool-worker",
     leaseTtlMs: 30_000,
     execute: async (request, signal) => {
+      if (request.toolName.startsWith("mcp__")) {
+        const tools = buildLeaseTools(
+          createDispatcherForbiddenSandbox() as unknown as SandboxExecutor,
+        ) as Record<string, { execute: (args: unknown) => Promise<unknown> }>;
+        return {
+          status: "succeeded",
+          isError: false,
+          content: await tools[request.toolName]!.execute(request.args),
+        };
+      }
       const value = await runner.executeToolWithSandbox({
         workspaceId: scope.workspaceId,
         session: base.session,

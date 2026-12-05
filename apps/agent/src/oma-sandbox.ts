@@ -249,6 +249,26 @@ function isAllowedWorkCapabilityPath(
     && (parts[1] === "skills" || parts[1] === "memory_stores");
 }
 
+const SANDBOX_TOOL_WORKER_ACTIONS = new Set(["claim", "heartbeat", "complete"]);
+
+/** Strict 6-segment check for in-sandbox `oma_tw_v1.` tool-worker egress. */
+export function isAllowedToolWorkerPath(pathname: string, sessionId: string | undefined): boolean {
+  if (typeof sessionId !== "string" || sessionId.length === 0) return false;
+  if (pathname.includes("//")) return false;
+  const trimmed = pathname.startsWith("/") ? pathname.slice(1) : pathname;
+  const segments = trimmed.split("/");
+  if (segments.length !== 6) return false;
+  if (segments[0] !== "v1" || segments[1] !== "oma" || segments[2] !== "sessions") return false;
+  if (segments[4] !== "tool-requests" || !SANDBOX_TOOL_WORKER_ACTIONS.has(segments[5]!)) return false;
+  const sessionSegment = segments[3]!;
+  if (/%2f|%5c/iu.test(sessionSegment)) return false;
+  try {
+    return decodeURIComponent(sessionSegment) === sessionId;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Explicit Layer-A exception for the current Work capability. The catch-all
  * Vault handler strips sandbox Authorization, so managed Work traffic needs a
@@ -269,6 +289,7 @@ export const handleOpenmaControlPlaneRequest = async (
   } catch {
     return new Response("control-plane egress denied: invalid binding", { status: 403 });
   }
+
   const url = new URL(request.url);
   const authorization = request.headers.get("authorization") ?? "";
   // The sandbox token as Bearer / Basic; the sealed Work token (ADR 0005)
@@ -276,15 +297,26 @@ export const handleOpenmaControlPlaneRequest = async (
   // its Session and its scope on every request.
   const sandboxToken = authorization.startsWith("Bearer oma_sbx_") || authorization.startsWith("Basic ");
   const workToken = typeof params.workId === "string" && params.workId.length > 0 && authorization.startsWith("Bearer sk-ant-req-v1.");
-  if (url.origin === expectedOrigin && workToken && /^\/v1\/oma\/(?:mcp-proxy|inference-proxy)\//u.test(url.pathname)) {
-    return new Response("sandbox gateway requires a sandbox token", { status: 401 });
-  }
-  if (
-    url.origin !== expectedOrigin
-    || !(sandboxToken || workToken)
-    || !isAllowedWorkCapabilityPath(url.pathname, params)
-  ) {
-    return new Response("control-plane egress denied", { status: 403 });
+  const toolWorkerToken = /^Bearer\s+oma_tw_v1\./iu.test(authorization);
+  if (toolWorkerToken) {
+    if (
+      request.method !== "POST"
+      || url.origin !== expectedOrigin
+      || !isAllowedToolWorkerPath(url.pathname, params.sessionId)
+    ) {
+      return new Response("control-plane egress denied", { status: 403 });
+    }
+  } else {
+    if (url.origin === expectedOrigin && workToken && /^\/v1\/oma\/(?:mcp-proxy|inference-proxy)\//u.test(url.pathname)) {
+      return new Response("sandbox gateway requires a sandbox token", { status: 401 });
+    }
+    if (
+      url.origin !== expectedOrigin
+      || !(sandboxToken || workToken)
+      || !isAllowedWorkCapabilityPath(url.pathname, params)
+    ) {
+      return new Response("control-plane egress denied", { status: 403 });
+    }
   }
 
   const headers = new Headers(request.headers);

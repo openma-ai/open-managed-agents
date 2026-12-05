@@ -4,6 +4,7 @@ import {
   DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
   EXHAUSTED_TOOL_REQUEST_CONTENT,
   isIdempotentToolRequest,
+  matchesToolNameFilter,
   UNKNOWN_LEASE_EXPIRED_CONTENT,
   type CancelToolRequestResult,
   type CompleteToolRequestResult,
@@ -270,6 +271,45 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
 
   private exactEq(column: string): string {
     return this.dialect === "mysql" ? `BINARY ${column}=BINARY ?` : `${column}=?`;
+  }
+
+  private prefixEq(column: string, prefix: string): string {
+    const expr = `SUBSTR(${column}, 1, ${prefix.length})`;
+    return this.dialect === "mysql" ? `BINARY ${expr}=BINARY ?` : `${expr}=?`;
+  }
+
+  private buildToolNameFilterSql(
+    input: PollToolRequests,
+  ): { possible: false } | { possible: true; clauses: string[]; bindings: unknown[] } {
+    const clauses: string[] = [];
+    const bindings: unknown[] = [];
+    const hasInclude = input.toolNames !== undefined || input.toolNamePrefixes !== undefined;
+    if (hasInclude) {
+      const includeParts: string[] = [];
+      for (const name of input.toolNames ?? []) {
+        includeParts.push(this.exactEq("tool_name"));
+        bindings.push(name);
+      }
+      for (const prefix of input.toolNamePrefixes ?? []) {
+        includeParts.push(this.prefixEq("tool_name", prefix));
+        bindings.push(prefix);
+      }
+      if (includeParts.length === 0) return { possible: false };
+      clauses.push(`(${includeParts.join(" OR ")})`);
+    }
+    const excludeParts: string[] = [];
+    for (const name of input.excludeToolNames ?? []) {
+      excludeParts.push(this.exactEq("tool_name"));
+      bindings.push(name);
+    }
+    for (const prefix of input.excludeToolNamePrefixes ?? []) {
+      excludeParts.push(this.prefixEq("tool_name", prefix));
+      bindings.push(prefix);
+    }
+    if (excludeParts.length > 0) {
+      clauses.push(`NOT (${excludeParts.join(" OR ")})`);
+    }
+    return { possible: true, clauses, bindings };
   }
 
   async enqueue(input: ToolRequestInput) {
@@ -646,14 +686,14 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     now: number,
     limit: number,
   ): Promise<Array<{ workspaceId: string; sessionId: string }>> {
+    const toolFilter = this.buildToolNameFilterSql(input);
+    if (!toolFilter.possible) return [];
     const conditions = ["state='queued'", "available_at_ms<=?"];
     const bindings: unknown[] = [now];
     if (input.workspaceId !== undefined) { conditions.push(this.exactEq("workspace_id")); bindings.push(input.workspaceId); }
     if (input.sessionId !== undefined) { conditions.push(this.exactEq("session_id")); bindings.push(input.sessionId); }
-    if (input.toolNames !== undefined && input.toolNames.length > 0) {
-      conditions.push(`tool_name IN (${input.toolNames.map(() => "?").join(",")})`);
-      bindings.push(...input.toolNames);
-    }
+    conditions.push(...toolFilter.clauses);
+    bindings.push(...toolFilter.bindings);
     const rows = await this.sql.prepare(
       `SELECT workspace_id, session_id, MIN(created_at_ms) AS earliest_ms
        FROM managed_tool_requests
@@ -670,7 +710,6 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
 
   private async pollSqlite(input: PollToolRequests, now: number, limit: number): Promise<PollToolRequestsResult> {
     const scopes = await this.selectCandidateScopes(input, now, limit);
-    const names = input.toolNames === undefined ? null : new Set(input.toolNames);
     const leases: Array<{ request: ToolRequest; fence: ToolRequestFence }> = [];
     for (const scope of scopes) {
       if (leases.length >= limit) break;
@@ -683,7 +722,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
       const earlierQueued: ToolRequest[] = [];
       for (const candidate of queued) {
         const eligible =
-          (names === null || names.has(candidate.toolName)) &&
+          matchesToolNameFilter(candidate.toolName, input) &&
           milliseconds(candidate.availableAt ?? candidate.createdAt) <= now;
         if (
           !eligible ||
@@ -812,13 +851,12 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     const ordered = (rows.results ?? []).map(rowToRequest).sort(compareAdmissionOrder);
     const active = ordered.filter((row) => row.state === "claimed");
     const queued = ordered.filter((row) => row.state === "queued");
-    const names = input.toolNames === undefined ? null : new Set(input.toolNames);
     const earlierQueued: ToolRequest[] = [];
     const leases: Array<{ request: ToolRequest; fence: ToolRequestFence }> = [];
 
     for (const candidate of queued) {
       const eligible =
-        (names === null || names.has(candidate.toolName)) &&
+        matchesToolNameFilter(candidate.toolName, input) &&
         milliseconds(candidate.availableAt ?? candidate.createdAt) <= now;
       if (
         !eligible ||

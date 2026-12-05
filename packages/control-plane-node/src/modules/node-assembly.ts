@@ -3,7 +3,8 @@ import { Hono } from "hono";
 import type { ApiKeyResolution } from "@open-managed-agents/auth";
 import type { Logger } from "@open-managed-agents/observability";
 import type { NodeComponents } from "../components.js";
-import type { NodeProcessMode } from "../config.js";
+import type { NodeProcessMode, NodeRole, NodeRoleCapabilities } from "../config.js";
+import { createNodeRoleSupervisor } from "../lib/node-role-layers.js";
 import { setDbBoundaryLogger } from "@open-managed-agents/sql-client";
 import { Disposables } from "../lifecycle.js";
 import { installDbUnhandledRejectionNet } from "../lib/db-unhandled-rejection.js";
@@ -27,6 +28,8 @@ export interface NodeControlPlane {
   /** Hono application: mount it, or serve it with @hono/node-server. */
   readonly app: NodeControlPlaneApp;
   readonly processMode: NodeProcessMode;
+  readonly role: NodeRole;
+  readonly capabilities: NodeRoleCapabilities;
   /** Human-readable database backend, e.g. "mysql host:3306/oma". */
   readonly backendDescription: string;
   /** What this control plane was assembled from. */
@@ -91,14 +94,38 @@ async function buildNodeControlPlane(
       ? () => sharedSessionOutputs.collectGarbage() : null,
     cron: config.cron,
   });
-  disposables.add("scheduler", () => scheduler.stop());
-  // Registered last so it stops first: it drives the Session compositions above.
-  disposables.add("managed_tool_worker", () => managedToolWorker.stop());
-  disposables.add("managed_session_execution_worker", () => managedSessionExecutionWorker.stop());
-  disposables.add("managed_environment_work_worker", () => managedEnvironmentWorkWorker.stop());
+  const role: NodeRole = config.role ?? "all";
+  const roleSupervisor = createNodeRoleSupervisor(role, {
+    tool: {
+      name: "managed_tool_worker",
+      start: () => managedToolWorker.start(),
+      stop: () => managedToolWorker.stop(),
+    },
+    brain: [
+      {
+        name: "managed_session_execution_worker",
+        start: () => managedSessionExecutionWorker.start(),
+        stop: () => managedSessionExecutionWorker.stop(),
+      },
+      {
+        name: "managed_environment_work_worker",
+        start: () => managedEnvironmentWorkWorker.start(),
+        stop: () => managedEnvironmentWorkWorker.stop(),
+      },
+    ],
+    scheduler: {
+      name: "scheduler",
+      start: () => scheduler.start(),
+      stop: () => scheduler.stop(),
+    },
+    onStopError: (name, err) => {
+      logger.warn({ err, op: `main-node.shutdown.${name}_stop_failed` }, `${name} stop failed`);
+    },
+  });
+  disposables.add("role_supervisor", () => roleSupervisor.stop());
 
   const shutdownNodeApp = async (signal = "dispose") => {
-    logger.info({ op: "main-node.shutdown", signal }, `received ${signal}, shutting down`);
+    logger.info({ op: "main-node.shutdown", signal, role }, `received ${signal}, shutting down`);
     await disposables.dispose();
   };
 
@@ -107,6 +134,8 @@ async function buildNodeControlPlane(
   return {
     app,
     processMode,
+    role: roleSupervisor.role,
+    capabilities: roleSupervisor.capabilities,
     backendDescription,
     logger,
     fetch: (request) => app.fetch(request),
@@ -118,13 +147,12 @@ async function buildNodeControlPlane(
       if (processMode === "standalone" && process.env.NODE_ENV !== "test") {
         removeRejectionNet = installDbUnhandledRejectionNet({ logger, metrics });
       }
-      // Start the execution poller only after every runtime dependency above
-      // (Managed Memory/Skill applications included) has initialized.
-      managedToolWorker.start();
-      managedSessionExecutionWorker.start();
-      await managedEnvironmentWorkWorker.start();
-      await scheduler.start();
-      logger.info({ op: "main-node.scheduler.started" }, "scheduler started");
+      // Start only the Effect Layers enabled for this OMA_ROLE (`all`, `control-plane`, `brain`, `tool`).
+      await roleSupervisor.start();
+      logger.info(
+        { op: "main-node.role.started", role: roleSupervisor.role, capabilities: roleSupervisor.capabilities },
+        `node role started (${roleSupervisor.role})`,
+      );
     },
     components,
     stop: async (signal) => {

@@ -19,8 +19,7 @@ import {
   decodeManagedStreamEvent,
   type ManagedStreamEvent,
 } from "@openma/common/protocol/managed";
-import { DEFAULT_API_BASE_URL, DEFAULT_BRIDGE_SERVER_URL } from "./bridge/lib/defaults.js";
-import { currentProfile } from "./bridge/lib/platform.js";
+import { DEFAULT_API_BASE_URL, currentProfile } from "./profile.js";
 import { withNetworkCause } from "./network-error.js";
 import { parseAgentWrite } from "./agent-write.js";
 import { EVALS_COMMANDS, runEvalsCommand } from "./evals.js";
@@ -2399,15 +2398,6 @@ function usage() {
     oma worker run --poll-url <url> --complete-url <url> [--once] [--cwd .]
                                                  Zero-BoxLite pull tool worker in local cwd
 
-  Bridge (local runtime):
-    oma bridge setup [--force] [--no-service]    Pair this machine with OMA + start daemon
-    oma bridge setup --token <omrp_…>            Headless pairing (token from \`oma runtime pair\`)
-    oma bridge status                            Show creds + probe server reachability
-    oma bridge refresh                           Reconcile authorized tenants + reload daemon
-    oma bridge agents refresh                    Re-detect agents + offer wrapper installs
-    oma bridge uninstall                         Stop service + remove creds
-    (oma bridge daemon                           Internal: launched by service mgr / debugging)
-
   API Reference:
     oma api                                    Show all HTTP endpoints
     oma api <resource>                         Show endpoints for a resource
@@ -2478,87 +2468,12 @@ async function main() {
     return;
   }
 
-  // Bridge subcommands (oma bridge {setup,daemon,status,uninstall}) are
-  // self-contained — they don't need the api-key config and have their own
-  // argv parsing. Dispatch early to keep the main commands array unaware.
   if (args[0] === "bridge") {
-    const sub = args[1] ?? "";
-    process.argv.splice(2, 2); // strip "bridge" + subname so commands' parseArgs sees flags only
-    switch (sub) {
-      case "setup": {
-        // Default browser-origin to wherever serverUrl points so a single
-        // --server-url flips both the API endpoint AND the OAuth redirect.
-        // Otherwise --server-url=https://app.staging.openma.dev would open
-        // the OAuth dance against prod app.openma.ai and the resulting code
-        // would fail at exchange ("invalid code"). Two separate flags are
-        // still useful for split dev setups (web on one host, api on
-        // another) — keep --browser-origin as an explicit override.
-        const serverUrl = flag(args, "--server-url") ?? DEFAULT_BRIDGE_SERVER_URL;
-        const { runSetup } = await import("./bridge/commands/setup.js");
-        const { pairingTokenFrom } = await import("./bridge/lib/pairing.js");
-        await runSetup({
-          serverUrl,
-          browserOrigin: flag(args, "--browser-origin") ?? serverUrl,
-          noService: args.includes("--no-service"),
-          force: args.includes("--force"),
-          yes: args.includes("--yes") || args.includes("-y"),
-          pairingToken: pairingTokenFrom(flag(args, "--token")),
-        });
-        return;
-      }
-      case "daemon": {
-        const { runDaemon } = await import("./bridge/commands/daemon.js");
-        await runDaemon();
-        return;
-      }
-      case "status": {
-        const { runStatus } = await import("./bridge/commands/status.js");
-        await runStatus();
-        return;
-      }
-      case "uninstall": {
-        const { runUninstall } = await import("./bridge/commands/uninstall.js");
-        await runUninstall();
-        return;
-      }
-      case "agents": {
-        const { runAgents } = await import("./bridge/commands/agents.js");
-        await runAgents(args.slice(2));
-        return;
-      }
-      case "refresh": {
-        const { runRefresh } = await import("./bridge/commands/refresh.js");
-        await runRefresh();
-        return;
-      }
-      case "profiles": {
-        const sub2 = args[2] ?? "list";
-        if (sub2 !== "list" && sub2 !== "ls") {
-          console.error(`Unknown subcommand: oma bridge profiles ${sub2}\n  Try: oma bridge profiles list`);
-          process.exit(1);
-        }
-        const { runProfilesList } = await import("./bridge/commands/profiles.js");
-        await runProfilesList();
-        return;
-      }
-      default:
-        console.error(
-          "oma bridge — pair a local ACP agent with OMA\n\n" +
-          "  oma bridge setup [--server-url=…] [--no-service] [--force] [--yes] [--token=omrp_…]\n" +
-          "                                       Pair + install service + start daemon\n" +
-          "                                       (--token / OMA_PAIRING_TOKEN: headless, no browser)\n" +
-          "  oma bridge status                    Creds + service kind + probe server\n" +
-          "  oma bridge refresh                   Reconcile authorized tenants + reload daemon\n" +
-          "  oma bridge profiles list             List all installed daemon profiles on this machine\n" +
-          "  oma bridge agents refresh [--yes]    Re-scan + offer-install wrappers + reload\n" +
-          "  oma bridge uninstall                 Stop service + remove creds\n" +
-          "  oma bridge daemon                    (internal — launched by service mgr / for debug)\n" +
-          "\n" +
-          "  Use --profile <name> (or OMA_PROFILE=<name>) to run multiple\n" +
-          "  daemons side-by-side (e.g. prod in launchd + staging foreground).\n",
-        );
-        process.exit(sub ? 1 : 0);
-    }
+    console.error(
+      "Error: `oma bridge` and the legacy RuntimeRoom relay were retired in ADR 0019.\n" +
+      "Use `oma worker run` (CMA Environment Work) or `oma local` instead.",
+    );
+    process.exit(1);
   }
 
   // Strip --json from args so subcommand matchers don't see it.
