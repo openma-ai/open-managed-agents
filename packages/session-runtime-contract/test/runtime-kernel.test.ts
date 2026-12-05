@@ -366,4 +366,122 @@ describe("runtime-kernel (ADR 0019)", () => {
     });
     await expect(runKernelEffect(Effect.fail(leaseErr))).rejects.toBe(leaseErr);
   });
+
+  it("supports adaptive thinking vs message flush windows and silent intervals", async () => {
+    const batches: TransientDeltaFrame[][] = [];
+    let fakeNow = 1_000;
+    const fanoutLayer = Layer.succeed(EphemeralFanoutPort, {
+      publishBatch: ({ frames }) =>
+        Effect.sync(() => {
+          batches.push([...frames]);
+        }),
+    });
+
+    await runKernelEffect(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const handle = yield* makeCoalescingFanoutHandle({
+            workspaceId: "ws_1",
+            sessionId: "sess_adaptive",
+            messageFlushIntervalMs: 40,
+            thinkingFlushIntervalMs: 140,
+            nowMs: () => fakeNow,
+          });
+
+          // Silent start: 50ms passes with empty buffer -> 0 RPCs.
+          yield* Effect.sleep("50 millis");
+          expect(batches).toHaveLength(0);
+
+          // Thinking chunks wait for thinkingFlushIntervalMs (140ms).
+          yield* handle.emit({ type: "thinking_start", thinkingId: "th_1", threadId: "t1" });
+          yield* handle.emit({ type: "thinking_delta", thinkingId: "th_1", threadId: "t1", delta: "step 1 " });
+          fakeNow += 60;
+          yield* Effect.sleep("50 millis");
+          expect(batches).toHaveLength(0);
+
+          fakeNow += 90; // 150ms elapsed >= 140ms
+          yield* handle.emit({ type: "thinking_delta", thinkingId: "th_1", threadId: "t1", delta: "step 2" });
+          yield* Effect.sleep("40 millis");
+          expect(batches).toHaveLength(1);
+          expect(batches[0]).toEqual([
+            { type: "thinking_start", thinkingId: "th_1", threadId: "t1" },
+            { type: "thinking_delta", thinkingId: "th_1", threadId: "t1", delta: "step 1 step 2" },
+          ]);
+
+          // Output message deltas flush on faster messageFlushIntervalMs (40ms).
+          yield* handle.emit({ type: "message_start", messageId: "m_1", threadId: "t1" });
+          yield* handle.emit({ type: "message_delta", messageId: "m_1", threadId: "t1", delta: "hi" });
+          fakeNow += 45;
+          yield* Effect.sleep("40 millis");
+          expect(batches).toHaveLength(2);
+          expect(batches[1]).toEqual([
+            { type: "message_start", messageId: "m_1", threadId: "t1" },
+            { type: "message_delta", messageId: "m_1", threadId: "t1", delta: "hi" },
+          ]);
+        }),
+      ).pipe(Effect.provide(fanoutLayer)),
+    );
+  });
+
+  it("skips deltas when unsubscribed, resumes via probe when subscribed, and fires onFenceLost", async () => {
+    const batches: TransientDeltaFrame[][] = [];
+    let fakeNow = 10_000;
+    let nextResponse: { hasSubscribers?: boolean; fenceLost?: boolean } = { hasSubscribers: true };
+    let fenceLostCalls = 0;
+
+    const fanoutLayer = Layer.succeed(EphemeralFanoutPort, {
+      publishBatch: ({ frames }) =>
+        Effect.sync(() => {
+          batches.push([...frames]);
+          return nextResponse;
+        }),
+    });
+
+    await runKernelEffect(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const handle = yield* makeCoalescingFanoutHandle({
+            workspaceId: "ws_1",
+            sessionId: "sess_skip",
+            flushIntervalMs: 5_000,
+            initialHasSubscribers: false,
+            skipDeltasWhenNoSubscribers: true,
+            noSubscribersProbeIntervalMs: 1_000,
+            nowMs: () => fakeNow,
+            onFenceLost: () => {
+              fenceLostCalls += 1;
+            },
+          });
+
+          // Before probe interval (1_000ms), all transient deltas are skipped with 0 RPCs.
+          yield* handle.emit({ type: "message_start", messageId: "m1", threadId: "t1" });
+          yield* handle.emit({ type: "message_delta", messageId: "m1", threadId: "t1", delta: "skip-1" });
+          fakeNow += 500;
+          yield* handle.emit({ type: "message_delta", messageId: "m1", threadId: "t1", delta: "skip-2" });
+          expect(batches).toHaveLength(0);
+          expect(yield* handle.hasSubscribers).toBe(false);
+
+          // At t = 11_000ms (1_000ms elapsed), one probe fires and discovers subscriber joined.
+          fakeNow += 500;
+          nextResponse = { hasSubscribers: true };
+          yield* handle.emit({ type: "message_delta", messageId: "m1", threadId: "t1", delta: "probe-hit" });
+          expect(batches).toHaveLength(1);
+          expect(yield* handle.hasSubscribers).toBe(true);
+
+          // Next boundary flushes normally and learns subscriber left again.
+          nextResponse = { hasSubscribers: false };
+          yield* handle.emit({ type: "message_delta", messageId: "m1", threadId: "t1", delta: "live" });
+          yield* handle.emit({ type: "message_end", messageId: "m1", threadId: "t1", status: "completed" });
+          expect(batches).toHaveLength(2);
+          expect(yield* handle.hasSubscribers).toBe(false);
+
+          // Explicit setHasSubscribers(true) re-enables immediately, and fenceLost triggers callback.
+          yield* handle.setHasSubscribers(true);
+          nextResponse = { hasSubscribers: false, fenceLost: true };
+          yield* handle.emit({ type: "message_end", messageId: "m2", threadId: "t1", status: "aborted" });
+          expect(fenceLostCalls).toBe(1);
+        }),
+      ).pipe(Effect.provide(fanoutLayer)),
+    );
+  });
 });
