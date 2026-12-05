@@ -67,8 +67,7 @@ export function withToolFailureBoundary<T>(
       return result;
     } catch (err) {
       if (
-        toolOpts?.abortSignal?.aborted
-        || err instanceof ToolFailureError
+        err instanceof ToolFailureError
         || (err !== null && typeof err === "object" && "outcome" in err && err.outcome === "dispatched_unknown")
       ) {
         throw err;
