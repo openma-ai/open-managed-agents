@@ -2964,9 +2964,11 @@ export class SessionDO extends DurableObject<Env> {
           },
           lastStatus: () => this.laneLastStatus(history, targetThread),
           requestDurableInterrupt: async () => {
-            this._executionFences.delete(targetThread);
-            if (this._state?.remote_brain_leases?.[targetThread]) {
-              const nextLeases = { ...this._state.remote_brain_leases };
+            const remoteLease = this._state?.remote_brain_leases?.[targetThread];
+            if (remoteLease) {
+              this._executionFences.delete(targetThread);
+              this._activeTurnIds.delete(remoteLease.turnId);
+              const nextLeases = { ...this._state!.remote_brain_leases };
               delete nextLeases[targetThread];
               this.setState({
                 ...this.state,
