@@ -4,12 +4,14 @@ import type { SqlClient } from "@open-managed-agents/sql-client";
 import type {
   ClaimAvailableEnvironmentWork,
   ClaimAvailableEnvironmentWorkResult,
+  ClaimableEnvironmentWorkWakeup,
   EnvironmentWorkLocation,
   EnvironmentWorkStore,
   EnvironmentWorkQueueStats,
   GetEnvironmentWorkQueueStatsRecord,
   FindActiveEnvironmentSessionWork,
   InsertEnvironmentWorkRecord,
+  ListClaimableEnvironmentWorkWakeups,
   ListEnvironmentWorkRecords,
   ReplaceEnvironmentWorkRecord,
   ReplaceEnvironmentWorkRecordResult,
@@ -455,6 +457,51 @@ export class SqlEnvironmentWorkStore
     const record = await this.toStored(row);
     log({ ...context, op: record.claim!.generation > 1 ? "work.claim.reclaimed" : "work.claim.acquired", work_id: record.work.id, session_id: record.work.data.type === "session" ? record.work.data.id : undefined, claim_generation: record.claim!.generation, enqueued_at: record.work.createdAt }, "Work reservation acquired; ACK still required");
     return { type: "claimed", record };
+  }
+
+  async listClaimableWakeups(
+    input: ListClaimableEnvironmentWorkWakeups,
+  ): Promise<ClaimableEnvironmentWorkWakeup[]> {
+    if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 100) {
+      throw new Error("Claimable work wakeup limit must be 1..100");
+    }
+    const rows = await this.client
+      .prepare(
+        `SELECT w.workspace_id, w.environment_id, w.session_id, w.id, w.state, w.created_at
+           FROM managed_environment_work w
+           JOIN managed_sessions s
+             ON s.workspace_id = w.workspace_id
+            AND s.id = w.session_id
+          WHERE s.archived_at IS NULL
+            AND w.session_id IS NOT NULL
+            AND (
+              (w.state = 'queued' AND (w.claim_at IS NULL OR w.claim_at <= ?))
+              OR (
+                w.state IN ('starting', 'active')
+                AND w.claim_at IS NOT NULL
+                AND w.claim_at + w.heartbeat_ttl_seconds * 1000 <= ?
+              )
+            )
+          ORDER BY COALESCE(w.claim_at, w.created_at) ASC, w.created_at ASC, w.id ASC
+          LIMIT ?`,
+      )
+      .bind(timestamp(input.reclaimBefore), timestamp(input.now), input.limit)
+      .all<{
+        workspace_id: string;
+        environment_id: string;
+        session_id: string;
+        id: string;
+        state: "queued" | "starting" | "active";
+        created_at: number | string;
+      }>();
+    return (rows.results ?? []).map((row) => ({
+      workspaceId: row.workspace_id,
+      environmentId: row.environment_id,
+      sessionId: row.session_id,
+      workId: row.id,
+      state: row.state,
+      createdAt: new Date(Number(row.created_at)).toISOString(),
+    }));
   }
 
   async queueStats(

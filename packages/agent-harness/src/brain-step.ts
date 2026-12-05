@@ -232,6 +232,11 @@ export function runStatelessBrainStep(input: {
   readonly claim: ClaimedSessionThread;
   readonly leaseTtlMs?: number;
   readonly fanoutFlushIntervalMs?: number;
+  readonly fanoutMessageFlushIntervalMs?: number;
+  readonly fanoutThinkingFlushIntervalMs?: number;
+  readonly fanoutInitialHasSubscribers?: boolean;
+  readonly fanoutSkipDeltasWhenNoSubscribers?: boolean;
+  readonly fanoutNoSubscribersProbeIntervalMs?: number;
   readonly fanoutMaxBufferedFrames?: number;
   readonly nowMs?: () => number;
   readonly signal?: AbortSignal;
@@ -250,6 +255,11 @@ export function runStatelessBrainStep(input: {
       maxSlots: 1,
       leaseTtlMs: input.leaseTtlMs,
       fanoutFlushIntervalMs: input.fanoutFlushIntervalMs,
+      fanoutMessageFlushIntervalMs: input.fanoutMessageFlushIntervalMs,
+      fanoutThinkingFlushIntervalMs: input.fanoutThinkingFlushIntervalMs,
+      fanoutInitialHasSubscribers: input.fanoutInitialHasSubscribers,
+      fanoutSkipDeltasWhenNoSubscribers: input.fanoutSkipDeltasWhenNoSubscribers,
+      fanoutNoSubscribersProbeIntervalMs: input.fanoutNoSubscribersProbeIntervalMs,
       fanoutMaxBufferedFrames: input.fanoutMaxBufferedFrames,
       nowMs: input.nowMs,
       onError: input.onError,

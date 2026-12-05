@@ -367,6 +367,37 @@ describe("launcher guards", () => {
     await expect(run).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("HOME") });
     await expect(readFile(host.log, "utf8")).rejects.toThrow();
   });
+
+  it("falls back to install home npm cache and nvm Node when HOME is overridden", async () => {
+    const host = await fakeHost();
+    const ephemeralHome = join(host.home, "..", "ephemeral-home");
+    const installNpm = join(host.home, ".npm");
+    const installNvmBin = join(host.home, ".nvm/versions/node/v22.14.0/bin");
+    await mkdir(ephemeralHome, { recursive: true });
+    await mkdir(installNpm, { recursive: true });
+    await mkdir(installNvmBin, { recursive: true });
+    await tool(host.bin, "node", "echo v22.11.0");
+    await tool(host.bin, "npm", "true");
+    await tool(host.bin, "npx", "echo \"path-npx cache=${npm_config_cache:-unset}\" >> " + JSON.stringify(host.log));
+    await tool(installNvmBin, "npx", "echo \"nvm-npx cache=${npm_config_cache:-unset} args=$*\" >> " + JSON.stringify(host.log));
+    const installed = await installAcpSandboxAgent(
+      shellSandbox({ HOME: host.home, PATH: host.path }),
+      registryPreparation(),
+    );
+
+    await execFileAsync("/bin/dash", [installed.launch.command, "--stdio"], {
+      env: { HOME: ephemeralHome, PATH: host.path },
+    });
+    await execFileAsync("/bin/dash", [installed.launch.command], {
+      env: { HOME: ephemeralHome, PATH: host.path, npm_config_cache: "/custom/npm-cache" },
+    });
+
+    const lines = (await readFile(host.log, "utf8")).trim().split("\n");
+    expect(lines).toEqual([
+      `nvm-npx cache=${installNpm} args=-y @agentclientprotocol/claude-agent-acp@0.94.0 --stdio`,
+      `nvm-npx cache=/custom/npm-cache args=-y @agentclientprotocol/claude-agent-acp@0.94.0`,
+    ]);
+  });
 });
 
 describe("install result parsing", () => {

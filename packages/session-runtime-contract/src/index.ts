@@ -140,6 +140,7 @@ export type {
   BrainStepOutcome,
   CoalescingFanoutHandle,
   CoalescingFanoutOptions,
+  EphemeralFanoutPublishResult,
   EphemeralFanoutService,
   RuntimeSlotRunner,
   RuntimeSlotRunnerConfig,

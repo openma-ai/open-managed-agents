@@ -14,6 +14,7 @@ import type { SessionEvent } from "@open-managed-agents/shared";
 import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
 import type { SessionProjectionState } from "@open-managed-agents/session-runtime-contract/projection";
 import { PRIMARY_SESSION_THREAD_ID } from "@open-managed-agents/session-runtime-contract/projection";
+import type { TransientDeltaFrame } from "@open-managed-agents/session-runtime-contract/runtime-kernel";
 import { sqlClientFromDurableObjectStorage } from "@open-managed-agents/sql-client/adapters/cf-do";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type { SessionProjectionDoIndex } from "./session-projection-do";
@@ -128,6 +129,47 @@ export function createSessionDoStreamMethods(
       fire(tag({ type: "agent.tool_use_input_stream_end", tool_use_id: toolUseId, status } as SessionEvent));
     },
   };
+}
+
+/**
+ * Replay coalesced transient delta frames from an offloaded Brain Worker through
+ * a `TransientDeltaStreamSink` in strict FIFO order.
+ */
+export async function replayTransientDeltaFrames(
+  sink: TransientDeltaStreamSink,
+  frames: readonly TransientDeltaFrame[],
+): Promise<void> {
+  for (const frame of frames) {
+    switch (frame.type) {
+      case "message_start":
+        await sink.broadcastStreamStart(frame.messageId);
+        break;
+      case "message_delta":
+        await sink.broadcastChunk(frame.messageId, frame.delta);
+        break;
+      case "message_end":
+        await sink.broadcastStreamEnd(frame.messageId, frame.status, frame.errorText);
+        break;
+      case "thinking_start":
+        await sink.broadcastThinkingStart(frame.thinkingId);
+        break;
+      case "thinking_delta":
+        await sink.broadcastThinkingChunk(frame.thinkingId, frame.delta);
+        break;
+      case "thinking_end":
+        await sink.broadcastThinkingEnd(frame.thinkingId, frame.status);
+        break;
+      case "tool_input_start":
+        await sink.broadcastToolInputStart(frame.toolUseId, frame.toolName);
+        break;
+      case "tool_input_delta":
+        await sink.broadcastToolInputChunk(frame.toolUseId, frame.delta);
+        break;
+      case "tool_input_end":
+        await sink.broadcastToolInputEnd(frame.toolUseId, frame.status);
+        break;
+    }
+  }
 }
 
 /**

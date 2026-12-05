@@ -1,6 +1,6 @@
-# Cloudflare 上构建 AI Agent 平台的真实成本账单与克制架构：为什么「1 DO = 1 Session + 工具异步 Hold」才是正解
+# Cloudflare 上构建 AI Agent 平台的真实成本账单与架构演进：「1 DO = 1 Session + 三平面工具异步 Hold + 自适应合并 `HOST_BRAIN_QUEUE`」
 
-> 本文基于 **Open Managed Agents（OMA）** 从 [ADR 0018](./adr/0018-event-sourced-harness-projection-and-slot-runners.md) 到 [ADR 0019](./adr/0019-control-plane-and-stateless-brain-decoupling.md) 的真实重构与推演写就。我们在精算完 Cloudflare Durable Objects / Workers / Queues / D1 的每一项真实单价、并实际推演过「Queue Worker 拆流」与「自研多 Session 分片 DO」之后，得出了一个反浮躁、极其务实的工程结论：**不要在 DO 上玩奇技淫巧；保持「1 DO = 1 Session」边界，用 Durable Tool Request（模型轮次异步 Park，并在稳态把 Cloudflare 工具 drain 移出 `SessionDO.ctx.waitUntil()`）拿走长等待账单，同时把精力投入到 Event Log 真相源、统一 `SqlClient` 与无竞态运行时内核上，才是 80/20 最优解。**
+> 本文基于 **Open Managed Agents（OMA）** 从 [ADR 0018](./adr/0018-event-sourced-harness-projection-and-slot-runners.md) 到 [ADR 0019](./adr/0019-control-plane-and-stateless-brain-decoupling.md) 的真实重构与演进写就。最初我们对比了「朴素 150ms Queue 拆流」与「1 DO + 工具异步 Hold」；随着超长思考（60s–300s 推理）成为绝对主流场景，我们在保留 **1 DO = 1 Session（拒绝手搓多 Session 分片 DO）** 与 **三平面工具 Hold** 的基础上，进一步实现了基于 **自适应合并 + 无订阅跳过** 的可选无状态 LLM Brain Worker（`HOST_BRAIN_QUEUE`）——最终在 **交互式短对话（省 ~57%–64%）** 和 **超长思考（省 85%–98%）** 两条曲线上全面优于把 LLM 留在 DO 内。
 
 ---
 
@@ -27,26 +27,26 @@
 | **500 万 Turns / 月** | `$349.4` | **`$115.8`** | `$90.9` | `$30.1` |
 | **1,000 万 Turns / 月** | `$704.0` | **`$236.7`** | `$182.9`（其中 **DO Req `$156`** + Queue `$24`） | `$34.7` |
 
-### 1.2 为什么我们果断放弃了方案 3 和方案 4？
+### 1.2 从「朴素 150ms Queue」到「自适应合并 `HOST_BRAIN_QUEUE`」（交互式 vs 超长思考）
 
-把账单放在真实业务视角下看，结论瞬间无比清晰：
+早期放弃「150ms 固定高频推流 Queue」的核心原因在于：15s 交互式对话按 150ms 推回 DO 会触发 ~100 次 RPC（1,000 万 turns 光 DO Request 就要 `$156/月`），相对于留在 DO 内的 `$236.7/月` 并不算大胜。但在真实 Agent 工作负载中，**大部分请求都是 60s–300s 的超长思考**；只要把 `CoalescingFanoutBuffer` 升级为 **按帧类型自适应窗口 + 无订阅跳过**：
 
-1. **方案 3（1-DO + Queue Worker 150ms 推流）是伪优化**：
-   - 在 100 万 Turns/月下只比方案 2 省了 **`$1.5/月`**（`$17.5` vs `$19.0`）；在 1,000 万 Turns/月下虽然 DO Duration 降为 `$0`，但每 150ms 敲一次 DO 产生了 **10.4 亿次 DO Request（`$156/月`）+ Queue 费（`$24/月`）**；
-   - 同时带来严重的 **上下文 I/O 放大**（每轮短工具循环都要跨进程全量重拉并序列化 200 KB–2 MB 对话历史，再把每个流式 chunk 二次转发回 DO）以及 Queue 整批 15 分钟超时重投复杂度。
-2. **方案 4（手搓多 Session 分片 DO）是过度设计的奇技淫巧**：
-   - 在 1,000 万 Turns/月这种体量下，光上游 LLM Token 成本就高达 **$10 万–$50 万/月**，方案 2 的 `$237/月` 连总账单的 **0.05%** 都不到；
-   - 为了省几十到两百美元，自己去维护分片目录、6 维负载汇报、跨片扇出查询、冷热数据淘汰回 R2、128 MB 共享内存 OOM 爆炸半径、单 DO 10 GB SQLite 上限与单调用 6 并发出站连接争抢，完全得不偿失。
-> **三平面执行与实现现状说明**：Cloudflare 与 Node 现已完整落地 `managed_tool_requests` 持久化、模型轮次 Park（`parkAfterEnqueue: true`）、同轮工具并发、崩溃恢复以及 **0 DO 挂起墙钟的三平面拆分**：
-> 1. **`sandbox_local`**（仅 `bash`/`read`/`write`/`edit`/`glob`/`grep`）：直接在沙箱容器内通过现有 ACP work 二进制（`OPENMA_WORK_MODE=tool-worker`）拉取 `/v1/oma/sessions/:sessionId/tool-requests/{claim,heartbeat,complete}` 执行，使用受 `oma-sandbox` 严格 6 段路径放行约束的加密短令牌 `oma_tw_v1.`，Vault 凭证永不进沙箱。
-> 2. **`host_io`**（`web_search`/`web_fetch`/`codemode`/`mcp_invoke`/`mcp__*`）：**绝对不进沙箱容器**，由无状态 Cloudflare Worker Queue（`HOST_TOOL_QUEUE`，只计 CPU、15 分钟墙钟上限）在主控/边缘无状态执行并把 `user.tool_result` 推回 `SessionDO`；若未配置 `HOST_TOOL_QUEUE` 绑定则安全回退本地 drain。
-> 3. **`session_local`**（`schedule*`/`browser_*`/`call_agent_*`/`general_subagent`/`acp_install`/未知工具）：保留在 `SessionDO` 本地。
-> Node 侧同步支持通过 `OMA_ROLE=tool` 独立进程或沙箱 Pull 路由协同执行（统一适配 D1/SQLite/PostgreSQL/MySQL），使 `SessionDO` 真正进入下表**方案 2** 稳态。
+- **Thinking 帧（`thinking_start` / `thinking_delta`）按 1000ms 聚合**；**正文输出（`message_*` / `tool_input_*`）按 250ms 聚合**；
+- **静默期（TTFT 或无 chunk 间隙）0 次 DO RPC**；
+- **无在线 WS/hook 订阅者时直接跳过中间 delta 推送**（仅每 5s 探测一次是否有新客户端连接，结束时一次性 `/__internal/brain/commit`）；
+- `HOST_BRAIN_QUEUE` 强制使用 **`max_batch_size: 1`**（单批 15 分钟墙钟独立归单个超长思考 Turn 所有，避免连带阻塞或重试其他 Session）。
 
-3. **方案 2（1 DO = 1 Session + 工具异步 Hold 目标稳态）赢在克制**：
-   - **当 Cloudflare 工具 drain 移出 `SessionDO` 后，即可砍掉约 67% DO 时长**（10 万 turns `$0`，100 万 turns `$19/月`，1,000 万 turns `$236.7/月` vs 方案 1 `$704.0/月`），因为静默等 30–600 秒的沙箱命令不再占住 DO；
-   - **零分片代码、零迁移心智**：Cloudflare 原生替你无限水平扩展，每个会话独享 128 MB 内存、10 GB SQLite、6 条出站连接和零跨网延迟热缓存，单会话故障零连坐；
-   - **零上下文 I/O 放大、0ms 流式延迟**：短流式 LLM 输出留在 `SessionDO` 本地就地跑，直接 `$0` 推给 Hibernatable WebSocket，租户级列表/统计留在统一主库（D1 / PG / MySQL），各司其职。
+单次 LLM 调用账单对比（按每 100 万次 LLM 调用计）：
+
+| 场景 | 留在 `SessionDO` | 外置 `HOST_BRAIN_QUEUE`（自适应聚合） | 成本变化 |
+|---|---:|---:|---|
+| **15s 交互式对话**（2s TTFT + 13s 输出） | `$23.44` | **~$8.5–$10.1**（~45–54 次 RPC） | **便宜 ~57%–64%** |
+| **120s 超长思考**（105s 思考 + 15s 输出） | `$187.50` | **~$15–$27**（思考 1s 聚合 + 输出 250ms 聚合） | **便宜 85%–92%** |
+| **300s 深度思考**（无前端在线观看） | `$468.75` | **~$2.5–$4**（跳过 delta，仅 prepare + commit） | **便宜 ~99%** |
+
+同时我们依然坚决拒绝 **方案 4（手搓多 Session 分片 DO）**：
+- 为了极其微小的 DO 费用去维护分片目录、6 维负载汇报、冷热数据淘汰、128 MB 共享内存 OOM 爆炸半径、单 DO 10 GB SQLite 上限与 6 并发出站连接争抢，完全得不偿失；保留 1-DO-per-session 控制面（未绑定 `HOST_BRAIN_QUEUE` 或非 Pi harness 时零配置回退本地执行）是最稳健的工程边界。
+> **实现现状说明**：Cloudflare 与 Node 现已完整落地 `managed_tool_requests` 三平面工具拆分（`sandbox_local` 容器 pull worker、`host_io` 无状态 `HOST_TOOL_QUEUE`、`session_local` 留 DO）以及可选的 **LLM Brain 无状态外置通道 `HOST_BRAIN_QUEUE`**（`apps/agent/src/runtime/cf-host-brain-queue.ts` + `session-do-brain-bridge.ts`）：开启后，长工具等待与 60s–300s 超长思考全部在 DO 之外执行，`SessionDO` 只作为轻量控制面与实时 WS 扇出节点（未配置 Queue 时零配置回退 DO 本地执行）。
 
 ---
 
@@ -104,6 +104,6 @@ ToolRequestDispatcher ──► 写入 managed_tool_requests ──► 模型 Tu
 ## 三、四条克制的工程结论
 
 1. **先算宏观比例，再谈极致省钱**：当某项基础设施只占总业务成本不到 0.1%（例如 100 万 Turns `$19/月`），任何需要自研分布式分片/迁移机制的优化都是负收益。
-2. **把长等待拆异步（80/20），让短流式就地跑**：通过 `managed_tool_requests` 模型 Turn Park 与三平面异步执行拆分（Node 支持 `OMA_ROLE=tool` 与 Pull Worker；Cloudflare 上 `sandbox_local` 由容器内 pull worker 执行、`host_io` 走无状态 `HOST_TOOL_QUEUE` 不进沙箱、`session_local` 留 DO），彻底拿走约 67% 的 DO 时长账单。同时让短流式留在 `SessionDO` 本地直推 Hibernatable WS，避免 DO Request 费和上下文 I/O 放大。
+2. **把长等待拆异步，连思考流一起自适应外置**：通过 `managed_tool_requests` 三平面工具拆分 + 可选 `HOST_BRAIN_QUEUE`（`max_batch_size: 1`、思考 1000ms / 输出 250ms 自适应合并、静默期 0 RPC、无订阅者跳过 delta），既彻底清零工具等待与 60s–300s 超长思考的 DO 时长，又让交互式短对话同样便宜 ~57%–64%，同时保留无 Queue 绑定时的零配置本地回退。
 3. **用不可变事件日志和统一 `SqlClient` 换长期演进自由**：核心领域不绑死 D1 或某家云厂商，PostgreSQL / MySQL / D1 / DO SQLite 跑同一套归约与调度内核。
 4. **删代码比加代码更值钱**：清掉 10,700 行不再需要的 `RuntimeRoom` / `oma bridge` 中继栈，比新造任何酷炫抽象都更能提升系统可靠性。

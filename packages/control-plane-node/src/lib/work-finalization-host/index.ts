@@ -36,6 +36,50 @@ export async function createNodeWorkFinalizationHost(deps: NodeWorkFinalizationH
     scope.claim.workId, scope.claim.generation, scope.claim.holder, scope.turnId,
   ]);
   const preparedTtlMs = 10 * 60 * 1000;
+  interface PreparedRecord {
+    environmentId: string;
+    workId: string;
+    generation: number;
+    holder: string;
+    turnId: string;
+    holderDocument: string;
+    provider: string;
+    runtimeId: string;
+    expiresAt: number;
+  }
+  const preparedKvKey = (sessionId: string) => `work_finalization_prepared:${sessionId}`;
+  async function loadPrepared(scope: WorkFinalizationScope): Promise<PreparedRecord | null> {
+    const row = await deps.sql.prepare('SELECT value FROM kv_entries WHERE tenant_id=? AND "key"=?')
+      .bind(scope.claim.workspaceId, preparedKvKey(scope.claim.sessionId)).first<{ value: string }>();
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value) as Partial<PreparedRecord>;
+      if (
+        parsed.environmentId !== scope.claim.environmentId
+        || parsed.workId !== scope.claim.workId
+        || parsed.generation !== scope.claim.generation
+        || parsed.holder !== scope.claim.holder
+        || parsed.turnId !== scope.turnId
+        || typeof parsed.holderDocument !== "string"
+        || typeof parsed.provider !== "string"
+        || typeof parsed.runtimeId !== "string"
+        || typeof parsed.expiresAt !== "number"
+        || parsed.expiresAt <= Date.now()
+      ) return null;
+      return parsed as PreparedRecord;
+    } catch {
+      return null;
+    }
+  }
+  async function savePrepared(scope: WorkFinalizationScope, record: PreparedRecord): Promise<void> {
+    await deps.sql.prepare(
+      'INSERT INTO kv_entries (tenant_id, "key", value, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, "key") DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at',
+    ).bind(scope.claim.workspaceId, preparedKvKey(scope.claim.sessionId), JSON.stringify(record), record.expiresAt).run();
+  }
+  async function deletePrepared(scope: WorkFinalizationScope): Promise<void> {
+    await deps.sql.prepare('DELETE FROM kv_entries WHERE tenant_id=? AND "key"=?')
+      .bind(scope.claim.workspaceId, preparedKvKey(scope.claim.sessionId)).run();
+  }
   function serial<T>(scope: WorkFinalizationScope, action: () => Promise<T>): Promise<T> {
     const key = JSON.stringify([scope.claim.workspaceId, scope.claim.sessionId]);
     const next = (pending.get(key) ?? Promise.resolve()).catch(() => {}).then(action);
@@ -108,12 +152,11 @@ export async function createNodeWorkFinalizationHost(deps: NodeWorkFinalizationH
         physical_provider:physical.handle.provider,physical_runtime_id:physical.handle.runtimeId});
       return current;
     };
-    const current = async () => {
+    const sqlAndScopeCurrent = async () => {
       const scopeCurrent = await scope.isCurrent();
-      const workCurrent = await physical.workAuthority.isCurrent();
       const runtimeCurrent = await physicalCurrent();
-      if (!scopeCurrent || !workCurrent || !runtimeCurrent) {
-        diagnostic("current-fence", {scope_current:scopeCurrent,work_current:workCurrent,runtime_current:runtimeCurrent});
+      if (!scopeCurrent || !runtimeCurrent) {
+        diagnostic("current-fence", {scope_current:scopeCurrent,runtime_current:runtimeCurrent});
         return false;
       }
       if (facade && deps.sandboxes.get({workspaceId:c.workspaceId,session:{id:c.sessionId}}) !== facade) {
@@ -126,9 +169,18 @@ export async function createNodeWorkFinalizationHost(deps: NodeWorkFinalizationH
         .bind(c.workspaceId,c.environmentId,c.sessionId,c.workId,c.generation,c.holder).first<{sandbox_token_hashes:string|null}>();
       return row?.sandbox_token_hashes === holderDocument;
     };
+    const current = async () => {
+      if (!await sqlAndScopeCurrent()) return false;
+      const workCurrent = await physical.workAuthority.isCurrent();
+      if (!workCurrent) {
+        diagnostic("current-fence", {scope_current:true,work_current:false,runtime_current:true});
+        return false;
+      }
+      return true;
+    };
     const assertCurrent = async () => { if (!await current()) throw new Error("Work finalization authority lost"); };
-    await assertCurrent();
-    return { facade, physical, holderDocument, expiresAt: new Date(Number(row.claim_at) + Number(row.heartbeat_ttl_seconds) * 1000).toISOString(), current, assertCurrent };
+    if (!await sqlAndScopeCurrent()) throw new Error("Work finalization authority lost");
+    return { facade, physical, holderDocument, expiresAt: new Date(Number(row.claim_at) + Number(row.heartbeat_ttl_seconds) * 1000).toISOString(), current, assertCurrent, sqlAndScopeCurrent };
   }
   const stage = <T>(scope: WorkFinalizationScope, operation: string, run: () => Promise<T>) => {
     const c = scope.claim;
@@ -142,9 +194,25 @@ export async function createNodeWorkFinalizationHost(deps: NodeWorkFinalizationH
         if (cached.expiresAt > Date.now() && await scope.isCurrent() && await cached.current()) return {type:"prepared"};
         prepared.delete(key);
       }
+      const stored = await loadPrepared(scope);
+      if (stored !== null) {
+        if (!await scope.isCurrent()) throw new Error("Work finalization authority lost");
+        const reused = await stage(scope, "finalize-capture-reuse", () => capture(scope));
+        if (reused === "unavailable") {
+          await deletePrepared(scope);
+          return {type:"unavailable"};
+        }
+        if (reused.holderDocument === stored.holderDocument
+          && reused.physical.handle.provider === stored.provider
+          && reused.physical.handle.runtimeId === stored.runtimeId) {
+          prepared.set(key, {expiresAt: stored.expiresAt, current: async () => await reused.current() && await scope.isCurrent()});
+          return {type:"prepared"};
+        }
+        await deletePrepared(scope);
+      }
       const captured = await stage(scope, "finalize-capture", () => capture(scope));
       if (captured === "unavailable") return {type:"unavailable"};
-      const {facade, physical, assertCurrent} = captured;
+      const {physical, holderDocument, assertCurrent, sqlAndScopeCurrent} = captured;
       const c = scope.claim;
       // Capture the actual persisted handle, not an arbitrary caller runtime ID.
       const record = await deps.sql.prepare('SELECT value FROM kv_entries WHERE tenant_id=? AND "key"=?')
@@ -154,10 +222,21 @@ export async function createNodeWorkFinalizationHost(deps: NodeWorkFinalizationH
       if (state.phase !== "running" || state.handle.provider !== physical.handle.provider || state.handle.runtimeId !== physical.handle.runtimeId) throw new Error("Physical Work runtime is not running");
       // Preserve the captured process fence through every canonical storage write.
       await stage(scope, "finalize-synchronize", () => deps.sandboxes.synchronizeReconnectedWork(physical));
-      await assertCurrent();
+      if (!await sqlAndScopeCurrent()) throw new Error("Work finalization authority lost");
       await stage(scope, "finalize-native-snapshot", () => deps.sandboxes.checkpointNativeWork(physical, assertCurrent));
-      await assertCurrent();
-      prepared.set(key, {expiresAt: Date.now() + preparedTtlMs, current: async () => await captured.current() && await scope.isCurrent()});
+      const expiresAt = Date.now() + preparedTtlMs;
+      prepared.set(key, {expiresAt, current: async () => await captured.current() && await scope.isCurrent()});
+      await savePrepared(scope, {
+        environmentId: c.environmentId,
+        workId: c.workId,
+        generation: c.generation,
+        holder: c.holder,
+        turnId: scope.turnId,
+        holderDocument,
+        provider: physical.handle.provider,
+        runtimeId: physical.handle.runtimeId,
+        expiresAt,
+      });
       return {type:"prepared"};
     }),
     publish: scope => serial(scope, async () => {
@@ -167,6 +246,7 @@ export async function createNodeWorkFinalizationHost(deps: NodeWorkFinalizationH
       await stage(scope, "publish-artifacts", () => deps.afterExecution({...physical, terminal:scope.terminal, isCurrent:current}));
       await assertCurrent();
       prepared.delete(preparedKey(scope));
+      await deletePrepared(scope);
       return {type:"published"};
     }),
   };
