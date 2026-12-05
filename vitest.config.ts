@@ -60,6 +60,19 @@ function stripUnpublishedDependencySourcemaps(): Plugin {
   };
 }
 
+const WORKERD_CONSOLE_LOG_TEARDOWN_MESSAGE =
+  '[vitest-worker]: Closing rpc while "onUserConsoleLog" was pending';
+
+function isWorkerdConsoleLogTeardownError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const candidate = error as { name?: unknown; message?: unknown; type?: unknown };
+  return (
+    candidate.name === "EnvironmentTeardownError" &&
+    candidate.message === WORKERD_CONSOLE_LOG_TEARDOWN_MESSAGE &&
+    (candidate.type === undefined || candidate.type === "Unhandled Rejection")
+  );
+}
+
 const cfWorkerOptions = {
   wrangler: { configPath: "./wrangler.test.jsonc" },
   miniflare: {
@@ -488,6 +501,22 @@ export default defineConfig({
     // isolate:false here — reused module graphs bleed vi.mock / D1 setup
     // across files in this suite.
     fsModuleCache: false,
+    // Vitest 5 calls `state().rpc.onUserConsoleLog(...)` in a microtask
+    // without catching rejections (`console.js`), while
+    // `@cloudflare/vitest-plugin` buffers cross-I/O-context Worker/DO
+    // console logs on a 50ms flush interval (`pendingConsoleLogs`). When a
+    // test file finishes while a buffered log is still pending, `rpcDone()`
+    // snapshots pending promises once and `rpc.$rejectPendingCalls` rejects
+    // the late `onUserConsoleLog` call as an unhandled
+    // `EnvironmentTeardownError`, failing otherwise-green shards. Ignore
+    // only that exact teardown error; keep every other
+    // `EnvironmentTeardownError` (e.g. pending `resolve` / `fetch`) and all
+    // real unhandled errors fatal.
+    onUnhandledError(error) {
+      if (isWorkerdConsoleLogTeardownError(error)) {
+        return false;
+      }
+    },
     exclude: [
       // Historical source snapshots and independent probes run explicitly.
       "**/.validation/**",

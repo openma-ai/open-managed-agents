@@ -119,3 +119,60 @@ test("root Cloudflare test discovery excludes generated and Node-only trees", ()
     rmSync(buildDir, { recursive: true, force: true });
   }
 });
+
+test("root Cloudflare config ignores only the workerd onUserConsoleLog RPC teardown error", async () => {
+  const { default: config } = await import(join(repoRoot, "vitest.config.ts"));
+  const onUnhandledError = config.test?.onUnhandledError;
+  assert.equal(typeof onUnhandledError, "function");
+
+  const consoleTeardownMessage =
+    '[vitest-worker]: Closing rpc while "onUserConsoleLog" was pending';
+
+  // Vitest serializes worker rejections across MessagePort via serializeValue(),
+  // producing a null-prototype object rather than an Error instance.
+  const serializedRejection = Object.assign(Object.create(null), {
+    name: "EnvironmentTeardownError",
+    message: consoleTeardownMessage,
+    type: "Unhandled Rejection",
+  });
+  assert.equal(onUnhandledError(serializedRejection), false);
+
+  const errorInstance = new Error(consoleTeardownMessage);
+  errorInstance.name = "EnvironmentTeardownError";
+  assert.equal(onUnhandledError(errorInstance), false);
+  assert.equal(
+    onUnhandledError(Object.assign(new Error(consoleTeardownMessage), {
+      name: "EnvironmentTeardownError",
+      type: "Unhandled Rejection",
+    })),
+    false,
+  );
+
+  // Other EnvironmentTeardownError cases and real failures must remain fatal.
+  for (const error of [
+    Object.assign(Object.create(null), {
+      name: "EnvironmentTeardownError",
+      message: '[vitest-worker]: Closing rpc while "resolve" was pending',
+      type: "Unhandled Rejection",
+    }),
+    Object.assign(Object.create(null), {
+      name: "EnvironmentTeardownError",
+      message: '[vitest-worker]: Closing rpc while "fetch" was pending',
+      type: "Unhandled Rejection",
+    }),
+    Object.assign(Object.create(null), {
+      name: "EnvironmentTeardownError",
+      message: "Cannot load 'foo' after the environment was torn down.",
+      type: "Unhandled Rejection",
+    }),
+    Object.assign(Object.create(null), {
+      name: "EnvironmentTeardownError",
+      message: consoleTeardownMessage,
+      type: "Uncaught Exception",
+    }),
+    Object.assign(new Error(consoleTeardownMessage), { type: "Unhandled Rejection" }),
+    Object.assign(new TypeError(consoleTeardownMessage), { type: "Unhandled Rejection" }),
+  ]) {
+    assert.notEqual(onUnhandledError(error), false);
+  }
+});
