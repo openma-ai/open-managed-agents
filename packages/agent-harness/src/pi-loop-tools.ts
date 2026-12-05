@@ -183,8 +183,8 @@ export function toolsToPi(ctx: HarnessContext, options?: ToolsToPiOptions): Agen
                 };
               }
             }
-            // Every non-MCP executable tool MUST route through the durable
-            // ToolDispatcherPort — never fall back to synchronous in-loop execution.
+            // Every non-host-orchestration executable tool MUST route through the
+            // durable ToolDispatcherPort — never fall back to synchronous in-loop execution.
             const dispatcher = ctx.runtime.toolDispatcher;
             if (!dispatcher) {
               throw new Error(

@@ -92,9 +92,13 @@ describe("Pi tool dispatcher boundary", () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it("keeps MCP calls on the live client session and defaults undeclared MCP tools to sequential", async () => {
-    const execute = vi.fn(async () => ({ content: [{ type: "text", text: "mcp-result" }] }));
-    const dispatch = vi.fn();
+  it("routes MCP calls through toolDispatcher and defaults undeclared MCP tools to sequential", async () => {
+    const execute = vi.fn(async () => ({ content: [{ type: "text", text: "direct-mcp-should-not-run" }] }));
+    const dispatch = vi.fn(async () => ({
+      status: "succeeded" as const,
+      content: { content: [{ type: "text", text: "mcp-result" }] },
+      isError: false,
+    }));
     const tools = toolsToPi({
       tools: {
         "mcp__fake__echo": { description: "echo", inputSchema: { type: "object" }, execute },
@@ -108,12 +112,14 @@ describe("Pi tool dispatcher boundary", () => {
 
     expect(tools[0]!.executionMode).toBe("sequential");
     const result = await tools[0]!.execute("mcp-call-1", { value: "managed" }, new AbortController().signal);
-    expect(dispatch).not.toHaveBeenCalled();
-    expect(execute).toHaveBeenCalledWith(
-      { value: "managed" },
-      expect.objectContaining({ toolCallId: "mcp-call-1" }),
-    );
-    expect(result.content).toEqual([{ type: "text", text: JSON.stringify({ content: [{ type: "text", text: "mcp-result" }] }) }]);
+    expect(dispatch).toHaveBeenCalledWith({
+      toolCallId: "mcp-call-1",
+      toolName: "mcp__fake__echo",
+      args: { value: "managed" },
+      concurrency: "exclusive",
+    }, expect.any(AbortSignal));
+    expect(execute).not.toHaveBeenCalled();
+    expect(result.content).toEqual([{ type: "text", text: "mcp-result" }]);
   });
 
   it("attaches explicit capabilities across buildTools and forbids direct SandboxPort use in dispatcher", async () => {
@@ -407,6 +413,7 @@ describe("Pi tool dispatcher boundary", () => {
       mcp__gh__get_issue: readMcp,
       mcp__gh__create_comment: writeMcp,
     };
+    runtime.toolDispatcher = createInMemoryToolDispatcher(() => tools, { pollLimit: 4, maxSessionConcurrency: 4 }).dispatcher;
 
     await new PiHarness().run({
       agent: { id: "agent-mcp-partition", model: faux.getModel().id },
