@@ -1,3 +1,5 @@
+import type { Session } from "@open-managed-agents/managed-agents-application";
+
 export const TOOL_WORKER_TOKEN_PREFIX = "oma_tw_v1.";
 export const TOOL_WORKER_TOKEN_PURPOSE = "managed.tool-worker.session-token";
 const DEFAULT_TOOL_WORKER_TOKEN_TTL_MS = 30 * 60 * 1000;
@@ -11,7 +13,7 @@ export interface ToolWorkerSessionTokenCrypto {
 export interface ToolWorkerSessionTokenClaims {
   v: 1;
   workspaceId: string;
-  sessionId: string;
+  sessionId: Session["id"];
   workerId: string;
   doNameKind: "scoped" | "legacy";
   issuedAt: string;
@@ -34,7 +36,7 @@ function isNonEmptyString(value: unknown): value is string {
 export async function issueToolWorkerSessionToken(input: {
   crypto: ToolWorkerSessionTokenCrypto;
   workspaceId: string;
-  sessionId: string;
+  sessionId: Session["id"];
   workerId: string;
   doNameKind: "scoped" | "legacy";
   now?: () => Date;
@@ -64,7 +66,7 @@ export async function issueToolWorkerSessionToken(input: {
 /** Authenticate an `oma_tw_v1.` bearer and enforce exact session binding and expiry. */
 export async function authenticateToolWorkerSessionBearer(input: {
   token: string;
-  sessionId: string;
+  sessionId: Session["id"];
   crypto: ToolWorkerSessionTokenCrypto;
   now?: () => Date;
 }): Promise<AuthenticateToolWorkerSessionResult> {

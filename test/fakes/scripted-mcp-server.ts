@@ -94,6 +94,11 @@ export function createScriptedMcpServer(options: ScriptedMcpServerOptions = {}) 
     state.counts[method] = (state.counts[method] ?? 0) + 1;
   }
 
+  function closedResponse() {
+    state.closedRequestCount += 1;
+    return new Response("MCP session is closed", { status: 404 });
+  }
+
   async function plannedResponse(
     method: string,
     message?: JsonRpcMessage,
@@ -117,10 +122,7 @@ export function createScriptedMcpServer(options: ScriptedMcpServerOptions = {}) 
     state.requests.push(request.clone());
 
     if (request.method === "DELETE") {
-      if (state.closed) {
-        state.closedRequestCount += 1;
-        return new Response("MCP session is closed", { status: 404 });
-      }
+      if (state.closed) return closedResponse();
       count("DELETE");
       if (requireSession && request.headers.get("mcp-session-id") !== sessionId) {
         state.invalidSessionCount += 1;
@@ -134,10 +136,7 @@ export function createScriptedMcpServer(options: ScriptedMcpServerOptions = {}) 
     }
 
     if (request.method === "GET") {
-      if (state.closed) {
-        state.closedRequestCount += 1;
-        return new Response("MCP session is closed", { status: 404 });
-      }
+      if (state.closed) return closedResponse();
       count("GET");
       if (requireSession && request.headers.get("mcp-session-id") !== sessionId) {
         state.invalidSessionCount += 1;
@@ -151,10 +150,7 @@ export function createScriptedMcpServer(options: ScriptedMcpServerOptions = {}) 
     try {
       message = await request.json() as JsonRpcMessage;
     } catch {
-      if (state.closed) {
-        state.closedRequestCount += 1;
-        return new Response("MCP session is closed", { status: 404 });
-      }
+      if (state.closed) return closedResponse();
       return jsonRpcError(undefined, -32700, "Parse error");
     }
     const method = message.method ?? "<missing>";
@@ -164,8 +160,7 @@ export function createScriptedMcpServer(options: ScriptedMcpServerOptions = {}) 
     // performing pre-session discovery/initialize without an mcp-session-id starts
     // a new session cleanly, while calls against the terminated session fail 404.
     if (state.closed && !(isPreSession && !incomingSessionId)) {
-      state.closedRequestCount += 1;
-      return new Response("MCP session is closed", { status: 404 });
+      return closedResponse();
     }
     state.messages.push(message);
     count(method);
