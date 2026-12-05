@@ -463,9 +463,13 @@ function buildAcpSandboxLauncherScript(install: PinnedAcpRegistryAgent): string 
     // dash does not abort on `set -u` inside $(...); check HOME explicitly so a
     // missing HOME never silently falls through to whatever npx is on PATH.
     + 'if [ -z "${HOME:-}" ]; then echo "acp-launch.sh: HOME is not set" >&2; exit 1; fi\n'
+    + 'oma_install_home=""\n'
+    + 'case "$0" in */.oma/installed-agent/*/*/acp-launch.sh) oma_install_home="${0%/.oma/installed-agent/*/*/acp-launch.sh}" ;; esac\n'
     // Prefer an nvm-installed Node (present only when the image Node was unsuitable).
     + 'nvm_node_bin="$(ls -d "${NVM_DIR:-$HOME/.nvm}"/versions/node/*/bin 2>/dev/null | sort -V | tail -n 1)"\n'
+    + 'if [ -z "$nvm_node_bin" ] && [ -n "$oma_install_home" ]; then nvm_node_bin="$(ls -d "$oma_install_home/.nvm"/versions/node/*/bin 2>/dev/null | sort -V | tail -n 1)"; fi\n'
     + 'if [ -n "$nvm_node_bin" ]; then PATH="$nvm_node_bin:$PATH"; export PATH; fi\n'
+    + 'if [ -z "${npm_config_cache:-}" ] && [ -n "$oma_install_home" ] && [ -d "$oma_install_home/.npm" ]; then npm_config_cache="$oma_install_home/.npm"; export npm_config_cache; fi\n'
     + exports
     + `exec ${exec}\n`;
 }

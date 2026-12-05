@@ -35,3 +35,73 @@ it("cold E2B finalization publishes a complete container snapshot and never writ
     await disposables.dispose();
   } finally { await provider.close(); }
 });
+
+it("reuses SQL-backed prepared finalization across replicas without re-snapshotting", async () => {
+  const f = await coldFixture();
+  const provider = await coldProvider(f);
+  const originalCheckpoint = provider.adapter.adapter.lifecycle.checkpoint.bind(provider.adapter.adapter.lifecycle);
+  let snapshotCount = 0;
+  provider.adapter.adapter.lifecycle.checkpoint = async (input) => {
+    snapshotCount += 1;
+    return originalCheckpoint(input);
+  };
+  const { nodeDefaults } = await import("../src/components.js");
+  const { createNodeRuntime } = await import("../../../packages/control-plane-node/src/modules/node-runtime.js");
+  const { Disposables } = await import("../../../packages/control-plane-node/src/lifecycle.js");
+  const disposablesA = new Disposables();
+  const disposablesB = new Disposables();
+  try {
+    const replicaA = await createNodeRuntime(
+      await nodeDefaults({ ...f.config, execution: { ...f.config.execution, ownerId: "cold-node-A" } }, { sessionSandboxAdapter: provider.adapter }),
+      disposablesA,
+      { current: null },
+    );
+    const replicaB = await createNodeRuntime(
+      await nodeDefaults({ ...f.config, execution: { ...f.config.execution, ownerId: "cold-node-B" } }, { sessionSandboxAdapter: provider.adapter }),
+      disposablesB,
+      { current: null },
+    );
+    const scope = { claim: f.claim, turnId: f.turnId, revision: f.revision, isCurrent: async () => true };
+
+    expect(await replicaA.workFinalizationHost.prepare(scope)).toEqual({ type: "prepared" });
+    expect(snapshotCount).toBe(1);
+
+    expect(await replicaB.workFinalizationHost.prepare(scope)).toEqual({ type: "prepared" });
+    expect(snapshotCount).toBe(1);
+  } finally {
+    await disposablesB.dispose();
+    await disposablesA.dispose();
+    await provider.close();
+  }
+});
+
+it("fails closed on cross-replica prepared reuse if the management process exits", async () => {
+  const f = await coldFixture();
+  const provider = await coldProvider(f);
+  const { nodeDefaults } = await import("../src/components.js");
+  const { createNodeRuntime } = await import("../../../packages/control-plane-node/src/modules/node-runtime.js");
+  const { Disposables } = await import("../../../packages/control-plane-node/src/lifecycle.js");
+  const disposablesA = new Disposables();
+  const disposablesB = new Disposables();
+  try {
+    const replicaA = await createNodeRuntime(
+      await nodeDefaults({ ...f.config, execution: { ...f.config.execution, ownerId: "cold-node-A" } }, { sessionSandboxAdapter: provider.adapter }),
+      disposablesA,
+      { current: null },
+    );
+    const replicaB = await createNodeRuntime(
+      await nodeDefaults({ ...f.config, execution: { ...f.config.execution, ownerId: "cold-node-B" } }, { sessionSandboxAdapter: provider.adapter }),
+      disposablesB,
+      { current: null },
+    );
+    const scope = { claim: f.claim, turnId: f.turnId, revision: f.revision, isCurrent: async () => true };
+
+    expect(await replicaA.workFinalizationHost.prepare(scope)).toEqual({ type: "prepared" });
+    provider.locator.status = "exited";
+    await expect(replicaB.workFinalizationHost.prepare(scope)).rejects.toThrow(/Work process locator|lost|exited/i);
+  } finally {
+    await disposablesB.dispose();
+    await disposablesA.dispose();
+    await provider.close();
+  }
+});

@@ -116,7 +116,7 @@ export class NodeManagedSessionOutputCollector {
       throw new Error("Work output claim lost or scope mismatch");
     }
     await this.collect({ workspaceId: input.workspaceId, sessionId: input.session.id,
-      sandbox: input.sandbox, runtimeGeneration: input.runtimeGeneration, workAuthority: input.workAuthority });
+      sandbox: input.sandbox, runtimeGeneration: input.runtimeGeneration, workAuthority: input.workAuthority, skipEntryAuthorityCheck: true });
   }
 
   async synchronize(input: SynchronizeNodeManagedSessionOutputs): Promise<void> {
@@ -125,7 +125,7 @@ export class NodeManagedSessionOutputCollector {
 
   private async collect(input: SynchronizeNodeManagedSessionOutputs | {
     workspaceId: string; sessionId: string; sandbox: SandboxExecutor; runtimeGeneration: string;
-    workAuthority: NodeWorkStorageInput["workAuthority"];
+    workAuthority: NodeWorkStorageInput["workAuthority"]; skipEntryAuthorityCheck?: boolean;
   }): Promise<void> {
     const outputMount = input.sandbox as SandboxExecutor &
       Partial<SandboxSessionOutputMountPort>;
@@ -140,7 +140,7 @@ export class NodeManagedSessionOutputCollector {
       throw new Error("Sandbox cannot read provider-local Session outputs");
     }
     if ("workAuthority" in input) {
-      if (!await input.workAuthority.isCurrent()) throw new Error("Work output claim lost");
+      if (!input.skipEntryAuthorityCheck && !await input.workAuthority.isCurrent()) throw new Error("Work output claim lost");
     } else await this.assertFence(input.executionFence);
 
     assertSafeId("workspace id", input.workspaceId);
