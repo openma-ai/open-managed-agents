@@ -10,8 +10,9 @@ import { handleWorkPhysicalObservation, WORK_PHYSICAL_OBSERVATION_ROUTE } from "
 import { Hono } from "hono";
 import { configuredCfEnvironmentWorker } from "./runtime/cf-environment-worker";
 import { CF_WORK_DISPATCH_PATH, dispatchCfWorkRunnerRequest } from "./runtime/cf-work-runner-entry";
-import type { Env, HostToolQueueMessage } from "@open-managed-agents/shared";
+import type { Env, HostBrainQueueMessage, HostToolQueueMessage } from "@open-managed-agents/shared";
 import { handleHostToolQueueBatch } from "./runtime/cf-host-tool-queue";
+import { handleHostBrainQueueBatch, isHostBrainQueueMessage } from "./runtime/cf-host-brain-queue";
 import { S3Gateway as CloudflareS3Gateway } from "@cloudflare/sandbox";
 import { missingS3fsFolderMarker } from "./runtime/s3-folder-marker-compat";
 
@@ -89,8 +90,13 @@ export default {
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(configuredCfEnvironmentWorker(env).drain());
   },
-  // Stateless host_io tool execution consumer (web_search, web_fetch, codemode, mcp_*).
-  async queue(batch: MessageBatch<HostToolQueueMessage>, env: Env, _ctx: ExecutionContext) {
-    await handleHostToolQueueBatch(batch, env);
+  // Stateless queue execution consumers: `HOST_BRAIN_QUEUE` (LLM Brain steps) and
+  // `HOST_TOOL_QUEUE` (`host_io` tools).
+  async queue(batch: MessageBatch<HostToolQueueMessage | HostBrainQueueMessage>, env: Env, _ctx: ExecutionContext) {
+    if (batch.queue.includes("brain") || isHostBrainQueueMessage(batch.messages[0]?.body)) {
+      await handleHostBrainQueueBatch(batch as MessageBatch<HostBrainQueueMessage>, env);
+      return;
+    }
+    await handleHostToolQueueBatch(batch as MessageBatch<HostToolQueueMessage>, env);
   },
 };

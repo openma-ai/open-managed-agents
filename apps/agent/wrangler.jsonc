@@ -250,11 +250,21 @@
       ]
     }
   }
-  // Optional Cloudflare Queue offload for stateless `host_io` tools (`web_search`, `web_fetch`,
-  // `codemode`, `mcp_*`). Provision the queue first with `wrangler queues create managed-agents-host-tools`,
-  // then uncomment the binding inside the target env block:
+  // Optional Cloudflare Queues offload:
+  // 1) `HOST_BRAIN_QUEUE`: stateless LLM Brain steps outside `SessionDO` (0 DO Duration during
+  //    TTFT/reasoning + adaptive coalesced deltas). Use `max_batch_size: 1` so long reasoning turns
+  //    never block other sessions. Provision: `wrangler queues create managed-agents-host-brain`
+  // 2) `HOST_TOOL_QUEUE`: stateless `host_io` tools (`web_search`, `web_fetch`, `codemode`, `mcp_*`).
+  //    Provision: `wrangler queues create managed-agents-host-tools`
+  // Then uncomment the queues block inside the target env block:
   // "queues": {
-  //   "producers": [{ "binding": "HOST_TOOL_QUEUE", "queue": "managed-agents-host-tools" }],
-  //   "consumers": [{ "queue": "managed-agents-host-tools", "max_batch_size": 10, "max_concurrency": 20 }]
+  //   "producers": [
+  //     { "binding": "HOST_BRAIN_QUEUE", "queue": "managed-agents-host-brain" },
+  //     { "binding": "HOST_TOOL_QUEUE", "queue": "managed-agents-host-tools" }
+  //   ],
+  //   "consumers": [
+  //     { "queue": "managed-agents-host-brain", "max_batch_size": 1, "max_concurrency": 50 },
+  //     { "queue": "managed-agents-host-tools", "max_batch_size": 10, "max_concurrency": 20 }
+  //   ]
   // }
 }

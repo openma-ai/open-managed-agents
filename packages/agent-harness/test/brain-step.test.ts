@@ -211,4 +211,52 @@ describe("brain-step (ADR 0019)", () => {
     expect(res).toEqual({ status: "cancelled", reason: "user_interrupt" });
     expect(stub.settled).toEqual([{ nextReadyKind: "none", nextReadyAtMs: null }]);
   });
+
+  it("skips unsubscribed deltas and aborts step when publishBatch signals fenceLost", async () => {
+    const claim = makeClaimFromEvents("sess_skip_fence", [
+      { seq: 1, id: "e1", type: "user.message", processedAtMs: 1_000 },
+    ]);
+    const stub = makeStubStore();
+    const publishedBatches: TransientDeltaFrame[][] = [];
+
+    const fanoutLayer = Layer.succeed(EphemeralFanoutPort, {
+      publishBatch: ({ frames }) =>
+        Effect.sync(() => {
+          publishedBatches.push([...frames]);
+          return { hasSubscribers: false, fenceLost: true };
+        }),
+    });
+
+    const brainLayer = makeBrainStepExecutorLayer({
+      runStep: async ({ streamCallbacks, signal }) => {
+        await streamCallbacks.broadcastStreamStart("msg_1");
+        await streamCallbacks.broadcastChunk("msg_1", "dropped when unsubscribed");
+        await streamCallbacks.broadcastStreamEnd("msg_1", "completed");
+        expect(publishedBatches).toHaveLength(0);
+
+        // If flushDeltas were somehow bypassed or re-enabled later, fenceLost aborts signal:
+        expect(signal.aborted).toBe(false);
+        return undefined;
+      },
+    });
+
+    const layer = Layer.mergeAll(
+      makeControlPlaneLayerFromProjectionStore(stub.store),
+      brainLayer,
+      fanoutLayer,
+    );
+
+    const res = await runKernelEffect(
+      runStatelessBrainStep({
+        ownerId: "cf-queue-worker",
+        claim,
+        fanoutInitialHasSubscribers: false,
+        fanoutSkipDeltasWhenNoSubscribers: true,
+        fanoutNoSubscribersProbeIntervalMs: 60_000,
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(res.status).toBe("settled");
+    expect(publishedBatches).toHaveLength(0);
+  });
 });

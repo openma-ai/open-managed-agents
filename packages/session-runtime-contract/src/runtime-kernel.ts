@@ -162,12 +162,17 @@ export function coalesceTransientFrames(
   return out;
 }
 
+export interface EphemeralFanoutPublishResult {
+  readonly hasSubscribers?: boolean;
+  readonly fenceLost?: boolean;
+}
+
 export interface EphemeralFanoutService {
   readonly publishBatch: (input: {
     readonly workspaceId: string;
     readonly sessionId: string;
     readonly frames: readonly TransientDeltaFrame[];
-  }) => Effect.Effect<void, FanoutError>;
+  }) => Effect.Effect<void | EphemeralFanoutPublishResult, FanoutError>;
 }
 
 export class EphemeralFanoutPort extends Context.Tag("@oma/EphemeralFanoutPort")<
@@ -185,8 +190,22 @@ export const NoopEphemeralFanoutLayer: Layer.Layer<EphemeralFanoutPort> = Layer.
 export interface CoalescingFanoutOptions {
   readonly workspaceId: string;
   readonly sessionId: string;
-  /** Periodic flush window for buffered delta frames (default: 150ms). */
+  /** Default periodic flush window for buffered delta frames (default: 150ms). */
   readonly flushIntervalMs?: number;
+  /** Adaptive flush window for text/tool-input output deltas (defaults to `flushIntervalMs ?? 150`). */
+  readonly messageFlushIntervalMs?: number;
+  /** Adaptive flush window when buffered frames only contain `thinking_start`/`thinking_delta` (defaults to `flushIntervalMs ?? 150`). */
+  readonly thinkingFlushIntervalMs?: number;
+  /** Whether live subscribers are present initially (default: true). */
+  readonly initialHasSubscribers?: boolean;
+  /** Skip transient RPC batches when no live subscribers exist (default: false). */
+  readonly skipDeltasWhenNoSubscribers?: boolean;
+  /** While unsubscribed and skipping deltas, send one probe batch after this interval if frames arrive (default: 0 = disabled). */
+  readonly noSubscribersProbeIntervalMs?: number;
+  /** Wall-clock override for deterministic timing tests. */
+  readonly nowMs?: () => number;
+  /** Invoked if the Control Plane reports `fenceLost: true` from `publishBatch`. */
+  readonly onFenceLost?: () => void;
   /** Maximum raw frames buffered before an eager flush (default: 64). */
   readonly maxBufferedFrames?: number;
   readonly onFanoutError?: (error: FanoutError) => void;
@@ -195,13 +214,22 @@ export interface CoalescingFanoutOptions {
 export interface CoalescingFanoutHandle {
   readonly emit: (frame: TransientDeltaFrame) => Effect.Effect<void>;
   readonly flush: Effect.Effect<void>;
+  readonly setHasSubscribers: (hasSubscribers: boolean) => Effect.Effect<void>;
+  readonly hasSubscribers: Effect.Effect<boolean>;
+}
+
+function isThinkingOnlyFrames(frames: readonly TransientDeltaFrame[]): boolean {
+  return frames.length > 0
+    && frames.every((frame) => frame.type === "thinking_start" || frame.type === "thinking_delta");
 }
 
 /**
  * Scoped coalescing delta publisher.
  *
- * - Consecutive token deltas are merged over `flushIntervalMs` into a single RPC batch.
- * - Boundary frames (`*_end`) flush immediately so clients see completion with zero extra lag.
+ * - Consecutive token deltas are merged over adaptive `messageFlushIntervalMs` /
+ *   `thinkingFlushIntervalMs` windows into a single RPC batch (0 RPCs when silent).
+ * - Optionally skips delta RPCs when no live subscribers exist (with bounded probe support).
+ * - Boundary frames (`*_end`) flush immediately when subscribed so clients see completion with zero extra lag.
  * - Serialized via a 1-permit `Semaphore` to guarantee strict FIFO frame order.
  * - Closing the owning `Scope` interrupts the periodic timer and drains all remaining frames.
  */
@@ -210,19 +238,30 @@ export function makeCoalescingFanoutHandle(
 ): Effect.Effect<CoalescingFanoutHandle, never, EphemeralFanoutPort | Scope.Scope> {
   return Effect.gen(function* () {
     const fanout = yield* EphemeralFanoutPort;
-    const flushIntervalMs = Math.max(10, options.flushIntervalMs ?? 150);
+    const defaultIntervalMs = Math.max(10, options.flushIntervalMs ?? 150);
+    const messageFlushIntervalMs = Math.max(10, options.messageFlushIntervalMs ?? defaultIntervalMs);
+    const thinkingFlushIntervalMs = Math.max(10, options.thinkingFlushIntervalMs ?? defaultIntervalMs);
     const maxBufferedFrames = Math.max(1, options.maxBufferedFrames ?? 64);
+    const skipDeltasWhenNoSubscribers = options.skipDeltasWhenNoSubscribers ?? false;
+    const noSubscribersProbeIntervalMs = Math.max(0, options.noSubscribersProbeIntervalMs ?? 0);
+    const nowMs = options.nowMs ?? (() => Date.now());
+    const initialSubscribed = options.initialHasSubscribers ?? true;
 
-    const bufferRef = yield* Ref.make<TransientDeltaFrame[]>([]);
+    const bufferRef = yield* Ref.make<{
+      readonly frames: TransientDeltaFrame[];
+      readonly firstAtMs: number | null;
+    }>({ frames: [], firstAtMs: null });
+    const hasSubscribersRef = yield* Ref.make<boolean>(initialSubscribed);
+    const lastProbeAtMsRef = yield* Ref.make<number>(initialSubscribed ? 0 : nowMs());
     const flushLock = yield* Effect.makeSemaphore(1);
 
     const flush = flushLock.withPermits(1)(
       Effect.gen(function* () {
-        const drained = yield* Ref.getAndSet(bufferRef, []);
-        if (drained.length === 0) return;
-        const coalesced = coalesceTransientFrames(drained);
+        const drained = yield* Ref.getAndSet(bufferRef, { frames: [], firstAtMs: null });
+        if (drained.frames.length === 0) return;
+        const coalesced = coalesceTransientFrames(drained.frames);
         if (coalesced.length === 0) return;
-        yield* fanout
+        const result = yield* fanout
           .publishBatch({
             workspaceId: options.workspaceId,
             sessionId: options.sessionId,
@@ -232,15 +271,41 @@ export function makeCoalescingFanoutHandle(
             Effect.catchAll((error) =>
               Effect.sync(() => {
                 options.onFanoutError?.(error);
+                return undefined;
               }),
             ),
           );
+        if (result && typeof result === "object") {
+          if (typeof result.hasSubscribers === "boolean") {
+            yield* Ref.set(hasSubscribersRef, result.hasSubscribers);
+            if (!result.hasSubscribers) {
+              yield* Ref.set(lastProbeAtMsRef, nowMs());
+            }
+          }
+          if (result.fenceLost === true) {
+            options.onFenceLost?.();
+          }
+        }
       }),
     );
 
+    const checkAndFlushTick = Effect.gen(function* () {
+      const current = yield* Ref.get(bufferRef);
+      if (current.frames.length === 0) return;
+      const targetWindowMs = isThinkingOnlyFrames(current.frames)
+        ? thinkingFlushIntervalMs
+        : messageFlushIntervalMs;
+      if (current.firstAtMs !== null && nowMs() - current.firstAtMs < targetWindowMs) {
+        return;
+      }
+      yield* flush;
+    });
+
+    const minWindowMs = Math.min(messageFlushIntervalMs, thinkingFlushIntervalMs);
+    const tickIntervalMs = Math.max(10, Math.min(100, Math.floor(minWindowMs / 2)));
     const ticker = yield* Effect.forkScoped(
       Effect.forever(
-        Effect.sleep(Duration.millis(flushIntervalMs)).pipe(Effect.andThen(flush)),
+        Effect.sleep(Duration.millis(tickIntervalMs)).pipe(Effect.andThen(checkAndFlushTick)),
       ),
     );
 
@@ -250,16 +315,54 @@ export function makeCoalescingFanoutHandle(
 
     const emit = (frame: TransientDeltaFrame): Effect.Effect<void> =>
       Effect.gen(function* () {
+        const subscribed = yield* Ref.get(hasSubscribersRef);
+        if (skipDeltasWhenNoSubscribers && !subscribed) {
+          if (noSubscribersProbeIntervalMs > 0) {
+            const now = nowMs();
+            const shouldProbe = yield* Ref.modify(lastProbeAtMsRef, (last) =>
+              now - last >= noSubscribersProbeIntervalMs
+                ? ([true, now] as const)
+                : ([false, last] as const),
+            );
+            if (shouldProbe) {
+              yield* Ref.update(bufferRef, (current) => ({
+                frames: [...current.frames, frame],
+                firstAtMs: current.firstAtMs ?? now,
+              }));
+              yield* flush;
+            }
+          }
+          return;
+        }
+
+        const now = nowMs();
         const nextLen = yield* Ref.modify(bufferRef, (current) => {
-          const next = [...current, frame];
-          return [next.length, next] as const;
+          const nextFrames = [...current.frames, frame];
+          return [
+            nextFrames.length,
+            {
+              frames: nextFrames,
+              firstAtMs: current.firstAtMs ?? now,
+            },
+          ] as const;
         });
         if (isTransientBoundaryFrame(frame) || nextLen >= maxBufferedFrames) {
           yield* flush;
         }
       });
 
-    return { emit, flush };
+    return {
+      emit,
+      flush,
+      setHasSubscribers: (hasSubscribers: boolean) =>
+        Effect.gen(function* () {
+          yield* Ref.set(hasSubscribersRef, hasSubscribers);
+          if (!hasSubscribers) {
+            yield* Ref.set(lastProbeAtMsRef, nowMs());
+          }
+        }),
+      hasSubscribers: Ref.get(hasSubscribersRef),
+    };
   });
 }
 
@@ -395,6 +498,11 @@ export interface RuntimeSlotRunnerConfig {
   readonly pollIntervalMs?: number;
   readonly maxPollIntervalMs?: number;
   readonly fanoutFlushIntervalMs?: number;
+  readonly fanoutMessageFlushIntervalMs?: number;
+  readonly fanoutThinkingFlushIntervalMs?: number;
+  readonly fanoutInitialHasSubscribers?: boolean;
+  readonly fanoutSkipDeltasWhenNoSubscribers?: boolean;
+  readonly fanoutNoSubscribersProbeIntervalMs?: number;
   readonly fanoutMaxBufferedFrames?: number;
   readonly nowMs?: () => number;
   readonly onError?: (error: unknown, claim?: ClaimedSessionThread) => void;
@@ -502,6 +610,15 @@ export function makeRuntimeSlotRunner(
               workspaceId: claim.fence.workspaceId,
               sessionId: claim.fence.sessionId,
               flushIntervalMs: config.fanoutFlushIntervalMs,
+              messageFlushIntervalMs: config.fanoutMessageFlushIntervalMs,
+              thinkingFlushIntervalMs: config.fanoutThinkingFlushIntervalMs,
+              initialHasSubscribers: config.fanoutInitialHasSubscribers,
+              skipDeltasWhenNoSubscribers: config.fanoutSkipDeltasWhenNoSubscribers,
+              noSubscribersProbeIntervalMs: config.fanoutNoSubscribersProbeIntervalMs,
+              nowMs,
+              onFenceLost: () => {
+                if (!slotAbort.signal.aborted) slotAbort.abort("lease_lost");
+              },
               maxBufferedFrames: config.fanoutMaxBufferedFrames,
               onFanoutError: (err) => config.onError?.(err, claim),
             }).pipe(Effect.provideService(EphemeralFanoutPort, fanout));

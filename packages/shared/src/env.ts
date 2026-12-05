@@ -46,6 +46,8 @@ export interface Env {
    *  if some code path needs to enqueue messages directly (none today). */
   MEMORY_QUEUE?: Queue<R2EventMessage>;
   HOST_TOOL_QUEUE?: Queue<HostToolQueueMessage>;
+  /** Optional Cloudflare Queue for stateless LLM Brain execution outside `SessionDO`. */
+  HOST_BRAIN_QUEUE?: Queue<HostBrainQueueMessage>;
   OPENMA_WORK_RUNNER_COMMAND?: string;
   // Cloudflare Browser Rendering — only bound on agent worker (sandbox-default)
   BROWSER?: Fetcher;
@@ -463,12 +465,23 @@ export interface Env {
  * exports an official type for this, switch to it.
  */
 export interface HostToolQueueMessage {
+  kind?: "host_tool";
   workspaceId: string;
   sessionId: string;
   doNameKind: "scoped" | "legacy";
   sandboxId?: string;
   requestId?: string;
   sessionThreadId?: string;
+}
+
+export interface HostBrainQueueMessage {
+  kind: "host_brain";
+  workspaceId: string;
+  sessionId: string;
+  threadId: string;
+  doNameKind: "scoped" | "legacy";
+  sandboxId?: string;
+  continuationsOnly?: boolean;
 }
 
 export interface R2EventMessage {
