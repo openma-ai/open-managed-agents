@@ -358,3 +358,58 @@ it("does not starve newer Work behind a repeatedly rejected reservation across 2
   expect(newer?.claim?.generation).toBeGreaterThan(0);
   expect(newer?.work.state).toBe("queued");
 });
+
+it("listClaimableWakeups selects unclaimed/reclaimable queued and lease-expired starting/active work only", async () => {
+  const sql = await createBetterSqlite3SqlClient(":memory:");
+  await sql.exec(
+    SCHEMA_SQL +
+    "CREATE TABLE managed_sessions (workspace_id text, id text, archived_at integer, PRIMARY KEY(workspace_id, id));",
+  );
+  const store = new SqlEnvironmentWorkStore(sql, cipher);
+  for (const sid of [
+    "s_queued_unclaimed",
+    "s_queued_expired",
+    "s_queued_fresh",
+    "s_active_expired",
+    "s_starting_expired",
+    "s_active_fresh",
+    "s_stopping_expired",
+    "s_stopped_expired",
+    "s_archived",
+  ]) {
+    await sql.prepare("INSERT INTO managed_sessions VALUES ('ws', ?, ?)").bind(sid, sid === "s_archived" ? 1 : null).run();
+  }
+  const nowMs = Date.parse("2026-08-26T10:00:00.000Z");
+  const expiredClaimAt = new Date(nowMs - 100_000).toISOString();
+  const freshClaimAt = new Date(nowMs - 10_000).toISOString();
+  const baseWork = (id: string, sid: string, state: StoredEnvironmentWork["work"]["state"], claimAt: string | null) => ({
+    workspaceId: "ws",
+    record: {
+      ...record,
+      work: { ...record.work, id, state, data: { type: "session" as const, id: sid }, createdAt: new Date(nowMs - 200_000).toISOString() },
+      claim: claimAt ? { claimedAt: claimAt, workerId: "w", generation: 1 } : null,
+      heartbeatTtlSeconds: 90,
+    },
+  });
+  await store.insert(baseWork("w_active_expired", "s_active_expired", "active", expiredClaimAt));
+  await store.insert(baseWork("w_starting_expired", "s_starting_expired", "starting", expiredClaimAt));
+  await store.insert(baseWork("w_queued_expired", "s_queued_expired", "queued", expiredClaimAt));
+  await store.insert(baseWork("w_queued_unclaimed", "s_queued_unclaimed", "queued", null));
+  await store.insert(baseWork("w_queued_fresh", "s_queued_fresh", "queued", freshClaimAt));
+  await store.insert(baseWork("w_active_fresh", "s_active_fresh", "active", freshClaimAt));
+  await store.insert(baseWork("w_stopping_expired", "s_stopping_expired", "stopping", expiredClaimAt));
+  await store.insert(baseWork("w_stopped_expired", "s_stopped_expired", "stopped", expiredClaimAt));
+  await store.insert(baseWork("w_archived", "s_archived", "active", expiredClaimAt));
+
+  const wakeups = await store.listClaimableWakeups({
+    now: new Date(nowMs).toISOString(),
+    reclaimBefore: new Date(nowMs - 60_000).toISOString(),
+    limit: 20,
+  });
+  expect(wakeups.map(w => [w.workId, w.state])).toEqual([
+    ["w_queued_unclaimed", "queued"],
+    ["w_active_expired", "active"],
+    ["w_queued_expired", "queued"],
+    ["w_starting_expired", "starting"],
+  ]);
+});

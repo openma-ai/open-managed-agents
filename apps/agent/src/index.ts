@@ -88,7 +88,9 @@ export default {
   fetch: app.fetch,
   // One bounded drain per platform tick; no custom heartbeat/timer lifecycle.
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(configuredCfEnvironmentWorker(env).drain());
+    const workEnv = env as Env & { OPENMA_WORK_ENVIRONMENT_ID?: string; OPENMA_WORK_WORKSPACE_ID?: string; OPENMA_WORK_ENVIRONMENT_KEY?: string };
+    if (!workEnv.OPENMA_WORK_ENVIRONMENT_ID || !workEnv.OPENMA_WORK_WORKSPACE_ID || !workEnv.OPENMA_WORK_ENVIRONMENT_KEY) return;
+    ctx.waitUntil(configuredCfEnvironmentWorker(workEnv).drain());
   },
   // Stateless queue execution consumers: `HOST_BRAIN_QUEUE` (LLM Brain steps) and
   // `HOST_TOOL_QUEUE` (`host_io` tools).

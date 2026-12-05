@@ -103,4 +103,65 @@ describe.each(["sqlite", "d1"])("production recovery composition on %s", backend
       await live.stopAll();
     } finally { await dispose(); }
   });
+
+  it("CF session-work-recovery cron wakes expired active Work with pending Turn 2 but ignores cleanly idle expired Work", async () => {
+    const require = createRequire(import.meta.url);
+    const { Miniflare, convertV4MiniflareOptions } = createRequire(require.resolve("wrangler/package.json"))("miniflare");
+    const mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script: "export default { fetch() { return new Response('test') } }", compatibilityDate: "2026-11-01", d1Databases: ["DB"] }));
+    const d1 = await mf.getD1Database("DB");
+    const sql = new CfD1SqlClient(d1);
+    const prevFetch = globalThis.fetch;
+    const webhooks: Array<{ url: string; sessionOrWork: string }> = [];
+    try {
+      await sql.exec(schema);
+      const envDoc1 = { id: "env_pending", archivedAt: null, config: { type: "cloud" }, createdAt: time, updatedAt: time };
+      const envDoc2 = { id: "env_idle", archivedAt: null, config: { type: "cloud" }, createdAt: time, updatedAt: time };
+      await sql.prepare("INSERT INTO managed_environments VALUES ('ws','env_pending',?,0,0,NULL)").bind(JSON.stringify(envDoc1)).run();
+      await sql.prepare("INSERT INTO managed_environments VALUES ('ws','env_idle',?,0,0,NULL)").bind(JSON.stringify(envDoc2)).run();
+      await sql.prepare("INSERT INTO managed_sessions VALUES ('ws','s_pending',?,3,'env_pending',0,0,NULL,'running')")
+        .bind(JSON.stringify({ id: "s_pending", environmentId: "env_pending", archivedAt: null, status: "running", updatedAt: time, outcomeEvaluations: [], resources: [], agent: { skills: [], openma: { harness: "acp-sandbox" } } })).run();
+      await sql.prepare("INSERT INTO managed_sessions VALUES ('ws','s_idle',?,3,'env_idle',0,0,NULL,'idle')")
+        .bind(JSON.stringify({ id: "s_idle", environmentId: "env_idle", archivedAt: null, status: "idle", updatedAt: time, outcomeEvaluations: [], resources: [], agent: { skills: [], openma: { harness: "acp-sandbox" } } })).run();
+      await sql.prepare("INSERT INTO managed_session_events VALUES ('ws','s_pending',NULL,'t1','user.message',?,1)")
+        .bind(JSON.stringify({ id: "t1", type: "user.message", content: [], processedAt: time, source_position: { revision: 1, index: 0, consumed_by_execution_id: "t1" } })).run();
+      await sql.prepare("INSERT INTO managed_session_events VALUES ('ws','s_pending',NULL,'idle1','session.status_idle',?,2)")
+        .bind(JSON.stringify({ id: "idle1", type: "session.status_idle", processedAt: time, stopReason: { type: "end_turn" }, source_position: { revision: 2, index: 0, execution_id: "t1" } })).run();
+      await sql.prepare("INSERT INTO managed_session_events VALUES ('ws','s_pending',NULL,'t2','user.message',?,null)")
+        .bind(JSON.stringify({ id: "t2", type: "user.message", content: [], processedAt: null, source_position: { revision: 3, index: 0 } })).run();
+      await sql.prepare("INSERT INTO managed_session_events VALUES ('ws','s_idle',NULL,'i1','user.message',?,1)")
+        .bind(JSON.stringify({ id: "i1", type: "user.message", content: [], processedAt: time, source_position: { revision: 1, index: 0, consumed_by_execution_id: "i1" } })).run();
+      await sql.prepare("INSERT INTO managed_session_events VALUES ('ws','s_idle',NULL,'i_idle','session.status_idle',?,2)")
+        .bind(JSON.stringify({ id: "i_idle", type: "session.status_idle", processedAt: time, stopReason: { type: "end_turn" }, source_position: { revision: 2, index: 0, execution_id: "i1" } })).run();
+
+      const expiredAt = Date.now() - 120_000;
+      await sql.prepare("INSERT INTO managed_environment_work VALUES ('ws','env_pending','work_pending','s_pending',?,?,?,'worker',1,90,1,'active',?)")
+        .bind(JSON.stringify({ id: "work_pending", environmentId: "env_pending", data: { type: "session", id: "s_pending" }, state: "active", createdAt: new Date(expiredAt).toISOString(), acknowledgedAt: time, startedAt: time, latestHeartbeatAt: time, stopRequestedAt: null, stoppedAt: null, metadata: {} }), "{}", expiredAt, expiredAt).run();
+      await sql.prepare("INSERT INTO managed_environment_work VALUES ('ws','env_idle','work_idle','s_idle',?,?,?,'worker',1,90,1,'active',?)")
+        .bind(JSON.stringify({ id: "work_idle", environmentId: "env_idle", data: { type: "session", id: "s_idle" }, state: "active", createdAt: new Date(expiredAt).toISOString(), acknowledgedAt: time, startedAt: time, latestHeartbeatAt: time, stopRequestedAt: null, stoppedAt: null, metadata: {} }), "{}", expiredAt, expiredAt).run();
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        const body = init?.body ? String(init.body) : "";
+        webhooks.push({ url, sessionOrWork: body });
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch;
+
+      const { buildCfScheduler } = await import("../../../apps/main/src/lib/cf-scheduler-jobs");
+      const scheduler = buildCfScheduler({
+        DB: d1,
+        PLATFORM_ROOT_SECRET: "test-root-secret-32-characters-long",
+        PUBLIC_BASE_URL: "https://example.test",
+        OMA_MANAGED_AGENTS_WEBHOOK_URL: "https://agent.test/__internal/work/webhook",
+        OMA_MANAGED_AGENTS_WEBHOOK_SIGNING_KEY: "whsec_dGVzdC10ZXN0LXRlc3QtdGVzdA==",
+      } as never);
+      await scheduler.list().find(job => job.name === "session-work-recovery")!.handler();
+      expect(webhooks).toHaveLength(1);
+      expect(webhooks[0]!.url).toBe("https://agent.test/__internal/work/webhook");
+      expect(webhooks[0]!.sessionOrWork).toContain("s_pending");
+      expect(webhooks[0]!.sessionOrWork).not.toContain("s_idle");
+    } finally {
+      globalThis.fetch = prevFetch;
+      await mf.dispose();
+    }
+  });
 });

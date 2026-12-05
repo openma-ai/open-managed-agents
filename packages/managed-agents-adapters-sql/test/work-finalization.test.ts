@@ -339,3 +339,80 @@ it("advances session_thread_projection to idle immediately on work-terminal comm
  const after = await projection.load({ workspaceId: "ws", sessionId: "s" });
  expect(after?.thread).toMatchObject({ appliedSeq: 2, phase: "idle", readyKind: "none" });
 });
+
+it.each(["after_events", "before_events"] as const)(
+ "retries torn snapshot reads (%s) cleanly when a queued Turn 2 bumps revision concurrently",
+ async timing => {
+  const f = await fixture();
+  const finalized = await f.app.finalize(request);
+  expect(finalized).toMatchObject({ type: "committed", revision: 4 });
+  let injected = false;
+  const bumpTurn2 = async () => {
+   if (injected) return;
+   injected = true;
+   await f.insert({ id: "turn2", type: "user.message", content: [], processedAt: null }, 5);
+   await f.sql.exec("UPDATE managed_sessions SET revision = 5");
+  };
+  const wrappedSql: SqlClient = {
+   prepare: query => {
+    const stmt = f.sql.prepare(query);
+    if (!query.includes("FROM managed_session_events WHERE")) return stmt;
+    return {
+     bind: (...args: unknown[]) => {
+      const bound = stmt.bind(...args);
+      return {
+       ...bound,
+       all: async <T>() => {
+        if (timing === "before_events") await bumpTurn2();
+        const res = await bound.all<T>();
+        if (timing === "after_events") await bumpTurn2();
+        return res;
+       },
+      };
+     },
+    } as unknown as SqlStatement;
+   },
+   exec: q => f.sql.exec(q),
+   batch: ss => f.sql.batch(ss),
+   ...(f.sql.batchChecked ? { batchChecked: (ss, v) => f.sql.batchChecked!(ss, v) } : {}),
+  };
+  const racingApp = new WorkFinalizationApplication({ persistence: new SqlWorkFinalization(wrappedSql), host: f.host });
+  expect(await racingApp.recover({ claim, turnId: "input" })).toMatchObject({
+   type: "committed",
+   revision: 5,
+   terminal: { turnId: "input", generation: 2 },
+  });
+  expect(injected).toBe(true);
+ },
+);
+
+it("does not retry when the Work claim is lost mid-inspect", async () => {
+ const f = await fixture();
+ let eventReads = 0;
+ const wrappedSql: SqlClient = {
+  prepare: query => {
+   const stmt = f.sql.prepare(query);
+   if (!query.includes("FROM managed_session_events WHERE")) return stmt;
+   return {
+    bind: (...args: unknown[]) => {
+     const bound = stmt.bind(...args);
+     return {
+      ...bound,
+      all: async <T>() => {
+       eventReads++;
+       const res = await bound.all<T>();
+       if (eventReads === 1) await f.sql.exec("UPDATE managed_environment_work SET claim_generation = 3");
+       return res;
+      },
+     };
+    },
+   } as unknown as SqlStatement;
+  },
+  exec: q => f.sql.exec(q),
+  batch: ss => f.sql.batch(ss),
+  ...(f.sql.batchChecked ? { batchChecked: (ss, v) => f.sql.batchChecked!(ss, v) } : {}),
+ };
+ const racingApp = new WorkFinalizationApplication({ persistence: new SqlWorkFinalization(wrappedSql), host: f.host });
+ expect(await racingApp.recover({ claim, turnId: "input" })).toEqual({ type: "rejected", reason: "authority_changed" });
+ expect(eventReads).toBe(1);
+});

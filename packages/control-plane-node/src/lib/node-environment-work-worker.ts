@@ -6,7 +6,7 @@ import { observeWorkOperation, type WorkOperationObservation } from "./work-oper
 import { createDispatchedManagedEnvironmentWorker, type ManagedEnvironmentWorker } from "@open-managed-agents/managed-runtime-host";
 import type { SandboxManagedProcessHandle } from "@open-managed-agents/sandbox";
 import { toPolledEnvironmentWorkResponse } from "@open-managed-agents/managed-agents-api";
-import type { EnvironmentWorkApplicationPort } from "@open-managed-agents/managed-agents-application";
+import { recoverClaimableWorkWakeups, type EnvironmentWorkApplicationPort, type EnvironmentWorkWakeupPort } from "@open-managed-agents/managed-agents-application";
 import { SqlSessionSource, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
 import { sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
 import { parseInstalledHarnesses } from "@open-managed-agents/acp-runtime/installed-harnesses";
@@ -41,7 +41,11 @@ export function createNodeEnvironmentWorkWorker(input: {
   config: NodeConfig;
   work: EnvironmentWorkStore;
   application(workspaceId: string): EnvironmentWorkApplicationPort;
-  recovery?: { recoverSchedulingPage(input: { limit: number; after?: { workspaceId: string; sessionId: string }; onError(error: unknown): void }): Promise<{ next: { workspaceId: string; sessionId: string } | null }> };
+  recovery?: {
+    recoverSchedulingPage(input: { limit: number; after?: { workspaceId: string; sessionId: string }; onError(error: unknown): void }): Promise<{ next: { workspaceId: string; sessionId: string } | null }>;
+    hasPendingWork?(input: { workspaceId: string; sessionId: string }): Promise<boolean>;
+  };
+  wakeup?: EnvironmentWorkWakeupPort | null;
   sandboxes: NodeSessionSandboxes;
   capabilities: ReturnType<typeof createNodeManagedAcpCapabilities>;
   onError(error: unknown): void;
@@ -152,6 +156,17 @@ export function createNodeEnvironmentWorkWorker(input: {
       recoverAfterMs = Date.now() + 30_000;
       const page = await input.recovery.recoverSchedulingPage({ limit: 20, after: recoveryAfter, onError: error => input.onError(error) });
       recoveryAfter = page.next ?? undefined;
+      if (input.wakeup && input.work.listClaimableWakeups && input.recovery.hasPendingWork) {
+        await recoverClaimableWorkWakeups({
+          store: input.work,
+          wakeup: input.wakeup,
+          clock: { now: () => new Date() },
+          reclaimOlderThanMs,
+          limit: 20,
+          sessionNeedsRecovery: scope => input.recovery!.hasPendingWork!(scope),
+          onError: error => input.onError(error),
+        });
+      }
     }
     if (command === undefined || origin === undefined) return;
     // The sweeper never holds a slot's handoff while it waits on kill/status

@@ -311,3 +311,44 @@ it("accepts monotonic revision advance from queued next-turn input during in-fli
   expect(refused.status).toBe(409);
  });
 });
+
+it("retries torn D1 snapshot reads during SessionDO work-publish when queued Turn 2 bumps revision concurrently",async()=>{
+ const f=await fixture();
+ const finalized=await f.send("work-finalize",{turnId:"input",revision:3,stopReason:{type:"end_turn"}});
+ expect(finalized.status,await finalized.clone().text()).toBe(200);
+ const receipt=await finalized.json() as {revision:number;terminal:{eventId:string}};
+ const now=new Date();
+ await runInDurableObject(f.stub,async(_instance,state)=>{
+  let bumped=false;
+  const origPrepare=env.MAIN_DB!.prepare.bind(env.MAIN_DB!);
+  const racingDb=Object.create(env.MAIN_DB!);
+  racingDb.prepare=(query:string)=>{
+   const stmt=origPrepare(query);
+   if(!query.includes("FROM managed_session_events WHERE")) return stmt;
+   const origBind=stmt.bind.bind(stmt);
+   return Object.assign(Object.create(stmt),{bind:(...args:unknown[])=>{
+    const bound=origBind(...args);
+    const origAll=bound.all.bind(bound);
+    return Object.assign(Object.create(bound),{all:async()=>{
+     const res=await origAll();
+     if(!bumped){
+      bumped=true;
+      await origPrepare("INSERT INTO managed_session_events(workspace_id,session_id,thread_id,id,type,document,processed_at) VALUES ('default',?,NULL,'input-queued','user.message',?,?)")
+       .bind(f.sessionId,JSON.stringify({id:"input-queued",type:"user.message",content:[],processedAt:now.toISOString(),source_position:{revision:receipt.revision+1,index:0}}),+now).run();
+      await origPrepare("UPDATE managed_sessions SET revision=? WHERE workspace_id='default' AND id=?").bind(receipt.revision+1,f.sessionId).run();
+     }
+     return res;
+    }});
+   }});
+  };
+  const owner=new SessionDO(state,{...f.configured,MAIN_DB:racingDb} as never);
+  const res=await owner.fetch(new Request("https://internal/__internal/work/finalization/publish",{
+   method:"POST",
+   headers:{"content-type":"application/json","x-oma-workspace-id":"default","x-oma-work-holder":"owner",authorization:`Bearer ${f.token}`},
+   body:JSON.stringify({turnId:"input",revision:receipt.revision,terminalEventId:receipt.terminal.eventId}),
+  }));
+  expect(res.status,await res.clone().text()).toBe(200);
+  expect(await res.json()).toEqual({type:"published"});
+  expect(bumped).toBe(true);
+ });
+});
