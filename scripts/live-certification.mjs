@@ -17,6 +17,11 @@ const PROVIDER_LANES = [
     command: ["pnpm", "--filter", "@open-managed-agents/managed-runtime-blaxel", "test:certification"],
   },
   {
+    provider: "boxd",
+    credentialRequirements: [{ anyOf: ["BOXD_API_KEY"] }],
+    command: ["pnpm", "--filter", "@open-managed-agents/sandbox-adapter-boxd", "test:certification"],
+  },
+  {
     provider: "boxlite",
     credentialRequirements: [],
     command: ["pnpm", "--filter", "@open-managed-agents/managed-runtime-boxlite", "test:certification"],

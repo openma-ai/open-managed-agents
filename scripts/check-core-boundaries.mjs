@@ -73,6 +73,7 @@ const PROVIDER_DEPENDENCY_PREFIXES = [
   "@daytona/",
   "@daytonaio/",
   "@boxlite-ai/",
+  "@boxd-sh/",
   "@cloudflare/sandbox",
   "@open-managed-agents/sandbox-adapter-",
   "@open-managed-agents/managed-runtime-",

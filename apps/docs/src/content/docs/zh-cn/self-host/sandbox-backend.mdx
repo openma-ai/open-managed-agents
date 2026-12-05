@@ -53,6 +53,7 @@ export type SandboxFactory = (
 | `daytona` | `@open-managed-agents/sandbox-adapter-daytona` |
 | `opensandbox` | `@open-managed-agents/sandbox-adapter-opensandbox` |
 | `e2b` | `@open-managed-agents/sandbox-adapter-e2b` |
+| `boxd` | `@open-managed-agents/sandbox-adapter-boxd` |
 
 空值、未知值或 `subprocess` 会抛错。仅当 `NODE_ENV=test` 时，`OPENMA_TEST_SANDBOX_PROVIDER=local-subprocess` 才加载 `@open-managed-agents/sandbox/adapters/local-subprocess`。该适配器没有隔离边界。
 
@@ -228,6 +229,7 @@ Scope 是 `{ workspaceId, environmentId, sessionId, workId }`。一份租约对�
 | E2B 托管运行时 | 必须有 `SANDBOX_IMAGE`。为空时预设抛出 "SDK base fallback is disabled" |
 | Daytona / BoxRun `sandboxFactory` | `SANDBOX_IMAGE`，未设置时默认 `node:22-slim` |
 | LiteBox `sandboxFactory` | `SANDBOX_IMAGE`，未设置时默认 `node:22-bookworm` |
+| boxd `sandboxFactory` | `BOXD_SNAPSHOT`（boxd 快照名），否则使用 boxd 默认的 Ubuntu 镜像。不读取 `SANDBOX_IMAGE` |
 
 这些 factory 默认值只属于工具沙箱路径。它们并不承诺托管运行时预设会补上一个镜像。
 
