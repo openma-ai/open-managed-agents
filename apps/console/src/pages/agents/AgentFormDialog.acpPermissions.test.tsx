@@ -56,6 +56,7 @@ it.each(["always_ask", "auto", "always_allow"])("saves ACP global %s through the
   expect(within(await screen.findByRole("listbox")).getAllByRole("option").map(el => el.textContent)).toEqual(["default (enabled)", "enabled", "disabled"]);
   fireEvent.click(screen.getByRole("option", { name: /^enabled$/ }));
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0]?.tools).toEqual(expect.arrayContaining([expect.objectContaining({
     type: "agent_toolset_20260401", default_config: { enabled: true, permission_policy: { type: mode } },
@@ -66,6 +67,7 @@ it("keeps non-ACP per-tool permission controls", async () => {
   await open([toolset()], "pi"); toolsTab();
   await choose("bash override", /^always_ask$/);
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0]?.tools).toEqual(expect.arrayContaining([expect.objectContaining({ configs: [{ name: "bash", enabled: true, permission_policy: { type: "always_ask" } }] })]));
 });
@@ -91,6 +93,7 @@ it("does not erase a legacy conflict by changing the global mode to match it", a
   await choose("bash availability", /^enabled$/);
   expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(requests).toHaveLength(1));
 });
 it("blocks legacy rename-only code updates but permits explicit repair", async () => {
@@ -101,6 +104,7 @@ it("blocks legacy rename-only code updates but permits explicit repair", async (
   expect(requests).toHaveLength(0);
   code({ tools: [toolset("auto", [{ name: "bash", enabled: false }])] });
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(requests).toHaveLength(1));
 });
 it("creates an ACP agent in code mode with a global mode and non-permission config", async () => {
@@ -122,6 +126,7 @@ it("keeps the global selector usable with tools disabled and displays an enabled
   expect(screen.getByRole("combobox", { name: "bash availability" })).toHaveTextContent("enabled");
   await choose("Global permission mode", /\(always_ask\)/);
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0]?.tools).toEqual(expect.arrayContaining([expect.objectContaining({
     default_config: { enabled: false, permission_policy: { type: "always_ask" } }, configs: [{ name: "bash", enabled: true }],
@@ -134,6 +139,7 @@ it("allows explicitly clearing a disabled legacy tool policy while keeping the t
   await choose("bash availability", /^disabled$/);
   expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0]?.tools).toEqual(expect.arrayContaining([expect.objectContaining({ configs: [{ name: "bash", enabled: false }] })]));
 });
@@ -145,6 +151,7 @@ it("switches from host per-tool controls to ACP global controls using the existi
   expect(screen.queryByRole("combobox", { name: "bash override" })).not.toBeInTheDocument();
   await choose("Global permission mode", /\(auto\)/);
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(requests).toHaveLength(1));
   expect(requests[0]?._oma).toMatchObject({ harness: "acp-sandbox" });
 });
@@ -160,6 +167,7 @@ it("repairs a legacy permission by explicitly choosing inherited availability", 
   await choose("bash availability", /^default/);
   expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(requests).toHaveLength(1));
   const tools = requests[0]?.tools as Array<{ type: string; configs?: unknown[] }>;
   expect(tools.find(tool => tool.type === "agent_toolset_20260401")?.configs ?? []).toEqual([]);

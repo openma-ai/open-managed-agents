@@ -8,6 +8,7 @@ import { GitHubIcon, LinearIcon, SlackIcon } from "../components/icons";
 import { Page } from "../components/Page";
 import { OpenmaStartupLoader } from "../components/OpenmaStartupLoader";
 import { PageHeader } from "../components/PageHeader";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { ModelCard } from "@open-managed-agents/api-types";
 import type { AgentRecord as Agent } from "../types/agent";
@@ -257,7 +258,19 @@ export function AgentDetail() {
               <TableBody>
                 {versions.map((v) => (
                   <TableRow variant="wireless" key={v.version}>
-                    <TableCell>v{v.version}</TableCell>
+                    <TableCell>
+                      <span className="inline-flex items-center gap-2">
+                        <span>v{v.version}</span>
+                        {v.version === agent.version && (
+                          <Badge
+                            variant="secondary"
+                            className="bg-success-subtle text-success border-transparent"
+                          >
+                            {t.agents.currentVersionBadge}
+                          </Badge>
+                        )}
+                      </span>
+                    </TableCell>
                     <TableCell className="text-fg-muted">{modelStr(v.model)}</TableCell>
                     <TableCell className="max-w-xs truncate text-fg-muted">{v.system || "—"}</TableCell>
                   </TableRow>

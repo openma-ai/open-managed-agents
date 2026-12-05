@@ -174,9 +174,15 @@ test.describe("deployed Console smoke", () => {
       const editedDescription = `Edited through the Console ${suffix}`;
       await page.getByLabel("Description").fill(editedDescription);
       await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page.getByRole("heading", { name: "Confirm update" })).toBeVisible();
+      await page.getByRole("button", { name: "Confirm & save" }).click();
+      await expect(page.getByRole("dialog", { name: "Edit Agent" })).toBeHidden();
       await expect(page.getByText(editedDescription, { exact: true })).toBeVisible();
       const updatedAgent = await client.beta.agents.retrieve(agent.id);
       expect(updatedAgent.description).toBe(editedDescription);
+      await expect(
+        page.getByRole("row").filter({ hasText: `v${updatedAgent.version}` }).getByText("Current"),
+      ).toBeVisible();
       agent = { id: updatedAgent.id, version: updatedAgent.version };
 
       await page.goto(`${deployedBaseURL}/sessions/${session.id}`, {

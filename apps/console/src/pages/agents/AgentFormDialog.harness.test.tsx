@@ -62,6 +62,7 @@ it("keeps an explicit harness clear through JSON → YAML → Form → save", as
   fireEvent.click(screen.getByRole("button", { name: "YAML" }));
   fireEvent.click(screen.getByRole("button", { name: "Form" }));
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(writes.update).toHaveBeenCalled());
   expect(writes.update.mock.calls[0]?.[1]).toMatchObject({ _oma: { harness: null, acp: { agent: { command: "/existing" } }, runtime_binding: { runtime_id: "rt", acp_agent_id: "local" }, future: true } });
 });
@@ -132,6 +133,7 @@ it("validates required appendable prompts against the current form and saves wit
   expect(screen.queryByText(/Missing required configuration/)).not.toBeInTheDocument();
   expect(screen.getByRole("combobox", { name: "Harness" })).toHaveAttribute("aria-invalid", "false");
   fireEvent.click(save);
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(writes.update).toHaveBeenCalledWith("a", expect.objectContaining({
     _oma: { harness: "prompt-host", appendable_prompts: ["prompt_123"] },
   })));
@@ -151,6 +153,7 @@ it("validates the required auxiliary model against the current form and saves wi
   expect(screen.queryByText(/Missing required configuration/)).not.toBeInTheDocument();
   expect(screen.getByRole("combobox", { name: "Harness" })).toHaveAttribute("aria-invalid", "false");
   fireEvent.click(save);
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(writes.update).toHaveBeenCalledWith("a", expect.objectContaining({
     _oma: { harness: "aux-host", aux_model: { id: "aux-model" } },
   })));
