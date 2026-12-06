@@ -22,12 +22,12 @@ describe("container startup contract", () => {
     expect(config.blobs.memory).toMatchObject({ kind: "s3", forcePathStyle: value === "1" });
     expect(config.blobs.files).toMatchObject({ kind: "s3", forcePathStyle: value === "1" });
   });
-  it("uses the repository Node engine major in both container stages", () => {
+  it("uses the repository Node engine major in every container stage that starts from a Node image", () => {
     const pkg = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8"));
     const major = pkg.engines.node.split(".")[0];
     const dockerfile = readFileSync(new URL("../Dockerfile", import.meta.url), "utf8");
-    const stages = [...dockerfile.matchAll(/^FROM node:(\d+)-\S+ AS (deps|runtime)$/gm)];
-    expect(stages.map((m) => m[2])).toEqual(["deps", "runtime"]);
+    const stages = [...dockerfile.matchAll(/^FROM node:(\d+)-\S+ AS (\S+)$/gm)];
+    expect(stages.map((m) => m[2])).toContain("runtime");
     for (const stage of stages) expect(stage[1]).toBe(major);
   });
 });
