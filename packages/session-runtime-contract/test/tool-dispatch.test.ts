@@ -1,9 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyToolExecutionPlane,
   FencedResourceLockTable,
+  HOST_IO_TOOL_NAMES,
   InMemoryToolRequestStore,
+  matchesToolNameFilter,
+  MCP_TOOL_NAME_PREFIX,
   normalizeToolResourcePath,
   resolveToolExecutionCapability,
+  SANDBOX_LOCAL_TOOL_NAMES,
   ToolConcurrencyScheduler,
   ToolRequestDispatcher,
   ToolRequestWorker,
@@ -632,5 +637,41 @@ describe("tool request lifecycle contract", () => {
     expect(polled.leases[1]!.request.createdAt).toBe("2026-01-01T00:00:00.001Z");
     expect(polled.leases[0]!.request.availableAt).toBe(frozenNow);
     expect(polled.leases[1]!.request.availableAt).toBe(frozenNow);
+  });
+
+  it("classifies execution planes and filters multi-plane polls with cross-plane barriers", async () => {
+    expect(classifyToolExecutionPlane("bash")).toBe("sandbox_local");
+    expect(classifyToolExecutionPlane("read")).toBe("sandbox_local");
+    expect(classifyToolExecutionPlane("web_search")).toBe("host_io");
+    expect(classifyToolExecutionPlane("web_fetch")).toBe("host_io");
+    expect(classifyToolExecutionPlane("codemode")).toBe("host_io");
+    expect(classifyToolExecutionPlane("mcp_invoke")).toBe("host_io");
+    expect(classifyToolExecutionPlane("mcp__github__get_issue")).toBe("host_io");
+    expect(classifyToolExecutionPlane("schedule")).toBe("session_local");
+    expect(classifyToolExecutionPlane("browser_navigate")).toBe("session_local");
+
+    expect(matchesToolNameFilter("mcpXXtest", { toolNamePrefixes: [MCP_TOOL_NAME_PREFIX] })).toBe(false);
+    expect(matchesToolNameFilter("mcp__github__issue", { toolNames: HOST_IO_TOOL_NAMES, toolNamePrefixes: [MCP_TOOL_NAME_PREFIX] })).toBe(true);
+    expect(matchesToolNameFilter("bash", { toolNames: [] })).toBe(false);
+
+    const store = new InMemoryToolRequestStore();
+    await store.enqueue(request({ id: "bash-1", idempotencyKey: "bash-1", toolName: "bash", concurrency: "exclusive", createdAt: at(0) }));
+    await store.enqueue(request({ id: "web-1", idempotencyKey: "web-1", toolName: "web_search", concurrency: "parallel_safe", createdAt: at(1) }));
+    // Host worker cannot bypass earlier exclusive bash request.
+    await expect(store.poll({
+      workerId: "host", now: at(2), leaseTtlMs: 30_000, limit: 4,
+      toolNames: HOST_IO_TOOL_NAMES, toolNamePrefixes: [MCP_TOOL_NAME_PREFIX],
+    })).resolves.toEqual({ type: "empty" });
+    const sbx = await store.poll({
+      workerId: "sbx", now: at(2), leaseTtlMs: 30_000, limit: 4, toolNames: SANDBOX_LOCAL_TOOL_NAMES,
+    });
+    expect(sbx.type === "claimed" ? sbx.leases.map((l) => l.request.id) : []).toEqual(["bash-1"]);
+    if (sbx.type !== "claimed") return;
+    await store.complete({ fence: sbx.leases[0]!.fence, result: { status: "succeeded", isError: false, content: "ok", completedAt: at(3) } });
+    const host = await store.poll({
+      workerId: "host", now: at(4), leaseTtlMs: 30_000, limit: 4,
+      toolNames: HOST_IO_TOOL_NAMES, toolNamePrefixes: [MCP_TOOL_NAME_PREFIX],
+    });
+    expect(host.type === "claimed" ? host.leases.map((l) => l.request.id) : []).toEqual(["web-1"]);
   });
 });

@@ -85,6 +85,21 @@ export interface GetEnvironmentWorkQueueStatsRecord {
   workerActiveSince: string;
 }
 
+export interface ClaimableEnvironmentWorkWakeup {
+  workspaceId: string;
+  environmentId: string;
+  sessionId: string;
+  workId: string;
+  state: "queued" | "starting" | "active";
+  createdAt: string;
+}
+
+export interface ListClaimableEnvironmentWorkWakeups {
+  now: string;
+  reclaimBefore: string;
+  limit: number;
+}
+
 export interface EnvironmentWorkStore {
   /** Atomically reuse queued/starting/active Session work or insert a fresh Work.
    * Never changes an existing Work/claim. Missing support must fail closed. */
@@ -95,6 +110,9 @@ export interface EnvironmentWorkStore {
     input: FindActiveEnvironmentSessionWork,
   ): Promise<StoredEnvironmentWork | null>;
   list(input: ListEnvironmentWorkRecords): Promise<StoredEnvironmentWork[]>;
+  listClaimableWakeups?(
+    input: ListClaimableEnvironmentWorkWakeups,
+  ): Promise<ClaimableEnvironmentWorkWakeup[]>;
   replace(
     input: ReplaceEnvironmentWorkRecord,
   ): Promise<ReplaceEnvironmentWorkRecordResult>;

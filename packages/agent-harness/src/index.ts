@@ -41,7 +41,6 @@ export { PiHarness } from "./pi-loop";
 export { rebuildAcpContext, type AcpSemanticRecoveryReason } from "./acp-recovery";
 export { answerAcpPermission, type AcpPermissionRequest, type AcpPermissionResponse } from "./acp-permission";
 export { AcpSandboxHarness } from "./acp-sandbox-loop";
-export { AcpProxyHarness } from "./acp-proxy-loop";
 export { resolveRepositoryLocalPath } from "./acp-proxy-delivery";
 
 export { readHarnessAgentModelSettings } from "./agent-model-settings";
@@ -104,6 +103,15 @@ export {
 export { buildPermissionReviewTranscript, PERMISSION_REVIEW_CONTEXT_LIMITS, type PermissionReviewContextOptions } from "./permission-review-context";
 export { parkUnknownToolRetry, requestUnknownToolRetry } from "./unknown-tool-retry";
 export { resolveProxiedToolCall } from "./tool-proxy";
+export {
+  classifyToolExecutionPlane,
+  HOST_IO_TOOL_NAMES,
+  isHostIoToolName,
+  isSandboxLocalToolName,
+  MCP_TOOL_NAME_PREFIX,
+  SANDBOX_LOCAL_TOOL_NAMES,
+  type ToolExecutionPlane,
+} from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 
 export { eventsToMessages, eventsToMessagesAsync } from "./history/events-to-messages";
 export { INTERRUPTED_TOOL_RESULT_TEXT, interruptRequiresActionClosure } from "./history/interrupted-tool-calls";

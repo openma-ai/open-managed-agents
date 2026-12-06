@@ -291,7 +291,42 @@ describe("protocol test fakes", () => {
     expect((await rpc(fake, {
       jsonrpc: "2.0", id: 6, method: "tools/list",
     }, "lifecycle-1")).status).toBe(404);
-    expect(fake.state.closedRequestCount).toBe(1);
+    expect((await fake.fetch("https://mcp.example.test/rpc", { method: "GET" })).status).toBe(404);
+    expect((await fake.fetch("https://mcp.example.test/rpc", { method: "DELETE" })).status).toBe(404);
+    expect((await fake.fetch("https://mcp.example.test/rpc", {
+      method: "POST",
+      body: "not json",
+    })).status).toBe(404);
+    expect(fake.state.closedRequestCount).toBe(4);
+
+    const reopen1 = await rpc(fake, {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18" },
+    });
+    expect(reopen1.status).toBe(200);
+    expect(fake.state.closed).toBe(false);
+
+    const reopen2 = await rpc(fake, {
+      jsonrpc: "2.0",
+      id: 8,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18" },
+    });
+    expect(reopen2.status).toBe(200);
+
+    expect((await fake.fetch("https://mcp.example.test/rpc", {
+      method: "DELETE",
+      headers: { "mcp-session-id": "lifecycle-1" },
+    })).status).toBe(200);
+    expect(fake.state.closed).toBe(false);
+
+    expect((await fake.fetch("https://mcp.example.test/rpc", {
+      method: "DELETE",
+      headers: { "mcp-session-id": "lifecycle-1" },
+    })).status).toBe(200);
+    expect(fake.state.closed).toBe(true);
   });
 
   it("returns protocol errors for unknown methods and tools instead of inventing results", async () => {

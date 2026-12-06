@@ -239,7 +239,11 @@ async function startWithRetry<T>(start: () => Promise<T>): Promise<T> {
 /** A Session with no sandbox token (none issues: e.g. no managed Session
  * record) is bound without one and warned about: it gets no Vault, and a
  * request carrying a Vault placeholder is refused (oma-sandbox). */
-export function executionEgress(deps: Pick<CloudflareSessionSandboxDeps, "session" | "fence" | "relayToken" | "warn">): SandboxEgressPort<CloudflareSandboxRuntime> {
+export function executionEgress(
+  deps: Pick<CloudflareSessionSandboxDeps, "session" | "fence" | "relayToken" | "warn"> & {
+    env?: Pick<CloudflareSessionSandboxDeps["env"], "PUBLIC_BASE_URL">;
+  },
+): SandboxEgressPort<CloudflareSandboxRuntime> {
   const { fence } = deps;
   const tokenFor = async (attempt: SessionExecutionAttemptRef, sandbox: string) => {
     try {
@@ -261,7 +265,12 @@ export function executionEgress(deps: Pick<CloudflareSessionSandboxDeps, "sessio
     const incarnation = current === undefined ? null : (await runtime.describeSandbox()).incarnation;
     if (current !== undefined && !incarnation) throw new Error("Sandbox token requires a physical container incarnation");
     const tokenSha256 = current === undefined ? null : await tokenFor({ workspaceId: s.tenantId, sessionId: s.sessionId, ...current }, incarnation!);
-    await runtime.setOutboundContext({ tenantId: s.tenantId, sessionId: s.sessionId, ...(tokenSha256 === null ? {} : { tokenSha256 }) });
+    await runtime.setOutboundContext({
+      tenantId: s.tenantId,
+      sessionId: s.sessionId,
+      ...(tokenSha256 === null ? {} : { tokenSha256 }),
+      ...(deps.env?.PUBLIC_BASE_URL ? { controlPlaneBaseUrl: deps.env.PUBLIC_BASE_URL } : {}),
+    });
   };
   return {
     attach: ({ runtime }) => bind(runtime, fence?.()),

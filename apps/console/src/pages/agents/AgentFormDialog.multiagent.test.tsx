@@ -14,6 +14,7 @@ it("saves enabled inline-only configuration through the API", async () => {
   fireEvent.click(screen.getByRole("checkbox", { name: "启用子 Agent" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm & save" }));
   await waitFor(() => expect(update).toHaveBeenCalledWith("a", expect.objectContaining({
     multiagent: { type: "multiagent_20261001", subagents: { type: "enabled", inline_agents: { type: "enabled" }, predefined_agents: [] } }, version: 1,
   })));

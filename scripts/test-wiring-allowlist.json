@@ -30,14 +30,6 @@
       "reason": "real Docker containers; separate lane root test:integration:runtime (managed-runtime-node test:docker), not called by CI. Local run when this gate was added: docker-runtime and supervised-docker pass, official-worker-docker and supervised-acp-docker fail"
     },
     {
-      "pattern": "test/e2e/bridge-acp-flow.test.ts",
-      "reason": "live: production openma.dev, an authenticated oma CLI, an attached bridge daemon and locally installed ACP binaries (pnpm tsx, manual)"
-    },
-    {
-      "pattern": "test/e2e/bridge-setup-lifecycle.test.ts",
-      "reason": "live and destructive: staging credentials, installs and removes a real launchd/systemd service (OMA_E2E_BRIDGE=1, manual)"
-    },
-    {
       "pattern": "apps/main-node/test/core-custom-mcp-kimi.native.test.ts",
       "reason": "live: official Kimi executable (KIMI_OFFICIAL_EXECUTABLE) and an evidence directory (KIMI_BEHAVIOR_EVIDENCE, KIMI_BEHAVIOR_LABEL); the official-process Core custom-tool gate run by hand (apps/main-node/vitest.kimi-native.config.ts)"
     },

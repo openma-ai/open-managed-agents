@@ -31,6 +31,7 @@ describe("Managed runtime adapter boundary", () => {
       "../src/model-lifecycle.ts",
       "../src/session-lifecycle-router.ts",
       "../src/skill-package-compiler.ts",
+      "../src/tool-worker-token.ts",
       "../src/webcrypto-tunnel-certificate-authority.ts",
       "../src/webcrypto-tunnel-token-manager.ts",
     ]);

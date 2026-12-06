@@ -20,7 +20,22 @@ export interface WorkerToolResultEvent {
 }
 
 /** Build the model-facing result for a durable public worker receipt. */
-export function workerToolResultTranscript(result: WorkerToolResultEvent): Record<string, unknown> {
+export function workerToolResultTranscript(
+  result: WorkerToolResultEvent,
+  options: { mcp?: boolean } = {},
+): Record<string, unknown> {
+  if (options.mcp) {
+    return {
+      type: "agent.mcp_tool_result",
+      mcp_tool_use_id: result.tool_use_id,
+      content: result.content,
+      parent_event_id: result.tool_use_id,
+      ...(result.is_error === true ? { is_error: true } : {}),
+      ...(result.session_thread_id !== undefined && result.session_thread_id !== "sthr_primary"
+        ? { session_thread_id: result.session_thread_id }
+        : {}),
+    };
+  }
   return {
     type: "agent.tool_result",
     tool_use_id: result.tool_use_id,
@@ -118,7 +133,8 @@ export function historyForRequiresAction(
 
 export function shouldAppendWorkerAgentResult(toolUseId: string, events: readonly WireEvent[]): boolean {
   const hasTranscript = events.some((event) =>
-    event.type === "agent.tool_result" && event.tool_use_id === toolUseId);
+    (event.type === "agent.tool_result" && event.tool_use_id === toolUseId)
+    || (event.type === "agent.mcp_tool_result" && event.mcp_tool_use_id === toolUseId));
   const hasWorkerAnswer = events.some((event) =>
     event.type === "user.tool_result" && event.tool_use_id === toolUseId);
   return !hasTranscript && hasWorkerAnswer;
@@ -128,15 +144,22 @@ export function missingWorkerToolResultTranscripts(
   batch: readonly WireEvent[],
   events: readonly WireEvent[],
 ): Record<string, unknown>[] {
-  const existing = new Set(events
-    .filter((event) => event.type === "agent.tool_result")
-    .map((event) => event.tool_use_id)
-    .filter((id): id is string => typeof id === "string"));
+  const existing = new Set<string>();
+  const mcpUseIds = new Set<string>();
+  for (const event of events) {
+    if (event.type === "agent.tool_result" && typeof event.tool_use_id === "string") {
+      existing.add(event.tool_use_id);
+    } else if (event.type === "agent.mcp_tool_result" && typeof event.mcp_tool_use_id === "string") {
+      existing.add(event.mcp_tool_use_id);
+    } else if (event.type === "agent.mcp_tool_use" && typeof event.id === "string") {
+      mcpUseIds.add(event.id);
+    }
+  }
   return batch
     .filter((event): event is WireEvent & WorkerToolResultEvent =>
       event.type === "user.tool_result" && typeof event.tool_use_id === "string")
     .filter((event) => !existing.has(event.tool_use_id))
-    .map(workerToolResultTranscript);
+    .map((event) => workerToolResultTranscript(event, { mcp: mcpUseIds.has(event.tool_use_id) }));
 }
 
 /** Whether an answer or custom receipt already closes a tool call. */
@@ -270,7 +293,7 @@ export function pendingCallFromEvent(
   event: PendingWorkerCallEvent,
   pendingDispatches: ReadonlySet<string>,
 ): (WorkerPendingCall & { toolName: string; args: Record<string, unknown> }) | null {
-  if ((event.type !== "agent.tool_use" && event.type !== "agent.custom_tool_use") ||
+  if ((event.type !== "agent.tool_use" && event.type !== "agent.custom_tool_use" && event.type !== "agent.mcp_tool_use") ||
       typeof event.id !== "string" || typeof event.name !== "string") return null;
   return {
     toolCallId: event.id,
@@ -392,6 +415,7 @@ export function openBatchToolCalls(
       else workerIds.push(call.id);
     } else if (call.kind === "mcp") {
       if (requiresClientApproval && !confirmedAllow.has(call.id)) clientIds.push(call.id);
+      else workerIds.push(call.id);
     }
   }
   return { workerIds, clientIds, turnCustomIds };

@@ -256,6 +256,9 @@ importers:
       e2b:
         specifier: 2.63.0
         version: 2.63.0
+      effect:
+        specifier: 3.22.1
+        version: 3.22.1
       fflate:
         specifier: ^0.8.2
         version: 0.8.2
@@ -1274,6 +1277,9 @@ importers:
       ai:
         specifier: ^7.0.184
         version: 7.0.184(zod@4.3.6)
+      effect:
+        specifier: 3.22.1
+        version: 3.22.1
       fflate:
         specifier: ^0.8.2
         version: 0.8.3
@@ -4110,9 +4116,15 @@ importers:
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.1
       vitest:
         specifier: ^5.0.5
         version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@7.3.6(@types/node@26.6.11)(jiti@2.6.1)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.9.1))
+      ws:
+        specifier: 8.21.0
+        version: 8.21.0
 
   packages/sandbox-adapter-daytona:
     dependencies:
@@ -4560,6 +4572,9 @@ importers:
       '@open-managed-agents/domain':
         specifier: workspace:*
         version: link:../managed-agents-domain
+      effect:
+        specifier: 3.22.1
+        version: 3.22.1
 
   packages/session-runtime-sql:
     dependencies:

@@ -14,6 +14,19 @@ import type { ToolsetConfig, CustomToolConfig, SessionEvent } from "@open-manage
 import type { ToMarkdownProvider } from "@open-managed-agents/markdown";
 import type { SandboxPort, ProcessHandle } from "./interface";
 import { workspaceRootOf } from "@open-managed-agents/sandbox";
+import {
+  executeBashTool,
+  executeEditTool,
+  executeGlobTool,
+  executeGrepTool,
+  executeReadTool,
+  executeWriteTool,
+  modelFacingError,
+  ToolFailureError,
+  truncateResult,
+  type ToolExecuteOptions,
+  withToolFailureBoundary as safe,
+} from "./sandbox-local-tools";
 import { nanoid } from "nanoid";
 import { buildPermissionReviewTranscript } from "./permission-review-context";
 // Browser tools depend on the runtime-agnostic BrowserHarness interface.
@@ -66,9 +79,6 @@ export const OPT_IN_TOOLS = ["browser", CODEMODE_TOOL_NAME];
 /** Backwards-compat union — used as the recognised-tool-name set for
  *  validation. New callers should prefer DEFAULT_TOOLS or OPT_IN_TOOLS. */
 export const ALL_TOOLS = [...DEFAULT_TOOLS, ...OPT_IN_TOOLS];
-const MAX_TOOL_RESULT_CHARS = 50000;
-const DEFAULT_BASH_TIMEOUT = 120000;  // 2 minutes (CC default)
-const MAX_BASH_TIMEOUT = 600000;      // 10 minutes (CC max)
 // Cap MCP client init + tools/list. Without this, a hung upstream
 // (server reachable but never replies to tools/list) blocks buildTools
 // for the whole turn, and finalize-stale eventually clears the turn
@@ -176,16 +186,7 @@ If the page is an error/404/login wall/empty result, output exactly one line sta
  * error results, event normalization) must reproduce the pre-formatted
  * message byte-for-byte.
  */
-export class ToolFailureError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ToolFailureError";
-  }
-
-  override toString(): string {
-    return this.message;
-  }
-}
+export { ToolFailureError, modelFacingError };
 
 export type AutoPermissionDecision = "allow" | "deny" | "ask";
 
@@ -414,80 +415,6 @@ function normalizeAutoPermission(value: unknown): AutoPermissionResult {
  * (e.g. Read returning an image block) return structured objects that toModelOutput
  * converts for the AI SDK.
  */
-type ToolResultValue = string | Record<string, unknown>;
-
-/**
- * The part of a tool failure the model can act on: the error message, plus
- * the message of its cause when that adds something (e.g. ECONNREFUSED under
- * "fetch failed"). Never a stack trace.
- */
-export function modelFacingError(err: unknown): string {
-  if (!(err instanceof Error)) return String(err);
-  let msg = err.message || err.name;
-  const cause = err.cause;
-  if (cause !== undefined && cause !== null) {
-    const causeMessage = cause instanceof Error ? cause.message || cause.name : String(cause);
-    if (causeMessage && !msg.includes(causeMessage)) msg += `\ncause: ${causeMessage}`;
-  }
-  return msg;
-}
-type ToolExecuteOptions = { toolCallId?: string; abortSignal?: AbortSignal };
-function safe<T>(
-  fn: (args: T, toolOpts?: ToolExecuteOptions) => Promise<ToolResultValue>,
-): (args: T, toolOpts?: ToolExecuteOptions) => Promise<ToolResultValue> {
-  return async (args: T, toolOpts?: ToolExecuteOptions) => {
-    try {
-      const result = await fn(args, toolOpts);
-      // Handle empty string results (CC pattern: prevent model stop sequence issues)
-      if (typeof result === "string" && result.trim() === "") return "(completed with no output)";
-      return result;
-    } catch (err) {
-      // Already carries its model-facing text (thrown by the execute
-      // itself for an in-band failure); do not re-wrap or re-prefix it.
-      if (err instanceof ToolFailureError || (err !== null && typeof err === "object" && "outcome" in err && err.outcome === "dispatched_unknown")) throw err;
-      const msg = modelFacingError(err);
-      // Stack traces and the full cause chain are for operators, not the
-      // model: it cannot act on server source locations.
-      console.warn("[tool] execution failed:", err);
-      const truncated = msg.length > 10000
-        ? msg.slice(0, 5000) + `\n[${msg.length - 10000} characters truncated]\n` + msg.slice(-5000)
-        : msg;
-      throw new ToolFailureError(`Error: ${truncated}`);
-    }
-  };
-}
-
-/**
- * Truncate tool results that exceed the maximum size.
- * CC persists to disk; we truncate with preview since we don't have
- * local filesystem access from the harness layer.
- */
-function truncateResult(result: string): string {
-  if (result.length > MAX_TOOL_RESULT_CHARS) {
-    return result.slice(0, MAX_TOOL_RESULT_CHARS) + `\n...(truncated, total ${result.length} chars)`;
-  }
-  return result;
-}
-
-/** Shell-quote an argument safely (POSIX single-quote escaping). */
-function shellQuote(s: string): string {
-  return `'${s.replace(/'/g, "'\\''")}'`;
-}
-
-/** File extensions that Read returns as IMAGE content blocks (Claude/GPT-4o/Grok native). */
-const IMAGE_EXTENSIONS: Record<string, string> = {
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  gif: "image/gif",
-  webp: "image/webp",
-};
-
-/** File extensions that Read returns as DOCUMENT content blocks (PDF only — Claude native). */
-const DOCUMENT_EXTENSIONS: Record<string, string> = {
-  pdf: "application/pdf",
-};
-
 /**
  * Convert a JSON Schema properties object to a Zod schema.
  * Supports basic types: string, number, integer, boolean, object, array, enum.
@@ -718,6 +645,11 @@ export async function buildTools(
      * Pass `null` when the sandbox is deferred/cold and its WORKDIR is not yet known;
      * omit to resolve from `sandbox.resolveWorkspaceRoot()` (defaulting to `/workspace`). */
     workspaceRoot?: string | null;
+    /** Optional single target tool name for worker execution. When set to an `mcp__`
+     * tool, connects only to the matching MCP server and invokes `callTool` directly
+     * without running `tools/list`; when set to a non-MCP/non-codemode tool, skips
+     * MCP setup altogether. */
+    targetToolName?: string;
   },
 ): Promise<Record<string, any>> {
   const enabled = getEnabledTools(agentConfig.tools);
@@ -773,17 +705,7 @@ export async function buildTools(
           .optional()
           .describe("Timeout in milliseconds (default 120000, max 600000)"),
       }),
-      execute: safe(async ({ command, timeout }) => {
-        const timeoutMs = Math.min(timeout || DEFAULT_BASH_TIMEOUT, MAX_BASH_TIMEOUT);
-
-        // Auto-background-on-timeout and the explicit
-        // `run_in_background` flag were removed. Foreground bash must use
-        // the Sandbox Port's bounded exec primitive directly: providers
-        // implement command timeout/cancellation at the process boundary,
-        // while startProcess + host polling keeps a long-lived capability
-        // open and can outlive the turn when transport/status polling stalls.
-        return truncateResult(await sandbox.exec(command, timeoutMs));
-      }),
+      execute: safe(async (args) => executeBashTool(sandbox, args)),
     }), { concurrency: "exclusive", sideEffects: true, resolveCall: bashToolExecutionCapability });
   }
 
@@ -800,52 +722,7 @@ export async function buildTools(
         offset: z.number().optional().describe("1-based line number to start reading from (text only)"),
         limit: z.number().optional().describe("Number of lines to read (text only)"),
       }),
-      execute: safe(async ({ file_path, offset, limit }) => {
-        const ext = file_path.split(".").pop()?.toLowerCase() || "";
-        const imageMedia = IMAGE_EXTENSIONS[ext];
-        const docMedia = DOCUMENT_EXTENSIONS[ext];
-
-        if (imageMedia || docMedia) {
-          // Binary file (image or PDF): base64-encode via shell, return as
-          // Anthropic-shape ContentBlock (image or document). toModelOutput below
-          // converts to AI SDK content shape for the model.
-          const raw = await sandbox.exec(
-            `(base64 -w0 ${shellQuote(file_path)} 2>/dev/null || base64 ${shellQuote(file_path)} | tr -d '\\n')`,
-          );
-          const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
-          if (!m) return raw;
-          const code = parseInt(m[1], 10);
-          if (code !== 0) throw new ToolFailureError(`Error reading file (exit=${code}): ${m[2].slice(0, 200)}`);
-          const data = m[2].trimEnd();
-          if (!data) throw new ToolFailureError("Error: file is empty or unreadable");
-
-          if (imageMedia) {
-            return {
-              type: "image" as const,
-              source: { type: "base64" as const, media_type: imageMedia, data },
-            };
-          }
-          // PDF/document
-          return {
-            type: "document" as const,
-            source: { type: "base64" as const, media_type: docMedia!, data },
-          };
-        }
-
-        // Text path
-        const content = await sandbox.readFile(file_path);
-        if (offset === undefined && limit === undefined) {
-          return truncateResult(content);
-        }
-        const lines = content.split("\n");
-        const start = Math.max(0, (offset ?? 1) - 1);
-        const end = limit !== undefined ? start + limit : lines.length;
-        const slice = lines.slice(start, end);
-        return truncateResult(
-          slice.map((l, i) => `${start + i + 1}\t${l}`).join("\n") +
-            (end < lines.length ? `\n...(file has ${lines.length} total lines)` : ""),
-        );
-      }),
+      execute: safe(async (args) => executeReadTool(sandbox, args)),
       // AI SDK 6 hook: convert tool execute output to the shape the model receives.
       // For images/documents, emit a `content` array with `file-data` parts;
       // the @ai-sdk/anthropic provider translates this into a tool_result with the
@@ -875,7 +752,7 @@ export async function buildTools(
         file_path: z.string().describe("The absolute file path to write to, e.g. /app/index.html; relative paths resolve against the working directory"),
         content: z.string().describe("The complete file content to write"),
       }),
-      execute: safe(async ({ file_path, content }) => sandbox.writeFile(file_path, content)),
+      execute: safe(async (args) => executeWriteTool(sandbox, args)),
     }), { concurrency: "resource_serial", sideEffects: true, resourceKey: writeResourceKey });
   }
 
@@ -891,24 +768,7 @@ export async function buildTools(
         new_string: z.string().describe("Replacement string"),
         replace_all: z.boolean().optional().describe("Replace all occurrences (default false)"),
       }),
-      execute: safe(async ({ file_path, old_string, new_string, replace_all }) => {
-        const content = await sandbox.readFile(file_path);
-        if (!content.includes(old_string)) {
-          throw new ToolFailureError("Error: old_string not found in file");
-        }
-        // Default behavior: require uniqueness (matches Anthropic Edit semantics)
-        if (!replace_all) {
-          const occurrences = content.split(old_string).length - 1;
-          if (occurrences > 1) {
-            throw new ToolFailureError(`Error: old_string appears ${occurrences} times in file. ` +
-              `Provide more surrounding context to make it unique, or pass replace_all=true.`);
-          }
-        }
-        const updated = replace_all
-          ? content.split(old_string).join(new_string)
-          : content.replace(old_string, new_string);
-        return sandbox.writeFile(file_path, updated);
-      }),
+      execute: safe(async (args) => executeEditTool(sandbox, args)),
     }), { concurrency: "resource_serial", sideEffects: true, resourceKey: writeResourceKey });
   }
 
@@ -924,22 +784,7 @@ export async function buildTools(
           .optional()
           .describe("Directory to search in (defaults to the working directory)"),
       }),
-      execute: safe(async ({ pattern, path }) => {
-        const dir = path || await workspaceRootOf(sandbox);
-        // Walk dir + match glob via bash, then sort by mtime desc, take head 250
-        const cmd =
-          `cd ${shellQuote(dir)} 2>/dev/null && ` +
-          `bash -O globstar -O nullglob -c ${shellQuote(`for f in ${pattern}; do printf '%s\\t%s\\n' "$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0)" "$f"; done | sort -rn | head -n 250 | cut -f2-`)}`;
-        const raw = await sandbox.exec(cmd);
-        const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
-        if (!m) return raw;
-        const code = parseInt(m[1], 10);
-        const out = m[2].trimEnd();
-        if (code !== 0) throw new ToolFailureError(truncateResult(`Error: glob exited with code ${code}\n${out}`));
-        if (!out) return "No files matched the pattern";
-        const files = out.split("\n").filter(Boolean);
-        return truncateResult(`Found ${files.length} file${files.length === 1 ? "" : "s"}\n${files.join("\n")}`);
-      }),
+      execute: safe(async (args) => executeGlobTool(sandbox, args)),
     }), { concurrency: "parallel_safe", sideEffects: false, resourceKey: dirResourceKey });
   }
 
@@ -969,88 +814,7 @@ export async function buildTools(
         multiline: z.boolean().optional().describe("Enable multiline mode (. matches newlines, patterns can span lines)"),
         head_limit: z.number().optional().describe("Limit output to first N lines/entries (default 250; pass 0 for unlimited)"),
       }),
-      execute: safe(async (args) => {
-        const pattern = args.pattern;
-        const dir = args.path || await workspaceRootOf(sandbox);
-        const mode = args.output_mode || "files_with_matches";
-        const headLimit = args.head_limit === 0 ? 0 : (args.head_limit ?? 250);
-        const showLineNumbers = args["-n"] !== false && mode === "content";
-
-        // Detect ripgrep availability once per session is fine; cheap probe.
-        const rgProbe = await sandbox.exec(`command -v rg >/dev/null 2>&1 && echo rg || echo grep`).catch(() => "exit=0\ngrep");
-        const useRg = /\brg\b/.test(rgProbe);
-
-        // Build flags
-        const flags: string[] = [];
-        if (useRg) {
-          if (mode === "files_with_matches") flags.push("-l");
-          else if (mode === "count") flags.push("-c");
-          else if (showLineNumbers) flags.push("-n");
-          if (args["-i"]) flags.push("-i");
-          if (args.multiline) flags.push("-U", "--multiline-dotall");
-          if (args["-A"] !== undefined) flags.push(`-A${args["-A"]}`);
-          if (args["-B"] !== undefined) flags.push(`-B${args["-B"]}`);
-          if (args["-C"] !== undefined) flags.push(`-C${args["-C"]}`);
-          if (args.glob) flags.push(`--glob=${shellQuote(args.glob)}`);
-          if (args.type) flags.push(`--type=${shellQuote(args.type)}`);
-        } else {
-          // grep fallback
-          if (mode === "files_with_matches") flags.push("-l");
-          else if (mode === "count") flags.push("-c");
-          else if (showLineNumbers) flags.push("-n");
-          if (args["-i"]) flags.push("-i");
-          if (args["-A"] !== undefined) flags.push(`-A${args["-A"]}`);
-          if (args["-B"] !== undefined) flags.push(`-B${args["-B"]}`);
-          if (args["-C"] !== undefined) flags.push(`-C${args["-C"]}`);
-          if (args.glob) flags.push(`--include=${shellQuote(args.glob)}`);
-          flags.push("-r"); // grep needs explicit recursive
-        }
-
-        const limitPipe = headLimit > 0 ? ` | head -n ${headLimit}` : "";
-        const cmd = useRg
-          ? `set -o pipefail; rg ${flags.join(" ")} ${shellQuote(pattern)} ${shellQuote(dir)}${limitPipe}`
-          : `set -o pipefail; grep ${flags.join(" ")} ${shellQuote(pattern)} ${shellQuote(dir)}${limitPipe}`;
-
-        const raw = await sandbox.exec(cmd);
-        // raw format: "exit=N\n<stdout>"
-        const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
-        if (!m) return raw;
-        const code = parseInt(m[1], 10);
-        const out = m[2].trimEnd();
-
-        // Semantic translation aligned with Agent SDK Grep:
-        //   exit 0  → matches found (rg/grep convention)
-        //   exit 1  → no matches found (a normal "empty" result, NOT an error)
-        //   exit 2+ → error (file not found, bad regex, IO)
-        // SIGPIPE from `head` cutting off rg/grep early shows up as 141 — treat as success.
-        if (code === 0 || code === 141) {
-          if (!out) {
-            // exit 0 with empty body is rare but possible (binary files, --quiet etc.)
-            return mode === "count" ? "0\n" : "(matches found, but result body is empty)";
-          }
-          if (mode === "files_with_matches") {
-            const files = out.split("\n").filter(Boolean);
-            return truncateResult(`Found ${files.length} file${files.length === 1 ? "" : "s"}\n${files.join("\n")}`);
-          }
-          if (mode === "count") {
-            // rg -c / grep -c output is "path:N" per file; sum total
-            const lines = out.split("\n").filter(Boolean);
-            let total = 0;
-            for (const line of lines) {
-              const cm = line.match(/:(\d+)$/);
-              if (cm) total += parseInt(cm[1], 10);
-            }
-            return truncateResult(`${out}\n\nFound ${total} total occurrences across ${lines.length} file${lines.length === 1 ? "" : "s"}.`);
-          }
-          // content mode
-          return truncateResult(out);
-        }
-        if (code === 1) {
-          return "No matches found";
-        }
-        // Real error
-        throw new ToolFailureError(truncateResult(`Error: grep exited with code ${code}\n${out}`));
-      }),
+      execute: safe(async (args) => executeGrepTool(sandbox, args)),
     }), { concurrency: "parallel_safe", sideEffects: false, resourceKey: dirResourceKey });
   }
 
@@ -1452,102 +1216,147 @@ export async function buildTools(
   const mcpDisabledByEnvironment =
     env?.environmentConfig?.networking?.type === "limited"
     && env.environmentConfig.networking.allow_mcp_servers !== true;
-  if (agentConfig.mcp_servers?.length && !mcpDisabledByEnvironment) {
-    const stdioServer = agentConfig.mcp_servers.find(
-      (server) => server.type === "stdio",
-    );
+  const targetToolName = options?.targetToolName;
+  const mcpNeededForTarget = targetToolName === undefined
+    || targetToolName === CODEMODE_TOOL_NAME
+    || targetToolName === "mcp_invoke"
+    || targetToolName.startsWith("mcp__");
+  if (agentConfig.mcp_servers?.length && !mcpDisabledByEnvironment && mcpNeededForTarget) {
+    const targetedMcpCall = targetToolName?.startsWith("mcp__")
+      ? (() => {
+          const matches = agentConfig.mcp_servers
+            .filter((server) => targetToolName.startsWith(`mcp__${server.name}__`))
+            .sort((a, b) => b.name.length - a.name.length);
+          const matched = matches[0];
+          return matched
+            ? {
+                server: matched,
+                remoteToolName: targetToolName.slice(`mcp__${matched.name}__`.length),
+              }
+            : null;
+        })()
+      : undefined;
+    const stdioServer = targetedMcpCall === undefined
+      ? agentConfig.mcp_servers.find((server) => server.type === "stdio")
+      : targetedMcpCall?.server.type === "stdio"
+        ? targetedMcpCall.server
+        : undefined;
     if (stdioServer) {
       throw new Error(
         `Standard MCP stdio server "${stdioServer.name}" requires a harness-in-sandbox runtime`,
       );
     }
-    if (!env?.mcpBinding || !env?.tenantId || !env?.sessionId) {
-      throw new Error(
-        "Declared MCP servers require mcpBinding, tenantId, and sessionId",
-      );
-    } else {
-      const mcpBinding = env.mcpBinding;
-      const tenantId = env.tenantId;
-      const sessionId = env.sessionId;
-      for (const server of agentConfig.mcp_servers) {
-        if (server.type === "stdio") continue;
-        const serverName = server.name;
-        // Custom fetch the protocol client calls for every MCP request. We stamp
-        // routing metadata and hand the Request to main; main does the
-        // credential injection + upstream fetch and returns the Response
-        // verbatim (streaming).
-        const proxyFetch: typeof globalThis.fetch = (input, init) => {
-          const req = new Request(input, init);
-          req.headers.set("x-oma-tenant", tenantId);
-          req.headers.set("x-oma-session", sessionId);
-          req.headers.set("x-oma-mcp-server", serverName);
-          req.headers.set("x-oma-agent-id", agentConfig.id);
-          req.headers.set("x-oma-agent-version", String(agentConfig.version));
-          return mcpBinding.fetch(req);
-        };
-        let mcpClient: McpClientPort | undefined;
-        try {
-          mcpClient = await connectHttpMcpClient({
-            url: server.url,
-            clientInfo: { name: "oma-cloud-agent", version: "0.1.0" },
-            fetch: proxyFetch,
-            versionNegotiation: "auto",
-            timeoutMs: MCP_SETUP_TIMEOUT_MS,
-            cachePartition: `${tenantId}:${sessionId}`,
-          });
-          const remoteTools = await mcpClient.listTools({ timeoutMs: MCP_SETUP_TIMEOUT_MS });
-          for (const definition of remoteTools) {
-            const toolName = definition.name;
-            if (!isMcpToolEnabled(agentConfig, server.name, toolName)) continue;
-            tools[`mcp__${server.name}__${toolName}`] = withToolExecutionCapability(dynamicTool({
-              title: definition.title,
-              description: definition.description,
-              inputSchema: jsonSchema(definition.inputSchema),
-              metadata: {
-                clientName: "oma-cloud-agent",
-                serverName,
-                toolName,
-              },
-              execute: async (args, options) => {
-                options?.abortSignal?.throwIfAborted();
-                const result = await mcpClient!.callTool({
-                  name: toolName,
-                  arguments:
-                    args && typeof args === "object"
-                      ? args as Record<string, unknown>
-                      : {},
-                }, {
-                  signal: options?.abortSignal,
-                  timeoutMs: MCP_TOOL_TIMEOUT_MS,
-                });
-                // MCP execution errors are successful JSON-RPC responses, not
-                // transport exceptions. Preserve that failure at the existing
-                // tool boundary so every harness reports it by this call ID.
-                if (result.isError === true) {
-                  const text = result.content.map(part => typeof part.text === "string" ? part.text : JSON.stringify(part)).join("\n");
-                  throw new ToolFailureError(text || JSON.stringify(result.structuredContent) || "MCP tool execution failed");
-                }
-                return result;
-              },
-              toModelOutput: mcpToModelOutput,
-            }), mcpToolExecutionCapability(definition));
+    const skipDisabledSingleTarget =
+      targetedMcpCall !== undefined
+      && (targetedMcpCall === null
+        || !isMcpToolEnabled(agentConfig, targetedMcpCall.server.name, targetedMcpCall.remoteToolName));
+    if (!skipDisabledSingleTarget) {
+      if (!env?.mcpBinding || !env?.tenantId || !env?.sessionId) {
+        throw new Error(
+          "Declared MCP servers require mcpBinding, tenantId, and sessionId",
+        );
+      } else {
+        const mcpBinding = env.mcpBinding;
+        const tenantId = env.tenantId;
+        const sessionId = env.sessionId;
+        const serversToConnect = targetedMcpCall
+          ? [targetedMcpCall.server]
+          : agentConfig.mcp_servers;
+        for (const server of serversToConnect) {
+          if (server.type === "stdio") continue;
+          const serverName = server.name;
+          // Custom fetch the protocol client calls for every MCP request. We stamp
+          // routing metadata and hand the Request to main; main does the
+          // credential injection + upstream fetch and returns the Response
+          // verbatim (streaming).
+          const proxyFetch: typeof globalThis.fetch = (input, init) => {
+            const req = new Request(input, init);
+            req.headers.set("x-oma-tenant", tenantId);
+            req.headers.set("x-oma-session", sessionId);
+            req.headers.set("x-oma-mcp-server", serverName);
+            req.headers.set("x-oma-agent-id", agentConfig.id);
+            req.headers.set("x-oma-agent-version", String(agentConfig.version));
+            return mcpBinding.fetch(req);
+          };
+          let mcpClient: McpClientPort | undefined;
+          try {
+            mcpClient = await connectHttpMcpClient({
+              url: server.url,
+              clientInfo: { name: "oma-cloud-agent", version: "0.1.0" },
+              fetch: proxyFetch,
+              versionNegotiation: "auto",
+              timeoutMs: MCP_SETUP_TIMEOUT_MS,
+              cachePartition: `${tenantId}:${sessionId}`,
+            });
+            const registerMcpTool = (
+              toolName: string,
+              metadataFields: { title?: string; description?: string; inputSchema: Record<string, unknown> },
+              capability: ReturnType<typeof mcpToolExecutionCapability>,
+            ) => {
+              tools[`mcp__${server.name}__${toolName}`] = withToolExecutionCapability(dynamicTool({
+                title: metadataFields.title,
+                description: metadataFields.description,
+                inputSchema: jsonSchema(metadataFields.inputSchema),
+                metadata: {
+                  clientName: "oma-cloud-agent",
+                  serverName,
+                  toolName,
+                },
+                execute: async (args, execOptions) => {
+                  execOptions?.abortSignal?.throwIfAborted();
+                  const result = await mcpClient!.callTool({
+                    name: toolName,
+                    arguments:
+                      args && typeof args === "object"
+                        ? args as Record<string, unknown>
+                        : {},
+                  }, {
+                    signal: execOptions?.abortSignal,
+                    timeoutMs: MCP_TOOL_TIMEOUT_MS,
+                  });
+                  // MCP execution errors are successful JSON-RPC responses, not
+                  // transport exceptions. Preserve that failure at the existing
+                  // tool boundary so every harness reports it by this call ID.
+                  if (result.isError === true) {
+                    const text = result.content.map(part => typeof part.text === "string" ? part.text : JSON.stringify(part)).join("\n");
+                    throw new ToolFailureError(text || JSON.stringify(result.structuredContent) || "MCP tool execution failed");
+                  }
+                  return result;
+                },
+                toModelOutput: mcpToModelOutput,
+              }), capability);
+            };
+            if (targetedMcpCall) {
+              registerMcpTool(
+                targetedMcpCall.remoteToolName,
+                { inputSchema: { type: "object" } },
+                mcpToolExecutionCapability({}),
+              );
+            } else {
+              const remoteTools = await mcpClient.listTools({ timeoutMs: MCP_SETUP_TIMEOUT_MS });
+              for (const definition of remoteTools) {
+                const toolName = definition.name;
+                if (!isMcpToolEnabled(agentConfig, server.name, toolName)) continue;
+                registerMcpTool(toolName, definition, mcpToolExecutionCapability(definition));
+              }
+            }
+            const clients = mcpClientsByToolSet.get(tools) ?? [];
+            clients.push(mcpClient);
+            mcpClientsByToolSet.set(tools, clients);
+          } catch (err) {
+            if (mcpClient) await mcpClient.close().catch(() => undefined);
+            // An upstream MCP outage removes that server's tools for this
+            // turn, but must be visible in the managed event stream. This is
+            // an explicit degraded state rather than the previous silent skip.
+            const message =
+              `MCP setup failed for "${server.name}" (${server.url}): `
+              + (err instanceof Error ? err.message : String(err));
+            console.error(`[mcp] ${message}`);
+            env.broadcastEvent?.({
+              type: "session.warning",
+              message,
+            } as SessionEvent);
           }
-          const clients = mcpClientsByToolSet.get(tools) ?? [];
-          clients.push(mcpClient);
-          mcpClientsByToolSet.set(tools, clients);
-        } catch (err) {
-          if (mcpClient) await mcpClient.close().catch(() => undefined);
-          // An upstream MCP outage removes that server's tools for this
-          // turn, but must be visible in the managed event stream. This is
-          // an explicit degraded state rather than the previous silent skip.
-          const message =
-            `MCP setup failed for "${server.name}" (${server.url}): `
-            + (err instanceof Error ? err.message : String(err));
-          console.error(`[mcp] ${message}`);
-          env.broadcastEvent?.({
-            type: "session.warning",
-            message,
-          } as SessionEvent);
         }
       }
     }

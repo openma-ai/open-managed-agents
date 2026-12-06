@@ -1,8 +1,6 @@
 import { expect, it } from "vitest";
 import type { HarnessRuntime } from "../src/interface";
 import { parkUnknownToolRetry, requestUnknownToolRetry } from "../src/unknown-tool-retry";
-import { AcpProxyHarness } from "../src/acp-proxy-loop";
-import type { HarnessContext } from "../src/interface";
 
 it("does not let another lane's last event unpark the primary unknown", () => {
   const events = [
@@ -13,19 +11,6 @@ it("does not let another lane's last event unpark the primary unknown", () => {
   ];
   const runtime={history:{getEvents:()=>events},broadcast:(event:unknown)=>events.push(event as never)} as unknown as HarnessRuntime;
   expect(parkUnknownToolRetry(runtime)).toBe(true);
-  expect(runtime.pendingConfirmations).toEqual(["retry:effect"]);
-});
-it("does not connect a native proxy while an unknown retry waits for authorization", async () => {
-  const events = [
-    {id:"effect",type:"agent.tool_use",name:"bash",input:{command:"effect"}},
-    {type:"session.warning",source:"tool_outcome_unknown",details:{outcome:"dispatched_unknown",tool_use_id:"effect",retry_request_id:"retry:effect"}},
-    {id:"retry:effect",type:"agent.tool_use",name:"bash",input:{command:"effect"}},
-  ];
-  let connects=0;
-  const runtime={history:{getEvents:()=>events},broadcast:(event:unknown)=>events.push(event as never)} as unknown as HarnessRuntime;
-  const ctx={runtime,agent:{runtime_binding:{runtime_id:"native"}},session_id:"session",runnerRelay:{attachHarness:async()=>{connects++;return {type:"refused",status:404};}},userMessage:{type:"user.message",content:[{type:"text",text:"continue"}]}} as unknown as HarnessContext;
-  await new AcpProxyHarness().run(ctx);
-  expect(connects).toBe(0);
   expect(runtime.pendingConfirmations).toEqual(["retry:effect"]);
 });
 it("does not copy the original event timestamp onto a new retry authorization", () => {

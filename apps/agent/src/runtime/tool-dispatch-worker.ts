@@ -9,6 +9,7 @@ import {
   type CodemodeCheckpoint,
   type CodemodeRuntime,
   type HistoryStore,
+  type ProcessHandle,
   type ResolvedModelCardCredentials,
   type SandboxExecutor,
 } from "@open-managed-agents/agent-harness";
@@ -16,11 +17,22 @@ import type { LanguageModel } from "ai";
 import type { SharedV3ProviderOptions } from "@ai-sdk/provider";
 import type { RuntimeAgentConfig as AgentConfig } from "@open-managed-agents/api-types";
 import type { BrowserHarness } from "@open-managed-agents/browser-harness";
+import { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-cf";
 import {
+  issueToolWorkerSessionToken,
+  TOOL_WORKER_TOKEN_PURPOSE,
+} from "@open-managed-agents/managed-agents-adapters-runtime";
+import {
+  classifyToolExecutionPlane,
   DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
+  HOST_IO_TOOL_NAMES,
+  MCP_TOOL_NAME_PREFIX,
+  SANDBOX_LOCAL_TOOL_NAMES,
   ToolRequestDispatcher,
   ToolRequestWorker,
   type ToolDispatcherPort,
+  type ToolExecutionPlane,
+  type ToolNameFilter,
   type ToolRequest,
   type ToolRequestFence,
   type ToolRequestResult,
@@ -32,6 +44,7 @@ import {
   generateEventId,
   type ContentBlock,
   type EnvironmentConfig,
+  type HostToolQueueMessage,
   type SessionEvent,
   type UserToolResultEvent,
 } from "@open-managed-agents/shared";
@@ -41,6 +54,7 @@ import { SqlToolRequestStore } from "@open-managed-agents/managed-agents-adapter
 import { buildCfTenantDbProvider } from "@open-managed-agents/services";
 import { cfWorkersAiToMarkdown } from "@open-managed-agents/markdown";
 import type { SandboxExecutionFence } from "./cloudflare-session-sandbox";
+import type { CloudflareSandbox } from "./sandbox";
 
 export interface ToolDispatchState {
   tenant_id: string;
@@ -134,23 +148,39 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Preserve structured multimodal content blocks when converting worker output to CMA tool_result content. */
+/** Preserve structured multimodal content blocks (and MCP CallToolResult payloads) when converting worker output to CMA tool_result content. */
 export function toCfToolResultContentBlocks(value: unknown): ContentBlock[] {
   if (typeof value === "string") {
     return [{ type: "text", text: value }];
   }
+  const mapBlock = (item: unknown): ContentBlock | null => {
+    if (!isObjectRecord(item) || typeof item.type !== "string") return null;
+    if (item.type === "text" && typeof item.text === "string") {
+      return { type: "text", text: item.text } as ContentBlock;
+    }
+    if (item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
+      return { type: "image", source: { type: "base64", media_type: item.mimeType, data: item.data } } as unknown as ContentBlock;
+    }
+    if (item.type === "image" || item.type === "document") {
+      return item as unknown as ContentBlock;
+    }
+    return null;
+  };
   if (Array.isArray(value)) {
-    const blocks = value.filter(
-      (item): item is ContentBlock => isObjectRecord(item) && typeof item.type === "string",
-    );
+    const blocks = value.map(mapBlock).filter((b): b is ContentBlock => b !== null);
     if (blocks.length === value.length && blocks.length > 0) {
       return blocks;
     }
   }
-  if (isObjectRecord(value) && typeof value.type === "string") {
-    if (value.type === "text" || value.type === "image" || value.type === "document") {
-      return [value as unknown as ContentBlock];
+  const single = mapBlock(value);
+  if (single !== null) return [single];
+  if (isObjectRecord(value) && Array.isArray(value.content)) {
+    const blocks = value.content.map((part) => mapBlock(part) ?? ({ type: "text", text: JSON.stringify(part) ?? String(part) } as ContentBlock));
+    if (blocks.length > 0) return blocks;
+    if (value.structuredContent !== undefined) {
+      return [{ type: "text", text: JSON.stringify(value.structuredContent) ?? "" }];
     }
+    return [{ type: "text", text: "" }];
   }
   return [{ type: "text", text: JSON.stringify(value) ?? String(value) }];
 }
@@ -167,8 +197,15 @@ export class SessionToolDispatchController {
   private readonly wakeResolvers = new Map<string, () => void>();
   private readonly dispatchers = new Map<string, Promise<ToolRequestDispatcher>>();
   private readonly nonParkingThreads = new Set<string>();
+  private readonly inFlightNonParkingTokens = new Set<object>();
   private readonly activeWorkers = new Map<string, ToolRequestWorker>();
   private readonly sessionAborts = new Map<string, AbortController>();
+  private readonly fallbackPlanes = new Map<string, Set<ToolExecutionPlane>>();
+  private readonly sandboxWorkerProcs = new Map<
+    string,
+    { proc: Pick<ProcessHandle, "id" | "pid" | "kill" | "getStatus">; expiresAtMs: number }
+  >();
+  private readonly sandboxWorkerLaunching = new Map<string, Promise<boolean>>();
   private readonly activeDrainFences = new Map<
     string,
     {
@@ -201,7 +238,7 @@ export class SessionToolDispatchController {
     if (pending?.some((item) => item.execution === "worker")) return true;
     try {
       const row = this.host.ctx.storage.sql
-        .exec<{ present: number }>("SELECT 1 AS present FROM events WHERE type = 'agent.tool_use' LIMIT 1")
+        .exec<{ present: number }>("SELECT 1 AS present FROM events WHERE type IN ('agent.tool_use', 'agent.mcp_tool_use') LIMIT 1")
         .toArray()[0];
       return row !== undefined;
     } catch {
@@ -209,9 +246,14 @@ export class SessionToolDispatchController {
     }
   }
 
-  /** Cold-start / alarm recovery: inspect tenant D1 for any queued, claimed,
-   * or completed-unpublished tool requests for this Session, wake the worker
-   * drain, and return the earliest alarm timestamp needed as a lease/eviction safety net. */
+  /** External wake entry point called after offloaded `sandbox_local` or `host_io` work finishes. */
+  async wakeFromExternal(): Promise<void> {
+    await this.recoverSession();
+  }
+
+  /** Cold-start / alarm / external-wake recovery: reclaim expired leases,
+   * publish completed results in admission order, and wake only the planes
+   * needed for any remaining queued work without holding the DO unnecessarily. */
   async recoverSession(): Promise<{ hasOpenRequests: boolean; nextWakeAtMs: number | null }> {
     const state = this.host.state;
     if (!state.tenant_id || !state.session_id || !this.hasTenantDatabase() || !this.hasLocalToolEvidence()) {
@@ -219,28 +261,124 @@ export class SessionToolDispatchController {
     }
     const db = await buildCfTenantDbProvider(this.host.env).resolve(state.tenant_id);
     const sql = new CfD1SqlClient(db);
-    const open = await sql
+    const initial = await sql
       .prepare(
-        `SELECT state, lease_expires_at_ms
+        `SELECT id, tool_name, state, lease_expires_at_ms, session_thread_id
            FROM managed_tool_requests
           WHERE workspace_id = ? AND session_id = ?
             AND (state IN ('queued', 'claimed') OR (state = 'completed' AND published_at_ms IS NULL))`,
       )
       .bind(state.tenant_id, state.session_id)
-      .all<{ state: string; lease_expires_at_ms: number | string | null }>();
-    const rows = open.results ?? [];
+      .all<{
+        id: string;
+        tool_name: string;
+        state: string;
+        lease_expires_at_ms: number | string | null;
+        session_thread_id: string | null;
+      }>();
+    if ((initial.results ?? []).length === 0) {
+      return { hasOpenRequests: false, nextWakeAtMs: null };
+    }
+
+    const store = new SqlToolRequestStore(sql, { dialect: "sqlite" });
+    await store.reclaimExpired({
+      now: new Date().toISOString(),
+      maxAttempts: DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
+      workspaceId: state.tenant_id,
+      sessionId: state.session_id,
+    });
+
+    const ready = await store.listPublishable({
+      workspaceId: state.tenant_id,
+      sessionId: state.session_id,
+    });
+    for (const req of ready) {
+      await this.publish(req);
+      await store.markPublished({ requestId: req.id, publishedAt: new Date().toISOString() });
+    }
+
+    const after = await sql
+      .prepare(
+        `SELECT id, tool_name, state, lease_expires_at_ms, session_thread_id
+           FROM managed_tool_requests
+          WHERE workspace_id = ? AND session_id = ?
+            AND (state IN ('queued', 'claimed') OR (state = 'completed' AND published_at_ms IS NULL))`,
+      )
+      .bind(state.tenant_id, state.session_id)
+      .all<{
+        id: string;
+        tool_name: string;
+        state: string;
+        lease_expires_at_ms: number | string | null;
+        session_thread_id: string | null;
+      }>();
+    const rows = after.results ?? [];
     if (rows.length === 0) {
       return { hasOpenRequests: false, nextWakeAtMs: null };
     }
+
     const now = Date.now();
     let nextWakeAtMs: number | null = null;
+    let firstHostQueued: { id: string; sessionThreadId?: string } | null = null;
+    let needsSandboxWorker = false;
+    let needsLocalDrain = false;
+
     for (const row of rows) {
       const candidate = row.state === "claimed" && row.lease_expires_at_ms !== null
         ? Math.max(now + 250, Number(row.lease_expires_at_ms) + 250)
         : now + 5_000;
       nextWakeAtMs = nextWakeAtMs === null ? candidate : Math.min(nextWakeAtMs, candidate);
+
+      if (row.state !== "queued") continue;
+      const threadId = row.session_thread_id ?? "sthr_primary";
+      if (this.nonParkingThreads.has(threadId)) {
+        needsLocalDrain = true;
+        continue;
+      }
+      const plane = classifyToolExecutionPlane(row.tool_name);
+      if (plane === "host_io" && this.canOffloadHostIo(state.session_id)) {
+        if (!firstHostQueued) {
+          firstHostQueued = {
+            id: row.id,
+            ...(row.session_thread_id ? { sessionThreadId: row.session_thread_id } : {}),
+          };
+        }
+      } else if (plane === "sandbox_local" && this.canOffloadSandboxLocal(state.session_id)) {
+        needsSandboxWorker = true;
+      } else {
+        needsLocalDrain = true;
+      }
     }
-    this.wake(state.session_id);
+
+    if (firstHostQueued) {
+      this.host.ctx.waitUntil(
+        this.enqueueHostIoQueue({
+          workspaceId: state.tenant_id,
+          sessionId: state.session_id,
+          requestId: firstHostQueued.id,
+          sessionThreadId: firstHostQueued.sessionThreadId,
+        }).catch(() => {
+          this.markPlaneFallback(state.session_id, "host_io");
+          this.wake(state.session_id);
+        }),
+      );
+    }
+    if (needsSandboxWorker) {
+      this.host.ctx.waitUntil(
+        this.ensureSandboxToolWorker(state.session_id).then((started) => {
+          if (!started) {
+            this.markPlaneFallback(state.session_id, "sandbox_local");
+            this.wake(state.session_id);
+          }
+        }).catch(() => {
+          this.markPlaneFallback(state.session_id, "sandbox_local");
+          this.wake(state.session_id);
+        }),
+      );
+    }
+    if (needsLocalDrain) {
+      this.wake(state.session_id);
+    }
     return { hasOpenRequests: true, nextWakeAtMs };
   }
 
@@ -267,7 +405,7 @@ export class SessionToolDispatchController {
               sessionThreadId: threadId,
               parkAfterEnqueue,
               pollIntervalMs: parkAfterEnqueue ? 50 : 10,
-              onEnqueued: (request) => this.wake(request.sessionId),
+              onEnqueued: (request) => this.onEnqueued(request),
             }),
         );
         cached.catch(() => {
@@ -282,7 +420,16 @@ export class SessionToolDispatchController {
     return {
       dispatch: async (input, signal) => {
         const inner = await getDispatcher();
-        return inner.dispatch(input, signal);
+        if (parkAfterEnqueue) {
+          return inner.dispatch(input, signal);
+        }
+        const token = {};
+        this.inFlightNonParkingTokens.add(token);
+        try {
+          return await inner.dispatch(input, signal);
+        } finally {
+          this.inFlightNonParkingTokens.delete(token);
+        }
       },
     };
   }
@@ -295,6 +442,11 @@ export class SessionToolDispatchController {
     // session-wide interrupts cancel durable tool requests for the session.
     if (threadId !== undefined && threadId !== "sthr_primary" && this.nonParkingThreads.has(threadId)) {
       return;
+    }
+    const workerProc = this.sandboxWorkerProcs.get(state.session_id);
+    if (workerProc) {
+      this.sandboxWorkerProcs.delete(state.session_id);
+      await workerProc.proc.kill("SIGTERM").catch(() => undefined);
     }
     this.sessionAborts.get(state.session_id)?.abort();
     this.activeWorkers.get(state.session_id)?.abortSession({
@@ -319,6 +471,172 @@ export class SessionToolDispatchController {
   private async createStore(tenantId: string): Promise<SqlToolRequestStore> {
     const db = await buildCfTenantDbProvider(this.host.env).resolve(tenantId);
     return new SqlToolRequestStore(new CfD1SqlClient(db), { dialect: "sqlite" });
+  }
+
+  private doNameKind(workspaceId: string, sessionId: string): "scoped" | "legacy" {
+    return this.host.env.SESSION_DO?.idFromName(JSON.stringify([workspaceId, sessionId])).toString()
+      === this.host.ctx.id.toString()
+      ? "scoped"
+      : "legacy";
+  }
+
+  private isPlaneFallback(sessionId: string, plane: ToolExecutionPlane): boolean {
+    return this.fallbackPlanes.get(sessionId)?.has(plane) ?? false;
+  }
+
+  private markPlaneFallback(sessionId: string, plane: ToolExecutionPlane): void {
+    let planes = this.fallbackPlanes.get(sessionId);
+    if (!planes) {
+      planes = new Set();
+      this.fallbackPlanes.set(sessionId, planes);
+    }
+    planes.add(plane);
+  }
+
+  private canOffloadHostIo(sessionId: string): boolean {
+    return Boolean(this.host.env.HOST_TOOL_QUEUE)
+      && this.hasTenantDatabase()
+      && !this.isPlaneFallback(sessionId, "host_io");
+  }
+
+  private canOffloadSandboxLocal(sessionId: string): boolean {
+    return Boolean(this.host.env.PUBLIC_BASE_URL && this.host.env.PLATFORM_ROOT_SECRET)
+      && this.hasTenantDatabase()
+      && !this.isPlaneFallback(sessionId, "sandbox_local");
+  }
+
+  private localToolFilter(sessionId: string): ToolNameFilter {
+    if (this.inFlightNonParkingTokens.size > 0) return {};
+    const excludeToolNames: string[] = [];
+    let excludeToolNamePrefixes: string[] | undefined;
+    if (this.canOffloadSandboxLocal(sessionId)) {
+      excludeToolNames.push(...SANDBOX_LOCAL_TOOL_NAMES);
+    }
+    if (this.canOffloadHostIo(sessionId)) {
+      excludeToolNames.push(...HOST_IO_TOOL_NAMES);
+      excludeToolNamePrefixes = [MCP_TOOL_NAME_PREFIX];
+    }
+    return {
+      ...(excludeToolNames.length > 0 ? { excludeToolNames } : {}),
+      ...(excludeToolNamePrefixes ? { excludeToolNamePrefixes } : {}),
+    };
+  }
+
+  private async enqueueHostIoQueue(input: {
+    workspaceId: string;
+    sessionId: string;
+    requestId?: string;
+    sessionThreadId?: string;
+  }): Promise<void> {
+    const queue = this.host.env.HOST_TOOL_QUEUE;
+    if (!queue) throw new Error("HOST_TOOL_QUEUE unavailable");
+    const msg: HostToolQueueMessage = {
+      workspaceId: input.workspaceId,
+      sessionId: input.sessionId,
+      doNameKind: this.doNameKind(input.workspaceId, input.sessionId),
+      sandboxId: this.host.ctx.id.toString().slice(0, 63),
+      ...(input.requestId ? { requestId: input.requestId } : {}),
+      ...(input.sessionThreadId ? { sessionThreadId: input.sessionThreadId } : {}),
+    };
+    await queue.send(msg);
+  }
+
+  private ensureSandboxToolWorker(sessionId: string): Promise<boolean> {
+    const inflight = this.sandboxWorkerLaunching.get(sessionId);
+    if (inflight) return inflight;
+    const launch = (async (): Promise<boolean> => {
+      const state = this.host.state;
+      const publicBaseUrl = this.host.env.PUBLIC_BASE_URL;
+      const rootSecret = this.host.env.PLATFORM_ROOT_SECRET;
+      if (!publicBaseUrl || !rootSecret || !state.tenant_id || !state.session_id) return false;
+
+      const existing = this.sandboxWorkerProcs.get(sessionId);
+      if (existing && existing.expiresAtMs > Date.now() + 60_000) {
+        try {
+          if (await existing.proc.getStatus() === "running") return true;
+        } catch {
+          // Process exited or unavailable; respawn below.
+        }
+        this.sandboxWorkerProcs.delete(sessionId);
+      }
+
+      const sandbox = await this.host.getOrCreateSandbox();
+      let runnerTarget: { startToolWorker?: CloudflareSandbox["startToolWorker"] } = sandbox as never;
+      if (
+        typeof runnerTarget.startToolWorker !== "function"
+        && "runtime" in (sandbox as object)
+        && typeof (sandbox as { runtime?: unknown }).runtime === "function"
+      ) {
+        runnerTarget = (await (sandbox as unknown as { runtime(): Promise<unknown> }).runtime()) as never;
+      }
+      if (typeof runnerTarget?.startToolWorker !== "function") return false;
+
+      const ttlMs = 30 * 60 * 1000;
+      const token = await issueToolWorkerSessionToken({
+        crypto: new WebCryptoAesGcm(rootSecret, TOOL_WORKER_TOKEN_PURPOSE),
+        workspaceId: state.tenant_id,
+        sessionId: state.session_id,
+        workerId: `sbx-worker:${state.session_id}:${crypto.randomUUID().slice(0, 8)}`,
+        doNameKind: this.doNameKind(state.tenant_id, state.session_id),
+        ttlMs,
+      });
+      const proc = await runnerTarget.startToolWorker({
+        workspaceId: state.tenant_id,
+        sessionId: state.session_id,
+        controlPlaneBaseUrl: publicBaseUrl,
+        token,
+        leaseTtlMs: CF_TOOL_WORKER_LEASE_TTL_MS,
+      });
+      if (!proc) return false;
+      this.sandboxWorkerProcs.set(sessionId, { proc, expiresAtMs: Date.now() + ttlMs });
+      return true;
+    })().finally(() => {
+      if (this.sandboxWorkerLaunching.get(sessionId) === launch) {
+        this.sandboxWorkerLaunching.delete(sessionId);
+      }
+    });
+    this.sandboxWorkerLaunching.set(sessionId, launch);
+    return launch;
+  }
+
+  private onEnqueued(request: ToolRequest): void {
+    // Arm a durable DO alarm safety net so eviction/hibernation still reclaims open D1 requests.
+    void this.host.armToolWorkerAlarm?.(Date.now() + Math.min(15_000, CF_TOOL_WORKER_LEASE_TTL_MS)).catch(() => undefined);
+    const threadId = request.sessionThreadId ?? "sthr_primary";
+    if (this.nonParkingThreads.has(threadId)) {
+      this.wake(request.sessionId);
+      return;
+    }
+    const plane = classifyToolExecutionPlane(request.toolName);
+    if (plane === "host_io" && this.canOffloadHostIo(request.sessionId)) {
+      this.host.ctx.waitUntil(
+        this.enqueueHostIoQueue({
+          workspaceId: request.workspaceId,
+          sessionId: request.sessionId,
+          requestId: request.id,
+          ...(request.sessionThreadId ? { sessionThreadId: request.sessionThreadId } : {}),
+        }).catch(() => {
+          this.markPlaneFallback(request.sessionId, "host_io");
+          this.wake(request.sessionId);
+        }),
+      );
+      return;
+    }
+    if (plane === "sandbox_local" && this.canOffloadSandboxLocal(request.sessionId)) {
+      this.host.ctx.waitUntil(
+        this.ensureSandboxToolWorker(request.sessionId).then((started) => {
+          if (!started) {
+            this.markPlaneFallback(request.sessionId, "sandbox_local");
+            this.wake(request.sessionId);
+          }
+        }).catch(() => {
+          this.markPlaneFallback(request.sessionId, "sandbox_local");
+          this.wake(request.sessionId);
+        }),
+      );
+      return;
+    }
+    this.wake(request.sessionId);
   }
 
   private wake(sessionId: string): void {
@@ -398,8 +716,13 @@ export class SessionToolDispatchController {
     const inFlight = new Set<Promise<void>>();
     const signal = abortController.signal;
     try {
+      let ranLocal = false;
       while (!signal.aborted) {
-        const { started } = await worker.pollAndStart(signal, { sessionId });
+        const { didWork, started } = await worker.pollAndStart(signal, {
+          sessionId,
+          ...this.localToolFilter(sessionId),
+        });
+        if (didWork) ranLocal = true;
         for (const task of started) {
           const tracked = task.finally(() => {
             inFlight.delete(tracked);
@@ -418,6 +741,9 @@ export class SessionToolDispatchController {
       await Promise.allSettled(inFlight);
       if (!signal.aborted) {
         await worker.drainPublishable({ sessionId });
+        if (ranLocal && (this.canOffloadHostIo(sessionId) || this.canOffloadSandboxLocal(sessionId))) {
+          await this.recoverSession().catch(() => undefined);
+        }
       }
     } finally {
       if (this.activeWorkers.get(sessionId) === worker) {
@@ -522,7 +848,7 @@ export class SessionToolDispatchController {
         listWakeups: () => this.host.listWakeups(),
         delegateToAgent: (agentId, message) =>
           this.adapters.delegateToAgentForTool(agentId, message, threadId, sandbox, signal),
-      }, { enforcePermissions: false });
+      }, { enforcePermissions: false, targetToolName: target.toolName });
       try {
         const tool = tools[target.toolName];
         if (!tool?.execute) throw new Error(`Tool ${target.toolName} is not executable`);
@@ -641,18 +967,48 @@ export async function acceptToolResultEvent(
       message: `tool_use_id ${toolResult.tool_use_id} does not match any tool use in this session` } }),
       { status: 400, headers: { "content-type": "application/json" } });
   }
+  const events = history.getEvents();
+  const isMcpUse = events.some(
+    (candidate) => candidate.type === "agent.mcp_tool_use" && (candidate as { id?: unknown }).id === toolResult.tool_use_id,
+  );
+  if ((toolResult as { outcome?: unknown }).outcome === "dispatched_unknown") {
+    const warningExists = events.some(
+      (candidate) => candidate.type === "session.warning"
+        && candidate.source === "tool_outcome_unknown"
+        && ((candidate.details as Record<string, unknown> | undefined)?.tool_use_id === toolResult.tool_use_id
+          || (candidate.details as Record<string, unknown> | undefined)?.toolUseId === toolResult.tool_use_id),
+    );
+    if (!warningExists) {
+      host.appendToolResultTranscript({
+        type: "session.warning",
+        source: "tool_outcome_unknown",
+        message: "The tool outcome is unknown. Observe its error; another attempt at the same effect requires explicit authorization.",
+        ...(threadId !== "sthr_primary" ? { session_thread_id: threadId } : {}),
+        details: { outcome: "dispatched_unknown", tool_use_id: toolResult.tool_use_id },
+      } as SessionEvent, threadId);
+    }
+  }
   const stamped = toolResult as UserToolResultEvent & { id?: string; processed_at?: string };
   if (!stamped.id) stamped.id = `sevt_${generateEventId()}`;
   stamped.processed_at = host.processedNow();
   host.markAcceptedEventsProcessed([stamped.id], stamped.processed_at);
-  const transcript: SessionEvent = {
-    type: "agent.tool_result",
-    tool_use_id: toolResult.tool_use_id,
-    content: toolResult.content,
-    parent_event_id: toolResult.tool_use_id,
-    ...(toolResult.is_error === true ? { is_error: true } : {}),
-    ...(threadId !== "sthr_primary" ? { session_thread_id: threadId } : {}),
-  } as unknown as SessionEvent;
+  const transcript: SessionEvent = isMcpUse
+    ? ({
+        type: "agent.mcp_tool_result",
+        mcp_tool_use_id: toolResult.tool_use_id,
+        content: toolResult.content,
+        parent_event_id: toolResult.tool_use_id,
+        ...(toolResult.is_error === true ? { is_error: true } : {}),
+        ...(threadId !== "sthr_primary" ? { session_thread_id: threadId } : {}),
+      } as unknown as SessionEvent)
+    : ({
+        type: "agent.tool_result",
+        tool_use_id: toolResult.tool_use_id,
+        content: toolResult.content,
+        parent_event_id: toolResult.tool_use_id,
+        ...(toolResult.is_error === true ? { is_error: true } : {}),
+        ...(threadId !== "sthr_primary" ? { session_thread_id: threadId } : {}),
+      } as unknown as SessionEvent);
   // Publish the harness transcript at admission time. This makes a worker
   // result durable before a concurrent client answer can resume the model,
   // while the user.tool_result remains the public CMA receipt in the queue.
@@ -684,8 +1040,7 @@ export async function executeConfirmedToolDispatch(input: {
   const { allTools, pending, dispatcher, parentSignal, markPendingAsWorker, emitResult } = input;
   const target = resolveProxiedToolCall(pending.toolName, pending.args);
   const originalTool = allTools[target.toolName];
-  const isHostInTurn = target.toolName.startsWith("mcp__")
-    || originalTool?.metadata?.openmaHostOrchestration === true;
+  const isHostInTurn = originalTool?.metadata?.openmaHostOrchestration === true;
 
   if (!isHostInTurn && dispatcher) {
     const capability = resolveToolCapability(originalTool, target.args);

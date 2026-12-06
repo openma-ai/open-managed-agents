@@ -31,57 +31,85 @@ export class SqlWorkFinalization implements WorkFinalizationPersistencePort {
       .bind(c.workspaceId,c.sessionId,c.environmentId,c.environmentId,c.workId,c.generation,c.holder).first<{revision:number;archived_at:number|null}>();
     return row===null?null:{revision:Number(row.revision),archived:row.archived_at!==null};
   }
+  private async checkSnapshotRevision(
+    input:WorkTurnRequest,
+    initial:{revision:number;archived:boolean},
+    canRetry:boolean,
+  ):Promise<"current"|"retry"|WorkTurnState>{
+    const c=input.claim;
+    const latestRevision=await this.revision(input);
+    if(latestRevision===null){
+      console.warn(JSON.stringify({op:"work.finalization.authority_changed",session_id:c.sessionId,work_id:c.workId,generation:c.generation,turn_id:input.turnId,initial_revision:initial.revision,latest_revision:null,latest_archived:null}));
+      return reject("authority_changed");
+    }
+    if(latestRevision.revision!==initial.revision||latestRevision.archived!==initial.archived){
+      if(canRetry)return "retry";
+      console.warn(JSON.stringify({op:"work.finalization.authority_changed",session_id:c.sessionId,work_id:c.workId,generation:c.generation,turn_id:input.turnId,initial_revision:initial.revision,latest_revision:latestRevision.revision,latest_archived:latestRevision.archived}));
+      return reject("authority_changed");
+    }
+    return "current";
+  }
   private async load(input:WorkTurnRequest):Promise<{state:WorkTurnState;pendingRequestIds?:string[];source?:Row & {decoded:Source}}>{
     const c=input.claim;
     if(![c.workspaceId,c.sessionId,c.environmentId,c.workId,c.holder,input.turnId].every(v=>typeof v==="string"&&v.length>0)||!Number.isSafeInteger(c.generation)||c.generation<1)return {state:reject("claim")};
-    const revisionRow=await this.revision(input);
-    if(revisionRow===null)return {state:reject("claim")};
-    const revision=revisionRow.revision;
-    const [events,initial]=await Promise.all([
-      this.sql.prepare("SELECT document FROM managed_session_events WHERE workspace_id=? AND session_id=?").bind(c.workspaceId,c.sessionId).all<Row>(),
-      this.sql.prepare("SELECT document,sequence FROM managed_session_initial_events WHERE workspace_id=? AND session_id=?").bind(c.workspaceId,c.sessionId).all<Row>(),
-    ]);
-    const snapshot = [...(events.results ?? []), ...(initial.results ?? [])]
-      .map(row => ({ ...row, decoded: decodeSessionEventDocument(row.document) }));
-    const plan = inspectCanonicalWorkTurn({ rows: snapshot, revision, sessionId: c.sessionId,
-      turnId: input.turnId, workId: c.workId, generation: c.generation });
-    if (plan.type !== "turn") return { state: plan };
-    // A queued input is not another active execution. Finishing this consumed
-    // turn never stops Work or consumes its successor. A successor that has
-    // already started does block old-turn state/physical publication.
-    if (plan.successors.some(next => next.consumption === "other-turn")) {
-      return { state: reject("newer_input") };
+    const MAX_SNAPSHOT_ATTEMPTS=3;
+    for(let attempt=0;attempt<MAX_SNAPSHOT_ATTEMPTS;attempt++){
+      const canRetry=attempt+1<MAX_SNAPSHOT_ATTEMPTS;
+      const revisionRow=await this.revision(input);
+      if(revisionRow===null)return {state:reject("claim")};
+      const revision=revisionRow.revision;
+      const [events,initial]=await Promise.all([
+        this.sql.prepare("SELECT document FROM managed_session_events WHERE workspace_id=? AND session_id=?").bind(c.workspaceId,c.sessionId).all<Row>(),
+        this.sql.prepare("SELECT document,sequence FROM managed_session_initial_events WHERE workspace_id=? AND session_id=?").bind(c.workspaceId,c.sessionId).all<Row>(),
+      ]);
+      // Confirm snapshot consistency before inspectCanonicalWorkTurn: a concurrent
+      // turn or usage append can bump revision during reads, causing torn rows
+      // or position.revision > revision gaps. Retry cleanly on revision bumps;
+      // never retry claim loss.
+      const snapshotCheck=await this.checkSnapshotRevision(input,revisionRow,canRetry);
+      if(snapshotCheck==="retry")continue;
+      if(snapshotCheck!=="current")return {state:snapshotCheck};
+      const snapshot = [...(events.results ?? []), ...(initial.results ?? [])]
+        .map(row => ({ ...row, decoded: decodeSessionEventDocument(row.document) }));
+      const plan = inspectCanonicalWorkTurn({ rows: snapshot, revision, sessionId: c.sessionId,
+        turnId: input.turnId, workId: c.workId, generation: c.generation });
+      if (plan.type !== "turn") return { state: plan };
+      // A queued input is not another active execution. Finishing this consumed
+      // turn never stops Work or consumes its successor. A successor that has
+      // already started does block old-turn state/physical publication.
+      if (plan.successors.some(next => next.consumption === "other-turn")) {
+        return { state: reject("newer_input") };
+      }
+      // Pending successors do not invalidate admission of the earlier root.
+      // Bootstrap chooses canonical order; this read never consumes either input.
+      const { rows, source, terminal } = plan;
+      // Archiving ends admission and sandbox ownership, but it must not erase a
+      // terminal already committed by this Work. Cleanup publication is
+      // idempotent and may finish after the client archives the Session; an
+      // archived, non-terminal turn can never be admitted or settled here.
+      if (revisionRow.archived && terminal === null) return {state:reject("session_archived")};
+      if(!terminal && source.decoded.consumedByExecutionId===undefined) {
+        // Admission is distinct from terminal evidence. Reuse the shared parked
+        // call planner; its latest status is never a committed-turn receipt.
+        const wire=rows.map(({decoded:{event}})=>{
+          const e=event as typeof event & {customToolUseId?:string;toolUseId?:string;sessionThreadId?:string;stopReason?:{type:string;eventIds?:string[]}};
+          return {...e,session_thread_id:e.sessionThreadId,custom_tool_use_id:e.customToolUseId,tool_use_id:e.toolUseId,
+            stop_reason:e.stopReason && {type:e.stopReason.type,event_ids:e.stopReason.eventIds}};
+        });
+        const pending=outstandingRequiresAction(wire);
+        if(pending && pending.length>0)return {state:gap("requires_action_pending")};
+        const current=await new SqlSessionRuntimeProjectionPersistence(this.sql, { dialect: this.dialect }).findCurrent(c);
+        if(current && sessionBudgetExhausted(current.session))return {state:gap("budget_paused")};
+        const work=await this.sql.prepare("SELECT state FROM managed_environment_work WHERE workspace_id=? AND id=?")
+          .bind(c.workspaceId,c.workId).first<{state:string}>();
+        if(work?.state==="stopping")return {state:reject("work_stopping")};
+        const postAdmissionCheck=await this.checkSnapshotRevision(input,revisionRow,canRetry);
+        if(postAdmissionCheck==="retry")continue;
+        if(postAdmissionCheck!=="current")return {state:postAdmissionCheck};
+      }
+      return {state:{type:"current",revision,consumed:source.decoded.consumedByExecutionId===input.turnId,terminal},source,pendingRequestIds:plan.pendingRequestIds};
     }
-    // Pending successors do not invalidate admission of the earlier root.
-    // Bootstrap chooses canonical order; this read never consumes either input.
-    const { rows, source, terminal } = plan;
-    // Archiving ends admission and sandbox ownership, but it must not erase a
-    // terminal already committed by this Work. Cleanup publication is
-    // idempotent and may finish after the client archives the Session; an
-    // archived, non-terminal turn can never be admitted or settled here.
-    if (revisionRow.archived && terminal === null) return {state:reject("session_archived")};
-    if(!terminal && source.decoded.consumedByExecutionId===undefined) {
-      // Admission is distinct from terminal evidence. Reuse the shared parked
-      // call planner; its latest status is never a committed-turn receipt.
-      const wire=rows.map(({decoded:{event}})=>{
-        const e=event as typeof event & {customToolUseId?:string;toolUseId?:string;sessionThreadId?:string;stopReason?:{type:string;eventIds?:string[]}};
-        return {...e,session_thread_id:e.sessionThreadId,custom_tool_use_id:e.customToolUseId,tool_use_id:e.toolUseId,
-          stop_reason:e.stopReason && {type:e.stopReason.type,event_ids:e.stopReason.eventIds}};
-      });
-      const pending=outstandingRequiresAction(wire);
-      if(pending && pending.length>0)return {state:gap("requires_action_pending")};
-      const current=await new SqlSessionRuntimeProjectionPersistence(this.sql, { dialect: this.dialect }).findCurrent(c);
-      if(current && sessionBudgetExhausted(current.session))return {state:gap("budget_paused")};
-      const work=await this.sql.prepare("SELECT state FROM managed_environment_work WHERE workspace_id=? AND id=?")
-        .bind(c.workspaceId,c.workId).first<{state:string}>();
-      if(work?.state==="stopping")return {state:reject("work_stopping")};
-    }
-    const latestRevision = await this.revision(input);
-    if(latestRevision===null || latestRevision.revision!==revision) {
-      console.warn(JSON.stringify({op:"work.finalization.authority_changed",session_id:c.sessionId,work_id:c.workId,generation:c.generation,turn_id:input.turnId,initial_revision:revision,latest_revision:latestRevision?.revision ?? null,latest_archived:latestRevision?.archived ?? null}));
-      return {state:reject("authority_changed")};
-    }
-    return {state:{type:"current",revision,consumed:source.decoded.consumedByExecutionId===input.turnId,terminal},source,pendingRequestIds:plan.pendingRequestIds};
+    return {state:reject("authority_changed")};
   }
   async inspect(input:WorkTurnRequest):Promise<WorkTurnState>{return (await this.load(input)).state;}
   async commit(input:WorkTurnRevision & {stopReason:WorkTerminalStopReason;processedAt:string;failure?:"run"|"finalization"}):Promise<WorkTurnState>{

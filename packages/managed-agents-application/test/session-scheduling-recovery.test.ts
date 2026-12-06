@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { SessionSchedulingRecoveryService } from "../src/session-events/scheduling-recovery";
+import { SessionSchedulingRecoveryService, sessionHasPendingWork } from "../src/session-events/scheduling-recovery";
+import { recoverClaimableWorkWakeups } from "../src/environment-work/wakeup-recovery";
 import type { SessionRuntimeHistoryEventView } from "../src/session-execution/port";
 
 function fixture(rows: SessionRuntimeHistoryEventView[]) {
@@ -54,5 +55,54 @@ describe("canonical Session scheduling recovery", () => {
     const f = fixture(kind === "ra" ? [idle("requires_action", 3), row] : [row]);
     expect(await f.service.recoverSessionScheduling({ sessionId: "s" })).toEqual({ type: "idle" });
     expect(f.scheduled).toEqual([]);
+  });
+
+  it("sessionHasPendingWork distinguishes pending Turn 2 / uncommitted turns from cleanly idle or parked sessions", async () => {
+    const consumedTurn1: SessionRuntimeHistoryEventView = {
+      position: { revision: 2, index: 0 },
+      consumedByExecutionId: "t1",
+      event: { id: "t1", type: "user.message", content: [], processedAt: "2026-11-10T00:00:00.000Z" } as never,
+    };
+    const completedTurn1: SessionRuntimeHistoryEventView = {
+      position: { revision: 3, index: 0 },
+      executionId: "t1",
+      event: { id: "idle1", type: "session.status_idle", processedAt: "2026-11-10T00:00:01.000Z", stopReason: { type: "end_turn" } } as never,
+    };
+    const pausedTurn1: SessionRuntimeHistoryEventView = {
+      position: { revision: 3, index: 0 },
+      executionId: "t1",
+      event: { id: "idle_ra", type: "session.status_idle", processedAt: "2026-11-10T00:00:01.000Z", stopReason: { type: "requires_action", eventIds: ["tool1"] } } as never,
+    };
+    const unconsumedTurn2 = message("t2", 4);
+
+    expect(sessionHasPendingWork([consumedTurn1, completedTurn1])).toBe(false);
+    expect(sessionHasPendingWork([consumedTurn1, pausedTurn1])).toBe(false);
+    expect(sessionHasPendingWork([consumedTurn1])).toBe(true);
+    expect(sessionHasPendingWork([consumedTurn1, completedTurn1, unconsumedTurn2])).toBe(true);
+    expect(await fixture([consumedTurn1, completedTurn1, unconsumedTurn2]).service.hasPendingWork({ sessionId: "s" })).toBe(true);
+    expect(await fixture([consumedTurn1, completedTurn1]).service.hasPendingWork({ sessionId: "s" })).toBe(false);
+  });
+
+  it("recoverClaimableWorkWakeups wakes queued and expired-active pending sessions, skips idle ones, and dedupes per environment", async () => {
+    const woken: unknown[] = [];
+    const now = new Date("2026-11-10T00:10:00.000Z");
+    const result = await recoverClaimableWorkWakeups({
+      clock: { now: () => now },
+      store: {
+        listClaimableWakeups: async () => [
+          { workspaceId: "ws", environmentId: "env1", sessionId: "s_idle", workId: "w_idle", state: "active", createdAt: "2026-11-10T00:00:00.000Z" },
+          { workspaceId: "ws", environmentId: "env1", sessionId: "s_pending", workId: "w_pending", state: "active", createdAt: "2026-11-10T00:01:00.000Z" },
+          { workspaceId: "ws", environmentId: "env1", sessionId: "s_dup", workId: "w_dup", state: "queued", createdAt: "2026-11-10T00:02:00.000Z" },
+          { workspaceId: "ws", environmentId: "env2", sessionId: "s_queued", workId: "w_queued", state: "queued", createdAt: "2026-11-10T00:03:00.000Z" },
+        ],
+      },
+      sessionNeedsRecovery: async ({ sessionId }) => sessionId === "s_pending",
+      wakeup: { notifyRunStarted: async input => { woken.push(input); } },
+    });
+    expect(result).toEqual({ scanned: 4, woken: 2 });
+    expect(woken).toEqual([
+      { workspaceId: "ws", environmentId: "env1", sessionId: "s_pending", workId: "w_pending", occurredAt: "2026-11-10T00:01:00.000Z" },
+      { workspaceId: "ws", environmentId: "env2", sessionId: "s_queued", workId: "w_queued", occurredAt: "2026-11-10T00:03:00.000Z" },
+    ]);
   });
 });

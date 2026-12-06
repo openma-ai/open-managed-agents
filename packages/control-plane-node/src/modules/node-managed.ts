@@ -333,7 +333,7 @@ export async function createManagedNodeRuntime(
     const attachMcp = shouldAttachWorkerMcp(toolName);
     const agent = attachMcp ? rawAgent : { ...rawAgent, mcp_servers: [] };
     const [creds, auxiliary, codeMode] = await Promise.all([resolveNodeModelCreds(workspaceId, agent.model), resolveNodeManagedAuxiliaryToolModel(session, (m) => buildNodeLanguageModel(workspaceId, m)), getNodeCodemodeRuntime()]);
-    return buildTools(agent, sandbox, { ANTHROPIC_API_KEY: creds.apiKey, ANTHROPIC_BASE_URL: creds.baseURL, toMarkdown: toMarkdownProvider, tenantId: workspaceId, sessionId: session.id, ...(attachMcp ? { mcpBinding: nodeMcpProxyBinding } : {}), environmentConfig: toLegacyHarnessEnvironmentConfig(environment), auxModel: auxiliary?.model, auxModelInfo: auxiliary?.modelInfo, auxProviderOptions: auxiliary?.providerOptions, codeMode }, { enforcePermissions: false });
+    return buildTools(agent, sandbox, { ANTHROPIC_API_KEY: creds.apiKey, ANTHROPIC_BASE_URL: creds.baseURL, toMarkdown: toMarkdownProvider, tenantId: workspaceId, sessionId: session.id, ...(attachMcp ? { mcpBinding: nodeMcpProxyBinding } : {}), environmentConfig: toLegacyHarnessEnvironmentConfig(environment), auxModel: auxiliary?.model, auxModelInfo: auxiliary?.modelInfo, auxProviderOptions: auxiliary?.providerOptions, codeMode }, { enforcePermissions: false, targetToolName: toolName });
   };
   const managedRuntimeRunner = new DefaultNodeManagedSessionRunner({
     backgroundPiSandbox: true,
@@ -1280,8 +1280,7 @@ export async function createManagedNodeRuntime(
     managedSessionRuntimeStream,
     nodeSessionLifecycleHooks,
     managedSessionsComposition,
-    managedEnvironmentWorkSessionTokenCrypto,
-    managedEnvironmentWorkStore,
+    managedEnvironmentWorkSessionTokenCrypto, managedEnvironmentWorkStore, managedEnvironmentWebhook,
     sessionSandboxes,
     managedDeploymentsRoutes,
     managedDeploymentRunsRoutes,

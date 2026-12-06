@@ -323,7 +323,6 @@ export class NodeSessionSandboxes {
     }
     const handle = await runtime.restoreManagedProcess(locator);
     if (handle.id !== locator.id || handle.pid !== locator.pid) throw new Error("Restored Work process differs from locator");
-    const fingerprint = (l: typeof locator) => JSON.stringify([l.sandboxId,l.id,l.epoch,l.pid,l.holderHash,l.identity]);
     const isCurrent = async () => {
       if (!await authority.isCurrent() || authority.holderHash?.() !== holderHash) return false;
       const saved = await records!.load(input.workspaceId,input.session.id);
@@ -333,12 +332,11 @@ export class NodeSessionSandboxes {
       if (!saved || saved.phase !== "running"
         || saved.handle.provider !== state.handle.provider
         || saved.handle.runtimeId !== state.handle.runtimeId) return false;
-      const latest = await inspect();
-      return fingerprint(latest) === fingerprint(locator)
-        && (republish ? latest.status === "running"
-          : input.terminal ? source.generation === authority.attempt.generation || latest.status === "exited" : latest.status === "running") && await authority.isCurrent();
+      const status = await handle.getStatus();
+      return (republish ? status === "running"
+        : input.terminal ? source.generation === authority.attempt.generation || status === "exited" : status === "running") && await authority.isCurrent();
     };
-    if (!await isCurrent()) throw new Error("Work reconnect authority changed");
+    if (!await authority.isCurrent() || authority.holderHash?.() !== holderHash) throw new Error("Work reconnect authority changed");
     const generation = (await runtime.readFile("/tmp/.oma-warm")).trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(generation)) throw new Error("Recorded Work physical generation unavailable");
     return {...input,sandbox:runtime,runtimeGeneration:generation,handle:state.handle,
@@ -346,10 +344,8 @@ export class NodeSessionSandboxes {
   }
 
   async synchronizeReconnectedWork(input: NodeWorkStorageInput): Promise<void> {
-    if (!await input.workAuthority.isCurrent()) throw new Error("Work reconnect authority lost");
     if (!this.options.storage.synchronizeWork) throw new Error("Work storage synchronization unsupported");
     await this.options.storage.synchronizeWork(input);
-    if (!await input.workAuthority.isCurrent()) throw new Error("Work reconnect authority lost");
   }
 
   /** Publish the provider-owned full filesystem snapshot for a Work attempt.

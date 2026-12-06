@@ -5,11 +5,13 @@
 // D1Database / D1PreparedStatement.
 
 import { driverRetry } from "../db-errors";
-import type {
-  SqlClient,
-  SqlRunResult,
-  SqlSelectResult,
-  SqlStatement,
+import {
+  isSqlClient,
+  SQL_CLIENT_BRAND,
+  type SqlClient,
+  type SqlRunResult,
+  type SqlSelectResult,
+  type SqlStatement,
 } from "../ports";
 import { translateCfD1Error } from "./cf-d1-errors";
 
@@ -57,6 +59,7 @@ class CfD1SqlStatement implements SqlStatement {
 }
 
 export class CfD1SqlClient implements SqlClient {
+  readonly [SQL_CLIENT_BRAND] = true as const;
   constructor(private readonly db: D1Database) {}
 
   prepare(sql: string): SqlStatement {
@@ -99,7 +102,15 @@ export class CfD1SqlClient implements SqlClient {
   }
 }
 
-/** Convenience: wrap a D1Database binding as a SqlClient. */
-export function sqlClientFromD1(db: D1Database): SqlClient {
-  return new CfD1SqlClient(db);
+const d1ClientCache = new WeakMap<D1Database, CfD1SqlClient>();
+
+/** Convenience: wrap a D1Database binding as a SqlClient (pass-through if already a SqlClient). */
+export function sqlClientFromD1(db: D1Database | SqlClient): SqlClient {
+  if (isSqlClient(db)) return db;
+  let cached = d1ClientCache.get(db);
+  if (!cached) {
+    cached = new CfD1SqlClient(db);
+    d1ClientCache.set(db, cached);
+  }
+  return cached;
 }

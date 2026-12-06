@@ -1,3 +1,4 @@
+export { SQL_CLIENT_BRAND, isSqlClient } from "./ports";
 export type {
   SqlClient,
   SqlTransaction,

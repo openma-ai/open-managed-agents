@@ -42,14 +42,20 @@ export function createNodeSessionStorage(deps: NodeSessionStorageDeps): NodeSess
       // restores/publishes them instead), whatever the provider could offer.
       const nativeOutputs = deps.sharedOutputs === undefined
         && (sandbox as {sessionOutputMountCapabilities?:()=>{durability:string}|null}).sessionOutputMountCapabilities?.()?.durability === "durable";
-      if (nativeOutputs || deps.memoryStoreMode === "native" && session.resources.some(r=>r.type==="memory_store" && r.access==="read_write")) await drainNodeNativeWorkStorage(input, { outputs: nativeOutputs });
+      let ranIntermediateIo = false;
+      if (nativeOutputs || deps.memoryStoreMode === "native" && session.resources.some(r=>r.type==="memory_store" && r.access==="read_write")) {
+        ranIntermediateIo = true;
+        await drainNodeNativeWorkStorage(input, { outputs: nativeOutputs });
+      }
       const memories = deps.memories(workspaceId);
       if (deps.memoryStoreMode === "file_sync") {
+        ranIntermediateIo = true;
         await synchronizeNodeManagedMemoryStores({ session, sandbox, memories, authorize, signal: new AbortController().signal });
       } else {
         const synchronizer = new ManagedMemoryBlobWorkspaceSynchronizer(deps.memoryBlobs, new ManagedMemoryWorkspaceReconciler(memories), memories);
         for (const resource of session.resources) {
           if (resource.type !== "memory_store" || resource.access !== "read_write") continue;
+          ranIntermediateIo = true;
           if (!await authorize()) throw new Error("Work claim lost during Memory synchronization");
           const result = await synchronizer.synchronize({
             workspaceId,
@@ -64,7 +70,7 @@ export function createNodeSessionStorage(deps: NodeSessionStorageDeps): NodeSess
           if (result.conflicts.length > 0) deps.warn({ conflicts: result.conflicts, op: "main-node.managed_memory.conflicts", sessionId: session.id, workspaceId }, "Managed Memory synchronization kept canonical winners for conflicts");
         }
       }
-      if (!await authorize()) throw new Error("Work claim lost before output synchronization");
+      if (ranIntermediateIo && !await authorize()) throw new Error("Work claim lost before output synchronization");
       await deps.workOutputs.synchronize(input);
       if (!await authorize()) throw new Error("Work claim lost during output synchronization");
     },

@@ -262,15 +262,11 @@ function recomputeOpenCounts(thread: SessionThreadProjection, openCalls: Readonl
     if (call.hasUserToolResult) continue;
     if (call.callKind === "custom") {
       openClient += 1;
-    } else if (call.callKind === "tool") {
+    } else if (call.callKind === "tool" || call.callKind === "mcp") {
       if (call.requiresApproval || call.lane === "confirm" || call.lane === "client") {
         openClient += 1;
       } else {
         openWorker += 1;
-      }
-    } else if (call.callKind === "mcp") {
-      if (call.requiresApproval || call.lane === "confirm" || call.lane === "client") {
-        openClient += 1;
       }
     } else if (call.callKind === "host_orch") {
       if (call.requiresApproval || call.lane === "confirm" || call.lane === "client") {
@@ -511,27 +507,19 @@ export function foldSessionEvent(
               wakeTargets.add("model");
             }
           } else if (event.result === "allow") {
-            const isMcp = existing.callKind === "mcp";
             const updated: SessionOpenCall = {
               ...existing,
               lane: "worker",
-              state: isMcp ? "claimed" : "queued",
+              state: "queued",
               requiresApproval: false,
             };
             openCalls.set(id, updated);
             upsertedCalls.push(updated);
             recomputeOpenCounts(thread, openCalls);
-            if (!isMcp) {
-              thread.phase = "parked_worker";
-              thread.readyKind = "none";
-              wakeTargets.add("tool");
-              wakeTargets.add("env_dispatcher");
-            } else if (thread.openWorkerCount === 0 && thread.openClientCount === 0 && thread.openUnknownCount === 0 && thread.phase !== "terminated") {
-              thread.phase = "running";
-              thread.readyKind = "model";
-              thread.readyAtMs = nowMs;
-              wakeTargets.add("model");
-            }
+            thread.phase = "parked_worker";
+            thread.readyKind = "none";
+            wakeTargets.add("tool");
+            wakeTargets.add("env_dispatcher");
           }
         }
       }
@@ -846,7 +834,7 @@ export function decideSessionStep(state: SessionProjectionState): SessionStepDec
     if (call.hasUserToolResult) continue;
     if (call.callKind === "custom" || call.requiresApproval || call.lane === "confirm" || call.lane === "client") {
       clientCallIds.push(call.callId);
-    } else if (call.lane === "worker" && !(call.callKind === "mcp" && call.state === "claimed")) {
+    } else if (call.lane === "worker") {
       if (call.state === "held") heldCallIds.push(call.callId);
       else workerCallIds.push(call.callId);
     }
@@ -886,15 +874,11 @@ export function openBatchToolCallsFromProjection(state: SessionProjectionState):
     if (call.hasUserToolResult) continue;
     if (call.callKind === "custom") {
       clientIds.push(call.callId);
-    } else if (call.callKind === "tool") {
+    } else if (call.callKind === "tool" || call.callKind === "mcp") {
       if (call.requiresApproval || call.lane === "confirm" || call.lane === "client") {
         clientIds.push(call.callId);
       } else {
         workerIds.push(call.callId);
-      }
-    } else if (call.callKind === "mcp") {
-      if (call.requiresApproval || call.lane === "confirm" || call.lane === "client") {
-        clientIds.push(call.callId);
       }
     }
   }

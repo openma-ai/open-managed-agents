@@ -288,6 +288,10 @@ export class SqlManagedSessionsComposition {
       dispatch: this.dependencies.eventDispatch ?? this.dependencies.runtime });
   }
 
+  hasPendingWork(input: { workspaceId: string; sessionId: string }): Promise<boolean> {
+    return this.schedulingRecoveryFor(input.workspaceId).hasPendingWork({ sessionId: input.sessionId });
+  }
+
   /** Bounded keyset discovery only. Eligibility/consumption is decided by the
    * shared recovery service, never by this approximate SQL candidate query. */
   async recoverSchedulingPage(input: {

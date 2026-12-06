@@ -45,6 +45,10 @@ export interface Env {
    *  `wrangler r2 bucket notification create`); this binding only exists
    *  if some code path needs to enqueue messages directly (none today). */
   MEMORY_QUEUE?: Queue<R2EventMessage>;
+  HOST_TOOL_QUEUE?: Queue<HostToolQueueMessage>;
+  /** Optional Cloudflare Queue for stateless LLM Brain execution outside `SessionDO`. */
+  HOST_BRAIN_QUEUE?: Queue<HostBrainQueueMessage>;
+  OPENMA_WORK_RUNNER_COMMAND?: string;
   // Cloudflare Browser Rendering — only bound on agent worker (sandbox-default)
   BROWSER?: Fetcher;
   AI?: Ai;
@@ -393,15 +397,7 @@ export interface Env {
   // Workers, point this at a Hyperdrive connection string for production;
   // direct DSN works in local dev / Node deployments.
   DATABASE_URL?: string;
-  /** Local-ACP-runtime control plane DO. Pairs the user's `oma bridge daemon`
-   *  WebSocket with the ACP-proxy harness inside SessionDO so a session can
-   *  delegate its agent loop to a Claude Code (or other ACP) child running
-   *  on the user's machine. Bound only on apps/main. */
-  RUNTIME_ROOM?: DurableObjectNamespace;
-  /** Service binding from per-env sandbox workers back to the main worker.
-   *  AcpProxyHarness uses this to call /v1/oma/internal/runtime-turn — going
-   *  through HTTP keeps the auth surface narrow (one internal-secret-gated
-   *  endpoint) and avoids a cross-script DO binding. Bound on apps/agent. */
+  /** Service binding from per-env sandbox workers back to the main worker. */
   MAIN?: Fetcher;
   /**
    * R2 S3 API credentials for sandbox containers to mount R2 buckets via
@@ -468,6 +464,26 @@ export interface Env {
  * The shape mirrors the public R2 events spec; if/when @cloudflare/workers-types
  * exports an official type for this, switch to it.
  */
+export interface HostToolQueueMessage {
+  kind?: "host_tool";
+  workspaceId: string;
+  sessionId: string;
+  doNameKind: "scoped" | "legacy";
+  sandboxId?: string;
+  requestId?: string;
+  sessionThreadId?: string;
+}
+
+export interface HostBrainQueueMessage {
+  kind: "host_brain";
+  workspaceId: string;
+  sessionId: string;
+  threadId: string;
+  doNameKind: "scoped" | "legacy";
+  sandboxId?: string;
+  continuationsOnly?: boolean;
+}
+
 export interface R2EventMessage {
   account: string;
   action:

@@ -16,7 +16,7 @@ import { webhookEventsRetentionTick } from "@open-managed-agents/scheduler/jobs/
 import { tickEvalRuns } from "../eval-runner";
 import { dreamRecoveryTick } from "../cron/dream-recovery";
 import { SqlManagedSessionsComposition, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
-import { EnvironmentWorkEnqueuerService, admitAllSessionCreates } from "@open-managed-agents/managed-agents-application";
+import { EnvironmentWorkEnqueuerService, admitAllSessionCreates, recoverClaimableWorkWakeups } from "@open-managed-agents/managed-agents-application";
 import { EnvironmentAwareSessionEventDispatchRouter, SealedEnvironmentWorkSessionCredentialIssuer, StandardWebhookEnvironmentWorkWakeup } from "@open-managed-agents/managed-agents-adapters-runtime";
 import { SqlEnvironmentWorkStore } from "@open-managed-agents/environment-work-store-sql";
 import { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-cf";
@@ -24,7 +24,7 @@ import type { SqlClient } from "@open-managed-agents/sql-client";
 
 /** Same Work credential namespaces as the HTTP composition. No turn runtime
  * is mounted here: cron may repair scheduling, never execute a model/tool. */
-export function cfSessionSchedulingRecovery(env: Env, client: SqlClient): SqlManagedSessionsComposition {
+function cfSessionSchedulingRecoveryContext(env: Env, client: SqlClient) {
   const secret = env.PLATFORM_ROOT_SECRET;
   const origin = env.PUBLIC_BASE_URL;
   if (!secret || !origin) throw new Error("Work recovery requires PLATFORM_ROOT_SECRET and PUBLIC_BASE_URL");
@@ -46,10 +46,15 @@ export function cfSessionSchedulingRecovery(env: Env, client: SqlClient): SqlMan
     workspaceId, store, credentials, clock: { now: () => new Date() }, ids: { nextEnvironmentWorkId: () => "work_" + crypto.randomUUID().replaceAll("-", "") },
     wakeup: { notifyRunStarted: async input => { await webhook?.notifyRunStarted(input); } },
   }));
-  return new SqlManagedSessionsComposition({ client, environments: new SqlSessionEnvironmentSource(client), runtime, eventDispatch: router,
+  const composition = new SqlManagedSessionsComposition({ client, environments: new SqlSessionEnvironmentSource(client), runtime, eventDispatch: router,
     lifecycle: { sessionStarted: async () => { throw new Error("Recovery cannot create a Session"); }, sessionStopped: async () => {} },
     admission: admitAllSessionCreates, sealer: { seal: async value => value }, clock: { now: () => new Date() },
     ids: { nextEventId: () => "unused", nextSessionId: () => "unused", nextOutcomeId: () => "unused", nextResourceId: () => "unused" } });
+  return { composition, store, webhook };
+}
+
+export function cfSessionSchedulingRecovery(env: Env, client: SqlClient): SqlManagedSessionsComposition {
+  return cfSessionSchedulingRecoveryContext(env, client).composition;
 }
 
 // Cron expressions are env-overridable so ops can shift sweeps without a
@@ -74,7 +79,7 @@ export function buildCfScheduler(env: Env): CfScheduler {
         const cursorKey = "session-work-recovery-cursor:" + shardName;
         const raw = await services.kv.get(cursorKey);
         const after = raw ? JSON.parse(raw) as { workspaceId: string; sessionId: string } : undefined;
-        const composition = cfSessionSchedulingRecovery(env, new CfD1SqlClient(db));
+        const { composition, store, webhook } = cfSessionSchedulingRecoveryContext(env, new CfD1SqlClient(db));
         try {
           const page = await composition.recoverSchedulingPage({ limit: 20, after,
             onError: err => logError({ op: "cron.session_work_recovery", shard: shardName, err }, "Session scheduling recovery deferred") });
@@ -82,6 +87,16 @@ export function buildCfScheduler(env: Env): CfScheduler {
           // Work CAS and canonical consumption still decide all execution.
           if (page.next) await services.kv.put(cursorKey, JSON.stringify(page.next));
           else await services.kv.delete(cursorKey);
+          if (webhook) {
+            await recoverClaimableWorkWakeups({
+              store,
+              wakeup: webhook,
+              clock: { now: () => new Date() },
+              limit: 20,
+              sessionNeedsRecovery: scope => composition.hasPendingWork(scope),
+              onError: err => logError({ op: "cron.session_work_wakeup_recovery", shard: shardName, err }, "Claimable work wakeup recovery deferred"),
+            });
+          }
         } finally { await composition.stopAll(); }
       });
     },

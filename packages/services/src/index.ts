@@ -64,7 +64,8 @@ import {
 } from "@open-managed-agents/model-cards-store";
 import type { AgentStore } from "@open-managed-agents/agent-store";
 import { SqlAgentStore } from "@open-managed-agents/agent-store-sql";
-import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
+import { CfD1SqlClient, sqlClientFromD1 } from "@open-managed-agents/sql-client/adapters/cf-d1";
+import type { SqlClient } from "@open-managed-agents/sql-client";
 import {
   EnvironmentService,
   createCfEnvironmentService,
@@ -192,6 +193,8 @@ export interface AppContext {
     services: Services;
     /** Resolved per-tenant DB. Set by `tenantDbMiddleware` before routes run. */
     tenantDb: D1Database;
+    /** Runtime-agnostic SqlClient over the resolved per-tenant DB (ADR 0019). */
+    tenantSql?: SqlClient;
   };
 }
 
@@ -205,9 +208,22 @@ export interface AppContextWithTenant {
   Variables: {
     services: Services;
     tenantDb: D1Database;
+    tenantSql?: SqlClient;
     tenant_id: string;
     user_id?: string;
   };
+}
+
+/** Resolve the request's `SqlClient` from Hono context vars (falling back to wrapping `tenantDb`). */
+export function resolveTenantSql(vars: {
+  tenantSql?: SqlClient;
+  tenantDb?: D1Database | SqlClient;
+}): SqlClient {
+  if (vars.tenantSql) return vars.tenantSql;
+  if (!vars.tenantDb) {
+    throw new Error("resolveTenantSql: neither tenantSql nor tenantDb is set on context");
+  }
+  return sqlClientFromD1(vars.tenantDb);
 }
 
 // ============================================================
@@ -490,7 +506,7 @@ export async function forEachShardServices<T>(
  */
 export const tenantDbMiddleware: MiddlewareHandler<{
   Bindings: Env;
-  Variables: { tenant_id?: string; tenantDb: D1Database };
+  Variables: { tenant_id?: string; tenantDb: D1Database; tenantSql?: SqlClient };
 }> = async (c, next) => {
   const provider = buildCfTenantDbProvider(c.env);
   // Routes upstream of authMiddleware (e.g. /health, /auth/*) won't have
@@ -499,6 +515,7 @@ export const tenantDbMiddleware: MiddlewareHandler<{
   const tenantId = c.get("tenant_id") ?? "";
   const tenantDb = await provider.resolve(tenantId);
   c.set("tenantDb", tenantDb);
+  c.set("tenantSql", sqlClientFromD1(tenantDb));
   await next();
 };
 

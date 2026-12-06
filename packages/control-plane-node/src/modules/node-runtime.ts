@@ -88,6 +88,7 @@ export async function createNodeRuntime(
     managedDeploymentRunsRoutes,
     managedEnvironmentsRoutes,
     managedEnvironmentWorkRoutes,
+    managedEnvironmentWebhook,
     managedDreamsRoutes,
     managedModelsRoutes,
     managedTunnelsRoutes,
@@ -124,6 +125,7 @@ export async function createNodeRuntime(
     sql, config, work: managedEnvironmentWorkStore, sandboxes: sessionSandboxes, capabilities: managedAcpCapabilities,
     application: workspaceId => managedPlatform.app({ workspaceId }).port(managedAgentsPortTokens.environmentWork),
     recovery: managedSessionsComposition,
+    wakeup: managedEnvironmentWebhook,
     observe: event => logger.info({ op: "main-node.environment_work.operation", ...event }, "Work operation"),
     onError: error => logger.error({ op: "main-node.environment_work.dispatch_failed",
       error: describeWorkDispatchError(error, Object.entries(process.env)
@@ -340,6 +342,7 @@ export async function createNodeRuntime(
     managedDeploymentRunsRoutes,
     managedEnvironmentsRoutes,
     managedEnvironmentWorkRoutes,
+    managedEnvironmentWebhook,
     managedDreamsRoutes,
     managedModelsRoutes,
     managedTunnelsRoutes,

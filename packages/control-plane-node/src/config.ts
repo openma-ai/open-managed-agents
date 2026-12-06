@@ -8,6 +8,11 @@
 import type { McpOAuthPresetClient, McpOAuthPresetKey } from "@open-managed-agents/managed-agents-adapters-http";
 import type { SandboxImageCatalog } from "@open-managed-agents/sandbox";
 
+import type { NodeRole } from "./lib/node-role-layers.js";
+
+export type { NodeRole, NodeRoleCapabilities } from "./lib/node-role-layers.js";
+export { NODE_ROLES, parseNodeRole, resolveNodeRoleCapabilities } from "./lib/node-role-layers.js";
+
 export type NodeEnvironment = Readonly<Record<string, string | undefined>>;
 
 export type NodeProcessMode = "standalone" | "serverless";
@@ -50,6 +55,8 @@ export type BlobBackendConfig =
 
 export interface NodeConfig {
   processMode: NodeProcessMode;
+  /** Composable runtime role (`OMA_ROLE`, ADR 0019). Defaults to `"all"`. */
+  role?: NodeRole;
   database: DatabaseConfig;
   auth: {
     disabled: boolean;

@@ -1,4 +1,22 @@
 import { hasOpenExecutionCall } from "./turn-preflight";
+import {
+  createSessionDoStreamMethods,
+  type TransientDeltaStreamSink,
+} from "./session-do-control-plane";
+import {
+  BRAIN_INTERNAL_PREFIX,
+  handleSessionDoBrainRequest,
+  hasActiveRemoteBrainLease,
+  isRemoteBrainFenceCurrent,
+  isRemoteBrainTurnActive,
+  prepareSessionTurnPromptContext,
+  reconcileRemoteBrainLeasesWithExecutions,
+  syncPendingToolCallsFromHistory,
+  tryOffloadToHostBrainQueue,
+  type AcceptedTurnBatchPlan,
+  type RemoteBrainLease,
+  type SessionDoBrainBridgeHost,
+} from "./session-do-brain-bridge";
 import { handleWorkPhysicalObservation, isWorkPhysicalObservation } from "./work-physical-observation";
 import { handleCfWorkFinalization, CF_WORK_FINALIZATION_PREFIX } from "./cf-work-finalization-host";
 import { CfE2BWorkLease } from "./cf-work-provider-lease";
@@ -10,19 +28,16 @@ import { readSandboxFileBytes } from "./sandbox-output";
 import { appendStaleTurnEvent, backfillStaleTurnEvents } from "./stale-turn-settlement";
 import { UNKNOWN_TOOL_RESULT_TEXT } from "@open-managed-agents/session-runtime-contract/history";
 import { SESSION_OUTPUTS_PATH, sessionResourceEnvironment, type SessionMemoryResourceFact } from "@open-managed-agents/runtime-resource-contract";
-import { cfSkillResourceFacts } from "./session-resource-guidance";
 import { DurableObject } from "cloudflare:workers";
 import {
   assertRuntimeAgentSnapshot, resolvePinnedSubagent, resolveThreadAgentSnapshot,
   resolveSubagentSkillReminders, resolveRuntimeSkillFiles, type HarnessContext,
   type HarnessInterface, type HistoryStore, type SandboxExecutor, type ProcessHandle,
   type FileResolver, HarnessLease, resolveHarness, composeSystemPrompt,
-  resolveRepositoryLocalPath, createPiModelRuntime, toAiSdkLanguageModel,
+  createPiModelRuntime, toAiSdkLanguageModel,
   bindStoredModelCardCredentials, delegationCredentials, type ResolvedModelCardCredentials,
-  buildTools, createDispatcherForbiddenSandbox, disposeTools, mainModelToolOptions, resolveProxiedToolCall, resolveSkills,
-  resolveCustomSkills, resolveCustomSkillMounts, type SkillMountDescriptor, getSkillFiles,
-  mountSkillFiles, agentUsesAssemblySkillMount,
-  resolveSkillAssemblyConfig, skillMountsShouldFetchBodies, resolveAppendablePrompts,
+  buildTools, createDispatcherForbiddenSandbox, disposeTools, mainModelToolOptions, resolveProxiedToolCall,
+  getSkillFiles, mountSkillFiles,
   InMemoryHistory, INTERRUPTED_TOOL_RESULT_TEXT,
   type CodemodeRuntime,
 } from "@open-managed-agents/agent-harness";
@@ -80,7 +95,6 @@ import {
   type TurnFailureEventsPort,
   type RuntimeAdapter,
   type TurnRuntimeAgent,
-  sessionTurnResourceGuidance,
 } from "@open-managed-agents/session-runtime";
 import {
   asWireEvents,
@@ -94,7 +108,6 @@ import {
   historyForRequiresAction,
   customToolResultTranscript,
   missingWorkerToolResultTranscripts,
-  pendingCallFromEvent,
   planAcceptedWorkerBatch,
   shouldAppendWorkerAgentResult,
   toolUseIsAnswered,
@@ -142,7 +155,6 @@ import {
   type SessionUsageReport,
 } from "@open-managed-agents/managed-agents-application";
 import { sessionDoUsageStore } from "./session-usage-store";
-import { createRuntimeRoomRelay } from "./runtime-room-relay";
 import { cfWorkersAiToMarkdown } from "@open-managed-agents/markdown";
 import { isSpecEvent } from "@open-managed-agents/api-types";
 import type {
@@ -385,6 +397,11 @@ interface SessionState {
    * /destroy) checks this and skips the duplicate emit.
    */
   session_alive_billed?: boolean;
+  /**
+   * Active remote LLM Brain leases offloaded to `HOST_BRAIN_QUEUE` keyed by threadId.
+   * Cleared on `/__internal/brain/commit`, `user.interrupt`, `/destroy`, or recovery sweep.
+   */
+  remote_brain_leases?: Record<string, RemoteBrainLease>;
 }
 
 const INITIAL_SESSION_STATE: SessionState = {
@@ -576,6 +593,72 @@ export class SessionDO extends DurableObject<Env> {
     };
   }
 
+  private brainBridgeHost(): SessionDoBrainBridgeHost {
+    const self = this;
+    return {
+      env: this.env, ctx: this.ctx,
+      get state() { return self.state; },
+      setState: (next) => this.setState(next as SessionState),
+      deriveStatus: () => this.deriveStatus(),
+      isTerminated: () => this._state?.terminated_at != null || this._state?.status === "terminated",
+      getThreadAgentConfig: (threadId) => this.getThreadAgentConfig(threadId),
+      getEnvConfig: (envId) => this.getEnvConfig(envId),
+      getExecutionStore: () => this.getExecutionStore(),
+      admitQueueFallback: (store, threadId) => this.admitQueueFallback(store, threadId),
+      hasExecutionStoreRun: (t) => this._executionActiveLanes.has(t) || this._draining.has(t) || this._dispatchedLanes.has(t),
+      getOrCreateSandbox: () => this.getOrCreateSandbox(),
+      warmUpSandbox: () => this.warmUpSandbox(),
+      openHistory: () => this.openHistory(),
+      guardHistoryForExecution: (history, fence) => this.guardHistoryForExecution(history, fence),
+      clearBroadcastedMessages: () => { this.broadcastedMessageIds.clear(); },
+      markTurnStarted: (turnId) => { this._activeTurnIds.add(turnId); },
+      markTurnEnded: (turnId) => { this._activeTurnIds.delete(turnId); },
+      setActiveExecutionFence: (t, fence) => { if (fence === undefined) this._executionFences.delete(t); else this._executionFences.set(t, fence); },
+      ensureStreams: () => { if (!this.streams) this.ensureSchema(); return this.streams!; },
+      hasBroadcastedMessage: (id) => this.broadcastedMessageIds.has(id),
+      markBroadcastedMessage: (id) => { this.broadcastedMessageIds.add(id); },
+      broadcastEvent: (event, fence) => this.broadcastEvent(event, fence),
+      fanOutToHooks: (event) => this.fanOutToHooks(event),
+      publishSessionUsage: (r, h, f, t) => this.publishSessionUsage(r, h, f, t),
+      usageMeter: this.usageMeter, activeBudgetGate: this.activeBudgetGate,
+      backfillStaleTurnEvents: () => backfillStaleTurnEvents({ binding: this.env.MAIN_MCP, workspaceId: this.state.tenant_id, sessionId: this.state.session_id, history: this.openHistory(), sockets: () => this.ctx.getWebSockets() }),
+      consumeAcceptedInputs: (i, e, p) => this.consumeAcceptedInputs(i, e, p),
+      ensureLocalQueueInput: (event) => this.ensureLocalQueueInput(event),
+      promoteQueueRow: (row, already) => this.promoteQueueRow(row, already),
+      prepareAcceptedTurnBatch: (tr, b, h, s, f) => this.prepareAcceptedTurnBatch(tr, b, h, s, f),
+      getMountedMemoryFacts: () => this.mountedMemoryFacts,
+      getMountedSessionResources: () => this.mountedSessionResources,
+      resolvePrimaryHarness: (key, name) => this._primaryHarness.resolve(key, name),
+      agentAdvertisesSteering: (agent) => agentAdvertisesSteering(agent),
+      armLeaseWake: (reason) => this._armLeaseWake(reason),
+      multiplexAlarm: (hint) => this._multiplexAlarm(hint),
+      laneLastStatus: (h, t) => this.laneLastStatus(h, t),
+      setExhaustedAt: (t, at) => this.setExhaustedAt(t, at),
+      listQueuedRows: (t) => this.queue.listQueue(t),
+      buildStreamRuntimeMethods: (t, f) => this.buildStreamRuntimeMethods(t, f),
+      delegateToAgent: (id, msg, h, sbx, t) => this.runSubAgent(id, msg, h, sbx, t),
+      scheduleWakeup: (args) => this.scheduleWakeup(args),
+      cancelWakeup: (id) => this.cancelWakeup(id),
+      listWakeups: () => this.listWakeups(),
+      takeSteeringInputs: (t) => this.takeSteeringInputs(t),
+      synchronizeManagedMemoryStores: (f) => this.synchronizeManagedMemoryStores(f),
+      publishAgentsApiArtifacts: (f) => this.publishAgentsApiArtifacts(f),
+      endSandboxExecution: async () => { if (this.portsSandbox !== null) await this.portsSandbox.endExecution(); },
+      drainManagedProjectionChain: () => this._managedProjectionChain,
+      terminate: (reason) => this.terminate(reason),
+      wakeToolDispatchController: async () => {
+        this._toolWorkerNextWakeAtMs = (await this.ensureToolDispatchController().recoverSession()).nextWakeAtMs;
+        if (this._toolWorkerNextWakeAtMs !== null) await this._multiplexAlarm({ reason: "tool_dispatch_after_brain_commit" });
+      },
+      agentModelName: (agent) => this.agentModelHandle(agent),
+      processedNowIso: () => this.processedClock.nowIso(),
+      processedNowMs: () => this.processedClock.nowMs(),
+      describeError: (err) => this.describeError(err),
+      recordTurnError: (err) => { if (err instanceof Error) this._reportedTurnErrors.add(err); },
+      doNameKind: () => this.env.SESSION_DO?.idFromName(JSON.stringify([this.state.tenant_id, this.state.session_id])).toString() === this.ctx.id.toString() ? "scoped" : "legacy",
+    };
+  }
+
   /**
    * Set of turn ids currently in flight in THIS DO isolate.
    * Maintained via RuntimeAdapter.hintTurnInFlight / hintTurnEnded
@@ -649,6 +732,7 @@ export class SessionDO extends DurableObject<Env> {
    * "turn registered via hintTurnInFlight".
    */
   private _draining = new Set<string>();
+  private _brainOffloading = new Set<string>();
 
   /**
    * Per-thread abort controllers — replaces the single
@@ -1150,6 +1234,20 @@ export class SessionDO extends DurableObject<Env> {
         catch (err) { console.warn(`[recovery] cold-start stream scan failed:`, err); }
       }
       await this._sweepExpiredLeases(nowMs);
+      if (this._state?.remote_brain_leases) {
+        try {
+          const active = await this._executionLeaseRecords();
+          const reconciled = reconcileRemoteBrainLeasesWithExecutions(
+            this._state.remote_brain_leases,
+            active,
+          );
+          if (reconciled !== this._state.remote_brain_leases) {
+            this.setState({ ...this.state, remote_brain_leases: reconciled });
+          }
+        } catch {
+          // Leave leases untouched if D1 lookup transiently failed; next pass retries.
+        }
+      }
     });
     if (reason === "cold_start") {
       for (const schedule of this.getSchedules()) {
@@ -1395,116 +1493,25 @@ export class SessionDO extends DurableObject<Env> {
   private buildStreamRuntimeMethods(
     threadId?: string,
     executionFence?: SessionExecutionFence,
-  ): {
-    broadcastStreamStart: (messageId: string) => Promise<void>;
-    broadcastChunk: (messageId: string, delta: string) => Promise<void>;
-    broadcastStreamEnd: (
-      messageId: string,
-      status: "completed" | "aborted",
-      errorText?: string,
-    ) => Promise<void>;
-    broadcastThinkingStart: (thinkingId: string) => Promise<void>;
-    broadcastThinkingChunk: (thinkingId: string, delta: string) => Promise<void>;
-    broadcastThinkingEnd: (thinkingId: string, status: "completed" | "aborted") => Promise<void>;
-    broadcastToolInputStart: (toolUseId: string, toolName?: string) => Promise<void>;
-    broadcastToolInputChunk: (toolUseId: string, delta: string) => Promise<void>;
-    broadcastToolInputEnd: (toolUseId: string, status: "completed" | "aborted") => Promise<void>;
-  } {
-    const tag = (event: SessionEvent): SessionEvent =>
-      threadId ? ({ ...event, session_thread_id: threadId } as SessionEvent) : event;
-    const assertCurrentFence = () => {
-      if (executionFence !== undefined && !this.isExecutionFenceCurrent(executionFence)) {
-        const error = new Error("session execution fence is no longer valid");
-        error.name = "ExecutionFenceLostError";
-        throw error;
-      }
-    };
-    const fire = (event: SessionEvent) => {
-      assertCurrentFence();
-      this.broadcastEvent(event, executionFence);
-      this.fanOutToHooks(event);
-    };
-    return {
-      broadcastStreamStart: async (messageId: string) => {
-        assertCurrentFence();
-        if (!this.streams) this.ensureSchema();
-        await this.streams!.start(messageId, Date.now());
-        fire(tag({ type: "agent.message_stream_start", message_id: messageId } as SessionEvent));
+  ): TransientDeltaStreamSink {
+    return createSessionDoStreamMethods(
+      {
+        isExecutionFenceCurrent: (fence) => this.isExecutionFenceCurrent(fence),
+        ensureStreams: () => {
+          if (!this.streams) this.ensureSchema();
+          return this.streams!;
+        },
+        broadcastEvent: (event, fence) => this.broadcastEvent(event, fence),
+        fanOutToHooks: (event) => this.fanOutToHooks(event),
+        hasBroadcastedMessage: (id) => this.broadcastedMessageIds.has(id),
+        markBroadcastedMessage: (id) => { this.broadcastedMessageIds.add(id); },
+        appendAbortedPartial: (event, fence) => {
+          this.guardHistoryForExecution(this.openHistory(), fence).append(event);
+        },
       },
-      broadcastChunk: async (messageId: string, delta: string) => {
-        assertCurrentFence();
-        if (!this.streams) this.ensureSchema();
-        await this.streams!.appendChunk(messageId, delta);
-        fire(tag({ type: "agent.message_chunk", message_id: messageId, delta } as SessionEvent));
-      },
-      broadcastStreamEnd: async (messageId: string, status, errorText?: string) => {
-        assertCurrentFence();
-        if (!this.streams) this.ensureSchema();
-        // Aborted streams need their partial text persisted as a
-        // canonical agent.message before we lose access to the
-        // streams row. Without this, mid-stream aborts (user.interrupt,
-        // model timeout, MCP cancel) leave the streams row stuck at
-        // status='streaming' until cold-start recovery — meanwhile
-        // eventsToMessages doesn't see the partial text and the next
-        // turn's LLM context is missing what the model just said.
-        //
-        // Mirrors recovery.ts:69-78. Same dedup + placeholder fallback.
-        // Done before finalize so a concurrent reader never observes
-        // a stream that's both finalized AND missing from history.
-        if (status === "aborted" && !this.broadcastedMessageIds.has(messageId)) {
-          const row = await this.streams!.get(messageId);
-          const partial = row?.chunks?.join("") ?? "";
-          const partialEvent = tag({
-            type: "agent.message",
-            id: messageId,
-            content: [{ type: "text", text: partial || "(interrupted before any tokens streamed)" }],
-          } as unknown as SessionEvent);
-          // Append directly to the events table — broadcastEvent's
-          // dedup hits the broadcastedMessageIds set, but the persist
-          // path is what matters most (Console replay, LLM context).
-          const history = this.guardHistoryForExecution(
-            this.openHistory(),
-            executionFence,
-          );
-          history.append(partialEvent);
-          this.broadcastedMessageIds.add(messageId);
-          fire(partialEvent);
-        }
-        await this.streams!.finalize(messageId, status, errorText);
-        fire(tag({
-          type: "agent.message_stream_end",
-          message_id: messageId,
-          status,
-          error_text: errorText,
-        } as SessionEvent));
-      },
-      // Thinking + tool-input streams are broadcast-only — see notes
-      // in interface.ts. No streams-table writes; if the runtime dies
-      // before the canonical event lands, the harness retry path
-      // produces a fresh attempt with new ids.
-      broadcastThinkingStart: async (thinkingId: string) => {
-        fire(tag({ type: "agent.thinking_stream_start", thinking_id: thinkingId } as SessionEvent));
-      },
-      broadcastThinkingChunk: async (thinkingId: string, delta: string) => {
-        fire(tag({ type: "agent.thinking_chunk", thinking_id: thinkingId, delta } as SessionEvent));
-      },
-      broadcastThinkingEnd: async (thinkingId: string, status) => {
-        fire(tag({ type: "agent.thinking_stream_end", thinking_id: thinkingId, status } as SessionEvent));
-      },
-      broadcastToolInputStart: async (toolUseId: string, toolName?: string) => {
-        fire(tag({
-          type: "agent.tool_use_input_stream_start",
-          tool_use_id: toolUseId,
-          tool_name: toolName,
-        } as SessionEvent));
-      },
-      broadcastToolInputChunk: async (toolUseId: string, delta: string) => {
-        fire(tag({ type: "agent.tool_use_input_chunk", tool_use_id: toolUseId, delta } as SessionEvent));
-      },
-      broadcastToolInputEnd: async (toolUseId: string, status) => {
-        fire(tag({ type: "agent.tool_use_input_stream_end", tool_use_id: toolUseId, status } as SessionEvent));
-      },
-    };
+      threadId,
+      executionFence,
+    );
   }
 
   /**
@@ -2068,9 +2075,19 @@ export class SessionDO extends DurableObject<Env> {
 
   /** Short platform dispatch; never return the long drain promise to an alarm. */
   private async dispatchEventQueue(threadId = "sthr_primary"): Promise<void> {
-    if (this._dispatchedLanes.has(threadId) || this._draining.has(threadId)) return;
+    if (this._dispatchedLanes.has(threadId) || this._draining.has(threadId) || this._brainOffloading.has(threadId)) return;
     if (this._recoveryRun && this._recoveryDispatchedLanes.has(threadId)) return;
+    if (this.env.HOST_BRAIN_QUEUE) {
+      this._brainOffloading.add(threadId);
+      try {
+        if (await tryOffloadToHostBrainQueue(this.brainBridgeHost(), threadId)) return;
+      } finally {
+        this._brainOffloading.delete(threadId);
+      }
+      if (this._dispatchedLanes.has(threadId) || this._draining.has(threadId)) return;
+    }
     if (this._recoveryRun) this._recoveryDispatchedLanes.add(threadId);
+
     this._dispatchedLanes.add(threadId);
     try {
       // Persist before starting claim/model/tool work, including synchronous failures.
@@ -2782,6 +2799,11 @@ export class SessionDO extends DurableObject<Env> {
       return new Response("ok");
     }
 
+    if (request.method === "POST" && url.pathname === "/__internal/tool-requests/wake") { await this.ensureToolDispatchController().wakeFromExternal(); return new Response(null, { status: 204 }); }
+    if (request.method === "POST" && url.pathname.startsWith(BRAIN_INTERNAL_PREFIX)) {
+      return handleSessionDoBrainRequest(this.brainBridgeHost(), url.pathname, request);
+    }
+
     // POST /event — receive user event, kick off harness
     if (request.method === "POST" && url.pathname === "/event") {
       // AMA semantics: a terminated session is one-way; reject new
@@ -2942,6 +2964,17 @@ export class SessionDO extends DurableObject<Env> {
           },
           lastStatus: () => this.laneLastStatus(history, targetThread),
           requestDurableInterrupt: async () => {
+            const remoteLease = this._state?.remote_brain_leases?.[targetThread];
+            if (remoteLease) {
+              this._executionFences.delete(targetThread);
+              this._activeTurnIds.delete(remoteLease.turnId);
+              const nextLeases = { ...this._state!.remote_brain_leases };
+              delete nextLeases[targetThread];
+              this.setState({
+                ...this.state,
+                remote_brain_leases: Object.keys(nextLeases).length > 0 ? nextLeases : undefined,
+              });
+            }
             const executionStore = await this.getExecutionStore();
             if (executionStore !== null && this.state.tenant_id && this.state.session_id) {
               await executionStore.requestInterrupt({
@@ -3885,7 +3918,7 @@ export class SessionDO extends DurableObject<Env> {
         return Date.parse(current.expiresAt) > Date.now();
       }
     }
-    return false;
+    return isRemoteBrainFenceCurrent(this._state?.remote_brain_leases, fence, Date.now());
   }
 
   /**
@@ -3912,8 +3945,9 @@ export class SessionDO extends DurableObject<Env> {
         // synthetic interrupted result. Drop it so the model history
         // never gets two results for one tool_use (Codex/Claude SDK: output
         // of an aborted tool is discarded).
-        if (event.type === "agent.tool_result") {
-          const id = (event as unknown as { tool_use_id?: string }).tool_use_id;
+        if (event.type === "agent.tool_result" || event.type === "agent.mcp_tool_result") {
+          const id = (event as unknown as { tool_use_id?: string; mcp_tool_use_id?: string }).tool_use_id
+            ?? (event as unknown as { mcp_tool_use_id?: string }).mcp_tool_use_id;
           if (id && this.toolUseAlreadyAnswered(id, history)) {
             const allowWorkerAppend = history instanceof SqliteHistory && this._projectionIndex
               ? this._projectionIndex.shouldAppendWorkerAgentResult(id)
@@ -4835,10 +4869,10 @@ export class SessionDO extends DurableObject<Env> {
       return "answered";
     }
     const denyMsg = confirmation.deny_message || "Tool execution was denied by the user.";
-    const toolResultEvent: SessionEvent = {
-      type: "agent.tool_result", tool_use_id: confirmation.tool_use_id,
-      content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id,
-    };
+    const isMcp = pending?.toolName.startsWith("mcp_") && pending.toolName !== "mcp_invoke";
+    const toolResultEvent: SessionEvent = (isMcp
+      ? { type: "agent.mcp_tool_result", mcp_tool_use_id: confirmation.tool_use_id, content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id }
+      : { type: "agent.tool_result", tool_use_id: confirmation.tool_use_id, content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id }) as SessionEvent;
     history.append(toolResultEvent);
     this.broadcastEvent(toolResultEvent);
     return "answered";
@@ -4858,31 +4892,25 @@ export class SessionDO extends DurableObject<Env> {
       const events = history.getEvents();
       const answered = new Set<string>();
       for (const e of events) {
-        if (e.type === "agent.tool_result") {
-          const id = (e as unknown as { tool_use_id?: string }).tool_use_id;
+        if (e.type === "agent.tool_result" || e.type === "agent.mcp_tool_result") {
+          const id = (e as unknown as { tool_use_id?: string; mcp_tool_use_id?: string }).tool_use_id ?? (e as unknown as { mcp_tool_use_id?: string }).mcp_tool_use_id;
           if (id) answered.add(id);
         }
       }
       for (const e of events) {
-        if (e.type !== "agent.tool_use" && e.type !== "agent.custom_tool_use") continue;
+        if (e.type !== "agent.tool_use" && e.type !== "agent.custom_tool_use" && e.type !== "agent.mcp_tool_use") continue;
         if (((e as { session_thread_id?: string }).session_thread_id ?? "sthr_primary") !== threadId) continue;
         const id = (e as unknown as { id?: string }).id;
         if (!id || answered.has(id)) continue;
         closedIds.add(id);
-        // Same shape as the existing interruptPending settle path above
-        // (agent.tool_result, is_error, interrupted); openma-common
-        // decodes it to the existing OpenMA `tool.failed`. No new fields.
         const thread = (e as { session_thread_id?: string }).session_thread_id;
-        const closed = {
-          type: "agent.tool_result",
-          tool_use_id: id,
-          content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }],
-          is_error: true,
-          ...(thread && thread !== "sthr_primary" ? { session_thread_id: thread } : {}),
-        } as unknown as SessionEvent;
-        history.append(closed);
-        if (fence === undefined) this.broadcastEventIgnoringExecutionFence(closed);
-        else this.broadcastEvent(closed, fence);
+        const closed = (e.type === "agent.mcp_tool_use"
+          ? { type: "agent.mcp_tool_result", mcp_tool_use_id: id, content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }], is_error: true }
+          : { type: "agent.tool_result", tool_use_id: id, content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }], is_error: true }) as Record<string, unknown>;
+        if (thread && thread !== "sthr_primary") closed.session_thread_id = thread;
+        history.append(closed as unknown as SessionEvent);
+        if (fence === undefined) this.broadcastEventIgnoringExecutionFence(closed as unknown as SessionEvent);
+        else this.broadcastEvent(closed as unknown as SessionEvent, fence);
         closedCount++;
       }
       const before = this.state.pending_tool_calls ?? [];
@@ -4938,7 +4966,7 @@ export class SessionDO extends DurableObject<Env> {
         try {
           const harness = resolveHarness(agent.harness || "default");
           const settled = await harness.interruptPending?.({ agent, session_id: this.state.session_id,
-            tenant_id: this.state.tenant_id, runnerRelay: createRuntimeRoomRelay(this.env.RUNTIME_ROOM), pendingActions });
+            tenant_id: this.state.tenant_id, pendingActions });
           settledRequests.push(...(settled ?? []).filter((id) => pendingActions.some((event) => "id" in event && event.id === id)));
         } catch {
           return null;
@@ -5007,6 +5035,18 @@ export class SessionDO extends DurableObject<Env> {
     signal?: AbortSignal,
     fence?: SessionExecutionFence,
   ): Promise<{ holdQueuedOnLane?: boolean } | void> {
+    const plan = await this.prepareAcceptedTurnBatch(trigger, batch, history, signal, fence);
+    if (plan.kind === "done") return;
+    return this.processUserMessage(plan.message, plan.runningAnnounced, signal, fence);
+  }
+
+  private async prepareAcceptedTurnBatch(
+    trigger: SessionEvent | null,
+    batch: readonly SessionEvent[],
+    history: HistoryStore,
+    signal?: AbortSignal,
+    fence?: SessionExecutionFence,
+  ): Promise<AcceptedTurnBatchPlan> {
     const answers = planRequiresActionAnswers(asWireEvents(batch), () =>
       historyForRequiresAction(asWireEvents(history.getEvents()), asWireEvents(batch)));
     const answerRemaining = answers.type === "proceed" ? answers.remaining : null;
@@ -5022,20 +5062,20 @@ export class SessionDO extends DurableObject<Env> {
     if (!workerBatch.hasWorkerResult && workerBatch.earlyCustom !== null) {
       for (const transcript of workerBatch.earlyCustom.transcripts) history.append(transcript as unknown as SessionEvent);
       this.setState({ ...this.state, pending_tool_calls: workerBatch.earlyCustom.pending });
-      return;
+      return { kind: "done" };
     }
     if (answers.type === "no_effect" && !workerBatch.hasWorkerResult) {
-      return;
+      return { kind: "done" };
     }
     if (workerBatch.worker !== null) {
       const { pending, stopIds, action } = workerBatch.worker;
       this.setState({ ...this.state, pending_tool_calls: pending });
-      if (stopIds === "waiting") return;
+      if (stopIds === "waiting") return { kind: "done" };
       if (stopIds !== null) {
         const idleEvent = workerContinuationIdleEvent(stopIds);
         history.append(idleEvent);
         this.broadcastEvent(idleEvent, fence);
-        if (action !== null) return;
+        if (action !== null) return { kind: "done" };
       }
     }
     const parkedStill = (answerRemaining?.length ?? 0) > 0;
@@ -5080,7 +5120,7 @@ export class SessionDO extends DurableObject<Env> {
         history.append(runningEvent); this.broadcastEvent(runningEvent, fence);
         runningAnnounced = true;
       }
-      return;
+      return { kind: "done" };
     }
     if (parkedStill) {
       const idleEvent: SessionEvent = {
@@ -5089,12 +5129,12 @@ export class SessionDO extends DurableObject<Env> {
       } as SessionEvent;
       history.append(idleEvent);
       this.broadcastEvent(idleEvent, fence);
-      return;
+      return { kind: "done" };
     }
     const message: UserMessageEvent = (trigger?.type === "user.message" ? trigger
       : [...batch].reverse().find((event) => event.type === "user.message")) as UserMessageEvent | undefined
       ?? { type: "user.message", content: [{ type: "text", text: "" }] };
-    return this.processUserMessage(message, runningAnnounced, signal, fence);
+    return { kind: "process_user_message", message, runningAnnounced };
   }
 
   /**
@@ -5770,157 +5810,24 @@ export class SessionDO extends DurableObject<Env> {
     });
 
     const memoryStoreIds = this.mountedMemoryFacts.map((fact) => fact.storeId);
-
-    // Build system prompt: agent.system + platform guidance + skill /
-    // memory_store / appendable_prompt content (the latter passed in as
-    // platformReminders, see collection below). Shared with the self-host
-    // Node path via @open-managed-agents/agent-harness (platform-guidance)
-    // so the two surfaces stay byte-identical (prompt-cache prefix
-    // invariant). Pre-2026-05-17: skill/memory content was broadcast as
-    // <system-reminder> user.message events by harness.onSessionInit;
-    // operators correctly pointed out that static-per-session context
-    // belongs in the system prompt where Claude already knows to treat
-    // it as such, and so it doesn't clutter the visible conversation
-    // feed. composeSystemPrompt now takes the reminders directly; the
-    // The host harness onSessionInit is a no-op for the same reason.
-    const rawSystemPrompt = agent.system || "";
-
-    // Collect platformReminders first so composeSystemPrompt can inline
-    // them. (Kept on the HarnessContext too for custom harnesses that
-    // want to handle them differently — e.g. RAG harness might want to
-    // resolve a query before injecting.)
-    const platformReminders: Array<{ source: string; text: string }> = [];
-    // Skill files actually written by mountSkillFiles; their locations join
-    // the shared Session resource guidance below.
-    let skillFileFacts: ReturnType<typeof cfSkillResourceFacts> = [];
-    const skillMounts: SkillMountDescriptor[] = [];
-    const assemblySkillMount = agentUsesAssemblySkillMount(agent);
-    const skillAssemblyConfig = assemblySkillMount ? resolveSkillAssemblyConfig(agent) : undefined;
-    const fetchSkillBodies = skillAssemblyConfig
-      ? skillMountsShouldFetchBodies(skillAssemblyConfig.mode)
-      : false;
-
-    // Platform-built-in appendable prompts the agent author opted into. Use
-    // for provider-specific syntax (e.g. Linear's @-mention URL form) that
-    // would pollute the base system prompt for agents that don't need it.
-    // Routed through platformReminders so they participate in the new
-    // harness.onSessionInit cache-stable injection model.
-    const appendableIds = agent.appendable_prompts ?? [];
-    const resolved = appendableIds.length ? resolveAppendablePrompts(appendableIds) : [];
-    if (resolved.length) {
-      console.log(
-        `[session-do] appendable_prompts ids=[${appendableIds.join(",")}] resolved=${resolved.length}`,
-      );
-      for (const p of resolved) {
-        platformReminders.push({ source: `appendable:${p.id}`, text: p.content });
-      }
-    }
-    if (agent.skills?.length) {
-      // Built-in (anthropic) skills from the in-memory registry
-      const builtinSkills = resolveSkills(agent.skills);
-      for (const s of builtinSkills) {
-        if (assemblySkillMount) {
-          skillMounts.push({
-            skillId: s.id,
-            name: s.name,
-            description: s.name,
-            mountRoot: `/home/user/.skills/${s.name}/`,
-            body: s.system_prompt_addition,
-            source: "builtin",
-          });
-        } else if (s.system_prompt_addition) {
-          platformReminders.push({ source: `skill:${s.id}`, text: s.system_prompt_addition });
-        }
-      }
-
-      // Legacy prompt assembly is used only without the managed skill source.
-      if (this.env.CONFIG_KV && !this.env.MAIN_MCP?.resolveManagedSkillVersion) {
-        try {
-          if (assemblySkillMount) {
-            const customMounts = await resolveCustomSkillMounts(
-              agent.skills,
-              this.env.CONFIG_KV,
-              this.env.FILES_BUCKET,
-              this.state.tenant_id,
-              { fetchBodies: fetchSkillBodies },
-            );
-            skillMounts.push(...customMounts);
-          } else {
-            const customSkills = await resolveCustomSkills(
-              agent.skills,
-              this.env.CONFIG_KV,
-              this.env.FILES_BUCKET,
-              this.state.tenant_id,
-            );
-            for (const s of customSkills) {
-              if (s.system_prompt_addition) {
-                platformReminders.push({ source: `skill:${s.id}`, text: s.system_prompt_addition });
-              }
-            }
-          }
-        } catch (err) {
-          // Best-effort
-          logWarn(
-            { op: "session_do.custom_skills.resolve", session_id: this.state.session_id, agent_id: agent.id, err },
-            "custom skill resolve failed; skipping skill prompt additions",
-          );
-        }
-      }
-
-      // Mount custom skill files into sandbox (progressive disclosure).
-      // Unrelated to systemPrompt — keeps the sandbox-side files for the
-      // model to read on demand via skill tools.
-      {
-        try {
-          const managedSkillBinding = this.env.MAIN_MCP;
-          const skillFilesResults = await resolveRuntimeSkillFiles(agent,
-            managedSkillBinding?.resolveManagedSkillVersion
-              ? { resolveManagedSkillVersion: input => managedSkillBinding.resolveManagedSkillVersion!({ tenantId: this.state.tenant_id, ...input }) }
-              : undefined,
-            this.env.CONFIG_KV ? () => getSkillFiles(agent.skills ?? [], this.env.CONFIG_KV!, this.env.FILES_BUCKET, this.state.tenant_id) : undefined,
-          );
-          if (managedSkillBinding?.resolveManagedSkillVersion) {
-            platformReminders.push(...await resolveSubagentSkillReminders({ ...agent, skills: [] }, undefined, skillFilesResults));
-          }
-          // The canonical location is shared with Node and ACP Managed
-          // Runtimes. A compatibility mirror keeps historical prompts valid.
-          // Requested skills are required inputs, so a failed write aborts
-          // warmup instead of silently starting a weaker agent.
-          await mountSkillFiles(sandbox, skillFilesResults);
-          skillFileFacts = cfSkillResourceFacts(skillFilesResults);
-        } catch (err) {
-          logWarn(
-            { op: "session_do.skill_files.mount", session_id: this.state.session_id, agent_id: agent.id, err },
-            "skill files mount failed",
-          );
-          throw err;
-        }
-      }
-    }
-
-    // Skill locations + Memory Store mounts → platformReminders, from the
-    // shared Session resource facts (same derivation as the Node host and
-    // the Work supervisor). Memory blocks keep the historical byte format
-    // (`/mnt/memory/<name>/ (access)`) for prompt-cache stability; store
-    // metadata only supplies the name (when undeclared) and description.
-    const { facts: resourceFacts, reminders: resourceReminders } = await sessionTurnResourceGuidance({
-      sandbox, skills: skillFileFacts, memoryStores: this.mountedMemoryFacts,
+    const {
+      rawSystemPrompt,
+      platformReminders,
+      skillMounts,
+      resourceFacts,
+      systemPrompt,
+      acpSessionStartCwd,
+    } = await prepareSessionTurnPromptContext({
+      agent,
+      sandbox,
+      tenantId: this.state.tenant_id,
+      sessionId: this.state.session_id,
+      mountedMemoryFacts: this.mountedMemoryFacts,
+      mountedSessionResources: this.mountedSessionResources,
+      configKv: this.env.CONFIG_KV,
+      filesBucket: this.env.FILES_BUCKET,
+      mainMcp: this.env.MAIN_MCP,
     });
-    platformReminders.push(...resourceReminders);
-
-    // Build the final system prompt: agent.system + platform guidance +
-    // every platformReminder wrapped in a <source name="...">…</source>
-    // block. Done HERE (after all reminder collection) so the prompt
-    // includes every skill / memory_prompt / appendable_prompt we
-    // discovered, and so the byte sequence is stable across the cache
-    // prefix (turn N + 1 reuses the same prompt as turn N).
-    const systemPrompt = composeSystemPrompt(rawSystemPrompt, platformReminders);
-
-    const acpSessionStartCwd = agent.runtime_binding
-      ? resolveRepositoryLocalPath(
-          this.mountedSessionResources.map((resource) => ({ type: resource.type, resource })),
-        )
-      : undefined;
 
     // Official CMA ordering: session.error{retrying} then status_rescheduled.
     const failureEvents: TurnFailureEventsPort = {
@@ -5951,10 +5858,6 @@ export class SessionDO extends DurableObject<Env> {
         session_id: this.state.session_id,
         tenant_id: this.state.tenant_id,
         ...(acpSessionStartCwd ? { acpSessionStartCwd } : {}),
-        // RunnerRelayPort over the cross-script RuntimeRoom DO binding, so
-        // AcpProxyHarness attaches to the user's runner directly (no HTTP hop
-        // through main). Non-acp harnesses don't read it.
-        runnerRelay: createRuntimeRoomRelay(this.env.RUNTIME_ROOM),
         tools: allTools,
         model,
         pi: piRuntime,
@@ -6102,29 +6005,15 @@ export class SessionDO extends DurableObject<Env> {
       await runHarness();
       internalWorkerTurn = (ctx.runtime.pendingDispatches?.length ?? 0) > 0;
       const syncPendingCalls = () => {
-        if (ctx.runtime.pendingConfirmations?.length) {
-          const answered = new Set<string>();
-          for (const e of history.getEvents()) {
-            if (e.type === "agent.tool_result" || e.type === "user.tool_result") {
-              const id = (e as unknown as { tool_use_id?: string }).tool_use_id;
-              if (id) answered.add(id);
-            }
-          }
-          ctx.runtime.pendingConfirmations = ctx.runtime.pendingConfirmations.filter((id) => !answered.has(id));
-        }
-        if (ctx.runtime.pendingConfirmations?.length) {
-          const recentEvents = history.getEvents();
-          const pendingCalls: PendingToolCall[] = [];
-          const pendingDispatches = new Set(ctx.runtime.pendingDispatches || []);
-          for (const eventId of ctx.runtime.pendingConfirmations) {
-            const event = recentEvents.find((candidate) => (candidate as { id?: string }).id === eventId);
-            const pending = event && pendingCallFromEvent(event, pendingDispatches);
-            if (pending) pendingCalls.push(pending);
-          }
-          if (pendingCalls.length) this.setState({ ...this.state, pending_tool_calls: pendingCalls });
-        } else if ((this.state.pending_tool_calls?.length ?? 0) > 0) {
-          this.setState({ ...this.state, pending_tool_calls: [] });
-        }
+        ctx.runtime.pendingConfirmations = syncPendingToolCallsFromHistory({
+          historyEvents: history.getEvents(),
+          pendingConfirmations: ctx.runtime.pendingConfirmations ?? [],
+          pendingDispatches: ctx.runtime.pendingDispatches ?? [],
+          currentPending: this.state.pending_tool_calls ?? [],
+          setPending: (nextPending) => {
+            this.setState({ ...this.state, pending_tool_calls: nextPending });
+          },
+        });
       };
       syncPendingCalls();
 
@@ -6435,7 +6324,7 @@ export class SessionDO extends DurableObject<Env> {
     // start the set is empty until the first alarm-fired
     // _checkOrphanTurns reconciles, but D1 is the source of truth so
     // orphan recovery still triggers from there.
-    return this._activeTurnIds.size > 0 || this._executionActiveLanes.size > 0
+    return this._activeTurnIds.size > 0 || this._executionActiveLanes.size > 0 || hasActiveRemoteBrainLease(this._state?.remote_brain_leases)
       ? "running"
       : "idle";
   }
@@ -6463,7 +6352,11 @@ export class SessionDO extends DurableObject<Env> {
    */
   private terminate(reason: string): void {
     if (this._state?.terminated_at != null) return;
-    this.setState({ ...this.state, terminated_at: Date.now() });
+    this.setState({
+      ...this.state,
+      terminated_at: Date.now(),
+      ...(this.state.remote_brain_leases ? { remote_brain_leases: undefined } : {}),
+    });
     for (const ctrl of this._threadAbortControllers.values()) {
       ctrl.abort();
     }
@@ -7116,6 +7009,11 @@ export class SessionDO extends DurableObject<Env> {
     for (const id of this._activeTurnIds) turns.push({ id });
     for (const lane of this._executionActiveLanes) turns.push({ id: `lane:${lane}` });
     for (const lane of this._draining) turns.push({ id: `drain:${lane}` });
+    if (hasActiveRemoteBrainLease(this._state?.remote_brain_leases)) {
+      for (const [lane, lease] of Object.entries(this._state!.remote_brain_leases!)) {
+        turns.push({ id: `brain:${lane}:${lease.turnId}` });
+      }
+    }
     if (this._latestSessionStatusEvent()?.type === "session.status_running") {
       turns.push({ id: "event_log_turn" });
     }
@@ -7690,8 +7588,8 @@ export class SessionDO extends DurableObject<Env> {
       hasEvent: (id) => this.ctx.storage.sql.exec("SELECT 1 FROM events WHERE json_extract(data, '$.id') = ? LIMIT 1", id).toArray().length > 0,
       listOrphanTurns: () => this.runtimeAdapter.listOrphanTurns(this.state.session_id),
       endTurn: (turnId) => this.runtimeAdapter.endTurn(this.state.session_id, turnId, "idle"),
-      isTurnActive: (turnId) => this._activeTurnIds.has(turnId),
-      hasLiveWork: () => this._activeTurnIds.size > 0 || this._executionActiveLanes.size > 0 || this._draining.size > 0 || (this._toolDispatchController?.hasActiveDrain() ?? false),
+      isTurnActive: (turnId) => this._activeTurnIds.has(turnId) || isRemoteBrainTurnActive(this._state?.remote_brain_leases, turnId),
+      hasLiveWork: () => this._activeTurnIds.size > 0 || this._executionActiveLanes.size > 0 || this._draining.size > 0 || hasActiveRemoteBrainLease(this._state?.remote_brain_leases) || (this._toolDispatchController?.hasActiveDrain() ?? false),
       latestSessionStatus: () => this._latestSessionStatusEvent(),
       clearMarkerlessTurn: (now) => this._clearMarkerlessTurn(now),
       executions: async () => ({ store: await this.getExecutionStore(), workspaceId: this.state.tenant_id, sessionId: this.state.session_id }),
