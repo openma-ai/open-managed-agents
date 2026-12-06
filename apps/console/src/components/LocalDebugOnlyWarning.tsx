@@ -23,7 +23,7 @@ export function LocalDebugOnlyWarning({
       <div className="font-medium">Local debugging only — high risk</div>
       <p className="mt-1 leading-relaxed text-fg-muted">
         Codex/ChatGPT subscription login stays on this trusted host. Never copy
-        <code className="mx-1 rounded bg-bg px-1 py-0.5 font-mono text-[11px]">~/.codex/auth.json</code>
+        <code className="mx-1 rounded bg-bg px-1 py-0.5 font-mono text-[var(--console-type-label)]">~/.codex/auth.json</code>
         or OAuth tokens into a sandbox. Remote or managed sandboxes must use an
         approved API key or provider OAuth through the OMA model gateway.
       </p>

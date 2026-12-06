@@ -48,7 +48,7 @@
   --list-toolbar-pad-bottom: var(--console-gap-2xs);
   --table-head-h: calc(var(--density-unit) * 28);
   --data-row-h: calc(var(--density-unit) * 36);
-  --data-row-gap: 4px;
+  --data-row-gap: var(--console-gap-2xs);
   --data-head-body-gap: var(--console-gap-lg);
   --control-h: calc(var(--type-line) + var(--density-unit) * 10);
   --chip-h: 26px;

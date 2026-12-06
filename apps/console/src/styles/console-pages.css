@@ -39,7 +39,7 @@
   font-size: var(--console-type-title);
   font-weight: 620;
   letter-spacing: -0.02em;
-  line-height: 34px;
+  line-height: var(--text-xl--line-height);
 }
 
 .console-detail-title-block p {
@@ -61,7 +61,7 @@
   font-family: var(--font-display);
   font-size: var(--console-type-ui);
   font-weight: 620;
-  line-height: 20px;
+  line-height: var(--text-base--line-height);
 }
 
 .console-property-group {
@@ -247,7 +247,7 @@
   font-size: var(--console-type-title);
   font-weight: 620;
   letter-spacing: -0.02em;
-  line-height: 34px;
+  line-height: var(--text-xl--line-height);
 }
 
 .console-settings-section {
@@ -279,7 +279,7 @@
   margin-top: var(--console-gap-3xs);
   color: var(--fg-muted);
   font-size: var(--console-type-label);
-  line-height: 16px;
+  line-height: var(--text-xs--line-height);
 }
 
 .console-settings-section-body {
@@ -346,7 +346,7 @@
 }
 
 .console-switch[aria-checked="true"] .console-switch-thumb {
-  transform: translateX(calc(var(--switch-w) - var(--switch-thumb-size) - 2 * var(--switch-inset) - 2px));
+  transform: translateX(calc(var(--switch-w) - var(--switch-thumb-size) - 2 * var(--switch-inset) - 2 * 1px));
 }
 
 .console-integration-route {
@@ -378,7 +378,7 @@
   font-size: var(--console-type-title);
   font-weight: 620;
   letter-spacing: -0.02em;
-  line-height: 34px;
+  line-height: var(--text-xl--line-height);
 }
 
 .console-integration-page > header p {
@@ -410,10 +410,10 @@
 
 .console-dashboard-intro p {
   max-width: 680px;
-  margin-top: 7px;
+  margin-top: var(--console-gap-md);
   color: var(--fg-muted);
   font-size: var(--console-type-body);
-  line-height: 20px;
+  line-height: var(--text-base--line-height);
 }
 
 .console-kpi-row {
@@ -498,14 +498,14 @@
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(320px, 0.85fr);
   align-items: start;
-  gap: 12px;
+  gap: var(--console-pad-lg);
 }
 
 .console-panel {
   min-width: 0;
   overflow: hidden;
   border: 1px solid var(--border-chrome);
-  border-radius: 8px;
+  border-radius: var(--console-radius-row);
   background: var(--surface-route);
 }
 
@@ -523,14 +523,14 @@
   font-family: var(--font-display);
   font-size: var(--console-type-ui);
   font-weight: 620;
-  line-height: 20px;
+  line-height: var(--text-base--line-height);
 }
 
 .console-panel-description {
   margin-top: 1px;
   color: var(--fg-subtle);
   font-size: var(--console-type-label);
-  line-height: 16px;
+  line-height: var(--text-xs--line-height);
 }
 
 .console-panel-action {
@@ -583,10 +583,10 @@
   max-width: 100%;
   min-height: var(--control-h);
   align-items: center;
-  gap: 8px;
-  margin-top: calc(var(--density-unit) * 9);
+  gap: var(--console-gap-lg);
+  margin-top: var(--console-gap-xl);
   border: 1px solid var(--border-chrome);
-  border-radius: 6px;
+  border-radius: var(--console-radius-sm);
   padding: 4px 7px;
   background: var(--bg-surface);
   color: var(--fg);
@@ -677,7 +677,7 @@
   display: flex;
   min-height: var(--list-toolbar-h);
   align-items: center;
-  gap: 6px;
+  gap: var(--console-gap-sm);
   overflow-x: auto;
   padding-inline: var(--detail-frame-inset);
 }
@@ -734,8 +734,7 @@
 
 @media (max-width: 640px) {
   :root {
-    --detail-frame-inset: 18px;
-    --dashboard-frame-inset: 14px;
+    --detail-frame-inset: var(--console-pad-xl);
   }
 
   .console-kpi-row {
@@ -744,7 +743,7 @@
 
   .console-quickstart-step {
     grid-template-columns: minmax(0, 1fr);
-    gap: 6px;
+    gap: var(--console-gap-sm);
   }
 
   .console-detail-rail,

@@ -169,19 +169,14 @@ body,
    writing tier, a 28px tool row, and a single context-sensitive action slot. */
 :root {
   --composer-card-border-width: 1px;
-  --composer-card-padding-block: 10px;
-  --composer-card-padding-inline: 10px;
-  --composer-section-gap: 6px;
   --composer-body-min-height: 48px;
-  --composer-control-height: 28px;
   --composer-radius: 16px;
-  --composer-footer-gap: 5px;
   --composer-resting-height: calc(
     (var(--composer-card-border-width) * 2) +
-      (var(--composer-card-padding-block) * 2) +
+      (var(--console-pad-md) * 2) +
       var(--composer-body-min-height) +
-      var(--composer-section-gap) +
-      var(--composer-control-height)
+      var(--console-gap-sm) +
+      var(--control-h)
   );
 }
 
@@ -192,19 +187,19 @@ body,
 }
 
 .session-composer {
-    margin-bottom: var(--composer-footer-gap);
+    margin-bottom: var(--console-gap-xs);
 }
 
 .session-composer [data-slot="input-group"] {
     min-height: var(--composer-resting-height);
     align-items: stretch;
-    gap: var(--composer-section-gap);
+    gap: var(--console-gap-sm);
     overflow: hidden;
     border: var(--composer-card-border-width) solid var(--border);
     border-radius: var(--composer-radius);
     background: var(--bg-surface);
-    padding: var(--composer-card-padding-block) var(--composer-card-padding-inline);
-    box-shadow: var(--shadow-input-rest, 0 1px 2px rgb(0 0 0 / 0.06));
+    padding: var(--console-pad-md);
+    box-shadow: var(--shadow-input-rest);
     transition:
       border-color var(--dur-quick) var(--ease-soft),
       box-shadow var(--dur-quick) var(--ease-soft);
@@ -229,15 +224,15 @@ body,
 }
 
 .session-composer .session-composer-footer {
-    min-height: var(--composer-control-height);
+    min-height: var(--control-h);
     padding: 0;
 }
 
 .session-composer .session-composer-control {
-    width: var(--composer-control-height);
-    height: var(--composer-control-height);
-    min-height: var(--composer-control-height);
-    border-radius: 0.5rem;
+    width: var(--control-h);
+    height: var(--control-h);
+    min-height: var(--control-h);
+    border-radius: var(--radius);
     color: var(--fg-muted);
 }
 
@@ -257,12 +252,12 @@ body,
 .session-composer-attachment {
     display: inline-flex;
     max-width: 13rem;
-    height: var(--composer-control-height);
+    height: var(--control-h);
     flex: 0 0 auto;
     align-items: center;
     gap: 0.375rem;
     border: 1px solid var(--border);
-    border-radius: 0.5rem;
+    border-radius: var(--radius);
     padding: 0.125rem 0.25rem 0.125rem 0.125rem;
     color: var(--fg-muted);
     font-size: 0.75rem;
@@ -288,7 +283,7 @@ body,
     flex: 0 0 auto;
     align-items: center;
     justify-content: center;
-    border-radius: 999px;
+    border-radius: var(--console-radius-pill);
 }
 
 .session-composer-attachment button:hover {
@@ -306,7 +301,7 @@ body,
 }
 ::-webkit-scrollbar-thumb {
   background: var(--border-strong);
-  border-radius: 3px;
+  border-radius: var(--console-radius-pill);
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--fg-subtle);
@@ -575,8 +570,8 @@ body,
   }
 
   html, body {
-    background: #ffffff !important;
-    color: #000000 !important;
+    background: var(--bg) !important;
+    color: var(--fg) !important;
     font-size: 11pt;
     line-height: 1.45;
   }
@@ -610,7 +605,7 @@ body,
   a[href^="mailto:"]::after {
     content: " (" attr(href) ")";
     font-size: 0.85em;
-    color: #555555;
+    color: var(--fg-muted);
     word-break: break-all;
   }
 
@@ -654,8 +649,8 @@ body,
   pre,
   code,
   .hljs {
-    background: #f5f5f5 !important;
-    color: #1a1a1a !important;
+    background: var(--bg-surface) !important;
+    color: var(--fg) !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
@@ -664,7 +659,7 @@ body,
   h1, h2, h3, h4 {
     page-break-after: avoid;
     break-after: avoid;
-    color: #000000 !important;
+    color: var(--fg) !important;
   }
 
   /* Skeleton placeholders are loading states — never useful on paper. */
