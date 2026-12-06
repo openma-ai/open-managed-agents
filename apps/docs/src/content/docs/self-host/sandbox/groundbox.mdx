@@ -11,10 +11,36 @@ starts in about a second. Pausing keeps memory and running processes, so a
 suspended Session resumes where it was. The adapter uses the official
 `@groundbox/sdk`.
 
+## Sign in with Groundbox
+
+From the repository root, one command signs you in and writes the settings
+into `.env`, so there is no key to copy:
+
+```bash
+pnpm setup:groundbox            # sign in to an existing account
+pnpm setup:groundbox --signup   # create a Groundbox account first
+```
+
+It opens Groundbox in your browser. After you approve, the key comes back to
+the script on `127.0.0.1` and is saved to `.env` with
+`SANDBOX_PROVIDER=groundbox` and `SANDBOX_PROVIDERS=@groundbox/sdk` (SDKs
+already listed there are kept). The key is never printed, and a new `.env` is
+readable by its owner only. Then rebuild (`docker compose build`), or on a
+native deployment run `pnpm add -w @groundbox/sdk`, and restart.
+
+The browser must run on the same machine as the script, because Groundbox
+sends the approval to `127.0.0.1`. `--no-open` prints the link without
+opening it, and `--env-file <path>` writes another file. On a server with no
+browser, sign in on your own machine and copy the key, or create one at
+https://app.groundbox.dev/keys.
+
+The key can only manage sandboxes (`sandboxes:read sandboxes:write`), and you
+can revoke it at https://app.groundbox.dev/keys.
+
 ## Prerequisites
 
 ```bash
-GROUNDBOX_API_KEY=    # required, a gbx_ key from https://app.groundbox.dev/keys
+GROUNDBOX_API_KEY=    # required: pnpm setup:groundbox, or a gbx_ key from https://app.groundbox.dev/keys
 ```
 
 The SDK is an optional peer of the adapter, like every provider SDK:
