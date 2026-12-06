@@ -1056,7 +1056,7 @@ export function SessionDetail() {
                   setTitleDraft(sessionMeta.title ?? "");
                   setEditingTitle(true);
                 }}
-                className="inline-flex items-center px-2 py-0.5 min-h-11 sm:min-h-0 rounded text-xs text-fg-subtle hover:text-fg hover:bg-bg-surface shrink-0"
+                className="inline-flex items-center px-2 py-0.5 min-h-11 sm:min-h-0 rounded text-xs text-fg-muted hover:text-fg hover:bg-bg-surface shrink-0"
               >
                 {t.sessions.editTitle}
               </Button>
@@ -1121,7 +1121,7 @@ export function SessionDetail() {
               <Button variant="ghost"
                 onClick={() => void interrupt()}
                 disabled={interrupting}
-                className="inline-flex items-center justify-center px-2.5 py-1 min-h-11 sm:min-h-0 rounded-md text-xs font-medium bg-bg-surface/60 text-fg-muted hover:bg-bg-surface hover:text-fg disabled:opacity-50 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)]"
+                className="inline-flex items-center justify-center px-2.5 py-1 min-h-11 sm:min-h-0 rounded-md text-xs font-medium bg-bg-surface text-fg-muted hover:bg-bg-bubble hover:text-fg disabled:opacity-65 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)]"
                 title="Interrupt the active turn on this thread"
               >
                 {interrupting ? "Stopping…" : "Stop"}
@@ -1131,8 +1131,8 @@ export function SessionDetail() {
               onClick={() => setShowFiles((v) => !v)}
               className={`inline-flex items-center justify-center px-2.5 py-1 min-h-11 sm:min-h-0 rounded-md text-xs font-medium transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] ${
                 showFiles
-                  ? "bg-bg-surface text-fg"
-                  : "bg-bg-surface/60 text-fg-muted hover:bg-bg-surface hover:text-fg"
+                  ? "bg-bg-bubble text-fg"
+                  : "bg-bg-surface text-fg-muted hover:bg-bg-bubble hover:text-fg"
               }`}
               title="Files the agent wrote to /mnt/session/outputs/"
             >
@@ -1387,8 +1387,8 @@ function ViewTab({ label, active, onClick }: { label: string; active: boolean; o
       tabIndex={active ? 0 : -1}
       className={`inline-flex items-center justify-center px-3 py-2 min-h-11 sm:min-h-0 text-sm rounded-md my-1.5 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] ${
         active
-          ? "bg-bg-surface text-brand font-semibold"
-          : "text-fg-subtle hover:text-fg-muted hover:bg-bg-surface/60"
+          ? "bg-bg-bubble text-fg font-semibold"
+          : "text-fg-muted hover:text-fg hover:bg-bg-surface"
       }`}
     >
       {label}
@@ -1418,8 +1418,8 @@ function ThreadTab({
       tabIndex={active ? 0 : -1}
       className={`py-1 pr-3 min-h-11 sm:min-h-0 text-xs whitespace-nowrap rounded-md my-1 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] flex items-center gap-1 ${
         active
-          ? "bg-bg-surface text-info font-semibold"
-          : "text-fg-subtle hover:text-fg-muted hover:bg-bg-surface/60"
+          ? "bg-bg-bubble text-info font-semibold"
+          : "text-fg-muted hover:text-fg hover:bg-bg-surface"
       }`}
       style={{ paddingLeft: `${0.75 + depth * 0.75}rem` }}
     >

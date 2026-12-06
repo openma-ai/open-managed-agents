@@ -150,8 +150,12 @@
   min-height: var(--control-h);
   align-items: center;
   gap: var(--console-gap-sm);
-  color: var(--brand);
+  color: color-mix(in srgb, var(--brand) 72%, var(--fg));
   font-size: var(--console-type-body);
+}
+
+.dark .console-detail-link {
+  color: var(--brand);
 }
 
 .console-detail-code-block {
@@ -451,6 +455,10 @@
 }
 
 .console-kpi-card:hover .console-kpi-value {
+  color: color-mix(in srgb, var(--brand) 72%, var(--fg));
+}
+
+.dark .console-kpi-card:hover .console-kpi-value {
   color: var(--brand);
 }
 
@@ -554,12 +562,16 @@
 }
 
 .console-step-index {
-  color: var(--brand);
+  color: color-mix(in srgb, var(--brand) 72%, var(--fg));
   font-family: var(--font-mono);
   font-size: var(--console-type-label);
   font-weight: 620;
   letter-spacing: 0.08em;
   line-height: 15px;
+}
+
+.dark .console-step-index {
+  color: var(--brand);
 }
 
 .console-step-title {
