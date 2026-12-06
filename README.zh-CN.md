@@ -53,7 +53,7 @@ npx skills add openma-ai/open-managed-agents --skill deploy-openma
 | --- | --- |
 | **模型** | Anthropic、OpenAI、DeepSeek、OpenRouter 等 Pi provider；通过 [Model Card](packages/sdk/README.md#pi-backed-model-cards) 配置自定义端点 |
 | **Harness** | 内置 Pi；通过 [ACP 适配](packages/harness-runtime-acp/README.md) 接入 Claude Code、Codex 等 Agent；[自定义 harness](#架构平台harness-与沙箱) |
-| **沙箱** | E2B、Daytona、LiteBox、Cloudflare Sandbox 等；详见[供应商能力](apps/docs/src/content/docs/self-host/managed-runtime-host.mdx) |
+| **沙箱** | E2B、Daytona、Groundbox、LiteBox、Cloudflare Sandbox 等；详见[供应商能力](apps/docs/src/content/docs/self-host/managed-runtime-host.mdx) |
 | **部署** | 原生 Node.js、Docker、Fly.io、Vercel（Beta）、Cloudflare；[部署入口](#自部署) |
 | **数据库** | SQLite、PostgreSQL、MySQL、Cloudflare D1、Durable Object SQL 适配器；[SQL client 与 Store 接口](docs/v1-architecture.md) |
 | **队列** | SQL 持久队列、Cloudflare Queues、内存适配器；[Queue 与死信合同](packages/queue/src/ports.ts) |

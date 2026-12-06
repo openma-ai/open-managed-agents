@@ -57,6 +57,7 @@ RUN corepack enable \
 # deployment needs, comma or space separated:
 #   --build-arg SANDBOX_PROVIDERS=e2b
 #   --build-arg "SANDBOX_PROVIDERS=e2b,@daytonaio/sdk"
+#   --build-arg SANDBOX_PROVIDERS=@groundbox/sdk
 # `boxrun` needs none (it talks to `boxlite serve` over HTTP).
 ARG SANDBOX_PROVIDERS=""
 RUN for pkg in $(echo "$SANDBOX_PROVIDERS" | tr ',' ' '); do \

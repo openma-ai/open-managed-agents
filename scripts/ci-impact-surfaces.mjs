@@ -86,6 +86,7 @@ const NODE_PACKAGES = new Set([
   "sandbox-adapter-boxrun",
   "sandbox-adapter-daytona",
   "sandbox-adapter-e2b",
+  "sandbox-adapter-groundbox",
   "sandbox-adapter-litebox",
   "sandbox-adapter-opensandbox",
   "sdk",
