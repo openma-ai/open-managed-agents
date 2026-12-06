@@ -233,6 +233,22 @@ docker compose build           # passes it through as --build-arg
 A native (non-Docker) deployment installs the same package directly:
 `pnpm add -w e2b`.
 
+The image installs production dependencies only, so the SDK you name here is the
+only one it contains. Earlier images also carried `@boxlite-ai/boxlite`,
+`@alibaba-group/opensandbox` and `@groundbox/sdk` as a side effect of installing
+development dependencies. A `litebox`, `opensandbox` or `groundbox` deployment
+that relied on that now has to name the SDK, for example
+`SANDBOX_PROVIDERS=@boxlite-ai/boxlite` for LiteBox.
+
+`SANDBOX_PROVIDERS` takes any npm package, not only provider SDKs. OpenTelemetry
+tracing (`OTEL_EXPORTER_OTLP_ENDPOINT`) loads its SDK the same way. Without these
+packages the server starts and the tracer is a no-op:
+
+```bash
+# .env
+SANDBOX_PROVIDERS=@opentelemetry/sdk-node,@opentelemetry/exporter-trace-otlp-http,@opentelemetry/resources
+```
+
 `SANDBOX_PROVIDER` has no default. Missing, unknown, and `subprocess` values
 fail closed; the non-isolated local adapter is retained only as an internal
 test fixture and cannot be selected by the deployable Node server.
