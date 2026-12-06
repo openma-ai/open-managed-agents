@@ -1416,12 +1416,12 @@ function ThreadTab({
       role="tab"
       aria-selected={active}
       tabIndex={active ? 0 : -1}
-      className={`py-1 min-h-11 sm:min-h-0 text-xs whitespace-nowrap rounded-md my-1 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] flex items-center gap-1 ${
+      className={`py-1 pr-3 min-h-11 sm:min-h-0 text-xs whitespace-nowrap rounded-md my-1 transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] flex items-center gap-1 ${
         active
           ? "bg-bg-surface text-info font-semibold"
           : "text-fg-subtle hover:text-fg-muted hover:bg-bg-surface/60"
       }`}
-      style={{ paddingLeft: `${0.75 + depth * 0.75}rem`, paddingRight: "0.75rem" }}
+      style={{ paddingLeft: `${0.75 + depth * 0.75}rem` }}
     >
       {/* Tree branch glyph for depth>0 — visual cue that this thread
           was spawned by another (rather than being a sibling of Main).

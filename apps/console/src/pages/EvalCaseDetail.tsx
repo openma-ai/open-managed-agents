@@ -145,7 +145,7 @@ export function EvalCaseDetail() {
             <p className="text-xs text-fg-subtle">{m.harborReadOnly}</p>
             <section>
               <h2 className="text-sm font-medium text-fg mb-2">{m.instruction}</h2>
-              <pre data-testid="eval-case-instruction" className="rounded-md bg-bg-surface p-3 text-xs whitespace-pre-wrap break-words max-h-[28rem] overflow-y-auto">
+              <pre data-testid="eval-case-instruction" className="rounded-md bg-bg-surface p-3 text-xs whitespace-pre-wrap break-words max-h-112 overflow-y-auto">
                 {c.instruction}
               </pre>
             </section>

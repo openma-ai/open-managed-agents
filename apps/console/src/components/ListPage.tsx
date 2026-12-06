@@ -202,7 +202,7 @@ export function ListPage<T>({
                   if (colIdx === 0) return rowIdx % 2 === 0 ? "w-[55%]" : "w-[42%]";
                   if (colIdx === columns.length - 1)
                     return rowIdx % 2 === 0 ? "w-[38%]" : "w-[48%]";
-                  return rowIdx % 3 === 0 ? "w-[85%]" : rowIdx % 3 === 1 ? "w-[72%]" : "w-[60%]";
+                  return rowIdx % 3 === 0 ? "w-[85%]" : rowIdx % 3 === 1 ? "w-[72%]" : "w-3/5";
                 })();
                 return (
                   <TableCell key={col.key} className={col.className}>

@@ -433,7 +433,7 @@ function SkeletonRows({ columnCount }: { columnCount: number }) {
                     ? "w-[55%]"
                     : "w-[42%]"
                   : rowIndex % 3 === 0
-                    ? "w-[80%]"
+                    ? "w-4/5"
                     : "w-[62%]",
               )}
               rounded="sm"
