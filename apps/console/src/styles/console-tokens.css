@@ -1,5 +1,5 @@
 :root {
-  --trace-compaction: oklch(0.6 0.1 195);
+  --trace-compaction: oklch(0.48 0.1 195);
   /* Shared brand ships white-on-coral in light mode (3.41:1). Reuse
      its dark ink for readable action labels without changing the coral. */
   --brand-fg: #1a0e09;

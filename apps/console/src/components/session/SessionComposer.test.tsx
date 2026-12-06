@@ -126,4 +126,22 @@ describe("<SessionComposer />", () => {
     };
     expect(message.files[0]?.file).toBe(image);
   });
+
+  it("does not dim the whole composer card when only the send button is disabled for an empty draft", () => {
+    render(
+      <SessionComposer
+        interrupting={false}
+        onError={vi.fn()}
+        onStop={vi.fn()}
+        onSubmit={vi.fn()}
+        running={false}
+        sending={false}
+      />,
+    );
+
+    const group = screen.getByRole("textbox", { name: "Message" }).closest('[data-slot="input-group"]');
+    expect(group).not.toBeNull();
+    expect(group?.className).not.toContain("has-disabled:opacity-50");
+    expect(group?.className).toContain("has-[[data-slot=input-group-control]:disabled]:opacity-50");
+  });
 });

@@ -53,7 +53,7 @@ export function Avatar({ name, src, size = "md", squared, className = "" }: Avat
       )}
       <AvatarFallback
         className={cn(
-          "bg-brand-subtle text-brand font-mono font-bold",
+          "bg-brand-subtle text-[color-mix(in_srgb,var(--brand)_72%,var(--fg))] dark:text-brand font-mono font-bold",
           squared ? "rounded-md" : "rounded-full",
         )}
       >

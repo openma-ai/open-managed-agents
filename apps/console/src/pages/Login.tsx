@@ -373,7 +373,7 @@ export function Login() {
   };
 
   const compactLinkClass =
-    "relative h-auto min-h-0 px-0 py-0 text-brand after:absolute after:-inset-x-2 after:-inset-y-3 after:content-['']";
+    "relative h-auto min-h-0 px-0 py-0 text-[color-mix(in_srgb,var(--brand)_72%,var(--fg))] dark:text-brand after:absolute after:-inset-x-2 after:-inset-y-3 after:content-['']";
 
   return (
     <ModernLoginShell>

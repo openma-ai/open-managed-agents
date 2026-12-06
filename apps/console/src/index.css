@@ -10,6 +10,20 @@
 /* Code highlight theme — light by default */
 @import "highlight.js/styles/github.css";
 
+/* Contrast tuning over shared @openma/common light tokens so semantic status
+   pills, banners, subtle labels, and destructive actions clear WCAG AA (4.5:1)
+   in light mode without altering the coral brand fill (#554) or dark palette. */
+@media not print {
+  :root:not(.dark) {
+    --fg-muted: oklch(0.42 0.002 85);
+    --fg-subtle: oklch(0.48 0.002 85);
+    --success: oklch(0.47 0.155 145);
+    --warning: oklch(0.5 0.14 68);
+    --danger: oklch(0.5 0.21 25);
+    --info: oklch(0.49 0.17 260);
+  }
+}
+
 /* ---------- Dark mode: class-based ---------- */
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -307,47 +321,88 @@ body,
   background: var(--fg-subtle);
 }
 
-/* Dark mode code highlights — github.css ships light-mode token colors
-   (greens, blues, purples) that look dim against --bg-surface in dark
-   mode. Override with github-dark token palette so syntax stays readable. */
+/* Code highlights — align light mode background with --bg-surface, darken
+   orange built-in/symbol tokens to clear WCAG AA (4.5:1), and override every
+   github.css token class in dark mode so none fall back to dark ink (#24292e)
+   on dark surfaces. */
+pre code.hljs {
+  background: var(--bg-surface);
+  color: var(--fg);
+}
+.hljs-doctag,
+.hljs-keyword,
+.hljs-meta .hljs-keyword,
+.hljs-template-tag,
+.hljs-template-variable,
+.hljs-type,
+.hljs-variable.language_ {
+  color: #cf222e;
+}
+.hljs-built_in,
+.hljs-symbol {
+  color: #b34700;
+}
 .dark pre code.hljs {
   background: var(--bg-surface);
   color: var(--fg);
 }
+.dark .hljs-subst,
+.dark .hljs-emphasis,
+.dark .hljs-strong {
+  color: var(--fg);
+}
 .dark .hljs-comment,
+.dark .hljs-code,
+.dark .hljs-formula,
 .dark .hljs-quote {
   color: #8b949e;
 }
+.dark .hljs-doctag,
 .dark .hljs-keyword,
+.dark .hljs-meta .hljs-keyword,
+.dark .hljs-template-tag,
+.dark .hljs-template-variable,
+.dark .hljs-type,
+.dark .hljs-variable.language_,
 .dark .hljs-selector-tag,
-.dark .hljs-section,
 .dark .hljs-link {
   color: #ff7b72;
 }
+.dark .hljs-regexp,
 .dark .hljs-string,
-.dark .hljs-attr,
+.dark .hljs-meta .hljs-string,
 .dark .hljs-meta-string {
   color: #a5d6ff;
 }
-.dark .hljs-number,
+.dark .hljs-attr,
+.dark .hljs-attribute,
 .dark .hljs-literal,
+.dark .hljs-meta,
+.dark .hljs-number,
+.dark .hljs-operator,
+.dark .hljs-section,
+.dark .hljs-selector-attr,
+.dark .hljs-selector-class,
+.dark .hljs-selector-id,
 .dark .hljs-symbol {
   color: #79c0ff;
 }
 .dark .hljs-built_in,
-.dark .hljs-type,
+.dark .hljs-variable,
+.dark .hljs-bullet,
 .dark .hljs-class .hljs-title {
   color: #ffa657;
 }
 .dark .hljs-title,
-.dark .hljs-name,
+.dark .hljs-title.class_,
+.dark .hljs-title.class_.inherited__,
+.dark .hljs-title.function_,
 .dark .hljs-function .hljs-title {
   color: #d2a8ff;
 }
-.dark .hljs-variable,
-.dark .hljs-template-variable,
-.dark .hljs-attribute {
-  color: #ffa657;
+.dark .hljs-name,
+.dark .hljs-selector-pseudo {
+  color: #7ee787;
 }
 .dark .hljs-deletion {
   color: #ffdcd7;
