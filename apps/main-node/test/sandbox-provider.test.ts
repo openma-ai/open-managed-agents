@@ -24,6 +24,10 @@ describe("main-node sandbox provider selection", () => {
       provider: "sprites",
       modulePath: "@open-managed-agents/managed-runtime-sprites",
     });
+    expect(resolveSandboxProviderModule(" boxd ")).toEqual({
+      provider: "boxd",
+      modulePath: "@open-managed-agents/sandbox-adapter-boxd",
+    });
   });
 
   it.each([undefined, "", "   "])(
@@ -52,6 +56,13 @@ describe("main-node sandbox provider selection", () => {
     expect(adapter.sandboxProvider.resume).toBeTypeOf("function");
   });
 
+  it("loads the boxd factory from the selected package", async () => {
+    const selection = resolveSandboxProviderModule("boxd");
+    const adapter = await import(selection.modulePath);
+    expect(adapter.sandboxFactory).toBeTypeOf("function");
+    expect(adapter.sandboxFactory.capabilities).toEqual({ allocationIsolation: true });
+  });
+
   it("does not expose subprocess as a production provider", () => {
     expect(SANDBOX_PROVIDER_PATHS).not.toHaveProperty("subprocess");
   });
@@ -73,7 +84,7 @@ describe("main-node sandbox provider selection", () => {
 
   it("lists the isolated providers when selection is invalid", () => {
     expect(() => resolveSandboxProviderModule("unknown")).toThrow(
-      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b/,
+      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b, cloudflare-bridge, boxd/,
     );
   });
 });
