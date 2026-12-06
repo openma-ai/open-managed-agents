@@ -13,6 +13,7 @@ import {
   SESSION_TITLE_PREFIX,
 } from "../src/index.js";
 import { FakeOma, type FakeEvent } from "./fake-oma.js";
+import { withImages } from "../src/images.js";
 
 const SERVER = "matter";
 const REPLY_TOOL = {
@@ -388,6 +389,56 @@ describe("execute", () => {
     expect(replay.at(-1)?.type).toBe("turn.completed");
     const sent = oma.sessions.get(id)!.events.filter((e) => e.type === "user.message");
     expect(sent).toHaveLength(1);
+  });
+
+  it("replays a repeated turnId on a new connector instance without sending the message again", async () => {
+    // A Matter host restart (or another replica after the inbox lease expires)
+    // executes the same deterministic turnId with a fresh connector.
+    const id = oma.createSession("t");
+    respondOnMessage([running, message("a")]);
+    const handle = { connectorId: "openma", externalSessionId: id, placement: "managed" as const };
+    const first = makeConnector().execute(handle, turn("turn-1"))[Symbol.asyncIterator]();
+    const seen = [(await first.next()).value, (await first.next()).value] as OpenMAEvent[];
+    await first.return?.(undefined);
+    oma.append(id, idle);
+
+    const replay = await collect(makeConnector().execute(handle, turn("turn-1")));
+    const sent = oma.sessions.get(id)!.events.filter((e) => e.type === "user.message");
+    expect(sent).toHaveLength(1);
+    expect(replay.slice(0, 2).map((e) => e.event_id)).toEqual(seen.map((e) => e.event_id));
+    expect(replay.some((e) => e.type === "agent.message")).toBe(true);
+    expect(replay.at(-1)?.type).toBe("turn.completed");
+  });
+
+  it("completes a redelivered Turn whose content changed instead of failing it", async () => {
+    // Content built from outside input can differ between deliveries, e.g.
+    // an image that failed to download the first time loads on the retry.
+    const id = oma.createSession("t");
+    respondOnMessage([running, message("a"), idle]);
+    const handle = { connectorId: "openma", externalSessionId: id, placement: "managed" as const };
+    const ctx = JSON.stringify({ items: [{ kind: "event", value: { payload: { images: [{ id: "img1" }] } } }] });
+    let attempt = 0;
+    const loader = async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error("transient download failure");
+      return { bytes: new Uint8Array([1, 2, 3]), contentType: "image/png" };
+    };
+    const withLoader = () =>
+      createOpenMAConnector({
+        client: createOmaClient({ baseUrl: "https://oma.test/", apiKey: oma.apiKey, fetch: oma.fetch as typeof fetch }),
+        bridge,
+        environmentId: "env_1",
+        content: (c) => withImages(c, loader),
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+    await collect(withLoader().execute(handle, turn("turn-1", { content: ctx })));
+    const second = await collect(withLoader().execute(handle, turn("turn-1", { content: ctx })));
+    const third = await collect(withLoader().execute(handle, turn("turn-1", { content: ctx })));
+    expect(second.at(-1)?.type).toBe("turn.completed");
+    expect(third.at(-1)?.type).toBe("turn.completed");
+    // The changed message is appended once; the unchanged third one is not.
+    const sent = oma.sessions.get(id)!.events.filter((e) => e.type === "user.message");
+    expect(sent).toHaveLength(2);
   });
 
   it("ignores user events echoed on the stream", async () => {
