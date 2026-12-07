@@ -1,11 +1,4 @@
-/**
- * Cloudflare `SessionDO` — Durable Object Startup, State & Port Composition Shell.
- *
- * Keeps Durable Object identity, auto-sharded SQLite (`cf_agents_state`,
- * `cf_agents_schedules`, `threads`, `events`), WebSocket Hibernation entrypoints,
- * and `runInDurableObject` test-visible slots thin while delegating all domain/
- * transport/runtime logic to `./session-host/*`.
- */
+/** Cloudflare `SessionDO` — thin Durable Object shell delegating to `./session-host/*`. */
 
 import { DurableObject } from "cloudflare:workers";
 import type { SharedV3ProviderOptions } from "@ai-sdk/provider";
@@ -267,6 +260,8 @@ export class SessionDO extends DurableObject<Env> {
 
   ensureSandboxCreated(): void { ensureSessionDoSandboxCreated(this._ports.sandbox); }
   async doWarmUpSandbox(): Promise<void> { return doWarmUpSessionDoSandbox(this._ports.sandbox); }
+  getOrCreateSandbox(): Promise<SandboxExecutor> { return this._ports.turnExecutor.getOrCreateSandbox(); }
+  warmUpSandbox(): Promise<void> { return this._ports.turnExecutor.warmUpSandbox(); }
   async synchronizeManagedMemoryStores(executionFence?: SessionExecutionFence): Promise<void> { return synchronizeSessionDoManagedMemoryStores(this._ports.sandbox, executionFence); }
   broadcastEvent(event: SessionEvent, explicitFence?: SessionExecutionFence): void { broadcastSessionDoEvent(this._ports.configEvents, event, explicitFence); }
   buildStreamRuntimeMethods(threadId?: string, executionFence?: SessionExecutionFence): TransientDeltaStreamSink { return buildSessionDoStreamRuntimeMethods(this._ports.configEvents, threadId, executionFence); }

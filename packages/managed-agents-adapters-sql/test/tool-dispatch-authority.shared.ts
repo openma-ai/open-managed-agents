@@ -490,7 +490,7 @@ export function toolDispatchSqlAuthorityConformance(
                   }
                 : {
                     id: baseId,
-                    idempotencyKey: variant === 1 ? `idem-alt-${step}` : `idem-${baseId}`,
+                    idempotencyKey: variant === 1 ? `idem-alt-${baseId}-${step}` : `idem-${baseId}`,
                     workspaceId: scope.workspaceId,
                     sessionId: scope.sessionId,
                     sessionThreadId: slot % 2 === 0 ? "sthr_primary" : "sthr_child",
