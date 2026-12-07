@@ -104,6 +104,7 @@ export interface SessionDoLaneQueuePort {
   describeError(err: unknown): string;
   terminate(reason: string): void;
   drainEventQueue(threadId?: string): Promise<void>;
+  getExecutionStore(): Promise<SqlSessionExecutionStore | null>;
   admitQueueFallback(store: SqlSessionExecutionStore, threadId: string): Promise<boolean>;
   localQueuedInputs(): QueuedInputRecord[];
   queueProgressToken(inputs: readonly QueuedInputRecord[]): string;
@@ -354,7 +355,7 @@ export async function takeSessionDoSteeringInputs(
   port: SessionDoLaneQueuePort,
   threadId: string,
 ): Promise<SessionEvent[]> {
-  const store = await getSessionDoExecutionStore(port);
+  const store = await port.getExecutionStore();
   const fence = port.executionFences.get(threadId);
   const stamp = port.processedClock.nowIso();
   if (store !== null && !fence) return [];
@@ -439,7 +440,7 @@ export async function drainSessionDoEventQueue(
 
   try {
     const history = port.openHistory();
-    const executionStore = await getSessionDoExecutionStore(port);
+    const executionStore = await port.getExecutionStore();
 
     if (executionStore !== null) {
       const host = new SessionExecutionHost({

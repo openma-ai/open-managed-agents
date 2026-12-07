@@ -798,6 +798,7 @@ export function createSessionDoPorts(
     describeError: (err) => describeSessionDoError(err),
     terminate: (reason) => terminateSessionDo(configEvents, reason),
     drainEventQueue: (threadId) => host.drainEventQueue(threadId),
+    getExecutionStore: () => host.getExecutionStore(),
     admitQueueFallback: (store, threadId) => host.admitQueueFallback(store, threadId),
     localQueuedInputs: () => listSessionDoLocalQueuedInputs(alarmRecovery),
     queueProgressToken: (inputs) => buildSessionDoQueueProgressToken(alarmRecovery, [], inputs),
