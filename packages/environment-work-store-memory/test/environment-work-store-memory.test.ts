@@ -275,4 +275,53 @@ describe("MemoryEnvironmentWorkStore", () => {
       revision: 2,
     });
   });
+
+  it("INV-L5/INV-S8: avoids starving newer work behind rejected reservations and resets TTL on claim", async () => {
+    const store = new MemoryEnvironmentWorkStore();
+    await store.insert({
+      workspaceId: "workspace_a",
+      record: { ...record("work_old", "2026-08-26T09:00:00.000Z", "session_old"), heartbeatTtlSeconds: 15 },
+    });
+    await store.insert({
+      workspaceId: "workspace_a",
+      record: record("work_new", "2026-08-26T09:01:00.000Z", "session_new"),
+    });
+
+    // Claim work_old at 09:02:00 with TTL=90 (must install fresh TTL=90).
+    const first = await store.claimAvailable({
+      workspaceId: "workspace_a",
+      environmentId: "env_01",
+      claimedAt: "2026-08-26T09:02:00.000Z",
+      reclaimBefore: "2026-08-26T09:01:55.000Z",
+      workerId: "worker_1",
+      heartbeatTtlSeconds: 90,
+    });
+    expect(first.type === "claimed" && first.record.work.id).toBe("work_old");
+    expect(first.type === "claimed" && first.record.heartbeatTtlSeconds).toBe(90);
+
+    // Next claim at 09:02:01 MUST pick work_new (created 09:01 < work_old's 09:02 claim_at).
+    const second = await store.claimAvailable({
+      workspaceId: "workspace_a",
+      environmentId: "env_01",
+      claimedAt: "2026-08-26T09:02:01.000Z",
+      reclaimBefore: "2026-08-26T09:01:56.000Z",
+      workerId: "worker_1",
+      heartbeatTtlSeconds: 45,
+    });
+    expect(second.type === "claimed" && second.record.work.id).toBe("work_new");
+    expect(second.type === "claimed" && second.record.heartbeatTtlSeconds).toBe(45);
+
+    // After reservation reclaim window passes, work_old can be reclaimed with its new TTL=60.
+    const reclaimed = await store.claimAvailable({
+      workspaceId: "workspace_a",
+      environmentId: "env_01",
+      claimedAt: "2026-08-26T09:02:10.000Z",
+      reclaimBefore: "2026-08-26T09:02:05.000Z",
+      workerId: "worker_2",
+      heartbeatTtlSeconds: 60,
+    });
+    expect(reclaimed.type === "claimed" && reclaimed.record.work.id).toBe("work_old");
+    expect(reclaimed.type === "claimed" && reclaimed.record.claim?.generation).toBe(2);
+    expect(reclaimed.type === "claimed" && reclaimed.record.heartbeatTtlSeconds).toBe(60);
+  });
 });

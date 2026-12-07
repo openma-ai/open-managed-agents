@@ -63,7 +63,7 @@ async function managedSession(servers: Array<Record<string, unknown>>, vaultIds:
 /** The legacy Agent API refuses an inline `authorization_token`; Sessions that
  * carry one (older rows, integrations) are written to the snapshot directly. */
 async function legacySession(servers: Array<Record<string, unknown>>, vaultIds: string[] = []) {
-  const agent = await api("/v1/oma/agents", {
+  const agent = await api("/v1/agents", {
     name: "char", model: handle, system: "s",
     mcp_servers: servers.map(({ authorization_token: _inline, ...server }) => server),
     tools: servers.map((server) => ({ type: "mcp_toolset", mcp_server_name: server.name })),
@@ -187,13 +187,23 @@ describe("Node /v1/oma/mcp-proxy", () => {
     expect(seen.map((request) => request.headers.authorization)).toEqual(["Bearer legacy-inline"]);
   });
 
-  it("refreshes a legacy mcp_oauth credential once on 401, persists it and retries with the new token", async () => {
-    const vault = await api("/v1/oma/vaults", { name: "char-legacy" });
-    await api(`/v1/oma/vaults/${vault.id}/credentials`, { display_name: "oauth", auth: {
-      type: "mcp_oauth", mcp_server_url: `${origin}/mcp/oauth`, access_token: "old-access",
-      refresh_token: "refresh-1", token_endpoint: `${origin}/token`, client_id: "char-client",
-    } });
-    const id = await legacySession([mcpServer("oauth")], [vault.id]);
+  it("refreshes a managed mcp_oauth credential once on 401, persists it and retries with the new token", async () => {
+    const vault = await api("/v1/vaults", { display_name: "char-oauth" });
+    await api(`/v1/vaults/${vault.id}/credentials`, {
+      display_name: "oauth",
+      auth: {
+        type: "mcp_oauth",
+        mcp_server_url: `${origin}/mcp/oauth`,
+        access_token: "old-access",
+        refresh: {
+          client_id: "char-client",
+          refresh_token: "refresh-1",
+          token_endpoint: `${origin}/token`,
+          token_endpoint_auth: { type: "none" },
+        },
+      },
+    });
+    const id = await managedSession([mcpServer("oauth")], [vault.id]);
     upstream = (request, response) => {
       if (request.path === "/token") {
         expect(new URLSearchParams(request.body).get("refresh_token")).toBe("refresh-1");

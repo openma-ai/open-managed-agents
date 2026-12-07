@@ -35,7 +35,7 @@ export async function createReadyEnvironment(name = "test-env") {
 }
 
 export async function createFullSession(opts?: { agentOverrides?: Record<string, unknown> }) {
-  const agentRes = await api("/v1/oma/agents", {
+  const agentRes = await api("/v1/agents", {
     method: "POST",
     headers: HEADERS,
     body: JSON.stringify({

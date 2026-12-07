@@ -14,7 +14,6 @@ import {
 import {
   AgentIcon,
   ApiKeysIcon,
-  RuntimesIcon,
   DashboardIcon,
   EnvIcon,
   FilesIcon,
@@ -60,7 +59,6 @@ function useCommands(): NavCommand[] {
     { label: t.nav.modelCards, to: "/model-cards", icon: ModelCardsIcon },
     { label: t.nav.budget, to: "/budget", icon: ModelCardsIcon, aliases: "spend cost list_cost" },
     { label: t.nav.apiKeys, to: "/api-keys", icon: ApiKeysIcon, aliases: "tokens" },
-    { label: t.nav.localRuntimes, to: "/runtimes", icon: RuntimesIcon },
     { label: "Linear", to: "/integrations/linear", icon: LinearIcon },
     { label: "GitHub", to: "/integrations/github", icon: GitHubIcon },
     { label: "Slack", to: "/integrations/slack", icon: SlackIcon },

@@ -4,7 +4,12 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./config": "./src/config.ts",
+    "./hyperdrive-sql": "./src/hyperdrive-sql.ts",
+    "./runtime-host": "./src/runtime-host.ts",
+    "./session-backend": "./src/session-backend.ts",
+    "./planes": "./src/planes.ts"
   },
   "scripts": {
     "test": "vitest run --config vitest.config.ts",
@@ -12,8 +17,14 @@
   },
   "dependencies": {
     "@open-managed-agents/app": "workspace:*",
+    "@open-managed-agents/managed-agents-adapters-sql": "workspace:*",
+    "@open-managed-agents/managed-agents-application": "workspace:*",
     "@open-managed-agents/platform-sql": "workspace:*",
-    "@open-managed-agents/sql-client": "workspace:*"
+    "@open-managed-agents/session-runtime-contract": "workspace:*",
+    "@open-managed-agents/session-wakeup": "workspace:*",
+    "@open-managed-agents/sql-client": "workspace:*",
+    "cron-schedule": "6.0.0",
+    "effect": "3.22.1"
   },
   "devDependencies": {
     "vitest": "^5.0.5"

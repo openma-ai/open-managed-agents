@@ -1,10 +1,17 @@
 import type { SqlClient, SqlTransaction } from "@open-managed-agents/sql-client";
 import {
   canClaimToolRequest,
+  compareToolRequestAdmissionOrder,
+  decideExpiredToolRequest,
   DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
   EXHAUSTED_TOOL_REQUEST_CONTENT,
-  isIdempotentToolRequest,
+  isSameCompletedToolRequestFence,
   matchesToolNameFilter,
+  matchesToolRequestFence,
+  PRIMARY_TOOL_THREAD_ID,
+  selectPublishableItems,
+  toToolRequestFenceRecord,
+  toToolRequestRecord,
   UNKNOWN_LEASE_EXPIRED_CONTENT,
   type CancelToolRequestResult,
   type CompleteToolRequestResult,
@@ -130,9 +137,10 @@ function fingerprint(input: Pick<ToolRequestInput, "workspaceId" | "sessionId" |
 }
 
 function compareAdmissionOrder(left: ToolRequest, right: ToolRequest): number {
-  const created = milliseconds(left.createdAt) - milliseconds(right.createdAt);
-  if (created !== 0) return created;
-  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+  return compareToolRequestAdmissionOrder(
+    { createdAtMs: milliseconds(left.createdAt), id: left.id },
+    { createdAtMs: milliseconds(right.createdAt), id: right.id },
+  );
 }
 
 function ancestorDirKeys(path: string): string[] {
@@ -209,19 +217,11 @@ function buildSqliteConflictClause(
 }
 
 function fenceMatches(request: ToolRequest, fence: ToolRequestFence): boolean {
-  return request.state === "claimed" && request.claim !== null &&
-    request.id === fence.requestId && request.workspaceId === fence.workspaceId &&
-    request.sessionId === fence.sessionId && request.claim.ownerId === fence.ownerId &&
-    request.claim.attemptId === fence.attemptId && request.claim.generation === fence.generation &&
-    request.claim.leaseExpiresAt === fence.expiresAt;
+  return matchesToolRequestFence(toToolRequestRecord(request), toToolRequestFenceRecord(fence));
 }
 
 function isSameCompletedFence(request: ToolRequest, fence: ToolRequestFence): boolean {
-  return request.state === "completed" && request.result !== null &&
-    request.id === fence.requestId && request.workspaceId === fence.workspaceId &&
-    request.sessionId === fence.sessionId &&
-    request.result.completedByAttemptId === fence.attemptId &&
-    request.result.completedByGeneration === fence.generation;
+  return isSameCompletedToolRequestFence(toToolRequestRecord(request), toToolRequestFenceRecord(fence));
 }
 
 function fenceFrom(request: ToolRequest): ToolRequestFence {
@@ -379,7 +379,8 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     // Update row-by-row using primary key + revision CAS so MySQL never takes
     // secondary-index range locks that can deadlock with renew/complete.
     for (const candidate of expired) {
-      if (!isIdempotentToolRequest(candidate)) {
+      const expiryDecision = decideExpiredToolRequest(candidate, maxAttempts);
+      if (expiryDecision === "dispatched_unknown") {
         const result: ToolRequestResult = {
           status: "failed",
           isError: true,
@@ -400,7 +401,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
           const settled = await this.find({ requestId: candidate.id });
           if (settled !== null) unknownOutcome.push(settled);
         }
-      } else if (candidate.attemptCount >= maxAttempts) {
+      } else if (expiryDecision === "exhausted") {
         const result: ToolRequestResult = {
           status: "failed",
           isError: true,
@@ -514,6 +515,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     if (!fenceMatches(current, input.fence) || milliseconds(input.fence.expiresAt) <= completedAt) return { type: "lost" };
     const result: ToolRequestResult = {
       ...input.result,
+      completedAt: new Date(completedAt).toISOString(),
       idempotencyKey: current.idempotencyKey,
       completedByAttemptId: input.fence.attemptId,
       completedByGeneration: input.fence.generation,
@@ -587,7 +589,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     const targets = (rows.results ?? [])
       .map(rowToRequest)
       .filter((request) =>
-        input.sessionThreadId === undefined || (request.sessionThreadId ?? "sthr_primary") === input.sessionThreadId,
+        input.sessionThreadId === undefined || (request.sessionThreadId ?? PRIMARY_TOOL_THREAD_ID) === input.sessionThreadId,
       )
       .sort(compareAdmissionOrder);
     const cancelled: ToolRequest[] = [];
@@ -632,39 +634,39 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
            AND (state IN ('queued','claimed') OR (state='completed' AND published_at_ms IS NULL))
          ORDER BY created_at_ms, id`,
       ).bind(scope.workspace_id, scope.session_id).all<ToolRequestRow>();
-      const ordered = (sessionRows.results ?? []).map(rowToRequest).sort(compareAdmissionOrder);
-      const byThread = new Map<string, ToolRequest[]>();
-      for (const request of ordered) {
-        const threadKey = request.sessionThreadId ?? "sthr_primary";
-        let list = byThread.get(threadKey);
-        if (!list) {
-          list = [];
-          byThread.set(threadKey, list);
-        }
-        list.push(request);
-      }
-      for (const threadRequests of byThread.values()) {
-        for (const request of threadRequests) {
-          if (request.state === "queued" || request.state === "claimed") break;
-          if (request.state === "completed" && request.result !== null && !request.result.publishedAt) {
-            ready.push(request);
-            if (input.limit !== undefined && ready.length >= input.limit) return ready;
-          }
-        }
-      }
+      const wrapped = (sessionRows.results ?? []).map((row) => {
+        const item = rowToRequest(row);
+        return {
+          item,
+          id: item.id,
+          workspaceId: item.workspaceId,
+          sessionId: item.sessionId,
+          ...(item.sessionThreadId !== undefined ? { sessionThreadId: item.sessionThreadId } : {}),
+          state: item.state,
+          createdAtMs: milliseconds(item.createdAt),
+        };
+      });
+      const selected = selectPublishableItems(
+        wrapped,
+        (entry) => entry.item.state === "completed" && entry.item.result !== null && !entry.item.result.publishedAt,
+        input.limit === undefined ? {} : { limit: input.limit - ready.length },
+      );
+      ready.push(...selected.map((entry) => entry.item));
+      if (input.limit !== undefined && ready.length >= input.limit) return ready;
     }
     return ready;
   }
 
   async markPublished(input: { requestId: string; publishedAt: string }): Promise<boolean> {
     const publishedAtMs = milliseconds(input.publishedAt);
+    const canonicalPublishedAt = new Date(publishedAtMs).toISOString();
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const current = await this.find({ requestId: input.requestId });
       if (current === null || current.state !== "completed" || current.result === null) return false;
       if (current.result.publishedAt) return true;
       const nextResult: ToolRequestResult = {
         ...current.result,
-        publishedAt: input.publishedAt,
+        publishedAt: canonicalPublishedAt,
       };
       const updated = await this.sql.prepare(
         `UPDATE managed_tool_requests SET result_json=?, published_at_ms=?, revision=revision+1 WHERE ${this.exactEq("id")} AND revision=? AND state='completed'`,

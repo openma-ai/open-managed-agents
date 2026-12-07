@@ -20,7 +20,7 @@ function api(path: string, init?: RequestInit) {
 }
 
 async function setup() {
-  const agentRes = await api("/v1/oma/agents", {
+  const agentRes = await api("/v1/agents", {
     method: "POST",
     headers: HEADERS,
     body: JSON.stringify({

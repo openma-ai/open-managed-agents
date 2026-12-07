@@ -9,11 +9,7 @@
 
 import type { Context } from "hono";
 import type { AgentStore } from "@open-managed-agents/agent-store";
-import type { VaultService } from "@open-managed-agents/vaults-store";
-import type { CredentialService } from "@open-managed-agents/credentials-store";
-import type { MemoryStoreService } from "@open-managed-agents/memory-store";
 import type { SessionService } from "@open-managed-agents/sessions-store";
-import type { DreamService } from "@open-managed-agents/dreams-store";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type { KvStore } from "@open-managed-agents/kv-store";
 import type {
@@ -43,13 +39,6 @@ export interface EventStreamHub {
   ): () => void;
 }
 
-export interface SessionRegistryLike {
-  /** Route an inbound user.message to the harness for this session. */
-  enqueueUserMessage?(sessionId: string, tenantId: string, agentId: string, ev: unknown): void;
-  /** Trigger user.interrupt — abort the in-flight harness AbortController. */
-  interrupt?(sessionId: string): void;
-}
-
 /**
  * Subset of services HTTP routes care about. Runtime-agnostic intentionally —
  * no D1Database / KVNamespace / R2Bucket leaks here. Optional fields use
@@ -58,13 +47,7 @@ export interface SessionRegistryLike {
 export interface RouteServices {
   sql: SqlClient;
   agents: AgentStore;
-  vaults: VaultService;
-  credentials: CredentialService;
-  memory: MemoryStoreService;
   sessions: SessionService;
-  /** Dreams is optional because older route fixtures only exercise
-   * non-dream resources. buildDreamRoutes requires it at runtime. */
-  dreams?: DreamService;
   kv: KvStore;
   /** Per-session event log writer. Bound to a sessionId at the call site. */
   newEventLog: (sessionId: string) => {
@@ -72,7 +55,6 @@ export interface RouteServices {
     getEventsAsync(afterSeq?: number): Promise<unknown[]>;
   };
   hub: EventStreamHub;
-  sessionRegistry?: SessionRegistryLike;
   background: BackgroundRunner;
   /** Outputs root for /v1/sessions/:id/outputs[/:filename]. Null disables
    *  the routes (CF returns from R2 via blobStore instead — wire it via

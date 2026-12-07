@@ -38,6 +38,7 @@
     "@open-managed-agents/session-store-sql": "workspace:*",
     "@open-managed-agents/session-thread-store": "workspace:*",
     "@open-managed-agents/session-thread-store-sql": "workspace:*",
+    "@open-managed-agents/session-wakeup": "workspace:*",
     "@open-managed-agents/sql-client": "workspace:*",
     "@open-managed-agents/vault-store-sql": "workspace:*"
   },

@@ -2,12 +2,19 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import {
+  buildToolRequestPoolState,
+  checkToolRequestPoolInvariants,
   HOST_IO_TOOL_NAMES,
+  InMemoryToolRequestStore,
   MCP_TOOL_NAME_PREFIX,
   SANDBOX_LOCAL_TOOL_NAMES,
+  type ToolRequest,
+  type ToolRequestFence,
   type ToolRequestInput,
 } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import { SqlToolRequestStore } from "../src/tool-dispatch-sql";
+
+const DIFF_SEEDS = Math.max(1, Number.parseInt(process.env.OMA_FVDD_DIFF_SEEDS ?? "25", 10) || 25);
 
 const t0 = "2026-11-21T00:00:00.000Z";
 const at = (seconds: number) => new Date(Date.parse(t0) + seconds * 1_000).toISOString();
@@ -50,6 +57,7 @@ export function toolDispatchSqlAuthorityConformance(
         await expect(store.enqueue(first)).resolves.toMatchObject({ type: "replayed" });
         await expect(store.enqueue({ ...first, args: { changed: true } })).resolves.toMatchObject({ type: "conflict" });
         await expect(store.enqueue({ ...first, idempotencyKey: `different-${randomUUID()}` })).resolves.toMatchObject({ type: "conflict" });
+        await expect(store.enqueue({ ...first, id: `different-id-${randomUUID()}` })).resolves.toMatchObject({ type: "conflict" });
 
         const second = makeRequest(scope, `r2-${randomUUID()}`, "read", { resourceKey: "file:/workspace/b.txt", createdAt: at(1) });
         await store.enqueue(second);
@@ -410,6 +418,197 @@ export function toolDispatchSqlAuthorityConformance(
         // Empty include arrays fail closed.
         await expect(store.poll({ workerId: "none", now: at(22), leaseTtlMs: 30_000, toolNames: [], ...scope }))
           .resolves.toEqual({ type: "empty" });
+      });
+    });
+
+    it("Slot 5 Differential Oracle: SqlToolRequestStore matches InMemoryToolRequestStore across 25 seeded sequences (INV-S5, INV-S7, INV-L4)", async () => {
+      let seedState = 0x7001d150;
+      const nextRand = (max: number) => {
+        seedState = (seedState + 0x6d2b79f5) | 0;
+        let t = Math.imul(seedState ^ (seedState >>> 15), 1 | seedState);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * max);
+      };
+      const pick = <T,>(items: readonly T[]): T => items[nextRand(items.length)]!;
+
+      await withSql(async (sql) => {
+        for (let seed = 1; seed <= DIFF_SEEDS; seed++) {
+          const memStore = new InMemoryToolRequestStore();
+          const sqlStore = new SqlToolRequestStore(sql, { dialect });
+          const scope = { workspaceId: `ws_td_${dialect}_${seed}_${randomUUID()}`, sessionId: `s_${seed}` };
+          const baseIds = [0, 1, 2, 3].map((idx) => `r_${seed}_${idx}_${randomUUID()}`);
+          const knownIds = new Set<string>();
+          const knownFences: ToolRequestFence[] = [];
+          let clockMs = Date.parse(t0);
+
+          const syncCheck = async (stepLabel: string) => {
+            const sqlReqs: ToolRequest[] = [];
+            for (const id of knownIds) {
+              const [mReq, sReq] = await Promise.all([
+                memStore.find({ requestId: id }),
+                sqlStore.find({ requestId: id }),
+              ]);
+              expect(sReq, `seed=${seed} ${stepLabel} find(${id})`).toEqual(mReq);
+              if (sReq !== null) sqlReqs.push(sReq);
+            }
+            const pool = buildToolRequestPoolState(sqlReqs, { maxAttempts: 2 });
+            expect(checkToolRequestPoolInvariants(pool), `seed=${seed} ${stepLabel} invariants`).toEqual([]);
+          };
+
+          for (let step = 0; step < 30; step++) {
+            clockMs += 500 + nextRand(2500);
+            const nowIso = new Date(clockMs).toISOString();
+            const op = nextRand(10);
+
+            if (op <= 2) {
+              const slot = nextRand(baseIds.length);
+              const baseId = baseIds[slot]!;
+              const variant = nextRand(10);
+              const concurrency = pick(["parallel_safe", "resource_serial", "exclusive"] as const);
+              const resourceKey = concurrency === "exclusive"
+                ? undefined
+                : pick([undefined, "file:/workspace/a.txt", "file:/workspace/b.txt", "dir:/workspace"] as const);
+              const toolName = concurrency === "exclusive"
+                ? "bash"
+                : concurrency === "resource_serial"
+                  ? "write"
+                  : pick(["read", "web_search", "mcp__gh__get"] as const);
+              const reqInput: ToolRequestInput = variant === 0
+                // Different id with same idempotencyKey (tests INV-S7 id mismatch conflict when baseId exists).
+                ? {
+                    id: `${baseId}_alt_${step}`,
+                    idempotencyKey: `idem-${baseId}`,
+                    workspaceId: scope.workspaceId,
+                    sessionId: scope.sessionId,
+                    sessionThreadId: slot % 2 === 0 ? "sthr_primary" : "sthr_child",
+                    toolUseId: `tu-${baseId}`,
+                    toolName,
+                    args: { slot },
+                    concurrency,
+                    ...(resourceKey !== undefined ? { resourceKey } : {}),
+                    createdAt: nowIso,
+                  }
+                : {
+                    id: baseId,
+                    idempotencyKey: variant === 1 ? `idem-alt-${baseId}-${step}` : `idem-${baseId}`,
+                    workspaceId: scope.workspaceId,
+                    sessionId: scope.sessionId,
+                    sessionThreadId: slot % 2 === 0 ? "sthr_primary" : "sthr_child",
+                    toolUseId: `tu-${baseId}`,
+                    toolName,
+                    args: variant === 2 ? { mutated: step } : { slot },
+                    concurrency,
+                    ...(resourceKey !== undefined ? { resourceKey } : {}),
+                    createdAt: nowIso,
+                  };
+              const [mRes, sRes] = await Promise.all([memStore.enqueue(reqInput), sqlStore.enqueue(reqInput)]);
+              expect(sRes, `seed=${seed} step=${step} enqueue`).toEqual(mRes);
+              if (sRes.type === "enqueued") knownIds.add(sRes.request.id);
+              await syncCheck(`step=${step}:enqueue`);
+            } else if (op <= 4) {
+              const filterKind = nextRand(4);
+              const pollInput = {
+                workerId: pick(["w_1", "w_2"] as const),
+                now: nowIso,
+                leaseTtlMs: 3_000,
+                limit: 1 + nextRand(3),
+                maxSessionConcurrency: 2,
+                maxAttempts: 2,
+                ...scope,
+                ...(filterKind === 1 ? { toolNames: SANDBOX_LOCAL_TOOL_NAMES } : {}),
+                ...(filterKind === 2 ? { toolNames: HOST_IO_TOOL_NAMES, toolNamePrefixes: [MCP_TOOL_NAME_PREFIX] } : {}),
+              };
+              const [mPoll, sPoll] = await Promise.all([memStore.poll(pollInput), sqlStore.poll(pollInput)]);
+              expect(sPoll, `seed=${seed} step=${step} poll`).toEqual(mPoll);
+              if (sPoll.type === "claimed") {
+                for (const lease of sPoll.leases) {
+                  knownFences.push(lease.fence);
+                }
+              }
+              await syncCheck(`step=${step}:poll`);
+            } else if (op === 5) {
+              const [mReclaim, sReclaim] = await Promise.all([
+                memStore.reclaimExpired({ now: nowIso, maxAttempts: 2, ...scope }),
+                sqlStore.reclaimExpired({ now: nowIso, maxAttempts: 2, ...scope }),
+              ]);
+              expect(sReclaim, `seed=${seed} step=${step} reclaim`).toEqual(mReclaim);
+              await syncCheck(`step=${step}:reclaim`);
+            } else if (op === 6 && knownFences.length > 0) {
+              const fence = pick(knownFences);
+              const [mRenew, sRenew] = await Promise.all([
+                memStore.renew({ fence, renewedAt: nowIso, leaseTtlMs: 3_000 }),
+                sqlStore.renew({ fence, renewedAt: nowIso, leaseTtlMs: 3_000 }),
+              ]);
+              expect(sRenew, `seed=${seed} step=${step} renew`).toEqual(mRenew);
+              if (sRenew.type === "renewed") {
+                knownFences.push(sRenew.fence);
+              }
+              await syncCheck(`step=${step}:renew`);
+            } else if (op === 7 && knownFences.length > 0) {
+              const fence = pick(knownFences);
+              const resultPayload = {
+                status: nextRand(5) === 0 ? ("failed" as const) : ("succeeded" as const),
+                isError: nextRand(5) === 0,
+                content: { ok: step },
+                completedAt: nowIso,
+              };
+              const [mComp, sComp] = await Promise.all([
+                memStore.complete({ fence, result: resultPayload }),
+                sqlStore.complete({ fence, result: resultPayload }),
+              ]);
+              expect(sComp, `seed=${seed} step=${step} complete`).toEqual(mComp);
+              await syncCheck(`step=${step}:complete`);
+            } else if (op === 8) {
+              if (nextRand(4) === 0) {
+                const threadFilter = nextRand(2) === 0 ? "sthr_primary" : undefined;
+                const [mCs, sCs] = await Promise.all([
+                  memStore.cancelSession({ ...scope, ...(threadFilter ? { sessionThreadId: threadFilter } : {}), cancelledAt: nowIso }),
+                  sqlStore.cancelSession({ ...scope, ...(threadFilter ? { sessionThreadId: threadFilter } : {}), cancelledAt: nowIso }),
+                ]);
+                expect(sCs, `seed=${seed} step=${step} cancelSession`).toEqual(mCs);
+              } else if (knownIds.size > 0) {
+                const requestId = pick([...knownIds]);
+                const matchingFence = [...knownFences].reverse().find((f) => f.requestId === requestId);
+                const useFence = matchingFence !== undefined && nextRand(4) !== 0 ? matchingFence : undefined;
+                const [mCan, sCan] = await Promise.all([
+                  memStore.cancel({ requestId, cancelledAt: nowIso, ...(useFence ? { fence: useFence } : {}) }),
+                  sqlStore.cancel({ requestId, cancelledAt: nowIso, ...(useFence ? { fence: useFence } : {}) }),
+                ]);
+                expect(sCan, `seed=${seed} step=${step} cancel`).toEqual(mCan);
+              }
+              await syncCheck(`step=${step}:cancel`);
+            } else {
+              const [mPub, sPub] = await Promise.all([
+                memStore.listPublishable(scope),
+                sqlStore.listPublishable(scope),
+              ]);
+              expect(sPub, `seed=${seed} step=${step} listPublishable`).toEqual(mPub);
+              if (sPub.length > 0) {
+                const target = pick(sPub);
+                const [mMark, sMark] = await Promise.all([
+                  memStore.markPublished({ requestId: target.id, publishedAt: nowIso }),
+                  sqlStore.markPublished({ requestId: target.id, publishedAt: nowIso }),
+                ]);
+                expect(sMark, `seed=${seed} step=${step} markPublished`).toBe(mMark);
+              }
+              await syncCheck(`step=${step}:publish`);
+            }
+          }
+        }
+
+        // Anti-vacuity: verify the shared invariant checker catches corrupted SQL state.
+        const mutReq = makeRequest({ workspaceId: `ws_neg_${dialect}_${randomUUID()}`, sessionId: "s_neg" }, `neg_${randomUUID()}`, "bash", {
+          concurrency: "exclusive",
+        });
+        const sqlStore = new SqlToolRequestStore(sql, { dialect });
+        await sqlStore.enqueue(mutReq);
+        const claimed = await sqlStore.poll({ workerId: "w_neg", now: t0, leaseTtlMs: 5_000, workspaceId: mutReq.workspaceId, sessionId: mutReq.sessionId });
+        expect(claimed.type).toBe("claimed");
+        const corrupted = await sqlStore.find({ requestId: mutReq.id });
+        expect(corrupted).not.toBeNull();
+        const mutantQueuedWithAttempt1: ToolRequest = { ...corrupted!, state: "queued", claim: null };
+        const violations = checkToolRequestPoolInvariants(buildToolRequestPoolState([mutantQueuedWithAttempt1]));
+        expect(violations.some((v) => v.id === "INV-S7")).toBe(true);
       });
     });
   });

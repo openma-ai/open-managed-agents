@@ -484,4 +484,59 @@ describe("Work finalization reconnect (find and attach, else unavailable)", () =
     const failure = new Error("Work finalization provider read unavailable");
     await expect(reconnect(async () => { throw failure; })).rejects.toBe(failure);
   });
+
+  it("clears workAuthority and executionFence across destroy() and release()", async () => {
+    const t = setup();
+    const workAttempt = {
+      workspaceId: "ws_1",
+      sessionId: "sess_1",
+      executionId: "work_1",
+      attemptId: "environment-work-claim:1",
+      ownerId: "env_1",
+      generation: 1,
+    };
+    const sandbox = t.sandboxes.build({
+      ...context,
+      runtimeGeneration: "rt_1",
+      workAuthority: { attempt: workAttempt, isCurrent: async () => true, token: async () => "tok" },
+    });
+    await sandbox.destroy();
+    expect((sandbox as unknown as { workAuthority: unknown }).workAuthority).toBeUndefined();
+    expect((sandbox as unknown as { executionFence: unknown }).executionFence).toBeUndefined();
+
+    const sandbox2 = t.sandboxes.build({
+      ...context,
+      runtimeGeneration: "rt_2",
+      workAuthority: { attempt: workAttempt, isCurrent: async () => true, token: async () => "tok" },
+    });
+    await sandbox2.release();
+    expect((sandbox2 as unknown as { workAuthority: unknown }).workAuthority).toBeUndefined();
+    expect((sandbox2 as unknown as { executionFence: unknown }).executionFence).toBeUndefined();
+  });
+});
+
+describe("NodeSessionSandboxes warm/release cleanup", () => {
+  it("evicts failed warm() entries from warmed map so a subsequent warm() retries", async () => {
+    let attempts = 0;
+    const t = setup({
+      createV1: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("transient warm failure");
+        return t.box.sandbox;
+      },
+    });
+    await expect(t.sandboxes.warm(context)).rejects.toThrow("transient warm failure");
+    await expect(t.sandboxes.warm(context)).resolves.toBeUndefined();
+    expect(attempts).toBe(2);
+  });
+
+  it("releases and removes an active facade in current map on releaseSession()", async () => {
+    const t = setup();
+    const sandbox = t.sandboxes.build({ ...context, runtimeGeneration: "rt_active", executionFence: fence("a_active") });
+    await sandbox.open();
+    expect(t.sandboxes.get(context)).toBe(sandbox);
+
+    await t.sandboxes.releaseSession(context);
+    expect(() => t.sandboxes.get(context)).toThrow(/has no sandbox/);
+  });
 });

@@ -159,14 +159,24 @@ describe("Cloudflare /v1/oma/mcp-proxy", () => {
     expect(seen.map((request) => request.headers.get("authorization"))).toEqual(["Bearer legacy-inline"]);
   });
 
-  it("refreshes a legacy mcp_oauth credential once on 401, persists it and retries with the new token", async () => {
+  it("refreshes a managed mcp_oauth credential once on 401, persists it and retries with the new token", async () => {
     interceptUpstream();
-    const vault = await api("/v1/oma/vaults", { name: "char-legacy" });
-    await api(`/v1/oma/vaults/${vault.id}/credentials`, { display_name: "oauth", auth: {
-      type: "mcp_oauth", mcp_server_url: `${MCP}/oauth`, access_token: "old-access",
-      refresh_token: "refresh-1", token_endpoint: TOKEN, client_id: "char-client",
-    } });
-    const id = await legacySession({ mcp_servers: [mcpServer("oauth")] }, [vault.id]);
+    const vault = await api("/v1/vaults", { display_name: "char-oauth" });
+    await api(`/v1/vaults/${vault.id}/credentials`, {
+      display_name: "oauth",
+      auth: {
+        type: "mcp_oauth",
+        mcp_server_url: `${MCP}/oauth`,
+        access_token: "old-access",
+        refresh: {
+          client_id: "char-client",
+          refresh_token: "refresh-1",
+          token_endpoint: TOKEN,
+          token_endpoint_auth: { type: "none" },
+        },
+      },
+    });
+    const id = await managedSession({ vaultIds: [vault.id], agent: { id: "agent", version: 1, mcpServers: [mcpServer("oauth")] } });
     upstream = (request, body) => {
       if (request.url === TOKEN) {
         expect(new URLSearchParams(body).get("refresh_token")).toBe("refresh-1");

@@ -8,7 +8,6 @@ import { randomBytes } from "node:crypto";
 import type {
   AgentConfig,
   ModelCard,
-  RuntimePairingTokenResponse,
   SessionMeta,
 } from "@open-managed-agents/api-types";
 import {
@@ -942,65 +941,6 @@ const commands: Cmd[] = [
     async run(config, args) {
       await apiFetch(config, `/v1/agents/${args[0]}/archive`, { method: "POST" });
       console.log(`Agent archived: ${args[0]}`);
-    },
-  },
-
-  // Runtimes — user-registered local machines running `oma bridge daemon`.
-  // Used as the spawn host for ACP-proxy agents (claude-code etc.).
-  {
-    group: "Runtimes", match: ["runtime", "list"],
-    usage: "oma runtime list", desc: "List registered local runtimes",
-    http: "GET    /v1/oma/runtimes",
-    async run(config) {
-      const { runtimes } = await apiFetch<{ runtimes: Array<{
-        id: string; hostname: string; os: string; status: string;
-        version: string; agents: Array<{ id: string }>; last_heartbeat: number | null;
-      }> }>(config, "/v1/oma/runtimes");
-      if (config.json) { console.log(JSON.stringify(runtimes, null, 2)); return; }
-      if (!runtimes.length) {
-        console.log("No runtimes. Register one with `oma bridge setup` on the target machine");
-        console.log("(headless machine: `oma runtime pair` prints a one-time setup command).");
-        return;
-      }
-      table([
-        ["ID", "HOSTNAME", "OS", "STATUS", "VER", "AGENTS", "HEARTBEAT"],
-        ...runtimes.map((r) => [
-          r.id.slice(0, 8) + "…",
-          r.hostname,
-          r.os,
-          r.status,
-          r.version,
-          r.agents.map((a) => a.id).join(",") || "—",
-          r.last_heartbeat ? new Date(r.last_heartbeat * 1000).toISOString().slice(11, 19) : "—",
-        ]),
-      ]);
-    },
-  },
-  {
-    group: "Runtimes", match: ["runtime", "pair"],
-    usage: "oma runtime pair [--ttl <seconds>]", desc: "Mint a one-time pairing command for a headless machine",
-    http: "POST   /v1/oma/runtimes/pairing-tokens {ttl_seconds?}",
-    async run(config, args) {
-      const ttl = flag(args, "--ttl");
-      const minted = await apiFetch<RuntimePairingTokenResponse>(config, "/v1/oma/runtimes/pairing-tokens", {
-        method: "POST",
-        body: JSON.stringify(ttl === undefined ? {} : { ttl_seconds: Number(ttl) }),
-      });
-      if (config.json) { console.log(JSON.stringify(minted, null, 2)); return; }
-      console.log("Run this on the machine to connect (single use, expires " +
-        `${new Date(minted.expires_at * 1000).toISOString()}):\n`);
-      console.log(`  ${minted.install_command}\n`);
-      console.log("It will appear in `oma runtime list` once the daemon attaches.");
-    },
-  },
-  {
-    group: "Runtimes", match: ["runtime", "rm"], needsArg: true,
-    usage: "oma runtime rm <id>", desc: "Revoke a runtime + all its tokens",
-    http: "DELETE /v1/oma/runtimes/:id",
-    async run(config, args) {
-      await apiFetch(config, `/v1/oma/runtimes/${args[0]}`, { method: "DELETE" });
-      console.log(`Runtime revoked: ${args[0]}`);
-      console.log("The daemon will stop reconnecting after a few backoff cycles.");
     },
   },
 

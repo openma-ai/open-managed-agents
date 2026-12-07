@@ -17,7 +17,7 @@ async function request(
   );
 }
 beforeAll(async () => {
-  await request("/agents", "test-key");
+  await request("/sessions", "test-key");
   const db = env.MAIN_DB;
   await db
     .prepare(
@@ -78,7 +78,7 @@ it("supports invitations in the CF main database and revokes user keys on remova
   });
   expect(minted.status).toBe(201);
   const key = ((await minted.json()) as { token: string }).token;
-  expect((await request("/agents", key)).status).toBe(200);
+  expect((await request("/sessions", key)).status).toBe(200);
   expect(
     (
       await request(
@@ -88,5 +88,5 @@ it("supports invitations in the CF main database and revokes user keys on remova
       )
     ).status,
   ).toBe(200);
-  expect((await request("/agents", key)).status).toBe(403);
+  expect((await request("/sessions", key)).status).toBe(403);
 });

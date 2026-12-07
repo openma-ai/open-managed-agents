@@ -23,8 +23,7 @@ describe("user.interrupt while requires_action (custom tool)", () => {
       const room = instance as any;
       room._ensureCfAgentsSchema(); room.ensureSchema(); room._coldStartFlushDone = true;
       const use = { type: "agent.custom_tool_use" as const, id: "ctu_1", name: "run_tests", input: {} };
-      room.setState({ ...room.state, session_id: sessionId, tenant_id: "workspace", agent_id: "a",
-        pending_tool_calls: [{ toolCallId: "ctu_1", toolName: "run_tests", args: {} }] });
+      room.setState({ ...room.state, session_id: sessionId, tenant_id: "workspace", agent_id: "a" });
       room._ensurePrimaryThread();
       const history = new SqliteHistory(state.storage.sql, null);
       history.append({ type: "user.message", content: [{ type: "text", text: "go" }], processed_at: new Date().toISOString() } as never);
@@ -44,7 +43,7 @@ describe("user.interrupt while requires_action (custom tool)", () => {
         type: "session.status_idle",
         stop_reason: { type: "requires_action", event_ids: ["ctu_1"] },
       });
-      expect(room.state.pending_tool_calls).toEqual([
+      expect(room.getPendingToolCalls("sthr_primary")).toEqual([
         expect.objectContaining({ toolCallId: "ctu_1" }),
       ]);
 

@@ -13,7 +13,7 @@ const post = async (path: string, body: unknown) => {
   return text ? JSON.parse(text) : null;
 };
 it.each([false, true])("idle does not wait for publication or rewrite completed outcome on upload failure (reject: %s)", async reject => {
-  const agent = await post("/v1/oma/agents", { name: "output-barrier", model: "claude-sonnet-4-6", _oma: { harness: "multi-msg" } });
+  const agent = await post("/v1/agents", { name: "output-barrier", model: "claude-sonnet-4-6", _oma: { harness: "multi-msg" } });
   const environment = await post("/v1/oma/environments", { name: "output-barrier", config: { type: "cloud" } });
   const session = await post("/v1/oma/sessions", { agent: agent.id, environment_id: environment.id });
   const stub = env.SESSION_DO.get(env.SESSION_DO.idFromName(session.id));

@@ -596,6 +596,7 @@ export class InMemoryGitHubAppRepo implements GitHubAppRepo {
     };
     this.rows.set(id, app);
     if (row.clientSecret != null) this.clientSecrets.set(id, row.clientSecret);
+    else this.clientSecrets.delete(id);
     this.webhookSecrets.set(id, row.webhookSecret);
     this.privateKeys.set(id, row.privateKey);
     return app;

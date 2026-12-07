@@ -624,11 +624,12 @@ describe("HOST_BRAIN_QUEUE stateless Brain Worker offload (ADR 0019)", () => {
     expect(types).toContain("agent.tool_use");
     expect(types).not.toContain("session.status_idle");
 
-    const doState = await runInDurableObject(stub, async (_inst, state) => {
-      const bag = state as unknown as { __brainTestDo?: { state: { remote_brain_leases?: unknown; pending_tool_calls?: Array<{ toolCallId: string; execution?: string }> } } };
+    const doState = await runInDurableObject(stub, async (instance, state) => {
+      const bag = state as unknown as { __brainTestDo?: { state: { remote_brain_leases?: unknown } } };
+      const room = instance as unknown as { getPendingToolCalls: (threadId?: string) => Array<{ toolCallId: string; execution?: string }> };
       return {
         leases: bag.__brainTestDo?.state.remote_brain_leases,
-        pending: bag.__brainTestDo?.state.pending_tool_calls ?? [],
+        pending: room.getPendingToolCalls("sthr_primary"),
       };
     });
     expect(doState.leases).toBeUndefined();
@@ -816,13 +817,16 @@ describe("HOST_BRAIN_QUEUE stateless Brain Worker offload (ADR 0019)", () => {
           session_id: sessionId,
           tenant_id: "default",
           terminated_at: null,
-          pending_tool_calls: [],
-          outcome: null,
-          outcome_iteration: 0,
         },
         deriveStatus: () => "idle",
         isTerminated: () => false,
         hasExecutionStoreRun: () => false,
+        getPendingToolCalls: () => [],
+        reconcilePendingCalls: () => undefined,
+        getActiveOutcome: () => null,
+        dismissActiveOutcome: () => undefined,
+        cacheOutcomeRubricContent: () => undefined,
+        getOutcomeEvaluations: () => [],
         getThreadAgentConfig: async () =>
           ({
             name: "agent",

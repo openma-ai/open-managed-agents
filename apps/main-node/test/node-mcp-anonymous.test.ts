@@ -76,7 +76,7 @@ async function setup() {
   });
   async function session(vaultIds: string[] = [], legacy = false, selected = false) {
     const prefix = legacy ? "/v1/oma" : "/v1";
-    const agent = await call(`${prefix}/agents`, {
+    const agent = await call("/v1/agents", {
       name: "public MCP", model: "deepseek-flash", system: "Use echo.",
       mcp_servers: [{ name: "public", type: "url", url: serverUrl }],
       tools: [{ type: "mcp_toolset", mcp_server_name: "public", default_config: { enabled: !selected }, configs: [{ name: "echo", enabled: true }] }],

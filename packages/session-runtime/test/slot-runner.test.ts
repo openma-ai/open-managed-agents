@@ -162,4 +162,39 @@ describe("ADR 0018 SessionSlotRunner", () => {
     expect(processed).toEqual(["1", "2", "3"]);
     expect(await runner.drainOnce()).toEqual({ claimed: 0, hasMoreHint: false });
   });
+
+  it("clears loop/active handles on stop() so subsequent start()/stop() restarts cleanly", async () => {
+    const queue: FakeItem[] = [{ id: "r1" }];
+    const processed: string[] = [];
+    const runner = new SessionSlotRunner<FakeItem, SlotLeaseFence>({
+      ownerId: "runner_restart",
+      maxSlots: 1,
+      pollIntervalMs: 10,
+      maxPollIntervalMs: 20,
+      leaseTtlMs: 500,
+      claim: async ({ ownerId, limit, nowMs, leaseTtlMs }) =>
+        queue.splice(0, limit).map((item) => ({ item, fence: makeFence(item.id, ownerId, nowMs, leaseTtlMs) })),
+      renew: async ({ fence, nowMs, leaseTtlMs }) => ({
+        type: "renewed",
+        fence: { ...fence, leaseExpiresAtMs: nowMs + leaseTtlMs },
+      }),
+      execute: async ({ item }) => {
+        processed.push(item.id);
+      },
+    });
+
+    runner.start();
+    const deadline1 = Date.now() + 1000;
+    while (processed.length < 1 && Date.now() < deadline1) await new Promise((r) => setTimeout(r, 10));
+    await runner.stop();
+    expect(runner.getMetrics().inFlight).toBe(0);
+
+    queue.push({ id: "r2" });
+    runner.start();
+    const deadline2 = Date.now() + 1000;
+    while (processed.length < 2 && Date.now() < deadline2) await new Promise((r) => setTimeout(r, 10));
+    await runner.stop();
+    expect(processed).toEqual(["r1", "r2"]);
+    expect((runner as unknown as { loopPromise: unknown }).loopPromise).toBeNull();
+  });
 });

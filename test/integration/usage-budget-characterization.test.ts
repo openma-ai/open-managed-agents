@@ -69,7 +69,7 @@ async function createSession(input: { harness: string; priced: boolean; budgetCe
     ...(input.priced ? { pricing: { version: 1, currency: "USD", input_per_mtok: "1", output_per_mtok: "1" } } : {}),
   });
   expect(card.status).toBe(201);
-  const agent = await (await call("/v1/oma/agents", { name: "Characterization", model, _oma: { harness: input.harness } })).json() as { id: string };
+  const agent = await (await call("/v1/agents", { name: "Characterization", model, _oma: { harness: input.harness } })).json() as { id: string };
   const environment = await (await call("/v1/environments", { name: `characterization-${crypto.randomUUID()}`, config: { type: "cloud" } })).json() as { id: string };
   const created = await call("/v1/sessions", {
     agent: agent.id,

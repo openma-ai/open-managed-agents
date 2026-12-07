@@ -35,7 +35,7 @@ beforeAll(async () => {
 });
 
 async function createSession(harness: string, extra = {}) {
-  const a = await post("/v1/oma/agents", { name: `host-${crypto.randomUUID()}`, model: "claude-sonnet-4-6", _oma: { harness }, ...extra });
+  const a = await post("/v1/agents", { name: `host-${crypto.randomUUID()}`, model: "claude-sonnet-4-6", _oma: { harness }, ...extra });
   const e = await post("/v1/environments", { name: `env-${crypto.randomUUID()}`, config: { type: "cloud" } });
   const s = await post("/v1/sessions", { agent: ((await a.json()) as any).id, environment_id: ((await e.json()) as any).id });
   const id = ((await s.json()) as any).id as string;
@@ -123,10 +123,17 @@ it("observes detached claim rejection and keeps a retry wake", async () => {
     instance.queue.enqueueQueueInput({ id: "reject_" + id, type: "user.message", content: [{ type: "text", text: "finish" }] });
     await instance.recoverEventQueue();
     await new Promise(resolve => setTimeout(resolve, 100));
-    return { dispatched: instance._dispatchedLanes.size, alarm: await state.storage.getAlarm() };
+    return {
+      dispatched: instance._dispatchedLanes.size,
+      alarm: await state.storage.getAlarm(),
+      failures: instance._queueDrainFailures,
+      running: new SqliteHistory(state.storage.sql, null).getEvents().filter(e => e.type === "session.status_running").length,
+    };
   });
   expect(snapshot.dispatched).toBe(0);
   expect(snapshot.alarm).not.toBeNull();
+  expect(snapshot.failures).toBeGreaterThan(0);
+  expect(snapshot.running).toBe(0);
 }, 15000);
 
 it("a pending lane does not block another lane dispatch or lease maintenance", async () => {

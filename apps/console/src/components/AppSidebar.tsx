@@ -10,7 +10,6 @@ import { UserProfile } from "./UserProfile";
 import {
   AgentIcon,
   ApiKeysIcon,
-  RuntimesIcon,
   DashboardIcon,
   EnvIcon,
   FilesIcon,
@@ -77,7 +76,6 @@ function useNavGroups(): NavGroup[] {
         { to: "/budget", label: t.nav.budget, icon: ModelCardsIcon },
         { to: "/members", label: locale === "zh-CN" ? "成员" : "Members", icon: UsersIcon },
         { to: "/api-keys", label: t.nav.apiKeys, icon: ApiKeysIcon },
-        { to: "/runtimes", label: t.nav.localRuntimes, icon: RuntimesIcon },
       ],
     },
     {

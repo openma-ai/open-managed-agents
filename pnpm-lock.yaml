@@ -130,9 +130,6 @@ importers:
       '@open-managed-agents/cap':
         specifier: workspace:*
         version: link:../../packages/cap
-      '@open-managed-agents/credentials-store':
-        specifier: workspace:*
-        version: link:../../packages/credentials-store
       '@open-managed-agents/domain':
         specifier: workspace:*
         version: link:../../packages/managed-agents-domain
@@ -184,9 +181,9 @@ importers:
       '@open-managed-agents/model-cards-store':
         specifier: workspace:*
         version: link:../../packages/model-cards-store
-      '@open-managed-agents/outbound-snapshots-store':
+      '@open-managed-agents/platform-cloudflare':
         specifier: workspace:*
-        version: link:../../packages/outbound-snapshots-store
+        version: link:../../packages/platform-cloudflare
       '@open-managed-agents/runtime-resource-contract':
         specifier: workspace:*
         version: link:../../packages/runtime-resource-contract
@@ -220,9 +217,6 @@ importers:
       '@open-managed-agents/session-runtime-sql':
         specifier: workspace:*
         version: link:../../packages/session-runtime-sql
-      '@open-managed-agents/session-secrets-store':
-        specifier: workspace:*
-        version: link:../../packages/session-secrets-store
       '@open-managed-agents/session-subagents':
         specifier: workspace:*
         version: link:../../packages/session-subagents
@@ -232,18 +226,12 @@ importers:
       '@open-managed-agents/session-wakeup-cloudflare':
         specifier: workspace:*
         version: link:../../packages/session-wakeup-cloudflare
-      '@open-managed-agents/sessions-store':
-        specifier: workspace:*
-        version: link:../../packages/sessions-store
       '@open-managed-agents/shared':
         specifier: workspace:*
         version: link:../../packages/shared
       '@open-managed-agents/sql-client':
         specifier: workspace:*
         version: link:../../packages/sql-client
-      '@open-managed-agents/vaults-store':
-        specifier: workspace:*
-        version: link:../../packages/vaults-store
       ai:
         specifier: ^7.0.184
         version: 7.0.184(zod@4.3.6)
@@ -613,12 +601,6 @@ importers:
       '@open-managed-agents/domain':
         specifier: workspace:*
         version: link:../../packages/managed-agents-domain
-      '@open-managed-agents/dreams-pipeline':
-        specifier: workspace:*
-        version: link:../../packages/dreams-pipeline
-      '@open-managed-agents/dreams-store':
-        specifier: workspace:*
-        version: link:../../packages/dreams-store
       '@open-managed-agents/environment-work-store':
         specifier: workspace:*
         version: link:../../packages/environment-work-store
@@ -694,18 +676,12 @@ importers:
       '@open-managed-agents/openai-agents-compat':
         specifier: workspace:*
         version: link:../../packages/openai-agents-compat
-      '@open-managed-agents/outbound-snapshots-store':
-        specifier: workspace:*
-        version: link:../../packages/outbound-snapshots-store
       '@open-managed-agents/platform-cloudflare':
         specifier: workspace:*
         version: link:../../packages/platform-cloudflare
       '@open-managed-agents/queue':
         specifier: workspace:*
         version: link:../../packages/queue
-      '@open-managed-agents/runtime-relay':
-        specifier: workspace:*
-        version: link:../../packages/runtime-relay
       '@open-managed-agents/runtime-resource-contract':
         specifier: workspace:*
         version: link:../../packages/runtime-resource-contract
@@ -736,9 +712,6 @@ importers:
       '@open-managed-agents/session-runtime-sql':
         specifier: workspace:*
         version: link:../../packages/session-runtime-sql
-      '@open-managed-agents/session-secrets-store':
-        specifier: workspace:*
-        version: link:../../packages/session-secrets-store
       '@open-managed-agents/sessions-store':
         specifier: workspace:*
         version: link:../../packages/sessions-store
@@ -1057,15 +1030,15 @@ importers:
       '@cloudflare/workers-types':
         specifier: ^5.20261128.1
         version: 5.20261128.1
-      '@open-managed-agents/environment-dispatch-vercel':
-        specifier: workspace:*
-        version: link:../../packages/environment-dispatch-vercel
       '@open-managed-agents/main-node':
         specifier: workspace:*
         version: link:../main-node
       '@open-managed-agents/managed-runtime-host':
         specifier: workspace:*
         version: link:../../packages/managed-runtime-host
+      '@open-managed-agents/platform-vercel':
+        specifier: workspace:*
+        version: link:../../packages/platform-vercel
       '@open-managed-agents/vercel-sandbox-contract':
         specifier: workspace:*
         version: link:../../packages/vercel-sandbox-contract
@@ -1563,9 +1536,6 @@ importers:
       '@open-managed-agents/dream-store-sql':
         specifier: workspace:*
         version: link:../dream-store-sql
-      '@open-managed-agents/dreams-store':
-        specifier: workspace:*
-        version: link:../dreams-store
       '@open-managed-agents/email':
         specifier: workspace:*
         version: link:../email
@@ -1991,33 +1961,6 @@ importers:
         specifier: ^5.0.5
         version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@7.3.6(@types/node@26.6.11)(jiti@2.6.1)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.9.1))
 
-  packages/dreams-pipeline:
-    dependencies:
-      '@open-managed-agents/dreams-store':
-        specifier: workspace:*
-        version: link:../dreams-store
-      '@open-managed-agents/memory-store':
-        specifier: workspace:*
-        version: link:../memory-store
-      '@open-managed-agents/sessions-store':
-        specifier: workspace:*
-        version: link:../sessions-store
-
-  packages/dreams-store:
-    dependencies:
-      '@open-managed-agents/memory-store':
-        specifier: workspace:*
-        version: link:../memory-store
-      '@open-managed-agents/sessions-store':
-        specifier: workspace:*
-        version: link:../sessions-store
-      '@open-managed-agents/shared':
-        specifier: workspace:*
-        version: link:../shared
-      '@open-managed-agents/sql-client':
-        specifier: workspace:*
-        version: link:../sql-client
-
   packages/email:
     dependencies:
       '@open-managed-agents/shared':
@@ -2126,6 +2069,9 @@ importers:
       '@open-managed-agents/domain':
         specifier: workspace:*
         version: link:../managed-agents-domain
+      '@open-managed-agents/session-fsm':
+        specifier: workspace:*
+        version: link:../session-fsm
 
   packages/environment-work-store-memory:
     dependencies:
@@ -2203,6 +2149,9 @@ importers:
       '@open-managed-agents/managed-agents-application':
         specifier: workspace:*
         version: link:../managed-agents-application
+      '@open-managed-agents/session-fsm':
+        specifier: workspace:*
+        version: link:../session-fsm
       '@open-managed-agents/shared':
         specifier: workspace:*
         version: link:../shared
@@ -2441,12 +2390,6 @@ importers:
       '@open-managed-agents/credentials-store':
         specifier: workspace:*
         version: link:../credentials-store
-      '@open-managed-agents/dreams-pipeline':
-        specifier: workspace:*
-        version: link:../dreams-pipeline
-      '@open-managed-agents/dreams-store':
-        specifier: workspace:*
-        version: link:../dreams-store
       '@open-managed-agents/environments-store':
         specifier: workspace:*
         version: link:../environments-store
@@ -2483,9 +2426,6 @@ importers:
       '@open-managed-agents/mcp-access-loss':
         specifier: workspace:*
         version: link:../mcp-access-loss
-      '@open-managed-agents/memory-store':
-        specifier: workspace:*
-        version: link:../memory-store
       '@open-managed-agents/model-cards-store':
         specifier: workspace:*
         version: link:../model-cards-store
@@ -2510,9 +2450,6 @@ importers:
       '@open-managed-agents/vault-forward':
         specifier: workspace:*
         version: link:../vault-forward
-      '@open-managed-agents/vaults-store':
-        specifier: workspace:*
-        version: link:../vaults-store
       hono:
         specifier: 4.12.12
         version: 4.12.12
@@ -2792,6 +2729,9 @@ importers:
       '@open-managed-agents/session-thread-store-sql':
         specifier: workspace:*
         version: link:../session-thread-store-sql
+      '@open-managed-agents/session-wakeup':
+        specifier: workspace:*
+        version: link:../session-wakeup
       '@open-managed-agents/skill-store-sql':
         specifier: workspace:*
         version: link:../skill-store-sql
@@ -3691,15 +3631,9 @@ importers:
       '@open-managed-agents/cap':
         specifier: workspace:*
         version: link:../cap
-      '@open-managed-agents/credentials-store':
-        specifier: workspace:*
-        version: link:../credentials-store
       '@open-managed-agents/managed-agents-application':
         specifier: workspace:*
         version: link:../managed-agents-application
-      '@open-managed-agents/sessions-store':
-        specifier: workspace:*
-        version: link:../sessions-store
       '@open-managed-agents/shared':
         specifier: workspace:*
         version: link:../shared
@@ -3751,12 +3685,6 @@ importers:
         specifier: 7.15.0
         version: 7.15.0(@aws-sdk/credential-provider-node@3.972.84)(@smithy/signature-v4@5.7.3)(undici@8.12.4)(ws@8.21.0)(zod@4.6.7)
 
-  packages/outbound-snapshots-store:
-    dependencies:
-      '@open-managed-agents/shared':
-        specifier: workspace:*
-        version: link:../shared
-
   packages/platform:
     dependencies:
       '@open-managed-agents/app':
@@ -3772,12 +3700,30 @@ importers:
       '@open-managed-agents/app':
         specifier: workspace:*
         version: link:../managed-agents-app
+      '@open-managed-agents/managed-agents-adapters-sql':
+        specifier: workspace:*
+        version: link:../managed-agents-adapters-sql
+      '@open-managed-agents/managed-agents-application':
+        specifier: workspace:*
+        version: link:../managed-agents-application
       '@open-managed-agents/platform-sql':
         specifier: workspace:*
         version: link:../platform-sql
+      '@open-managed-agents/session-runtime-contract':
+        specifier: workspace:*
+        version: link:../session-runtime-contract
+      '@open-managed-agents/session-wakeup':
+        specifier: workspace:*
+        version: link:../session-wakeup
       '@open-managed-agents/sql-client':
         specifier: workspace:*
         version: link:../sql-client
+      cron-schedule:
+        specifier: 6.0.0
+        version: 6.0.0
+      effect:
+        specifier: 3.22.1
+        version: 3.22.1
     devDependencies:
       vitest:
         specifier: ^5.0.5
@@ -4046,6 +3992,40 @@ importers:
         specifier: ^5.0.5
         version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@7.3.6(@types/node@26.6.11)(jiti@2.6.1)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.9.1))
 
+  packages/platform-vercel:
+    dependencies:
+      '@open-managed-agents/environment-dispatch-vercel':
+        specifier: workspace:*
+        version: link:../environment-dispatch-vercel
+      '@open-managed-agents/managed-runtime-host':
+        specifier: workspace:*
+        version: link:../managed-runtime-host
+      '@open-managed-agents/session-runtime-contract':
+        specifier: workspace:*
+        version: link:../session-runtime-contract
+      '@open-managed-agents/session-wakeup':
+        specifier: workspace:*
+        version: link:../session-wakeup
+      '@open-managed-agents/sql-client':
+        specifier: workspace:*
+        version: link:../sql-client
+      '@open-managed-agents/vercel-sandbox-contract':
+        specifier: workspace:*
+        version: link:../vercel-sandbox-contract
+      cron-schedule:
+        specifier: 6.0.0
+        version: 6.0.0
+      effect:
+        specifier: 3.22.1
+        version: 3.22.1
+    devDependencies:
+      '@types/node':
+        specifier: ^26.6.11
+        version: 26.6.11
+      vitest:
+        specifier: ^5.0.5
+        version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@7.3.6(@types/node@26.6.11)(jiti@2.6.1)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.9.1))
+
   packages/queue:
     dependencies:
       '@open-managed-agents/memory-store':
@@ -4075,16 +4055,6 @@ importers:
       hono:
         specifier: ^4.7.0
         version: 4.12.12
-
-  packages/runtime-relay:
-    dependencies:
-      '@openma/common':
-        specifier: 0.14.0
-        version: 0.14.0(@anthropic-ai/sdk@1.3.0(zod@4.3.6))(@opentelemetry/api@1.9.0)(@types/react-dom@19.2.7(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
-    devDependencies:
-      vitest:
-        specifier: ^5.0.5
-        version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@7.3.6(@types/node@26.6.11)(jiti@2.6.1)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.9.1))
 
   packages/runtime-resource-contract: {}
 
@@ -4377,9 +4347,6 @@ importers:
       '@open-managed-agents/credentials-store':
         specifier: workspace:*
         version: link:../credentials-store
-      '@open-managed-agents/dreams-store':
-        specifier: workspace:*
-        version: link:../dreams-store
       '@open-managed-agents/environments-store':
         specifier: workspace:*
         version: link:../environments-store
@@ -4401,12 +4368,6 @@ importers:
       '@open-managed-agents/model-cards-store':
         specifier: workspace:*
         version: link:../model-cards-store
-      '@open-managed-agents/outbound-snapshots-store':
-        specifier: workspace:*
-        version: link:../outbound-snapshots-store
-      '@open-managed-agents/session-secrets-store':
-        specifier: workspace:*
-        version: link:../session-secrets-store
       '@open-managed-agents/sessions-store':
         specifier: workspace:*
         version: link:../sessions-store
@@ -4468,6 +4429,12 @@ importers:
       '@open-managed-agents/sql-client':
         specifier: workspace:*
         version: link:../sql-client
+    devDependencies:
+      vitest:
+        specifier: ^5.0.5
+        version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@7.3.6(@types/node@26.6.11)(jiti@2.6.1)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.9.1))
+
+  packages/session-fsm:
     devDependencies:
       vitest:
         specifier: ^5.0.5
@@ -4544,6 +4511,9 @@ importers:
       '@open-managed-agents/sandbox':
         specifier: workspace:*
         version: link:../sandbox
+      '@open-managed-agents/session-fsm':
+        specifier: workspace:*
+        version: link:../session-fsm
       '@open-managed-agents/session-runtime-contract':
         specifier: workspace:*
         version: link:../session-runtime-contract
@@ -4572,6 +4542,9 @@ importers:
       '@open-managed-agents/domain':
         specifier: workspace:*
         version: link:../managed-agents-domain
+      '@open-managed-agents/session-fsm':
+        specifier: workspace:*
+        version: link:../session-fsm
       effect:
         specifier: 3.22.1
         version: 3.22.1
@@ -4600,12 +4573,6 @@ importers:
       vitest:
         specifier: ^5.0.5
         version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@7.3.6(@types/node@26.6.11)(jiti@2.6.1)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.9.1))
-
-  packages/session-secrets-store:
-    dependencies:
-      '@open-managed-agents/shared':
-        specifier: workspace:*
-        version: link:../shared
 
   packages/session-store:
     dependencies:
@@ -4639,6 +4606,10 @@ importers:
         version: link:../sql-client
 
   packages/session-subagents:
+    dependencies:
+      '@open-managed-agents/session-fsm':
+        specifier: workspace:*
+        version: link:../session-fsm
     devDependencies:
       vitest:
         specifier: ^5.0.5
@@ -4909,9 +4880,6 @@ importers:
 
   packages/vault-forward:
     dependencies:
-      '@open-managed-agents/credentials-store':
-        specifier: workspace:*
-        version: link:../credentials-store
       '@open-managed-agents/shared':
         specifier: workspace:*
         version: link:../shared

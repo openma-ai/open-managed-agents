@@ -5,6 +5,7 @@ import {
   finishTurn,
   planRequiresActionAnswers,
   reportTurnFailure,
+  runSessionTurn,
   runTurnAttempts,
   TURN_RETRY,
   SessionSandboxRuntime,
@@ -82,7 +83,7 @@ import type { ModelPricing } from "@open-managed-agents/api-types";
 import type { WorkspaceBinding, WorkspacePersistencePort, RuntimeResourceScope } from "@open-managed-agents/runtime-resource-contract";
 import type { NodeManagedWorkspaceCheckpoints } from "./node-managed-workspace-checkpoints.js";
 import { ScopedSessionMap } from "./scoped-session-map.js";
-import { createSessionOutcomes } from "@open-managed-agents/session-outcomes";
+import { clampOutcomeMaxIterations, createSessionOutcomes } from "@open-managed-agents/session-outcomes";
 import {
   ManagedNodeSubagents,
   managedEventThread,
@@ -1420,39 +1421,158 @@ export class DefaultNodeManagedSessionRunner
           || openNow.heldIds.length > 0
           || runtime.pendingDispatches.some((id) => !closed.has(id));
       };
-      if (shouldRunHarness) await runHarness();
-      if (
-        shouldRunHarness
-        && !hasParkedWorkerCalls()
-        && runtime.pendingConfirmations.length === 0
-        && (remainingAfterAnswers?.length ?? 0) === 0
-      ) {
-        const activeOutcome = event.type === "user.define_outcome"
+      const activeOutcome = !shouldRunHarness
+        ? null
+        : event.type === "user.define_outcome"
           ? { event, initialIteration: 0 }
           : (event.type === "user.tool_result"
             || event.type === "user.tool_confirmation"
             || event.type === "user.custom_tool_result")
             ? findActiveManagedOutcome(runtime.getApplicationHistoryEvents())
             : null;
-        if (activeOutcome !== null) {
-          await this.evaluateOutcome({
-            input,
-            event: activeOutcome.event,
-            initialIteration: activeOutcome.initialIteration,
-            runtime,
-            runHarness,
-            isParkedOnWorker: hasParkedWorkerCalls,
-            abortSignal: abortController.signal,
-          });
+      let executionLostError: SessionExecutionLostError | undefined;
+      const isNodeLeaseLost = (err?: Error): boolean =>
+        err instanceof SessionExecutionLostError || abortController.signal.reason === "lease_lost";
+
+      const turnResult = await runSessionTurn({
+        fenceGeneration: Math.max(1, input.executionFence?.generation ?? 1),
+        signal: abortController.signal,
+        isLeaseLost: isNodeLeaseLost,
+        outcome: {
+          active: activeOutcome !== null,
+          initialIteration: activeOutcome?.initialIteration ?? 0,
+          maxIterations: clampOutcomeMaxIterations(activeOutcome?.event.maxIterations),
+        },
+        runPreflight: async () => {
+          if (!shouldRunHarness) {
+            if (workerOpenBefore) {
+              return {
+                outcome: "parked_worker",
+                workerCallCount: Math.max(
+                  1,
+                  openBeforeHarness.workerIds.length + openBeforeHarness.heldIds.length + (dispatchedConfirmedWorker ? 1 : 0),
+                ),
+                clientCallCount: openBeforeHarness.clientIds.length,
+              };
+            }
+            return {
+              outcome: "client_action",
+              clientCallCount: Math.max(
+                1,
+                (remainingAfterAnswers?.length ?? 0) + openBeforeHarness.clientIds.length + runtime.pendingConfirmations.length,
+              ),
+            };
+          }
+          return { outcome: "ready" };
+        },
+        callModel: async () => {
+          try {
+            await runHarness();
+          } catch (error) {
+            if (error instanceof SessionExecutionLostError) {
+              executionLostError = error;
+              throw error;
+            }
+            if (abortController.signal.reason === "lease_lost") {
+              throw error;
+            }
+            const errObj = error instanceof Error ? error : new Error(String(error));
+            if (abortController.signal.reason === INTERRUPT_REQUESTED || abortController.signal.aborted) {
+              return { outcome: "cancelled", error: errObj };
+            }
+            return { outcome: "fatal_error", error: errObj, alreadyReported: failureReported };
+          }
+          if (hasParkedWorkerCalls()) {
+            const wire = asWireEvents(runtime.history.getEvents());
+            const closed = toolResultIds(wire);
+            const openNow = turnProjection.openCalls(wire);
+            const workerCount = Math.max(
+              1,
+              openNow.workerIds.length + openNow.heldIds.length + runtime.pendingDispatches.filter((id) => !closed.has(id)).length,
+            );
+            return {
+              outcome: "tool_calls",
+              workerCallCount: workerCount,
+              clientCallCount: openNow.clientIds.length + runtime.pendingConfirmations.length,
+            };
+          }
+          const openNow = useDurableToolDispatch
+            ? turnProjection.openCalls(asWireEvents(runtime.history.getEvents()))
+            : null;
+          const clientParkedCount =
+            runtime.pendingConfirmations.length
+            + (remainingAfterAnswers?.length ?? 0)
+            + (openNow?.clientIds.length ?? 0);
+          if (clientParkedCount > 0) {
+            return { outcome: "client_action", clientCallCount: clientParkedCount };
+          }
+          if (budgetGate?.reached === true) {
+            return { outcome: "end_turn", budgetExhausted: true };
+          }
+          return { outcome: "end_turn" };
+        },
+        evaluateOutcome: async () => {
+          if (
+            activeOutcome === null
+            || hasParkedWorkerCalls()
+            || runtime.pendingConfirmations.length > 0
+            || (remainingAfterAnswers?.length ?? 0) > 0
+          ) {
+            return { result: "satisfied" };
+          }
+          try {
+            await this.evaluateOutcome({
+              input,
+              event: activeOutcome.event,
+              initialIteration: activeOutcome.initialIteration,
+              runtime,
+              runHarness,
+              isParkedOnWorker: hasParkedWorkerCalls,
+              abortSignal: abortController.signal,
+            });
+          } catch (error) {
+            if (error instanceof SessionExecutionLostError) {
+              executionLostError = error;
+            }
+            throw error;
+          }
+          if (hasParkedWorkerCalls()) {
+            return { result: "parked_worker", parkedWorkerCount: 1, clientActionCount: 0 };
+          }
+          if (abortController.signal.reason === INTERRUPT_REQUESTED || abortController.signal.aborted) {
+            return { result: "interrupted" };
+          }
+          return { result: "satisfied" };
+        },
+        persistEvents: async () => undefined,
+        settleClaim: async () => undefined,
+      });
+
+      if (turnResult.disposition === "lease_lost") {
+        if (executionLostError !== undefined || turnResult.error instanceof SessionExecutionLostError) {
+          throw executionLostError ?? turnResult.error;
         }
+        throw turnResult.error ?? abortedError(abortController.signal);
       }
-      // The turn's sandbox work is done. A sandbox replaced after the agent's
-      // last operation took this turn's unpublished changes with it, and the
-      // agent was never told: the turn must not end as if they existed.
-      const unreported = await recovery.close();
-      if (unreported !== null) {
-        runtime.broadcastProducedEvent({ type: "session.warning", source: "sandbox.persistence",
-          message: `The environment restarted after the agent's last step. ${unreported} Unpublished changes may have been lost.` });
+      if (turnResult.disposition === "cancelled") {
+        if (abortController.signal.reason !== INTERRUPT_REQUESTED && turnResult.error !== undefined) {
+          if (turnResult.errorAlreadyReported) failureReported = true;
+          throw turnResult.error;
+        }
+        await recovery.close();
+        interrupted = true;
+      } else if (turnResult.disposition === "retries_exhausted") {
+        if (turnResult.errorAlreadyReported) failureReported = true;
+        throw turnResult.error ?? new Error("Turn execution failed");
+      } else {
+        // The turn's sandbox work is done. A sandbox replaced after the agent's
+        // last operation took this turn's unpublished changes with it, and the
+        // agent was never told: the turn must not end as if they existed.
+        const unreported = await recovery.close();
+        if (unreported !== null) {
+          runtime.broadcastProducedEvent({ type: "session.warning", source: "sandbox.persistence",
+            message: `The environment restarted after the agent's last step. ${unreported} Unpublished changes may have been lost.` });
+        }
       }
     } catch (error) {
       if (error instanceof SessionExecutionLostError) {

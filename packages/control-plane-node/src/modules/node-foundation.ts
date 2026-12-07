@@ -22,7 +22,6 @@ import { createNodeTracer, type NodeTracerHandle } from "@open-managed-agents/ob
 import { setRootLogger, type Logger } from "@open-managed-agents/observability";
 import { SqlAgentStore } from "@open-managed-agents/agent-store-sql";
 import { createSqliteMemoryStoreService, SqlMemoryRepo } from "@open-managed-agents/memory-store";
-import { createSqliteDreamService } from "@open-managed-agents/dreams-store";
 import type { BlobStore } from "@open-managed-agents/blob-store";
 import { createSqliteVaultService } from "@open-managed-agents/vaults-store";
 import { createSqliteCredentialService } from "@open-managed-agents/credentials-store";
@@ -173,23 +172,6 @@ export async function createNodeFoundation(
   const memoryService = createSqliteMemoryStoreService({
     db: drizzleDb,
     blobs: memoryBlobs,
-  });
-  const dreamsService = createSqliteDreamService({
-    client: sql,
-    verifyMemoryStoreExists: async (tenantId, storeId) => {
-      const row = await sql
-        .prepare("SELECT 1 FROM memory_stores WHERE id = ? AND tenant_id = ?")
-        .bind(storeId, tenantId)
-        .first();
-      return !!row;
-    },
-    verifySessionExists: async (tenantId, sessionId) => {
-      const row = await sql
-        .prepare("SELECT 1 FROM sessions WHERE id = ? AND tenant_id = ?")
-        .bind(sessionId, tenantId)
-        .first();
-      return !!row;
-    },
   });
   const memoryRepo = new SqlMemoryRepo(drizzleDb);
   // Memory blob watcher — wires chokidar fs events through
@@ -539,7 +521,6 @@ export async function createNodeFoundation(
     memoryBlobs,
     memoryBlobDescription,
     memoryService,
-    dreamsService,
     outputsRoot,
     sessionOutputs,
     sharedSessionOutputs,

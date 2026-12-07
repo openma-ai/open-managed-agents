@@ -55,7 +55,6 @@ export async function createNodeRuntime(
     modelCardsService,
     memoryBlobDescription,
     memoryService,
-    dreamsService,
     outputsRoot,
     sessionOutputs,
     filesBlob,
@@ -141,44 +140,12 @@ export async function createNodeRuntime(
   const services: RouteServices = {
     sql,
     agents: agentStore,
-    vaults: vaultService,
-    credentials: credentialService,
-    memory: memoryService,
     sessions: sessionsService,
-    dreams: dreamsService,
     kv,
     newEventLog,
     hub: {
       publish: (sid, ev) => hub.publish(sid, ev as SessionEvent),
       attach: (sid, writer) => hub.attach(sid, writer),
-    },
-    sessionRegistry: {
-      // Dead wiring: nothing in http-routes (or elsewhere) calls
-      // sessionRegistry.enqueueUserMessage. Live legacy /v1/oma traffic goes
-      // through NodeSessionRouter.appendEvent (queue + takeSteeringInputs);
-      // managed sessions go through SessionEventsApplication → execution
-      // worker. Left as a no-queue fallback only if a forgotten caller exists.
-      enqueueUserMessage: (sid, tenantId, agentId, ev) => {
-        void sessionRegistry
-          .getOrCreate(sid, tenantId)
-          .then((entry) =>
-            entry.machine.runHarnessTurn(agentId, ev as import("@open-managed-agents/shared").UserMessageEvent),
-          )
-          .catch((err) => {
-            logger.error(
-              { err, op: "session.harness_turn.failed", session_id: sid, agent_id: agentId },
-              "harness turn failed",
-            );
-            void newEventLog(sid).appendAsync({
-              type: "session.error",
-              error: "harness_turn_failed",
-              message: err instanceof Error ? err.message : String(err),
-            } as unknown as SessionEvent);
-          });
-      },
-      interrupt: (sid) => {
-        sessionRegistry.interrupt?.(sid);
-      },
     },
     background: {
       run: (p) => {

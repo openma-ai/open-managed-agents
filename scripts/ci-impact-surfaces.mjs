@@ -82,6 +82,7 @@ const NODE_PACKAGES = new Set([
   "openai-agents-compat",
   "openai-agents-sdk-audit",
   "platform-node",
+  "platform-vercel",
   "sandbox",
   "sandbox-adapter-boxrun",
   "sandbox-adapter-daytona",
@@ -219,6 +220,10 @@ export function classifyPath(path) {
 
   if (p.startsWith("docs/") || p.startsWith(".changeset/") || p.startsWith("skills/") || p.startsWith("rl/") || p.startsWith("api/")) {
     return "meta";
+  }
+
+  if (p.startsWith("spec/") || p === "spec") {
+    return "shared";
   }
 
   if (META_EXACT.has(p) || p.endsWith(".md") || p.endsWith(".mdx")) return "meta";

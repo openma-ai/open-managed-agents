@@ -42,17 +42,9 @@ import { createNodeOpenAIAgentsRuntime } from "../openai-managed-runtime.js";
 
 import { requestMetrics, tracerMiddleware } from "@open-managed-agents/observability";
 
-import {
-  toFileRecord,
-  decodeOutputId,
-  isSafeOutputFilename,
-  unifiedPageErrorMessage,
-  unifiedPageHttpBody,
-} from "@open-managed-agents/files-store";
-
 import { listAuthProviders } from "@open-managed-agents/shared";
 
-import { buildAgentRoutes as buildLegacyAgentRoutes, buildVaultRoutes as buildLegacyVaultRoutes, buildModelCardRoutes, buildEnvironmentRoutes as buildLegacyEnvironmentRoutes, buildSessionRoutes, buildMemoryRoutes as buildLegacyMemoryRoutes, buildDreamRoutes, buildTenantRoutes, buildMeRoutes, buildApiKeyRoutes, buildEvalRoutes, buildIntegrationsRoutes, buildIntegrationsGatewayRoutes, buildSandboxImageRoutes, buildHarnessCatalogRoutes, type InstallProxyForwarder, mintApiKeyOnStorage, sha256Hex } from "@open-managed-agents/http-routes";
+import { buildModelCardRoutes, buildEnvironmentRoutes as buildLegacyEnvironmentRoutes, buildSessionRoutes, buildTenantRoutes, buildMeRoutes, buildApiKeyRoutes, buildEvalRoutes, buildIntegrationsRoutes, buildIntegrationsGatewayRoutes, buildSandboxImageRoutes, buildHarnessCatalogRoutes, type InstallProxyForwarder, mintApiKeyOnStorage, sha256Hex } from "@open-managed-agents/http-routes";
 import { buildAgentRoutes as buildManagedAgentRoutes, buildManagedSessionsApi } from "@open-managed-agents/managed-agents-api";
 import { EMPTY_SANDBOX_IMAGE_CATALOG, isNoEnvironmentSandbox } from "@open-managed-agents/sandbox";
 import { SessionRuntimeHistoryApplicationService, SessionRuntimeProjectionApplicationService } from "@open-managed-agents/managed-agents-application";
@@ -71,7 +63,6 @@ import { NodeSessionRouter } from "../lib/node-session-router.js";
 import { SqlSessionExecutionStore } from "@open-managed-agents/session-runtime-sql";
 import { configureFeishuAgentTools, sqlSessionMetadataReader } from "../lib/feishu-agent-tools.js";
 import { nodeOutputsAdapter } from "../lib/node-outputs-adapter.js";
-import { createFsSessionOutputSource } from "../lib/fs-session-output-source.js";
 
 import { createAuthMiddleware as buildAuthMw, type ApiKeyResolution } from "@open-managed-agents/auth";
 import { ensureTenantSqlite } from "../tenants.js";
@@ -86,7 +77,6 @@ import {
   staticRoot,
 } from "../lib/console-branding.js";
 
-import { buildNodeSkillsRoutes } from "../lib/node-skills-routes.js";
 import { nodeEvalDeps } from "../lib/node-eval-runtime.js";
 import { execManagedSandbox, ManagedSandboxExecError } from "../lib/managed-sandbox-exec.js";
 import { buildSkillSourcesRoutes, createSourceFetcher } from "../lib/skill-sources.js";
@@ -119,21 +109,17 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
     vaultService,
     credentialService,
     sessionsService,
-    filesService,
     evalsService,
     environmentsService,
     modelCardsService,
     memoryBlobDescription,
-    memoryService,
     outputsRoot,
     sessionOutputs,
-    filesBlob,
     filesBlobDescription,
     newEventLog,
     hub,
     realtimeDescription,
     sessionRegistry,
-    resolveDreamModelCredentials,
     mcpProxyPorts,
     inferenceProxyPorts,
     managedAcpCapabilities,
@@ -415,29 +401,6 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
       })
       .port(managedAgentsPortTokens.agents),
   ));
-  v1.route("/oma/agents", buildLegacyAgentRoutes({
-    application: (context) => managedPlatform.app({
-      workspaceId: (context.var as { tenant_id: string }).tenant_id,
-    }).port(managedAgentsPortTokens.agents),
-    services,
-    hasActiveSessionsByAgent: async (tenantId, agentId) =>
-      await sessionsService.hasActiveByAgent({ tenantId, agentId }) ||
-      (await sql.prepare("SELECT id FROM managed_sessions WHERE workspace_id = ? AND agent_id = ? AND archived_at IS NULL LIMIT 1").bind(tenantId, agentId).first()) !== null,
-    hasActiveEvalsByAgent: (tenantId, agentId) => evalsService.hasActiveByAgent({ tenantId, agentId }),
-    validateModel: async (tenantId, model) => {
-      const cards = await modelCardsService.list({ tenantId });
-      const active = cards.filter((card) => card.archived_at === null);
-      if (active.length === 0) return { valid: true };
-      const modelId = typeof model === "string" ? model : model.id;
-      if (!active.some((card) => card.model_id === modelId)) {
-        return {
-          valid: false,
-          error: `No model card with model_id "${modelId}". Create a card with that handle, or set agent.model to an existing card's model_id.`,
-        };
-      }
-      return { valid: true };
-    },
-  }));
   const sessionRouter = new NodeSessionRouter({
     sql,
     hub,
@@ -611,30 +574,20 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
   v1.route("/vaults", managedVaultsRoutes);
   v1.route("/vaults", managedCredentialsRoutes);
   v1.route("/user_profiles", managedUserProfilesRoutes);
-  // OpenMA extension, mounted ahead of the legacy Vault routes.
+  // OpenMA cap_cli device-flow extension under /oma/vaults (legacy Vault CRUD retired).
   v1.route("/oma/vaults", managedCapCliDeviceFlowRoutes);
   v1.route("/oma/oauth/cli", managedMcpOAuthCliRoutes);
   v1.route("/oma/oauth", managedMcpOAuthRoutes);
-  v1.route("/oma/vaults", buildLegacyVaultRoutes({ services }));
   v1.route("/memory_stores", managedMemoryStoresRoutes);
   v1.route("/memory_stores", managedMemoriesRoutes);
   v1.route("/memory_stores", managedMemoryVersionsRoutes);
   v1.route("/models", managedModelsRoutes);
-  v1.route("/oma/memory_stores", buildLegacyMemoryRoutes({ services }));
   v1.route("/skills", managedSkillsRoutes);
   v1.route("/skills", managedSkillVersionsRoutes);
   v1.route("/deployments", managedDeploymentsRoutes);
   v1.route("/deployment_runs", managedDeploymentRunsRoutes);
   v1.route("/environments", managedEnvironmentWorkRoutes);
   v1.route("/dreams", managedDreamsRoutes);
-  v1.route("/oma/dreams", buildDreamRoutes({
-    services,
-    curatorEnv: {
-      DREAM_CURATOR_MODE: config.dreamCurator === "dedup" ? "dedup" : undefined,
-      resolveCredentials: ({ tenantId, modelId }) =>
-        resolveDreamModelCredentials({ workspaceId: tenantId, modelId }),
-    },
-  }));
   v1.route("/tunnels", managedTunnelsRoutes);
   v1.route("/tunnels", managedTunnelCertificateRoutes);
   v1.route("/oma/me", buildMeRoutes({
@@ -699,7 +652,6 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
   }
 
   // OMA-only stubs used by the self-hosted console.
-  v1.route("/oma/skills", buildNodeSkillsRoutes({ db: drizzleDb, blobs: filesBlob }));
   v1.route("/oma/skill-sources", buildSkillSourcesRoutes({
     fetcher: createSourceFetcher({ allowHosts: config.skillSources.allowHosts }),
     kvFor: (tenantId) => new SqlKvStore({ db: drizzleDb, tenantId }),
@@ -714,7 +666,6 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
   v1.route("/oma/harnesses", buildHarnessCatalogRoutes(() => getHarnessCatalog()));
   // Operator SANDBOX_IMAGES catalog for `_oma.sandbox_image`; aliases only.
   v1.route("/oma/sandbox_images", buildSandboxImageRoutes(config.sandbox.images ?? EMPTY_SANDBOX_IMAGE_CATALOG));
-  v1.get("/oma/runtimes", (c) => c.json({ data: [] }));
   v1.get("/oma/stats", async (c) => {
     const tenantId = c.get("tenant_id");
     const managedApp = managedPlatform.app({ workspaceId: tenantId });
@@ -933,148 +884,6 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
       }),
     );
   }
-
-  // ── Files API (subset of apps/main/src/routes/files.ts) ──
-  //
-  // CF mounts a richer files surface with synthesized session-output ids
-  // and multipart upload; Node ships the read-side equivalent so the SDK
-  // + console can list, download, and delete files. Uploads still go via
-  // POST /v1/sessions/:id/files (lifecycle.promoteSandboxFile) and the
-  // CF-only POST /v1/files (multipart upload from the browser) — that
-  // route can be ported when console upload UX needs it.
-  v1.get("/oma/files", async (c) => {
-    const t = c.var.tenant_id;
-    const scopeId = c.req.query("scope_id") ?? undefined;
-    const limitParam = c.req.query("limit");
-    let requested = limitParam ? parseInt(limitParam, 10) : 100;
-    if (isNaN(requested) || requested < 1) requested = 100;
-    if (requested > 1000) requested = 1000;
-    if (scopeId) {
-      const page = await filesService.listUnifiedPage({
-        tenantId: t,
-        scopeId,
-        limit: requested,
-        order: c.req.query("order") === "asc" ? "asc" : "desc",
-        cursor: c.req.query("cursor"),
-        beforeId: c.req.query("before_id"),
-        afterId: c.req.query("after_id"),
-        outputs: createFsSessionOutputSource(outputsRoot),
-      });
-      if (!page.ok) return c.json({ error: unifiedPageErrorMessage(page.error) }, 400);
-      return c.json(unifiedPageHttpBody(page));
-    }
-    // Unscoped lists stay on the pre-existing Node contract: one page,
-    // `has_more: false`, and `before_id` / `after_id` / `order` / `cursor`
-    // are ignored. Cloudflare's unscoped route still honors those params;
-    // do not "align" this branch without a client that pages it.
-    const rows = await filesService.list({
-      tenantId: t,
-      sessionId: scopeId,
-      limit: requested,
-    });
-    return c.json({ data: rows.map(toFileRecord), has_more: false });
-  });
-  v1.get("/oma/files/:id/content", async (c) => {
-    const id = c.req.param("id");
-    const t = c.var.tenant_id;
-    const decoded = decodeOutputId(id);
-    if (decoded) {
-      if (!isSafeOutputFilename(decoded.filename)) {
-        return c.json({ error: "File not found" }, 404);
-      }
-      const obj = await sessionOutputs.read(t, decoded.sessionId, decoded.filename);
-      if (!obj) return c.json({ error: "File content not found" }, 404);
-      return new Response(obj.body, {
-        headers: { "Content-Type": obj.contentType },
-      });
-    }
-    const row = await filesService.get({ tenantId: t, fileId: id });
-    if (!row) return c.json({ error: "File not found" }, 404);
-    if (!row.downloadable) return c.json({ error: "This file is not downloadable" }, 403);
-    const obj = await filesBlob.get(row.r2_key);
-    if (!obj) return c.json({ error: "File content not found" }, 404);
-    return new Response(obj.body, {
-      headers: { "Content-Type": row.media_type },
-    });
-  });
-  v1.get("/oma/files/:id", async (c) => {
-    const id = c.req.param("id");
-    const t = c.var.tenant_id;
-    const decoded = decodeOutputId(id);
-    if (decoded) {
-      if (!isSafeOutputFilename(decoded.filename)) {
-        return c.json({ error: "File not found" }, 404);
-      }
-      const listed = await sessionOutputs.list(t, decoded.sessionId);
-      const hit = listed?.find((entry) => entry.filename === decoded.filename);
-      if (!hit) return c.json({ error: "File not found" }, 404);
-      return c.json({
-        id,
-        type: "file",
-        filename: hit.filename,
-        media_type: hit.media_type,
-        size_bytes: hit.size_bytes,
-        created_at: hit.uploaded_at,
-        scope_id: decoded.sessionId,
-        scope: { type: "session", id: decoded.sessionId },
-        downloadable: true,
-      });
-    }
-    const row = await filesService.get({ tenantId: t, fileId: id });
-    if (!row) return c.json({ error: "File not found" }, 404);
-    return c.json(toFileRecord(row));
-  });
-  v1.delete("/oma/files/:id", async (c) => {
-    try {
-      const deleted = await filesService.delete({
-        tenantId: c.var.tenant_id,
-        fileId: c.req.param("id"),
-      });
-      await filesBlob.delete(deleted.r2_key).catch(() => undefined);
-      return c.json({ type: "file_deleted", id: deleted.id });
-    } catch (err) {
-      if ((err as { code?: string }).code === "file_not_found") {
-        return c.json({ error: "File not found" }, 404);
-      }
-      throw err;
-    }
-  });
-
-  // ── Session ↔ memory_store binding (Node-specific; not in package yet) ──
-  v1.post("/oma/sessions/:id/memory_stores", async (c) => {
-    const sid = c.req.param("id");
-    const session = await sql
-      .prepare(`SELECT id FROM sessions WHERE tenant_id = ? AND id = ?`)
-      .bind(c.var.tenant_id, sid)
-      .first();
-    if (!session) return c.json({ error: "Session not found" }, 404);
-    const body = await c.req.json<{ store_id: string; access?: string }>();
-    if (!body.store_id) return c.json({ error: "store_id is required" }, 400);
-    const store = await memoryService.getStore({
-      tenantId: c.var.tenant_id,
-      storeId: body.store_id,
-    });
-    if (!store) return c.json({ error: "Memory store not found" }, 404);
-    const access = body.access === "read_only" ? "read_only" : "read_write";
-    await sql
-      .prepare(
-        `INSERT INTO session_memory_stores (session_id, store_id, access, created_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(session_id, store_id) DO UPDATE SET access = excluded.access`,
-      )
-      .bind(sid, body.store_id, access, Date.now())
-      .run();
-    return c.json({ session_id: sid, store_id: body.store_id, access }, 201);
-  });
-  v1.get("/oma/sessions/:id/memory_stores", async (c) => {
-    const r = await sql
-      .prepare(
-        `SELECT store_id, access, created_at FROM session_memory_stores WHERE session_id = ?`,
-      )
-      .bind(c.req.param("id"))
-      .all<{ store_id: string; access: string; created_at: number }>();
-    return c.json({ data: r.results ?? [] });
-  });
 
   app.route("/v1", v1);
   mountKimiKhaCompat(app, config.http.kimiKhaCompat, (request, options) =>

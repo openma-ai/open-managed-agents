@@ -399,16 +399,26 @@ export class NodeSessionSandboxes {
     // A build that starts meanwhile awaits this and adopts the sandbox.
     const warming = sandbox.warm().then(() => state);
     this.warmed.set(key, warming);
-    await warming;
+    try {
+      await warming;
+    } catch (error) {
+      if (this.warmed.get(key) === warming) this.warmed.delete(key);
+      throw error;
+    }
   }
 
   /** The Session ended (archived or deleted): its sandbox, a warmed one
    * included, is released and its snapshots discarded (design §0.1 step 10). */
   async releaseSession(context: NodeSessionSandboxContext): Promise<void> {
     const key = keyOf(context.workspaceId, context.session.id);
+    const active = this.current.get(key);
     const warming = this.warmed.get(key);
     this.warmed.delete(key);
     const state = await warming?.catch(() => undefined);
+    if (active !== undefined) {
+      await active.release();
+      return;
+    }
     await new NodeSessionSandbox(context, undefined, this.options, this.held, () => undefined, state === undefined ? undefined : Promise.resolve(state)).release();
   }
 
@@ -888,6 +898,7 @@ export class NodeSessionSandbox implements SandboxPort {
     this.cancelIdle();
     await this.core.failExecution();
     this.executionFence = undefined;
+    this.workAuthority = undefined;
     this.live = null;
     this.onDestroyed();
   }
@@ -896,6 +907,8 @@ export class NodeSessionSandbox implements SandboxPort {
   async release(): Promise<void> {
     this.cancelIdle();
     await this.core.destroy();
+    this.executionFence = undefined;
+    this.workAuthority = undefined;
     this.live = null;
     this.onDestroyed();
   }

@@ -44,7 +44,7 @@ beforeAll(async () => {
 });
 
 async function createSession(harness: string) {
-  const a = await post("/v1/oma/agents", { name: `turn-${Date.now()}`, model: "claude-sonnet-4-6", _oma: { harness } });
+  const a = await post("/v1/agents", { name: `turn-${Date.now()}`, model: "claude-sonnet-4-6", _oma: { harness } });
   const e = await post("/v1/oma/environments", { name: `env-${Date.now()}`, config: { type: "cloud" } });
   const s = await post("/v1/oma/sessions", { agent: ((await a.json()) as any).id, environment_id: ((await e.json()) as any).id });
   const id = ((await s.json()) as any).id as string;

@@ -3,8 +3,78 @@ import type {
   EnvironmentWorkQueueStats,
   EnvironmentWorkSecret,
 } from "@open-managed-agents/domain/environment-work";
+import {
+  assertEnvironmentWorkPoolInvariants,
+  authorizeEnvironmentWorkBearer,
+  authorizeEnvironmentWorkHostClaim,
+  checkEnvironmentWorkClaimOrderInvariants,
+  checkEnvironmentWorkItemInvariants,
+  checkEnvironmentWorkPoolInvariants,
+  compareEnvironmentWorkClaimOrder,
+  computeEnvironmentWorkQueueStats,
+  DEFAULT_ENVIRONMENT_WORK_HEARTBEAT_TTL_SECONDS,
+  environmentWorkKey,
+  environmentWorkWorkerKey,
+  initialEnvironmentWorkPoolState,
+  isConsumableEnvironmentWorkState,
+  isEnvironmentWorkClaimable,
+  isEnvironmentWorkClaimLive,
+  isEnvironmentWorkLeaseExpired,
+  selectClaimableEnvironmentWork,
+  stepEnvironmentWorkPool,
+  transitionEnvironmentWorkAcknowledge,
+  transitionEnvironmentWorkClaim,
+  transitionEnvironmentWorkHeartbeat,
+  transitionEnvironmentWorkStop,
+  type EnvironmentWorkBearerRequestKind,
+  type EnvironmentWorkClaimRecord,
+  type EnvironmentWorkDataRecord,
+  type EnvironmentWorkHostClaimMode,
+  type EnvironmentWorkItemRecord,
+  type EnvironmentWorkPoolEffect,
+  type EnvironmentWorkPoolInput,
+  type EnvironmentWorkPoolState,
+  type EnvironmentWorkQueueStatsRecord,
+  type EnvironmentWorkRejectionReason,
+} from "@open-managed-agents/session-fsm/environment-work";
 
 export type { EnvironmentWorkQueueStats } from "@open-managed-agents/domain/environment-work";
+export {
+  assertEnvironmentWorkPoolInvariants,
+  authorizeEnvironmentWorkBearer,
+  authorizeEnvironmentWorkHostClaim,
+  checkEnvironmentWorkClaimOrderInvariants,
+  checkEnvironmentWorkItemInvariants,
+  checkEnvironmentWorkPoolInvariants,
+  compareEnvironmentWorkClaimOrder,
+  computeEnvironmentWorkQueueStats,
+  DEFAULT_ENVIRONMENT_WORK_HEARTBEAT_TTL_SECONDS,
+  environmentWorkKey,
+  environmentWorkWorkerKey,
+  initialEnvironmentWorkPoolState,
+  isConsumableEnvironmentWorkState,
+  isEnvironmentWorkClaimable,
+  isEnvironmentWorkClaimLive,
+  isEnvironmentWorkLeaseExpired,
+  selectClaimableEnvironmentWork,
+  stepEnvironmentWorkPool,
+  transitionEnvironmentWorkAcknowledge,
+  transitionEnvironmentWorkClaim,
+  transitionEnvironmentWorkHeartbeat,
+  transitionEnvironmentWorkStop,
+};
+export type {
+  EnvironmentWorkBearerRequestKind,
+  EnvironmentWorkClaimRecord,
+  EnvironmentWorkDataRecord,
+  EnvironmentWorkHostClaimMode,
+  EnvironmentWorkItemRecord,
+  EnvironmentWorkPoolEffect,
+  EnvironmentWorkPoolInput,
+  EnvironmentWorkPoolState,
+  EnvironmentWorkQueueStatsRecord,
+  EnvironmentWorkRejectionReason,
+};
 
 export interface EnvironmentWorkClaim {
   claimedAt: string;
@@ -136,6 +206,79 @@ export interface CurrentEnvironmentWorkClaim {
   path: string;
 }
 
+function epochMs(value: string): number {
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`Invalid Environment Work timestamp: ${value}`);
+  }
+  return parsed;
+}
+
+export function toEnvironmentWorkItemRecord(
+  workspaceId: string,
+  stored: EnvironmentWorkRecord & { revision?: number },
+  internal?: {
+    readonly claimGeneration?: number;
+    readonly lastClaimAtMs?: number | null;
+  },
+): EnvironmentWorkItemRecord {
+  const claim = stored.claim === null
+    ? null
+    : {
+        claimedAtMs: epochMs(stored.claim.claimedAt),
+        workerId: stored.claim.workerId,
+        generation: stored.claim.generation,
+      };
+  return {
+    id: stored.work.id,
+    workspaceId,
+    environmentId: stored.work.environmentId,
+    data: { ...stored.work.data },
+    state: stored.work.state,
+    createdAtMs: epochMs(stored.work.createdAt),
+    acknowledgedAtMs: stored.work.acknowledgedAt == null ? null : epochMs(stored.work.acknowledgedAt),
+    startedAtMs: stored.work.startedAt == null ? null : epochMs(stored.work.startedAt),
+    latestHeartbeatAtMs: stored.work.latestHeartbeatAt == null ? null : epochMs(stored.work.latestHeartbeatAt),
+    stopRequestedAtMs: stored.work.stopRequestedAt == null ? null : epochMs(stored.work.stopRequestedAt),
+    stoppedAtMs: stored.work.stoppedAt == null ? null : epochMs(stored.work.stoppedAt),
+    claim,
+    lastClaimAtMs: internal?.lastClaimAtMs ?? claim?.claimedAtMs ?? null,
+    claimGeneration: internal?.claimGeneration ?? stored.claim?.generation ?? 0,
+    heartbeatTtlSeconds: stored.heartbeatTtlSeconds,
+    revision: stored.revision ?? 1,
+  };
+}
+
+export function applyEnvironmentWorkItemRecord(
+  item: EnvironmentWorkItemRecord,
+  base: EnvironmentWorkRecord,
+): EnvironmentWorkRecord {
+  return {
+    work: {
+      ...base.work,
+      id: item.id,
+      environmentId: item.environmentId,
+      data: { ...item.data },
+      state: item.state,
+      createdAt: new Date(item.createdAtMs).toISOString(),
+      acknowledgedAt: item.acknowledgedAtMs === null ? null : new Date(item.acknowledgedAtMs).toISOString(),
+      startedAt: item.startedAtMs === null ? null : new Date(item.startedAtMs).toISOString(),
+      latestHeartbeatAt: item.latestHeartbeatAtMs === null ? null : new Date(item.latestHeartbeatAtMs).toISOString(),
+      stopRequestedAt: item.stopRequestedAtMs === null ? null : new Date(item.stopRequestedAtMs).toISOString(),
+      stoppedAt: item.stoppedAtMs === null ? null : new Date(item.stoppedAtMs).toISOString(),
+    },
+    secret: { ...base.secret },
+    claim: item.claim === null
+      ? null
+      : {
+          claimedAt: new Date(item.claim.claimedAtMs).toISOString(),
+          workerId: item.claim.workerId,
+          generation: item.claim.generation,
+        },
+    heartbeatTtlSeconds: item.heartbeatTtlSeconds,
+  };
+}
+
 /**
  * Resolve a bearer against the current claimed Work, not merely its
  * cryptographic expiry. A replacement claim rotates the stored token and
@@ -150,37 +293,35 @@ export async function isCurrentEnvironmentWorkClaim(
     environmentId: claim.environmentId,
     workId: claim.workId,
   });
-  if (
-    current === null
-    || current.work.data.type !== "session"
-    || current.work.data.id !== claim.sessionId
-    || current.claim === null
-    || current.claim.generation !== claim.generation
-    || current.secret.sessionsToken !== claim.token
-  ) return false;
+  if (current === null) return false;
 
-  // Poll reserves a queued item. Its scoped bearer must be able to ACK
-  // before the item becomes starting, without granting Session access yet.
-  if (current.work.state === "queued") {
-    return claim.method === "POST"
-      && claim.path === `/v1/environments/${encodeURIComponent(claim.environmentId)}/work/${encodeURIComponent(claim.workId)}/ack`
-      && Date.parse(current.claim.claimedAt) + current.heartbeatTtlSeconds * 1_000 > dependencies.now().getTime();
-  }
+  const encodedEnvironment = encodeURIComponent(claim.environmentId);
+  const encodedWork = encodeURIComponent(claim.workId);
+  const ackPath = `/v1/environments/${encodedEnvironment}/work/${encodedWork}/ack`;
   const workControlRequest = claim.path.startsWith(
-    `/v1/environments/${encodeURIComponent(claim.environmentId)}/work/${encodeURIComponent(claim.workId)}/`,
+    `/v1/environments/${encodedEnvironment}/work/${encodedWork}/`,
   );
-  if (
-    current.work.state !== "starting"
-    && current.work.state !== "active"
-    && !(current.work.state === "stopping" && workControlRequest)
-  ) return false;
 
-  // Heartbeat and stop are the Work protocol's authority checks. Let the
-  // current claim reach them even after its TTL so the application can return
-  // the canonical 412 (or complete cleanup). An expired executor must never
-  // use the same grace path to append Session state.
-  if (workControlRequest) return true;
-  return Date.parse(current.claim.claimedAt)
-    + current.heartbeatTtlSeconds * 1_000
-    > dependencies.now().getTime();
+  // Poll reserves a queued item. Its scoped bearer must only be able to POST /ack
+  // before the item becomes starting, without granting Session access yet.
+  if (current.work.state === "queued" && (claim.method !== "POST" || claim.path !== ackPath)) {
+    return false;
+  }
+
+  const requestKind: EnvironmentWorkBearerRequestKind = current.work.state === "queued"
+    ? "ack"
+    : workControlRequest
+      ? "work_control"
+      : "session_access";
+
+  return authorizeEnvironmentWorkBearer(
+    toEnvironmentWorkItemRecord(claim.workspaceId, current),
+    {
+      sessionId: claim.sessionId,
+      generation: claim.generation,
+      tokenMatches: current.secret.sessionsToken === claim.token,
+      requestKind,
+      nowMs: dependencies.now().getTime(),
+    },
+  );
 }

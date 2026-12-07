@@ -20,7 +20,7 @@ const post = (path: string, body: any) =>
 const stubOf = (id: string) => env.SESSION_DO.get(env.SESSION_DO.idFromName(id));
 
 async function createSession(harness: string) {
-  const a = await post("/v1/oma/agents", { name: `cma-${Date.now()}`, model: "claude-sonnet-4-6", _oma: { harness } });
+  const a = await post("/v1/agents", { name: `cma-${Date.now()}`, model: "claude-sonnet-4-6", _oma: { harness } });
   const e = await post("/v1/oma/environments", { name: `env-${Date.now()}`, config: { type: "cloud" } });
   const s = await post("/v1/oma/sessions", {
     agent: ((await a.json()) as any).id,
@@ -93,8 +93,7 @@ describe("CF SessionDO CMA retry / exhausted wire", () => {
     await runInDurableObject(stubOf(sessionId), async (instance, state) => {
       const room = instance as any;
       room._ensureCfAgentsSchema(); room.ensureSchema(); room._coldStartFlushDone = true;
-      room.setState({ ...room.state, session_id: sessionId, tenant_id: "workspace", agent_id: "a",
-        pending_tool_calls: [{ toolCallId: "ctu_ra", toolName: "run_tests", args: {} }] });
+      room.setState({ ...room.state, session_id: sessionId, tenant_id: "workspace", agent_id: "a" });
       room._ensurePrimaryThread();
       const history = new SqliteHistory(state.storage.sql, null);
       history.append({ type: "user.message", content: [{ type: "text", text: "go" }], processed_at: new Date().toISOString() } as never);
@@ -109,7 +108,7 @@ describe("CF SessionDO CMA retry / exhausted wire", () => {
       const statuses = after.filter((e) => e.type.startsWith("session.status_"));
       expect(statuses.at(-1)).toMatchObject({ type: "session.status_idle", stop_reason: { type: "requires_action", event_ids: ["ctu_ra"] } });
       expect(after.filter((e) => e.type === "session.status_idle")).toHaveLength(1);
-      expect(room.state.pending_tool_calls).toEqual([{ toolCallId: "ctu_ra", toolName: "run_tests", args: {} }]);
+      expect(room.getPendingToolCalls("sthr_primary")).toEqual([{ toolCallId: "ctu_ra", toolName: "run_tests", args: {}, execution: "client" }]);
       expect(after.length).toBe(beforeLen + 1);
     });
   });
@@ -140,8 +139,7 @@ describe("CF SessionDO CMA retry / exhausted wire", () => {
     await runInDurableObject(stubOf(sessionId), async (instance, state) => {
       const room = instance as any;
       room._ensureCfAgentsSchema(); room.ensureSchema(); room._coldStartFlushDone = true;
-      room.setState({ ...room.state, session_id: sessionId, tenant_id: "workspace", agent_id: "a",
-        pending_tool_calls: [{ toolCallId: "ctu_1", toolName: "run_tests", args: {} }] });
+      room.setState({ ...room.state, session_id: sessionId, tenant_id: "workspace", agent_id: "a" });
       room._ensurePrimaryThread();
       const history = new SqliteHistory(state.storage.sql, null);
       history.append({ type: "user.message", content: [{ type: "text", text: "go" }], processed_at: new Date().toISOString() } as never);
@@ -164,9 +162,7 @@ describe("CF POST /events: [user.interrupt, user.message] during requires_action
   // a user.message there is a 400". The batch is rejected whole: nothing lands.
   it("rejects the whole batch and appends nothing", async () => {
     const sessionId = await createSession("crash-sh");
-    await runInDurableObject(stubOf(sessionId), async (instance, state) => {
-      const room = instance as any;
-      room.setState({ ...room.state, pending_tool_calls: [{ toolCallId: "ctu_b", toolName: "run_tests", args: {} }] });
+    await runInDurableObject(stubOf(sessionId), async (_instance, state) => {
       const history = new SqliteHistory(state.storage.sql, null);
       history.append({ type: "agent.custom_tool_use", id: "ctu_b", name: "run_tests", input: {} } as never);
       history.append({ type: "session.status_idle", stop_reason: { type: "requires_action", event_ids: ["ctu_b"] } } as never);

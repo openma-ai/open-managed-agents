@@ -139,9 +139,7 @@ export function cfSessionLifecycle(c: Context): SessionLifecycleHooks {
       return (await services.files.get({ tenantId, fileId })) !== null;
     },
     cascadeDeleteFiles: async ({ tenantId, sessionId }) => {
-      // 1. Per-session secret KV cleanup
-      await services.sessionSecrets.deleteAllForSession({ tenantId, sessionId });
-      // 2. file_metadata + R2 blobs (orphan files belonging to session)
+      // file_metadata + R2 blobs (orphan files belonging to session)
       try {
         const orphans = await services.files.deleteBySession({
           tenantId,

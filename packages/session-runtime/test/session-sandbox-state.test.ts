@@ -175,4 +175,29 @@ describe("Session sandbox record helpers", () => {
     const paused = inPhase.paused(none);
     expect(droppedSnapshots(paused, transition(paused, actions.release))).toEqual([]);
   });
+
+  it("refuses to resurrect a snapshot already queued in pendingDiscards", () => {
+    const queued: SessionSandboxState = {
+      ...inPhase.running(taken("s2")),
+      pendingDiscards: [snap("s1")],
+    };
+    expect(() => transition(queued, { type: "publishSnapshot", ref: snap("s1") })).toThrow(SessionSandboxTransitionError);
+    expect(() => transition(queued, { type: "restoreFromSnapshot", handle: other, at: 500, ref: snap("s1") })).toThrow(SessionSandboxTransitionError);
+    expect(() => transition(queued, { type: "idlePause", pauseRef: snap("s1") })).toThrow(SessionSandboxTransitionError);
+  });
+
+  it("lost phase holding a snapshot pauseRef queues it into pendingDiscards on release", () => {
+    const lostWithSnapPause: SessionSandboxState = {
+      phase: "lost",
+      pauseRef: snap("s1"),
+      latestSnapshot: none,
+      ...shared,
+    };
+    expect(droppedSnapshots(lostWithSnapPause, transition(lostWithSnapPause, actions.release))).toEqual([snap("s1")]);
+    expect(transition(lostWithSnapPause, actions.release)).toMatchObject({
+      phase: "released",
+      latestSnapshot: none,
+      pendingDiscards: [snap("s1")],
+    });
+  });
 });

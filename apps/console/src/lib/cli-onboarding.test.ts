@@ -14,7 +14,7 @@ describe("cli-onboarding", () => {
     expect(resolveConsoleOrigin("https://oma.example.com///")).toBe("https://oma.example.com");
   });
 
-  it("builds CLI login, env, bridge, and skill commands bound to the console origin", () => {
+  it("builds CLI login, env, and skill commands bound to the console origin", () => {
     const cmds = buildCliCommands("https://oma.example.com/dashboard");
     expect(cmds.origin).toBe("https://oma.example.com");
     expect(cmds.globalQuickstart).toBe(
@@ -25,9 +25,6 @@ describe("cli-onboarding", () => {
     );
     expect(cmds.envOneLiner).toBe(
       "export OMA_BASE_URL=https://oma.example.com OMA_API_KEY=<your-api-key>",
-    );
-    expect(cmds.bridgeSetupCommand).toBe(
-      "npx -y -p @openma/cli oma bridge setup --server-url=https://oma.example.com",
     );
     expect(cmds.skillInstallCommand).toBe(
       "npx skills add openma-ai/open-managed-agents --skill openma",
@@ -45,6 +42,7 @@ describe("cli-onboarding", () => {
     expect(en).toContain("oma whoami");
     expect(en).toContain("--profile <name>");
     expect(en).toContain("npx skills add openma-ai/open-managed-agents --skill openma");
+    expect(en).not.toContain("bridge setup");
 
     const zh = buildAgentSetupPrompt({
       origin: "https://oma.example.com",
@@ -53,6 +51,6 @@ describe("cli-onboarding", () => {
     });
     expect(zh).toContain("请帮我连接并使用 Acme Agents 平台（服务域名：https://oma.example.com）。");
     expect(zh).toContain("export OMA_BASE_URL=https://oma.example.com OMA_API_KEY=<your-api-key>");
-    expect(zh).toContain("oma bridge setup --server-url=https://oma.example.com");
+    expect(zh).not.toContain("bridge setup");
   });
 });

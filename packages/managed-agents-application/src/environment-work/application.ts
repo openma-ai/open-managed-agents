@@ -21,11 +21,17 @@ import type {
 import type { EnvironmentWorkAvailabilityWaiterPort } from "./availability-waiter";
 import type { EnvironmentWorkEnvironmentSourcePort } from "./environment-source";
 import type { EnvironmentWorkSessionCredentialIssuerPort } from "./credential-issuer";
-import type {
-  EnvironmentWorkStore,
-  EnvironmentWorkRecord,
-  ReplaceEnvironmentWorkRecordResult,
-  StoredEnvironmentWork,
+import {
+  applyEnvironmentWorkItemRecord,
+  isEnvironmentWorkLeaseExpired,
+  toEnvironmentWorkItemRecord,
+  transitionEnvironmentWorkAcknowledge,
+  transitionEnvironmentWorkHeartbeat,
+  transitionEnvironmentWorkStop,
+  type EnvironmentWorkStore,
+  type EnvironmentWorkRecord,
+  type ReplaceEnvironmentWorkRecordResult,
+  type StoredEnvironmentWork,
 } from "@open-managed-agents/environment-work-store";
 
 const DEFAULT_PAGE_SIZE = 20;
@@ -232,30 +238,22 @@ export class EnvironmentWorkApplicationService
       workId: command.workId,
     });
     if (current === null) return { type: "not_found" };
-    if (current.work.state !== "queued" || current.claim === null) {
+    const acknowledged = transitionEnvironmentWorkAcknowledge(
+      toEnvironmentWorkItemRecord(this.dependencies.workspaceId, current),
+      this.dependencies.clock.now().getTime(),
+    );
+    if (!acknowledged.ok) {
       return {
         type: "conflict",
         message: `Work ${command.workId} is not a claimed queued item`,
       };
     }
-    const acknowledgedAt = this.dependencies.clock.now().toISOString();
     const replaced = await this.dependencies.store.replace({
       workspaceId: this.dependencies.workspaceId,
       environmentId: command.environmentId,
       workId: command.workId,
       expectedRevision: current.revision,
-      next: {
-        ...recordWithoutRevision(current),
-        claim: {
-          ...current.claim,
-          claimedAt: acknowledgedAt,
-        },
-        work: {
-          ...current.work,
-          acknowledgedAt,
-          state: "starting",
-        },
-      },
+      next: applyEnvironmentWorkItemRecord(acknowledged.item, recordWithoutRevision(current)),
     });
     if (replaced.type === "not_found") return { type: "not_found" };
     if (replaced.type === "revision_conflict") {
@@ -303,76 +301,60 @@ export class EnvironmentWorkApplicationService
     // A different claim since the first read is a real competitor: never extend it.
     if (observedClaim !== undefined && claim !== observedClaim) return { type: "conflict", claim, actualRevision: current.revision };
     const now = this.dependencies.clock.now();
-    const leaseHasExpired =
-      (current.work.state === "starting" || current.work.state === "active") &&
-      current.claim !== null &&
-      Date.parse(current.claim.claimedAt) + current.heartbeatTtlSeconds * 1_000 <=
-        now.getTime();
-    if (leaseHasExpired) {
-      logWarn({ op: "work.lease.lost", tenant_id: this.dependencies.workspaceId, environment_id: command.environmentId, work_id: command.workId, claim_generation: current.claim?.generation, reason: "heartbeat_lease_expired", claimed_at: current.claim?.claimedAt, observed_at: now.toISOString() }, "Expired Work lease rejected");
-      return done({
-        type: "precondition_failed",
-        message: `Work ${command.workId} heartbeat lease has expired`,
-      });
-    }
-    const expected = command.expectedLastHeartbeat;
-    const expectationMatches =
-      expected == null ||
-      (expected === "NO_HEARTBEAT"
-        ? current.work.latestHeartbeatAt === null
-        : current.work.latestHeartbeatAt === expected);
-    if (!expectationMatches) {
+    const currentItem = toEnvironmentWorkItemRecord(this.dependencies.workspaceId, current);
+    const expectedRaw = command.expectedLastHeartbeat;
+    const expectedLastHeartbeat = expectedRaw == null
+      ? undefined
+      : expectedRaw === "NO_HEARTBEAT"
+        ? "NO_HEARTBEAT"
+        : Date.parse(expectedRaw);
+    const hb = transitionEnvironmentWorkHeartbeat(currentItem, {
+      nowMs: now.getTime(),
+      desiredTtlSeconds: command.desiredTtlSeconds ?? undefined,
+      expectedLastHeartbeat,
+    });
+    if (!hb.ok) {
+      if (hb.reason === "lease_expired" || isEnvironmentWorkLeaseExpired(currentItem, now.getTime())) {
+        logWarn({ op: "work.lease.lost", tenant_id: this.dependencies.workspaceId, environment_id: command.environmentId, work_id: command.workId, claim_generation: current.claim?.generation, reason: "heartbeat_lease_expired", claimed_at: current.claim?.claimedAt, observed_at: now.toISOString() }, "Expired Work lease rejected");
+        return done({
+          type: "precondition_failed",
+          message: `Work ${command.workId} heartbeat lease has expired`,
+        });
+      }
+      if (hb.reason === "precondition_mismatch") {
+        return done({
+          type: "precondition_failed",
+          message: `Work ${command.workId} heartbeat precondition did not match`,
+        });
+      }
+      if (hb.reason === "not_acknowledged") {
+        return done({
+          type: "precondition_failed",
+          message: `Work ${command.workId} must be acknowledged before heartbeating`,
+        });
+      }
       return done({
         type: "precondition_failed",
         message: `Work ${command.workId} heartbeat precondition did not match`,
       });
     }
-    if (current.work.state === "queued") {
-      return done({
-        type: "precondition_failed",
-        message: `Work ${command.workId} must be acknowledged before heartbeating`,
-      });
-    }
-    const timestamp = now.toISOString();
-    const ttlSeconds = command.desiredTtlSeconds ?? current.heartbeatTtlSeconds;
-    const leaseExtended =
-      current.work.state === "starting" || current.work.state === "active";
-    const nextState =
-      current.work.state === "starting" ? "active" : current.work.state;
     const replaced = await this.dependencies.store.replace({
       workspaceId: this.dependencies.workspaceId,
       environmentId: command.environmentId,
       workId: command.workId,
       expectedRevision: current.revision,
-      next: {
-        ...recordWithoutRevision(current),
-        ...(leaseExtended && {
-          claim: {
-            claimedAt: timestamp,
-            workerId: current.claim?.workerId ?? null,
-            generation: current.claim?.generation ?? 0,
-          },
-        }),
-        heartbeatTtlSeconds: ttlSeconds,
-        work: {
-          ...current.work,
-          latestHeartbeatAt: timestamp,
-          ...(current.work.state === "starting" &&
-            current.work.startedAt === null && { startedAt: timestamp }),
-          state: nextState,
-        },
-      },
+      next: applyEnvironmentWorkItemRecord(hb.item, recordWithoutRevision(current)),
     });
     if (replaced.type === "not_found") return done({ type: "not_found" });
     if (replaced.type === "revision_conflict") {
       return { type: "conflict", claim, actualRevision: replaced.actualRevision };
     }
-    log({ op: "work.lease.renew", tenant_id: this.dependencies.workspaceId, work_id: command.workId, claim_generation: replaced.record.claim?.generation, lease_extended: leaseExtended, state: replaced.record.work.state }, "Work heartbeat recorded");
+    log({ op: "work.lease.renew", tenant_id: this.dependencies.workspaceId, work_id: command.workId, claim_generation: replaced.record.claim?.generation, lease_extended: hb.leaseExtended, state: replaced.record.work.state }, "Work heartbeat recorded");
     return done({
       type: "recorded",
       heartbeat: {
         lastHeartbeat: replaced.record.work.latestHeartbeatAt!,
-        leaseExtended,
+        leaseExtended: hb.leaseExtended,
         state: replaced.record.work.state,
         ttlSeconds: replaced.record.heartbeatTtlSeconds,
       },
@@ -471,29 +453,25 @@ export class EnvironmentWorkApplicationService
       workId: command.workId,
     });
     if (current === null) return { type: "not_found" };
-    if (current.work.state === "stopped") {
+    const stopped = transitionEnvironmentWorkStop(
+      toEnvironmentWorkItemRecord(this.dependencies.workspaceId, current),
+      {
+        nowMs: this.dependencies.clock.now().getTime(),
+        force: command.force,
+      },
+    );
+    if (!stopped.ok) {
       return {
         type: "conflict",
         message: `Work ${command.workId} is already stopped`,
       };
     }
-    const timestamp = this.dependencies.clock.now().toISOString();
-    const stopped = command.force === true || current.work.state === "queued";
     const replaced = await this.dependencies.store.replace({
       workspaceId: this.dependencies.workspaceId,
       environmentId: command.environmentId,
       workId: command.workId,
       expectedRevision: current.revision,
-      next: {
-        ...recordWithoutRevision(current),
-        ...(stopped && { claim: null }),
-        work: {
-          ...current.work,
-          state: stopped ? "stopped" : "stopping",
-          stopRequestedAt: current.work.stopRequestedAt ?? timestamp,
-          ...(stopped && { stoppedAt: timestamp }),
-        },
-      },
+      next: applyEnvironmentWorkItemRecord(stopped.item, recordWithoutRevision(current)),
     });
     if (replaced.type === "not_found") return { type: "not_found" };
     if (replaced.type === "revision_conflict") {

@@ -15,6 +15,7 @@
 import type { SqlClient, SqlStatement, SqlTransaction } from "@open-managed-agents/sql-client";
 import {
   PRIMARY_SESSION_THREAD_ID,
+  assertSessionProjectionInvariants,
   cloneSessionProjectionState,
   emptySessionProjectionState,
   foldSessionEvents,
@@ -502,16 +503,78 @@ export class SqlSessionProjectionStore implements EventProjectionStorePort {
       .bind(...values);
   }
 
-  private async persistState(
+  private buildGuardedUpdateThreadStatement(
+    exec: SqlExecutor,
+    thread: SessionThreadProjection,
+    expectedAppliedSeq: number,
+    updatedAtMs: number,
+  ): SqlStatement {
+    return exec
+      .prepare(
+        `UPDATE session_thread_projection
+         SET applied_seq = ?,
+             phase = ?,
+             last_compacted_seq = ?,
+             active_outcome_id = ?,
+             active_outcome_event_id = ?,
+             active_outcome_seq = ?,
+             active_outcome_iteration = ?,
+             open_worker_count = ?,
+             open_client_count = ?,
+             open_unknown_count = ?,
+             last_status_type = ?,
+             last_status_seq = ?,
+             last_idle_stop_reason_type = ?,
+             turn_custom_ids_json = ?,
+             unknown_warning_tool_ids_json = ?,
+             ready_kind = ?,
+             ready_at_ms = ?,
+             interrupt_requested_seq = ?,
+             usage_input_tokens = ?,
+             usage_output_tokens = ?,
+             usage_cache_read_tokens = ?,
+             usage_cache_creation_tokens = ?,
+             updated_at_ms = ?
+         WHERE workspace_id = ? AND session_id = ? AND thread_id = ?
+           AND applied_seq = ?`,
+      )
+      .bind(
+        thread.appliedSeq,
+        thread.phase,
+        thread.lastCompactedSeq,
+        thread.activeOutcomeId,
+        thread.activeOutcomeEventId,
+        thread.activeOutcomeSeq,
+        thread.activeOutcomeIteration,
+        thread.openWorkerCount,
+        thread.openClientCount,
+        thread.openUnknownCount,
+        thread.lastStatusType,
+        thread.lastStatusSeq,
+        thread.lastIdleStopReasonType,
+        JSON.stringify(thread.turnCustomIds),
+        JSON.stringify(thread.unknownWarningToolIds),
+        thread.readyKind,
+        thread.readyAtMs,
+        thread.interruptRequestedSeq,
+        thread.usage.inputTokens,
+        thread.usage.outputTokens,
+        thread.usage.cacheReadInputTokens,
+        thread.usage.cacheCreationInputTokens,
+        updatedAtMs,
+        thread.workspaceId,
+        thread.sessionId,
+        thread.threadId,
+        expectedAppliedSeq,
+      );
+  }
+
+  private buildOpenCallMutations(
     exec: SqlExecutor,
     prev: SessionProjectionState | null,
     next: SessionProjectionState,
-    useBatchOnClient: boolean,
-  ): Promise<void> {
-    const updatedAtMs = this.nowMs();
+  ): SqlStatement[] {
     const statements: SqlStatement[] = [];
-    statements.push(this.buildUpsertThreadStatement(exec, next.thread, updatedAtMs));
-
     const prevKeys = new Set<string>(prev ? prev.openCalls.keys() : []);
     for (const call of next.openCalls.values()) {
       prevKeys.delete(call.callId);
@@ -527,6 +590,20 @@ export class SqlSessionProjectionStore implements EventProjectionStorePort {
           .bind(next.thread.workspaceId, next.thread.sessionId, next.thread.threadId, deletedId),
       );
     }
+    return statements;
+  }
+
+  private async persistState(
+    exec: SqlExecutor,
+    prev: SessionProjectionState | null,
+    next: SessionProjectionState,
+    useBatchOnClient: boolean,
+  ): Promise<void> {
+    const updatedAtMs = this.nowMs();
+    const statements: SqlStatement[] = [
+      this.buildUpsertThreadStatement(exec, next.thread, updatedAtMs),
+      ...this.buildOpenCallMutations(exec, prev, next),
+    ];
 
     if (useBatchOnClient) {
       await this.sql.batch(statements);
@@ -579,19 +656,47 @@ export class SqlSessionProjectionStore implements EventProjectionStorePort {
         if (existing && folded.state.thread.appliedSeq === existing.state.thread.appliedSeq) {
           return cloneSessionProjectionState(existing.state);
         }
+        assertSessionProjectionInvariants(folded.state);
         await this.persistState(tx, existing?.state ?? null, folded.state, false);
         return cloneSessionProjectionState(folded.state);
       });
     }
 
-    const existing = await this.loadWith(this.sql, fullScope);
-    const base = existing ? existing.state : emptySessionProjectionState(fullScope);
-    const folded = foldSessionEvents(base, events);
-    if (existing && folded.state.thread.appliedSeq === existing.state.thread.appliedSeq) {
-      return cloneSessionProjectionState(existing.state);
+    // SQLite / Cloudflare D1: ensure anchor row, then CAS loop guarded on `applied_seq`
+    // inside `sql.batch` so concurrent stale writers abort and roll back partial call writes.
+    await this.sql
+      .prepare(
+        `INSERT OR IGNORE INTO session_thread_projection (workspace_id, session_id, thread_id, applied_seq)
+         VALUES (?, ?, ?, 0)`,
+      )
+      .bind(fullScope.workspaceId, fullScope.sessionId, fullScope.threadId)
+      .run();
+
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const existing = await this.loadWith(this.sql, fullScope);
+      const base = existing ? existing.state : emptySessionProjectionState(fullScope);
+      const expectedSeq = base.thread.appliedSeq;
+      const folded = foldSessionEvents(base, events);
+      if (folded.state.thread.appliedSeq <= expectedSeq) {
+        return cloneSessionProjectionState(base);
+      }
+      assertSessionProjectionInvariants(folded.state);
+      const statements: SqlStatement[] = [
+        this.buildGuardedUpdateThreadStatement(this.sql, folded.state.thread, expectedSeq, this.nowMs()),
+        this.sql.prepare("SELECT CASE WHEN changes() = 1 THEN 1 ELSE abs(-9223372036854775808) END"),
+        ...this.buildOpenCallMutations(this.sql, existing?.state ?? null, folded.state),
+      ];
+      try {
+        await this.sql.batch(statements);
+        return cloneSessionProjectionState(folded.state);
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("integer overflow")) {
+          continue;
+        }
+        throw error;
+      }
     }
-    await this.persistState(this.sql, existing?.state ?? null, folded.state, true);
-    return cloneSessionProjectionState(folded.state);
+    throw new Error("session_thread_projection SQLite/D1 CAS conflict retries exhausted");
   }
 
   async claimReadyThreads(input: {
@@ -608,6 +713,7 @@ export class SqlSessionProjectionStore implements EventProjectionStorePort {
     const expiresAtMs = input.nowMs + leaseTtlMs;
 
     const whereClauses: string[] = [
+      "phase != 'terminated'",
       "ready_kind != 'none'",
       "(ready_at_ms IS NULL OR ready_at_ms <= ?)",
       "(claim_owner_id IS NULL OR claim_expires_at_ms IS NULL OR claim_expires_at_ms <= ?)",
@@ -759,6 +865,7 @@ export class SqlSessionProjectionStore implements EventProjectionStorePort {
            SET claim_owner_id = ?, claim_attempt_id = ?, claim_generation = ?, claim_expires_at_ms = ?, updated_at_ms = ?
            WHERE workspace_id = ? AND session_id = ? AND thread_id = ?
              AND claim_generation = ?
+             AND phase != 'terminated'
              AND ready_kind != 'none'
              AND (claim_owner_id IS NULL OR claim_expires_at_ms IS NULL OR claim_expires_at_ms <= ?)`,
         )
@@ -851,12 +958,32 @@ export class SqlSessionProjectionStore implements EventProjectionStorePort {
     ];
     const params: unknown[] = [this.nowMs()];
     if (input.nextReadyKind !== undefined) {
-      setClauses.push("ready_kind = ?");
-      params.push(input.nextReadyKind);
-    }
-    if (input.nextReadyAtMs !== undefined) {
-      setClauses.push("ready_at_ms = ?");
-      params.push(input.nextReadyAtMs);
+      if (input.nextReadyKind === "none") {
+        setClauses.push("ready_kind = 'none'");
+        setClauses.push("ready_at_ms = NULL");
+      } else {
+        const extraGuard = input.nextReadyKind === "outcome" ? " OR active_outcome_id IS NULL" : "";
+        const blockedExpr = `phase = 'terminated' OR phase = 'requires_action' OR open_worker_count > 0 OR open_client_count > 0${extraGuard}`;
+        setClauses.push(`ready_kind = CASE WHEN ${blockedExpr} THEN 'none' ELSE ? END`);
+        params.push(input.nextReadyKind);
+        if (input.nextReadyAtMs !== undefined) {
+          if (input.nextReadyAtMs === null) {
+            setClauses.push("ready_at_ms = NULL");
+          } else {
+            setClauses.push(`ready_at_ms = CASE WHEN ${blockedExpr} THEN ready_at_ms ELSE ? END`);
+            params.push(input.nextReadyAtMs);
+          }
+        }
+      }
+    } else if (input.nextReadyAtMs !== undefined) {
+      if (input.nextReadyAtMs === null) {
+        setClauses.push("ready_at_ms = NULL");
+      } else {
+        setClauses.push(
+          "ready_at_ms = CASE WHEN phase = 'terminated' OR phase = 'requires_action' OR ready_kind = 'none' THEN ready_at_ms ELSE ? END",
+        );
+        params.push(input.nextReadyAtMs);
+      }
     }
     params.push(
       input.fence.workspaceId,

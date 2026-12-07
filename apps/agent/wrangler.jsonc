@@ -250,10 +250,12 @@
       ]
     }
   }
-  // Optional Cloudflare Queues offload:
-  // 1) `HOST_BRAIN_QUEUE`: stateless LLM Brain steps outside `SessionDO` (0 DO Duration during
-  //    TTFT/reasoning + adaptive coalesced deltas). Use `max_batch_size: 1` so long reasoning turns
-  //    never block other sessions. Provision: `wrangler queues create managed-agents-host-brain`
+  // Optional Cloudflare Queues & Stateless CF Worker backend:
+  // To switch from SessionDO (`"do"`, default) to stateless Workers + Postgres (`"stateless"`):
+  //   1. Set `"vars": { "OMA_CF_SESSION_BACKEND": "stateless" }` and `"hyperdrive": [{ "binding": "HYPERDRIVE", "id": "<hyperdrive-id>" }]`
+  //   2. Set the same `"OMA_CF_SESSION_BACKEND": "stateless"` + `"HYPERDRIVE"` + `"HOST_BRAIN_QUEUE"` producer on `apps/main/wrangler.jsonc`
+  // 1) `HOST_BRAIN_QUEUE`: stateless LLM Brain steps (`max_batch_size: 1` so long reasoning turns never block other sessions).
+  //    Provision: `wrangler queues create managed-agents-host-brain`
   // 2) `HOST_TOOL_QUEUE`: stateless `host_io` tools (`web_search`, `web_fetch`, `codemode`, `mcp_*`).
   //    Provision: `wrangler queues create managed-agents-host-tools`
   // Then uncomment the queues block inside the target env block:

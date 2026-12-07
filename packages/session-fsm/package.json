@@ -1,0 +1,25 @@
+{
+  "name": "@open-managed-agents/session-fsm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./types": "./src/types.ts",
+    "./session-projection": "./src/session-projection/index.ts",
+    "./session-turn": "./src/session-turn/index.ts",
+    "./tool-request": "./src/tool-request/index.ts",
+    "./environment-work": "./src/environment-work/index.ts",
+    "./session-sandbox": "./src/session-sandbox/index.ts",
+    "./subagent": "./src/subagent/index.ts",
+    "./eval-trial": "./src/eval-trial/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --config vitest.config.ts"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "vitest": "^5.0.5"
+  }
+}

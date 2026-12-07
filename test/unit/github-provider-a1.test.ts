@@ -4,6 +4,7 @@ import {
   buildFakeGitHubContainer,
   type FakeGitHubContainer,
 } from "../../packages/github/src/test-fakes";
+import { InMemoryGitHubAppRepo } from "../../packages/integrations-core/src/test-fakes";
 import {
   DEFAULT_GITHUB_CAPABILITIES,
   DEFAULT_GITHUB_MCP_URL,
@@ -504,5 +505,59 @@ describe("GitHubProvider — publication-first install flow", () => {
       "https://github.com/apps/coder-bot/installations/new",
     );
     expect(installUrl.searchParams.get("state")).toBeTruthy();
+  });
+
+  it("InMemoryGitHubAppRepo upsert with clientSecret: null clears prior client secret", async () => {
+    const repo = new InMemoryGitHubAppRepo();
+    await repo.insert({
+      id: "ghapp_1",
+      tenantId: "t_1",
+      publicationId: "pub_1",
+      appId: "12345",
+      appSlug: "slug-1",
+      botLogin: "slug-1[bot]",
+      clientId: "cid_1",
+      clientSecret: "old_secret",
+      webhookSecret: "whsec_1",
+      privateKey: FAKE_PEM,
+    });
+    expect(await repo.getClientSecret("ghapp_1")).toBe("old_secret");
+
+    await repo.insert({
+      id: "ghapp_1",
+      tenantId: "t_1",
+      publicationId: "pub_1",
+      appId: "12345",
+      appSlug: "slug-1",
+      botLogin: "slug-1[bot]",
+      clientId: "cid_1",
+      clientSecret: null,
+      webhookSecret: "whsec_1",
+      privateKey: FAKE_PEM,
+    });
+    expect(await repo.getClientSecret("ghapp_1")).toBeNull();
+  });
+
+  it("InMemoryGitHubPublicationRepo bindInstallation makes listByInstallation return the bound publication", async () => {
+    const { publication } = await c.publications.insertShell({
+      tenantId: "t_1",
+      userId: "usr_a",
+      agentId: "agt_coder",
+      environmentId: "env_dev",
+      persona: { name: "Coder", avatarUrl: null },
+      capabilities: DEFAULT_GITHUB_CAPABILITIES,
+      sessionGranularity: "per_channel",
+    });
+    await c.publications.bindInstallation({
+      publicationId: publication.id,
+      installationId: "inst_gh_1",
+      vaultId: "vault_1",
+    });
+
+    const list = await c.publications.listByInstallation("inst_gh_1");
+    expect(list).toHaveLength(1);
+    expect(list[0]?.id).toBe(publication.id);
+    expect(list[0]?.installationId).toBe("inst_gh_1");
+    expect(list[0]?.status).toBe("live");
   });
 });

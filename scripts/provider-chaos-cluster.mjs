@@ -561,13 +561,13 @@ export async function runProviderChaos(options = {}) {
     await waitForHealth(baseUrl, healthTimeoutMs);
     await bootstrapModelCards(chaosModelCardConfig(baseUrl, llm.baseUrl));
 
-    const agent = await requestJson(baseUrl, "/v1/oma/agents", {
+    const agent = await requestJson(baseUrl, "/v1/agents", {
       method: "POST",
       body: JSON.stringify({
         name: `provider-chaos-${config.provider}`,
         model: CHAOS_MODEL_ID,
         system: "Reply with the exact marker returned by the local fixture.",
-        harness: "default",
+        _oma: { harness: "default" },
         tools: [],
       }),
     });

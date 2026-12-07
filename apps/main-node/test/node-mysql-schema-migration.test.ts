@@ -18,7 +18,8 @@ const sandboxTokenHashesSnapshot = "b328314c-2463-496b-9428-8396e54e5a8c";
 const previousWorkSnapshot = "6f23cfa4-a1c3-4c7a-8efa-040a495a1191";
 const toolRequestsSnapshot = "ea72d2bf-9ff1-4794-a1b2-b9d90ea80927";
 const toolRequestMetadataSnapshot = "e60ec3de-eccb-4c9f-8347-e3e4a2788de8";
-const currentSnapshot = "b527eb1c-e87e-4392-9fa2-8b2843424ec3";
+const projectionSnapshot = "b527eb1c-e87e-4392-9fa2-8b2843424ec3";
+const currentSnapshot = "f43950cb-e8af-4a06-ba08-b9cf30bad0d9";
 const migrations = resolve(import.meta.dirname, "../migrations-sqlite");
 
 describe("main-node MySQL snapshot migrations", () => {
@@ -100,6 +101,14 @@ describe("main-node MySQL snapshot migrations", () => {
       /CREATE INDEX `idx_managed_session_events_workspace_session_seq` ON `managed_session_events`/u.test(statement))).toBe(true);
     expect(sql.createdTables).toContain("session_thread_projection");
     expect(sql.createdTables).toContain("session_open_calls");
+  });
+
+  it("adds session_ephemeral_deltas and session_scheduled_wakeups when upgrading from 0038", async () => {
+    const sql = new MigrationSqlClient(projectionSnapshot, []);
+    await migrateNodeMysqlSchema(sql, migrations);
+    expect(sql.snapshotId).toBe(currentSnapshot);
+    expect(sql.createdTables).toContain("session_ephemeral_deltas");
+    expect(sql.createdTables).toContain("session_scheduled_wakeups");
   });
 
   it.each([invitationsSnapshot, previousWorkSnapshot, currentSnapshot])(

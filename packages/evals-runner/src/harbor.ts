@@ -1,4 +1,5 @@
-// Harbor-format trials on managed Sessions, advanced one step per tick:
+// Harbor-format trials on managed Sessions, advanced one step per tick
+// through `@open-managed-agents/session-fsm/eval-trial` (`INV-S11`, `INV-L8`):
 //
 //   pending ─start─▶ provisioning ─▶ agent ─▶ verifying ─▶ done
 //
@@ -18,6 +19,15 @@
 // which fits the Cloudflare cron budget and Node's scheduler alike.
 
 import {
+  DEFAULT_EVAL_CONCURRENCY,
+  DEFAULT_EVAL_INTERRUPT_GRACE_MS,
+  DEFAULT_EVAL_PROVISION_TIMEOUT_MS,
+  selectNextEvalTrialSlots,
+  summarizeEvalTask,
+  type EvalTrialEffect,
+  type EvalTrialMode,
+} from "@open-managed-agents/session-fsm/eval-trial";
+import {
   fetchImageRuntimeConfig,
   killDetached,
   pollDetached,
@@ -33,7 +43,11 @@ import {
 } from "@open-managed-agents/harbor-tasks";
 import type { EvalBenchmarkStore } from "./benchmarks";
 import { EvalRuntimeError, type EvalSessionRuntime } from "./runtime";
+import { stepTrialRecord } from "./trial-fsm-bridge";
 import type { EvalRunRecord, EvalTaskResult, EvalTrialResult } from "./types";
+
+export { DEFAULT_EVAL_CONCURRENCY };
+export const DEFAULT_HARBOR_CONCURRENCY = DEFAULT_EVAL_CONCURRENCY;
 
 export interface HarborAdvanceDeps {
   runtime: EvalSessionRuntime;
@@ -42,17 +56,7 @@ export interface HarborAdvanceDeps {
   now: () => number;
 }
 
-/** Wait this long for an interrupted agent to stop before failing the trial. */
-const INTERRUPT_GRACE_MS = 180_000;
-/** Oracle sandboxes that never come up fail after this long. */
-const PROVISION_TIMEOUT_MS = 15 * 60_000;
-/** Consecutive transient errors tolerated within one phase. */
-const MAX_ATTEMPTS = 5;
 const IMAGE_CONFIG_ATTEMPTS = 3;
-
-/** Trials of one run active at once when the run does not say (benchmark runs). */
-export const DEFAULT_EVAL_CONCURRENCY = 4;
-export const DEFAULT_HARBOR_CONCURRENCY = DEFAULT_EVAL_CONCURRENCY;
 
 /** HarborTrialSandbox over the Session sandbox (exec only; uploads use base64 chunks). */
 export function sessionSandbox(runtime: EvalSessionRuntime, sessionId: string): HarborTrialSandbox {
@@ -62,16 +66,30 @@ export function sessionSandbox(runtime: EvalSessionRuntime, sessionId: string): 
   };
 }
 
-function iso(ms: number): string { return new Date(ms).toISOString(); }
-
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
-function failTrial(trial: EvalTrialResult, error: string, now: number, tail?: string) {
-  trial.status = "failed";
-  trial.phase = "done";
-  trial.error = error;
-  trial.ended_at = iso(now);
+function harborMode(run: EvalRunRecord): EvalTrialMode {
+  return run.mode === "oracle" ? "oracle" : "agent";
+}
+
+async function runEffects(runtime: EvalSessionRuntime, effects: readonly EvalTrialEffect[]): Promise<void> {
+  for (const effect of effects) {
+    if (effect.type === "interrupt_session") {
+      await runtime.interrupt(effect.sessionId);
+    } else if (effect.type === "release_sandbox") {
+      await runtime.releaseSandbox(effect.sessionId).catch(() => undefined);
+    }
+  }
+}
+
+function failTrial(run: EvalRunRecord, trial: EvalTrialResult, error: string, now: number, tail?: string): readonly EvalTrialEffect[] {
+  const effects = stepTrialRecord("harbor", harborMode(run), 1, trial, {
+    type: "fail",
+    nowMs: now,
+    error,
+  });
   if (tail) trial.verifier_output_tail = tail;
+  return effects;
 }
 
 export async function advanceHarborRun(run: EvalRunRecord, deps: HarborAdvanceDeps): Promise<boolean> {
@@ -92,28 +110,32 @@ export async function advanceHarborRun(run: EvalRunRecord, deps: HarborAdvanceDe
         if (await advanceTrial(run, task, trial, await load(task), deps)) progressed = true;
       } catch (error) {
         progressed = true;
-        noteFailure(trial, error, deps.now());
+        const effects = noteFailure(run, trial, error, deps.now());
+        await runEffects(deps.runtime, effects);
       }
     }
   }
 
   const limit = run.concurrency ?? DEFAULT_HARBOR_CONCURRENCY;
-  let active = run.tasks.reduce((sum, task) => sum + task.trials.filter((trial) => trial.status === "running").length, 0);
-  // Fill free slots trial-index-major: every task's first trial before any second.
-  const maxTrials = Math.max(0, ...run.tasks.map((task) => task.trials.length));
-  for (let index = 0; index < maxTrials && active < limit; index++) {
-    for (const task of run.tasks) {
-      if (active >= limit) break;
-      const trial = task.trials[index];
-      if (trial === undefined || trial.status !== "pending") continue;
-      let harborTask: HarborTask;
-      try { harborTask = await load(task); }
-      catch (error) { failTrial(trial, message(error), deps.now()); progressed = true; continue; }
-      const outcome = await startTrial(run, task, trial, harborTask, deps);
-      if (outcome !== "unchanged") progressed = true;
-      if ((trial.status as EvalTrialResult["status"]) === "running") active++;
-      if (outcome === "deferred") break; // e.g. rate limited: try again next tick
+  const attempted = new Set<string>();
+  while (true) {
+    const slots = selectNextEvalTrialSlots(run.tasks, limit, attempted);
+    if (slots.length === 0) break;
+    const slot = slots[0]!;
+    attempted.add(`${slot.taskIndex}:${slot.trialIndex}`);
+    const task = run.tasks[slot.taskIndex]!;
+    const trial = task.trials[slot.trialIndex]!;
+    let harborTask: HarborTask;
+    try { harborTask = await load(task); }
+    catch (error) {
+      const effects = failTrial(run, trial, message(error), deps.now());
+      await runEffects(deps.runtime, effects);
+      progressed = true;
+      continue;
     }
+    const outcome = await startTrial(run, task, trial, harborTask, deps);
+    if (outcome !== "unchanged") progressed = true;
+    if (outcome === "deferred") break; // e.g. rate limited: try again next tick
   }
 
   for (const task of run.tasks) summariseHarborTask(task);
@@ -121,11 +143,15 @@ export async function advanceHarborRun(run: EvalRunRecord, deps: HarborAdvanceDe
 }
 
 /** Transient errors are retried a few times within a phase before failing. */
-function noteFailure(trial: EvalTrialResult, error: unknown, now: number) {
-  if (error instanceof UnsupportedHarborTaskError) { failTrial(trial, error.message, now); return; }
-  trial.attempts = (trial.attempts ?? 0) + 1;
-  trial.error = message(error);
-  if (trial.attempts >= MAX_ATTEMPTS) failTrial(trial, `${message(error)} (after ${trial.attempts} attempts)`, now);
+function noteFailure(run: EvalRunRecord, trial: EvalTrialResult, error: unknown, now: number): readonly EvalTrialEffect[] {
+  if (error instanceof UnsupportedHarborTaskError) {
+    return failTrial(run, trial, error.message, now);
+  }
+  return stepTrialRecord("harbor", harborMode(run), 1, trial, {
+    type: "transient_phase_error",
+    nowMs: now,
+    error: message(error),
+  });
 }
 
 async function resolveTaskRuntime(task: EvalTaskResult, harborTask: HarborTask, alias: string, deps: HarborAdvanceDeps): Promise<"ready" | "retry" | string> {
@@ -150,22 +176,26 @@ async function startTrial(
   harborTask: HarborTask,
   deps: HarborAdvanceDeps,
 ): Promise<"started" | "failed" | "deferred" | "unchanged"> {
+  const mode = harborMode(run);
   const now = deps.now();
   const alias = deps.runtime.imageAlias(harborTask.image);
   if (alias === null) {
-    failTrial(trial, `Image ${harborTask.image} is not in this deployment's SANDBOX_IMAGES catalog`, now);
+    await runEffects(deps.runtime, failTrial(run, trial, `Image ${harborTask.image} is not in this deployment's SANDBOX_IMAGES catalog`, now));
     return "failed";
   }
   task.image_alias = alias;
   const resolved = await resolveTaskRuntime(task, harborTask, alias, deps);
   if (resolved === "retry") return "deferred";
-  if (resolved !== "ready") { failTrial(trial, resolved, now); return "failed"; }
+  if (resolved !== "ready") {
+    await runEffects(deps.runtime, failTrial(run, trial, resolved, now));
+    return "failed";
+  }
   try {
-    if (run.mode !== "oracle") requireAgentWorkdir(harborTask, task.runtime!.workdir);
+    if (mode !== "oracle") requireAgentWorkdir(harborTask, task.runtime!.workdir);
     run.environments ??= {};
     const environmentId = run.environments[alias] ?? await deps.runtime.environmentForImage(alias);
     run.environments[alias] = environmentId;
-    const agentId = run.mode === "oracle" ? await deps.runtime.oracleAgentId() : run.agent_id;
+    const agentId = mode === "oracle" ? await deps.runtime.oracleAgentId() : run.agent_id;
     if (!agentId) throw new Error("agent_id is required for agent mode");
     const sessionId = await deps.runtime.createSession({
       agentId,
@@ -173,16 +203,18 @@ async function startTrial(
       title: `eval ${run.id} · ${task.id} #${trial.trial_index}`,
       metadata: { oma_eval_run: run.id, oma_eval_task: task.id, oma_eval_trial: String(trial.trial_index) },
     });
-    trial.session_id = sessionId;
-    trial.status = "running";
-    trial.started_at = iso(now);
-    trial.phase = "provisioning";
-    delete trial.error;
-    trial.attempts = 0;
-    if (run.mode !== "oracle") {
-      trial.message_event_id = await deps.runtime.sendUserMessage(sessionId, harborTask.instruction);
-      trial.phase = "agent";
-      trial.agent_started_at = iso(deps.now());
+    stepTrialRecord("harbor", mode, 1, trial, {
+      type: "start_provisioning",
+      sessionId,
+      nowMs: now,
+    });
+    if (mode !== "oracle") {
+      const messageEventId = await deps.runtime.sendUserMessage(sessionId, harborTask.instruction);
+      stepTrialRecord("harbor", mode, 1, trial, {
+        type: "enter_agent",
+        nowMs: deps.now(),
+        messageEventId,
+      });
     }
     return "started";
   } catch (error) {
@@ -190,18 +222,22 @@ async function startTrial(
       trial.error = message(error);
       return "deferred";
     }
-    if (trial.status === "running") { noteFailure(trial, error, deps.now()); return "started"; }
-    failTrial(trial, message(error), deps.now());
+    if (trial.status === "running") {
+      const effects = noteFailure(run, trial, error, deps.now());
+      await runEffects(deps.runtime, effects);
+      return "started";
+    }
+    await runEffects(deps.runtime, failTrial(run, trial, message(error), deps.now()));
     return "failed";
   }
 }
 
-async function startVerifier(trial: EvalTrialResult, harborTask: HarborTask, sandbox: HarborTrialSandbox, runtime: TaskRuntime, now: number) {
+async function startVerifier(run: EvalRunRecord, trial: EvalTrialResult, harborTask: HarborTask, sandbox: HarborTrialSandbox, runtime: TaskRuntime, now: number) {
   await startHarborVerifier(harborTask, sandbox, runtime);
-  trial.phase = "verifying";
-  trial.verify_started_at = iso(now);
-  trial.attempts = 0;
-  delete trial.error;
+  stepTrialRecord("harbor", harborMode(run), 1, trial, {
+    type: "enter_verifying",
+    nowMs: now,
+  });
 }
 
 async function advanceTrial(
@@ -211,8 +247,12 @@ async function advanceTrial(
   harborTask: HarborTask,
   deps: HarborAdvanceDeps,
 ): Promise<boolean> {
+  const mode = harborMode(run);
   const sessionId = trial.session_id;
-  if (!sessionId) { failTrial(trial, "running trial has no session", deps.now()); return true; }
+  if (!sessionId) {
+    await runEffects(deps.runtime, failTrial(run, trial, "running trial has no session", deps.now()));
+    return true;
+  }
   const now = deps.now();
   const sandbox = sessionSandbox(deps.runtime, sessionId);
   const runtime: TaskRuntime = { workdir: task.runtime?.workdir ?? null, env: task.runtime?.env ?? {} };
@@ -220,22 +260,35 @@ async function advanceTrial(
     harborTask.agentTimeoutSec === null || started === undefined ? null : Date.parse(started) + harborTask.agentTimeoutSec * 1000;
 
   if (trial.phase === "provisioning") {
+    if (mode !== "oracle") {
+      const messageEventId = await deps.runtime.sendUserMessage(sessionId, harborTask.instruction);
+      stepTrialRecord("harbor", mode, 1, trial, {
+        type: "enter_agent",
+        nowMs: deps.now(),
+        messageEventId,
+      });
+      return true;
+    }
     // oracle mode only: no turn starts the sandbox, so ask for it.
     if (!(await deps.runtime.ensureSandbox(sessionId))) {
-      if (trial.started_at && now - Date.parse(trial.started_at) > PROVISION_TIMEOUT_MS) {
-        failTrial(trial, `sandbox did not start within ${PROVISION_TIMEOUT_MS / 60_000} minutes`, now);
+      if (trial.started_at && now - Date.parse(trial.started_at) > DEFAULT_EVAL_PROVISION_TIMEOUT_MS) {
+        await runEffects(
+          deps.runtime,
+          failTrial(run, trial, `sandbox did not start within ${DEFAULT_EVAL_PROVISION_TIMEOUT_MS / 60_000} minutes`, now),
+        );
         return true;
       }
       return false;
     }
     await startHarborOracle(harborTask, sandbox, runtime);
-    trial.phase = "agent";
-    trial.agent_started_at = iso(deps.now());
-    trial.attempts = 0;
+    stepTrialRecord("harbor", mode, 1, trial, {
+      type: "enter_agent",
+      nowMs: deps.now(),
+    });
     return true;
   }
 
-  if (trial.phase === "agent" && run.mode === "oracle") {
+  if (trial.phase === "agent" && mode === "oracle") {
     const state = await pollDetached(sandbox, "oracle");
     if (!state.done) {
       const deadline = agentDeadline(trial.agent_started_at);
@@ -243,17 +296,23 @@ async function advanceTrial(
       await killDetached(sandbox, "oracle");
       trial.agent_timed_out = true;
     }
-    await startVerifier(trial, harborTask, sandbox, runtime, deps.now());
+    await startVerifier(run, trial, harborTask, sandbox, runtime, deps.now());
     return true;
   }
 
   if (trial.phase === "agent") {
-    if (!trial.message_event_id) { failTrial(trial, "agent trial has no message id", now); return true; }
+    if (!trial.message_event_id) {
+      await runEffects(deps.runtime, failTrial(run, trial, "agent trial has no message id", now));
+      return true;
+    }
     const settled = await deps.runtime.settledAfter(sessionId, trial.message_event_id);
     if (!settled.settled) {
       if (trial.interrupted_at) {
-        if (now - Date.parse(trial.interrupted_at) > INTERRUPT_GRACE_MS) {
-          failTrial(trial, `agent did not stop within ${INTERRUPT_GRACE_MS / 1000}s after the timeout interrupt`, now);
+        if (now - Date.parse(trial.interrupted_at) > DEFAULT_EVAL_INTERRUPT_GRACE_MS) {
+          await runEffects(
+            deps.runtime,
+            failTrial(run, trial, `agent did not stop within ${DEFAULT_EVAL_INTERRUPT_GRACE_MS / 1000}s after the timeout interrupt`, now),
+          );
           return true;
         }
         return false;
@@ -261,14 +320,19 @@ async function advanceTrial(
       const deadline = agentDeadline(trial.agent_started_at);
       if (deadline === null || now <= deadline) return false;
       // Harbor stops the agent at its timeout and still runs the verifier.
-      await deps.runtime.interrupt(sessionId);
-      trial.agent_timed_out = true;
-      trial.interrupted_at = iso(now);
+      const effects = stepTrialRecord("harbor", mode, 1, trial, {
+        type: "interrupt_agent",
+        nowMs: now,
+      });
+      await runEffects(deps.runtime, effects);
       return true;
     }
     trial.stop_reason = settled.stopReason;
     if (settled.stopReason === "session_not_found" || settled.stopReason === "terminated") {
-      failTrial(trial, `Session ${settled.stopReason === "terminated" ? "terminated" : "disappeared"} before grading`, now);
+      await runEffects(
+        deps.runtime,
+        failTrial(run, trial, `Session ${settled.stopReason === "terminated" ? "terminated" : "disappeared"} before grading`, now),
+      );
       return true;
     }
     // ADR 0016: the agent's commands ran in the workspace root, which must be
@@ -277,10 +341,10 @@ async function advanceTrial(
     const probe = (await runInTask(sandbox, `printf '__OMA_PWD__%s__OMA_PWD__' "$(pwd)"`, { workdir: null })).output;
     const observed = /__OMA_PWD__(.*?)__OMA_PWD__/su.exec(probe)?.[1] ?? probe;
     if (observed !== expected) {
-      failTrial(trial, `agent workspace root is ${observed}, image WORKDIR is ${expected}`, now);
+      await runEffects(deps.runtime, failTrial(run, trial, `agent workspace root is ${observed}, image WORKDIR is ${expected}`, now));
       return true;
     }
-    await startVerifier(trial, harborTask, sandbox, runtime, deps.now());
+    await startVerifier(run, trial, harborTask, sandbox, runtime, deps.now());
     return true;
   }
 
@@ -290,33 +354,35 @@ async function advanceTrial(
       const started = trial.verify_started_at ? Date.parse(trial.verify_started_at) : now;
       if (now - started <= harborTask.verifierTimeoutSec * 1000 + 30_000) return false;
       await killDetached(sandbox, "verifier");
-      failTrial(trial, `verifier timed out after ${harborTask.verifierTimeoutSec}s`, now);
-      await deps.runtime.releaseSandbox(sessionId).catch(() => undefined);
+      const effects = failTrial(run, trial, `verifier timed out after ${harborTask.verifierTimeoutSec}s`, now);
+      await runEffects(deps.runtime, effects);
       return true;
     }
+    let postEffects: readonly EvalTrialEffect[] = [];
     try {
       const verification = await readHarborVerification(sandbox, runtime, state.exitCode);
       trial.rewards = verification.rewards;
-      trial.reward = verification.rewards.reward ?? (Object.keys(verification.rewards).length === 1 ? Object.values(verification.rewards)[0] : undefined);
+      const computedReward = verification.rewards.reward ?? (Object.keys(verification.rewards).length === 1 ? Object.values(verification.rewards)[0] : undefined);
       trial.test_exit_code = verification.testExitCode;
       trial.verifier_output_tail = verification.testOutputTail;
-      if (trial.reward === undefined) {
-        failTrial(trial, `reward.json has no "reward" key (keys: ${Object.keys(verification.rewards).join(", ")})`, deps.now());
+      if (computedReward === undefined) {
+        postEffects = failTrial(run, trial, `reward.json has no "reward" key (keys: ${Object.keys(verification.rewards).join(", ")})`, deps.now());
       } else {
-        trial.status = "completed";
-        trial.phase = "done";
-        trial.ended_at = iso(deps.now());
-        delete trial.error;
+        postEffects = stepTrialRecord("harbor", mode, 1, trial, {
+          type: "complete",
+          nowMs: deps.now(),
+          reward: computedReward,
+        });
       }
     } catch (error) {
       trial.test_exit_code = state.exitCode;
-      failTrial(trial, message(error), deps.now(), (error as { testOutputTail?: string }).testOutputTail);
+      postEffects = failTrial(run, trial, message(error), deps.now(), (error as { testOutputTail?: string }).testOutputTail);
     }
-    await deps.runtime.releaseSandbox(sessionId).catch(() => undefined);
+    await runEffects(deps.runtime, postEffects);
     return true;
   }
 
-  failTrial(trial, `unknown trial phase ${String(trial.phase)}`, now);
+  await runEffects(deps.runtime, failTrial(run, trial, `unknown trial phase ${String(trial.phase)}`, now));
   return true;
 }
 
@@ -326,17 +392,11 @@ async function advanceTrial(
  * graded; failed when none could be graded.
  */
 export function summariseHarborTask(task: EvalTaskResult) {
-  const finished = task.trials.filter((trial) => trial.status === "completed" || trial.status === "failed" || trial.status === "cancelled");
-  const graded = task.trials.filter((trial) => trial.status === "completed");
-  task.trial_total = task.trials.length;
-  task.trial_pass_count = graded.filter((trial) => (trial.reward ?? 0) >= 1).length;
-  if (finished.length > 0) {
-    task.mean_reward = finished.reduce((sum, trial) => sum + (trial.status === "completed" ? trial.reward ?? 0 : 0), 0) / finished.length;
-  }
-  if (finished.length < task.trials.length) {
-    task.status = task.trials.some((trial) => trial.status !== "pending") ? "running" : "pending";
-    return;
-  }
-  if (graded.length > 0) { task.status = "completed"; delete task.error; }
-  else { task.status = "failed"; task.error = task.trials.find((trial) => trial.error)?.error; }
+  const summary = summarizeEvalTask("harbor", task.trials);
+  task.trial_total = summary.trialTotal;
+  task.trial_pass_count = summary.trialPassCount;
+  if (summary.meanReward !== undefined) task.mean_reward = summary.meanReward;
+  task.status = summary.status;
+  if (summary.error !== undefined) task.error = summary.error;
+  else delete task.error;
 }

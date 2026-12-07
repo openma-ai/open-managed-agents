@@ -67,11 +67,13 @@ export async function interruptTurn(port: TurnInterruptPort): Promise<TurnInterr
   }
   port.recordInterrupt();
   const closed = port.closeOpenToolUses();
-  const running = port.lastStatus() === "running";
+  const statusAfter = port.lastStatus();
+  const running = statusAfter === "running";
+  const activeNeedsIdle = active !== null && statusAfter !== "idle";
   // A no-op interrupt right after a natural end must not add a second idle.
-  if (closed > 0 || settled > 0 || active !== null || running) {
+  if (closed > 0 || settled > 0 || activeNeedsIdle || running) {
     // A zombie turn whose finally still runs must not emit its own idle.
-    if (running || active !== null) port.ownInterruptedIdle();
+    if (running || activeNeedsIdle) port.ownInterruptedIdle();
     port.emitIdle();
   }
   return "interrupted";

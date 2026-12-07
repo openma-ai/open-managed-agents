@@ -312,13 +312,19 @@ export class EnvironmentCache<R, Q> {
     this.#pending.clear();
     for (const abort of this.#build.aborts.values()) abort();
     await this.idle();
-    if (this.#build.steps.size === 0) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      Promise.allSettled([...this.#build.steps]),
-      new Promise<void>((resolve) => { timer = setTimeout(resolve, this.#options.disposeTimeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS); }),
-    ]);
-    if (timer !== undefined) clearTimeout(timer);
+    if (this.#build.steps.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled([...this.#build.steps]),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, this.#options.disposeTimeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS); }),
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    this.#inflight.clear();
+    this.#waiters.clear();
+    this.#malformedLogged.clear();
+    this.#cleanupCursor.clear();
+    this.#hitFailures.clear();
   }
 
   /** Resolves when every background build started so far has settled. */

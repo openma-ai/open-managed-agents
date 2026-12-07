@@ -1,4 +1,4 @@
-import { bigint, index, pgTable, primaryKey, text } from "drizzle-orm/pg-core";
+import { bigint, bigserial, index, pgTable, primaryKey, text } from "drizzle-orm/pg-core";
 
 /** Node-only durable execution outbox and lease state. */
 export const managed_session_executions = pgTable(
@@ -197,6 +197,63 @@ export const session_open_calls = pgTable(
       table.lane,
       table.state,
       table.tool_use_seq,
+    ),
+  ],
+);
+
+/**
+ * Ephemeral token-delta Pub/Sub channel (ADR 0019).
+ * Promoted to `UNLOGGED` in PostgreSQL migration 0039 so transient deltas skip WAL.
+ */
+export const session_ephemeral_deltas = pgTable(
+  "session_ephemeral_deltas",
+  {
+    seq: bigserial("seq", { mode: "number" }).primaryKey(),
+    workspace_id: text("workspace_id").notNull(),
+    session_id: text("session_id").notNull(),
+    thread_id: text("thread_id"),
+    frames_json: text("frames_json").notNull(),
+    created_at_ms: bigint("created_at_ms", { mode: "number" }).notNull(),
+  },
+  (table) => [
+    index("idx_session_ephemeral_deltas_scope_seq").on(
+      table.workspace_id,
+      table.session_id,
+      table.seq,
+    ),
+    index("idx_session_ephemeral_deltas_created").on(table.created_at_ms),
+  ],
+);
+
+/**
+ * Durable scheduled wakeups for serverless / stateless hosts (ADR 0019).
+ * Named `session_scheduled_wakeups` to avoid colliding with `session_wakeups`
+ * owned by `@open-managed-agents/mcp-access-loss`.
+ */
+export const session_scheduled_wakeups = pgTable(
+  "session_scheduled_wakeups",
+  {
+    id: text("id").primaryKey(),
+    workspace_id: text("workspace_id").notNull(),
+    session_id: text("session_id").notNull(),
+    kind: text("kind").notNull(),
+    prompt: text("prompt").notNull(),
+    scheduled_at: text("scheduled_at").notNull(),
+    causal_event_id: text("causal_event_id").notNull(),
+    fire_at: text("fire_at"),
+    cron_expr: text("cron_expr"),
+    next_fire_at_ms: bigint("next_fire_at_ms", { mode: "number" }).notNull(),
+    created_at_ms: bigint("created_at_ms", { mode: "number" }).notNull(),
+    claim_expires_at_ms: bigint("claim_expires_at_ms", { mode: "number" }),
+  },
+  (table) => [
+    index("idx_session_scheduled_wakeups_scope").on(
+      table.workspace_id,
+      table.session_id,
+    ),
+    index("idx_session_scheduled_wakeups_due").on(
+      table.next_fire_at_ms,
+      table.claim_expires_at_ms,
     ),
   ],
 );

@@ -22,6 +22,6 @@ afterAll(async () => {
 
 describe("session budget cost across a restart on PostgreSQL", () => {
   it("accumulates list_cost_pico across processes (100 + 100 = 200 cents)", async () => {
-    expect(await runBudgetCostAcrossRestart(database.sql)).toEqual(BUDGET_RESTART_EXPECTED);
+    expect(await runBudgetCostAcrossRestart(database.sql, "postgres")).toEqual(BUDGET_RESTART_EXPECTED);
   });
 });

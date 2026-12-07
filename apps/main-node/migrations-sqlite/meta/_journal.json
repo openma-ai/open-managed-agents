@@ -274,6 +274,13 @@
       "when": 1796307204698,
       "tag": "0038_steep_gamma_corps",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1796570889470,
+      "tag": "0039_curious_vanisher",
+      "breakpoints": true
     }
   ]
 }

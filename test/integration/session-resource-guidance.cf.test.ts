@@ -32,7 +32,7 @@ beforeAll(async () => {
 describe("CF SessionDO resource guidance", () => {
   it("puts the mounted Memory Store facts into the harness system prompt", async () => {
     const store = await api("/v1/memory_stores", { name: "guide-notes", description: "Guidance test notes" });
-    const agent = await api("/v1/oma/agents", { name: "resource-guidance", model: "claude-sonnet-4-6", _oma: { harness: "resource-guidance-capture" } });
+    const agent = await api("/v1/agents", { name: "resource-guidance", model: "claude-sonnet-4-6", _oma: { harness: "resource-guidance-capture" } });
     const environment = await api("/v1/environments", { name: "resource-guidance", config: { type: "cloud" } });
     const session = await api("/v1/sessions", {
       agent: agent.id, environment_id: environment.id,

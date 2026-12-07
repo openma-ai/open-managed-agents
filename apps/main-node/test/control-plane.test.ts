@@ -73,7 +73,7 @@ async function legacySession(cp: NodeControlPlane): Promise<string> {
     name: "cp-env",
     config: { type: "cloud", networking: { type: "unrestricted" } },
   }, beta)))).json() as { id: string };
-  const agent = await (await cp.fetch(new Request("http://cp/v1/oma/agents", json({
+  const agent = await (await cp.fetch(new Request("http://cp/v1/agents", json({
     name: "cp", model: "claude-sonnet-4-6", system: "hi",
   })))).json() as { id: string };
   const session = await (await cp.fetch(new Request("http://cp/v1/oma/sessions", json({
@@ -88,12 +88,12 @@ describe("createNodeControlPlane", () => {
     const [a, b] = await Promise.all([controlPlane(), controlPlane()]);
 
     expect(a.backendDescription).not.toBe(b.backendDescription);
-    const createdOnA = await a.fetch(new Request("http://cp/v1/oma/agents", json({
+    const createdOnA = await a.fetch(new Request("http://cp/v1/agents", json({
       name: "cp-test", model: "claude-sonnet-4-6", system: "hi",
     })));
     expect(createdOnA.status).toBe(201);
 
-    const listOnB = await (await b.fetch(new Request("http://cp/v1/oma/agents"))).json() as { data: unknown[] };
+    const listOnB = await (await b.fetch(new Request("http://cp/v1/agents"))).json() as { data: unknown[] };
     expect(listOnB.data).toHaveLength(0);
   });
 

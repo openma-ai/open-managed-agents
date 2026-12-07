@@ -45,8 +45,6 @@ describe("buildServices — default cf wiring", () => {
     expect(services.evals).toBeDefined();
     expect(services.modelCards).toBeDefined();
     expect(services.environments).toBeDefined();
-    expect(services.outboundSnapshots).toBeDefined();
-    expect(services.sessionSecrets).toBeDefined();
     expect(services.tenantShardDirectory).toBeDefined();
     expect(services.shardPool).toBeDefined();
   });

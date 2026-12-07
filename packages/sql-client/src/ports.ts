@@ -79,11 +79,20 @@ export interface SqlRowLockCapability {
   reason: string;
 }
 
+export interface SqlRowLockRunOptions {
+  /**
+   * Optional advisory scope lock (1..64 chars) held across the transaction
+   * and released strictly after COMMIT/ROLLBACK so READ COMMITTED writers
+   * checking aggregate counts see prior committed inserts.
+   */
+  lockKey?: string;
+}
+
 export interface SqlRowLockTransactions {
   /** Verify server version and transactional storage for all requested tables. */
   capability(tables: readonly string[]): Promise<SqlRowLockCapability>;
   /** READ COMMITTED; await every statement. Validation precedes COMMIT. No replay. */
-  run<T>(body: (transaction: SqlTransaction) => Promise<T>): Promise<T>;
+  run<T>(body: (transaction: SqlTransaction) => Promise<T>, options?: SqlRowLockRunOptions): Promise<T>;
 }
 
 export const SQL_CLIENT_BRAND: unique symbol = Symbol.for("@open-managed-agents/sql-client");

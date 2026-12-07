@@ -6,6 +6,7 @@ import {
 } from "./provider-package-boundaries.mjs";
 
 const CORE_PACKAGES = [
+  "packages/session-fsm",
   "packages/execution-control",
   "packages/managed-agents-domain",
   "packages/managed-agents-application",
@@ -217,6 +218,8 @@ const SESSION_SANDBOX_CORE = /^packages\/session-runtime\/src\/(ports-session-sa
 const SESSION_SANDBOX_CORE_IMPORTS = new Set([
   "@open-managed-agents/sandbox",
   "@open-managed-agents/runtime-resource-contract",
+  // Pure zero-dep Ring-1 FSM core (enforced separately by check-fvdd-boundaries.mjs).
+  "@open-managed-agents/session-fsm/session-sandbox",
 ]);
 for (const sourcePath of await sourceFiles("packages/session-runtime/src")) {
   if (!SESSION_SANDBOX_CORE.test(sourcePath.split("\\").join("/"))) continue;
@@ -242,7 +245,7 @@ if (/\b(prepareSandboxEgress|synchronizeManagedSessionMemoryWorkspaces|synchroni
   violations.push(`${NODE_SESSION_SANDBOX_HOST}: sandbox egress / Memory sync wired in the host (compose the Session sandbox core instead)`);
 }
 const HOST_LINE_CEILINGS = new Map([
-  ["apps/agent/src/runtime/session-do.ts", 7850],
+  ["apps/agent/src/runtime/session-do.ts", 450],
   [NODE_SESSION_SANDBOX_HOST, 1430],
 ]);
 for (const [path, ceiling] of HOST_LINE_CEILINGS) {

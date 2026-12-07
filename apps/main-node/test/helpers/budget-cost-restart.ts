@@ -43,12 +43,12 @@ async function insertSession(sql: SqlClient): Promise<void> {
 
 /** One process: load Session from SQL, charge one 1M-input-token request at
  * $1/Mtok (100 cents), and commit the produced frames to SQL. */
-async function chargeOnce(sql: SqlClient, turn: number): Promise<{ gateStart: string }> {
+async function chargeOnce(sql: SqlClient, turn: number, dialect: "sqlite" | "postgres" | "mysql" = "sqlite"): Promise<{ gateStart: string }> {
   const session = await new SqlSessionSource(sql).find({ workspaceId: WORKSPACE, sessionId: SESSION });
   if (session === null) throw new Error("session not found");
   const projection = new SessionRuntimeProjectionApplicationService({
     workspaceId: WORKSPACE,
-    persistence: new SqlSessionRuntimeProjectionPersistence(sql),
+    persistence: new SqlSessionRuntimeProjectionPersistence(sql, { dialect }),
   });
   let gateStart = "";
   let nextId = 0;
@@ -93,10 +93,13 @@ export interface BudgetRestartResult {
 }
 
 /** Two charges in two processes against the same database. */
-export async function runBudgetCostAcrossRestart(sql: SqlClient): Promise<BudgetRestartResult> {
+export async function runBudgetCostAcrossRestart(
+  sql: SqlClient,
+  dialect: "sqlite" | "postgres" | "mysql" = "sqlite",
+): Promise<BudgetRestartResult> {
   await insertSession(sql);
-  const first = await chargeOnce(sql, 1);
-  const second = await chargeOnce(sql, 2);
+  const first = await chargeOnce(sql, 1, dialect);
+  const second = await chargeOnce(sql, 2, dialect);
   const session = await new SqlSessionSource(sql).find({ workspaceId: WORKSPACE, sessionId: SESSION });
   return { gateStarts: [first.gateStart, second.gateStart], usage: session!.usage };
 }

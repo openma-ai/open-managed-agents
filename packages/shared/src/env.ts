@@ -48,6 +48,14 @@ export interface Env {
   HOST_TOOL_QUEUE?: Queue<HostToolQueueMessage>;
   /** Optional Cloudflare Queue for stateless LLM Brain execution outside `SessionDO`. */
   HOST_BRAIN_QUEUE?: Queue<HostBrainQueueMessage>;
+  /** Optional Cloudflare session backend selector: `"do"` (default) or `"stateless"`. */
+  OMA_CF_SESSION_BACKEND?: string;
+  /** Optional Cloudflare Hyperdrive binding for PostgreSQL stateless runtime state. */
+  HYPERDRIVE?: { readonly connectionString: string };
+  /** Optional direct PostgreSQL URL for Cloudflare stateless Workers outside Hyperdrive. */
+  STATELESS_DATABASE_URL?: string;
+  /** Optional shared Bearer secret guarding `/__internal/stateless/*` endpoints. */
+  STATELESS_INTERNAL_SECRET?: string;
   OPENMA_WORK_RUNNER_COMMAND?: string;
   // Cloudflare Browser Rendering — only bound on agent worker (sandbox-default)
   BROWSER?: Fetcher;

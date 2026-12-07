@@ -40,7 +40,7 @@ describe("Managed Agents CLI transport", () => {
     expect(result.stdout).not.toContain("GET    /v1/oma/oauth/authorize");
   });
 
-  it("surfaces the socket error code when runtime list cannot reach the server", async () => {
+  it("surfaces the socket error code when agents list cannot reach the server", async () => {
     const server = createServer();
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const address = server.address();
@@ -52,7 +52,7 @@ describe("Managed Agents CLI transport", () => {
       server.close((error) => (error ? reject(error) : resolve())),
     );
 
-    await expect(runCli(baseURL, "runtime", "list")).rejects.toMatchObject({
+    await expect(runCli(baseURL, "agents", "list")).rejects.toMatchObject({
       stderr: expect.stringContaining("ECONNREFUSED"),
     });
   });

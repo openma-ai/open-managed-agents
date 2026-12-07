@@ -1,84 +1,127 @@
 import type { EnvironmentWorkQueueStats } from "@open-managed-agents/domain/environment-work";
-import type {
-  ClaimAvailableEnvironmentWork,
-  ClaimAvailableEnvironmentWorkResult,
-  EnvironmentWorkLocation,
-  EnvironmentWorkRecord,
-  EnvironmentWorkStore,
-  FindActiveEnvironmentSessionWork,
-  GetEnvironmentWorkQueueStatsRecord,
-  InsertEnvironmentWorkRecord,
-  ListEnvironmentWorkRecords,
-  ReplaceEnvironmentWorkRecord,
-  ReplaceEnvironmentWorkRecordResult,
-  StoredEnvironmentWork,
+import {
+  applyEnvironmentWorkItemRecord,
+  compareEnvironmentWorkClaimOrder,
+  computeEnvironmentWorkQueueStats,
+  environmentWorkKey,
+  environmentWorkWorkerKey,
+  isConsumableEnvironmentWorkState,
+  selectClaimableEnvironmentWork,
+  toEnvironmentWorkItemRecord,
+  transitionEnvironmentWorkClaim,
+  type ClaimAvailableEnvironmentWork,
+  type ClaimAvailableEnvironmentWorkResult,
+  type ClaimableEnvironmentWorkWakeup,
+  type EnvironmentWorkItemRecord,
+  type EnvironmentWorkLocation,
+  type EnvironmentWorkRecord,
+  type EnvironmentWorkStore,
+  type FindActiveEnvironmentSessionWork,
+  type GetEnvironmentWorkQueueStatsRecord,
+  type InsertEnvironmentWorkRecord,
+  type ListClaimableEnvironmentWorkWakeups,
+  type ListEnvironmentWorkRecords,
+  type ReplaceEnvironmentWorkRecord,
+  type ReplaceEnvironmentWorkRecordResult,
+  type StoredEnvironmentWork,
 } from "@open-managed-agents/environment-work-store";
 
-function key(workspaceId: string, environmentId: string, workId: string): string {
-  return `${workspaceId}\u0000${environmentId}\u0000${workId}`;
+interface InternalStoredWork extends StoredEnvironmentWork {
+  workspaceId: string;
+  claimGeneration: number;
+  lastClaimAtMs: number | null;
 }
 
-function workerKey(workspaceId: string, environmentId: string, workerId: string): string {
-  return `${workspaceId}\u0000${environmentId}\u0000${workerId}`;
+function epochMs(value: string): number {
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`Invalid Environment Work timestamp: ${value}`);
+  }
+  return parsed;
 }
 
-function cloneRecord(record: EnvironmentWorkRecord): EnvironmentWorkRecord {
+function canonicalIso(value: string): string {
+  return new Date(epochMs(value)).toISOString();
+}
+
+function normalizeRecordTimestamps(record: EnvironmentWorkRecord): EnvironmentWorkRecord {
+  const work = {
+    ...record.work,
+    data: { ...record.work.data },
+    metadata: { ...record.work.metadata },
+    createdAt: canonicalIso(record.work.createdAt),
+    acknowledgedAt: record.work.acknowledgedAt === null ? null : canonicalIso(record.work.acknowledgedAt),
+    latestHeartbeatAt: record.work.latestHeartbeatAt === null ? null : canonicalIso(record.work.latestHeartbeatAt),
+    startedAt: record.work.startedAt === null ? null : canonicalIso(record.work.startedAt),
+    stopRequestedAt: record.work.stopRequestedAt === null ? null : canonicalIso(record.work.stopRequestedAt),
+    stoppedAt: record.work.stoppedAt === null ? null : canonicalIso(record.work.stoppedAt),
+  };
   return {
-    work: {
-      ...record.work,
-      data: { ...record.work.data },
-      metadata: { ...record.work.metadata },
-    },
+    work,
     secret: { ...record.secret },
-    claim: record.claim === null ? null : { ...record.claim },
+    claim: record.claim === null
+      ? null
+      : {
+          claimedAt: canonicalIso(record.claim.claimedAt),
+          workerId: record.claim.workerId,
+          generation: record.claim.generation,
+        },
     heartbeatTtlSeconds: record.heartbeatTtlSeconds,
   };
 }
 
-function cloneStored(record: StoredEnvironmentWork): StoredEnvironmentWork {
-  const cloned = cloneRecord(record);
-  return { ...cloned, claim: record.work.state === "stopped" ? null : cloned.claim, revision: record.revision };
-}
-
-function descending(left: StoredEnvironmentWork, right: StoredEnvironmentWork): number {
-  return right.work.createdAt.localeCompare(left.work.createdAt)
-    || right.work.id.localeCompare(left.work.id);
-}
-
-function hasExpiredLease(record: StoredEnvironmentWork, claimedAt: string): boolean {
-  if (record.work.state !== "starting" && record.work.state !== "active") {
-    return false;
-  }
-  if (record.claim === null) return false;
-  return Date.parse(record.claim.claimedAt) + record.heartbeatTtlSeconds * 1_000
-    <= Date.parse(claimedAt);
-}
-
-function requeueExpiredLease(
-  record: StoredEnvironmentWork,
-  heartbeatTtlSeconds: number,
-): EnvironmentWorkRecord {
+function cloneStored(record: InternalStoredWork): StoredEnvironmentWork {
+  const cloned = normalizeRecordTimestamps(record);
+  const work = cloned.work.state === "queued"
+    ? {
+        ...cloned.work,
+        acknowledgedAt: null,
+        latestHeartbeatAt: null,
+        startedAt: null,
+        state: "queued" as const,
+      }
+    : cloned.work;
   return {
-    ...cloneRecord(record),
-    heartbeatTtlSeconds,
-    work: {
-      ...record.work,
-      acknowledgedAt: null,
-      latestHeartbeatAt: null,
-      startedAt: null,
-      state: "queued",
-    },
+    ...cloned,
+    work,
+    claim: work.state === "stopped" ? null : cloned.claim,
+    revision: record.revision,
   };
 }
 
-export class MemoryEnvironmentWorkStore implements EnvironmentWorkStore {
-  private readonly records = new Map<string, StoredEnvironmentWork & { claimGeneration: number }>();
-  private readonly workerPolls = new Map<string, string>();
+function compareDescendingCreatedAt(left: InternalStoredWork, right: InternalStoredWork): number {
+  const leftCreated = epochMs(left.work.createdAt);
+  const rightCreated = epochMs(right.work.createdAt);
+  if (rightCreated !== leftCreated) return rightCreated - leftCreated;
+  return right.work.id < left.work.id ? -1 : right.work.id > left.work.id ? 1 : 0;
+}
 
-  constructor(private readonly recovery?: { sessionRevision(input: { workspaceId: string; sessionId: string }): number | null }) {}
+function toInternalItem(entry: InternalStoredWork): EnvironmentWorkItemRecord {
+  return toEnvironmentWorkItemRecord(entry.workspaceId, entry, {
+    claimGeneration: entry.claimGeneration,
+    lastClaimAtMs: entry.lastClaimAtMs,
+  });
+}
+
+export class MemoryEnvironmentWorkStore implements EnvironmentWorkStore {
+  private readonly records = new Map<string, InternalStoredWork>();
+  private readonly workerPolls = new Map<string, number>();
+
+  constructor(
+    private readonly recovery?: {
+      sessionRevision?(input: { workspaceId: string; sessionId: string }): number | null;
+      isSessionArchived?(input: { workspaceId: string; sessionId: string }): boolean;
+    },
+  ) {}
 
   async ensureSession(input: InsertEnvironmentWorkRecord): Promise<StoredEnvironmentWork> {
-    if (input.expectedSessionRevision !== undefined && this.recovery?.sessionRevision({ workspaceId: input.workspaceId, sessionId: input.record.work.data.id }) !== input.expectedSessionRevision) {
+    if (
+      input.expectedSessionRevision !== undefined
+      && this.recovery?.sessionRevision?.({
+        workspaceId: input.workspaceId,
+        sessionId: input.record.work.data.id,
+      }) !== input.expectedSessionRevision
+    ) {
       throw new Error("Session Work recovery snapshot changed or unavailable");
     }
     if (input.record.work.data.type !== "session" || input.record.work.state !== "queued" || input.record.claim !== null) {
@@ -86,20 +129,22 @@ export class MemoryEnvironmentWorkStore implements EnvironmentWorkStore {
     }
     // No await between lookup and insert: the memory adapter's atomic operation.
     // SQL implementations must instead serialize against the durable Session row.
-    const current = [...this.records.entries()].find(([recordKey, candidate]) =>
-      recordKey.startsWith(input.workspaceId + "\u0000")
+    const current = [...this.records.values()].find((candidate) =>
+      candidate.workspaceId === input.workspaceId
       && candidate.work.data.type === "session"
       && candidate.work.data.id === input.record.work.data.id
-      && ["queued", "starting", "active"].includes(candidate.work.state));
+      && isConsumableEnvironmentWorkState(candidate.work.state));
     if (current) {
-      if (current[1].work.environmentId !== input.record.work.environmentId) throw new Error("Session Work environment mismatch");
-      return cloneStored(current[1]);
+      if (current.work.environmentId !== input.record.work.environmentId) {
+        throw new Error("Session Work environment mismatch");
+      }
+      return cloneStored(current);
     }
     return this.insert(input);
   }
 
   async insert(input: InsertEnvironmentWorkRecord): Promise<StoredEnvironmentWork> {
-    const recordKey = key(
+    const recordKey = environmentWorkKey(
       input.workspaceId,
       input.record.work.environmentId,
       input.record.work.id,
@@ -107,15 +152,21 @@ export class MemoryEnvironmentWorkStore implements EnvironmentWorkStore {
     if (this.records.has(recordKey)) {
       throw new Error(`Environment Work ${input.record.work.id} already exists`);
     }
-    const stored = { ...cloneRecord(input.record), revision: 1,
-      claimGeneration: input.record.claim?.generation ?? 0 };
+    const normalized = normalizeRecordTimestamps(input.record);
+    const stored: InternalStoredWork = {
+      ...normalized,
+      workspaceId: input.workspaceId,
+      revision: 1,
+      claimGeneration: normalized.claim?.generation ?? 0,
+      lastClaimAtMs: normalized.claim === null ? null : epochMs(normalized.claim.claimedAt),
+    };
     this.records.set(recordKey, stored);
     return cloneStored(stored);
   }
 
   async find(input: EnvironmentWorkLocation): Promise<StoredEnvironmentWork | null> {
     const record = this.records.get(
-      key(input.workspaceId, input.environmentId, input.workId),
+      environmentWorkKey(input.workspaceId, input.environmentId, input.workId),
     );
     return record === undefined ? null : cloneStored(record);
   }
@@ -123,15 +174,13 @@ export class MemoryEnvironmentWorkStore implements EnvironmentWorkStore {
   async findActiveSession(
     input: FindActiveEnvironmentSessionWork,
   ): Promise<StoredEnvironmentWork | null> {
-    const record = [...this.records.entries()]
-      .filter(([recordKey, candidate]) =>
-        recordKey.startsWith(`${input.workspaceId}\u0000`)
+    const record = [...this.records.values()]
+      .filter((candidate) =>
+        candidate.workspaceId === input.workspaceId
         && candidate.work.state !== "stopped"
         && candidate.work.data.type === "session"
-        && candidate.work.data.id === input.sessionId
-      )
-      .map(([, candidate]) => candidate)
-      .sort(descending)[0];
+        && candidate.work.data.id === input.sessionId)
+      .sort(compareDescendingCreatedAt)[0];
     return record === undefined ? null : cloneStored(record);
   }
 
@@ -139,16 +188,18 @@ export class MemoryEnvironmentWorkStore implements EnvironmentWorkStore {
     if (!Number.isInteger(input.limit) || input.limit < 1) {
       throw new Error("Environment Work list limit must be a positive integer");
     }
-    return [...this.records.entries()]
-      .filter(([recordKey, candidate]) =>
-        recordKey.startsWith(`${input.workspaceId}\u0000${input.environmentId}\u0000`)
-        && (input.position === undefined
-          || candidate.work.createdAt < input.position.createdAt
-          || (candidate.work.createdAt === input.position.createdAt
-            && candidate.work.id < input.position.workId))
-      )
-      .map(([, candidate]) => candidate)
-      .sort(descending)
+    const cursorMs = input.position === undefined ? undefined : epochMs(input.position.createdAt);
+    return [...this.records.values()]
+      .filter((candidate) => {
+        if (candidate.workspaceId !== input.workspaceId || candidate.work.environmentId !== input.environmentId) {
+          return false;
+        }
+        if (cursorMs === undefined || input.position === undefined) return true;
+        const createdMs = epochMs(candidate.work.createdAt);
+        return createdMs < cursorMs
+          || (createdMs === cursorMs && candidate.work.id < input.position.workId);
+      })
+      .sort(compareDescendingCreatedAt)
       .slice(0, input.limit)
       .map(cloneStored);
   }
@@ -162,17 +213,27 @@ export class MemoryEnvironmentWorkStore implements EnvironmentWorkStore {
     ) {
       throw new Error("Replacement Environment Work identity does not match its target");
     }
-    const recordKey = key(input.workspaceId, input.environmentId, input.workId);
+    const recordKey = environmentWorkKey(input.workspaceId, input.environmentId, input.workId);
     const current = this.records.get(recordKey);
     if (current === undefined) return { type: "not_found" };
     if (current.revision !== input.expectedRevision) {
       return { type: "revision_conflict", actualRevision: current.revision };
     }
-    const record = {
-      ...cloneRecord(input.next),
-      // Keep lease history for the stopped generation, without exposing a live claim.
-      claim: input.next.work.state === "stopped" ? input.next.claim ?? current.claim : input.next.claim,
-      claimGeneration: input.next.claim?.generation ?? current.claimGeneration,
+    const normalized = normalizeRecordTimestamps(input.next);
+    const nextClaim = normalized.work.state === "stopped"
+      ? null
+      : normalized.claim;
+    const preservedClaimAtMs = normalized.claim !== null
+      ? epochMs(normalized.claim.claimedAt)
+      : normalized.work.state === "stopped"
+        ? (current.claim !== null ? epochMs(current.claim.claimedAt) : current.lastClaimAtMs)
+        : null;
+    const record: InternalStoredWork = {
+      ...normalized,
+      workspaceId: input.workspaceId,
+      claim: nextClaim,
+      claimGeneration: normalized.claim?.generation ?? current.claimGeneration,
+      lastClaimAtMs: preservedClaimAtMs,
       revision: current.revision + 1,
     };
     this.records.set(recordKey, record);
@@ -182,65 +243,105 @@ export class MemoryEnvironmentWorkStore implements EnvironmentWorkStore {
   async claimAvailable(
     input: ClaimAvailableEnvironmentWork,
   ): Promise<ClaimAvailableEnvironmentWorkResult> {
+    const claimedAtMs = epochMs(input.claimedAt);
+    const reclaimBeforeMs = epochMs(input.reclaimBefore);
     if (input.workerId !== null) {
       this.workerPolls.set(
-        workerKey(input.workspaceId, input.environmentId, input.workerId),
-        input.claimedAt,
+        environmentWorkWorkerKey(input.workspaceId, input.environmentId, input.workerId),
+        claimedAtMs,
       );
     }
-    const candidate = [...this.records.entries()]
-      .filter(([recordKey, record]) =>
-        recordKey.startsWith(`${input.workspaceId}\u0000${input.environmentId}\u0000`)
-        && ((record.work.state === "queued"
-          && (record.claim === null
-            || record.claim.claimedAt <= input.reclaimBefore))
-          || hasExpiredLease(record, input.claimedAt))
-      )
-      .sort((left, right) =>
-        left[1].work.createdAt.localeCompare(right[1].work.createdAt)
-        || left[1].work.id.localeCompare(right[1].work.id)
-      )[0];
-    if (candidate === undefined) return { type: "empty" };
-    const [recordKey, current] = candidate;
-    const next = hasExpiredLease(current, input.claimedAt)
-      ? requeueExpiredLease(current, input.heartbeatTtlSeconds)
-      : cloneRecord(current);
-    const record = {
-      ...next,
-      claimGeneration: current.claimGeneration + 1,
-      claim: {
-        claimedAt: input.claimedAt,
-        workerId: input.workerId,
-        generation: current.claimGeneration + 1,
-      },
-      revision: current.revision + 1,
+
+    const scoped = [...this.records.values()]
+      .filter((entry) =>
+        entry.workspaceId === input.workspaceId
+        && entry.work.environmentId === input.environmentId)
+      .map((entry) => ({ entry, fsm: toInternalItem(entry) }));
+
+    const chosen = selectClaimableEnvironmentWork(
+      scoped.map((pair) => pair.fsm),
+      claimedAtMs,
+      reclaimBeforeMs,
+    )[0];
+    if (!chosen) return { type: "empty" };
+
+    const targetPair = scoped.find((pair) => pair.fsm.id === chosen.id)!;
+    const claimed = transitionEnvironmentWorkClaim(targetPair.fsm, {
+      claimedAtMs,
+      reclaimBeforeMs,
+      workerId: input.workerId,
+      heartbeatTtlSeconds: input.heartbeatTtlSeconds,
+    });
+    if (!claimed.ok) return { type: "empty" };
+
+    const updatedRecord = applyEnvironmentWorkItemRecord(claimed.item, targetPair.entry);
+    const updatedInternal: InternalStoredWork = {
+      ...updatedRecord,
+      workspaceId: input.workspaceId,
+      revision: claimed.item.revision,
+      claimGeneration: claimed.item.claimGeneration,
+      lastClaimAtMs: claimed.item.lastClaimAtMs,
     };
-    this.records.set(recordKey, record);
-    return { type: "claimed", record: cloneStored(record) };
+    this.records.set(
+      environmentWorkKey(input.workspaceId, input.environmentId, updatedInternal.work.id),
+      updatedInternal,
+    );
+    return { type: "claimed", record: cloneStored(updatedInternal) };
+  }
+
+  async listClaimableWakeups(
+    input: ListClaimableEnvironmentWorkWakeups,
+  ): Promise<ClaimableEnvironmentWorkWakeup[]> {
+    if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 100) {
+      throw new Error("Claimable work wakeup limit must be 1..100");
+    }
+    const nowMs = epochMs(input.now);
+    const reclaimBeforeMs = epochMs(input.reclaimBefore);
+    const sessionItems = [...this.records.values()]
+      .filter((entry) =>
+        entry.work.data.type === "session"
+        && !(this.recovery?.isSessionArchived?.({
+          workspaceId: entry.workspaceId,
+          sessionId: entry.work.data.id,
+        }) ?? false))
+      .map((entry) => toInternalItem(entry));
+    const claimable = selectClaimableEnvironmentWork(sessionItems, nowMs, reclaimBeforeMs)
+      .filter(
+        (item): item is EnvironmentWorkItemRecord & { state: "queued" | "starting" | "active" } =>
+          isConsumableEnvironmentWorkState(item.state),
+      )
+      .sort(compareEnvironmentWorkClaimOrder)
+      .slice(0, input.limit);
+    return claimable.map((item) => ({
+      workspaceId: item.workspaceId,
+      environmentId: item.environmentId,
+      sessionId: item.data.id,
+      workId: item.id,
+      state: item.state,
+      createdAt: new Date(item.createdAtMs).toISOString(),
+    }));
   }
 
   async queueStats(
     input: GetEnvironmentWorkQueueStatsRecord,
   ): Promise<EnvironmentWorkQueueStats> {
-    const queued = [...this.records.entries()]
-      .filter(([recordKey, record]) =>
-        recordKey.startsWith(`${input.workspaceId}\u0000${input.environmentId}\u0000`)
-        && record.work.state === "queued"
-      )
-      .map(([, record]) => record);
-    const workerPrefix = `${input.workspaceId}\u0000${input.environmentId}\u0000`;
-    const workerPolls = [...this.workerPolls.entries()]
-      .filter(([pollKey]) => pollKey.startsWith(workerPrefix))
-      .map(([, polledAt]) => polledAt);
+    const items = new Map<string, EnvironmentWorkItemRecord>();
+    for (const [key, entry] of this.records.entries()) {
+      items.set(key, toInternalItem(entry));
+    }
+    const stats = computeEnvironmentWorkQueueStats(
+      { items, workerPolls: this.workerPolls },
+      {
+        workspaceId: input.workspaceId,
+        environmentId: input.environmentId,
+        workerActiveSinceMs: epochMs(input.workerActiveSince),
+      },
+    );
     return {
-      depth: queued.filter((record) => record.claim === null).length,
-      oldestQueuedAt: queued.length === 0
-        ? null
-        : queued.map((record) => record.work.createdAt).sort()[0]!,
-      pending: queued.filter((record) => record.claim !== null).length,
-      workersPolling: workerPolls.length === 0
-        ? null
-        : workerPolls.filter((polledAt) => polledAt >= input.workerActiveSince).length,
+      depth: stats.depth,
+      oldestQueuedAt: stats.oldestQueuedAtMs === null ? null : new Date(stats.oldestQueuedAtMs).toISOString(),
+      pending: stats.pending,
+      workersPolling: stats.workersPolling,
     };
   }
 }

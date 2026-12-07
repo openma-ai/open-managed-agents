@@ -121,6 +121,13 @@ const sessionProjectionMigration = {
   eventSeqIndexColumns: ["workspace_id", "session_id", "event_seq"],
 } as const;
 
+/** 0039 adds `session_ephemeral_deltas` (ephemeral token-delta Pub/Sub channel)
+ * and `session_scheduled_wakeups` (serverless/stateless scheduled wakeups). */
+const ephemeralDeltaAndWakeupMigration = {
+  fromSnapshot: sessionProjectionMigration.toSnapshot,
+  toSnapshot: "f43950cb-e8af-4a06-ba08-b9cf30bad0d9",
+} as const;
+
 /**
  * Install the main-node schema in a fresh MySQL database from the canonical
  * SQLite snapshot.  The snapshot is structural input, not SQL to be
@@ -194,6 +201,7 @@ export async function migrateNodeMysqlSchema(
       toolRequestsMigration.toSnapshot,
       toolRequestMetadataMigration.toSnapshot,
       sessionProjectionMigration.toSnapshot,
+      ephemeralDeltaAndWakeupMigration.toSnapshot,
     ];
     // Walk the known additive chain toward the journal tip. Each step is
     // idempotent so an interrupted upgrade can resume on the next boot.
@@ -240,6 +248,11 @@ export async function migrateNodeMysqlSchema(
             );
           }
           installed = { snapshot_id: sessionProjectionMigration.toSnapshot };
+          continue;
+        }
+        if (installed.snapshot_id === ephemeralDeltaAndWakeupMigration.fromSnapshot) {
+          // Both tables are additive and created idempotently below via renderCreateTable.
+          installed = { snapshot_id: ephemeralDeltaAndWakeupMigration.toSnapshot };
           continue;
         }
         if (installed.snapshot_id === usageAttributionMigration.fromSnapshot) {

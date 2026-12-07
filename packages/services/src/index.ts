@@ -71,18 +71,6 @@ import {
   createCfEnvironmentService,
 } from "@open-managed-agents/environments-store";
 import {
-  DreamService,
-  createCfDreamService,
-} from "@open-managed-agents/dreams-store";
-import {
-  OutboundSnapshotService,
-  createCfOutboundSnapshotService,
-} from "@open-managed-agents/outbound-snapshots-store";
-import {
-  SessionSecretService,
-  createCfSessionSecretService,
-} from "@open-managed-agents/session-secrets-store";
-import {
   CfSharedAuthDbProvider,
   MetaTableTenantDbProvider,
   type TenantDbProvider,
@@ -135,9 +123,6 @@ export interface Services {
   modelCards: ModelCardService;
   agents: AgentStore;
   environments: EnvironmentService;
-  dreams: DreamService;
-  outboundSnapshots: OutboundSnapshotService;
-  sessionSecrets: SessionSecretService;
   /** Control-plane: tenant_id → binding_name assignment. Hot-path read on
    *  every authenticated request via MetaTableTenantDbProvider. Always
    *  queries control-plane DB. */
@@ -327,25 +312,6 @@ export function buildServices(env: Env, db: D1Database): Services {
       cf: () => createCfEnvironmentService({ db }),
       // pg: () => createPgEnvironmentService({ pg: getPgPool(env) }),
     }),
-    dreams: createCfDreamService({
-      db,
-      verifyMemoryStoreExists: async (tenantId, storeId) => {
-        const row = await db
-          .prepare("SELECT 1 FROM memory_stores WHERE id = ? AND tenant_id = ?")
-          .bind(storeId, tenantId)
-          .first();
-        return !!row;
-      },
-      verifySessionExists: async (tenantId, sessionId) => {
-        const row = await db
-          .prepare("SELECT 1 FROM sessions WHERE id = ? AND tenant_id = ?")
-          .bind(sessionId, tenantId)
-          .first();
-        return !!row;
-      },
-    }),
-    outboundSnapshots: createCfOutboundSnapshotService(env),
-    sessionSecrets: createCfSessionSecretService(env),
     // Control-plane services: always query env.ROUTER_DB (not the per-tenant
     // db). Falls back to env.MAIN_DB during the rollout grace period when
     // ROUTER_DB binding may not yet be present in older deployments.

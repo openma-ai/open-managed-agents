@@ -97,6 +97,7 @@ test("root Cloudflare test discovery excludes generated and Node-only trees", ()
       path === "packages/agent-harness/test/codemode.test.ts" || [
         "apps/main-fly/",
         "apps/main-vercel/",
+        "packages/platform-vercel/",
         "packages/acp-runtime/",
         "packages/cli/",
         "packages/environment-activation-",

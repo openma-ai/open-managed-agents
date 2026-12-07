@@ -23,6 +23,9 @@ test("classifyPath labels core surfaces", () => {
   assert.equal(classifyPath(".github/workflows/release.yml"), "meta");
   assert.equal(classifyPath("scripts/ci-impact-surfaces.mjs"), "shared");
   assert.equal(classifyPath("scripts/setup-cf.sh"), "cf");
+  assert.equal(classifyPath("spec/invariants.md"), "shared");
+  assert.equal(classifyPath("packages/session-fsm/src/index.ts"), "shared");
+  assert.equal(classifyPath("scripts/check-fvdd-boundaries.mjs"), "shared");
 });
 
 test("docs-only does not run cf or node", () => {
@@ -88,4 +91,11 @@ test("docs + lockfile does not invent cf/node", () => {
   assert.equal(r.run.docs, true);
   assert.equal(r.run.cf, false);
   assert.equal(r.run.node, false);
+});
+
+test("spec/invariants.md change runs both cf and node", () => {
+  const r = summarize(["spec/invariants.md"]);
+  assert.equal(r.metaOnly, false);
+  assert.equal(r.run.cf, true);
+  assert.equal(r.run.node, true);
 });

@@ -22,6 +22,21 @@ export type TurnFailureClass =
   /** The session can no longer run turns. */
   | "session_terminal";
 
+export type SessionTerminalReason =
+  | "payment_required"
+  | "auth"
+  | "config"
+  | "fatal_error";
+
+/** Map a terminal provider/configuration error to its CMA termination reason. */
+export function classifyTerminalReason(error: unknown): SessionTerminalReason {
+  const classified = classifyExternalError(error);
+  if (classified instanceof PaymentRequiredError) return "payment_required";
+  if (classified instanceof AuthError) return "auth";
+  if (classified instanceof ConfigError) return "config";
+  return "fatal_error";
+}
+
 /** Fatal error classes first; then a turn that already produced agent events
  * is never re-run, because a retry would repeat its tool calls. */
 export function classifyTurnFailure(error: unknown, producedAgentEvents: boolean): TurnFailureClass {

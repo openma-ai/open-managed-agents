@@ -441,15 +441,7 @@ describe("Cloudflare durable tool worker end-to-end", () => {
       history.append({ type: "user.message", id: "sevt_evict_u", content: [{ type: "text", text: "Read evict.txt" }] });
       history.append({ type: "session.status_running", id: "sevt_evict_run" });
       history.append({ type: "agent.tool_use", id: "cf_evict_read", name: "read", input: { file_path: "/workspace/evict.txt" } });
-      instance.setState({
-        ...instance.state,
-        pending_tool_calls: [{
-          toolCallId: "cf_evict_read",
-          toolName: "read",
-          args: { file_path: "/workspace/evict.txt" },
-          execution: "worker",
-        }],
-      });
+      instance.markParkedWorkerCalls("sthr_primary", ["cf_evict_read"]);
       instance._toolDispatchController = undefined;
       await instance.alarm();
     });
@@ -501,7 +493,7 @@ describe("Cloudflare durable tool worker end-to-end", () => {
       },
     }));
 
-    const agent = await request("/v1/oma/agents", {
+    const agent = await request("/v1/agents", {
       name: harnessId,
       model: "cf-durable-worker-model",
       system: "Check marker.",

@@ -143,9 +143,6 @@ export default defineConfig({
       { find: "@open-managed-agents/memory-store/adapters/s3-blob", replacement: "./packages/memory-store/src/adapters/s3-blob.ts" },
       { find: "@open-managed-agents/memory-store", replacement: "./packages/memory-store/src/index.ts" },
       { find: "@open-managed-agents/mcp", replacement: "./packages/mcp/src/index.ts" },
-      { find: "@open-managed-agents/dreams-store/test-fakes", replacement: "./packages/dreams-store/src/test-fakes.ts" },
-      { find: "@open-managed-agents/dreams-store", replacement: "./packages/dreams-store/src/index.ts" },
-      { find: "@open-managed-agents/dreams-pipeline", replacement: "./packages/dreams-pipeline/src/index.ts" },
       { find: "@open-managed-agents/credentials-store/test-fakes", replacement: "./packages/credentials-store/src/test-fakes.ts" },
       { find: "@open-managed-agents/credentials-store", replacement: "./packages/credentials-store/src/index.ts" },
       { find: "@open-managed-agents/vaults-store/test-fakes", replacement: "./packages/vaults-store/src/test-fakes.ts" },
@@ -160,16 +157,13 @@ export default defineConfig({
       { find: "@open-managed-agents/model-cards-store", replacement: "./packages/model-cards-store/src/index.ts" },
       { find: "@open-managed-agents/environments-store/test-fakes", replacement: "./packages/environments-store/src/test-fakes.ts" },
       { find: "@open-managed-agents/environments-store", replacement: "./packages/environments-store/src/index.ts" },
-      { find: "@open-managed-agents/outbound-snapshots-store/test-fakes", replacement: "./packages/outbound-snapshots-store/src/test-fakes.ts" },
-      { find: "@open-managed-agents/outbound-snapshots-store", replacement: "./packages/outbound-snapshots-store/src/index.ts" },
-      { find: "@open-managed-agents/session-secrets-store/test-fakes", replacement: "./packages/session-secrets-store/src/test-fakes.ts" },
-      { find: "@open-managed-agents/session-secrets-store", replacement: "./packages/session-secrets-store/src/index.ts" },
       { find: "@open-managed-agents/services", replacement: "./packages/services/src/index.ts" },
 
       // ─── sql-client ───────────────────────────────────────────────────
       { find: "@open-managed-agents/sql-client/db-errors", replacement: "./packages/sql-client/src/db-errors.ts" },
       { find: "@open-managed-agents/sql-client/adapters/cf-do", replacement: "./packages/sql-client/src/adapters/cf-do.ts" },
       { find: "@open-managed-agents/sql-client/adapters/cf-d1", replacement: "./packages/sql-client/src/adapters/cf-d1.ts" },
+      { find: "@open-managed-agents/sql-client/adapters/postgres", replacement: "./packages/sql-client/src/adapters/postgres.ts" },
       { find: "@open-managed-agents/sql-client", replacement: "./packages/sql-client/src/index.ts" },
 
       // ─── v1 domain interfaces and OMA extension lane ────────────────
@@ -244,6 +238,15 @@ export default defineConfig({
       { find: "@open-managed-agents/vault-store-sql", replacement: "./packages/vault-store-sql/src/index.ts" },
       { find: "@open-managed-agents/vault-store-memory", replacement: "./packages/vault-store-memory/src/index.ts" },
       { find: "@open-managed-agents/vault-store", replacement: "./packages/vault-store/src/index.ts" },
+      { find: "@open-managed-agents/session-fsm/session-projection", replacement: "./packages/session-fsm/src/session-projection/index.ts" },
+      { find: "@open-managed-agents/session-fsm/session-turn", replacement: "./packages/session-fsm/src/session-turn/index.ts" },
+      { find: "@open-managed-agents/session-fsm/tool-request", replacement: "./packages/session-fsm/src/tool-request/index.ts" },
+      { find: "@open-managed-agents/session-fsm/environment-work", replacement: "./packages/session-fsm/src/environment-work/index.ts" },
+      { find: "@open-managed-agents/session-fsm/session-sandbox", replacement: "./packages/session-fsm/src/session-sandbox/index.ts" },
+      { find: "@open-managed-agents/session-fsm/subagent", replacement: "./packages/session-fsm/src/subagent/index.ts" },
+      { find: "@open-managed-agents/session-fsm/eval-trial", replacement: "./packages/session-fsm/src/eval-trial/index.ts" },
+      { find: "@open-managed-agents/session-fsm/types", replacement: "./packages/session-fsm/src/types.ts" },
+      { find: "@open-managed-agents/session-fsm", replacement: "./packages/session-fsm/src/index.ts" },
       { find: "@open-managed-agents/session-runtime-contract/context", replacement: "./packages/session-runtime-contract/src/context.ts" },
       { find: "@open-managed-agents/session-runtime-contract/coordination", replacement: "./packages/session-runtime-contract/src/coordination.ts" },
       { find: "@open-managed-agents/session-runtime-contract/dispatch", replacement: "./packages/session-runtime-contract/src/dispatch.ts" },
@@ -255,8 +258,12 @@ export default defineConfig({
       { find: "@open-managed-agents/session-runtime-contract/requires-action", replacement: "./packages/session-runtime-contract/src/requires-action.ts" },
       { find: "@open-managed-agents/session-runtime-contract/worker-continuation", replacement: "./packages/session-runtime-contract/src/worker-continuation.ts" },
       { find: "@open-managed-agents/session-runtime-contract/projection", replacement: "./packages/session-runtime-contract/src/projection.ts" },
+      { find: "@open-managed-agents/session-runtime-contract/session-turn", replacement: "./packages/session-runtime-contract/src/session-turn.ts" },
       { find: "@open-managed-agents/session-runtime-contract/slot-runner", replacement: "./packages/session-runtime-contract/src/slot-runner.ts" },
       { find: "@open-managed-agents/session-runtime-contract/runtime-kernel", replacement: "./packages/session-runtime-contract/src/runtime-kernel.ts" },
+      { find: "@open-managed-agents/session-runtime-contract/ephemeral-delta", replacement: "./packages/session-runtime-contract/src/ephemeral-delta.ts" },
+      { find: "@open-managed-agents/session-runtime-contract/serverless-runtime-host", replacement: "./packages/session-runtime-contract/src/serverless-runtime-host.ts" },
+      { find: "@open-managed-agents/session-runtime-contract/stateless-session-runtime", replacement: "./packages/session-runtime-contract/src/stateless-session-runtime.ts" },
       { find: "@open-managed-agents/session-runtime-contract", replacement: "./packages/session-runtime-contract/src/index.ts" },
       { find: "@open-managed-agents/session-runtime-sql/context", replacement: "./packages/session-runtime-sql/src/context.ts" },
       { find: "@open-managed-agents/session-runtime-sql/coordination", replacement: "./packages/session-runtime-sql/src/coordination.ts" },
@@ -277,11 +284,12 @@ export default defineConfig({
       { find: "@open-managed-agents/agent-harness", replacement: "./packages/agent-harness/src/index.ts" },
       { find: "@open-managed-agents/session-outcomes", replacement: "./packages/session-outcomes/src/index.ts" },
       { find: "@open-managed-agents/session-subagents", replacement: "./packages/session-subagents/src/index.ts" },
+      { find: "@open-managed-agents/session-wakeup/store-scheduler", replacement: "./packages/session-wakeup/src/store-scheduler.ts" },
+      { find: "@open-managed-agents/session-wakeup/sql", replacement: "./packages/session-wakeup/src/sql.ts" },
       { find: "@open-managed-agents/session-wakeup", replacement: "./packages/session-wakeup/src/index.ts" },
       { find: "@open-managed-agents/session-wakeup-memory", replacement: "./packages/session-wakeup-memory/src/index.ts" },
       { find: "@open-managed-agents/session-wakeup-cloudflare", replacement: "./packages/session-wakeup-cloudflare/src/index.ts" },
       { find: "@open-managed-agents/runtime", replacement: "./packages/managed-agents-runtime/src/index.ts" },
-      { find: "@open-managed-agents/runtime-relay", replacement: "./packages/runtime-relay/src/index.ts" },
       { find: "@open-managed-agents/oma-models", replacement: "./packages/oma-models/src/index.ts" },
       { find: "@open-managed-agents/oma-api", replacement: "./packages/oma-api/src/index.ts" },
 
@@ -450,6 +458,14 @@ export default defineConfig({
       { find: "@open-managed-agents/app/openma", replacement: "./packages/managed-agents-app/src/openma.ts" },
       { find: "@open-managed-agents/app", replacement: "./packages/managed-agents-app/src/index.ts" },
 
+      // ─── platform-cloudflare (subpaths before barrel alias) ───────────
+      { find: "@open-managed-agents/platform-cloudflare/config", replacement: "./packages/platform-cloudflare/src/config.ts" },
+      { find: "@open-managed-agents/platform-cloudflare/hyperdrive-sql", replacement: "./packages/platform-cloudflare/src/hyperdrive-sql.ts" },
+      { find: "@open-managed-agents/platform-cloudflare/runtime-host", replacement: "./packages/platform-cloudflare/src/runtime-host.ts" },
+      { find: "@open-managed-agents/platform-cloudflare/session-backend", replacement: "./packages/platform-cloudflare/src/session-backend.ts" },
+      { find: "@open-managed-agents/platform-cloudflare/planes", replacement: "./packages/platform-cloudflare/src/planes.ts" },
+      { find: "@open-managed-agents/platform-cloudflare", replacement: "./packages/platform-cloudflare/src/index.ts" },
+
       // Catch-all fallbacks for the vitest module graph (workerd needs the
       // explicit entries above; this helps node-side tests resolve any
       // newly-added subpath without a config edit).
@@ -545,6 +561,8 @@ export default defineConfig({
       "scripts/check-test-wiring.test.mjs",
       // Session structure ratchets (node:test); run by test:architecture.
       "scripts/check-session-ratchets.test.mjs",
+      // FVDD Ring-1 purity & spec alignment gate (node:test); run by test:architecture.
+      "scripts/check-fvdd-boundaries.test.mjs",
       // Node git subprocess test; executed by test:architecture in both CI jobs.
       "scripts/record-worker-source.test.mjs",
       // Needs full git history and tags. The release-check CI job runs it;
@@ -578,6 +596,10 @@ export default defineConfig({
       "packages/agent-harness/test/codemode.test.ts",
       "apps/main-fly/**",
       "apps/main-vercel/**",
+      "packages/platform-vercel/**",
+      // Dual-backend conformance suite uses node:sqlite in-memory DB and runs
+      // under packages/platform-cloudflare/vitest.config.ts (cf-packages Node job).
+      "packages/platform-cloudflare/test/cf-dual-backend.test.ts",
       "packages/auth/**",
       "packages/acp-runtime/**",
       "packages/cli/**",
@@ -647,6 +669,7 @@ export default defineConfig({
       "packages/session-resource-store-sql/test/**",
       "packages/session-thread-store-sql/test/**",
       "packages/session-runtime/test/**",
+      "packages/session-fsm/test/**",
       "packages/vault-store-sql/test/**",
     ],
     pool: cloudflarePool(cfWorkerOptions),

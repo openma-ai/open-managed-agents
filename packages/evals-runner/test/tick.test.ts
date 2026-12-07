@@ -104,9 +104,88 @@ describe("messages trials whose Session gave up", () => {
       await tickEvalRuns(ctx); // settled with an error stop
       const run = await read();
       expect(states(run)).toEqual([["failed", "failed"], ["failed", "failed"]]);
+      expect(run.tasks[0]!.trials.every((trial) => trial.phase === "done")).toBe(true);
       expect(run.tasks[0]!.trials[0]!.error).toMatch(/Session/);
       expect(run.tasks[0]!.trial_pass_count).toBe(0);
       expect(run.status).toBe("failed");
     });
   }
+
+  it("sets phase=done on failed messages trials across missing spec and finalize-retry exhaustion", async () => {
+    const { service } = createInMemoryEvalRunService();
+    const kv = new InMemoryKvStore();
+    const now = 2_000_000;
+    const runtime = {
+      agentExists: async () => true,
+      environmentExists: async () => true,
+      trajectoryConfigs: async () => { throw new Error("kv temporarily down"); },
+      oracleAgentId: async () => "agent_oracle",
+      environmentForImage: async () => "env_1",
+      createSession: async () => "sess_1",
+      sendUserMessage: async () => "msg_1",
+      interrupt: async () => undefined,
+      settledAfter: async () => ({ settled: true, stopReason: "end_turn" }),
+      listEvents: async () => [],
+      status: async () => "idle",
+      exec: async () => ({ exit_code: 0, output: "" }),
+      ensureSandbox: async () => true,
+      releaseSandbox: async () => undefined,
+      imageAlias: () => null,
+    } as unknown as EvalSessionRuntime;
+    const ctx: EvalRunnerContext = {
+      forEachShard: async (fn) => [await fn({ evals: service, kv })],
+      getServicesForTenant: async () => ({ evals: service, kv }),
+      runtimeFor: () => runtime,
+      benchmarksFor: () => ({}) as EvalBenchmarkStore,
+      now: () => now,
+    };
+
+    const row = await service.create({
+      tenantId: "t",
+      agentId: "agent_1",
+      environmentId: "env_1",
+      results: {
+        kind: "messages",
+        agent_id: "agent_1",
+        environment_id: "env_1",
+        task_count: 2,
+        completed_count: 0,
+        failed_count: 0,
+        tasks: [
+          {
+            id: "no_spec",
+            status: "pending",
+            trials: [{ trial_index: 0, status: "pending" }],
+          },
+          {
+            id: "finalize_fail",
+            status: "running",
+            spec: { id: "finalize_fail", messages: ["hi"], timeout_ms: 60_000 },
+            trials: [{
+              trial_index: 0,
+              status: "running",
+              phase: "agent",
+              session_id: "sess_1",
+              started_at: new Date(now - 1_000).toISOString(),
+              current_message_index: 0,
+              message_event_id: "msg_1",
+            }],
+          },
+        ],
+      },
+    });
+
+    await tickEvalRuns(ctx);
+    await tickEvalRuns(ctx);
+    await tickEvalRuns(ctx);
+
+    const saved = rowToRecord((await service.get({ tenantId: "t", runId: row.id }))!);
+    expect(saved.tasks[0]!.trials[0]).toMatchObject({ status: "failed", phase: "done", error: "task has no spec" });
+    expect(saved.tasks[1]!.trials[0]).toMatchObject({
+      status: "failed",
+      phase: "done",
+      finalize_retry_count: 3,
+      error: expect.stringContaining("events_unavailable_during_finalize (3 attempts)"),
+    });
+  });
 });

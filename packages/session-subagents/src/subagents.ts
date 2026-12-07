@@ -1,12 +1,22 @@
 // Session subagents: child threads that share the parent's sandbox and
 // execution fence, each with its own conversation.
 //
-// Domain package (#545 §0.7). One orchestrator for both platforms: thread
-// identity, the official thread event sequence, statuses, queued input,
-// interrupt/close/resume, restore from facts, concurrency and the
-// `call_agent_*` delegate contract. Cloudflare SessionDO and the Node managed
-// runner supply Ports: the thread store, the event sink (wire encoding), the
-// thread facts for restore, and the child turn runner (harness + tools).
+// Domain package (#545 §0.7). Lifecycle, concurrency accounting, FIFO queue
+// delivery, fact-log replay, and parent-abort invariants (`INV-S10`, `INV-L7`)
+// are driven by `@open-managed-agents/session-fsm/subagent`; this class executes
+// the durable event, thread-store, turn-runner, and AbortController side effects.
+
+import {
+  canResumeSubagent,
+  canSendSubagentMessage,
+  initialSubagentPoolState,
+  stepSubagentPool,
+  type SubagentChildRecord,
+  type SubagentPoolEffect,
+  type SubagentPoolInput,
+  type SubagentPoolRejectionReason,
+  type SubagentPoolState,
+} from "@open-managed-agents/session-fsm/subagent";
 
 export type SubagentStatus =
   | "idle"
@@ -158,16 +168,10 @@ export interface SessionSubagentsDependencies<Agent> {
   };
 }
 
-interface Child<Agent> {
+interface ChildRuntime<Agent> {
   thread: SubagentThread<Agent>;
-  state: SubagentState;
-  output?: string;
-  /** Message of the last failed turn. */
-  error?: string;
   controller?: AbortController;
   running?: Promise<void>;
-  pending: Array<{ id: string; text: string }>;
-  paused?: boolean;
 }
 
 export const NO_SUBAGENT_OUTPUT = "(sub-agent produced no text output)";
@@ -177,14 +181,22 @@ export const NO_SUBAGENT_OUTPUT = "(sub-agent produced no text output)";
  * events. Child work never escapes the parent's execution.
  */
 export class SessionSubagents<Agent> implements SubagentControl {
-  private readonly children = new Map<string, Child<Agent>>();
-  private readonly loads = new Map<string, Promise<Child<Agent>>>();
+  private pool: SubagentPoolState;
+  private readonly children = new Map<string, ChildRuntime<Agent>>();
+  private readonly loads = new Map<string, Promise<ChildRuntime<Agent>>>();
   private readonly facts: SubagentFact[];
-  private pendingCreates = 0;
   private mutations: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: SessionSubagentsDependencies<Agent>) {
+    this.pool = initialSubagentPoolState(deps.maxConcurrentSubagents ?? 8);
     this.facts = [...(deps.facts?.facts() ?? [])];
+    if (deps.abortSignal.aborted) {
+      this.syncParentAbort();
+    } else {
+      deps.abortSignal.addEventListener("abort", () => {
+        this.syncParentAbort();
+      }, { once: true });
+    }
   }
 
   /** Run one child to completion and return its final text (`call_agent_*`). */
@@ -192,7 +204,7 @@ export class SessionSubagents<Agent> implements SubagentControl {
     const child = await this.create({ agentId: input.agentId, message: input.message });
     const result = (await this.wait({ threadIds: [child.threadId] })).subagents[0]!;
     if (result.status === "failed") {
-      const cause = this.children.get(child.threadId)?.error;
+      const cause = this.pool.children.get(child.threadId)?.error;
       throw new Error(`Subagent ${child.threadId} failed${cause ? `: ${cause}` : ""}`);
     }
     return result.output || NO_SUBAGENT_OUTPUT;
@@ -212,13 +224,13 @@ export class SessionSubagents<Agent> implements SubagentControl {
     if (input.timeoutMs !== undefined && (!Number.isFinite(input.timeoutMs) || input.timeoutMs < 0)) {
       throw new Error("Subagent wait timeout must be non-negative");
     }
-    const children = await Promise.all(input.threadIds.map((id) => this.child(id)));
+    const runtimes = await Promise.all(input.threadIds.map((id) => this.child(id)));
     let timedOut = false;
-    if (children.every((child) => child.running !== undefined)) {
+    if (runtimes.every((runtime) => runtime.running !== undefined)) {
       const timers = this.deps.timers ?? globalThis;
       let timer: unknown;
       try {
-        const waits = children.map((child) => child.running!);
+        const waits = runtimes.map((runtime) => runtime.running!);
         const timeoutMs = input.timeoutMs;
         if (timeoutMs !== undefined) {
           waits.push(new Promise<void>((resolve) => {
@@ -230,7 +242,7 @@ export class SessionSubagents<Agent> implements SubagentControl {
         if (timer !== undefined) timers.clearTimeout(timer as never);
       }
     }
-    return { subagents: children.map((child) => this.snapshot(child)), timedOut };
+    return { subagents: runtimes.map((runtime) => this.snapshot(runtime.thread.id)), timedOut };
   }
 
   interrupt(input: { threadId: string }): Promise<SubagentState> {
@@ -254,7 +266,7 @@ export class SessionSubagents<Agent> implements SubagentControl {
   /** Settle every queued operation and running child. */
   async drain(): Promise<void> {
     await this.mutations;
-    await Promise.all([...this.children.values()].map((child) => child.running));
+    await Promise.all([...this.children.values()].map((runtime) => runtime.running));
   }
 
   /** The application already archived the thread; only a live child stops. */
@@ -278,18 +290,60 @@ export class SessionSubagents<Agent> implements SubagentControl {
   }
 
   private assertActive(): void {
-    this.deps.abortSignal.throwIfAborted();
-  }
-
-  private assertCapacity(): void {
-    const running = [...this.children.values()].filter((child) => child.running !== undefined).length;
-    if (running + this.pendingCreates >= (this.deps.maxConcurrentSubagents ?? 8)) {
-      throw new Error("Subagent concurrency limit reached");
+    if (this.deps.abortSignal.aborted) {
+      this.syncParentAbort();
+      this.deps.abortSignal.throwIfAborted();
     }
   }
 
-  private snapshot(child: Child<Agent>): SubagentState {
-    return { ...child.state };
+  private syncParentAbort(): void {
+    const res = stepSubagentPool(this.pool, { type: "parent_abort" });
+    if (!res.ok) return;
+    this.pool = res.state;
+    for (const effect of res.effects) {
+      if (effect.type === "abort_turn") {
+        this.children.get(effect.threadId)?.controller?.abort(this.deps.abortSignal.reason);
+      }
+    }
+  }
+
+  private throwRejection(reason: SubagentPoolRejectionReason, threadId?: string): never {
+    if (reason === "parent_aborted") {
+      this.assertActive();
+      throw new Error("Parent execution aborted");
+    }
+    if (reason === "concurrency_limit_reached") {
+      throw new Error("Subagent concurrency limit reached");
+    }
+    if (reason === "closed") {
+      throw new Error(`Subagent ${threadId} is closed; resume it before sending input`);
+    }
+    if (reason === "not_found") {
+      throw new Error(`Subagent ${threadId} was not found under the current parent`);
+    }
+    throw new Error(`Subagent transition rejected (${reason})`);
+  }
+
+  private stepOrThrow(input: SubagentPoolInput, threadId?: string): readonly SubagentPoolEffect[] {
+    const res = stepSubagentPool(this.pool, input);
+    if (!res.ok) this.throwRejection(res.reason, threadId);
+    this.pool = res.state;
+    return res.effects;
+  }
+
+  private record(threadId: string): SubagentChildRecord {
+    const child = this.pool.children.get(threadId);
+    if (!child) throw new Error(`Subagent ${threadId} was not found under the current parent`);
+    return child;
+  }
+
+  private snapshot(threadId: string): SubagentState {
+    const child = this.record(threadId);
+    return {
+      threadId: child.threadId,
+      status: child.status,
+      ...(child.output !== undefined && { output: child.output }),
+    };
   }
 
   private async emit(event: SubagentEvent<Agent>): Promise<void> {
@@ -298,10 +352,51 @@ export class SessionSubagents<Agent> implements SubagentControl {
     if (fact !== null) this.facts.push(fact);
   }
 
+  private async runEffects(effects: readonly SubagentPoolEffect[]): Promise<void> {
+    for (const effect of effects) {
+      const runtime = this.children.get(effect.threadId);
+      switch (effect.type) {
+        case "abort_turn":
+          runtime?.controller?.abort();
+          break;
+        case "start_turn":
+          if (runtime) this.launchTurnLoop(runtime);
+          break;
+        case "emit_thread_error":
+          await this.emit({
+            type: "thread_error",
+            threadId: effect.threadId,
+            message: effect.message,
+          });
+          break;
+        case "emit_thread_idle":
+          if (runtime) {
+            await this.emit({
+              type: "thread_idle",
+              threadId: effect.threadId,
+              agentName: runtime.thread.agentName,
+              stopReason: effect.stopReason,
+              interrupted: effect.interrupted,
+            });
+          }
+          break;
+        case "emit_thread_terminated":
+          if (runtime) {
+            await this.emit({
+              type: "thread_terminated",
+              threadId: effect.threadId,
+              agentName: runtime.thread.agentName,
+            });
+          }
+          break;
+      }
+    }
+  }
+
   private async createChild(request: CreateSubagent): Promise<SubagentState> {
     this.assertActive();
-    this.assertCapacity();
-    this.pendingCreates += 1;
+    this.stepOrThrow({ type: "create_begin" });
+    let committed = false;
     try {
       const resolved = await this.deps.resolveAgent(request);
       await this.deps.admission?.admit({ agent: resolved.agent });
@@ -315,8 +410,10 @@ export class SessionSubagents<Agent> implements SubagentControl {
         archived: false,
       });
       this.assertActive();
-      const child: Child<Agent> = { thread, pending: [], state: { threadId: thread.id, status: "idle" } };
-      this.children.set(thread.id, child);
+      this.stepOrThrow({ type: "create_commit", threadId: thread.id }, thread.id);
+      committed = true;
+      const runtime: ChildRuntime<Agent> = { thread };
+      this.children.set(thread.id, runtime);
       await this.emit({
         type: "thread_created",
         thread,
@@ -324,16 +421,20 @@ export class SessionSubagents<Agent> implements SubagentControl {
         ...(request.instructions !== undefined && { instructions: request.instructions }),
       });
       if (request.message !== undefined) {
-        await this.enqueueMessage(child, request.message);
-        this.startChild(child);
+        const message = await this.emitMessage(runtime, request.message);
+        const effects = this.stepOrThrow({ type: "send", threadId: thread.id, message }, thread.id);
+        await this.runEffects(effects);
       }
-      return this.snapshot(child);
+      return this.snapshot(thread.id);
     } finally {
-      this.pendingCreates -= 1;
+      if (!committed) {
+        const aborted = stepSubagentPool(this.pool, { type: "create_abort" });
+        if (aborted.ok) this.pool = aborted.state;
+      }
     }
   }
 
-  private child(threadId: string): Promise<Child<Agent>> {
+  private child(threadId: string): Promise<ChildRuntime<Agent>> {
     const existing = this.children.get(threadId);
     if (existing !== undefined) return Promise.resolve(existing);
     const pending = this.loads.get(threadId);
@@ -344,165 +445,161 @@ export class SessionSubagents<Agent> implements SubagentControl {
     return load;
   }
 
-  private async loadChild(threadId: string): Promise<Child<Agent>> {
+  private async loadChild(threadId: string): Promise<ChildRuntime<Agent>> {
     const thread = await this.deps.threads.find(threadId);
     if (thread === null || thread.parentThreadId !== this.deps.parentThreadId) {
       throw new Error(`Subagent ${threadId} was not found under the current parent`);
     }
     if (thread.archived) throw new Error(`Subagent ${threadId} is archived`);
-    let status: SubagentStatus = "idle";
-    let output: string | undefined;
-    const delivered = new Set<string>();
-    for (const fact of this.facts) {
-      if (fact.type === "message_sent" || ("threadId" in fact && fact.threadId !== threadId)) continue;
-      if (fact.type === "terminated") status = "closed";
-      // A previous process cannot still own a turn it reported as running.
-      if (fact.type === "running") status = "interrupted";
-      if (fact.type === "idle") status = fact.interrupted ? "interrupted" : status === "failed" ? "failed" : "completed";
-      if (fact.type === "error") status = "failed";
-      if (fact.type === "agent_message") output = fact.text;
-      if (fact.type === "message_received" && fact.fromMessageId) delivered.add(fact.fromMessageId);
-    }
-    const pending = this.facts.flatMap((fact) => fact.type === "message_sent" && fact.toThreadId === threadId && !delivered.has(fact.id)
-      ? [{ id: fact.id, text: fact.text }] : []);
-    const child: Child<Agent> = { thread, pending, output, state: { threadId, status, ...(output !== undefined && { output }) } };
-    this.children.set(threadId, child);
-    return child;
+    this.stepOrThrow({ type: "restore", threadId, facts: this.facts }, threadId);
+    const runtime: ChildRuntime<Agent> = { thread };
+    this.children.set(threadId, runtime);
+    return runtime;
   }
 
   private async sendMessage(input: { threadId: string; message: string }): Promise<SubagentState> {
     this.assertActive();
-    const child = await this.child(input.threadId);
-    if (child.state.status === "closed") throw new Error(`Subagent ${input.threadId} is closed; resume it before sending input`);
-    if (child.running === undefined) this.assertCapacity();
-    await this.enqueueMessage(child, input.message);
-    if (child.running === undefined) this.startChild(child);
-    return this.snapshot(child);
+    const runtime = await this.child(input.threadId);
+    const admission = canSendSubagentMessage(this.pool, input.threadId);
+    if (!admission.ok) this.throwRejection(admission.reason, input.threadId);
+    const message = await this.emitMessage(runtime, input.message);
+    const effects = this.stepOrThrow({ type: "send", threadId: input.threadId, message }, input.threadId);
+    await this.runEffects(effects);
+    return this.snapshot(input.threadId);
   }
 
-  private async enqueueMessage(child: Child<Agent>, text: string): Promise<void> {
+  private async emitMessage(runtime: ChildRuntime<Agent>, text: string): Promise<{ id: string; text: string }> {
     const id = this.deps.ids.messageId();
     await this.emit({
       type: "message_sent",
       id,
       fromThreadId: this.deps.parentThreadId,
-      toThreadId: child.thread.id,
-      toAgentName: child.thread.agentName,
+      toThreadId: runtime.thread.id,
+      toAgentName: runtime.thread.agentName,
       text,
     });
-    child.pending.push({ id, text });
+    return { id, text };
   }
 
-  private startChild(child: Child<Agent>): void {
+  private launchTurnLoop(runtime: ChildRuntime<Agent>): void {
     this.assertActive();
-    child.paused = false;
+    const threadId = runtime.thread.id;
     const parent = this.deps.abortSignal;
+
     const runTurn = async (): Promise<void> => {
       const controller = new AbortController();
-      child.controller = controller;
-      child.state = { threadId: child.thread.id, status: "running" };
+      runtime.controller = controller;
       const abortFromParent = () => controller.abort(parent.reason);
       parent.addEventListener("abort", abortFromParent, { once: true });
-      let stopReason: "end_turn" | "budget_reached" = "end_turn";
+      let pendingEffects: readonly SubagentPoolEffect[] = [];
+
       try {
-        const message = child.pending[0];
+        const message = this.record(threadId).pending[0];
         if (message !== undefined) {
           await this.emit({
             type: "message_received",
-            threadId: child.thread.id,
+            threadId,
             fromThreadId: this.deps.parentThreadId,
             fromAgentName: this.deps.parentAgentName,
             fromMessageId: message.id,
             text: message.text,
           });
-          child.pending.shift();
+          this.stepOrThrow({ type: "turn_message_delivered", threadId, messageId: message.id }, threadId);
         }
-        await this.emit({ type: "thread_running", threadId: child.thread.id, agentName: child.thread.agentName });
+        await this.emit({ type: "thread_running", threadId, agentName: runtime.thread.agentName });
         controller.signal.throwIfAborted();
         const result = await this.deps.turns.run({
-          thread: child.thread,
+          thread: runtime.thread,
           ...(message !== undefined && { message }),
           abortSignal: controller.signal,
           abortController: controller,
         });
-        stopReason = result.stopReason ?? "end_turn";
-        const last = result.agentMessages.at(-1);
-        if (last !== undefined) child.output = last;
         for (const text of result.agentMessages) {
-          this.facts.push({ type: "agent_message", threadId: child.thread.id, text });
+          this.facts.push({ type: "agent_message", threadId, text });
         }
-        child.state = {
-          threadId: child.thread.id,
-          status: controller.signal.aborted ? "interrupted" : "completed",
-          ...(child.output !== undefined && { output: child.output }),
-        };
+        const lastAgentMessage = result.agentMessages.at(-1);
+        pendingEffects = this.stepOrThrow(
+          {
+            type: "turn_completed",
+            threadId,
+            stopReason: result.stopReason ?? "end_turn",
+            aborted: controller.signal.aborted,
+            ...(lastAgentMessage !== undefined ? { lastAgentMessage } : {}),
+            parentAborted: parent.aborted,
+          },
+          threadId,
+        );
       } catch (error) {
-        child.state = { threadId: child.thread.id, status: controller.signal.aborted ? "interrupted" : "failed" };
-        if (!controller.signal.aborted) {
-          child.error = error instanceof Error ? error.message : String(error);
-          await this.emit({ type: "thread_error", threadId: child.thread.id, message: child.error });
-        }
+        const aborted = controller.signal.aborted;
+        const errorMessage = aborted ? undefined : (error instanceof Error ? error.message : String(error));
+        pendingEffects = this.stepOrThrow(
+          {
+            type: "turn_failed",
+            threadId,
+            aborted,
+            ...(errorMessage !== undefined ? { errorMessage } : {}),
+            parentAborted: parent.aborted,
+          },
+          threadId,
+        );
       } finally {
         parent.removeEventListener("abort", abortFromParent);
-        await this.emit({
-          type: "thread_idle",
-          threadId: child.thread.id,
-          agentName: child.thread.agentName,
-          stopReason: child.state.status === "failed" ? "retries_exhausted" : controller.signal.aborted ? "end_turn" : stopReason,
-          interrupted: controller.signal.aborted,
-        });
-        child.controller = undefined;
+        try {
+          await this.runEffects(pendingEffects);
+        } finally {
+          runtime.controller = undefined;
+        }
       }
     };
-    child.running = (async () => {
-      do { await runTurn(); }
-      while (child.pending.length > 0 && !child.paused && !parent.aborted && child.state.status !== "failed");
-    })().finally(() => { child.running = undefined; });
+
+    runtime.running = (async () => {
+      while (true) {
+        await runTurn();
+        const child = this.record(threadId);
+        if (!child.activeTurn) break;
+        if (child.paused || parent.aborted) {
+          this.stepOrThrow({ type: "turn_yield_paused", threadId, parentAborted: parent.aborted }, threadId);
+          break;
+        }
+      }
+    })().finally(() => { runtime.running = undefined; });
+
     // A child failure is returned through its status. Persistence failures
     // still reach the parent's drain barrier, without an unhandled rejection.
-    void child.running.catch(() => undefined);
+    void runtime.running.catch(() => undefined);
   }
 
   private async interruptChild(input: { threadId: string }): Promise<SubagentState> {
-    const child = await this.child(input.threadId);
-    child.paused = true;
-    child.controller?.abort();
-    await child.running;
-    return this.snapshot(child);
+    const runtime = await this.child(input.threadId);
+    const effects = this.stepOrThrow({ type: "interrupt", threadId: input.threadId }, input.threadId);
+    await this.runEffects(effects);
+    await runtime.running;
+    return this.snapshot(input.threadId);
   }
 
   private async closeChild(input: { threadId: string }): Promise<SubagentState> {
-    const child = await this.child(input.threadId);
     await this.interruptChild(input);
-    if (child.state.status !== "closed") {
-      await this.emit({ type: "thread_terminated", threadId: child.thread.id, agentName: child.thread.agentName });
-      child.state = { ...child.state, status: "closed" };
-    }
-    return this.snapshot(child);
+    const effects = this.stepOrThrow({ type: "close", threadId: input.threadId }, input.threadId);
+    await this.runEffects(effects);
+    return this.snapshot(input.threadId);
   }
 
   private async resumeChild(input: { threadId: string; message?: string }): Promise<SubagentState> {
     this.assertActive();
-    const child = await this.child(input.threadId);
-    if (child.running !== undefined) {
-      if (input.message !== undefined) await this.enqueueMessage(child, input.message);
-      return this.snapshot(child);
-    }
-    if (input.message !== undefined || child.pending.length > 0) {
-      this.assertCapacity();
-      if (input.message !== undefined) await this.enqueueMessage(child, input.message);
-      this.startChild(child);
-    } else {
-      await this.emit({
-        type: "thread_idle",
-        threadId: child.thread.id,
-        agentName: child.thread.agentName,
-        stopReason: "end_turn",
-        interrupted: false,
-      });
-      child.state = { ...child.state, status: "idle" };
-    }
-    return this.snapshot(child);
+    const runtime = await this.child(input.threadId);
+    const admission = canResumeSubagent(this.pool, input.threadId, input.message !== undefined);
+    if (!admission.ok) this.throwRejection(admission.reason, input.threadId);
+    const message = input.message !== undefined ? await this.emitMessage(runtime, input.message) : undefined;
+    const effects = this.stepOrThrow(
+      {
+        type: "resume",
+        threadId: input.threadId,
+        ...(message !== undefined ? { message } : {}),
+      },
+      input.threadId,
+    );
+    await this.runEffects(effects);
+    return this.snapshot(input.threadId);
   }
 }
 
