@@ -63,15 +63,11 @@ describe("managed cap_cli Vault credentials (Cloudflare)", () => {
     const official = await post(`/v1/vaults/${id}/cap_cli_device_flow`, { cli_id: "gh" });
     expect(official.status).toBe(404);
 
-    // The remaining legacy /v1/oma/vaults routes keep their behaviour.
+    // Legacy /v1/oma/vaults CRUD routes are retired; only the device-flow extension remains mounted.
     const legacy = await post("/v1/oma/vaults", { name: "legacy vault" });
-    expect(legacy.status, await legacy.clone().text()).toBe(201);
-    const legacyVault = await legacy.json();
+    expect(legacy.status).toBe(404);
     const legacyList = await api("/v1/oma/vaults", { headers: HEADERS });
-    expect(legacyList.status).toBe(200);
-    expect(JSON.stringify(await legacyList.json())).toContain(legacyVault.id);
-    const legacyGet = await api(`/v1/oma/vaults/${legacyVault.id}`, { headers: HEADERS });
-    expect(legacyGet.status).toBe(200);
+    expect(legacyList.status).toBe(404);
   });
 
   it("reports not_found for a non-managed session from the placeholder RPC", async () => {

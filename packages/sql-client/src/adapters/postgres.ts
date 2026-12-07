@@ -29,7 +29,7 @@
 // loaded by createPostgresSqlClient so importing this package doesn't
 // require `postgres` to be installed.
 
-import { transactionScope } from "../transaction-scope";
+import { transactionScope, validateRowLockKey } from "../transaction-scope";
 import type { SqlRowLockTransactions } from "../ports";
 import { driverRetry } from "../db-errors";
 import { translatePostgresError } from "./postgres-errors";
@@ -177,22 +177,31 @@ export class PostgresSqlClient implements SqlClient {
       return { supported, engine: "postgres", version: String(row?.version ?? "unknown"),
         reason: supported ? "PostgreSQL >=9.5; READ COMMITTED row locks" : "Unknown or unsupported PostgreSQL version; use CAS" };
     },
-    run: async (body) => this.sql.begin(async (tx) => {
-      await tx.unsafe("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-      const scope = transactionScope(async (text, params) => {
-        const translated = translatePlaceholders(text);
-        const statement = new PostgresSqlStatement(tx, translated.text, translated.count).bind(...params) as PostgresSqlStatement;
-        return statement.executeRunIn(tx);
+    run: async (body, options) => {
+      const lockKey = validateRowLockKey(options?.lockKey);
+      return this.sql.begin(async (tx) => {
+        await tx.unsafe("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+        if (lockKey !== undefined) {
+          await tx.unsafe(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            [lockKey, "openma_row_lock"],
+          );
+        }
+        const scope = transactionScope(async (text, params) => {
+          const translated = translatePlaceholders(text);
+          const statement = new PostgresSqlStatement(tx, translated.text, translated.count).bind(...params) as PostgresSqlStatement;
+          return statement.executeRunIn(tx);
+        });
+        try {
+          const result = await body(scope.client);
+          await scope.close();
+          return result;
+        } catch (error) {
+          await scope.close().catch(() => undefined);
+          throw error;
+        }
       });
-      try {
-        const result = await body(scope.client);
-        await scope.close();
-        return result;
-      } catch (error) {
-        await scope.close().catch(() => undefined);
-        throw error;
-      }
-    }),
+    },
   };
 
   prepare(text: string): SqlStatement {
@@ -250,7 +259,27 @@ export class PostgresSqlClient implements SqlClient {
  * 287396, so coercing here is safe and saves every repo from doing
  * `Number(row.created_at)` itself.
  */
-export async function createPostgresSqlClient(dsn: string): Promise<SqlClient & {close():Promise<void>}> {
+export interface CreatePostgresSqlClientOptions {
+  /** Disable prepared statements (`false` required for PgBouncer / Hyperdrive transaction pooling). */
+  prepare?: boolean;
+  /** Maximum pool size per isolate/process. */
+  max?: number;
+  /** Skip initial pg_type catalog round-trip when not using custom types. */
+  fetchTypes?: boolean;
+  /** Idle connection close timeout in seconds (useful in short-lived Workers). */
+  idleTimeoutSeconds?: number;
+  /** Connection establish timeout in seconds. */
+  connectTimeoutSeconds?: number;
+}
+
+export interface HyperdriveBindingLike {
+  readonly connectionString: string;
+}
+
+export async function createPostgresSqlClient(
+  dsn: string,
+  options: CreatePostgresSqlClientOptions = {},
+): Promise<SqlClient & {close():Promise<void>}> {
   type PgFactory = ((dsn: string, opts?: unknown) => PgSql);
   type PgModule = { default: PgFactory };
   const mod = (await import(/* @vite-ignore */ "postgres" as string).catch(
@@ -262,6 +291,11 @@ export async function createPostgresSqlClient(dsn: string): Promise<SqlClient & 
     },
   )) as PgModule;
   const sql = mod.default(dsn, {
+    ...(options.prepare !== undefined ? { prepare: options.prepare } : {}),
+    ...(options.max !== undefined ? { max: options.max } : {}),
+    ...(options.fetchTypes !== undefined ? { fetch_types: options.fetchTypes } : {}),
+    ...(options.idleTimeoutSeconds !== undefined ? { idle_timeout: options.idleTimeoutSeconds } : {}),
+    ...(options.connectTimeoutSeconds !== undefined ? { connect_timeout: options.connectTimeoutSeconds } : {}),
     types: {
       // OID 20 = BIGINT (int8). Coerce to JS number — fine for ms timestamps,
       // counters, and sizes well below 2^53.
@@ -269,4 +303,21 @@ export async function createPostgresSqlClient(dsn: string): Promise<SqlClient & 
     },
   });
   return Object.assign(new PostgresSqlClient(sql), {close: async()=>{await sql.end?.();}});
+}
+
+/**
+ * Open a per-request PostgreSQL `SqlClient` over a Cloudflare Hyperdrive binding.
+ * Sets transaction-pool-safe defaults (`prepare: false`, `max: 5`, `fetchTypes: false`);
+ * callers in Workers MUST `close()` via `ctx.waitUntil(client.close())`.
+ */
+export async function createHyperdrivePostgresSqlClient(
+  binding: HyperdriveBindingLike,
+  options: CreatePostgresSqlClientOptions = {},
+): Promise<SqlClient & { close(): Promise<void> }> {
+  return createPostgresSqlClient(binding.connectionString, {
+    prepare: false,
+    max: 5,
+    fetchTypes: false,
+    ...options,
+  });
 }

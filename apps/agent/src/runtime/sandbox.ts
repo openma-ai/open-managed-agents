@@ -1067,8 +1067,8 @@ export class CloudflareSandbox
     if (!opts.tenantId || !opts.sessionId) {
       throw new Error("Cloudflare outbound context requires tenantId and sessionId");
     }
-    this.outboundRequired = opts.required === true;
-    if (this.outboundRequired && this.env.MAIN_MCP === undefined) {
+    const nextRequired = opts.required === true;
+    if (nextRequired && this.env.MAIN_MCP === undefined) {
       throw new Error("Cloudflare required credential egress needs MAIN_MCP");
     }
     let controlPlane: URL | null = null;
@@ -1082,13 +1082,14 @@ export class CloudflareSandbox
         throw new Error("Cloudflare control-plane base URL must use HTTP(S)");
       }
     }
-    this.controlPlaneHostname = controlPlane?.hostname ?? null;
-    this.lastOutboundOpts = {
+    const nextControlPlaneHostname = controlPlane?.hostname ?? null;
+    const nextOutboundOpts = {
       environmentId: opts.environmentId,
       workId: opts.workId,
       tokenSha256: opts.tokenSha256,
-      required: this.outboundRequired,
+      required: nextRequired,
     };
+    let bound = false;
     try {
       const sandbox = await this.getSandbox();
       const hasFn = typeof sandbox.setOutboundHandler === "function";
@@ -1096,50 +1097,58 @@ export class CloudflareSandbox
         `[sandbox] setOutboundContext tenant=${opts.tenantId.slice(0, 8)} sid=${opts.sessionId.slice(0, 12)} hasFn=${hasFn}`,
       );
       if (!hasFn) {
-        if (this.outboundRequired) {
+        if (nextRequired) {
           throw new Error("Cloudflare Sandbox does not expose setOutboundHandler");
         }
-        return;
-      }
-      await sandbox.setOutboundHandler("inject_vault_creds", {
-        tenantId: opts.tenantId,
-        environmentId: opts.environmentId,
-        sessionId: opts.sessionId,
-        workId: opts.workId,
-        tokenSha256: opts.tokenSha256,
-        required: this.outboundRequired,
-      });
-      if (typeof sandbox.setOutboundByHost === "function") {
-        const context = {
+      } else {
+        await sandbox.setOutboundHandler("inject_vault_creds", {
           tenantId: opts.tenantId,
           environmentId: opts.environmentId,
           sessionId: opts.sessionId,
           workId: opts.workId,
           tokenSha256: opts.tokenSha256,
-          required: this.outboundRequired,
-          controlPlaneOrigin: controlPlane?.origin,
-        };
-        const bindings = [
-          sandbox.setOutboundByHost("api.github.com", "github_auth", context),
-          sandbox.setOutboundByHost("github.com", "github_auth", context),
-        ];
-        if (controlPlane) {
-          bindings.push(sandbox.setOutboundByHost(
-            controlPlane.hostname,
-            "openma_control_plane",
-            context,
-          ));
+          required: nextRequired,
+        });
+        if (typeof sandbox.setOutboundByHost === "function") {
+          const context = {
+            tenantId: opts.tenantId,
+            environmentId: opts.environmentId,
+            sessionId: opts.sessionId,
+            workId: opts.workId,
+            tokenSha256: opts.tokenSha256,
+            required: nextRequired,
+            controlPlaneOrigin: controlPlane?.origin,
+          };
+          const bindings = [
+            sandbox.setOutboundByHost("api.github.com", "github_auth", context),
+            sandbox.setOutboundByHost("github.com", "github_auth", context),
+          ];
+          if (controlPlane) {
+            bindings.push(sandbox.setOutboundByHost(
+              controlPlane.hostname,
+              "openma_control_plane",
+              context,
+            ));
+          }
+          await Promise.all(bindings);
+        } else if (controlPlane && nextRequired) {
+          throw new Error("Cloudflare Sandbox does not expose setOutboundByHost");
         }
-        await Promise.all(bindings);
-      } else if (controlPlane && this.outboundRequired) {
-        throw new Error("Cloudflare Sandbox does not expose setOutboundByHost");
+        console.log(`[sandbox] setOutboundHandler bound (RPC mode)`);
       }
-      console.log(`[sandbox] setOutboundHandler bound (RPC mode)`);
+      bound = true;
     } catch (err) {
       console.error(
         `[sandbox] setOutboundContext failed: ${(err as Error).message ?? err}`,
       );
-      if (this.outboundRequired) throw err;
+      if (nextRequired) throw err;
+    }
+    if (bound) {
+      // Commit outbound state only after validation and RPC binding succeed so
+      // a thrown validation/RPC error never leaves torn outbound settings.
+      this.outboundRequired = nextRequired;
+      this.controlPlaneHostname = nextControlPlaneHostname;
+      this.lastOutboundOpts = nextOutboundOpts;
     }
   }
 
@@ -1258,6 +1267,9 @@ export class CloudflareSandbox
     // a role in the hang loop).
     this.sandboxPromise = null;
     this.mounted = false;
+    this.outboundRequired = false;
+    this.controlPlaneHostname = null;
+    this.lastOutboundOpts = null;
   }
 
   /**

@@ -1,0 +1,38 @@
+{
+  "name": "@open-managed-agents/platform-vercel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./ephemeral-fanout": "./src/ephemeral-fanout.ts",
+    "./wakeup-scheduler": "./src/wakeup-scheduler.ts",
+    "./runtime-host": "./src/runtime-host.ts",
+    "./environment-worker": "./src/environment-worker.ts",
+    "./config": "./src/config.ts",
+    "./handler": "./src/handler.ts",
+    "./planes/types": "./src/planes/types.ts",
+    "./planes/brain-handler": "./src/planes/brain-handler.ts",
+    "./planes/tool-handler": "./src/planes/tool-handler.ts",
+    "./planes/environment-handler": "./src/planes/environment-handler.ts",
+    "./planes/control-plane-handler": "./src/planes/control-plane-handler.ts"
+  },
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@open-managed-agents/environment-dispatch-vercel": "workspace:*",
+    "@open-managed-agents/managed-runtime-host": "workspace:*",
+    "@open-managed-agents/session-runtime-contract": "workspace:*",
+    "@open-managed-agents/session-wakeup": "workspace:*",
+    "@open-managed-agents/sql-client": "workspace:*",
+    "@open-managed-agents/vercel-sandbox-contract": "workspace:*",
+    "cron-schedule": "6.0.0",
+    "effect": "3.22.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "vitest": "^5.0.5"
+  }
+}

@@ -6,6 +6,7 @@ const checks = [
   ["typecheck", ["pnpm", "exec", "tsc", "--noEmit"]],
   ["test wiring", ["node", "scripts/check-test-wiring.mjs"]],
   ["architecture", ["pnpm", "run", "test:architecture"]],
+  ["fvdd", ["pnpm", "run", "test:fvdd"]],
 ];
 
 // Strip GIT_* hook environment variables (e.g. GIT_DIR, GIT_INDEX_FILE,

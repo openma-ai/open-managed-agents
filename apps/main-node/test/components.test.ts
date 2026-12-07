@@ -226,17 +226,13 @@ describe("createNodeControlPlane(components)", () => {
     }));
     expect(official.status).toBe(404);
 
-    // The remaining legacy /v1/oma/vaults routes keep their behaviour.
+    // Legacy /v1/oma/vaults CRUD routes are retired; only the device-flow extension remains mounted.
     const legacy = await cp.fetch(new Request("http://localhost/v1/oma/vaults", {
       method: "POST", headers: v1, body: JSON.stringify({ name: "legacy vault" }),
     }));
-    expect(legacy.status, await legacy.clone().text()).toBe(201);
-    const legacyVault = await legacy.json() as { id: string };
+    expect(legacy.status).toBe(404);
     const legacyList = await cp.fetch(new Request("http://localhost/v1/oma/vaults", { headers: v1 }));
-    expect(legacyList.status).toBe(200);
-    expect(JSON.stringify(await legacyList.json())).toContain(legacyVault.id);
-    const legacyGet = await cp.fetch(new Request(`http://localhost/v1/oma/vaults/${legacyVault.id}`, { headers: v1 }));
-    expect(legacyGet.status).toBe(200);
+    expect(legacyList.status).toBe(404);
   });
 
   it("authenticates through the caller-supplied auth component", async () => {

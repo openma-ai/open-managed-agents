@@ -9,18 +9,11 @@ export type {
   RouteServicesArg,
   EventStreamHub,
   BackgroundRunner,
-  SessionRegistryLike,
 } from "./types";
 export { resolveServices } from "./types";
 
 export { buildWorkStartupFailureRoutes } from "./work-startup-failure";
 export { buildWorkInputRoutes } from "./work-inputs";
-
-export { buildAgentRoutes } from "./agents";
-export type { AgentRoutesDeps } from "./agents";
-
-export { buildVaultRoutes } from "./vaults";
-export type { VaultRoutesDeps } from "./vaults";
 
 export { buildModelCardRoutes } from "./model-cards";
 export { modelCardProbeUrl } from "./model-cards";
@@ -43,12 +36,6 @@ export type {
   SessionLifecycleHooks,
   OutputsAdapter,
 } from "./sessions";
-
-export { buildMemoryRoutes } from "./memory";
-export type { MemoryRoutesDeps } from "./memory";
-
-export { buildDreamRoutes } from "./dreams";
-export type { DreamRoutesDeps } from "./dreams";
 
 export { buildTenantRoutes, buildMeRoutes } from "./tenants";
 export type { TenantRoutesDeps, MeRoutesDeps } from "./tenants";

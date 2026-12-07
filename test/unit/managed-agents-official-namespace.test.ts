@@ -95,8 +95,9 @@ describe("official /v1 namespace", () => {
 
   it("uses the official skills API, including version content preview", () => {
     expect(nodeComposition).toContain('v1.route("/skills", managedSkillsRoutes)');
-    expect(nodeComposition).toContain('v1.route("/oma/skills", buildNodeSkillsRoutes');
-    expect(nodeComposition).not.toContain('v1.route("/skills", buildNodeSkillsRoutes');
+    expect(nodeComposition).not.toContain("buildNodeSkillsRoutes");
+    expect(nodeComposition).not.toContain("/oma/skills");
+    expect(cloudflareComposition).not.toContain("/v1/oma/skills");
     expect(skillsConsole).toContain('const SKILLS_API = "/v1/skills"');
     expect(skillsConsole).not.toContain("/v1/oma/skills");
   });
@@ -106,5 +107,19 @@ describe("official /v1 namespace", () => {
     for (const [path, source] of Object.entries(productionSources)) {
       expect(source, path).not.toMatch(bareOmaPath);
     }
+  });
+
+  it("retires legacy /v1/oma/agents and legacy /v1/oma/vaults CRUD routes", () => {
+    expect(cloudflareComposition).not.toContain("/v1/oma/agents");
+    expect(cloudflareComposition).not.toContain("legacyAgentsRoutes");
+    expect(cloudflareComposition).not.toContain("legacyVaultsRoutes");
+    expect(cloudflareComposition).not.toContain("buildLegacyAgentRoutes");
+    expect(cloudflareComposition).not.toContain("buildLegacyVaultRoutes");
+    expect(cloudflareComposition).toContain('app.route("/v1/oma/vaults", managedCapCliDeviceFlowRoutes)');
+
+    expect(nodeComposition).not.toContain("/oma/agents");
+    expect(nodeComposition).not.toContain("buildLegacyAgentRoutes");
+    expect(nodeComposition).not.toContain("buildLegacyVaultRoutes");
+    expect(nodeComposition).toContain('v1.route("/oma/vaults", managedCapCliDeviceFlowRoutes)');
   });
 });

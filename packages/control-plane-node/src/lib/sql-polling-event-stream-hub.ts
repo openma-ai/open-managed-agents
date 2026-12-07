@@ -87,6 +87,14 @@ export class SqlPollingEventStreamHub implements EventStreamHub {
     writer: EventWriter,
     options: EventStreamHubAttachOptions = {},
   ): () => void {
+    if (this.stopped) {
+      try {
+        writer.close();
+      } catch {
+        // ignore
+      }
+      return () => {};
+    }
     let set = this.subs.get(sessionId);
     if (!set) {
       set = new Set();
@@ -146,7 +154,21 @@ export class SqlPollingEventStreamHub implements EventStreamHub {
     this.stopped = true;
     this.timer?.stop();
     this.timer = null;
-    await this.polling;
+    for (const set of this.subs.values()) {
+      for (const sub of set) {
+        try {
+          sub.writer.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.subs.clear();
+    const inflight = this.polling;
+    await inflight;
+    if (this.polling === inflight) {
+      this.polling = null;
+    }
   }
 
   /** Run one poll cycle. Exposed for tests and for the interval timer. */
@@ -209,6 +231,7 @@ export class SqlPollingEventStreamHub implements EventStreamHub {
 
     if (uninitialised.length > 0) {
       const tails = await this.readTails(uninitialised);
+      if (this.stopped) return;
       for (const sessionId of uninitialised) {
         const tail = tails.get(sessionId) ?? 0;
         const set = this.subs.get(sessionId);
@@ -224,8 +247,10 @@ export class SqlPollingEventStreamHub implements EventStreamHub {
 
     const entries = [...cursors.entries()];
     for (let i = 0; i < entries.length; i += this.sessionsPerQuery) {
+      if (this.stopped) return;
       const chunk = entries.slice(i, i + this.sessionsPerQuery);
       const rows = await this.readAfter(chunk);
+      if (this.stopped) return;
       for (const row of rows) this.deliverPersisted(row);
     }
   }

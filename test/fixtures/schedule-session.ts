@@ -13,7 +13,7 @@ async function api(path: string, body?: unknown) {
 
 /** Real migration/bootstrap and canonical Session creation, not an empty DO. */
 export async function createScheduleSession(label: string) {
-  const agent = await api("/v1/oma/agents", {
+  const agent = await api("/v1/agents", {
     name: `schedule-${label}-${crypto.randomUUID()}`,
     model: "claude-sonnet-4-6",
     system: "Schedule integration test",

@@ -6,7 +6,7 @@
 // stores therefore stay behind their existing Ports and never branch on a
 // concrete database.
 
-import { transactionScope } from "../transaction-scope";
+import { transactionScope, validateRowLockKey } from "../transaction-scope";
 import type { SqlRowLockTransactions } from "../ports";
 import { driverRetry } from "../db-errors";
 import { translateMysql2Error } from "./mysql2-errors";
@@ -821,14 +821,24 @@ export class Mysql2SqlClient implements SqlClient {
       }
       return { supported: true, engine: "mysql", version, reason: "MySQL >=8.0.11 / InnoDB; READ COMMITTED row locks" };
     },
-    run: async (body) => {
+    run: async (body, options) => {
+      const lockKey = validateRowLockKey(options?.lockKey);
       const connection = await this.pool.getConnection();
+      let lockAcquired = false;
       const scope = transactionScope(async (text, params) => {
         const statement = new Mysql2SqlStatement(connection, this.owner,
           translatePortableStatement(text), countPlaceholders(text)).bind(...params) as Mysql2SqlStatement;
         return statement.executeRunIn(connection);
       });
       try {
+        if (lockKey !== undefined) {
+          const [lockRows] = await connection.execute("SELECT GET_LOCK(?, 10) AS acquired", [lockKey]);
+          const acquired = Array.isArray(lockRows) ? lockRows[0]?.acquired : undefined;
+          if (Number(acquired ?? 0) !== 1) {
+            throw new Error(`Failed to acquire MySQL advisory lock "${lockKey}"`);
+          }
+          lockAcquired = true;
+        }
         await connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
         await connection.beginTransaction();
         const result = await body(scope.client);
@@ -840,6 +850,9 @@ export class Mysql2SqlClient implements SqlClient {
         await connection.rollback().catch(() => undefined);
         throw error;
       } finally {
+        if (lockAcquired && lockKey !== undefined) {
+          await connection.execute("SELECT RELEASE_LOCK(?)", [lockKey]).catch(() => undefined);
+        }
         connection.release();
       }
     },

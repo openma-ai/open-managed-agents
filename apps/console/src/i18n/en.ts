@@ -74,7 +74,6 @@ export const en: Messages = {
     memoryStores: "Memory Stores",
     modelCards: "Model Cards",
     apiKeys: "API Keys",
-    localRuntimes: "Local Runtimes",
     integrations: "Matter",
     loops: "Loops",
     bonds: "Bonds",
@@ -521,13 +520,6 @@ export const en: Messages = {
     mountPathHint: "Mount path becomes",
     settingsArchiveHint:
       "To archive or delete this store, use the actions in the page header.",
-  },
-
-  runtimes: {
-    connectRuntime: "Connect runtime",
-    searchRuntimes: "Search runtimes…",
-    noMatchingRuntimes: "No matching runtimes",
-    noRuntimesYet: "No runtimes yet",
   },
 
   deployments: {

@@ -21,7 +21,7 @@
 import type { LanguageModelMiddleware } from "ai";
 
 /** Object store the middleware writes bodies into. Hosts pass their own
- *  bucket (CF: env.FILES_BUCKET); only `put` of a JSON string is used. */
+ *  object store port; only `put` of a JSON string is used. */
 export interface LlmLogObjectStorePort {
   put(
     key: string,
@@ -33,10 +33,9 @@ export interface LlmLogObjectStorePort {
 export interface LlmLoggingContext {
   tenant_id: string;
   session_id: string;
-  /** Object store (typically env.FILES_BUCKET). When null/undefined the
-   *  middleware is a no-op pass-through — useful for tests + when the
-   *  binding is missing. */
-  r2: LlmLogObjectStorePort | null | undefined;
+  /** Object store port. When null/undefined the middleware is a no-op
+   *  pass-through — useful for tests + when storage is unconfigured. */
+  objectStore: LlmLogObjectStorePort | null | undefined;
   /** Lazy resolver for the span event id this call is paired with.
    *  host harness mints the id in `experimental_onStepStart` BEFORE the
    *  provider call fires; the middleware reads via this closure so the
@@ -84,7 +83,7 @@ export function llmLoggingMiddleware(
     wrapStream: async ({ doStream, params, model }) => {
       const startedAt = new Date().toISOString();
       const startedAtMs = Date.now();
-      const r2 = ctx.r2;
+      const store = ctx.objectStore;
       const eventId = ctx.spanIdResolver();
       // Defer the underlying provider call. If it throws (provider
       // error / network), the catch below records the failure and
@@ -95,7 +94,7 @@ export function llmLoggingMiddleware(
       } catch (err) {
         // Best-effort error log — model calls that fail before
         // returning a stream still produce something we want to keep.
-        if (r2 && eventId) {
+        if (store && eventId) {
           const body = {
             event_id: eventId,
             model: (model as { modelId?: string }).modelId,
@@ -106,7 +105,7 @@ export function llmLoggingMiddleware(
             error: err instanceof Error ? err.message : String(err),
             error_class: err instanceof Error ? err.name : undefined,
           };
-          void r2
+          void store
             .put(
               `t/${ctx.tenant_id}/sessions/${ctx.session_id}/llm/${eventId}.json`,
               JSON.stringify(body),
@@ -114,20 +113,20 @@ export function llmLoggingMiddleware(
             )
             .catch((putErr) => {
               const m = putErr instanceof Error ? putErr.message : String(putErr);
-              console.warn(`[llm-log] R2 PUT (error path) failed: ${m}`);
+              console.warn(`[llm-log] objectStore PUT (error path) failed: ${m}`);
             });
         }
         throw err;
       }
 
       // Tee the stream: pass chunks through to the harness, accumulate
-      // a copy for the R2 PUT. AI SDK's stream parts are JSON-shaped
+      // a copy for the object store PUT. AI SDK's stream parts are JSON-shaped
       // typed objects (text, reasoning, tool-call, etc.), not raw
       // bytes — so we serialize each one verbatim into an array. The
       // resulting body is bounded by step.content size; not an issue
       // for typical Anthropic responses. Tool-result payloads stay in
       // the events table separately.
-      if (!r2 || !eventId) return result;
+      if (!store || !eventId) return result;
 
       const collected: unknown[] = [];
       const teed = result.stream.pipeThrough(
@@ -153,14 +152,14 @@ export function llmLoggingMiddleware(
               },
             };
             try {
-              await r2.put(
+              await store.put(
                 `t/${ctx.tenant_id}/sessions/${ctx.session_id}/llm/${eventId}.json`,
                 JSON.stringify(body),
                 { httpMetadata: { contentType: "application/json" } },
               );
             } catch (err) {
               const m = err instanceof Error ? err.message : String(err);
-              console.warn(`[llm-log] R2 PUT failed for ${eventId}: ${m}`);
+              console.warn(`[llm-log] objectStore PUT failed for ${eventId}: ${m}`);
             }
           },
         }),
@@ -172,13 +171,13 @@ export function llmLoggingMiddleware(
     wrapGenerate: async ({ doGenerate, params, model }) => {
       const startedAt = new Date().toISOString();
       const startedAtMs = Date.now();
-      const r2 = ctx.r2;
+      const store = ctx.objectStore;
       const eventId = ctx.spanIdResolver();
       let result;
       try {
         result = await doGenerate();
       } catch (err) {
-        if (r2 && eventId) {
+        if (store && eventId) {
           const body = {
             event_id: eventId,
             model: (model as { modelId?: string }).modelId,
@@ -189,7 +188,7 @@ export function llmLoggingMiddleware(
             error: err instanceof Error ? err.message : String(err),
             error_class: err instanceof Error ? err.name : undefined,
           };
-          void r2
+          void store
             .put(
               `t/${ctx.tenant_id}/sessions/${ctx.session_id}/llm/${eventId}.json`,
               JSON.stringify(body),
@@ -197,13 +196,13 @@ export function llmLoggingMiddleware(
             )
             .catch((putErr) => {
               const m = putErr instanceof Error ? putErr.message : String(putErr);
-              console.warn(`[llm-log] R2 PUT (error path) failed: ${m}`);
+              console.warn(`[llm-log] objectStore PUT (error path) failed: ${m}`);
             });
         }
         throw err;
       }
 
-      if (!r2 || !eventId) return result;
+      if (!store || !eventId) return result;
       const body = {
         event_id: eventId,
         model: (model as { modelId?: string }).modelId,
@@ -214,14 +213,14 @@ export function llmLoggingMiddleware(
         response: result,
       };
       try {
-        await r2.put(
+        await store.put(
           `t/${ctx.tenant_id}/sessions/${ctx.session_id}/llm/${eventId}.json`,
           JSON.stringify(body),
           { httpMetadata: { contentType: "application/json" } },
         );
       } catch (err) {
         const m = err instanceof Error ? err.message : String(err);
-        console.warn(`[llm-log] R2 PUT failed for ${eventId}: ${m}`);
+        console.warn(`[llm-log] objectStore PUT failed for ${eventId}: ${m}`);
       }
       return result;
     },

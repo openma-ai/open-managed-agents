@@ -152,20 +152,18 @@ describe("Cloudflare session resume picks up published MCP tools", () => {
 
     const userId = `usr_${crypto.randomUUID()}`;
     await seedUser(userId);
-    const vault = await post("/v1/oma/vaults", { name: `resume-vault-${userId}` });
-    expect(vault.status).toBe(201);
-    const vaultId = ((await vault.json()) as { id: string }).id;
-    const cred = await post(`/v1/oma/vaults/${vaultId}/credentials`, {
-      display_name: "published slack",
-      auth: {
-        type: "static_bearer",
-        mcp_server_url: `${MCP_ORIGIN}/mcp`,
-        token: "published-token",
-      },
-    });
-    expect(cred.status).toBe(201);
+    const vaultRes = await post("/v1/oma/internal/vaults", {
+      action: "create_with_credential",
+      userId,
+      vaultName: `resume-vault-${userId}`,
+      displayName: "published slack",
+      mcpServerUrl: `${MCP_ORIGIN}/mcp`,
+      bearerToken: "published-token",
+    }, { "content-type": "application/json", "x-internal-secret": SECRET });
+    expect(vaultRes.status).toBe(200);
+    const { vaultId } = (await vaultRes.json()) as { vaultId: string; credentialId: string };
 
-    const agentRes = await post("/v1/oma/agents", {
+    const agentRes = await post("/v1/agents", {
       name: `Resume MCP ${userId}`,
       model: "resume-mcp-mock",
       system: "frozen system prompt",
@@ -246,7 +244,7 @@ describe("Cloudflare session resume picks up published MCP tools", () => {
   it("fails fast when the session is not idle and does not append the event", async () => {
     const userId = `usr_${crypto.randomUUID()}`;
     await seedUser(userId);
-    const agentRes = await post("/v1/oma/agents", {
+    const agentRes = await post("/v1/agents", {
       name: `Resume idle ${userId}`,
       model: "claude-sonnet-4-6",
       system: "stay frozen",

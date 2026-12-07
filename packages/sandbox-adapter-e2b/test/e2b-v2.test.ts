@@ -328,9 +328,34 @@ describe("E2B v2 storage", () => {
     // Idempotent while the credentials are fresh; turn_end publishes nothing (mounts are live).
     await ports.storage.attach({ runtime: acquired.runtime, scope, fence, stores, outputs, signal });
     await ports.storage.sync({ runtime: acquired.runtime, scope, fence, stores, outputs, reason: "turn_end", signal });
-    expect(fake.calls.commands.filter((c) => c.cmd.includes("rclone mount "))).toHaveLength(3);
+    expect(fake.calls.commands.filter((c) => c.cmd.includes("rclone mount ':"))).toHaveLength(3);
     await ports.storage.detach({ runtime: acquired.runtime, scope });
     expect(fake.calls.commands.filter((c) => c.cmd.startsWith("umount"))).toHaveLength(3);
+  });
+
+  it("native: drains writable VFS write-back queues at turn/checkpoint/stop boundaries, skipping interval and read-only mounts", async () => {
+    const fake = fakeSdk();
+    const kit = adapter(fake, { objectStorage: objectStorage() });
+    const { ports } = createSandboxPorts(kit, { storage: {} as never, egress: gatewayDeps });
+    const acquired = await kit.lifecycle.acquire({ scope, plan, signal });
+    if (acquired === "gone") throw new Error("unexpected");
+    await ports.storage.attach({ runtime: acquired.runtime, scope, fence, stores, outputs, signal });
+
+    await ports.storage.sync({ runtime: acquired.runtime, scope, fence, stores, outputs, reason: "interval", signal });
+    expect(fake.calls.commands.filter((c) => c.cmd.includes("OMA_RCLONE_DRAIN_V1"))).toHaveLength(0);
+
+    for (const reason of ["checkpoint", "turn_end", "before_stop"] as const) {
+      await ports.storage.sync({ runtime: acquired.runtime, scope, fence, stores, outputs, reason, signal });
+    }
+    const drains = fake.calls.commands.filter((c) => c.cmd.includes("OMA_RCLONE_DRAIN_V1"));
+    expect(drains).toHaveLength(3);
+    for (const call of drains) {
+      expect(call.opts.user).toBe("root");
+      expect(call.opts.envs ?? {}).not.toHaveProperty("HTTPS_PROXY");
+      expect(call.cmd).toContain("/mnt/session/outputs");
+      expect(call.cmd).toContain("/mnt/memory/notes");
+      expect(call.cmd).not.toContain("/mnt/memory/docs");
+    }
   });
 
   it("native: storage commands do not inherit the Session's relay env (rclone's S3 SDK rejects AWS_CA_BUNDLE)", async () => {

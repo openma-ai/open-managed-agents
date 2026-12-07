@@ -21,8 +21,6 @@ import {
   getCfServicesForTenant,
 } from "@open-managed-agents/services";
 import {
-  buildAgentRoutes as buildLegacyAgentRoutes,
-  buildVaultRoutes as buildLegacyVaultRoutes,
   buildSessionRoutes,
   buildApiKeyRoutes,
   buildMeRoutes,
@@ -113,7 +111,11 @@ import {
   withMissingManagedSessionSchemaFallback,
 } from "./lib/managed-session-runtime-source";
 import {
+  createCfSessionRuntimeBackend,
   createCloudflareManagedAgentsApp,
+  createLazyCfStatelessSqlClient,
+  parseCfSessionBackendMode,
+  resolveCfStatelessSqlDialect,
 } from "@open-managed-agents/platform-cloudflare";
 import {
   HttpMcpOAuth,
@@ -210,14 +212,8 @@ import {
 import { cfSessionCreateAdmission } from "./lib/cf-session-create-admission";
 import { cfSessionWorkAdmission } from "./lib/cf-session-work-admission";
 import type { KvStore } from "@open-managed-agents/kv-store";
-import { validateAgentLimits } from "./lib/limits";
 import { listMemberships, hasMembership } from "./auth-config";
 import legacyEnvironmentsRoutes from "./routes/environments";
-import capCliOauthRoutes from "./routes/cap-cli-oauth";
-import legacyMemoryRoutes from "./routes/memory";
-import dreamsRoutes from "./routes/dreams";
-import legacyFilesRoutes from "./routes/files";
-import legacySkillsRoutes from "./routes/skills";
 import modelCardsRoutes from "./routes/model-cards";
 import clawhubRoutes from "./routes/clawhub";
 import evalsRoutes from "./routes/evals";
@@ -234,10 +230,7 @@ import {
   type McpProxyPorts,
 } from "@open-managed-agents/http-routes/proxy";
 import { createBuiltinCapDeviceFlow } from "@open-managed-agents/oma-cap-adapter";
-import {
-  resolveGithubCredentials,
-  resolveManagedGithubCredentials,
-} from "./lib/github-creds";
+import { resolveManagedGithubCredentials } from "./lib/github-creds";
 import { buildCfScheduler } from "./lib/cf-scheduler-jobs";
 import { buildCfMemoryQueue, dispatchCfMemoryQueueBatch } from "./lib/cf-queue-handlers";
 import { logError, logWarn, recordEvent, errFields } from "@open-managed-agents/shared";
@@ -415,6 +408,48 @@ app.use("/v1/*", rateLimitMiddleware);
 // shared MAIN_DB for every tenant (zero behaviour change). Phase 4: routes
 // to per-tenant bindings published by the CICD sync script.
 app.use("/v1/*", tenantDbMiddleware);
+// Single-DB stateless runtime binding with ref-counted release so normal REST
+// requests and long-lived SSE streams share one connection pool and never leak it.
+app.use("/v1/*", async (c, next) => {
+  if (parseCfSessionBackendMode((c.env as Env).OMA_CF_SESSION_BACKEND) !== "stateless") {
+    await next();
+    return;
+  }
+  const scoped = c as unknown as AppCtx;
+  const fallbackSql = resolveTenantSql(scoped.var);
+  const statelessDb = createLazyCfStatelessSqlClient(scoped.env, fallbackSql);
+  let activeLeases = 1;
+  let closed = false;
+  const release = () => {
+    activeLeases = Math.max(0, activeLeases - 1);
+    if (activeLeases === 0 && !closed) {
+      closed = true;
+      const closing = statelessDb.close().catch(() => undefined);
+      try {
+        scoped.executionCtx.waitUntil(closing);
+      } catch {
+        void closing;
+      }
+    }
+  };
+  const retain = () => {
+    activeLeases += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      release();
+    };
+  };
+  scoped.set("tenantSql", statelessDb.sql);
+  scoped.set("tenantSqlDialect", statelessDb.dialect);
+  scoped.set("retainTenantSql", retain);
+  try {
+    await next();
+  } finally {
+    release();
+  }
+});
 // Build the platform-agnostic service container once per request and stash it
 // on c.var.services. Wiring (CF / Postgres / SQLite) lives in
 // packages/services — routes only see the abstract Services interface.
@@ -449,45 +484,13 @@ type AppCtx = import("hono").Context<{
     services: import("@open-managed-agents/services").Services;
     tenantDb: D1Database;
     tenantSql?: SqlClient;
+    tenantSqlDialect?: "postgres" | "sqlite";
+    retainTenantSql?: () => () => void;
   };
 }>;
 
 const cfRouteServicesFromCtx = (c: AppCtx) =>
   cfRouteServices(c as never);
-
-const legacyAgentsRoutes = new Hono<{
-  Bindings: Env;
-  Variables: { tenant_id: string; user_id?: string };
-}>().all("*", (c) => {
-  const ctx = c as unknown as AppCtx;
-  const services = ctx.var.services;
-  const app = buildLegacyAgentRoutes({
-    application: managedCoreApplicationFor(ctx).port(managedAgentsPortTokens.agents),
-    services: () => cfRouteServicesFromCtx(ctx),
-    validateModel: async (tenantId, model) => {
-      const cards = await services.modelCards.list({ tenantId });
-      const active = cards.filter((card) => card.archived_at === null);
-      if (active.length === 0) return { valid: true };
-      const modelId = typeof model === "string" ? model : model.id;
-      const match = active.find((card) => card.model_id === modelId);
-      if (!match) {
-        return {
-          valid: false,
-          error: `No model card with model_id "${modelId}". Create a card with that handle, or set agent.model to an existing card's model_id.`,
-        };
-      }
-      return { valid: true };
-    },
-    validateAgentLimits: (body) =>
-      validateAgentLimits(body as Parameters<typeof validateAgentLimits>[0]),
-    hasActiveSessionsByAgent: async (tenantId, agentId) =>
-      await services.sessions.hasActiveByAgent({ tenantId, agentId }) ||
-      (await resolveTenantSql(ctx.var).prepare("SELECT id FROM managed_sessions WHERE workspace_id = ? AND agent_id = ? AND archived_at IS NULL LIMIT 1").bind(tenantId, agentId).first()) !== null,
-    hasActiveEvalsByAgent: (tenantId, agentId) =>
-      services.evals.hasActiveByAgent({ tenantId, agentId }),
-  });
-  return invokePackage(c, app);
-});
 
 function managedCoreApplicationFor(context: { var: unknown }) {
   const request = context.var as {
@@ -701,12 +704,6 @@ const managedSkillVersionsRoutes = buildManagedSkillVersionRoutes((context) =>
   managedSkillsApplicationFor(context as unknown as AppCtx)
     .port(managedAgentsPortTokens.skillVersions),
 );
-
-const legacyVaultsRoutes = new Hono<{ Bindings: Env; Variables: { tenant_id: string } }>().all("*", (c) => {
-  const ctx = c as unknown as AppCtx;
-  const app = buildLegacyVaultRoutes({ services: () => cfRouteServicesFromCtx(ctx) });
-  return invokePackage(c, app);
-});
 
 function managedVaultsPortFor(context: AppCtx) {
   const request = context.var as {
@@ -933,6 +930,15 @@ const managedSessionQueueRoutes = new Hono<{
 async function forwardManagedQueueCancel(
   c: Context<{ Bindings: Env; Variables: { tenant_id: string; tenantDb?: D1Database; tenantSql?: SqlClient } }>,
 ): Promise<Response> {
+  if (parseCfSessionBackendMode(c.env.OMA_CF_SESSION_BACKEND) === "stateless") {
+    return c.json(
+      {
+        error: "not_supported_in_stateless_mode",
+        message: "Pending queue cancellation requires the SessionDO backend",
+      },
+      501,
+    );
+  }
   const sessionId = c.req.param("sessionId") ?? "";
   const eventId = c.req.param("eventId") ?? "";
   const workspaceId = c.var.tenant_id;
@@ -1008,12 +1014,55 @@ function managedSessionEnvironmentSource(
 }
 
 function managedSessionsCompositionFor(ctx: AppCtx): SqlManagedSessionsComposition {
-  const client = resolveTenantSql(ctx.var);
+  const backendMode = parseCfSessionBackendMode(ctx.env.OMA_CF_SESSION_BACKEND);
+  const baseSql = resolveTenantSql(ctx.var);
+  const directStatelessDb =
+    backendMode === "stateless" && ctx.var.tenantSqlDialect === undefined
+      ? createLazyCfStatelessSqlClient(ctx.env, baseSql)
+      : null;
+  const client = directStatelessDb ? directStatelessDb.sql : baseSql;
+  const dialect =
+    backendMode === "stateless"
+      ? (directStatelessDb?.dialect ?? ctx.var.tenantSqlDialect ?? resolveCfStatelessSqlDialect(ctx.env))
+      : "sqlite";
   const environments = managedSessionEnvironmentSource(client);
-  const runtime = new CfManagedSessionRuntimeAdapter(
-    new CfManagedRuntimeFetcher(ctx.env),
-    () => cfSandboxImageCatalog(ctx.env as unknown as { SANDBOX_IMAGES?: string }),
-  );
+  const runtime =
+    backendMode === "do"
+      ? createCfSessionRuntimeBackend({
+          mode: "do",
+          doRuntime: new CfManagedSessionRuntimeAdapter(
+            new CfManagedRuntimeFetcher(ctx.env),
+            () => cfSandboxImageCatalog(ctx.env as unknown as { SANDBOX_IMAGES?: string }),
+          ),
+        })
+      : createCfSessionRuntimeBackend({
+          mode: "stateless",
+          sql: client,
+          dialect,
+          streamSignal: ctx.req.raw.signal,
+          onRetainStream: ctx.var.retainTenantSql,
+          onStreamClose: directStatelessDb ? () => directStatelessDb.close() : undefined,
+          onWake: async (hint) => {
+            if (!ctx.env.HOST_BRAIN_QUEUE) return;
+            const queue = ctx.env.HOST_BRAIN_QUEUE as unknown as {
+              send(message: unknown): Promise<void>;
+            };
+            const sendPromise = queue
+              .send({
+                kind: "stateless_brain",
+                workspaceId: hint.workspaceId,
+                sessionId: hint.sessionId,
+                threadId: hint.threadId,
+                reason: hint.reason,
+              })
+              .catch(() => undefined);
+            try {
+              ctx.executionCtx.waitUntil(sendPromise);
+            } catch {
+              await sendPromise;
+            }
+          },
+        });
   const workspaceId = ctx.var.tenant_id;
   const selfHostedWork = managedEnvironmentWorkApplicationFor(ctx)
     .port(environmentSessionWorkEnqueuerPort);
@@ -1021,7 +1070,7 @@ function managedSessionsCompositionFor(ctx: AppCtx): SqlManagedSessionsCompositi
   const services = (ctx.var as unknown as { services: { kv: KvStore } }).services;
   return new SqlManagedSessionsComposition({
     client,
-    workInputs: { sourcePositionsValidated: true, dialect: "sqlite" },
+    workInputs: { sourcePositionsValidated: true, dialect },
     // Rate limit + daily cap + optional usage-meter port, evaluated by the shared
     // Sessions application before any Session row or work is persisted.
     admission: cfSessionCreateAdmission(ctx.env, services.kv),
@@ -1030,7 +1079,7 @@ function managedSessionsCompositionFor(ctx: AppCtx): SqlManagedSessionsCompositi
     // Event acceptance and runtime work admission must share one D1 batch.
     // SessionDO is only an execution host; a failed service-binding wakeup
     // therefore cannot erase already accepted work.
-    executionOutbox: true,
+    executionOutbox: backendMode === "do",
     environments,
     lifecycle: new EnvironmentAwareSessionLifecycleRouter({
       environments,
@@ -1600,7 +1649,6 @@ function invokePackage(
   );
 }
 app.route("/v1/agents", managedAgentsRoutes);
-app.route("/v1/oma/agents", legacyAgentsRoutes);
 app.route("/v1/environments", managedEnvironmentsRoutes);
 app.route("/v1/environments", managedEnvironmentWorkRoutes);
 app.route("/v1/oma/environments", legacyEnvironmentsRoutes);
@@ -1677,25 +1725,19 @@ app.route("/v1/oma/sessions", legacySessionsRoutes);
 app.route("/v1/vaults", managedVaultsRoutes);
 app.route("/v1/vaults", managedCredentialsRoutes);
 app.route("/v1/user_profiles", managedUserProfilesRoutes);
-// OpenMA extension, mounted ahead of the legacy catch-all Vault router.
+// OpenMA cap_cli device-flow extension under /v1/oma/vaults (legacy Vault CRUD retired).
 app.route("/v1/oma/vaults", managedCapCliDeviceFlowRoutes);
-app.route("/v1/oma/vaults", legacyVaultsRoutes);
-app.route("/v1/oma/cap-cli/oauth", capCliOauthRoutes);
 app.route("/v1/memory_stores", managedMemoryStoresRoutes);
 app.route("/v1/memory_stores", managedMemoriesRoutes);
 app.route("/v1/memory_stores", managedMemoryVersionsRoutes);
-app.route("/v1/oma/memory_stores", legacyMemoryRoutes);
 app.route("/v1/skills", managedSkillsRoutes);
 app.route("/v1/skills", managedSkillVersionsRoutes);
 app.route("/v1/deployments", managedDeploymentsRoutes);
 app.route("/v1/deployment_runs", managedDeploymentRunsRoutes);
 app.route("/v1/dreams", managedDreamsRoutes);
-app.route("/v1/oma/dreams", dreamsRoutes);
 app.route("/v1/tunnels", managedTunnelsRoutes);
 app.route("/v1/models", managedModelsRoutes);
 app.route("/v1/files", managedFilesRoutes);
-app.route("/v1/oma/files", legacyFilesRoutes);
-app.route("/v1/oma/skills", legacySkillsRoutes);
 app.route("/v1/oma/models", buildOmaModelsHttpRoutes({
   fetch: (input, init) => fetch(input, init),
 }));
@@ -1803,8 +1845,22 @@ async function cfExecutionFenceActive(
   client: SqlClient,
   scope: { tenantId: string; sessionId: string },
   fence: import("@open-managed-agents/session-runtime-contract/coordination").SessionExecutionFence,
+  env?: Pick<Env, "OMA_CF_SESSION_BACKEND">,
 ): Promise<boolean> {
   if (fence.workspaceId !== scope.tenantId || fence.sessionId !== scope.sessionId) return false;
+  if (env && parseCfSessionBackendMode(env.OMA_CF_SESSION_BACKEND) === "stateless") {
+    const row = await client
+      .prepare(
+        `SELECT 1 AS active FROM session_thread_projection
+         WHERE workspace_id = ? AND session_id = ?
+           AND claim_attempt_id = ? AND claim_generation = ?
+           AND (claim_expires_at_ms IS NULL OR claim_expires_at_ms > ?)
+         LIMIT 1`,
+      )
+      .bind(scope.tenantId, scope.sessionId, fence.attemptId, fence.generation, Date.now())
+      .first<{ active: number }>();
+    return row !== null;
+  }
   return isSessionExecutionFenceActive(createSqlSessionExecutionLeases(client), fence);
 }
 
@@ -2075,7 +2131,7 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
         runtimeGeneration: opts.runtimeGeneration,
         executionFence: opts.executionFence,
         actor: { kind: "session", sessionId: opts.sessionId },
-        isFenceActive: (fence) => cfExecutionFenceActive(client, opts, fence),
+        isFenceActive: (fence) => cfExecutionFenceActive(client, opts, fence, this.env),
       },
     );
   }
@@ -2157,7 +2213,7 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
       historyForWorkspace: (workspaceId) => new SessionRuntimeHistoryApplicationService({ workspaceId, source: new SqlSessionRuntimeHistorySource(client) }),
       filesForWorkspace: (workspaceId) => managedFilesApplicationFor({ workspaceId, tenantDb, blobs }),
       environmentType: async (candidate) => (await readManagedSessionMappingMetadata(candidate, secrets))?.environment.type ?? null,
-      isFenceActive: (fence) => cfExecutionFenceActive(client, opts, fence),
+      isFenceActive: (fence) => cfExecutionFenceActive(client, opts, fence, this.env),
       environmentId: (candidate) => `oai_env_${candidate.id}`,
     })({
       workspaceId: opts.tenantId,
@@ -2347,7 +2403,7 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
    *
    * Pick rule: path-matched resource if the request URL has owner/repo
    * AND it matches a resource; otherwise the first declared resource's
-   * token. See `resolveGithubCredentials` for the trade-off rationale.
+   * token. See `resolveManagedGithubCredentials` for the routing rationale.
    */
   async lookupGithubCredential(opts: {
     tenantId: string;
@@ -2374,13 +2430,7 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
       async () => null,
     );
     const credential = canonicalSession === null
-      ? await resolveGithubCredentials(
-          await getCfServicesForTenant(this.env, opts.tenantId),
-          opts.tenantId,
-          opts.sessionId,
-          opts.hostname,
-          opts.pathname,
-        )
+      ? null
       : await resolveManagedGithubCredentials(
           { find: async () => canonicalSession },
           new SqlSessionResourceSecretSource(

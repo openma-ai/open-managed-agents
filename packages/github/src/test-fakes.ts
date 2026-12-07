@@ -56,14 +56,6 @@ export class InMemoryGitHubPublicationRepo
   private privateKeys = new Map<string, string>();
   private vaultIds = new Map<string, string>();
 
-  // Track installation_id overrides applied by bindInstallation. The base
-  // fake stores rows in a private map we can't reach; this side-channel
-  // lets `get()` merge the bound id back in.
-  private boundInstallations = new Map<
-    string,
-    { installationId: string; vaultId: string }
-  >();
-
   private idsCounter = 0;
 
   constructor(clock?: Clock) {
@@ -186,22 +178,11 @@ export class InMemoryGitHubPublicationRepo
         `bindInstallation: publication ${input.publicationId} not found`,
       );
     }
-    this.boundInstallations.set(input.publicationId, {
+    await super.bindInstallation(input.publicationId, {
       installationId: input.installationId,
       vaultId: input.vaultId,
     });
-    await this.updateStatus(input.publicationId, "live");
     this.vaultIds.set(input.publicationId, input.vaultId);
-  }
-
-  // Override get so bindInstallation's effect is visible to tests.
-  // Merges the base row with any bound installation/vault overlay.
-  override async get(id: string): Promise<Publication | null> {
-    const base = await super.get(id);
-    if (!base) return null;
-    const bound = this.boundInstallations.get(id);
-    if (!bound) return base;
-    return { ...base, installationId: bound.installationId };
   }
 
   async findByAppOmaId(appOmaId: string): Promise<Publication | null> {

@@ -234,8 +234,6 @@ export class SessionToolDispatchController {
 
   private hasLocalToolEvidence(): boolean {
     if (this.hasActiveDrain()) return true;
-    const pending = (this.host.state as { pending_tool_calls?: Array<{ execution?: string }> }).pending_tool_calls;
-    if (pending?.some((item) => item.execution === "worker")) return true;
     try {
       const row = this.host.ctx.storage.sql
         .exec<{ present: number }>("SELECT 1 AS present FROM events WHERE type IN ('agent.tool_use', 'agent.mcp_tool_use') LIMIT 1")

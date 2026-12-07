@@ -24,3 +24,9 @@ export const createCloudflarePlatform = createSqlPlatform;
 
 /** Compatibility name for existing request-scoped Cloudflare entrypoints. */
 export const createCloudflareManagedAgentsApp = createSqlManagedAgentsApp;
+
+export * from "./config";
+export * from "./hyperdrive-sql";
+export * from "./runtime-host";
+export * from "./session-backend";
+export * from "./planes";

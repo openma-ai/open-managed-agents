@@ -244,4 +244,185 @@ describe("Cloudflare SessionProjectionDoIndex & RunnerHostDO (ADR 0018)", () => 
       expect(history.getEvents().filter((e) => e.type === "agent.thinking")).toHaveLength(1);
     });
   });
+
+  it("derives pending calls and active outcomes from SQLite events without cf_agents_state shadow fields", async () => {
+    const id = env.SESSION_DO.idFromName(`proj-shadow-free-${crypto.randomUUID()}`);
+    const stub = env.SESSION_DO.get(id);
+
+    await runInDurableObject(stub, async (_instance: SessionDO, state) => {
+      const sql = state.storage.sql;
+      ensureEventLogSchema(sql);
+      const index = new SessionProjectionDoIndex(sql, { workspaceId: "ws", sessionId: "sess_shadow" });
+      index.ensureSchema();
+
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "user.define_outcome",
+        JSON.stringify({
+          type: "user.define_outcome",
+          id: "evt_out_1",
+          outcome_id: "outc_1",
+          description: "Ship projection",
+          max_iterations: 3,
+        }),
+        1000,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "user.message",
+        JSON.stringify({ type: "user.message", id: "evt_u1", content: [{ type: "text", text: "go" }] }),
+        1010,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+      expect(index.getActiveOutcome(PRIMARY_SESSION_THREAD_ID)).toEqual({
+        outcome: { outcome_id: "outc_1", description: "Ship projection", max_iterations: 3 },
+        iteration: 0,
+      });
+
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "span.outcome_evaluation_end",
+        JSON.stringify({
+          type: "span.outcome_evaluation_end",
+          outcome_id: "outc_1",
+          result: "needs_revision",
+          iteration: 0,
+          explanation: "add test",
+          feedback: "add test",
+        }),
+        1020,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "user.message",
+        JSON.stringify({
+          type: "user.message",
+          content: [{ type: "text", text: '<outcome_feedback iteration="0">\nadd test\n</outcome_feedback>' }],
+        }),
+        1025,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+      expect(index.getActiveOutcome(PRIMARY_SESSION_THREAD_ID)).toEqual({
+        outcome: { outcome_id: "outc_1", description: "Ship projection", max_iterations: 3 },
+        iteration: 1,
+      });
+      expect(index.getOutcomeEvaluations(PRIMARY_SESSION_THREAD_ID)).toHaveLength(1);
+
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "agent.custom_tool_use",
+        JSON.stringify({ type: "agent.custom_tool_use", id: "ctu_1", name: "deploy", input: { env: "prod" } }),
+        1030,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "agent.tool_use",
+        JSON.stringify({ type: "agent.tool_use", id: "tu_static_ask", name: "bash", input: { command: "ls" } }),
+        1035,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "agent.mcp_tool_use",
+        JSON.stringify({
+          type: "agent.mcp_tool_use",
+          id: "tu_mcp_deny",
+          name: "mcp_github_issue",
+          evaluated_permission: "ask",
+          input: { repo: "a/b" },
+        }),
+        1036,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "session.status_idle",
+        JSON.stringify({
+          type: "session.status_idle",
+          stop_reason: { type: "requires_action", event_ids: ["ctu_1", "tu_static_ask", "tu_mcp_deny"] },
+        }),
+        1040,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+
+      expect(index.getPendingToolCalls(PRIMARY_SESSION_THREAD_ID)).toEqual([
+        { toolCallId: "ctu_1", toolName: "deploy", args: { env: "prod" }, execution: "client" },
+        { toolCallId: "tu_static_ask", toolName: "bash", args: { command: "ls" }, execution: "client" },
+        { toolCallId: "tu_mcp_deny", toolName: "mcp_github_issue", args: { repo: "a/b" }, execution: "client" },
+      ]);
+
+      // user.tool_confirmation allow -> promotes call to worker execution; deny -> removes while lookup still works
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "user.tool_confirmation",
+        JSON.stringify({ type: "user.tool_confirmation", tool_use_id: "tu_static_ask", result: "allow" }),
+        1050,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "user.tool_confirmation",
+        JSON.stringify({ type: "user.tool_confirmation", tool_use_id: "tu_mcp_deny", result: "deny" }),
+        1051,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+
+      expect(index.getPendingToolCalls(PRIMARY_SESSION_THREAD_ID)).toEqual([
+        { toolCallId: "ctu_1", toolName: "deploy", args: { env: "prod" }, execution: "client" },
+        { toolCallId: "tu_static_ask", toolName: "bash", args: { command: "ls" }, execution: "worker" },
+      ]);
+      expect(index.lookupToolUseCall("tu_mcp_deny")).toEqual({
+        toolName: "mcp_github_issue",
+        args: { repo: "a/b" },
+      });
+
+      // rebuild() drops projection tables and reconstructs identically from events alone
+      index.rebuild();
+      expect(index.getPendingToolCalls(PRIMARY_SESSION_THREAD_ID)).toEqual([
+        { toolCallId: "ctu_1", toolName: "deploy", args: { env: "prod" }, execution: "client" },
+        { toolCallId: "tu_static_ask", toolName: "bash", args: { command: "ls" }, execution: "worker" },
+      ]);
+      expect(index.getActiveOutcome(PRIMARY_SESSION_THREAD_ID)?.iteration).toBe(1);
+
+      // markParkedWorkerCalls / unparkCall / dismissActiveOutcome
+      index.unparkCall(PRIMARY_SESSION_THREAD_ID, "tu_static_ask");
+      expect(index.getPendingToolCalls(PRIMARY_SESSION_THREAD_ID).map((p) => p.toolCallId)).toEqual(["ctu_1"]);
+
+      index.dismissActiveOutcome(PRIMARY_SESSION_THREAD_ID);
+      expect(index.getActiveOutcome(PRIMARY_SESSION_THREAD_ID)).toBeNull();
+
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "user.define_outcome",
+        JSON.stringify({
+          type: "user.define_outcome",
+          id: "evt_out_2",
+          outcome_id: "outc_2",
+          description: "Second goal",
+        }),
+        1060,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+      expect(index.getActiveOutcome(PRIMARY_SESSION_THREAD_ID)?.outcome.outcome_id).toBe("outc_2");
+
+      sql.exec(
+        "INSERT INTO events (type, data, processed_at, session_thread_id) VALUES (?, ?, ?, ?)",
+        "span.outcome_evaluation_end",
+        JSON.stringify({
+          type: "span.outcome_evaluation_end",
+          outcome_id: "outc_2",
+          result: "satisfied",
+          iteration: 0,
+          explanation: "all good",
+        }),
+        1070,
+        PRIMARY_SESSION_THREAD_ID,
+      );
+      expect(index.getActiveOutcome(PRIMARY_SESSION_THREAD_ID)).toBeNull();
+      expect(index.getOutcomeEvaluations(PRIMARY_SESSION_THREAD_ID)).toHaveLength(2);
+    });
+  });
 });

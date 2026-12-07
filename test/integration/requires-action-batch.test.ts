@@ -22,10 +22,9 @@ const answer = (call: string) => ({ type: "user.custom_tool_result", id: `sevt_a
 const settle = (room: any, history: SqliteHistory, call: string) =>
   room.runAcceptedTurn(answer(call), [answer(call)], history);
 
-function seed(room: any, sessionId: string, pending: Array<{ toolCallId: string; toolName: string }>) {
+function seed(room: any, sessionId: string) {
   room._ensureCfAgentsSchema(); room.ensureSchema(); room._coldStartFlushDone = true;
-  room.setState({ ...room.state, session_id: sessionId, tenant_id: room.state.tenant_id, agent_id: room.state.agent_id,
-    pending_tool_calls: pending.map((p) => ({ ...p, args: {} })) });
+  room.setState({ ...room.state, session_id: sessionId, tenant_id: room.state.tenant_id, agent_id: room.state.agent_id });
   room._ensurePrimaryThread();
 }
 
@@ -39,12 +38,14 @@ describe("CF requires_action batch bookkeeping", () => {
     const { stub, sessionId } = await createScheduleSession("requires-action-batch");
     await runInDurableObject(stub, async (instance, state) => {
       const room = instance as any;
-      seed(room, sessionId, [
-        { toolCallId: "call_a", toolName: "lookup_ticket" },
-        { toolCallId: "call_b", toolName },
-      ]);
+      seed(room, sessionId);
       const history = new SqliteHistory(state.storage.sql, null);
       history.append({ type: "agent.custom_tool_use", id: "call_a", name: "lookup_ticket", input: {} } as never);
+      history.append(
+        toolName === "bash"
+          ? ({ type: "agent.tool_use", id: "call_b", name: "bash", evaluated_permission: "ask", input: {} } as never)
+          : ({ type: "agent.custom_tool_use", id: "call_b", name: toolName, input: {} } as never),
+      );
       park(history, ["call_a", "call_b"]);
       await settle(room, history, "call_a");
       const cf = (history.getEvents() as any[]).filter((e) => e.type === "session.status_idle").at(-1).stop_reason;
@@ -61,12 +62,10 @@ describe("CF requires_action batch bookkeeping", () => {
     const { stub, sessionId } = await createScheduleSession("requires-action-batch");
     await runInDurableObject(stub, async (instance, state) => {
       const room = instance as any;
-      seed(room, sessionId, [
-        { toolCallId: "ctu_a", toolName: "lookup_ticket" },
-        { toolCallId: "tu_mcp", toolName: "mcp_github_call" },
-      ]);
+      seed(room, sessionId);
       const history = new SqliteHistory(state.storage.sql, null);
       history.append({ type: "agent.custom_tool_use", id: "ctu_a", name: "lookup_ticket", input: {} } as never);
+      history.append({ type: "agent.mcp_tool_use", id: "tu_mcp", name: "mcp_github_call", evaluated_permission: "ask", input: {} } as never);
       park(history, ["ctu_a", "tu_mcp"]);
       const resumed: unknown[] = [];
       room.processUserMessage = async (...args: unknown[]) => { resumed.push(args); };
@@ -74,7 +73,7 @@ describe("CF requires_action batch bookkeeping", () => {
 
       await settle(room, history, "ctu_a");
       expect(idles().at(-1).stop_reason).toEqual({ type: "requires_action", event_ids: ["tu_mcp"] });
-      expect(room.state.pending_tool_calls.map((p: any) => p.toolCallId)).toEqual(["tu_mcp"]);
+      expect(room.getPendingToolCalls("sthr_primary").map((p: any) => p.toolCallId)).toEqual(["tu_mcp"]);
       expect(resumed).toEqual([]);
     });
   });
@@ -83,10 +82,7 @@ describe("CF requires_action batch bookkeeping", () => {
     const { stub, sessionId } = await createScheduleSession("requires-action-batch");
     await runInDurableObject(stub, async (instance, state) => {
       const room = instance as any;
-      seed(room, sessionId, [
-        { toolCallId: "ctu_a", toolName: "lookup_ticket" },
-        { toolCallId: "ctu_b", toolName: "lookup_user" },
-      ]);
+      seed(room, sessionId);
       const history = new SqliteHistory(state.storage.sql, null);
       history.append({ type: "agent.custom_tool_use", id: "ctu_a", name: "lookup_ticket", input: {} } as never);
       history.append({ type: "agent.custom_tool_use", id: "ctu_b", name: "lookup_user", input: {} } as never);
@@ -100,7 +96,7 @@ describe("CF requires_action batch bookkeeping", () => {
       expect(resumed).toEqual([]);
 
       await settle(room, history, "ctu_b");
-      expect(room.state.pending_tool_calls).toEqual([]);
+      expect(room.getPendingToolCalls("sthr_primary")).toEqual([]);
       expect(resumed).toHaveLength(1);
       expect((resumed[0] as any[])[0]).toEqual({ type: "user.message", content: [{ type: "text", text: "" }] });
       // A custom tool's resume has not announced status_running yet.
@@ -112,7 +108,7 @@ describe("CF requires_action batch bookkeeping", () => {
     const { stub, sessionId } = await createScheduleSession("requires-action-batch");
     await runInDurableObject(stub, async (instance, state) => {
       const room = instance as any;
-      seed(room, sessionId, []);
+      seed(room, sessionId);
       const history = new SqliteHistory(state.storage.sql, null);
       history.append({ type: "agent.custom_tool_use", id: "ctu_a", name: "lookup_ticket", input: {} } as never);
       history.append({ type: "agent.tool_result", tool_use_id: "ctu_a", content: "a" } as never);

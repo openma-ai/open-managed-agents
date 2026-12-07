@@ -10,8 +10,7 @@
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
-    "@open-managed-agents/shared": "workspace:*",
-    "@open-managed-agents/credentials-store": "workspace:*"
+    "@open-managed-agents/shared": "workspace:*"
   },
   "devDependencies": {
     "vitest": "^5.0.5"

@@ -192,7 +192,7 @@ describe("mock-services input certification model", () => {
       middleware: llmLoggingMiddleware({
         tenant_id: "workspace_01",
         session_id: "session_01",
-        r2: {
+        objectStore: {
           put: async (key: string, body: string) => {
             writes.push({ key, body });
             return {};

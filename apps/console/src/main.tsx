@@ -178,7 +178,6 @@ const protectedRoutes: RouteObject[] = [
   { path: "budget", lazy: async () => ({ Component: (await import("./pages/Budget")).Budget }), handle: { crumb: "Budget" } },
   { path: "members", lazy: async () => ({ Component: (await import("./pages/WorkspaceMembers")).WorkspaceMembers }), handle: { crumb: "Members" } },
   { path: "api-keys", lazy: async () => ({ Component: (await import("./pages/ApiKeysList")).ApiKeysList }), handle: { crumb: "API Keys" } },
-  { path: "runtimes", lazy: async () => ({ Component: (await import("./pages/RuntimesList")).RuntimesList }), handle: { crumb: "Local Runtimes" } },
   {
     path: "loops",
     handle: { crumb: "Loops" },
@@ -286,7 +285,6 @@ const router = createBrowserRouter([
   { path: "join", lazy: async () => ({ Component: (await import("./pages/WorkspaceMembers")).JoinWorkspace }), ErrorBoundary: RouteLoadError, HydrateFallback: RouteLoading },
   { path: "login", element: <Login /> },
   { path: "cli/login", lazy: async () => ({ Component: (await import("./pages/CliLogin")).CliLogin }), ErrorBoundary: RouteLoadError, HydrateFallback: RouteLoading },
-  { path: "connect-runtime", lazy: async () => ({ Component: (await import("./pages/ConnectRuntime")).ConnectRuntime }), ErrorBoundary: RouteLoadError, HydrateFallback: RouteLoading },
   {
     lazy: async () => ({ Component: (await import("./components/AppShell")).AppShell }),
     children: protectedRoutes,

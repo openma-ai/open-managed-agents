@@ -9,7 +9,6 @@ export interface CliCommands {
   envOneLiner: string;
   envExports: string;
   verifyCommand: string;
-  bridgeSetupCommand: string;
   skillInstallCommand: string;
 }
 
@@ -40,7 +39,6 @@ export function buildCliCommands(rawOrigin?: string | null): CliCommands {
     envOneLiner: `export OMA_BASE_URL=${origin} OMA_API_KEY=<your-api-key>`,
     envExports: `export OMA_BASE_URL=${origin}\nexport OMA_API_KEY=<your-api-key>`,
     verifyCommand: "oma whoami",
-    bridgeSetupCommand: `npx -y -p @openma/cli oma bridge setup --server-url=${origin}`,
     skillInstallCommand: "npx skills add openma-ai/open-managed-agents --skill openma",
   };
 }
@@ -74,9 +72,8 @@ export function buildAgentSetupPrompt({
       `   - 无浏览器 / 容器环境（先在 ${cmds.origin}/api-keys 生成 API Key）：`,
       `     \`${cmds.envOneLiner}\``,
       `3. 运行 \`${cmds.verifyCommand}\` 确认当前 \`Base URL\` 为 \`${cmds.origin}\` 且工作区正常。`,
-      `4. 如需本地机器桥接（Local Runtime），使用：\`${cmds.bridgeSetupCommand}\``,
-      `5. （可选）安装官方 Skill 获取完整用法：\`${cmds.skillInstallCommand}\`；或直接运行 \`oma --help\` 与 \`oma api\` 查看所有命令和 HTTP 接口（如 \`/v1/files\`、\`/v1/sessions/:id/outputs\`）。`,
-      "6. 先检查现有资源（`oma models list`、`oma envs list`、`oma agents list`），确认可用环境与模型后再帮我执行任务。",
+      `4. （可选）安装官方 Skill 获取完整用法：\`${cmds.skillInstallCommand}\`；或直接运行 \`oma --help\` 与 \`oma api\` 查看所有命令和 HTTP 接口（如 \`/v1/files\`、\`/v1/sessions/:id/outputs\`）。`,
+      "5. 先检查现有资源（`oma models list`、`oma envs list`、`oma agents list`），确认可用环境与模型后再帮我执行任务。",
     ].join("\n");
   }
 
@@ -93,8 +90,7 @@ export function buildAgentSetupPrompt({
     `   - Headless / API key (create a key at ${cmds.origin}/api-keys):`,
     `     \`${cmds.envOneLiner}\``,
     `3. Verify with \`${cmds.verifyCommand}\` that Base URL is \`${cmds.origin}\` and auth succeeds.`,
-    `4. For Local Runtimes bridge setup, use: \`${cmds.bridgeSetupCommand}\``,
-    `5. (Optional) Install the \`openma\` skill (\`${cmds.skillInstallCommand}\`), or inspect \`oma --help\` and \`oma api\` (for endpoints without dedicated CLI subcommands like \`/v1/files\` and \`/v1/sessions/:id/outputs\`).`,
-    "6. Check existing resources (`oma models list`, `oma envs list`, `oma agents list`) before creating new agents or sessions for my task.",
+    `4. (Optional) Install the \`openma\` skill (\`${cmds.skillInstallCommand}\`), or inspect \`oma --help\` and \`oma api\` (for endpoints without dedicated CLI subcommands like \`/v1/files\` and \`/v1/sessions/:id/outputs\`).`,
+    "5. Check existing resources (`oma models list`, `oma envs list`, `oma agents list`) before creating new agents or sessions for my task.",
   ].join("\n");
 }

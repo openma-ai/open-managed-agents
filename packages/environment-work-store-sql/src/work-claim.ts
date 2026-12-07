@@ -1,3 +1,6 @@
+import {
+  authorizeEnvironmentWorkHostClaim,
+} from "@open-managed-agents/environment-work-store";
 import type {
   EnvironmentWorkClaim,
   EnvironmentWorkClaimPort,
@@ -240,10 +243,30 @@ export class SqlEnvironmentWorkClaimPort implements EnvironmentWorkClaimPort {
     ).bind(...parameters).first<ClaimRow>();
     if (row !== null && row.state === "stopped") {
       // stoppedAt already lives in the Work document on every SQL dialect.
-      // Pin that document and the lease columns in the publication CAS above.
+      // Pin that document and the lease columns in the publication CAS above,
+      // and enforce ADR 0005 stopped final-publication window via Ring-1.
       const stoppedAt = (JSON.parse(row.document) as { stoppedAt?: string | null }).stoppedAt;
-      if (row.claim_at === null || stoppedAt == null
-        || !(Date.parse(stoppedAt) <= Number(row.claim_at) + Number(row.heartbeat_ttl_seconds) * 1_000)) {
+      const stoppedAtMs = stoppedAt == null ? Number.NaN : Date.parse(stoppedAt);
+      const allowed = row.claim_at !== null
+        && Number.isFinite(stoppedAtMs)
+        && authorizeEnvironmentWorkHostClaim(
+          {
+            state: "stopped",
+            data: { type: "session", id: claim.sessionId },
+            claim: null,
+            lastClaimAtMs: Number(row.claim_at),
+            claimGeneration: claim.generation,
+            heartbeatTtlSeconds: Number(row.heartbeat_ttl_seconds),
+            stoppedAtMs,
+          },
+          {
+            sessionId: claim.sessionId,
+            generation: claim.generation,
+            nowMs: this.#now().getTime(),
+            mode: "publish_final",
+          },
+        );
+      if (!allowed) {
         return null;
       }
     }

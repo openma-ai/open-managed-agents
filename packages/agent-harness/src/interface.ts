@@ -6,7 +6,6 @@ import type { SessionEvent, UserMessageEvent } from "@open-managed-agents/shared
 import type { FileResolver } from "./history/user-content-parts";
 import type { PiModelRuntime } from "./pi-provider";
 import type { LlmLogObjectStorePort } from "./llm-logging-middleware";
-import type { SkillCatalogKvPort } from "./skills";
 import type { ToolDispatcherPort } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 
 // SandboxPort + ProcessHandle live in @open-managed-agents/sandbox so
@@ -36,51 +35,7 @@ export interface HarnessPendingInterruptContext {
   agent: AgentConfig;
   session_id: string;
   tenant_id: string;
-  /** Host relay to the user's registered runner (see RunnerRelayPort). */
-  runnerRelay?: RunnerRelayPort;
   pendingActions: SessionEvent[];
-}
-
-/**
- * One socket to a registered local runner, as handed to a harness by the
- * host's relay. Frames are JSON strings. `accept()` starts delivery; the
- * harness installs its listeners first so no early frame is lost.
- */
-export interface RunnerRelaySocket {
-  accept(): void;
-  send(data: string): void;
-  close(code?: number, reason?: string): void;
-  addEventListener(
-    event: "message" | "close" | "error",
-    listener: (event: MessageEvent | CloseEvent | Event) => void,
-  ): void;
-  removeEventListener?(
-    event: "message" | "close" | "error",
-    listener: (event: MessageEvent | CloseEvent | Event) => void,
-  ): void;
-}
-
-export type RunnerRelayAttachResult =
-  | { type: "attached"; socket: RunnerRelaySocket }
-  /** The relay answered but did not open a socket (e.g. unknown runtime). */
-  | { type: "refused"; status: number }
-  /** This host cannot reach runners at all; `message` is shown to the user. */
-  | { type: "unavailable"; message: string };
-
-/**
- * Port: attach a harness to the runner registered as `runtimeId` for one
- * session. Injected by the host. Cloudflare implements it over the RuntimeRoom
- * Durable Object (apps/agent/src/runtime/runtime-room-relay.ts); Node provides
- * none (local runners are Cloudflare-only, docs/self-host.md).
- */
-export interface RunnerRelayPort {
-  attachHarness(input: {
-    runtimeId: string;
-    sessionId: string;
-    tenantId?: string;
-    /** Resume one turn's output after the given per-stream sequence numbers. */
-    replay?: { turn_id: string; after: Record<string, number> };
-  }): Promise<RunnerRelayAttachResult>;
 }
 
 export interface HarnessInterface {
@@ -299,10 +254,6 @@ export interface HarnessContext {
    */
   acpSessionStartCwd?: string;
 
-  /** Host relay to the user's registered runner. Used by AcpProxyHarness;
-   *  absent on hosts without local runners. */
-  runnerRelay?: RunnerRelayPort;
-
   /** Platform-prepared tools: built from agent config, ready to pass to generateText. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   tools: Record<string, any>;
@@ -387,7 +338,6 @@ export interface HarnessContext {
     ANTHROPIC_MODEL?: string;
     TAVILY_API_KEY?: string;
     delegateToAgent?: (agentId: string, message: string) => Promise<string>;
-    CONFIG_KV?: SkillCatalogKvPort;
     memoryStoreIds?: string[];
     /**
      * Work-scoped HTTP gateway for ACP agents running inside a sandbox.
@@ -420,14 +370,13 @@ export interface HarnessContext {
     /** Register a background task for completion notification (CC-style task_notification). */
     watchBackgroundTask?: (taskId: string, pid: string, outputFile: string, proc: ProcessHandle | null) => void;
     /** LLM full-body logging context. When set, the harness wraps each
-     *  model call in middleware that PUTs request + response to R2 keyed
-     *  by the per-step span event id. SessionDO populates this with the
-     *  session's tenant + id and the FILES_BUCKET binding. Absent in
-     *  test harnesses / non-CF deploys → middleware no-op. */
+     *  model call in middleware that writes request + response to the object
+     *  store keyed by the per-step span event id. Absent in test harnesses /
+     *  deployments without an object store → middleware no-op. */
     llmLog?: {
       tenant_id: string;
       session_id: string;
-      r2: LlmLogObjectStorePort | null;
+      objectStore: LlmLogObjectStorePort | null;
     };
   };
   runtime: HarnessRuntime;

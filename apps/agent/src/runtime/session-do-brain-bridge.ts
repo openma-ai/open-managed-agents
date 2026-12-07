@@ -242,11 +242,7 @@ export interface SessionDoBrainBridgeState {
   terminated_at: number | null;
   status?: "idle" | "running" | "terminated";
   list_cost_pico?: string;
-  pending_tool_calls: SessionPendingToolCall[];
   exhausted_at_by_lane?: Record<string, number>;
-  outcome: ActiveOutcomeState | null;
-  outcome_iteration: number;
-  outcome_evaluations?: OutcomeEvaluationRecord[];
   event_hooks?: Array<{ name: string; url: string; auth?: string }>;
   session_init_done?: boolean;
   remote_brain_leases?: Record<string, RemoteBrainLease>;
@@ -333,6 +329,12 @@ export interface SessionDoBrainBridgeHost {
   describeError(err: unknown): string;
   recordTurnError(err: unknown): void;
   doNameKind(): "scoped" | "legacy";
+  getPendingToolCalls(threadId?: string): SessionPendingToolCall[];
+  reconcilePendingCalls(threadId: string, nextPending: readonly SessionPendingToolCall[]): void;
+  getActiveOutcome(threadId?: string): { outcome: ActiveOutcomeState; iteration: number } | null;
+  dismissActiveOutcome(threadId?: string): void;
+  cacheOutcomeRubricContent(outcomeId: string, rubricContent: string): void;
+  getOutcomeEvaluations(threadId?: string): OutcomeEvaluationRecord[];
 }
 
 export function isRemoteBrainLeaseActive(
@@ -636,7 +638,7 @@ export async function tryOffloadToHostBrainQueue(
     threadId,
     doNameKind: host.doNameKind(),
     sandboxId: host.ctx.id.toString().slice(0, 63),
-    continuationsOnly: (host.state.pending_tool_calls?.length ?? 0) > 0,
+    continuationsOnly: host.getPendingToolCalls(threadId).length > 0,
   };
 
   try {
@@ -804,7 +806,7 @@ export async function handleSessionDoBrainRequest(
         return Response.json({
           action: "done",
           holdQueuedOnLane,
-          continuationsOnly: (host.state.pending_tool_calls?.length ?? 0) > 0,
+          continuationsOnly: host.getPendingToolCalls(threadId).length > 0,
         } satisfies BrainStepPrepareResponse);
       }
 
@@ -894,7 +896,7 @@ export async function handleSessionDoBrainRequest(
         return Response.json({
           action: "done",
           holdQueuedOnLane: false,
-          continuationsOnly: (host.state.pending_tool_calls?.length ?? 0) > 0,
+          continuationsOnly: host.getPendingToolCalls(threadId).length > 0,
         } satisfies BrainStepPrepareResponse);
       }
 
@@ -907,6 +909,7 @@ export async function handleSessionDoBrainRequest(
 
       await host.drainManagedProjectionChain();
       const workspaceRoot = await workspaceRootOf(sandbox).catch(() => null);
+      const activeOutcomeState = host.getActiveOutcome(threadId);
       handoffToWorker = true;
 
       return Response.json({
@@ -928,12 +931,12 @@ export async function handleSessionDoBrainRequest(
         skillMounts: prompt.skillMounts,
         memoryStoreIds: host.getMountedMemoryFacts().map((fact) => fact.storeId),
         listCostPico: host.state.list_cost_pico ?? null,
-        outcome: host.state.outcome ?? null,
-        outcomeIteration: host.state.outcome_iteration ?? 0,
-        outcomeEvaluations: host.state.outcome_evaluations ?? [],
+        outcome: activeOutcomeState?.outcome ?? null,
+        outcomeIteration: activeOutcomeState?.iteration ?? 0,
+        outcomeEvaluations: host.getOutcomeEvaluations(threadId),
         steeringEnabled: host.agentAdvertisesSteering(agent!),
         hasLiveSubscribers: hasLiveSubscribers(host.state, host.ctx),
-        continuationsOnly: (host.state.pending_tool_calls?.length ?? 0) > 0,
+        continuationsOnly: host.getPendingToolCalls(threadId).length > 0,
       } satisfies BrainStepPrepareResponse);
     } catch (err) {
       throw err;
@@ -1023,7 +1026,7 @@ export async function handleSessionDoBrainRequest(
         ok: false,
         fenceLost: true,
         holdQueuedOnLane: false,
-        continuationsOnly: (host.state.pending_tool_calls?.length ?? 0) > 0,
+        continuationsOnly: host.getPendingToolCalls(threadId).length > 0,
       } satisfies BrainStepCommitResponse, { status: 409 });
     }
 
@@ -1079,15 +1082,14 @@ export async function handleSessionDoBrainRequest(
         }
       }
       if (body.outcomeDelta) {
-        const next = { ...host.state };
-        if ("outcome" in body.outcomeDelta) next.outcome = body.outcomeDelta.outcome ?? null;
-        if (typeof body.outcomeDelta.outcome_iteration === "number") {
-          next.outcome_iteration = body.outcomeDelta.outcome_iteration;
+        if (body.outcomeDelta.outcome === null) {
+          host.dismissActiveOutcome(threadId);
+        } else if (body.outcomeDelta.outcome?.rubric_content !== undefined) {
+          host.cacheOutcomeRubricContent(
+            body.outcomeDelta.outcome.outcome_id,
+            body.outcomeDelta.outcome.rubric_content,
+          );
         }
-        if (body.outcomeDelta.outcome_evaluations) {
-          next.outcome_evaluations = body.outcomeDelta.outcome_evaluations;
-        }
-        host.setState(next);
       }
 
       const pendingDispatches = new Set(body.pendingDispatches ?? []);
@@ -1095,9 +1097,9 @@ export async function handleSessionDoBrainRequest(
         historyEvents: history.getEvents(),
         pendingConfirmations: body.pendingConfirmations ?? [],
         pendingDispatches: body.pendingDispatches ?? [],
-        currentPending: host.state.pending_tool_calls ?? [],
+        currentPending: host.getPendingToolCalls(threadId),
         setPending: (nextPending) => {
-          host.setState({ ...host.state, pending_tool_calls: nextPending });
+          host.reconcilePendingCalls(threadId, nextPending);
         },
       });
       const internalWorkerTurn = pendingDispatches.size > 0 || body.parkedOnOutcomeRevision === true;
@@ -1111,7 +1113,7 @@ export async function handleSessionDoBrainRequest(
         return Response.json({
           ok: true,
           holdQueuedOnLane: false,
-          continuationsOnly: (host.state.pending_tool_calls?.length ?? 0) > 0,
+          continuationsOnly: host.getPendingToolCalls(threadId).length > 0,
         } satisfies BrainStepCommitResponse);
       }
 
@@ -1153,7 +1155,7 @@ export async function handleSessionDoBrainRequest(
         return Response.json({
           ok: true,
           holdQueuedOnLane,
-          continuationsOnly: (host.state.pending_tool_calls?.length ?? 0) > 0,
+          continuationsOnly: host.getPendingToolCalls(threadId).length > 0,
         } satisfies BrainStepCommitResponse);
       }
 
@@ -1165,7 +1167,7 @@ export async function handleSessionDoBrainRequest(
         return Response.json({
           ok: true,
           holdQueuedOnLane: false,
-          continuationsOnly: (host.state.pending_tool_calls?.length ?? 0) > 0,
+          continuationsOnly: host.getPendingToolCalls(threadId).length > 0,
         } satisfies BrainStepCommitResponse);
       }
 
@@ -1202,7 +1204,7 @@ export async function handleSessionDoBrainRequest(
       }
 
       const clientPendingConfirmations = filteredConfirmations.filter((id) => !pendingDispatches.has(id));
-      const storedPendingCalls = (host.state.pending_tool_calls ?? []).map((p) => ({
+      const storedPendingCalls = host.getPendingToolCalls(threadId).map((p) => ({
         toolCallId: p.toolCallId,
         toolName: resolveProxiedToolCall(p.toolName, p.args).toolName,
       }));
@@ -1272,7 +1274,7 @@ export async function handleSessionDoBrainRequest(
       return Response.json({
         ok: true,
         holdQueuedOnLane,
-        continuationsOnly: (host.state.pending_tool_calls?.length ?? 0) > 0,
+        continuationsOnly: host.getPendingToolCalls(threadId).length > 0,
       } satisfies BrainStepCommitResponse);
     } catch (err) {
       if (isTurnCancellationError(err) || (err instanceof Error && err.name === "ExecutionFenceLostError")) {
@@ -1283,7 +1285,7 @@ export async function handleSessionDoBrainRequest(
           ok: false,
           fenceLost: true,
           holdQueuedOnLane: false,
-          continuationsOnly: (host.state.pending_tool_calls?.length ?? 0) > 0,
+          continuationsOnly: host.getPendingToolCalls(threadId).length > 0,
         } satisfies BrainStepCommitResponse, { status: 409 });
       }
       host.recordTurnError(err);

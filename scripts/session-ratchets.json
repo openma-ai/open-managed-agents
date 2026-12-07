@@ -1,8 +1,8 @@
 {
   "$comment": "Baseline for scripts/check-session-ratchets.mjs (design §0.7 测试门禁 1). Numbers only go down: `node scripts/check-session-ratchets.mjs --update` lowers them to the current values and never raises them. unclassifiedPackages are Session packages that predate the gate; a new one must be classified in scripts/check-core-boundaries.mjs.",
   "maxLines": {
-    "apps/agent/src/runtime/session-do.ts": 7647,
-    "packages/control-plane-node/src/modules/node-managed.ts": 1309
+    "apps/agent/src/runtime/session-do.ts": 295,
+    "packages/control-plane-node/src/modules/node-managed.ts": 1308
   },
   "agentImports": {
     "package": "packages/control-plane-node",
@@ -24,7 +24,6 @@
     "packages/session-runtime",
     "packages/session-runtime-contract",
     "packages/session-runtime-sql",
-    "packages/session-secrets-store",
     "packages/session-store",
     "packages/session-store-memory",
     "packages/session-store-sql",

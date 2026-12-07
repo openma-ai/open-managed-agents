@@ -47,10 +47,63 @@ export function classifyToolExecutionPlane(toolName: string): ToolExecutionPlane
   return "session_local";
 }
 
-export type ToolExecutionConcurrency =
-  | "parallel_safe"
-  | "resource_serial"
-  | "exclusive";
+import type { ToolExecutionConcurrency } from "@open-managed-agents/session-fsm/types";
+import {
+  assertToolRequestPoolInvariants,
+  canClaimToolRequest,
+  checkToolRequestPoolInvariants,
+  checkToolRequestRecordInvariants,
+  compareToolRequestAdmissionOrder,
+  decideExpiredToolRequest,
+  DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
+  initialToolRequestPoolState,
+  isIdempotentToolRequest,
+  isSameCompletedToolRequestFence,
+  matchesToolNameFilter,
+  matchesToolRequestFence,
+  normalizeToolResourcePath,
+  PRIMARY_TOOL_THREAD_ID,
+  selectPublishableItems,
+  stepToolRequestPool,
+  toolRequestsConflict,
+  toolResourcesOverlap,
+  type ToolNameFilter,
+  type ToolRequestExpiryDecision,
+  type ToolRequestFenceRecord,
+  type ToolRequestPoolState,
+  type ToolRequestRecord,
+  type ToolRequestScopeLike,
+  type ToolRequestState,
+} from "@open-managed-agents/session-fsm/tool-request";
+
+export type {
+  ToolExecutionConcurrency,
+  ToolNameFilter,
+  ToolRequestExpiryDecision,
+  ToolRequestFenceRecord,
+  ToolRequestPoolState,
+  ToolRequestRecord,
+  ToolRequestScopeLike,
+  ToolRequestState,
+};
+export {
+  assertToolRequestPoolInvariants,
+  canClaimToolRequest,
+  checkToolRequestPoolInvariants,
+  checkToolRequestRecordInvariants,
+  compareToolRequestAdmissionOrder,
+  decideExpiredToolRequest,
+  DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
+  isIdempotentToolRequest,
+  isSameCompletedToolRequestFence,
+  matchesToolNameFilter,
+  matchesToolRequestFence,
+  normalizeToolResourcePath,
+  PRIMARY_TOOL_THREAD_ID,
+  selectPublishableItems,
+  toolRequestsConflict,
+  toolResourcesOverlap,
+};
 
 /** Explicit execution capability declared on a tool. Undeclared tools always
  * fail closed to exclusive + sideEffects: true; workers never guess from name. */
@@ -75,33 +128,6 @@ export interface ResolvedToolExecutionCapability {
   concurrency: ToolExecutionConcurrency;
   sideEffects: boolean;
   resourceKey?: string;
-}
-
-/**
- * Pure POSIX path normalization for resource locks. Works identically on
- * Cloudflare Workers and Node without importing `node:path`.
- */
-export function normalizeToolResourcePath(
-  rawPath: unknown,
-  kind: "file" | "dir" = "file",
-  workspaceRoot = "/workspace",
-): string | undefined {
-  if (typeof rawPath !== "string") return undefined;
-  const trimmed = rawPath.trim().replaceAll("\\", "/");
-  if (trimmed.length === 0) return undefined;
-  const base = workspaceRoot.startsWith("/") ? workspaceRoot : `/${workspaceRoot}`;
-  const combined = trimmed.startsWith("/") ? trimmed : `${base}/${trimmed}`;
-  const segments: string[] = [];
-  for (const part of combined.split("/")) {
-    if (part === "" || part === ".") continue;
-    if (part === "..") {
-      segments.pop();
-    } else {
-      segments.push(part);
-    }
-  }
-  const normalized = `/${segments.join("/")}`;
-  return `${kind}:${normalized}`;
 }
 
 const EXCLUSIVE_FAIL_CLOSED: ResolvedToolExecutionCapability = {
@@ -189,86 +215,6 @@ export function resolveToolExecutionCapability(
     ...(resourceKey ? { resourceKey } : {}),
   };
 }
-
-function parsePathResource(key: string): { kind: "file" | "dir"; path: string } | null {
-  if (key.startsWith("file:")) return { kind: "file", path: key.slice(5) };
-  if (key.startsWith("dir:")) return { kind: "dir", path: key.slice(4) };
-  return null;
-}
-
-function dirContainsPath(dir: string, target: string): boolean {
-  if (dir === "/") return true;
-  return target === dir || target.startsWith(`${dir}/`);
-}
-
-/** Whether two concrete resource keys address overlapping state (exact match or dir containment). */
-export function toolResourcesOverlap(left: string | undefined, right: string | undefined): boolean {
-  if (!left || !right) return false;
-  if (left === right) return true;
-  const a = parsePathResource(left);
-  const b = parsePathResource(right);
-  if (!a || !b) return false;
-  if (a.kind === "dir" && dirContainsPath(a.path, b.path)) return true;
-  if (b.kind === "dir" && dirContainsPath(b.path, a.path)) return true;
-  return false;
-}
-
-export type ToolRequestScopeLike = Pick<
-  ToolRequest,
-  "workspaceId" | "sessionId" | "concurrency" | "resourceKey"
->;
-
-/** Whether two requests in the same Session conflict under capability rules. */
-export function toolRequestsConflict(
-  left: ToolRequestScopeLike,
-  right: ToolRequestScopeLike,
-): boolean {
-  if (left.workspaceId !== right.workspaceId || left.sessionId !== right.sessionId) return false;
-  if (left.concurrency === "exclusive" || right.concurrency === "exclusive") return true;
-  if (left.concurrency === "parallel_safe" && right.concurrency === "parallel_safe") return false;
-  const scope = `${left.workspaceId}/${left.sessionId}`;
-  const leftSessionWide = left.resourceKey === undefined || left.resourceKey === scope;
-  const rightSessionWide = right.resourceKey === undefined || right.resourceKey === scope;
-  if (left.concurrency === "resource_serial" && leftSessionWide) return true;
-  if (right.concurrency === "resource_serial" && rightSessionWide) return true;
-  if (!left.resourceKey || !right.resourceKey) return false;
-  return toolResourcesOverlap(left.resourceKey, right.resourceKey);
-}
-
-/** Admission-order claim gate shared by every store adapter (InMemory, SQLite/D1, PG, MySQL).
- * Prevents a later read from jumping ahead of an earlier queued write on an overlapping
- * resource, and enforces per-session concurrency caps. */
-export function canClaimToolRequest(
-  candidate: ToolRequest,
-  active: readonly ToolRequest[],
-  earlierQueued: readonly ToolRequest[],
-  maxSessionConcurrency?: number,
-): boolean {
-  const scope = `${candidate.workspaceId}/${candidate.sessionId}`;
-  if (maxSessionConcurrency !== undefined) {
-    let activeInSession = 0;
-    for (const request of active) {
-      if (`${request.workspaceId}/${request.sessionId}` === scope) activeInSession += 1;
-    }
-    if (activeInSession >= maxSessionConcurrency) return false;
-  }
-  for (const request of active) {
-    if (toolRequestsConflict(candidate, request)) return false;
-  }
-  for (const request of earlierQueued) {
-    if (toolRequestsConflict(candidate, request)) return false;
-  }
-  return true;
-}
-
-/** Whether a request may be automatically redelivered after claim lease expiry.
- * Only pure `parallel_safe` calls are safe to re-execute; mutating calls enter
- * the unknown-outcome path instead of risking duplicate side effects. */
-export function isIdempotentToolRequest(request: Pick<ToolRequest, "concurrency">): boolean {
-  return request.concurrency === "parallel_safe";
-}
-
-export const DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS = 3;
 
 export const DEFAULT_MAX_TOOL_CONCURRENCY = 10;
 
@@ -385,12 +331,6 @@ export interface ToolDispatcherPort {
   dispatch(input: ToolDispatchInput, signal: AbortSignal): Promise<ToolDispatchOutcome>;
 }
 
-export type ToolRequestState =
-  | "queued"
-  | "claimed"
-  | "completed"
-  | "cancelled";
-
 export interface ToolRequestInput {
   id: string;
   idempotencyKey: string;
@@ -450,24 +390,6 @@ export interface ToolRequestFence {
   ownerId: string;
   generation: number;
   expiresAt: string;
-}
-
-export type ToolNameFilter = Pick<
-  PollToolRequests,
-  "toolNames" | "excludeToolNames" | "toolNamePrefixes" | "excludeToolNamePrefixes"
->;
-
-/** Pure tool-name filter shared across InMemoryToolRequestStore and SqlToolRequestStore. */
-export function matchesToolNameFilter(toolName: string, filter: ToolNameFilter): boolean {
-  const hasInclude = filter.toolNames !== undefined || filter.toolNamePrefixes !== undefined;
-  if (hasInclude) {
-    const exactHit = filter.toolNames?.includes(toolName) ?? false;
-    const prefixHit = filter.toolNamePrefixes?.some((prefix) => toolName.startsWith(prefix)) ?? false;
-    if (!exactHit && !prefixHit) return false;
-  }
-  if (filter.excludeToolNames?.includes(toolName)) return false;
-  if (filter.excludeToolNamePrefixes?.some((prefix) => toolName.startsWith(prefix))) return false;
-  return true;
 }
 
 export interface PollToolRequests {
@@ -700,7 +622,7 @@ function clone<T>(value: T): T {
   return structuredClone(value);
 }
 
-function requestFingerprint(input: ToolRequestInput): string {
+function requestFingerprint(input: Pick<ToolRequestInput, "workspaceId" | "sessionId" | "sessionThreadId" | "toolUseId" | "toolName" | "args" | "concurrency" | "resourceKey">): string {
   return JSON.stringify({
     workspaceId: input.workspaceId,
     sessionId: input.sessionId,
@@ -719,196 +641,338 @@ function epoch(value: string): number {
   return parsed;
 }
 
-function compareAdmissionOrder(left: ToolRequest, right: ToolRequest): number {
-  const created = epoch(left.createdAt) - epoch(right.createdAt);
-  if (created !== 0) return created;
-  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+export function toToolRequestFenceRecord(fence: ToolRequestFence): ToolRequestFenceRecord {
+  return {
+    requestId: fence.requestId,
+    workspaceId: fence.workspaceId,
+    sessionId: fence.sessionId,
+    attemptId: fence.attemptId,
+    ownerId: fence.ownerId,
+    generation: fence.generation,
+    leaseExpiresAtMs: epoch(fence.expiresAt),
+  };
 }
 
-function sameFence(request: ToolRequest, fence: ToolRequestFence): boolean {
-  return request.state === "claimed" && request.claim !== null &&
-    request.id === fence.requestId && request.workspaceId === fence.workspaceId &&
-    request.sessionId === fence.sessionId && request.claim.ownerId === fence.ownerId &&
-    request.claim.attemptId === fence.attemptId && request.claim.generation === fence.generation &&
-    request.claim.leaseExpiresAt === fence.expiresAt;
+export function toToolRequestRecord(request: ToolRequest): ToolRequestRecord {
+  return {
+    id: request.id,
+    idempotencyKey: request.idempotencyKey,
+    workspaceId: request.workspaceId,
+    sessionId: request.sessionId,
+    ...(request.sessionThreadId !== undefined ? { sessionThreadId: request.sessionThreadId } : {}),
+    toolUseId: request.toolUseId,
+    toolName: request.toolName,
+    payloadFingerprint: requestFingerprint(request),
+    concurrency: request.concurrency,
+    ...(request.resourceKey !== undefined ? { resourceKey: request.resourceKey } : {}),
+    createdAtMs: epoch(request.createdAt),
+    availableAtMs: epoch(request.availableAt ?? request.createdAt),
+    state: request.state,
+    attemptCount: request.attemptCount,
+    revision: request.revision,
+    claim: request.claim === null
+      ? null
+      : {
+          ownerId: request.claim.ownerId,
+          attemptId: request.claim.attemptId,
+          generation: request.claim.generation,
+          claimedAtMs: epoch(request.claim.claimedAt),
+          leaseExpiresAtMs: epoch(request.claim.leaseExpiresAt),
+        },
+    result: request.result === null
+      ? null
+      : {
+          status: request.result.status,
+          isError: request.result.isError,
+          ...(request.result.outcome !== undefined ? { outcome: request.result.outcome } : {}),
+          ...(request.result.exhausted !== undefined ? { exhausted: request.result.exhausted } : {}),
+          completedAtMs: epoch(request.result.completedAt),
+          idempotencyKey: request.result.idempotencyKey,
+          ...(request.result.completedByAttemptId !== undefined
+            ? { completedByAttemptId: request.result.completedByAttemptId }
+            : {}),
+          ...(request.result.completedByGeneration !== undefined
+            ? { completedByGeneration: request.result.completedByGeneration }
+            : {}),
+          publishedAtMs: request.result.publishedAt ? epoch(request.result.publishedAt) : null,
+        },
+    cancelledAtMs: request.cancelledAt === null ? null : epoch(request.cancelledAt),
+  };
 }
 
-function isSameCompletedFence(request: ToolRequest, fence: ToolRequestFence): boolean {
-  return request.state === "completed" && request.result !== null &&
-    request.id === fence.requestId && request.workspaceId === fence.workspaceId &&
-    request.sessionId === fence.sessionId &&
-    request.result.completedByAttemptId === fence.attemptId &&
-    request.result.completedByGeneration === fence.generation;
+export function buildToolRequestPoolState(
+  requests: readonly ToolRequest[],
+  options: { readonly maxSessionConcurrency?: number; readonly maxAttempts?: number } = {},
+): ToolRequestPoolState {
+  const base = initialToolRequestPoolState(options);
+  const requestMap = new Map<string, ToolRequestRecord>();
+  const idempotencyIndex = new Map<string, string>();
+  for (const request of requests) {
+    const record = toToolRequestRecord(request);
+    requestMap.set(record.id, record);
+    idempotencyIndex.set(record.idempotencyKey, record.id);
+  }
+  return {
+    ...base,
+    requests: requestMap,
+    idempotencyIndex,
+  };
+}
+
+function defaultContentForRecord(record: ToolRequestRecord): unknown {
+  if (record.result?.outcome === "dispatched_unknown") {
+    return UNKNOWN_LEASE_EXPIRED_CONTENT;
+  }
+  if (record.result?.exhausted === true) {
+    return EXHAUSTED_TOOL_REQUEST_CONTENT;
+  }
+  return undefined;
+}
+
+function materializeToolRequest(
+  record: ToolRequestRecord,
+  payload: { readonly args: unknown; readonly hasResultContent: boolean; readonly resultContent?: unknown },
+): ToolRequest {
+  const resultContent = payload.hasResultContent ? payload.resultContent : defaultContentForRecord(record);
+  return {
+    id: record.id,
+    idempotencyKey: record.idempotencyKey,
+    workspaceId: record.workspaceId,
+    sessionId: record.sessionId,
+    ...(record.sessionThreadId !== undefined ? { sessionThreadId: record.sessionThreadId } : {}),
+    toolUseId: record.toolUseId,
+    toolName: record.toolName,
+    args: clone(payload.args),
+    concurrency: record.concurrency,
+    ...(record.resourceKey !== undefined ? { resourceKey: record.resourceKey } : {}),
+    createdAt: new Date(record.createdAtMs).toISOString(),
+    availableAt: new Date(record.availableAtMs).toISOString(),
+    state: record.state,
+    attemptCount: record.attemptCount,
+    revision: record.revision,
+    claim: record.claim === null
+      ? null
+      : {
+          ownerId: record.claim.ownerId,
+          attemptId: record.claim.attemptId,
+          generation: record.claim.generation,
+          claimedAt: new Date(record.claim.claimedAtMs).toISOString(),
+          leaseExpiresAt: new Date(record.claim.leaseExpiresAtMs).toISOString(),
+        },
+    result: record.result === null
+      ? null
+      : {
+          status: record.result.status,
+          ...(resultContent !== undefined ? { content: clone(resultContent) } : {}),
+          isError: record.result.isError,
+          ...(record.result.outcome !== undefined ? { outcome: record.result.outcome } : {}),
+          ...(record.result.exhausted !== undefined ? { exhausted: record.result.exhausted } : {}),
+          completedAt: new Date(record.result.completedAtMs).toISOString(),
+          idempotencyKey: record.result.idempotencyKey,
+          ...(record.result.completedByAttemptId !== undefined
+            ? { completedByAttemptId: record.result.completedByAttemptId }
+            : {}),
+          ...(record.result.completedByGeneration !== undefined
+            ? { completedByGeneration: record.result.completedByGeneration }
+            : {}),
+          publishedAt: record.result.publishedAtMs === null
+            ? null
+            : new Date(record.result.publishedAtMs).toISOString(),
+        },
+    cancelledAt: record.cancelledAtMs === null ? null : new Date(record.cancelledAtMs).toISOString(),
+  };
 }
 
 /**
- * Deterministic in-memory implementation for conformance tests and local
- * development. Production adapters preserve the same compare-and-set and
- * admission-order boundaries across D1, PostgreSQL, and MySQL.
+ * Deterministic in-memory implementation backed directly by Ring-1 `stepToolRequestPool`
+ * for conformance tests and local development. Production adapters preserve the same
+ * compare-and-set and admission-order boundaries across D1, PostgreSQL, and MySQL.
  */
 export class InMemoryToolRequestStore implements ToolRequestStorePort {
-  private readonly requests = new Map<string, ToolRequest>();
-  private readonly idempotency = new Map<string, string>();
+  // Keep a single mutable box reference so shallow Object.assign decorators share live state.
+  private readonly storeState: { pool: ToolRequestPoolState } = {
+    pool: initialToolRequestPoolState(),
+  };
+  private readonly payloads = new Map<string, { args: unknown; hasResultContent: boolean; resultContent?: unknown }>();
+
+  private materialize(record: ToolRequestRecord): ToolRequest {
+    const payload = this.payloads.get(record.id) ?? { args: undefined, hasResultContent: false };
+    return materializeToolRequest(record, payload);
+  }
+
+  private findConflictingRequest(input: ToolRequestInput): ToolRequest {
+    const existingByIdemId = this.storeState.pool.idempotencyIndex.get(input.idempotencyKey);
+    if (existingByIdemId !== undefined) {
+      const existing = this.storeState.pool.requests.get(existingByIdemId);
+      if (existing) return this.materialize(existing);
+    }
+    const existingById = this.storeState.pool.requests.get(input.id);
+    if (existingById) return this.materialize(existingById);
+    throw new Error("Tool request conflict without existing record");
+  }
 
   async enqueue(input: ToolRequestInput) {
-    const existingId = this.idempotency.get(input.idempotencyKey);
-    if (existingId !== undefined) {
-      const existing = this.requests.get(existingId);
-      if (existing === undefined) throw new Error("Tool request idempotency index is inconsistent");
-      return {
-        type: requestFingerprint(existing) === requestFingerprint(input) ? "replayed" as const : "conflict" as const,
-        request: clone(existing),
-      };
+    const createdAtMs = epoch(input.createdAt);
+    const availableAtMs = epoch(input.availableAt ?? input.createdAt);
+    const step = stepToolRequestPool(this.storeState.pool, {
+      type: "enqueue",
+      id: input.id,
+      idempotencyKey: input.idempotencyKey,
+      workspaceId: input.workspaceId,
+      sessionId: input.sessionId,
+      ...(input.sessionThreadId !== undefined ? { sessionThreadId: input.sessionThreadId } : {}),
+      toolUseId: input.toolUseId,
+      toolName: input.toolName,
+      payloadFingerprint: requestFingerprint(input),
+      concurrency: input.concurrency,
+      ...(input.resourceKey !== undefined ? { resourceKey: input.resourceKey } : {}),
+      createdAtMs,
+      availableAtMs,
+    });
+    if (!step.ok) {
+      return { type: "conflict" as const, request: this.findConflictingRequest(input) };
     }
-    if (this.requests.has(input.id)) {
-      return { type: "conflict" as const, request: clone(this.requests.get(input.id)!) };
+    this.storeState.pool = step.state;
+    const effect = step.effects[0]!;
+    if (effect.type === "enqueued") {
+      this.payloads.set(input.id, { args: clone(input.args), hasResultContent: false });
+      return { type: "enqueued" as const, request: this.materialize(effect.request) };
     }
-    const request: ToolRequest = {
-      ...clone(input),
-      availableAt: input.availableAt ?? input.createdAt,
-      state: "queued",
-      attemptCount: 0,
-      revision: 1,
-      claim: null,
-      result: null,
-      cancelledAt: null,
-    };
-    this.requests.set(request.id, request);
-    this.idempotency.set(request.idempotencyKey, request.id);
-    return { type: "enqueued" as const, request: clone(request) };
+    if (effect.type === "enqueue_replayed") {
+      return { type: "replayed" as const, request: this.materialize(effect.request) };
+    }
+    throw new Error(`Unexpected enqueue FSM effect: ${effect.type}`);
   }
 
   async reclaimExpired(input: ReclaimExpiredToolRequests): Promise<ReclaimExpiredToolRequestsResult> {
-    const now = epoch(input.now);
+    const nowMs = epoch(input.now);
     const maxAttempts = input.maxAttempts ?? DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS;
     if (!Number.isSafeInteger(maxAttempts) || maxAttempts <= 0) {
       throw new RangeError("maxAttempts must be a positive integer");
     }
+    const step = stepToolRequestPool(this.storeState.pool, {
+      type: "reclaim_expired",
+      nowMs,
+      maxAttempts,
+      ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+    });
+    if (!step.ok) {
+      throw new RangeError("maxAttempts must be a positive integer");
+    }
+    this.storeState.pool = step.state;
     const requeued: ToolRequest[] = [];
     const unknownOutcome: ToolRequest[] = [];
     const exhausted: ToolRequest[] = [];
-    const nowIso = new Date(now).toISOString();
-    const ordered = [...this.requests.values()].sort(compareAdmissionOrder);
-    for (const request of ordered) {
-      if (request.state !== "claimed" || request.claim === null) continue;
-      if (input.workspaceId !== undefined && request.workspaceId !== input.workspaceId) continue;
-      if (input.sessionId !== undefined && request.sessionId !== input.sessionId) continue;
-      if (epoch(request.claim.leaseExpiresAt) > now) continue;
-      request.claim = null;
-      request.revision += 1;
-      if (!isIdempotentToolRequest(request)) {
-        request.state = "completed";
-        request.result = {
-          status: "failed",
-          isError: true,
-          outcome: "dispatched_unknown",
-          content: UNKNOWN_LEASE_EXPIRED_CONTENT,
-          completedAt: nowIso,
-          idempotencyKey: request.idempotencyKey,
-          publishedAt: null,
-        };
-        unknownOutcome.push(clone(request));
-      } else if (request.attemptCount >= maxAttempts) {
-        request.state = "completed";
-        request.result = {
-          status: "failed",
-          isError: true,
-          exhausted: true,
-          content: EXHAUSTED_TOOL_REQUEST_CONTENT,
-          completedAt: nowIso,
-          idempotencyKey: request.idempotencyKey,
-          publishedAt: null,
-        };
-        exhausted.push(clone(request));
-      } else {
-        request.state = "queued";
-        request.availableAt = nowIso;
-        requeued.push(clone(request));
+    for (const effect of step.effects) {
+      if (effect.type === "reclaimed_requeued") {
+        requeued.push(this.materialize(effect.request));
+      } else if (effect.type === "reclaimed_unknown_outcome") {
+        const payload = this.payloads.get(effect.request.id);
+        if (payload) {
+          payload.hasResultContent = false;
+          payload.resultContent = undefined;
+        }
+        unknownOutcome.push(this.materialize(effect.request));
+      } else if (effect.type === "reclaimed_exhausted") {
+        const payload = this.payloads.get(effect.request.id);
+        if (payload) {
+          payload.hasResultContent = false;
+          payload.resultContent = undefined;
+        }
+        exhausted.push(this.materialize(effect.request));
       }
     }
     return { requeued, unknownOutcome, exhausted };
   }
 
   async poll(input: PollToolRequests): Promise<PollToolRequestsResult> {
-    const now = epoch(input.now);
+    const nowMs = epoch(input.now);
     if (!Number.isSafeInteger(input.leaseTtlMs) || input.leaseTtlMs <= 0) {
       throw new RangeError("leaseTtlMs must be a positive integer");
     }
     const limit = input.limit ?? 1;
-    if (!Number.isSafeInteger(limit) || limit <= 0) throw new RangeError("limit must be a positive integer");
-    if (input.maxSessionConcurrency !== undefined && (!Number.isSafeInteger(input.maxSessionConcurrency) || input.maxSessionConcurrency <= 0)) {
+    if (!Number.isSafeInteger(limit) || limit <= 0) {
+      throw new RangeError("limit must be a positive integer");
+    }
+    if (
+      input.maxSessionConcurrency !== undefined
+      && (!Number.isSafeInteger(input.maxSessionConcurrency) || input.maxSessionConcurrency <= 0)
+    ) {
       throw new RangeError("maxSessionConcurrency must be a positive integer");
     }
-    if (input.skipReclaim !== true) {
-      await this.reclaimExpired({
-        now: input.now,
-        maxAttempts: input.maxAttempts,
-        workspaceId: input.workspaceId,
-        sessionId: input.sessionId,
-      });
+    if (
+      input.maxAttempts !== undefined
+      && (!Number.isSafeInteger(input.maxAttempts) || input.maxAttempts <= 0)
+    ) {
+      throw new RangeError("maxAttempts must be a positive integer");
     }
-    const allOrdered = [...this.requests.values()].sort(compareAdmissionOrder);
-    const active = allOrdered.filter((request) => request.state === "claimed");
-    const queued = allOrdered.filter((request) => request.state === "queued");
+    const step = stepToolRequestPool(this.storeState.pool, {
+      type: "poll",
+      workerId: input.workerId,
+      nowMs,
+      leaseTtlMs: input.leaseTtlMs,
+      limit,
+      ...(input.maxSessionConcurrency !== undefined ? { maxSessionConcurrency: input.maxSessionConcurrency } : {}),
+      ...(input.maxAttempts !== undefined ? { maxAttempts: input.maxAttempts } : {}),
+      ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+      ...(input.toolNames !== undefined ? { toolNames: input.toolNames } : {}),
+      ...(input.excludeToolNames !== undefined ? { excludeToolNames: input.excludeToolNames } : {}),
+      ...(input.toolNamePrefixes !== undefined ? { toolNamePrefixes: input.toolNamePrefixes } : {}),
+      ...(input.excludeToolNamePrefixes !== undefined
+        ? { excludeToolNamePrefixes: input.excludeToolNamePrefixes }
+        : {}),
+      ...(input.skipReclaim !== undefined ? { skipReclaim: input.skipReclaim } : {}),
+    });
+    if (!step.ok) {
+      return { type: "empty" };
+    }
+    this.storeState.pool = step.state;
     const leases: Array<{ request: ToolRequest; fence: ToolRequestFence }> = [];
-    const earlierQueuedByScope = new Map<string, ToolRequest[]>();
-    for (const request of queued) {
-      const scope = `${request.workspaceId}/${request.sessionId}`;
-      let earlier = earlierQueuedByScope.get(scope);
-      if (!earlier) {
-        earlier = [];
-        earlierQueuedByScope.set(scope, earlier);
+    for (const effect of step.effects) {
+      if (effect.type === "reclaimed_unknown_outcome" || effect.type === "reclaimed_exhausted") {
+        const payload = this.payloads.get(effect.request.id);
+        if (payload) {
+          payload.hasResultContent = false;
+          payload.resultContent = undefined;
+        }
+      } else if (effect.type === "claimed") {
+        const request = this.materialize(effect.request);
+        leases.push({
+          request,
+          fence: {
+            requestId: effect.fence.requestId,
+            workspaceId: effect.fence.workspaceId,
+            sessionId: effect.fence.sessionId,
+            attemptId: effect.fence.attemptId,
+            ownerId: effect.fence.ownerId,
+            generation: effect.fence.generation,
+            expiresAt: new Date(effect.fence.leaseExpiresAtMs).toISOString(),
+          },
+        });
       }
-      const eligible =
-        (input.workspaceId === undefined || request.workspaceId === input.workspaceId) &&
-        (input.sessionId === undefined || request.sessionId === input.sessionId) &&
-        matchesToolNameFilter(request.toolName, input) &&
-        epoch(request.availableAt ?? request.createdAt) <= now;
-      if (
-        !eligible ||
-        leases.length >= limit ||
-        !canClaimToolRequest(request, active, earlier, input.maxSessionConcurrency)
-      ) {
-        earlier.push(request);
-        continue;
-      }
-      const generation = request.attemptCount + 1;
-      request.state = "claimed";
-      request.attemptCount += 1;
-      request.revision += 1;
-      request.claim = {
-        ownerId: input.workerId,
-        attemptId: `${input.workerId}:${request.id}:${generation}`,
-        generation,
-        claimedAt: input.now,
-        leaseExpiresAt: new Date(now + input.leaseTtlMs).toISOString(),
-      };
-      const fence: ToolRequestFence = {
-        requestId: request.id,
-        workspaceId: request.workspaceId,
-        sessionId: request.sessionId,
-        attemptId: request.claim.attemptId,
-        ownerId: request.claim.ownerId,
-        generation,
-        expiresAt: request.claim.leaseExpiresAt,
-      };
-      active.push(request);
-      leases.push({ request: clone(request), fence });
     }
     return leases.length === 0 ? { type: "empty" } : { type: "claimed", leases };
   }
 
   async renew(input: { fence: ToolRequestFence; renewedAt: string; leaseTtlMs: number }): Promise<RenewToolRequestResult> {
-    const request = this.requests.get(input.fence.requestId);
-    if (!request || !sameFence(request, input.fence) || epoch(input.fence.expiresAt) <= epoch(input.renewedAt)) return { type: "lost" };
-    if (!Number.isSafeInteger(input.leaseTtlMs) || input.leaseTtlMs <= 0) throw new RangeError("leaseTtlMs must be a positive integer");
-    const claim = request.claim;
-    if (claim === null) return { type: "lost" };
-    request.revision += 1;
-    claim.leaseExpiresAt = new Date(epoch(input.renewedAt) + input.leaseTtlMs).toISOString();
+    if (!Number.isSafeInteger(input.leaseTtlMs) || input.leaseTtlMs <= 0) {
+      throw new RangeError("leaseTtlMs must be a positive integer");
+    }
+    const step = stepToolRequestPool(this.storeState.pool, {
+      type: "renew",
+      fence: toToolRequestFenceRecord(input.fence),
+      renewedAtMs: epoch(input.renewedAt),
+      leaseTtlMs: input.leaseTtlMs,
+    });
+    if (!step.ok) return { type: "lost" };
+    this.storeState.pool = step.state;
+    const effect = step.effects[0];
+    if (!effect || effect.type !== "renewed") return { type: "lost" };
     return {
       type: "renewed",
-      fence: { ...input.fence, expiresAt: claim.leaseExpiresAt },
+      fence: { ...input.fence, expiresAt: new Date(effect.fence.leaseExpiresAtMs).toISOString() },
     };
   }
 
@@ -916,37 +980,56 @@ export class InMemoryToolRequestStore implements ToolRequestStorePort {
     fence: ToolRequestFence;
     result: Omit<ToolRequestResult, "idempotencyKey" | "completedByAttemptId" | "completedByGeneration" | "publishedAt">;
   }): Promise<CompleteToolRequestResult> {
-    const request = this.requests.get(input.fence.requestId);
-    if (!request) return { type: "lost" };
-    if (request.state === "completed" && request.result !== null) {
-      return isSameCompletedFence(request, input.fence)
-        ? { type: "replayed", request: clone(request) }
-        : { type: "lost" };
+    const step = stepToolRequestPool(this.storeState.pool, {
+      type: "complete",
+      fence: toToolRequestFenceRecord(input.fence),
+      status: input.result.status,
+      isError: input.result.isError,
+      completedAtMs: epoch(input.result.completedAt),
+      ...(input.result.outcome !== undefined ? { outcome: input.result.outcome } : {}),
+      ...(input.result.exhausted !== undefined ? { exhausted: input.result.exhausted } : {}),
+    });
+    if (!step.ok) return { type: "lost" };
+    this.storeState.pool = step.state;
+    const effect = step.effects[0];
+    if (!effect) return { type: "lost" };
+    if (effect.type === "complete_replayed") {
+      return { type: "replayed", request: this.materialize(effect.request) };
     }
-    if (!sameFence(request, input.fence) || epoch(input.fence.expiresAt) <= epoch(input.result.completedAt)) return { type: "lost" };
-    request.state = "completed";
-    request.revision += 1;
-    request.claim = null;
-    request.result = {
-      ...clone(input.result),
-      idempotencyKey: request.idempotencyKey,
-      completedByAttemptId: input.fence.attemptId,
-      completedByGeneration: input.fence.generation,
-      publishedAt: null,
-    };
-    return { type: "completed", request: clone(request) };
+    if (effect.type === "completed") {
+      const payload = this.payloads.get(effect.request.id);
+      if (payload) {
+        if (input.result.content !== undefined) {
+          payload.hasResultContent = true;
+          payload.resultContent = clone(input.result.content);
+        } else {
+          payload.hasResultContent = false;
+          payload.resultContent = undefined;
+        }
+      }
+      return { type: "completed", request: this.materialize(effect.request) };
+    }
+    return { type: "lost" };
   }
 
   async cancel(input: { requestId: string; cancelledAt: string; fence?: ToolRequestFence }): Promise<CancelToolRequestResult> {
-    const request = this.requests.get(input.requestId);
-    if (!request) return { type: "lost" };
-    if (request.state === "completed" || request.state === "cancelled") return { type: "already_settled", request: clone(request) };
-    if (request.state === "claimed" && (!input.fence || !sameFence(request, input.fence) || epoch(input.fence.expiresAt) <= epoch(input.cancelledAt))) return { type: "lost" };
-    request.state = "cancelled";
-    request.cancelledAt = input.cancelledAt;
-    request.claim = null;
-    request.revision += 1;
-    return { type: "cancelled", request: clone(request) };
+    const step = stepToolRequestPool(this.storeState.pool, {
+      type: "cancel",
+      requestId: input.requestId,
+      cancelledAtMs: epoch(input.cancelledAt),
+      ...(input.fence !== undefined ? { fence: toToolRequestFenceRecord(input.fence) } : {}),
+    });
+    if (!step.ok) return { type: "lost" };
+    this.storeState.pool = step.state;
+    const effect = step.effects[0];
+    if (!effect) return { type: "lost" };
+    if (effect.type === "already_settled") {
+      return { type: "already_settled", request: this.materialize(effect.request) };
+    }
+    if (effect.type === "cancelled") {
+      return { type: "cancelled", request: this.materialize(effect.request) };
+    }
+    return { type: "lost" };
   }
 
   async cancelSession(input: {
@@ -955,18 +1038,18 @@ export class InMemoryToolRequestStore implements ToolRequestStorePort {
     sessionThreadId?: string;
     cancelledAt: string;
   }): Promise<ToolRequest[]> {
-    const cancelled: ToolRequest[] = [];
-    for (const request of [...this.requests.values()].sort(compareAdmissionOrder)) {
-      if (request.workspaceId !== input.workspaceId || request.sessionId !== input.sessionId) continue;
-      if (input.sessionThreadId !== undefined && (request.sessionThreadId ?? "sthr_primary") !== input.sessionThreadId) continue;
-      if (request.state !== "queued" && request.state !== "claimed") continue;
-      request.state = "cancelled";
-      request.cancelledAt = input.cancelledAt;
-      request.claim = null;
-      request.revision += 1;
-      cancelled.push(clone(request));
-    }
-    return cancelled;
+    const step = stepToolRequestPool(this.storeState.pool, {
+      type: "cancel_session",
+      workspaceId: input.workspaceId,
+      sessionId: input.sessionId,
+      ...(input.sessionThreadId !== undefined ? { sessionThreadId: input.sessionThreadId } : {}),
+      cancelledAtMs: epoch(input.cancelledAt),
+    });
+    if (!step.ok) return [];
+    this.storeState.pool = step.state;
+    return step.effects
+      .filter((effect): effect is Extract<typeof effect, { type: "cancelled" }> => effect.type === "cancelled")
+      .map((effect) => this.materialize(effect.request));
   }
 
   async listPublishable(input: {
@@ -974,45 +1057,28 @@ export class InMemoryToolRequestStore implements ToolRequestStorePort {
     sessionId?: string;
     limit?: number;
   } = {}): Promise<ToolRequest[]> {
-    const byThread = new Map<string, ToolRequest[]>();
-    for (const request of [...this.requests.values()].sort(compareAdmissionOrder)) {
-      if (request.state === "cancelled") continue;
-      if (input.workspaceId !== undefined && request.workspaceId !== input.workspaceId) continue;
-      if (input.sessionId !== undefined && request.sessionId !== input.sessionId) continue;
-      const scope = `${request.workspaceId}/${request.sessionId}/${request.sessionThreadId ?? "sthr_primary"}`;
-      let list = byThread.get(scope);
-      if (!list) {
-        list = [];
-        byThread.set(scope, list);
-      }
-      list.push(request);
-    }
-    const ready: ToolRequest[] = [];
-    for (const requests of byThread.values()) {
-      for (const request of requests) {
-        if (request.state === "queued" || request.state === "claimed") break;
-        if (request.state === "completed" && request.result !== null && !request.result.publishedAt) {
-          ready.push(clone(request));
-          if (input.limit !== undefined && ready.length >= input.limit) return ready;
-        }
-      }
-    }
-    return ready;
+    const selected = selectPublishableItems(
+      [...this.storeState.pool.requests.values()],
+      (record) => record.state === "completed" && record.result !== null && record.result.publishedAtMs === null,
+      input,
+    );
+    return selected.map((record) => this.materialize(record));
   }
 
   async markPublished(input: { requestId: string; publishedAt: string }): Promise<boolean> {
-    const request = this.requests.get(input.requestId);
-    if (!request || request.state !== "completed" || request.result === null) return false;
-    if (!request.result.publishedAt) {
-      request.result.publishedAt = input.publishedAt;
-      request.revision += 1;
-    }
+    const step = stepToolRequestPool(this.storeState.pool, {
+      type: "mark_published",
+      requestId: input.requestId,
+      publishedAtMs: epoch(input.publishedAt),
+    });
+    if (!step.ok) return false;
+    this.storeState.pool = step.state;
     return true;
   }
 
   async find(input: { requestId: string }): Promise<ToolRequest | null> {
-    const request = this.requests.get(input.requestId);
-    return request === undefined ? null : clone(request);
+    const record = this.storeState.pool.requests.get(input.requestId);
+    return record === undefined ? null : this.materialize(record);
   }
 }
 

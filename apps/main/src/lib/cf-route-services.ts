@@ -21,9 +21,6 @@ export function cfRouteServices(c: Context<AppContextLike>): RouteServices {
   return {
     sql,
     agents: services.agents,
-    vaults: services.vaults,
-    credentials: services.credentials,
-    memory: services.memory,
     sessions: services.sessions,
     kv: services.kv,
     // The http-routes session package uses these for SSE + event-log writes.

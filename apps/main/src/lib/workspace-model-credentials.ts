@@ -22,10 +22,3 @@ export function cfDreamCredentialResolver(env: Env) {
     };
   };
 }
-
-/** Same resolver, in the legacy dreams-pipeline `{ tenantId, modelId }` shape. */
-export function cfLegacyDreamCredentialResolver(env: Env) {
-  const resolve = cfDreamCredentialResolver(env);
-  return (input: { tenantId: string; modelId: string }) =>
-    resolve({ workspaceId: input.tenantId, modelId: input.modelId });
-}

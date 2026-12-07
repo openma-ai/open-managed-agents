@@ -674,4 +674,31 @@ describe("tool request lifecycle contract", () => {
     });
     expect(host.type === "claimed" ? host.leases.map((l) => l.request.id) : []).toEqual(["web-1"]);
   });
+
+  it("INV-S7/INV-L4: rejects mismatched id on existing idempotencyKey and keeps listPublishable thread order consistent with SQL", async () => {
+    const store = new InMemoryToolRequestStore();
+    await store.enqueue(request({ id: "r1", idempotencyKey: "k1", createdAt: at(0) }));
+    const mismatch = await store.enqueue(request({ id: "r1-other", idempotencyKey: "k1", createdAt: at(0) }));
+    expect(mismatch.type).toBe("conflict");
+    expect(mismatch.request.id).toBe("r1");
+
+    const pubStore = new InMemoryToolRequestStore();
+    await pubStore.enqueue(request({ id: "a1", idempotencyKey: "ka1", sessionThreadId: "sthr_alpha", createdAt: at(0) }));
+    await pubStore.enqueue(request({ id: "b1", idempotencyKey: "kb1", sessionThreadId: "sthr_beta", createdAt: at(1) }));
+    await pubStore.enqueue(request({ id: "a2", idempotencyKey: "ka2", sessionThreadId: "sthr_alpha", createdAt: at(2) }));
+
+    const claimed = await pubStore.poll({ workerId: "w", now: at(3), leaseTtlMs: 30_000, limit: 4 });
+    expect(claimed.type).toBe("claimed");
+    if (claimed.type !== "claimed") return;
+    for (const lease of claimed.leases) {
+      await pubStore.complete({
+        fence: lease.fence,
+        result: { status: "succeeded", isError: false, content: lease.request.id, completedAt: at(4) },
+      });
+    }
+    // Publishing a1 leaves [b1, a2] ordered by remaining earliest request (at(1) before at(2)), matching SQL.
+    expect(await pubStore.markPublished({ requestId: "a1", publishedAt: at(5) })).toBe(true);
+    const remaining = await pubStore.listPublishable({ workspaceId: "w1", sessionId: "s1" });
+    expect(remaining.map((r) => r.id)).toEqual(["b1", "a2"]);
+  });
 });

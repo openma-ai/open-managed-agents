@@ -152,6 +152,8 @@
   "queues": {
     "producers": [
       { "binding": "MEMORY_QUEUE", "queue": "managed-agents-memory-events" }
+      // Optional stateless CF backend wake queue (requires `OMA_CF_SESSION_BACKEND = "stateless"`):
+      // ,{ "binding": "HOST_BRAIN_QUEUE", "queue": "managed-agents-host-brain" }
     ],
     "consumers": [
       {

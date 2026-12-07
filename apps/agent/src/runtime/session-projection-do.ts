@@ -28,6 +28,45 @@ import {
 } from "@open-managed-agents/session-runtime-contract/projection";
 import type { ToolExecutionConcurrency } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import type { SettleOnlyReason } from "@open-managed-agents/session-runtime-contract/settle-events";
+import type { ActiveOutcomeState, OutcomeEvaluationRecord } from "./outcome-supervisor";
+
+export interface DoPendingToolCall {
+  toolCallId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  execution?: "worker" | "client";
+}
+
+const TERMINAL_OUTCOME_RESULTS = new Set<string>([
+  "satisfied",
+  "max_iterations_reached",
+  "failed",
+  "interrupted",
+]);
+
+const LEGACY_SHADOW_STATE_KEYS = [
+  "pending_tool_calls",
+  "outcome",
+  "outcome_iteration",
+  "outcome_evaluations",
+] as const;
+
+export function stripLegacyShadowState<T extends object>(state: T): T {
+  const rec = state as Record<string, unknown>;
+  let hasLegacy = false;
+  for (const key of LEGACY_SHADOW_STATE_KEYS) {
+    if (key in rec) {
+      hasLegacy = true;
+      break;
+    }
+  }
+  if (!hasLegacy) return state;
+  const cleaned = { ...rec };
+  for (const key of LEGACY_SHADOW_STATE_KEYS) {
+    delete cleaned[key];
+  }
+  return cleaned as T;
+}
 
 const DO_PROJECTION_DDL = [
   `CREATE TABLE IF NOT EXISTS do_session_projection_cursor (
@@ -62,7 +101,8 @@ const DO_PROJECTION_DDL = [
     lane_last_status TEXT,
     last_session_status_type TEXT,
     last_session_idle_stop_type TEXT,
-    last_session_idle_event_ids_json TEXT NOT NULL DEFAULT '[]'
+    last_session_idle_event_ids_json TEXT NOT NULL DEFAULT '[]',
+    dismissed_outcome_seq INTEGER
   )`,
   `CREATE TABLE IF NOT EXISTS do_session_open_calls (
     thread_id TEXT NOT NULL,
@@ -78,7 +118,13 @@ const DO_PROJECTION_DDL = [
     external_handle TEXT,
     has_user_tool_result INTEGER NOT NULL DEFAULT 0,
     requires_approval INTEGER NOT NULL DEFAULT 0,
+    input_json TEXT NOT NULL DEFAULT '{}',
+    parked_worker INTEGER NOT NULL DEFAULT 0,
+    parked_client INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (thread_id, call_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS do_session_pending_seqs (
+    seq INTEGER PRIMARY KEY
   )`,
   `CREATE TABLE IF NOT EXISTS do_session_tool_call_index (
     call_id TEXT PRIMARY KEY,
@@ -96,7 +142,11 @@ const DO_PROJECTION_MIGRATIONS = [
   "ALTER TABLE do_session_thread_projection ADD COLUMN last_session_status_type TEXT",
   "ALTER TABLE do_session_thread_projection ADD COLUMN last_session_idle_stop_type TEXT",
   "ALTER TABLE do_session_thread_projection ADD COLUMN last_session_idle_event_ids_json TEXT NOT NULL DEFAULT '[]'",
+  "ALTER TABLE do_session_thread_projection ADD COLUMN dismissed_outcome_seq INTEGER",
   "ALTER TABLE do_session_tool_call_index ADD COLUMN has_confirmation INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE do_session_open_calls ADD COLUMN input_json TEXT NOT NULL DEFAULT '{}'",
+  "ALTER TABLE do_session_open_calls ADD COLUMN parked_worker INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE do_session_open_calls ADD COLUMN parked_client INTEGER NOT NULL DEFAULT 0",
 ];
 
 function num(v: unknown, fallback = 0): number {
@@ -117,6 +167,27 @@ function parseArray(raw: unknown): string[] {
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
   } catch {
     return [];
+  }
+}
+
+function parseObject(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string") return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function serializeToolInput(raw: unknown): string {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "{}";
+  try {
+    return JSON.stringify(raw);
+  } catch {
+    return "{}";
   }
 }
 
@@ -172,6 +243,10 @@ export class SessionProjectionDoIndex {
     lastSessionStatusType: string | null;
     lastSessionIdleStopType: string | null;
     lastSessionIdleEventIds: string[];
+    dismissedOutcomeSeq: number | null;
+    callInputs: Map<string, string>;
+    parkedWorkerIds: Set<string>;
+    parkedClientIds: Set<string>;
   } {
     const ws = this.scope.workspaceId ?? "";
     const sid = this.scope.sessionId ?? "";
@@ -185,6 +260,10 @@ export class SessionProjectionDoIndex {
         lastSessionStatusType: null,
         lastSessionIdleStopType: null,
         lastSessionIdleEventIds: [],
+        dismissedOutcomeSeq: null,
+        callInputs: new Map(),
+        parkedWorkerIds: new Set(),
+        parkedClientIds: new Set(),
       };
     }
     const r = rows[0]!;
@@ -220,6 +299,9 @@ export class SessionProjectionDoIndex {
       },
     };
     const openCalls = new Map<string, SessionOpenCall>();
+    const callInputs = new Map<string, string>();
+    const parkedWorkerIds = new Set<string>();
+    const parkedClientIds = new Set<string>();
     const callRows = this.sql
       .exec(
         "SELECT * FROM do_session_open_calls WHERE thread_id = ? ORDER BY tool_use_seq ASC, call_id ASC",
@@ -245,6 +327,15 @@ export class SessionProjectionDoIndex {
         hasUserToolResult: num(c.has_user_tool_result) !== 0,
         requiresApproval: num(c.requires_approval) !== 0,
       });
+      if (typeof c.input_json === "string") {
+        callInputs.set(callId, c.input_json);
+      }
+      if (num(c.parked_worker) !== 0) {
+        parkedWorkerIds.add(callId);
+      }
+      if (num(c.parked_client) !== 0) {
+        parkedClientIds.add(callId);
+      }
     }
     const laneStatus = r.lane_last_status === "running" || r.lane_last_status === "idle"
       ? r.lane_last_status
@@ -255,6 +346,10 @@ export class SessionProjectionDoIndex {
       lastSessionStatusType: typeof r.last_session_status_type === "string" ? r.last_session_status_type : null,
       lastSessionIdleStopType: typeof r.last_session_idle_stop_type === "string" ? r.last_session_idle_stop_type : null,
       lastSessionIdleEventIds: parseArray(r.last_session_idle_event_ids_json),
+      dismissedOutcomeSeq: nullableNum(r.dismissed_outcome_seq),
+      callInputs,
+      parkedWorkerIds,
+      parkedClientIds,
     };
   }
 
@@ -266,6 +361,10 @@ export class SessionProjectionDoIndex {
     lastSessionStatusType: string | null,
     lastSessionIdleStopType: string | null,
     lastSessionIdleEventIds: readonly string[],
+    dismissedOutcomeSeq: number | null,
+    callInputs: ReadonlyMap<string, string>,
+    parkedWorkerIds: ReadonlySet<string>,
+    parkedClientIds: ReadonlySet<string>,
   ): void {
     this.sql.exec(
       `INSERT INTO do_session_thread_projection (
@@ -276,8 +375,9 @@ export class SessionProjectionDoIndex {
         turn_custom_ids_json, unknown_warning_tool_ids_json,
         ready_kind, ready_at_ms, interrupt_requested_seq,
         usage_input_tokens, usage_output_tokens, usage_cache_read_tokens, usage_cache_creation_tokens,
-        lane_last_status, last_session_status_type, last_session_idle_stop_type, last_session_idle_event_ids_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        lane_last_status, last_session_status_type, last_session_idle_stop_type, last_session_idle_event_ids_json,
+        dismissed_outcome_seq
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(thread_id) DO UPDATE SET
         applied_seq = excluded.applied_seq,
         phase = excluded.phase,
@@ -304,7 +404,8 @@ export class SessionProjectionDoIndex {
         lane_last_status = excluded.lane_last_status,
         last_session_status_type = excluded.last_session_status_type,
         last_session_idle_stop_type = excluded.last_session_idle_stop_type,
-        last_session_idle_event_ids_json = excluded.last_session_idle_event_ids_json`,
+        last_session_idle_event_ids_json = excluded.last_session_idle_event_ids_json,
+        dismissed_outcome_seq = excluded.dismissed_outcome_seq`,
       thread.threadId,
       thread.appliedSeq,
       thread.phase,
@@ -332,14 +433,15 @@ export class SessionProjectionDoIndex {
       lastSessionStatusType,
       lastSessionIdleStopType,
       JSON.stringify(lastSessionIdleEventIds),
+      dismissedOutcomeSeq,
     );
     for (const call of upsertedCalls) {
       this.sql.exec(
         `INSERT INTO do_session_open_calls (
           thread_id, call_id, call_kind, lane, state, tool_name,
           tool_use_seq, batch_seq, concurrency, resource_key, external_handle,
-          has_user_tool_result, requires_approval
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          has_user_tool_result, requires_approval, input_json, parked_worker, parked_client
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(thread_id, call_id) DO UPDATE SET
           call_kind = excluded.call_kind,
           lane = excluded.lane,
@@ -351,7 +453,10 @@ export class SessionProjectionDoIndex {
           resource_key = excluded.resource_key,
           external_handle = excluded.external_handle,
           has_user_tool_result = excluded.has_user_tool_result,
-          requires_approval = excluded.requires_approval`,
+          requires_approval = excluded.requires_approval,
+          input_json = CASE WHEN excluded.input_json != '{}' THEN excluded.input_json ELSE do_session_open_calls.input_json END,
+          parked_worker = excluded.parked_worker,
+          parked_client = excluded.parked_client`,
         call.threadId,
         call.callId,
         call.callKind,
@@ -365,6 +470,9 @@ export class SessionProjectionDoIndex {
         call.externalHandle ?? null,
         call.hasUserToolResult ? 1 : 0,
         call.requiresApproval ? 1 : 0,
+        callInputs.get(call.callId) ?? "{}",
+        parkedWorkerIds.has(call.callId) ? 1 : 0,
+        parkedClientIds.has(call.callId) ? 1 : 0,
       );
     }
     for (const id of deletedCallIds) {
@@ -435,16 +543,51 @@ export class SessionProjectionDoIndex {
     }
   }
 
-  /** Fold only newly appended `events` rows (`seq > last_indexed_seq`). */
+  /** Fold newly processed `events` rows (`seq > last_indexed_seq` and promoted queue rows). */
   catchUp(): number {
     const cursor = this.getCursor();
-    const rows = this.sql
+    const promotedRows = this.sql
       .exec(
-        "SELECT seq, type, data, processed_at, session_thread_id FROM events WHERE seq > ? ORDER BY seq ASC",
+        `SELECT e.seq, e.type, e.data, e.processed_at, e.cancelled_at, e.session_thread_id
+         FROM do_session_pending_seqs p
+         JOIN events e ON e.seq = p.seq
+         WHERE e.processed_at IS NOT NULL OR e.cancelled_at IS NOT NULL
+         ORDER BY COALESCE(e.processed_at, 0) ASC, e.seq ASC`,
+      )
+      .toArray();
+    const toFold: Array<{ row: Record<string, unknown>; promoted: boolean }> = [];
+    for (const row of promotedRows) {
+      this.sql.exec("DELETE FROM do_session_pending_seqs WHERE seq = ?", row.seq);
+      if (row.cancelled_at !== null && row.cancelled_at !== undefined) continue;
+      toFold.push({ row, promoted: true });
+    }
+
+    const newRows = this.sql
+      .exec(
+        "SELECT seq, type, data, processed_at, cancelled_at, session_thread_id FROM events WHERE seq > ? ORDER BY seq ASC",
         cursor.lastIndexedSeq,
       )
       .toArray();
-    if (rows.length === 0) return cursor.lastIndexedSeq;
+
+    let maxSeq = cursor.lastIndexedSeq;
+    let agentEvents = cursor.agentEventCount;
+    for (const row of newRows) {
+      const seq = num(row.seq, 0);
+      if (seq > maxSeq) maxSeq = seq;
+      if (row.cancelled_at !== null && row.cancelled_at !== undefined) continue;
+      if (row.processed_at === null || row.processed_at === undefined) {
+        this.sql.exec("INSERT OR IGNORE INTO do_session_pending_seqs (seq) VALUES (?)", seq);
+        continue;
+      }
+      toFold.push({ row, promoted: false });
+    }
+
+    if (toFold.length === 0) {
+      if (maxSeq > cursor.lastIndexedSeq) {
+        this.setCursor(maxSeq, agentEvents);
+      }
+      return maxSeq;
+    }
 
     const loaded = new Map<string, {
       state: SessionProjectionState;
@@ -452,15 +595,16 @@ export class SessionProjectionDoIndex {
       lastSessionStatusType: string | null;
       lastSessionIdleStopType: string | null;
       lastSessionIdleEventIds: string[];
+      dismissedOutcomeSeq: number | null;
+      callInputs: Map<string, string>;
+      parkedWorkerIds: Set<string>;
+      parkedClientIds: Set<string>;
       upserted: Map<string, SessionOpenCall>;
       deleted: Set<string>;
     }>();
 
-    let maxSeq = cursor.lastIndexedSeq;
-    let agentEvents = cursor.agentEventCount;
-    for (const row of rows) {
-      const seq = num(row.seq, 0);
-      if (seq > maxSeq) maxSeq = seq;
+    for (const { row, promoted } of toFold) {
+      const rawSeq = num(row.seq, 0);
       let ev: Record<string, unknown>;
       try {
         ev = JSON.parse(String(row.data ?? "{}")) as Record<string, unknown>;
@@ -479,29 +623,75 @@ export class SessionProjectionDoIndex {
       }
       this.indexToolCallEvent(ev);
 
-      const projEvent: SessionProjectionEvent = {
-        ...ev,
-        seq,
-        type: evType,
-        ...(row.processed_at !== null && row.processed_at !== undefined
-          ? { processedAtMs: num(row.processed_at) }
-          : {}),
-      };
-      const threadId = projectionEventThreadId(projEvent);
-      let entry = loaded.get(threadId);
+      const provisionalThreadId = projectionEventThreadId(ev);
+      let entry = loaded.get(provisionalThreadId);
       if (!entry) {
-        const current = this.loadThreadState(threadId);
+        const current = this.loadThreadState(provisionalThreadId);
         entry = {
           state: current.state,
           laneLastStatus: current.laneLastStatus,
           lastSessionStatusType: current.lastSessionStatusType,
           lastSessionIdleStopType: current.lastSessionIdleStopType,
           lastSessionIdleEventIds: current.lastSessionIdleEventIds,
+          dismissedOutcomeSeq: current.dismissedOutcomeSeq,
+          callInputs: current.callInputs,
+          parkedWorkerIds: current.parkedWorkerIds,
+          parkedClientIds: current.parkedClientIds,
           upserted: new Map(),
           deleted: new Set(),
         };
-        loaded.set(threadId, entry);
+        loaded.set(provisionalThreadId, entry);
       }
+      const foldSeq = promoted || rawSeq <= entry.state.thread.appliedSeq
+        ? Math.max(rawSeq, entry.state.thread.appliedSeq + 1)
+        : rawSeq;
+      const projEvent: SessionProjectionEvent = {
+        ...ev,
+        seq: foldSeq,
+        type: evType,
+        ...(row.processed_at !== null && row.processed_at !== undefined
+          ? { processedAtMs: num(row.processed_at) }
+          : {}),
+      };
+      if (evType === "user.define_outcome" && entry.dismissedOutcomeSeq !== null && rawSeq > entry.dismissedOutcomeSeq) {
+        entry.dismissedOutcomeSeq = null;
+      }
+      if (
+        (evType === "agent.tool_use" || evType === "agent.custom_tool_use" || evType === "agent.mcp_tool_use")
+        && typeof ev.id === "string" && ev.id.length > 0
+      ) {
+        entry.callInputs.set(ev.id, serializeToolInput(ev.input));
+      } else if (evType === "user.tool_confirmation") {
+        const id = ev.tool_use_id ?? ev.toolUseId;
+        if (typeof id === "string" && id.length > 0) {
+          if (ev.result === "allow") {
+            entry.parkedClientIds.delete(id);
+            entry.parkedWorkerIds.add(id);
+          } else if (ev.result === "deny") {
+            entry.parkedWorkerIds.delete(id);
+            entry.parkedClientIds.delete(id);
+            entry.callInputs.delete(id);
+          }
+        }
+      } else if (evType === "agent.tool_held") {
+        const id = ev.tool_use_id ?? ev.toolUseId;
+        if (typeof id === "string" && id.length > 0) {
+          entry.parkedClientIds.delete(id);
+          entry.parkedWorkerIds.add(id);
+        }
+      } else if (evType === "session.warning" && ev.source === "tool_outcome_unknown") {
+        const details = ev.details as Record<string, unknown> | undefined;
+        const retryId = typeof details?.retry_request_id === "string"
+          ? details.retry_request_id
+          : typeof details?.retryRequestId === "string"
+            ? details.retryRequestId
+            : null;
+        if (retryId !== null && details?.outcome === "dispatched_unknown") {
+          entry.parkedWorkerIds.delete(retryId);
+          entry.parkedClientIds.add(retryId);
+        }
+      }
+
       if (projEvent.type === "session.status_running") entry.laneLastStatus = "running";
       else if (projEvent.type === "session.status_idle") entry.laneLastStatus = "idle";
       if (projEvent.type.startsWith("session.status_")) {
@@ -532,6 +722,55 @@ export class SessionProjectionDoIndex {
       for (const id of folded.delta.deletedCallIds) {
         entry.upserted.delete(id);
         entry.deleted.add(id);
+        entry.parkedWorkerIds.delete(id);
+        entry.parkedClientIds.delete(id);
+        entry.callInputs.delete(id);
+      }
+      // Parked client calls become durable when requires_action lands (even for
+      // static always_ask tools without evaluated_permission: "ask").
+      if (
+        projEvent.type === "session.status_idle"
+        && entry.lastSessionIdleStopType === "requires_action"
+        && entry.lastSessionIdleEventIds.length > 0
+      ) {
+        let promotedCounts = false;
+        for (const id of entry.lastSessionIdleEventIds) {
+          const open = entry.state.openCalls.get(id);
+          if (!open) continue;
+          entry.parkedClientIds.add(id);
+          entry.parkedWorkerIds.delete(id);
+          entry.deleted.delete(id);
+          if (!open.requiresApproval || open.lane === "worker") {
+            const updated: SessionOpenCall = {
+              ...open,
+              lane: open.callKind === "custom" ? "client" : "confirm",
+              state: "pending_confirm",
+              requiresApproval: true,
+            };
+            entry.state.openCalls.set(id, updated);
+            entry.upserted.set(id, updated);
+            promotedCounts = true;
+          } else {
+            entry.upserted.set(id, open);
+          }
+        }
+        if (promotedCounts) {
+          let openWorker = 0;
+          let openClient = 0;
+          for (const c of entry.state.openCalls.values()) {
+            if (c.hasUserToolResult) continue;
+            if (c.callKind === "custom" || c.requiresApproval || c.lane === "confirm" || c.lane === "client") {
+              openClient += 1;
+            } else {
+              openWorker += 1;
+            }
+          }
+          entry.state.thread.openWorkerCount = openWorker;
+          entry.state.thread.openClientCount = openClient;
+          if (entry.state.thread.phase !== "terminated") {
+            entry.state.thread.phase = openWorker > 0 ? "parked_worker" : openClient > 0 ? "requires_action" : entry.state.thread.phase;
+          }
+        }
       }
     }
 
@@ -544,6 +783,10 @@ export class SessionProjectionDoIndex {
         entry.lastSessionStatusType,
         entry.lastSessionIdleStopType,
         entry.lastSessionIdleEventIds,
+        entry.dismissedOutcomeSeq,
+        entry.callInputs,
+        entry.parkedWorkerIds,
+        entry.parkedClientIds,
       );
     }
     this.setCursor(maxSeq, agentEvents);
@@ -556,6 +799,7 @@ export class SessionProjectionDoIndex {
     this.sql.exec("DELETE FROM do_session_open_calls");
     this.sql.exec("DELETE FROM do_session_thread_projection");
     this.sql.exec("DELETE FROM do_session_tool_call_index");
+    this.sql.exec("DELETE FROM do_session_pending_seqs");
     this.setCursor(0, 0);
     return this.catchUp();
   }
@@ -663,5 +907,358 @@ export class SessionProjectionDoIndex {
   getThreadProjection(threadId: string = PRIMARY_SESSION_THREAD_ID): SessionProjectionState {
     this.catchUp();
     return this.loadThreadState(threadId).state;
+  }
+
+  /** Parked/pending tool calls replacing `SessionState.pending_tool_calls`. Omit `threadId` for all threads. */
+  getPendingToolCalls(threadId?: string): DoPendingToolCall[] {
+    this.catchUp();
+    const parkedPredicate = `has_user_tool_result = 0
+      AND call_kind != 'host_orch'
+      AND (
+        parked_client = 1
+        OR parked_worker = 1
+        OR state = 'held'
+      )`;
+    const rows = threadId !== undefined
+      ? this.sql
+          .exec(
+            `SELECT call_id, call_kind, lane, state, tool_name, input_json, requires_approval, parked_worker, parked_client
+             FROM do_session_open_calls
+             WHERE thread_id = ? AND ${parkedPredicate}
+             ORDER BY tool_use_seq ASC, call_id ASC`,
+            threadId,
+          )
+          .toArray()
+      : this.sql
+          .exec(
+            `SELECT call_id, call_kind, lane, state, tool_name, input_json, requires_approval, parked_worker, parked_client
+             FROM do_session_open_calls
+             WHERE ${parkedPredicate}
+             ORDER BY tool_use_seq ASC, call_id ASC`,
+          )
+          .toArray();
+    return rows.map((row) => {
+      const isWorker = (num(row.parked_worker) === 1 || String(row.state) === "held")
+        && num(row.parked_client) !== 1
+        && num(row.requires_approval) !== 1
+        && String(row.call_kind) !== "custom"
+        && String(row.lane) === "worker";
+      return {
+        toolCallId: String(row.call_id),
+        toolName: String(row.tool_name),
+        args: parseObject(row.input_json),
+        execution: isWorker ? "worker" : "client",
+      };
+    });
+  }
+
+  /** Reconcile parked calls on one thread against the next `pending_tool_calls` snapshot. */
+  reconcilePendingCalls(threadId: string, nextPending: readonly DoPendingToolCall[]): void {
+    this.catchUp();
+    const keepIds = new Set(nextPending.map((p) => p.toolCallId));
+    for (const cur of this.getPendingToolCalls(threadId)) {
+      if (!keepIds.has(cur.toolCallId)) {
+        this.unparkCall(threadId, cur.toolCallId);
+      }
+    }
+    const workerIds: string[] = [];
+    const clientIds: string[] = [];
+    for (const item of nextPending) {
+      if (item.execution === "worker") workerIds.push(item.toolCallId);
+      else clientIds.push(item.toolCallId);
+    }
+    if (workerIds.length > 0) this.markParkedWorkerCalls(threadId, workerIds);
+    if (clientIds.length > 0) this.markParkedClientCalls(threadId, clientIds);
+  }
+
+  /** Mark open tool calls as durably parked on an async tool worker. */
+  markParkedWorkerCalls(threadId: string, callIds: readonly string[]): void {
+    if (callIds.length === 0) return;
+    this.catchUp();
+    for (const callId of callIds) {
+      this.sql.exec(
+        `UPDATE do_session_open_calls
+         SET lane = 'worker', requires_approval = 0, parked_worker = 1, parked_client = 0
+         WHERE thread_id = ? AND call_id = ? AND has_user_tool_result = 0`,
+        threadId,
+        callId,
+      );
+    }
+  }
+
+  /** Mark open tool calls as awaiting client confirmation or result. */
+  markParkedClientCalls(threadId: string, callIds: readonly string[]): void {
+    if (callIds.length === 0) return;
+    this.catchUp();
+    for (const callId of callIds) {
+      this.sql.exec(
+        `UPDATE do_session_open_calls
+         SET lane = CASE WHEN call_kind = 'custom' THEN 'client' ELSE 'confirm' END,
+             state = 'pending_confirm',
+             requires_approval = 1,
+             parked_worker = 0,
+             parked_client = 1
+         WHERE thread_id = ? AND call_id = ? AND has_user_tool_result = 0`,
+        threadId,
+        callId,
+      );
+    }
+  }
+
+  /** Clear parked status for a single call (answered inline, denied, or settled). */
+  unparkCall(threadId: string, callId: string): void {
+    this.catchUp();
+    this.sql.exec(
+      `UPDATE do_session_open_calls
+       SET parked_worker = 0,
+           parked_client = 0,
+           requires_approval = 0,
+           state = CASE WHEN state = 'held' THEN 'completed_unpublished' ELSE state END
+       WHERE thread_id = ? AND call_id = ?`,
+      threadId,
+      callId,
+    );
+  }
+
+  /** Look up toolName and input args for any tool_use event even after foldSessionEvent closed it. */
+  lookupToolUseCall(callId: string): { toolName: string; args: Record<string, unknown> } | null {
+    this.catchUp();
+    const openRows = this.sql
+      .exec("SELECT tool_name, input_json FROM do_session_open_calls WHERE call_id = ? LIMIT 1", callId)
+      .toArray();
+    if (openRows.length > 0) {
+      const r = openRows[0]!;
+      return {
+        toolName: String(r.tool_name),
+        args: parseObject(r.input_json),
+      };
+    }
+    const eventRows = this.sql
+      .exec(
+        `SELECT data FROM events
+         WHERE type IN ('agent.tool_use', 'agent.custom_tool_use', 'agent.mcp_tool_use')
+           AND processed_at IS NOT NULL AND cancelled_at IS NULL
+         ORDER BY seq DESC`,
+      )
+      .toArray();
+    for (const row of eventRows) {
+      let ev: Record<string, unknown>;
+      try {
+        ev = JSON.parse(String(row.data ?? "{}")) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (ev.id === callId) {
+        const rawInput = ev.input && typeof ev.input === "object" && !Array.isArray(ev.input)
+          ? (ev.input as Record<string, unknown>)
+          : {};
+        return {
+          toolName: typeof ev.name === "string" ? ev.name : "unknown",
+          args: rawInput,
+        };
+      }
+    }
+    return null;
+  }
+
+  /** Resolve active unterminated outcome + next iteration directly from `events` + dismissed marker. */
+  getActiveOutcome(threadId: string = PRIMARY_SESSION_THREAD_ID): {
+    outcome: ActiveOutcomeState;
+    iteration: number;
+  } | null {
+    this.catchUp();
+    const projRows = this.sql
+      .exec(
+        "SELECT phase, dismissed_outcome_seq FROM do_session_thread_projection WHERE thread_id = ?",
+        threadId,
+      )
+      .toArray();
+    if (projRows.length > 0 && projRows[0]!.phase === "terminated") {
+      return null;
+    }
+    const dismissedSeq = projRows.length > 0 ? nullableNum(projRows[0]!.dismissed_outcome_seq) : null;
+
+    const defineRows = this.sql
+      .exec(
+        `SELECT seq, data, session_thread_id FROM events
+         WHERE type = 'user.define_outcome' AND processed_at IS NOT NULL AND cancelled_at IS NULL
+         ORDER BY seq DESC`,
+      )
+      .toArray();
+    let matchedDefine: { seq: number; ev: Record<string, unknown> } | null = null;
+    for (const row of defineRows) {
+      let ev: Record<string, unknown>;
+      try {
+        ev = JSON.parse(String(row.data ?? "{}")) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const evThread = typeof row.session_thread_id === "string" && row.session_thread_id.length > 0
+        ? row.session_thread_id
+        : projectionEventThreadId(ev);
+      if (evThread === threadId) {
+        matchedDefine = { seq: num(row.seq), ev };
+        break;
+      }
+    }
+    if (!matchedDefine) return null;
+    if (dismissedSeq !== null && matchedDefine.seq <= dismissedSeq) return null;
+
+    const defEv = matchedDefine.ev;
+    const legacy = defEv.outcome && typeof defEv.outcome === "object" && !Array.isArray(defEv.outcome)
+      ? (defEv.outcome as Record<string, unknown>)
+      : undefined;
+    const outcomeId = typeof defEv.outcome_id === "string"
+      ? defEv.outcome_id
+      : typeof defEv.outcomeId === "string"
+        ? defEv.outcomeId
+        : null;
+    if (!outcomeId) return null;
+
+    let revisions = 0;
+    const afterRows = this.sql
+      .exec(
+        `SELECT seq, type, data, session_thread_id FROM events
+         WHERE seq > ?
+           AND processed_at IS NOT NULL AND cancelled_at IS NULL
+           AND type IN (
+             'span.outcome_evaluation_end',
+             'session.outcome_evaluated',
+             'outcome.evaluation_end',
+             'session.status_terminated',
+             'session.thread_status_terminated'
+           )
+         ORDER BY seq ASC`,
+        matchedDefine.seq,
+      )
+      .toArray();
+    for (const row of afterRows) {
+      let ev: Record<string, unknown>;
+      try {
+        ev = JSON.parse(String(row.data ?? "{}")) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const evType = typeof ev.type === "string" ? ev.type : String(row.type ?? "");
+      const evThread = typeof row.session_thread_id === "string" && row.session_thread_id.length > 0
+        ? row.session_thread_id
+        : projectionEventThreadId(ev);
+      if (evThread !== threadId) continue;
+      if (evType === "session.status_terminated" || evType === "session.thread_status_terminated") {
+        return null;
+      }
+      const evOutcomeId = typeof ev.outcome_id === "string"
+        ? ev.outcome_id
+        : typeof ev.outcomeId === "string"
+          ? ev.outcomeId
+          : null;
+      if (evOutcomeId && evOutcomeId !== outcomeId) continue;
+      const result = typeof ev.result === "string" ? ev.result : "";
+      if (TERMINAL_OUTCOME_RESULTS.has(result)) {
+        return null;
+      }
+      if (result === "needs_revision") {
+        revisions += 1;
+      }
+    }
+
+    const rubricRaw = defEv.rubric ?? legacy?.rubric;
+    const verifierRaw = defEv.verifier ?? legacy?.verifier;
+    const maxIterRaw = defEv.max_iterations ?? defEv.maxIterations ?? legacy?.max_iterations;
+    const outcome: ActiveOutcomeState = {
+      outcome_id: outcomeId,
+      description: typeof defEv.description === "string"
+        ? defEv.description
+        : typeof legacy?.description === "string"
+          ? legacy.description
+          : "",
+      ...(rubricRaw !== undefined ? { rubric: rubricRaw as ActiveOutcomeState["rubric"] } : {}),
+      ...(verifierRaw && typeof verifierRaw === "object" && !Array.isArray(verifierRaw)
+        ? { verifier: verifierRaw as ActiveOutcomeState["verifier"] }
+        : {}),
+      ...(typeof maxIterRaw === "number" ? { max_iterations: maxIterRaw } : {}),
+    };
+    return { outcome, iteration: revisions };
+  }
+
+  /** Dismiss the active outcome when cleared without a terminal `span.outcome_evaluation_end` (e.g. pre-eval interrupt). */
+  dismissActiveOutcome(threadId: string = PRIMARY_SESSION_THREAD_ID): void {
+    this.catchUp();
+    const maxRows = this.sql.exec("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events").toArray();
+    const maxSeq = maxRows.length > 0 ? num(maxRows[0]!.max_seq, 0) : 0;
+    const exists = this.sql
+      .exec("SELECT 1 FROM do_session_thread_projection WHERE thread_id = ?", threadId)
+      .toArray();
+    if (exists.length > 0) {
+      this.sql.exec(
+        "UPDATE do_session_thread_projection SET dismissed_outcome_seq = ? WHERE thread_id = ?",
+        maxSeq,
+        threadId,
+      );
+    } else {
+      const state = emptySessionProjectionState({
+        workspaceId: this.scope.workspaceId ?? "",
+        sessionId: this.scope.sessionId ?? "",
+        threadId,
+      });
+      this.persistThreadState(state.thread, [], [], null, null, null, [], maxSeq, new Map(), new Set(), new Set());
+    }
+  }
+
+  /** Read ordered outcome evaluation records directly from `events` (replaces `state.outcome_evaluations`). */
+  getOutcomeEvaluations(threadId: string = PRIMARY_SESSION_THREAD_ID): OutcomeEvaluationRecord[] {
+    this.catchUp();
+    const rows = this.sql
+      .exec(
+        `SELECT seq, type, data, processed_at, session_thread_id
+         FROM events
+         WHERE processed_at IS NOT NULL AND cancelled_at IS NULL
+           AND type IN ('span.outcome_evaluation_end', 'session.outcome_evaluated', 'outcome.evaluation_end')
+         ORDER BY seq ASC`,
+      )
+      .toArray();
+    const out: OutcomeEvaluationRecord[] = [];
+    for (const row of rows) {
+      let ev: Record<string, unknown>;
+      try {
+        ev = JSON.parse(String(row.data ?? "{}")) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const evThread = typeof row.session_thread_id === "string" && row.session_thread_id.length > 0
+        ? row.session_thread_id
+        : projectionEventThreadId(ev);
+      if (evThread !== threadId) continue;
+      const idx = out.length;
+      const explanation = typeof ev.explanation === "string"
+        ? ev.explanation
+        : typeof ev.feedback === "string"
+          ? ev.feedback
+          : undefined;
+      const feedback = typeof ev.feedback === "string"
+        ? ev.feedback
+        : typeof ev.explanation === "string"
+          ? ev.explanation
+          : undefined;
+      const processedAt = typeof ev.processed_at === "string"
+        ? ev.processed_at
+        : row.processed_at !== null && row.processed_at !== undefined
+          ? new Date(num(row.processed_at)).toISOString()
+          : undefined;
+      out.push({
+        outcome_id: typeof ev.outcome_id === "string"
+          ? ev.outcome_id
+          : typeof ev.outcomeId === "string"
+            ? ev.outcomeId
+            : `outc_legacy_${idx}`,
+        result: (typeof ev.result === "string" ? ev.result : "needs_revision") as OutcomeEvaluationRecord["result"],
+        iteration: typeof ev.iteration === "number" ? ev.iteration : idx,
+        ...(explanation !== undefined ? { explanation } : {}),
+        ...(feedback !== undefined ? { feedback } : {}),
+        ...(ev.usage && typeof ev.usage === "object" ? { usage: ev.usage as OutcomeEvaluationRecord["usage"] } : {}),
+        ...(processedAt !== undefined ? { processed_at: processedAt } : {}),
+      });
+    }
+    return out;
   }
 }

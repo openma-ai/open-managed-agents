@@ -85,7 +85,6 @@ export interface Messages {
     memoryStores: string;
     modelCards: string;
     apiKeys: string;
-    localRuntimes: string;
     integrations: string;
     loops: string;
     bonds: string;
@@ -537,14 +536,6 @@ export interface Messages {
     noMemoryStoresYet: string;
     mountPathHint: string;
     settingsArchiveHint: string;
-  };
-
-  // Runtimes
-  runtimes: {
-    connectRuntime: string;
-    searchRuntimes: string;
-    noMatchingRuntimes: string;
-    noRuntimesYet: string;
   };
 
   // Deployments: list, create form and detail

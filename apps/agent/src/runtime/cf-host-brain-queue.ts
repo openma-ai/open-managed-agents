@@ -14,7 +14,6 @@
  */
 
 import type { LanguageModel } from "ai";
-import { generateText } from "ai";
 import type { SharedV3ProviderOptions } from "@ai-sdk/provider";
 import type { RuntimeAgentConfig as AgentConfig } from "@open-managed-agents/api-types";
 import {
@@ -44,17 +43,19 @@ import { resolveWorkspaceModelCredentials } from "@open-managed-agents/model-car
 import { createNoEnvironmentSandbox } from "@open-managed-agents/sandbox";
 import { buildCfTenantDbProvider, getCfServicesForTenant } from "@open-managed-agents/services";
 import {
+  classifyTerminalReason,
   classifyTurnFailure,
   isTurnCancellationError,
   openTurnMarker,
+  runSessionTurn,
   runTurnAttempts,
   SessionExecutionHost,
   sessionExecutionLeaseTtlMs,
   TURN_RETRY,
   type SessionExecutionRunResult,
-  type TurnAttemptsResult,
   type TurnFailureEventsPort,
 } from "@open-managed-agents/session-runtime";
+import { clampOutcomeMaxIterations } from "@open-managed-agents/session-outcomes";
 import {
   linkAbort,
   ToolRequestDispatcher,
@@ -78,12 +79,7 @@ import {
 import { SqlSessionExecutionContextSource } from "@open-managed-agents/session-runtime-sql/context";
 import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
 import {
-  AuthError,
-  classifyExternalError,
-  ConfigError,
-  extractTextFromContent,
   fileR2Key,
-  PaymentRequiredError,
   type Env,
   type HostBrainQueueMessage,
   type SessionEvent,
@@ -91,7 +87,11 @@ import {
 } from "@open-managed-agents/shared";
 import { Effect, Exit, Layer, Scope } from "effect";
 import { nanoid } from "nanoid";
-import { runOutcomeSupervisor } from "./outcome-supervisor";
+import {
+  buildCfOutcomeJudgeFn,
+  buildCfOutcomeVerifierContext,
+  runOutcomeSupervisor,
+} from "./outcome-supervisor";
 import { CloudflareSandbox } from "./sandbox";
 import {
   BRAIN_COMMIT_PATH,
@@ -556,11 +556,9 @@ export async function drainBrainForSession(
             signal: effectiveSignal,
           });
 
-          let failedAttempts: Exclude<TurnAttemptsResult, { type: "completed" }> | undefined;
-          let terminalError: Error | undefined;
           let terminalReported = false;
-          let terminalReason: string | undefined;
-          let holdQueuedOnLane = false;
+          let resourcesDisposed = false;
+          let lastCommitData: BrainStepCommitResponse | undefined;
 
           const runtime = {
             history: localHistory,
@@ -682,7 +680,6 @@ export async function drainBrainForSession(
               ...delegationCredentials(creds),
               ANTHROPIC_MODEL: env.ANTHROPIC_MODEL,
               TAVILY_API_KEY: env.TAVILY_API_KEY,
-              CONFIG_KV: env.CONFIG_KV,
               memoryStoreIds: prep.memoryStoreIds,
               environmentConfig: prep.environmentConfig,
               ...(env.LLM_LOGS_DISABLED === "1"
@@ -691,7 +688,7 @@ export async function drainBrainForSession(
                     llmLog: {
                       tenant_id: prep.workspaceId,
                       session_id: prep.sessionId,
-                      r2: env.FILES_BUCKET ?? null,
+                      objectStore: env.FILES_BUCKET ?? null,
                     },
                   }),
               delegateToAgent: (agentId: string, message: string) =>
@@ -720,170 +717,224 @@ export async function drainBrainForSession(
               describe: (error) => (error instanceof Error ? error.message : String(error)),
             });
             if (attempts.type !== "completed") {
-              failedAttempts = attempts;
-              throw attempts.error;
+              throw attempts;
             }
           };
 
-          let commitStatus: BrainStepCommitRequest["status"] = "completed";
-          try {
-            await runHarness();
-            const internalWorkerTurn = (runtime.pendingDispatches?.length ?? 0) > 0;
-            if (outcomeState && !internalWorkerTurn) {
-              const outcomeReport = await runOutcomeSupervisor({
-                outcome: outcomeState,
-                initialIteration: outcomeIteration,
-                tenantId: prep.workspaceId,
-                filesBucket: env.FILES_BUCKET ?? null,
-                abortSignal: effectiveSignal,
-                judgeModelId: typeof agent.model === "string" ? agent.model : agent.model?.id,
-                getEvents: () => localHistory.getEvents(),
-                appendAndBroadcast: (ev) => {
-                  localHistory.append(ev);
-                  pendingDurableEvents.push(ev);
-                },
-                persistState: (delta) => {
-                  outcomeDelta = { ...(outcomeDelta ?? {}), ...delta };
-                  if ("outcome" in delta) outcomeState = delta.outcome ?? null;
-                  if (typeof delta.outcome_iteration === "number") {
-                    outcomeIteration = delta.outcome_iteration;
-                  }
-                  if (delta.outcome_evaluations) {
-                    outcomeEvaluations = [...delta.outcome_evaluations];
-                  }
-                },
-                readEvaluations: () => outcomeEvaluations,
-                makeVerifierContext: () => ({
-                  sessionId: prep.sessionId,
-                  runExec: async (cmd, opts) => {
-                    const raw = await verifierSandbox.exec(cmd, opts?.timeoutMs ?? 600_000);
-                    const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
-                    return m
-                      ? { exit_code: Number.parseInt(m[1], 10), output: m[2] }
-                      : { exit_code: -1, output: raw };
-                  },
-                }),
-                makeJudgeFn: () => async (prompt, judgeSignal) => {
-                  const r = await generateText({
-                    model,
-                    system: prompt.system,
-                    messages: [{ role: "user", content: prompt.user }],
-                    maxOutputTokens: 800,
-                    abortSignal: judgeSignal,
-                  });
-                  const text = r.text
-                    || extractTextFromContent((r as unknown as { content?: unknown }).content);
-                  const u = (r as unknown as {
-                    usage?: {
-                      inputTokens?: number;
-                      outputTokens?: number;
-                      cachedInputTokens?: number;
-                      cacheReadInputTokens?: number;
-                      cacheCreationInputTokens?: number;
-                    };
-                  }).usage;
-                  return {
-                    text,
-                    usage: u
-                      ? {
-                          input_tokens: u.inputTokens ?? 0,
-                          output_tokens: u.outputTokens ?? 0,
-                          cache_creation_input_tokens:
-                            u.cacheCreationInputTokens ?? u.cachedInputTokens,
-                          cache_read_input_tokens: u.cacheReadInputTokens,
-                        }
-                      : undefined,
-                  };
-                },
-                runHarnessTurn: async (revMsg) => {
-                  await runHarness(revMsg);
-                  if ((runtime.pendingDispatches?.length ?? 0) > 0) return "parked";
-                },
-              });
-              if (outcomeReport.parked) {
-                parkedOnOutcomeRevision = true;
-              }
-            }
-          } catch (err) {
-            if (
-              failedAttempts?.type === "cancelled"
-              || isTurnCancellationError(err)
-              || effectiveSignal.aborted
-            ) {
-              commitStatus = "cancelled";
-            } else if (failedAttempts?.type === "terminal") {
-              commitStatus = "terminal";
-              const classified = classifyExternalError(err);
-              terminalReason = classified instanceof PaymentRequiredError
-                ? "payment_required"
-                : classified instanceof AuthError
-                  ? "auth"
-                  : classified instanceof ConfigError
-                    ? "config"
-                    : "fatal_error";
-            } else {
-              commitStatus = "failed";
-              terminalError = err instanceof Error ? err : new Error(String(err));
-              holdQueuedOnLane = true;
-            }
-          } finally {
+          const isBrainLeaseLost = (err?: unknown): boolean =>
+            err instanceof SessionExecutionLostError
+            || effectiveSignal.reason === "fence_lost"
+            || effectiveSignal.reason === "session_execution_lost";
+
+          const finalizeResources = async (): Promise<void> => {
+            if (resourcesDisposed) return;
+            resourcesDisposed = true;
             unlinkParent();
             await runKernelEffect(Scope.close(fanoutScope, Exit.void)).catch(() => undefined);
             await disposeTools(allTools).catch(() => undefined);
-          }
-
-          if (effectiveSignal.reason === "fence_lost" || effectiveSignal.reason === "session_execution_lost") {
-            return await handleFenceLost();
-          }
-
-          const abortedPartialList: BrainAbortedPartialMessage[] = [];
-          for (const [messageId, entry] of abortedPartials.entries()) {
-            if (!committedMessageIds.has(messageId)) {
-              abortedPartialList.push({
-                messageId,
-                text: entry.text,
-                ...(entry.errorText !== undefined ? { errorText: entry.errorText } : {}),
-              });
-            }
-          }
-
-          const remainingDurable = pendingDurableEvents.splice(0, pendingDurableEvents.length);
-          const commitPayload: BrainStepCommitRequest = {
-            threadId: msg.threadId,
-            turnId,
-            fence: activeFence(),
-            status: commitStatus,
-            durableEvents: remainingDurable,
-            ...(abortedPartialList.length > 0 ? { abortedPartialMessages: abortedPartialList } : {}),
-            ...(runtime.pendingConfirmations.length > 0 ? { pendingConfirmations: runtime.pendingConfirmations } : {}),
-            ...(runtime.pendingDispatches.length > 0 ? { pendingDispatches: runtime.pendingDispatches } : {}),
-            ...(persistedListCostPico !== undefined ? { listCostPico: persistedListCostPico } : {}),
-            ...(usageDeltas.length > 0 ? { usageDeltas } : {}),
-            ...(outcomeDelta !== undefined ? { outcomeDelta } : {}),
-            ...(parkedOnOutcomeRevision ? { parkedOnOutcomeRevision: true } : {}),
-            ...(budgetGate?.reached ? { budgetReached: true } : {}),
-            ...(budgetGate !== null
-              ? { budgetSnapshot: { maxListCost: budgetGate.maxListCost, list_cost_pico: budgetGate.list_cost_pico } }
-              : {}),
-            ...(terminalError !== undefined ? { errorMessage: terminalError.message } : {}),
-            ...(terminalReported ? { errorAlreadyReported: true } : {}),
-            ...(holdQueuedOnLane ? { holdQueuedOnLane: true } : {}),
-            ...(terminalReason !== undefined ? { terminalReason } : {}),
           };
 
-          const commitRes = await postJsonToDo<BrainStepCommitResponse>(stub, BRAIN_COMMIT_PATH, commitPayload);
-          if (commitRes.status === 409 || commitRes.data.fenceLost) {
+          const isAttemptsFailure = (
+            err: unknown,
+          ): err is { type: "cancelled" | "exhausted" | "terminal"; error: Error } =>
+            typeof err === "object"
+            && err !== null
+            && "error" in err
+            && "type" in err
+            && (err.type === "cancelled" || err.type === "exhausted" || err.type === "terminal");
+
+          const turnResult = await (async () => {
+            try {
+              return await runSessionTurn({
+                fenceGeneration: Math.max(1, activeFence().generation),
+                signal: effectiveSignal,
+                isLeaseLost: isBrainLeaseLost,
+                outcome: {
+                  active: outcomeState !== null,
+                  initialIteration: outcomeIteration,
+                  maxIterations: clampOutcomeMaxIterations(outcomeState?.max_iterations),
+                },
+                runPreflight: async () => ({ outcome: "ready" }),
+                callModel: async () => {
+                  try {
+                    await runHarness();
+                  } catch (err) {
+                    if (isBrainLeaseLost(err)) {
+                      throw err instanceof SessionExecutionLostError ? err : new SessionExecutionLostError("process_exited");
+                    }
+                    if (isAttemptsFailure(err)) {
+                      if (err.type === "cancelled" || isTurnCancellationError(err.error) || effectiveSignal.aborted) {
+                        return { outcome: "cancelled", error: err.error };
+                      }
+                      if (err.type === "terminal") {
+                        return {
+                          outcome: "session_terminal",
+                          error: err.error,
+                          terminalReason: classifyTerminalReason(err.error),
+                        };
+                      }
+                      return { outcome: "fatal_error", error: err.error, alreadyReported: terminalReported };
+                    }
+                    if (isTurnCancellationError(err) || effectiveSignal.aborted) {
+                      return {
+                        outcome: "cancelled",
+                        error: err instanceof Error ? err : new Error(String(err)),
+                      };
+                    }
+                    return {
+                      outcome: "fatal_error",
+                      error: err instanceof Error ? err : new Error(String(err)),
+                      alreadyReported: terminalReported,
+                    };
+                  }
+                  const dispatchSet = new Set(runtime.pendingDispatches);
+                  const clientConfirmations = runtime.pendingConfirmations.filter((id) => !dispatchSet.has(id));
+                  if (runtime.pendingDispatches.length > 0) {
+                    return {
+                      outcome: "tool_calls",
+                      workerCallCount: runtime.pendingDispatches.length,
+                      clientCallCount: clientConfirmations.length,
+                    };
+                  }
+                  if (clientConfirmations.length > 0) {
+                    return { outcome: "client_action", clientCallCount: clientConfirmations.length };
+                  }
+                  if (budgetGate?.reached === true) {
+                    return { outcome: "end_turn", budgetExhausted: true };
+                  }
+                  return { outcome: "end_turn" };
+                },
+                evaluateOutcome: async () => {
+                  if (!outcomeState) return { result: "satisfied" };
+                  let revisionFailure: unknown;
+                  try {
+                    const outcomeReport = await runOutcomeSupervisor({
+                      outcome: outcomeState,
+                      initialIteration: outcomeIteration,
+                      tenantId: prep.workspaceId,
+                      filesBucket: env.FILES_BUCKET ?? null,
+                      abortSignal: effectiveSignal,
+                      judgeModelId: typeof agent.model === "string" ? agent.model : agent.model?.id,
+                      getEvents: () => localHistory.getEvents(),
+                      appendAndBroadcast: (ev) => {
+                        localHistory.append(ev);
+                        pendingDurableEvents.push(ev);
+                      },
+                      persistState: (delta) => {
+                        outcomeDelta = { ...(outcomeDelta ?? {}), ...delta };
+                        if ("outcome" in delta) outcomeState = delta.outcome ?? null;
+                        if (typeof delta.outcome_iteration === "number") {
+                          outcomeIteration = delta.outcome_iteration;
+                        }
+                        if (delta.outcome_evaluations) {
+                          outcomeEvaluations = [...delta.outcome_evaluations];
+                        }
+                      },
+                      readEvaluations: () => outcomeEvaluations,
+                      makeVerifierContext: buildCfOutcomeVerifierContext(prep.sessionId, verifierSandbox),
+                      makeJudgeFn: buildCfOutcomeJudgeFn(model),
+                      runHarnessTurn: async (revMsg) => {
+                        try {
+                          await runHarness(revMsg);
+                        } catch (err) {
+                          revisionFailure = err;
+                          throw isAttemptsFailure(err) ? err.error : err;
+                        }
+                        if ((runtime.pendingDispatches?.length ?? 0) > 0) return "parked";
+                      },
+                    });
+                    if (outcomeReport.parked) {
+                      parkedOnOutcomeRevision = true;
+                      return {
+                        result: "parked_worker",
+                        parkedWorkerCount: Math.max(1, runtime.pendingDispatches.length),
+                        clientActionCount: 0,
+                      };
+                    }
+                    if (outcomeReport.terminal?.result === "interrupted") return { result: "interrupted" };
+                    if (outcomeReport.terminal?.result === "failed") return { result: "failed" };
+                    return { result: "satisfied" };
+                  } catch (err) {
+                    const captured = revisionFailure ?? err;
+                    if (isBrainLeaseLost(captured) || isBrainLeaseLost(err)) {
+                      throw new SessionExecutionLostError("process_exited");
+                    }
+                    throw isAttemptsFailure(captured) ? captured.error : captured;
+                  }
+                },
+                persistEvents: async (_effect, ctx) => {
+                  if (!ctx.isTurnEndingPersist) return;
+                  // Flush pending deltas while SessionDO still holds the active Brain lease.
+                  await finalizeResources();
+                  if (isBrainLeaseLost()) {
+                    throw new SessionExecutionLostError("process_exited");
+                  }
+                  const commitStatus: BrainStepCommitRequest["status"] =
+                    ctx.disposition === "cancelled"
+                      ? "cancelled"
+                      : ctx.disposition === "terminated"
+                        ? "terminal"
+                        : ctx.disposition === "retries_exhausted"
+                          ? "failed"
+                          : "completed";
+                  const holdOnFail = commitStatus === "failed";
+                  const abortedPartialList: BrainAbortedPartialMessage[] = [];
+                  for (const [messageId, entry] of abortedPartials.entries()) {
+                    if (!committedMessageIds.has(messageId)) {
+                      abortedPartialList.push({
+                        messageId,
+                        text: entry.text,
+                        ...(entry.errorText !== undefined ? { errorText: entry.errorText } : {}),
+                      });
+                    }
+                  }
+                  const remainingDurable = pendingDurableEvents.splice(0, pendingDurableEvents.length);
+                  const commitPayload: BrainStepCommitRequest = {
+                    threadId: msg.threadId,
+                    turnId,
+                    fence: activeFence(),
+                    status: commitStatus,
+                    durableEvents: remainingDurable,
+                    ...(abortedPartialList.length > 0 ? { abortedPartialMessages: abortedPartialList } : {}),
+                    ...(runtime.pendingConfirmations.length > 0 ? { pendingConfirmations: runtime.pendingConfirmations } : {}),
+                    ...(runtime.pendingDispatches.length > 0 ? { pendingDispatches: runtime.pendingDispatches } : {}),
+                    ...(persistedListCostPico !== undefined ? { listCostPico: persistedListCostPico } : {}),
+                    ...(usageDeltas.length > 0 ? { usageDeltas } : {}),
+                    ...(outcomeDelta !== undefined ? { outcomeDelta } : {}),
+                    ...(parkedOnOutcomeRevision ? { parkedOnOutcomeRevision: true } : {}),
+                    ...(budgetGate?.reached ? { budgetReached: true } : {}),
+                    ...(budgetGate !== null
+                      ? { budgetSnapshot: { maxListCost: budgetGate.maxListCost, list_cost_pico: budgetGate.list_cost_pico } }
+                      : {}),
+                    ...(ctx.error !== undefined ? { errorMessage: ctx.error.message } : {}),
+                    ...(ctx.errorAlreadyReported || terminalReported ? { errorAlreadyReported: true } : {}),
+                    ...(holdOnFail ? { holdQueuedOnLane: true } : {}),
+                    ...(ctx.terminalReason !== undefined ? { terminalReason: ctx.terminalReason } : {}),
+                  };
+                  const commitRes = await postJsonToDo<BrainStepCommitResponse>(stub, BRAIN_COMMIT_PATH, commitPayload);
+                  if (commitRes.status === 409 || commitRes.data.fenceLost) {
+                    throw new SessionExecutionLostError("process_exited");
+                  }
+                  lastCommitData = commitRes.data;
+                  continuationsOnly = commitRes.data.continuationsOnly;
+                },
+                settleClaim: async () => undefined,
+              });
+            } finally {
+              await finalizeResources();
+            }
+          })();
+
+          if (turnResult.disposition === "lease_lost") {
             return await handleFenceLost();
           }
-          continuationsOnly = commitRes.data.continuationsOnly;
-
-          if (commitStatus === "failed" && terminalError) {
-            throw Object.assign(terminalError, { holdQueuedOnLane: true });
+          if (turnResult.disposition === "retries_exhausted" && turnResult.error) {
+            throw Object.assign(turnResult.error, { holdQueuedOnLane: true });
           }
-          if (commitStatus === "cancelled") {
+          if (turnResult.disposition === "cancelled") {
             return;
           }
-          return commitRes.data.holdQueuedOnLane ? { holdQueuedOnLane: true } : undefined;
+          return lastCommitData?.holdQueuedOnLane ? { holdQueuedOnLane: true } : undefined;
         } finally {
           await turnMarker.end();
         }

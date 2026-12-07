@@ -14,9 +14,6 @@ export type {
   HistoryStore,
   ProcessHandle,
   ResolvedFile,
-  RunnerRelayAttachResult,
-  RunnerRelayPort,
-  RunnerRelaySocket,
   SandboxExecutor,
 } from "./interface";
 export {

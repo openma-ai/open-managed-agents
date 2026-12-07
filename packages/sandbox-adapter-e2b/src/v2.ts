@@ -1,6 +1,6 @@
 import { e2bNativeMountCommand } from "./native-mount";
 import { executionIdentity } from "./execution-identity";
-import { e2bMountControlDirectory } from "./native-drain";
+import { e2bMountControlDirectory, e2bNativeDrainCommand } from "./native-drain";
 // Native Sandbox SDK v2 adapter for E2B (design §0.1 / §0.2). Reuses the
 // v1 executor (E2BSandboxExecutor) as the runtime; the SDK module is
 // injected so Workers can bundle it statically.
@@ -399,9 +399,10 @@ export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapter
  * and a listing through FUSE, which needs a working credential) and any
  * failure fails attach (design §0.0 rule 16).
  *
- * Mounts are live, so sync only renews credentials (re-mint + remount once
- * less than half the TTL is left; rclone reads them only at start), and
- * detach unmounts everything. */
+ * Mounts are live; sync drains writable native VFS write-back queues at
+ * turn/checkpoint/stop boundaries before renewing credentials once less than
+ * half the TTL is left (rclone reads them only at start), and detach
+ * unmounts everything. */
 export function e2bObjectStorage(
   vendor: SandboxVendorPort<E2BSandboxExecutor>,
   options: E2BObjectStorageOptions,
@@ -411,7 +412,7 @@ export function e2bObjectStorage(
   if (gatewayConfigured && (options.gatewayEndpoint === undefined || options.sandboxToken === undefined)) {
     throw new TypeError("E2B OMA gateway mounts require both gatewayEndpoint and sandboxToken");
   }
-  interface Mount { identity: string; expiresAt: number; issue(): ReturnType<ObjectStoreCredentialPort["issue"]>; readOnly: boolean; gatewayRoot: string }
+  interface Mount { identity: string; expiresAt: number; issue(): ReturnType<ObjectStoreCredentialPort["issue"]>; readOnly: boolean; gatewayRoot: string; remote?: string; endpoint?: string }
   const mounted = new WeakMap<E2BSandboxExecutor, { owner: { uid: string; gid: string }; mounts: Map<string, Mount> }>();
   const fresh = (mount: Mount) => mount.expiresAt - Date.now() > (ttlSeconds * 1_000) / 2;
   const asRoot = async (runtime: E2BSandboxExecutor, command: string, envs?: Record<string, string>) => {
@@ -463,6 +464,8 @@ export function e2bObjectStorage(
     );
     await verifyMount(runtime, target);
     entry.expiresAt = gatewayConfigured ? Date.now() + ttlSeconds * 1_000 : credentials!.expiresAt;
+    entry.remote = remote;
+    entry.endpoint = gatewayConfigured ? undefined : credentials!.endpoint;
   };
   /** The mount must be a FUSE mountpoint and its prefix listable through it. */
   const verifyMount = async (runtime: E2BSandboxExecutor, target: string) => {
@@ -511,6 +514,18 @@ export function e2bObjectStorage(
     async sync(input) {
       const state = mounted.get(input.runtime);
       if (state === undefined) return;
+      if (
+        !gatewayConfigured
+        && (input.reason === "checkpoint" || input.reason === "turn_end" || input.reason === "before_stop")
+      ) {
+        const drainMounts = [...state.mounts.entries()]
+          .filter(([, entry]) => !entry.readOnly && entry.remote !== undefined && entry.endpoint !== undefined)
+          .map(([target, entry]) => ({ target, remote: entry.remote!, endpoint: entry.endpoint! }));
+        if (drainMounts.length > 0) {
+          input.signal.throwIfAborted();
+          await asRoot(input.runtime, e2bNativeDrainCommand(drainMounts));
+        }
+      }
       for (const [target, entry] of state.mounts) {
         input.signal.throwIfAborted();
         if (!fresh(entry)) await mount(input.runtime, state.owner, target, entry, input.scope.sessionId);

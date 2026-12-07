@@ -82,4 +82,70 @@ describe("connection-bound transaction contract", () => {
     const client = new PostgresSqlClient({ unsafe: async () => [{ identity: "PostgreSQL test", version_num, version: version_num }], begin: async () => { throw new Error("unexpected transaction"); } });
     expect(await client.rowLockTransactions.capability([])).toMatchObject({ supported: false });
   });
+
+  it("PostgreSQL acquires pg_advisory_xact_lock when lockKey is provided", async () => {
+    const calls: string[] = [];
+    const client = new PostgresSqlClient({
+      unsafe: async () => { throw new Error("escaped to pool"); },
+      begin: async body => body({
+        unsafe: async (text, params) => {
+          calls.push(`${text}|${JSON.stringify(params ?? [])}`);
+          return [];
+        },
+        begin: async () => { throw new Error("nested"); },
+      }),
+    });
+    await client.rowLockTransactions.run(async tx => {
+      await tx.prepare("SELECT 1").first();
+    }, { lockKey: "scope_1" });
+    expect(calls[0]).toBe("SET TRANSACTION ISOLATION LEVEL READ COMMITTED|[]");
+    expect(calls[1]).toBe('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))|["scope_1","openma_row_lock"]');
+    expect(calls[2]).toBe("SELECT 1|[]");
+  });
+
+  it.each([false, true])("MySQL releases advisory lock strictly after COMMIT/ROLLBACK and before RELEASE (reject=%s)", async reject => {
+    const calls: string[] = [];
+    const connection = {
+      beginTransaction: async () => { calls.push("BEGIN"); },
+      commit: async () => { calls.push("COMMIT"); },
+      rollback: async () => { calls.push("ROLLBACK"); },
+      release: () => { calls.push("RELEASE"); },
+      execute: async (text: string) => {
+        calls.push(text);
+        if (text.startsWith("SELECT GET_LOCK")) return [[{ acquired: 1 }], []];
+        return [[{ ok: 1 }], []];
+      },
+    };
+    const client = new Mysql2SqlClient({
+      getConnection: async () => connection,
+      execute: async () => { throw new Error("escaped to pool"); },
+    } as never);
+    const run = client.rowLockTransactions.run(async tx => {
+      await tx.prepare("SELECT 1").first();
+      if (reject) throw new Error("abort");
+    }, { lockKey: "scope_1" });
+    if (reject) await expect(run).rejects.toThrow("abort"); else await run;
+    const lockIdx = calls.findIndex(c => c.startsWith("SELECT GET_LOCK"));
+    const beginIdx = calls.indexOf("BEGIN");
+    const endIdx = calls.indexOf(reject ? "ROLLBACK" : "COMMIT");
+    const releaseLockIdx = calls.findIndex(c => c.startsWith("SELECT RELEASE_LOCK"));
+    const releaseConnIdx = calls.indexOf("RELEASE");
+    expect(lockIdx).toBe(0);
+    expect(beginIdx).toBeGreaterThan(lockIdx);
+    expect(releaseLockIdx).toBeGreaterThan(endIdx);
+    expect(releaseConnIdx).toBeGreaterThan(releaseLockIdx);
+  });
+
+  it.each(["", "x".repeat(65)])("rejects invalid lockKey before opening PG/MySQL transaction (%j)", async badKey => {
+    const pgClient = new PostgresSqlClient({
+      unsafe: async () => { throw new Error("unexpected"); },
+      begin: async () => { throw new Error("unexpected transaction"); },
+    });
+    const mysqlClient = new Mysql2SqlClient({
+      getConnection: async () => { throw new Error("unexpected connection"); },
+      execute: async () => { throw new Error("unexpected"); },
+    } as never);
+    await expect(pgClient.rowLockTransactions.run(async () => undefined, { lockKey: badKey })).rejects.toThrow("lockKey");
+    await expect(mysqlClient.rowLockTransactions.run(async () => undefined, { lockKey: badKey })).rejects.toThrow("lockKey");
+  });
 });

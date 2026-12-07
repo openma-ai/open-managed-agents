@@ -22,7 +22,8 @@ import type {
   StoredEvent,
   UserMessageEvent,
 } from "@open-managed-agents/shared";
-import { fileR2Key, generateEventId } from "@open-managed-agents/shared";
+import { generateText, type LanguageModel } from "ai";
+import { extractTextFromContent, fileR2Key, generateEventId } from "@open-managed-agents/shared";
 import type { JudgeFn, VerifierContext } from "@open-managed-agents/shared";
 import {
   createSessionOutcomes,
@@ -149,6 +150,62 @@ function r2RubricFiles(tenantId: string, bucket: R2Bucket | null | undefined): S
       const object = await bucket.get(fileR2Key(tenantId, fileId));
       return object ? { type: "found", text: await object.text() } : { type: "not_found" };
     },
+  };
+}
+
+/** Build the shared sandbox-backed VerifierContext factory for Cloudflare hosts. */
+export function buildCfOutcomeVerifierContext(
+  sessionId: string,
+  sandbox: { exec(cmd: string, timeoutMs?: number): Promise<string> },
+): () => VerifierContext {
+  return () => ({
+    sessionId,
+    runExec: async (cmd, opts) => {
+      const raw = await sandbox.exec(cmd, opts?.timeoutMs ?? 600_000);
+      // sandbox.exec returns "exit=N\n<merged-output>"
+      const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
+      return m
+        ? { exit_code: Number.parseInt(m[1], 10), output: m[2] }
+        : { exit_code: -1, output: raw };
+    },
+  });
+}
+
+/** Build the shared AI-SDK JudgeFn factory for Cloudflare hosts. */
+export function buildCfOutcomeJudgeFn(model: LanguageModel): () => JudgeFn {
+  return () => async (prompt, judgeSignal) => {
+    const result = await generateText({
+      model,
+      system: prompt.system,
+      messages: [{ role: "user", content: prompt.user }],
+      maxOutputTokens: 800,
+      abortSignal: judgeSignal,
+    });
+    const text =
+      result.text ||
+      extractTextFromContent((result as unknown as { content?: unknown }).content);
+    const u = (
+      result as unknown as {
+        usage?: {
+          inputTokens?: number;
+          outputTokens?: number;
+          cachedInputTokens?: number;
+          cacheReadInputTokens?: number;
+          cacheCreationInputTokens?: number;
+        };
+      }
+    ).usage;
+    return {
+      text,
+      usage: u
+        ? {
+            input_tokens: u.inputTokens ?? 0,
+            output_tokens: u.outputTokens ?? 0,
+            cache_creation_input_tokens: u.cacheCreationInputTokens ?? u.cachedInputTokens,
+            cache_read_input_tokens: u.cacheReadInputTokens,
+          }
+        : undefined,
+    };
   };
 }
 

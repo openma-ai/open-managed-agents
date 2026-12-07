@@ -1,6 +1,9 @@
 // Eval runner — advances pending/running EvalRuns toward completion, once
 // per scheduler tick on both runtimes (Cloudflare cron, Node scheduler).
 //
+// Trial lifecycles, bounded finalize retries, trial-index-major concurrency
+// scheduling, and task/run summarization are backed by
+// `@open-managed-agents/session-fsm/eval-trial` (`INV-S11`, `INV-L8`).
 // Every trial is a managed Session driven through EvalSessionRuntime:
 //   - kind "harbor"   — see ./harbor.ts.
 //   - kind "messages" — the original OMA task spec: optional setup files and
@@ -11,6 +14,12 @@
 //     than that many trials of the run are active; inline runs (no
 //     concurrency) start every trial at once, as they always did.
 
+import {
+  selectNextEvalTrialSlots,
+  summarizeEvalRun,
+  summarizeEvalTask,
+  type EvalTrialEffect,
+} from "@open-managed-agents/session-fsm/eval-trial";
 import {
   buildTrajectory,
   verifierForSpec,
@@ -28,6 +37,7 @@ import type { KvStore } from "@open-managed-agents/kv-store";
 import type { EvalBenchmarkStore } from "./benchmarks";
 import { advanceHarborRun } from "./harbor";
 import { EvalRuntimeError, type EvalSessionRuntime } from "./runtime";
+import { stepTrialRecord } from "./trial-fsm-bridge";
 import {
   type EvalRunRecord,
   type EvalTaskResult,
@@ -213,46 +223,67 @@ async function persistFailureTrajectory(ctx: EvalRunnerContext, runtime: EvalSes
   }
 }
 
-async function failMessagesTrial(ctx: EvalRunnerContext, runtime: EvalSessionRuntime, run: EvalRunRecord, task: EvalTaskResult, trial: EvalTrialResult, error: string, outcome: Trajectory["outcome"], now: number) {
-  trial.status = "failed";
-  trial.phase = "done";
-  trial.error = error;
-  trial.ended_at = new Date(now).toISOString();
+async function runMessageEffects(runtime: EvalSessionRuntime, effects: readonly EvalTrialEffect[]): Promise<void> {
+  for (const effect of effects) {
+    if (effect.type === "interrupt_session") {
+      await runtime.interrupt(effect.sessionId).catch(() => undefined);
+    } else if (effect.type === "release_sandbox") {
+      await runtime.releaseSandbox(effect.sessionId).catch(() => undefined);
+    }
+  }
+}
+
+function failMessagesTrialImmediate(totalMessages: number, trial: EvalTrialResult, error: string, now: number) {
+  stepTrialRecord("messages", "agent", totalMessages, trial, {
+    type: "fail",
+    nowMs: now,
+    error,
+  });
+}
+
+async function failMessagesTrial(ctx: EvalRunnerContext, runtime: EvalSessionRuntime, run: EvalRunRecord, task: EvalTaskResult, trial: EvalTrialResult, totalMessages: number, error: string, outcome: Trajectory["outcome"], now: number) {
+  failMessagesTrialImmediate(totalMessages, trial, error, now);
   await persistFailureTrajectory(ctx, runtime, run, task, trial, outcome);
 }
 
 async function advanceMessagesTrial(ctx: EvalRunnerContext, runtime: EvalSessionRuntime, run: EvalRunRecord, task: EvalTaskResult, trial: EvalTrialResult, now: number): Promise<boolean> {
   const spec = task.spec;
-  if (!spec) { trial.status = "failed"; trial.error = "task has no spec"; return true; }
+  if (!spec) {
+    failMessagesTrialImmediate(1, trial, "task has no spec", now);
+    return true;
+  }
+  const totalMessages = Math.max(1, spec.messages.length);
 
   if (trial.status === "pending") {
     try {
       if (!run.agent_id || !run.environment_id) throw new Error("messages runs need agent_id and environment_id");
-      trial.session_id = await runtime.createSession({
+      const sessionId = await runtime.createSession({
         agentId: run.agent_id,
         environmentId: run.environment_id,
         title: `eval ${run.id} · ${task.id} #${trial.trial_index}`,
         metadata: { oma_eval_run: run.id, oma_eval_task: task.id, oma_eval_trial: String(trial.trial_index) },
       });
-      trial.status = "running";
-      trial.phase = "provisioning";
-      trial.started_at = new Date(now).toISOString();
-      trial.current_message_index = 0;
+      stepTrialRecord("messages", "agent", totalMessages, trial, {
+        type: "start_provisioning",
+        sessionId,
+        nowMs: now,
+      });
     } catch (err) {
       if (err instanceof EvalRuntimeError && err.retryable) { trial.error = err.message; return false; }
-      trial.status = "failed";
-      trial.error = errorText(err);
-      trial.ended_at = new Date(now).toISOString();
+      failMessagesTrialImmediate(totalMessages, trial, errorText(err), now);
       return true;
     }
   }
   const sessionId = trial.session_id;
-  if (!sessionId) { trial.status = "failed"; trial.error = "running trial missing session_id"; return true; }
+  if (!sessionId) {
+    failMessagesTrialImmediate(totalMessages, trial, "running trial missing session_id", now);
+    return true;
+  }
 
   const timeoutMs = spec.timeout_ms ?? 3_600_000;
   if (trial.started_at && now - Date.parse(trial.started_at) > timeoutMs) {
     if (trial.phase === "agent") await runtime.interrupt(sessionId).catch(() => undefined);
-    await failMessagesTrial(ctx, runtime, run, task, trial,
+    await failMessagesTrial(ctx, runtime, run, task, trial, totalMessages,
       `trial timeout: ${Math.round((now - Date.parse(trial.started_at)) / 1000)}s exceeded budget ${Math.round(timeoutMs / 1000)}s (m_idx=${trial.current_message_index ?? 0})`, "timeout", now);
     return true;
   }
@@ -265,16 +296,23 @@ async function advanceMessagesTrial(ctx: EvalRunnerContext, runtime: EvalSession
         if (spec.setup_files?.length) await writeSetupFiles(runtime, sessionId, spec.setup_files);
         if (spec.setup_script?.trim()) await execOrThrow(runtime, sessionId, spec.setup_script, 30 * 60 * 1000, "setup_script");
       }
-      trial.message_event_id = await runtime.sendUserMessage(sessionId, spec.messages[0]!, JSON.stringify(["eval-message", run.id, task.id, trial.trial_index, 0]));
-      trial.phase = "agent";
+      const messageEventId = await runtime.sendUserMessage(sessionId, spec.messages[0]!, JSON.stringify(["eval-message", run.id, task.id, trial.trial_index, 0]));
+      stepTrialRecord("messages", "agent", totalMessages, trial, {
+        type: "enter_agent",
+        nowMs: now,
+        messageEventId,
+      });
       return true;
     } catch (err) {
-      await failMessagesTrial(ctx, runtime, run, task, trial, errorText(err), "failure", now);
+      await failMessagesTrial(ctx, runtime, run, task, trial, totalMessages, errorText(err), "failure", now);
       return true;
     }
   }
 
-  if (!trial.message_event_id) { trial.status = "failed"; trial.error = "trial has no pending message"; return true; }
+  if (!trial.message_event_id) {
+    failMessagesTrialImmediate(totalMessages, trial, "trial has no pending message", now);
+    return true;
+  }
   const settled = await runtime.settledAfter(sessionId, trial.message_event_id);
   if (!settled.settled) return false;
   // The turn ended without the agent finishing it (sandbox/model retries ran
@@ -283,17 +321,20 @@ async function advanceMessagesTrial(ctx: EvalRunnerContext, runtime: EvalSession
   if (settled.stopReason === "retries_exhausted" || settled.stopReason === "terminated" || settled.stopReason === "session_not_found") {
     const why = settled.stopReason === "retries_exhausted" ? "Session gave up after retries (see its session.error events)"
       : settled.stopReason === "terminated" ? "Session terminated before the case finished" : "Session disappeared before the case finished";
-    await failMessagesTrial(ctx, runtime, run, task, trial, `${why} (m_idx=${trial.current_message_index ?? 0})`, "failure", now);
+    await failMessagesTrial(ctx, runtime, run, task, trial, totalMessages, `${why} (m_idx=${trial.current_message_index ?? 0})`, "failure", now);
     return true;
   }
 
   const nextIndex = (trial.current_message_index ?? 0) + 1;
   if (nextIndex < spec.messages.length) {
     try {
-      trial.message_event_id = await runtime.sendUserMessage(sessionId, spec.messages[nextIndex]!, JSON.stringify(["eval-message", run.id, task.id, trial.trial_index, nextIndex]));
-      trial.current_message_index = nextIndex;
+      const messageEventId = await runtime.sendUserMessage(sessionId, spec.messages[nextIndex]!, JSON.stringify(["eval-message", run.id, task.id, trial.trial_index, nextIndex]));
+      stepTrialRecord("messages", "agent", totalMessages, trial, {
+        type: "advance_message",
+        messageEventId,
+      });
     } catch (err) {
-      await failMessagesTrial(ctx, runtime, run, task, trial, errorText(err), "failure", now);
+      await failMessagesTrial(ctx, runtime, run, task, trial, totalMessages, errorText(err), "failure", now);
     }
     return true;
   }
@@ -303,37 +344,29 @@ async function advanceMessagesTrial(ctx: EvalRunnerContext, runtime: EvalSession
     trajectory.reward = await runVerifier(runtime, run, task, sessionId, trajectory);
     await storeTrajectory(ctx, run, trajectory);
     trial.trajectory_id = trajectory.trajectory_id;
-    trial.status = "completed";
-    trial.phase = "done";
-    trial.ended_at = new Date(now).toISOString();
-    trial.reward = trajectory.reward.final_reward;
+    stepTrialRecord("messages", "agent", totalMessages, trial, {
+      type: "complete",
+      nowMs: now,
+      reward: trajectory.reward.final_reward,
+    });
     if (trajectory.reward.raw_rewards) trial.rewards = trajectory.reward.raw_rewards;
   } catch (err) {
-    // Bounded retry: event reads can fail transiently under contention.
-    trial.finalize_retry_count = (trial.finalize_retry_count ?? 0) + 1;
-    if (trial.finalize_retry_count >= 3) {
-      trial.status = "failed";
-      trial.error = `events_unavailable_during_finalize (${trial.finalize_retry_count} attempts): ${errorText(err).slice(0, 200)}`;
-      trial.ended_at = new Date(now).toISOString();
-    }
+    stepTrialRecord("messages", "agent", totalMessages, trial, {
+      type: "transient_finalize_error",
+      nowMs: now,
+      error: errorText(err),
+    });
   }
   return true;
 }
 
 function summariseMessagesTask(task: EvalTaskResult) {
-  const completed = task.trials.filter((t) => t.status === "completed").length;
-  const failed = task.trials.filter((t) => t.status === "failed" || t.status === "cancelled").length;
-  // Same rule as harbor: a trial passes when its reward is at least 1.
-  task.trial_pass_count = task.trials.filter((t) => t.status === "completed" && (t.reward ?? 0) >= 1).length;
-  task.trial_total = task.trials.length;
-  const rewards = task.trials.filter((t) => t.status === "completed" && typeof t.reward === "number").map((t) => t.reward!);
-  if (rewards.length > 0) task.mean_reward = rewards.reduce((a, b) => a + b, 0) / rewards.length;
-  if (completed + failed === task.trials.length) {
-    if (completed === task.trials.length) task.status = "completed";
-    else { task.status = "failed"; task.error = task.trials.find((t) => t.error)?.error; }
-  } else {
-    task.status = task.trials.some((t) => t.status !== "pending") ? "running" : "pending";
-  }
+  const summary = summarizeEvalTask("messages", task.trials);
+  task.trial_total = summary.trialTotal;
+  task.trial_pass_count = summary.trialPassCount;
+  if (summary.meanReward !== undefined) task.mean_reward = summary.meanReward;
+  task.status = summary.status;
+  if (summary.error !== undefined) task.error = summary.error;
 }
 
 /**
@@ -349,16 +382,15 @@ async function advanceLimitedMessagesRun(ctx: EvalRunnerContext, runtime: EvalSe
       if (await advanceMessagesTrial(ctx, runtime, run, task, trial, now())) progressed = true;
     }
   }
-  let active = run.tasks.reduce((sum, task) => sum + task.trials.filter((trial) => trial.status === "running").length, 0);
-  const maxTrials = Math.max(0, ...run.tasks.map((task) => task.trials.length));
-  for (let index = 0; index < maxTrials && active < limit; index++) {
-    for (const task of run.tasks) {
-      if (active >= limit) break;
-      const trial = task.trials[index];
-      if (trial === undefined || trial.status !== "pending") continue;
-      if (await advanceMessagesTrial(ctx, runtime, run, task, trial, now())) progressed = true;
-      if ((trial.status as EvalTrialResult["status"]) === "running") active++;
-    }
+  const attempted = new Set<string>();
+  while (true) {
+    const slots = selectNextEvalTrialSlots(run.tasks, limit, attempted);
+    if (slots.length === 0) break;
+    const slot = slots[0]!;
+    attempted.add(`${slot.taskIndex}:${slot.trialIndex}`);
+    const task = run.tasks[slot.taskIndex]!;
+    const trial = task.trials[slot.trialIndex]!;
+    if (await advanceMessagesTrial(ctx, runtime, run, task, trial, now())) progressed = true;
   }
   for (const task of run.tasks) if (!isTerminal(task.status)) summariseMessagesTask(task);
   return progressed;
@@ -393,12 +425,15 @@ async function advanceRun(ctx: EvalRunnerContext, run: EvalRunRecord): Promise<v
     progressed = true;
   }
 
-  run.completed_count = run.tasks.filter((t) => t.status === "completed").length;
-  run.failed_count = run.tasks.filter((t) => t.status === "failed").length;
-  const scored = run.tasks.filter((t) => typeof t.mean_reward === "number");
-  if (scored.length > 0) run.score = scored.reduce((sum, t) => sum + t.mean_reward!, 0) / scored.length;
-  if (run.completed_count + run.failed_count === run.task_count) {
-    run.status = run.failed_count > 0 && run.completed_count === 0 ? "failed" : "completed";
+  const runSummary = summarizeEvalRun(
+    run.tasks.map((task) => ({ status: task.status, ...(task.mean_reward !== undefined ? { meanReward: task.mean_reward } : {}) })),
+    run.task_count,
+  );
+  run.completed_count = runSummary.completedCount;
+  run.failed_count = runSummary.failedCount;
+  if (runSummary.score !== undefined) run.score = runSummary.score;
+  if (runSummary.terminalStatus !== null) {
+    run.status = runSummary.terminalStatus;
     run.ended_at = new Date(now()).toISOString();
     await saveRun(ctx, run);
     return;
@@ -440,16 +475,16 @@ export async function tickEvalRuns(ctx: EvalRunnerContext): Promise<{ advanced: 
 
 /** Interrupt and release every in-flight trial of a run (cancel). */
 export async function stopRunTrials(runtime: EvalSessionRuntime, run: EvalRunRecord, now = Date.now()): Promise<void> {
+  const mode = run.mode === "oracle" ? "oracle" : "agent";
   for (const task of run.tasks) {
+    const totalMessages = Math.max(1, task.spec?.messages.length ?? 1);
     for (const trial of task.trials) {
       if (trial.status !== "pending" && trial.status !== "running") continue;
-      if (trial.session_id) {
-        await runtime.interrupt(trial.session_id).catch(() => undefined);
-        await runtime.releaseSandbox(trial.session_id).catch(() => undefined);
-      }
-      trial.status = "cancelled";
-      trial.phase = "done";
-      trial.ended_at = new Date(now).toISOString();
+      const effects = stepTrialRecord(run.kind, mode, totalMessages, trial, {
+        type: "cancel",
+        nowMs: now,
+      });
+      await runMessageEffects(runtime, effects);
     }
     if (!isTerminal(task.status)) task.status = "cancelled";
   }

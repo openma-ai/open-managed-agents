@@ -29,7 +29,7 @@ async function createAgentAndEnv(overrides?: {
   agentBody?: Record<string, unknown>;
   envBody?: Record<string, unknown>;
 }) {
-  const agentRes = await post("/v1/oma/agents", {
+  const agentRes = await post("/v1/agents", {
     name: "Core Test Agent",
     model: "claude-sonnet-4-6",
     ...overrides?.agentBody,
@@ -111,8 +111,8 @@ describe("Provider", () => {
 // 2. Outbound Worker — outboundByHost
 // ============================================================
 describe("Outbound Worker", () => {
-  // outboundByHost reads the per-session OutboundSnapshot through
-  // services.outboundSnapshots.get → CONFIG_KV `outbound:{sessionId}`.
+  // outboundByHost is a legacy no-op SDK stub (vault injection now runs via
+  // OmaSandbox.outboundHandlers). Kept to verify its null return contract.
   function makeMockEnv(snapshots: Record<string, object | string | null>): Env {
     return {
       CONFIG_KV: {
@@ -292,7 +292,7 @@ describe("Edge cases - concurrent and complex operations", () => {
   });
 
   it("handles creating agent with description", async () => {
-    const res = await post("/v1/oma/agents", {
+    const res = await post("/v1/agents", {
       name: "Full Agent",
       model: "claude-sonnet-4-6",
       system: "You are a comprehensive assistant.",
@@ -426,7 +426,7 @@ describe("Edge cases - concurrent and complex operations", () => {
   });
 
   it("agent with custom tools via API is stored", async () => {
-    const res = await post("/v1/oma/agents", {
+    const res = await post("/v1/agents", {
       name: "Custom Tool Agent",
       model: "claude-sonnet-4-6",
       tools: [
@@ -442,7 +442,7 @@ describe("Edge cases - concurrent and complex operations", () => {
   });
 
   it("agent with mixed tools (toolset + custom) both stored", async () => {
-    const res = await post("/v1/oma/agents", {
+    const res = await post("/v1/agents", {
       name: "Mixed Tools Agent",
       model: "claude-sonnet-4-6",
       tools: [
@@ -464,7 +464,7 @@ describe("Edge cases - concurrent and complex operations", () => {
   });
 
   it("agent model as object {id, speed} via API", async () => {
-    const res = await post("/v1/oma/agents", {
+    const res = await post("/v1/agents", {
       name: "Speed Agent",
       model: { id: "claude-opus-4-6", speed: "fast" },
     });
@@ -475,7 +475,7 @@ describe("Edge cases - concurrent and complex operations", () => {
   });
 
   it("agent update system preserves tools in version history", async () => {
-    const createRes = await post("/v1/oma/agents", {
+    const createRes = await post("/v1/agents", {
       name: "Versioned Tools",
       model: "claude-sonnet-4-6",
       system: "v1 system",
@@ -488,20 +488,21 @@ describe("Edge cases - concurrent and complex operations", () => {
     const agent = (await createRes.json()) as any;
 
     // Update system
-    await api(`/v1/oma/agents/${agent.id}`, {
-      method: "PUT",
+    const updateRes = await api(`/v1/agents/${agent.id}`, {
+      method: "POST",
       headers: HEADERS,
-      body: JSON.stringify({ system: "v2 system" }),
+      body: JSON.stringify({ version: agent.version, system: "v2 system" }),
     });
+    expect(updateRes.status).toBe(200);
 
     // Version 1 should have original system
-    const v1Res = await api(`/v1/oma/agents/${agent.id}/versions/1`, { headers: HEADERS });
+    const v1Res = await api(`/v1/agents/${agent.id}?version=1`, { headers: HEADERS });
     const v1 = (await v1Res.json()) as any;
     expect(v1.system).toBe("v1 system");
     expect(v1.tools[0].default_config.enabled).toBe(false);
 
     // Current should have updated system
-    const currentRes = await api(`/v1/oma/agents/${agent.id}`, { headers: HEADERS });
+    const currentRes = await api(`/v1/agents/${agent.id}`, { headers: HEADERS });
     const current = (await currentRes.json()) as any;
     expect(current.system).toBe("v2 system");
     expect(current.version).toBe(2);

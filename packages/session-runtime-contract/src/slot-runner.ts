@@ -120,6 +120,7 @@ export class SessionSlotRunner<Item, Fence extends SlotLeaseFence = SlotLeaseFen
       if (this.loopAbort === controller) {
         this.running = false;
         this.loopAbort = null;
+        this.loopPromise = null;
       }
     });
   }
@@ -127,15 +128,23 @@ export class SessionSlotRunner<Item, Fence extends SlotLeaseFence = SlotLeaseFen
   /** Stop claiming new work, abort active slots, and wait for clean drain. */
   async stop(): Promise<void> {
     this.running = false;
+    const loop = this.loopPromise;
     this.loopAbort?.abort("runner_stopped");
+    this.loopAbort = null;
     this.wake();
+    const activePromises: Array<Promise<void>> = [];
     for (const entry of this.active.values()) {
       entry.abort.abort("runner_stopped");
+      activePromises.push(entry.promise);
     }
     await Promise.allSettled([
-      ...(this.loopPromise ? [this.loopPromise] : []),
-      ...[...this.active.values()].map((entry) => entry.promise),
+      ...(loop ? [loop] : []),
+      ...activePromises,
     ]);
+    if (this.loopPromise === loop) {
+      this.loopPromise = null;
+    }
+    this.active.clear();
   }
 
   /**

@@ -50,6 +50,7 @@ function harness(options: {
   const setups: string[] = [];
   const deleted: string[] = [];
   const logs: string[] = [];
+  const warnReasons: string[] = [];
   const warnings: EnvironmentCacheWarning[] = [];
   const lifecycle = {
     handle: "changes", maxLifetimeMs: null,
@@ -81,7 +82,13 @@ function harness(options: {
     },
     restrictEgress: async () => { setups.push("restricted"); await options.restrictEgress?.(); },
     setup: async (_runtime, setup) => { setups.push(setup); await options.setup?.(); },
-    logger: { info: (f) => logs.push(String(f.path)), warn: (f) => logs.push(String(f.path)) },
+    logger: {
+      info: (f) => logs.push(String(f.path)),
+      warn: (f) => {
+        logs.push(String(f.path));
+        if (f.reason !== undefined) warnReasons.push(String(f.reason));
+      },
+    },
     op: "test.environment_cache",
     clock: { now: () => now },
   });
@@ -103,7 +110,7 @@ function harness(options: {
     return acquired;
   };
   const storeKey = "sandbox_prepared_base:v1:fake:k1";
-  return { cache, data, stores, acquire, session, acquires, sessionFroms, builds, released, setups, deleted, logs, warnings, storeKey, advance: (ms: number) => { now += ms; } };
+  return { cache, data, stores, acquire, session, acquires, sessionFroms, builds, released, setups, deleted, logs, warnReasons, warnings, storeKey, advance: (ms: number) => { now += ms; } };
 }
 
 const snapshotFrom = (ref: string): SandboxPlan["from"] => ({ environmentSnapshot: { adapter: "fake", ref } });
@@ -562,6 +569,18 @@ describe("EnvironmentCache", () => {
     h.cache.prepared(scopeOf("s1"));
     await h.cache.idle();
     expect(h.builds()).toHaveLength(0);
+  });
+
+  it("dispose() clears malformed-entry suppression state", async () => {
+    const h = harness();
+    h.data.set(h.storeKey, "{");
+    await h.acquire("s1");
+    await h.acquire("s2");
+    expect(h.warnReasons.filter((r) => r === "malformed_entry")).toHaveLength(1);
+
+    await h.cache.dispose();
+    await h.acquire("s3");
+    expect(h.warnReasons.filter((r) => r === "malformed_entry")).toHaveLength(2);
   });
 });
 

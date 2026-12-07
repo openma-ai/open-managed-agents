@@ -106,6 +106,7 @@ export {
 } from "./turn-lifetime";
 export { finishTurn, type TurnEndPort, type TurnStop } from "./turn-end";
 export {
+  classifyTerminalReason,
   classifyTurnFailure,
   isTurnCancellationError,
   planTurnFailure,
@@ -114,11 +115,26 @@ export {
   settleTurnFailure,
   TURN_RETRY,
   type PlanTurnFailureInput,
+  type SessionTerminalReason,
   type TurnAttemptsResult,
   type TurnFailureClass,
   type TurnFailureEventsPort,
   type TurnFailurePlan,
 } from "./turn-failure";
+export {
+  runSessionTurn,
+  SessionTurnProtocolError,
+  type SessionTurnDisposition,
+  type SessionTurnDriverPorts,
+  type SessionTurnDriverResult,
+  type SessionTurnEffectContext,
+  type SessionTurnPersistContext,
+  type SessionTurnSettleContext,
+  type TurnDispatchResult,
+  type TurnModelResult,
+  type TurnOutcomeEvaluationResult,
+  type TurnPreflightResult,
+} from "./session-turn-driver";
 export { settleDeadExecutionFailure, failedExecutionSettlementFence } from "./turn-failure";
 export { classifyTurnInput, type TurnInput } from "./turn-input";
 export { planRequiresActionAnswers, type RequiresActionAnswerPlan } from "./turn-answers";

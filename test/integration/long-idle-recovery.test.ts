@@ -23,7 +23,7 @@ beforeAll(async () => {
   } }));
 });
 async function fixture() {
-  const agent = await api("/v1/oma/agents", { name: "long-idle", model: "claude-sonnet-4-6", _oma: { harness: "long-idle-echo" } });
+  const agent = await api("/v1/agents", { name: "long-idle", model: "claude-sonnet-4-6", _oma: { harness: "long-idle-echo" } });
   const environment = await api("/v1/environments", { name: "long-idle", config: { type: "cloud" } });
   const session = await api("/v1/sessions", { agent: agent.id, environment_id: environment.id });
   const stub = stubOf(session.id);

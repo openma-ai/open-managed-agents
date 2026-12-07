@@ -16,14 +16,19 @@
     "./requires-action": "./src/requires-action.ts",
     "./worker-continuation": "./src/worker-continuation.ts",
     "./projection": "./src/projection.ts",
+    "./session-turn": "./src/session-turn.ts",
     "./slot-runner": "./src/slot-runner.ts",
-    "./runtime-kernel": "./src/runtime-kernel.ts"
+    "./runtime-kernel": "./src/runtime-kernel.ts",
+    "./ephemeral-delta": "./src/ephemeral-delta.ts",
+    "./serverless-runtime-host": "./src/serverless-runtime-host.ts",
+    "./stateless-session-runtime": "./src/stateless-session-runtime.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@open-managed-agents/domain": "workspace:*",
+    "@open-managed-agents/session-fsm": "workspace:*",
     "effect": "3.22.1"
   }
 }

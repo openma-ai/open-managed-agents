@@ -7,13 +7,14 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@open-managed-agents/shared": "workspace:*",
     "@open-managed-agents/api-types": "workspace:*",
-    "@open-managed-agents/managed-agents-application": "workspace:*",
-    "@open-managed-agents/managed-agents-adapters-runtime": "workspace:*",
     "@open-managed-agents/evals-store": "workspace:*",
+    "@open-managed-agents/harbor-tasks": "workspace:*",
     "@open-managed-agents/kv-store": "workspace:*",
-    "@open-managed-agents/harbor-tasks": "workspace:*"
+    "@open-managed-agents/managed-agents-adapters-runtime": "workspace:*",
+    "@open-managed-agents/managed-agents-application": "workspace:*",
+    "@open-managed-agents/session-fsm": "workspace:*",
+    "@open-managed-agents/shared": "workspace:*"
   },
   "scripts": {
     "test": "vitest run",

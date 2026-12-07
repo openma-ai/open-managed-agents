@@ -5,5 +5,8 @@
   "type": "module",
   "exports": { ".": "./src/index.ts" },
   "scripts": { "typecheck": "tsc --noEmit" },
-  "dependencies": { "@open-managed-agents/domain": "workspace:*" }
+  "dependencies": {
+    "@open-managed-agents/domain": "workspace:*",
+    "@open-managed-agents/session-fsm": "workspace:*"
+  }
 }

@@ -84,11 +84,11 @@ async function sendMessage(sessionId: string, text: string) {
 
 describe("characterization: Cloudflare subagent delegation", () => {
   it("runs a pinned roster child in its own thread and returns its text to the parent", async () => {
-    const worker = await json(await post("/v1/oma/agents", {
+    const worker = await json(await post("/v1/agents", {
       name: "Charz Worker", model: "claude-sonnet-4-6", system: "Worker system",
       tools: [{ type: "agent_toolset_20260401" }], _oma: { harness: "charz-sub-child" },
     }));
-    const parent = await json(await post("/v1/oma/agents", {
+    const parent = await json(await post("/v1/agents", {
       name: "Charz Parent", model: "claude-sonnet-4-6", system: "Parent system",
       tools: [{ type: "agent_toolset_20260401" }], _oma: { harness: "charz-sub-parent" },
       multiagent: {
@@ -140,7 +140,7 @@ describe("characterization: Cloudflare subagent delegation", () => {
 
 describe("characterization: Cloudflare outcome evaluation", () => {
   async function outcomeSession(harness: string) {
-    const agent = await json(await post("/v1/oma/agents", {
+    const agent = await json(await post("/v1/agents", {
       name: `Charz ${harness}`, model: "claude-sonnet-4-6", system: "Outcome system",
       tools: [{ type: "agent_toolset_20260401" }], _oma: { harness },
     }));

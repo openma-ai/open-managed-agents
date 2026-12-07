@@ -65,7 +65,7 @@ describe("Tool building", () => {
       },
     }));
 
-    const agentRes = await api("/v1/oma/agents", {
+    const agentRes = await api("/v1/agents", {
       method: "POST",
       headers: HEADERS,
       body: JSON.stringify({
@@ -101,7 +101,7 @@ describe("Tool building", () => {
   });
 
   it("omitted tools stay empty (official v1 contract)", async () => {
-    const agentRes = await api("/v1/oma/agents", {
+    const agentRes = await api("/v1/agents", {
       method: "POST",
       headers: HEADERS,
       body: JSON.stringify({ name: "NoTools", model: "claude-sonnet-4-6" }),
@@ -140,7 +140,7 @@ describe("Edge cases", () => {
 
   async function createSession() {
     registerTestHarnesses();
-    const agentRes = await api("/v1/oma/agents", {
+    const agentRes = await api("/v1/agents", {
       method: "POST",
       headers: HEADERS,
       body: JSON.stringify({ name: "Edge", model: "claude-sonnet-4-6", _oma: { harness: "noop" } }),
@@ -207,7 +207,7 @@ describe("Edge cases", () => {
   });
 
   it("handles special characters in agent name and system prompt", async () => {
-    const res = await api("/v1/oma/agents", {
+    const res = await api("/v1/agents", {
       method: "POST",
       headers: HEADERS,
       body: JSON.stringify({
@@ -219,7 +219,7 @@ describe("Edge cases", () => {
     expect(res.status).toBe(201);
     const agent = (await res.json()) as any;
 
-    const getRes = await api(`/v1/oma/agents/${agent.id}`, { headers: HEADERS });
+    const getRes = await api(`/v1/agents/${agent.id}`, { headers: HEADERS });
     const fetched = (await getRes.json()) as any;
     expect(fetched.name).toBe('Agent "with" <special> & chars');
     expect(fetched.system).toContain("\n");
@@ -242,7 +242,7 @@ describe("Edge cases", () => {
   it("agent IDs are unique across creates", async () => {
     const ids = new Set<string>();
     for (let i = 0; i < 5; i++) {
-      const res = await api("/v1/oma/agents", {
+      const res = await api("/v1/agents", {
         method: "POST",
         headers: HEADERS,
         body: JSON.stringify({ name: `U${i}`, model: "claude-sonnet-4-6" }),

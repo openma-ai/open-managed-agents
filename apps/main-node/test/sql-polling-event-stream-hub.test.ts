@@ -169,4 +169,26 @@ describe("SqlPollingEventStreamHub", () => {
     hub.closeSession("s3");
     expect(timers()).toBe(0);
   });
+
+  it("closes all subscriber writers, clears subscriptions, and rejects new attaches after stop()", async () => {
+    const sql = await database();
+    const { hub, timers } = manualHub(sql);
+    const activeWriter = recorder();
+    hub.attach("s1", activeWriter, { afterSeq: 0 });
+    expect(timers()).toBe(1);
+
+    await hub.stop();
+    expect(activeWriter.closed).toBe(true);
+    expect(timers()).toBe(0);
+
+    hub.publish("s1", await append(sql, "s1", "after-stop"));
+    expect(activeWriter.seen).toHaveLength(0);
+
+    const lateWriter = recorder();
+    hub.attach("s1", lateWriter, { afterSeq: 0 });
+    expect(lateWriter.closed).toBe(true);
+    expect(timers()).toBe(0);
+    hub.publish("s1", await append(sql, "s1", "never-delivered"));
+    expect(lateWriter.seen).toHaveLength(0);
+  });
 });

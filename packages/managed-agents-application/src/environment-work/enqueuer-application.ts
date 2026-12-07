@@ -8,7 +8,12 @@ import type {
 } from "./enqueuer";
 import type { EnvironmentWorkSessionCredentialIssuerPort } from "./credential-issuer";
 import type { EnvironmentWorkWakeupPort } from "./wakeup";
-import type { EnvironmentWorkStore } from "@open-managed-agents/environment-work-store";
+import {
+  applyEnvironmentWorkItemRecord,
+  toEnvironmentWorkItemRecord,
+  transitionEnvironmentWorkStop,
+  type EnvironmentWorkStore,
+} from "@open-managed-agents/environment-work-store";
 
 export interface EnvironmentWorkEnqueuerServiceDependencies {
   workspaceId: string;
@@ -137,24 +142,27 @@ export class EnvironmentWorkEnqueuerService
       if (current.work.state === "stopping" || current.work.state === "stopped") {
         return { type: "stopped", work: current.work };
       }
-      const timestamp = this.dependencies.clock.now().toISOString();
-      const stopsImmediately = current.work.state === "queued";
+      const stopped = transitionEnvironmentWorkStop(
+        toEnvironmentWorkItemRecord(this.dependencies.workspaceId, current),
+        {
+          nowMs: this.dependencies.clock.now().getTime(),
+          force: false,
+        },
+      );
+      if (!stopped.ok) {
+        return { type: "stopped", work: current.work };
+      }
       const replaced = await this.dependencies.store.replace({
         workspaceId: this.dependencies.workspaceId,
         environmentId: current.work.environmentId,
         workId: current.work.id,
         expectedRevision: current.revision,
-        next: {
-          work: {
-            ...current.work,
-            state: stopsImmediately ? "stopped" : "stopping",
-            stopRequestedAt: current.work.stopRequestedAt ?? timestamp,
-            ...(stopsImmediately && { stoppedAt: timestamp }),
-          },
+        next: applyEnvironmentWorkItemRecord(stopped.item, {
+          work: current.work,
           secret: current.secret,
-          claim: stopsImmediately ? null : current.claim,
+          claim: current.claim,
           heartbeatTtlSeconds: current.heartbeatTtlSeconds,
-        },
+        }),
       });
       if (replaced.type === "not_found") return { type: "not_found" };
       if (replaced.type === "revision_conflict") {

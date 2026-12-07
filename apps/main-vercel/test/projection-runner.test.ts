@@ -310,7 +310,7 @@ describe("Vercel serverless ADR 0018 projection drainer & held-tool resume", () 
         run: vi.fn(),
       }),
       loadProjectionDrainer: async () => ({
-        drainOnce: vi.fn(async () => ({ claimed: 0, hasMoreHint: false })),
+        drainOnce: vi.fn(async () => ({ claimed: 0, failed: 0, hasMoreHint: false })),
         completeHeldTool: vi.fn(async () => ({ status: "already_closed" as const, resumed: false as const })),
       }),
       waitUntil: vi.fn(),

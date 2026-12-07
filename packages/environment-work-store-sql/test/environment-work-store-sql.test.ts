@@ -7,6 +7,18 @@ import type {
   StoredEnvironmentWork,
 } from "@open-managed-agents/environment-work-store";
 import {
+  applyEnvironmentWorkItemRecord,
+  checkEnvironmentWorkPoolInvariants,
+  environmentWorkKey,
+  isCurrentEnvironmentWorkClaim,
+  toEnvironmentWorkItemRecord,
+  transitionEnvironmentWorkAcknowledge,
+  transitionEnvironmentWorkHeartbeat,
+  transitionEnvironmentWorkStop,
+  type EnvironmentWorkItemRecord,
+} from "@open-managed-agents/environment-work-store";
+import { MemoryEnvironmentWorkStore } from "../../environment-work-store-memory/src";
+import {
   createBetterSqlite3SqlClient,
   type SqlClient,
 } from "@open-managed-agents/sql-client";
@@ -14,6 +26,8 @@ import {
   SqlEnvironmentWorkStore,
   type EnvironmentWorkSecretCipher,
 } from "../src";
+
+const DIFF_SEEDS = Math.max(1, Number.parseInt(process.env.OMA_FVDD_DIFF_SEEDS ?? "25", 10) || 25);
 
 const SCHEMA_SQL = `
 CREATE TABLE managed_environment_work (
@@ -412,4 +426,291 @@ it("listClaimableWakeups selects unclaimed/reclaimable queued and lease-expired 
     ["w_queued_expired", "queued"],
     ["w_starting_expired", "starting"],
   ]);
+});
+
+describe("Slot 5 Differential Oracle: SqlEnvironmentWorkStore vs MemoryEnvironmentWorkStore", () => {
+  it("preserves INV-S8, INV-L5, and exact store/bearer parity across 25 seeded sequences", async () => {
+    let seedState = 0x4e770123;
+    const nextRand = (max: number) => {
+      seedState = (seedState + 0x6d2b79f5) | 0;
+      let t = Math.imul(seedState ^ (seedState >>> 15), 1 | seedState);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * max);
+    };
+    const pick = <T,>(items: readonly T[]): T => items[nextRand(items.length)]!;
+
+    const ORACLE_SCHEMA = SCHEMA_SQL
+      + "CREATE TABLE managed_sessions (workspace_id text NOT NULL, id text NOT NULL, revision integer NOT NULL, document text NOT NULL, archived_at integer, PRIMARY KEY (workspace_id, id));";
+
+    const sessionIds = ["sess_1", "sess_2", "sess_3"] as const;
+    const envForSession = (sessionId: string) => (sessionId === "sess_3" ? "env_2" : "env_1");
+
+    for (let seed = 1; seed <= DIFF_SEEDS; seed++) {
+      const sql = await createBetterSqlite3SqlClient(":memory:");
+      await sql.exec(ORACLE_SCHEMA);
+      const workspaceId = `ws_ew_oracle_${seed}`;
+      for (const sid of sessionIds) {
+        await sql.prepare("INSERT INTO managed_sessions VALUES (?, ?, 1, ?, NULL)")
+          .bind(workspaceId, sid, JSON.stringify({ environmentId: envForSession(sid), archivedAt: null }))
+          .run();
+      }
+
+      const sqlStore = new SqlEnvironmentWorkStore(sql, cipher);
+      const memStore = new MemoryEnvironmentWorkStore();
+      const knownWorks: Array<{ environmentId: string; workId: string; sessionId: string }> = [];
+      let clockMs = Date.parse("2026-08-26T10:00:00.000Z");
+      let workSeq = 0;
+
+      const syncCheck = async (label: string) => {
+        const nowIso = new Date(clockMs).toISOString();
+        const reclaimBeforeIso = new Date(clockMs - 5_000).toISOString();
+        const workerActiveSince = new Date(clockMs - 30_000).toISOString();
+        const poolItems = new Map<string, EnvironmentWorkItemRecord>();
+
+        for (const loc of knownWorks) {
+          const [mFind, sFind] = await Promise.all([
+            memStore.find({ workspaceId, ...loc }),
+            sqlStore.find({ workspaceId, ...loc }),
+          ]);
+          expect(sFind, `seed=${seed} ${label} find(${loc.workId})`).toEqual(mFind);
+          if (sFind !== null) {
+            poolItems.set(
+              environmentWorkKey(workspaceId, loc.environmentId, loc.workId),
+              toEnvironmentWorkItemRecord(workspaceId, sFind),
+            );
+            // Verify ADR 0005 bearer authorization parity across ack / work_control / session_access.
+            const gen = Math.max(1, sFind.claim?.generation ?? 1);
+            const bearerBase = {
+              workspaceId,
+              environmentId: loc.environmentId,
+              sessionId: loc.sessionId,
+              workId: loc.workId,
+              claimedAt: sFind.claim?.claimedAt ?? nowIso,
+              generation: gen,
+              token: sFind.secret.sessionsToken,
+            };
+            const depsNow = () => new Date(clockMs);
+            for (const probe of [
+              { method: "POST", path: `/v1/environments/${loc.environmentId}/work/${loc.workId}/ack` },
+              { method: "POST", path: `/v1/environments/${loc.environmentId}/work/${loc.workId}/heartbeat` },
+              { method: "POST", path: `/v1/sessions/${loc.sessionId}/events` },
+            ]) {
+              const [mAuth, sAuth] = await Promise.all([
+                isCurrentEnvironmentWorkClaim({ store: memStore, now: depsNow }, { ...bearerBase, ...probe }),
+                isCurrentEnvironmentWorkClaim({ store: sqlStore, now: depsNow }, { ...bearerBase, ...probe }),
+              ]);
+              expect(sAuth, `seed=${seed} ${label} bearer(${loc.workId}, ${probe.path})`).toBe(mAuth);
+            }
+          }
+        }
+
+        expect(
+          checkEnvironmentWorkPoolInvariants({ items: poolItems, workerPolls: new Map() }),
+          `seed=${seed} ${label} invariants`,
+        ).toEqual([]);
+
+        for (const sid of sessionIds) {
+          const [mAct, sAct] = await Promise.all([
+            memStore.findActiveSession({ workspaceId, sessionId: sid }),
+            sqlStore.findActiveSession({ workspaceId, sessionId: sid }),
+          ]);
+          expect(sAct, `seed=${seed} ${label} findActiveSession(${sid})`).toEqual(mAct);
+        }
+
+        for (const envId of ["env_1", "env_2"] as const) {
+          const [mList, sList, mStats, sStats] = await Promise.all([
+            memStore.list({ workspaceId, environmentId: envId, limit: 10 }),
+            sqlStore.list({ workspaceId, environmentId: envId, limit: 10 }),
+            memStore.queueStats({ workspaceId, environmentId: envId, workerActiveSince }),
+            sqlStore.queueStats({ workspaceId, environmentId: envId, workerActiveSince }),
+          ]);
+          expect(sList, `seed=${seed} ${label} list(${envId})`).toEqual(mList);
+          expect(sStats, `seed=${seed} ${label} queueStats(${envId})`).toEqual(mStats);
+        }
+
+        const [mWake, sWake] = await Promise.all([
+          memStore.listClaimableWakeups({ now: nowIso, reclaimBefore: reclaimBeforeIso, limit: 20 }),
+          sqlStore.listClaimableWakeups({ now: nowIso, reclaimBefore: reclaimBeforeIso, limit: 20 }),
+        ]);
+        expect(sWake, `seed=${seed} ${label} listClaimableWakeups`).toEqual(mWake);
+      };
+
+      for (let step = 0; step < 30; step++) {
+        clockMs += 500 + nextRand(25_000);
+        const nowIso = new Date(clockMs).toISOString();
+        const op = nextRand(6);
+
+        if (op === 0 || knownWorks.length === 0) {
+          const sessionId = pick(sessionIds);
+          const environmentId = envForSession(sessionId);
+          const workId = `w_${seed}_${++workSeq}`;
+          const ttl = pick([20, 30, 90] as const);
+          const input = {
+            workspaceId,
+            record: {
+              ...record,
+              work: {
+                ...record.work,
+                id: workId,
+                environmentId,
+                data: { type: "session" as const, id: sessionId },
+                createdAt: nowIso,
+                metadata: {},
+              },
+              secret: { sessionsToken: `tok_${workId}` },
+              claim: null,
+              heartbeatTtlSeconds: ttl,
+            },
+          };
+          const [mEnsured, sEnsured] = await Promise.all([
+            memStore.ensureSession(input),
+            sqlStore.ensureSession(input),
+          ]);
+          expect(sEnsured, `seed=${seed} step=${step} ensureSession`).toEqual(mEnsured);
+          if (!knownWorks.some((w) => w.workId === sEnsured.work.id)) {
+            knownWorks.push({ environmentId: sEnsured.work.environmentId, workId: sEnsured.work.id, sessionId });
+          }
+          await syncCheck(`step=${step}:ensure`);
+        } else if (op <= 2) {
+          const environmentId = pick(["env_1", "env_2"] as const);
+          const workerId = pick(["worker_a", "worker_b"] as const);
+          const ttl = pick([20, 45, 90] as const);
+          const reclaimBefore = new Date(clockMs - 5_000).toISOString();
+          const [mClaim, sClaim] = await Promise.all([
+            memStore.claimAvailable({
+              workspaceId,
+              environmentId,
+              claimedAt: nowIso,
+              reclaimBefore,
+              workerId,
+              heartbeatTtlSeconds: ttl,
+            }),
+            sqlStore.claimAvailable({
+              workspaceId,
+              environmentId,
+              claimedAt: nowIso,
+              reclaimBefore,
+              workerId,
+              heartbeatTtlSeconds: ttl,
+            }),
+          ]);
+          expect(sClaim, `seed=${seed} step=${step} claimAvailable`).toEqual(mClaim);
+          await syncCheck(`step=${step}:claim`);
+        } else {
+          const target = pick(knownWorks);
+          const [mCur, sCur] = await Promise.all([
+            memStore.find({ workspaceId, environmentId: target.environmentId, workId: target.workId }),
+            sqlStore.find({ workspaceId, environmentId: target.environmentId, workId: target.workId }),
+          ]);
+          expect(sCur).toEqual(mCur);
+          if (!sCur || !mCur) continue;
+
+          if (op === 3) {
+            const mAck = transitionEnvironmentWorkAcknowledge(toEnvironmentWorkItemRecord(workspaceId, mCur), clockMs);
+            const sAck = transitionEnvironmentWorkAcknowledge(toEnvironmentWorkItemRecord(workspaceId, sCur), clockMs);
+            expect(sAck).toEqual(mAck);
+            if (mAck.ok && sAck.ok) {
+              const [mRep, sRep] = await Promise.all([
+                memStore.replace({
+                  workspaceId,
+                  environmentId: target.environmentId,
+                  workId: target.workId,
+                  expectedRevision: mCur.revision,
+                  next: applyEnvironmentWorkItemRecord(mAck.item, mCur),
+                }),
+                sqlStore.replace({
+                  workspaceId,
+                  environmentId: target.environmentId,
+                  workId: target.workId,
+                  expectedRevision: sCur.revision,
+                  next: applyEnvironmentWorkItemRecord(sAck.item, sCur),
+                }),
+              ]);
+              expect(sRep, `seed=${seed} step=${step} ack`).toEqual(mRep);
+            }
+            await syncCheck(`step=${step}:ack`);
+          } else if (op === 4) {
+            const desiredTtl = pick([20, 45, 90] as const);
+            const mHb = transitionEnvironmentWorkHeartbeat(toEnvironmentWorkItemRecord(workspaceId, mCur), {
+              nowMs: clockMs,
+              desiredTtlSeconds: desiredTtl,
+            });
+            const sHb = transitionEnvironmentWorkHeartbeat(toEnvironmentWorkItemRecord(workspaceId, sCur), {
+              nowMs: clockMs,
+              desiredTtlSeconds: desiredTtl,
+            });
+            expect(sHb).toEqual(mHb);
+            if (mHb.ok && sHb.ok) {
+              const [mRep, sRep] = await Promise.all([
+                memStore.replace({
+                  workspaceId,
+                  environmentId: target.environmentId,
+                  workId: target.workId,
+                  expectedRevision: mCur.revision,
+                  next: applyEnvironmentWorkItemRecord(mHb.item, mCur),
+                }),
+                sqlStore.replace({
+                  workspaceId,
+                  environmentId: target.environmentId,
+                  workId: target.workId,
+                  expectedRevision: sCur.revision,
+                  next: applyEnvironmentWorkItemRecord(sHb.item, sCur),
+                }),
+              ]);
+              expect(sRep, `seed=${seed} step=${step} hb`).toEqual(mRep);
+            }
+            await syncCheck(`step=${step}:hb`);
+          } else {
+            const force = nextRand(2) === 0;
+            const mStop = transitionEnvironmentWorkStop(toEnvironmentWorkItemRecord(workspaceId, mCur), {
+              nowMs: clockMs,
+              force,
+            });
+            const sStop = transitionEnvironmentWorkStop(toEnvironmentWorkItemRecord(workspaceId, sCur), {
+              nowMs: clockMs,
+              force,
+            });
+            expect(sStop).toEqual(mStop);
+            if (mStop.ok && sStop.ok) {
+              const [mRep, sRep] = await Promise.all([
+                memStore.replace({
+                  workspaceId,
+                  environmentId: target.environmentId,
+                  workId: target.workId,
+                  expectedRevision: mCur.revision,
+                  next: applyEnvironmentWorkItemRecord(mStop.item, mCur),
+                }),
+                sqlStore.replace({
+                  workspaceId,
+                  environmentId: target.environmentId,
+                  workId: target.workId,
+                  expectedRevision: sCur.revision,
+                  next: applyEnvironmentWorkItemRecord(sStop.item, sCur),
+                }),
+              ]);
+              expect(sRep, `seed=${seed} step=${step} stop`).toEqual(mRep);
+            }
+            await syncCheck(`step=${step}:stop`);
+          }
+        }
+      }
+    }
+
+    // Anti-vacuity: verify shared invariant checker catches corrupted SQL state.
+    const sqlNeg = await createBetterSqlite3SqlClient(":memory:");
+    await sqlNeg.exec(SCHEMA_SQL);
+    const negStore = new SqlEnvironmentWorkStore(sqlNeg, cipher);
+    await negStore.insert({ workspaceId: "ws_neg", record });
+    await negStore.insert({
+      workspaceId: "ws_neg",
+      record: { ...record, work: { ...record.work, id: "work_dup" } },
+    });
+    const r1 = (await negStore.find({ workspaceId: "ws_neg", environmentId: "env_self_01", workId: "work_01" }))!;
+    const r2 = (await negStore.find({ workspaceId: "ws_neg", environmentId: "env_self_01", workId: "work_dup" }))!;
+    const dupPool = new Map<string, EnvironmentWorkItemRecord>([
+      [environmentWorkKey("ws_neg", "env_self_01", r1.work.id), toEnvironmentWorkItemRecord("ws_neg", r1)],
+      [environmentWorkKey("ws_neg", "env_self_01", r2.work.id), toEnvironmentWorkItemRecord("ws_neg", r2)],
+    ]);
+    expect(checkEnvironmentWorkPoolInvariants({ items: dupPool, workerPolls: new Map() }).some((v) => v.id === "INV-S8")).toBe(true);
+  });
 });

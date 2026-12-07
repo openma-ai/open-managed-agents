@@ -1,6 +1,5 @@
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Link } from "react-router";
 import { useApiQuery } from "../lib/useApiQuery";
 import { parseEnvOverlay } from "../lib/env-overlay";
 import { Select, SelectOption } from "./Select";
@@ -55,7 +54,7 @@ export function RuntimeAttachmentFields({
         <Label htmlFor={`${idPrefix}-runtime`} className="text-sm text-fg-muted block mb-1">Runtime</Label>
         {!loading && runtimes.length === 0 && !missing ? (
           <p className="text-xs text-fg-subtle">
-            No paired machines yet. <Link to="/runtimes" className="underline">Connect a machine</Link> first.
+            No paired machines available.
           </p>
         ) : (
           <Select

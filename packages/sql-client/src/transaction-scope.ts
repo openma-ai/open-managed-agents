@@ -1,5 +1,15 @@
 import type { SqlRunResult, SqlStatement, SqlTransaction } from "./ports";
 
+/** Validate an optional advisory row-lock key before acquiring a connection or starting a transaction. */
+export function validateRowLockKey(lockKey?: string): string | undefined {
+  if (lockKey !== undefined && (lockKey.length === 0 || lockKey.length > 64)) {
+    throw new RangeError(
+      `SqlRowLockTransactions.run: lockKey must be 1..64 characters, got ${lockKey.length}`,
+    );
+  }
+  return lockKey;
+}
+
 /** Guards both the client and statements retained beyond the callback. */
 export function transactionScope(
   execute: (sql: string, params: unknown[]) => Promise<SqlRunResult<unknown>>,

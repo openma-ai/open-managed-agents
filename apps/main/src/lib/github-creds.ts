@@ -3,9 +3,8 @@
  *
  * Sandbox containers fire plain HTTPS at github.com / api.github.com with
  * no Authorization header. The agent worker's outbound interceptor calls
- * `resolveGithubCredentials` to get an ordered candidate list of tokens
- * to try (per-session, picked from the session's github_repository
- * resources), then injects Authorization upstream and retries on 401.
+ * `resolveManagedGithubCredentials` to get the session's matching
+ * `github_repository` token, then injects Authorization upstream.
  *
  * Scope (intentional, see γ trim decision):
  *   - github.com (smart-HTTP git protocol) → Basic auth
@@ -33,8 +32,6 @@
  * traversal (`..` / `//`), strips `.git`, validates against the GH login
  * charset. Defenses are described inline.
  */
-
-import type { Services } from "@open-managed-agents/services";
 
 /** Hosts whose outbound traffic the agent worker rewrites with a per-repo
  *  GitHub token. Lowercase. Anything not in this set is left alone. */
@@ -185,57 +182,6 @@ export async function resolveManagedGithubCredentials(
     const candidate = { scheme, token, slug };
     if (slug === requestSlug) return candidate;
     fallback ??= candidate;
-  }
-  return fallback;
-}
-
-/**
- * Pick a GitHub token for an outbound call.
- *
- * Returns null in three cases (caller behavior identical: passthrough
- * unauthenticated):
- *   - host isn't a GitHub host we route
- *   - session not found / archived
- *   - session has no usable github_repository resources
- *
- * Otherwise: path-matched resource's token if the request URL slug
- * matches one; first declared resource's token otherwise.
- */
-export async function resolveGithubCredentials(
-  services: Services,
-  tenantId: string,
-  sid: string,
-  hostname: string,
-  pathname: string,
-): Promise<GithubCandidate | null> {
-  if (!isGithubHost(hostname)) return null;
-
-  const session = await services.sessions
-    .get({ tenantId, sessionId: sid })
-    .catch(() => null);
-  if (!session) return null;
-  if ((session as { archived_at?: string | null }).archived_at) return null;
-
-  const rows = await services.sessions
-    .listResourcesBySession({ sessionId: sid })
-    .catch(() => []);
-
-  const requestSlug = parseRepoSlug(`https://${hostname}${pathname}`);
-  const scheme = authSchemeFor(hostname);
-
-  let fallback: GithubCandidate | null = null;
-  for (const row of rows) {
-    const r = row.resource as { type?: string; url?: string } | undefined;
-    if (r?.type !== "github_repository" || !r.url) continue;
-    const resSlug = parseRepoSlug(r.url);
-    if (!resSlug) continue;
-    const token = await services.sessionSecrets
-      .get({ tenantId, sessionId: sid, resourceId: row.id })
-      .catch(() => undefined);
-    if (!token) continue;
-    const cand: GithubCandidate = { scheme, token, slug: resSlug };
-    if (resSlug === requestSlug) return cand;
-    if (!fallback) fallback = cand;   // first usable resource
   }
   return fallback;
 }

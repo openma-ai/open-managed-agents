@@ -45,17 +45,17 @@ afterEach(() => {
 
 describe("auth middleware", () => {
   it("rejects requests without auth", async () => {
-    const res = await api("/v1/oma/agents");
+    const res = await api("/v1/agents");
     expect(res.status).toBe(401);
   });
 
   it("accepts legacy static API_KEY", async () => {
-    const res = await api("/v1/oma/agents", { headers: HEADERS });
+    const res = await api("/v1/agents", { headers: HEADERS });
     expect(res.status).toBe(200);
   });
 
   it("rejects invalid API key", async () => {
-    const res = await api("/v1/oma/agents", {
+    const res = await api("/v1/agents", {
       headers: { "x-api-key": "wrong-key" },
     });
     expect(res.status).toBe(401);
@@ -112,7 +112,7 @@ describe("API keys", () => {
   });
 
   it("authenticates with the created API key", async () => {
-    const res = await api("/v1/oma/agents", {
+    const res = await api("/v1/agents", {
       headers: { "x-api-key": createdKeyRaw },
     });
     expect(res.status).toBe(200);
@@ -126,7 +126,7 @@ describe("API keys", () => {
     expect(res.status).toBe(200);
 
     // Key should no longer work
-    const res2 = await api("/v1/oma/agents", {
+    const res2 = await api("/v1/agents", {
       headers: { "x-api-key": createdKeyRaw },
     });
     expect(res2.status).toBe(401);
@@ -140,7 +140,7 @@ describe("API keys", () => {
 describe("multi-tenant KV isolation", () => {
   it("agents are scoped to tenant via D1 column", async () => {
     // Create an agent under default tenant (via static API_KEY)
-    const createRes = await api("/v1/oma/agents", {
+    const createRes = await api("/v1/agents", {
       method: "POST",
       headers: HEADERS,
       body: JSON.stringify({

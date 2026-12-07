@@ -14,7 +14,6 @@ import { createCfScheduler, type CfScheduler } from "@open-managed-agents/schedu
 import { memoryRetentionTick } from "@open-managed-agents/scheduler/jobs/memory-retention";
 import { webhookEventsRetentionTick } from "@open-managed-agents/scheduler/jobs/webhook-events-retention";
 import { tickEvalRuns } from "../eval-runner";
-import { dreamRecoveryTick } from "../cron/dream-recovery";
 import { SqlManagedSessionsComposition, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
 import { EnvironmentWorkEnqueuerService, admitAllSessionCreates, recoverClaimableWorkWakeups } from "@open-managed-agents/managed-agents-application";
 import { EnvironmentAwareSessionEventDispatchRouter, SealedEnvironmentWorkSessionCredentialIssuer, StandardWebhookEnvironmentWorkWakeup } from "@open-managed-agents/managed-agents-adapters-runtime";
@@ -69,7 +68,6 @@ export function buildCfScheduler(env: Env): CfScheduler {
   const tickCron = envCron(env, "EVAL_TICK_CRON", "* * * * *");
   const memoryCron = envCron(env, "MEMORY_RETENTION_CRON", "* * * * *");
   const webhookCron = envCron(env, "WEBHOOK_EVENTS_RETENTION_CRON", "* * * * *");
-  const dreamsCron = envCron(env, "DREAM_RECOVERY_CRON", "* * * * *");
   scheduler.register({
     name: "session-work-recovery", cron: "* * * * *",
     handler: async () => {
@@ -137,12 +135,6 @@ export function buildCfScheduler(env: Env): CfScheduler {
       resolveIntegrationsDb: () =>
         env.INTEGRATIONS_DB ? new CfD1SqlClient(env.INTEGRATIONS_DB) : null,
     }),
-  });
-
-  scheduler.register({
-    name: "dream-recovery",
-    cron: dreamsCron,
-    handler: () => dreamRecoveryTick(env),
   });
 
   // Design §0.0 rule 14: the agent worker reaches the Sandbox DOs, so it runs
