@@ -1,0 +1,158 @@
+---
+title: 评测（Evals）
+description: "管理基准测试及其用例，并在托管 Session 上对你的 Agent 运行评测——支持 Terminal-Bench 等 Harbor 格式任务，也支持脚本化对话。"
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Evals 分三层：
+
+- **基准测试（Benchmark）** — 一组具名用例。每个基准测试属于一种类型：
+  - **`harbor`** — 用例是 [Harbor](https://harborframework.com) 任务格式的任务（`task.toml`、`instruction.md`、`environment/`、`tests/`、`solution/`）。Terminal-Bench 2.0 使用的就是这种格式。
+  - **`messages`** — 用例是脚本化对话：按顺序发送用户消息，再由 eval-core 奖励规范（reward spec）为该 Session 打分。
+- **用例（Case）** — 基准测试中的单个任务。Harbor 用例在 OMA 中是只读的：你在其原始位置（Git 仓库、Hugging Face 数据集或你自己的目录）修改它们，然后同步该基准测试。Messages 用例则直接在 OMA 中编辑。
+- **评测运行（Eval run）** — 对一个 Agent 执行基准测试（全部或部分用例）的一次运行。每次尝试（一个 **trial**）都是一个普通的托管 Session，因此你可以在控制台里打开它，精确查看 Agent 做了什么。在 Node 和 Cloudflare 部署上，后台定时任务都会每分钟推进一次运行。
+
+Harbor 运行会绑定到启动时最新的基准测试修订版（revision），并按内容摘要读取每个用例；messages 运行会保留一份用例副本。后续的同步或编辑绝不会改变已有运行。当基准测试下仍有排队中或运行中的评测时，无法删除该基准测试（返回 `409`）。
+
+## Harbor 基准测试
+
+### 导入
+
+```bash
+# A git repository: github.com or a Hugging Face dataset. --ref is a branch,
+# tag or commit (default: the default branch); --path imports one folder of
+# tasks (or one task). `oma evals benchmarks refs <url>` lists the branches and tags.
+oma evals benchmarks refs https://github.com/laude-institute/terminal-bench-2
+oma evals benchmarks import --git https://github.com/laude-institute/terminal-bench-2 --ref main
+oma evals benchmarks import --git https://huggingface.co/datasets/harborframework/harbor-datasets \
+  --path datasets/bird-bench --case california_schools__13
+
+# Any dataset in Harbor's public registry (or --registry-url for your own)
+oma evals benchmarks import --registry terminal-bench@2.0 --case fix-git --case regex-log
+
+# A benchmark shipped with OMA (pinned to a commit)
+oma evals benchmarks import --builtin terminal-bench-sample@2.0
+
+# Your own tasks: a directory or a .tar / .tar.gz containing task directories
+oma evals benchmarks upload ./my-tasks --name my-tasks
+```
+
+在控制台中，导入与同步对话框会列出仓库的分支和标签（默认预选默认分支），也接受手动输入的任意 ref 或 commit sha。
+
+导入操作会将 ref 解析为一个 commit，读取该 commit 下的任务目录，并将其存为 **revision 1**。`oma evals benchmarks show <id>` 会列出数据源、锁定的 commit、各个修订版，以及每个用例的摘要和是否能在当前部署上运行。
+
+目前尚不支持 github.com 和 huggingface.co 之外的 Git 源以及 Harbor Hub 包，传入后会返回明确报错。Hugging Face Hub 数据集按文件逐个读取；对于大型数据集，请用 `--case` 分批导入子集。
+
+### 修改用例：在源端编辑，然后同步
+
+```bash
+oma evals benchmarks sync <benchmark-id>                  # re-resolve the ref, re-read the tasks
+oma evals benchmarks sync <benchmark-id> --ref v2         # git: move to another branch, tag or commit
+oma evals benchmarks sync <benchmark-id> --file ./my-tasks # upload: a new directory or archive
+oma evals benchmarks show <benchmark-id> --revision 1     # an older revision
+oma evals cases show <benchmark-id> fix-git --revision 1
+```
+
+同步操作只在内容发生变化时才会创建新修订版，与 `harbor publish` 的行为一致：每个用例的摘要采用 Harbor 的包哈希算法（对排序后的 `path\0sha256(file)\n` 行计算 sha256），覆盖 OMA 存储的文件——`task.toml`、`instruction.md`、`tests/`、`solution/`。因为用例基于预构建镜像运行，所以不会存储 `environment/`，因此该摘要与任务在 Harbor Hub 上的摘要并不相同。如果同步发现内容无变化，则不会写入任何内容。修订版一旦生成便永不修改。
+
+### 单个 trial 如何运行
+
+1. 用例的容器镜像会作为该 Session 的沙箱。工作目录为镜像的 `WORKDIR`，与 Harbor 运行方式完全一致。
+2. **Agent 模式**：`instruction.md` 会作为第一条用户消息发送，Agent 持续工作直到结束回合。如果超过任务的 Agent 超时时间，它会被中断，但该 trial 仍会进行评分。
+   **Oracle 模式**：运行 `solution/solve.sh` 而非 Agent。在消耗模型 token 之前，可以用它先验证用例的环境和测试在当前部署中能正常工作。
+3. `tests/` 会被复制到同一个沙箱中，随后运行 `tests/test.sh`。它会写入 `/logs/verifier/reward.txt` 或 `reward.json`，其中的值即为该 trial 的奖励分（reward）。
+
+当用例的奖励分至少为 1 时视为通过。单个用例的平均奖励分会将出错的 trial 计为 0（与 Harbor 一致）；整次运行的得分是各用例得分的平均值。
+
+### 任务镜像
+
+Harbor 任务会指定一个预构建镜像（`task.toml` 中的 `docker_image`）。OMA 只运行运维方在 `SANDBOX_IMAGES` 中列出的镜像；如果某个用例的镜像不在列表中，它会显示为不可运行，且启动评测时会被拒绝。仓库中的 `docs/self-host.md` 说明了 `SANDBOX_IMAGES` 的配置方式；在 Cloudflare 上，每个镜像都会构建为独立的容器类，详见 `docs/cloudflare-sandbox-images.md`。
+
+<Aside type="caution">
+  目前尚不支持从 Dockerfile 构建镜像、使用 docker-compose 服务或限制网络的任务，导入或运行时会返回明确报错。
+</Aside>
+
+## Messages 基准测试
+
+messages 用例会逐条发送消息，每条都等待 Agent 完成当前回合，最后对整个 Session 的轨迹评分。用例使用 JSON 编写：
+
+```json
+{
+  "name": "two-turns",
+  "messages": ["Write first to /tmp/a.txt", "Print /tmp/a.txt"],
+  "reward": { "type": "verifiable", "scorer": "agentMessageContains", "opts": { "target": "first" } }
+}
+```
+
+```bash
+oma evals benchmarks create --name smoke --kind messages
+oma evals cases add <benchmark-id> --file two-turns.json
+oma evals cases replace <benchmark-id> two-turns --file two-turns.json
+```
+
+`reward.type` 可选 `verifiable`、`script`、`reward_model` 或 `composite`。可选的 `setup_files` 和 `setup_script` 用于在第一条消息之前准备沙箱；`timeout_ms` 用于限制用例超时。Messages 运行会使用你在启动时传入的 Environment；在 Cloudflare 上必须是云端 Environment。
+
+## 运行基准测试
+
+```bash
+# Harbor: check the environments first, then the agent
+oma evals run --benchmark <benchmark-id> --mode oracle --wait
+oma evals run --benchmark <benchmark-id> --agent <agent-id> --trials 2 --concurrency 4 --wait
+
+# Messages: an agent and an environment
+oma evals run --benchmark <benchmark-id> --agent <agent-id> --environment <env-id> --wait
+
+oma evals runs list --benchmark <benchmark-id>
+oma evals runs show <run-id>
+oma evals runs cancel <run-id>
+```
+
+`--case`（可重复指定）用于只运行子集。`--concurrency` 限制同时运行的 trial 数量（默认为 4）。
+
+同样的操作也可在控制台的 **Evals**（**Benchmarks** 与 **Runs** 两个标签页）和 SDK 中完成：
+
+```ts
+const evals = client.oma.evals;
+
+// Harbor: import, then run
+const tb = await evals.benchmarks.create({
+  source: { type: "builtin", name: "terminal-bench-sample@2.0" },
+});
+const { run_id } = await evals.runs.create({
+  benchmark_id: tb.id, agent_id: "agent_123", trials: 2,
+});
+console.log((await evals.runs.waitForRun(run_id)).score);
+
+// Messages: create, add a case, run
+const smoke = await evals.benchmarks.create({ kind: "messages", name: "smoke" });
+await evals.benchmarks.cases.add(smoke.id, {
+  name: "two-turns",
+  messages: ["Write first to /tmp/a.txt", "Print /tmp/a.txt"],
+  reward: { type: "verifiable", scorer: "agentMessageContains", opts: { target: "first" } },
+});
+await evals.runs.create({ benchmark_id: smoke.id, agent_id: "agent_123", environment_id: "env_123" });
+```
+
+### 内联 messages 运行
+
+原有的 API 仍然支持不创建基准测试、直接内联传入任务：
+
+```bash
+curl -X POST $OMA/v1/oma/evals/runs \
+  -H "x-api-key: $KEY" -H "content-type: application/json" \
+  -d '{
+    "agent_id": "agent_123",
+    "environment_id": "env_123",
+    "tasks": [{
+      "id": "two-turns",
+      "messages": ["Write first to /tmp/a.txt", "Print /tmp/a.txt"],
+      "reward": { "type": "verifiable", "scorer": "agentMessageContains", "opts": { "target": "first" } }
+    }]
+  }'
+```
+
+## 限制
+
+- 在 Node 上，沙箱位于控制平面进程中：重启控制平面会导致正在运行的 trial 失败。
+- 在 Cloudflare 上，单次 exec 最多返回 100 KB 输出，且空闲容器会在 5 分钟后休眠。

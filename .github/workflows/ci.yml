@@ -142,6 +142,9 @@ jobs:
       - name: Docs typecheck
         run: pnpm --filter open-managed-agents-docs typecheck
 
+      - name: Docs tests
+        run: node --test apps/docs/tests/*.node.mjs
+
       - name: Docs build
         run: pnpm build:docs
 

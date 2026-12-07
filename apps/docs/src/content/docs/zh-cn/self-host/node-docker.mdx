@@ -1,0 +1,417 @@
+---
+title: Node + Docker（不用 Cloudflare）
+description: 把 openma 作为单个 Node 进程或 docker compose 栈运行——不需要 Cloudflare 账号、Workers、Durable Object 或 Containers。后端可选 SQLite、Postgres 或 MySQL；沙箱可以在本地或远程。
+---
+
+import { Aside, Card, CardGrid, LinkCard, Tabs, TabItem } from '@astrojs/starlight/components';
+
+如果你想在没有 Cloudflare 账号的情况下运行 openma——在 VPS、笔记本、
+fly.io、你的 k8s 集群，或任何能跑 Linux/macOS 的地方——走这条路径。**同一套代码。** Harness、事件日志、恢复
+逻辑、API、Console UI：与 Cloudflare 部署相同。
+变的只有 I/O 绑定。
+
+<Aside type="note">
+  本页讲的是 **Node 侧构建**（`apps/main-node`）。Cloudflare 部署见 [部署到 Cloudflare](/self-host/deploy/)。
+  选择与你的托管方式匹配的一条。
+</Aside>
+
+## 多种 SQL 后端，一个镜像
+
+| | SQLite + LocalFs（默认） | Postgres + LocalFs | MySQL + LocalFs |
+|---|---|---|---|
+| 附带的 compose | `docker-compose.yml` | `docker-compose.postgres.yml` | 外部 MySQL 8.x DSN |
+| 适合 | 单实例、Session 不超过 10 GB、开发、演示 | 多实例、大表、共用已有的 PG 集群 | 已有的 MySQL 基础设施 |
+| SQL 并发 | 每个进程一个写入者 | 多个写入者——可做高可用 | 多个写入者——基于 CAS 的认领 |
+| 备份 | `cp ./data/*.db`，或 litestream → S3 | `pg_dump` / 托管 PG 快照 | `mysqldump` / 托管快照 |
+
+**无论哪种，都是同一个 `openma/main-node:dev` 镜像**——运行时的 `DATABASE_URL` 环境变量决定后端。SQLite 只需要 `DATABASE_PATH`；服务器数据库使用
+`DATABASE_URL=postgres://...` 或 `DATABASE_URL=mysql://...`。better-auth
+使用所选的服务器数据库；只有 SQLite 模式才使用单独的
+`auth.db`。
+
+`better-sqlite3` 是 `main-node` 的可选依赖：默认会安装，但 Postgres 或 MySQL 镜像并不需要它的原生插件。如果缺失或未能构建，服务器数据库部署仍可正常启动，而 SQLite 模式会拒绝启动并在错误信息中指明该依赖。安装时使用的是 `better-sqlite3` 为 x64 和 arm64 架构下的 Linux（glibc 与 musl）、macOS 和 Windows 提供的预构建插件；工作区不会从源码编译它（见 `pnpm-workspace.yaml` 中的 `allowBuilds`），因此构建镜像既不需要 C++ 工具链，也不需要访问 `nodejs.org`。
+
+## 快速开始（Docker，SQLite）
+
+```bash
+git clone https://github.com/openma-ai/open-managed-agents.git
+cd open-managed-agents
+cp .env.example .env
+
+# ./data holds the SQLite db, sandbox workdirs, and blobs, bind-mounted at
+# /app/data. The server runs as uid 1000, so that directory must be writable
+# by it. A missing ./data would be created by Docker as root:root 0755 — the
+# bundled compose handles this with a one-shot `oma-init` service, so there is
+# nothing to do here. With a hand-rolled compose file or `docker run`, do it
+# yourself: `mkdir -p data && sudo chown -R 1000:1000 data`.
+
+# Two secrets are required before first boot — both generated locally:
+#   BETTER_AUTH_SECRET   — signs Console sessions
+#   PLATFORM_ROOT_SECRET — encrypts credentials, model-card API keys, integration tokens
+#                          (lose it and every encrypted row is unreadable — back it up)
+#
+# PUBLIC_BASE_URL is also required: set it to the origin you open in the
+# browser, no trailing slash. On a bare port with no TLS that means
+# http://<host>:8787 — with https:// omitted, better-auth still marks the
+# session cookie Secure and the browser throws it away, so every sign-in
+# returns 200 and then sends you back to /login.
+#   PUBLIC_BASE_URL=http://localhost:8787
+$EDITOR .env
+# BETTER_AUTH_SECRET=$(openssl rand -hex 32)
+# PLATFORM_ROOT_SECRET=$(openssl rand -base64 32)
+# ANTHROPIC_API_KEY is optional — in production, prefer a per-tenant Model Card.
+# SANDBOX_PROVIDER is required; choose an isolated runtime and add its credentials:
+# SANDBOX_PROVIDER=e2b
+# E2B_API_KEY=...
+#
+# Every provider except boxrun also needs its vendor SDK compiled into the
+# image: the adapter packages declare it as an optional peer, so a plain build
+# installs none and the first session turn fails to load the adapter. Name the
+# SDKs here and the compose build passes them through as a build arg
+# (comma or space separated), e.g. SANDBOX_PROVIDERS=e2b:
+#    daytona -> @daytonaio/sdk    litebox -> @boxlite-ai/boxlite
+#    e2b -> e2b                   opensandbox -> @alibaba-group/opensandbox
+#    groundbox -> @groundbox/sdk
+# SANDBOX_PROVIDERS=e2b
+
+# First time builds the image; subsequent runs skip --build
+docker compose up -d --build
+
+# Sanity
+curl localhost:8787/health
+# → {"status":"ok","backends":{"db":"sqlite ..."},...}
+
+# Console UI on the same port — sign up with email + password,
+# you'll be in the app immediately (no email-OTP gate by default)
+open http://localhost:8787
+```
+
+把 Harness 从头跑到尾：
+
+```bash
+AID=$(curl -s -X POST localhost:8787/v1/agents -H 'content-type: application/json' \
+  -d '{"name":"hello","model":"claude-sonnet-4-6","tools":[{"type":"agent_toolset_20260401"}]}' \
+  | jq -r .id)
+
+SID=$(curl -s -X POST localhost:8787/v1/sessions -H 'content-type: application/json' \
+  -d "{\"agent\":\"$AID\"}" | jq -r .id)
+
+curl -N localhost:8787/v1/sessions/$SID/events/stream &
+
+curl -s -X POST localhost:8787/v1/sessions/$SID/events -H 'content-type: application/json' \
+  -d '{"events":[{"type":"user.message","content":[{"type":"text","text":"Run uname -a"}]}]}'
+```
+
+SSE 流会依次打印 `agent.tool_use` → `agent.tool_result` → `agent.message`
+→ `session.status_idle`。
+
+## Postgres 后端
+
+```bash
+# Same .env (compose sets DATABASE_URL internally to the bundled postgres)
+docker compose -f docker-compose.postgres.yml up -d --build
+
+curl localhost:8787/health
+# → {"backends":{"agents":"postgres","events":"postgres","db":"postgres ..."}, ...}
+```
+
+会在命名卷 `oma-pgdata` 上拉起 `postgres:16-alpine`。不向宿主机
+发布端口——只有 `oma-server` 能在 bridge 网络上访问它。
+若使用托管 PG（RDS / Neon / Supabase / 你的集群），删掉
+`postgres` 服务块，并在 `.env` 里设置 `DATABASE_URL=postgres://user:pw@host:5432/oma`。
+
+## MySQL 后端
+
+使用一个全新的 MySQL 8.x 数据库和同一个镜像：
+
+```bash
+DATABASE_URL=mysql://oma:password@mysql.internal:3306/oma \
+  pnpm --filter @open-managed-agents/main-node start
+
+curl localhost:8787/health
+# → {"auth":"better-auth-mysql","backends":{"agents":"mysql","events":"mysql",...}}
+```
+
+MySQL 适配器负责原生 DDL 以及乐观 CAS / 事务细节；
+v1 存储与 SQLite、Postgres 使用同一套 Port。最小权限数据库用户只需要 `SELECT`、`INSERT`、`UPDATE`、`DELETE`、`CREATE`、`ALTER` 和 `INDEX`（启动时容忍缺少 `DROP`，并在无法使用 `CREATE TEMPORARY TABLES` 时回退到带建议锁的探测表）。当已有数据库需要更新的显式迁移时，引导会拒绝启动。
+在配置共享的
+实时适配器之前，只运行一个 main-node 副本，这样 SSE 扇出
+不会被拆到多个进程内 hub 上。
+
+## 登录
+
+默认的自托管**没有邮件服务器**，因此认证路径就是普通的
+邮箱 + 密码——注册会立刻创建会话，没有 OTP 页面。
+
+| 模式 | 何时 | 如何启用 |
+|---|---|---|
+| **邮箱 + 密码**（默认） | 单用户 / 团队 / 开发 / 演示 | 直接 `docker compose up`，通过 Console 注册 |
+| **AUTH_DISABLED=1** | “只有我一个用户，完全跳过认证” | `echo "AUTH_DISABLED=1" >> .env`，然后重启。每个请求都变成 `tenant_id=default`。 |
+| **邮箱 + OTP 门槛** | 真正的生产环境，你已经接好 SMTP | `AUTH_REQUIRE_EMAIL_VERIFY=1`，在 `apps/main-node/src/auth/config.ts` 里覆盖 `sendVerificationOTP`，改为调用 Resend / SES / SMTP / Postmark 等。 |
+| **Google OAuth** | 团队 SSO | 在 `.env` 里设置 `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET`。Console 会自动渲染 Google 按钮。 |
+| **OpenID Connect（企业 SSO）** | Keycloak、Okta 或内部 IdP | 在你的组合根中向 `createBetterAuthComponent` 传入 `signIn.oidc`（见下文）。Console 会为每个提供商渲染一个按钮。 |
+
+### OpenID Connect 提供商
+
+自行构建组合根的部署可以接入任意 OpenID Connect 提供商，并可选择关闭邮箱密码登录。用户通过授权码与 PKCE 登录。首次登录与普通注册一样，会自动创建用户和工作区。请在提供商处注册以下回调 URI：`<PUBLIC_BASE_URL>/auth/oauth2/callback/<id>`。
+
+```ts
+import { loadNodeConfig } from "@open-managed-agents/main-node/config";
+import {
+  createBetterAuthComponent,
+  nodeDefaults,
+  openNodeDatabase,
+} from "@open-managed-agents/main-node/components";
+
+const config = loadNodeConfig(process.env);
+const database = await openNodeDatabase(config.database);
+const auth = await createBetterAuthComponent({
+  config,
+  database,
+  email: null,
+  signIn: {
+    oidc: [{
+      id: "sso",                 // lowercase; appears in the callback path
+      name: "Company SSO",       // button label
+      discoveryUrl: "https://sso.example.com/.well-known/openid-configuration",
+      clientId: process.env.SSO_CLIENT_ID!,
+      clientSecret: process.env.SSO_CLIENT_SECRET!,
+      // scopes: ["openid", "profile", "email"],  // default
+      // clientAuthentication: "basic",           // default "post"
+    }],
+    emailPassword: false,        // only SSO can sign users in
+  },
+});
+const components = await nodeDefaults(config, { database, auth });
+```
+
+`/auth-info` 会以 `oidc: [{ id, name }]` 报告提供商列表，并标明 `email_password` 是否开启。Discovery URL 必须使用 HTTPS（本地测试允许回环 HTTP）。
+
+<h2 id="sandbox-modes">沙箱模式</h2>
+
+Agent 的 `bash` / `read` / `write` 等工具在沙箱里执行。
+`SANDBOX_PROVIDER` 环境变量选择后端。
+
+| 模式 | 何时选择 | 所需环境变量 | 镜像必须包含的 SDK |
+|---|---|---|---|
+| `litebox` | 本地硬件隔离，无需守护进程 | `SANDBOX_PROVIDER=litebox`。主机需要 `/dev/kvm`（Linux）或 Apple Silicon（macOS）。通过 libkrun 提供每虚拟机的 Firecracker 等价隔离。 | `@boxlite-ai/boxlite` |
+| `boxrun` | 多主机且具备 KVM，OMA pod 跑在托管 k8s 上 | `SANDBOX_PROVIDER=boxrun BOXRUN_URL=http://host:8100/v1/default`。在单独的 KVM 主机上运行 `boxlite serve`；OMA pod 通过 HTTP 访问它。 | 无——它是 HTTP 客户端 |
+| `daytona` | 生产环境 / 不可信代码 | `SANDBOX_PROVIDER=daytona DAYTONA_API_KEY=...`（另可选 `DAYTONA_API_URL`）。由 Daytona 管理的 Linux 虚拟机，每个 Session 一台。 | `@daytonaio/sdk` |
+| `e2b` | E2B SaaS / 自托管的 E2B Infra / 阿里云 Agent Sandbox（兼容 e2b） | `SANDBOX_PROVIDER=e2b E2B_API_KEY=...`（兼容端点另可选 `E2B_API_URL`、`E2B_SANDBOX_URL` 和 `E2B_DOMAIN`；`SANDBOX_IMAGE` 选择模板）。Firecracker 微型虚拟机。 | `e2b` |
+| `groundbox` | 生产环境 / 不可信代码，支持保留内存的暂停与恢复 | `SANDBOX_PROVIDER=groundbox GROUNDBOX_API_KEY=...`（另可选 `GROUNDBOX_TEMPLATE`、`GROUNDBOX_CPUS`、`GROUNDBOX_MEMORY_GB`）。每个 Session 一台 Groundbox Linux 虚拟机。见 [Groundbox](/self-host/sandbox/groundbox/)。 | `@groundbox/sdk` |
+
+除了 `boxrun` 之外，所有 SDK 都是其适配器包的**可选 peer 依赖**——monorepo 安装刻意保持与 provider 无关（`autoInstallPeers: false`），因此默认镜像和 `pnpm install` 都不会拉入它们。走 Docker 路径时，请在 `.env` 中列出所需 SDK 并重新构建；若无法加载所选 provider 的 SDK，服务器会拒绝启动：
+
+```bash
+# .env
+SANDBOX_PROVIDERS=e2b          # comma/space separated, e.g. e2b,@daytonaio/sdk
+
+docker compose build           # passes it through as --build-arg
+```
+
+原生（非 Docker）部署直接安装对应包即可：`pnpm add -w e2b`。
+
+镜像仅安装生产依赖，因此只会包含你在这里列出的 SDK。早期镜像因安装开发依赖的副作用，曾顺带包含 `@boxlite-ai/boxlite`、`@alibaba-group/opensandbox` 和 `@groundbox/sdk`。此前依赖该行为的 `litebox`、`opensandbox` 或 `groundbox` 部署现在必须显式指定 SDK，例如 LiteBox 需设置 `SANDBOX_PROVIDERS=@boxlite-ai/boxlite`。
+
+`SANDBOX_PROVIDERS` 接受任意 npm 包，不仅限于 provider SDK。OpenTelemetry 链路追踪（`OTEL_EXPORTER_OTLP_ENDPOINT`）同样通过这种方式加载其 SDK。缺少这些包时，服务器仍会启动，但追踪器为空操作（no-op）：
+
+```bash
+# .env
+SANDBOX_PROVIDERS=@opentelemetry/sdk-node,@opentelemetry/exporter-trace-otlp-http,@opentelemetry/resources
+```
+
+`SANDBOX_PROVIDER` 没有默认值。缺失、未知以及 `subprocess` 都会
+抛错；无隔离的本地适配器仅作为内部
+测试夹具保留，可部署的 Node 服务器不能选中它。
+
+**远程沙箱**（Daytona、E2B、BoxRun）若要共享 memory 挂载，使用
+`MEMORY_S3_*` 环境变量（任何 S3 兼容存储——AWS / R2 / OSS / MinIO）。
+
+### 在 E2B 中运行 ACP Harness
+
+把 Agent 的 OMA 扩展设为 `harness: "acp-sandbox"`，并在
+`acp.agent` 下提供进程命令。所选的 E2B 模板必须包含该
+二进制：
+
+```json
+{
+  "_oma": {
+    "harness": "acp-sandbox",
+    "acp": {
+      "agent": {
+        "command": "codex-acp",
+        "args": [],
+        "cwd": "/workspace"
+      },
+      "restart": {
+        "mode": "on-crash",
+        "max_restarts": 3,
+        "window_ms": 60000
+      }
+    }
+  }
+}
+```
+
+OpenMA 使用 E2B 的 live-stdin 命令通道承载 ACP JSON-RPC，而不是轮询日志。
+回合运行期间，它每 30 秒续订一次 90 秒租约。
+空闲时，E2B 被配置为内存暂停并自动恢复，而不是杀掉
+ACP 进程。宿主关闭时，OpenMA 保留 ACP session 检查点，
+在 Agent 声明了该能力时请求 `session/close`，然后在拆除沙箱之前
+先拆掉子进程。
+
+部署级栅栏、可移植的 `/workspace` 检查点、不可变的
+Session 输出清单，以及官方 Managed
+Agents worker 与 OpenMA 监督的 Harness 之间的差别，见
+[托管运行时宿主（Managed Runtime Host）](/self-host/managed-runtime-host/)。
+
+## 沙箱出站代理（CLI 凭据注入）
+
+凭据拦截由沙箱自身负责：通过回环地址上自带 CA 的本地中继，或 provider 原生的出站适配器完成。用户只需挂载 Vault。控制面在 Node 和 Cloudflare 上都暴露相同的普通 HTTPS `/v1/oma/egress` 路由；每次请求都会校验 Session 通行证与当前 Vault 绑定，向上游注入真实令牌，且绝不将其返回给沙箱。
+
+无需额外的控制面监听端口、共享 CA 或代理配置。沙箱只需要能够访问普通的 HTTPS API。本地中继的安装、就绪检测和温热修复均由沙箱适配器处理。独立的中继包可通过 `pnpm --filter @open-managed-agents/sandbox-egress build` 构建。
+
+环境变量代理属于尽力而为（best effort），并非网络隔离：客户端可以绕过它们，证书锁定（certificate pinning）会中断拦截，且 SSH git 不走这些代理。
+
+## Console 品牌定制
+
+将 `CONSOLE_BRANDING_DIR` 指向包含 `branding.json` 及其引用文件的目录。所有字段均为可选：
+
+```json
+{
+  "product_name": "Acme Agents",
+  "logo": "logo.svg",
+  "logo_dark": "logo-dark.svg",
+  "favicon": "favicon.png",
+  "stylesheet": "theme.css",
+  "login": { "title": "Sign in to Acme Agents", "subtitle": "Use your Acme account" }
+}
+```
+
+- `product_name` 会替换页面标题、登录页和仪表盘标题中的 “openma”。
+- `logo` / `logo_dark` 会替换登录页上的标识；图片保持标识高度，宽度按原比例自适应。
+- `stylesheet` 在 Console 自带 CSS 之后加载，因此可以覆盖主题变量，例如：
+
+  ```css
+  :root { --brand: #2563eb; --brand-hover: #1d4ed8; --brand-subtle: #eff6ff; --brand-fg: #fff; }
+  .dark { --brand: #60a5fa; --brand-hover: #93c5fd; --brand-subtle: #172554; --brand-fg: #0b1220; }
+  ```
+
+该目录在 `/branding/` 路径下提供服务。同时设置了 `CONSOLE_DIR` 时，控制面还会把标题、favicon、样式表和设置直接写入 `index.html`，确保首屏绘制即呈现定制品牌。文件名不得越出该目录；当 `branding.json` 无效或引用了不存在的文件时，服务器会拒绝启动。
+
+## 操作者易错点
+
+- **首次启动时 `/health` 一直不通过且容器不断重启。**
+  服务器以 uid 1000 运行，但 Docker 在绑定挂载源目录（`./data`）不存在时会以 `root:root` 和 `0755` 权限创建它，导致 `better-sqlite3` 无法打开 `/app/data/oma.db`。进程会以 `SqliteError: unable to open database file`（`SQLITE_CANTOPEN`）退出，`restart: unless-stopped` 使其循环重启，健康检查始终无法通过。附带的 compose 文件会在 `oma-server` 之前运行一次性的 `oma-init` 服务对该目录执行 `chown`；如果你替换或覆盖了其中的 `volumes:`，请在宿主机上执行 `sudo chown -R 1000:1000 ./data`。当挂载无法修改属主（如 NFS root squash 或只读绑定挂载）时，`oma-init` 会以非零状态退出并阻止启动，提示你在宿主机上修复权限。
+- **登录返回 200 后又跳回 `/login`。**
+  当未设置 `PUBLIC_BASE_URL` 时，由于 better-auth 无法判断源站是 http 还是 https，会话 cookie 会带有 `Secure` 属性。浏览器在纯 HTTP 源站上会拒绝保存 `Secure` cookie，于是 Console 的会话检查看不到登录态并重定向回登录页。请设置 `PUBLIC_BASE_URL=http://<host>:<port>`（末尾不带斜杠）并重建容器。可用以下命令对比修复前后的状态：
+
+  ```bash
+  curl -s -D - -o /dev/null -X POST localhost:8787/auth/sign-in/email \
+    -H 'content-type: application/json' \
+    -d '{"email":"you@example.com","password":"…"}' | grep -i set-cookie
+  # broken: set-cookie: __Secure-better-auth.session_token=…; …; Secure
+  # fixed:  set-cookie: better-auth.session_token=…
+  ```
+
+  缺少该变量时，服务器也会在启动时记录 `main-node.auth.public_base_url_missing` 日志。
+- **容器拒绝启动并报错 `SANDBOX_PROVIDER=… requires the "…" SDK, which is not installed`。**
+  Provider SDK 是可选 peer 依赖，除非你显式列出，否则镜像不会打包它们：请在 `.env` 中添加 `SANDBOX_PROVIDERS=e2b`（或 `@daytonaio/sdk`、`@boxlite-ai/boxlite`、`@alibaba-group/opensandbox`、`@groundbox/sdk`）后重新构建。在加入该启动检查之前，服务器仍会启动，但每次会话回合都会连续三次报 `E2B sandbox provider failed to load 'e2b' SDK`，最终以 `session.status_idle { type: "retries_exhausted" }` 结束。`boxrun` 从不需要额外 SDK。
+- **`AUTH_DISABLED=1` 要写在 `.env` 里，而不是 shell 里。** Compose
+  会从 compose
+  目录下的 `.env` 文件替换 `${AUTH_DISABLED}`——只在 shell 里 export 会被静默忽略。
+- **`docker compose restart` 不会重新读取环境变量。** 改完
+  `.env` 之后，使用 `docker compose up -d --force-recreate oma-server`。
+- **用旧的 `oma.db` 首次启动。** `main-node` 每次
+  启动都会对统一运行时的回合标记列做幂等的
+  `ALTER TABLE`，因此已有数据库会就地升级。如果看到
+  `no such column: turn_id`，说明你还在迁移前的构建上——拉取
+  更新的镜像。
+
+## 内网中的技能源
+
+**Skills → Install from URL** 会让控制面亲自抓取指定的 URL。为防止其访问内部服务，控制面默认只抓取主机解析为公网地址的 `https` URL，在建立连接时会再次校验地址，且不跟随重定向。位于企业内网的技能源需要显式加入允许列表：
+
+```bash
+# Host names, IP literals, or *.example.com (subdomains only)
+SKILL_SOURCES_ALLOW_HOSTS=skills.corp.example,*.git.corp.example
+```
+
+允许列表中的主机会跳过私网地址检查，并且可以使用明文 `http`。v2 索引中的归档 URL 必须与索引处于同一源站。
+
+## 在后端之间迁移
+
+**SQLite → Postgres**（单向）：
+
+```bash
+# Export
+sqlite3 ./data/oma.db ".dump managed_agents managed_agent_versions sessions session_events session_streams \
+  memories memory_stores memory_versions vaults credentials session_memory_stores \
+  tenant membership" > /tmp/oma-dump.sql
+
+# Strip SQLite-specific pragmas
+sed -i '/^PRAGMA\|sqlite_sequence/d' /tmp/oma-dump.sql
+
+# Import into Postgres
+docker exec -i oma-postgres psql -U oma -d oma < /tmp/oma-dump.sql
+```
+
+`agent.id`、`session.id` 是 TEXT，BIGINT 时间戳两边都可用，
+JSON 列是 TEXT 而不是 jsonb——除了去掉 pragma，不需要做 schema 翻译。
+
+## 备份
+
+| | SQLite | Postgres | MySQL |
+|---|---|---|---|
+| 热备份 | litestream 把 `./data/*.db` 持续复制到 S3 | `pg_dump` / 托管 PG 快照 / WAL 流式复制 | `mysqldump` / 托管 MySQL 快照 |
+| 恢复 | 停掉服务器，把数据库拷回去，再启动 | `pg_restore` 到全新的 PG，把 `DATABASE_URL` 指过去 | 恢复到全新的 MySQL，把 `DATABASE_URL` 指过去 |
+| 沙箱工作目录 | 单独备份 `./data/sandboxes/` | 相同 | 相同 |
+| Memory blob | 备份 `./data/memory-blobs/`，或设置 `MEMORY_S3_*` | 相同 | 相同 |
+| 认证 | 单独的 `./data/auth.db` | 在 Postgres 数据库里 | 在 MySQL 数据库里 |
+
+这些后端共享同一套崩溃恢复测试面（适配器、恢复逻辑、真实进程 SIGKILL 引导、Cloudflare Durable Object 驱逐，共 55 个测试）。
+
+## 崩溃恢复演示
+
+`main-node` 在每次写入时都持久化 Session 状态——`kill -9` 不会
+丢掉对话。
+
+```bash
+# 1. Drop a few synthetic events
+SID=$(curl -s -X POST localhost:8787/v1/sessions -d '{}' | jq -r .id)
+for i in 1 2 3; do
+  curl -s -X POST localhost:8787/v1/sessions/$SID/_test_emit \
+    -H 'content-type: application/json' -d "{\"text\":\"event-$i\"}"
+done
+
+# 2. SSE shows ids 1, 2, 3
+curl -N localhost:8787/v1/sessions/$SID/events/stream
+# Ctrl-C
+
+# 3. Hard-kill — no graceful shutdown
+docker kill -s SIGKILL oma-server
+
+# 4. Restart
+docker compose up -d
+
+# 5. Resume from where you left off
+curl -N -H 'Last-Event-ID: 3' localhost:8787/v1/sessions/$SID/events/stream
+```
+
+## 接下来
+
+<LinkCard
+  title="运维"
+  href="/self-host/operations/"
+  description="备份、可观测性、多租户、R2 生命周期、容器 OOM。"
+/>
+<LinkCard
+  title="参考：配置"
+  href="/reference/configuration/"
+  description="全部环境变量、全部开关、全部默认值。"
+/>
+<LinkCard
+  title="部署到 Cloudflare"
+  href="/self-host/deploy/"
+  description="另一条路径——Workers + Durable Object + Containers + D1。"
+/>

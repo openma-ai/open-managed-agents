@@ -1,0 +1,125 @@
+---
+title: 部署
+description: 使用现有的安装命令开通并部署自托管 Cloudflare 栈。
+---
+
+import { Steps, Aside, LinkCard } from '@astrojs/starlight/components';
+
+[部署向导](https://openma.ai/deploy) 会为 Cloudflare 生成一条克隆 / 安装 / 初始化命令。它运行的就是下文介绍的 `pnpm setup:cloudflare` 入口，并非独立的托管安装程序。该脚本会开通远程资源、编辑本地 Wrangler 配置、应用迁移、设置密钥、构建 Console，并部署三个公开 Worker。Cloudflare 权限、已启用的服务、网络状况以及容器构建时间都会影响完成耗时。
+
+## 前提
+
+- **Node 24.x 与 pnpm 11.0.8**，与仓库的 `engines` 和 `packageManager` 字段保持一致。
+- PATH 中具备 Bash、`jq` 和 `openssl`。
+- **已安装 Docker 且守护进程正在运行**：agent Worker 配置会构建一个沙箱 Dockerfile。
+- 一个处于 Workers Paid 套餐的 Cloudflare 账号，且有权访问已签入配置所用的各项服务：D1、KV、R2、Queues、Durable Objects、Containers、Workers AI、Analytics Engine 和 Email Sending。账号权限与服务可用性需自行在账号中核实；脚本不会预先校验套餐权益。
+- 已通过 `pnpm install` 安装仓库依赖，并已通过 `npx wrangler login`（或具备适当权限范围的 API 令牌）完成 Wrangler 认证。
+
+不需要自定义域名。请保持 `workers.dev` 启用：安装脚本会捕获实际部署生成的 URL，而不是根据账号 ID 推导。
+
+**部署不需要模型密钥。** 默认方式是登录后在 Console 里配置 Model Card（例如配置一个兼容的 MiniMax 端点及其提供商凭据）。快速安装绝不会询问或上传模型密钥，即使环境中已存在 `ANTHROPIC_API_KEY`。已有的 Worker 模型密钥会保持不变；它们的存在并不代表已经创建了工作区 Model Card。切勿将凭据粘贴到公开的部署向导中，也不要提交到 Git。
+
+## 克隆 → 初始化 → Console
+
+<Steps>
+
+1. **安装并认证。**
+
+   ```bash
+   git clone https://github.com/openma-ai/open-managed-agents.git
+   cd open-managed-agents
+   pnpm install
+   npx wrangler login
+   ```
+
+   如果当前登录关联了多个 Cloudflare 账号，请显式指定其中一个：
+
+   ```bash
+   export CLOUDFLARE_ACCOUNT_ID=your_32_character_account_id
+   ```
+
+2. **运行现有的安装命令。**
+
+   ```bash
+   pnpm setup:cloudflare
+   ```
+
+   确认远程资源开通与公开部署。过程中不会提示输入模型密钥：先注册 / 登录，然后在自己的工作区中创建 Model Card。
+
+   若用于自动化，需显式授权相同操作：
+
+   ```bash
+   pnpm setup:cloudflare --yes
+   ```
+
+   在无交互终端下未传 `--yes` 时会报错并输出指引，而不是在 stdin 上等待密钥。自动化同样把工作区模型配置留给登录后的 Console。
+
+   安装脚本会：
+   - 在部署消费者之前，创建 / 复用两个 D1 数据库（`openma-auth` 与 `openma-integrations`）、一个 KV 命名空间（`CONFIG_KV`）、四个 R2 存储桶（files、workspace、memory、backups），以及两条队列（`managed-agents-memory-events` 及其 `-dlq`）。
+   - 修补顶层的 `MAIN_DB`、`INTEGRATIONS_DB` 和 `CONFIG_KV` 绑定，保留 JSONC 注释以及托管环境叠加层。
+   - 应用远程 D1 迁移，并默认保留已有密钥。
+   - 构建 Console，并在新 Worker 上使用临时同级配置打破 service binding 循环依赖。main Worker 会先导出跨 Worker 的 DO/RPC 接口，再部署 agent Worker；最终部署会恢复完整配置的服务绑定。
+   - 从 Wrangler 的部署回执中捕获 integrations URL 并写入 `INTEGRATIONS_ORIGIN` / `GATEWAY_ORIGIN`，然后把 memory 存储桶事件接到队列上。
+
+3. **验证部署，然后登录并配置模型。**
+
+   使用打印出的 **Console URL**。以下为相互独立的检查项：
+   1. **部署命令执行成功：** 所有构建 / 部署 / 通知命令均正常退出。这并不证明登录或模型执行可用。
+   2. **健康检查：** 请求 `<Console URL>/health` 并核对响应。
+   3. **注册 / 登录：** 使用邮箱和密码注册，并在浏览器中验证会话。注册会创建该用户自己的工作区并赋予 owner 成员身份，而不是整次部署范围的管理员。OAuth 为可选项。在 `workers.dev` 上保持 cookie 限定于当前主机（host-scoped）；不要把托管环境的 `AUTH_COOKIE_DOMAIN` 复制到你的自托管配置中。
+   4. **首个真实模型任务：** 用提供商的端点 / 模型 / 凭据创建 Model Card，在 Agent 上选中它，并运行一次真实 Session。安装脚本不会测试提供商连通性或计费。
+
+   <Aside type="caution" title="Cloudflare 邮箱验证是一项独立要求">
+     预期的快速路径是无需 SMTP 或验证码的普通邮箱 / 密码注册，随后进入你自己的工作区并在 Console 配置 Model Card。现在当未配置 `SEND_EMAIL` 时，Cloudflare 认证默认不要求邮箱验证；当存在 `SEND_EMAIL` 时，默认保留邮箱验证。`AUTH_REQUIRE_EMAIL_VERIFY=0` 或 `1` 可显式选择策略；没有发信器却设为 `1` 会被视为配置错误。公开的 auth-info 接口会向 Console 暴露验证 / 密码重置能力。这一点尚未在真实已部署的浏览器会话中验证。顶层配置目前包含 `SEND_EMAIL`，它会被算作已启用的发信器，因此默认保留验证。安装脚本不会移除该绑定，也不会推断现有操作者是否有意启用邮件。其默认发件人使用托管项目的域名，而你的账号可能无权以该域名发信。不要仅凭部署成功就假定登录一定可用。显式启用的验证必须保持启用；安装脚本不会禁用认证、注册或既有的验证策略。在未配置邮件发信器时，不要依赖邮箱找回密码。工作区的 owner / admin / member 角色和邀请链接是已有功能，并非整次部署范围的管理员账号。
+   </Aside>
+
+</Steps>
+
+## 重跑与恢复
+
+资源查找在遇到同名歧义匹配时会拒绝执行，而不是默认选第一个。请检查账号选择并手动处理重复资源。已有的 Worker 密钥值无法从 Cloudflare 读回。
+
+- 密钥列表查询或部署状态请求失败会中止安装；不会将其当作空 Worker 处理。
+- 已有密钥会被保留。如果某把共享密钥只存在于部分 Worker 上，安装脚本会拒绝为其余 Worker 生成不同的值。请从你的密钥管理器中找回并导出**完全相同的原始** `PLATFORM_ROOT_SECRET` 或 `INTEGRATIONS_INTERNAL_SECRET`，然后重新运行以补齐缺失副本。安装脚本无法校验导出的值是否与不可读的既有值一致。
+- 请在你自己的安全恢复流程中保管生成 / 共享的密钥值。安装脚本不会打印或保存生成的根密钥；若部分密钥写入失败且你手头没有原始值，请停止操作并制定恢复方案，不要直接重置已有数据的部署。
+- `--reset-secrets` 会替换加密 / 认证材料，可能导致已存储的凭据无法读取。它需要单独的交互式键入确认；`--yes` 不代表授权重置密钥。
+- `--skip-secrets` 将密钥正确性交由操作者自行保证；它不证明必需密钥存在或一致。
+- `--no-deploy` **不是演练模式（dry-run）**：它仍然会创建远程资源、修改本地配置、应用迁移并设置密钥。它只跳过 Console 构建 / 部署以及 R2 通知接线；去掉该标志重新运行安装命令即可完成。
+
+失败会停止当前阶段，不会宣告完成。已经创建的资源、迁移或引导部署不会自动回滚。引导阶段的 Worker 在成功重跑之前可能暂时缺少 service binding。请排查失败命令，并在完成最终部署和验证之前不要接入生产流量。
+
+## 可选的后续步骤
+
+### 进阶：绑定工作区的模型自动化
+
+注册 / 登录之后，可以使用现有的 `scripts/bootstrap-model-card.mjs`，配合**目标工作区的显式 API 密钥**自动化创建 Model Card。它会先查询 `/me` 以确定该凭据所属租户，再创建卡片。快速安装不会调用它，也不会选择默认工作区或把模型分配给首个注册的用户。推荐通过 Console 走快速路径。
+
+### 自定义域名
+
+在相应的 `apps/*/wrangler.jsonc` 中配置路由。将 `INTEGRATIONS_ORIGIN` 和 `GATEWAY_ORIGIN` 更新为你选定的公开集成源站，并重新部署受影响的 Worker。在实际的 Console 源站上验证重定向和 cookie。安装脚本的自动 URL 发现仅面向 `workers.dev`，不负责选择自定义域名。
+
+### Slack / GitHub / Linear OAuth
+
+Console 的邮箱 / 密码登录不需要这些集成。仅在启用某个集成时再配置提供商密钥；见 [OAuth 应用](/self-host/oauth-apps/)。
+
+### 代码变更后重新部署
+
+```bash
+pnpm build:console
+npx wrangler deploy --config apps/integrations/wrangler.jsonc
+npx wrangler deploy --config apps/codemode/wrangler.jsonc
+npx wrangler deploy --config apps/agent/wrangler.jsonc
+npx wrangler deploy --config apps/main/wrangler.jsonc
+```
+
+上述命令假定技术栈已完成初始化，并具备有效的源站和服务目标。对于全新账号或中断的安装过程，请使用 `pnpm setup:cloudflare`，不要直接部署带占位符的配置。
+
+### Staging 与多分片
+
+安装脚本只修补顶层自托管配置。托管的 `env.staging` / `env.production` 叠加层包含项目专属 ID，不得原样用于你的账号。自定义部署和多分片管理见 [运维](/self-host/operations/)。
+
+## 接下来
+
+<LinkCard title="OAuth 应用" href="/self-host/oauth-apps/" description="注册可选的集成应用。" />
+<LinkCard title="运维" href="/self-host/operations/" description="域名、可观测性与部署运维。" />
+<LinkCard title="配置参考" href="/reference/configuration/" description="环境变量、绑定与 schema。" />
