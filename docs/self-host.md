@@ -128,9 +128,17 @@ Wipe + restart for a clean slate.
   (`autoInstallPeers: false`), so neither a plain `pnpm install` nor the Docker
   image installs one. Name them in `SANDBOX_PROVIDERS` and rebuild —
   `e2b`, `@daytonaio/sdk`, `@boxlite-ai/boxlite`, `@alibaba-group/opensandbox` —
-  or use `boxrun`, which is an HTTP client and needs none. Before this startup
-  check existed the server booted anyway and every session turn failed three
-  times with `E2B sandbox provider failed to load 'e2b' SDK` and ended in
+  or use `boxrun`, which is an HTTP client and needs none. The image installs
+  production dependencies only, so it contains exactly the SDKs you name: older
+  images also carried `@boxlite-ai/boxlite`, `@alibaba-group/opensandbox` and
+  `@groundbox/sdk` as a side effect of installing development dependencies, and
+  a `litebox` deployment that relied on that must now set
+  `SANDBOX_PROVIDERS=@boxlite-ai/boxlite`. Other optional peers are named the
+  same way: OpenTelemetry tracing (`OTEL_EXPORTER_OTLP_ENDPOINT`) needs
+  `@opentelemetry/sdk-node`, `@opentelemetry/exporter-trace-otlp-http` and
+  `@opentelemetry/resources`, and without them the tracer is a no-op. Before
+  this startup check existed the server booted anyway and every session turn
+  failed three times with `E2B sandbox provider failed to load 'e2b' SDK` and ended in
   `retries_exhausted`, which reads as "the agent never answers".
 
 ## Postgres backend
@@ -562,7 +570,7 @@ The same demo works on the Postgres compose unchanged.
 | Mode | Use when | Configuration |
 |---|---|---|
 | `DaytonaSandbox` | Production / untrusted code with managed VMs | `SANDBOX_PROVIDER=daytona`, `DAYTONA_API_KEY=...`, optional `DAYTONA_API_URL` (self-hosted) and `SANDBOX_IMAGE=node:22-slim`. Vault CA uploaded into the box on first exec; memory mount via `MEMORY_S3_*` env vars (s3fs installed by the adapter). |
-| `LiteBoxSandbox` | Local hardware isolation without docker | `SANDBOX_PROVIDER=litebox`, optional `LITEBOX_MEMORY_MIB`, `LITEBOX_CPUS`, `SANDBOX_IMAGE`. BoxLite ships its own Firecracker runtime (no daemon). Memory mounts work via host bind-mount; vault CA copied into VM on first exec. |
+| `LiteBoxSandbox` | Local hardware isolation without docker | `SANDBOX_PROVIDER=litebox`, `SANDBOX_PROVIDERS=@boxlite-ai/boxlite` in the Docker image (see [Common failure modes](#common-failure-modes)), optional `LITEBOX_MEMORY_MIB`, `LITEBOX_CPUS`, `SANDBOX_IMAGE`. BoxLite ships its own Firecracker runtime (no daemon). Memory mounts work via host bind-mount; vault CA copied into VM on first exec. |
 | `E2BSandbox` | Official E2B SDK adapter | `SANDBOX_PROVIDER=e2b`, `E2B_API_KEY=...`, optional `SANDBOX_IMAGE` (template id). Compatible/self-hosted services use `E2B_API_URL` plus `E2B_SANDBOX_URL`, or `E2B_DOMAIN` when they expose the standard wildcard domain. `E2B_CREATE_METADATA` (a JSON object of string values) is passed as the standard `metadata` field of every sandbox creation, which E2B-compatible services can use for per-deployment options such as selecting a container image. Sandboxes are created with a 30-minute initial lifetime (`E2B_SANDBOX_TIMEOUT_MS`, positive integer, milliseconds); while a turn runs the server renews it as described in [Sandbox loss and recovery](#sandbox-loss-and-recovery). Memory uses `MEMORY_S3_*` (same s3fs setup as Daytona). Outbound vault CA upload requires a template that allows `sudo` writes to `/etc/ssl/`. |
 | `GroundboxSandbox` | Groundbox Linux VM per session, using the official TypeScript SDK | `SANDBOX_PROVIDER=groundbox`, `GROUNDBOX_API_KEY=...` (`pnpm setup:groundbox` signs in and writes both to `.env`), optional `GROUNDBOX_API_URL`, `GROUNDBOX_TEMPLATE` (else `SANDBOX_IMAGE`, a Docker image), `GROUNDBOX_CPUS`, `GROUNDBOX_MEMORY_GB` and `GROUNDBOX_TIMEOUT_MINUTES` (default 30; on expiry the sandbox pauses with memory kept). Implements the runtime Port (lease, pause/resume, memory snapshots) and live stdio. Memory Stores are file-synced. See [Groundbox](../apps/docs/src/content/docs/self-host/sandbox/groundbox.mdx). |
 | `OpenSandbox` | Self-hosted or remote OpenSandbox server, using the official TypeScript SDK | `SANDBOX_PROVIDER=opensandbox`, `OPENSANDBOX_DOMAIN=localhost:8080`, optional `OPENSANDBOX_API_KEY` and `OPENSANDBOX_PROTOCOL=https`. `SANDBOX_IMAGE=node:22-slim` by default. See [OpenSandbox configuration](../packages/sandbox-adapter-opensandbox/README.md) for resource limits, lifetime, endpoint routing, SDK installation, and harness image requirements. |
