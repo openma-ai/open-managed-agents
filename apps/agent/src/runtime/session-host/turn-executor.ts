@@ -861,6 +861,9 @@ export async function processSessionDoUserMessage(
       history.append(finalIdle);
       port.broadcastEvent(finalIdle, activeFence);
       idleEmitted = true;
+      if (port.threadAbortControllers.get(turnThreadId) === abortController) {
+        port.threadAbortControllers.delete(turnThreadId);
+      }
     }
   };
 

@@ -53,4 +53,10 @@ describe("interruptTurn", () => {
     expect(await interruptTurn(port)).toBe("runner_unconfirmed");
     expect(calls).toEqual(["durable", "settle"]);
   });
+
+  it("does not emit a duplicate idle when an abort finishes a turn that already settled idle", async () => {
+    const { port, calls } = lane({ active: true, status: "idle" });
+    expect(await interruptTurn(port)).toBe("interrupted");
+    expect(calls).toEqual(["durable", "own", "abort", "record", "close"]);
+  });
 });
