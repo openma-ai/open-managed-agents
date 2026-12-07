@@ -1,0 +1,40 @@
+---
+title: 浏览器自动化
+description: "将内置浏览器工具连接到本地 Chromium 或外部托管的浏览器级 CDP 端点。"
+---
+
+import { Aside, LinkCard } from '@astrojs/starlight/components';
+
+OpenMA 的浏览器工具既可以在本地 Chromium 进程中运行，也可以连接到其他服务托管的浏览器。远程适配器使用 Playwright 的 `connectOverCDP()`，接入提供方给出的浏览器级 WebSocket。
+
+## 选择后端
+
+| 后端 | 选择方式 | 说明 |
+|---|---|---|
+| Cloudflare Browser Rendering | `BROWSER` 绑定 | 当应用运行在 Worker 中时，使用 Cloudflare Playwright 绑定。 |
+| 本地 Chromium | `BROWSER_EXECUTABLE_PATH` 或内置的 `playwright-core` 浏览器 | 为每个 OpenMA 浏览器 Session 启动一个浏览器。 |
+| 远程 Chrome | `BROWSER_REMOTE_URL` | 连接到浏览器级 `ws://` 或 `wss://` 端点。也接受 `BROWSERLESS_URL` 作为别名。 |
+
+远程 URL 必须是 Chrome DevTools Protocol 浏览器端点，而不是 Playwright 服务器端点。交互式服务通常把凭据放在查询字符串里，因此请将完整 URL 保存在密钥管理服务中，不要在启动日志或请求日志中打印它。
+
+## 使用 Cloudbrowser
+
+用 Cloudbrowser CLI 创建浏览器和浏览器级 CDP 链接，然后只把生成的 URL 导出给 OpenMA 进程：
+
+```bash
+export CLOUDBROWSER_BROWSER_ID="$(cloudbrowser create -name openma-browser -output json | jq -r .browserId)"
+export BROWSER_REMOTE_URL="$(cloudbrowser links create "$CLOUDBROWSER_BROWSER_ID" -audience cdp -permission control -output url)"
+pnpm dev:main
+```
+
+该浏览器仍由 Cloudbrowser 托管。OpenMA 会在接入的浏览器里新建一个页面，`browser_close` 工具会断开该浏览器 Session。任务完成后，请通过 Cloudbrowser 暂停或删除托管浏览器。
+
+<Aside title="配置文件状态归提供方所有">
+  CDP 连接只是传输通道，不能证明 cookie 或站点登录状态仍然有效。当工作流跨越浏览器重启时，请分别测试配置文件恢复与目标站点的服务端会话状态。
+</Aside>
+
+<LinkCard
+  title="Cloudbrowser 连接指南"
+  href="https://cloudbrowser.tv/docs/connections"
+  description="创建持久浏览器、签发 CDP 链接，并在暂停或恢复后重新连接。"
+/>

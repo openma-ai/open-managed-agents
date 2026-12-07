@@ -1,0 +1,73 @@
+---
+title: OpenMatter 超级智能体
+description: "OpenMatter 将类似 DeepSeek Harness Super-agent 的 Loop、Bond、AgentDriver、Turn、steer 与 coordinator/worker 决策放在可替换的 Harness 之外。本页提供通往 OpenMatter、pi-bot 与中文长文的简短文档导览。"
+head:
+  - tag: title
+    content: "OpenMatter 超级智能体 — Harness 之外的 Loop | openma"
+  - tag: meta
+    attrs:
+      name: keywords
+      content: "DeepSeek Harness, Super-agent, dsh Super-agent, OpenMatter Super-agent, OpenMatter, 超级智能体, Loop, Bond, AgentDriver, Turn, steer, coordinator, worker, personal agent, harness, Claude Tag, Linear Agent Session, Claude Projects, openma"
+  - tag: meta
+    attrs:
+      property: og:title
+      content: "OpenMatter 超级智能体 — Harness 之外的 Loop"
+  - tag: meta
+    attrs:
+      property: og:description
+      content: "从 Open Managed Agents 文档导览至 OpenMatter 的 Loop/Bond/AgentDriver 超级智能体编排、pi-bot 与中文长文。"
+---
+
+import { Aside, LinkCard } from '@astrojs/starlight/components';
+
+**Open Managed Agents（openma）** 是负责 Session、沙箱、Vault 与崩溃恢复的平台。**OpenMatter** 是一个独立、可嵌入的 TypeScript 框架，用于在工作系统（Slack、GitHub、Linear 等）中运行持久的 Agent **Loop**。设立本页的目的是让在 openma 文档中搜索 **DeepSeek Harness / Super-agent / OpenMatter / coordinator-worker** 的读者直接找到对应的仓库与核心论点——而无需在这里全文照搬中文长文。
+
+## OpenMatter 在 openma 之外补充了什么
+
+openma 的 [Harness](/concepts/#harness) 是在单个 Session 内决定模型下一步行动的 Agent 循环。OpenMatter 位于*工作侧*：它接收平台事件、构建经授权的上下文、决定 WorkThread 与 Session 路由、可选地运行 coordinator 与 worker 协作，并为每条已接收事件提交一个终态 Reaction。可替换的 **AgentDriver** 将这些 Session 与 Turn 连接到 ACP、托管运行时、进程内 SDK 或自定义 Agent——也包括运行在 openma 上的 Harness。
+
+这与 OpenMatter README 的核心设计观点一致：四项 Super-agent 风格的关键决策（路由与会话连续性、是否唤醒、Turn 中途打断，以及回复如何触达用户）都位于 Agent **之外**，从而让 Harness 始终保持可替换。
+
+中文长文中已作为对照背景讨论的系统——并非宣称 OpenMatter 替代它们——包括 Claude Tag、Linear Agent Session、Claude Projects，以及 DeepSeek Harness 的 Super-agent 设计探讨。
+
+## 相关链接
+
+<LinkCard
+  title="OpenMatter 文档 — 任意 Harness 上的 Super-agent（英文）"
+  href="https://matter.openma.dev/doc/guides/super-agent/"
+  description="OpenMatter Starlight 站点上的英文简短导览页（Loop、Bond、AgentDriver、Turn、steer、coordinator/worker）。"
+/>
+
+<LinkCard
+  title="OpenMatter 文档 — 中文短页"
+  href="https://matter.openma.dev/doc/guides/super-agent-zh/"
+  description="同一核心论点的中文导览页。"
+/>
+
+<LinkCard
+  title="用 OpenMatter 在任意 harness 上搭 Super-agent"
+  href="https://github.com/clash-art/draft/blob/openmatter-super-agent-v6.49/content/openmatter-super-agent/article.zh.md"
+  description="带配图的完整中文长文；关联 DeepSeek Harness Super-agent 微信文章与 dsh-superagent-prototype。"
+/>
+
+<LinkCard
+  title="OpenMatter 仓库"
+  href="https://github.com/openma-ai/OpenMatter"
+  description="框架源码、README 核心概念与架构图。"
+/>
+
+<LinkCard
+  title="pi-bot 个人 Agent"
+  href="https://github.com/openma-ai/pi-bot"
+  description="基于 Pi 的个人 Agent，集成了 OpenMatter Project host（coordinator/worker）、回复新鲜度控制与 steer。"
+/>
+
+<LinkCard
+  title="dsh《Super-agent 设计探索》"
+  href="https://mp.weixin.qq.com/s/zoS7GlReWPhfCjENGxXCdg"
+  description="DeepSeek Harness 团队的微信文章；附公开原型的架构讨论。"
+/>
+
+<Aside type="note">
+  在包含 Super-agent 页面的 OpenMatter 文档完成部署之前，GitHub 长文与 OpenMatter README 章节仍是权威文本。openma 本身不会在此文档树中重新实现 OpenMatter Loop。
+</Aside>

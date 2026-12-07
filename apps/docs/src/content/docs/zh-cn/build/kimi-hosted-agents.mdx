@@ -1,0 +1,92 @@
+---
+title: Kimi Hosted Agents 兼容性
+description: "将 KHA CLI 连接到 OpenMA 的可选 Node 适配器。包含安装配置、迁移步骤、支持的操作及已知限制。"
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+OpenMA 在**自托管 Node 上提供了一个实验性、默认关闭的 Kimi Hosted Agents（KHA）兼容子集**。它复用 OpenMA 的认证、Agent、Session 执行和输出存储，并不是第二套运行时，也不是 Moonshot 服务的完整实现。
+
+<Aside type="caution" title="部署范围">
+  本指南适用于包含 KHA 适配器（#534 及其 CLI 后续变更）且以 `OMA_KIMI_KHA_COMPAT=1` 启动的 Node 构建。该适配器默认关闭。Cloudflare 上的托管 OpenMA 不暴露这条仅限 Node 的路由。本篇文档或对比博客的存在并不意味着 `app.openma.ai` 已启用该功能。
+</Aside>
+
+如需了解产品对比，请阅读 [Kimi Hosted Agents vs OpenMA](https://openma.ai/zh/blog/kimi-hosted-agents-vs-openma/)（[English](https://openma.ai/blog/kimi-hosted-agents-vs-openma/)）。如果要调用 Moonshot 自己的服务，请参考其[官方快速开始](https://platform.kimi.com/docs/hosted-agents/quickstart)，而非下方的 OpenMA 端点。
+
+## 连接到你的 Node 部署
+
+1. 部署带持久化存储、常规服务端密钥、隔离沙箱提供方及其凭据的[自托管 Node](/self-host/node-docker/)。请使用包含该适配器的源码构建，不要假定旧镜像已包含它。
+2. 在 OpenMA 控制台中创建一个 **OpenMA API key**，配置带有可用模型凭据的 Model Card，并创建适合你运行时的 Agent 和 Environment。该适配器未实现 Agent 创建，也不会导入 Moonshot 上已有的资源和凭据。
+3. 在**服务端进程环境**中开启开关，然后重启该 Node 服务。如果已有配置好的源码检出目录：
+
+```bash
+OMA_KIMI_KHA_COMPAT=1 pnpm --filter @open-managed-agents/main-node start
+```
+
+使用 Docker 时，请将该环境变量传给服务端容器的 `environment` 配置；仅在本地终端里设置不会影响正在运行的容器。原生 `/v1/*` 路由保持原有契约不变。
+
+安装官方 [KHA CLI](https://platform.kimi.com/docs/hosted-agents/kha)。本仓库的 CLI 验证使用的是 **kha 0.4.2**。在另一个终端中执行：
+
+```bash
+kha version
+export KHA_BASE_URL="http://localhost:8787/kha"
+export KIMI_API_KEY="oma_REPLACE_WITH_YOUR_OPENMA_API_KEY"
+
+kha whoami
+kha agents list
+kha environments list
+```
+
+必要时将 `localhost` 替换为你自己的 Node origin。基址必须以 **`/kha` 结尾，而不是 `/kha/v1`**：CLI 会自行拼接 `/v1`。显式传入 `--base-url` 会覆盖环境变量；显式传入 `--profile` 会忽略环境变量中的端点与密钥，因此这里请不要传它。`whoami` 通过列出一个 Agent 来校验访问权限，不会返回 OpenMA 用户身份。切勿将 OpenMA 密钥发送给 Moonshot，也不要把 Moonshot 密钥当作 OpenMA 凭据使用。
+
+拿到已有 Agent 和 Environment 的 ID（并已安装 `jq`）后：
+
+```bash
+export AGENT_ID="agent_REPLACE_WITH_EXISTING_ID"
+export ENVIRONMENT_ID="env_REPLACE_WITH_EXISTING_ID"
+
+session_id=$(kha sessions create \
+  --agent "$AGENT_ID" --environment "$ENVIRONMENT_ID" -o json | jq -r '.id')
+kha sessions send "$session_id" "Summarize the task and report your result." --wait
+kha sessions events "$session_id"
+kha artifacts list --session "$session_id"
+```
+
+真实回合需要可用的模型与执行环境。制品（artifact）列表可能为空：发送消息并不保证产生文件输出。拿到返回的制品 ID 后，可用 `kha artifacts download "$ARTIFACT_ID" --out result.txt` 下载；该适配器暴露的是当前 Session 输出，而非不可变的制品版本。
+
+## 兼容性矩阵
+
+| 领域 | 已实现子集 | 边界 |
+| --- | --- | --- |
+| Agents | 列出 / 获取已有的原生 Agent | 不支持创建 / 更新、富定义导入或 Agent 写入 |
+| Environments | 创建 / 列出 / 获取 | OpenMA 运行时配置；就绪状态不是 Moonshot 的镜像构建遥测 |
+| Sessions | 创建 / 列出 / 获取；每次追加一条文本消息 | 无完整多模态对等能力、资源覆盖或自定义工具结果输入 |
+| Interrupt | 运行中的 Session 接受 `user.interrupt` 并返回 HTTP 202 | 接受请求不等于取消已完成；无控制纪元栅栏（control-epoch fencing）或持久化暂停 / 恢复 |
+| 历史与 SSE | Session / 线程历史与可续传游标 | 对保留的原生事件做增量轮询；初始回放有上限，并非完整的上游流式语义 |
+| Threads | 主通道与观测到的子通道 | 原生历史的投影，而非单独持久化的 Kimi 线程图 |
+| Artifacts | 列出 / 获取 / 下载当前原生输出 | 无不可变版本快照；带版本查询返回 400 |
+| 不支持的操作 | 返回明确错误 | 待处理输入检查和无消息的 `/continue` 返回 501；不提供 worker 协议、计费、OAuth 或 setup-script 对等能力 |
+
+SSE 会接受 delta 请求，但**只发出完整事件**。它对每个空闲连接每秒轮询一次原生历史，初始回放最多扫描 10,000 行；不承诺 token 级 delta 或快照隔离分页。游标绑定到具体资源和过滤条件。客户端应对事件 ID 去重，并在更改过滤条件时丢弃旧游标。
+
+运行中 Session 的中断完成后，可以继续发送新的普通输入。`/continue` 不会合成消息。即使 CLI 接受某个命令或参数，上述边界依然生效。
+
+## 迁移检查清单
+
+- **选择接口。** 仅在上述子集范围内使用 `/kha/v1/*`；Agent 配置及不受支持的 KHA 操作请使用原生 OpenMA API。
+- **重建资源。** 在 OpenMA 中重新配置模型凭据、Agent、Environment、技能和 MCP 连接。替换 ID 并检查文件系统路径与认证方式；只改 base URL 并不构成迁移。
+- **显式映射内置工具。** Kimi 的 `agent_toolset`（名为 `default_toolset_20260901`）不同于 OpenMA 的 `agent_toolset_20260401`。对于原生 Agent，请核对 `shell → bash`、`read_file → read` 和 `web_open_url → web_fetch`。自定义工具的 JSON schema 可能可以复用，但仍需检查其执行与结果回传协议。参见 [Kimi 工具文档](https://platform.kimi.com/docs/hosted-agents/tools) 与 [OpenMA 工具](/build/skills-and-tools/)。
+- **使用原生方式配置委派。** 在 OpenMA Agent 上使用 `multiagent.subagents.predefined_agents`，不要使用已弃用的 `callable_agents`。完整配置示例见[对比文章](https://openma.ai/zh/blog/kimi-hosted-agents-vs-openma/)。适配器的线程端点不会导入 Kimi 的多智能体配置。
+- **核对事件与输出。** 在切换流量之前，请对照兼容性矩阵验证应用所需的事件类型、中断行为和制品下载。在 Moonshot 自己的 API 中，`include_deltas=true` 会启用实时 delta；本适配器仍只发送完整事件。
+
+## 已验证哪些内容？
+
+仓库记录了官方 CLI 0.4.2 针对本地夹具（fixture）的验证、路由与映射测试，以及面向所有权、持久化、制品和中断前置条件的带认证 SQLite 组合测试。该夹具使用内存版应用 Port，**不会**调用真实模型或运行真实提供方。这些结果并不代表与线上 Moonshot 服务功能对等，也不代表通过该适配器完成了真实提供方的完整回合。
+
+可在仓库根目录运行免凭据的传输演示：
+
+```bash
+pnpm --filter @open-managed-agents/main-node exec tsx scripts/kimi-kha-smoke-server.ts
+```
+
+该夹具监听 8799 端口，并使用测试密钥 `dummy`，与上方的生产部署独立。夹具命令、观测到的错误及当前实现限制见[适配器验证说明与命令矩阵](https://github.com/openma-ai/open-managed-agents/blob/main/packages/control-plane-node/src/kimi-kha/README.md)。

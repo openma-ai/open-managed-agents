@@ -1,0 +1,44 @@
+---
+title: 部署到 Render
+description: 在 Render 上配合持久磁盘部署官方 OpenMA 镜像或仓库 Blueprint。
+---
+
+在自己的 Render 工作区部署公开的 OpenMA 镜像，或使用仓库中已签入的 [`render.yaml` Blueprint](https://github.com/openma-ai/open-managed-agents/blob/main/render.yaml)。
+
+## 从仪表盘部署（Existing Image）
+
+1. 打开 [Render 仪表盘](https://dashboard.render.com/)。
+2. 选择 **New → Web Service → Existing Image**。
+3. 使用 `ghcr.io/openma-ai/open-managed-agents:edge`，或经过审计的已发布镜像摘要（digest）。`edge` 是开发通道。拉取公开镜像不需要 GitHub 凭据。
+4. 选择区域和付费计算套餐；SQLite 模式保持**单实例**。
+5. 添加一块挂载在 `/app/data` 的 **10 GB 持久磁盘**，并将健康检查路径设为 `/health`。
+6. 直接在 Render 中配置以下环境变量：
+
+| 键 | 值 |
+| --- | --- |
+| `OPENMA_PROCESS_MODE` | `standalone` |
+| `HOST` | `0.0.0.0` |
+| `PORT` | `8787` |
+| `DATABASE_PATH` | `/app/data/oma.db` |
+| `AUTH_DATABASE_PATH` | `/app/data/auth.db` |
+| `SANDBOX_WORKDIR` | `/app/data/sandboxes` |
+| `MEMORY_BLOB_DIR` | `/app/data/memory-blobs` |
+| `FILES_BLOB_DIR` | `/app/data/files-blobs` |
+| `SESSION_OUTPUTS_DIR` | `/app/data/session-outputs` |
+| `BETTER_AUTH_SECRET` | 生成一个随机密钥 |
+| `PLATFORM_ROOT_SECRET` | 再生成另一个独立的随机密钥 |
+| `SANDBOX_PROVIDER` | `e2b`、`daytona`、`boxrun` 或 `sprites` |
+
+同时添加所选 provider 的凭据（`E2B_API_KEY`、`DAYTONA_API_KEY`、`BOXRUN_URL` 或 `SPRITES_TOKEN`）。将 Docker 命令设为：
+
+```sh
+bash /app/apps/main-node/scripts/start-render.sh
+```
+
+确认费用并部署。待 `/health` 检查通过后，打开服务 URL，创建 OpenMA 账号并添加 Model Card。如使用自定义域名，将 `PUBLIC_BASE_URL` 和 `GATEWAY_ORIGIN` 设为该域名的 HTTPS 源站。
+
+## 从源码部署（`render.yaml` Blueprint）
+
+修改 OpenMA 的开发者也可以使用仓库中的 [`render.yaml` Blueprint](https://github.com/openma-ai/open-managed-agents/blob/main/render.yaml)，它会从源码构建 `apps/main-node/Dockerfile`，在 `/app/data` 挂载一块 10 GB 持久磁盘，自动生成 `BETTER_AUTH_SECRET` 和 `PLATFORM_ROOT_SECRET`，并通过 `apps/main-node/scripts/start-render.sh` 启动服务。
+
+平台要求详见 [Render 镜像部署](https://render.com/docs/deploying-an-image) 和 [Blueprint 规范](https://render.com/docs/blueprint-spec)。
