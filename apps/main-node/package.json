@@ -114,6 +114,7 @@
     "@types/better-sqlite3": "^9.6.0",
     "@types/pg": "^8.20.0",
     "@types/turndown": "^5.0.5",
+    "acorn": "^8.16.0",
     "ai": "^7.1.0",
     "fflate": "^0.8.2",
     "hono": "^4.7.0",

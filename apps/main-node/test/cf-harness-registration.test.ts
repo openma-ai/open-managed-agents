@@ -1,9 +1,7 @@
 import { readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { parse } from "acorn";
 import { transform } from "esbuild";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-
-const { parse } = createRequire(import.meta.resolve("vitest"))("acorn");
 
 beforeEach(() => vi.resetModules());
 

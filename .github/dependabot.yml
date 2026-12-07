@@ -21,6 +21,18 @@ updates:
         patterns:
           - "astro"
           - "@astrojs/*"
+      vite:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+    # Hold Vite 8 and @vitejs/plugin-react 6 on non-Astro workspaces until
+    # @cloudflare/vitest-plugin supports Vite 8/Rolldown so Vitest stays on one
+    # unified Vite peer instance across root and apps/console.
+    ignore:
+      - dependency-name: "vite"
+        versions: [">= 8.0.0"]
+      - dependency-name: "@vitejs/plugin-react"
+        versions: [">= 6.0.0"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

@@ -13,17 +13,17 @@
   },
   "dependencies": {
     "@astrojs/check": "^0.9.12",
-    "@astrojs/rss": "^4.0.10",
-    "@astrojs/sitemap": "^3.4.1",
+    "@astrojs/rss": "^4.0.20",
+    "@astrojs/sitemap": "^3.7.7",
     "@fontsource-variable/geist": "^5.3.0",
     "@openma/common": "^0.14.0",
     "@tailwindcss/vite": "^4.1.0",
-    "astro": "^5.13.0",
+    "astro": "^7.4.14",
     "tailwindcss": "^4.1.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "@fontsource-variable/jetbrains-mono": "^5.2.8"
   },
   "devDependencies": {
-    "wrangler": "^4.171.0"
+    "wrangler": "^4.169.0"
   }
 }
