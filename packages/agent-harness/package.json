@@ -11,9 +11,9 @@
     "./sandbox-local-tools": "./src/sandbox-local-tools.ts"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "^4.0.111",
-    "@ai-sdk/openai": "^4.0.125",
-    "@ai-sdk/provider": "4.0.39",
+    "@ai-sdk/anthropic": "^4.0.114",
+    "@ai-sdk/openai": "^4.0.129",
+    "@ai-sdk/provider": "4.0.40",
     "@earendil-works/pi-agent-core": "1.1.0",
     "@earendil-works/pi-ai": "1.1.0",
     "@earendil-works/pi-codemode": "1.5.0",
@@ -32,7 +32,7 @@
     "@open-managed-agents/session-subagents": "workspace:*",
     "@open-managed-agents/shared": "workspace:*",
     "@openma/common": "^0.14.0",
-    "ai": "^7.0.184",
+    "ai": "^7.1.0",
     "effect": "3.22.1",
     "fflate": "^0.8.2",
     "nanoid": "^5.1.0",
