@@ -17,6 +17,10 @@ updates:
       types:
         patterns:
           - "@types/*"
+      astro:
+        patterns:
+          - "astro"
+          - "@astrojs/*"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
