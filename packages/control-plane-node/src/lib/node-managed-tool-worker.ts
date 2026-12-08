@@ -26,6 +26,12 @@ import {
   type ToolWorkerMetricEvent,
   type ToolWorkerMetricsSnapshot,
 } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
+import {
+  buildDispatchedUnknownWarningEvent,
+  hasDispatchedUnknownWarning,
+  toToolRequestErrorResult,
+  toToolResultDomainContentBlocks,
+} from "@open-managed-agents/session-runtime-contract/tool-result";
 
 type ExecutableTool = {
   execute?: (
@@ -38,98 +44,9 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function toContentBlock(item: unknown): ToolResultContentBlock | null {
-  if (!isObjectRecord(item)) return null;
-  if (item.type === "text" && typeof item.text === "string") {
-    return { type: "text", text: item.text };
-  }
-  if (item.type === "image" && isObjectRecord(item.source)) {
-    const src = item.source;
-    const mediaType = typeof src.mediaType === "string"
-      ? src.mediaType
-      : typeof src.media_type === "string"
-        ? src.media_type
-        : undefined;
-    if (src.type === "base64" && typeof src.data === "string" && mediaType) {
-      return { type: "image", source: { type: "base64", data: src.data, mediaType } };
-    }
-    if (src.type === "url" && typeof src.url === "string") {
-      return { type: "image", source: { type: "url", url: src.url } };
-    }
-  }
-  if (item.type === "document" && isObjectRecord(item.source)) {
-    const src = item.source;
-    const mediaType = typeof src.mediaType === "string"
-      ? src.mediaType
-      : typeof src.media_type === "string"
-        ? src.media_type
-        : undefined;
-    const title = typeof item.title === "string" ? item.title : undefined;
-    const context = typeof item.context === "string" ? item.context : undefined;
-    if (src.type === "base64" && typeof src.data === "string" && mediaType) {
-      return {
-        type: "document",
-        source: { type: "base64", data: src.data, mediaType },
-        ...(title !== undefined ? { title } : {}),
-        ...(context !== undefined ? { context } : {}),
-      };
-    }
-    if (src.type === "text" && typeof src.data === "string" && mediaType === "text/plain") {
-      return {
-        type: "document",
-        source: { type: "text", data: src.data, mediaType: "text/plain" },
-        ...(title !== undefined ? { title } : {}),
-        ...(context !== undefined ? { context } : {}),
-      };
-    }
-    if (src.type === "url" && typeof src.url === "string") {
-      return {
-        type: "document",
-        source: { type: "url", url: src.url },
-        ...(title !== undefined ? { title } : {}),
-        ...(context !== undefined ? { context } : {}),
-      };
-    }
-  }
-  return null;
-}
-
 /** Convert an arbitrary tool execution return value (including MCP CallToolResult payloads) into CMA `ToolResultContentBlock[]`. */
 export function toToolResultContentBlocks(value: unknown): ToolResultContentBlock[] {
-  if (typeof value === "string") return [{ type: "text", text: value }];
-  if (value === undefined) return [{ type: "text", text: "" }];
-  const single = toContentBlock(value);
-  if (single !== null) return [single];
-  if (Array.isArray(value) && value.length > 0) {
-    const mapped = value.map(toContentBlock);
-    if (mapped.every((entry): entry is ToolResultContentBlock => entry !== null)) {
-      return mapped;
-    }
-  }
-  if (isObjectRecord(value) && Array.isArray(value.content)) {
-    const blocks = value.content.map((item) => {
-      if (isObjectRecord(item) && item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
-        return { type: "image", source: { type: "base64", data: item.data, mediaType: item.mimeType } } as ToolResultContentBlock;
-      }
-      const mapped = toContentBlock(item);
-      if (mapped !== null) return mapped;
-      try {
-        return { type: "text", text: JSON.stringify(item) ?? String(item) } as ToolResultContentBlock;
-      } catch {
-        return { type: "text", text: String(item) } as ToolResultContentBlock;
-      }
-    });
-    if (blocks.length > 0) return blocks;
-    if ("structuredContent" in value && value.structuredContent !== undefined) {
-      return [{ type: "text", text: JSON.stringify(value.structuredContent) ?? "" }];
-    }
-    return [{ type: "text", text: "" }];
-  }
-  try {
-    return [{ type: "text", text: JSON.stringify(value) ?? String(value) }];
-  } catch {
-    return [{ type: "text", text: String(value) }];
-  }
+  return toToolResultDomainContentBlocks(value);
 }
 
 /**
@@ -239,30 +156,7 @@ export function toolRequestExecutionFence(fence: ToolRequestFence): SessionExecu
   };
 }
 
-export function hasDispatchedUnknownWarning(
-  events: ReadonlyArray<{ type: string; source?: string; details?: unknown }>,
-  toolUseId: string,
-): boolean {
-  return events.some(
-    (candidate) => candidate.type === "session.warning"
-      && candidate.source === "tool_outcome_unknown"
-      && (candidate.details as Record<string, unknown> | undefined)?.tool_use_id === toolUseId,
-  );
-}
-
-export function buildDispatchedUnknownWarningEvent(toolUseId: string): {
-  type: "session.warning";
-  source: "tool_outcome_unknown";
-  message: string;
-  details: { outcome: "dispatched_unknown"; tool_use_id: string };
-} {
-  return {
-    type: "session.warning",
-    source: "tool_outcome_unknown",
-    message: "The tool outcome is unknown. Observe its error; another attempt at the same effect requires explicit authorization.",
-    details: { outcome: "dispatched_unknown", tool_use_id: toolUseId },
-  };
-}
+export { buildDispatchedUnknownWarningEvent, hasDispatchedUnknownWarning };
 
 export function isSandboxPlacedHarness(harnessName?: string): boolean {
   const id = harnessName || "default";
@@ -476,15 +370,7 @@ export class NodeManagedToolWorker {
         content: value,
       };
     } catch (error) {
-      if (signal.aborted) throw error;
-      const dispatchedUnknown = error !== null && typeof error === "object"
-        && "outcome" in error && (error as { outcome?: unknown }).outcome === "dispatched_unknown";
-      return {
-        status: "failed",
-        isError: true,
-        ...(dispatchedUnknown ? { outcome: "dispatched_unknown" as const } : {}),
-        content: error instanceof Error ? error.message : String(error),
-      };
+      return toToolRequestErrorResult(error, { signal });
     }
   }
 

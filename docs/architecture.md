@@ -95,6 +95,8 @@ Every tool, including MCP servers, reduces to `execute(name, input) → string`.
 
 ### HarnessContext (what the platform gives to the harness)
 
+> **Tool-result contract & writeback lock (#412 / #413):** Every model-facing tool result (in-loop execution, `user.tool_confirmation` allow/deny, durable worker `user.tool_result` materialization, custom-tool projection, and interrupted-call closure) is produced by one shared contract and emitted through the unified `HarnessRuntime.broadcast` (`HarnessBroadcastPort`) writeback port. Only Triggers and Storage Adapters may differ between Cloudflare and Node. See [docs/tool-result-contract.md](tool-result-contract.md).
+
 ```typescript
 interface HarnessContext {
   agent: AgentConfig;              // Model, system prompt, tool config

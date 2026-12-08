@@ -38,6 +38,14 @@ import type {
   ToolDispatcherPort,
   ToolExecutionConcurrency,
 } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
+import {
+  classifyToolExecutionError,
+  emitDeniedToolConfirmation,
+  emitToolResult,
+  resolveToolResultFamily,
+  toToolRequestErrorResult,
+  type HarnessBroadcastPort,
+} from "@open-managed-agents/session-runtime-contract/tool-result";
 import type { SandboxPort } from "@open-managed-agents/sandbox";
 import type { SessionBudgetGate } from "./budget";
 import { stampEventImmediate, type HistoryStampClock } from "./history/event-stamp";
@@ -211,16 +219,7 @@ export function createLocalToolDispatcher(
           content: value,
         };
       } catch (err) {
-        const message = err instanceof ToolFailureError
-          ? err.message
-          : err instanceof Error
-            ? err.message
-            : String(err);
-        return {
-          status: "failed",
-          isError: true,
-          content: message,
-        };
+        return toToolRequestErrorResult(err, { signal });
       }
     },
   };
@@ -881,6 +880,13 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
     },
 
     async confirmTool(callId, decision, message) {
+      const broadcastPort: HarnessBroadcastPort = {
+        sessionThreadId: threadId,
+        history: { getEvents: () => threadEvents().map((r) => r.event) },
+        broadcast: (event) => commitEvent(event as SessionEvent),
+      };
+      const call = findToolUseInput(callId);
+      const family = resolveToolResultFamily(threadEvents().map((r) => r.event), callId, call?.name);
       commitEvent({
         type: "user.tool_confirmation",
         tool_use_id: callId,
@@ -888,19 +894,16 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
         ...(message ? { deny_message: message } : {}),
       } as unknown as SessionEvent);
       if (decision === "deny") {
-        commitEvent({
-          type: "agent.tool_result",
-          tool_use_id: callId,
-          parent_event_id: callId,
-          content: [{ type: "text", text: message ?? "Tool call denied by user." }],
-          is_error: true,
-        } as SessionEvent);
+        emitDeniedToolConfirmation(broadcastPort, {
+          family,
+          toolUseId: callId,
+          denyMessage: message,
+        });
         return syncProjection();
       }
       // Approved: if running in local/in-process mode (no external durable worker),
       // execute the approved call now so the next model step sees the result.
       if (!options.toolDispatcher) {
-        const call = findToolUseInput(callId);
         if (call) {
           const tools = lastComposedTools ?? await ensureTools();
           const target = tools[call.name] as {
@@ -934,24 +937,23 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
                   ...(value.externalHandle ? { external_handle: value.externalHandle } : {}),
                 } as unknown as SessionEvent);
               } else {
-                const text = typeof value === "string" ? value : JSON.stringify(value) ?? String(value);
-                commitEvent({
-                  type: "agent.tool_result",
-                  tool_use_id: callId,
-                  parent_event_id: callId,
-                  content: [{ type: "text", text }],
-                  is_error: false,
-                } as SessionEvent);
+                emitToolResult(broadcastPort, {
+                  family,
+                  toolUseId: callId,
+                  content: value,
+                  isError: false,
+                });
               }
             } catch (err) {
-              const text = err instanceof Error ? err.message : String(err);
-              commitEvent({
-                type: "agent.tool_result",
-                tool_use_id: callId,
-                parent_event_id: callId,
-                content: [{ type: "text", text }],
-                is_error: true,
-              } as SessionEvent);
+              const classified = classifyToolExecutionError(err, { signal: abort.signal });
+              if (classified.kind === "rethrow") throw classified.error;
+              emitToolResult(broadcastPort, {
+                family,
+                toolUseId: callId,
+                content: classified.content,
+                isError: true,
+                normalizeEventContent: true,
+              });
             }
           }
         }
@@ -980,13 +982,19 @@ export function createHarnessSession(options: HarnessSessionOptions): HarnessSes
     },
 
     async resolveHeldTool(callId, result) {
-      commitEvent({
-        type: "agent.tool_result",
-        tool_use_id: callId,
-        parent_event_id: callId,
-        content: normalizeContentBlocks(result.content),
-        is_error: Boolean(result.isError),
-      } as SessionEvent);
+      const events = threadEvents().map((r) => r.event);
+      const broadcastPort: HarnessBroadcastPort = {
+        sessionThreadId: threadId,
+        history: { getEvents: () => events },
+        broadcast: (event) => commitEvent(event as SessionEvent),
+      };
+      emitToolResult(broadcastPort, {
+        family: resolveToolResultFamily(events, callId),
+        toolUseId: callId,
+        content: result.content,
+        isError: Boolean(result.isError),
+        normalizeEventContent: true,
+      });
       return syncProjection();
     },
 

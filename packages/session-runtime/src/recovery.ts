@@ -31,6 +31,10 @@
 // can broadcast them to live WS subscribers without polluting history.
 
 import { UNKNOWN_TOOL_RESULT_TEXT } from "@open-managed-agents/session-runtime-contract/history";
+import {
+  buildInterruptedToolResultEvent,
+  toolResultFamilyForUseType,
+} from "@open-managed-agents/session-runtime-contract/tool-result";
 import type { SessionEvent } from "@open-managed-agents/shared";
 import type { StreamRepo, EventLogRepo } from "@open-managed-agents/event-log";
 
@@ -136,27 +140,25 @@ export async function recoverInterruptedState(
   for (const [useId, info] of useTypes) {
     if (resolved.has(useId)) continue;
     if (parkedToolUseIds?.has(useId)) continue;
-    const placeholder = UNKNOWN_TOOL_RESULT_TEXT;
-    if (info.type === "agent.tool_use") {
-      history.append({
-        type: "agent.tool_result",
-        tool_use_id: useId,
-        content: placeholder,
-        // A placeholder result for a use that never completed is an
-        // error result, not a successful tool outcome. Console/history
-        // collapse the bubble on is_error and the next provider call
-        // still sees the required one-to-one pairing.
-        is_error: true,
-      } as SessionEvent);
-      report.injectedToolResults.push(useId);
-    } else if (info.type === "agent.mcp_tool_use") {
-      history.append({
-        type: "agent.mcp_tool_result",
-        mcp_tool_use_id: useId,
-        content: placeholder,
-        is_error: true,
-      } as SessionEvent);
-      report.injectedMcpToolResults.push(useId);
+    if (info.type === "agent.tool_use" || info.type === "agent.mcp_tool_use") {
+      // A placeholder result for a use that never completed is an error
+      // result, not a successful tool outcome. Console/history collapse the
+      // bubble on is_error and the next provider call still sees the required
+      // one-to-one pairing.
+      history.append(
+        buildInterruptedToolResultEvent({
+          family: toolResultFamilyForUseType(info.type),
+          toolUseId: useId,
+          text: UNKNOWN_TOOL_RESULT_TEXT,
+          parentEventId: null,
+          contentFormat: "text",
+        }) as unknown as SessionEvent,
+      );
+      if (info.type === "agent.tool_use") {
+        report.injectedToolResults.push(useId);
+      } else {
+        report.injectedMcpToolResults.push(useId);
+      }
     } else {
       report.pendingCustomToolUses.push(useId);
       report.warnings.push({

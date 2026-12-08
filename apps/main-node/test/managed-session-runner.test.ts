@@ -1327,7 +1327,7 @@ describe("DefaultNodeManagedSessionRunner", () => {
     {
       result: "allow" as const,
       expectedContent: [{ type: "text" as const, text: "command completed" }],
-      expectedIsError: false,
+      expectedIsError: undefined,
       expectedExecutions: 1,
     },
     {
@@ -1433,8 +1433,9 @@ describe("DefaultNodeManagedSessionRunner", () => {
         id: "event_confirmation_02",
         type: "agent.tool_result",
         tool_use_id: toolUse.id,
+        parent_event_id: toolUse.id,
         content: verdict.expectedContent,
-        is_error: verdict.expectedIsError,
+        ...(verdict.expectedIsError ? { is_error: true } : {}),
         processed_at: "2026-08-26T03:45:00.001Z",
       },
       {

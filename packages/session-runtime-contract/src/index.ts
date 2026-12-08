@@ -41,6 +41,38 @@ export {
   UNKNOWN_LEASE_EXPIRED_CONTENT,
 } from "./tool-dispatch";
 export type * from "./tool-dispatch";
+export {
+  buildCustomToolResultProjection,
+  buildDeniedToolConfirmationResultEvent,
+  buildDispatchedUnknownWarningEvent,
+  buildInterruptedToolResultEvent,
+  buildToolResultEvent,
+  classifyToolExecutionError,
+  DEFAULT_TOOL_DENY_MESSAGE,
+  DISPATCHED_UNKNOWN_TOOL_RESULT_TEXT,
+  DISPATCHED_UNKNOWN_WARNING_MESSAGE,
+  emitDeniedToolConfirmation,
+  emitInterruptedToolResult,
+  emitToolResult,
+  emitWorkerToolResult,
+  executeConfirmedToolViaBroadcast,
+  formatDeniedToolMessage,
+  formatModelFacingToolError,
+  hasDispatchedUnknownWarning,
+  INTERRUPTED_TOOL_RESULT_TEXT,
+  isDispatchedUnknownError,
+  isExecutionFenceLostError,
+  isMcpToolName,
+  isToolFailureError,
+  normalizeToolResultContentBlocks,
+  resolveToolResultFamily,
+  toolResultFamilyForToolName,
+  toolResultFamilyForUseType,
+  toToolRequestErrorResult,
+  toToolResultDomainContentBlocks,
+  toToolResultWireContentBlocks,
+} from "./tool-result";
+export type * from "./tool-result";
 export type * from "./history";
 export type * from "./lifecycle";
 export type * from "./stream";

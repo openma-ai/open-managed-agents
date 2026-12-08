@@ -1,4 +1,9 @@
 import { answeredToolCallIds, requiresActionStopReason, toolResultIds, type WireEvent } from "./requires-action";
+import {
+  buildCustomToolResultProjection,
+  buildToolResultEvent,
+  normalizeToolResultContentBlocks,
+} from "./tool-result";
 
 export interface WorkerPendingCall {
   toolCallId: string;
@@ -9,6 +14,8 @@ export interface EarlyCustomToolResultEvent {
   type: "user.custom_tool_result";
   custom_tool_use_id: string;
   content?: readonly { type: string; text?: string }[];
+  is_error?: boolean;
+  session_thread_id?: string;
 }
 
 export interface WorkerToolResultEvent {
@@ -24,41 +31,28 @@ export function workerToolResultTranscript(
   result: WorkerToolResultEvent,
   options: { mcp?: boolean } = {},
 ): Record<string, unknown> {
-  if (options.mcp) {
-    return {
-      type: "agent.mcp_tool_result",
-      mcp_tool_use_id: result.tool_use_id,
-      content: result.content,
-      parent_event_id: result.tool_use_id,
-      ...(result.is_error === true ? { is_error: true } : {}),
-      ...(result.session_thread_id !== undefined && result.session_thread_id !== "sthr_primary"
-        ? { session_thread_id: result.session_thread_id }
-        : {}),
-    };
-  }
-  return {
-    type: "agent.tool_result",
-    tool_use_id: result.tool_use_id,
-    content: result.content,
-    parent_event_id: result.tool_use_id,
-    ...(result.is_error === true ? { is_error: true } : {}),
-    ...(result.session_thread_id !== undefined && result.session_thread_id !== "sthr_primary"
-      ? { session_thread_id: result.session_thread_id }
-      : {}),
-  };
+  return buildToolResultEvent({
+    family: options.mcp ? "mcp" : "builtin",
+    toolUseId: result.tool_use_id,
+    content: normalizeToolResultContentBlocks(result.content),
+    isError: result.is_error === true,
+    sessionThreadId: result.session_thread_id,
+  }) as unknown as Record<string, unknown>;
 }
 
 export function customToolResultTranscript(result: {
   custom_tool_use_id: string;
   content?: readonly { type: string; text?: string }[];
+  is_error?: boolean;
+  session_thread_id?: string;
 }): Record<string, unknown> {
-  return {
-    type: "agent.tool_result",
-    tool_use_id: result.custom_tool_use_id,
-    content: (result.content ?? []).map((block) => block.type === "text" ? block.text ?? "" : "").join(""),
-    parent_event_id: result.custom_tool_use_id,
-    transcript_only: true,
-  };
+  return buildCustomToolResultProjection({
+    customToolUseId: result.custom_tool_use_id,
+    content: result.content,
+    isError: result.is_error === true,
+    sessionThreadId: result.session_thread_id,
+    transcriptOnly: true,
+  }) as unknown as Record<string, unknown>;
 }
 
 /** Select custom answers accepted while a durable worker is still running. */

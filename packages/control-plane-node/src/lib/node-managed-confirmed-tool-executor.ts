@@ -1,4 +1,11 @@
-import { SessionExecutionLostError } from "@open-managed-agents/session-runtime-contract/coordination";
+/**
+ * Node confirmed-tool executor adapter.
+ * Tool-result contract & error/exception classification: `docs/tool-result-contract.md` (#412 / #413).
+ */
+import {
+  classifyToolExecutionError,
+  toToolResultDomainContentBlocks,
+} from "@open-managed-agents/session-runtime-contract/tool-result";
 import type { JsonObject } from "@open-managed-agents/managed-agents-application";
 import type {
   ManagedNodeConfirmedToolExecutionPort,
@@ -25,23 +32,6 @@ export interface NodeManagedConfirmedToolExecutorDependencies {
   ): Promise<Record<string, ExecutableTool>>;
 }
 
-function textResult(
-  text: string,
-  isError: boolean,
-): ManagedNodeConfirmedToolExecutionResult {
-  return { content: [{ type: "text", text }], isError };
-}
-
-function successfulResult(value: unknown): ManagedNodeConfirmedToolExecutionResult {
-  if (typeof value === "string") return textResult(value, false);
-  if (value === undefined) return textResult("", false);
-  try {
-    return textResult(JSON.stringify(value), false);
-  } catch {
-    return textResult(String(value), false);
-  }
-}
-
 export class NodeManagedConfirmedToolExecutor
   implements ManagedNodeConfirmedToolExecutionPort
 {
@@ -61,10 +51,10 @@ export class NodeManagedConfirmedToolExecutor
     });
     const tool = tools[input.toolUse.name];
     if (tool?.execute === undefined) {
-      return textResult(
-        `Confirmed tool ${input.toolUse.name} is not executable`,
-        true,
-      );
+      return {
+        content: [{ type: "text", text: `Confirmed tool ${input.toolUse.name} is not executable` }],
+        isError: true,
+      };
     }
     input.abortSignal.throwIfAborted();
     try {
@@ -73,16 +63,24 @@ export class NodeManagedConfirmedToolExecutor
         messages: [],
         toolCallId: input.toolUse.id,
       });
-      return successfulResult(value);
+      return {
+        content: toToolResultDomainContentBlocks(value),
+        isError: false,
+      };
     } catch (error) {
-      if (error instanceof SessionExecutionLostError || input.abortSignal.aborted) throw error;
-      if (error !== null && typeof error === "object" && "outcome" in error && error.outcome === "dispatched_unknown") {
-        return {...textResult("Tool outcome unknown: operation may have committed; another attempt requires explicit authorization.",true),outcome:"dispatched_unknown"};
+      const classified = classifyToolExecutionError(error, { signal: input.abortSignal });
+      if (classified.kind === "rethrow") throw classified.error;
+      if (classified.kind === "dispatched_unknown") {
+        return {
+          content: classified.domainContent,
+          isError: true,
+          outcome: "dispatched_unknown",
+        };
       }
-      return textResult(
-        error instanceof Error ? error.message : String(error),
-        true,
-      );
+      return {
+        content: classified.domainContent,
+        isError: true,
+      };
     }
   }
 }

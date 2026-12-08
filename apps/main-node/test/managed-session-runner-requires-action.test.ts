@@ -189,7 +189,7 @@ describe("Node managed runner requires_action (CMA parity, #398)", () => {
     expect(idleOf(await s.send([msg("u1")]))).toEqual([{ type: "requires_action", event_ids: ["call_ask_1"] }]);
     const out = await s.send([confirm("u2", "call_ask_1", verdict)]);
     expect(types(out)).toEqual(["session.status_running", "agent.tool_result", "session.status_idle"]);
-    expect(out[1]!.is_error).toBe(verdict === "deny");
+    expect(out[1]!.is_error).toBe(verdict === "deny" ? true : undefined);
     expect(s.executions).toEqual(verdict === "allow" ? ["call_ask_1"] : []);
     expect(idleOf(out)).toEqual([{ type: "end_turn" }]);
     expect(s.runs()).toBe(2);
