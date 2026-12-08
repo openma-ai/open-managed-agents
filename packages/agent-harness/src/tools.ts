@@ -863,10 +863,10 @@ function readWebToolConfigFields(
 }
 
 function extractWebToolConfig(
-  agentTools: AgentConfig["tools"] | undefined,
+  agentTools: AgentConfig["tools"],
   toolName: "web_fetch" | "web_search",
 ): ExtractedWebToolConfig | undefined {
-  for (const entry of agentTools ?? []) {
+  for (const entry of agentTools) {
     if (entry.type !== "agent_toolset_20260401") continue;
     const cfg = (entry as ToolsetConfig).configs?.find((c) => c.name === toolName) as
       | (Record<string, unknown> & { name: string })
@@ -877,7 +877,7 @@ function extractWebToolConfig(
     }
   }
   if (toolName === "web_search") {
-    for (const entry of agentTools ?? []) {
+    for (const entry of agentTools) {
       if (
         entry.type === "web_search_20250305" ||
         entry.type === "web_search_ddg" ||
