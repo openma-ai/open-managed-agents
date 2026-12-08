@@ -267,7 +267,7 @@ function fakeAcpRuntime(prompts: string[], seen: SessionOptions[], replyText = "
         async cancelCurrentTurn() {},
         drainPendingEvents() { return []; },
         async setConfigOption(_id: string, value: string) {
-          configOptions = configOptions.map((option) => ({ ...option, currentValue: value }));
+          configOptions = configOptions.map((option) => (option.type === "select" ? { ...option, currentValue: value } : option));
           return configOptions;
         },
         async authenticate() {},

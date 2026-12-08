@@ -833,6 +833,12 @@ function recoveryHistoryToMessages(
   return messages;
 }
 
+function stringField(event: AcpRecoveryEvent, primary: string, fallback: string): string {
+  const raw = event as Record<string, unknown>;
+  const value = raw[primary] ?? raw[fallback];
+  return typeof value === "string" ? value : "";
+}
+
 function collectToolNames(events: readonly AcpRecoveryEvent[]): Map<string, string> {
   const names = new Map<string, string>();
   for (const event of events) {
@@ -841,8 +847,9 @@ function collectToolNames(events: readonly AcpRecoveryEvent[]): Map<string, stri
         names.set(event.id, event.name);
       }
     } else if (event.type === "agent.mcp_tool_use") {
-      if (typeof event.id === "string" && typeof event.mcp_server_name === "string" && typeof event.name === "string") {
-        names.set(event.id, `${event.mcp_server_name}/${event.name}`);
+      const serverName = stringField(event, "mcp_server_name", "mcpServerName");
+      if (typeof event.id === "string" && serverName.length > 0 && typeof event.name === "string") {
+        names.set(event.id, `${serverName}/${event.name}`);
       }
     }
   }
@@ -853,6 +860,8 @@ function eventToRecoveryLines(
   event: AcpRecoveryEvent,
   toolNames: ReadonlyMap<string, string>,
 ): string[] {
+  const raw = event as Record<string, unknown>;
+  const isError = raw.is_error === true || raw.isError === true;
   switch (event.type) {
     case "user.message": {
       const text = contentToText(Array.isArray(event.content) ? event.content : []).trim();
@@ -866,25 +875,27 @@ function eventToRecoveryLines(
       const result = typeof event.content === "string"
         ? event.content
         : contentToText(Array.isArray(event.content) ? event.content : []);
-      const toolId = typeof event.tool_use_id === "string" ? event.tool_use_id : "";
+      const toolId = stringField(event, "tool_use_id", "toolUseId");
       return result.trim()
-        ? [`${event.is_error ? "Failed" : "Completed"} tool ${toolNames.get(toolId) ?? "unknown"}: ${result.trim()}`]
+        ? [`${isError ? "Failed" : "Completed"} tool ${toolNames.get(toolId) ?? "unknown"}: ${result.trim()}`]
         : [];
     }
     case "agent.mcp_tool_result": {
       const result = typeof event.content === "string"
         ? event.content
         : contentToText(Array.isArray(event.content) ? event.content : []);
-      const toolId = typeof event.mcp_tool_use_id === "string" ? event.mcp_tool_use_id : "";
+      const toolId = stringField(event, "mcp_tool_use_id", "mcpToolUseId");
       return result.trim()
-        ? [`${event.is_error ? "Failed" : "Completed"} tool ${toolNames.get(toolId) ?? "unknown"}: ${result.trim()}`]
+        ? [`${isError ? "Failed" : "Completed"} tool ${toolNames.get(toolId) ?? "unknown"}: ${result.trim()}`]
         : [];
     }
     case "user.custom_tool_result": {
-      const result = contentToText(Array.isArray(event.content) ? event.content : []).trim();
-      const toolId = typeof event.custom_tool_use_id === "string" ? event.custom_tool_use_id : "";
+      const result = typeof event.content === "string"
+        ? event.content.trim()
+        : contentToText(Array.isArray(event.content) ? event.content : []).trim();
+      const toolId = stringField(event, "custom_tool_use_id", "customToolUseId");
       return result
-        ? [`Completed tool ${toolNames.get(toolId) ?? "unknown"}: ${result}`]
+        ? [`${isError ? "Failed" : "Completed"} tool ${toolNames.get(toolId) ?? "unknown"}: ${result}`]
         : [];
     }
     default:
@@ -895,7 +906,8 @@ function eventToRecoveryLines(
 function contentToText(content: readonly AcpRecoveryContentBlock[]): string {
   return content.map((block) => {
     if (block.type === "text") return block.text;
-    const reference = block.source.file_id ?? block.source.url;
+    const source = block.source as { file_id?: string; fileId?: string; url?: string };
+    const reference = source.file_id ?? source.fileId ?? source.url;
     const label = block.type === "document" && block.title
       ? `${block.type} ${block.title}`
       : block.type;

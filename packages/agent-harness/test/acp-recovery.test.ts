@@ -1136,6 +1136,37 @@ describe("rebuildAcpContext", () => {
     expect(compactionEvents).toHaveLength(1);
     expect(compactionEvents[0]).toMatchObject({ type: "agent.thread_context_compacted" });
   });
+
+  it("handles camelCase domain tool and attachment fields alongside failed custom tool results", () => {
+    const window = selectAcpRecoveryWindow([
+      {
+        id: "u_attach",
+        type: "user.message",
+        content: [{ type: "document", title: "Spec", source: { fileId: "file_camel_1" } } as unknown as { type: "text"; text: string }],
+      },
+      { id: "t_builtin", type: "agent.tool_use", name: "bash" },
+      { id: "r_builtin", type: "agent.tool_result", toolUseId: "t_builtin", isError: true, content: "exit 2" },
+      { id: "r_builtin_missing", type: "agent.tool_result", content: "orphan builtin" },
+      { id: "t_mcp", type: "agent.mcp_tool_use", mcpServerName: "github", name: "get_pr" },
+      { id: "t_mcp_noserver", type: "agent.mcp_tool_use", name: "ignored" },
+      { id: "r_mcp", type: "agent.mcp_tool_result", mcpToolUseId: "t_mcp", isError: false, content: "PR #686" },
+      { id: "r_mcp_missing", type: "agent.mcp_tool_result", content: "orphan mcp" },
+      { id: "t_custom", type: "agent.custom_tool_use", name: "deploy" },
+      { id: "r_custom_str", type: "user.custom_tool_result", customToolUseId: "t_custom", isError: true, content: "rolled back" },
+      { id: "r_custom_missing", type: "user.custom_tool_result", content: [{ type: "text", text: "orphan custom" }] },
+      { id: "r_custom_malformed", type: "user.custom_tool_result", content: null as unknown as string },
+    ]);
+
+    expect(window.historyLines).toEqual([
+      "User: [document Spec: file_camel_1]",
+      "Failed tool bash: exit 2",
+      "Completed tool unknown: orphan builtin",
+      "Completed tool github/get_pr: PR #686",
+      "Completed tool unknown: orphan mcp",
+      "Failed tool deploy: rolled back",
+      "Completed tool unknown: orphan custom",
+    ]);
+  });
 });
 
 function user(text: string, id?: string): UserMessageEvent {

@@ -263,6 +263,18 @@ describe("SQL compaction coverage fencing authority (SQLite & Cloudflare D1)", (
         reason: "compaction_stale_coverage",
       });
       expect(await fBadTarget.read("comp_bad_target")).toBeNull();
+
+      // 5. Invalid/missing source_position row fails closed before committing compaction
+      const fInvalidPos = await fixture(d1);
+      await fInvalidPos.sql
+        .prepare("INSERT INTO managed_session_events VALUES('ws','s',NULL,'bad_pos','user.message',?,0)")
+        .bind(JSON.stringify({ id: "bad_pos", type: "user.message", content: [{ type: "text", text: "unpositioned" }], processedAt: null }))
+        .run();
+      expect(await fInvalidPos.sendCompaction("comp_invalid_pos")).toEqual({
+        type: "stale_claim",
+        reason: "compaction_stale_coverage",
+      });
+      expect(await fInvalidPos.read("comp_invalid_pos")).toBeNull();
     });
   }
 

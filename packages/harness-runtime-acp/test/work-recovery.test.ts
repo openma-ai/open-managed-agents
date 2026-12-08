@@ -439,10 +439,22 @@ describe("wireCompactionBoundaryEvent, buildWorkRecoveryWarning, classifyCompact
       },
       source_position: { revision: 5, index: 0 },
     });
+    const mcpDoc = JSON.stringify({
+      id: "mcp_res_1",
+      type: "agent.mcp_tool_result",
+      processedAt: "2026-11-11T00:00:00.000Z",
+      mcpToolUseId: "mcp_use_1",
+      isError: false,
+      content: [{ type: "text", text: "issue opened" }],
+      source_position: { revision: 6, index: 0 },
+    });
     const reader = createWorkInputReader({
       read: async () => ({
-        rows: [{ event: { id: "comp_wire", type: "agent.thread_context_compacted", processedAt: "2026-11-11T00:00:00.000Z" }, position: { revision: 5, index: 0 }, document: doc }],
-        cursor: "5:0",
+        rows: [
+          { event: { id: "comp_wire", type: "agent.thread_context_compacted", processedAt: "2026-11-11T00:00:00.000Z" }, position: { revision: 5, index: 0 }, document: doc },
+          { event: { id: "mcp_res_1", type: "agent.mcp_tool_result", processedAt: "2026-11-11T00:00:00.000Z" }, position: { revision: 6, index: 0 }, document: mcpDoc },
+        ],
+        cursor: "6:0",
         hasMore: false,
       }),
       consume: async () => ({ type: "consumed" }),
@@ -467,6 +479,12 @@ describe("wireCompactionBoundaryEvent, buildWorkRecoveryWarning, classifyCompact
         snapshot_revision: 4,
         snapshot_index: 0,
       },
+    });
+    expect(page.events[1]).toMatchObject({
+      id: "mcp_res_1",
+      type: "agent.mcp_tool_result",
+      mcp_tool_use_id: "mcp_use_1",
+      is_error: false,
     });
   });
 });

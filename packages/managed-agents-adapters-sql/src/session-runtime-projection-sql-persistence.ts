@@ -889,6 +889,16 @@ export class SqlSessionRuntimeProjectionPersistence
       }
       return { type: "execution_fence_lost" };
     }
+    const hasInvalidPosition = await this.client
+      .prepare(
+        `SELECT 1 FROM managed_session_events
+          WHERE workspace_id = ? AND session_id = ? AND ${positions.invalid} LIMIT 1`,
+      )
+      .bind(input.workspaceId, input.sessionId)
+      .first();
+    if (hasInvalidPosition !== null) {
+      return { type: "execution_fence_lost", reason: "compaction_stale_coverage" };
+    }
     const existingCompactions = await this.client
       .prepare(
         `SELECT document FROM managed_session_events
@@ -940,6 +950,7 @@ export class SqlSessionRuntimeProjectionPersistence
         : "sthr_primary";
       if (
         !throughDecoded.position
+        || throughDecoded.event.id !== coverage.throughEventId
         || compareCanonicalPositions(throughDecoded.position, throughPosition) !== 0
         || throughThread !== coverage.sessionThreadId
         || !isRuntimeHistoryEventVisible(throughRaw)
