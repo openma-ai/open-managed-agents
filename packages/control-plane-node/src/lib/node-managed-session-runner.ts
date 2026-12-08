@@ -1,3 +1,8 @@
+/**
+ * Node Managed Session Runner adapter.
+ * Tool-result contract & unified `HarnessRuntime.broadcast` writeback port:
+ * `docs/tool-result-contract.md` (#412 / #413).
+ */
 import { isSandboxLossError, sessionErrorMessage } from "@open-managed-agents/session-runtime";
 import {
   classifyTurnFailure,
@@ -30,6 +35,13 @@ import {
   type ToolRequestStorePort,
 } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
 import {
+  emitDeniedToolConfirmation,
+  emitToolResult,
+  emitWorkerToolResult,
+  executeConfirmedToolViaBroadcast,
+  toolResultFamilyForUseType,
+} from "@open-managed-agents/session-runtime-contract/tool-result";
+import {
   isNoEnvironmentSandbox,
   probeSandboxLiveness,
   startSandboxHeartbeat,
@@ -46,9 +58,7 @@ import {
   type HarnessContext, type HarnessInterface,
 } from "@open-managed-agents/agent-harness";
 import {
-  buildDispatchedUnknownWarningEvent,
   findActiveManagedOutcome,
-  hasDispatchedUnknownWarning,
   isHostOrchestrationTool,
   isRequiresActionIdleWireEvent,
   isSandboxPlacedHarness,
@@ -1098,52 +1108,30 @@ export class DefaultNodeManagedSessionRunner
       sessionId: input.sessionId,
     });
     try {
-      // Materialize canonical `agent.tool_result` (and dispatched-uncertain
-      // warnings) for incoming durable worker `user.tool_result` receipts that
-      // answer a built-in `agent.tool_use` (never client `agent.custom_tool_use`).
+      // Materialize canonical `agent.tool_result` / `agent.mcp_tool_result`
+      // (and dispatched-uncertain warnings) for incoming durable worker
+      // `user.tool_result` receipts through the shared HarnessRuntime.broadcast port.
       if (batchHasWorkerResult) {
-        const useKinds = new Map<string, "tool" | "mcp">();
+        const useTypes = new Map<string, string>();
         for (const candidate of primaryHistoryEvents) {
-          if (candidate.type === "agent.tool_use") useKinds.set(candidate.id, "tool");
-          else if (candidate.type === "agent.mcp_tool_use") useKinds.set(candidate.id, "mcp");
+          if (candidate.type === "agent.tool_use" || candidate.type === "agent.mcp_tool_use") {
+            useTypes.set(candidate.id, candidate.type);
+          }
         }
-        const existingAgentResultIds = new Set(
-          primaryHistoryEvents.flatMap((candidate) =>
-            candidate.type === "agent.tool_result"
-              ? [candidate.toolUseId]
-              : candidate.type === "agent.mcp_tool_result"
-                ? [candidate.mcpToolUseId]
-                : []),
-        );
         for (const incoming of input.events) {
           if (incoming.type !== "user.tool_result") continue;
-          const kind = useKinds.get(incoming.toolUseId);
-          if (!kind) continue;
-          if (existingAgentResultIds.has(incoming.toolUseId)) continue;
-          existingAgentResultIds.add(incoming.toolUseId);
+          const useType = useTypes.get(incoming.toolUseId);
+          if (!useType) continue;
           const stored = await this.dependencies.toolDispatch?.store.find({
             requestId: `${input.sessionId}:tool:${incoming.toolUseId}`,
           });
-          if (stored?.result?.outcome === "dispatched_unknown") {
-            if (!hasDispatchedUnknownWarning(runtime.history.getEvents(), incoming.toolUseId)) {
-              runtime.broadcastProducedEvent(buildDispatchedUnknownWarningEvent(incoming.toolUseId));
-            }
-          }
-          runtime.broadcastProducedEvent(
-            kind === "mcp"
-              ? {
-                  type: "agent.mcp_tool_result",
-                  mcpToolUseId: incoming.toolUseId,
-                  content: incoming.content ?? [],
-                  ...(incoming.isError === true ? { isError: true } : {}),
-                }
-              : {
-                  type: "agent.tool_result",
-                  toolUseId: incoming.toolUseId,
-                  content: incoming.content ?? [],
-                  ...(incoming.isError === true ? { isError: true } : {}),
-                },
-          );
+          emitWorkerToolResult(runtime, {
+            family: toolResultFamilyForUseType(useType),
+            toolUseId: incoming.toolUseId,
+            content: incoming.content,
+            isError: incoming.isError === true,
+            outcome: stored?.result?.outcome,
+          });
         }
       }
 
@@ -1243,28 +1231,13 @@ export class DefaultNodeManagedSessionRunner
             `Tool use ${event.toolUseId} was not found in session history`,
           );
         }
+        const family = toolResultFamilyForUseType(toolUse.type);
         if (event.result === "deny") {
-          runtime.broadcastProducedEvent(
-            toolUse.type === "agent.mcp_tool_use"
-              ? {
-                  type: "agent.mcp_tool_result",
-                  mcpToolUseId: toolUse.id,
-                  content: [{
-                    type: "text" as const,
-                    text: `Denied: ${event.denyMessage ?? "Tool execution was denied by the user."}`,
-                  }],
-                  isError: true,
-                }
-              : {
-                  type: "agent.tool_result",
-                  toolUseId: toolUse.id,
-                  content: [{
-                    type: "text" as const,
-                    text: `Denied: ${event.denyMessage ?? "Tool execution was denied by the user."}`,
-                  }],
-                  isError: true,
-                },
-          );
+          emitDeniedToolConfirmation(runtime, {
+            family,
+            toolUseId: toolUse.id,
+            denyMessage: event.denyMessage,
+          });
           continue;
         }
         // Approved built-in and MCP tool confirmations dispatch through the
@@ -1275,33 +1248,23 @@ export class DefaultNodeManagedSessionRunner
           && (toolUse.type === "agent.tool_use" || toolUse.type === "agent.mcp_tool_use")
           && !isHostOrchestrationTool(tools[toolUse.name])
         ) {
-          const capability = resolveToolCapability(tools[toolUse.name], toolUse.input);
-          const dispatched = await primaryToolDispatcher.dispatch(
-            {
-              toolCallId: toolUse.id,
-              toolName: toolUse.name,
-              args: toolUse.input,
-              concurrency: capability.concurrency,
-              ...(capability.resourceKey !== undefined ? { resourceKey: capability.resourceKey } : {}),
+          const outcome = await executeConfirmedToolViaBroadcast({
+            port: runtime,
+            family,
+            toolUseId: toolUse.id,
+            toolName: toolUse.name,
+            args: toolUse.input,
+            tool: tools[toolUse.name],
+            capability: resolveToolCapability(tools[toolUse.name], toolUse.input),
+            dispatcher: primaryToolDispatcher,
+            signal: abortController.signal,
+            onPendingDispatch: () => {
+              runtime.pendingDispatches.push(toolUse.id);
             },
-            abortController.signal,
-          );
-          if (dispatched.pending) {
-            runtime.pendingDispatches.push(toolUse.id);
+            onDispatchedUnknown: (id) => requestUnknownToolRetry(runtime, id),
+          });
+          if (outcome === "dispatched") {
             dispatchedConfirmedWorker = true;
-          } else {
-            if (dispatched.outcome === "dispatched_unknown") requestUnknownToolRetry(runtime, toolUse.id);
-            const content = [{
-              type: "text" as const,
-              text: typeof dispatched.content === "string"
-                ? dispatched.content
-                : JSON.stringify(dispatched.content ?? ""),
-            }];
-            runtime.broadcastProducedEvent(
-              toolUse.type === "agent.mcp_tool_use"
-                ? { type: "agent.mcp_tool_result", mcpToolUseId: toolUse.id, content, ...(dispatched.isError ? { isError: true } : {}) }
-                : { type: "agent.tool_result", toolUseId: toolUse.id, content, ...(dispatched.isError ? { isError: true } : {}) },
-            );
           }
           continue;
         }
@@ -1315,19 +1278,13 @@ export class DefaultNodeManagedSessionRunner
           abortSignal: abortController.signal,
         });
         if (result.outcome === "dispatched_unknown") requestUnknownToolRetry(runtime, toolUse.id);
-        runtime.broadcastProducedEvent(
-          toolUse.type === "agent.mcp_tool_use"
-            ? {
-                type: "agent.mcp_tool_result",
-                mcpToolUseId: toolUse.id,
-                ...result,
-              }
-            : {
-                type: "agent.tool_result",
-                toolUseId: toolUse.id,
-                ...result,
-              },
-        );
+        emitToolResult(runtime, {
+          family,
+          toolUseId: toolUse.id,
+          content: result.content,
+          isError: result.isError || result.outcome === "dispatched_unknown",
+          normalizeEventContent: true,
+        });
       }
 
       const openBeforeHarness = turnProjection.openCalls(

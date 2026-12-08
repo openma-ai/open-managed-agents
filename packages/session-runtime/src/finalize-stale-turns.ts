@@ -4,6 +4,10 @@
  */
 
 import type { SessionExecution } from "@open-managed-agents/session-runtime-contract/coordination";
+import {
+  buildInterruptedToolResultEvent,
+  toolResultFamilyForUseType,
+} from "@open-managed-agents/session-runtime-contract/tool-result";
 import type { SessionEvent } from "@open-managed-agents/shared";
 import type { OrphanTurn, TurnId } from "./ports";
 import { settleDeadExecutionFailure, failedExecutionSettlementFence } from "./turn-failure";
@@ -95,23 +99,14 @@ export async function finalizeStaleTurns(port: StaleTurnFinalizerPort): Promise<
   for (const id of parked) usedIds.delete(id);
   let flushed = 0;
   for (const [id, meta] of usedIds) {
-    const isMcp = meta.type === "agent.mcp_tool_use";
-    const event = isMcp
-      ? {
-          type: "agent.mcp_tool_result" as const,
-          mcp_tool_use_id: id,
-          content: port.unknownToolResultText,
-          is_error: true,
-        }
-      : {
-          type: "agent.tool_result" as const,
-          tool_use_id: id,
-          content: port.unknownToolResultText,
-          is_error: true,
-        };
-    const tagged = (meta.thread
-      ? { ...event, session_thread_id: meta.thread }
-      : event) as unknown as SessionEvent;
+    const tagged = buildInterruptedToolResultEvent({
+      family: toolResultFamilyForUseType(meta.type),
+      toolUseId: id,
+      text: port.unknownToolResultText,
+      sessionThreadId: meta.thread,
+      parentEventId: null,
+      contentFormat: "text",
+    }) as unknown as SessionEvent;
     try {
       await port.append(tagged);
       port.broadcast(tagged);

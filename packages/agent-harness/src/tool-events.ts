@@ -1,4 +1,5 @@
-import type { ContentBlock, SessionEvent } from "@open-managed-agents/shared";
+import type { SessionEvent } from "@open-managed-agents/shared";
+import { isMcpToolName } from "@open-managed-agents/session-runtime-contract/tool-result";
 import type { HarnessContext } from "./interface";
 import { ALL_TOOLS } from "./tools";
 import { MCP_INVOKE_TOOL_NAME, resolveProxiedToolCall } from "./tool-proxy";
@@ -6,8 +7,7 @@ import { MCP_INVOKE_TOOL_NAME, resolveProxiedToolCall } from "./tool-proxy";
 const BUILTIN_TOOLS = new Set(ALL_TOOLS);
 
 /** MCP calls use their own event family; the proxy tool itself is built-in. */
-export const isMcpTool = (name: string): boolean =>
-  name.startsWith("mcp_") && name !== MCP_INVOKE_TOOL_NAME;
+export const isMcpTool = (name: string): boolean => isMcpToolName(name);
 
 export const isBuiltinTool = (name: string): boolean =>
   BUILTIN_TOOLS.has(name)

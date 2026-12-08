@@ -1,3 +1,7 @@
+/**
+ * Cloudflare durable tool-dispatch worker & confirmation/receipt adapters.
+ * Tool-result contract & unified broadcast port: `docs/tool-result-contract.md` (#412 / #413).
+ */
 import {
   CODEMODE_TOOL_NAME,
   buildTools,
@@ -5,7 +9,6 @@ import {
   disposeTools,
   resolveProxiedToolCall,
   resolveToolCapability,
-  ToolFailureError,
   type CodemodeCheckpoint,
   type CodemodeRuntime,
   type HistoryStore,
@@ -23,19 +26,28 @@ import {
   TOOL_WORKER_TOKEN_PURPOSE,
 } from "@open-managed-agents/managed-agents-adapters-runtime";
 import {
+  buildDispatchedUnknownWarningEvent,
   classifyToolExecutionPlane,
   DEFAULT_MAX_TOOL_REQUEST_ATTEMPTS,
+  emitWorkerToolResult,
+  executeConfirmedToolViaBroadcast,
+  hasDispatchedUnknownWarning,
   HOST_IO_TOOL_NAMES,
   MCP_TOOL_NAME_PREFIX,
+  resolveToolResultFamily,
   SANDBOX_LOCAL_TOOL_NAMES,
   ToolRequestDispatcher,
   ToolRequestWorker,
+  toToolRequestErrorResult,
+  toToolResultWireContentBlocks,
+  type HarnessBroadcastPort,
   type ToolDispatcherPort,
   type ToolExecutionPlane,
   type ToolNameFilter,
   type ToolRequest,
   type ToolRequestFence,
   type ToolRequestResult,
+  type ToolResultFamily,
   type ToolWorkerMetricEvent,
 } from "@open-managed-agents/session-runtime-contract";
 import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
@@ -144,45 +156,9 @@ export interface ToolDispatchAdapters {
   ): Promise<string>;
 }
 
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-/** Preserve structured multimodal content blocks (and MCP CallToolResult payloads) when converting worker output to CMA tool_result content. */
+/** Preserve structured multimodal content blocks (and MCP CallToolResult payloads) via the shared tool-result contract. */
 export function toCfToolResultContentBlocks(value: unknown): ContentBlock[] {
-  if (typeof value === "string") {
-    return [{ type: "text", text: value }];
-  }
-  const mapBlock = (item: unknown): ContentBlock | null => {
-    if (!isObjectRecord(item) || typeof item.type !== "string") return null;
-    if (item.type === "text" && typeof item.text === "string") {
-      return { type: "text", text: item.text } as ContentBlock;
-    }
-    if (item.type === "image" && typeof item.data === "string" && typeof item.mimeType === "string") {
-      return { type: "image", source: { type: "base64", media_type: item.mimeType, data: item.data } } as unknown as ContentBlock;
-    }
-    if (item.type === "image" || item.type === "document") {
-      return item as unknown as ContentBlock;
-    }
-    return null;
-  };
-  if (Array.isArray(value)) {
-    const blocks = value.map(mapBlock).filter((b): b is ContentBlock => b !== null);
-    if (blocks.length === value.length && blocks.length > 0) {
-      return blocks;
-    }
-  }
-  const single = mapBlock(value);
-  if (single !== null) return [single];
-  if (isObjectRecord(value) && Array.isArray(value.content)) {
-    const blocks = value.content.map((part) => mapBlock(part) ?? ({ type: "text", text: JSON.stringify(part) ?? String(part) } as ContentBlock));
-    if (blocks.length > 0) return blocks;
-    if (value.structuredContent !== undefined) {
-      return [{ type: "text", text: JSON.stringify(value.structuredContent) ?? "" }];
-    }
-    return [{ type: "text", text: "" }];
-  }
-  return [{ type: "text", text: JSON.stringify(value) ?? String(value) }];
+  return toToolResultWireContentBlocks(value) as ContentBlock[];
 }
 
 const CF_TOOL_WORKER_POLL_LIMIT = 4;
@@ -857,15 +833,7 @@ export class SessionToolDispatchController {
         });
         return { status: "succeeded", content: value, isError: false };
       } catch (error) {
-        if (signal.aborted) throw error;
-        const dispatchedUnknown = error !== null && typeof error === "object"
-          && "outcome" in error && (error as { outcome?: unknown }).outcome === "dispatched_unknown";
-        return {
-          status: "failed",
-          isError: true,
-          ...(dispatchedUnknown ? { outcome: "dispatched_unknown" as const } : {}),
-          content: error instanceof Error ? error.message : String(error),
-        };
+        return toToolRequestErrorResult(error, { signal });
       } finally {
         await disposeTools(tools);
       }
@@ -898,20 +866,11 @@ export class SessionToolDispatchController {
     const history = this.host.openHistory();
     if (this.host.toolUseAlreadyAnswered(request.toolUseId, history)) return;
     if (request.result.outcome === "dispatched_unknown") {
-      const warningExists = history.getEvents().some(
-        (candidate) => candidate.type === "session.warning"
-          && candidate.source === "tool_outcome_unknown"
-          && ((candidate.details as Record<string, unknown> | undefined)?.tool_use_id === request.toolUseId
-            || (candidate.details as Record<string, unknown> | undefined)?.toolUseId === request.toolUseId),
-      );
-      if (!warningExists) {
-        this.host.persistAndBroadcastEvent({
-          type: "session.warning",
-          source: "tool_outcome_unknown",
-          message: "The tool outcome is unknown. Observe its error; another attempt at the same effect requires explicit authorization.",
-          ...(threadId !== "sthr_primary" ? { session_thread_id: threadId } : {}),
-          details: { outcome: "dispatched_unknown", tool_use_id: request.toolUseId },
-        } as SessionEvent, threadId);
+      if (!hasDispatchedUnknownWarning(history.getEvents(), request.toolUseId)) {
+        this.host.persistAndBroadcastEvent(
+          buildDispatchedUnknownWarningEvent(request.toolUseId, threadId) as SessionEvent,
+          threadId,
+        );
       }
     }
     const event = {
@@ -966,51 +925,27 @@ export async function acceptToolResultEvent(
       { status: 400, headers: { "content-type": "application/json" } });
   }
   const events = history.getEvents();
-  const isMcpUse = events.some(
-    (candidate) => candidate.type === "agent.mcp_tool_use" && (candidate as { id?: unknown }).id === toolResult.tool_use_id,
-  );
-  if ((toolResult as { outcome?: unknown }).outcome === "dispatched_unknown") {
-    const warningExists = events.some(
-      (candidate) => candidate.type === "session.warning"
-        && candidate.source === "tool_outcome_unknown"
-        && ((candidate.details as Record<string, unknown> | undefined)?.tool_use_id === toolResult.tool_use_id
-          || (candidate.details as Record<string, unknown> | undefined)?.toolUseId === toolResult.tool_use_id),
-    );
-    if (!warningExists) {
-      host.appendToolResultTranscript({
-        type: "session.warning",
-        source: "tool_outcome_unknown",
-        message: "The tool outcome is unknown. Observe its error; another attempt at the same effect requires explicit authorization.",
-        ...(threadId !== "sthr_primary" ? { session_thread_id: threadId } : {}),
-        details: { outcome: "dispatched_unknown", tool_use_id: toolResult.tool_use_id },
-      } as SessionEvent, threadId);
-    }
-  }
   const stamped = toolResult as UserToolResultEvent & { id?: string; processed_at?: string };
   if (!stamped.id) stamped.id = `sevt_${generateEventId()}`;
   stamped.processed_at = host.processedNow();
   host.markAcceptedEventsProcessed([stamped.id], stamped.processed_at);
-  const transcript: SessionEvent = isMcpUse
-    ? ({
-        type: "agent.mcp_tool_result",
-        mcp_tool_use_id: toolResult.tool_use_id,
-        content: toolResult.content,
-        parent_event_id: toolResult.tool_use_id,
-        ...(toolResult.is_error === true ? { is_error: true } : {}),
-        ...(threadId !== "sthr_primary" ? { session_thread_id: threadId } : {}),
-      } as unknown as SessionEvent)
-    : ({
-        type: "agent.tool_result",
-        tool_use_id: toolResult.tool_use_id,
-        content: toolResult.content,
-        parent_event_id: toolResult.tool_use_id,
-        ...(toolResult.is_error === true ? { is_error: true } : {}),
-        ...(threadId !== "sthr_primary" ? { session_thread_id: threadId } : {}),
-      } as unknown as SessionEvent);
-  // Publish the harness transcript at admission time. This makes a worker
-  // result durable before a concurrent client answer can resume the model,
-  // while the user.tool_result remains the public CMA receipt in the queue.
-  host.appendToolResultTranscript(transcript, threadId);
+  // Publish the harness transcript at admission time via the shared broadcast
+  // port. This makes a worker result durable before a concurrent client answer
+  // can resume the model, while user.tool_result stays the public CMA receipt.
+  const broadcastPort: HarnessBroadcastPort = {
+    sessionThreadId: threadId,
+    history,
+    broadcast: (event) => host.appendToolResultTranscript(event as unknown as SessionEvent, threadId),
+  };
+  emitWorkerToolResult(broadcastPort, {
+    family: resolveToolResultFamily(events, toolResult.tool_use_id),
+    toolUseId: toolResult.tool_use_id,
+    content: toolResult.content,
+    isError: toolResult.is_error === true,
+    outcome: (toolResult as { outcome?: "dispatched_unknown" }).outcome,
+    sessionThreadId: threadId,
+    deduplicate: false,
+  });
   const enqueued = host.enqueueQueueInputIfNew(toolResult);
   if (enqueued) host.broadcastPendingFrame(toolResult, threadId);
   if (enqueued) {
@@ -1022,7 +957,8 @@ export async function acceptToolResultEvent(
 
 /**
  * Dispatch an approved `always_ask` tool call through the durable worker for
- * built-in sandbox tools, or execute live host/MCP tools in-turn.
+ * built-in sandbox tools, or execute live host/MCP tools in-turn, via the
+ * shared tool-result contract + broadcast port (`docs/tool-result-contract.md`).
  */
 export async function executeConfirmedToolDispatch(input: {
   allTools: Record<string, {
@@ -1030,65 +966,35 @@ export async function executeConfirmedToolDispatch(input: {
     metadata?: { openmaHostOrchestration?: boolean };
   }>;
   pending: { toolCallId: string; toolName: string; args: Record<string, unknown> };
+  family?: ToolResultFamily;
   dispatcher: ToolDispatcherPort | undefined;
   parentSignal: AbortSignal | undefined;
   markPendingAsWorker(): void;
-  emitResult(event: SessionEvent): void;
+  broadcastPort?: HarnessBroadcastPort;
+  emitResult?(event: SessionEvent): void;
+  onDispatchedUnknown?(toolUseId: string): void;
 }): Promise<"answered" | "dispatched"> {
-  const { allTools, pending, dispatcher, parentSignal, markPendingAsWorker, emitResult } = input;
+  const { allTools, pending, dispatcher, parentSignal, markPendingAsWorker, onDispatchedUnknown } = input;
   const target = resolveProxiedToolCall(pending.toolName, pending.args);
   const originalTool = allTools[target.toolName];
-  const isHostInTurn = originalTool?.metadata?.openmaHostOrchestration === true;
-
-  if (!isHostInTurn && dispatcher) {
-    const capability = resolveToolCapability(originalTool, target.args);
-    const dispatched = await dispatcher.dispatch(
-      {
-        toolCallId: pending.toolCallId,
-        toolName: pending.toolName,
-        args: pending.args,
-        concurrency: capability.concurrency,
-        ...(capability.resourceKey !== undefined ? { resourceKey: capability.resourceKey } : {}),
-      },
-      parentSignal ?? new AbortController().signal,
-    );
-    if (dispatched.pending) {
-      markPendingAsWorker();
-      return "dispatched";
-    }
-    emitResult({
-      type: "agent.tool_result",
-      tool_use_id: pending.toolCallId,
-      content: typeof dispatched.content === "string" ? dispatched.content : JSON.stringify(dispatched.content),
-      ...(dispatched.isError ? { is_error: true } : {}),
-      parent_event_id: pending.toolCallId,
-    } as SessionEvent);
-    return "answered";
-  }
-
-  if (originalTool?.execute) {
-    try {
-      const result = await originalTool.execute(target.args, {
-        toolCallId: pending.toolCallId,
-        messages: [],
-        abortSignal: parentSignal,
-      });
-      emitResult({
-        type: "agent.tool_result",
-        tool_use_id: pending.toolCallId,
-        content: typeof result === "string" ? result : JSON.stringify(result),
-        is_error: false,
-        parent_event_id: pending.toolCallId,
-      } as SessionEvent);
-    } catch (e) {
-      emitResult({
-        type: "agent.tool_result",
-        tool_use_id: pending.toolCallId,
-        content: e instanceof ToolFailureError ? e.message : `Error: ${e instanceof Error ? e.message : String(e)}`,
-        is_error: true,
-        parent_event_id: pending.toolCallId,
-      } as SessionEvent);
-    }
-  }
-  return "answered";
+  const port: HarnessBroadcastPort = input.broadcastPort ?? {
+    broadcast: (event) => input.emitResult?.(event as unknown as SessionEvent),
+  };
+  const family = input.family
+    ?? resolveToolResultFamily(port.history?.getEvents() ?? [], pending.toolCallId, pending.toolName);
+  return executeConfirmedToolViaBroadcast({
+    port,
+    family,
+    toolUseId: pending.toolCallId,
+    toolName: pending.toolName,
+    args: pending.args,
+    resolvedToolName: target.toolName,
+    resolvedArgs: target.args,
+    tool: originalTool,
+    capability: resolveToolCapability(originalTool, target.args),
+    dispatcher,
+    signal: parentSignal,
+    onPendingDispatch: markPendingAsWorker,
+    onDispatchedUnknown,
+  });
 }

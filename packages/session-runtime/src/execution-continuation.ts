@@ -1,4 +1,8 @@
 import { isRuntimeHistoryEventVisible, UNKNOWN_TOOL_RESULT_TEXT } from "@open-managed-agents/session-runtime-contract/history";
+import {
+  buildInterruptedToolResultEvent,
+  toolResultFamilyForUseType,
+} from "@open-managed-agents/session-runtime-contract/tool-result";
 export const INTERRUPTED_EXECUTION_TOOL_RESULT = UNKNOWN_TOOL_RESULT_TEXT;
 type Event = { type: string; id?: string; [key: string]: unknown };
 /** Pure canonical-history rule, used before either platform resumes a harness. */
@@ -43,10 +47,17 @@ export function executionContinuationEvents(history: readonly Event[], input: { 
   for (const [id, use] of uses) {
     if (resolved.has(id) || (pendingRetryIds.has(id) && !confirmed.has(id)) || ids.has("resume:" + input.executionId + ":" + id)) continue;
     retry(id, use);
-    events.push({ id: "resume:" + input.executionId + ":" + id,
-      type: use.type === "agent.mcp_tool_use" ? "agent.mcp_tool_result" : "agent.tool_result",
-      ...(use.type === "agent.mcp_tool_use" ? { mcp_tool_use_id: id } : { tool_use_id: id }),
-      session_thread_id: input.laneId, content: INTERRUPTED_EXECUTION_TOOL_RESULT, is_error: true });
+    events.push({
+      ...buildInterruptedToolResultEvent({
+        family: toolResultFamilyForUseType(use.type),
+        toolUseId: id,
+        id: "resume:" + input.executionId + ":" + id,
+        text: INTERRUPTED_EXECUTION_TOOL_RESULT,
+        parentEventId: null,
+        contentFormat: "text",
+      }),
+      session_thread_id: input.laneId,
+    });
   }
   const id = "resume:" + input.executionId + ":" + input.attempt;
   if (!ids.has(id)) events.push({ id, type: "session.warning", source: "execution_resumed", message: "Execution resumed after lease loss", details: { execution_id: input.executionId, attempt: input.attempt, reason: "lease_lost" }, session_thread_id: input.laneId });

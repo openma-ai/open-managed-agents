@@ -5,6 +5,8 @@
  * accepted-batch planning, `processSessionDoUserMessage`, and post-turn settlement
  * (including `leaseLost` cleanup and outcome supervision) behind
  * `SessionDoTurnExecutorPort`.
+ *
+ * Tool-result contract & unified broadcast port: `docs/tool-result-contract.md` (#412 / #413).
  */
 
 import type { SharedV3ProviderOptions } from "@ai-sdk/provider";
@@ -14,7 +16,6 @@ import {
   createPiModelRuntime,
   delegationCredentials,
   disposeTools,
-  INTERRUPTED_TOOL_RESULT_TEXT,
   mainModelToolOptions,
   resolveHarness,
   resolveProxiedToolCall,
@@ -80,6 +81,15 @@ import {
   settleOnlyReason,
   type SettleOnlyReason,
 } from "@open-managed-agents/session-runtime-contract/settle-events";
+import {
+  buildDispatchedUnknownWarningEvent,
+  emitDeniedToolConfirmation,
+  emitInterruptedToolResult,
+  hasDispatchedUnknownWarning,
+  resolveToolResultFamily,
+  toolResultFamilyForUseType,
+  type HarnessBroadcastPort,
+} from "@open-managed-agents/session-runtime-contract/tool-result";
 import {
   customToolResultTranscript,
   historyForRequiresAction,
@@ -234,6 +244,69 @@ function countAgentEvents(events: readonly SessionEvent[]): number {
   return events.filter((event) => event.type.startsWith("agent.")).length;
 }
 
+/**
+ * Single authoritative Cloudflare `HarnessBroadcastPort` writeback adapter (#412).
+ * Contract: `docs/tool-result-contract.md`.
+ *
+ * Routes in-loop harness emissions, confirmation allow/deny settlements,
+ * durable worker result materialization, and interrupted-call closures
+ * through one fenced `history.append -> broadcastEvent -> fanOutToHooks` port.
+ */
+export function createSessionDoBroadcastPort(
+  port: Pick<SessionDoTurnExecutorPort, "broadcastEvent"> &
+    Partial<Pick<
+      SessionDoTurnExecutorPort,
+      | "broadcastEventIgnoringExecutionFence"
+      | "isExecutionFenceCurrent"
+      | "fanOutToHooks"
+      | "usageMeter"
+      | "activeBudgetGate"
+      | "publishSessionUsage"
+    >>,
+  options: {
+    history: HistoryStore;
+    threadId?: string;
+    executionFence?: SessionExecutionFence;
+    ignoreFence?: boolean;
+    includeHooks?: boolean;
+    includeUsage?: boolean;
+  },
+): HarnessBroadcastPort & { broadcast(event: SessionEvent): void } {
+  const threadId = options.threadId ?? "sthr_primary";
+  const { history, executionFence, ignoreFence = false, includeHooks = true, includeUsage = false } = options;
+  return {
+    sessionThreadId: threadId,
+    history,
+    broadcast: (event: SessionEvent) => {
+      if (
+        !ignoreFence
+        && executionFence !== undefined
+        && port.isExecutionFenceCurrent
+        && !port.isExecutionFenceCurrent(executionFence)
+      ) {
+        const error = new Error("session execution fence is no longer valid");
+        error.name = "ExecutionFenceLostError";
+        throw error;
+      }
+      history.append(event);
+      if (ignoreFence && port.broadcastEventIgnoringExecutionFence) {
+        port.broadcastEventIgnoringExecutionFence(event);
+      } else {
+        port.broadcastEvent(event, executionFence);
+      }
+      if (includeHooks) {
+        port.fanOutToHooks?.(event);
+      }
+      if (includeUsage && port.usageMeter && port.publishSessionUsage) {
+        const cacheUsage = reportModelSpanUsage(port.usageMeter, threadId, event, port.activeBudgetGate ?? null);
+        if (cacheUsage !== null) {
+          port.publishSessionUsage(cacheUsage, history, executionFence);
+        }
+      }
+    },
+  };
+}
+
 export async function applySessionDoToolConfirmation(
   port: SessionDoTurnExecutorPort,
   confirmation: UserToolConfirmationEvent,
@@ -242,6 +315,11 @@ export async function applySessionDoToolConfirmation(
   executionFence?: SessionExecutionFence,
 ): Promise<"answered" | "dispatched"> {
   const tcThread = (confirmation as unknown as { session_thread_id?: string }).session_thread_id ?? "sthr_primary";
+  const broadcastPort = createSessionDoBroadcastPort(port, {
+    history,
+    threadId: tcThread,
+    executionFence,
+  });
   const sandbox = port.bindSandboxToExecution(await port.getOrCreateSandbox(), parentSignal, executionFence, tcThread);
   void port.warmUpSandbox().catch(() => { /* surfaces via tool exec */ });
 
@@ -251,6 +329,7 @@ export async function applySessionDoToolConfirmation(
       const found = port.lookupToolUseCall(confirmation.tool_use_id);
       return found ? { toolCallId: confirmation.tool_use_id, ...found } : undefined;
     })();
+  const family = resolveToolResultFamily(history.getEvents(), confirmation.tool_use_id, pending?.toolName);
   if (confirmation.result === "allow" && pending) {
     const agent = await port.getThreadAgentConfig(tcThread);
     if (agent) {
@@ -283,10 +362,16 @@ export async function applySessionDoToolConfirmation(
         return await executeConfirmedToolDispatch({
           allTools: allTools as Parameters<typeof executeConfirmedToolDispatch>[0]["allTools"],
           pending,
+          family,
           dispatcher: port.toolDispatcher(tcThread),
           parentSignal,
           markPendingAsWorker: () => port.markParkedWorkerCalls(tcThread, [pending.toolCallId]),
-          emitResult: (toolResultEvent) => { history.append(toolResultEvent); port.broadcastEvent(toolResultEvent); },
+          broadcastPort,
+          onDispatchedUnknown: (toolUseId) => {
+            if (!hasDispatchedUnknownWarning(history.getEvents(), toolUseId)) {
+              broadcastPort.broadcast(buildDispatchedUnknownWarningEvent(toolUseId, tcThread) as SessionEvent);
+            }
+          },
         });
       } finally {
         await disposeTools(allTools);
@@ -294,24 +379,30 @@ export async function applySessionDoToolConfirmation(
     }
     return "answered";
   }
-  const denyMsg = confirmation.deny_message || "Tool execution was denied by the user.";
-  const isMcp = pending?.toolName.startsWith("mcp_") && pending.toolName !== "mcp_invoke";
-  const toolResultEvent: SessionEvent = (isMcp
-    ? { type: "agent.mcp_tool_result", mcp_tool_use_id: confirmation.tool_use_id, content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id }
-    : { type: "agent.tool_result", tool_use_id: confirmation.tool_use_id, content: `Denied: ${denyMsg}`, is_error: true, parent_event_id: confirmation.tool_use_id }) as SessionEvent;
-  history.append(toolResultEvent);
-  port.broadcastEvent(toolResultEvent);
+  emitDeniedToolConfirmation(broadcastPort, {
+    family,
+    toolUseId: confirmation.tool_use_id,
+    denyMessage: confirmation.deny_message,
+  });
   return "answered";
 }
 
 export function closeSessionDoToolUsesAfterInterrupt(
-  port: Pick<SessionDoTurnExecutorPort, "broadcastEventIgnoringExecutionFence" | "broadcastEvent" | "unparkCall">,
+  port: Pick<SessionDoTurnExecutorPort, "broadcastEventIgnoringExecutionFence" | "broadcastEvent" | "unparkCall"> &
+    Partial<Pick<SessionDoTurnExecutorPort, "isExecutionFenceCurrent">>,
   history: HistoryStore,
   fence?: SessionExecutionFence,
   threadId = "sthr_primary",
 ): number {
   let closedCount = 0;
   const closedIds = new Set<string>();
+  const broadcastPort = createSessionDoBroadcastPort(port, {
+    history,
+    threadId,
+    executionFence: fence,
+    ignoreFence: fence === undefined,
+    includeHooks: false,
+  });
   try {
     const events = history.getEvents();
     const answered = new Set<string>();
@@ -328,13 +419,12 @@ export function closeSessionDoToolUsesAfterInterrupt(
       if (!id || answered.has(id)) continue;
       closedIds.add(id);
       const thread = (e as { session_thread_id?: string }).session_thread_id;
-      const closed = (e.type === "agent.mcp_tool_use"
-        ? { type: "agent.mcp_tool_result", mcp_tool_use_id: id, content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }], is_error: true }
-        : { type: "agent.tool_result", tool_use_id: id, content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }], is_error: true }) as Record<string, unknown>;
-      if (thread && thread !== "sthr_primary") closed.session_thread_id = thread;
-      history.append(closed as unknown as SessionEvent);
-      if (fence === undefined) port.broadcastEventIgnoringExecutionFence(closed as unknown as SessionEvent);
-      else port.broadcastEvent(closed as unknown as SessionEvent, fence);
+      emitInterruptedToolResult(broadcastPort, {
+        family: toolResultFamilyForUseType(e.type),
+        toolUseId: id,
+        sessionThreadId: thread,
+        deduplicate: false,
+      });
       closedCount++;
     }
     for (const id of closedIds) {
@@ -406,16 +496,17 @@ export async function settleSessionDoInterruptedRunnerActions(
     }
   }
   if (settledRequests.length > 0) {
+    const broadcastPort = createSessionDoBroadcastPort(port, {
+      history,
+      threadId,
+      includeHooks: false,
+    });
     for (const requestId of settledRequests) {
-      const result: SessionEvent & { is_error: true } = {
-        type: "agent.tool_result",
-        tool_use_id: requestId,
-        content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }],
-        is_error: true,
-        ...(threadId !== "sthr_primary" ? { session_thread_id: threadId } : {}),
-      };
-      history.append(result);
-      port.broadcastEvent(result);
+      emitInterruptedToolResult(broadcastPort, {
+        family: resolveToolResultFamily(pendingActions, requestId),
+        toolUseId: requestId,
+        sessionThreadId: threadId,
+      });
       port.unparkCall(threadId, requestId);
     }
   }
@@ -488,10 +579,14 @@ export async function prepareSessionDoAcceptedTurnBatch(
   const answers = planRequiresActionAnswers(asWireEvents(batch), () =>
     historyForRequiresAction(asWireEvents(history.getEvents()), asWireEvents(batch)));
   const answerRemaining = answers.type === "proceed" ? answers.remaining : null;
+  const batchBroadcastPort = createSessionDoBroadcastPort(port, {
+    history,
+    threadId: "sthr_primary",
+    executionFence: fence,
+  });
   for (const transcript of missingWorkerToolResultTranscripts(
     asWireEvents(batch), asWireEvents(history.getEvents()))) {
-    history.append(transcript as unknown as SessionEvent);
-    port.broadcastEvent(transcript as unknown as SessionEvent, fence);
+    batchBroadcastPort.broadcast(transcript as unknown as SessionEvent);
   }
   const currentPending = port.getPendingToolCalls("sthr_primary");
   const pendingCustomIds = new Set(currentPending.filter((pending) =>
@@ -935,16 +1030,17 @@ export async function processSessionDoUserMessage(
             },
           },
           runtime: {
+            sessionThreadId: turnThreadId,
             history,
             sandbox: dispatcherSandbox,
             ...(agentAdvertisesSteering(agent) ? { takeSteeringInputs: () => port.takeSteeringInputs(turnThreadId) } : {}),
-            broadcast: (event) => {
-              history.append(event);
-              port.broadcastEvent(event, activeFence);
-              port.fanOutToHooks(event);
-              const cacheUsage = reportModelSpanUsage(port.usageMeter, turnThreadId, event, port.activeBudgetGate);
-              if (cacheUsage !== null) port.publishSessionUsage(cacheUsage, history, activeFence);
-            },
+            broadcast: createSessionDoBroadcastPort(port, {
+              history,
+              threadId: turnThreadId,
+              executionFence: activeFence,
+              includeHooks: true,
+              includeUsage: true,
+            }).broadcast,
             ...port.buildStreamRuntimeMethods(turnThreadId, activeFence),
             reportUsage: async (input_tokens: number, output_tokens: number) => {
               port.publishSessionUsage(
