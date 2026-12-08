@@ -72,6 +72,31 @@ it("SQL Work lease authority includes stopping but rejects holder revocation and
   expect(await isCurrent()).toBe(false);
 });
 
+it("SQL Work lease authority supports opaque v2 handles by SHA-256 hash and cold recovery without DB plaintext", async () => {
+  const { env, exports } = await import("cloudflare:workers");
+  const { CfD1SqlClient } = await import("@open-managed-agents/sql-client/adapters/cf-d1");
+  const { SqlEnvironmentWorkStore } = await import("@open-managed-agents/environment-work-store-sql");
+  const { createCfE2BWorkLeaseAuthority } = await import("../src/runtime/cf-work-provider-lease");
+  const { generateOpaqueEnvironmentWorkToken, environmentWorkTokenSha256Hex } = await import("@open-managed-agents/domain/environment-work");
+  await exports.default.fetch(new Request("http://localhost/health"));
+  const sql = new CfD1SqlClient((env as typeof env & { MAIN_DB: D1Database }).MAIN_DB);
+  const work = new SqlEnvironmentWorkStore(sql, { seal: async ({ plaintext }) => ({ ciphertext: plaintext }), open: async ({ ciphertext }) => ({ plaintext: ciphertext }) });
+  const now = new Date().toISOString(), workId = "lease_v2_" + crypto.randomUUID();
+  const opaqueToken = generateOpaqueEnvironmentWorkToken();
+  const tokenHash = await environmentWorkTokenSha256Hex(opaqueToken);
+  await work.insert({ workspaceId: "default", record: { work: { id: workId, environmentId: "env", data: { type: "session", id: "sess" }, state: "active", createdAt: now, acknowledgedAt: now, latestHeartbeatAt: now, startedAt: now, metadata: {}, stopRequestedAt: null, stoppedAt: null }, secret: { sessionsToken: opaqueToken, tokenExpiresAt: new Date(Date.now() + 60_000).toISOString() }, claim: { generation: 1, workerId: "worker", claimedAt: now }, heartbeatTtlSeconds: 90 } });
+  const holderHash = "b".repeat(64);
+  await sql.prepare("UPDATE managed_environment_work SET sandbox_token_hashes=? WHERE id=?").bind(JSON.stringify([{ h: holderHash, s: "all" }]), workId).run();
+  // Live delivery path (matches presented opaque token against stored SHA-256 hash)
+  const fromDelivery = createCfE2BWorkLeaseAuthority({ sql, work, generation: 1, holderHash, delivery: { workspaceId: "default", environmentId: "env", sessionId: "sess", workId, apiBaseUrl: "https://control.test", workSecret: btoa(JSON.stringify({ sessions_token: opaqueToken, api_base_url: "https://control.test" })) } });
+  expect(await fromDelivery()).toBe(true);
+  // Cold DO recovery path (no plaintext in DB, pins stored tokenHash directly)
+  const fromRecovery = createCfE2BWorkLeaseAuthority({ sql, work, generation: 1, holderHash, expectedTokenHash: tokenHash, delivery: { workspaceId: "default", environmentId: "env", sessionId: "sess", workId, apiBaseUrl: "https://control.test", workSecret: "" } });
+  expect(await fromRecovery()).toBe(true);
+  const wrongRecovery = createCfE2BWorkLeaseAuthority({ sql, work, generation: 1, holderHash, expectedTokenHash: "0".repeat(64), delivery: { workspaceId: "default", environmentId: "env", sessionId: "sess", workId, apiBaseUrl: "https://control.test", workSecret: "" } });
+  expect(await wrongRecovery()).toBe(false);
+});
+
 it("late renewal failure remains observed after timeout and never renews a successor", async () => {
   vi.useFakeTimers(); const f = fixture(); f.block();
   const pending = f.lease.maintain(); const rejected = expect(pending).rejects.toThrow(/pending/);

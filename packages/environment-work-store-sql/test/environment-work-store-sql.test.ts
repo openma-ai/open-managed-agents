@@ -26,6 +26,10 @@ import {
   SqlEnvironmentWorkStore,
   type EnvironmentWorkSecretCipher,
 } from "../src";
+import {
+  buildWorkTokenSessionDocument,
+  workTokenSqlConformance,
+} from "./work-token-conformance";
 
 const DIFF_SEEDS = Math.max(1, Number.parseInt(process.env.OMA_FVDD_DIFF_SEEDS ?? "25", 10) || 25);
 
@@ -46,6 +50,8 @@ CREATE TABLE managed_environment_work (
   created_at integer NOT NULL,
   runtime_publication_json text,
   sandbox_token_hashes text,
+  work_token_hash text,
+  work_token_expires_at integer,
   PRIMARY KEY (workspace_id, id)
 );
 CREATE INDEX idx_managed_environment_work_queue
@@ -713,4 +719,72 @@ describe("Slot 5 Differential Oracle: SqlEnvironmentWorkStore vs MemoryEnvironme
     ]);
     expect(checkEnvironmentWorkPoolInvariants({ items: dupPool, workerPolls: new Map() }).some((v) => v.id === "INV-S8")).toBe(true);
   });
+});
+
+workTokenSqlConformance("environment-work-store-sql (SQLite)", {
+  async withSql(fixtureId, run) {
+    const sql = await createBetterSqlite3SqlClient(":memory:");
+    await sql.exec(`
+      ${SCHEMA_SQL}
+      CREATE INDEX idx_managed_environment_work_token_hash
+        ON managed_environment_work (work_token_hash);
+      CREATE TABLE managed_sessions (
+        workspace_id text NOT NULL,
+        id text NOT NULL,
+        document text NOT NULL,
+        revision integer NOT NULL,
+        agent_id text NOT NULL,
+        agent_version integer NOT NULL,
+        environment_id text NOT NULL,
+        status text NOT NULL,
+        created_at integer NOT NULL,
+        updated_at integer NOT NULL,
+        archived_at integer,
+        PRIMARY KEY (workspace_id, id)
+      );
+    `);
+    const workspaceId = `ws_sqlite_${fixtureId}`;
+    return run({
+      sql,
+      workspaceId,
+      async seedSession(input) {
+        const doc = buildWorkTokenSessionDocument(input);
+        const now = Date.now();
+        await sql
+          .prepare(
+            `INSERT INTO managed_sessions (
+               workspace_id, id, document, revision, agent_id, agent_version,
+               environment_id, status, created_at, updated_at, archived_at
+             ) VALUES (?, ?, ?, 1, 'agent_01', 1, ?, 'running', ?, ?, ?)`,
+          )
+          .bind(
+            workspaceId,
+            input.sessionId,
+            JSON.stringify(doc),
+            input.environmentId,
+            now,
+            now,
+            input.archivedAt ?? null,
+          )
+          .run();
+      },
+      async updateSessionDocument(input) {
+        const doc = buildWorkTokenSessionDocument(input);
+        await sql
+          .prepare(
+            `UPDATE managed_sessions
+                SET document = ?, archived_at = ?, updated_at = ?
+              WHERE workspace_id = ? AND id = ?`,
+          )
+          .bind(
+            JSON.stringify(doc),
+            input.archivedAt ?? null,
+            Date.now(),
+            workspaceId,
+            input.sessionId,
+          )
+          .run();
+      },
+    });
+  },
 });

@@ -305,6 +305,10 @@ export const managed_environment_work = pgTable(
     runtime_publication_json: text("runtime_publication_json"),
     /** Sandbox token hashes of the current claim; reset by every claim. */
     sandbox_token_hashes: text("sandbox_token_hashes"),
+    /** SHA-256 hex digest of the current opaque Work sessions_token (#561); reset on claim/stop. */
+    work_token_hash: text("work_token_hash"),
+    /** Epoch-ms expiration of the current opaque Work sessions_token (#561). */
+    work_token_expires_at: bigint("work_token_expires_at", { mode: "number" }),
   },
   (table) => [
     primaryKey({ columns: [table.workspace_id, table.id] }),
@@ -329,6 +333,7 @@ export const managed_environment_work = pgTable(
       table.created_at,
       table.id,
     ),
+    index("idx_managed_environment_work_token_hash").on(table.work_token_hash),
   ],
 );
 

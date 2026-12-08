@@ -115,6 +115,8 @@ import toolRequestsSchema from "../apps/main/migrations/0033_lumpy_captain_brita
 import toolRequestMetadataSchema from "../apps/main/migrations/0034_magical_wiccan.sql?raw";
 // @ts-expect-error vitest resolves SQL via ?raw
 import sessionProjectionSchema from "../apps/main/migrations/0035_flawless_doctor_doom.sql?raw";
+// @ts-expect-error vitest resolves SQL via ?raw
+import workTokenHashSchema from "../apps/main/migrations/0037_work_token_hash.sql?raw";
 
 const MIGRATIONS_RAW: string[] = [
   authSchema as string,
@@ -158,6 +160,7 @@ const MIGRATIONS_RAW: string[] = [
   toolRequestsSchema as string,
   toolRequestMetadataSchema as string,
   sessionProjectionSchema as string,
+  workTokenHashSchema as string,
 ];
 
 const INTEGRATIONS_MIGRATIONS_RAW: string[] = [integrationsSchema as string];

@@ -128,6 +128,15 @@ const ephemeralDeltaAndWakeupMigration = {
   toSnapshot: "f43950cb-e8af-4a06-ba08-b9cf30bad0d9",
 } as const;
 
+/** 0040 adds `work_token_hash`, `work_token_expires_at`, and
+ * `idx_managed_environment_work_token_hash` on `managed_environment_work` (#561). */
+const workTokenHashMigration = {
+  fromSnapshot: ephemeralDeltaAndWakeupMigration.toSnapshot,
+  toSnapshot: "300395d6-a7de-4f10-86c8-8f3a56176383",
+  tokenHashIndexName: "idx_managed_environment_work_token_hash",
+  tokenHashIndexColumns: ["work_token_hash"],
+} as const;
+
 /**
  * Install the main-node schema in a fresh MySQL database from the canonical
  * SQLite snapshot.  The snapshot is structural input, not SQL to be
@@ -202,6 +211,7 @@ export async function migrateNodeMysqlSchema(
       toolRequestMetadataMigration.toSnapshot,
       sessionProjectionMigration.toSnapshot,
       ephemeralDeltaAndWakeupMigration.toSnapshot,
+      workTokenHashMigration.toSnapshot,
     ];
     // Walk the known additive chain toward the journal tip. Each step is
     // idempotent so an interrupted upgrade can resume on the next boot.
@@ -253,6 +263,23 @@ export async function migrateNodeMysqlSchema(
         if (installed.snapshot_id === ephemeralDeltaAndWakeupMigration.fromSnapshot) {
           // Both tables are additive and created idempotently below via renderCreateTable.
           installed = { snapshot_id: ephemeralDeltaAndWakeupMigration.toSnapshot };
+          continue;
+        }
+        if (installed.snapshot_id === workTokenHashMigration.fromSnapshot) {
+          const workTable = await sql.prepare(
+            "SELECT 1 AS present FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
+          ).bind("managed_environment_work").first();
+          if (workTable !== null) {
+            await ensureMysqlNullableColumn(sql, "managed_environment_work", "work_token_hash", "VARCHAR(191)");
+            await ensureMysqlNullableColumn(sql, "managed_environment_work", "work_token_expires_at", "BIGINT");
+            await ensureMysqlIndex(
+              sql,
+              "managed_environment_work",
+              workTokenHashMigration.tokenHashIndexName,
+              workTokenHashMigration.tokenHashIndexColumns,
+            );
+          }
+          installed = { snapshot_id: workTokenHashMigration.toSnapshot };
           continue;
         }
         if (installed.snapshot_id === usageAttributionMigration.fromSnapshot) {

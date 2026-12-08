@@ -4,7 +4,9 @@ import { nodeWorkBootstrapRoutes } from "./node-work-bootstrap.js";
 import { SqlWorkFinalization } from "@open-managed-agents/managed-agents-adapters-sql";
 import { WorkFinalizationApplication, type WorkFinalizationHostPort } from "@open-managed-agents/managed-agents-application";
 import { buildWorkFinalizationRoutes } from "@open-managed-agents/http-routes";
-import { authenticateWorkFinalizationBearer } from "@open-managed-agents/managed-agents-adapters-runtime";
+import { authenticateWorkFinalizationBearer, authenticateWorkInputBearer, authenticateWorkStartupFailureBearer, environmentWorkBearerCodec, ingestEnvironmentWorkRuntimeEvents } from "@open-managed-agents/managed-agents-adapters-runtime";
+import { findEnvironmentWorkByTokenHash } from "@open-managed-agents/environment-work-store-sql";
+import { isEnvironmentWorkTokenShaped } from "@open-managed-agents/domain/environment-work";
 
 /**
  * apps/main-node — Node control-plane assembly for the Open Managed Agents API.
@@ -27,7 +29,6 @@ import { authenticateSandboxToken } from "@open-managed-agents/sandbox-gateway";
 import { extractHostedInferenceProxyToken } from "@open-managed-agents/inference-proxy";
 import { SqlSessionRuntimeProjectionPersistence } from "@open-managed-agents/managed-agents-adapters-sql";
 import { buildWorkInputRoutes, buildWorkStartupFailureRoutes } from "@open-managed-agents/http-routes";
-import { authenticateWorkInputBearer, authenticateEnvironmentWorkSessionBearer } from "@open-managed-agents/managed-agents-adapters-runtime";
 import { nodeExecutionChannelsHttp } from "../lib/node-execution-channels-http.js";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { buildMatterProxyRoutes, buildMatterWebhookRoutes, matterTrustedAuth } from "../lib/matter-proxy.js";
@@ -51,7 +52,6 @@ import { SessionRuntimeHistoryApplicationService, SessionRuntimeProjectionApplic
 
 import { managedAgentsPortTokens } from "@open-managed-agents/app/managed-agents";
 
-import { ingestEnvironmentWorkRuntimeEvents, sealedSandboxBearerCodec } from "@open-managed-agents/managed-agents-adapters-runtime";
 import { authenticateSandboxBearer } from "@open-managed-agents/sandbox-gateway";
 import { isCurrentEnvironmentWorkClaim } from "@open-managed-agents/environment-work-store";
 
@@ -132,6 +132,7 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
     managedSessionsComposition,
     managedEnvironmentWorkSessionTokenCrypto,
     managedEnvironmentWorkStore,
+    managedEnvironmentWorkTokenCache,
     managedDeploymentsRoutes,
     managedDeploymentRunsRoutes,
     managedEnvironmentsRoutes,
@@ -240,6 +241,7 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
     bypassPath: (path) => path === "/health" || path.startsWith("/auth/"),
     resolveSession: (headers) => auth ? auth.resolveSession(headers) : Promise.resolve(null),
     resolveApiKey: async (apiKey) => {
+      if (isEnvironmentWorkTokenShaped(apiKey)) return null;
       if (config.http.apiKey && apiKey === config.http.apiKey) {
         return { tenantId: "default" };
       }
@@ -255,17 +257,32 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
     // The sandbox token (#561): one execution-row read, scope + route checked.
     resolveSandboxToken: (request) => managedAcpCapabilities.authenticateToken(request),
     resolveBearerToken: async ({ token, method, path }) => {
-      if (managedEnvironmentWorkSessionTokenCrypto === null) return null;
-      // The shared sealed bearer check (design §0.0 rule 10, §0.0b B.4): the Work token only.
+      if (!isEnvironmentWorkTokenShaped(token)) return null;
+      // The shared Environment Work bearer check (#561): opaque v2 handle
+      // resolved by SHA-256 hash (positive-cached, live Session resources) +
+      // legacy v1 sealed bearer compatibility until expiry.
       const decision = await authenticateSandboxBearer({ work: {
-        codec: sealedSandboxBearerCodec(managedEnvironmentWorkSessionTokenCrypto, () => new Date()),
-        isCurrentClaim: (claim) => isCurrentEnvironmentWorkClaim({
-          store: managedEnvironmentWorkStore,
+        codec: environmentWorkBearerCodec({
+          resolveByTokenHash: (tokenHash) => findEnvironmentWorkByTokenHash(sql, tokenHash),
+          cache: managedEnvironmentWorkTokenCache,
+          crypto: managedEnvironmentWorkSessionTokenCrypto,
           now: () => new Date(),
-        }, claim),
+        }),
+        isCurrentClaim: async (claim) => {
+          const current = await isCurrentEnvironmentWorkClaim({
+            store: managedEnvironmentWorkStore,
+            now: () => new Date(),
+          }, claim);
+          if (!current) return false;
+          const sessionRow = await sql
+            .prepare("SELECT archived_at FROM managed_sessions WHERE workspace_id = ? AND id = ? LIMIT 1")
+            .bind(claim.workspaceId, claim.sessionId)
+            .first<{ archived_at: number | null }>();
+          return sessionRow === null || sessionRow.archived_at === null;
+        },
       } }, { token, method, path });
       // A database error is not a rejection: the middleware answers 503.
-      if (decision.type === "unavailable") throw decision.error instanceof Error ? decision.error : new Error("sealed bearer could not be checked");
+      if (decision.type === "unavailable") throw decision.error instanceof Error ? decision.error : new Error("Work bearer could not be checked");
       if (decision.type === "none") return null;
       const scoped = decision.resolution;
       return {
@@ -307,33 +324,45 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
   app.route("/v1/oma/sessions", nodeWorkBootstrapRoutes(runtime));
 
   app.route("/v1/oma/sessions", buildWorkFinalizationRoutes({
-    authenticate: async (token, method, path) => managedEnvironmentWorkSessionTokenCrypto === null ? null
-      : authenticateWorkFinalizationBearer({ token, method, path, crypto: managedEnvironmentWorkSessionTokenCrypto,
-          now: () => new Date(), find: claim => managedEnvironmentWorkStore.find(claim) }),
+    authenticate: async (token, method, path) =>
+      authenticateWorkFinalizationBearer({
+        token,
+        method,
+        path,
+        resolveByTokenHash: (tokenHash) => findEnvironmentWorkByTokenHash(sql, tokenHash),
+        crypto: managedEnvironmentWorkSessionTokenCrypto,
+        now: () => new Date(),
+        find: claim => managedEnvironmentWorkStore.find(claim),
+      }),
     applicationFor: async () => new WorkFinalizationApplication({
       persistence: new SqlWorkFinalization(sql, { dialect }), host: workFinalizationHost,
     }),
   }));
 
   app.route("/v1/oma/sessions", buildWorkInputRoutes({
-    authenticate: async (token, method, path) => managedEnvironmentWorkSessionTokenCrypto === null ? null
-      : authenticateWorkInputBearer({ token, method, path, crypto: managedEnvironmentWorkSessionTokenCrypto,
-          now: () => new Date(), find: claim => managedEnvironmentWorkStore.find(claim) }),
+    authenticate: async (token, method, path) =>
+      authenticateWorkInputBearer({
+        token,
+        method,
+        path,
+        resolveByTokenHash: (tokenHash) => findEnvironmentWorkByTokenHash(sql, tokenHash),
+        crypto: managedEnvironmentWorkSessionTokenCrypto,
+        now: () => new Date(),
+        find: claim => managedEnvironmentWorkStore.find(claim),
+      }),
     applicationFor: async () => managedSessionsComposition.workInputs(),
   }));
 
   app.route("/v1/oma/sessions", buildWorkStartupFailureRoutes({
-    authenticate: async (token, path) => {
-      if (managedEnvironmentWorkSessionTokenCrypto === null) return null;
-      return authenticateEnvironmentWorkSessionBearer({ token, path, method: "POST",
-        crypto: managedEnvironmentWorkSessionTokenCrypto, now: () => new Date(),
-        isCurrent: async claim => {
-          const work = await managedEnvironmentWorkStore.find(claim);
-          return work !== null && work.secret.sessionsToken === token &&
-            work.work.data.type === "session" && work.work.data.id === claim.sessionId;
-        },
-      });
-    },
+    authenticate: async (token, path) =>
+      authenticateWorkStartupFailureBearer({
+        token,
+        path,
+        resolveByTokenHash: (tokenHash) => findEnvironmentWorkByTokenHash(sql, tokenHash),
+        crypto: managedEnvironmentWorkSessionTokenCrypto,
+        now: () => new Date(),
+        find: claim => managedEnvironmentWorkStore.find(claim),
+      }),
     persistenceFor: async () => new SqlSessionRuntimeProjectionPersistence(sql, { dialect }),
   }));
   app.route("/v1/oma/sessions", nodeCoreCustomToolsHttp(sql, dialect));

@@ -834,7 +834,8 @@ describe("Cloudflare official Managed Agents route", () => {
     const work = next.value!;
     const secret = decodeWorkSecret(work.secret!);
     const sessionsToken = secret.sessions_token;
-    expect(sessionsToken).toMatch(/^sk-ant-req-v1\./);
+    expect(sessionsToken).toMatch(/^sk-ant-req-v2_[0-9A-Za-z]{49}$/);
+    expect(String(sessionsToken).length).toBeLessThanOrEqual(64);
 
     const sessionClient = new Anthropic({
       apiKey: null,

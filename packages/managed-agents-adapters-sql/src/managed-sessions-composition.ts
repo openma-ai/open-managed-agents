@@ -157,6 +157,9 @@ export interface SqlManagedSessionsCompositionDependencies {
    * Absent, the feed fails closed with an explicit gap.
    */
   workInputs?: { sourcePositionsValidated: boolean; dialect?: SqlWorkInputsDialect };
+  /** Local invalidation hook fired after a Session is archived, deleted, or has
+   * its attached resources mutated. */
+  onSessionChanged?(scope: { workspaceId: string; sessionId: string }): void;
 }
 
 interface SqlManagedSessionsWorkspaceApp extends App {
@@ -242,10 +245,46 @@ export class SqlManagedSessionsComposition {
       if (environment === null) throw new Error("Session environment not found for bootstrap placement");
       return sessionExecutionPlacement(environment, scope.session).authority === "environment_work";
     };
-    this.sessions = new SqlSessionPersistence(client, sealer, {
+    const rawSessions = new SqlSessionPersistence(client, sealer, {
       executionOutbox,
       canonicalBootstrap,
     });
+    const onSessionChanged = dependencies.onSessionChanged;
+    this.sessions = onSessionChanged === undefined
+      ? rawSessions
+      : new Proxy(rawSessions, {
+          get(target, prop, receiver) {
+            if (prop === "replaceCurrent") {
+              return async (...args: Parameters<SqlSessionPersistence["replaceCurrent"]>) => {
+                const result = await target.replaceCurrent(...args);
+                if (result.type === "replaced") {
+                  onSessionChanged({ workspaceId: args[0].workspaceId, sessionId: args[0].sessionId });
+                }
+                return result;
+              };
+            }
+            if (prop === "archiveCurrent") {
+              return async (...args: Parameters<SqlSessionPersistence["archiveCurrent"]>) => {
+                const result = await target.archiveCurrent(...args);
+                if (result.type === "archived") {
+                  onSessionChanged({ workspaceId: args[0].workspaceId, sessionId: args[0].sessionId });
+                }
+                return result;
+              };
+            }
+            if (prop === "deleteCurrent") {
+              return async (...args: Parameters<SqlSessionPersistence["deleteCurrent"]>) => {
+                const result = await target.deleteCurrent(...args);
+                if (result.type === "deleted") {
+                  onSessionChanged({ workspaceId: args[0].workspaceId, sessionId: args[0].sessionId });
+                }
+                return result;
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
     const dialect = dependencies.workInputs?.dialect ?? "sqlite";
     this.threadProjection = new SqlSessionProjectionStore(client, { dialect });
     const foldCommittedEvents = createSqlSessionProjectionEventSync(client, {
@@ -258,7 +297,24 @@ export class SqlManagedSessionsComposition {
       executionOutbox,
       onEventsAppended: foldCommittedEvents,
     });
-    this.sessionResources = new SqlSessionResourceStore(client, sealer);
+    const rawSessionResources = new SqlSessionResourceStore(client, sealer);
+    this.sessionResources = onSessionChanged === undefined
+      ? rawSessionResources
+      : new Proxy(rawSessionResources, {
+          get(target, prop, receiver) {
+            if (prop === "replaceCurrent") {
+              return async (...args: Parameters<SqlSessionResourceStore["replaceCurrent"]>) => {
+                const result = await target.replaceCurrent(...args);
+                if (result.type === "replaced") {
+                  onSessionChanged({ workspaceId: args[0].workspaceId, sessionId: args[0].sessionId });
+                }
+                return result;
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
     this.sessionThreads = new SqlSessionThreadStore(client);
     this.sessionThreadContext = new SqlSessionThreadContextSource(client);
     this.memoryStores = new SqlMemoryStoreSource(client);

@@ -1,4 +1,5 @@
 import { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-cf";
+import { isEnvironmentWorkTokenShaped } from "@open-managed-agents/domain/environment-work";
 import { sameNativeWorkProcess, type NativeWorkProcess, type NativeWorkIO, type NativeWorkCheckpoint } from "./runtime/cf-native-work-process";
 import { nativeWorkLaunchAuthority, nativeWorkProcessIsCurrent } from "./runtime/cf-native-work-authority";
 // OMA Sandbox Durable Object for @cloudflare/sandbox 1.x.
@@ -296,7 +297,10 @@ export const handleOpenmaControlPlaneRequest = async (
   // only on a Work runtime's binding. The main API checks the credential,
   // its Session and its scope on every request.
   const sandboxToken = authorization.startsWith("Bearer oma_sbx_") || authorization.startsWith("Basic ");
-  const workToken = typeof params.workId === "string" && params.workId.length > 0 && authorization.startsWith("Bearer sk-ant-req-v1.");
+  const workToken = typeof params.workId === "string"
+    && params.workId.length > 0
+    && authorization.startsWith("Bearer ")
+    && isEnvironmentWorkTokenShaped(authorization.slice("Bearer ".length));
   const toolWorkerToken = /^Bearer\s+oma_tw_v1\./iu.test(authorization);
   if (toolWorkerToken) {
     if (

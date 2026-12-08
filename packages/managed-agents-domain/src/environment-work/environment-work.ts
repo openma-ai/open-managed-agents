@@ -30,6 +30,11 @@ export interface EnvironmentWorkSecret {
    * presents it with sessions_token as its Work-claim reference (ADR 0005);
    * the official SDK ignores the extra field. */
   claimGeneration?: number;
+  /** SHA-256 hex digest of an opaque v2 sessions_token (#561). When set, the
+   * authoritative store persists only this digest and never the raw token. */
+  tokenHash?: string;
+  /** ISO-8601 expiration timestamp of the opaque v2 sessions_token (#561). */
+  tokenExpiresAt?: string;
 }
 
 export interface EnvironmentWorkHeartbeat {

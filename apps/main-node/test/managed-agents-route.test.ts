@@ -915,7 +915,8 @@ describe("main-node official Managed Agents route", () => {
     expect(next.done).toBe(false);
     const work = next.value!;
     const sessionsToken = decodeWorkSecret(work.secret!).sessions_token;
-    expect(sessionsToken).toMatch(/^sk-ant-req-v1\./);
+    expect(sessionsToken).toMatch(/^sk-ant-req-v2_[0-9A-Za-z]{49}$/);
+    expect(String(sessionsToken).length).toBeLessThanOrEqual(64);
     const sessionClient = makeOfficialClient({ apiKey: null, authToken: String(sessionsToken), baseURL });
 
     await expect(sessionClient.beta.sessions.retrieve(session.id)).resolves.toMatchObject({

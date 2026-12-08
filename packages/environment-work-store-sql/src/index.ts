@@ -1,5 +1,12 @@
 import { log } from "@open-managed-agents/shared/log";
 export { backfillWorkPublications } from "./work-publication-backfill";
+export { findEnvironmentWorkByTokenHash } from "./work-token-lookup";
+import {
+  constantTimeEqualHex,
+  isOpaqueEnvironmentWorkToken,
+  opaqueEnvironmentWorkTokenSha256,
+  type EnvironmentWorkSecret,
+} from "@open-managed-agents/domain/environment-work";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type {
   ClaimAvailableEnvironmentWork,
@@ -29,6 +36,16 @@ export interface EnvironmentWorkSecretCipher {
   open(input: { ciphertext: string }): Promise<{ plaintext: string }>;
 }
 
+export interface SqlEnvironmentWorkStoreOptions {
+  /** Local invalidation hook fired after a durable claim or replace commits. */
+  onMutate?(scope: {
+    workspaceId: string;
+    environmentId: string;
+    workId: string;
+    sessionId: string | null;
+  }): void;
+}
+
 interface EnvironmentWorkRow {
   id: string;
   document: string;
@@ -40,6 +57,8 @@ interface EnvironmentWorkRow {
   revision: number;
   state: StoredEnvironmentWork["work"]["state"];
   created_at: number;
+  work_token_hash: string | null;
+  work_token_expires_at: number | null;
 }
 
 interface EnvironmentWorkStatsRow {
@@ -61,12 +80,98 @@ function timestamp(value: string): number {
   return milliseconds;
 }
 
+interface PreparedWorkSecret {
+  persisted: EnvironmentWorkSecret;
+  workTokenHash: string | null;
+  workTokenExpiresAt: number | null;
+  ephemeralSessionsToken: string | null;
+}
+
+async function preparePersistedSecret(
+  secret: EnvironmentWorkSecret,
+  state: StoredEnvironmentWork["work"]["state"],
+  claim: StoredEnvironmentWork["claim"],
+): Promise<PreparedWorkSecret> {
+  const base: Omit<EnvironmentWorkSecret, "sessionsToken"> = {
+    ...(secret.apiBaseUrl !== undefined && { apiBaseUrl: secret.apiBaseUrl }),
+    ...(secret.claimGeneration !== undefined && { claimGeneration: secret.claimGeneration }),
+  };
+
+  if (isOpaqueEnvironmentWorkToken(secret.sessionsToken)) {
+    const hash = await opaqueEnvironmentWorkTokenSha256(secret.sessionsToken);
+    if (hash === null) {
+      throw new Error("Invalid opaque Environment Work sessions_token");
+    }
+    if (secret.tokenHash !== undefined && !constantTimeEqualHex(secret.tokenHash, hash)) {
+      throw new Error("Environment Work sessions_token hash mismatch");
+    }
+    if (state === "stopped") {
+      return {
+        persisted: { ...base, sessionsToken: "" },
+        workTokenHash: null,
+        workTokenExpiresAt: null,
+        ephemeralSessionsToken: null,
+      };
+    }
+    const expiresAtMs = secret.tokenExpiresAt === undefined
+      ? null
+      : timestamp(secret.tokenExpiresAt);
+    const expiresAtIso = expiresAtMs === null ? undefined : new Date(expiresAtMs).toISOString();
+    return {
+      // Never persist the raw opaque v2 token plaintext — only its SHA-256 digest.
+      persisted: {
+        ...base,
+        sessionsToken: "",
+        tokenHash: hash,
+        ...(expiresAtIso !== undefined && { tokenExpiresAt: expiresAtIso }),
+      },
+      workTokenHash: claim !== null ? hash : null,
+      workTokenExpiresAt: claim !== null ? expiresAtMs : null,
+      ephemeralSessionsToken: secret.sessionsToken,
+    };
+  }
+
+  if (secret.sessionsToken === "" && typeof secret.tokenHash === "string" && secret.tokenHash.length > 0) {
+    if (state === "stopped") {
+      return {
+        persisted: { ...base, sessionsToken: "" },
+        workTokenHash: null,
+        workTokenExpiresAt: null,
+        ephemeralSessionsToken: null,
+      };
+    }
+    const expiresAtMs = secret.tokenExpiresAt === undefined
+      ? null
+      : timestamp(secret.tokenExpiresAt);
+    const expiresAtIso = expiresAtMs === null ? undefined : new Date(expiresAtMs).toISOString();
+    return {
+      persisted: {
+        ...base,
+        sessionsToken: "",
+        tokenHash: secret.tokenHash,
+        ...(expiresAtIso !== undefined && { tokenExpiresAt: expiresAtIso }),
+      },
+      workTokenHash: claim !== null ? secret.tokenHash : null,
+      workTokenExpiresAt: claim !== null ? expiresAtMs : null,
+      ephemeralSessionsToken: null,
+    };
+  }
+
+  return {
+    persisted: secret,
+    workTokenHash: null,
+    workTokenExpiresAt: null,
+    ephemeralSessionsToken: null,
+  };
+}
+
 export class SqlEnvironmentWorkStore
   implements EnvironmentWorkStore
 {
   constructor(
     private readonly client: SqlClient,
     private readonly cipher: EnvironmentWorkSecretCipher,
+    private readonly options: SqlEnvironmentWorkStoreOptions = {},
   ) {}
 
   private async toStored(row: EnvironmentWorkRow): Promise<StoredEnvironmentWork> {
@@ -81,7 +186,20 @@ export class SqlEnvironmentWorkStore
         }
       : { ...document, state: row.state };
     const opened = await this.cipher.open({ ciphertext: row.sealed_secret });
-    const secret = JSON.parse(opened.plaintext) as StoredEnvironmentWork["secret"];
+    const parsedSecret = JSON.parse(opened.plaintext) as StoredEnvironmentWork["secret"];
+    const secret: StoredEnvironmentWork["secret"] = parsedSecret.sessionsToken === ""
+      ? {
+          sessionsToken: "",
+          ...(parsedSecret.apiBaseUrl !== undefined && { apiBaseUrl: parsedSecret.apiBaseUrl }),
+          ...(parsedSecret.claimGeneration !== undefined && { claimGeneration: parsedSecret.claimGeneration }),
+          ...(row.work_token_hash !== null && row.state !== "stopped" && {
+            tokenHash: row.work_token_hash,
+          }),
+          ...(row.work_token_hash !== null && row.work_token_expires_at !== null && row.state !== "stopped" && {
+            tokenExpiresAt: new Date(Number(row.work_token_expires_at)).toISOString(),
+          }),
+        }
+      : parsedSecret;
     return {
       work: {
         ...work,
@@ -104,7 +222,8 @@ export class SqlEnvironmentWorkStore
 
   private columns(): string {
     return `id, document, sealed_secret, claim_at, claim_worker_id, claim_generation,
-            heartbeat_ttl_seconds, revision, state, created_at`;
+            heartbeat_ttl_seconds, revision, state, created_at,
+            work_token_hash, work_token_expires_at`;
   }
 
   async ensureSession(input: InsertEnvironmentWorkRecord): Promise<StoredEnvironmentWork> {
@@ -112,7 +231,8 @@ export class SqlEnvironmentWorkStore
     if (work.data.type !== "session" || work.state !== "queued" || claim !== null) {
       throw new Error("Session ensure requires a fresh queued Work");
     }
-    const sealed = await this.cipher.seal({ plaintext: JSON.stringify(secret) });
+    const prepared = await preparePersistedSecret(secret, work.state, claim);
+    const sealed = await this.cipher.seal({ plaintext: JSON.stringify(prepared.persisted) });
     for (let attempt = 0; attempt < 10; attempt++) {
       const session = await this.client.prepare("SELECT revision, document FROM managed_sessions WHERE workspace_id = ? AND id = ?")
         .bind(input.workspaceId, work.data.id).first<{ revision: number; document: string }>();
@@ -145,13 +265,15 @@ export class SqlEnvironmentWorkStore
           this.client.prepare(
             `INSERT INTO managed_environment_work
               (workspace_id, environment_id, id, session_id, document, sealed_secret,
-               claim_at, claim_worker_id, claim_generation, heartbeat_ttl_seconds, revision, state, created_at)
-             SELECT ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, 1, 'queued', ?
+               claim_at, claim_worker_id, claim_generation, heartbeat_ttl_seconds, revision, state, created_at,
+               work_token_hash, work_token_expires_at)
+             SELECT ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, 1, 'queued', ?, ?, ?
              WHERE NOT EXISTS (SELECT 1 FROM managed_environment_work
                WHERE workspace_id = ? AND session_id = ? AND state IN ('queued', 'starting', 'active'))
                AND EXISTS (SELECT 1 FROM managed_sessions WHERE workspace_id = ? AND id = ? AND revision = ?)`
           ).bind(input.workspaceId, work.environmentId, work.id, work.data.id, JSON.stringify(work), sealed.ciphertext,
-            heartbeatTtlSeconds, timestamp(work.createdAt), input.workspaceId, work.data.id,
+            heartbeatTtlSeconds, timestamp(work.createdAt), prepared.workTokenHash, prepared.workTokenExpiresAt,
+            input.workspaceId, work.data.id,
             input.workspaceId, work.data.id, Number(session.revision)),
           this.client.prepare(`SELECT ${this.columns()} FROM managed_environment_work
             WHERE workspace_id = ? AND session_id = ? AND state IN ('queued', 'starting', 'active')`)
@@ -213,16 +335,17 @@ export class SqlEnvironmentWorkStore
     input: InsertEnvironmentWorkRecord,
   ): Promise<StoredEnvironmentWork> {
     const record = input.record;
+    const prepared = await preparePersistedSecret(record.secret, record.work.state, record.claim);
     const sealed = await this.cipher.seal({
-      plaintext: JSON.stringify(record.secret),
+      plaintext: JSON.stringify(prepared.persisted),
     });
     const result = await this.client
       .prepare(
         `INSERT INTO managed_environment_work
           (workspace_id, environment_id, id, session_id, document, sealed_secret,
            claim_at, claim_worker_id, claim_generation, heartbeat_ttl_seconds,
-           revision, state, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           revision, state, created_at, work_token_hash, work_token_expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         input.workspaceId,
@@ -238,6 +361,8 @@ export class SqlEnvironmentWorkStore
         1,
         record.work.state,
         timestamp(record.work.createdAt),
+        prepared.workTokenHash,
+        prepared.workTokenExpiresAt,
       )
       .run();
     if (result.meta.changes !== 1) {
@@ -251,7 +376,12 @@ export class SqlEnvironmentWorkStore
       workId: record.work.id,
     });
     if (inserted === null) throw new Error("Environment Work vanished after insert");
-    return inserted;
+    return prepared.ephemeralSessionsToken === null
+      ? inserted
+      : {
+          ...inserted,
+          secret: { ...inserted.secret, sessionsToken: prepared.ephemeralSessionsToken },
+        };
   }
 
   async find(
@@ -323,8 +453,13 @@ export class SqlEnvironmentWorkStore
     ) {
       throw new Error("Replacement Environment Work identity does not match its target");
     }
+    const prepared = await preparePersistedSecret(
+      input.next.secret,
+      input.next.work.state,
+      input.next.claim,
+    );
     const sealed = await this.cipher.seal({
-      plaintext: JSON.stringify(input.next.secret),
+      plaintext: JSON.stringify(prepared.persisted),
     });
     const result = await this.client
       .prepare(
@@ -332,7 +467,8 @@ export class SqlEnvironmentWorkStore
             SET document = ?, session_id = ?, sealed_secret = ?,
                 claim_at = CASE WHEN ? = 'stopped' THEN COALESCE(?, claim_at) ELSE ? END,
                 claim_worker_id = ?, claim_generation = COALESCE(?, claim_generation), heartbeat_ttl_seconds = ?,
-                revision = revision + 1, state = ?
+                revision = revision + 1, state = ?,
+                work_token_hash = ?, work_token_expires_at = ?
           WHERE workspace_id = ? AND environment_id = ? AND id = ?
             AND revision = ?`,
       )
@@ -351,6 +487,8 @@ export class SqlEnvironmentWorkStore
         input.next.claim?.generation ?? null,
         input.next.heartbeatTtlSeconds,
         input.next.work.state,
+        prepared.workTokenHash,
+        prepared.workTokenExpiresAt,
         input.workspaceId,
         input.environmentId,
         input.workId,
@@ -370,7 +508,21 @@ export class SqlEnvironmentWorkStore
     }
     const record = await this.find(input);
     if (record === null) throw new Error("Environment Work vanished after replace");
-    return { type: "replaced", record };
+    this.options.onMutate?.({
+      workspaceId: input.workspaceId,
+      environmentId: input.environmentId,
+      workId: input.workId,
+      sessionId: record.work.data.type === "session" ? record.work.data.id : null,
+    });
+    return {
+      type: "replaced",
+      record: prepared.ephemeralSessionsToken === null
+        ? record
+        : {
+            ...record,
+            secret: { ...record.secret, sessionsToken: prepared.ephemeralSessionsToken },
+          },
+    };
   }
 
   async claimAvailable(
@@ -401,8 +553,10 @@ export class SqlEnvironmentWorkStore
         `UPDATE managed_environment_work
             SET claim_at = ?, claim_worker_id = ?,
                 claim_generation = claim_generation + 1,
-                -- A claim's sandbox tokens never outlive it (ADR 0005).
+                -- A claim's sandbox and work tokens never outlive it (ADR 0005, #561).
                 sandbox_token_hashes = NULL,
+                work_token_hash = NULL,
+                work_token_expires_at = NULL,
                 heartbeat_ttl_seconds = ?,
                 state = 'queued',
                 revision = revision + 1
@@ -455,6 +609,12 @@ export class SqlEnvironmentWorkStore
       return { type: "empty" };
     }
     const record = await this.toStored(row);
+    this.options.onMutate?.({
+      workspaceId: input.workspaceId,
+      environmentId: input.environmentId,
+      workId: record.work.id,
+      sessionId: record.work.data.type === "session" ? record.work.data.id : null,
+    });
     log({ ...context, op: record.claim!.generation > 1 ? "work.claim.reclaimed" : "work.claim.acquired", work_id: record.work.id, session_id: record.work.data.type === "session" ? record.work.data.id : undefined, claim_generation: record.claim!.generation, enqueued_at: record.work.createdAt }, "Work reservation acquired; ACK still required");
     return { type: "claimed", record };
   }

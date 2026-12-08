@@ -10,7 +10,7 @@ type Result=object;
  * dependencies, never completion receipts, scope or runtime IDs from HTTP. */
 export function buildWorkFinalizationRoutes(dependencies:{
   authenticate(token:string,method:string,path:string):Promise<Claim|null>;
-  applicationFor(claim:Claim):Promise<{
+  applicationFor(claim:Claim,token?:string):Promise<{
     recover(input:Request):Promise<Result>;
     checkpoint(input:Revision):Promise<Result>;
     finalize(input:Revision & {stopReason:StopReason}):Promise<Result>;
@@ -39,7 +39,7 @@ export function buildWorkFinalizationRoutes(dependencies:{
       if(action==="work-finalize" && !validStopReason(value.stopReason))return respond({error:"Invalid stop reason"},400);
       if(action==="work-publish" && (typeof value.terminalEventId!=="string" || !value.terminalEventId || value.terminalEventId.length>4096))return respond({error:"Invalid terminal"},400);
       if(action==="work-failed" && value.phase!=="run" && value.phase!=="finalization")return respond({error:"Invalid failure phase"},400);
-      const app=await dependencies.applicationFor(claim);
+      const app=await dependencies.applicationFor(claim,token);
       const input={claim,turnId:value.turnId,revision:Number(value.revision)};
       // Await canonical persistence/physical IO, never an enqueue acknowledgement.
       const result=action==="work-recovery"?await app.recover({claim,turnId:value.turnId})

@@ -27,7 +27,7 @@ CREATE TABLE managed_sessions (workspace_id text,id text,document text,revision 
 CREATE TABLE managed_environments (workspace_id text,id text,document text,created_at integer,updated_at integer,archived_at integer,PRIMARY KEY(workspace_id,id));
 CREATE TABLE managed_session_events (workspace_id text,session_id text,thread_id text,id text,type text,document text,processed_at integer,PRIMARY KEY(workspace_id,session_id,id));
 CREATE TABLE managed_session_initial_events (workspace_id text,session_id text,sequence integer,document text);
-CREATE TABLE managed_environment_work (workspace_id text,environment_id text,id text,session_id text,document text,sealed_secret text,claim_at integer,claim_worker_id text,claim_generation integer,heartbeat_ttl_seconds integer,revision integer,state text,created_at integer,PRIMARY KEY(workspace_id,id));
+CREATE TABLE managed_environment_work (workspace_id text,environment_id text,id text,session_id text,document text,sealed_secret text,claim_at integer,claim_worker_id text,claim_generation integer,heartbeat_ttl_seconds integer,revision integer,state text,created_at integer,sandbox_token_hashes text,work_token_hash text,work_token_expires_at integer,PRIMARY KEY(workspace_id,id));
 `;
 const time = "2026-11-10T00:00:00.000Z";
 async function fixture(sql: SqlClient) {
@@ -134,9 +134,9 @@ describe.each(["sqlite", "d1"])("production recovery composition on %s", backend
         .bind(JSON.stringify({ id: "i_idle", type: "session.status_idle", processedAt: time, stopReason: { type: "end_turn" }, source_position: { revision: 2, index: 0, execution_id: "i1" } })).run();
 
       const expiredAt = Date.now() - 120_000;
-      await sql.prepare("INSERT INTO managed_environment_work VALUES ('ws','env_pending','work_pending','s_pending',?,?,?,'worker',1,90,1,'active',?)")
+      await sql.prepare("INSERT INTO managed_environment_work VALUES ('ws','env_pending','work_pending','s_pending',?,?,?,'worker',1,90,1,'active',?,NULL,NULL,NULL)")
         .bind(JSON.stringify({ id: "work_pending", environmentId: "env_pending", data: { type: "session", id: "s_pending" }, state: "active", createdAt: new Date(expiredAt).toISOString(), acknowledgedAt: time, startedAt: time, latestHeartbeatAt: time, stopRequestedAt: null, stoppedAt: null, metadata: {} }), "{}", expiredAt, expiredAt).run();
-      await sql.prepare("INSERT INTO managed_environment_work VALUES ('ws','env_idle','work_idle','s_idle',?,?,?,'worker',1,90,1,'active',?)")
+      await sql.prepare("INSERT INTO managed_environment_work VALUES ('ws','env_idle','work_idle','s_idle',?,?,?,'worker',1,90,1,'active',?,NULL,NULL,NULL)")
         .bind(JSON.stringify({ id: "work_idle", environmentId: "env_idle", data: { type: "session", id: "s_idle" }, state: "active", createdAt: new Date(expiredAt).toISOString(), acknowledgedAt: time, startedAt: time, latestHeartbeatAt: time, stopRequestedAt: null, stoppedAt: null, metadata: {} }), "{}", expiredAt, expiredAt).run();
 
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

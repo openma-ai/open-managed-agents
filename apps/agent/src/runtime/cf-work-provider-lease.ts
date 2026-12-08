@@ -1,5 +1,6 @@
 import { log, logWarn } from "@open-managed-agents/shared";
 import { managedMcpProxyFromWorkEnvironment } from "@open-managed-agents/acp-runtime/sandbox-agent";
+import { constantTimeEqualHex, environmentWorkSecretMatchesToken } from "@open-managed-agents/domain/environment-work";
 import type { SandboxManagedProcessHandle, SandboxRuntimePort } from "@open-managed-agents/sandbox";
 import type { E2BManagedIdentity } from "@open-managed-agents/sandbox-adapter-e2b";
 
@@ -110,16 +111,27 @@ export function createCfE2BWorkLeaseAuthority(input: {
   delivery: import("@open-managed-agents/runtime-resource-contract").EnvironmentWorkRuntimeDelivery;
   generation: number;
   holderHash: string;
+  /** Pinned SHA-256 token hash for cold recovery of opaque v2 handles (no plaintext stored in SQL). */
+  expectedTokenHash?: string;
 }): () => Promise<boolean> {
   return async () => {
-    const { delivery, generation, holderHash } = input;
-    const capability = managedMcpProxyFromWorkEnvironment({ ANTHROPIC_BASE_URL: delivery.apiBaseUrl, ANTHROPIC_WORK_SECRET: delivery.workSecret });
-    if (!capability || capability.gatewayBaseUrl !== delivery.apiBaseUrl) return false;
+    const { delivery, generation, holderHash, expectedTokenHash } = input;
+    let sessionsToken: string | undefined;
+    if (expectedTokenHash === undefined) {
+      const capability = managedMcpProxyFromWorkEnvironment({ ANTHROPIC_BASE_URL: delivery.apiBaseUrl, ANTHROPIC_WORK_SECRET: delivery.workSecret });
+      if (!capability || capability.gatewayBaseUrl !== delivery.apiBaseUrl) return false;
+      sessionsToken = capability.sessionsToken;
+    }
     const row = await input.work.find(delivery);
-    if (!row?.claim || row.claim.generation !== generation || row.secret.sessionsToken !== capability.sessionsToken
+    if (!row?.claim || row.claim.generation !== generation
       || row.work.data.type !== "session" || row.work.data.id !== delivery.sessionId
       || !["queued", "starting", "active", "stopping"].includes(row.work.state)
       || Date.parse(row.claim.claimedAt) + row.heartbeatTtlSeconds * 1_000 <= Date.now()) return false;
+    if (expectedTokenHash !== undefined) {
+      if (!row.secret.tokenHash || !constantTimeEqualHex(row.secret.tokenHash, expectedTokenHash)) return false;
+    } else if (sessionsToken === undefined || !(await environmentWorkSecretMatchesToken(row.secret, sessionsToken))) {
+      return false;
+    }
     const holder = await input.sql.prepare(
       "SELECT sandbox_token_hashes FROM managed_environment_work WHERE workspace_id=? AND environment_id=? AND session_id=? AND id=? AND claim_generation=? AND claim_at + heartbeat_ttl_seconds * 1000 > ? AND state IN ('queued','starting','active','stopping')"
     ).bind(delivery.workspaceId, delivery.environmentId, delivery.sessionId, delivery.workId, generation, Date.now()).first<{ sandbox_token_hashes: string | null }>();

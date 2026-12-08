@@ -8,7 +8,7 @@ import type { SandboxManagedProcessHandle } from "@open-managed-agents/sandbox";
 import { toPolledEnvironmentWorkResponse } from "@open-managed-agents/managed-agents-api";
 import { recoverClaimableWorkWakeups, type EnvironmentWorkApplicationPort, type EnvironmentWorkWakeupPort } from "@open-managed-agents/managed-agents-application";
 import { SqlSessionSource, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
-import { sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
+import { environmentWorkSecretMatchesToken, sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
 import { parseInstalledHarnesses } from "@open-managed-agents/acp-runtime/installed-harnesses";
 import { managedMcpProxyFromWorkEnvironment } from "@open-managed-agents/acp-runtime/sandbox-agent";
 import { clearEnvironmentWorkToken, environmentWorkSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
@@ -217,7 +217,7 @@ export function createNodeEnvironmentWorkWorker(input: {
               return traceSandboxOperation(input.tracer, "work.dispatch", { "session.id": delivery.sessionId, "work.id": delivery.workId }, async dispatchSpan => {
                 const capability = managedMcpProxyFromWorkEnvironment({ ANTHROPIC_BASE_URL: origin, ANTHROPIC_WORK_SECRET: work.secret ?? undefined });
                 const stored = await input.work.find(delivery);
-                if (!capability || !stored?.claim || stored.work.environmentId !== scope.environmentId || stored.secret.sessionsToken !== capability.sessionsToken || capability.gatewayBaseUrl !== origin) throw new Error("Work delivery rejected");
+                if (!capability || !stored?.claim || stored.work.environmentId !== scope.environmentId || !(await environmentWorkSecretMatchesToken(stored.secret, capability.sessionsToken)) || capability.gatewayBaseUrl !== origin) throw new Error("Work delivery rejected");
                 const generation = stored.claim.generation;
                 dispatchSpan.setAttribute("execution.generation", generation);
                 const observed = <T>(operation: string, run: () => Promise<T>) => traceSandboxOperation(input.tracer, `work.dispatch.${operation}`, {
@@ -226,7 +226,7 @@ export function createNodeEnvironmentWorkWorker(input: {
                 let holderHash: string | undefined;
                 const current = async (includeStopping = false) => {
                   const row = await input.work.find(delivery);
-                  return !signal.aborted && row?.claim?.generation === generation && row.claim.workerId === stored.claim!.workerId && row.secret.sessionsToken === capability.sessionsToken
+                  return !signal.aborted && row?.claim?.generation === generation && row.claim.workerId === stored.claim!.workerId && (await environmentWorkSecretMatchesToken(row.secret, capability.sessionsToken))
                     && row.work.data.type === "session" && row.work.data.id === delivery.sessionId
                     && (includeStopping ? ["queued", "starting", "active", "stopping"] : ["queued", "starting", "active"]).includes(row.work.state)
                     && Date.parse(row.claim.claimedAt) + row.heartbeatTtlSeconds * 1000 > Date.now();

@@ -260,6 +260,13 @@
       "when": 1796570888294,
       "tag": "0036_wet_lady_deathstrike",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1796696725229,
+      "tag": "0037_work_token_hash",
+      "breakpoints": true
     }
   ]
 }

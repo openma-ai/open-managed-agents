@@ -281,6 +281,13 @@
       "when": 1796570889470,
       "tag": "0039_curious_vanisher",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "6",
+      "when": 1796696726299,
+      "tag": "0040_work_token_hash",
+      "breakpoints": true
     }
   ]
 }

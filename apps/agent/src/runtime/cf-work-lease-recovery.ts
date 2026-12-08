@@ -64,10 +64,20 @@ export async function recoverCfWorkLease(input: {
     .bind(input.scope.workspaceId, input.scope.environmentId, input.scope.sessionId, locator.identity.workId).first<{ claim_generation: number }>();
   if (!observed || observed.claim_generation < generation) throw new Error("Work lease SQL generation unknown");
   const apiBaseUrl = input.env.PUBLIC_BASE_URL.replace(/\/+$/, "");
-  // Re-encode the already stored capability for the SAME authority function;
-  // this does not mint a credential or infer a holder from the SQL hash set.
-  const delivery = { ...location, apiBaseUrl, workSecret: btoa(JSON.stringify({ sessions_token: row.secret.sessionsToken, api_base_url: apiBaseUrl, claim_generation: generation })) };
-  const authority = createCfE2BWorkLeaseAuthority({ sql: input.sql, work, delivery, generation, holderHash });
+  // Re-bind the already stored capability (opaque tokenHash for v2, sealed
+  // token for v1) for the SAME authority function; this does not mint a
+  // credential or infer a holder from the SQL hash set.
+  const delivery = row.secret.tokenHash
+    ? { ...location, apiBaseUrl, workSecret: "" }
+    : { ...location, apiBaseUrl, workSecret: btoa(JSON.stringify({ sessions_token: row.secret.sessionsToken, api_base_url: apiBaseUrl, claim_generation: generation })) };
+  const authority = createCfE2BWorkLeaseAuthority({
+    sql: input.sql,
+    work,
+    delivery,
+    generation,
+    holderHash,
+    ...(row.secret.tokenHash ? { expectedTokenHash: row.secret.tokenHash } : {}),
+  });
   input.lease.register({ runtime, handle, identity: locator.identity,
     ttlMs: sandboxIdlePauseMs(input.env.SANDBOX_IDLE_PAUSE_MS) + SANDBOX_LEASE_MARGIN_MS,
     isCurrent: async () => {

@@ -192,6 +192,22 @@ it("bootstrap failure rejects the drain with safe observable diagnostics and no 
   await expect(worker.drain()).rejects.toThrow("CF EnvironmentWorker failed");expect(polls).toBe(1);expect(stops).toBe(0);expect(report).toHaveBeenCalled();expect(JSON.stringify(report.mock.calls)).not.toMatch(/standing-private|work-private/);
  } finally {report.mockRestore();}
 });
+it("authorizes opaque v2 Work handle by stored SHA-256 hash and rejects mismatched opaque handles", async () => {
+  const { generateOpaqueEnvironmentWorkToken } = await import("@open-managed-agents/domain/environment-work");
+  const sql = new CfD1SqlClient(env.MAIN_DB); const suffix = crypto.randomUUID();
+  const sessionId = "session_v2_" + suffix, environmentId = "env_v2_" + suffix, workId = "work_v2_" + suffix;
+  await seedSandboxGatewaySessionRows(sql, "default", { id: sessionId, environmentId, vaultIds: [], agent: { id: "business-agent", version: 9 }, archivedAt: null });
+  await sql.prepare("UPDATE managed_sessions SET document = ? WHERE workspace_id = ? AND id = ?").bind(JSON.stringify({ resources: [], archivedAt: null, id: sessionId, environmentId, agent: { id: "business-agent", version: 9, openma: { harness: "acp-sandbox", acp: { agent: { registry: "claude-acp@0.94.0" } } } } }), "default", sessionId).run();
+  await sql.prepare("INSERT OR REPLACE INTO managed_environments (workspace_id,id,document,revision,created_at,updated_at,archived_at) VALUES ('default',?,?,1,?,?,NULL)").bind(environmentId, JSON.stringify({ id: environmentId, config: { type: "cloud" } }), Date.now(), Date.now()).run();
+  const work = new SqlEnvironmentWorkStore(sql, { seal: async ({ plaintext }) => ({ ciphertext: plaintext }), open: async ({ ciphertext }) => ({ plaintext: ciphertext }) });
+  const now = new Date().toISOString(); const opaqueToken = generateOpaqueEnvironmentWorkToken();
+  await work.insert({ workspaceId: "default", record: { work: { id: workId, environmentId, data: { id: sessionId, type: "session" }, acknowledgedAt: null, createdAt: now, latestHeartbeatAt: null, metadata: {}, startedAt: null, state: "queued", stopRequestedAt: null, stoppedAt: null }, secret: { sessionsToken: opaqueToken, tokenExpiresAt: new Date(Date.now() + 60_000).toISOString() }, claim: { generation: 1, claimedAt: now, workerId: "worker" }, heartbeatTtlSeconds: 90 } });
+  const authorize = createCfWorkRunnerAuthority({ sql, work, controlPlaneOrigin: "https://control.test" });
+  const delivery = { workspaceId: "default", environmentId, sessionId, workId, apiBaseUrl: "https://control.test", workSecret: btoa(JSON.stringify({ sessions_token: opaqueToken, api_base_url: "https://control.test", claim_generation: 1 })) };
+  expect((await authorize(delivery))?.generation).toBe(1);
+  expect(await authorize({ ...delivery, workSecret: btoa(JSON.stringify({ sessions_token: generateOpaqueEnvironmentWorkToken(), api_base_url: "https://control.test", claim_generation: 1 })) })).toBeNull();
+});
+
 it("signed webhook background poll failure stays rejected without leaking dependency error", async () => {
  const {createCfDispatchedEnvironmentWorker}=await import("../src/runtime/cf-environment-worker");const {vi}=await import("vitest");const report=vi.spyOn(console,"error").mockImplementation(()=>{});const waits:Promise<unknown>[]=[];
  try {

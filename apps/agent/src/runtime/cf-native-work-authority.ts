@@ -1,7 +1,8 @@
 import type { Env } from "@open-managed-agents/shared";
 import { buildCfTenantDbProvider } from "@open-managed-agents/services";
 import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
-import { SqlEnvironmentWorkStore } from "@open-managed-agents/environment-work-store-sql";
+import { findEnvironmentWorkByTokenHash, SqlEnvironmentWorkStore } from "@open-managed-agents/environment-work-store-sql";
+import { isOpaqueEnvironmentWorkToken } from "@open-managed-agents/domain/environment-work";
 import { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-cf";
 import { authenticateWorkFinalizationBearer } from "@open-managed-agents/managed-agents-adapters-runtime";
 import { managedMcpProxyFromWorkEnvironment } from "@open-managed-agents/acp-runtime/sandbox-agent";
@@ -11,12 +12,30 @@ import { sandboxTokenSha256 } from "@open-managed-agents/sandbox-gateway";
 export async function nativeWorkLaunchAuthority(env: Env, environment: Record<string, string>) {
   const delivery = managedMcpProxyFromWorkEnvironment(environment);
   const holderHash = await sandboxTokenSha256(environment.OPENMA_SANDBOX_TOKEN);
-  if (!delivery || !holderHash || !env.PLATFORM_ROOT_SECRET) throw new Error("Native Work launch authority missing");
+  if (!delivery || !holderHash) throw new Error("Native Work launch authority missing");
   const sql = new CfD1SqlClient(await buildCfTenantDbProvider(env).resolve(environment.OPENMA_WORKSPACE_ID));
-  const cipher = new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, "managed.environment-work.secret");
-  const codec = new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, "managed.environment-work.session-token");
-  const work = new SqlEnvironmentWorkStore(sql, { seal: async ({ plaintext }) => ({ ciphertext: await cipher.encrypt(plaintext) }), open: async ({ ciphertext }) => ({ plaintext: await cipher.decrypt(ciphertext) }) });
-  const auth = () => authenticateWorkFinalizationBearer({ token: delivery.sessionsToken, method: "POST", path: `/v1/oma/sessions/${encodeURIComponent(environment.ANTHROPIC_SESSION_ID)}/work-bootstrap`, crypto: codec, now: () => new Date(), find: c => work.find(c) });
+  const root = env.PLATFORM_ROOT_SECRET;
+  const work = root
+    ? (() => {
+        const cipher = new WebCryptoAesGcm(root, "managed.environment-work.secret");
+        return new SqlEnvironmentWorkStore(sql, {
+          seal: async ({ plaintext }) => ({ ciphertext: await cipher.encrypt(plaintext) }),
+          open: async ({ ciphertext }) => ({ plaintext: await cipher.decrypt(ciphertext) }),
+        });
+      })()
+    : null;
+  const codec = root ? new WebCryptoAesGcm(root, "managed.environment-work.session-token") : null;
+  if (!isOpaqueEnvironmentWorkToken(delivery.sessionsToken) && (!codec || !work)) {
+    throw new Error("Native Work launch authority missing");
+  }
+  const auth = () => authenticateWorkFinalizationBearer({
+    token: delivery.sessionsToken,
+    method: "POST",
+    path: `/v1/oma/sessions/${encodeURIComponent(environment.ANTHROPIC_SESSION_ID)}/work-bootstrap`,
+    now: () => new Date(),
+    resolveByTokenHash: (hash) => findEnvironmentWorkByTokenHash(sql, hash),
+    ...(codec && work ? { crypto: codec, find: c => work.find(c) } : {}),
+  });
   const claim = await auth();
   if (!claim || claim.workspaceId !== environment.OPENMA_WORKSPACE_ID || claim.sessionId !== environment.ANTHROPIC_SESSION_ID || claim.workId !== environment.ANTHROPIC_WORK_ID || claim.environmentId !== environment.ANTHROPIC_ENVIRONMENT_ID) throw new Error("Native Work launch scope mismatch");
   const assertCurrent = async () => {

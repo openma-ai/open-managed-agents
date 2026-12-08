@@ -31,7 +31,7 @@ beforeAll(async () => {
   client = new CfD1SqlClient(await mf.getD1Database("DB"));
   await client.exec(
     "CREATE TABLE managed_sessions (workspace_id text, id text, revision integer, document text, status text, updated_at integer, PRIMARY KEY(workspace_id,id));" +
-    "CREATE TABLE managed_environment_work (workspace_id text, environment_id text, id text, session_id text, document text, sealed_secret text, claim_at integer, claim_worker_id text, claim_generation integer, heartbeat_ttl_seconds integer, revision integer, state text, created_at integer, PRIMARY KEY(workspace_id,id));"
+    "CREATE TABLE managed_environment_work (workspace_id text, environment_id text, id text, session_id text, document text, sealed_secret text, claim_at integer, claim_worker_id text, claim_generation integer, heartbeat_ttl_seconds integer, revision integer, state text, created_at integer, sandbox_token_hashes text, work_token_hash text, work_token_expires_at integer, PRIMARY KEY(workspace_id,id));"
   );
 });
 afterAll(async () => { await mf?.dispose(); });
