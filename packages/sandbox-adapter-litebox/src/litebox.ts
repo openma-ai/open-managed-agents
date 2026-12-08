@@ -17,13 +17,14 @@
 //   await box.copyOut(containerPath, hostPath)
 //   await box.stop()
 //
-// Lazy-create: BoxLite's box is created on first exec(), so any
-// configuration that needs to land BEFORE creation (volumes, image, env)
-// must be collected via setEnvVars / mountMemoryStore / ctor opts before
-// the first exec/readFile/writeFile call. We track this via `created` —
-// once true, mutating ops that affect ctor opts throw.
+// Lazy-create: BoxLite's box is created on first exec/readFile/writeFile via
+// the shared LazySandboxLifecycle FSM, so any configuration that needs to land
+// BEFORE creation (volumes, image, env) must be collected via setEnvVars /
+// mountMemoryStore / ctor opts while in `idle`. Once creation starts (`creating`
+// or `ready`), mutating ops that affect ctor opts throw; once `destroy()` is
+// called, all operations fail closed.
 
-import type { ProcessHandle, SandboxExecutor, SandboxFactory } from "@open-managed-agents/sandbox";
+import { LazySandboxLifecycle, type ProcessHandle, type SandboxExecutor, type SandboxFactory } from "@open-managed-agents/sandbox";
 import { promises as fs, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -78,7 +79,7 @@ export class LiteBoxSandbox implements SandboxExecutor {
   private envVars: Record<string, string> = {};
   private commandSecrets: Array<{ prefix: string; secrets: Record<string, string> }> = [];
   private volumes: Array<{ hostPath: string; guestPath: string; readOnly?: boolean }> = [];
-  private boxPromise: Promise<LiteBoxInstance> | null = null;
+  private readonly lifecycle: LazySandboxLifecycle<LiteBoxInstance>;
   private outputsMount: { tenantId: string; sessionId: string } | null = null;
   private logger: NonNullable<LiteBoxSandboxOptions["logger"]>;
   private tmpRoot: string;
@@ -94,6 +95,16 @@ export class LiteBoxSandbox implements SandboxExecutor {
       ? join(resolve(opts.scratchRoot), ".openma", `litebox-scratch-${Buffer.from(randomBytes(6)).toString("hex")}`)
       : join(tmpdir(), `oma-litebox-${Buffer.from(randomBytes(6)).toString("hex")}`);
     mkdirSync(this.tmpRoot, { recursive: true });
+    this.lifecycle = new LazySandboxLifecycle<LiteBoxInstance>({
+      name: "LiteBoxSandbox",
+      create: () => this.createBox(),
+      destroy: (box) => this.stopBox(box),
+      cleanup: async () => {
+        this.outputsMount = null;
+        this.volumes = [];
+        await removeBestEffort(this.tmpRoot, true);
+      },
+    });
   }
 
   async exec(command: string, timeout?: number): Promise<string> {
@@ -136,7 +147,8 @@ export class LiteBoxSandbox implements SandboxExecutor {
     storeId: string;
     readOnly: boolean;
   }): Promise<void> {
-    if (this.boxPromise) {
+    this.lifecycle.assertNotDestroyed();
+    if (this.lifecycle.phase !== "idle") {
       throw new Error(
         "LiteBoxSandbox.mountMemoryStore: box already created — mounts must " +
         "be configured before the first exec/readFile/writeFile call",
@@ -176,10 +188,11 @@ export class LiteBoxSandbox implements SandboxExecutor {
     tenantId: string;
     sessionId: string;
   }): Promise<void> {
+    this.lifecycle.assertNotDestroyed();
     // The same outputs mounted again (the host mounts them at create, then
     // the storage Port attaches them on open) is already in place.
     if (this.outputsMount?.tenantId === opts.tenantId && this.outputsMount.sessionId === opts.sessionId) return;
-    if (this.boxPromise) {
+    if (this.lifecycle.phase !== "idle") {
       throw new Error(
         "LiteBoxSandbox.mountSessionOutputs: box already created — mounts must " +
         "be configured before the first exec/readFile/writeFile call",
@@ -259,57 +272,58 @@ export class LiteBoxSandbox implements SandboxExecutor {
   }
 
   async destroy(): Promise<void> {
-    if (this.boxPromise) {
-      try {
-        const box = await this.boxPromise;
-        await box.stop();
-      } catch (err) {
-        this.logger.warn(`destroy stop failed: ${(err as Error).message}`);
-      } finally {
-        this.boxPromise = null;
-      }
-    }
-    await removeBestEffort(this.tmpRoot, true);
+    await this.lifecycle.destroy();
   }
 
   // ── helpers ──────────────────────────────────────────────────────────────
 
-  private async ensureBox(): Promise<LiteBoxInstance> {
-    if (this.boxPromise) return this.boxPromise;
-    this.boxPromise = (async () => {
-      type LiteBoxModule = {
-        SimpleBox: new (options: {
-          image?: string;
-          memoryMib?: number;
-          cpus?: number;
-          name?: string;
-          volumes?: Array<{ hostPath: string; guestPath: string; readOnly?: boolean }>;
-          network?: { mode: "enabled" | "disabled"; allowNet?: string[] };
-        }) => LiteBoxInstance;
-      };
-      const mod = (await import(
-        /* @vite-ignore */ "@boxlite-ai/boxlite" as string,
-      ).catch((err) => {
-        throw new Error(
-          `LiteBoxSandbox: failed to load '@boxlite-ai/boxlite' — ` +
-          `pnpm add @boxlite-ai/boxlite (cause: ${String(err)})`,
-        );
-      })) as LiteBoxModule;
-      this.logger.log(`creating box (image=${this.opts.image ?? "node:22-bookworm"})`);
-      // The default jailer wraps the VM in bwrap, which cannot mount /proc when
-      // BoxLite itself runs inside a Docker container (unprivileged user ns does
-      // not own the PID ns -> EPERM, "The VM failed to start"). LITEBOX_JAILER=0
-      // opts out of the jailer; the micro-VM kernel boundary remains active.
-      const jailerEnabled = !("0" === process.env.LITEBOX_JAILER || "false" === String(process.env.LITEBOX_JAILER).toLowerCase());
-      const box = new mod.SimpleBox({
-        image: this.opts.image ?? "node:22-bookworm",
-        memoryMib: this.opts.memoryMib,
-        cpus: this.opts.cpus,
-        name: this.opts.name,
-        volumes: this.volumes,
-        network: { mode: "enabled" },
-        ...(jailerEnabled ? {} : { security: { jailerEnabled: false } }),
-      });
+  private ensureBox(): Promise<LiteBoxInstance> {
+    return this.lifecycle.ensure();
+  }
+
+  private async stopBox(box: LiteBoxInstance): Promise<void> {
+    try {
+      await box.stop();
+    } catch (err) {
+      this.logger.warn(`destroy stop failed: ${(err as Error).message}`);
+    }
+  }
+
+  private async createBox(): Promise<LiteBoxInstance> {
+    type LiteBoxModule = {
+      SimpleBox: new (options: {
+        image?: string;
+        memoryMib?: number;
+        cpus?: number;
+        name?: string;
+        volumes?: Array<{ hostPath: string; guestPath: string; readOnly?: boolean }>;
+        network?: { mode: "enabled" | "disabled"; allowNet?: string[] };
+      }) => LiteBoxInstance;
+    };
+    const mod = (await import(
+      /* @vite-ignore */ "@boxlite-ai/boxlite" as string,
+    ).catch((err) => {
+      throw new Error(
+        `LiteBoxSandbox: failed to load '@boxlite-ai/boxlite' — ` +
+        `pnpm add @boxlite-ai/boxlite (cause: ${String(err)})`,
+      );
+    })) as LiteBoxModule;
+    this.logger.log(`creating box (image=${this.opts.image ?? "node:22-bookworm"})`);
+    // The default jailer wraps the VM in bwrap, which cannot mount /proc when
+    // BoxLite itself runs inside a Docker container (unprivileged user ns does
+    // not own the PID ns -> EPERM, "The VM failed to start"). LITEBOX_JAILER=0
+    // opts out of the jailer; the micro-VM kernel boundary remains active.
+    const jailerEnabled = !("0" === process.env.LITEBOX_JAILER || "false" === String(process.env.LITEBOX_JAILER).toLowerCase());
+    const box = new mod.SimpleBox({
+      image: this.opts.image ?? "node:22-bookworm",
+      memoryMib: this.opts.memoryMib,
+      cpus: this.opts.cpus,
+      name: this.opts.name,
+      volumes: [...this.volumes],
+      network: { mode: "enabled" },
+      ...(jailerEnabled ? {} : { security: { jailerEnabled: false } }),
+    });
+    try {
       const workspace = await box.exec("mkdir", ["-p", "/workspace"]);
       if (workspace.exitCode !== 0) {
         throw new Error(
@@ -317,8 +331,14 @@ export class LiteBoxSandbox implements SandboxExecutor {
         );
       }
       return box;
-    })();
-    return this.boxPromise;
+    } catch (err) {
+      try {
+        await box.stop();
+      } catch (stopErr) {
+        this.logger.warn(`create rollback stop failed: ${(stopErr as Error).message}`);
+      }
+      throw err;
+    }
   }
 
   /**

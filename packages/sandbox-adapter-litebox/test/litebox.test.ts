@@ -268,6 +268,11 @@ describe("LiteBoxSandbox", () => {
     const sandbox = new LiteBoxSandbox();
     await expect(sandbox.readFile("a")).rejects.toThrow("copy out");
     await expect(sandbox.writeFile("b", "x")).rejects.toThrow("copy in");
+    box.exec
+      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "mkdir-stderr" })
+      .mockResolvedValueOnce({ exitCode: 1, stdout: "mkdir-stdout", stderr: "" });
+    await expect(sandbox.writeFile("dir/c", "x")).rejects.toThrow("could not create /workspace/dir: mkdir-stderr");
+    await expect(sandbox.writeFile("dir/d", "x")).rejects.toThrow("could not create /workspace/dir: mkdir-stdout");
     await sandbox.destroy();
 
     const cleanup = queueBox();
@@ -278,6 +283,115 @@ describe("LiteBoxSandbox", () => {
     rm.mockRestore();
     await cleanupFailure.destroy();
     expect(cleanup.copyOut).toHaveBeenCalled();
+  });
+
+  it("stops the box and rolls back to idle on post-create mkdir failure so retries succeed", async () => {
+    const warn = vi.fn();
+    const failedStderr = queueBox();
+    failedStderr.exec.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "ro-fs" });
+
+    const failedStdout = queueBox();
+    failedStdout.exec.mockResolvedValueOnce({ exitCode: 1, stdout: "disk-full", stderr: "" });
+    failedStdout.stop.mockRejectedValueOnce(new Error("stop rollback failed"));
+
+    const failedThrow = queueBox();
+    failedThrow.exec.mockRejectedValueOnce(new Error("vm crashed"));
+
+    const healthy = queueBox();
+
+    const sandbox = new LiteBoxSandbox({ logger: { warn, log: vi.fn() } });
+    await expect(sandbox.exec("echo 1")).rejects.toThrow("could not initialize /workspace: ro-fs");
+    expect(failedStderr.stop).toHaveBeenCalledOnce();
+
+    // Even if rollback stop() throws, the original mkdir error propagates and rollback still resets to idle.
+    await expect(sandbox.exec("echo 2")).rejects.toThrow("could not initialize /workspace: disk-full");
+    expect(failedStdout.stop).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith("create rollback stop failed: stop rollback failed");
+
+    await expect(sandbox.exec("echo 3")).rejects.toThrow("vm crashed");
+    expect(failedThrow.stop).toHaveBeenCalledOnce();
+
+    // Retry succeeds cleanly without permanent poisoning.
+    await expect(sandbox.exec("echo 4")).resolves.toBe("ok");
+    expect(healthy.stop).not.toHaveBeenCalled();
+    await sandbox.destroy();
+    expect(healthy.stop).toHaveBeenCalledOnce();
+  });
+
+  it("fails closed after destroy(), resets outputsMount and volumes, and never resurrects or hits ENOENT", async () => {
+    const root = await fs.mkdtemp(join(tmpdir(), "openma-litebox-destroy-"));
+    try {
+      const box = queueBox();
+      const sandbox = new LiteBoxSandbox({
+        memoryRoot: join(root, "memory"),
+        outputsRoot: join(root, "outputs"),
+        scratchRoot: join(root, "scratch"),
+        logger: { warn: vi.fn(), log: vi.fn() },
+      });
+
+      await sandbox.mountMemoryStore({ storeName: "mem", storeId: "store-1", readOnly: false });
+      await sandbox.mountSessionOutputs({ tenantId: "tenant-1", sessionId: "session-1" });
+      await expect(sandbox.exec("echo ready")).resolves.toBe("ok");
+
+      await sandbox.destroy();
+      await sandbox.destroy();
+      expect(box.stop).toHaveBeenCalledOnce();
+      expect((sandbox as unknown as { outputsMount: unknown }).outputsMount).toBeNull();
+      expect((sandbox as unknown as { volumes: unknown[] }).volumes).toEqual([]);
+
+      // Queue another box to prove no operation silently constructs it after destroy.
+      const extraBox = queueBox();
+      await expect(sandbox.exec("echo zombie")).rejects.toThrow("LiteBoxSandbox has been destroyed");
+      await expect(sandbox.readFile("a.txt")).rejects.toThrow("LiteBoxSandbox has been destroyed");
+      await expect(sandbox.readFileBytes("a.txt")).rejects.toThrow("LiteBoxSandbox has been destroyed");
+      await expect(sandbox.writeFile("a.txt", "hello")).rejects.toThrow("LiteBoxSandbox has been destroyed");
+      await expect(sandbox.writeFileBytes("a.txt", new Uint8Array([1]))).rejects.toThrow(
+        "LiteBoxSandbox has been destroyed",
+      );
+      await expect(sandbox.mountMemoryStore({ storeName: "m2", storeId: "s2", readOnly: false })).rejects.toThrow(
+        "LiteBoxSandbox has been destroyed",
+      );
+      await expect(sandbox.mountSessionOutputs({ tenantId: "tenant-1", sessionId: "session-1" })).rejects.toThrow(
+        "LiteBoxSandbox has been destroyed",
+      );
+      expect(extraBox.exec).not.toHaveBeenCalled();
+      expect(extraBox.stop).not.toHaveBeenCalled();
+      expect(sdk.options).toHaveLength(1);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("destroys a newly created box if destroy() races an in-flight creation without leaking", async () => {
+    const workdir = await fs.mkdtemp(join(tmpdir(), "openma-litebox-race-"));
+    try {
+      const box = queueBox();
+      let finishWorkspace!: (res: { exitCode: number; stdout: string; stderr: string }) => void;
+      let mkdirStarted!: () => void;
+      const started = new Promise<void>((resolve) => { mkdirStarted = resolve; });
+      box.exec.mockImplementationOnce(() => {
+        mkdirStarted();
+        return new Promise((resolve) => { finishWorkspace = resolve; });
+      });
+
+      const sandbox = new LiteBoxSandbox({ scratchRoot: workdir, logger: { warn: vi.fn(), log: vi.fn() } });
+      const pendingExec = sandbox.exec("echo race");
+      await started;
+
+      const d1 = sandbox.destroy();
+      const d2 = sandbox.destroy();
+      await expect(sandbox.readFile("during-destroy")).rejects.toThrow("LiteBoxSandbox has been destroyed");
+
+      finishWorkspace({ exitCode: 0, stdout: "", stderr: "" });
+      await expect(pendingExec).rejects.toThrow("LiteBoxSandbox has been destroyed");
+      await Promise.all([d1, d2]);
+
+      expect(box.stop).toHaveBeenCalledOnce();
+      await expect(fs.readdir(join(workdir, ".openma"))).resolves.toEqual([]);
+      await expect(sandbox.exec("echo after")).rejects.toThrow("LiteBoxSandbox has been destroyed");
+    } finally {
+      await fs.rm(workdir, { recursive: true, force: true });
+    }
   });
 
   it("destroy is repeatable and absorbs stop, create, and scratch cleanup failures", async () => {

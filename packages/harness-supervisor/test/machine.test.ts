@@ -573,4 +573,620 @@ describe("in-sandbox harness supervisor", () => {
 
     await expect(supervisor.dispatch(start)).rejects.toThrow("event sink failed");
   });
+
+  it("2A: stop() racing drain() during completion never resurrects state to drained", async () => {
+    // Subcase 1: run.stop() resolves run.completed while drain() is waiting on completion.
+    {
+      let complete!: (value: { exitCode: number }) => void;
+      const run = {
+        completed: new Promise<{ exitCode: number }>((resolve) => {
+          complete = resolve;
+        }),
+        drain: vi.fn(async () => {}),
+        stop: vi.fn(async () => {
+          complete({ exitCode: 0 });
+        }),
+      };
+      const events: unknown[] = [];
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        resolveHarness: vi.fn(async () => ({ start: vi.fn(async () => run) })),
+        emit: async (event) => {
+          events.push(event);
+        },
+      });
+
+      await supervisor.dispatch(start);
+      const pendingDrain = supervisor.dispatch({ type: "drain" });
+      await supervisor.dispatch({ type: "stop", reason: "aborted" });
+
+      await expect(pendingDrain).rejects.toThrow(/stopped/i);
+      expect(run.drain).not.toHaveBeenCalled();
+      expect(events).toEqual([
+        { type: "ready", protocol: "openma-harness-supervisor-v1" },
+      ]);
+      await expect(supervisor.dispatch({ type: "drain" })).rejects.toThrow(
+        /stopped/i,
+      );
+    }
+
+    // Subcase 2: run.completed never settles even after run.stop() — waiting drain() must still reject cleanly.
+    {
+      const run = {
+        completed: new Promise<{ exitCode: number }>(() => {}),
+        drain: vi.fn(async () => {}),
+        stop: vi.fn(async () => {}),
+      };
+      const events: unknown[] = [];
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        resolveHarness: vi.fn(async () => ({ start: vi.fn(async () => run) })),
+        emit: async (event) => {
+          events.push(event);
+        },
+      });
+
+      await supervisor.dispatch(start);
+      const pendingDrain = supervisor.dispatch({ type: "drain" });
+      await supervisor.dispatch({ type: "stop", reason: "aborted" });
+
+      await expect(pendingDrain).rejects.toThrow(/stopped/i);
+      expect(run.drain).not.toHaveBeenCalled();
+      expect(events).toEqual([
+        { type: "ready", protocol: "openma-harness-supervisor-v1" },
+      ]);
+    }
+  });
+
+  it("2A: stop() racing an in-flight run.drain() prevents drained or error resurrection", async () => {
+    // Subcase 1: run.drain() resolves after stop() starts.
+    {
+      let finishDrain!: () => void;
+      const run = {
+        completed: Promise.resolve({ exitCode: 0 }),
+        drain: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              finishDrain = resolve;
+            }),
+        ),
+        stop: vi.fn(async () => {}),
+      };
+      const events: unknown[] = [];
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        resolveHarness: vi.fn(async () => ({ start: vi.fn(async () => run) })),
+        emit: async (event) => {
+          events.push(event);
+        },
+      });
+
+      await supervisor.dispatch(start);
+      await supervisor.waitForCompletion();
+      const pendingDrain = supervisor.dispatch({ type: "drain" });
+      const pendingSecondDrain = supervisor.dispatch({ type: "drain" });
+      await vi.waitFor(() => expect(run.drain).toHaveBeenCalledOnce());
+
+      await supervisor.dispatch({ type: "stop", reason: "aborted" });
+      finishDrain();
+
+      await expect(pendingDrain).rejects.toThrow(/stopped/i);
+      await expect(pendingSecondDrain).rejects.toThrow(/stopped/i);
+      expect(events).toEqual([
+        { type: "ready", protocol: "openma-harness-supervisor-v1" },
+        { type: "completed", exitCode: 0 },
+      ]);
+      await expect(supervisor.dispatch({ type: "drain" })).rejects.toThrow(
+        /stopped/i,
+      );
+    }
+
+    // Subcase 2: run.drain() rejects after stop() starts — must stay stopped without emitting error.
+    {
+      let rejectDrain!: (error: Error) => void;
+      const run = {
+        completed: Promise.resolve({ exitCode: 0 }),
+        drain: vi.fn(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              rejectDrain = reject;
+            }),
+        ),
+        stop: vi.fn(async () => {}),
+      };
+      const events: unknown[] = [];
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        resolveHarness: vi.fn(async () => ({ start: vi.fn(async () => run) })),
+        emit: async (event) => {
+          events.push(event);
+        },
+      });
+
+      await supervisor.dispatch(start);
+      await supervisor.waitForCompletion();
+      const pendingDrain = supervisor.dispatch({ type: "drain" });
+      await vi.waitFor(() => expect(run.drain).toHaveBeenCalledOnce());
+
+      await supervisor.dispatch({ type: "stop", reason: "failed" });
+      rejectDrain(new Error("drain interrupted"));
+
+      await expect(pendingDrain).rejects.toThrow(/stopped/i);
+      expect(events).toEqual([
+        { type: "ready", protocol: "openma-harness-supervisor-v1" },
+        { type: "completed", exitCode: 0 },
+      ]);
+      await expect(supervisor.dispatch({ type: "drain" })).rejects.toThrow(
+        /stopped/i,
+      );
+    }
+  });
+
+  it("coalesces concurrent drain() calls into a single run.drain() and drained event", async () => {
+    let finishDrain!: () => void;
+    const run = {
+      completed: Promise.resolve({ exitCode: 0 }),
+      drain: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finishDrain = resolve;
+          }),
+      ),
+      stop: vi.fn(async () => {}),
+    };
+    const events: unknown[] = [];
+    const supervisor = createHarnessSupervisor({
+      heartbeatIntervalMs: 60_000,
+      resolveHarness: vi.fn(async () => ({ start: vi.fn(async () => run) })),
+      emit: async (event) => {
+        events.push(event);
+      },
+    });
+
+    await supervisor.dispatch(start);
+    await supervisor.waitForCompletion();
+    const firstDrain = supervisor.dispatch({ type: "drain" });
+    const secondDrain = supervisor.dispatch({ type: "drain" });
+    await vi.waitFor(() => expect(run.drain).toHaveBeenCalledOnce());
+    finishDrain();
+    await Promise.all([firstDrain, secondDrain]);
+
+    expect(run.drain).toHaveBeenCalledOnce();
+    expect(events).toEqual([
+      { type: "ready", protocol: "openma-harness-supervisor-v1" },
+      { type: "completed", exitCode: 0 },
+      { type: "drained" },
+    ]);
+  });
+
+  it("2B: run.stop() rejection settles to terminal stopped without torn running state", async () => {
+    let signal!: AbortSignal;
+    let checkpoint!: () => Promise<void>;
+    const stopMock = vi.fn(async () => {
+      throw new Error("SIGTERM EPERM");
+    });
+    const events: unknown[] = [];
+    const supervisor = createHarnessSupervisor({
+      heartbeatIntervalMs: 60_000,
+      resolveHarness: vi.fn(async () => ({
+        start: vi.fn(async (input) => {
+          signal = input.signal;
+          checkpoint = () =>
+            input.checkpoint({ sessionId: start.scope.sessionId });
+          return {
+            completed: new Promise<{ exitCode: number }>(() => {}),
+            drain: vi.fn(async () => {}),
+            stop: stopMock,
+          };
+        }),
+      })),
+      emit: async (event) => {
+        events.push(event);
+      },
+    });
+
+    await supervisor.dispatch(start);
+    await expect(
+      supervisor.dispatch({ type: "stop", reason: "aborted" }),
+    ).rejects.toThrow("SIGTERM EPERM");
+    expect(signal.aborted).toBe(true);
+
+    // Must not remain in running state: checkpoint.request, checkpoint(), and drain() all reject.
+    await expect(
+      supervisor.dispatch({ type: "checkpoint.request", requestId: "req_after_stop" }),
+    ).rejects.toThrow("Harness checkpoint request requires a running harness");
+    await expect(checkpoint()).rejects.toThrow(/stopped/i);
+    await expect(supervisor.dispatch({ type: "drain" })).rejects.toThrow(
+      /stopped/i,
+    );
+
+    // Subsequent stop() is an idempotent no-op and does not invoke run.stop() again.
+    await expect(
+      supervisor.dispatch({ type: "stop", reason: "failed" }),
+    ).resolves.toBeUndefined();
+    expect(stopMock).toHaveBeenCalledOnce();
+    expect(events).toEqual([
+      { type: "ready", protocol: "openma-harness-supervisor-v1" },
+    ]);
+  });
+
+  it("2B: coalesces concurrent double stop() calls without invoking run.stop() twice", async () => {
+    let finishStop!: () => void;
+    const stopMock = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishStop = resolve;
+        }),
+    );
+    const supervisor = createHarnessSupervisor({
+      heartbeatIntervalMs: 60_000,
+      resolveHarness: vi.fn(async () => ({
+        start: vi.fn(async () => ({
+          completed: new Promise<{ exitCode: number }>(() => {}),
+          drain: vi.fn(async () => {}),
+          stop: stopMock,
+        })),
+      })),
+      emit: vi.fn(async () => {}),
+    });
+
+    await supervisor.dispatch(start);
+    const firstStop = supervisor.dispatch({ type: "stop", reason: "aborted" });
+    const secondStop = supervisor.dispatch({ type: "stop", reason: "failed" });
+    const closeDuringStop = supervisor.close();
+
+    expect(stopMock).toHaveBeenCalledOnce();
+    expect(stopMock).toHaveBeenCalledWith("aborted");
+
+    finishStop();
+    await Promise.all([firstStop, secondStop, closeDuringStop]);
+    expect(stopMock).toHaveBeenCalledOnce();
+  });
+
+  it("2C: checkpoint() fails closed during and after stop() and settles in-flight waiters on stop/fail/complete", async () => {
+    // During stop() (stopping) and after stop() (stopped): no zombie checkpoint event and no hang.
+    {
+      let finishStop!: () => void;
+      let checkpoint!: () => Promise<void>;
+      const events: unknown[] = [];
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        resolveHarness: vi.fn(async () => ({
+          start: vi.fn(async (input) => {
+            checkpoint = () =>
+              input.checkpoint({ sessionId: start.scope.sessionId });
+            return {
+              completed: new Promise<{ exitCode: number }>(() => {}),
+              drain: vi.fn(async () => {}),
+              stop: vi.fn(
+                () =>
+                  new Promise<void>((resolve) => {
+                    finishStop = resolve;
+                  }),
+              ),
+            };
+          }),
+        })),
+        emit: async (event) => {
+          events.push(event);
+        },
+      });
+
+      await supervisor.dispatch(start);
+      const inFlight = checkpoint();
+      await vi.waitFor(() =>
+        expect(events).toContainEqual({
+          type: "checkpoint",
+          checkpointId: "checkpoint_1",
+          sessionId: start.scope.sessionId,
+        }),
+      );
+
+      const stopping = supervisor.dispatch({ type: "stop", reason: "aborted" });
+      await expect(inFlight).rejects.toThrow(
+        "Harness checkpoint interrupted: aborted",
+      );
+      await expect(checkpoint()).rejects.toThrow(
+        "Cannot checkpoint harness in stopping state",
+      );
+
+      finishStop();
+      await stopping;
+
+      await expect(checkpoint()).rejects.toThrow(
+        "Cannot checkpoint harness in stopped state",
+      );
+      expect(events).toEqual([
+        { type: "ready", protocol: "openma-harness-supervisor-v1" },
+        {
+          type: "checkpoint",
+          checkpointId: "checkpoint_1",
+          sessionId: start.scope.sessionId,
+        },
+      ]);
+    }
+
+    // In-flight checkpoint settles cleanly when run completes normally, and late checkpoint() fails closed.
+    {
+      let complete!: (value: { exitCode: number }) => void;
+      let checkpoint!: () => Promise<void>;
+      const events: unknown[] = [];
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        resolveHarness: vi.fn(async () => ({
+          start: vi.fn(async (input) => {
+            checkpoint = () =>
+              input.checkpoint({ sessionId: start.scope.sessionId });
+            return {
+              completed: new Promise<{ exitCode: number }>((resolve) => {
+                complete = resolve;
+              }),
+              drain: vi.fn(async () => {}),
+              stop: vi.fn(async () => {}),
+            };
+          }),
+        })),
+        emit: async (event) => {
+          events.push(event);
+        },
+      });
+
+      await supervisor.dispatch(start);
+      const inFlight = checkpoint();
+      await vi.waitFor(() =>
+        expect(events).toContainEqual(
+          expect.objectContaining({ type: "checkpoint", checkpointId: "checkpoint_1" }),
+        ),
+      );
+      complete({ exitCode: 0 });
+      await expect(inFlight).rejects.toThrow(
+        "Harness checkpoint interrupted: completed",
+      );
+      await supervisor.waitForCompletion();
+      await expect(checkpoint()).rejects.toThrow(
+        "Cannot checkpoint harness in completed state",
+      );
+      // Host checkpoint.request after completion/drain is a clean no-op.
+      await expect(
+        supervisor.dispatch({ type: "checkpoint.request", requestId: "late_req" }),
+      ).resolves.toBeUndefined();
+      await supervisor.dispatch({ type: "drain" });
+      await expect(
+        supervisor.dispatch({ type: "checkpoint.request", requestId: "after_drain" }),
+      ).resolves.toBeUndefined();
+      await expect(checkpoint()).rejects.toThrow(
+        "Cannot checkpoint harness in drained state",
+      );
+    }
+
+    // In-flight checkpoint settles cleanly when run fails or emits an invalid exit code.
+    {
+      let rejectRun!: (error: Error) => void;
+      let checkpoint!: () => Promise<void>;
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        resolveHarness: vi.fn(async () => ({
+          start: vi.fn(async (input) => {
+            checkpoint = () =>
+              input.checkpoint({ sessionId: start.scope.sessionId });
+            return {
+              completed: new Promise<{ exitCode: number }>((_resolve, reject) => {
+                rejectRun = reject;
+              }),
+              drain: vi.fn(async () => {}),
+              stop: vi.fn(async () => {}),
+            };
+          }),
+        })),
+        emit: vi.fn(async () => {}),
+      });
+
+      await supervisor.dispatch(start);
+      const inFlight = checkpoint();
+      await Promise.resolve();
+      rejectRun(new Error("harness died"));
+      await expect(inFlight).rejects.toThrow("harness died");
+      await expect(supervisor.waitForCompletion()).rejects.toThrow(
+        "harness died",
+      );
+      await expect(checkpoint()).rejects.toThrow(
+        "Cannot checkpoint harness in failed state",
+      );
+    }
+
+    // stop() interrupting checkpoint() while emit() is still in flight and subsequently rejects.
+    {
+      let rejectCheckpointEmit!: (error: Error) => void;
+      let checkpoint!: () => Promise<void>;
+      let emitCall = 0;
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        resolveHarness: vi.fn(async () => ({
+          start: vi.fn(async (input) => {
+            checkpoint = () =>
+              input.checkpoint({ sessionId: start.scope.sessionId });
+            return {
+              completed: new Promise<{ exitCode: number }>(() => {}),
+              drain: vi.fn(async () => {}),
+              stop: vi.fn(async () => {}),
+            };
+          }),
+        })),
+        emit: async (event) => {
+          emitCall += 1;
+          if (emitCall === 2 && event.type === "checkpoint") {
+            await new Promise<void>((_resolve, reject) => {
+              rejectCheckpointEmit = reject;
+            });
+          }
+        },
+      });
+
+      await supervisor.dispatch(start);
+      const pendingCp = checkpoint();
+      await vi.waitFor(() => expect(emitCall).toBe(2));
+      const stopPromise = supervisor.dispatch({ type: "stop", reason: "aborted" });
+      rejectCheckpointEmit(new Error("checkpoint write broken"));
+      await expect(pendingCp).rejects.toThrow("checkpoint write broken");
+      await stopPromise;
+    }
+  });
+
+  it("validates empty checkpoint.request id and rejects non-running phases", async () => {
+    const supervisor = createHarnessSupervisor({
+      heartbeatIntervalMs: 60_000,
+      resolveHarness: vi.fn(async () => null),
+      emit: vi.fn(async () => {}),
+    });
+
+    await expect(
+      supervisor.dispatch({ type: "checkpoint.request", requestId: "" }),
+    ).rejects.toThrow("Harness checkpoint request requires a non-empty id");
+    await expect(
+      supervisor.dispatch({ type: "checkpoint.request", requestId: "req_1" }),
+    ).rejects.toThrow("Harness checkpoint request requires a running harness");
+  });
+
+  it("handles stop() racing startup, late harness start, ready emit races, and terminal stop no-ops", async () => {
+    // stop() during harness.start() followed by late run resolution stops the late run (even if its stop() rejects).
+    {
+      let resolveStart!: (run: {
+        completed: Promise<{ exitCode: number }>;
+        drain(): Promise<void>;
+        stop(reason: "aborted" | "failed"): Promise<void>;
+      }) => void;
+      const events: unknown[] = [];
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        resolveHarness: vi.fn(async () => ({
+          start: vi.fn(
+            () =>
+              new Promise<{
+                completed: Promise<{ exitCode: number }>;
+                drain(): Promise<void>;
+                stop(reason: "aborted" | "failed"): Promise<void>;
+              }>((resolve) => {
+                resolveStart = resolve;
+              }),
+          ),
+        })),
+        emit: async (event) => {
+          events.push(event);
+        },
+      });
+
+      const starting = supervisor.dispatch(start);
+      await expect(supervisor.dispatch(start)).rejects.toThrow(
+        /already started/i,
+      );
+      await supervisor.dispatch({ type: "stop", reason: "aborted" });
+
+      const lateStop = vi.fn(async () => {
+        throw new Error("late stop failed");
+      });
+      resolveStart({
+        completed: new Promise<{ exitCode: number }>(() => {}),
+        drain: vi.fn(async () => {}),
+        stop: lateStop,
+      });
+
+      await expect(starting).rejects.toThrow("Harness stopped: aborted");
+      expect(lateStop).toHaveBeenCalledWith("aborted");
+      expect(events).toEqual([]);
+    }
+
+    // stop() while emit({ type: "ready" }) is pending skips starting heartbeat.
+    {
+      let finishReadyEmit!: () => void;
+      const sleep = vi.fn(async () => {});
+      const run = {
+        completed: new Promise<{ exitCode: number }>(() => {}),
+        drain: vi.fn(async () => {}),
+        stop: vi.fn(async () => {}),
+      };
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        scheduler: { sleep },
+        resolveHarness: vi.fn(async () => ({ start: vi.fn(async () => run) })),
+        emit: async () => {
+          await new Promise<void>((resolve) => {
+            finishReadyEmit = resolve;
+          });
+        },
+      });
+
+      const starting = supervisor.dispatch(start);
+      await vi.waitFor(() => expect(finishReadyEmit).toBeTypeOf("function"));
+      const stopping = supervisor.dispatch({ type: "stop", reason: "aborted" });
+      finishReadyEmit();
+      await Promise.all([starting, stopping]);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(run.stop).toHaveBeenCalledWith("aborted");
+    }
+
+    // Single-shot ready emit failure transitions to failed and emits error event.
+    {
+      const events: unknown[] = [];
+      let first = true;
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        resolveHarness: vi.fn(async () => ({
+          start: vi.fn(async () => ({
+            completed: new Promise<{ exitCode: number }>(() => {}),
+            drain: vi.fn(async () => {}),
+            stop: vi.fn(async () => {}),
+          })),
+        })),
+        emit: async (event) => {
+          if (first) {
+            first = false;
+            throw new Error("ready sink hiccup");
+          }
+          events.push(event);
+        },
+      });
+
+      await expect(supervisor.dispatch(start)).rejects.toThrow(
+        "ready sink hiccup",
+      );
+      expect(events).toEqual([
+        { type: "error", message: "ready sink hiccup" },
+      ]);
+      // Terminal failed state treats stop() as an absorbing no-op.
+      await expect(
+        supervisor.dispatch({ type: "stop", reason: "failed" }),
+      ).resolves.toBeUndefined();
+      await expect(supervisor.dispatch({ type: "drain" })).rejects.toThrow(
+        /failed/i,
+      );
+    }
+
+    // Event sink failure while emitting completed settles waitForCompletion() with the emit error.
+    {
+      let complete!: (value: { exitCode: number }) => void;
+      const supervisor = createHarnessSupervisor({
+        heartbeatIntervalMs: 60_000,
+        resolveHarness: vi.fn(async () => ({
+          start: vi.fn(async () => ({
+            completed: new Promise<{ exitCode: number }>((resolve) => {
+              complete = resolve;
+            }),
+            drain: vi.fn(async () => {}),
+            stop: vi.fn(async () => {}),
+          })),
+        })),
+        emit: async (event) => {
+          if (event.type === "completed") {
+            throw new Error("completed sink failed");
+          }
+        },
+      });
+
+      await supervisor.dispatch(start);
+      complete({ exitCode: 0 });
+      await expect(supervisor.waitForCompletion()).rejects.toThrow(
+        "completed sink failed",
+      );
+    }
+  });
 });

@@ -63,6 +63,31 @@ export {
 } from "./execution-guard";
 
 export {
+  initialLazySandboxFsmState,
+  isLazySandboxActive,
+  isLazySandboxDestroyedOrDestroying,
+  hashLazySandboxDiscreteState,
+  stepLazySandboxLifecycle,
+  checkLazySandboxLifecycleInvariants,
+  checkLazySandboxLifecycleTransitionInvariants,
+  type LazySandboxPhase,
+  type LazySandboxFsmState,
+  type LazySandboxFsmInput,
+  type LazySandboxFsmInputType,
+  type LazySandboxFsmEffect,
+  type LazySandboxFsmEffectFor,
+  type LazySandboxFsmRejectionReason,
+  type LazySandboxFsmStepResult,
+  type LazySandboxInvariantViolation,
+} from "./lazy-lifecycle-fsm";
+
+export {
+  LazySandboxDestroyedError,
+  LazySandboxLifecycle,
+  type LazySandboxLifecycleOptions,
+} from "./lazy-lifecycle";
+
+export {
   DefaultSandboxOrchestrator,
   type SandboxOrchestrator,
   type SandboxCapabilities,

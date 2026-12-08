@@ -195,12 +195,19 @@ describe("official Anthropic EnvironmentWorker compatibility", () => {
       workdir,
     }).run(controller.signal);
 
+    // @anthropic-ai/sdk@1.17.0 calls retrieve_session twice during a claimed run:
+    // 1. EnvironmentWorker reads the session before starting the runner (to check
+    //    terminated status, build AgentToolContext, and set up memory/skills).
+    // 2. SessionToolRunner calls sessions.retrieve after opening the event stream
+    //    and before listing history (to detect archived/terminated status and
+    //    current idle state on each connection).
     expect(calls.map((call) => call.operation)).toEqual([
       "poll",
       "ack",
       "heartbeat",
       "retrieve_session",
       "stream_events",
+      "retrieve_session",
       "list_events",
       "send_events",
       "stop",

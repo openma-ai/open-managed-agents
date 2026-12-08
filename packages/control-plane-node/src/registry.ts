@@ -49,8 +49,28 @@ import {
   ledgerToApiTokenUsage,
   type NodeHarnessUsageLedger,
 } from "./lib/node-harness-usage.js";
+import {
+  initialSessionRegistryFsmState,
+  stepSessionRegistry,
+  type SessionRegistryFsmState,
+  type SessionRegistryInput,
+  type SessionRegistryPhase,
+  type SessionRegistryStepResult,
+} from "./session-registry-fsm.js";
 
 const log = getLogger("session-registry");
+
+export class SessionRegistryClosedError extends Error {
+  override readonly name = "SessionRegistryClosedError";
+  readonly sessionId: string;
+  readonly phase: SessionRegistryPhase;
+
+  constructor(sessionId: string, phase: SessionRegistryPhase) {
+    super(`SessionRegistry is ${phase}; cannot initialize session "${sessionId}"`);
+    this.sessionId = sessionId;
+    this.phase = phase;
+  }
+}
 
 export interface SessionRegistryDeps {
   sql: SqlClient;
@@ -114,25 +134,53 @@ export interface SessionRegistryDeps {
   sqlDialect?: "sqlite" | "postgres" | "mysql";
 }
 
-interface SessionEntry {
+export interface SessionEntry {
   machine: SessionStateMachine;
   sandbox: SandboxPort;
   eventLog: SqlEventLog;
   usageLedger: NodeHarnessUsageLedger;
 }
 
+type RuntimeSlot =
+  | {
+      kind: "building";
+      buildId: number;
+      promise: Promise<SessionEntry>;
+      settled: Promise<void>;
+    }
+  | {
+      kind: "ready";
+      buildId: number;
+      entry: SessionEntry;
+    };
+
 export class SessionRegistry {
-  private map = new Map<string, Promise<SessionEntry>>();
+  private fsmState: SessionRegistryFsmState = initialSessionRegistryFsmState();
+  private runtimeSlots = new Map<string, RuntimeSlot>();
+  private shutdownPromise: Promise<void> | null = null;
 
   constructor(private deps: SessionRegistryDeps) {}
+
+  /** Current immutable FSM snapshot (phase + per-session slot states). */
+  get state(): SessionRegistryFsmState {
+    return this.fsmState;
+  }
+
+  /** Current registry lifecycle phase (`open | shutting_down | closed`). */
+  get phase(): SessionRegistryPhase {
+    return this.fsmState.phase;
+  }
 
   async getApiTokenUsage(
     sessionId: string,
   ): Promise<ReturnType<typeof ledgerToApiTokenUsage> | null> {
-    const entry = await this.map.get(sessionId);
-    if (entry === undefined) return null;
+    const slot = this.runtimeSlots.get(sessionId);
+    if (slot === undefined) return null;
+    if (slot.kind === "ready") {
+      return ledgerToApiTokenUsage(slot.entry.usageLedger);
+    }
     try {
-      const resolved = await entry;
+      const resolved = await slot.promise;
       return ledgerToApiTokenUsage(resolved.usageLedger);
     } catch {
       return null;
@@ -144,14 +192,57 @@ export class SessionRegistry {
    * sandbox + adapter aren't built until first access. Cached: the same
    * machine is reused across HTTP requests (so chokidar watcher /
    * recovery / repeated user.messages all hit the same in-memory state).
+   *
+   * Rejects once shutdown has begun (`shutting_down` / `closed`). Failed
+   * builds roll back any allocated sandbox and evict their slot so retries
+   * are never permanently poisoned.
    */
   async getOrCreate(sessionId: string, tenantId: string): Promise<SessionEntry> {
-    let p = this.map.get(sessionId);
-    if (!p) {
-      p = this.build(sessionId, tenantId);
-      this.map.set(sessionId, p);
+    const step = this.applyFsm({ type: "get_or_create", sessionId });
+    if (!step.ok) {
+      throw new SessionRegistryClosedError(sessionId, this.fsmState.phase);
     }
-    return p;
+
+    const effect = step.effects[0];
+    if (!effect) {
+      throw new SessionRegistryClosedError(sessionId, this.fsmState.phase);
+    }
+
+    switch (effect.type) {
+      case "reuse_ready": {
+        const slot = this.runtimeSlots.get(sessionId);
+        if (slot?.kind === "ready" && slot.buildId === effect.buildId) {
+          return slot.entry;
+        }
+        throw new Error(`SessionRegistry runtime slot mismatch for ready session "${sessionId}"`);
+      }
+      case "join_building": {
+        const slot = this.runtimeSlots.get(sessionId);
+        if (slot?.kind === "building" && slot.buildId === effect.buildId) {
+          return slot.promise;
+        }
+        throw new Error(`SessionRegistry runtime slot mismatch for building session "${sessionId}"`);
+      }
+      case "start_build": {
+        let resolvePromise!: (entry: SessionEntry) => void;
+        let rejectPromise!: (err: unknown) => void;
+        const promise = new Promise<SessionEntry>((resolve, reject) => {
+          resolvePromise = resolve;
+          rejectPromise = reject;
+        });
+        const settled = promise.then(() => undefined, () => undefined);
+        this.runtimeSlots.set(sessionId, {
+          kind: "building",
+          buildId: effect.buildId,
+          promise,
+          settled,
+        });
+        void this.build(sessionId, tenantId, effect.buildId).then(resolvePromise, rejectPromise);
+        return promise;
+      }
+      default:
+        throw new Error(`SessionRegistry unexpected get_or_create effect "${effect.type}"`);
+    }
   }
 
   /**
@@ -165,6 +256,7 @@ export class SessionRegistry {
    * what apps/main-node did inline before this refactor.
    */
   async bootstrap(): Promise<void> {
+    if (this.fsmState.phase !== "open") return;
     const r = await this.deps.sql
       .prepare(
         `SELECT id, tenant_id FROM sessions WHERE status='running' AND turn_id IS NOT NULL`,
@@ -174,7 +266,14 @@ export class SessionRegistry {
     if (rows.length === 0) return;
     log.info({ op: "session_registry.bootstrap", recovering: rows.length }, `bootstrap: recovering ${rows.length} interrupted session(s)`);
     for (const row of rows) {
-      const entry = await this.getOrCreate(row.id, row.tenant_id);
+      if (this.fsmState.phase !== "open") return;
+      let entry: SessionEntry;
+      try {
+        entry = await this.getOrCreate(row.id, row.tenant_id);
+      } catch (err) {
+        if (err instanceof SessionRegistryClosedError) return;
+        throw err;
+      }
       try {
         await entry.machine.onWake();
       } catch (err) {
@@ -187,20 +286,16 @@ export class SessionRegistry {
   }
 
   /**
-   * Tear down all in-process sessions on shutdown. Best-effort; the
-   * sessions row stays as-is (status='idle' for normal exits, status=
-   * 'running' for kill -9, which the next bootstrap will handle).
+   * Tear down all in-process sessions on shutdown. Idempotent: transitions
+   * `open -> shutting_down -> closed`, rejects new `getOrCreate()` calls,
+   * waits for and destroys any in-flight `building` sandboxes, and shuts
+   * down every `ready` machine before resolving.
    */
   async shutdown(): Promise<void> {
-    for (const p of this.map.values()) {
-      try {
-        const entry = await p;
-        await entry.machine.shutdown();
-      } catch {
-        /* best-effort */
-      }
+    if (!this.shutdownPromise) {
+      this.shutdownPromise = this.performShutdown();
     }
-    this.map.clear();
+    return this.shutdownPromise;
   }
 
   /**
@@ -211,117 +306,227 @@ export class SessionRegistry {
    * agent.message_stream_end(status="aborted") event chain.
    */
   interrupt(sessionId: string): void {
-    const p = this.map.get(sessionId);
-    if (!p) return;
-    p.then((entry) => {
-      const m = entry.machine as unknown as {
-        interrupt?: () => void;
-        abortInFlight?: () => void;
-      };
-      if (typeof m.interrupt === "function") m.interrupt();
-      else if (typeof m.abortInFlight === "function") m.abortInFlight();
-      // If the machine doesn't expose either method, the user.interrupt
-      // event is appended to the log by the route handler (P3 wires the
-      // actual abort plumbing into SessionStateMachine).
-    }).catch(() => {
-      /* getOrCreate failed — nothing to abort */
-    });
+    const slot = this.runtimeSlots.get(sessionId);
+    if (!slot) return;
+    if (slot.kind === "ready") {
+      this.invokeInterrupt(slot.entry.machine);
+      return;
+    }
+    slot.promise
+      .then((entry) => {
+        this.invokeInterrupt(entry.machine);
+      })
+      .catch(() => {
+        /* getOrCreate failed — nothing to abort */
+      });
   }
 
   // ── helpers ─────────────────────────────────────────────────────────
 
+  private applyFsm(input: SessionRegistryInput): SessionRegistryStepResult {
+    const result = stepSessionRegistry(this.fsmState, input);
+    this.fsmState = result.state;
+    for (const effect of result.effects) {
+      if (effect.type === "evict_slot") {
+        const current = this.runtimeSlots.get(effect.sessionId);
+        if (current?.buildId === effect.buildId) {
+          this.runtimeSlots.delete(effect.sessionId);
+        }
+      }
+    }
+    return result;
+  }
+
+  private async performShutdown(): Promise<void> {
+    const step = this.applyFsm({ type: "begin_shutdown" });
+    const tasks: Promise<void>[] = [];
+
+    for (const effect of step.effects) {
+      if (effect.type !== "teardown_ready") continue;
+      const slot = this.runtimeSlots.get(effect.sessionId);
+      tasks.push(
+        (async () => {
+          try {
+            if (slot?.kind === "ready" && slot.buildId === effect.buildId) {
+              await slot.entry.machine.shutdown();
+            }
+          } catch (err) {
+            log.warn(
+              { err, op: "session_registry.shutdown.session_failed", session_id: effect.sessionId },
+              `session shutdown(${effect.sessionId}) failed`,
+            );
+          } finally {
+            this.applyFsm({
+              type: "teardown_completed",
+              sessionId: effect.sessionId,
+              buildId: effect.buildId,
+            });
+          }
+        })(),
+      );
+    }
+
+    for (const slot of this.runtimeSlots.values()) {
+      if (slot.kind === "building") {
+        tasks.push(slot.settled);
+      }
+    }
+
+    await Promise.all(tasks);
+  }
+
+  private invokeInterrupt(machine: SessionStateMachine): void {
+    const m = machine as unknown as {
+      interrupt?: () => void;
+      abortInFlight?: () => void;
+    };
+    if (typeof m.interrupt === "function") m.interrupt();
+    else if (typeof m.abortInFlight === "function") m.abortInFlight();
+    // If the machine doesn't expose either method, the user.interrupt
+    // event is appended to the log by the route handler (P3 wires the
+    // actual abort plumbing into SessionStateMachine).
+  }
+
+  private async safeDestroySandbox(
+    sessionId: string,
+    sandbox: SandboxPort,
+    reason: "build_failed" | "shutdown",
+  ): Promise<void> {
+    if (!sandbox.destroy) return;
+    try {
+      await sandbox.destroy();
+    } catch (err) {
+      log.warn(
+        { err, op: "session_registry.sandbox_destroy_failed", session_id: sessionId, reason },
+        `failed to destroy sandbox during ${reason} rollback`,
+      );
+    }
+  }
+
   private async build(
     sessionId: string,
     tenantId: string,
+    buildId: number,
   ): Promise<SessionEntry> {
     const sandboxWorkdir = join(this.deps.sandboxWorkdirRoot, sessionId);
-    const sandbox = await this.deps.buildSandbox(sessionId, sandboxWorkdir);
-
-    // Resolve the per-session memory bindings + outputs flag, then hand
-    // the whole bundle to the orchestrator. The orchestrator owns
-    // ordering (restore first, mounts last) so
-    // the registry no longer reasons about it.
-    const memoryBindings = await this.deps.sql
-      .prepare(`SELECT store_id, access FROM session_memory_stores WHERE session_id = ?`)
-      .bind(sessionId)
-      .all<{ store_id: string; access: string }>();
-    const memoryMounts: OrchestratorMemoryMount[] = [];
-    for (const binding of memoryBindings.results ?? []) {
-      const store = await this.deps.memoryService.getStore({ tenantId, storeId: binding.store_id });
-      if (!store) continue;
-      memoryMounts.push({
-        storeName: store.name,
-        storeId: binding.store_id,
-        readOnly: binding.access === "read_only",
-      });
+    let sandbox: SandboxPort;
+    try {
+      sandbox = await this.deps.buildSandbox(sessionId, sandboxWorkdir);
+    } catch (err) {
+      this.applyFsm({ type: "build_failed", sessionId, buildId });
+      throw err;
     }
-    await this.deps.sandboxOrchestrator.provision(sandbox, {
-      sessionId,
-      tenantId,
-      memoryMounts,
-      mountOutputs: true,
-      backup: { restoreOnWarm: true },
-    });
 
-    const eventLog = this.deps.newEventLog(sessionId);
-    const streams = new SqlStreamRepo(this.deps.sql, sessionId, this.deps.sqlDialect ?? "sqlite");
+    const acquired = this.applyFsm({ type: "sandbox_acquired", sessionId, buildId });
+    if (acquired.effects.some((effect) => effect.type === "destroy_sandbox")) {
+      await this.safeDestroySandbox(sessionId, sandbox, "shutdown");
+      this.applyFsm({ type: "rollback_completed", sessionId, buildId });
+      throw new SessionRegistryClosedError(sessionId, this.fsmState.phase);
+    }
 
-    const adapter = new RuntimeAdapterImpl({
-      sql: this.deps.sql,
-      eventLog,
-      streams,
-      sandbox,
-      // Node has no eviction — leave hintTurnInFlight unset.
-    });
-
-    const usageLedger = createNodeHarnessUsageLedger();
-
-    const machine = new SessionStateMachine({
-      sessionId,
-      tenantId,
-      adapter,
-      sandbox,
-      loadAgent: async (agentId) => {
-        // The session snapshot is the frozen user config plus the integration
-        // MCP wiring refreshed on resume. Sub-agents still resolve live.
-        const stored = await this.deps.sql
-          .prepare(`SELECT agent_id, agent_snapshot FROM sessions WHERE id = ?`)
-          .bind(sessionId)
-          .first<{ agent_id: string | null; agent_snapshot: string | null }>();
-        if (stored?.agent_id === agentId && stored.agent_snapshot) {
-          try {
-            return JSON.parse(stored.agent_snapshot) as AgentConfig;
-          } catch {
-            // Fall through to the live agent.
-          }
-        }
-        return (await loadRuntimeAgentSnapshot(this.deps.agentStore, tenantId, agentId)) as AgentConfig | null;
-      },
-      // Memory + outputs mounting happens in the orchestrator above.
-      // SessionStateMachine still accepts the hooks for CF parity but
-      // Node passes no-ops since the work has already been done.
-      mountMemoryStores: async () => {},
-      mountSessionOutputs: async () => {},
-      buildModel: (agent) => this.deps.buildModel(agent, tenantId),
-      buildTools: (agent, sb) => this.deps.buildTools(agent, sb, tenantId, sessionId),
-      buildHarness: (agent) => this.deps.buildHarness(agent),
-      buildHarnessContext: (input) =>
-        this.deps.buildHarnessContext({
-          ...input,
-          sessionId,
-          tenantId,
-          eventLog,
-          usageLedger,
-        }),
-      beforeSandboxDestroy: async () => {
-        await this.deps.sandboxOrchestrator.snapshotWorkspaceNow(sandbox, {
-          sessionId,
-          tenantId,
+    let entry: SessionEntry;
+    try {
+      // Resolve the per-session memory bindings + outputs flag, then hand
+      // the whole bundle to the orchestrator. The orchestrator owns
+      // ordering (restore first, mounts last) so
+      // the registry no longer reasons about it.
+      const memoryBindings = await this.deps.sql
+        .prepare(`SELECT store_id, access FROM session_memory_stores WHERE session_id = ?`)
+        .bind(sessionId)
+        .all<{ store_id: string; access: string }>();
+      const memoryMounts: OrchestratorMemoryMount[] = [];
+      for (const binding of memoryBindings.results ?? []) {
+        const store = await this.deps.memoryService.getStore({ tenantId, storeId: binding.store_id });
+        if (!store) continue;
+        memoryMounts.push({
+          storeName: store.name,
+          storeId: binding.store_id,
+          readOnly: binding.access === "read_only",
         });
-      },
-      publish: (event: SessionEvent) => this.deps.hub.publish(sessionId, event),
-    });
+      }
+      await this.deps.sandboxOrchestrator.provision(sandbox, {
+        sessionId,
+        tenantId,
+        memoryMounts,
+        mountOutputs: true,
+        backup: { restoreOnWarm: true },
+      });
 
-    return { machine, sandbox, eventLog, usageLedger };
+      const eventLog = this.deps.newEventLog(sessionId);
+      const streams = new SqlStreamRepo(this.deps.sql, sessionId, this.deps.sqlDialect ?? "sqlite");
+
+      const adapter = new RuntimeAdapterImpl({
+        sql: this.deps.sql,
+        eventLog,
+        streams,
+        sandbox,
+        // Node has no eviction — leave hintTurnInFlight unset.
+      });
+
+      const usageLedger = createNodeHarnessUsageLedger();
+
+      const machine = new SessionStateMachine({
+        sessionId,
+        tenantId,
+        adapter,
+        sandbox,
+        loadAgent: async (agentId) => {
+          // The session snapshot is the frozen user config plus the integration
+          // MCP wiring refreshed on resume. Sub-agents still resolve live.
+          const stored = await this.deps.sql
+            .prepare(`SELECT agent_id, agent_snapshot FROM sessions WHERE id = ?`)
+            .bind(sessionId)
+            .first<{ agent_id: string | null; agent_snapshot: string | null }>();
+          if (stored?.agent_id === agentId && stored.agent_snapshot) {
+            try {
+              return JSON.parse(stored.agent_snapshot) as AgentConfig;
+            } catch {
+              // Fall through to the live agent.
+            }
+          }
+          return (await loadRuntimeAgentSnapshot(this.deps.agentStore, tenantId, agentId)) as AgentConfig | null;
+        },
+        // Memory + outputs mounting happens in the orchestrator above.
+        // SessionStateMachine still accepts the hooks for CF parity but
+        // Node passes no-ops since the work has already been done.
+        mountMemoryStores: async () => {},
+        mountSessionOutputs: async () => {},
+        buildModel: (agent) => this.deps.buildModel(agent, tenantId),
+        buildTools: (agent, sb) => this.deps.buildTools(agent, sb, tenantId, sessionId),
+        buildHarness: (agent) => this.deps.buildHarness(agent),
+        buildHarnessContext: (input) =>
+          this.deps.buildHarnessContext({
+            ...input,
+            sessionId,
+            tenantId,
+            eventLog,
+            usageLedger,
+          }),
+        beforeSandboxDestroy: async () => {
+          await this.deps.sandboxOrchestrator.snapshotWorkspaceNow(sandbox, {
+            sessionId,
+            tenantId,
+          });
+        },
+        publish: (event: SessionEvent) => this.deps.hub.publish(sessionId, event),
+      });
+
+      entry = { machine, sandbox, eventLog, usageLedger };
+    } catch (err) {
+      this.applyFsm({ type: "build_failed", sessionId, buildId });
+      await this.safeDestroySandbox(sessionId, sandbox, "build_failed");
+      this.applyFsm({ type: "rollback_completed", sessionId, buildId });
+      throw err;
+    }
+
+    const committed = this.applyFsm({ type: "build_succeeded", sessionId, buildId });
+    if (committed.effects.some((effect) => effect.type === "destroy_sandbox")) {
+      await this.safeDestroySandbox(sessionId, sandbox, "shutdown");
+      this.applyFsm({ type: "rollback_completed", sessionId, buildId });
+      throw new SessionRegistryClosedError(sessionId, this.fsmState.phase);
+    }
+
+    this.runtimeSlots.set(sessionId, { kind: "ready", buildId, entry });
+    return entry;
   }
 }
