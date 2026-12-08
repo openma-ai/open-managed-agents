@@ -126,7 +126,7 @@ import {
 } from "@open-managed-agents/managed-agents-adapters-http";
 import type { CredentialDocumentCipher } from "@open-managed-agents/credential-store-sql";
 import type { DeploymentResourceSecretCipher } from "@open-managed-agents/deployment-store-sql";
-import type { EnvironmentWorkSecretCipher } from "@open-managed-agents/environment-work-store-sql";
+import { SqlEnvironmentWorkStore, type EnvironmentWorkSecretCipher } from "@open-managed-agents/environment-work-store-sql";
 import {
   SqlMcpOAuthCliStore,
   SqlDeploymentAgentSource,
@@ -148,6 +148,7 @@ import { authenticateSandboxEgress, authenticateSandboxEgressSha256, issueSandbo
 import { cfAcpExecutionChannels, cfAcpExecutionChannelsResult } from "./lib/cf-acp-execution-capability";
 import type { ManagedAcpExecutionChannels, ManagedAcpExecutionChannelsRequest, ManagedAcpExecutionChannelsResult } from "@open-managed-agents/shared";
 import { cfSandboxTokenStore } from "./lib/cf-sandbox-token-store";
+import { invalidateCfWorkTokenForSession, invalidateCfWorkTokenForWork } from "./lib/cf-work-token-lookup";
 import { issueCfSandboxTokenResult } from "./lib/cf-sandbox-token-rpc";
 import type { SandboxTokenIssueRequest, SandboxTokenIssueResult } from "@open-managed-agents/shared";
 import { isSessionExecutionFenceActive } from "@open-managed-agents/session-runtime/execution-lease";
@@ -193,7 +194,7 @@ import {
   inProcessDreamExecutionSchedulerModule,
   LocalTunnelProvisioner,
   ManagedMemorySnapshotMaterializer,
-  SealedEnvironmentWorkSessionCredentialIssuer,
+  EnvironmentWorkSessionTokenIssuer,
   StandardWebhookEnvironmentWorkWakeup,
   DeduplicatingDreamCurator,
   WebCryptoTunnelCertificateAuthority,
@@ -1025,6 +1026,9 @@ function managedSessionsCompositionFor(ctx: AppCtx): SqlManagedSessionsCompositi
   return new SqlManagedSessionsComposition({
     client,
     workInputs: { sourcePositionsValidated: true, dialect },
+    onSessionChanged: ({ workspaceId: changedWorkspaceId, sessionId }) => {
+      invalidateCfWorkTokenForSession(changedWorkspaceId, sessionId);
+    },
     // Rate limit + daily cap + optional usage-meter port, evaluated by the shared
     // Sessions application before any Session row or work is persisted.
     admission: cfSessionCreateAdmission(ctx.env, services.kv),
@@ -1279,12 +1283,22 @@ function managedEnvironmentWorkApplicationFor(ctx: AppCtx) {
         nextEventId: () => `whe_${crypto.randomUUID().replaceAll("-", "")}`,
       })
     : null;
+  const environmentWorkStore = new SqlEnvironmentWorkStore(
+    client,
+    managedEnvironmentWorkCipherFor(ctx),
+    {
+      onMutate: ({ workspaceId, workId, sessionId }) => {
+        invalidateCfWorkTokenForWork(workspaceId, workId, sessionId ?? undefined);
+      },
+    },
+  );
   return createCloudflareManagedAgentsApp({
     workspaceId: ctx.var.tenant_id,
     sql: client,
     environmentWorkCipher: managedEnvironmentWorkCipherFor(ctx),
   }, {
     features: { preset: "none", environmentWork: true },
+    stores: { environmentWork: environmentWorkStore },
     clock: { now: () => new Date() },
     ids: {
       next: (namespace) =>
@@ -1301,11 +1315,7 @@ function managedEnvironmentWorkApplicationFor(ctx: AppCtx) {
       ),
       providePort(
         environmentWorkSessionCredentialIssuerPort,
-        new SealedEnvironmentWorkSessionCredentialIssuer({
-          crypto: new WebCryptoAesGcm(
-            platformRootSecret,
-            "managed.environment-work.session-token",
-          ),
+        new EnvironmentWorkSessionTokenIssuer({
           now: () => new Date(),
           apiBaseUrl: new URL(ctx.req.url).origin,
         }),

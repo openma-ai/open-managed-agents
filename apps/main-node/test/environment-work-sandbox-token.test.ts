@@ -45,7 +45,7 @@ async function database(): Promise<SqlClient> {
       document text NOT NULL, sealed_secret text NOT NULL, claim_at integer, claim_worker_id text,
       claim_generation integer NOT NULL DEFAULT 0, heartbeat_ttl_seconds integer NOT NULL,
       revision integer NOT NULL, state text NOT NULL, created_at integer NOT NULL,
-      runtime_publication_json text, sandbox_token_hashes text, PRIMARY KEY (workspace_id, id));
+      runtime_publication_json text, sandbox_token_hashes text, work_token_hash text, work_token_expires_at integer, PRIMARY KEY (workspace_id, id));
     CREATE TABLE managed_environment_work_workers (
       workspace_id text NOT NULL, environment_id text NOT NULL, worker_id text NOT NULL,
       last_polled_at integer NOT NULL, PRIMARY KEY (workspace_id, environment_id, worker_id));`);

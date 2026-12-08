@@ -16,7 +16,7 @@ import { webhookEventsRetentionTick } from "@open-managed-agents/scheduler/jobs/
 import { tickEvalRuns } from "../eval-runner";
 import { SqlManagedSessionsComposition, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
 import { EnvironmentWorkEnqueuerService, admitAllSessionCreates, recoverClaimableWorkWakeups } from "@open-managed-agents/managed-agents-application";
-import { EnvironmentAwareSessionEventDispatchRouter, SealedEnvironmentWorkSessionCredentialIssuer, StandardWebhookEnvironmentWorkWakeup } from "@open-managed-agents/managed-agents-adapters-runtime";
+import { EnvironmentAwareSessionEventDispatchRouter, EnvironmentWorkSessionTokenIssuer, StandardWebhookEnvironmentWorkWakeup } from "@open-managed-agents/managed-agents-adapters-runtime";
 import { SqlEnvironmentWorkStore } from "@open-managed-agents/environment-work-store-sql";
 import { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-cf";
 import type { SqlClient } from "@open-managed-agents/sql-client";
@@ -32,8 +32,8 @@ function cfSessionSchedulingRecoveryContext(env: Env, client: SqlClient) {
     seal: async ({ plaintext }) => ({ ciphertext: await workCrypto.encrypt(plaintext) }),
     open: async ({ ciphertext }) => ({ plaintext: await workCrypto.decrypt(ciphertext) }),
   });
-  const credentials = new SealedEnvironmentWorkSessionCredentialIssuer({
-    crypto: new WebCryptoAesGcm(secret, "managed.environment-work.session-token"), now: () => new Date(), apiBaseUrl: new URL(origin).origin,
+  const credentials = new EnvironmentWorkSessionTokenIssuer({
+    now: () => new Date(), apiBaseUrl: new URL(origin).origin,
   });
   const webhook = env.OMA_MANAGED_AGENTS_WEBHOOK_URL && env.OMA_MANAGED_AGENTS_WEBHOOK_SIGNING_KEY
     ? new StandardWebhookEnvironmentWorkWakeup({ endpoint: env.OMA_MANAGED_AGENTS_WEBHOOK_URL,

@@ -3,9 +3,11 @@ import type { Env } from "@open-managed-agents/shared";
 import { logWarn, logError } from "@open-managed-agents/shared";
 import { CfKvStore } from "@open-managed-agents/kv-store";
 import { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-cf";
-import { sealedSandboxBearerCodec } from "@open-managed-agents/managed-agents-adapters-runtime";
+import { environmentWorkBearerCodec } from "@open-managed-agents/managed-agents-adapters-runtime";
+import { isEnvironmentWorkTokenShaped } from "@open-managed-agents/domain/environment-work";
 import { authenticateSandboxBearer, sandboxTokenAuthDecision, type SandboxTokenSession } from "@open-managed-agents/sandbox-gateway";
 import { cfSandboxTokenStore } from "./lib/cf-sandbox-token-store";
+import { cfWorkTokenCache, cfWorkTokenLookup } from "./lib/cf-work-token-lookup";
 import { isCurrentEnvironmentWorkClaim } from "@open-managed-agents/environment-work-store";
 import { SqlEnvironmentWorkStore } from "@open-managed-agents/environment-work-store-sql";
 import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
@@ -69,25 +71,35 @@ async function resolvePresentedApiCredential(
   c: { env: Env; req: { method: string; path: string } },
   token: string,
 ): Promise<ApiKeyResolution | null> {
-  if (token.startsWith("sk-ant-req-v1.") && c.env.PLATFORM_ROOT_SECRET) {
+  if (isEnvironmentWorkTokenShaped(token)) {
     const platformRootSecret = c.env.PLATFORM_ROOT_SECRET;
-    // The sealed bearer is the Work token (ADR 0005) only, through the one
-    // shared check (design §0.0 rule 10, §0.0b B.4).
+    // The Environment Work bearer (#561): opaque `sk-ant-req-v2_` handle
+    // resolved by SHA-256 across tenant D1 shards (positive-cached, live
+    // Session resources) plus legacy `sk-ant-req-v1.` compatibility until expiry.
     const scoped = await authenticateSandboxBearer({ work: {
-      codec: sealedSandboxBearerCodec(new WebCryptoAesGcm(
-        platformRootSecret,
-        "managed.environment-work.session-token",
-      ), () => new Date()),
+      codec: environmentWorkBearerCodec({
+        resolveByTokenHash: cfWorkTokenLookup(c.env),
+        cache: cfWorkTokenCache,
+        crypto: platformRootSecret
+          ? new WebCryptoAesGcm(
+              platformRootSecret,
+              "managed.environment-work.session-token",
+            )
+          : null,
+        now: () => new Date(),
+      }),
       isCurrentClaim: async (claim) => {
+        if (!platformRootSecret) return false;
         const tenantDb = await buildCfTenantDbProvider(c.env).resolve(
           claim.workspaceId,
         );
+        const sql = new CfD1SqlClient(tenantDb);
         const secretCrypto = new WebCryptoAesGcm(
           platformRootSecret,
           "managed.environment-work.secret",
         );
         const store = new SqlEnvironmentWorkStore(
-          new CfD1SqlClient(tenantDb),
+          sql,
           {
             seal: async ({ plaintext }) => ({
               ciphertext: await secretCrypto.encrypt(plaintext),
@@ -97,15 +109,21 @@ async function resolvePresentedApiCredential(
             }),
           },
         );
-        return isCurrentEnvironmentWorkClaim(
+        const current = await isCurrentEnvironmentWorkClaim(
           { store, now: () => new Date() },
           claim,
         );
+        if (!current) return false;
+        const sessionRow = await sql
+          .prepare("SELECT archived_at FROM managed_sessions WHERE workspace_id = ? AND id = ? LIMIT 1")
+          .bind(claim.workspaceId, claim.sessionId)
+          .first<{ archived_at: number | null }>();
+        return sessionRow === null || sessionRow.archived_at === null;
       },
     } }, { token, method: c.req.method, path: c.req.path });
     if (scoped.type === "unavailable") {
-      logWarn({ op: "auth.sandbox_bearer_unavailable", err: scoped.error }, "sealed sandbox bearer could not be checked");
-      throw new CredentialCheckUnavailable("sealed sandbox bearer could not be checked");
+      logWarn({ op: "auth.sandbox_bearer_unavailable", err: scoped.error }, "Work bearer could not be checked");
+      throw new CredentialCheckUnavailable("Work bearer could not be checked");
     }
     if (scoped.type === "resolved") {
       const resolution = scoped.resolution;
@@ -121,6 +139,8 @@ async function resolvePresentedApiCredential(
         },
       };
     }
+    // Never fall through to workspace KV API keys for a Work-shaped token.
+    return null;
   }
   const workspace = await resolveWorkspaceApiKey(c.env, token);
   if (!workspace) return null;

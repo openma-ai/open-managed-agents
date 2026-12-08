@@ -1,7 +1,8 @@
-import type {
-  EnvironmentWork,
-  EnvironmentWorkQueueStats,
-  EnvironmentWorkSecret,
+import {
+  environmentWorkSecretMatchesToken,
+  type EnvironmentWork,
+  type EnvironmentWorkQueueStats,
+  type EnvironmentWorkSecret,
 } from "@open-managed-agents/domain/environment-work";
 import {
   assertEnvironmentWorkPoolInvariants,
@@ -319,7 +320,7 @@ export async function isCurrentEnvironmentWorkClaim(
     {
       sessionId: claim.sessionId,
       generation: claim.generation,
-      tokenMatches: current.secret.sessionsToken === claim.token,
+      tokenMatches: await environmentWorkSecretMatchesToken(current.secret, claim.token),
       requestKind,
       nowMs: dependencies.now().getTime(),
     },

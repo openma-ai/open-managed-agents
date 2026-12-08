@@ -19,7 +19,8 @@ const previousWorkSnapshot = "6f23cfa4-a1c3-4c7a-8efa-040a495a1191";
 const toolRequestsSnapshot = "ea72d2bf-9ff1-4794-a1b2-b9d90ea80927";
 const toolRequestMetadataSnapshot = "e60ec3de-eccb-4c9f-8347-e3e4a2788de8";
 const projectionSnapshot = "b527eb1c-e87e-4392-9fa2-8b2843424ec3";
-const currentSnapshot = "f43950cb-e8af-4a06-ba08-b9cf30bad0d9";
+const ephemeralDeltaAndWakeupSnapshot = "f43950cb-e8af-4a06-ba08-b9cf30bad0d9";
+const currentSnapshot = "300395d6-a7de-4f10-86c8-8f3a56176383";
 const migrations = resolve(import.meta.dirname, "../migrations-sqlite");
 
 describe("main-node MySQL snapshot migrations", () => {
@@ -133,6 +134,19 @@ describe("main-node MySQL snapshot migrations", () => {
     expect(sql.snapshotId).toBe(currentSnapshot);
     expect(sql.createdTables).toContain("session_ephemeral_deltas");
     expect(sql.createdTables).toContain("session_scheduled_wakeups");
+  });
+
+  it("adds work_token_hash, work_token_expires_at, and index when upgrading from 0039 (#561)", async () => {
+    const sql = new MigrationSqlClient(ephemeralDeltaAndWakeupSnapshot, []);
+    sql.legacyTables.set("managed_environment_work", 0);
+    await migrateNodeMysqlSchema(sql, migrations);
+    expect(sql.snapshotId).toBe(currentSnapshot);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_environment_work` ADD COLUMN `work_token_hash` VARCHAR\(191\)/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /ALTER TABLE `managed_environment_work` ADD COLUMN `work_token_expires_at` BIGINT/u.test(statement))).toBe(true);
+    expect(sql.statements.some((statement) =>
+      /CREATE INDEX `idx_managed_environment_work_token_hash` ON `managed_environment_work`/u.test(statement))).toBe(true);
   });
 
   it.each([invitationsSnapshot, previousWorkSnapshot, currentSnapshot])(

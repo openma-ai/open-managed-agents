@@ -188,14 +188,15 @@ describe("Cloudflare credential egress handler", () => {
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
-  // §0.0b B.4: the sealed Work token only on a Work runtime's binding; no
-  // pre-#561 execution token on a Session binding.
-  it("refuses a sk-ant-req-v1 bearer on a Session binding (no workId); the sandbox token passes", async () => {
+  // §0.0b B.4: the Work token (opaque v2 or legacy sealed v1) only on a Work
+  // runtime's binding; never on a Session binding.
+  it("refuses a Work bearer (v2 opaque or v1 sealed) on a Session binding (no workId); the sandbox token passes", async () => {
     globalThis.fetch = vi.fn(async () => new Response("ok"));
     const bound = { ...context, params: { ...session, controlPlaneOrigin: "https://api.openma.test" } };
     const call = (authorization: string) => handleOpenmaControlPlaneRequest(
       new Request("https://api.openma.test/v1/oma/inference-proxy/session-1/v1/messages", { method: "POST", headers: { authorization }, body: "{}" }), {}, bound);
     expect((await call("Bearer sk-ant-req-v1.legacy")).status).toBe(403);
+    expect((await call("Bearer sk-ant-req-v2_" + "A".repeat(49))).status).toBe(403);
     expect((await call("Bearer oma_sbx_x")).status).toBe(200);
     expect(globalThis.fetch).toHaveBeenCalledOnce();
   });
@@ -230,14 +231,19 @@ describe("Cloudflare credential egress handler", () => {
     expect(globalThis.fetch).toHaveBeenCalledOnce();
   });
 
-  it.each(["mcp-proxy/session-1/linear", "inference-proxy/session-1/v1/messages"])("refuses a Work bearer on the %s sandbox gateway", async (path) => {
+  it.each([
+    ["mcp-proxy/session-1/linear", "sk-ant-req-v1.current"],
+    ["inference-proxy/session-1/v1/messages", "sk-ant-req-v1.current"],
+    ["mcp-proxy/session-1/linear", `sk-ant-req-v2_${"A".repeat(49)}`],
+    ["inference-proxy/session-1/v1/messages", `sk-ant-req-v2_${"A".repeat(49)}`],
+  ])("refuses a Work bearer on the %s sandbox gateway (%s)", async (path, workBearer) => {
     globalThis.fetch = vi.fn(async () => new Response("unexpected"));
-    const response = await handleOpenmaControlPlaneRequest(new Request(`https://api.openma.test/v1/oma/${path}`, { headers: { authorization: "Bearer sk-ant-req-v1.current" } }), {}, { ...context, params: { ...context.params, controlPlaneOrigin: "https://api.openma.test" } });
+    const response = await handleOpenmaControlPlaneRequest(new Request(`https://api.openma.test/v1/oma/${path}`, { headers: { authorization: `Bearer ${workBearer}` } }), {}, { ...context, params: { ...context.params, controlPlaneOrigin: "https://api.openma.test" } });
     expect(response.status).toBe(401);
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
-  it("lets the scoped Work client reach every attached resource API family", async () => {
+  it("lets the scoped Work client (opaque v2 and legacy v1) reach every attached resource API family", async () => {
     const forwarded: string[] = [];
     globalThis.fetch = vi.fn(async (request: Request) => {
       forwarded.push(new URL(request.url).pathname);
@@ -251,6 +257,7 @@ describe("Cloudflare credential egress handler", () => {
       },
     };
 
+    const opaqueWorkBearer = `sk-ant-req-v2_${"B".repeat(49)}`;
     for (const path of [
       "/v1/sessions/session-1",
       "/v1/sessions/session-1/events",
@@ -262,13 +269,20 @@ describe("Cloudflare credential egress handler", () => {
     ]) {
       const response = await handleOpenmaControlPlaneRequest(
         new Request(`https://api.openma.test${path}`, {
-          headers: { authorization: "Bearer sk-ant-req-v1.current" },
+          headers: { authorization: `Bearer ${opaqueWorkBearer}` },
         }),
         {},
         boundContext,
       );
       expect(response.status, path).toBe(200);
     }
+    expect((await handleOpenmaControlPlaneRequest(
+      new Request("https://api.openma.test/v1/sessions/session-1", {
+        headers: { authorization: "Bearer sk-ant-req-v1.current" },
+      }),
+      {},
+      boundContext,
+    )).status).toBe(200);
 
     expect(forwarded).toEqual([
       "/v1/sessions/session-1",
@@ -278,6 +292,7 @@ describe("Cloudflare credential egress handler", () => {
       "/v1/memory_stores/memory-store-1/memories",
       "/v1/files/file-1",
       "/v1/files/file-1/content",
+      "/v1/sessions/session-1",
     ]);
   });
 

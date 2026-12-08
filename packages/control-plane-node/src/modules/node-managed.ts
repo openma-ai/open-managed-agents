@@ -69,7 +69,7 @@ import { SqlEnvironmentWorkStore, type EnvironmentWorkSecretCipher } from "@open
 import { ensureMysqlWorkInputsSchema, SqlMcpOAuthCliStore, SqlDeploymentAgentSource, SqlDeploymentVaultSource, SqlEnvironmentPersistence, SqlFileMetadataPersistence, SqlMemoryStoreSource, SqlManagedSessionsComposition, SqlPersistedSessionEventStream, SqlReplicatedSessionEventStream, SqlSessionEnvironmentSource, SqlSessionSource, SqlSessionEventPersistence, SqlToolRequestStore } from "@open-managed-agents/managed-agents-adapters-sql";
 import { createSqlSessionRuntimeReaders, ensureSessionExecutionClaimLockSchema, ensureSessionExecutionCoordinatorSchema, SqlSessionExecutionCoordinator } from "@open-managed-agents/session-runtime-sql";
 import { MemorySessionRealtimeHub } from "@open-managed-agents/session-realtime-memory";
-import { encodeRuntimeSessionEvent, AnthropicMessagesDreamCurator, ApplicationDreamMemoryWorkspace, ModelCardCatalogSource, CronDeploymentSchedulePlanner, EnvironmentAwareSessionEventDispatchRouter, EnvironmentAwareSessionEventStreamRouter, EnvironmentAwareSessionLifecycleRouter, TimerEnvironmentWorkAvailabilityWaiter, McpOAuthCredentialValidationProbe, inProcessDreamExecutionSchedulerModule, LocalTunnelProvisioner, SealedEnvironmentWorkSessionCredentialIssuer, StandardWebhookEnvironmentWorkWakeup, DeduplicatingDreamCurator, WebCryptoTunnelCertificateAuthority, WebCryptoTunnelTokenManager, WebCryptoMemoryContentDescriptor, ZipSkillPackageCompiler } from "@open-managed-agents/managed-agents-adapters-runtime";
+import { encodeRuntimeSessionEvent, AnthropicMessagesDreamCurator, ApplicationDreamMemoryWorkspace, ModelCardCatalogSource, CronDeploymentSchedulePlanner, EnvironmentAwareSessionEventDispatchRouter, EnvironmentAwareSessionEventStreamRouter, EnvironmentAwareSessionLifecycleRouter, EnvironmentWorkSessionTokenIssuer, EnvironmentWorkTokenCache, TimerEnvironmentWorkAvailabilityWaiter, McpOAuthCredentialValidationProbe, inProcessDreamExecutionSchedulerModule, LocalTunnelProvisioner, StandardWebhookEnvironmentWorkWakeup, DeduplicatingDreamCurator, WebCryptoTunnelCertificateAuthority, WebCryptoTunnelTokenManager, WebCryptoMemoryContentDescriptor, ZipSkillPackageCompiler } from "@open-managed-agents/managed-agents-adapters-runtime";
 
 import { BlobFileContentStore } from "@open-managed-agents/managed-agents-adapters-blob";
 
@@ -714,9 +714,12 @@ export async function createManagedNodeRuntime(
     ? null
     : secrets.cipherFor("managed.sessions.resources");
   if (foundation.dialect === "mysql") await ensureMysqlWorkInputsSchema(sql);
+  // Positive-only LRU cache for hot-path opaque Work bearer auth (#561; 30s TTL).
+  const managedEnvironmentWorkTokenCache = new EnvironmentWorkTokenCache();
   const managedSessionsComposition = new SqlManagedSessionsComposition({
     client: sql,
     workInputs: { sourcePositionsValidated: true, dialect: foundation.dialect },
+    onSessionChanged: ({ workspaceId, sessionId }) => managedEnvironmentWorkTokenCache.invalidateSession(workspaceId, sessionId),
     // Same shared admission policy as Cloudflare. Self-hosted Node has no
     // rate-limit, quota or billing adapters, so every create is admitted,
     // except Vault sandbox credentials without the forwarder gateway (400).
@@ -803,47 +806,28 @@ export async function createManagedNodeRuntime(
       };
     },
   };
-  const managedEnvironmentWorkSessionTokenCrypto = secrets === null
-    ? null
-    : secrets.cipherFor("managed.environment-work.session-token");
-  const managedEnvironmentWorkCredentials =
-    managedEnvironmentWorkSessionTokenCrypto === null
-      ? {
-          issue: async () => ({
-            type: "rejected" as const,
-            message: "PLATFORM_ROOT_SECRET is required for managed Environment Work credentials",
-          }),
-          bindToClaim: async () => {
-            throw new Error(
-              "PLATFORM_ROOT_SECRET is required for managed Environment Work credentials",
-            );
-          },
-        }
-      : new SealedEnvironmentWorkSessionCredentialIssuer({
-          crypto: managedEnvironmentWorkSessionTokenCrypto,
-          now: () => new Date(),
-          ...(config.http.publicBaseUrl !== undefined && {
-            apiBaseUrl: config.http.publicBaseUrl,
-          }),
-        });
+  const managedEnvironmentWorkSessionTokenCrypto = secrets === null ? null : secrets.cipherFor("managed.environment-work.session-token");
+  const managedEnvironmentWorkCredentials = managedEnvironmentWorkCrypto === null
+    ? {
+        issue: async () => ({ type: "rejected" as const, message: "PLATFORM_ROOT_SECRET is required for managed Environment Work credentials" }),
+        bindToClaim: async () => { throw new Error("PLATFORM_ROOT_SECRET is required for managed Environment Work credentials"); },
+      }
+    : new EnvironmentWorkSessionTokenIssuer({ now: () => new Date(), ...(config.http.publicBaseUrl !== undefined && { apiBaseUrl: config.http.publicBaseUrl }) });
   const managedEnvironmentWebhookUrl = config.managedWebhooks.url;
-  const managedEnvironmentWebhookKey =
-    config.managedWebhooks.signingKey;
-  const managedEnvironmentWebhook =
-    managedEnvironmentWebhookUrl !== undefined
-    && managedEnvironmentWebhookKey !== undefined
-      ? new StandardWebhookEnvironmentWorkWakeup({
-          endpoint: managedEnvironmentWebhookUrl,
-          signingKey: managedEnvironmentWebhookKey,
-          organizationId: ({ workspaceId }) =>
-            config.managedWebhooks.organizationId ?? workspaceId,
-          nextEventId: () => `whe_${nanoid()}`,
-        })
-      : null;
-  const managedEnvironmentWorkStore = new SqlEnvironmentWorkStore(
-    sql,
-    managedEnvironmentWorkCipher,
-  );
+  const managedEnvironmentWebhookKey = config.managedWebhooks.signingKey;
+  const managedEnvironmentWebhook = managedEnvironmentWebhookUrl !== undefined && managedEnvironmentWebhookKey !== undefined
+    ? new StandardWebhookEnvironmentWorkWakeup({
+        endpoint: managedEnvironmentWebhookUrl, signingKey: managedEnvironmentWebhookKey,
+        organizationId: ({ workspaceId }) => config.managedWebhooks.organizationId ?? workspaceId,
+        nextEventId: () => `whe_${nanoid()}`,
+      })
+    : null;
+  const managedEnvironmentWorkStore = new SqlEnvironmentWorkStore(sql, managedEnvironmentWorkCipher, {
+    onMutate: ({ workspaceId, workId, sessionId }) => {
+      managedEnvironmentWorkTokenCache.invalidateWork(workspaceId, workId);
+      if (sessionId !== null) managedEnvironmentWorkTokenCache.invalidateSession(workspaceId, sessionId);
+    },
+  });
   function managedEnvironmentWorkEnqueuerFor(
     workspaceId: string,
   ) {
@@ -1280,7 +1264,7 @@ export async function createManagedNodeRuntime(
     managedSessionRuntimeStream,
     nodeSessionLifecycleHooks,
     managedSessionsComposition,
-    managedEnvironmentWorkSessionTokenCrypto, managedEnvironmentWorkStore, managedEnvironmentWebhook,
+    managedEnvironmentWorkSessionTokenCrypto, managedEnvironmentWorkStore, managedEnvironmentWorkTokenCache, managedEnvironmentWebhook,
     sessionSandboxes,
     managedDeploymentsRoutes,
     managedDeploymentRunsRoutes,

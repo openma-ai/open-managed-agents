@@ -4,7 +4,7 @@ import { isCurrentEnvironmentWorkClaim } from "@open-managed-agents/environment-
 import { SqlSessionSource, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
 import { managedMcpProxyFromWorkEnvironment } from "@open-managed-agents/acp-runtime/sandbox-agent";
 import { parseAcpRegistryRef } from "@open-managed-agents/acp-runtime/registry-pins";
-import { sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
+import { environmentWorkSecretMatchesToken, isEnvironmentWorkTokenShaped, sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
 import type { Session } from "@open-managed-agents/domain/sessions";
 import type { EnvironmentWorkRuntimeDelivery } from "@open-managed-agents/runtime-resource-contract";
 
@@ -23,9 +23,9 @@ export function createCfWorkRunnerAuthority(input: {
     for (const value of [delivery.workspaceId, delivery.environmentId, delivery.sessionId, delivery.workId, delivery.workSecret]) if (typeof value !== "string" || !value.trim()) return null;
     if (delivery.apiBaseUrl !== input.controlPlaneOrigin) return null;
     const capability = managedMcpProxyFromWorkEnvironment({ ANTHROPIC_BASE_URL: delivery.apiBaseUrl, ANTHROPIC_WORK_SECRET: delivery.workSecret });
-    if (!capability || capability.gatewayBaseUrl !== input.controlPlaneOrigin || !capability.sessionsToken.startsWith("sk-ant-req-v1.")) return null;
+    if (!capability || capability.gatewayBaseUrl !== input.controlPlaneOrigin || !isEnvironmentWorkTokenShaped(capability.sessionsToken)) return null;
     const stored = await input.work.find(delivery);
-    if (!stored?.claim || !["queued", "starting", "active"].includes(stored.work.state) || stored.secret.sessionsToken !== capability.sessionsToken) return null;
+    if (!stored?.claim || !["queued", "starting", "active"].includes(stored.work.state) || !(await environmentWorkSecretMatchesToken(stored.secret, capability.sessionsToken))) return null;
     // Work control endpoints deliberately allow expired owners to receive
     // heartbeat 412/cleanup. Bootstrap has no such grace: reuse the row TTL.
     if (Date.parse(stored.claim.claimedAt) + stored.heartbeatTtlSeconds * 1000 <= (input.now?.() ?? new Date()).getTime()) return null;

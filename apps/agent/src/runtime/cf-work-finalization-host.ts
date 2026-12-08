@@ -3,7 +3,8 @@ import { logError } from "@open-managed-agents/shared";
 import type { Env } from "@open-managed-agents/shared";
 import { buildCfTenantDbProvider } from "@open-managed-agents/services";
 import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
-import { SqlEnvironmentWorkStore } from "@open-managed-agents/environment-work-store-sql";
+import { findEnvironmentWorkByTokenHash, SqlEnvironmentWorkStore } from "@open-managed-agents/environment-work-store-sql";
+import { isOpaqueEnvironmentWorkToken, opaqueEnvironmentWorkTokenSha256 } from "@open-managed-agents/domain/environment-work";
 import { SqlSessionSource, SqlWorkFinalization } from "../../../../packages/managed-agents-adapters-sql/src/index";
 import { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-cf";
 import { authenticateWorkFinalizationBearer } from "@open-managed-agents/managed-agents-adapters-runtime";
@@ -53,29 +54,65 @@ export async function handleCfWorkFinalization(request: Request, env: Env, owner
   } catch { return new Response(null, { status: 400 }); }
   const workspaceId = request.headers.get("x-oma-workspace-id");
   const token = request.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1];
-  if (!workspaceId || !token || !env.PLATFORM_ROOT_SECRET) return new Response(null, { status: 401 });
+  if (!workspaceId || !token) return new Response(null, { status: 401 });
   let diagnosticStage = "authority";
   try {
     // Workspace header selects a shard, not authority. All scope comes from
-    // the sealed token and must match both that shard and this DO's name.
+    // the Work token and must match both that shard and this DO's name.
     const sql = new CfD1SqlClient(await buildCfTenantDbProvider(env).resolve(workspaceId));
-    const cipher = new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, "managed.environment-work.secret");
-    const work = new SqlEnvironmentWorkStore(sql, {
-      seal: async ({ plaintext }) => ({ ciphertext: await cipher.encrypt(plaintext) }),
-      open: async ({ ciphertext }) => ({ plaintext: await cipher.decrypt(ciphertext) }),
-    });
-    const codec = new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, "managed.environment-work.session-token");
-    // Decode only to construct the exact capability path; authentication below
-    // validates the envelope, expiry, persisted secret, holder, generation/TTL.
-    let untrusted: { sessionId?: unknown };
-    try {
-      if (!token.startsWith("sk-ant-req-v1.")) throw new Error("Invalid credential");
-      untrusted = JSON.parse(await codec.decrypt(token.slice("sk-ant-req-v1.".length)));
-    } catch { return new Response(null, { status: 401 }); }
-    if (!untrusted || typeof untrusted.sessionId !== "string") return new Response(null, { status: 401 });
-    const auth = () => authenticateWorkFinalizationBearer({ token, method: "POST",
-      path: `/v1/oma/sessions/${encodeURIComponent(untrusted.sessionId as string)}/${phase === "prepare" ? "work-checkpoint" : "work-publish"}`,
-      crypto: codec, now: () => new Date(), find: c => work.find(c) });
+    let auth: () => Promise<import("@open-managed-agents/managed-agents-application").WorkFinalizationClaim | null>;
+    let loadLease: () => Promise<{ claimedAt: string; heartbeatTtlSeconds: number } | null>;
+    if (isOpaqueEnvironmentWorkToken(token)) {
+      const tokenHash = await opaqueEnvironmentWorkTokenSha256(token);
+      if (tokenHash === null) return new Response(null, { status: 401 });
+      const initial = await findEnvironmentWorkByTokenHash(sql, tokenHash);
+      if (initial === null) return new Response(null, { status: 401 });
+      const resolvedSessionId = initial.sessionId;
+      auth = () => authenticateWorkFinalizationBearer({
+        token,
+        method: "POST",
+        path: `/v1/oma/sessions/${encodeURIComponent(resolvedSessionId)}/${phase === "prepare" ? "work-checkpoint" : "work-publish"}`,
+        now: () => new Date(),
+        resolveByTokenHash: (hash) => findEnvironmentWorkByTokenHash(sql, hash),
+      });
+      loadLease = async () => {
+        const current = await findEnvironmentWorkByTokenHash(sql, tokenHash);
+        return current?.claim
+          ? { claimedAt: current.claim.claimedAt, heartbeatTtlSeconds: current.heartbeatTtlSeconds }
+          : null;
+      };
+    } else {
+      if (!env.PLATFORM_ROOT_SECRET) return new Response(null, { status: 401 });
+      const cipher = new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, "managed.environment-work.secret");
+      const work = new SqlEnvironmentWorkStore(sql, {
+        seal: async ({ plaintext }) => ({ ciphertext: await cipher.encrypt(plaintext) }),
+        open: async ({ ciphertext }) => ({ plaintext: await cipher.decrypt(ciphertext) }),
+      });
+      const codec = new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, "managed.environment-work.session-token");
+      // Decode only to construct the exact capability path; authentication below
+      // validates the envelope, expiry, persisted secret, holder, generation/TTL.
+      let untrusted: { sessionId?: unknown };
+      try {
+        if (!token.startsWith("sk-ant-req-v1.")) throw new Error("Invalid credential");
+        untrusted = JSON.parse(await codec.decrypt(token.slice("sk-ant-req-v1.".length)));
+      } catch { return new Response(null, { status: 401 }); }
+      if (!untrusted || typeof untrusted.sessionId !== "string") return new Response(null, { status: 401 });
+      const untrustedSessionId = untrusted.sessionId;
+      auth = () => authenticateWorkFinalizationBearer({
+        token,
+        method: "POST",
+        path: `/v1/oma/sessions/${encodeURIComponent(untrustedSessionId)}/${phase === "prepare" ? "work-checkpoint" : "work-publish"}`,
+        crypto: codec,
+        now: () => new Date(),
+        find: c => work.find(c),
+      });
+      loadLease = async () => {
+        const row = await work.find(claim!);
+        return row?.claim
+          ? { claimedAt: row.claim.claimedAt, heartbeatTtlSeconds: row.heartbeatTtlSeconds }
+          : null;
+      };
+    }
     const claim = await auth();
     if (!claim || claim.holder !== request.headers.get("x-oma-work-holder") || claim.workspaceId !== workspaceId || env.SESSION_DO?.idFromName(JSON.stringify([claim.workspaceId, claim.sessionId])).toString() !== owner.id || owner.hasSessionExecution) return new Response(null, { status: 401 });
     if ((env.SANDBOX_ADAPTER ?? "cloudflare") === "cloudflare") {
@@ -152,11 +189,11 @@ export async function handleCfWorkFinalization(request: Request, env: Env, owner
       // Read the existing incarnation marker; never initialize/mount/rebind here.
       const generation = (await runtime.readFile("/tmp/.oma-warm")).trim();
       if (!/^[A-Za-z0-9_-]+$/.test(generation)) throw new Error("Missing sandbox incarnation");
-      const row = await work.find(claim);
-      if (!row?.claim) throw new Refused("Work claim lost");
+      const lease = await loadLease();
+      if (!lease) throw new Refused("Work claim lost");
       diagnosticStage = "storage_sync";
       await synchronizeCfWorkStorage({ env, sql, claim, session, runtime, runtimeGeneration: generation, record: captured, authorize: physicalCurrent,
-        fence: { ...claim, ownerId: claim.holder, token, expiresAt: new Date(Date.parse(row.claim.claimedAt) + row.heartbeatTtlSeconds * 1000).toISOString() } });
+        fence: { ...claim, ownerId: claim.holder, token, expiresAt: new Date(Date.parse(lease.claimedAt) + lease.heartbeatTtlSeconds * 1000).toISOString() } });
       await assertPhysical();
       diagnosticStage = "container_snapshot";
       const checkpoint = await runtime.checkpoint({ kind: "memory" });
