@@ -198,6 +198,25 @@ curl -X POST $OMA/v1/oma/evals/runs \
   }'
 ```
 
+## Exporting trajectories (ATIF v1.6)
+
+Both Sessions and eval trials can be exported in [Harbor ATIF v1.6](https://github.com/laude-institute/harbor/blob/main/rfcs/0001-trajectory-format.md) (`schema_version: "ATIF-v1.6"`), OMA's native `oma.trajectory.v1` (`?format=oma`, default), or Anthropic Messages (`?format=anthropic_messages`):
+
+```bash
+# Export one eval trial in Harbor ATIF v1.6 format
+curl -H "x-api-key: $KEY" \
+  "$OMA/v1/oma/evals/runs/$RUN_ID/tasks/$TASK_ID/trials/0/trajectory?format=atif" \
+  > trajectory.json
+
+# Export any Session in Harbor ATIF v1.6 format
+curl -H "x-api-key: $KEY" \
+  -H "anthropic-beta: managed-agents-2026-04-01" \
+  "$OMA/v1/sessions/$SESSION_ID/trajectory?format=atif" \
+  > session-trajectory.json
+```
+
+In TypeScript, `projectToAtif(trajectory)` (aliased as `toAtifTrajectory`) in `@open-managed-agents/eval-core` performs the same pure projection offline.
+
 ## Limits
 
 - On Node, sandboxes live in the control-plane process: restarting it fails the

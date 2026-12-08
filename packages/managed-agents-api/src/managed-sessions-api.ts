@@ -6,6 +6,10 @@ import {
   buildManagedSessionOutputRoutes,
   type ManagedSessionOutputsExtension,
 } from "./routes/session-outputs";
+import {
+  buildManagedSessionTrajectoryRoutes,
+  type ManagedSessionTrajectoryExtension,
+} from "./routes/session-trajectory";
 import { buildSessionResourceRoutes } from "./routes/session-resources";
 import { buildSessionThreadRoutes } from "./routes/session-threads";
 import { buildSessionRoutes } from "./routes/sessions";
@@ -27,6 +31,7 @@ export type ManagedSessionsApplicationPortSources = {
 
 export interface ManagedSessionsApiExtensions {
   outputs?: ManagedSessionOutputsExtension;
+  trajectory?: ManagedSessionTrajectoryExtension;
 }
 
 /**
@@ -43,6 +48,12 @@ export function buildManagedSessionsApi(
     app.route(
       "/",
       buildManagedSessionOutputRoutes(ports.sessions, extensions.outputs),
+    );
+  }
+  if (extensions.trajectory !== undefined) {
+    app.route(
+      "/",
+      buildManagedSessionTrajectoryRoutes(ports.sessions, extensions.trajectory),
     );
   }
   app.route("/", buildSessionRoutes(ports.sessions));

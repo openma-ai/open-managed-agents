@@ -152,6 +152,25 @@ curl -X POST $OMA/v1/oma/evals/runs \
   }'
 ```
 
+## 导出轨迹（ATIF v1.6）
+
+Session 与评测 trial 均支持导出为 [Harbor ATIF v1.6](https://github.com/laude-institute/harbor/blob/main/rfcs/0001-trajectory-format.md)（`schema_version: "ATIF-v1.6"`）、OMA 原生 `oma.trajectory.v1`（`?format=oma`，默认）或 Anthropic Messages（`?format=anthropic_messages`）：
+
+```bash
+# 以 Harbor ATIF v1.6 格式导出单个评测 trial 轨迹
+curl -H "x-api-key: $KEY" \
+  "$OMA/v1/oma/evals/runs/$RUN_ID/tasks/$TASK_ID/trials/0/trajectory?format=atif" \
+  > trajectory.json
+
+# 以 Harbor ATIF v1.6 格式导出任意 Session 轨迹
+curl -H "x-api-key: $KEY" \
+  -H "anthropic-beta: managed-agents-2026-04-01" \
+  "$OMA/v1/sessions/$SESSION_ID/trajectory?format=atif" \
+  > session-trajectory.json
+```
+
+在 TypeScript 中，也可以直接调用 `@open-managed-agents/eval-core` 导出的纯函数 `projectToAtif(trajectory)`（别名 `toAtifTrajectory`）进行离线投影。
+
 ## 限制
 
 - 在 Node 上，沙箱位于控制平面进程中：重启控制平面会导致正在运行的 trial 失败。

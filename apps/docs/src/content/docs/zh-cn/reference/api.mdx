@@ -83,6 +83,15 @@ OpenMA 扩展，列出刻意写在 `/mnt/session/outputs` 之下的持久文件�
 ### `GET /v1/sessions/:id/outputs/:filename`
 流式返回一份持久输出。文件名是单个路径段；父目录或嵌套穿越会被拒绝。读取底层文件系统或对象存储之前，会先在已认证的工作区里解析 Session。
 
+### `GET /v1/sessions/:id/trajectory`
+OpenMA 扩展（同时挂载在 `GET /v1/oma/sessions/:id/trajectory`），返回 Session 的完整轨迹。可选查询参数 `?format=` 指定投影格式：
+
+- `oma` *（默认）* — 规范的 OMA Trajectory v1（`oma.trajectory.v1`）
+- `atif` — Harbor ATIF v1.6（`ATIF-v1.6`，RFC 0001），包含从 1 开始严格递增的 `steps`、配对的 `tool_calls` 与 `observation.results`、`reasoning_content` 及 `final_metrics`
+- `anthropic_messages` — Anthropic Messages API 数组（`{ role, content }[]`）
+
+未知的 `format` 值返回 `400`。Cloudflare 与 Node 均支持。
+
 ### `POST /v1/sessions/:id/messages`
 聊天一次往返：在同一次 HTTP 调用里提交用户回合并流式返回响应。请求体：`{ "content": string | ContentBlock[] }`。返回 `text/event-stream`，回合结束（`session.status_idle`）时自动关闭。发后即走的变体（你已经另开了 SSE 消费者）改为 POST `/v1/sessions/:id/events`，把 user.message 包在 `{events:[...]}` 里 —— 返回 `202`。
 
@@ -358,6 +367,9 @@ Harbor 用例是只读的：对 Harbor 基准测试集执行用例写入会返�
 
 ### `GET /v1/oma/evals/runs/:id`
 获取单次运行及其逐用例、逐次试验（per-trial）的结果。
+
+### `GET /v1/oma/evals/runs/:id/tasks/:taskId/trials/:trialIndex/trajectory`
+获取单个评测 trial 的轨迹（同时支持 `messages` 与 `harbor` 运行）。支持 `?format=oma|atif|anthropic_messages`（默认 `oma`，未知值返回 `400`）。当 trial 仍处于 `pending` 且尚无关联 Session 或已存储轨迹时返回 `404`。
 
 ### `POST /v1/oma/evals/runs/:id/cancel`
 取消运行并中断其关联的 Session。

@@ -16,9 +16,12 @@ import { Hono } from "hono";
 import { nanoid } from "nanoid";
 import type { Context } from "hono";
 import {
+  formatTrajectory,
   generateFileId,
   generateEventId,
   guessSessionOutputMime,
+  parseTrajectoryFormat,
+  TRAJECTORY_FORMATS,
 } from "@open-managed-agents/shared";
 import type {
   AgentConfig,
@@ -27,6 +30,7 @@ import type {
   EnvironmentConfig,
   SessionEvent,
   SessionResource,
+  Trajectory,
   UserMessageEvent,
 } from "@open-managed-agents/shared";
 import {
@@ -195,6 +199,12 @@ export interface SessionRoutesDeps {
    *  optional — Node leaves them undefined and the package degrades
    *  gracefully (no-op). */
   lifecycle?: SessionLifecycleHooks;
+  /** Optional fallback for `/v1/oma/sessions/:id/trajectory` when the session
+   *  lives in the official Managed Sessions store instead of legacy sessions. */
+  loadManagedTrajectory?: (input: {
+    tenantId: string;
+    sessionId: string;
+  }) => Promise<{ trajectory: Trajectory; totalCostUsd?: number } | null>;
 }
 
 function resolveRouter(
@@ -944,6 +954,17 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
 
   // ── Trajectory ────────────────────────────────────────────────────────
   app.get("/:id/trajectory", async (c) => {
+    const rawFormat = c.req.query("format");
+    const format = parseTrajectoryFormat(rawFormat);
+    if (format === null) {
+      return c.json(
+        {
+          error: `Invalid format '${rawFormat}'; expected one of ${TRAJECTORY_FORMATS.join("|")}.`,
+        },
+        400,
+      );
+    }
+
     const services = resolveServices(deps.services, c);
     const router = resolveRouter(deps.router, c);
     const id = c.req.param("id");
@@ -951,18 +972,37 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       tenantId: c.var.tenant_id,
       sessionId: id,
     });
-    if (!sess) return c.json({ error: "Session not found" }, 404);
     try {
-      const trajectory = await router.getTrajectory(sess as never, {
-        fetchEnvironmentConfig: () =>
-          deps.loadEnvironment
-            ? deps.loadEnvironment({
-                tenantId: c.var.tenant_id,
-                environmentId: (sess as unknown as { environment_id: string }).environment_id,
-              })
-            : Promise.resolve(null),
-      });
-      return c.json(trajectory);
+      let trajectory: Trajectory | null = null;
+      let totalCostUsd: number | undefined;
+      if (sess) {
+        trajectory = (await router.getTrajectory(sess as never, {
+          fetchEnvironmentConfig: () =>
+            deps.loadEnvironment
+              ? deps.loadEnvironment({
+                  tenantId: c.var.tenant_id,
+                  environmentId: (sess as unknown as { environment_id: string }).environment_id,
+                })
+              : Promise.resolve(null),
+        })) as Trajectory;
+      } else if (deps.loadManagedTrajectory) {
+        const loaded = await deps.loadManagedTrajectory({
+          tenantId: c.var.tenant_id,
+          sessionId: id,
+        });
+        if (loaded) {
+          trajectory = loaded.trajectory;
+          totalCostUsd = loaded.totalCostUsd;
+        }
+      }
+      if (!trajectory) return c.json({ error: "Session not found" }, 404);
+      return c.json(
+        formatTrajectory(
+          trajectory,
+          format,
+          totalCostUsd !== undefined ? { totalCostUsd } : undefined,
+        ),
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return c.json({ error: msg }, 500);

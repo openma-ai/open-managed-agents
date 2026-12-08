@@ -156,4 +156,161 @@ describe("GET /v1/oma/sessions/:id/trajectory", () => {
     // Test harness emits messages then status_idle is set by runtime — outcome should be success
     expect(["success", "running"]).toContain(t.outcome);
   });
+
+  it("supports ?format=atif, ?format=oma, ?format=anthropic_messages and rejects unknown formats", async () => {
+    const { session } = await setup();
+    await postMessageAndWait(session.id, "atif check");
+
+    const atifRes = await api(`/v1/oma/sessions/${session.id}/trajectory?format=atif`, {
+      headers: HEADERS,
+    });
+    expect(atifRes.status).toBe(200);
+    const atif = (await atifRes.json()) as any;
+    expect(atif.schema_version).toBe("ATIF-v1.6");
+    expect(atif.session_id).toBe(session.id);
+    expect(atif.agent).toMatchObject({
+      name: "Trajectory Test Agent",
+      model_name: "claude-sonnet-4-6",
+    });
+    expect(Array.isArray(atif.steps)).toBe(true);
+    expect(atif.steps.length).toBeGreaterThanOrEqual(3);
+    expect(atif.steps.map((s: any) => s.step_id)).toEqual(
+      atif.steps.map((_: any, i: number) => i + 1),
+    );
+    const toolStep = atif.steps.find(
+      (s: any) => s.source === "agent" && Array.isArray(s.tool_calls) && s.tool_calls.length > 0,
+    );
+    expect(toolStep).toBeDefined();
+    expect(toolStep.observation?.results?.length).toBeGreaterThanOrEqual(1);
+    expect(toolStep.observation.results[0].source_call_id).toBe(
+      toolStep.tool_calls[0].tool_call_id,
+    );
+    expect(atif.final_metrics?.total_steps).toBe(atif.steps.length);
+
+    const omaRes = await api(`/v1/oma/sessions/${session.id}/trajectory?format=oma`, {
+      headers: HEADERS,
+    });
+    expect(omaRes.status).toBe(200);
+    expect(((await omaRes.json()) as any).schema_version).toBe("oma.trajectory.v1");
+
+    const msgsRes = await api(
+      `/v1/oma/sessions/${session.id}/trajectory?format=anthropic_messages`,
+      { headers: HEADERS },
+    );
+    expect(msgsRes.status).toBe(200);
+    expect(Array.isArray(await msgsRes.json())).toBe(true);
+
+    const badRes = await api(`/v1/oma/sessions/${session.id}/trajectory?format=xml`, {
+      headers: HEADERS,
+    });
+    expect(badRes.status).toBe(400);
+
+    const emptyRes = await api(`/v1/oma/sessions/${session.id}/trajectory?format=`, {
+      headers: HEADERS,
+    });
+    expect(emptyRes.status).toBe(400);
+  });
+
+  it("exposes identical ATIF v1.6 trajectory on both /v1/sessions/:id/trajectory and /v1/oma/sessions/:id/trajectory for Managed Sessions", async () => {
+    const betaHeaders = {
+      ...HEADERS,
+      "anthropic-beta": "managed-agents-2026-04-01",
+    };
+
+    const agentRes = await api("/v1/agents", {
+      method: "POST",
+      headers: betaHeaders,
+      body: JSON.stringify({
+        name: "Managed ATIF Agent",
+        model: "claude-sonnet-4-6",
+        system: "You are a managed ATIF agent.",
+        tools: [{ type: "agent_toolset_20260401" }],
+        _oma: { harness: "trajectory-test" },
+      }),
+    });
+    expect(agentRes.status).toBe(201);
+    const agent = (await agentRes.json()) as any;
+
+    const envRes = await api("/v1/environments", {
+      method: "POST",
+      headers: betaHeaders,
+      body: JSON.stringify({
+        name: "managed-atif-env",
+        config: { type: "cloud", networking: { type: "unrestricted" } },
+      }),
+    });
+    expect(envRes.status).toBe(201);
+    const environment = (await envRes.json()) as any;
+
+    const sessRes = await api("/v1/sessions", {
+      method: "POST",
+      headers: betaHeaders,
+      body: JSON.stringify({
+        agent: agent.id,
+        environment_id: environment.id,
+        title: "managed atif session",
+      }),
+    });
+    expect(sessRes.status).toBe(201);
+    const session = (await sessRes.json()) as any;
+
+    const sendRes = await api(`/v1/sessions/${session.id}/events`, {
+      method: "POST",
+      headers: betaHeaders,
+      body: JSON.stringify({
+        events: [{ type: "user.message", content: [{ type: "text", text: "hello managed atif" }] }],
+      }),
+    });
+    expect(sendRes.status).toBe(200);
+    const sentBody = (await sendRes.json()) as any;
+    const sentId = sentBody.data?.[0]?.id;
+    expect(sentId).toBeTruthy();
+
+    // Poll official Managed Sessions events API until the turn settles to session.status_idle
+    const deadline = Date.now() + 15_000;
+    let settled = false;
+    while (Date.now() < deadline) {
+      const evRes = await api(`/v1/sessions/${session.id}/events?limit=100&order=asc`, {
+        headers: betaHeaders,
+      });
+      const evBody = (await evRes.json()) as { data?: Array<{ id?: string; type?: string }> };
+      const list = evBody.data ?? [];
+      const userIdx = list.findIndex((e) => e.id === sentId);
+      if (userIdx >= 0 && list.slice(userIdx + 1).some((e) => e.type === "session.status_idle")) {
+        settled = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(settled).toBe(true);
+
+    const officialRes = await api(`/v1/sessions/${session.id}/trajectory?format=atif`, {
+      headers: betaHeaders,
+    });
+    expect(officialRes.status).toBe(200);
+    const officialAtif = (await officialRes.json()) as any;
+
+    const aliasRes = await api(`/v1/oma/sessions/${session.id}/trajectory?format=atif`, {
+      headers: HEADERS,
+    });
+    expect(aliasRes.status).toBe(200);
+    const aliasAtif = (await aliasRes.json()) as any;
+
+    expect(officialAtif.schema_version).toBe("ATIF-v1.6");
+    expect(officialAtif.session_id).toBe(session.id);
+    expect(officialAtif.agent.name).toBe("Managed ATIF Agent");
+    expect(officialAtif.steps.some((s: any) => s.source === "user" && s.message === "hello managed atif")).toBe(true);
+    expect(officialAtif.steps.some((s: any) => s.source === "agent" && Array.isArray(s.tool_calls))).toBe(true);
+    // Both routes return the exact same ATIF structure (ignoring freshly generated oma_trajectory_id)
+    expect(aliasAtif.schema_version).toBe(officialAtif.schema_version);
+    expect(aliasAtif.session_id).toBe(officialAtif.session_id);
+    expect(aliasAtif.agent).toEqual(officialAtif.agent);
+    expect(aliasAtif.steps).toEqual(officialAtif.steps);
+    expect(aliasAtif.final_metrics).toEqual(officialAtif.final_metrics);
+
+    const badOfficial = await api(`/v1/sessions/${session.id}/trajectory?format=bogus`, {
+      headers: betaHeaders,
+    });
+    expect(badOfficial.status).toBe(400);
+  });
 });

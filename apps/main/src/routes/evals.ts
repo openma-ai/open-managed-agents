@@ -10,6 +10,7 @@ import { Hono } from "hono";
 import type { Env } from "@open-managed-agents/shared";
 import type { Services } from "@open-managed-agents/services";
 import { buildEvalRoutes } from "@open-managed-agents/http-routes";
+import { readStoredEvalTrajectory } from "@open-managed-agents/evals-runner";
 import { cfEvalDeps } from "../eval-runner";
 
 const app = new Hono<{
@@ -32,6 +33,8 @@ async function dispatch(c: import("hono").Context<{
     runtimeFor: () => deps.runtime,
     benchmarksFor: () => deps.benchmarks,
     readUpload: (_tenantId, fileId) => deps.readUpload(fileId),
+    readTrajectory: (tenantId, trajectoryId) =>
+      readStoredEvalTrajectory(services.kv, tenantId, trajectoryId),
   });
   // Strip the /v1/oma/evals (or /v1/oma/evals) mount prefix so the package's
   // routes (declared as `/runs`, `/runs/:id`) match.

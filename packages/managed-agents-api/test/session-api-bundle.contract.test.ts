@@ -82,6 +82,91 @@ describe("Managed Agents API — Sessions route bundle", () => {
     )).status).toBe(400);
   });
 
+  it("exposes the OpenMA trajectory extension (?format=oma|atif|anthropic_messages) against Managed Sessions", async () => {
+    const api = new Hono<{ Variables: { workspaceId: string } }>();
+    api.use("/v1/*", async (c, next) => {
+      c.set("workspaceId", "workspace_traj");
+      await next();
+    });
+    const seen: Array<{ workspaceId: string; sessionId: string; format: string }> = [];
+    const sessions = makeSessionsPort({
+      retrieveSession: async ({ sessionId }) =>
+        sessionId === "session_01"
+          ? { type: "found", session: {} as never }
+          : { type: "not_found" },
+    });
+    api.route(
+      "/v1/sessions",
+      buildManagedSessionsApi(
+        {
+          sessions,
+          sessionEvents: makeSessionEventsPort({}),
+          sessionResources: makeSessionResourcesPort({}),
+          sessionThreads: makeSessionThreadsPort({}),
+          sessionThreadEvents: makeSessionThreadEventsPort({}),
+        },
+        {
+          trajectory: {
+            workspaceId: (context: Context) =>
+              (context.var as { workspaceId: string }).workspaceId,
+            load: async (workspaceId, sessionId, format) => {
+              seen.push({ workspaceId, sessionId, format });
+              if (format === "atif") {
+                return {
+                  schema_version: "ATIF-v1.6",
+                  session_id: sessionId,
+                  agent: { name: "test", version: "1" },
+                  steps: [{ step_id: 1, source: "system", message: "" }],
+                };
+              }
+              return { schema_version: "oma.trajectory.v1", session_id: sessionId };
+            },
+          },
+        },
+      ),
+    );
+
+    const managedHeaders = {
+      headers: { "anthropic-beta": "managed-agents-2026-04-01" },
+    };
+
+    const defaultRes = await api.request("/v1/sessions/session_01/trajectory", managedHeaders);
+    expect(defaultRes.status).toBe(200);
+    await expect(defaultRes.json()).resolves.toMatchObject({
+      schema_version: "oma.trajectory.v1",
+      session_id: "session_01",
+    });
+
+    const atifRes = await api.request(
+      "/v1/sessions/session_01/trajectory?format=atif",
+      managedHeaders,
+    );
+    expect(atifRes.status).toBe(200);
+    await expect(atifRes.json()).resolves.toMatchObject({
+      schema_version: "ATIF-v1.6",
+      session_id: "session_01",
+    });
+
+    const badFormat = await api.request(
+      "/v1/sessions/session_01/trajectory?format=xml",
+      managedHeaders,
+    );
+    expect(badFormat.status).toBe(400);
+    await expect(badFormat.json()).resolves.toMatchObject({
+      type: "error",
+      error: { type: "invalid_request_error" },
+    });
+
+    expect(
+      (await api.request("/v1/sessions/missing/trajectory?format=atif", managedHeaders)).status,
+    ).toBe(404);
+
+    expect(seen).toEqual([
+      { workspaceId: "workspace_traj", sessionId: "session_01", format: "oma" },
+      { workspaceId: "workspace_traj", sessionId: "session_01", format: "atif" },
+    ]);
+  });
+
   it("mounts the complete official Sessions surface from only request-scoped application Ports", async () => {
     const resolutions: string[] = [];
     const api = new Hono<{ Variables: { workspaceId: string } }>();
