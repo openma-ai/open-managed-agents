@@ -63,6 +63,15 @@ describe("CF host-tool queue environment networking mapping (#294/#296)", () => 
     expect(mapManagedEnvironmentToHostToolConfig(selfHosted)).toEqual({
       type: "self_hosted",
     });
+    const missingNetworking = {
+      ...unrestricted,
+      id: "env_cf_4",
+      config: { type: "cloud" },
+    } as unknown as Environment;
+    expect(mapManagedEnvironmentToHostToolConfig(missingNetworking)).toEqual({
+      type: "cloud",
+      networking: { type: "unrestricted" },
+    });
     expect(mapManagedEnvironmentToHostToolConfig(null)).toBeUndefined();
   });
 });

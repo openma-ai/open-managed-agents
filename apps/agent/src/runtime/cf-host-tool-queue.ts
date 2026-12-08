@@ -96,7 +96,7 @@ export interface HostToolRuntimeEnvironmentConfig {
 export function mapManagedEnvironmentToHostToolConfig(
   environment: Environment | null | undefined,
 ): HostToolRuntimeEnvironmentConfig | undefined {
-  if (!environment) return undefined;
+  if (!environment?.config) return undefined;
   if (environment.config.type !== "cloud") {
     return { type: environment.config.type };
   }
@@ -104,10 +104,10 @@ export function mapManagedEnvironmentToHostToolConfig(
   return {
     type: "cloud",
     networking:
-      net.type === "limited"
+      net?.type === "limited"
         ? {
             type: "limited",
-            allowed_hosts: [...net.allowedHosts],
+            allowed_hosts: [...(net.allowedHosts ?? [])],
             allow_mcp_servers: net.allowMcpServers,
             allow_package_managers: net.allowPackageManagers,
           }
