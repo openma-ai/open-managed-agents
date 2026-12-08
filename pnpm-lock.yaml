@@ -3139,8 +3139,8 @@ importers:
         version: link:../sandbox-port-kit
     devDependencies:
       '@boxlite-ai/boxlite':
-        specifier: 0.13.1
-        version: 0.13.1(playwright-core@1.59.1)
+        specifier: 0.16.1
+        version: 0.16.1(playwright-core@1.59.1)
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11
@@ -4245,8 +4245,8 @@ importers:
         version: link:../sandbox
     devDependencies:
       '@boxlite-ai/boxlite':
-        specifier: 0.13.1
-        version: 0.13.1(playwright-core@1.59.1)
+        specifier: 0.16.1
+        version: 0.16.1(playwright-core@1.59.1)
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11
@@ -5680,28 +5680,28 @@ packages:
   '@better-fetch/fetch@1.1.21':
     resolution: {integrity: sha512-/ImESw0sskqlVR94jB+5+Pxjf+xBwDZF/N5+y2/q4EqD7IARUTSpPfIo8uf39SYpCxyOCtbyYpUrZ3F/k0zT4A==}
 
-  '@boxlite-ai/boxlite-darwin-arm64@0.13.1':
-    resolution: {integrity: sha512-gfjyD9qJo2/jTCUnOgECciCdmzGm5oTsFG+eVc8IpDRzpu05kNd90UyATpgILguEECuM98aGL8K+klY8A+9wUA==}
+  '@boxlite-ai/boxlite-darwin-arm64@0.16.1':
+    resolution: {integrity: sha512-oEhvQI0ZiIIpxW7mYHMoGgR7t9+om9AHfUjwjebipLxa185QmfRe3oF1WL7cg3T1zyHLNbtyaO+7JW0W8xXHQQ==}
     engines: {node: '>=18.0.0'}
     cpu: [arm64]
     os: [darwin]
 
-  '@boxlite-ai/boxlite-linux-arm64-gnu@0.13.1':
-    resolution: {integrity: sha512-aUdzCStsnTCVaR+8F4wiuIjJUcfCbJ9XhnBTrGJYVCUxTQUgjomnHAzXun2eD5R5KHy2yuMALAB5v+Sc4UZtcg==}
+  '@boxlite-ai/boxlite-linux-arm64-gnu@0.16.1':
+    resolution: {integrity: sha512-gep5KoVX7CK0oOwgkCGMRWWECJ4b0jG8JLCDHL5ITK8+9TQfk6Wwz/JnNiaSzViOSiAX8EXyFd3kbaezPEMG6w==}
     engines: {node: '>=18.0.0'}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@boxlite-ai/boxlite-linux-x64-gnu@0.13.1':
-    resolution: {integrity: sha512-J6ZJx7RaX3lhVyvj+7p+1WQgjZO3s6ERKj90NPzyo8GF7snHqxE9HG2SJzgw+xLCKYwU7aRSas3z/74aRs+K+g==}
+  '@boxlite-ai/boxlite-linux-x64-gnu@0.16.1':
+    resolution: {integrity: sha512-WzBnNiPyeLo5CrQkh+tW5lhhm7jl9nLLXUn39XHaWMwxRMnmqKqKY071lGeVGz3uLvaqLwT7vlHyh6Fjb9qJnw==}
     engines: {node: '>=18.0.0'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@boxlite-ai/boxlite@0.13.1':
-    resolution: {integrity: sha512-zl9giPFZ1MB+u1XqCB4oRjXGypD55+iyhE1jok5Daa3wqXbXk9FIWK0Z4hvMhK1UezJUFZLFFdQD7oClGbBshw==}
+  '@boxlite-ai/boxlite@0.16.1':
+    resolution: {integrity: sha512-lUMo9CGZPL8oGizzGnqEGjWpHlxZTKY4Tv0rG/7ZkFDt03cABWtV5LxI3CZ/fgRCy9S1/YRuK5cqfbvOlZHuiA==}
     engines: {node: '>=18.0.0'}
     peerDependencies:
       playwright-core: '>=1.58.0'
@@ -16327,20 +16327,20 @@ snapshots:
 
   '@better-fetch/fetch@1.1.21': {}
 
-  '@boxlite-ai/boxlite-darwin-arm64@0.13.1':
+  '@boxlite-ai/boxlite-darwin-arm64@0.16.1':
     optional: true
 
-  '@boxlite-ai/boxlite-linux-arm64-gnu@0.13.1':
+  '@boxlite-ai/boxlite-linux-arm64-gnu@0.16.1':
     optional: true
 
-  '@boxlite-ai/boxlite-linux-x64-gnu@0.13.1':
+  '@boxlite-ai/boxlite-linux-x64-gnu@0.16.1':
     optional: true
 
-  '@boxlite-ai/boxlite@0.13.1(playwright-core@1.59.1)':
+  '@boxlite-ai/boxlite@0.16.1(playwright-core@1.59.1)':
     optionalDependencies:
-      '@boxlite-ai/boxlite-darwin-arm64': 0.13.1
-      '@boxlite-ai/boxlite-linux-arm64-gnu': 0.13.1
-      '@boxlite-ai/boxlite-linux-x64-gnu': 0.13.1
+      '@boxlite-ai/boxlite-darwin-arm64': 0.16.1
+      '@boxlite-ai/boxlite-linux-arm64-gnu': 0.16.1
+      '@boxlite-ai/boxlite-linux-x64-gnu': 0.16.1
       playwright-core: 1.59.1
 
   '@braintree/sanitize-url@7.1.2': {}
