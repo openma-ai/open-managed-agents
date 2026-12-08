@@ -6,7 +6,8 @@ import { Hono } from "hono";
 import { beforeEach, describe, expect, it } from "vitest";
 import { InMemoryKvStore } from "@open-managed-agents/kv-store/adapters/in-memory";
 import { createInMemoryEvalRunService } from "@open-managed-agents/evals-store/test-fakes";
-import { EvalBenchmarkStore, type EvalSessionRuntime } from "@open-managed-agents/evals-runner";
+import { EvalBenchmarkStore, extractResults, type EvalRunRecord, type EvalSessionRuntime } from "@open-managed-agents/evals-runner";
+import type { Trajectory } from "@open-managed-agents/shared";
 import { buildEvalRoutes } from "../../src/evals";
 
 const runtime = {
@@ -265,5 +266,285 @@ describe("git refs", () => {
     expect((await get("/git-refs")).status).toBe(400);
     expect((await get(`/git-refs?url=${encodeURIComponent("https://gitlab.com/o/r")}`)).status).toBe(400);
     expect((await get(`/git-refs?url=${encodeURIComponent("https://github.com/o/missing")}`)).status).toBe(404);
+  });
+});
+
+describe("trial trajectory endpoint", () => {
+  const sampleStoredTrajectory: Trajectory = {
+    schema_version: "oma.trajectory.v1",
+    trajectory_id: "tr-msg-01",
+    session_id: "session_msg_01",
+    started_at: "2026-06-01T12:00:00.000Z",
+    ended_at: "2026-06-01T12:00:05.000Z",
+    outcome: "success",
+    task_id: "task-hello",
+    group_id: "evrun-stored",
+    reward: { final_reward: 1, raw_rewards: { agentMessageContains: 1 } },
+    agent_config: {
+      id: "agent_1",
+      name: "Eval Agent",
+      version: 2,
+      model: "claude-sonnet-4-6",
+      system: "Answer accurately.",
+      created_at: "2026-06-01T11:00:00.000Z",
+    } as Trajectory["agent_config"],
+    environment_config: {
+      id: "env_1",
+      name: "eval-env",
+      config: { type: "cloud" },
+      created_at: "2026-06-01T11:00:00.000Z",
+    } as Trajectory["environment_config"],
+    model: { id: "claude-sonnet-4-6", provider: "anthropic" },
+    events: [
+      {
+        seq: 1,
+        type: "user.message",
+        data: JSON.stringify({ type: "user.message", content: [{ type: "text", text: "Say hi" }] }),
+        ts: "2026-06-01T12:00:01.000Z",
+      },
+      {
+        seq: 2,
+        type: "agent.message",
+        data: JSON.stringify({ type: "agent.message", content: [{ type: "text", text: "hi!" }] }),
+        ts: "2026-06-01T12:00:02.000Z",
+      },
+    ],
+    summary: {
+      duration_ms: 5000,
+      num_turns: 1,
+      num_tool_calls: 0,
+      num_tool_errors: 0,
+      num_events: 2,
+      token_usage: { input_tokens: 40, output_tokens: 5 },
+    },
+  };
+
+  function buildTrialApp() {
+    const kv = new InMemoryKvStore();
+    const localEvals = createInMemoryEvalRunService().service;
+    const storedTrajectories = new Map<string, Trajectory>([["tr-msg-01", sampleStoredTrajectory]]);
+    const trialRuntime = {
+      ...runtime,
+      sessionSnapshot: async (sessionId: string) =>
+        sessionId === "session_harbor_01"
+          ? {
+              agent: {
+                id: "agent_1",
+                name: "Harbor Agent",
+                version: 4,
+                model: "claude-sonnet-4-6",
+                system: "Solve the harbor task.",
+                created_at: "2026-06-01T12:00:00.000Z",
+              },
+              environment: {
+                id: "env_harbor",
+                name: "harbor-alpha",
+                config: { type: "cloud" },
+                created_at: "2026-06-01T12:00:00.000Z",
+              },
+              status: "idle",
+              created_at: "2026-06-01T12:00:00.000Z",
+              usage: { input_tokens: 500, output_tokens: 80, cache_read_input_tokens: 100 },
+              total_cost_usd: 0.0042,
+            }
+          : null,
+      listEvents: async () => [
+        {
+          id: "sevt_u1",
+          type: "user.message",
+          processedAt: "2026-06-01T12:00:01.000Z",
+          content: [{ type: "text", text: "Fix the bug in /app" }],
+        },
+        {
+          id: "sevt_t1",
+          type: "agent.tool_use",
+          processedAt: "2026-06-01T12:00:02.000Z",
+          name: "bash",
+          input: { command: "pytest" },
+        },
+        {
+          id: "sevt_r1",
+          type: "agent.tool_result",
+          processedAt: "2026-06-01T12:00:03.000Z",
+          toolUseId: "sevt_t1",
+          content: [{ type: "text", text: "1 passed" }],
+          isError: false,
+        },
+        {
+          id: "sevt_a1",
+          type: "agent.message",
+          processedAt: "2026-06-01T12:00:04.000Z",
+          content: [{ type: "text", text: "Tests pass." }],
+        },
+      ],
+      status: async () => "idle",
+    } as unknown as EvalSessionRuntime;
+
+    const routes = buildEvalRoutes({
+      evals: localEvals,
+      runtimeFor: () => trialRuntime,
+      benchmarksFor: (t) => new EvalBenchmarkStore(kv, t),
+      readUpload: async () => null,
+      readTrajectory: async (_t, trajectoryId) => storedTrajectories.get(trajectoryId) ?? null,
+    });
+    const localApp = new Hono();
+    localApp.use("*", async (c, next) => {
+      c.set("tenant_id" as never, "t" as never);
+      await next();
+    });
+    localApp.route("/", routes as never);
+    return { localApp, localEvals };
+  }
+
+  it("serves stored messages-run trial trajectories in oma, atif, and anthropic_messages formats", async () => {
+    const { localApp, localEvals } = buildTrialApp();
+    const record: EvalRunRecord = {
+      id: "",
+      tenant_id: "t",
+      kind: "messages",
+      agent_id: "agent_1",
+      environment_id: "env_1",
+      status: "completed",
+      task_count: 1,
+      completed_count: 1,
+      failed_count: 0,
+      created_at: "2026-06-01T12:00:00.000Z",
+      tasks: [
+        {
+          id: "task-hello",
+          status: "completed",
+          trial_total: 2,
+          trials: [
+            {
+              trial_index: 0,
+              status: "completed",
+              session_id: "session_msg_01",
+              trajectory_id: "tr-msg-01",
+              reward: 1,
+            },
+            {
+              trial_index: 1,
+              status: "pending",
+            },
+          ],
+        },
+      ],
+    };
+    const created = await localEvals.create({
+      tenantId: "t",
+      agentId: "agent_1",
+      environmentId: "env_1",
+      results: extractResults(record),
+    });
+
+    const getJson = async (path: string) => {
+      const res = await localApp.request(path);
+      return { status: res.status, body: (await res.json()) as any };
+    };
+
+    const oma = await getJson(`/runs/${created.id}/tasks/task-hello/trials/0/trajectory`);
+    expect(oma.status).toBe(200);
+    expect(oma.body.schema_version).toBe("oma.trajectory.v1");
+    expect(oma.body.trajectory_id).toBe("tr-msg-01");
+
+    const atif = await getJson(`/runs/${created.id}/tasks/task-hello/trials/0/trajectory?format=atif`);
+    expect(atif.status).toBe(200);
+    expect(atif.body.schema_version).toBe("ATIF-v1.6");
+    expect(atif.body.session_id).toBe("session_msg_01");
+    expect(atif.body.steps).toHaveLength(3);
+    expect(atif.body.extra).toMatchObject({
+      task_id: "task-hello",
+      reward: { final_reward: 1, raw_rewards: { agentMessageContains: 1 } },
+    });
+
+    const msgs = await getJson(
+      `/runs/${created.id}/tasks/task-hello/trials/0/trajectory?format=anthropic_messages`,
+    );
+    expect(msgs.status).toBe(200);
+    expect(msgs.body).toHaveLength(2);
+
+    // Pending trial with no session/trajectory -> 404
+    const pending = await getJson(`/runs/${created.id}/tasks/task-hello/trials/1/trajectory?format=atif`);
+    expect(pending.status).toBe(404);
+    expect(pending.body.error).toMatch(/no trajectory yet/);
+
+    // Invalid format / bad index / missing entities
+    expect((await getJson(`/runs/${created.id}/tasks/task-hello/trials/0/trajectory?format=csv`)).status).toBe(400);
+    expect((await getJson(`/runs/${created.id}/tasks/task-hello/trials/abc/trajectory?format=atif`)).status).toBe(400);
+    expect((await getJson(`/runs/evrun-nope/tasks/task-hello/trials/0/trajectory?format=atif`)).status).toBe(404);
+    expect((await getJson(`/runs/${created.id}/tasks/nope/trials/0/trajectory?format=atif`)).status).toBe(404);
+    expect((await getJson(`/runs/${created.id}/tasks/task-hello/trials/9/trajectory?format=atif`)).status).toBe(404);
+  });
+
+  it("assembles Harbor trial trajectories on demand from the trial's Managed Session in ATIF v1.6 format", async () => {
+    const { localApp, localEvals } = buildTrialApp();
+    const record: EvalRunRecord = {
+      id: "",
+      tenant_id: "t",
+      kind: "harbor",
+      agent_id: "agent_1",
+      environment_id: null,
+      benchmark_id: "evbm_1",
+      benchmark_revision: 1,
+      mode: "agent",
+      status: "completed",
+      task_count: 1,
+      completed_count: 1,
+      failed_count: 0,
+      created_at: "2026-06-01T12:00:00.000Z",
+      tasks: [
+        {
+          id: "alpha",
+          status: "completed",
+          image_alias: "alpha",
+          trial_total: 1,
+          trials: [
+            {
+              trial_index: 0,
+              status: "completed",
+              session_id: "session_harbor_01",
+              reward: 1,
+              rewards: { pytest: 1 },
+            },
+          ],
+        },
+      ],
+    };
+    const created = await localEvals.create({
+      tenantId: "t",
+      agentId: "agent_1",
+      environmentId: "",
+      results: extractResults(record),
+    });
+
+    const res = await localApp.request(`/runs/${created.id}/tasks/alpha/trials/0/trajectory?format=atif`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.schema_version).toBe("ATIF-v1.6");
+    expect(body.session_id).toBe("session_harbor_01");
+    expect(body.agent).toMatchObject({
+      name: "Harbor Agent",
+      version: "4",
+      model_name: "claude-sonnet-4-6",
+    });
+    expect(body.steps).toHaveLength(4);
+    expect(body.steps[2].tool_calls).toEqual([
+      { tool_call_id: "sevt_t1", function_name: "bash", arguments: { command: "pytest" } },
+    ]);
+    expect(body.steps[2].observation).toEqual({
+      results: [{ source_call_id: "sevt_t1", content: "1 passed" }],
+    });
+    expect(body.final_metrics).toMatchObject({
+      total_prompt_tokens: 600,
+      total_completion_tokens: 80,
+      total_cached_tokens: 100,
+      total_cost_usd: 0.0042,
+      total_steps: 4,
+    });
+    expect(body.extra).toMatchObject({
+      task_id: "alpha",
+      group_id: created.id,
+      reward: { final_reward: 1, raw_rewards: { pytest: 1 } },
+    });
   });
 });

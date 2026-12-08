@@ -92,6 +92,15 @@ Streams one durable output. Filenames are a single path segment; parent or
 nested traversal is rejected. The Session is resolved in the authenticated
 workspace before the backing filesystem or object store is read.
 
+### `GET /v1/sessions/:id/trajectory`
+OpenMA extension (also available at `GET /v1/oma/sessions/:id/trajectory`) that returns the session's full trajectory. Optional `?format=` selects the wire projection:
+
+- `oma` *(default)* — canonical OMA Trajectory v1 (`oma.trajectory.v1`)
+- `atif` — Harbor ATIF v1.6 (`ATIF-v1.6`, RFC 0001) with sequential 1-based `steps`, paired `tool_calls` and `observation.results`, `reasoning_content`, and `final_metrics`
+- `anthropic_messages` — Anthropic Messages API array (`{ role, content }[]`)
+
+Unknown `format` values return `400`. Available on both Cloudflare and Node.
+
 ### `POST /v1/sessions/:id/messages`
 Chatbot one-shot: post a user turn AND stream the response in one HTTP call. Body: `{ "content": string | ContentBlock[] }`. Returns `text/event-stream` and auto-closes when the turn finishes (`session.status_idle`). For the fire-and-forget variant (when you already have a separate SSE consumer open), POST to `/v1/sessions/:id/events` instead with the user.message wrapped in `{events:[...]}` — returns `202`.
 
@@ -379,6 +388,9 @@ List runs. Filters: `status`, `agent_id`, `benchmark_id`, `limit`.
 
 ### `GET /v1/oma/evals/runs/:id`
 Get a run with per-case and per-trial results.
+
+### `GET /v1/oma/evals/runs/:id/tasks/:taskId/trials/:trialIndex/trajectory`
+Get the trajectory for one eval trial (works for both `messages` and `harbor` runs). Supports `?format=oma|atif|anthropic_messages` (default `oma`; unknown values return `400`). Returns `404` while a trial is still pending with no session or stored trajectory yet.
 
 ### `POST /v1/oma/evals/runs/:id/cancel`
 Cancel a run and interrupt its Sessions.

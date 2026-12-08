@@ -16,6 +16,20 @@ export interface EvalExecResult {
   output: string;
 }
 
+export interface EvalSessionSnapshot {
+  agent: Record<string, unknown>;
+  environment: Record<string, unknown>;
+  status: string;
+  created_at: string;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+  };
+  total_cost_usd?: number;
+}
+
 export type EvalSessionSettlement =
   | { settled: false }
   | { settled: true; stopReason: string | null };
@@ -30,6 +44,8 @@ export interface EvalSessionRuntime {
   environmentProblem?(environmentId: string): Promise<string | null>;
   /** Agent and environment configuration recorded in a trajectory. */
   trajectoryConfigs(agentId: string, environmentId: string): Promise<{ agent: Record<string, unknown>; environment: Record<string, unknown> }>;
+  /** Frozen session agent/environment snapshot and usage for trial trajectory projection. */
+  sessionSnapshot?(sessionId: string): Promise<EvalSessionSnapshot | null>;
   /** The hidden agent that owns oracle-mode Sessions (never sent a message). */
   oracleAgentId(): Promise<string>;
   /** Find or create the cloud environment that selects this SANDBOX_IMAGES alias. */
@@ -162,6 +178,66 @@ export function createManagedEvalRuntime(deps: ManagedEvalRuntimeDependencies): 
       return {
         agent: agent.agent as unknown as Record<string, unknown>,
         environment: environment.environment as unknown as Record<string, unknown>,
+      };
+    },
+    async sessionSnapshot(sessionId) {
+      const found = await deps.sessions.retrieveSession({ sessionId });
+      if (found.type !== "found") return null;
+      const session = found.session;
+      const envFound = await deps.environments
+        .retrieveEnvironment({ environmentId: session.environmentId })
+        .catch(() => null);
+      const environment: Record<string, unknown> =
+        envFound && envFound.type === "found"
+          ? (envFound.environment as unknown as Record<string, unknown>)
+          : {
+              id: session.environmentId,
+              name: session.environmentId,
+              config: { type: "cloud" },
+              created_at: session.createdAt,
+            };
+      const agent = session.agent;
+      const agentSnapshot: Record<string, unknown> = {
+        id: agent.id,
+        name: agent.name,
+        version: agent.version,
+        model: agent.model,
+        system: agent.system ?? "",
+        tools: agent.tools,
+        mcp_servers: agent.mcpServers,
+        skills: agent.skills,
+        ...(agent.description ? { description: agent.description } : {}),
+        ...(agent.openma?.harness ? { harness: agent.openma.harness } : {}),
+        ...(agent.metadata ? { metadata: agent.metadata } : {}),
+        created_at: session.createdAt,
+      };
+      const cacheCreate =
+        (session.usage.cacheCreation?.ephemeralFiveMinuteInputTokens ?? 0) +
+        (session.usage.cacheCreation?.ephemeralOneHourInputTokens ?? 0);
+      let totalCostUsd: number | undefined;
+      if (typeof session.usage.list_cost_pico === "string" && /^\d+$/.test(session.usage.list_cost_pico)) {
+        totalCostUsd = Number(BigInt(session.usage.list_cost_pico)) / 1e12;
+      } else if (
+        session.usage.listCost?.currency === "USD" &&
+        typeof session.usage.listCost.amountMinor === "string" &&
+        /^\d+$/.test(session.usage.listCost.amountMinor)
+      ) {
+        totalCostUsd = Number(session.usage.listCost.amountMinor) / 100;
+      }
+      return {
+        agent: agentSnapshot,
+        environment,
+        status: session.status,
+        created_at: session.createdAt,
+        usage: {
+          ...(session.usage.inputTokens !== undefined ? { input_tokens: session.usage.inputTokens } : {}),
+          ...(session.usage.outputTokens !== undefined ? { output_tokens: session.usage.outputTokens } : {}),
+          ...(session.usage.cacheReadInputTokens !== undefined ? { cache_read_input_tokens: session.usage.cacheReadInputTokens } : {}),
+          ...(cacheCreate > 0 ? { cache_creation_input_tokens: cacheCreate } : {}),
+        },
+        ...(totalCostUsd !== undefined && Number.isFinite(totalCostUsd)
+          ? { total_cost_usd: totalCostUsd }
+          : {}),
       };
     },
     async environmentProblem(environmentId) {

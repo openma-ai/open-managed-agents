@@ -186,14 +186,20 @@ Adapters (`projections/`) handle exact rename to whichever trainer.
 
 ## Projections (the "exits")
 
-Every projection lives in `packages/shared/src/trajectory/projections/`, ~30–100 LOC each. Pure functions, no I/O.
+Projections live in `packages/eval-core/src/trajectory/projections/` (re-exported by `@open-managed-agents/shared`). Pure functions, no I/O.
 
-| Projection | Output | Consumers | Size estimate |
+| Projection | Output | Consumers | Status |
 |---|---|---|---|
-| `toAnthropicMessages(traj)` | `AnthropicMessage[]` (role + content blocks) | HF datasets, SWE-bench scorers, community Anthropic tooling | ~50 LOC |
-| `toOTelGenAISpans(traj)` | `OTelSpan[]` (`gen_ai.*` semantic conv) | Datadog, Honeycomb, Grafana Tempo | ~80 LOC |
-| `toInspectTaskState(traj)` | Inspect AI `TaskState`-like dict | Inspect AI scorers | ~60 LOC |
-| `toRLTurnRecords(traj)` | `TurnRecord[]` (current `rl/types.ts` shape) | rl/verifier.ts, GRPO trainer | ~40 LOC (mostly identity) |
+| `projectToAtif(traj)` / `toAtifTrajectory(traj)` | Harbor `ATIF-v1.6` (`harbor.models.trajectories.Trajectory`, RFC 0001) | Harbor evaluators, ATIF visualizers, ATIF→OTel exporters, RL / SFT pipelines | Implemented (`atif.ts`) |
+| `toAnthropicMessages(traj)` | `AnthropicMessage[]` (role + content blocks) | HF datasets, SWE-bench scorers, community Anthropic tooling | Implemented (`anthropic-messages.ts`) |
+| `toOTelGenAISpans(traj)` | `OTelSpan[]` (`gen_ai.*` semantic conv) | Datadog, Honeycomb, Grafana Tempo | Planned |
+| `toInspectTaskState(traj)` | Inspect AI `TaskState`-like dict | Inspect AI scorers | Planned |
+| `toRLTurnRecords(traj)` | `TurnRecord[]` (current `rl/types.ts` shape) | rl/verifier.ts, GRPO trainer | Planned |
+
+HTTP endpoints expose format selection via `?format=oma|atif|anthropic_messages` (default `oma`; unknown values return `400`):
+
+- `GET /v1/sessions/:id/trajectory?format=atif` (and `/v1/oma/sessions/:id/trajectory?format=atif`)
+- `GET /v1/oma/evals/runs/:id/tasks/:taskId/trials/:trialIndex/trajectory?format=atif`
 
 Projections are **lossy in one direction** (e.g. OTel can't represent supervisor revisions cleanly) — the original trajectory is always the source of truth.
 
@@ -243,5 +249,6 @@ No event format changes. No runtime emit changes (other than optional `parent_ev
 - `apps/agent/src/harness/outcome-evaluator.ts` — current outcome evaluator
 - `docs/archive/handoff-verifier-framework.md` — context from prior session
 - Inspect AI `TaskState`: https://github.com/UKGovernmentBEIS/inspect_ai/blob/main/src/inspect_ai/solver/_task_state.py
+- Harbor ATIF (RFC 0001 v1.6): https://github.com/laude-institute/harbor/blob/main/rfcs/0001-trajectory-format.md
 - OTel GenAI semantic conventions: https://opentelemetry.io/docs/specs/semconv/gen-ai/
 - verl / SkyRL / OpenRLHF — RL trajectory shape references

@@ -278,6 +278,47 @@ describe("tickEvalRuns advances messages runs on managed Sessions", () => {
     expect(final.completed_count).toBe(1);
     expect(final.failed_count).toBe(0);
     expect(final.ended_at).toBeDefined();
+
+    // Eval trial trajectory endpoint supports oma (default), atif, and anthropic_messages
+    const omaTrialRes = await api(
+      `/v1/oma/evals/runs/${run_id}/tasks/single/trials/0/trajectory`,
+      { headers: HEADERS },
+    );
+    expect(omaTrialRes.status).toBe(200);
+    const omaTrial = (await omaTrialRes.json()) as any;
+    expect(omaTrial.schema_version).toBe("oma.trajectory.v1");
+    expect(omaTrial.trajectory_id).toBe(final.tasks[0].trials[0].trajectory_id);
+
+    const atifTrialRes = await api(
+      `/v1/oma/evals/runs/${run_id}/tasks/single/trials/0/trajectory?format=atif`,
+      { headers: HEADERS },
+    );
+    expect(atifTrialRes.status).toBe(200);
+    const atifTrial = (await atifTrialRes.json()) as any;
+    expect(atifTrial.schema_version).toBe("ATIF-v1.6");
+    expect(atifTrial.session_id).toBe(final.tasks[0].trials[0].session_id);
+    expect(atifTrial.steps.length).toBeGreaterThanOrEqual(2);
+    expect(atifTrial.steps.map((s: any) => s.step_id)).toEqual(
+      atifTrial.steps.map((_: any, i: number) => i + 1),
+    );
+    expect(atifTrial.extra).toMatchObject({
+      task_id: "single",
+      group_id: run_id,
+    });
+    expect(atifTrial.final_metrics?.total_steps).toBe(atifTrial.steps.length);
+
+    const msgsTrialRes = await api(
+      `/v1/oma/evals/runs/${run_id}/tasks/single/trials/0/trajectory?format=anthropic_messages`,
+      { headers: HEADERS },
+    );
+    expect(msgsTrialRes.status).toBe(200);
+    expect(Array.isArray(await msgsTrialRes.json())).toBe(true);
+
+    const badFormatRes = await api(
+      `/v1/oma/evals/runs/${run_id}/tasks/single/trials/0/trajectory?format=nope`,
+      { headers: HEADERS },
+    );
+    expect(badFormatRes.status).toBe(400);
   });
 
   it("multi-message task sends each message in turn", async () => {

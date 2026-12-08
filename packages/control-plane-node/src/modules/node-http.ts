@@ -45,7 +45,7 @@ import { requestMetrics, tracerMiddleware } from "@open-managed-agents/observabi
 
 import { listAuthProviders } from "@open-managed-agents/shared";
 
-import { buildModelCardRoutes, buildEnvironmentRoutes as buildLegacyEnvironmentRoutes, buildSessionRoutes, buildTenantRoutes, buildMeRoutes, buildApiKeyRoutes, buildEvalRoutes, buildIntegrationsRoutes, buildIntegrationsGatewayRoutes, buildSandboxImageRoutes, buildHarnessCatalogRoutes, type InstallProxyForwarder, mintApiKeyOnStorage, sha256Hex } from "@open-managed-agents/http-routes";
+import { buildModelCardRoutes, buildEnvironmentRoutes as buildLegacyEnvironmentRoutes, buildSessionRoutes, buildTenantRoutes, buildMeRoutes, buildApiKeyRoutes, buildEvalRoutes, buildIntegrationsRoutes, buildIntegrationsGatewayRoutes, buildSandboxImageRoutes, buildHarnessCatalogRoutes, loadManagedSessionTrajectory, formatManagedSessionTrajectory, type InstallProxyForwarder, mintApiKeyOnStorage, sha256Hex } from "@open-managed-agents/http-routes";
 import { buildAgentRoutes as buildManagedAgentRoutes, buildManagedSessionsApi } from "@open-managed-agents/managed-agents-api";
 import { EMPTY_SANDBOX_IMAGE_CATALOG, isNoEnvironmentSandbox } from "@open-managed-agents/sandbox";
 import { SessionRuntimeHistoryApplicationService, SessionRuntimeProjectionApplicationService } from "@open-managed-agents/managed-agents-application";
@@ -468,6 +468,22 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
         (context.var as { tenant_id: string }).tenant_id,
       store: sessionOutputs,
     },
+    trajectory: {
+      workspaceId: (context) =>
+        (context.var as { tenant_id: string }).tenant_id,
+      load: (workspaceId, sessionId, format) => {
+        const ports = managedSessionsComposition.portsFor(workspaceId);
+        return formatManagedSessionTrajectory({
+          sessions: ports.sessions,
+          sessionEvents: ports.sessionEvents,
+          environments: managedPlatform
+            .app({ workspaceId })
+            .port(managedAgentsPortTokens.environments),
+          sessionId,
+          format,
+        });
+      },
+    },
   }));
 
   // Managed Session sandbox exec: runs a command in the sandbox the Session
@@ -519,6 +535,17 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
         runtime: "local",
         sandbox_template: null,
       } as unknown as import("@open-managed-agents/shared").EnvironmentConfig;
+    },
+    loadManagedTrajectory: ({ tenantId: workspaceId, sessionId }) => {
+      const ports = managedSessionsComposition.portsFor(workspaceId);
+      return loadManagedSessionTrajectory({
+        sessions: ports.sessions,
+        sessionEvents: ports.sessionEvents,
+        environments: managedPlatform
+          .app({ workspaceId })
+          .port(managedAgentsPortTokens.environments),
+        sessionId,
+      });
     },
   }));
   // The parent v1 middleware authenticates the caller (sandbox-gateway) and

@@ -36,6 +36,14 @@ export type {
   SessionLifecycleHooks,
   OutputsAdapter,
 } from "./sessions";
+export {
+  loadManagedSessionTrajectory,
+  formatManagedSessionTrajectory,
+} from "./sessions/trajectory";
+export type {
+  LoadedManagedSessionTrajectory,
+  LoadManagedSessionTrajectoryInput,
+} from "./sessions/trajectory";
 
 export { buildTenantRoutes, buildMeRoutes } from "./tenants";
 export type { TenantRoutesDeps, MeRoutesDeps } from "./tenants";

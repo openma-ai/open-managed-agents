@@ -5,8 +5,10 @@ import {
   createManagedEvalRuntime,
   EvalBenchmarkStore,
   EvalRuntimeError,
+  readStoredEvalTrajectory,
   type EvalSessionRuntime,
 } from "@open-managed-agents/evals-runner";
+import type { Trajectory } from "@open-managed-agents/shared";
 import { managedAgentsPortTokens } from "@open-managed-agents/app/managed-agents";
 import { EMPTY_SANDBOX_IMAGE_CATALOG, isNoEnvironmentSandbox } from "@open-managed-agents/sandbox";
 import { SqlKvStore } from "@open-managed-agents/kv-store/adapters/sql";
@@ -17,6 +19,7 @@ export interface NodeEvalDeps {
   runtimeFor(tenantId: string): EvalSessionRuntime;
   benchmarksFor(tenantId: string): EvalBenchmarkStore;
   readUpload(tenantId: string, fileId: string): Promise<{ bytes: Uint8Array; filename?: string } | null>;
+  readTrajectory(tenantId: string, trajectoryId: string): Promise<Trajectory | null>;
 }
 
 const cache = new WeakMap<object, NodeEvalDeps>();
@@ -91,6 +94,15 @@ export function nodeEvalDeps(runtime: NodeRuntime): NodeEvalDeps {
       const found = await files.downloadFile({ fileId });
       if (found.type !== "found") return null;
       return { bytes: found.file.content, ...(found.file.filename ? { filename: found.file.filename } : {}) };
+    },
+    async readTrajectory(tenantId, trajectoryId) {
+      const fromRuntimeKv = await readStoredEvalTrajectory(runtime.kv, tenantId, trajectoryId);
+      if (fromRuntimeKv !== null) return fromRuntimeKv;
+      return readStoredEvalTrajectory(
+        new SqlKvStore({ db: drizzleDb, tenantId }),
+        tenantId,
+        trajectoryId,
+      );
     },
   };
   cache.set(runtime, deps);

@@ -40,6 +40,11 @@ export {
   type ManagedSessionOutputsStore,
   type ManagedSessionOutputView,
 } from "./routes/session-outputs";
+export {
+  buildManagedSessionTrajectoryRoutes,
+  type ManagedSessionTrajectoryExtension,
+  type ManagedSessionTrajectoryFormat,
+} from "./routes/session-trajectory";
 export { buildAgentRoutes } from "./routes/agents";
 export { buildCredentialRoutes } from "./routes/credentials";
 export { buildDeploymentRunRoutes } from "./routes/deployment-runs";

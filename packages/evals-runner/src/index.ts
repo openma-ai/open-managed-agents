@@ -5,10 +5,16 @@ export {
   createManagedEvalRuntime,
   EvalRuntimeError,
   type EvalSessionRuntime,
+  type EvalSessionSnapshot,
   type EvalExecResult,
   type EvalSessionSettlement,
   type ManagedEvalRuntimeDependencies,
 } from "./runtime";
+export {
+  buildEvalTrialTrajectory,
+  readStoredEvalTrajectory,
+  type BuiltEvalTrialTrajectory,
+} from "./trajectory";
 export { parseGitUrl, resolveGitRef, listGitRefs, parseRefAdvertisement, gitEntries, type GitRepo, type GitRefList } from "./git-source";
 export {
   EvalBenchmarkStore,
