@@ -446,7 +446,10 @@ describe("Environment Work Session credential issuer", () => {
     await expect(codec.open({ token, method: "POST", path: "/v1/oma/inference-proxy/session_01/v1/responses" }, async () => true)).resolves.toBeNull();
 
     // Mid-session memory store attach: even with warm cache, resource-route miss refreshes once and succeeds immediately!
-    record.session.memoryStores.push({ memoryStoreId: "mem_attached_mid_session", access: "read_write" });
+    record.session.memoryStores = [
+      ...record.session.memoryStores,
+      { memoryStoreId: "mem_attached_mid_session", access: "read_write" },
+    ];
     await expect(
       codec.open({ token, method: "POST", path: "/v1/memory_stores/mem_attached_mid_session/memories" }, async () => true),
     ).resolves.toMatchObject({ sessionId: "session_01", workId: "work_01" });
