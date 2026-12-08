@@ -131,7 +131,7 @@ Adds finer-grained streaming + extra observability. Required for token-by-token 
 | `agent.message_stream_start` / `_chunk` / `_stream_end` | Live assistant-text deltas — chunk events carry `{ message_id, delta }` |
 | `agent.thinking_stream_start` / `_chunk` / `_stream_end` | Live extended-thinking deltas — chunk events carry `{ thinking_id, delta }` |
 | `agent.tool_use_input_stream_start` / `_chunk` / `_stream_end` | Live tool-input JSON streaming — chunk events carry `{ tool_use_id, delta }` |
-| `system.user_message_pending` / `_promoted` / `_cancelled` | Pending-queue lifecycle (outbox UX) |
+| `system.user_message_pending` / `_promoted` / `_steered` | Mid-run input admission, promotion, and steer lifecycle |
 | `session.warning` | Recovery scan reconciled an interrupted stream / orphan tool_use after a runtime restart |
 | `span.model_first_token` / `span.compaction_summarize_*` / `span.wakeup_scheduled` / `aux.model_call` | Extra observability |
 

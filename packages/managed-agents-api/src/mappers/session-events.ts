@@ -733,12 +733,12 @@ export function toStreamSessionEventResponse(event: StreamSessionEvent): object 
   switch (event.type) {
     case "oma.queue_lifecycle":
       return {
-        type: `system.user_message_${event.kind}`,
+        type: "system.user_message_steered",
         event_id: event.eventId,
         ...(event.sessionThreadId !== undefined && {
           session_thread_id: event.sessionThreadId,
         }),
-        [event.kind === "cancelled" ? "cancelled_at" : "steered_at"]: event.occurredAt,
+        steered_at: event.occurredAt,
       };
     case "event_start":
       return {

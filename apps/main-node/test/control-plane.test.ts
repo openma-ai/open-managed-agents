@@ -216,3 +216,76 @@ describe("createNodeControlPlane dependency injection (official /v1 Sessions)", 
     expect(calls).toEqual([session.id]);
   });
 });
+
+describe("legacy queued-input cancellation removal (steer-based sessions)", () => {
+  it("returns 404 for DELETE .../pending/:eventId without mutating admitted executions and preserves user.interrupt", async () => {
+    const calls: string[] = [];
+    const sandboxFactory: SandboxFactory = async (ctx) => {
+      calls.push(ctx.sessionId);
+      throw new Error("execution claimed after 404 pending delete");
+    };
+    const cp = await controlPlane({ sandbox: sandboxFactory }, { OPENMA_TEST_SANDBOX_PROVIDER: undefined });
+    const env = await (await cp.fetch(new Request("http://cp/v1/environments", json({
+      name: "cp-env", config: { type: "cloud", networking: { type: "unrestricted" } },
+    }, beta)))).json() as { id: string };
+    const agent = await (await cp.fetch(new Request("http://cp/v1/agents", json({
+      name: "cp-steer", model: "claude-sonnet-4-6", system: "hi",
+      metadata: { "oma.session.steering": "enabled" },
+    }, beta)))).json() as { id: string };
+    const session = await (await cp.fetch(new Request("http://cp/v1/sessions", json({
+      agent: agent.id, environment_id: env.id,
+    }, beta)))).json() as { id: string };
+
+    // Do not call cp.start() yet so the admitted execution remains queued.
+    const sentRes = await cp.fetch(new Request(`http://cp/v1/sessions/${session.id}/events`, json({
+      events: [{ type: "user.message", content: [{ type: "text", text: "steer input" }] }],
+    }, beta)));
+    expect(sentRes.status).toBe(200);
+    const sentBody = await sentRes.json() as { data: Array<{ id: string; type: string }> };
+    const eventId = sentBody.data[0]?.id;
+    expect(eventId).toBeTruthy();
+
+    // Both legacy OMA and official session pending DELETE routes must return 404.
+    const omaDel = await cp.fetch(new Request(
+      `http://cp/v1/oma/sessions/${session.id}/pending/${encodeURIComponent(eventId!)}`,
+      { method: "DELETE", headers: beta },
+    ));
+    expect(omaDel.status).toBe(404);
+
+    const officialDel = await cp.fetch(new Request(
+      `http://cp/v1/sessions/${session.id}/pending/${encodeURIComponent(eventId!)}`,
+      { method: "DELETE", headers: beta },
+    ));
+    expect(officialDel.status).toBe(404);
+
+    // Input event stays intact in the event log, and starting the worker still
+    // claims and runs the queued execution (proving the 404 DELETE did not cancel it).
+    const eventsAfter = await (await cp.fetch(
+      new Request(`http://cp/v1/sessions/${session.id}/events`, { headers: beta }),
+    )).json() as { data: Array<{ id: string; type: string }> };
+    expect(eventsAfter.data).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: eventId, type: "user.message" })]),
+    );
+
+    await cp.start();
+    for (let i = 0; i < 150 && calls.length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(calls.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(calls)).toEqual(new Set([session.id]));
+
+    // Legacy /v1/oma/sessions pending DELETE also returns 404.
+    const legacyId = await legacySession(cp);
+    const legacyDel = await cp.fetch(new Request(
+      `http://cp/v1/oma/sessions/${legacyId}/pending/sevt_legacy_1`,
+      { method: "DELETE" },
+    ));
+    expect(legacyDel.status).toBe(404);
+
+    // Stop / interrupt path still works cleanly.
+    const interruptRes = await cp.fetch(new Request(`http://cp/v1/sessions/${session.id}/events`, json({
+      events: [{ type: "user.interrupt" }],
+    }, beta)));
+    expect(interruptRes.status).toBe(200);
+  });
+});

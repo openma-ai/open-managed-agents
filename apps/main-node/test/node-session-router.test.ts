@@ -112,4 +112,27 @@ describe("NodeSessionRouter", () => {
     await new Promise((r) => setTimeout(r, 5));
     expect(h.turns).toEqual(["sevt_1", "sevt_2"]);
   });
+
+  it("preserves user.interrupt on a running turn and does not expose cancelPending", async () => {
+    const interrupted: string[] = [];
+    const log = {
+      appendAsync: async () => undefined,
+      getEventsAsync: async () => [],
+    };
+    const router = new NodeSessionRouter({
+      sql: { prepare: () => ({ bind: () => ({ first: async () => null }) }) } as any,
+      hub: { publish: () => undefined } as any,
+      registry: {
+        getOrCreate: async () => { throw new Error("unused"); },
+        interrupt: (sessionId: string) => { interrupted.push(sessionId); },
+      } as any,
+      newEventLog: () => log as any,
+    });
+
+    expect("cancelPending" in router).toBe(false);
+    await expect(
+      router.appendEvent("s_interrupt", { type: "user.interrupt" } as any),
+    ).resolves.toMatchObject({ status: 202 });
+    expect(interrupted).toEqual(["s_interrupt"]);
+  });
 });

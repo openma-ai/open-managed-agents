@@ -424,8 +424,7 @@ describe("SqlSessionEventPersistence", () => {
       state: "queued",
       events: [next],
     });
-    // Store policy (Backchat): queued executions survive an interrupt; only
-    // the running attempt is signaled. Per-item removal uses cancelQueued.
+    // Queued executions survive an interrupt; only the running attempt is signaled.
     await expect(coordinator.find({
       workspaceId: "workspace_01",
       executionId: "event_already_queued",

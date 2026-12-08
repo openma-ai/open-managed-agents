@@ -10,7 +10,6 @@ import type { SessionEvent, StoredEvent } from "@open-managed-agents/shared";
 import { buildTrajectory, type SessionRecord, type EnvironmentConfig } from "@open-managed-agents/shared";
 import { isSpecEvent } from "@open-managed-agents/api-types";
 import { getLogger } from "@open-managed-agents/observability";
-import { SqlSessionExecutionStore } from "@open-managed-agents/session-runtime-sql";
 
 const moduleLog = getLogger("node-session-router");
 
@@ -52,10 +51,6 @@ export class NodeSessionRouter implements SessionRouter {
   private readonly draining = new Set<string>();
 
   constructor(private deps: NodeSessionRouterDeps) {}
-
-  private executionStore(): SqlSessionExecutionStore {
-    return new SqlSessionExecutionStore(this.deps.sql);
-  }
 
   private pendingOf(sessionId: string): QueuedUserMessage[] {
     let q = this.pendingBySession.get(sessionId);
@@ -562,78 +557,6 @@ export class NodeSessionRouter implements SessionRouter {
     // SDK callers can chain idempotently. Future SQL migration could
     // add a session_threads table for hard archive semantics.
     return { status: 200, body: JSON.stringify({ id: threadId, archived: true }) };
-  }
-
-  async cancelPending(
-    sessionId: string,
-    eventId: string,
-  ): Promise<{ status: number; body: string }> {
-    const cancelledAtMs = Date.now();
-    const cancelledAt = new Date(cancelledAtMs).toISOString();
-    // 1) Legacy harness in-memory outbox.
-    const q = this.pendingBySession.get(sessionId);
-    if (q) {
-      const idx = q.findIndex((item) => item.id === eventId);
-      if (idx >= 0) {
-        q.splice(idx, 1);
-        this.deps.hub.publish(sessionId, {
-          type: "system.user_message_cancelled",
-          event_id: eventId,
-          pending_seq: idx,
-          session_thread_id: "sthr_primary",
-          cancelled_at: cancelledAtMs,
-        } as unknown as SessionEvent);
-        return {
-          status: 200,
-          body: JSON.stringify({ cancelled: true, id: eventId, cancelled_at: cancelledAt }),
-        };
-      }
-    }
-    // 2) Shared SQL outbox (managed path / any prior SQL admits).
-    const row = await this.deps.sql
-      .prepare(`SELECT tenant_id FROM sessions WHERE id = ?`)
-      .bind(sessionId)
-      .first<{ tenant_id: string }>();
-    const workspaceId = row?.tenant_id
-      ?? (await this.deps.sql
-        .prepare(`SELECT workspace_id FROM managed_sessions WHERE id = ? LIMIT 1`)
-        .bind(sessionId)
-        .first<{ workspace_id: string }>())?.workspace_id;
-    if (!workspaceId) {
-      return { status: 404, body: JSON.stringify({ error: "Session not found" }) };
-    }
-    const result = await this.executionStore().cancelQueued({
-      workspaceId,
-      sessionId,
-      executionId: eventId,
-      cancelledAt,
-    });
-    if (result.type !== "cancelled") {
-      return {
-        status: 409,
-        body: JSON.stringify({
-          cancelled: false,
-          reason: result.reason,
-          id: eventId,
-          ...(result.execution?.attempt?.claimedAt
-            ? { processed_at: result.execution.attempt.claimedAt }
-            : result.execution?.settledAt
-              ? { processed_at: result.execution.settledAt }
-              : {}),
-        }),
-      };
-    }
-    this.deps.hub.publish(sessionId, {
-      type: "system.user_message_cancelled",
-      event_id: eventId,
-      pending_seq: 0,
-      session_thread_id: result.execution.laneId ?? "sthr_primary",
-      cancelled_at: cancelledAtMs,
-    } as unknown as SessionEvent);
-    return {
-      status: 200,
-      body: JSON.stringify({ cancelled: true, id: eventId, cancelled_at: cancelledAt }),
-    };
   }
 
   /**

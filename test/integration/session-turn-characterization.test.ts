@@ -12,6 +12,12 @@ const post = (path: string, body: any) =>
   exports.default.fetch(new Request(`http://localhost${path}`, { method: "POST", headers: H, body: JSON.stringify(body) }));
 const stubOf = (id: string) => env.SESSION_DO.get(env.SESSION_DO.idFromName(id));
 let runs = 0;
+let steerHarnessState: {
+  started: boolean;
+  allowPoll: boolean;
+  steeredIds: string[];
+  aborted: boolean;
+} | null = null;
 
 beforeAll(async () => {
   await ensureModelCards(["claude-sonnet-4-6"]);
@@ -39,6 +45,30 @@ beforeAll(async () => {
         ctx.runtime.broadcast({ type: "agent.custom_tool_use", id, name: "lookup", input: {} });
         ctx.runtime.pendingConfirmations.push(id);
       }
+    },
+  }));
+  registerHarness("steer-and-interrupt", () => ({
+    async run(ctx) {
+      runs += 1;
+      const state = steerHarnessState!;
+      state.started = true;
+      while (!state.allowPoll && !ctx.runtime.abortSignal?.aborted) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const steered = await ctx.runtime.takeSteeringInputs?.() ?? [];
+      state.steeredIds.push(...steered.map((e: any) => e.id));
+      const signal = ctx.runtime.abortSignal;
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          state.aborted = true;
+          resolve();
+          return;
+        }
+        signal?.addEventListener("abort", () => {
+          state.aborted = true;
+          resolve();
+        }, { once: true });
+      });
     },
   }));
 });
@@ -132,5 +162,100 @@ describe("characterization: one Cloudflare turn", () => {
     }
     expect(runs).toBe(1);
     expect(seen.filter((e) => e.type === "session.status_idle").map((e) => e.stop_reason.type)).toEqual(["retries_exhausted"]);
+  }, 30_000);
+
+  it("returns 404 on legacy DELETE /pending/:eventId without mutating queued steer input, and preserves steer + user.interrupt", async () => {
+    steerHarnessState = { started: false, allowPoll: false, steeredIds: [], aborted: false };
+    runs = 0;
+
+    const betaHeaders = { ...H, "anthropic-beta": "managed-agents-2026-04-01" };
+    const postBeta = (path: string, body: any) =>
+      exports.default.fetch(new Request(`http://localhost${path}`, {
+        method: "POST", headers: betaHeaders, body: JSON.stringify(body),
+      }));
+    const delBeta = (path: string) =>
+      exports.default.fetch(new Request(`http://localhost${path}`, {
+        method: "DELETE", headers: betaHeaders,
+      }));
+    const getBeta = (path: string) =>
+      exports.default.fetch(new Request(`http://localhost${path}`, {
+        method: "GET", headers: betaHeaders,
+      }));
+
+    const aRes = await postBeta("/v1/agents", {
+      name: `turn-steer-${Date.now()}`,
+      model: "claude-sonnet-4-6",
+      metadata: { "oma.session.steering": "enabled" },
+      _oma: { harness: "steer-and-interrupt" },
+    });
+    expect(aRes.status).toBeLessThan(300);
+    const agentId = ((await aRes.json()) as any).id as string;
+    const eRes = await postBeta("/v1/environments", {
+      name: `env-steer-${Date.now()}`,
+      config: { type: "cloud", networking: { type: "unrestricted" } },
+    });
+    expect(eRes.status).toBeLessThan(300);
+    const envId = ((await eRes.json()) as any).id as string;
+    const sRes = await postBeta("/v1/sessions", {
+      agent: agentId,
+      environment_id: envId,
+    });
+    expect(sRes.status).toBeLessThan(300);
+    const id = ((await sRes.json()) as any).id as string;
+    const managedStub = env.SESSION_DO.get(env.SESSION_DO.idFromName(JSON.stringify(["default", id])));
+
+    const firstRes = await postBeta(`/v1/sessions/${id}/events`, { events: [go] });
+    expect(firstRes.status).toBe(200);
+    for (let t = 0; t < 10_000 && !steerHarnessState.started; t += 25) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(steerHarnessState.started).toBe(true);
+
+    const midRes = await postBeta(`/v1/sessions/${id}/events`, {
+      events: [{
+        type: "user.message",
+        content: [{ type: "text", text: "steer into active turn" }],
+      }],
+    });
+    expect(midRes.status).toBe(200);
+    const midBody = (await midRes.json()) as { data: Array<{ id: string }> };
+    const midEventId = midBody.data[0]?.id;
+    expect(midEventId).toBeTruthy();
+
+    // Legacy single-item pending cancel endpoints are gone (404) and do not drop the steer input.
+    expect((await delBeta(`/v1/oma/sessions/${id}/pending/${encodeURIComponent(midEventId!)}`)).status).toBe(404);
+    expect((await delBeta(`/v1/sessions/${id}/pending/${encodeURIComponent(midEventId!)}`)).status).toBe(404);
+
+    steerHarnessState.allowPoll = true;
+    for (let t = 0; t < 10_000 && steerHarnessState.steeredIds.length === 0; t += 50) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(steerHarnessState.steeredIds).toEqual([midEventId]);
+
+    // Stopping / interrupting the running turn still works cleanly.
+    const interruptRes = await postBeta(`/v1/sessions/${id}/events`, {
+      events: [{ type: "user.interrupt" }],
+    });
+    expect(interruptRes.status).toBe(200);
+
+    let listed: any[] = [];
+    for (let t = 0; t < 15_000; t += 100) {
+      const page = (await (await getBeta(`/v1/sessions/${id}/events?limit=100`)).json()) as { data: any[] };
+      listed = page.data ?? [];
+      if (listed.some((e) => e.type === "session.status_idle")) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(steerHarnessState.aborted).toBe(true);
+    expect(runs).toBe(1);
+    expect(listed.some((e) => e.type === "user.interrupt")).toBe(true);
+    expect(listed.filter((e) => e.type === "session.status_idle").at(-1)?.stop_reason).toMatchObject({
+      type: "end_turn",
+    });
+
+    await runInDurableObject(managedStub, async (room: any, state) => {
+      await room._sandboxWarm;
+      await room._managedProjectionChain;
+      await state.storage.deleteAlarm();
+    });
   }, 30_000);
 });

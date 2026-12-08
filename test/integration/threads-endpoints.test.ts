@@ -934,7 +934,7 @@ describe("threads HTTP endpoints", () => {
     expect(result.adds).not.toContain("sthr_primary");
   });
 
-  it("GET /events lists queued inputs with null seq until promoted; GET /pending is gone", async () => {
+  it("GET /events lists queued inputs with null seq until promoted; GET and DELETE /pending are gone", async () => {
     const stub = freshDoStub("events_queue_seq");
     await seedSchemaAndState(stub);
     const eventId = "sevt_queued_list";
@@ -977,9 +977,19 @@ describe("threads HTTP endpoints", () => {
       const threadBody = (await threadList.json()) as { data: any[] };
       const threadQueued = threadBody.data.find((row) => row.data?.id === eventId);
 
-      // GET /pending no longer exists (404); DELETE cancel shim remains.
+      // Both GET /pending and legacy DELETE /pending/:eventId are gone (404)
+      // and must not mutate queued rows.
       const pending = await room.fetch(new Request("http://internal/pending"));
       const pendingStatus = pending.status;
+      const deletePending = await room.fetch(
+        new Request(`http://internal/pending/${encodeURIComponent(eventId)}`, { method: "DELETE" }),
+      );
+      const deletePendingStatus = deletePending.status;
+      let cancelledAfterDelete: number | null = null;
+      for (const row of state.storage.sql.exec(
+        `SELECT cancelled_at FROM events WHERE seq = ?`,
+        seq,
+      )) cancelledAfterDelete = (row.cancelled_at as number | null) ?? null;
 
       // Promote in place (same row/id): the list now exposes the canonical seq.
       const processedAt = Date.now();
@@ -1001,6 +1011,8 @@ describe("threads HTTP endpoints", () => {
         queuedProcessedAt,
         threadQueuedSeq: threadQueued ? threadQueued.seq : "missing",
         pendingStatus,
+        deletePendingStatus,
+        cancelledAfterDelete,
         promotedSeq: row?.seq ?? null,
         promotedProcessedAt: row?.data?.processed_at ?? null,
         promotedProcessedAtMs: row?.data?.processed_at_ms ?? null,
@@ -1011,6 +1023,8 @@ describe("threads HTTP endpoints", () => {
     expect(result.queuedProcessedAt).toBeUndefined();
     expect(result.threadQueuedSeq).toBeNull();
     expect(result.pendingStatus).toBe(404);
+    expect(result.deletePendingStatus).toBe(404);
+    expect(result.cancelledAfterDelete).toBeNull();
     expect(result.promotedSeq).toBe(result.seq);
     expect(result.promotedProcessedAt).toBe(new Date(result.promotedProcessedAtMs as number).toISOString());
     expect(result.promotedProcessedAtMs).toBeTypeOf("number");

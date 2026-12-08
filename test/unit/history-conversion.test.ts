@@ -265,10 +265,9 @@ describe("eventsToMessages — ignored event types", () => {
     expect(messages[0].role).toBe("user");
   });
 
-  // DELETE /pending/:event_id cancels a queued user.* by setting
-  // cancelled_at_ms on the row. Adapter (CfDoEventLog/InMemoryEventLog) attaches that to
-  // the parsed event. eventsToMessages must skip those so the LLM
-  // never sees inputs the user explicitly cancelled.
+  // Historical or quarantined event rows may carry cancelled_at_ms on the row.
+  // Adapter (CfDoEventLog/InMemoryEventLog) attaches that to the parsed event.
+  // eventsToMessages must skip those so the LLM never sees cancelled inputs.
   it("cancelled user.message excluded from context", () => {
     const events: SessionEvent[] = [
       { type: "user.message", content: [{ type: "text", text: "first" }] },

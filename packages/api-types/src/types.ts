@@ -912,14 +912,6 @@ export interface SystemUserMessagePromotedEvent extends EventBase {
   session_thread_id: string;
 }
 
-export interface SystemUserMessageCancelledEvent extends EventBase {
-  type: "system.user_message_cancelled";
-  event_id: string;
-  pending_seq: number;
-  session_thread_id: string;
-  cancelled_at: number;
-}
-
 export type SessionEvent =
   | UserMessageEvent
   | UserInterruptEvent
@@ -967,8 +959,7 @@ export type SessionEvent =
   | SpanCompactionSummarizeEndEvent
   | AuxModelCallEvent
   | SystemUserMessagePendingEvent
-  | SystemUserMessagePromotedEvent
-  | SystemUserMessageCancelledEvent;
+  | SystemUserMessagePromotedEvent;
 
 /**
  * Event types defined by Anthropic's Managed Agents spec — what their

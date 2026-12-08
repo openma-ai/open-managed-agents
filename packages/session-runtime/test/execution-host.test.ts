@@ -68,7 +68,6 @@ function store(overrides: Partial<SessionExecutionStorePort> = {}) {
       execution: { ...current, state: input.outcome },
     })),
     requestInterrupt: vi.fn(),
-    cancelQueued: vi.fn(),
     steerPendingExecution: vi.fn(),
     listQueued: vi.fn(async () => []),
     cancelSession: vi.fn(),
