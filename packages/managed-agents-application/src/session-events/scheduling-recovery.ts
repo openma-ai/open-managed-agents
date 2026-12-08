@@ -4,7 +4,7 @@ import { settleOnlyReason } from "@open-managed-agents/session-runtime-contract"
 import type { SessionEventDispatchPort } from "@open-managed-agents/session-runtime-contract/dispatch";
 import type { SessionExecutionContextSourcePort } from "@open-managed-agents/session-runtime-contract/context";
 import type { SentSessionEvent } from "../ports/session-events";
-import type { SessionRuntimeHistoryApplicationPort, SessionRuntimeHistoryEventView } from "../session-execution/port";
+import type { SessionRuntimeHistoryApplicationPort, SessionRuntimeHistoryEventView } from "@open-managed-agents/managed-agents-ports/session-execution/port";
 
 const RUNNABLE_EVENT_TYPES = new Set([
   "user.message",

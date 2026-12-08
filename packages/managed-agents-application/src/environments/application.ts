@@ -3,7 +3,7 @@ import type {
   EnvironmentConfig,
   EnvironmentOpenMaExtensions,
   EnvironmentPackages,
-} from "../domain/environment";
+} from "@open-managed-agents/managed-agents-ports/domain/environment";
 import type {
   ArchiveEnvironmentCommand,
   ArchiveEnvironmentResult,

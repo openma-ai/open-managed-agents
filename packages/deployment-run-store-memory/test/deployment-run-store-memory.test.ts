@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { DeploymentRun } from "@open-managed-agents/managed-agents-application";
+import type { DeploymentRun } from "@open-managed-agents/managed-agents-ports";
 import type { DeploymentRecord } from "@open-managed-agents/deployment-store";
 import { MemoryDeploymentStore } from "@open-managed-agents/deployment-store-memory";
 import { MemoryDeploymentRunStore } from "../src/index";

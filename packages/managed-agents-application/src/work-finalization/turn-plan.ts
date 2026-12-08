@@ -1,23 +1,16 @@
 import { inspectWorkApprovalResolution } from "../session-execution/work-approval-resolution";
-import type { decodeSessionEventDocument } from "@open-managed-agents/session-runtime-contract/history";
-import type { WorkFinalizationRejection, WorkTerminalReceipt } from "./ports";
-export interface CanonicalWorkTurnRow {
-  document: string;
-  sequence?: number;
-  decoded: ReturnType<typeof decodeSessionEventDocument>;
-}
-/** A successor is separate from whether the requested turn has completed.
- * This is scheduling evidence, never authorization to stop the resident Work. */
-export interface CanonicalWorkSuccessor {
-  inputId: string;
-  dispatchId: string;
-  consumption: "pending" | "other-turn";
-  consumingTurnId?: string;
-}
-export type CanonicalWorkTurnInspection = WorkFinalizationRejection | {
-  type: "turn"; source: CanonicalWorkTurnRow; rows: CanonicalWorkTurnRow[];
-  pendingRequestIds: string[]; consumed: boolean; terminal: WorkTerminalReceipt | null; successors: CanonicalWorkSuccessor[];
-};
+import type { WorkTerminalReceipt } from "@open-managed-agents/managed-agents-ports/work-finalization/ports";
+import type {
+  CanonicalWorkSuccessor,
+  CanonicalWorkTurnInspection,
+  CanonicalWorkTurnRow,
+} from "@open-managed-agents/managed-agents-ports/work-finalization/turn-plan";
+
+export type {
+  CanonicalWorkSuccessor,
+  CanonicalWorkTurnInspection,
+  CanonicalWorkTurnRow,
+} from "@open-managed-agents/managed-agents-ports/work-finalization/turn-plan";
 
 /** Pure interpretation of a canonical snapshot. This grants no authority:
  * the SQL adapter still validates the live claim and commits under revision CAS.

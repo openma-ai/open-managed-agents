@@ -14,10 +14,10 @@ import type {
 } from "../ports/session-events";
 import type { SessionEventLogStore } from "@open-managed-agents/session-event-store";
 import { sessionEventSortTime } from "@open-managed-agents/session-event-store";
-import type { SessionSourcePort } from "./session-source";
-import type { SessionEventStreamPort } from "./stream";
-import type { SessionEventDispatchPort } from "../session-execution/events";
-import { admitAllSessionWork, type SessionWorkAdmissionPort } from "../sessions/work-admission";
+import type { SessionSourcePort } from "@open-managed-agents/managed-agents-ports/session-events/session-source";
+import type { SessionEventStreamPort } from "@open-managed-agents/managed-agents-ports/session-events/stream";
+import type { SessionEventDispatchPort } from "@open-managed-agents/managed-agents-ports/session-execution/events";
+import { admitAllSessionWork, type SessionWorkAdmissionPort } from "@open-managed-agents/managed-agents-ports/sessions/work-admission";
 import type {
   SessionExecutionContextSourcePort,
 } from "@open-managed-agents/session-runtime-contract/context";
@@ -179,10 +179,10 @@ function toSentEvent(
 }
 
 function applyAcceptedEvents(
-  current: import("../domain/session").Session,
+  current: import("@open-managed-agents/managed-agents-ports/domain/session").Session,
   events: SentSessionEvent[],
   acceptedAt: string,
-): import("../domain/session").Session {
+): import("@open-managed-agents/managed-agents-ports/domain/session").Session {
   const next = structuredClone(current);
   if (acceptedAt > next.updatedAt) next.updatedAt = acceptedAt;
   for (const event of events) {

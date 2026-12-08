@@ -3,8 +3,8 @@ import type {
   SessionEventView,
   StreamSessionEvent,
 } from "../src/ports/session-events";
-import type { Session } from "../src/domain/session";
-import type { SessionThread } from "../src/domain/session-thread";
+import type { Session } from "@open-managed-agents/managed-agents-ports/domain/session";
+import type { SessionThread } from "@open-managed-agents/managed-agents-ports/domain/session-thread";
 import { SessionThreadEventsApplicationService } from "../src/index";
 
 const event = (id: string, processedAt: string): SessionEventView => ({

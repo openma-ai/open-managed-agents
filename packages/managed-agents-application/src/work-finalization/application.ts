@@ -2,7 +2,7 @@ import type {
   WorkFinalizationPersistencePort, WorkFinalizationHostPort, WorkTurnRequest,
   WorkTurnRevision, WorkTerminalStopReason, WorkTurnState, WorkTerminalReceipt,
   WorkFinalizationRejection, WorkFinalizationScope,
-} from "./ports";
+} from "@open-managed-agents/managed-agents-ports/work-finalization/ports";
 
 export type WorkFinalizationResult = WorkFinalizationRejection
   | {type:"run"|"prepared";turnId:string;revision:number}

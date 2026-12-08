@@ -16,8 +16,8 @@ import type {
   RotateTunnelTokenResult,
   TunnelsApplicationPort,
 } from "../ports/tunnels";
-import type { TunnelProvisionerPort } from "./provisioner";
-import type { TunnelTokenManagerPort } from "./token-manager";
+import type { TunnelProvisionerPort } from "@open-managed-agents/managed-agents-ports/tunnels/provisioner";
+import type { TunnelTokenManagerPort } from "@open-managed-agents/managed-agents-ports/tunnels/token-manager";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;

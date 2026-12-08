@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { SessionEventLogStore } from "@open-managed-agents/session-event-store";
-import type { Environment } from "../src/domain/environment";
-import type { Session } from "../src/domain/session";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
+import type { Session } from "@open-managed-agents/managed-agents-ports/domain/session";
 import {
   SessionEventsApplicationService,
   type SessionWorkAdmissionDecision,

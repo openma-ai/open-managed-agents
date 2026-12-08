@@ -1,13 +1,13 @@
-import type { SessionResource } from "../domain/session-resource";
-import type { SessionResourceInput } from "../domain/session-resource";
-import type { SessionFileSourcePort } from "../session-resources/file-source";
-import type { SessionMemoryStoreSourcePort } from "./memory-store-source";
+import type { SessionResource } from "@open-managed-agents/managed-agents-ports/domain/session-resource";
+import type { SessionResourceInput } from "@open-managed-agents/managed-agents-ports/domain/session-resource";
+import type { SessionFileSourcePort } from "@open-managed-agents/managed-agents-ports/session-resources/file-source";
+import type { SessionMemoryStoreSourcePort } from "@open-managed-agents/managed-agents-ports/sessions/memory-store-source";
 import type {
   ResolveSessionResources,
   ResolveSessionResourcesResult,
   ResolvedSessionResourceSecret,
   SessionResourceResolverPort,
-} from "./resource-resolver";
+} from "@open-managed-agents/managed-agents-ports/sessions/resource-resolver";
 
 export interface SessionResourceResolverServiceDependencies {
   files: SessionFileSourcePort;

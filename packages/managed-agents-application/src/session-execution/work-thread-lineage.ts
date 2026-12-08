@@ -1,4 +1,4 @@
-import type { RuntimeProducedSessionEvent } from "./port";
+import type { RuntimeProducedSessionEvent } from "@open-managed-agents/managed-agents-ports/session-execution/port";
 export interface WorkThreadLineageInput {
   rootLane: string;
   /** Only canonical facts already verified as belonging to this root and Work generation. */

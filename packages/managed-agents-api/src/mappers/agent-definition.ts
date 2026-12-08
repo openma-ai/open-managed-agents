@@ -15,7 +15,7 @@ import type {
   SessionThreadAgent,
   JsonObject,
   JsonValue,
-} from "@open-managed-agents/managed-agents-application";
+} from "@open-managed-agents/managed-agents-ports";
 import type {
   BetaManagedAgentsWebFetchURLSourceToolFilterParams,
   BetaManagedAgentsWebFetchURLSourceUserInputParams,

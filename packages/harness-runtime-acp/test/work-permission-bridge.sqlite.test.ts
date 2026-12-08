@@ -8,7 +8,7 @@ import { SessionEventsApplicationService } from "../../managed-agents-applicatio
 import { WorkInputsApplication } from "../../managed-agents-application/src/session-execution/work-inputs.js";
 import { SqlWorkInputs } from "../../managed-agents-adapters-sql/src/work-inputs.js";
 import { workStorageContext } from "../../../apps/main-node/test/work-storage-fixture.js";
-import type { Session } from "../../managed-agents-application/src/domain/session.js";
+import type { Session } from "../../managed-agents-ports/src/domain/session.js";
 import { createWorkPermissionBridge } from "../src/work-permission-bridge.js";
 
 // Real acceptance application -> canonical SQL writer -> private Work read/CAS.

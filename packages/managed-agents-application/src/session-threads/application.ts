@@ -7,10 +7,10 @@ import type {
   RetrieveSessionThreadResult,
   SessionThreadsApplicationPort,
 } from "../ports/session-threads";
-import type { Session } from "../domain/session";
-import type { SessionSourcePort } from "../session-events/session-source";
+import type { Session } from "@open-managed-agents/managed-agents-ports/domain/session";
+import type { SessionSourcePort } from "@open-managed-agents/managed-agents-ports/session-events/session-source";
 import type { SessionThreadStore } from "@open-managed-agents/session-thread-store";
-import type { SessionThreadLifecycleCommandPort } from "../session-execution/threads";
+import type { SessionThreadLifecycleCommandPort } from "@open-managed-agents/managed-agents-ports/session-execution/threads";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;

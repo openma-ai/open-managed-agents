@@ -23,8 +23,8 @@ import type {
   UpdateMemoryResult,
 } from "../ports/memories";
 import type { MemoriesApplicationPort } from "../ports/memories";
-import type { MemoryContentDescriptorPort } from "./content-descriptor";
-import type { MemoryStoreForMemorySourcePort } from "./memory-store-source";
+import type { MemoryContentDescriptorPort } from "@open-managed-agents/managed-agents-ports/memories/content-descriptor";
+import type { MemoryStoreForMemorySourcePort } from "@open-managed-agents/managed-agents-ports/memories/memory-store-source";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;

@@ -3,7 +3,7 @@ import type {
   CredentialAuth,
   CredentialOAuthRefresh,
   CredentialTokenEndpointAuth,
-} from "../domain/credential";
+} from "@open-managed-agents/managed-agents-ports/domain/credential";
 import type {
   ArchiveCredentialCommand,
   ArchiveCredentialResult,
@@ -31,9 +31,9 @@ import type { CredentialStore } from "@open-managed-agents/credential-store";
 import type {
   CredentialValidationProbePort,
   CredentialValidationRotation,
-} from "./validation";
-import type { CredentialCliCatalogPort } from "./cli-catalog";
-import type { CredentialVaultSourcePort } from "./vault-source";
+} from "@open-managed-agents/managed-agents-ports/credentials/validation";
+import type { CredentialCliCatalogPort } from "@open-managed-agents/managed-agents-ports/credentials/cli-catalog";
+import type { CredentialVaultSourcePort } from "@open-managed-agents/managed-agents-ports/credentials/vault-source";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;

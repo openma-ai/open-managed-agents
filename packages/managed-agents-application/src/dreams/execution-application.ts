@@ -1,13 +1,13 @@
-import type { Dream } from "../domain/dream";
+import type { Dream } from "@open-managed-agents/managed-agents-ports/domain/dream";
 import type { DreamStore, StoredDream } from "@open-managed-agents/dream-store";
-import type { DreamCuratorPort, DreamSessionDescriptor } from "./curator";
-import type { DreamMemoryWorkspacePort } from "./memory-workspace";
+import type { DreamCuratorPort, DreamSessionDescriptor } from "@open-managed-agents/managed-agents-ports/dreams/curator";
+import type { DreamMemoryWorkspacePort } from "@open-managed-agents/managed-agents-ports/dreams/memory-workspace";
 import type {
   DreamExecutionApplicationPort,
   ExecuteDreamCommand,
   ExecuteDreamResult,
-} from "./port";
-import type { DreamSessionSourcePort } from "./session-source";
+} from "@open-managed-agents/managed-agents-ports/dreams/port";
+import type { DreamSessionSourcePort } from "@open-managed-agents/managed-agents-ports/dreams/session-source";
 
 export interface DreamExecutionApplicationServiceDependencies {
   workspaceId: string;

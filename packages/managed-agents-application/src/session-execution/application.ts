@@ -1,12 +1,12 @@
-import type { Session, SessionStatus } from "../domain/session";
+import type { Session, SessionStatus } from "@open-managed-agents/managed-agents-ports/domain/session";
 import { budgetReachedStopEvents, sessionBudgetExhausted } from "../sessions/budget";
 import type {
   RecordSessionRuntimeEventsCommand,
   RecordSessionRuntimeEventsResult,
   RuntimeProducedSessionEvent,
   SessionRuntimeProjectionApplicationPort,
-} from "./port";
-import type { SessionRuntimeProjectionPersistencePort } from "./projection-persistence";
+} from "@open-managed-agents/managed-agents-ports/session-execution/port";
+import type { SessionRuntimeProjectionPersistencePort } from "@open-managed-agents/managed-agents-ports/session-execution/projection-persistence";
 
 export interface SessionRuntimeProjectionApplicationServiceDependencies {
   workspaceId: string;

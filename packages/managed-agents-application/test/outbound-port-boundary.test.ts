@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-const outboundPortSources = import.meta.glob(
+const appOutboundPortSources = import.meta.glob(
   "../src/**/{persistence,*-persistence,*-source,*-issuer,*-descriptor,*-compiler,*-planner,*-launcher,*-scheduler,*-waiter,*-authority,*-manager,content-store,curator,enqueuer,memory-workspace,provisioner,resource-resolver,stream,lifecycle,events,threads,validation}.ts",
+  {
+    eager: true,
+    import: "default",
+    query: "?raw",
+  },
+) as Record<string, string>;
+
+const outboundPortSources = import.meta.glob(
+  "../../managed-agents-ports/src/**/{persistence,*-persistence,*-source,*-issuer,*-descriptor,*-compiler,*-planner,*-launcher,*-scheduler,*-waiter,*-authority,*-manager,content-store,curator,enqueuer,memory-workspace,provisioner,resource-resolver,stream,lifecycle,events,threads,validation}.ts",
   {
     eager: true,
     import: "default",
@@ -70,66 +79,70 @@ const sessionResourceStoreSources = import.meta.glob(
 ) as Record<string, string>;
 
 describe("Managed Agents outbound port boundary", () => {
-  it("is explicit, inner-owned, and independent of adapters and protocols", () => {
+  it("keeps outbound port definitions out of managed-agents-application", () => {
+    expect(Object.keys(appOutboundPortSources).sort()).toEqual([]);
+  });
+
+  it("is explicit, inner-owned in managed-agents-ports, and independent of adapters and protocols", () => {
     expect(Object.keys(outboundPortSources).sort()).toEqual([
-      "../src/credentials/persistence.ts",
-      "../src/credentials/validation.ts",
-      "../src/credentials/vault-source.ts",
-      "../src/deployment-runs/persistence.ts",
-      "../src/deployments/agent-source.ts",
-      "../src/deployments/environment-source.ts",
-      "../src/deployments/file-source.ts",
-      "../src/deployments/memory-store-source.ts",
-      "../src/deployments/persistence.ts",
-      "../src/deployments/schedule-planner.ts",
-      "../src/deployments/session-launcher.ts",
-      "../src/deployments/vault-source.ts",
-      "../src/dreams/curator.ts",
-      "../src/dreams/execution-scheduler.ts",
-      "../src/dreams/memory-store-source.ts",
-      "../src/dreams/memory-workspace.ts",
-      "../src/dreams/persistence.ts",
-      "../src/dreams/session-source.ts",
-      "../src/environment-work/availability-waiter.ts",
-      "../src/environment-work/credential-issuer.ts",
-      "../src/environment-work/enqueuer.ts",
-      "../src/environment-work/environment-source.ts",
-      "../src/environment-work/persistence.ts",
-      "../src/environments/persistence.ts",
-      "../src/files/content-store.ts",
-      "../src/files/persistence.ts",
-      "../src/memories/content-descriptor.ts",
-      "../src/memories/memory-store-source.ts",
-      "../src/memories/persistence.ts",
-      "../src/memory-stores/persistence.ts",
-      "../src/models/catalog-source.ts",
-      "../src/session-events/session-source.ts",
-      "../src/session-events/stream.ts",
-      "../src/session-execution/context-source.ts",
-      "../src/session-execution/events.ts",
-      "../src/session-execution/history-source.ts",
-      "../src/session-execution/lifecycle.ts",
-      "../src/session-execution/projection-persistence.ts",
-      "../src/session-execution/threads.ts",
-      "../src/session-resources/file-source.ts",
-      "../src/session-resources/persistence.ts",
-      "../src/session-thread-events/persistence.ts",
-      "../src/session-thread-events/stream.ts",
-      "../src/session-thread-events/thread-source.ts",
-      "../src/session-threads/persistence.ts",
-      "../src/sessions/agent-source.ts",
-      "../src/sessions/environment-source.ts",
-      "../src/sessions/memory-store-source.ts",
-      "../src/sessions/resource-resolver.ts",
-      "../src/skills/package-compiler.ts",
-      "../src/skills/persistence.ts",
-      "../src/tunnels/certificate-authority.ts",
-      "../src/tunnels/persistence.ts",
-      "../src/tunnels/provisioner.ts",
-      "../src/tunnels/token-manager.ts",
-      "../src/user-profiles/enrollment-issuer.ts",
-      "../src/user-profiles/persistence.ts",
-      "../src/vaults/persistence.ts",
+      "../../managed-agents-ports/src/credentials/persistence.ts",
+      "../../managed-agents-ports/src/credentials/validation.ts",
+      "../../managed-agents-ports/src/credentials/vault-source.ts",
+      "../../managed-agents-ports/src/deployment-runs/persistence.ts",
+      "../../managed-agents-ports/src/deployments/agent-source.ts",
+      "../../managed-agents-ports/src/deployments/environment-source.ts",
+      "../../managed-agents-ports/src/deployments/file-source.ts",
+      "../../managed-agents-ports/src/deployments/memory-store-source.ts",
+      "../../managed-agents-ports/src/deployments/persistence.ts",
+      "../../managed-agents-ports/src/deployments/schedule-planner.ts",
+      "../../managed-agents-ports/src/deployments/session-launcher.ts",
+      "../../managed-agents-ports/src/deployments/vault-source.ts",
+      "../../managed-agents-ports/src/dreams/curator.ts",
+      "../../managed-agents-ports/src/dreams/execution-scheduler.ts",
+      "../../managed-agents-ports/src/dreams/memory-store-source.ts",
+      "../../managed-agents-ports/src/dreams/memory-workspace.ts",
+      "../../managed-agents-ports/src/dreams/persistence.ts",
+      "../../managed-agents-ports/src/dreams/session-source.ts",
+      "../../managed-agents-ports/src/environment-work/availability-waiter.ts",
+      "../../managed-agents-ports/src/environment-work/credential-issuer.ts",
+      "../../managed-agents-ports/src/environment-work/enqueuer.ts",
+      "../../managed-agents-ports/src/environment-work/environment-source.ts",
+      "../../managed-agents-ports/src/environment-work/persistence.ts",
+      "../../managed-agents-ports/src/environments/persistence.ts",
+      "../../managed-agents-ports/src/files/content-store.ts",
+      "../../managed-agents-ports/src/files/persistence.ts",
+      "../../managed-agents-ports/src/memories/content-descriptor.ts",
+      "../../managed-agents-ports/src/memories/memory-store-source.ts",
+      "../../managed-agents-ports/src/memories/persistence.ts",
+      "../../managed-agents-ports/src/memory-stores/persistence.ts",
+      "../../managed-agents-ports/src/models/catalog-source.ts",
+      "../../managed-agents-ports/src/session-events/session-source.ts",
+      "../../managed-agents-ports/src/session-events/stream.ts",
+      "../../managed-agents-ports/src/session-execution/context-source.ts",
+      "../../managed-agents-ports/src/session-execution/events.ts",
+      "../../managed-agents-ports/src/session-execution/history-source.ts",
+      "../../managed-agents-ports/src/session-execution/lifecycle.ts",
+      "../../managed-agents-ports/src/session-execution/projection-persistence.ts",
+      "../../managed-agents-ports/src/session-execution/threads.ts",
+      "../../managed-agents-ports/src/session-resources/file-source.ts",
+      "../../managed-agents-ports/src/session-resources/persistence.ts",
+      "../../managed-agents-ports/src/session-thread-events/persistence.ts",
+      "../../managed-agents-ports/src/session-thread-events/stream.ts",
+      "../../managed-agents-ports/src/session-thread-events/thread-source.ts",
+      "../../managed-agents-ports/src/session-threads/persistence.ts",
+      "../../managed-agents-ports/src/sessions/agent-source.ts",
+      "../../managed-agents-ports/src/sessions/environment-source.ts",
+      "../../managed-agents-ports/src/sessions/memory-store-source.ts",
+      "../../managed-agents-ports/src/sessions/resource-resolver.ts",
+      "../../managed-agents-ports/src/skills/package-compiler.ts",
+      "../../managed-agents-ports/src/skills/persistence.ts",
+      "../../managed-agents-ports/src/tunnels/certificate-authority.ts",
+      "../../managed-agents-ports/src/tunnels/persistence.ts",
+      "../../managed-agents-ports/src/tunnels/provisioner.ts",
+      "../../managed-agents-ports/src/tunnels/token-manager.ts",
+      "../../managed-agents-ports/src/user-profiles/enrollment-issuer.ts",
+      "../../managed-agents-ports/src/user-profiles/persistence.ts",
+      "../../managed-agents-ports/src/vaults/persistence.ts",
     ]);
 
     for (const source of Object.values(outboundPortSources)) {
@@ -162,7 +175,7 @@ describe("Managed Agents outbound port boundary", () => {
         || specifier === "@open-managed-agents/user-profile-store"
         || specifier === "@open-managed-agents/vault-store",
       )).toBe(true);
-      expect(source).not.toMatch(/@open-managed-agents\/(?:managed-agents-api|db-schema)/);
+      expect(source).not.toMatch(/@open-managed-agents\/(?:managed-agents-api|managed-agents-application|db-schema)/);
       expect(source).not.toMatch(/@open-managed-agents\/memory-document-store-(?:memory|sql)/);
       expect(source).not.toMatch(/@open-managed-agents\/skill-store-(?:memory|sql)/);
       expect(source).not.toMatch(/@open-managed-agents\/tunnel-store-(?:memory|sql)/);
@@ -189,7 +202,7 @@ describe("Managed Agents outbound port boundary", () => {
     expect(store).toContain("dream: Dream");
     expect(store).toContain("expectedRevision: number");
     expect(store).toContain('type: "revision_conflict"');
-    expect(outboundPortSources["../src/dreams/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/dreams/persistence.ts"])
       .toContain("DreamStore as DreamPersistencePort");
   });
 
@@ -204,7 +217,7 @@ describe("Managed Agents outbound port boundary", () => {
     expect(store).toContain('type: "revision_conflict"');
     expect(store).toContain("claimAvailable(");
     expect(store).toContain("queueStats(");
-    expect(outboundPortSources["../src/environment-work/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/environment-work/persistence.ts"])
       .toContain("EnvironmentWorkStore as EnvironmentWorkPersistencePort");
   });
 
@@ -217,7 +230,7 @@ describe("Managed Agents outbound port boundary", () => {
     expect(store).toContain('type: "revision_conflict"');
     expect(store).toContain("createdAtOrAfter?: string");
     expect(store).toContain("createdAtOrBefore?: string");
-    expect(outboundPortSources["../src/memory-stores/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/memory-stores/persistence.ts"])
       .toContain("MemoryStoreStore as MemoryStorePersistencePort");
   });
 
@@ -233,7 +246,7 @@ describe("Managed Agents outbound port boundary", () => {
     expect(store).toContain("createdAtOrAfter?: string");
     expect(store).toContain("createdAtOrBefore?: string");
     expect(store).toContain("redactVersion(");
-    expect(outboundPortSources["../src/memories/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/memories/persistence.ts"])
       .toContain("MemoryDocumentStore as MemoryPersistencePort");
   });
 
@@ -247,7 +260,7 @@ describe("Managed Agents outbound port boundary", () => {
     expect(store).toContain("expectedSkillRevision: number");
     expect(store).toContain('type: "revision_conflict"');
     expect(store).toContain("findLatestVersionExcluding(");
-    expect(outboundPortSources["../src/skills/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/skills/persistence.ts"])
       .toContain("SkillStore as SkillPersistencePort");
   });
 
@@ -257,13 +270,13 @@ describe("Managed Agents outbound port boundary", () => {
     expect(store).toContain("aggregate: TunnelAggregate");
     expect(store).toContain("expectedRevision: number");
     expect(store).toContain('type: "revision_conflict"');
-    expect(outboundPortSources["../src/tunnels/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/tunnels/persistence.ts"])
       .toContain("TunnelStore as TunnelPersistencePort");
-    expect(outboundPortSources["../src/tunnels/provisioner.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/tunnels/provisioner.ts"])
       .toContain("TunnelProvisionerPort");
-    expect(outboundPortSources["../src/tunnels/token-manager.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/tunnels/token-manager.ts"])
       .toContain("TunnelTokenManagerPort");
-    expect(outboundPortSources["../src/tunnels/certificate-authority.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/tunnels/certificate-authority.ts"])
       .toContain("TunnelCertificateAuthorityPort");
   });
 
@@ -276,9 +289,9 @@ describe("Managed Agents outbound port boundary", () => {
     expect(store).toContain('type: "revision_conflict"');
     expect(store).toContain('order: "asc" | "desc"');
     expect(store).toContain("workspaceId: string");
-    expect(outboundPortSources["../src/user-profiles/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/user-profiles/persistence.ts"])
       .toContain("UserProfileStore as UserProfilePersistencePort");
-    expect(outboundPortSources["../src/user-profiles/enrollment-issuer.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/user-profiles/enrollment-issuer.ts"])
       .toContain("UserProfileEnrollmentIssuerPort");
   });
 
@@ -289,14 +302,14 @@ describe("Managed Agents outbound port boundary", () => {
     expect(threadStore).toContain("thread: SessionThread");
     expect(threadStore).toContain("insert(input: InsertSessionThread)");
     expect(threadStore).toContain("transitioned: boolean");
-    expect(outboundPortSources["../src/session-threads/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/session-threads/persistence.ts"])
       .toContain("SessionThreadStore as SessionThreadPersistencePort");
 
     const eventStore =
       sessionEventStoreSources["../../session-event-store/src/index.ts"];
     expect(eventStore).toContain("interface SessionThreadEventStore");
     expect(eventStore).toContain("listThread(");
-    expect(outboundPortSources["../src/session-thread-events/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/session-thread-events/persistence.ts"])
       .toContain("SessionThreadEventStore as SessionThreadEventPersistencePort");
   });
 
@@ -308,23 +321,23 @@ describe("Managed Agents outbound port boundary", () => {
     expect(store).toContain("expectedRevision: number");
     expect(store).toContain("secretChanges: SessionResourceSecretChange[]");
     expect(store).toContain('type: "revision_conflict"');
-    expect(outboundPortSources["../src/session-resources/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/session-resources/persistence.ts"])
       .toContain("SessionResourceStore as SessionResourcePersistencePort");
   });
 
   it("keeps Deployment dependencies aggregate-based and CAS-explicit", () => {
     const deploymentSources = Object.entries(outboundPortSources).filter(
-      ([path]) => path.startsWith("../src/deployments/"),
+      ([path]) => path.startsWith("../../managed-agents-ports/src/deployments/"),
     );
     expect(deploymentSources.map(([path]) => path).sort()).toEqual([
-      "../src/deployments/agent-source.ts",
-      "../src/deployments/environment-source.ts",
-      "../src/deployments/file-source.ts",
-      "../src/deployments/memory-store-source.ts",
-      "../src/deployments/persistence.ts",
-      "../src/deployments/schedule-planner.ts",
-      "../src/deployments/session-launcher.ts",
-      "../src/deployments/vault-source.ts",
+      "../../managed-agents-ports/src/deployments/agent-source.ts",
+      "../../managed-agents-ports/src/deployments/environment-source.ts",
+      "../../managed-agents-ports/src/deployments/file-source.ts",
+      "../../managed-agents-ports/src/deployments/memory-store-source.ts",
+      "../../managed-agents-ports/src/deployments/persistence.ts",
+      "../../managed-agents-ports/src/deployments/schedule-planner.ts",
+      "../../managed-agents-ports/src/deployments/session-launcher.ts",
+      "../../managed-agents-ports/src/deployments/vault-source.ts",
     ]);
     for (const [, source] of deploymentSources) {
       expect(source).not.toMatch(/from ["']\.\.\/ports\//);
@@ -341,7 +354,7 @@ describe("Managed Agents outbound port boundary", () => {
     expect(persistence).toContain('type: "revision_conflict"');
     expect(persistence).toContain("deployment: Deployment");
     expect(persistence).toContain("resourceSecrets: DeploymentResourceSecret[]");
-    expect(outboundPortSources["../src/deployments/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/deployments/persistence.ts"])
       .toContain("DeploymentStore as DeploymentPersistencePort");
 
     const runPersistence =
@@ -351,7 +364,7 @@ describe("Managed Agents outbound port boundary", () => {
     expect(runPersistence).toContain('type: "deployment_revision_conflict"');
     expect(runPersistence).toContain("expectedRevision: number");
     expect(runPersistence).toContain('type: "revision_conflict"');
-    expect(outboundPortSources["../src/deployment-runs/persistence.ts"])
+    expect(outboundPortSources["../../managed-agents-ports/src/deployment-runs/persistence.ts"])
       .toContain("DeploymentRunStore as DeploymentRunPersistencePort");
   });
 });

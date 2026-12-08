@@ -18,9 +18,9 @@ import type {
   UpdateEnvironmentWorkCommand,
   UpdateEnvironmentWorkResult,
 } from "../ports/environment-work";
-import type { EnvironmentWorkAvailabilityWaiterPort } from "./availability-waiter";
-import type { EnvironmentWorkEnvironmentSourcePort } from "./environment-source";
-import type { EnvironmentWorkSessionCredentialIssuerPort } from "./credential-issuer";
+import type { EnvironmentWorkAvailabilityWaiterPort } from "@open-managed-agents/managed-agents-ports/environment-work/availability-waiter";
+import type { EnvironmentWorkEnvironmentSourcePort } from "@open-managed-agents/managed-agents-ports/environment-work/environment-source";
+import type { EnvironmentWorkSessionCredentialIssuerPort } from "@open-managed-agents/managed-agents-ports/environment-work/credential-issuer";
 import {
   applyEnvironmentWorkItemRecord,
   isEnvironmentWorkLeaseExpired,

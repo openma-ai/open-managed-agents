@@ -3,7 +3,7 @@ import type {
   AgentPermissionPolicy,
   AgentTool,
   AgentToolInput,
-} from "../domain/agent-definition";
+} from "@open-managed-agents/managed-agents-ports/domain/agent-definition";
 import { DEFAULT_PERMISSION_POLICY } from "./definition-resolution";
 
 /**

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Environment } from "../src/domain/environment";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
 import { EnvironmentsApplicationService } from "../src/index";
 
 interface StoredEnvironment {

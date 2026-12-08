@@ -18,7 +18,7 @@ import type {
   CapCliDeviceFlowPollResult,
   CapCliDeviceFlowPort,
   CapCliDeviceFlowState,
-} from "@open-managed-agents/managed-agents-application";
+} from "@open-managed-agents/managed-agents-ports";
 
 export interface CapDeviceFlowOptions {
   registry: SpecRegistry;

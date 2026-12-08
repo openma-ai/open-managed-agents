@@ -25,6 +25,7 @@
     "@open-managed-agents/environment-work-store": "workspace:*",
     "@open-managed-agents/file-content-store": "workspace:*",
     "@open-managed-agents/file-store": "workspace:*",
+    "@open-managed-agents/managed-agents-ports": "workspace:*",
     "@open-managed-agents/memory-store-store": "workspace:*",
     "@open-managed-agents/memory-document-store": "workspace:*",
     "@open-managed-agents/session-event-store": "workspace:*",

@@ -10,7 +10,7 @@
     "@earendil-works/pi-ai": "1.1.0",
     "@open-managed-agents/app": "workspace:*",
     "@open-managed-agents/managed-agents-api": "workspace:*",
-    "@open-managed-agents/managed-agents-application": "workspace:*",
+    "@open-managed-agents/managed-agents-ports": "workspace:*",
     "@open-managed-agents/managed-credential-resolver": "workspace:*",
     "@open-managed-agents/oma-api": "workspace:*",
     "@open-managed-agents/oma-models": "workspace:*",

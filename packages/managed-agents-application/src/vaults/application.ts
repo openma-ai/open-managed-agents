@@ -1,4 +1,4 @@
-import type { Vault } from "../domain/vault";
+import type { Vault } from "@open-managed-agents/managed-agents-ports/domain/vault";
 import type {
   ArchiveVaultCommand,
   ArchiveVaultResult,

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SessionSchedulingRecoveryService, sessionHasPendingWork } from "../src/session-events/scheduling-recovery";
 import { recoverClaimableWorkWakeups } from "../src/environment-work/wakeup-recovery";
-import type { SessionRuntimeHistoryEventView } from "../src/session-execution/port";
+import type { SessionRuntimeHistoryEventView } from "@open-managed-agents/managed-agents-ports/session-execution/port";
 
 function fixture(rows: SessionRuntimeHistoryEventView[]) {
   const scheduled: unknown[] = [];

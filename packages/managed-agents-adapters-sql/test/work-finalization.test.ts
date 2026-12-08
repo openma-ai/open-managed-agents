@@ -6,7 +6,7 @@ import { createBetterSqlite3SqlClient, type SqlClient, type SqlStatement } from 
 import { WorkFinalizationApplication } from "../../managed-agents-application/src/work-finalization/application";
 import { SqlWorkFinalization } from "../src/work-finalization";
 import { SqlSessionProjectionStore, sessionProjectionSchema } from "../src/session-projection-sql";
-import type { WorkFinalizationHostPort } from "../../managed-agents-application/src/work-finalization/ports";
+import type { WorkFinalizationHostPort } from "../../managed-agents-ports/src/work-finalization/ports";
 
 const claim = {workspaceId:"ws",environmentId:"env",sessionId:"s",workId:"w",generation:2,holder:"worker"};
 const now = "2026-11-10T00:00:00.000Z";

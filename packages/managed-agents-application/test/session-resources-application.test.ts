@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { SessionResource } from "../src/domain/session-resource";
+import type { SessionResource } from "@open-managed-agents/managed-agents-ports/domain/session-resource";
 import { SessionResourcesApplicationService } from "../src/index";
 
 interface ResourceRecord {

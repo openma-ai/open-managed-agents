@@ -16,7 +16,7 @@
   },
   "devDependencies": {
     "@open-managed-agents/deployment-store-memory": "workspace:*",
-    "@open-managed-agents/managed-agents-application": "workspace:*",
+    "@open-managed-agents/managed-agents-ports": "workspace:*",
     "vitest": "^5.0.5"
   }
 }

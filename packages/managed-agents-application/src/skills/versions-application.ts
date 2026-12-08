@@ -13,7 +13,7 @@ import type {
   RetrieveSkillVersionResult,
   SkillVersionsApplicationPort,
 } from "../ports/skill-versions";
-import type { SkillPackageCompilerPort } from "./package-compiler";
+import type { SkillPackageCompilerPort } from "@open-managed-agents/managed-agents-ports/skills/package-compiler";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;

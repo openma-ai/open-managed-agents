@@ -4,7 +4,7 @@ import type {
   WorkFinalizationPersistencePort,
   WorkTerminalReceipt,
   WorkTurnState,
-} from "../src/work-finalization/ports";
+} from "@open-managed-agents/managed-agents-ports/work-finalization/ports";
 
 const claim = {
   workspaceId: "workspace",

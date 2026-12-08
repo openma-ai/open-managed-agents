@@ -5,9 +5,9 @@ import type {
   EnvironmentSessionWorkEnqueuerPort,
   StopEnvironmentSessionWork,
   StopEnvironmentSessionWorkResult,
-} from "./enqueuer";
-import type { EnvironmentWorkSessionCredentialIssuerPort } from "./credential-issuer";
-import type { EnvironmentWorkWakeupPort } from "./wakeup";
+} from "@open-managed-agents/managed-agents-ports/environment-work/enqueuer";
+import type { EnvironmentWorkSessionCredentialIssuerPort } from "@open-managed-agents/managed-agents-ports/environment-work/credential-issuer";
+import type { EnvironmentWorkWakeupPort } from "@open-managed-agents/managed-agents-ports/environment-work/wakeup";
 import {
   applyEnvironmentWorkItemRecord,
   toEnvironmentWorkItemRecord,
@@ -103,7 +103,7 @@ export class EnvironmentWorkEnqueuerService
     return { type: "queued", work: inserted.work };
   }
 
-  async interruptTarget(input: { workspaceId: string; session: import("../domain/session").Session }): Promise<string | null> {
+  async interruptTarget(input: { workspaceId: string; session: import("@open-managed-agents/managed-agents-ports/domain/session").Session }): Promise<string | null> {
     if (input.workspaceId !== this.dependencies.workspaceId) throw new Error("Environment Work workspace mismatch");
     const current = await this.dependencies.store.findActiveSession({ workspaceId: input.workspaceId, sessionId: input.session.id });
     return current?.work.environmentId === input.session.environmentId ? current.work.id : null;

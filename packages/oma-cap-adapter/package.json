@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "@open-managed-agents/cap": "workspace:*",
-    "@open-managed-agents/managed-agents-application": "workspace:*",
+    "@open-managed-agents/managed-agents-ports": "workspace:*",
     "@open-managed-agents/shared": "workspace:*"
   }
 }

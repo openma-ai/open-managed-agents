@@ -1,4 +1,4 @@
-import type { Dream } from "../domain/dream";
+import type { Dream } from "@open-managed-agents/managed-agents-ports/domain/dream";
 import type {
   DreamStore,
   ReplaceDreamRecordResult,
@@ -14,9 +14,9 @@ import type {
   RetrieveDreamQuery,
   RetrieveDreamResult,
 } from "../ports/dreams";
-import type { DreamExecutionSchedulerPort } from "./execution-scheduler";
-import type { DreamMemoryStoreSourcePort } from "./memory-store-source";
-import type { DreamSessionSourcePort } from "./session-source";
+import type { DreamExecutionSchedulerPort } from "@open-managed-agents/managed-agents-ports/dreams/execution-scheduler";
+import type { DreamMemoryStoreSourcePort } from "@open-managed-agents/managed-agents-ports/dreams/memory-store-source";
+import type { DreamSessionSourcePort } from "@open-managed-agents/managed-agents-ports/dreams/session-source";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;

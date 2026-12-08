@@ -7,9 +7,9 @@ import {
 } from "../src/agents/acp-tool-permissions";
 import { AgentsApplicationService } from "../src/agents/application";
 import { resolveAgentTools } from "../src/agents/definition-resolution";
-import type { Agent } from "../src/domain/agent";
-import type { AgentTool, AgentToolInput } from "../src/domain/agent-definition";
-import type { Environment } from "../src/domain/environment";
+import type { Agent } from "@open-managed-agents/managed-agents-ports/domain/agent";
+import type { AgentTool, AgentToolInput } from "@open-managed-agents/managed-agents-ports/domain/agent-definition";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
 import { SessionsApplicationService, admitAllSessionCreates } from "../src/index";
 
 const ACP = "acp-sandbox";

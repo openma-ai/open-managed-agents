@@ -1,4 +1,4 @@
-import type { SessionResource } from "../domain/session-resource";
+import type { SessionResource } from "@open-managed-agents/managed-agents-ports/domain/session-resource";
 import type {
   AddSessionFileResourceCommand,
   AddSessionResourceResult,
@@ -12,7 +12,7 @@ import type {
   UpdateSessionResourceCommand,
   UpdateSessionResourceResult,
 } from "../ports/session-resources";
-import type { SessionFileSourcePort } from "./file-source";
+import type { SessionFileSourcePort } from "@open-managed-agents/managed-agents-ports/session-resources/file-source";
 import type { SessionResourceStore } from "@open-managed-agents/session-resource-store";
 
 export interface SessionResourcesApplicationServiceDependencies {

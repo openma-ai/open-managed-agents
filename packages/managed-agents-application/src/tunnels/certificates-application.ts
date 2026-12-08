@@ -10,7 +10,7 @@ import type {
   TunnelCertificateQuery,
   TunnelCertificatesApplicationPort,
 } from "../ports/tunnel-certificates";
-import type { TunnelCertificateAuthorityPort } from "./certificate-authority";
+import type { TunnelCertificateAuthorityPort } from "@open-managed-agents/managed-agents-ports/tunnels/certificate-authority";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;

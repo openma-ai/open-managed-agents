@@ -1,19 +1,15 @@
 import type { SessionEventView } from "@open-managed-agents/domain/sessions";
 import type { SessionEventProcessingStore } from "@open-managed-agents/session-event-store";
+import type {
+  MarkSessionEventsProcessedCommand,
+  SessionEventsProcessedSink,
+} from "@open-managed-agents/managed-agents-ports/session-events/processing";
 import { isQueuedSessionEventType } from "./application";
 
-export interface MarkSessionEventsProcessedCommand {
-  workspaceId: string;
-  sessionId: string;
-  eventIds: string[];
-  processedAt: string;
-  consumedByExecutionId?: string;
-}
-
-export interface SessionEventsProcessedSink {
-  /** Re-emit the stamped events (same ids) on the live Session stream. */
-  emit(events: SessionEventView[]): void | Promise<void>;
-}
+export type {
+  MarkSessionEventsProcessedCommand,
+  SessionEventsProcessedSink,
+} from "@open-managed-agents/managed-agents-ports/session-events/processing";
 
 /**
  * Shared "the runtime processed these queued inputs" step used by every

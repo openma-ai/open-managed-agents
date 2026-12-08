@@ -5,8 +5,8 @@ import type {
   StreamSessionEvent,
 } from "../src/ports/session-events";
 import type { SessionEventView } from "@open-managed-agents/domain/sessions";
-import type { Session } from "../src/domain/session";
-import type { Environment } from "../src/domain/environment";
+import type { Session } from "@open-managed-agents/managed-agents-ports/domain/session";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
 import { SessionEventsApplicationService } from "../src/index";
 
 class MemorySessionEventStore implements SessionEventLogStore {

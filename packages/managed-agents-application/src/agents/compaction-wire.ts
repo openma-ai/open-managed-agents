@@ -2,7 +2,7 @@ import type {
   AgentContextManagement,
   AgentOpenAiModelSettings,
   AgentOpenMaExtensions,
-} from "../domain/agent";
+} from "@open-managed-agents/managed-agents-ports/domain/agent";
 import type {
   AgentContextManagementInput,
   AgentOpenMaInput,

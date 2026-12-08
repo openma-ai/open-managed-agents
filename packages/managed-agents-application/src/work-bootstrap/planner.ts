@@ -2,8 +2,8 @@ import { sessionExecutionEvents } from "@open-managed-agents/session-runtime-con
 import { outstandingRequiresAction } from "@open-managed-agents/session-runtime-contract/requires-action";
 import type { SentSessionEvent } from "@open-managed-agents/domain/sessions";
 import { inspectCanonicalWorkTurn, type CanonicalWorkTurnRow } from "../work-finalization/turn-plan";
-import type { WorkFinalizationClaim } from "../work-finalization/ports";
-import type { WorkBootstrapCandidate, WorkBootstrapRoot } from "./ports";
+import type { WorkFinalizationClaim } from "@open-managed-agents/managed-agents-ports/work-finalization/ports";
+import type { WorkBootstrapCandidate, WorkBootstrapRoot } from "@open-managed-agents/managed-agents-ports/work-bootstrap/ports";
 const rootOf=(row:CanonicalWorkTurnRow):WorkBootstrapRoot=>({inputId:row.decoded.event.id,turnId:row.decoded.executionId??row.decoded.event.id,position:row.decoded.position!});
 const order=(a:CanonicalWorkTurnRow,b:CanonicalWorkTurnRow)=>a.decoded.position!.revision-b.decoded.position!.revision||a.decoded.position!.index-b.decoded.position!.index;
 const runnable=(row:CanonicalWorkTurnRow)=>["user.message","user.tool_confirmation","user.custom_tool_result","user.tool_result","user.define_outcome"].includes(row.decoded.event.type)||(row.decoded.event.type==="session.updated"&&(row.decoded.event as {resume?:boolean}).resume===true);

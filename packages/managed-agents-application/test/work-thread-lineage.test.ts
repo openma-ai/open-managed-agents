@@ -1,6 +1,6 @@
 import {expect,it} from "vitest";
 import {validateWorkThreadLineage} from "../src/session-execution/work-thread-lineage";
-import type {RuntimeProducedSessionEvent as Event} from "../src/session-execution/port";
+import type {RuntimeProducedSessionEvent as Event} from "@open-managed-agents/managed-agents-ports/session-execution/port";
 const tool:Event={id:"spawn",type:"agent.tool_use",name:"Agent",input:{},processedAt:"now"};
 const child:Event={id:"created",type:"session.thread_created",sessionThreadId:"child",parentToolUseId:"spawn",agentName:"Agent",processedAt:"now"};
 const done:Event={id:"child-done",type:"session.thread_status_idle",sessionThreadId:"child",agentName:"Agent",stopReason:{type:"end_turn"},processedAt:"now"};
