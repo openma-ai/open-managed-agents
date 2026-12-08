@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "1.3.0",
+    "@anthropic-ai/sdk": "1.17.0",
     "@open-managed-agents/main-node": "workspace:*",
     "@open-managed-agents/managed-runtime-host": "workspace:*",
     "@open-managed-agents/platform-vercel": "workspace:*",
