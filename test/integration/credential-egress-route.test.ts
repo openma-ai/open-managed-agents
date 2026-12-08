@@ -89,6 +89,7 @@ describe("Cloudflare production Session relay route", () => {
   it.each([
     { cliId: "glab", target: "https://gitlab.com/api/v4/user", alias: "PRIVATE-TOKEN" },
     { cliId: "gh", target: "https://api.github.com/user", alias: "X-Github-Token" },
+    { cliId: "feishu", target: "https://open.feishu.cn/open-apis/authen/v1/user_info", alias: null },
   ])("strips $cliId placeholder aliases in the production CF relay", async ({ cliId, target, alias }) => {
     const api = async (path: string, body: unknown) => {
       const response = await exports.default.fetch(new Request(`https://localhost${path}`, { method: "POST", headers: {
@@ -110,13 +111,16 @@ describe("Cloudflare production Session relay route", () => {
       expect(request.url).toBe(target); seen.push(request.headers); return new Response("ok");
     });
     try {
+      const inboundHeaders: Record<string, string> = { authorization: "Bearer __cap_managed__" };
+      if (alias !== null) inboundHeaders[alias] = "__cap_managed__";
       const response = await exports.default.fetch(new Request("https://localhost/v1/oma/egress/forward", { method: "POST", headers: {
         authorization: sandboxBasicCredential(id, await (await runningAttempt(id)).token()),
         "x-oma-egress-target": target, "x-oma-egress-method": "GET",
-        "x-oma-egress-headers": JSON.stringify({ [alias]: "__cap_managed__", authorization: "Bearer __cap_managed__" }),
+        "x-oma-egress-headers": JSON.stringify(inboundHeaders),
       } }));
       expect(response.status).toBe(200); expect(seen).toHaveLength(1);
-      expect(seen[0].get("authorization")).toBe("Bearer real-cli-token"); expect(seen[0].has(alias)).toBe(false);
+      expect(seen[0].get("authorization")).toBe("Bearer real-cli-token");
+      if (alias !== null) expect(seen[0].has(alias)).toBe(false);
     } finally {
       await env.MAIN_DB.prepare("DELETE FROM managed_sessions WHERE workspace_id='default' AND id=?").bind(id).run();
     }

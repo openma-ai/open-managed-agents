@@ -221,14 +221,22 @@ export function substituteVaultPlaceholders(input: {
 }
 
 /** Rule 3: an echoing upstream must not hand the real value back to the
- * sandbox. Headers only; response bodies stream through unchanged. */
-export function scrubVaultValues(headers: Headers, secrets: readonly VaultSubstitutionSecret[]): Headers {
+ * sandbox. Headers only; response bodies stream through unchanged.
+ * `extraSecrets` covers tokens injected without a placeholder entry (e.g.
+ * `az`, `mcp_oauth`, `static_bearer`, or a newly rotated 401-retry token). */
+export function scrubVaultValues(
+  headers: Headers,
+  secrets: readonly VaultSubstitutionSecret[],
+  extraSecrets: readonly string[] = [],
+): Headers {
   const out = new Headers(headers);
   const known = secrets.filter((secret): secret is VaultSubstitutionSecret & { value: string } => secret.value !== null && secret.value.length >= 8);
-  if (known.length === 0) return out;
+  const extras = [...new Set(extraSecrets.filter((value) => value.length >= 8))];
+  if (known.length === 0 && extras.length === 0) return out;
   headers.forEach((value, name) => {
     let next = value;
     for (const secret of known) next = next.replaceAll(secret.value, secret.substitution.placeholder);
+    for (const secret of extras) next = next.replaceAll(secret, "[redacted]");
     if (next !== value) out.set(name, next);
   });
   return out;

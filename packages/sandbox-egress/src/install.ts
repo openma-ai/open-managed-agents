@@ -127,6 +127,11 @@ export async function prepareSandboxEgress(input: {
   // the executable path (local conformance adapters may map it to a host dir).
   const entry = await sandbox.writeFile("/workspace/.oma-egress/relay.cjs", source);
   const directory = entry.slice(0, entry.lastIndexOf("/"));
+  let npmGlobalConfig: string | undefined;
+  if ("NPM_TOKEN" in placeholders && !("NPM_CONFIG_GLOBALCONFIG" in placeholders)) {
+    await sandbox.writeFile("/workspace/.oma-egress/npmrc", "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n");
+    npmGlobalConfig = `${directory}/npmrc`;
+  }
   // The token reaches the relay through one 0600 file that the relay deletes
   // once it holds the binding in memory; `deliveryId` (random, non-secret)
   // is how this installer sees that its delivery — not an older one — was taken.
@@ -165,6 +170,8 @@ export async function prepareSandboxEgress(input: {
     NO_PROXY: "localhost,127.0.0.1,::1", no_proxy: "localhost,127.0.0.1,::1", NODE_USE_ENV_PROXY: "1",
     NODE_EXTRA_CA_CERTS: state.caFile, SSL_CERT_FILE: state.caBundleFile, REQUESTS_CA_BUNDLE: state.caBundleFile,
     CURL_CA_BUNDLE: state.caBundleFile, GIT_SSL_CAINFO: state.caBundleFile, AWS_CA_BUNDLE: state.caBundleFile, DENO_CERT: state.caFile,
+    LARKSUITE_CLI_PROXY_ENABLE: "1", LARKSUITE_CLI_PROXY_ADDRESS: proxy, LARKSUITE_CLI_CA_PATH: state.caFile,
+    ...(npmGlobalConfig !== undefined ? { NPM_CONFIG_GLOBALCONFIG: npmGlobalConfig } : {}),
   });
   return state;
 }

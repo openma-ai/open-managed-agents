@@ -77,4 +77,8 @@ describe("gcloud — OAuth device flow", () => {
     const req = buildDevicePollRequest(gcloudSpec, { device_code: "dc" });
     expect(req.url).toBe("https://oauth2.googleapis.com/token");
   });
+
+  it("uses a __cap_ placeholder client_id so adapters guard against unconfigured device clients", () => {
+    expect(gcloudSpec.oauth?.device_flow.client_id).toMatch(/^__cap_/);
+  });
 });

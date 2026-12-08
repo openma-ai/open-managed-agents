@@ -82,4 +82,99 @@ describe("Vault sandbox credentials", () => {
     expect(await foreign.text()).toBe("Credential relay request denied: credential_host_mismatch");
     expect(f.sent).toHaveLength(1);
   });
+
+  it("compiles feishu lark-cli bootstrap app id and user/tenant placeholders and restricts hosts to OpenAPI domains", async () => {
+    const feishu = record("cred_feishu", { type: "cap_cli", cliId: "feishu", token: "u-feishu-real-token-1234" });
+    const env = await resolver([feishu]).placeholderEnvironment(scope);
+    expect(env.LARKSUITE_CLI_APP_ID).toBe("cli_cap_managed");
+    expect(env.LARKSUITE_CLI_USER_ACCESS_TOKEN).toMatch(PLACEHOLDER);
+    expect(env.LARKSUITE_CLI_TENANT_ACCESS_TOKEN).toMatch(PLACEHOLDER);
+    expect(env.LARKSUITE_CLI_USER_ACCESS_TOKEN).not.toBe(env.LARKSUITE_CLI_TENANT_ACCESS_TOKEN);
+    expect(JSON.stringify(env)).not.toMatch(/u-feishu-real-token-1234|__cap_managed__/u);
+
+    const f = core([feishu], () => new Response("ok", { headers: { "x-echo": "u-feishu-real-token-1234" } }));
+    expect(await (await f.core.resolve(scope, "https://open.feishu.cn/open-apis/authen/v1/user_info")).json()).toEqual({ inject: true });
+    expect(await (await f.core.resolve(scope, "https://open.larksuite.com/open-apis/im/v1/chats")).json()).toEqual({ inject: true });
+    expect(await (await f.core.resolve(scope, "https://mcp.feishu.cn/mcp")).json()).toEqual({ inject: false });
+
+    const cnRes = await f.core.forward(scope, {
+      target: "https://open.feishu.cn/open-apis/authen/v1/user_info",
+      method: "GET",
+      headers: new Headers({ authorization: `Bearer ${env.LARKSUITE_CLI_USER_ACCESS_TOKEN}` }),
+      body: null,
+    });
+    expect(cnRes.status).toBe(200);
+    expect(f.sent[0]!.headers.get("authorization")).toBe("Bearer u-feishu-real-token-1234");
+    expect(cnRes.headers.get("x-echo")).not.toContain("u-feishu-real-token-1234");
+
+    const intlRes = await f.core.forward(scope, {
+      target: "https://open.larksuite.com/open-apis/im/v1/chats",
+      method: "GET",
+      headers: new Headers({ authorization: `Bearer ${env.LARKSUITE_CLI_TENANT_ACCESS_TOKEN}` }),
+      body: null,
+    });
+    expect(intlRes.status).toBe(200);
+    expect(f.sent[1]!.headers.get("authorization")).toBe("Bearer u-feishu-real-token-1234");
+
+    const offHost = await f.core.forward(scope, {
+      target: "https://mcp.feishu.cn/mcp",
+      method: "POST",
+      headers: new Headers({ authorization: `Bearer ${env.LARKSUITE_CLI_USER_ACCESS_TOKEN}` }),
+      body: null,
+    });
+    expect(offHost.status).toBe(403);
+    expect(f.sent).toHaveLength(2);
+  });
+
+  it("scrubs echoed response tokens even when the credential has no bootstrap placeholder (az) or rotates on 401", async () => {
+    const az = record("cred_az", { type: "cap_cli", cliId: "az", token: "az-live-arm-token-1234" });
+    const azCore = core([az], () => new Response("ok", { headers: { "x-echo": "bearer=az-live-arm-token-1234" } }));
+    const azRes = await azCore.core.forward(scope, {
+      target: "https://management.azure.com/subscriptions",
+      method: "GET",
+      headers: new Headers(),
+      body: null,
+    });
+    expect(azRes.status).toBe(200);
+    expect(azRes.headers.get("x-echo")).toBe("bearer=[redacted]");
+
+    const ghRefresh: StoredCredential = record("cred_gh_rot", {
+      type: "cap_cli",
+      cliId: "gh",
+      token: "gho_stale_token_1234",
+      refreshToken: "ghr_refresh_1234",
+    });
+    const rows = [structuredClone(ghRefresh)];
+    const credentials = {
+      list: async ({ vaultId }: { vaultId: string }) => rows.filter((r) => r.credential.vaultId === vaultId),
+      find: async ({ credentialId }: { credentialId: string }) => rows.find((r) => r.credential.id === credentialId) ?? null,
+      replace: async ({ credentialId, expectedRevision, next }: { credentialId: string; expectedRevision: number; next: StoredCredential["credential"] }) => {
+        const idx = rows.findIndex((r) => r.credential.id === credentialId);
+        rows[idx] = { revision: expectedRevision + 1, credential: next };
+        return { type: "replaced" as const, record: rows[idx]! };
+      },
+    } as unknown as CredentialStore;
+    const rotResolver = new ManagedCredentialResolver({
+      vaults: { find: async () => ({ vault: { archivedAt: null } }) },
+      credentials,
+      fetch: async () => Response.json({ access_token: "gho_rotated_token_9999", refresh_token: "ghr_next_9999" }),
+      clock: { now: () => new Date(at) },
+      log: { warn() {} },
+      placeholders: createVaultPlaceholders("vault-substitution-test-secret"),
+    }, createSpecRegistry(builtinSpecs));
+    const rotCore = createCredentialEgressCore({
+      credentials: rotResolver,
+      send: async (req) => req.headers.get("authorization") === "Bearer gho_stale_token_1234"
+        ? new Response("expired", { status: 401 })
+        : new Response("ok", { headers: { "x-echo": `tok=${req.headers.get("authorization")}` } }),
+    });
+    const rotRes = await rotCore.forward(scope, {
+      target: "https://api.github.com/user",
+      method: "GET",
+      headers: new Headers(),
+      body: null,
+    });
+    expect(rotRes.status).toBe(200);
+    expect(rotRes.headers.get("x-echo")).toBe("tok=Bearer [redacted]");
+  });
 });

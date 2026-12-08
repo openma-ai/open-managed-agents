@@ -56,4 +56,21 @@ describe("applyCapCliPlaceholderEnvironment", () => {
       legacy: async () => {},
     })).rejects.toThrow("cannot set the CLI placeholder environment");
   });
+
+  it("writes a global .npmrc stub and sets NPM_CONFIG_GLOBALCONFIG when NPM_TOKEN is injected", async () => {
+    const box = { setEnvVars: vi.fn(async () => {}), writeFile: vi.fn(async () => "ok") };
+    const result = await applyCapCliPlaceholderEnvironment({
+      source: { resolveManagedCapCliEnvironment: async () => ({ type: "found", env: { NPM_TOKEN: "oma_vault_placeholder" } }) },
+      tenantId: "ws",
+      sessionId: "sess",
+      sandbox: box,
+      legacy: async () => {},
+    });
+    expect(result).toBe("managed");
+    expect(box.writeFile).toHaveBeenCalledWith("/tmp/.oma-npmrc", "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n");
+    expect(box.setEnvVars).toHaveBeenCalledWith({
+      NPM_TOKEN: "oma_vault_placeholder",
+      NPM_CONFIG_GLOBALCONFIG: "/tmp/.oma-npmrc",
+    });
+  });
 });

@@ -89,6 +89,7 @@ const CAP_CLIS: Array<{ cli_id: string; label: string; helper: string; oauth?: b
   { cli_id: "doctl", label: "DigitalOcean (doctl)", helper: "API token (dop_v1_...)" },
   { cli_id: "heroku", label: "Heroku CLI", helper: "API token (heroku auth:token)" },
   { cli_id: "cf", label: "Cloudflare (cf / wrangler)", helper: "API token (CLOUDFLARE_API_TOKEN)" },
+  { cli_id: "feishu", label: "Feishu / Lark (lark-cli)", helper: "User or tenant access token (u-... / t-...)" },
   { cli_id: "npm", label: "npm registry", helper: "Granular access token (npm_...)" },
   { cli_id: "aws", label: "AWS CLI / SDKs", helper: "AWS secret access key" },
   { cli_id: "kubectl", label: "kubectl", helper: "Bearer token for the API server" },

@@ -61,6 +61,7 @@ export {
   awsSpec,
   doctlSpec,
   dockerSpec,
+  feishuSpec,
   flySpec,
   gcloudSpec,
   ghSpec,

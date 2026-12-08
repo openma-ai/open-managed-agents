@@ -122,6 +122,7 @@ describe("substituteVaultPlaceholders (design §8.4 rules 2–6)", () => {
   it("scrubs echoed values from response headers and detects placeholders in raw bytes", async () => {
     const f = await fixture();
     expect(scrubVaultValues(new Headers({ "x-echo": "got env-secret-value" }), f.secrets).get("x-echo")).toBe(`got ${f.env}`);
+    expect(scrubVaultValues(new Headers({ "x-echo": "env-secret-value and az-injected-token" }), f.secrets, ["az-injected-token"]).get("x-echo")).toBe(`${f.env} and [redacted]`);
     expect(carriesVaultPlaceholder(new Headers(), new Uint8Array([0xff, ...new TextEncoder().encode(f.env)]).buffer)).toBe(true);
     expect(carriesVaultPlaceholder(new Headers({ authorization: `Basic ${btoa(`u:${f.env}`)}` }), null)).toBe(true);
     expect(carriesVaultPlaceholder(new Headers({ authorization: "Bearer __cap_managed__" }), null)).toBe(false);
