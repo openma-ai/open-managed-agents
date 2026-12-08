@@ -240,21 +240,26 @@ describe("BoxRunSandbox", () => {
     const logger = { log: vi.fn(), warn };
     const never = new BoxRunSandbox({ baseUrl: "http://boxrun", logger });
     await expect(never.destroy()).resolves.toBeUndefined();
+    await expect(never.destroy()).resolves.toBeUndefined();
 
     let deleteStatus = 404;
-    installFetch((url, init) => {
+    const calls = installFetch((url, init) => {
       if (url.endsWith("/boxes")) return json({ box_id: "box-1" });
       if (init.method === "PUT") return new Response(null, { status: 204 });
       if (init.method === "DELETE") return new Response(deleteStatus === 500 ? "bad" : null, { status: deleteStatus });
       throw new Error("unexpected");
     });
-    const sandbox = new BoxRunSandbox({ baseUrl: "http://boxrun", logger });
-    await sandbox.writeFile("/a", "x");
-    await sandbox.destroy();
+    const notFoundSandbox = new BoxRunSandbox({ baseUrl: "http://boxrun", logger });
+    await notFoundSandbox.writeFile("/a", "x");
+    await notFoundSandbox.destroy();
+    await notFoundSandbox.destroy();
     expect(warn).not.toHaveBeenCalled();
+    expect(calls.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(1);
+
     deleteStatus = 500;
-    await sandbox.writeFile("/a", "x");
-    await sandbox.destroy();
+    const serverErrSandbox = new BoxRunSandbox({ baseUrl: "http://boxrun", logger });
+    await serverErrSandbox.writeFile("/a", "x");
+    await serverErrSandbox.destroy();
     expect(warn).toHaveBeenCalledWith("boxrun destroy non-OK: 500 bad");
 
     installFetch((url, init) => {
@@ -262,8 +267,9 @@ describe("BoxRunSandbox", () => {
       if (init.method === "PUT") return new Response(null, { status: 204 });
       throw new Error("offline");
     });
-    await sandbox.writeFile("/a", "x");
-    await sandbox.destroy();
+    const offlineSandbox = new BoxRunSandbox({ baseUrl: "http://boxrun", logger });
+    await offlineSandbox.writeFile("/a", "x");
+    await offlineSandbox.destroy();
     expect(warn).toHaveBeenCalledWith("boxrun destroy error: offline");
 
     installFetch((url, init) => {
@@ -280,6 +286,98 @@ describe("BoxRunSandbox", () => {
     const failedCreate = new BoxRunSandbox({ baseUrl: "http://boxrun", logger });
     await expect(failedCreate.exec("x")).rejects.toThrow();
     await expect(failedCreate.destroy()).resolves.toBeUndefined();
+  });
+
+  it("retries cleanly after transient POST /boxes failure without permanent poisoning", async () => {
+    let createAttempts = 0;
+    installFetch((url) => {
+      if (url.endsWith("/boxes")) {
+        createAttempts += 1;
+        if (createAttempts === 1) return new Response("service unavailable", { status: 503 });
+        return json({ box_id: "box-recovered" });
+      }
+      if (url.endsWith("/exec")) return json({ execution_id: "exec-1" });
+      if (url.endsWith("/output")) {
+        return sse('event: stdout\ndata: {"data":"b2s="}\n\n', 'event: exit\ndata: {"exit_code":0}\n\n');
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+
+    const sandbox = new BoxRunSandbox({ baseUrl: "http://boxrun" });
+    await expect(sandbox.exec("echo 1")).rejects.toThrow("boxrun create failed: 503 service unavailable");
+    await expect(sandbox.exec("echo 2")).resolves.toBe("exit=0\nok");
+    expect(createAttempts).toBe(2);
+  });
+
+  it("fails closed after destroy() instead of silently resurrecting a zombie box", async () => {
+    let createCalls = 0;
+    let deleteCalls = 0;
+    installFetch((url, init) => {
+      if (url.endsWith("/boxes") && init.method === "POST") {
+        createCalls += 1;
+        return json({ box_id: `box-${createCalls}` });
+      }
+      if (init.method === "DELETE") {
+        deleteCalls += 1;
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith("/exec")) return json({ execution_id: "exec-1" });
+      if (url.endsWith("/output")) {
+        return sse('event: stdout\ndata: {"data":"b2s="}\n\n', 'event: exit\ndata: {"exit_code":0}\n\n');
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+
+    const sandbox = new BoxRunSandbox({ baseUrl: "http://boxrun" });
+    await expect(sandbox.exec("echo ok")).resolves.toBe("exit=0\nok");
+    await sandbox.destroy();
+    await sandbox.destroy();
+
+    await expect(sandbox.exec("echo zombie")).rejects.toThrow("BoxRunSandbox has been destroyed");
+    await expect(sandbox.readFile("/a")).rejects.toThrow("BoxRunSandbox has been destroyed");
+    await expect(sandbox.readFileBytes("/a")).rejects.toThrow("BoxRunSandbox has been destroyed");
+    await expect(sandbox.writeFile("/a", "x")).rejects.toThrow("BoxRunSandbox has been destroyed");
+    await expect(sandbox.writeFileBytes("/a", new Uint8Array([1]))).rejects.toThrow("BoxRunSandbox has been destroyed");
+    await expect(sandbox.mountSessionOutputs({ tenantId: "t", sessionId: "s" })).rejects.toThrow(
+      "BoxRunSandbox has been destroyed",
+    );
+    expect(createCalls).toBe(1);
+    expect(deleteCalls).toBe(1);
+  });
+
+  it("destroys a box created while destroy() raced an in-flight POST /boxes without leaking", async () => {
+    let finishCreate!: (res: Response) => void;
+    let createStarted!: () => void;
+    const started = new Promise<void>((resolve) => { createStarted = resolve; });
+    const deleted: string[] = [];
+
+    installFetch((url, init) => {
+      if (url.endsWith("/boxes") && init.method === "POST") {
+        createStarted();
+        return new Promise<Response>((resolve) => { finishCreate = resolve; });
+      }
+      const match = /\/boxes\/([^/]+)$/.exec(url);
+      if (init.method === "DELETE" && match) {
+        deleted.push(match[1]!);
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`unexpected ${url} ${String(init.method)}`);
+    });
+
+    const sandbox = new BoxRunSandbox({ baseUrl: "http://boxrun" });
+    const pendingExec = sandbox.exec("echo racing");
+    await started;
+
+    const d1 = sandbox.destroy();
+    const d2 = sandbox.destroy();
+    await expect(sandbox.readFile("/during-destroy")).rejects.toThrow("BoxRunSandbox has been destroyed");
+
+    finishCreate(json({ box_id: "box-raced" }));
+    await expect(pendingExec).rejects.toThrow("BoxRunSandbox has been destroyed");
+    await Promise.all([d1, d2]);
+
+    expect(deleted).toEqual(["box-raced"]);
+    await expect(sandbox.exec("echo after")).rejects.toThrow("BoxRunSandbox has been destroyed");
   });
 
   it("selects executionTransport from BOXRUN_EXEC_TRANSPORT and NODE_ENV", async () => {

@@ -5,6 +5,16 @@ import type {
   AbsoluteWorkspacePath,
 } from "@open-managed-agents/runtime-resource-contract";
 
+import {
+  initialSupervisorState,
+  shouldStopSupervisorOnClose,
+  transitionSupervisor,
+  type SupervisorFsmEffect,
+  type SupervisorFsmEvent,
+  type SupervisorFsmState,
+  type SupervisorStopReason,
+} from "./fsm";
+
 export interface HarnessSupervisorRun {
   completed: Promise<{ exitCode: number }>;
   drain(): Promise<void>;
@@ -41,13 +51,17 @@ export interface HarnessSupervisor {
   close(): Promise<void>;
 }
 
-type SupervisorState =
-  | "idle"
-  | "running"
-  | "completed"
-  | "drained"
-  | "stopped"
-  | "failed";
+interface CompletionDeferred {
+  readonly promise: Promise<void>;
+  resolve(): void;
+  reject(error: Error): void;
+}
+
+interface CheckpointWaiter {
+  readonly id: string;
+  resolve(): void;
+  reject(error: Error): void;
+}
 
 const defaultScheduler: HarnessSupervisorScheduler = {
   sleep(milliseconds, signal) {
@@ -67,6 +81,17 @@ const defaultScheduler: HarnessSupervisorScheduler = {
   },
 };
 
+function createCompletionDeferred(): CompletionDeferred {
+  let resolve!: () => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  void promise.catch(ignoreError);
+  return { promise, resolve, reject };
+}
+
 export function createHarnessSupervisor(
   options: HarnessSupervisorOptions,
 ): HarnessSupervisor {
@@ -79,85 +104,153 @@ export function createHarnessSupervisor(
 
   const scheduler = options.scheduler ?? defaultScheduler;
   const controller = new AbortController();
-  let state: SupervisorState = "idle";
+  let fsmState: SupervisorFsmState = initialSupervisorState();
   let run: HarnessSupervisorRun | null = null;
-  let completion: Promise<void> | null = null;
+  let completion: CompletionDeferred | null = null;
   let heartbeat: Promise<void> | null = null;
+  let activeDrain: Promise<void> | null = null;
+  let activeStop: Promise<void> | null = null;
   let eventQueue = Promise.resolve();
-  let stopped = false;
-  let checkpointSequence = 0;
-  let pendingRequestId: string | null = null;
-  let pendingCheckpoint: {
-    requestId?: string;
-    id: string;
-    resolve(): void;
-    reject(error: Error): void;
-  } | null = null;
+  let pendingCheckpointWaiter: CheckpointWaiter | null = null;
+
+  const awaitBackgroundCleanup = async (): Promise<void> => {
+    await heartbeat?.catch(ignoreError);
+    await eventQueue;
+  };
 
   const emit = (event: HarnessSupervisorEvent): Promise<void> => {
     const queued = eventQueue.then(async () => {
       await options.emit(event);
     });
-    eventQueue = queued.catch(() => {});
+    eventQueue = queued.catch(ignoreError);
     return queued;
   };
 
-  const fail = async (error: unknown): Promise<never> => {
-    const normalized = normalizeError(error);
-    state = "failed";
-    controller.abort(normalized);
-    pendingCheckpoint?.reject(normalized);
-    pendingCheckpoint = null;
-    await emit({ type: "error", message: normalized.message });
-    throw normalized;
+  const applyImmediateEffects = (
+    effects: readonly SupervisorFsmEffect[],
+    errorOverride?: Error,
+  ): void => {
+    for (const effect of effects) {
+      if (effect.type === "abort") {
+        controller.abort(errorOverride ?? new Error(effect.message));
+      } else if (effect.type === "resolve_checkpoint") {
+        const waiter = pendingCheckpointWaiter!;
+        pendingCheckpointWaiter = null;
+        waiter.resolve();
+      } else if (effect.type === "reject_checkpoint") {
+        const waiter = pendingCheckpointWaiter!;
+        pendingCheckpointWaiter = null;
+        waiter.reject(errorOverride ?? new Error(effect.message));
+      }
+    }
+  };
+
+  const emitEffects = async (
+    effects: readonly SupervisorFsmEffect[],
+  ): Promise<void> => {
+    for (const effect of effects) {
+      if (effect.type === "emit") {
+        await emit(effect.event);
+      }
+    }
+  };
+
+  const settleCompletionEffects = (
+    effects: readonly SupervisorFsmEffect[],
+    errorOverride?: Error,
+  ): void => {
+    for (const effect of effects) {
+      if (effect.type === "resolve_completion") {
+        completion!.resolve();
+      } else if (effect.type === "reject_completion") {
+        completion!.reject(errorOverride ?? new Error(effect.message));
+      }
+    }
+  };
+
+  const applyRunOutcome = async (
+    event: Extract<SupervisorFsmEvent, { type: "run_completed" | "run_failed" }>,
+    errorOverride?: Error,
+  ): Promise<void> => {
+    const step = transitionSupervisor(fsmState, event);
+    fsmState = step.state;
+    applyImmediateEffects(step.effects, errorOverride);
+    try {
+      await emitEffects(step.effects);
+      settleCompletionEffects(step.effects, errorOverride);
+    } catch (emitError) {
+      completion!.reject(errorOverride ?? normalizeError(emitError));
+    }
   };
 
   const checkpoint = async (input: {
     sessionId: string;
     turnId?: string;
   }): Promise<void> => {
-    if (pendingCheckpoint !== null) {
-      throw new Error("Harness supervisor already has a pending checkpoint");
+    // A host request is only a hint. The harness invokes this callback when
+    // its own turn reaches a safe boundary; never force a mid-turn capture.
+    const step = transitionSupervisor(fsmState, {
+      type: "checkpoint_begin",
+      sessionId: input.sessionId,
+      ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
+    });
+    if (!step.ok) {
+      throw new Error(step.error);
     }
-    const id = `checkpoint_${++checkpointSequence}`;
+    fsmState = step.state;
+    const emitEffect = step.effects[0] as Extract<
+      SupervisorFsmEffect,
+      { type: "emit" }
+    >;
+    const checkpointEvent = emitEffect.event as Extract<
+      HarnessSupervisorEvent,
+      { type: "checkpoint" }
+    >;
+    const id = checkpointEvent.checkpointId;
+
     let resolve!: () => void;
     let reject!: (error: Error) => void;
     const committed = new Promise<void>((resolvePromise, rejectPromise) => {
       resolve = resolvePromise;
       reject = rejectPromise;
     });
-    // A host request is only a hint. The harness invokes this callback when
-    // its own turn reaches a safe boundary; never force a mid-turn capture.
-    const requestId = pendingRequestId;
-    pendingCheckpoint = { id, resolve, reject,
-      ...(requestId === null ? {} : { requestId }) };
+    void committed.catch(ignoreError);
+    pendingCheckpointWaiter = { id, resolve, reject };
+
     try {
-      await emit({
-        type: "checkpoint",
+      await emit(checkpointEvent);
+    } catch (error) {
+      const failedStep = transitionSupervisor(fsmState, {
+        type: "checkpoint_emit_failed",
         checkpointId: id,
-        sessionId: input.sessionId,
-        ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
-        ...(requestId === null ? {} : { requestId }),
       });
-      await committed;
-    } finally {
-      if (pendingCheckpoint?.id === id) pendingCheckpoint = null;
+      fsmState = failedStep.state;
+      if (pendingCheckpointWaiter?.id === id) {
+        pendingCheckpointWaiter = null;
+      }
+      throw error;
     }
+
+    await committed;
   };
 
   const startHeartbeat = (): Promise<void> => {
     let sequence = 0;
     return (async () => {
-      while (!controller.signal.aborted) {
+      while (fsmState.phase === "running") {
         try {
           await scheduler.sleep(options.heartbeatIntervalMs, controller.signal);
         } catch (error) {
           if (controller.signal.aborted) return;
           throw error;
         }
-        if (controller.signal.aborted) return;
         sequence += 1;
-        await emit({ type: "heartbeat", sequence });
+        const step = transitionSupervisor(fsmState, {
+          type: "heartbeat_tick",
+          sequence,
+        });
+        fsmState = step.state;
+        await emitEffects(step.effects);
       }
     })();
   };
@@ -165,21 +258,21 @@ export function createHarnessSupervisor(
   const start = async (
     command: Extract<HarnessSupervisorCommand, { type: "start" }>,
   ): Promise<void> => {
-    if (state !== "idle") {
-      throw new Error("Harness supervisor has already started");
+    const beginStep = transitionSupervisor(fsmState, { type: "start_begin" });
+    if (!beginStep.ok) {
+      throw new Error(beginStep.error);
     }
+    fsmState = beginStep.state;
 
-    const harness = await options.resolveHarness(command.harness).catch(fail);
-    if (harness === null) {
-      return fail(
-        new Error(
-          `Harness ${command.harness.id}@${command.harness.version} is not registered`,
-        ),
-      );
-    }
-
+    let startedRun: HarnessSupervisorRun;
     try {
-      run = await harness.start({
+      const harness = await options.resolveHarness(command.harness);
+      if (harness === null) {
+        throw new Error(
+          `Harness ${command.harness.id}@${command.harness.version} is not registered`,
+        );
+      }
+      startedRun = await harness.start({
         scope: command.scope,
         harness: command.harness,
         workspacePath: command.workspacePath,
@@ -187,64 +280,181 @@ export function createHarnessSupervisor(
         checkpoint,
         signal: controller.signal,
       });
-      state = "running";
-      await emit({ type: "ready", protocol: "openma-harness-supervisor-v1" });
-      heartbeat = startHeartbeat();
-      void heartbeat.catch(() => {});
-
-      completion = (async () => {
-        try {
-          const result = await run!.completed;
-          if (stopped) return;
-          if (!Number.isSafeInteger(result.exitCode)) {
-            throw new Error("Harness returned an invalid exit code");
-          }
-          controller.abort(new Error("Harness completed"));
-          state = "completed";
-          pendingRequestId = null;
-          await emit({ type: "completed", exitCode: result.exitCode });
-        } catch (error) {
-          if (stopped) return;
-          await fail(error);
-        }
-      })();
-      void completion.catch(() => {});
     } catch (error) {
-      await fail(error);
+      const normalized = normalizeError(error);
+      const failedStep = transitionSupervisor(fsmState, {
+        type: "start_failed",
+        errorMessage: normalized.message,
+      });
+      fsmState = failedStep.state;
+      applyImmediateEffects(failedStep.effects, normalized);
+      await emitEffects(failedStep.effects);
+      throw normalized;
     }
+
+    void startedRun.completed.catch(ignoreError);
+
+    const startedStep = transitionSupervisor(fsmState, {
+      type: "start_succeeded",
+    });
+    fsmState = startedStep.state;
+    for (const effect of startedStep.effects) {
+      if (effect.type === "stop_late_run") {
+        await startedRun.stop(effect.reason).catch(ignoreError);
+        throw new Error(`Harness stopped: ${effect.reason}`);
+      }
+    }
+
+    run = startedRun;
+    completion = createCompletionDeferred();
+
+    try {
+      await emitEffects(startedStep.effects);
+    } catch (error) {
+      const normalized = normalizeError(error);
+      const failedStep = transitionSupervisor(fsmState, {
+        type: "run_failed",
+        errorMessage: normalized.message,
+      });
+      fsmState = failedStep.state;
+      applyImmediateEffects(failedStep.effects, normalized);
+      try {
+        await emitEffects(failedStep.effects);
+      } finally {
+        settleCompletionEffects(failedStep.effects, normalized);
+      }
+      throw normalized;
+    }
+
+    if (fsmState.phase !== "running") {
+      return;
+    }
+
+    heartbeat = startHeartbeat();
+    void heartbeat.catch(ignoreError);
+
+    void startedRun.completed.then(
+      (result) =>
+        applyRunOutcome({
+          type: "run_completed",
+          exitCode: result.exitCode,
+        }),
+      (error) => {
+        const normalized = normalizeError(error);
+        return applyRunOutcome(
+          { type: "run_failed", errorMessage: normalized.message },
+          normalized,
+        );
+      },
+    );
   };
 
   const drain = async (): Promise<void> => {
-    if (state === "idle") {
-      throw new Error("Cannot drain harness before start");
+    while (true) {
+      const step = transitionSupervisor(fsmState, { type: "drain_begin" });
+      if (!step.ok) {
+        throw new Error(step.error);
+      }
+      fsmState = step.state;
+      const action = step.effects[0];
+      if (action === undefined) {
+        return;
+      }
+      if (action.type === "await_completion") {
+        await completion!.promise;
+        continue;
+      }
+      if (action.type === "await_active_drain") {
+        await activeDrain;
+        return;
+      }
+      const currentDrain = (async () => {
+        try {
+          await run!.drain();
+        } catch (error) {
+          const normalized = normalizeError(error);
+          const failedStep = transitionSupervisor(fsmState, {
+            type: "drain_failed",
+            errorMessage: normalized.message,
+          });
+          if (!failedStep.ok) {
+            throw new Error(failedStep.error);
+          }
+          fsmState = failedStep.state;
+          applyImmediateEffects(failedStep.effects, normalized);
+          await emitEffects(failedStep.effects);
+          throw normalized;
+        }
+        const doneStep = transitionSupervisor(fsmState, {
+          type: "drain_succeeded",
+        });
+        if (!doneStep.ok) {
+          throw new Error(doneStep.error);
+        }
+        fsmState = doneStep.state;
+        await emitEffects(doneStep.effects);
+      })();
+      activeDrain = currentDrain;
+      try {
+        await currentDrain;
+      } finally {
+        activeDrain = null;
+      }
+      return;
     }
-    if (state === "stopped") {
-      throw new Error("Cannot drain a stopped harness");
-    }
-    if (state === "failed") {
-      throw new Error("Cannot drain a failed harness");
-    }
-    if (state === "drained") return;
-    await completion;
-    await run!.drain().catch(fail);
-    await emit({ type: "drained" });
-    state = "drained";
   };
 
-  const stop = async (reason: "aborted" | "failed"): Promise<void> => {
-    if (state === "idle") {
-      throw new Error("Cannot stop harness before start");
+  const stop = async (reason: SupervisorStopReason): Promise<void> => {
+    const step = transitionSupervisor(fsmState, { type: "stop_begin", reason });
+    if (!step.ok) {
+      throw new Error(step.error);
     }
-    if (state === "stopped") return;
-    controller.abort(new Error(`Harness stopped: ${reason}`));
-    pendingRequestId = null;
-    pendingCheckpoint?.reject(new Error(`Harness checkpoint interrupted: ${reason}`));
-    pendingCheckpoint = null;
-    stopped = true;
-    await run?.stop(reason);
-    state = "stopped";
-    await heartbeat?.catch(() => {});
-    await eventQueue;
+    fsmState = step.state;
+
+    if (step.effects.some((effect) => effect.type === "await_active_stop")) {
+      await activeStop;
+      return;
+    }
+
+    const hasStopRun = step.effects.some(
+      (effect) => effect.type === "stop_run",
+    );
+    const isStopping = fsmState.phase === "stopping";
+
+    applyImmediateEffects(step.effects);
+    settleCompletionEffects(step.effects);
+
+    if (!isStopping) {
+      await awaitBackgroundCleanup();
+      return;
+    }
+
+    const currentStop = (async () => {
+      let stopError: Error | undefined;
+      if (hasStopRun) {
+        try {
+          await run!.stop(reason);
+        } catch (error) {
+          stopError = normalizeError(error);
+        }
+      }
+      const settled = transitionSupervisor(fsmState, {
+        type: "stop_settled",
+        ...(stopError === undefined ? {} : { errorMessage: stopError.message }),
+      });
+      fsmState = settled.state;
+      await awaitBackgroundCleanup();
+      if (stopError !== undefined) {
+        throw stopError;
+      }
+    })();
+
+    activeStop = currentStop;
+    try {
+      await currentStop;
+    } finally {
+      activeStop = null;
+    }
   };
 
   return {
@@ -256,40 +466,43 @@ export function createHarnessSupervisor(
         case "drain":
           await drain();
           return;
-        case "checkpoint.request":
-          if (command.requestId.length === 0) {
-            throw new Error("Harness checkpoint request requires a non-empty id");
+        case "checkpoint.request": {
+          const step = transitionSupervisor(fsmState, {
+            type: "checkpoint_request",
+            requestId: command.requestId,
+          });
+          if (!step.ok) {
+            throw new Error(step.error);
           }
-          // Completion may race the host timer: no new safe point remains.
-          if (state === "completed" || state === "drained") return;
-          if (state !== "running") {
-            throw new Error("Harness checkpoint request requires a running harness");
-          }
-          if (pendingRequestId !== null) {
-            throw new Error("Harness supervisor already has a pending checkpoint request");
-          }
-          pendingRequestId = command.requestId;
+          fsmState = step.state;
           return;
-        case "checkpoint.commit":
-          if (pendingCheckpoint?.id !== command.checkpointId) {
-            throw new Error(`Unknown harness checkpoint ${command.checkpointId}`);
+        }
+        case "checkpoint.commit": {
+          const step = transitionSupervisor(fsmState, {
+            type: "checkpoint_commit",
+            checkpointId: command.checkpointId,
+          });
+          if (!step.ok) {
+            throw new Error(step.error);
           }
-          if (pendingCheckpoint.requestId !== undefined) pendingRequestId = null;
-          const committedRequestId = pendingCheckpoint.requestId;
-          pendingCheckpoint.resolve();
-          pendingCheckpoint = null;
-          if (committedRequestId !== undefined) {
-            await emit({ type: "checkpoint.committed", requestId: committedRequestId });
-          }
+          fsmState = step.state;
+          applyImmediateEffects(step.effects);
+          await emitEffects(step.effects);
           return;
-        case "checkpoint.reject":
-          if (pendingCheckpoint?.id !== command.checkpointId) {
-            throw new Error(`Unknown harness checkpoint ${command.checkpointId}`);
+        }
+        case "checkpoint.reject": {
+          const step = transitionSupervisor(fsmState, {
+            type: "checkpoint_reject",
+            checkpointId: command.checkpointId,
+            message: command.message,
+          });
+          if (!step.ok) {
+            throw new Error(step.error);
           }
-          if (pendingCheckpoint.requestId !== undefined) pendingRequestId = null;
-          pendingCheckpoint.reject(new Error(command.message));
-          pendingCheckpoint = null;
+          fsmState = step.state;
+          applyImmediateEffects(step.effects);
           return;
+        }
         case "stop":
           await stop(command.reason);
           return;
@@ -299,26 +512,25 @@ export function createHarnessSupervisor(
       if (completion === null) {
         throw new Error("Cannot wait for completion before start");
       }
-      await completion;
+      await completion.promise;
       await eventQueue;
     },
     async close() {
-      if (state === "running") {
+      if (shouldStopSupervisorOnClose(fsmState)) {
         await stop("aborted");
         return;
       }
       controller.abort(new Error("Harness supervisor closed"));
-      pendingRequestId = null;
-      pendingCheckpoint?.reject(new Error("Harness supervisor closed"));
-      pendingCheckpoint = null;
-      await heartbeat?.catch(() => {});
-      await eventQueue;
+      await awaitBackgroundCleanup();
     },
   };
 }
+
+function ignoreError(): void {}
 
 function normalizeError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
+export * from "./fsm";
 export * from "./jsonl";

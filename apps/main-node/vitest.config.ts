@@ -18,6 +18,7 @@ export default defineConfig({
       "test/**/*.test.ts",
       "src/sandbox-provider-sdk.test.ts",
       "../../packages/control-plane-node/src/auth-cookie-warning.test.ts",
+      "../../packages/control-plane-node/src/registry.test.ts",
       // Node-only: the code-mode adapter keeps QuickJS in a worker thread
       // (node:worker_threads). workerd has no such module, so the shared
       // harness keeps this file out of the Cloudflare root suite.

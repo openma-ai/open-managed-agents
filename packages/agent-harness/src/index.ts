@@ -18,6 +18,8 @@ export type {
 } from "./interface";
 export {
   HarnessLease,
+  HarnessLeaseDisposedError,
+  HarnessLeaseSupersededError,
   getHarnessCatalog,
   registerHarness,
   resolveHarness,
@@ -26,6 +28,8 @@ export {
   type HarnessDescriptor,
   type HarnessExecutionPlacement,
   type HarnessFactory,
+  type HarnessLeaseFsmState,
+  type HarnessLeaseOptions,
 } from "./registry";
 export { registerCoreHarnesses } from "./builtins";
 export {

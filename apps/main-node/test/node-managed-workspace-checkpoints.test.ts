@@ -4,12 +4,16 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { InMemoryBlobStore } from "@open-managed-agents/blob-store";
 import { createBetterSqlite3SqlClient } from "@open-managed-agents/sql-client";
 import { ensureSessionExecutionCoordinatorSchema, SqlSessionExecutionCoordinator } from "@open-managed-agents/session-runtime-sql";
 import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
 import type { SandboxExecutor } from "@open-managed-agents/sandbox";
-import { NodeManagedWorkspaceCheckpoints } from "../../../packages/control-plane-node/src/lib/node-managed-workspace-checkpoints.js";
+import {
+  NodeManagedWorkspaceCheckpoints,
+  validateWorkspaceArchive,
+} from "../../../packages/control-plane-node/src/lib/node-managed-workspace-checkpoints.js";
 import { DefaultNodeManagedSessionRunner } from "../../../packages/control-plane-node/src/lib/node-managed-session-runner.js";
 import { toolRequestSandboxTokenRef } from "../../../packages/sandbox-gateway-sql/src/index";
 import { managedToolRequestSchema, SqlToolRequestStore } from "../../../packages/managed-agents-adapters-sql/src/tool-dispatch-sql";
@@ -50,15 +54,18 @@ async function sandbox(workspaceRoot?: "/app"): Promise<SandboxExecutor> {
 }
 
 /** Minimal ustar writer so tests can craft archives `tar -c` never produces. */
-function craftTar(entries: Array<{ name: string; type: "0" | "1" | "2" | "5"; link?: string; body?: string }>): Uint8Array {
+function craftTar(
+  entries: Array<{ name: string; type: string; link?: string; body?: string; size?: number }>,
+): Uint8Array {
   const blocks: Uint8Array[] = [];
   for (const entry of entries) {
     const body = new TextEncoder().encode(entry.body ?? "");
+    const size = entry.size ?? body.byteLength;
     const header = new Uint8Array(512);
     const put = (offset: number, length: number, value: string) => header.set(new TextEncoder().encode(value).subarray(0, length), offset);
     put(0, 100, entry.name);
     put(100, 8, "0000755\0"); put(108, 8, "0000000\0"); put(116, 8, "0000000\0");
-    put(124, 12, `${body.byteLength.toString(8).padStart(11, "0")}\0`);
+    put(124, 12, `${size.toString(8).padStart(11, "0")}\0`);
     put(136, 12, "00000000000\0");
     put(148, 8, "        ");
     put(156, 1, entry.type);
@@ -73,6 +80,14 @@ function craftTar(entries: Array<{ name: string; type: "0" | "1" | "2" | "5"; li
   let offset = 0;
   for (const block of blocks) { out.set(block, offset); offset += block.byteLength; }
   return out;
+}
+
+function paxRecord(key: string, value: string): string {
+  const suffix = ` ${key}=${value}\n`;
+  const suffixBytes = new TextEncoder().encode(suffix).byteLength;
+  let digits = String(suffixBytes).length;
+  if (suffixBytes + digits >= 10 ** digits) digits += 1;
+  return `${suffixBytes + digits}${suffix}`;
 }
 
 const scope = { workspaceId: "workspace_1", environmentId: "env_1", sessionId: "session_1", workId: "exec_1" };
@@ -634,5 +649,148 @@ describe("official Node Managed Session workspace checkpoints", () => {
       result: { status: "succeeded", isError: false, content: "ok", completedAt: new Date(Date.now() + 100).toISOString() },
     });
     expect(await checkpoints.publish({ fence: toolFence, candidate, expectedId: candidate.id })).toBe(false);
+  });
+});
+
+describe("validateWorkspaceArchive", () => {
+  it("accepts a valid archive containing all allowed entry types", async () => {
+    const bytes = craftTar([
+      { name: "./", type: "5" },
+      { name: "./dir/", type: "5" },
+      { name: "./dir/file.txt", type: "0", body: "hello" },
+      { name: "./dir/old.txt", type: "", body: "legacy" },
+      { name: "./dir/contig.txt", type: "7", body: "contiguous" },
+      { name: "./dir/hard.txt", type: "1", link: "./dir/file.txt" },
+      { name: "./dir/python3", type: "2", link: "/usr/bin/python3" },
+      { name: "./dir/pipe", type: "6" },
+    ]);
+    await expect(validateWorkspaceArchive(bytes)).resolves.toBeUndefined();
+  });
+
+  it("resolves valid PAX extended headers, global PAX headers, and GNU long paths/linkpaths", async () => {
+    const longDir = `${"segment/".repeat(16)}`;
+    const paxLongPath = `${longDir}pax-entry.txt`;
+    const gnuLongPath = `${longDir}gnu-entry.txt`;
+    const gnuLongTarget = `${longDir}gnu-target.txt`;
+    const bytes = craftTar([
+      { name: "pax_global_header", type: "g", body: paxRecord("comment", "checkpoint") },
+      { name: "PaxHeader/pax-entry.txt", type: "x", body: paxRecord("path", paxLongPath) },
+      { name: "truncated-pax.txt", type: "0", body: "via-pax" },
+      { name: "././@LongLink", type: "L", body: `${gnuLongPath}\0` },
+      { name: "truncated-gnu.txt", type: "0", body: "via-gnu" },
+      { name: "././@LongLink", type: "K", body: `${gnuLongTarget}\0` },
+      { name: "hardlink.txt", type: "1", link: "truncated-link" },
+    ]);
+    await expect(validateWorkspaceArchive(bytes)).resolves.toBeUndefined();
+  });
+
+  it("rejects traversal and hardlink escapes hidden in PAX and GNU long headers", async () => {
+    const paxPathTraversal = craftTar([
+      { name: "PaxHeader/safe.txt", type: "x", body: paxRecord("path", "../escape.txt") },
+      { name: "safe.txt", type: "0", body: "owned" },
+    ]);
+    await expect(validateWorkspaceArchive(paxPathTraversal)).rejects.toThrow("Unsafe workspace archive: invalid path");
+
+    const paxHardlinkEscape = craftTar([
+      { name: "PaxHeader/link", type: "x", body: paxRecord("linkpath", "/etc/passwd") },
+      { name: "link", type: "1", link: "safe.txt" },
+    ]);
+    await expect(validateWorkspaceArchive(paxHardlinkEscape)).rejects.toThrow("Unsafe workspace archive: hardlink escapes the archive root");
+
+    const gnuPathTraversal = craftTar([
+      { name: "././@LongLink", type: "L", body: "a/../../escape.txt\0" },
+      { name: "safe.txt", type: "0", body: "owned" },
+    ]);
+    await expect(validateWorkspaceArchive(gnuPathTraversal)).rejects.toThrow("Unsafe workspace archive: invalid path");
+
+    const gnuHardlinkEscape = craftTar([
+      { name: "././@LongLink", type: "K", body: "../secret.txt\0" },
+      { name: "link", type: "1", link: "safe.txt" },
+    ]);
+    await expect(validateWorkspaceArchive(gnuHardlinkEscape)).rejects.toThrow("Unsafe workspace archive: hardlink escapes the archive root");
+  });
+
+  it("rejects gzip-compressed and zstd-compressed archives without decompressing", async () => {
+    const valid = craftTar([{ name: "report.txt", type: "0", body: "ok" }]);
+    const gzipped = new Uint8Array(gzipSync(valid));
+    await expect(validateWorkspaceArchive(gzipped)).rejects.toThrow("Unsafe workspace archive: compressed input");
+
+    const zstdMagic = new Uint8Array(1024);
+    zstdMagic.set([0x28, 0xb5, 0x2f, 0xfd]);
+    await expect(validateWorkspaceArchive(zstdMagic)).rejects.toThrow(/TAR_ENTRY_INVALID|TAR_BAD_ARCHIVE/);
+  });
+
+  it("rejects empty archives", async () => {
+    await expect(validateWorkspaceArchive(new Uint8Array(0))).rejects.toThrow("Unsafe workspace archive: empty archive");
+    await expect(validateWorkspaceArchive(new Uint8Array(1024))).rejects.toThrow(/TAR_BAD_ARCHIVE|empty archive/);
+    const paxOnly = craftTar([{ name: "pax_global_header", type: "g", body: paxRecord("comment", "empty") }]);
+    await expect(validateWorkspaceArchive(paxOnly)).rejects.toThrow("Unsafe workspace archive: empty archive");
+  });
+
+  it("rejects invalid paths, symlink root replacement, symlink re-declaration, and hardlinks through symlinks", async () => {
+    await expect(validateWorkspaceArchive(craftTar([{ name: "/etc/passwd", type: "0", body: "x" }])))
+      .rejects.toThrow("Unsafe workspace archive: invalid path");
+    await expect(validateWorkspaceArchive(craftTar([{ name: "a//b.txt", type: "0", body: "x" }])))
+      .rejects.toThrow("Unsafe workspace archive: invalid path");
+    await expect(validateWorkspaceArchive(craftTar([{ name: ".", type: "2", link: "/etc" }])))
+      .rejects.toThrow("Unsafe workspace archive: symlink replaces the workspace root");
+    await expect(validateWorkspaceArchive(craftTar([
+      { name: "link", type: "2", link: "/tmp" },
+      { name: "link", type: "0", body: "overwrite" },
+    ]))).rejects.toThrow("Unsafe workspace archive: entry passes through a symlink");
+    await expect(validateWorkspaceArchive(craftTar([
+      { name: "sym", type: "2", link: "/etc" },
+      { name: "leak", type: "1", link: "sym/passwd" },
+    ]))).rejects.toThrow("Unsafe workspace archive: hardlink escapes the archive root");
+    await expect(validateWorkspaceArchive(craftTar([{ name: "rootlink", type: "1", link: "." }])))
+      .rejects.toThrow("Unsafe workspace archive: hardlink escapes the archive root");
+    await expect(validateWorkspaceArchive(craftTar([{ name: "empty-sym", type: "2", link: "" }])))
+      .rejects.toThrow(/linkpath required|invalid symlink/i);
+  });
+
+  for (const [label, type] of [
+    ["CharacterDevice", "3"],
+    ["BlockDevice", "4"],
+    ["GNUDumpDir", "D"],
+    ["SparseFile", "S"],
+    ["TapeVolumeHeader", "V"],
+    ["unknown typeflag", "9"],
+  ] as const) {
+    it(`rejects unsupported entry type (${label})`, async () => {
+      const bytes = craftTar([{ name: "special", type }]);
+      await expect(validateWorkspaceArchive(bytes)).rejects.toThrow("Unsafe workspace archive: unsupported entry type");
+    });
+  }
+
+  it("rejects malformed, truncated, and oversized-meta tar archives", async () => {
+    await expect(validateWorkspaceArchive(new TextEncoder().encode("not a tar archive")))
+      .rejects.toThrow(/TAR_BAD_ARCHIVE/);
+
+    const badChecksum = craftTar([{ name: "report.txt", type: "0", body: "ok" }]);
+    badChecksum[0] ^= 0xff;
+    await expect(validateWorkspaceArchive(badChecksum)).rejects.toThrow(/TAR_ENTRY_INVALID|checksum/i);
+
+    const valid = craftTar([{ name: "report.txt", type: "0", body: "hello world" }]);
+    const truncatedBody = valid.subarray(0, 520);
+    await expect(validateWorkspaceArchive(truncatedBody)).rejects.toThrow(/TAR_BAD_ARCHIVE|Truncated/i);
+
+    const badPax = craftTar([
+      { name: "PaxHeader/a.txt", type: "x", body: "not-a-valid-pax-record" },
+      { name: "a.txt", type: "0", body: "ok" },
+    ]);
+    await expect(validateWorkspaceArchive(badPax)).rejects.toThrow(/TAR_BAD_ARCHIVE|PAX/i);
+
+    const oversizedMeta = craftTar([
+      { name: "PaxHeader/huge", type: "x", size: 1024 * 1024 + 1 },
+    ]);
+    await expect(validateWorkspaceArchive(oversizedMeta)).rejects.toThrow(/maxMetaEntrySize|TAR_BAD_ARCHIVE/);
+  });
+
+  it("rejects archives exceeding 100,000 entries", async () => {
+    const singleHeader = craftTar([{ name: "f.txt", type: "0" }]).subarray(0, 512);
+    const count = 100_001;
+    const huge = new Uint8Array(count * 512 + 1024);
+    for (let i = 0; i < count; i++) huge.set(singleHeader, i * 512);
+    await expect(validateWorkspaceArchive(huge)).rejects.toThrow("Unsafe workspace archive: too many entries");
   });
 });
