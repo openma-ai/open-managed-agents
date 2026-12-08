@@ -1,10 +1,7 @@
 import { CustomToolInvocations, type CustomInvocationScope } from './custom-tool-invocations';
+import type { CoreCustomToolDefinition } from '@open-managed-agents/managed-agents-ports/custom-tool-mcp';
 
-export interface CoreCustomToolDefinition {
- name: string;
- description: string;
- input_schema: Record<string, unknown>;
-}
+export type { CoreCustomToolDefinition } from '@open-managed-agents/managed-agents-ports/custom-tool-mcp';
 
 type JsonSchema = Record<string, unknown>;
 

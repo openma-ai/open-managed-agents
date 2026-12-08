@@ -14,7 +14,7 @@ import type {
   McpOAuthPkce,
   McpOAuthPort,
   McpOAuthServerMetadata,
-} from "@open-managed-agents/managed-agents-application";
+} from "@open-managed-agents/managed-agents-ports";
 
 /** OAuth client an operator registered with a provider that has no DCR. */
 export interface McpOAuthPresetClient {

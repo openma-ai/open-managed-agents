@@ -3,8 +3,8 @@ import type {
   SessionStore,
   StoredSession,
 } from "@open-managed-agents/session-store";
-import type { Agent } from "../src/domain/agent";
-import type { Environment } from "../src/domain/environment";
+import type { Agent } from "@open-managed-agents/managed-agents-ports/domain/agent";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
 import type { SessionView } from "../src/ports/sessions";
 import { SessionsApplicationService, admitAllSessionCreates } from "../src/index";
 

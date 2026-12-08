@@ -1,5 +1,5 @@
 import type { EnvironmentWorkStore } from "@open-managed-agents/environment-work-store";
-import type { EnvironmentWorkWakeupPort } from "./wakeup";
+import type { EnvironmentWorkWakeupPort } from "@open-managed-agents/managed-agents-ports/environment-work/wakeup";
 
 export const DEFAULT_CLAIMABLE_WORK_RECLAIM_MS = 60_000;
 

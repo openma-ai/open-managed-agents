@@ -42,6 +42,8 @@ describe("Managed Agents application boundary", () => {
         || specifier === "@open-managed-agents/environment-work-store"
         || specifier === "@open-managed-agents/file-content-store"
         || specifier === "@open-managed-agents/file-store"
+        || specifier === "@open-managed-agents/managed-agents-ports"
+        || specifier.startsWith("@open-managed-agents/managed-agents-ports/")
         || specifier === "@open-managed-agents/memory-store-store"
         || specifier === "@open-managed-agents/memory-document-store"
         || specifier === "@open-managed-agents/session-event-store"

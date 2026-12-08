@@ -9,6 +9,7 @@ const CORE_PACKAGES = [
   "packages/session-fsm",
   "packages/execution-control",
   "packages/managed-agents-domain",
+  "packages/managed-agents-ports",
   "packages/managed-agents-application",
   "packages/managed-agents-api",
   "packages/openai-agents-api",

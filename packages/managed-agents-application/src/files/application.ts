@@ -1,4 +1,4 @@
-import type { FileMetadata } from "../domain/file";
+import type { FileMetadata } from "@open-managed-agents/managed-agents-ports/domain/file";
 import type {
   DownloadFileQuery,
   DownloadFileResult,

@@ -1,4 +1,4 @@
-import type { DeploymentRun } from "../domain/deployment-run";
+import type { DeploymentRun } from "@open-managed-agents/managed-agents-ports/domain/deployment-run";
 import type { DeploymentRunStore } from "@open-managed-agents/deployment-run-store";
 import type {
   DeploymentRunsApplicationPort,

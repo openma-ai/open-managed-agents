@@ -9,17 +9,39 @@
 // snapshot, opening the gate for an execution, the budget_reached stop events
 // and the /model-egress transport protocol. Platforms only inject storage
 // (SessionUsageStorePort, ListCostPicoStore) and model-card lookup.
-import type { MonetaryAmount, Session, SessionUsage } from "../domain/session";
+import type { MonetaryAmount, Session, SessionUsage } from "@open-managed-agents/managed-agents-ports/domain/session";
+import type {
+  BudgetReachedStopEvents,
+  ModelEgressRequest,
+  ModelSpanLike,
+  OpenSessionBudgetGateInput,
+  SessionTokenTotals,
+  SessionUsageMeter,
+  SessionUsageReport,
+  SessionUsageStorePort,
+  SessionWideTokenTotals,
+} from "@open-managed-agents/managed-agents-ports/sessions/budget";
 import {
   beginModelEgress,
   completeModelEgress,
   createSessionBudgetGate,
   picoToCentsString,
-  type ListCostPicoStore,
   type ListPricing,
   type SessionBudgetGate,
   type TokenUsage,
 } from "@open-managed-agents/domain/sessions";
+
+export type {
+  BudgetReachedStopEvents,
+  ModelEgressRequest,
+  ModelSpanLike,
+  OpenSessionBudgetGateInput,
+  SessionTokenTotals,
+  SessionUsageMeter,
+  SessionUsageReport,
+  SessionUsageStorePort,
+  SessionWideTokenTotals,
+} from "@open-managed-agents/managed-agents-ports/sessions/budget";
 
 export const BUDGET_SETTLE_EVENT_TYPES = [
   "user.tool_confirmation",
@@ -90,21 +112,6 @@ export function budgetSettleOnlyMessage(): string {
 
 // ─── Token accounting ──────────────────────────────────────────────────────
 
-/** Token counters of one session thread (wire names, integer counts). */
-export interface SessionTokenTotals {
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_input_tokens: number;
-  cache_creation_input_tokens: number;
-}
-
-/** Session-wide counters. Only input/output are kept session-wide; cache
- * buckets are per thread (their existing meaning on both platforms). */
-export interface SessionWideTokenTotals {
-  input_tokens: number;
-  output_tokens: number;
-}
-
 export function emptySessionTokenTotals(): SessionTokenTotals {
   return { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
 }
@@ -118,9 +125,6 @@ export function addSessionTokenUsage(totals: SessionTokenTotals, delta: TokenUsa
     cache_creation_input_tokens: totals.cache_creation_input_tokens + (delta.cache_creation_input_tokens || 0),
   };
 }
-
-/** Any event; only `span.model_request_end` with `model_usage` is read. */
-export interface ModelSpanLike { type?: string; model_usage?: Record<string, number | undefined> | null }
 
 /**
  * Cache buckets carried by a `span.model_request_end`. Input/output arrive via
@@ -198,26 +202,6 @@ export function sessionUsageSnapshot(
   };
 }
 
-/**
- * Platform persistence for token counters. Cloudflare keeps them in SessionDO
- * state; Node keeps an execution-scoped in-memory store seeded from the
- * persisted Session.usage. Loads return null for a thread never credited.
- */
-export interface SessionUsageStorePort {
-  loadThread(threadId: string): SessionTokenTotals | null;
-  loadSession(): SessionWideTokenTotals;
-  save(change: { threadId: string; thread: SessionTokenTotals; session: SessionWideTokenTotals }): void;
-}
-
-export interface SessionUsageMeter {
-  /** Credit a delta to a thread and keep the session-wide input/output in step. */
-  credit(threadId: string, delta: TokenUsage): void;
-  /** Credit the cache buckets of a model span. True when anything was credited. */
-  creditModelSpan(threadId: string, event: ModelSpanLike): boolean;
-  thread(threadId: string): SessionTokenTotals;
-  session(): SessionWideTokenTotals;
-}
-
 export function createSessionUsageMeter(store: SessionUsageStorePort): SessionUsageMeter {
   const meter: SessionUsageMeter = {
     credit(threadId, delta) {
@@ -242,14 +226,6 @@ export function createSessionUsageMeter(store: SessionUsageStorePort): SessionUs
     session: () => ({ ...store.loadSession() }),
   };
   return meter;
-}
-
-/** `session.usage` as published after a credit (BetaManagedAgentsSessionUsageEvent:
- * "Periodic snapshot of the session's cumulative usage"). Session.usage is
- * projected from it, so publishing it is what fills GET /v1/sessions/:id. */
-export interface SessionUsageReport {
-  type: "session.usage";
-  usage: SessionUsage;
 }
 
 function usageReport(meter: SessionUsageMeter, threadId: string, gate: SessionBudgetGate | null | undefined): SessionUsageReport {
@@ -315,14 +291,6 @@ export function activeModelCardPricing(card: PricedModelCard | null | undefined)
   return card && !card.archived_at ? card.pricing ?? null : null;
 }
 
-export interface OpenSessionBudgetGateInput {
-  session: Pick<Session, "budget" | "usage">;
-  /** Looked up only when the session has a budget. */
-  pricing(): Promise<ListPricing | null>;
-  /** Platform persistence of `list_cost_pico`. */
-  store: ListCostPicoStore;
-}
-
 /**
  * Open the session egress meter for one execution. Null (inactive) unless the
  * session has a budget AND its model card is priced. The consumed cost
@@ -350,14 +318,6 @@ export async function openSessionBudgetGate(
     },
   );
 }
-
-type BudgetReachedStop = { type: "budget_reached" };
-
-export type BudgetReachedStopEvents<Thread> = [
-  { type: "session.thread_status_idle"; stopReason: BudgetReachedStop } & Thread,
-  { type: "session.usage"; usage: SessionUsage; budget: MonetaryAmount },
-  { type: "session.status_idle"; stopReason: BudgetReachedStop },
-];
 
 /**
  * The official budget stop (Managed Agents § Session budgets): thread idle,
@@ -400,10 +360,6 @@ export function budgetReachedStopEvents(input: {
 }
 
 // ─── /model-egress transport protocol ──────────────────────────────────────
-
-export type ModelEgressRequest =
-  | { action: "begin" }
-  | { action: "complete"; usage: TokenUsage };
 
 export function parseModelEgressRequest(body: unknown): ModelEgressRequest | null {
   if (body === null || typeof body !== "object") return null;

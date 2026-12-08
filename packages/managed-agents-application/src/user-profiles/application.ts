@@ -13,7 +13,7 @@ import type {
   UpdateUserProfileResult,
   UserProfilesApplicationPort,
 } from "../ports/user-profiles";
-import type { UserProfileEnrollmentIssuerPort } from "./enrollment-issuer";
+import type { UserProfileEnrollmentIssuerPort } from "@open-managed-agents/managed-agents-ports/user-profiles/enrollment-issuer";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;

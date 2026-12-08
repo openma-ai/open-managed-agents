@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { z } from "zod";
-import type { VaultsApplicationPort, VaultView } from "@open-managed-agents/managed-agents-application/ports/vaults";
+import type { VaultsApplicationPort, VaultView } from "@open-managed-agents/managed-agents-ports/ports/vaults";
 
 export type VaultPortSource = VaultsApplicationPort | ((context: Context) => VaultsApplicationPort);
 

@@ -10,7 +10,7 @@ import type {
   CapCliDeviceFlowPort,
   CapCliDeviceFlowState,
   CapCliFlowTokenCipher,
-} from "./cap-cli-device-flow";
+} from "@open-managed-agents/managed-agents-ports/credentials/cap-cli-device-flow";
 
 export interface CapCliDeviceFlowApplicationServiceDependencies {
   workspaceId: string;

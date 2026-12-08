@@ -41,6 +41,7 @@ export const DOMAIN_PACKAGE_PREFIXES = ["packages/session-", "packages/sandbox-"
 
 /** Session domain packages outside those prefixes (§0.7 table targets). */
 export const EXTRA_DOMAIN_PACKAGES = [
+  "@open-managed-agents/managed-agents-ports",
   "@open-managed-agents/managed-agents-application",
   "@open-managed-agents/runtime-resource-contract",
 ];

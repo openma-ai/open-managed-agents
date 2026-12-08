@@ -10,7 +10,7 @@ import type {
   McpOAuthPkce,
   McpOAuthPort,
   McpOAuthStateCipher,
-} from "./mcp-oauth";
+} from "@open-managed-agents/managed-agents-ports/credentials/mcp-oauth";
 
 export interface McpOAuthApplicationServiceDependencies {
   workspaceId: string;

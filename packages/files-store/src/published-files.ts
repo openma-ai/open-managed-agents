@@ -1,4 +1,4 @@
-import type { FilesApplicationPort, FileMetadataView } from "@open-managed-agents/managed-agents-application";
+import type { FilesApplicationPort, FileMetadataView } from "@open-managed-agents/managed-agents-ports";
 import type { FileService } from "./service";
 import { decodeOutputId } from "./output-id";
 import { unifiedPageErrorMessage, type SessionOutputPageSource } from "./unified-page";

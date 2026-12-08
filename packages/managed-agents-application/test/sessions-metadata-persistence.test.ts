@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MemorySessionStore } from "@open-managed-agents/session-store-memory";
-import type { Agent } from "../src/domain/agent";
-import type { Environment } from "../src/domain/environment";
+import type { Agent } from "@open-managed-agents/managed-agents-ports/domain/agent";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
 import { SessionsApplicationService, admitAllSessionCreates } from "../src/index";
 
 const agent: Agent = {

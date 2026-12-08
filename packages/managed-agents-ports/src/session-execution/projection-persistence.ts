@@ -100,7 +100,3 @@ export interface WorkFinalizationProjectionGuard {
   bootstrapSequence?: number;
   dialect: "sqlite" | "postgres" | "mysql";
 }
-
-export { inspectWorkApprovalResolution, type WorkApprovalResolutionInput, type WorkApprovalResolution } from "./work-approval-resolution";
-
-export { validateWorkThreadLineage } from "./work-thread-lineage";

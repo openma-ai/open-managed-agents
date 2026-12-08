@@ -1,24 +1,21 @@
-import type { EnvironmentWorkExecutionFence, RuntimeProducedSessionEvent } from "./port";
+import type { RuntimeProducedSessionEvent } from "@open-managed-agents/managed-agents-ports/session-execution/port";
+import type {
+  SettleWorkStartupFailure,
+  WorkStartupFailurePersistencePort,
+  WorkStartupFailureReason,
+} from "@open-managed-agents/managed-agents-ports/session-execution/work-startup-failure";
 
-export type WorkStartupFailureReason = "model_unavailable" | "anthropic_protocol_required" | "preparation_failed";
+export type {
+  SettleWorkStartupFailure,
+  WorkStartupFailurePersistencePort,
+  WorkStartupFailureReason,
+} from "@open-managed-agents/managed-agents-ports/session-execution/work-startup-failure";
+
 const startupMessages: Record<WorkStartupFailureReason, string> = {
   model_unavailable: "ACP startup requires an active workspace model card",
   anthropic_protocol_required: "ACP harness requires [anthropic-messages] on the configured model card",
   preparation_failed: "ACP session preparation failed",
 };
-
-/** Captured before resolving/starting the harness; never refreshed on failure. */
-export interface SettleWorkStartupFailure {
-  claim: EnvironmentWorkExecutionFence;
-  revision: number;
-  processedAt: string;
-  reason?: WorkStartupFailureReason;
-}
-
-export interface WorkStartupFailurePersistencePort {
-  captureStartupBoundary(claim: EnvironmentWorkExecutionFence): Promise<number | null>;
-  settleStartupFailure(input: SettleWorkStartupFailure): Promise<"committed" | "rejected">;
-}
 
 /** Same exhausted startup outcome as the managed Node runtime. No provider
  * exception text crosses the persistence boundary. IDs/body are stable on retry. */

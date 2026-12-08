@@ -1,6 +1,6 @@
-import type { WorkFinalizationClaim, WorkFinalizationPersistencePort } from "../work-finalization/ports";
+import type { WorkFinalizationClaim, WorkFinalizationPersistencePort } from "@open-managed-agents/managed-agents-ports/work-finalization/ports";
 import { planWorkBootstrap } from "./planner";
-import type { WorkBootstrapPersistencePort, WorkBootstrapResult } from "./ports";
+import type { WorkBootstrapPersistencePort, WorkBootstrapResult } from "@open-managed-agents/managed-agents-ports/work-bootstrap/ports";
 export class WorkBootstrapApplication {
  constructor(private readonly dependencies:{persistence:WorkBootstrapPersistencePort;finalization:Pick<WorkFinalizationPersistencePort,"inspect">}){}
  async read(claim:WorkFinalizationClaim):Promise<WorkBootstrapResult>{

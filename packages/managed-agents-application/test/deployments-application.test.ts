@@ -1,19 +1,19 @@
 import { describe, expect, it } from "vitest";
-import type { Agent } from "../src/domain/agent";
-import type { Deployment } from "../src/domain/deployment";
-import type { Environment } from "../src/domain/environment";
-import type { FileMetadata } from "../src/domain/file";
-import type { MemoryStore } from "../src/domain/memory-store";
-import type { Vault } from "../src/domain/vault";
+import type { Agent } from "@open-managed-agents/managed-agents-ports/domain/agent";
+import type { Deployment } from "@open-managed-agents/managed-agents-ports/domain/deployment";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
+import type { FileMetadata } from "@open-managed-agents/managed-agents-ports/domain/file";
+import type { MemoryStore } from "@open-managed-agents/managed-agents-ports/domain/memory-store";
+import type { Vault } from "@open-managed-agents/managed-agents-ports/domain/vault";
 import { DeploymentsApplicationService } from "../src/deployments/application";
-import type { DeploymentAgentSourcePort } from "../src/deployments/agent-source";
-import type { DeploymentEnvironmentSourcePort } from "../src/deployments/environment-source";
-import type { DeploymentFileSourcePort } from "../src/deployments/file-source";
-import type { DeploymentMemoryStoreSourcePort } from "../src/deployments/memory-store-source";
-import type { DeploymentSchedulePlannerPort } from "../src/deployments/schedule-planner";
-import type { DeploymentSessionLauncherPort } from "../src/deployments/session-launcher";
-import type { DeploymentVaultSourcePort } from "../src/deployments/vault-source";
-import type { DeploymentRunPersistencePort } from "../src/deployment-runs/persistence";
+import type { DeploymentAgentSourcePort } from "@open-managed-agents/managed-agents-ports/deployments/agent-source";
+import type { DeploymentEnvironmentSourcePort } from "@open-managed-agents/managed-agents-ports/deployments/environment-source";
+import type { DeploymentFileSourcePort } from "@open-managed-agents/managed-agents-ports/deployments/file-source";
+import type { DeploymentMemoryStoreSourcePort } from "@open-managed-agents/managed-agents-ports/deployments/memory-store-source";
+import type { DeploymentSchedulePlannerPort } from "@open-managed-agents/managed-agents-ports/deployments/schedule-planner";
+import type { DeploymentSessionLauncherPort } from "@open-managed-agents/managed-agents-ports/deployments/session-launcher";
+import type { DeploymentVaultSourcePort } from "@open-managed-agents/managed-agents-ports/deployments/vault-source";
+import type { DeploymentRunPersistencePort } from "@open-managed-agents/managed-agents-ports/deployment-runs/persistence";
 import type { DeploymentStore } from "@open-managed-agents/deployment-store";
 
 const agent: Agent = {

@@ -2,7 +2,7 @@ import type {
   LoadSessionRuntimeHistoryQuery,
   LoadSessionRuntimeHistoryResult,
   SessionRuntimeHistoryApplicationPort,
-} from "./port";
+} from "@open-managed-agents/managed-agents-ports/session-execution/port";
 import type {
   SessionRuntimeHistorySourcePort,
 } from "@open-managed-agents/session-runtime-contract/history";

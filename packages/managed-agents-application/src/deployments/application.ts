@@ -3,8 +3,8 @@ import type {
   DeploymentPauseErrorType,
   DeploymentResource,
   DeploymentResourceSecret,
-} from "../domain/deployment";
-import type { DeploymentRun } from "../domain/deployment-run";
+} from "@open-managed-agents/managed-agents-ports/domain/deployment";
+import type { DeploymentRun } from "@open-managed-agents/managed-agents-ports/domain/deployment-run";
 import type {
   CreateDeploymentCommand,
   CreateDeploymentResult,
@@ -19,17 +19,17 @@ import type {
   UpdateDeploymentCommand,
   UpdateDeploymentResult,
 } from "../ports/deployments";
-import type { DeploymentAgentSourcePort } from "./agent-source";
-import type { DeploymentEnvironmentSourcePort } from "./environment-source";
-import type { DeploymentFileSourcePort } from "./file-source";
-import type { DeploymentMemoryStoreSourcePort } from "./memory-store-source";
+import type { DeploymentAgentSourcePort } from "@open-managed-agents/managed-agents-ports/deployments/agent-source";
+import type { DeploymentEnvironmentSourcePort } from "@open-managed-agents/managed-agents-ports/deployments/environment-source";
+import type { DeploymentFileSourcePort } from "@open-managed-agents/managed-agents-ports/deployments/file-source";
+import type { DeploymentMemoryStoreSourcePort } from "@open-managed-agents/managed-agents-ports/deployments/memory-store-source";
 import type {
   DeploymentStore,
   StoredDeployment,
 } from "@open-managed-agents/deployment-store";
-import type { DeploymentSchedulePlannerPort } from "./schedule-planner";
-import type { DeploymentVaultSourcePort } from "./vault-source";
-import type { DeploymentSessionLauncherPort } from "./session-launcher";
+import type { DeploymentSchedulePlannerPort } from "@open-managed-agents/managed-agents-ports/deployments/schedule-planner";
+import type { DeploymentVaultSourcePort } from "@open-managed-agents/managed-agents-ports/deployments/vault-source";
+import type { DeploymentSessionLauncherPort } from "@open-managed-agents/managed-agents-ports/deployments/session-launcher";
 import type { DeploymentRunStore } from "@open-managed-agents/deployment-run-store";
 
 const DEFAULT_PAGE_SIZE = 20;

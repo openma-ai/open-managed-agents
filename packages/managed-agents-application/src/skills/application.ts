@@ -11,7 +11,7 @@ import type {
   RetrieveSkillResult,
   SkillsApplicationPort,
 } from "../ports/skills";
-import type { SkillPackageCompilerPort } from "./package-compiler";
+import type { SkillPackageCompilerPort } from "@open-managed-agents/managed-agents-ports/skills/package-compiler";
 
 export interface SkillsApplicationServiceDependencies {
   workspaceId: string;

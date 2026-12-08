@@ -4,7 +4,7 @@ import type {
   AgentMultiagentPredefinedAgent,
   AgentMultiagentPredefinedAgentInput,
   AgentMultiagentSubagentsInput,
-} from "../domain/agent-definition";
+} from "@open-managed-agents/managed-agents-ports/domain/agent-definition";
 
 type MergedPredefinedAgent =
   | AgentMultiagentPredefinedAgentInput

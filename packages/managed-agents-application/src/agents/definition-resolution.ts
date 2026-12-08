@@ -10,7 +10,7 @@ import type {
   AgentToolDefaultConfig,
   AgentToolDefaultConfigInput,
   AgentToolInput,
-} from "../domain/agent-definition";
+} from "@open-managed-agents/managed-agents-ports/domain/agent-definition";
 
 /** Policy the system fills in for any toolset default left unset. */
 export const DEFAULT_PERMISSION_POLICY: AgentPermissionPolicy = {

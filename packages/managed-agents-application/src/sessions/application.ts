@@ -1,9 +1,9 @@
 import { validateBudgetUpdate } from "./budget";
 import { sessionBootstrapExecutionEvents } from "@open-managed-agents/session-runtime-contract/coordination";
-import type { Agent } from "../domain/agent";
-import type { Session, SessionAgent } from "../domain/session";
-import type { SessionBootstrapEvent } from "../domain/session-bootstrap";
-import type { SessionThreadAgent } from "../domain/session-thread";
+import type { Agent } from "@open-managed-agents/managed-agents-ports/domain/agent";
+import type { Session, SessionAgent } from "@open-managed-agents/managed-agents-ports/domain/session";
+import type { SessionBootstrapEvent } from "@open-managed-agents/managed-agents-ports/domain/session-bootstrap";
+import type { SessionThreadAgent } from "@open-managed-agents/managed-agents-ports/domain/session-thread";
 import {
   resolveAgentSkills,
   resolveAgentTools,
@@ -31,17 +31,17 @@ import type {
   UpdateSessionResult,
 } from "../ports/sessions";
 import type { SessionAgentSelector } from "../ports/sessions";
-import type { SessionAgentSourcePort } from "./agent-source";
-import type { SessionEnvironmentSourcePort } from "./environment-source";
+import type { SessionAgentSourcePort } from "@open-managed-agents/managed-agents-ports/sessions/agent-source";
+import type { SessionEnvironmentSourcePort } from "@open-managed-agents/managed-agents-ports/sessions/environment-source";
 import type { SessionStore } from "@open-managed-agents/session-store";
-import type { SessionResourceResolverPort } from "./resource-resolver";
-import type { SessionLifecycleCommandPort } from "../session-execution/lifecycle";
+import type { SessionResourceResolverPort } from "@open-managed-agents/managed-agents-ports/sessions/resource-resolver";
+import type { SessionLifecycleCommandPort } from "@open-managed-agents/managed-agents-ports/session-execution/lifecycle";
 import type { SessionCreateAdmissionPort } from "./admission";
 import type {
   DeploymentSessionLauncherPort,
   LaunchDeploymentSession,
   LaunchDeploymentSessionResult,
-} from "../deployments/session-launcher";
+} from "@open-managed-agents/managed-agents-ports/deployments/session-launcher";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;

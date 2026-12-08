@@ -9,8 +9,8 @@ route and DTO implementations are not a compatibility source.
 - The public paths remain `/v1/*`. `client.beta` and `?beta=true` select beta
   behavior; they do not introduce a `/v2` path.
 - Each resource has an independent application port. The root port only
-  composes resource ports. The application core owns every Port in
-  `managed-agents-application/src/ports`; files under this package's `ports/`
+  composes resource ports. The ports package owns every Port in
+  `managed-agents-ports/src/ports`; files under this package's `ports/`
   are compatibility re-exports and may not declare boundary types.
 - Port definitions contain plain application data only. They may not import the
   Anthropic SDK, Hono, Zod, or wire-contract modules, and they may not use

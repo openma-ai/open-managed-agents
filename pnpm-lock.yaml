@@ -1871,9 +1871,9 @@ importers:
       '@open-managed-agents/deployment-store-memory':
         specifier: workspace:*
         version: link:../deployment-store-memory
-      '@open-managed-agents/managed-agents-application':
+      '@open-managed-agents/managed-agents-ports':
         specifier: workspace:*
-        version: link:../managed-agents-application
+        version: link:../managed-agents-ports
       vitest:
         specifier: ^5.0.5
         version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.21.0)(yaml@2.9.1))
@@ -2254,9 +2254,9 @@ importers:
       '@open-managed-agents/db-schema':
         specifier: workspace:*
         version: link:../db-schema
-      '@open-managed-agents/managed-agents-application':
+      '@open-managed-agents/managed-agents-ports':
         specifier: workspace:*
-        version: link:../managed-agents-application
+        version: link:../managed-agents-ports
       '@open-managed-agents/shared':
         specifier: workspace:*
         version: link:../shared
@@ -2604,9 +2604,9 @@ importers:
       '@open-managed-agents/managed-agents-api':
         specifier: workspace:*
         version: link:../managed-agents-api
-      '@open-managed-agents/managed-agents-application':
+      '@open-managed-agents/managed-agents-ports':
         specifier: workspace:*
-        version: link:../managed-agents-application
+        version: link:../managed-agents-ports
       '@open-managed-agents/managed-credential-resolver':
         specifier: workspace:*
         version: link:../managed-credential-resolver
@@ -2772,9 +2772,9 @@ importers:
       '@open-managed-agents/acp-runtime':
         specifier: workspace:*
         version: link:../acp-runtime
-      '@open-managed-agents/managed-agents-application':
+      '@open-managed-agents/managed-agents-ports':
         specifier: workspace:*
-        version: link:../managed-agents-application
+        version: link:../managed-agents-ports
       hono:
         specifier: 4.12.12
         version: 4.12.12
@@ -2788,6 +2788,9 @@ importers:
       '@open-managed-agents/managed-agents-adapters-runtime':
         specifier: workspace:*
         version: link:../managed-agents-adapters-runtime
+      '@open-managed-agents/managed-agents-application':
+        specifier: workspace:*
+        version: link:../managed-agents-application
 
   packages/managed-agents-app:
     dependencies:
@@ -2945,6 +2948,9 @@ importers:
       '@open-managed-agents/file-store':
         specifier: workspace:*
         version: link:../file-store
+      '@open-managed-agents/managed-agents-ports':
+        specifier: workspace:*
+        version: link:../managed-agents-ports
       '@open-managed-agents/memory-document-store':
         specifier: workspace:*
         version: link:../memory-document-store
@@ -2993,6 +2999,76 @@ importers:
         version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.21.0)(yaml@2.9.1))
 
   packages/managed-agents-domain: {}
+
+  packages/managed-agents-ports:
+    dependencies:
+      '@open-managed-agents/agent-store':
+        specifier: workspace:*
+        version: link:../agent-store
+      '@open-managed-agents/credential-store':
+        specifier: workspace:*
+        version: link:../credential-store
+      '@open-managed-agents/deployment-run-store':
+        specifier: workspace:*
+        version: link:../deployment-run-store
+      '@open-managed-agents/deployment-store':
+        specifier: workspace:*
+        version: link:../deployment-store
+      '@open-managed-agents/domain':
+        specifier: workspace:*
+        version: link:../managed-agents-domain
+      '@open-managed-agents/dream-store':
+        specifier: workspace:*
+        version: link:../dream-store
+      '@open-managed-agents/environment-store':
+        specifier: workspace:*
+        version: link:../environment-store
+      '@open-managed-agents/environment-work-store':
+        specifier: workspace:*
+        version: link:../environment-work-store
+      '@open-managed-agents/file-content-store':
+        specifier: workspace:*
+        version: link:../file-content-store
+      '@open-managed-agents/file-store':
+        specifier: workspace:*
+        version: link:../file-store
+      '@open-managed-agents/memory-document-store':
+        specifier: workspace:*
+        version: link:../memory-document-store
+      '@open-managed-agents/memory-store-store':
+        specifier: workspace:*
+        version: link:../memory-store-store
+      '@open-managed-agents/session-event-store':
+        specifier: workspace:*
+        version: link:../session-event-store
+      '@open-managed-agents/session-resource-store':
+        specifier: workspace:*
+        version: link:../session-resource-store
+      '@open-managed-agents/session-runtime-contract':
+        specifier: workspace:*
+        version: link:../session-runtime-contract
+      '@open-managed-agents/session-store':
+        specifier: workspace:*
+        version: link:../session-store
+      '@open-managed-agents/session-thread-store':
+        specifier: workspace:*
+        version: link:../session-thread-store
+      '@open-managed-agents/skill-store':
+        specifier: workspace:*
+        version: link:../skill-store
+      '@open-managed-agents/tunnel-store':
+        specifier: workspace:*
+        version: link:../tunnel-store
+      '@open-managed-agents/user-profile-store':
+        specifier: workspace:*
+        version: link:../user-profile-store
+      '@open-managed-agents/vault-store':
+        specifier: workspace:*
+        version: link:../vault-store
+    devDependencies:
+      vitest:
+        specifier: ^5.0.5
+        version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.21.0)(yaml@2.9.1))
 
   packages/managed-agents-runtime:
     dependencies:
@@ -3640,9 +3716,9 @@ importers:
       '@open-managed-agents/cap':
         specifier: workspace:*
         version: link:../cap
-      '@open-managed-agents/managed-agents-application':
+      '@open-managed-agents/managed-agents-ports':
         specifier: workspace:*
-        version: link:../managed-agents-application
+        version: link:../managed-agents-ports
       '@open-managed-agents/shared':
         specifier: workspace:*
         version: link:../shared
@@ -3655,9 +3731,9 @@ importers:
 
   packages/openai-agents-api:
     dependencies:
-      '@open-managed-agents/managed-agents-application':
+      '@open-managed-agents/managed-agents-ports':
         specifier: workspace:*
-        version: link:../managed-agents-application
+        version: link:../managed-agents-ports
       hono:
         specifier: 4.12.12
         version: 4.12.12
@@ -3665,6 +3741,9 @@ importers:
         specifier: 4.3.6
         version: 4.3.6
     devDependencies:
+      '@open-managed-agents/managed-agents-application':
+        specifier: workspace:*
+        version: link:../managed-agents-application
       openai:
         specifier: 7.15.0
         version: 7.15.0(@aws-sdk/credential-provider-node@3.972.84)(@smithy/signature-v4@5.7.3)(undici@8.12.4)(ws@8.23.1)(zod@4.3.6)

@@ -5,7 +5,7 @@ import type {
   RetrieveModelQuery,
   RetrieveModelResult,
 } from "../ports/models";
-import type { ModelCatalogSourcePort } from "./catalog-source";
+import type { ModelCatalogSourcePort } from "@open-managed-agents/managed-agents-ports/models/catalog-source";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;

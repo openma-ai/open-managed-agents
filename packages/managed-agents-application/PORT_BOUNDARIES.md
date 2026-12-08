@@ -1,6 +1,11 @@
 # Managed Agents Port boundaries
 
-The application core owns both sides of every use case boundary:
+The application core owns both sides of every use case boundary. Pure Port,
+domain-bridge, error, and default admit-all hook definitions live in the
+dependency-light `@open-managed-agents/managed-agents-ports` package
+(`packages/managed-agents-ports/src`), with zero business logic; use-case
+services live in `@open-managed-agents/managed-agents-application` and
+re-export those Ports for compatibility:
 
 - inbound Ports describe commands, queries, views, and explicit expected outcomes;
 - outbound Ports describe semantic capabilities required from persistence and runtime adapters.
@@ -8,8 +13,10 @@ The application core owns both sides of every use case boundary:
 The dependency direction is always outer to inner:
 
 ```text
-HTTP / SDK adapter -> inbound application Port -> application service
-                                             -> outbound persistence/runtime Port <- concrete adapter
+HTTP / SDK adapter -> inbound application Port (@open-managed-agents/managed-agents-ports)
+                        <- application service (@open-managed-agents/managed-agents-application)
+                        -> outbound persistence/runtime Port (@open-managed-agents/managed-agents-ports)
+                        <- concrete adapter
 ```
 
 ## Hard rules
@@ -32,8 +39,9 @@ HTTP / SDK adapter -> inbound application Port -> application service
 7. Concrete adapters live outside this package. The SQL adapter depends on the
    persistence Port and the runtime-neutral `SqlClient`, not Drizzle, D1,
    better-sqlite3, postgres.js, or an HTTP package.
-8. All public inbound resource Ports live under `src/ports`. HTTP packages may
-   re-export them for compatibility but may not own or redeclare them.
+8. All public inbound resource Ports live under `packages/managed-agents-ports/src/ports`.
+   Application and HTTP packages may re-export them as type-only facades for
+   compatibility but may not own or redeclare them.
 9. Authentication context and request-scoped Port resolution are composition
    concerns. Application Ports receive a semantic `workspaceId` through their
    service dependencies and never receive Hono context, headers, or request

@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { withPublishedSessionFiles } from "./published-files";
 import { FileService } from "./service";
 import { InMemoryFileRepo } from "./test-fakes";
-import type { FilesApplicationPort } from "@open-managed-agents/managed-agents-application";
+import type { FilesApplicationPort } from "@open-managed-agents/managed-agents-ports";
 
 it("exposes only published bytes after idle, pages outputs, and reflects deletion", async () => {
   const published = new Map<string, string>();

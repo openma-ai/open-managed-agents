@@ -1,4 +1,4 @@
-import type { AgentOpenMaExtensions } from "@open-managed-agents/managed-agents-application";
+import type { AgentOpenMaExtensions } from "@open-managed-agents/managed-agents-ports";
 
 /** Project a versioned OpenMA Agent extension onto its public wire shape. */
 export function fromOpenMaAgentExtension(

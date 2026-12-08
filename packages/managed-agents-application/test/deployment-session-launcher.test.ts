@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { Agent } from "../src/domain/agent";
-import type { Deployment } from "../src/domain/deployment";
-import type { Environment } from "../src/domain/environment";
+import type { Agent } from "@open-managed-agents/managed-agents-ports/domain/agent";
+import type { Deployment } from "@open-managed-agents/managed-agents-ports/domain/deployment";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
 import { SessionsApplicationService } from "../src/sessions/application";
 import { admitAllSessionCreates } from "../src/sessions/admission";
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import packageJsonSource from "../package.json?raw";
 import rootSource from "../src/ports.ts?raw";
 
 const portModuleSources = import.meta.glob("../src/ports/*.ts", {
@@ -7,8 +8,8 @@ const portModuleSources = import.meta.glob("../src/ports/*.ts", {
   query: "?raw",
 }) as Record<string, string>;
 
-const applicationPortModuleSources = import.meta.glob(
-  "../../managed-agents-application/src/ports/*.ts",
+const portsPackageModuleSources = import.meta.glob(
+  "../../managed-agents-ports/src/ports/*.ts",
   {
     eager: true,
     import: "default",
@@ -23,7 +24,15 @@ const routeSources = import.meta.glob("../src/routes/*.ts", {
 }) as Record<string, string>;
 
 describe("Managed Agents API application port boundary", () => {
-  it("keeps inbound port ownership in the application package", () => {
+  it("depends on managed-agents-ports rather than managed-agents-application at runtime", () => {
+    const manifest = JSON.parse(packageJsonSource) as {
+      dependencies?: Record<string, string>;
+    };
+    expect(manifest.dependencies?.["@open-managed-agents/managed-agents-ports"]).toBe("workspace:*");
+    expect(manifest.dependencies?.["@open-managed-agents/managed-agents-application"]).toBeUndefined();
+  });
+
+  it("keeps inbound port ownership in the managed-agents-ports package", () => {
     expect(Object.keys(portModuleSources).sort()).toEqual([
       "../src/ports/agents.ts",
       "../src/ports/cap-cli-device-flow.ts",
@@ -53,26 +62,27 @@ describe("Managed Agents API application port boundary", () => {
       "../src/ports/vaults.ts",
     ]);
 
-    expect(Object.keys(applicationPortModuleSources).sort()).toEqual(
+    expect(Object.keys(portsPackageModuleSources).sort()).toEqual(
       Object.keys(portModuleSources)
         .map((path) =>
           path.replace(
             "../src/ports/",
-            "../../managed-agents-application/src/ports/",
+            "../../managed-agents-ports/src/ports/",
           ),
         )
         .sort(),
     );
 
     expect(rootSource).not.toMatch(/\b(?:interface|type)\s+[A-Z]/);
+    expect(rootSource).toContain("@open-managed-agents/managed-agents-ports/ports");
     for (const source of Object.values(portModuleSources)) {
       expect(source).not.toMatch(/\b(?:interface|type)\s+[A-Z]/);
       expect(source).toContain(
-        "@open-managed-agents/managed-agents-application/ports/",
+        "@open-managed-agents/managed-agents-ports/ports/",
       );
     }
 
-    for (const source of Object.values(applicationPortModuleSources)) {
+    for (const source of Object.values(portsPackageModuleSources)) {
       expect(source).not.toMatch(/@anthropic-ai\/sdk/);
       expect(source).not.toMatch(/from ["']hono["']/);
       expect(source).not.toMatch(/from ["']zod["']/);
@@ -104,7 +114,7 @@ describe("Managed Agents API application port boundary", () => {
         }
       }
       expect(source, path).not.toMatch(
-        /@open-managed-agents\/managed-agents-(?:application|adapters)/,
+        /@open-managed-agents\/managed-agents-(?:application|adapters|ports)/,
       );
       expect(source, path).not.toMatch(
         /\b(?:PersistencePort|SqlClient|D1Database|ApplicationService)\b/,
@@ -116,8 +126,8 @@ describe("Managed Agents API application port boundary", () => {
     for (const [path, source] of Object.entries(portModuleSources)) {
       const name = path.slice(path.lastIndexOf("/") + 1, -3);
       expect(source.trim(), path).toBe(
-        `// Compatibility surface for HTTP adapter consumers. The application core owns this port.\n` +
-          `export type * from "@open-managed-agents/managed-agents-application/ports/${name}";`,
+        `// Compatibility surface for HTTP adapter consumers. The ports package owns this port.\n` +
+          `export type * from "@open-managed-agents/managed-agents-ports/ports/${name}";`,
       );
     }
   });

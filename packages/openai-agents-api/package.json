@@ -15,9 +15,10 @@
   "dependencies": {
     "hono": "4.12.12",
     "zod": "4.3.6",
-    "@open-managed-agents/managed-agents-application": "workspace:*"
+    "@open-managed-agents/managed-agents-ports": "workspace:*"
   },
   "devDependencies": {
+    "@open-managed-agents/managed-agents-application": "workspace:*",
     "openai": "7.15.0"
   }
 }
