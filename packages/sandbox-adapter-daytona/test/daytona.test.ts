@@ -197,24 +197,147 @@ describe("DaytonaSandbox", () => {
     await expect(new DaytonaSandbox({ sessionId: "s", apiKey: "key", memoryBucket: bucket }).mountSessionOutputs({ tenantId: "t", sessionId: "s" })).rejects.toThrow("result");
   });
 
-  it("destroys idempotently and absorbs creation/deletion failures", async () => {
-    const { client } = fixture();
+  it("destroys idempotently and absorbs deletion failures without replaying prior create errors", async () => {
     const warn = vi.fn();
-    const sandbox = new DaytonaSandbox({ sessionId: "s", apiKey: "key", logger: { warn, log: vi.fn() } });
-    await sandbox.destroy();
-    await sandbox.exec("x");
-    client.delete.mockRejectedValueOnce(new Error("delete failed"));
-    await sandbox.destroy();
+
+    const idleSandbox = new DaytonaSandbox({ sessionId: "s", apiKey: "key", logger: { warn, log: vi.fn() } });
+    await idleSandbox.destroy();
+    await idleSandbox.destroy();
+    expect(warn).not.toHaveBeenCalled();
+
+    const deleteErr = fixture();
+    deleteErr.client.delete.mockRejectedValueOnce(new Error("delete failed"));
+    const failingDelete = new DaytonaSandbox({ sessionId: "s", apiKey: "key", logger: { warn, log: vi.fn() } });
+    await failingDelete.exec("x");
+    await failingDelete.destroy();
+    await failingDelete.destroy();
     expect(warn).toHaveBeenCalledWith("destroy failed: delete failed");
-    await sandbox.exec("x");
-    await sandbox.destroy();
+    expect(deleteErr.client.delete).toHaveBeenCalledOnce();
+
+    const okDelete = fixture();
+    const clean = new DaytonaSandbox({ sessionId: "s", apiKey: "key", logger: { warn, log: vi.fn() } });
+    await clean.exec("x");
+    await clean.destroy();
+    expect(okDelete.client.delete).toHaveBeenCalledOnce();
 
     const failed = fixture();
     failed.client.create.mockRejectedValueOnce(new Error("create failed"));
     const createFailure = new DaytonaSandbox({ sessionId: "s", apiKey: "key", logger: { warn, log: vi.fn() } });
     await expect(createFailure.exec("x")).rejects.toThrow("create failed");
+    warn.mockClear();
     await createFailure.destroy();
-    expect(warn).toHaveBeenCalledWith("destroy failed: create failed");
+    expect(failed.client.delete).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("retries cleanly after initial config or client.create() failure without poisoning", async () => {
+    const { client } = fixture();
+    const missingKeyFirst = new DaytonaSandbox({ sessionId: "s-retry-key" });
+    await expect(missingKeyFirst.exec("x")).rejects.toThrow("apiKey not provided");
+
+    process.env.DAYTONA_API_KEY = "env-key-fixed";
+    await expect(missingKeyFirst.exec("x")).resolves.toBe("ok");
+    expect(client.create).toHaveBeenCalledOnce();
+    await missingKeyFirst.destroy();
+
+    const transient = fixture();
+    transient.client.create
+      .mockRejectedValueOnce(new Error("transient 503"))
+      .mockResolvedValueOnce(transient.sandbox);
+    const injected = new DaytonaSandbox({
+      sessionId: "s-retry-create",
+      client: transient.client,
+      logger: { warn: vi.fn(), log: vi.fn() },
+    });
+    await expect(injected.exec("first")).rejects.toThrow("transient 503");
+    await expect(injected.exec("second")).resolves.toBe("ok");
+    expect(transient.client.create).toHaveBeenCalledTimes(2);
+    await injected.destroy();
+  });
+
+  it("fails closed after destroy() instead of resurrecting and resets memoryBucketMounted", async () => {
+    const { client, process: { executeCommand: remote } } = fixture();
+    remote.mockResolvedValue({ exitCode: 0, result: "" });
+    const sandbox = new DaytonaSandbox({
+      sessionId: "s-destroyed",
+      apiKey: "key",
+      memoryBucket: bucket,
+      logger: { warn: vi.fn(), log: vi.fn() },
+    });
+
+    await sandbox.mountMemoryStore({ storeName: "notes", storeId: "id-1", readOnly: false });
+    expect((sandbox as unknown as { memoryBucketMounted: boolean }).memoryBucketMounted).toBe(true);
+
+    await sandbox.destroy();
+    await sandbox.destroy();
+    expect((sandbox as unknown as { memoryBucketMounted: boolean }).memoryBucketMounted).toBe(false);
+    expect(client.create).toHaveBeenCalledOnce();
+    expect(client.delete).toHaveBeenCalledOnce();
+
+    await expect(sandbox.exec("x")).rejects.toThrow("DaytonaSandbox has been destroyed");
+    await expect(sandbox.readFile("/a")).rejects.toThrow("DaytonaSandbox has been destroyed");
+    await expect(sandbox.readFileBytes("/a")).rejects.toThrow("DaytonaSandbox has been destroyed");
+    await expect(sandbox.writeFile("/a", "x")).rejects.toThrow("DaytonaSandbox has been destroyed");
+    await expect(sandbox.writeFileBytes("/a", new Uint8Array([1]))).rejects.toThrow("DaytonaSandbox has been destroyed");
+    await expect(sandbox.mountMemoryStore({ storeName: "notes", storeId: "id-1", readOnly: false })).rejects.toThrow(
+      "DaytonaSandbox has been destroyed",
+    );
+    await expect(sandbox.mountSessionOutputs({ tenantId: "t", sessionId: "s" })).rejects.toThrow(
+      "DaytonaSandbox has been destroyed",
+    );
+    expect(client.create).toHaveBeenCalledOnce();
+  });
+
+  it("destroys a sandbox created while destroy() raced an in-flight create() and guards racing bucket mounts", async () => {
+    const raced = fixture();
+    let finishCreate!: (sb: typeof raced.sandbox) => void;
+    let createStarted!: () => void;
+    const started = new Promise<void>((resolve) => { createStarted = resolve; });
+    raced.client.create.mockImplementationOnce(() => {
+      createStarted();
+      return new Promise((resolve) => { finishCreate = resolve; });
+    });
+
+    const sandbox = new DaytonaSandbox({
+      sessionId: "s-race",
+      client: raced.client,
+      logger: { warn: vi.fn(), log: vi.fn() },
+    });
+    const pendingExec = sandbox.exec("echo race");
+    await started;
+
+    const d1 = sandbox.destroy();
+    const d2 = sandbox.destroy();
+    await expect(sandbox.readFile("/during-destroy")).rejects.toThrow("DaytonaSandbox has been destroyed");
+
+    finishCreate(raced.sandbox);
+    await expect(pendingExec).rejects.toThrow("DaytonaSandbox has been destroyed");
+    await Promise.all([d1, d2]);
+    expect(raced.client.delete).toHaveBeenCalledOnce();
+    expect(raced.client.delete).toHaveBeenCalledWith(raced.sandbox);
+
+    // Racing destroy() while mountMemoryBucketRoot is in flight must not leave memoryBucketMounted=true.
+    const mountRace = fixture();
+    let finishMount!: (res: Result) => void;
+    let mountStarted!: () => void;
+    const mountEntered = new Promise<void>((resolve) => { mountStarted = resolve; });
+    mountRace.process.executeCommand.mockImplementationOnce(() => {
+      mountStarted();
+      return new Promise<Result>((resolve) => { finishMount = resolve; });
+    });
+    const mounting = new DaytonaSandbox({
+      sessionId: "s-mount-race",
+      client: mountRace.client,
+      memoryBucket: bucket,
+      logger: { warn: vi.fn(), log: vi.fn() },
+    });
+    const pendingMount = mounting.mountMemoryStore({ storeName: "m", storeId: "id", readOnly: false });
+    await mountEntered;
+    const destroyingMount = mounting.destroy();
+    finishMount({ exitCode: 0, result: "" });
+    await expect(pendingMount).rejects.toThrow("DaytonaSandbox has been destroyed");
+    await destroyingMount;
+    expect((mounting as unknown as { memoryBucketMounted: boolean }).memoryBucketMounted).toBe(false);
   });
 
   it("factory reads credentials, image, and S3 settings", async () => {
