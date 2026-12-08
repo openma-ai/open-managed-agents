@@ -34,11 +34,13 @@
 //   writeFile*  →  PUT  /boxes/{id}/files?path=...  (tar archive)
 //   destroy     →  DELETE /boxes/{id}
 //
-// Box lifecycle: lazy-create on first exec/readFile/writeFile. The
-// configured-but-not-started state from BoxRun's POST /boxes is fine —
-// POST /exec auto-starts the VM if needed. Cached `boxId` per-instance.
+// Box lifecycle: lazy-create on first exec/readFile/writeFile via the
+// shared LazySandboxLifecycle FSM. Init failures roll back to idle so
+// retries work; destroy() is a one-way terminal transition.
+// The configured-but-not-started state from BoxRun's POST /boxes is fine —
+// POST /exec auto-starts the VM if needed.
 
-import type { SandboxExecutor, SandboxFactory } from "@open-managed-agents/sandbox";
+import { LazySandboxLifecycle, type SandboxExecutor, type SandboxFactory } from "@open-managed-agents/sandbox";
 import { getLogger } from "@open-managed-agents/observability";
 import { createHash } from "node:crypto";
 import WebSocket from "ws";
@@ -75,7 +77,7 @@ export interface BoxRunSandboxOptions {
 }
 
 export class BoxRunSandbox implements SandboxExecutor {
-  private boxIdPromise: Promise<string> | null = null;
+  private readonly lifecycle: LazySandboxLifecycle<string>;
   private envVars: Record<string, string> = {};
   private logger: NonNullable<BoxRunSandboxOptions["logger"]>;
 
@@ -85,6 +87,11 @@ export class BoxRunSandbox implements SandboxExecutor {
       warn: (msg) => moduleLogger.warn({}, msg),
       log: (msg) => moduleLogger.info(msg),
     };
+    this.lifecycle = new LazySandboxLifecycle<string>({
+      name: "BoxRunSandbox",
+      create: () => this.createBox(),
+      destroy: (boxId) => this.deleteBox(boxId),
+    });
   }
 
   // ── core API ─────────────────────────────────────────────────────────
@@ -309,16 +316,18 @@ export class BoxRunSandbox implements SandboxExecutor {
   }
 
   async destroy(): Promise<void> {
-    // Idempotent — DELETE on a never-created box returns 404 which we
-    // treat as already-gone. Best-effort: log warnings, don't throw.
-    if (!this.boxIdPromise) return;
-    let boxId: string;
-    try {
-      boxId = await this.boxIdPromise;
-    } catch {
-      this.boxIdPromise = null;
-      return;
-    }
+    // Idempotent terminal teardown — DELETE on a never-created box is skipped
+    // and 404 is treated as already-gone. Best-effort: log warnings, don't throw.
+    await this.lifecycle.destroy();
+  }
+
+  // ── helpers ──────────────────────────────────────────────────────────
+
+  private ensureBox(): Promise<string> {
+    return this.lifecycle.ensure();
+  }
+
+  private async deleteBox(boxId: string): Promise<void> {
     try {
       const res = await this.fetch(`/boxes/${boxId}`, { method: "DELETE" });
       if (!res.ok && res.status !== 404) {
@@ -326,16 +335,7 @@ export class BoxRunSandbox implements SandboxExecutor {
       }
     } catch (err) {
       this.logger.warn(`boxrun destroy error: ${(err as Error).message}`);
-    } finally {
-      this.boxIdPromise = null;
     }
-  }
-
-  // ── helpers ──────────────────────────────────────────────────────────
-
-  private ensureBox(): Promise<string> {
-    if (!this.boxIdPromise) this.boxIdPromise = this.createBox();
-    return this.boxIdPromise;
   }
 
   private async createBox(): Promise<string> {

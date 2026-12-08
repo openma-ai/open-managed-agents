@@ -22,7 +22,7 @@
 // safer choice for production / untrusted agents vs LocalSubprocessSandbox.
 
 import type { ProcessHandle, SandboxExecutor, SandboxFactory } from "@open-managed-agents/sandbox";
-import { readS3MemoryBucket } from "@open-managed-agents/sandbox";
+import { LazySandboxLifecycle, readS3MemoryBucket } from "@open-managed-agents/sandbox";
 import { Buffer } from "node:buffer";
 import { getLogger } from "@open-managed-agents/observability";
 
@@ -45,6 +45,9 @@ export interface DaytonaSandboxOptions {
   defaultTimeoutMs?: number;
   /** Logger for debug/warn output. */
   logger?: { warn: (msg: string, ctx?: unknown) => void; log: (msg: string) => void };
+  /** Optional pre-constructed Daytona SDK client (e.g. for dependency injection
+   *  in tests). When provided, skips dynamic import of `@daytonaio/sdk`. */
+  client?: DaytonaClient;
   /** Optional s3 bucket config for memory store mounts. When set,
    *  ensureSandbox installs s3fs and mounts the bucket at
    *  /mnt/_oma_storage; mountMemoryStore symlinks per-store prefixes
@@ -58,13 +61,13 @@ export interface DaytonaSandboxOptions {
 }
 
 // Minimal structural types so this file compiles without `@daytonaio/sdk`
-// installed. The actual driver is dynamic-imported inside ensureSandbox.
-interface DaytonaExecuteResponse {
+// installed. The actual driver is dynamic-imported inside createSandbox.
+export interface DaytonaExecuteResponse {
   exitCode: number;
   result: string;
   artifacts?: { stdout?: string; stderr?: string };
 }
-interface DaytonaProcess {
+export interface DaytonaProcess {
   executeCommand(
     command: string,
     cwd?: string,
@@ -72,17 +75,17 @@ interface DaytonaProcess {
     timeout?: number,
   ): Promise<DaytonaExecuteResponse>;
 }
-interface DaytonaFileSystem {
+export interface DaytonaFileSystem {
   uploadFile(file: Buffer, remotePath: string, timeout?: number): Promise<void>;
   downloadFile(remotePath: string, timeout?: number): Promise<Buffer>;
   createFolder(path: string, mode: string): Promise<void>;
 }
-interface DaytonaSandboxInstance {
+export interface DaytonaSandboxInstance {
   id: string;
   process: DaytonaProcess;
   fs: DaytonaFileSystem;
 }
-interface DaytonaClient {
+export interface DaytonaClient {
   create(params: {
     image?: string;
     labels?: Record<string, string>;
@@ -91,11 +94,15 @@ interface DaytonaClient {
   delete(sandbox: DaytonaSandboxInstance, timeout?: number): Promise<void>;
 }
 
+interface DaytonaSandboxHandle {
+  readonly client: DaytonaClient;
+  readonly sandbox: DaytonaSandboxInstance;
+}
+
 export class DaytonaSandbox implements SandboxExecutor {
   private envVars: Record<string, string> = {};
   private commandSecrets: Array<{ prefix: string; secrets: Record<string, string> }> = [];
-  private sandboxPromise: Promise<DaytonaSandboxInstance> | null = null;
-  private daytona: DaytonaClient | null = null;
+  private readonly lifecycle: LazySandboxLifecycle<DaytonaSandboxHandle>;
   private logger: NonNullable<DaytonaSandboxOptions["logger"]>;
 
   constructor(private opts: DaytonaSandboxOptions) {
@@ -103,6 +110,14 @@ export class DaytonaSandbox implements SandboxExecutor {
       warn: (msg, ctx) => console.warn(`[daytona-sandbox] ${msg}`, ctx ?? ""),
       log: (msg) => console.log(`[daytona-sandbox] ${msg}`),
     };
+    this.lifecycle = new LazySandboxLifecycle<DaytonaSandboxHandle>({
+      name: "DaytonaSandbox",
+      create: () => this.createSandbox(),
+      destroy: ({ client, sandbox }) => this.deleteSandbox(client, sandbox),
+      cleanup: () => {
+        this.memoryBucketMounted = false;
+      },
+    });
   }
 
   async exec(command: string, timeout?: number): Promise<string> {
@@ -179,15 +194,7 @@ export class DaytonaSandbox implements SandboxExecutor {
   }
 
   async destroy(): Promise<void> {
-    if (!this.sandboxPromise) return;
-    try {
-      const sb = await this.sandboxPromise;
-      await this.daytona?.delete(sb);
-    } catch (err) {
-      this.logger.warn(`destroy failed: ${(err as Error).message}`);
-    } finally {
-      this.sandboxPromise = null;
-    }
+    await this.lifecycle.destroy();
   }
 
   async mountMemoryStore(opts: {
@@ -195,6 +202,7 @@ export class DaytonaSandbox implements SandboxExecutor {
     storeId: string;
     readOnly: boolean;
   }): Promise<void> {
+    this.lifecycle.assertNotDestroyed();
     const cfg = this.opts.memoryBucket;
     if (!cfg) {
       throw new Error(
@@ -206,10 +214,7 @@ export class DaytonaSandbox implements SandboxExecutor {
       );
     }
     const sb = await this.ensureSandbox();
-    if (!this.memoryBucketMounted) {
-      await this.mountMemoryBucketRoot(sb, cfg);
-      this.memoryBucketMounted = true;
-    }
+    await this.ensureMemoryBucketMounted(sb, cfg);
     // Symlink /mnt/memory/<storeName> → /mnt/_oma_storage/<storeId>/. The
     // store-id directory may not exist on the bucket yet; that's fine,
     // s3fs surfaces it as an empty directory listing and writes create
@@ -233,6 +238,7 @@ export class DaytonaSandbox implements SandboxExecutor {
     tenantId: string;
     sessionId: string;
   }): Promise<void> {
+    this.lifecycle.assertNotDestroyed();
     // Same s3fs pattern as mountMemoryStore, scoped to a per-(tenant,
     // session) prefix under the bucket. Operators that don't run with
     // MEMORY_S3_* config get a clear error explaining the requirement
@@ -247,10 +253,7 @@ export class DaytonaSandbox implements SandboxExecutor {
       );
     }
     const sb = await this.ensureSandbox();
-    if (!this.memoryBucketMounted) {
-      await this.mountMemoryBucketRoot(sb, cfg);
-      this.memoryBucketMounted = true;
-    }
+    await this.ensureMemoryBucketMounted(sb, cfg);
     const link = `/mnt/session/outputs`;
     const target = `/mnt/_oma_storage/session-outputs/${opts.tenantId}/${opts.sessionId}`;
     await sb.process.executeCommand(
@@ -267,39 +270,65 @@ export class DaytonaSandbox implements SandboxExecutor {
   private memoryBucketMounted = false;
 
   private async ensureSandbox(): Promise<DaytonaSandboxInstance> {
-    if (this.sandboxPromise) return this.sandboxPromise;
-    this.sandboxPromise = (async () => {
-      const apiKey = this.opts.apiKey ?? process.env.DAYTONA_API_KEY;
-      if (!apiKey) {
-        throw new Error(
-          "DaytonaSandbox: apiKey not provided and DAYTONA_API_KEY env var not set",
-        );
-      }
-      type DaytonaModule = {
-        Daytona: new (config: { apiKey: string; apiUrl?: string }) => DaytonaClient;
-      };
-      const mod = (await import(
-        /* @vite-ignore */ "@daytonaio/sdk" as string,
-      ).catch((err) => {
-        throw new Error(
-          `DaytonaSandbox: failed to load '@daytonaio/sdk' — ` +
-          `pnpm add @daytonaio/sdk (cause: ${String(err)})`,
-        );
-      })) as DaytonaModule;
-      this.daytona = new mod.Daytona({
-        apiKey,
-        apiUrl: this.opts.apiUrl ?? process.env.DAYTONA_API_URL,
-      });
-      this.logger.log(`creating sandbox for session ${this.opts.sessionId}`);
-      const sb = await this.daytona.create({
-        image: this.opts.image ?? "node:22-slim",
-        labels: { "oma-session-id": this.opts.sessionId },
-      });
-      this.logger.log(`sandbox ${sb.id} ready`);
+    const { sandbox } = await this.lifecycle.ensure();
+    return sandbox;
+  }
 
-      return sb;
-    })();
-    return this.sandboxPromise;
+  private async resolveClient(): Promise<DaytonaClient> {
+    if (this.opts.client) return this.opts.client;
+    const apiKey = this.opts.apiKey ?? process.env.DAYTONA_API_KEY;
+    if (!apiKey) {
+      throw new Error(
+        "DaytonaSandbox: apiKey not provided and DAYTONA_API_KEY env var not set",
+      );
+    }
+    type DaytonaModule = {
+      Daytona: new (config: { apiKey: string; apiUrl?: string }) => DaytonaClient;
+    };
+    const mod = (await import(
+      /* @vite-ignore */ "@daytonaio/sdk" as string,
+    ).catch((err) => {
+      throw new Error(
+        `DaytonaSandbox: failed to load '@daytonaio/sdk' — ` +
+        `pnpm add @daytonaio/sdk (cause: ${String(err)})`,
+      );
+    })) as DaytonaModule;
+    return new mod.Daytona({
+      apiKey,
+      apiUrl: this.opts.apiUrl ?? process.env.DAYTONA_API_URL,
+    });
+  }
+
+  private async createSandbox(): Promise<DaytonaSandboxHandle> {
+    const client = await this.resolveClient();
+    this.logger.log(`creating sandbox for session ${this.opts.sessionId}`);
+    const sandbox = await client.create({
+      image: this.opts.image ?? "node:22-slim",
+      labels: { "oma-session-id": this.opts.sessionId },
+    });
+    this.logger.log(`sandbox ${sandbox.id} ready`);
+    return { client, sandbox };
+  }
+
+  private async deleteSandbox(
+    client: DaytonaClient,
+    sandbox: DaytonaSandboxInstance,
+  ): Promise<void> {
+    try {
+      await client.delete(sandbox);
+    } catch (err) {
+      this.logger.warn(`destroy failed: ${(err as Error).message}`);
+    }
+  }
+
+  private async ensureMemoryBucketMounted(
+    sb: DaytonaSandboxInstance,
+    cfg: NonNullable<DaytonaSandboxOptions["memoryBucket"]>,
+  ): Promise<void> {
+    if (this.memoryBucketMounted) return;
+    await this.mountMemoryBucketRoot(sb, cfg);
+    this.lifecycle.assertNotDestroyed();
+    this.memoryBucketMounted = true;
   }
 
   /**

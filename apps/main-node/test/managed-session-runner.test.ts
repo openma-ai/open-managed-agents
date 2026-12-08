@@ -13,11 +13,10 @@ import { createSpritesSandbox, type SpritesClientPort, type SpriteSdkPort } from
 import { DaytonaSandbox } from "../../../packages/sandbox-adapter-daytona/src/daytona.js";
 
 // Seed only the optional SDK boundary; exec, destroy and egress stay real.
-function allocatedDaytonaSandbox(state: {
+async function allocatedDaytonaSandbox(state: {
   creates: number; deletes: number; commands: string[];
   beforeCommand?(command: string): Promise<void>;
 }) {
-  const sandbox = new DaytonaSandbox({ sessionId: session.id, apiKey: "fake-test-key", logger: { log() {}, warn() {} } });
   const sdk = {
     create: async () => {
       state.creates++;
@@ -38,9 +37,12 @@ function allocatedDaytonaSandbox(state: {
     },
     delete: async () => { state.deletes++; },
   };
-  const boundary = sandbox as unknown as { daytona: typeof sdk; sandboxPromise: ReturnType<typeof sdk.create> };
-  boundary.daytona = sdk;
-  boundary.sandboxPromise = sdk.create();
+  const sandbox = new DaytonaSandbox({
+    sessionId: session.id,
+    client: sdk,
+    logger: { log() {}, warn() {} },
+  });
+  await sandbox.readFile("/dev/null");
   return sandbox;
 }
 import { createSessionClockRegistry, type SessionEvent } from "@open-managed-agents/shared";
@@ -633,7 +635,7 @@ describe("DefaultNodeManagedSessionRunner", () => {
     let warm = false;
     let refreshError: unknown;
     const runner = adapterRefreshRunner(async () => {
-      const sandbox = allocatedDaytonaSandbox(daytonaSdk);
+      const sandbox = await allocatedDaytonaSandbox(daytonaSdk);
       await sandbox.exec("allocate initial");
       return sandbox;
     }, async ({ sandbox }) => {
