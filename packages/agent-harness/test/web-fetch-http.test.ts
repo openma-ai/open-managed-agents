@@ -16,13 +16,37 @@ describe("assertWebFetchUrlAllowed", () => {
     expect(assertWebFetchUrlAllowed(new URL("https://api.safe.com/"))).toBeInstanceOf(URL);
   });
 
-  it("matches subdomain allowlist with trailing-dot host entry", () => {
+  it("matches exact bare host with trailing dot and rejects subdomains unless *. wildcard is set", () => {
     expect(
+      assertWebFetchUrlAllowed("https://safe.com/", {
+        type: "limited",
+        allowed_hosts: ["SAFE.COM."],
+      }),
+    ).toBeInstanceOf(URL);
+    expect(() =>
       assertWebFetchUrlAllowed("https://api.safe.com/", {
         type: "limited",
         allowed_hosts: ["safe.com."],
       }),
+    ).toThrow(/url_not_allowed/);
+    expect(
+      assertWebFetchUrlAllowed("https://api.safe.com/", {
+        type: "limited",
+        allowed_hosts: ["*.safe.com"],
+      }),
     ).toBeInstanceOf(URL);
+    expect(
+      assertWebFetchUrlAllowed("https://a.b.safe.com/", {
+        type: "limited",
+        allowed_hosts: ["*.safe.com"],
+      }),
+    ).toBeInstanceOf(URL);
+    expect(() =>
+      assertWebFetchUrlAllowed("https://safe.com/", {
+        type: "limited",
+        allowed_hosts: ["*.safe.com"],
+      }),
+    ).toThrow(/url_not_allowed/);
   });
 
   it("treats missing allowed_hosts as empty in limited mode", () => {
@@ -32,12 +56,17 @@ describe("assertWebFetchUrlAllowed", () => {
   });
 
   it("enforces allowed_hosts in limited mode including empty list", () => {
-    expect(() =>
+    try {
       assertWebFetchUrlAllowed("https://evil.com/", {
         type: "limited",
         allowed_hosts: ["safe.com"],
-      }),
-    ).toThrow(/not allowed/);
+      });
+      expect.unreachable("should throw");
+    } catch (err) {
+      expect(err).toBeInstanceOf(WebFetchHttpError);
+      expect((err as WebFetchHttpError).code).toBe("url_not_allowed");
+      expect((err as Error).message).toMatch(/url_not_allowed.*not allowed/);
+    }
     expect(() =>
       assertWebFetchUrlAllowed("https://x.com/", {
         type: "limited",
@@ -45,9 +74,32 @@ describe("assertWebFetchUrlAllowed", () => {
       }),
     ).toThrow(/\(none\)/);
     expect(
-      assertWebFetchUrlAllowed("https://api.safe.com/", {
+      assertWebFetchUrlAllowed("https://safe.com/", {
         type: "limited",
         allowed_hosts: ["safe.com"],
+      }),
+    ).toBeInstanceOf(URL);
+  });
+
+  it("enforces tool allowed_domains and blocked_domains including subdomains", () => {
+    expect(
+      assertWebFetchUrlAllowed("https://docs.example.com/a", undefined, {
+        allowed_domains: ["example.com"],
+      }),
+    ).toBeInstanceOf(URL);
+    expect(() =>
+      assertWebFetchUrlAllowed("https://other.org/", undefined, {
+        allowed_domains: ["example.com"],
+      }),
+    ).toThrow(/url_not_allowed.*allowed_domains/);
+    expect(() =>
+      assertWebFetchUrlAllowed("https://sub.blocked.com/", undefined, {
+        blocked_domains: ["blocked.com"],
+      }),
+    ).toThrow(/url_not_allowed.*blocked_domains/);
+    expect(
+      assertWebFetchUrlAllowed("https://allowed.com/", undefined, {
+        blocked_domains: ["blocked.com"],
       }),
     ).toBeInstanceOf(URL);
   });
@@ -120,10 +172,36 @@ describe("fetchWebFetchUrl", () => {
       fetchWebFetchUrl(
         "https://safe.com/start",
         {},
-        { networking: { type: "limited", allowed_hosts: ["safe.com"] }, timeoutMs: 5000 },
+        {
+          networking: { type: "limited", allowed_hosts: ["safe.com", "*.safe.com"] },
+          timeoutMs: 5000,
+        },
       ),
-    ).rejects.toThrow(/not allowed/);
+    ).rejects.toThrow(/url_not_allowed/);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects redirect to domain blocked by tool domainPolicy", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: { location: "https://bad.safe.com/secret" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      fetchWebFetchUrl(
+        "https://safe.com/start",
+        {},
+        {
+          networking: { type: "limited", allowed_hosts: ["safe.com", "*.safe.com"] },
+          domainPolicy: { blocked_domains: ["bad.safe.com"] },
+          timeoutMs: 5000,
+        },
+      ),
+    ).rejects.toThrow(/url_not_allowed.*blocked_domains/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("follows relative Location and http→https scheme change when allowed", async () => {

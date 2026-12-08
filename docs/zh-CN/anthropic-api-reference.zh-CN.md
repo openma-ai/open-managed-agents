@@ -294,9 +294,9 @@ POST /v1/environments
 | 字段 | 类型 | 描述 |
 |-------|------|-------------|
 | `type` | string | `"limited"` |
-| `allowed_hosts` | string[] | 容器可达的域名（必须 HTTPS 前缀） |
-| `allow_mcp_servers` | boolean | 允许出站到已配置 MCP server endpoint。默认 `false` |
-| `allow_package_managers` | boolean | 允许出站到公共包注册中心。默认 `false` |
+| `allowed_hosts` | string[] | 允许访问的裸主机名或前缀通配符（例如 `example.com` 或 `*.example.com`），**不能**带 scheme（如 `https://`）、端口或路径。裸主机名仅精确匹配自身（不匹配子域）；`*.example.com` 仅匹配子域（不匹配裸域 `example.com`）。空列表表示无出站网络。 |
+| `allow_mcp_servers` | boolean | 允许出站到已配置 MCP server endpoint。默认 `false`。为 `false` 时，若 Agent（含预定义子 Agent）声明的 MCP server 主机不在 `allowed_hosts` 中，创建或更新 Session 返回 `400 invalid_request_error`；主机在 `allowed_hosts` 内或将该字段设为 `true` 均可放行。 |
+| `allow_package_managers` | boolean | 允许出站到公共包注册中心。默认 `false`。在 `limited` 模式下若配置了非空 `packages`，此字段必须为 `true`，否则创建或更新 Environment 返回 `400 invalid_request_error`（即使把 registry 主机写入 `allowed_hosts` 也是如此）。 |
 
 **例：**
 
@@ -305,14 +305,16 @@ POST /v1/environments
   "type": "cloud",
   "networking": {
     "type": "limited",
-    "allowed_hosts": ["api.example.com"],
+    "allowed_hosts": ["api.example.com", "*.example.com"],
     "allow_mcp_servers": true,
     "allow_package_managers": true
   }
 }
 ```
 
-> 注意：`networking` 字段不影响 `web_search` 或 `web_fetch` 工具的允许域名。
+> 注意：在 `limited` 模式下，`allowed_hosts` 同样约束内置 `web_search` 与 `web_fetch` 工具（`web_fetch` 对未放行主机返回 `url_not_allowed`，`web_search` 会过滤掉未放行结果；`allowed_hosts` 为空时两者都无法获得结果）。工具级的 `allowed_domains` / `blocked_domains` 只能在 Environment `allowed_hosts` 范围内进一步收窄，超出时创建或更新 Session 返回 `400 invalid_request_error`。`unrestricted` 与 `self_hosted` Environment 不限制这两个工具。
+>
+> 兼容性说明：数据库中已存在的旧版 Environment / Agent 配置仍可正常读取、列表和更新非网络 / 非工具字段，不会在反序列化时报错；运行时匹配对格式不合法的旧规则 fail-closed（返回不匹配而不抛异常）。
 
 ### 在 Session 中使用 Environment
 

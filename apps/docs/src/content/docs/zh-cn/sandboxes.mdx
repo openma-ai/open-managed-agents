@@ -137,8 +137,10 @@ managed-runtime driver 都声明 `hardTerminate: supported`、
   `options.credentialEgress` 注入一个经过认证的 `CredentialEgressPort`。
   在 Node/Docker 上，`oma-vault` compose sidecar 是 HTTPS 代理 sidecar——
   是 advisory 的，沙箱可以绕过它。另外，Environment 的
-  `networking.allowed_hosts`（limited 模式）只在 `web_fetch` 工具内生效；
-  `bash`、`curl`、`web_search` 和 MCP 调用都不受它限制。
+  `networking.allowed_hosts`（limited 模式）已作用于 `web_fetch`、`web_search`
+  和 MCP 服务器访问（当 `allow_mcp_servers` 为 `false` 或工具级 `allowed_domains`
+  超出 `allowed_hosts` 时，创建/更新 Session 返回 400）；跨全部沙箱驱动的 `bash` / `curl`
+  出口强制拦截在 #295 中跟进。
 </Aside>
 
 ## 如何选择

@@ -53,8 +53,8 @@ const agentToolConfigInputSchema = z.discriminatedUnion("name", [
   z
     .object({
       name: z.literal("web_fetch"),
-      allowed_domains: z.array(z.string()).optional(),
-      blocked_domains: z.array(z.string()).optional(),
+      allowed_domains: z.array(z.string()).nullable().optional(),
+      blocked_domains: z.array(z.string()).nullable().optional(),
       enabled: z.boolean().nullable().optional(),
       max_content_tokens: z.number().int().nullable().optional(),
       permission_policy: permissionPolicyInputSchema.nullable().optional(),
@@ -65,8 +65,8 @@ const agentToolConfigInputSchema = z.discriminatedUnion("name", [
   z
     .object({
       name: z.literal("web_search"),
-      allowed_domains: z.array(z.string()).optional(),
-      blocked_domains: z.array(z.string()).optional(),
+      allowed_domains: z.array(z.string()).nullable().optional(),
+      blocked_domains: z.array(z.string()).nullable().optional(),
       enabled: z.boolean().nullable().optional(),
       permission_policy: permissionPolicyInputSchema.nullable().optional(),
       type: z.literal("web_search").optional(),

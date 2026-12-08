@@ -9,6 +9,10 @@ import {
   resolveAgentTools,
 } from "../agents/definition-resolution";
 import {
+  validateAgentWebToolDomainConfigs,
+  validateSessionAgentNetworking,
+} from "@open-managed-agents/domain/networking";
+import {
   validateAcpStoredToolPermissions,
   validateAcpToolPermissionInput,
 } from "../agents/acp-tool-permissions";
@@ -325,6 +329,14 @@ export class SessionsApplicationService
     if (invalidAcpPermissions !== null) {
       return { type: "invalid_request", message: invalidAcpPermissions };
     }
+    if (command.agent.type === "overrides" && command.agent.tools !== undefined) {
+      const invalidWebToolDomains = validateAgentWebToolDomainConfigs(
+        command.agent.tools,
+      );
+      if (invalidWebToolDomains !== null) {
+        return { type: "invalid_request", message: invalidWebToolDomains };
+      }
+    }
 
     const environment = await this.dependencies.environments.find({
       workspaceId: this.dependencies.workspaceId,
@@ -335,6 +347,14 @@ export class SessionsApplicationService
         type: "dependency_not_found",
         message: `Environment ${command.environmentId} was not found`,
       };
+    }
+
+    const invalidSessionNetworking = validateSessionAgentNetworking(
+      sessionAgent,
+      environment,
+    );
+    if (invalidSessionNetworking !== null) {
+      return { type: "invalid_request", message: invalidSessionNetworking };
     }
 
     const admission = await this.dependencies.admission.admit({
@@ -525,6 +545,14 @@ export class SessionsApplicationService
     if (invalidAcpPermissions !== null) {
       return { type: "invalid_request", message: invalidAcpPermissions };
     }
+    if (command.agent?.tools !== undefined) {
+      const invalidWebToolDomains = validateAgentWebToolDomainConfigs(
+        command.agent.tools,
+      );
+      if (invalidWebToolDomains !== null) {
+        return { type: "invalid_request", message: invalidWebToolDomains };
+      }
+    }
 
     const next: Session = {
       ...current.session,
@@ -547,6 +575,21 @@ export class SessionsApplicationService
       ...(command.vaultIds !== undefined && { vaultIds: command.vaultIds }),
       updatedAt: this.dependencies.clock.now().toISOString(),
     };
+    if (updatesAgent) {
+      const environment = await this.dependencies.environments.find({
+        workspaceId: this.dependencies.workspaceId,
+        environmentId: current.session.environmentId,
+      });
+      if (environment !== null) {
+        const invalidSessionNetworking = validateSessionAgentNetworking(
+          next.agent,
+          environment,
+        );
+        if (invalidSessionNetworking !== null) {
+          return { type: "invalid_request", message: invalidSessionNetworking };
+        }
+      }
+    }
     const replaced = await this.dependencies.store.replaceCurrent({
       workspaceId: this.dependencies.workspaceId,
       sessionId: command.sessionId,

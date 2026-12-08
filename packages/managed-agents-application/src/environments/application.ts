@@ -22,6 +22,7 @@ import type {
   UpdateEnvironmentCommand,
   UpdateEnvironmentResult,
 } from "../ports/environments";
+import { validateEnvironmentNetworking } from "@open-managed-agents/domain/networking";
 import type { EnvironmentStore } from "@open-managed-agents/environment-store";
 
 const DEFAULT_PAGE_SIZE = 20;
@@ -190,6 +191,10 @@ export class EnvironmentsApplicationService
       return { type: "invalid_request", message: "Environment name must not be empty" };
     }
     const config = normalizeConfig(command.config);
+    const invalidNetworking = validateEnvironmentNetworking(config);
+    if (invalidNetworking !== null) {
+      return { type: "invalid_request", message: invalidNetworking };
+    }
     const openma = patchOpenMa(undefined, command.openma);
     const conflict = openMaConflict(config, openma, command.openma);
     if (conflict !== null) return { type: "invalid_request", message: conflict };
@@ -260,6 +265,12 @@ export class EnvironmentsApplicationService
       const openma = patchOpenMa(current.environment.openma, command.openma);
       if (openma === undefined) delete next.openma;
       else next.openma = openma;
+    }
+    if (command.config !== undefined) {
+      const invalidNetworking = validateEnvironmentNetworking(next.config);
+      if (invalidNetworking !== null) {
+        return { type: "invalid_request", message: invalidNetworking };
+      }
     }
     const conflict = openMaConflict(next.config, next.openma, command.openma);
     if (conflict !== null) return { type: "invalid_request", message: conflict };

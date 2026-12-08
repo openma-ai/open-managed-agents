@@ -138,7 +138,7 @@ export type BrainStepPrepareResponse =
       sandboxId: string;
       agent: AgentConfig;
       hasEnvironment: boolean;
-      environmentConfig?: { networking?: { type: string; allowed_hosts?: string[]; allow_package_managers?: boolean } };
+      environmentConfig?: { networking?: { type: string; allowed_hosts?: string[]; allow_mcp_servers?: boolean; allow_package_managers?: boolean } };
       workspaceRoot: string | null;
       userMessage: UserMessageEvent;
       events: SessionEvent[];
@@ -256,7 +256,7 @@ export interface SessionDoBrainBridgeHost {
   deriveStatus(): "idle" | "running" | "terminated";
   isTerminated(): boolean;
   getThreadAgentConfig(threadId: string): Promise<AgentConfig | null>;
-  getEnvConfig(envId: string): Promise<{ config?: { networking?: { type: string; allowed_hosts?: string[]; allow_package_managers?: boolean } } } | null>;
+  getEnvConfig(envId: string): Promise<{ config?: { networking?: { type: string; allowed_hosts?: string[]; allow_mcp_servers?: boolean; allow_package_managers?: boolean } } } | null>;
   getExecutionStore(): Promise<SqlSessionExecutionStore | null>;
   admitQueueFallback(store: SqlSessionExecutionStore, threadId: string): Promise<boolean>;
   hasExecutionStoreRun(threadId: string): boolean;

@@ -100,6 +100,13 @@ OpenMA 扩展，列出刻意写在 `/mnt/session/outputs` 之下的持久文件�
 ### `POST /v1/environments`
 创建一个 Environment。请求体：`EnvironmentConfig`。
 
+当 `config.networking.type` 为 `"limited"` 时：
+
+- `allowed_hosts` 条目必须是裸主机名（`example.com`，仅精确匹配）或前缀通配符（`*.example.com`，仅匹配子域、不含裸域）；携带 scheme（如 `https://`）、端口、路径、IP 或非法通配符会返回 `400 invalid_request_error`。
+- `allow_package_managers` 默认 `false`；只要 `config.packages` 非空，在 `limited` 模式下就必须设为 `true`，否则创建/更新返回 `400 invalid_request_error`（即使把 registry 主机写进 `allowed_hosts`）。
+- `allow_mcp_servers` 默认 `false`；为 `false` 时，若 Agent（含预定义子 Agent）声明了主机未被 `allowed_hosts` 匹配的 MCP 服务器，创建/更新 Session 返回 `400 invalid_request_error`。
+- 数据库中已存在的旧版 Environment 仍可正常读取、列表和更新非 `config` 字段；运行时遇到格式不合法的旧规则会 fail-closed。
+
 ### `GET /v1/environments/:id`
 获取一个。
 

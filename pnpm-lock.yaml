@@ -4341,6 +4341,9 @@ importers:
 
   packages/sandbox-port-kit:
     dependencies:
+      '@open-managed-agents/domain':
+        specifier: workspace:*
+        version: link:../managed-agents-domain
       '@open-managed-agents/managed-runtime-sandbox':
         specifier: workspace:*
         version: link:../managed-runtime-sandbox

@@ -1,4 +1,5 @@
 import type { RuntimeAgentConfig as AgentConfig } from "@open-managed-agents/api-types";
+import { narrowSubagentRuntimeTools } from "@open-managed-agents/domain/networking";
 import { selectSubagent } from "@open-managed-agents/session-subagents";
 
 export function assertRuntimeAgentSnapshot(value: unknown, child = false): asserts value is AgentConfig {
@@ -45,5 +46,12 @@ export function resolvePinnedSubagent(parent: AgentConfig, agentId: string): Age
   const selected = selection.type === "inline" ? parent : selection.agent;
   const copy: AgentConfig = structuredClone(selected);
   const { multiagent: _multiagent, callable_agents: _legacy, ...agent } = copy;
-  return { ...agent, enable_general_subagent: false };
+  const tools =
+    selection.type === "inline"
+      ? agent.tools
+      : (narrowSubagentRuntimeTools(
+          parent.tools as unknown as Record<string, unknown>[],
+          agent.tools as unknown as Record<string, unknown>[],
+        ) as unknown as AgentConfig["tools"]);
+  return { ...agent, tools, enable_general_subagent: false };
 }

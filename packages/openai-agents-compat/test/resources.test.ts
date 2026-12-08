@@ -28,7 +28,7 @@ describe("OpenAI resource compatibility using real application services", () => 
   it("reflects native template network/package changes without a separate template copy", async () => {
     const f = fixture();
     const created = await f.run("environments.templates.create", { name: null, network: { access: "disabled" }, packages: { python: ["numpy"] }, env: { API_TOKEN: "secret" } });
-    await f.environments.updateEnvironment({ environmentId: created.id, name: "Edited environment", config: { type: "cloud", networking: { type: "limited", allowedHosts: ["api.example.com"] }, packages: { npm: ["lodash"] } } });
+    await f.environments.updateEnvironment({ environmentId: created.id, name: "Edited environment", config: { type: "cloud", networking: { type: "limited", allowedHosts: ["api.example.com"], allowPackageManagers: true }, packages: { npm: ["lodash"] } } });
     expect(await f.run("environments.templates.retrieve", {}, { environment_template_id: created.id })).toMatchObject({ name: "Edited environment", network: { access: "restricted", allowed_domains: ["api.example.com"] }, packages: { npm: ["lodash"], python: [] } });
     expect(await f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: created.id })).toMatchObject({ env: { API_TOKEN: "secret" }, network: { access: "restricted", allowed_domains: ["api.example.com"] }, packages: { npm: ["lodash"] } });
   });

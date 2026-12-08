@@ -240,7 +240,23 @@ export function credentialResource(credential: CredentialView, name?: string): R
 
 export function toCoreEnvironmentConfig(input: ResourceObject): EnvironmentConfigInput {
   const network = input.network;
-  return { type: "cloud", networking: network == null || network.access === "enabled" ? { type: "unrestricted" } : { type: "limited", allowedHosts: network.access === "disabled" ? [] : network.allowed_domains ?? [], allowMcpServers: false, allowPackageManagers: false }, packages: { pip: input.packages?.python ?? [], apt: input.packages?.system ?? [], npm: input.packages?.npm ?? [] } };
+  const pip = input.packages?.python ?? [];
+  const apt = input.packages?.system ?? [];
+  const npm = input.packages?.npm ?? [];
+  const hasPackages = pip.length > 0 || apt.length > 0 || npm.length > 0;
+  return {
+    type: "cloud",
+    networking:
+      network == null || network.access === "enabled"
+        ? { type: "unrestricted" }
+        : {
+            type: "limited",
+            allowedHosts: network.access === "disabled" ? [] : network.allowed_domains ?? [],
+            allowMcpServers: false,
+            allowPackageManagers: hasPackages,
+          },
+    packages: { pip, apt, npm },
+  };
 }
 
 export function templateResource(environment: EnvironmentView, input: ResourceObject): ResourceObject {

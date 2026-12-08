@@ -6,6 +6,7 @@ import {
   resolveProxiedToolCall,
 } from "@open-managed-agents/agent-harness";
 import type { RuntimeAgentConfig as AgentConfig } from "@open-managed-agents/api-types";
+import type { Environment } from "@open-managed-agents/domain/environments";
 import { toEnvironmentConfig } from "@open-managed-agents/environments-store";
 import { encodeRuntimeAgentSnapshot } from "@open-managed-agents/managed-agents-adapters-runtime";
 import { cfWorkersAiToMarkdown } from "@open-managed-agents/markdown";
@@ -78,6 +79,42 @@ async function publishHostToolResultToDo(env: Env, msg: HostToolQueueMessage, re
   throw new Error(`SessionDO /event failed (${response.status}): ${detail}`);
 }
 
+export interface HostToolRuntimeEnvironmentConfig {
+  type?: string;
+  networking?: {
+    type?: string;
+    allowed_hosts?: string[];
+    allow_mcp_servers?: boolean;
+    allow_package_managers?: boolean;
+  };
+}
+
+/**
+ * Convert a camelCase domain `Environment` to the snake_case runtime
+ * `environmentConfig` shape expected by `@open-managed-agents/agent-harness`.
+ */
+export function mapManagedEnvironmentToHostToolConfig(
+  environment: Environment | null | undefined,
+): HostToolRuntimeEnvironmentConfig | undefined {
+  if (!environment?.config) return undefined;
+  if (environment.config.type !== "cloud") {
+    return { type: environment.config.type };
+  }
+  const net = environment.config.networking;
+  return {
+    type: "cloud",
+    networking:
+      net?.type === "limited"
+        ? {
+            type: "limited",
+            allowed_hosts: [...(net.allowedHosts ?? [])],
+            allow_mcp_servers: net.allowMcpServers,
+            allow_package_managers: net.allowPackageManagers,
+          }
+        : { type: "unrestricted" },
+  };
+}
+
 /**
  * Drain all eligible `host_io` (`web_search`, `web_fetch`, `codemode`, `mcp_invoke`, `mcp__*`)
  * durable tool requests for one Session outside `SessionDO` and outside the sandbox container.
@@ -96,7 +133,7 @@ export async function drainHostIoToolsForSession(
   });
   let agent: AgentConfig;
   let environmentId: string | null = null;
-  let environmentConfig: { networking?: { type?: string; allowed_hosts?: string[]; allow_package_managers?: boolean } } | undefined;
+  let environmentConfig: HostToolRuntimeEnvironmentConfig | undefined;
   let envType: string | undefined;
 
   if (managed !== null) {
@@ -110,11 +147,8 @@ export async function drainHostIoToolsForSession(
         .find({ workspaceId: msg.workspaceId, environmentId: managed.environmentId })
         .catch(() => null)
       : null;
-    const cfg = managedEnv?.config as
-      | { type?: string; networking?: { type?: string; allowed_hosts?: string[]; allow_package_managers?: boolean } }
-      | undefined;
-    environmentConfig = cfg;
-    envType = cfg?.type;
+    environmentConfig = mapManagedEnvironmentToHostToolConfig(managedEnv);
+    envType = environmentConfig?.type;
   } else {
     const services = await getCfServicesForTenant(env, msg.workspaceId);
     const session = await services.sessions.get({

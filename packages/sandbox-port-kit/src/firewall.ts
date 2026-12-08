@@ -1,6 +1,11 @@
 // compileFirewall (design §0.2) and the HostPattern rules of §8.4b. No
 // Node or provider imports: Workers adapters import this subpath directly.
 
+import {
+  isIpLiteral,
+  matchesAllowedHost,
+  normalizeAllowedHostPattern,
+} from "@open-managed-agents/domain/networking";
 import type { EgressPolicy, HostPattern } from "@open-managed-agents/sandbox";
 
 export interface FirewallRules {
@@ -85,38 +90,13 @@ export function repositoryChannels(resources: readonly { type: string; url?: unk
 /** Lower-case, punycode, no trailing dot. Exact host or `*.suffix`; no
  * scheme, port, path, brackets or other wildcards. */
 export function normalizeHostPattern(pattern: string): HostPattern {
-  const raw = pattern.trim();
-  const wildcard = raw.startsWith("*.");
-  const host = wildcard ? raw.slice(2) : raw;
-  if (host.length === 0 || /[\s/:@?#[\]*\\]/u.test(host)) {
-    throw new TypeError(`Invalid host pattern: ${JSON.stringify(pattern)}`);
-  }
-  let ascii: string;
-  try {
-    ascii = new URL(`https://${host}`).hostname;
-  } catch {
-    throw new TypeError(`Invalid host pattern: ${JSON.stringify(pattern)}`);
-  }
-  ascii = ascii.replace(/\.$/u, "").toLowerCase();
-  if (ascii.length === 0 || ascii.split(".").some((label) => label.length === 0)) {
-    throw new TypeError(`Invalid host pattern: ${JSON.stringify(pattern)}`);
-  }
-  return wildcard ? `*.${ascii}` : ascii;
+  return normalizeAllowedHostPattern(pattern);
 }
 
 /** `*.example.com` matches subdomains only, never `example.com` itself. */
 export function matchesHostPattern(host: string, pattern: HostPattern): boolean {
-  let normalized: string;
-  try {
-    normalized = normalizeHostPattern(host);
-  } catch {
-    return false;
-  }
-  if (normalized.startsWith("*.")) return false;
-  const wanted = normalizeHostPattern(pattern);
-  if (!wanted.startsWith("*.")) return normalized === wanted;
-  const suffix = wanted.slice(1);
-  return normalized.endsWith(suffix) && normalized.length > suffix.length;
+  const wanted = normalizeAllowedHostPattern(pattern);
+  return matchesAllowedHost(host, wanted);
 }
 
 /** Whether compiled rules let `host` through (host-name rules only). */
@@ -125,11 +105,6 @@ export function allowsHost(rules: FirewallRules, host: string): boolean {
   if (rules.denyAlways.includes(normalized)) return false;
   if (rules.mode === "open") return true;
   return rules.allowHosts.some((pattern) => matchesHostPattern(normalized, pattern));
-}
-
-function isIpLiteral(value: string): boolean {
-  const bare = value.replace(/\/\d+$/u, "").replace(/^\[|\]$/gu, "");
-  return /^\d{1,3}(\.\d{1,3}){3}$/u.test(bare) || (bare.includes(":") && /^[0-9a-f:.]+$/iu.test(bare));
 }
 
 function toCidr(ip: string): string {

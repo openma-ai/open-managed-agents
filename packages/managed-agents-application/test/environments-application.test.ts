@@ -120,6 +120,7 @@ describe("EnvironmentsApplicationService", () => {
         networking: {
           type: "limited",
           allowMcpServers: true,
+          allowPackageManagers: true,
           allowedHosts: ["api.example.com"],
         },
         packages: { apt: ["git"], npm: ["tsx"] },
@@ -143,7 +144,7 @@ describe("EnvironmentsApplicationService", () => {
           networking: {
             type: "limited",
             allowMcpServers: true,
-            allowPackageManagers: false,
+            allowPackageManagers: true,
             allowedHosts: ["api.example.com"],
           },
           packages: {

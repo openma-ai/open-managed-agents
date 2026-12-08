@@ -159,9 +159,11 @@ do):
   `CredentialEgressPort` via the driver's `options.credentialEgress`. On
   Node/Docker the `oma-vault` compose sidecar is an HTTPS-proxy sidecar —
   advisory, and bypassable by the sandbox. Separately, an Environment's
-  `networking.allowed_hosts` (limited mode) is enforced only inside the
-  `web_fetch` tool; `bash`, `curl`, `web_search`, and MCP calls are not
-  restricted by it.
+  `networking.allowed_hosts` (limited mode) is enforced for `web_fetch`,
+  `web_search`, and MCP server access (including Session create/update 400
+  checks when `allow_mcp_servers` is `false` or tool `allowed_domains` exceed
+  `allowed_hosts`); universal sandbox-layer `bash`/`curl` egress enforcement
+  across all drivers is tracked in #295.
 </Aside>
 
 ## How to pick

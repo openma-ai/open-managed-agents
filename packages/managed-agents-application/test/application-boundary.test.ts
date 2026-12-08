@@ -33,6 +33,7 @@ describe("Managed Agents application boundary", () => {
         || specifier === "@open-managed-agents/domain/files"
         || specifier === "@open-managed-agents/domain/memory-stores"
         || specifier === "@open-managed-agents/domain/memories"
+        || specifier === "@open-managed-agents/domain/networking"
         || specifier === "@open-managed-agents/domain/sessions"
         || specifier === "@open-managed-agents/domain/skills"
         || specifier === "@open-managed-agents/domain/tunnels"

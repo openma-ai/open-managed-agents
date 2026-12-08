@@ -191,6 +191,42 @@ describe("OpenMA MCP client port", () => {
     expect(fake.state.requests).toHaveLength(0);
   });
 
+  it("registers MCP servers whose host matches allowed_hosts even when allow_mcp_servers is false", async () => {
+    const fake = createFakeMcpFetch();
+    const tools = await harnessTools.buildTools({
+      id: "agent_mcp_allowed_hosts",
+      name: "MCP Allowed Hosts Agent",
+      model: "claude-sonnet-4-6",
+      system: "",
+      tools: [{ type: "agent_toolset_20260401" }],
+      mcp_servers: [
+        { name: "allowed_exact", type: "http", url: "https://mcp.example.test/rpc" },
+        { name: "allowed_wild", type: "http", url: "https://sub.wild.test/rpc" },
+        { name: "blocked_sub", type: "http", url: "https://sub.mcp.example.test/rpc" },
+        { name: "blocked_apex", type: "http", url: "https://wild.test/rpc" },
+      ],
+      version: 1,
+      created_at: new Date().toISOString(),
+    }, new TestSandbox(), {
+      mcpBinding: { fetch: fake.fetch },
+      tenantId: "tenant-1",
+      sessionId: "session-1",
+      environmentConfig: {
+        networking: {
+          type: "limited",
+          allow_mcp_servers: false,
+          allowed_hosts: ["mcp.example.test", "*.wild.test"],
+        },
+      },
+    });
+
+    expect(tools.mcp__allowed_exact__echo).toBeDefined();
+    expect(tools.mcp__allowed_wild__echo).toBeDefined();
+    expect(tools.mcp__blocked_sub__echo).toBeUndefined();
+    expect(tools.mcp__blocked_apex__echo).toBeUndefined();
+    await harnessTools.disposeTools(tools);
+  });
+
   it("fails closed when a declared MCP server has no routing context", async () => {
     await expect(harnessTools.buildTools({
       id: "agent_mcp_missing_route",
