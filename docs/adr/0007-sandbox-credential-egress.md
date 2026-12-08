@@ -188,11 +188,12 @@ need rate limits and should keep heartbeat TTLs short.
 ### Managed sandbox token (#561)
 
 An OpenMA-managed execution attempt hands its sandbox exactly one opaque
-token, shared by the model gateway, MCP gateway, sandbox API and Vault egress:
+token, shared by the model gateway, MCP gateway, sandbox API, sandbox storage
+File API (`/v1/oma/storage`), and Vault egress:
 `oma_sbx_` + 43 base62 random characters + 6 base62 CRC32 characters. The
 token carries no Session data. A token with a bad shape or checksum is rejected
 without a database read. The Session id travels on its own channel: in the path
-for the model and MCP gateways, and as the Basic user name
+for the model, MCP, and storage gateways, and as the Basic user name
 (`Basic base64(<sessionId>:<token>)`) for the sandbox API and egress.
 
 Only the SHA-256 of the random part is stored, as `{h, s}` entries in
@@ -210,8 +211,22 @@ No plaintext token is persisted for recovery.
 `s` is the scope, chosen at issue from where the harness runs: `all` for a
 harness inside the sandbox (`acp-sandbox`), `egress` for a harness outside
 it. The model gateway, MCP gateway and sandbox API admit only `all`; egress
-admits `all` or `egress`. An entry whose scope is missing or unknown is
-rejected, with no permissive default. A re-issue keeps the attempt's scope.
+and the sandbox storage File API (`/v1/oma/storage`) admit `all` or `egress`.
+An entry whose scope is missing or unknown is rejected, with no permissive
+default. A re-issue keeps the attempt's scope.
+
+#### Storage mounts share the single sandbox token (#572, #618)
+
+E2B v2 storage mounts no longer mint or inject R2/S3 temporary credentials
+(`createR2TemporaryCredentials`, `:s3:`, and `RCLONE_S3_*` are retired). When a
+deployment enables gateway-backed mounts (`OMA_STORAGE_GATEWAY_ENDPOINT`),
+`rclone-oma` authenticates against `/v1/oma/storage` using only this same
+per-attempt `oma_sbx_` token. The control plane enforces Session membership,
+active attempt lease (`401` once settled, cancelled, or rotated), and
+`read_only` access (`403`) server-side on every request. When the gateway mount
+is not configured, the control plane syncs Memory Stores and outputs from
+outside the sandbox with zero storage credentials inside the guest. A sandbox
+therefore holds at most one OpenMA credential (`oma_sbx_`).
 
 A store error is `503` (retryable); only a definite rejection is `401`. The
 egress forwarder holds the token in memory only and exits only on `401`.

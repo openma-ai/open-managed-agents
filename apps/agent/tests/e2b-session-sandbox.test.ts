@@ -182,9 +182,10 @@ describe("createE2BSessionSandbox", () => {
   it("names every missing deployment variable", () => {
     expect(() => createE2BSessionSandbox({ env: { E2B_API_KEY: "k" }, storage: {} as never, scope: () => scope, networking: async () => undefined, fence: () => undefined, relayToken: async () => "oma_sbx_test" }))
       .toThrow("SANDBOX_ADAPTER=e2b requires E2B_TEMPLATE, E2B_MAX_LIFETIME_MS");
-    expect(() => createE2BSessionSandbox({ env: { E2B_API_KEY: "k", E2B_TEMPLATE: "t", E2B_MAX_LIFETIME_MS: "3600000", R2_ACCESS_KEY_ID: "a", R2_SECRET_ACCESS_KEY: "s", R2_FILES_ACCESS_KEY_ID: "b", R2_FILES_SECRET_ACCESS_KEY: "s2" }, storage: {} as never, scope: () => scope, networking: async () => undefined, fence: () => undefined, relayToken: async () => "oma_sbx_test" }))
-      .toThrow("SANDBOX_ADAPTER=e2b native storage requires CLOUDFLARE_ACCOUNT_ID, R2_ENDPOINT, MEMORY_BUCKET_NAME, FILES_BUCKET_NAME");
     expect(() => createE2BSessionSandbox({ env: { E2B_API_KEY: "k", E2B_TEMPLATE: "t", E2B_MAX_LIFETIME_MS: "3600000" }, storage: {} as never, scope: () => scope, networking: async () => undefined, fence: () => undefined, relayToken: async () => "oma_sbx_test" }))
+      .toThrow("copy sync requires the MEMORY_BUCKET, FILES_BUCKET binding");
+    // Even if Worker env carries R2 S3 keys for Cloudflare-native containers, E2B never uses them.
+    expect(() => createE2BSessionSandbox({ env: { E2B_API_KEY: "k", E2B_TEMPLATE: "t", E2B_MAX_LIFETIME_MS: "3600000", R2_ACCESS_KEY_ID: "a", R2_SECRET_ACCESS_KEY: "s", R2_FILES_ACCESS_KEY_ID: "b", R2_FILES_SECRET_ACCESS_KEY: "s2" } as never, storage: {} as never, scope: () => scope, networking: async () => undefined, fence: () => undefined, relayToken: async () => "oma_sbx_test" }))
       .toThrow("copy sync requires the MEMORY_BUCKET, FILES_BUCKET binding");
   });
 
@@ -208,55 +209,38 @@ describe("createE2BSessionSandbox", () => {
     for (const bad of ["0", "-1", "1.5", "invalid"]) expect(build(bad)).toThrow("SANDBOX_IDLE_PAUSE_MS must be a positive integer");
   });
 
-  it("chooses native with the general key alone or with a files key, sync with no key, and rejects a partial setup", () => {
-    const native = { CLOUDFLARE_ACCOUNT_ID: "acct", R2_ENDPOINT: "https://acct.r2.cloudflarestorage.com", MEMORY_BUCKET_NAME: "memory", FILES_BUCKET_NAME: "files" };
-    expect(storageConfig({ ...native, R2_ACCESS_KEY_ID: "a", R2_SECRET_ACCESS_KEY: "s", R2_FILES_ACCESS_KEY_ID: "b", R2_FILES_SECRET_ACCESS_KEY: "t" }).kind).toBe("native");
+  it("selects copy sync when OMA_STORAGE_GATEWAY_ENDPOINT is unset, ignoring any R2 S3 keys in env", () => {
     expect(storageConfig({ MEMORY_BUCKET: bucket, FILES_BUCKET: bucket }).kind).toBe("sync");
-    expect(storageConfig({ ...native, R2_ACCESS_KEY_ID: "a", R2_SECRET_ACCESS_KEY: "s" }).kind).toBe("native");
-    expect(() => storageConfig({ ...native, R2_ACCESS_KEY_ID: "a", R2_SECRET_ACCESS_KEY: "s", R2_FILES_ACCESS_KEY_ID: "b" })).toThrow(/must be set together; R2_FILES_SECRET_ACCESS_KEY is missing/);
-    expect(() => storageConfig({ ...native, R2_FILES_ACCESS_KEY_ID: "b", R2_FILES_SECRET_ACCESS_KEY: "t", MEMORY_BUCKET: bucket, FILES_BUCKET: bucket })).toThrow(/half configured/);
+    const withR2Keys = storageConfig({
+      CLOUDFLARE_ACCOUNT_ID: "acct",
+      R2_ENDPOINT: "https://acct.r2.cloudflarestorage.com",
+      MEMORY_BUCKET_NAME: "memory",
+      FILES_BUCKET_NAME: "files",
+      R2_ACCESS_KEY_ID: "memory-key",
+      R2_SECRET_ACCESS_KEY: "memory-secret",
+      R2_FILES_ACCESS_KEY_ID: "files-key",
+      R2_FILES_SECRET_ACCESS_KEY: "files-secret",
+      MEMORY_BUCKET: bucket,
+      FILES_BUCKET: bucket,
+    } as never);
+    expect(withR2Keys.kind).toBe("sync");
   });
 
-  it("native storage mints outputs credentials from the general key when no files key is set", async () => {
-    const config = storageConfig({
-      CLOUDFLARE_ACCOUNT_ID: "acct", R2_ENDPOINT: "https://acct.r2.cloudflarestorage.com", MEMORY_BUCKET_NAME: "memory", FILES_BUCKET_NAME: "files",
-      R2_ACCESS_KEY_ID: "general-key", R2_SECRET_ACCESS_KEY: "general-secret",
-    });
-    if (config.kind !== "native") throw new Error("unexpected");
-    const outputs = await config.objectStorage.outputs.issue({ prefix: "t/ws/session-outputs/sess/", access: "read_write", ttlSeconds: 60 });
-    expect([outputs.bucket, outputs.accessKeyId]).toEqual(["files", "general-key"]);
-  });
-
-  it("native storage mints outputs credentials from the files key and Memory credentials from the memory key", async () => {
-    const config = storageConfig({
-      CLOUDFLARE_ACCOUNT_ID: "acct", R2_ENDPOINT: "https://acct.r2.cloudflarestorage.com", MEMORY_BUCKET_NAME: "memory", FILES_BUCKET_NAME: "files",
-      R2_ACCESS_KEY_ID: "memory-key", R2_SECRET_ACCESS_KEY: "memory-secret", R2_FILES_ACCESS_KEY_ID: "files-key", R2_FILES_SECRET_ACCESS_KEY: "files-secret",
-    });
-    if (config.kind !== "native") throw new Error("unexpected");
-    const prefix = config.objectStorage.outputsPrefix(scope);
-    expect(prefix).toBe("t/ws/session-outputs/sess/");
-    const outputs = await config.objectStorage.outputs.issue({ prefix, access: "read_write", ttlSeconds: 60 });
-    const memory = await config.objectStorage.memory.issue({ prefix: "st/", access: "read_only", ttlSeconds: 60 });
-    expect([outputs.bucket, outputs.accessKeyId, outputs.prefix]).toEqual(["files", "files-key", prefix]);
-    expect([memory.bucket, memory.accessKeyId, memory.prefix]).toEqual(["memory", "memory-key", "st/"]);
-    expect(JSON.stringify([outputs, memory])).not.toMatch(/memory-secret|files-secret/u);
-  });
-
-  it("uses the OMA gateway as the native storage path without exposing S3 credentials", async () => {
+  it("uses the OMA gateway as the only native storage path without any S3/R2 credentials", () => {
     const config = storageConfig({ OMA_STORAGE_GATEWAY_ENDPOINT: "https://control.example/v1/oma/storage" });
     expect(config.kind).toBe("native");
     if (config.kind !== "native") throw new Error("unexpected");
-    expect(config.objectStorage.gatewayEndpoint).toBe("https://control.example");
-    expect(config.objectStorage.outputsPrefix(scope)).toBe("t/ws/session-outputs/sess/");
-    await expect(config.objectStorage.memory.issue({ prefix: "st/", access: "read_write", ttlSeconds: 60 }))
-      .rejects.toThrow("OMA gateway mounts do not issue S3 credentials");
-    await expect(config.objectStorage.outputs.issue({ prefix: "t/ws/session-outputs/sess/", access: "read_write", ttlSeconds: 60 }))
-      .rejects.toThrow("OMA gateway mounts do not issue S3 credentials");
+    expect(config.gatewayEndpoint).toBe("https://control.example");
+    expect(config.outputsPrefix(scope)).toBe("t/ws/session-outputs/sess/");
   });
 
-  it("rejects an OMA gateway endpoint that is not HTTP(S)", () => {
+  it("rejects an OMA gateway endpoint that is not a clean HTTP(S) URL", () => {
     expect(() => storageConfig({ OMA_STORAGE_GATEWAY_ENDPOINT: "file:///tmp/storage" }))
-      .toThrow("OMA_STORAGE_GATEWAY_ENDPOINT must be an HTTP(S) URL");
+      .toThrow("OMA_STORAGE_GATEWAY_ENDPOINT must be an HTTP(S) URL without credentials, query, or fragment");
+    expect(() => storageConfig({ OMA_STORAGE_GATEWAY_ENDPOINT: "https://control.example?token=leak" }))
+      .toThrow("OMA_STORAGE_GATEWAY_ENDPOINT must be an HTTP(S) URL without credentials, query, or fragment");
+    expect(() => storageConfig({ OMA_STORAGE_GATEWAY_ENDPOINT: "https://user:pass@control.example" }))
+      .toThrow("OMA_STORAGE_GATEWAY_ENDPOINT must be an HTTP(S) URL without credentials, query, or fragment");
     expect(() => storageConfig({ OMA_STORAGE_GATEWAY_ENDPOINT: "not a URL" }))
       .toThrow("OMA_STORAGE_GATEWAY_ENDPOINT must be a valid URL");
   });

@@ -65,3 +65,11 @@ const driver = createE2BManagedRuntimeDriver({
 <Aside type="caution">
   与所有非 Cloudflare 驱动一样，除非运维方通过 `options.credentialEgress` 注入经过认证的实现，E2B 组合的凭证出口声明为 `{enforcement: "unsupported", credentialMode: "snapshot", interceptedProtocols: []}`。驱动不假设提供商侧出口策略：默认不提供网络注入点。
 </Aside>
+
+## 沙箱凭据与 Memory Store
+
+E2B 沙箱绝不接收 R2 或 S3 临时凭据（`RCLONE_S3_*`、`AWS_*`）。每次执行尝试只持有其按尝试颁发的 `oma_sbx_` 沙箱令牌，尝试结束后立即吊销（迟到的写入会返回 `401`）：
+
+- **Node（`SANDBOX_PROVIDER=e2b`）：** Memory Store 使用控制面 `file_sync`（沙箱内不注入任何存储密钥），`FILES_S3_*` 凭据留在控制面用于输出收集。
+- **Cloudflare（`SANDBOX_ADAPTER=e2b`）：** 设置 `OMA_STORAGE_GATEWAY_ENDPOINT` 时，通过 `/usr/local/bin/rclone-oma`（`:oma:` 远程）仅使用 `OPENMA_SANDBOX_TOKEN`（`oma_sbx_`）挂载 Memory Store 和 Session 输出，由服务端强制校验 `read_only`（`403`），并在 `checkpoint`、`turn_end` 与 `before_stop` 排空 VFS 回写缓存。未设置 `OMA_STORAGE_GATEWAY_ENDPOINT` 时，改为通过 Worker 的 `MEMORY_BUCKET` 和 `FILES_BUCKET` 绑定执行控制面复制同步，沙箱内不含任何存储凭据。
+- **沙箱被杀死时的行为：** 如果 E2B 微虚机在回合中途被杀死或消失，自上次同步屏障或 `rclone-oma` VFS 排空以来的本地 Memory Store 修改会丢失；已提交到存储的修改保持完整，并会在其他 Session 下一次同步或挂载时可见。

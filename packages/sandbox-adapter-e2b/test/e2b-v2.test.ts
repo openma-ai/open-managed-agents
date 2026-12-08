@@ -3,13 +3,11 @@ import { attemptSandboxTokens, authenticateSandboxToken, issueSandboxToken, type
 import { memorySandboxTokens } from "../../sandbox-gateway/test/memory-sandbox-token-store";
 import { attemptOfFence } from "../../session-runtime/src/session-sandbox-fence";
 import { RetryableSandboxError, SandboxGoneError } from "@open-managed-agents/sandbox";
-import { createR2TemporaryCredentials } from "@open-managed-agents/sandbox-port-kit/object-storage";
 import { createSandboxPorts } from "@open-managed-agents/sandbox-port-kit";
 import { SandboxAssemblyError } from "@open-managed-agents/sandbox-port-kit/ports";
 import { compileFirewall } from "@open-managed-agents/sandbox-port-kit/firewall";
-import { createE2BV2Adapter, e2bNetwork, type E2BV2Module } from "../src/v2";
+import { createE2BV2Adapter, e2bNetwork, e2bObjectStorage, type E2BObjectStorageOptions, type E2BV2Module } from "../src/v2";
 
-const PARENT_SECRET = "parent-secret-must-stay-in-the-control-plane";
 const scope = { workspaceId: "ws", environmentId: "env", sessionId: "sess", workId: "work" };
 const fence = { ...scope, ownerId: "owner", generation: 1, token: "t", expiresAt: "2030-01-01T00:00:00.000Z" };
 const outputs = { bindingId: "out", mountPath: "/mnt/session/outputs" as const };
@@ -263,77 +261,102 @@ describe("E2B v2 firewall", () => {
 const gatewayDeps = { gateway: { endpoint: { url: "https://control.example" }, issueToken: async () => "pass", authenticate: async () => null, handle: async () => new Response(null, { status: 404 }) } };
 
 describe("E2B v2 storage", () => {
-  const MEMORY_SECRET = "memory-parent-secret-stays-in-the-control-plane";
-  const FILES_SECRET = "files-parent-secret-stays-in-the-control-plane";
-  const memoryParent = { accountId: "acct", endpoint: "https://acct.r2.cloudflarestorage.com", bucket: "memory", accessKeyId: "memory-parent-id", secretAccessKey: MEMORY_SECRET };
-  const filesParent = { accountId: "acct", endpoint: "https://acct.r2.cloudflarestorage.com", bucket: "files", accessKeyId: "files-parent-id", secretAccessKey: FILES_SECRET };
-  const objectStorage = (ttlSeconds?: number) => ({
-    memory: createR2TemporaryCredentials(memoryParent),
-    outputs: createR2TemporaryCredentials(filesParent),
+  const SANDBOX_TOKEN = "oma_sbx_attempt_token_value";
+  const objectStorage = (sandboxToken: E2BObjectStorageOptions["sandboxToken"] = () => SANDBOX_TOKEN): E2BObjectStorageOptions => ({
+    gatewayEndpoint: "https://control.example",
+    sandboxToken,
     outputsPrefix: (s: { workspaceId: string; sessionId: string }) => `t/${s.workspaceId}/session-outputs/${s.sessionId}/`,
-    ...(ttlSeconds === undefined ? {} : { ttlSeconds }),
   });
-  const claimsOf = (token: string) => {
-    const payload = atob(token).slice(4).split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/");
-    return JSON.parse(atob(payload.padEnd(4 * Math.ceil(payload.length / 4), "=")));
-  };
   const stores = [{ storeName: "notes", storeId: "store_rw", readOnly: false }, { storeName: "docs", storeId: "store_ro", readOnly: true }];
 
-  it("native: mounts Memory and outputs from their own buckets; parent keys never reach the sandbox", async () => {
+  function assertNoObjectStoreCredentials(fake: ReturnType<typeof fakeSdk>) {
+    for (const call of fake.calls.commands) {
+      if (call.cmd.includes("OMA_RCLONE_DRAIN_V1")) {
+        const specLine = call.cmd.split("\n").find((line) => line.startsWith("main(")) ?? "";
+        expect(specLine).not.toMatch(/RCLONE_S3_|AWS_|:s3:/u);
+      } else {
+        expect(call.cmd).not.toMatch(/RCLONE_S3_|AWS_ACCESS_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|:s3:|--s3-no-check-bucket|passwd-s3fs/u);
+      }
+      const envs = (call.opts.envs ?? {}) as Record<string, string>;
+      for (const key of Object.keys(envs)) {
+        expect(key).not.toMatch(/^(?:RCLONE_S3_|AWS_)/u);
+      }
+    }
+    for (const [path, bytes] of fake.files) {
+      expect(path).not.toMatch(/passwd-s3fs|credentials/u);
+      expect(new TextDecoder().decode(bytes)).not.toMatch(/RCLONE_S3_|AWS_ACCESS_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN/u);
+    }
+  }
+
+  it("native: mounts Memory and outputs through rclone-oma with OPENMA_SANDBOX_TOKEN only; zero R2/S3 credentials reach the sandbox", async () => {
     const fake = fakeSdk();
-    const kit = adapter(fake, { objectStorage: objectStorage(900) });
+    let tokenReads = 0;
+    const kit = adapter(fake, { objectStorage: objectStorage(() => { tokenReads += 1; return SANDBOX_TOKEN; }) });
     const { ports } = createSandboxPorts(kit, { storage: { memories: () => { throw new Error("sync not used"); }, authorize: async () => true, outputs: { read: () => { throw new Error("sync not used"); }, publish: async () => { throw new Error("sync not used"); } } }, egress: gatewayDeps });
     const acquired = await kit.lifecycle.acquire({ scope, plan, signal });
     if (acquired === "gone") throw new Error("unexpected");
     await ports.storage.attach({ runtime: acquired.runtime, scope, fence, stores, outputs, signal });
-    const mounts = fake.calls.commands.filter((c) => c.cmd.includes("rclone mount "));
+    const mounts = fake.calls.commands.filter((c) => c.cmd.includes("rclone-oma mount "));
     expect(mounts).toHaveLength(3);
-    // Every mount is verified right after it.
+    expect(tokenReads).toBe(1);
+    // Every mount is verified right after startup.
     const verifies = fake.calls.commands.filter((c) => c.cmd.startsWith("mountpoint -q "));
     expect(verifies.map((c) => /^mountpoint -q '([^']+)'/u.exec(c.cmd)![1])).toEqual(["/mnt/session/outputs", "/mnt/memory/notes", "/mnt/memory/docs"]);
     for (const call of verifies) expect(call.cmd).toContain("ls -A");
-    for (const call of fake.calls.commands) {
-      for (const secret of [MEMORY_SECRET, FILES_SECRET]) {
-        expect(call.cmd).not.toContain(secret);
-        expect(JSON.stringify(call.opts)).not.toContain(secret);
-      }
-    }
-    for (const [path, bytes] of fake.files) {
-      expect(path).not.toMatch(/passwd|credentials/u);
-      expect(new TextDecoder().decode(bytes)).not.toMatch(new RegExp(`${MEMORY_SECRET}|${FILES_SECRET}`, "u"));
-    }
+    assertNoObjectStoreCredentials(fake);
     const [out, rw, ro] = mounts;
-    // Remotes are rooted at the prefix and never check the bucket (no bucket-root probe).
-    expect(out!.cmd).toContain("rclone mount ':s3:files/t/ws/session-outputs/sess' '/mnt/session/outputs'");
-    expect(rw!.cmd).toContain("rclone mount ':s3:memory/store_rw' '/mnt/memory/notes'");
+    expect(out!.cmd).toContain("/usr/local/bin/rclone-oma mount ':oma:outputs/t/ws/session-outputs/sess' '/mnt/session/outputs'");
+    expect(rw!.cmd).toContain("/usr/local/bin/rclone-oma mount ':oma:memory/store_rw' '/mnt/memory/notes'");
+    expect(ro!.cmd).toContain("/usr/local/bin/rclone-oma mount ':oma:memory/store_ro' '/mnt/memory/docs'");
     expect(ro!.cmd).toContain("'--read-only'");
     expect(rw!.cmd).not.toContain("--read-only");
     for (const call of mounts) {
       expect(call.cmd).toContain("--uid=1002");
       expect(call.cmd).toContain("--gid=1003");
       expect(call.cmd).not.toContain("--daemon");
-      expect(call.opts.user).toBe("root");
-      expect(call.cmd).toContain("'--s3-no-check-bucket'");
-      expect(call.cmd).not.toMatch(/AWS_|RCLONE_|session_token|passwd/u);
+      expect(call.cmd).not.toContain(SANDBOX_TOKEN);
+      expect(call.cmd).not.toContain("OPENMA_SANDBOX_TOKEN");
+      expect(call.opts).toMatchObject({
+        user: "root",
+        envs: {
+          OMA_GATEWAY_ENDPOINT: "https://control.example",
+          OMA_SESSION_ID: "sess",
+          OPENMA_SANDBOX_TOKEN: SANDBOX_TOKEN,
+        },
+      });
+      expect(Object.keys((call.opts.envs ?? {}) as Record<string, string>).sort()).toEqual([
+        "OMA_GATEWAY_ENDPOINT",
+        "OMA_SESSION_ID",
+        "OPENMA_SANDBOX_TOKEN",
+      ]);
     }
-    const envs = (call: (typeof mounts)[number]) => call.opts.envs as Record<string, string>;
-    expect(envs(out!).RCLONE_S3_ACCESS_KEY_ID).toBe("files-parent-id");
-    expect(envs(rw!).RCLONE_S3_ACCESS_KEY_ID).toBe("memory-parent-id");
-    expect(envs(rw!)).toMatchObject({ RCLONE_S3_PROVIDER: "Cloudflare", RCLONE_S3_ENDPOINT: "https://acct.r2.cloudflarestorage.com", RCLONE_S3_REGION: "auto" });
-    expect(claimsOf(envs(out!).RCLONE_S3_SESSION_TOKEN!)).toMatchObject({ bucket: "files", scope: "object-read-write", paths: { prefixPaths: ["t/ws/session-outputs/sess/"], objectPaths: ["t/ws/session-outputs/sess"] } });
-    expect(claimsOf(envs(rw!).RCLONE_S3_SESSION_TOKEN!)).toMatchObject({ bucket: "memory", scope: "object-read-write", paths: { prefixPaths: ["store_rw/"], objectPaths: ["store_rw"] } });
-    const ro_claims = claimsOf(envs(ro!).RCLONE_S3_SESSION_TOKEN!);
-    expect(ro_claims).toMatchObject({ bucket: "memory", scope: "object-read-only", paths: { prefixPaths: ["store_ro/"], objectPaths: ["store_ro"] } });
-    expect(ro_claims.exp - ro_claims.iat).toBe(900);
-    // Idempotent while the credentials are fresh; turn_end publishes nothing (mounts are live).
+    // Idempotent while the attempt token is unchanged; turn_end drains without remounting.
     await ports.storage.attach({ runtime: acquired.runtime, scope, fence, stores, outputs, signal });
     await ports.storage.sync({ runtime: acquired.runtime, scope, fence, stores, outputs, reason: "turn_end", signal });
-    expect(fake.calls.commands.filter((c) => c.cmd.includes("rclone mount ':"))).toHaveLength(3);
+    expect(fake.calls.commands.filter((c) => c.cmd.includes("rclone-oma mount "))).toHaveLength(3);
     await ports.storage.detach({ runtime: acquired.runtime, scope });
     expect(fake.calls.commands.filter((c) => c.cmd.startsWith("umount"))).toHaveLength(3);
   });
 
-  it("native: drains writable VFS write-back queues at turn/checkpoint/stop boundaries, skipping interval and read-only mounts", async () => {
+  it("native: fails closed when gatewayEndpoint or sandboxToken is missing or invalid (no :s3: fallback)", () => {
+    const fake = fakeSdk();
+    const kit = adapter(fake);
+    const prefix = () => "t/ws/session-outputs/sess/";
+    expect(() => e2bObjectStorage(kit.vendor, { outputsPrefix: prefix } as unknown as E2BObjectStorageOptions))
+      .toThrow(/require both gatewayEndpoint and sandboxToken/);
+    expect(() => e2bObjectStorage(kit.vendor, { outputsPrefix: prefix, gatewayEndpoint: "https://control.example" } as unknown as E2BObjectStorageOptions))
+      .toThrow(/require both gatewayEndpoint and sandboxToken/);
+    expect(() => e2bObjectStorage(kit.vendor, { outputsPrefix: prefix, gatewayEndpoint: "https://control.example", sandboxToken: "   " }))
+      .toThrow(/non-empty sandboxToken/);
+    expect(() => e2bObjectStorage(kit.vendor, { outputsPrefix: prefix, gatewayEndpoint: "file:///tmp/storage", sandboxToken: SANDBOX_TOKEN }))
+      .toThrow(/HTTP\(S\) URL/);
+    expect(() => e2bObjectStorage(kit.vendor, { outputsPrefix: prefix, gatewayEndpoint: "https://control.example?token=leak", sandboxToken: SANDBOX_TOKEN }))
+      .toThrow(/without credentials, query, or fragment/);
+    expect(() => e2bObjectStorage(kit.vendor, { outputsPrefix: prefix, gatewayEndpoint: "https://user:pass@control.example", sandboxToken: SANDBOX_TOKEN }))
+      .toThrow(/without credentials, query, or fragment/);
+  });
+
+  it("native: drains writable rclone-oma VFS write-back queues at turn/checkpoint/stop boundaries, skipping interval and read-only mounts", async () => {
     const fake = fakeSdk();
     const kit = adapter(fake, { objectStorage: objectStorage() });
     const { ports } = createSandboxPorts(kit, { storage: {} as never, egress: gatewayDeps });
@@ -352,13 +375,17 @@ describe("E2B v2 storage", () => {
     for (const call of drains) {
       expect(call.opts.user).toBe("root");
       expect(call.opts.envs ?? {}).not.toHaveProperty("HTTPS_PROXY");
-      expect(call.cmd).toContain("/mnt/session/outputs");
-      expect(call.cmd).toContain("/mnt/memory/notes");
+      expect(call.cmd).toContain(":oma:outputs/t/ws/session-outputs/sess");
+      expect(call.cmd).toContain(":oma:memory/store_rw");
+      expect(call.cmd).toContain('"endpoint":"https://control.example"');
+      expect(call.cmd).toContain('"sessionId":"sess"');
       expect(call.cmd).not.toContain("/mnt/memory/docs");
+      expect(call.cmd).not.toContain(":s3:");
     }
+    assertNoObjectStoreCredentials(fake);
   });
 
-  it("native: storage commands do not inherit the Session's relay env (rclone's S3 SDK rejects AWS_CA_BUNDLE)", async () => {
+  it("native: storage commands do not inherit the Session's relay env (HTTPS_PROXY / AWS_CA_BUNDLE / Vault placeholders)", async () => {
     const fake = fakeSdk();
     const kit = adapter(fake, { objectStorage: objectStorage() });
     const { ports } = createSandboxPorts(kit, { storage: {} as never, egress: gatewayDeps });
@@ -372,65 +399,43 @@ describe("E2B v2 storage", () => {
     };
     await ports.egress.attach({ runtime: acquired.runtime, scope, fence, policy, signal });
     await kit.native!.storage!({} as never).attach({ runtime: acquired.runtime, scope, fence, stores: [stores[0]!], outputs, signal });
-    const storageCalls = fake.calls.commands.filter((c) => c.cmd.includes("rclone mount ") || c.cmd.startsWith("mountpoint -q ") || c.cmd.startsWith("mkdir -p /mnt/session/outputs"));
+    const storageCalls = fake.calls.commands.filter((c) => c.cmd.includes("rclone-oma mount ") || c.cmd.startsWith("mountpoint -q ") || c.cmd.startsWith("mkdir -p /mnt/session/outputs"));
     expect(storageCalls.length).toBeGreaterThanOrEqual(5);
     for (const call of storageCalls) {
       const envs = (call.opts.envs ?? {}) as Record<string, string>;
       for (const name of ["AWS_CA_BUNDLE", "SSL_CERT_FILE", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "API_TOKEN"]) expect(envs).not.toHaveProperty(name);
     }
+    assertNoObjectStoreCredentials(fake);
     // The agent's own commands still see the relay env.
     await acquired.runtime.run("env");
     expect(fake.calls.commands.at(-1)!.opts.envs).toMatchObject({ API_TOKEN: "oma_vault_x", HTTPS_PROXY: "http://127.0.0.1:18080" });
   });
 
-  it("native: OMA gateway mounts use the unified sandbox token only in the root rclone env", async () => {
+  it("native: remounts when the execution attempt's sandbox token rotates and skips remount when unchanged", async () => {
     const fake = fakeSdk();
-    const token = "oma_sbx_attempt_token";
-    let tokenReads = 0;
-    const kit = adapter(fake, {
-      objectStorage: {
-        ...objectStorage(),
-        gatewayEndpoint: "https://control.example",
-        sandboxToken: () => { tokenReads += 1; return token; },
-      },
-    });
+    let currentToken = "oma_sbx_attempt_1";
+    const kit = adapter(fake, { objectStorage: objectStorage(() => currentToken) });
     const acquired = await kit.lifecycle.acquire({ scope, plan, signal });
     if (acquired === "gone") throw new Error("unexpected");
     const storage = kit.native!.storage!({} as never);
     await storage.attach({ runtime: acquired.runtime, scope, fence, stores: [stores[0]!], outputs, signal });
-    const mounts = fake.calls.commands.filter((c) => c.cmd.includes("rclone-oma mount "));
-    expect(mounts).toHaveLength(2);
-    expect(tokenReads).toBe(2);
-    expect(mounts[0]!.cmd).toContain("':oma:outputs/t/ws/session-outputs/sess/'");
-    expect(mounts[1]!.cmd).toContain("':oma:memory/store_rw'");
-    for (const call of mounts) {
-      expect(call.cmd).not.toContain(token);
-      expect(call.cmd).not.toContain("OPENMA_SANDBOX_TOKEN");
-      expect(call.opts).toMatchObject({ user: "root", envs: { OMA_GATEWAY_ENDPOINT: "https://control.example", OMA_SESSION_ID: "sess", OPENMA_SANDBOX_TOKEN: token } });
-      expect(call.opts.envs).not.toHaveProperty("RCLONE_S3_ACCESS_KEY_ID");
-    }
-  });
+    expect(fake.calls.commands.filter((c) => c.cmd.includes("rclone-oma mount "))).toHaveLength(2);
 
-  it("native: re-mints and remounts once less than half the credential lifetime is left", async () => {
-    const fake = fakeSdk();
-    let issued = 0;
-    const shortLived = { async issue(input: { prefix: string; access: "read_only" | "read_write"; ttlSeconds: number }) {
-      issued += 1;
-      return { ...await createR2TemporaryCredentials(memoryParent).issue(input), expiresAt: Date.now() + 1_000 };
-    } };
-    const kit = adapter(fake, { objectStorage: { ...objectStorage(3_600), memory: shortLived } });
-    const acquired = await kit.lifecycle.acquire({ scope, plan, signal });
-    if (acquired === "gone") throw new Error("unexpected");
-    const storage = kit.native!.storage!({} as never);
-    await storage.attach({ runtime: acquired.runtime, scope, fence, stores: [stores[0]!], outputs, signal });
-    expect(issued).toBe(1);
+    // Same token: interval sync and re-attach do not remount.
     await storage.sync({ runtime: acquired.runtime, scope, fence, stores: [stores[0]!], outputs, reason: "interval", signal });
-    expect(issued).toBe(2);
-    const remounts = fake.calls.commands.filter((c) => c.cmd.includes("':s3:memory/store_rw'"));
-    expect(remounts).toHaveLength(2);
-    expect(remounts[1]!.cmd).toMatch(/^\(mountpoint -q '\/mnt\/memory\/notes' && \(umount/u);
-    // The outputs mount has a full hour left: not remounted.
-    expect(fake.calls.commands.filter((c) => c.cmd.includes("rclone mount ':s3:files/t/ws/session-outputs/sess'"))).toHaveLength(1);
+    await storage.attach({ runtime: acquired.runtime, scope, fence, stores: [stores[0]!], outputs, signal });
+    expect(fake.calls.commands.filter((c) => c.cmd.includes("rclone-oma mount "))).toHaveLength(2);
+
+    // New attempt rotates token: remounts both targets with the fresh token only in env.
+    currentToken = "oma_sbx_attempt_2";
+    await storage.sync({ runtime: acquired.runtime, scope, fence, stores: [stores[0]!], outputs, reason: "interval", signal });
+    const mounts = fake.calls.commands.filter((c) => c.cmd.includes("rclone-oma mount "));
+    expect(mounts).toHaveLength(4);
+    for (const remount of mounts.slice(2)) {
+      expect(remount.cmd).toMatch(/^\(mountpoint -q '\/mnt\//u);
+      expect((remount.opts.envs as Record<string, string>).OPENMA_SANDBOX_TOKEN).toBe("oma_sbx_attempt_2");
+    }
+    assertNoObjectStoreCredentials(fake);
   });
 
   it("native: a mount process that exits 0 without a mountpoint fails attach (Memory and outputs)", async () => {
@@ -440,13 +445,13 @@ describe("E2B v2 storage", () => {
       const acquired = await kit.lifecycle.acquire({ scope, plan, signal });
       if (acquired === "gone") throw new Error("unexpected");
       const storage = kit.native!.storage!({} as never);
-      // rclone (or s3fs) daemonizes and exits 0; the FUSE process then dies.
+      // rclone-oma exits 0 or dies before mounting; verifyMount catches it.
       fake.errors.verifyMount = { exitCode: 90, stderr: "not a mountpoint" };
       await expect(storage.attach({ runtime: acquired.runtime, scope, fence, stores: [...stores_], outputs, signal }))
         .rejects.toThrow(`E2B storage mount ${expected} is not usable (exit 90): not a mountpoint`);
-      expect(fake.calls.commands.filter((c) => c.cmd.includes("rclone mount "))).toHaveLength(1);
+      expect(fake.calls.commands.filter((c) => c.cmd.includes("rclone-oma mount "))).toHaveLength(1);
     }
-    // Outputs mounted, the Memory mount alone fails its listing (credential rejected through FUSE).
+    // Outputs mounted, the Memory mount alone fails its listing (token rejected through FUSE).
     const fake = fakeSdk();
     const kit = adapter(fake, { objectStorage: objectStorage() });
     const acquired = await kit.lifecycle.acquire({ scope, plan, signal });
@@ -459,7 +464,7 @@ describe("E2B v2 storage", () => {
       .rejects.toThrow("E2B storage mount /mnt/memory/notes is not usable (exit 2): ls: reading directory: Input/output error");
   });
 
-  it("without objectStorage there is no native storage: Memory is copied in and written back, outputs upload at turn_end", async () => {
+  it("without objectStorage there is no native storage: Memory is copied in and written back, outputs upload at turn_end, with zero S3/R2 credentials in the sandbox", async () => {
     const fake = fakeSdk();
     const kit = adapter(fake);
     expect(kit.native).toBeUndefined();
@@ -488,7 +493,7 @@ describe("E2B v2 storage", () => {
     if (acquired === "gone") throw new Error("unexpected");
     await ports.storage.attach({ runtime: acquired.runtime, scope, fence, stores: [stores[0]!], outputs, signal });
     expect(new TextDecoder().decode(fake.files.get("/mnt/memory/notes/a.md"))).toBe("one");
-    expect(fake.calls.commands.some((c) => c.cmd.includes("rclone mount "))).toBe(false);
+    expect(fake.calls.commands.some((c) => c.cmd.includes("rclone"))).toBe(false);
     fake.files.set("/mnt/memory/notes/b.md", new TextEncoder().encode("two"));
     fake.files.set("/mnt/session/outputs/report.md", new TextEncoder().encode("# done"));
     await ports.storage.sync({ runtime: acquired.runtime, scope, fence, stores: [stores[0]!], outputs, reason: "interval", signal });
@@ -496,8 +501,52 @@ describe("E2B v2 storage", () => {
     expect(published).toEqual([]);
     await ports.storage.sync({ runtime: acquired.runtime, scope, fence, stores: [stores[0]!], outputs, reason: "turn_end", signal });
     expect(published).toEqual(["report.md"]);
+    assertNoObjectStoreCredentials(fake);
     failPublish = true;
     await expect(ports.storage.sync({ runtime: acquired.runtime, scope, fence, stores: [], outputs, reason: "turn_end", signal })).rejects.toThrow("R2 put failed");
+  });
+
+  it("copy sync: two Sessions sharing one Memory Store observe each other's synced edits without any S3/R2 credentials in either sandbox", async () => {
+    const shared = new Map<string, string>([["/init.md", "seed"]]);
+    const sha = async (text: string) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))), (b) => b.toString(16).padStart(2, "0")).join("");
+    const memories = {
+      async list() { return Promise.all([...shared].map(async ([path, content]) => ({ id: path, path, contentSha256: await sha(content), content }))); },
+      async create(input: { path: string; content: string }) { shared.set(input.path, input.content); return { type: "applied" as const }; },
+      async update(input: { path: string; content: string }) { shared.set(input.path, input.content); return { type: "applied" as const }; },
+      async delete(input: { memoryId: string }) { shared.delete(input.memoryId); return { type: "applied" as const }; },
+    };
+    const makeSession = async (sessionId: string) => {
+      const fake = fakeSdk();
+      const kit = adapter(fake);
+      const { ports } = createSandboxPorts(kit, {
+        storage: { memories: () => memories, authorize: async () => true, outputs: { async *read() {}, async publish() {} } },
+        egress: gatewayDeps,
+      });
+      const sessionScope = { ...scope, sessionId };
+      const sessionFence = { ...fence, sessionId };
+      const acquired = await kit.lifecycle.acquire({ scope: sessionScope, plan: { ...plan, labels: { workspaceId: "ws", sessionId } }, signal });
+      if (acquired === "gone") throw new Error("unexpected");
+      await ports.storage.attach({ runtime: acquired.runtime, scope: sessionScope, fence: sessionFence, stores: [stores[0]!], outputs, signal });
+      return { fake, ports, runtime: acquired.runtime, scope: sessionScope, fence: sessionFence };
+    };
+
+    const a = await makeSession("sess_a");
+    const b = await makeSession("sess_b");
+    expect(new TextDecoder().decode(a.fake.files.get("/mnt/memory/notes/init.md"))).toBe("seed");
+    expect(new TextDecoder().decode(b.fake.files.get("/mnt/memory/notes/init.md"))).toBe("seed");
+
+    a.fake.files.set("/mnt/memory/notes/from-a.md", new TextEncoder().encode("written by A"));
+    await a.ports.storage.sync({ runtime: a.runtime, scope: a.scope, fence: a.fence, stores: [stores[0]!], outputs, reason: "turn_end", signal });
+    await b.ports.storage.sync({ runtime: b.runtime, scope: b.scope, fence: b.fence, stores: [stores[0]!], outputs, reason: "turn_end", signal });
+    expect(new TextDecoder().decode(b.fake.files.get("/mnt/memory/notes/from-a.md"))).toBe("written by A");
+
+    b.fake.files.set("/mnt/memory/notes/from-b.md", new TextEncoder().encode("written by B"));
+    await b.ports.storage.sync({ runtime: b.runtime, scope: b.scope, fence: b.fence, stores: [stores[0]!], outputs, reason: "turn_end", signal });
+    await a.ports.storage.sync({ runtime: a.runtime, scope: a.scope, fence: a.fence, stores: [stores[0]!], outputs, reason: "turn_end", signal });
+    expect(new TextDecoder().decode(a.fake.files.get("/mnt/memory/notes/from-b.md"))).toBe("written by B");
+
+    assertNoObjectStoreCredentials(a.fake);
+    assertNoObjectStoreCredentials(b.fake);
   });
 });
 

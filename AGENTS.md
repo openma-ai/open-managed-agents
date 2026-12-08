@@ -471,6 +471,17 @@ update the audit row inline (strong-consistent); agent FUSE writes audit
 asynchronously (typically <30s). Local dev (`wrangler dev`) does not fire
 R2 events — REST writes still audit, agent FUSE writes don't.
 
+**Sandbox credentials & sync semantics:** E2B sandboxes never receive R2 or S3
+temporary credentials (`RCLONE_S3_*`, `AWS_*`). When
+`OMA_STORAGE_GATEWAY_ENDPOINT` is configured on Cloudflare `SANDBOX_ADAPTER=e2b`,
+`rclone-oma` authenticates against `/v1/oma/storage` using only the per-attempt
+`oma_sbx_` token (with server-side `read_only` enforcement, `401` after the
+attempt ends, and VFS drain at `checkpoint`, `turn_end`, and `before_stop`);
+otherwise Cloudflare E2B uses control-plane copy sync over Worker R2 bindings
+and Node uses control-plane `file_sync` with zero storage credentials inside
+the sandbox. If a sandbox is killed mid-turn, local Memory Store edits made
+since the last sync or VFS drain are lost.
+
 **Versioning + rollback:** Every mutation creates an immutable
 `memory_versions` row with the content snapshot inline (capped at 100KB).
 30-day retention with the most-recent version per memory always preserved.

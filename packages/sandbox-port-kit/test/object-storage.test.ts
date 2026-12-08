@@ -1,10 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { createR2TemporaryCredentials, createS3OutputSink, readSandboxOutputs } from "../src/object-storage";
+import { createS3OutputSink, readSandboxOutputs } from "../src/object-storage";
 import type { SandboxVendorPort } from "../src/ports";
 
 const PARENT_SECRET = "parent-secret-never-in-sandbox";
 const parent = {
-  accountId: "acct",
   endpoint: "https://acct.r2.cloudflarestorage.com",
   bucket: "memory",
   accessKeyId: "parent-key-id",
@@ -12,46 +11,6 @@ const parent = {
 };
 const scope = { workspaceId: "ws", sessionId: "sess", environmentId: "env" } as never;
 const fence = { workId: "work", generation: 1, ownerId: "owner", fenceToken: "t" } as never;
-
-function decodeJwtPayload(sessionToken: string): Record<string, unknown> {
-  const jwt = atob(sessionToken).replace(/^jwt\//u, "");
-  const payload = jwt.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/");
-  return JSON.parse(atob(payload.padEnd(Math.ceil(payload.length / 4) * 4, "=")));
-}
-
-describe("createR2TemporaryCredentials", () => {
-  it("signs prefix-scoped, short-lived credentials without exposing the parent secret", async () => {
-    const issued = await createR2TemporaryCredentials(parent, () => 1_700_000_000_000)
-      .issue({ prefix: "/store_1", access: "read_only", ttlSeconds: 900 });
-    expect(issued.prefix).toBe("store_1/");
-    expect(issued.accessKeyId).toBe("parent-key-id");
-    expect(issued.expiresAt).toBe(1_700_000_900_000);
-    expect(JSON.stringify(issued)).not.toContain(PARENT_SECRET);
-    const jwt = atob(issued.sessionToken).slice("jwt/".length);
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(jwt)));
-    expect(issued.secretAccessKey).toBe(Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join(""));
-    expect(decodeJwtPayload(issued.sessionToken)).toEqual({
-      bucket: "memory",
-      scope: "object-read-only",
-      paths: { prefixPaths: ["store_1/"], objectPaths: ["store_1"] },
-      sub: "acct",
-      iss: "parent-key-id",
-      aud: "acct.r2.cloudflarestorage.com",
-      iat: 1_700_000_000,
-      exp: 1_700_000_900,
-    });
-  });
-
-  it("grants read-write only when asked and refuses unsafe prefixes", async () => {
-    const port = createR2TemporaryCredentials(parent);
-    const rw = await port.issue({ prefix: "store_2/", access: "read_write", ttlSeconds: 60 });
-    expect(decodeJwtPayload(rw.sessionToken).scope).toBe("object-read-write");
-    expect(decodeJwtPayload(rw.sessionToken).paths).toEqual({ prefixPaths: ["store_2/"], objectPaths: ["store_2"] });
-    await expect(port.issue({ prefix: "", access: "read_only", ttlSeconds: 60 })).rejects.toThrow(/Unsafe/);
-    await expect(port.issue({ prefix: "a/../b", access: "read_only", ttlSeconds: 60 })).rejects.toThrow(/Unsafe/);
-    await expect(port.issue({ prefix: "a", access: "read_only", ttlSeconds: 0 })).rejects.toThrow(/ttlSeconds/);
-  });
-});
 
 describe("createS3OutputSink", () => {
   it("uploads every output under the Session prefix and deletes stale keys", async () => {

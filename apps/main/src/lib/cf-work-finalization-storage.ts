@@ -40,9 +40,9 @@ export async function synchronizeCfWorkStorage(input: Input & { runtimeGeneratio
   if (config.kind === "native") {
     if (!env.MEMORY_BUCKET) throw new Error("Native Memory bucket unavailable");
     const mounts = [
-      { target: SESSION_OUTPUTS_PATH, remote: `:s3:${env.FILES_BUCKET_NAME}/${sessionOutputsPrefix(claim.workspaceId, claim.sessionId).replace(/\/$/, "")}` },
-      ...record.stores.filter(store => !store.readOnly).map(store => ({ target: `/mnt/memory/${store.storeName}`, remote: `:s3:${env.MEMORY_BUCKET_NAME}/${store.storeId}` })),
-    ].map(mount => ({ ...mount, endpoint: env.R2_ENDPOINT! }));
+      { target: SESSION_OUTPUTS_PATH, remote: `:oma:outputs/${sessionOutputsPrefix(claim.workspaceId, claim.sessionId).replace(/^\/+|\/+$/gu, "")}` },
+      ...record.stores.filter(store => !store.readOnly).map(store => ({ target: `/mnt/memory/${store.storeName}`, remote: `:oma:memory/${store.storeId.replace(/^\/+|\/+$/gu, "")}` })),
+    ].map(mount => ({ ...mount, endpoint: config.gatewayEndpoint, sessionId: claim.sessionId }));
     await assertCurrent();
     const drained = await runtime.run(e2bNativeDrainCommand(mounts), { user: "root", sessionEnv: false, timeoutMs: 60_000 });
     log({ op: "work.e2b.storage.drain", exit_code: drained.exitCode, stdout_bytes: drained.stdout.length, stderr_bytes: drained.stderr.length }, "E2B native drain result");

@@ -161,8 +161,8 @@ it("leased stopping still completes storage without stopping or renewing the Wor
  expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(200);
  const after=await f.sql.prepare("SELECT claim_at,claim_generation,claim_worker_id FROM managed_environment_work WHERE id=?").bind(f.workId).first();expect(after).toEqual(before);
 });
-it("native FUSE without an awaited drain port is explicitly unavailable, not an empty cold sync",async()=>{
- const f=await fixture();Object.assign(f.configured,{R2_ACCESS_KEY_ID:"configured-parent"});
+it("invalid OMA gateway endpoint fails closed instead of falling back to an empty cold sync",async()=>{
+ const f=await fixture();Object.assign(f.configured,{OMA_STORAGE_GATEWAY_ENDPOINT:"not-a-url"});
  expect((await f.send("work-checkpoint",{turnId:"input",revision:3})).status).toBe(502);expect(remote.snapshots).toBe(0);
 });
 it("never publishes artifacts for a forged terminal id",async()=>{
@@ -171,9 +171,9 @@ it("never publishes artifacts for a forged terminal id",async()=>{
 });
 
 function nativeConfig(f: Awaited<ReturnType<typeof fixture>>) {
- Object.assign(f.configured,{R2_ACCESS_KEY_ID:"parent",R2_SECRET_ACCESS_KEY:"secret",CLOUDFLARE_ACCOUNT_ID:"account",R2_ENDPOINT:"https://account.r2.cloudflarestorage.com",MEMORY_BUCKET_NAME:"memory",FILES_BUCKET_NAME:"files"});
+ Object.assign(f.configured,{OMA_STORAGE_GATEWAY_ENDPOINT:"https://control.test"});
 }
-it("native E2B waits for real drain receipt before checkpoint and terminal ACK",async()=>{
+it("native E2B drains :oma: mounts (never :s3:) and waits for real drain receipt before checkpoint and terminal ACK",async()=>{
  const f=await fixture();nativeConfig(f);
  let enter!:()=>void,release!:()=>void;const entered=new Promise<void>(r=>enter=r),gate=new Promise<void>(r=>release=r);
  remote.drain=async()=>{enter();await gate;};
@@ -183,6 +183,12 @@ it("native E2B waits for real drain receipt before checkpoint and terminal ACK",
  expect(done).toBe(false);expect(remote.snapshots).toBe(0);
  expect((await f.sql.prepare("SELECT id FROM managed_session_events WHERE session_id=? AND type='session.status_idle'").bind(f.sessionId).all()).results).toEqual([]);
  release();expect((await pending).status).toBe(200);
+ const drainCommand = remote.commands.find(cmd => cmd.includes("OMA_RCLONE_DRAIN_V1"));
+ expect(drainCommand).toBeDefined();
+ expect(drainCommand).toContain(`:oma:outputs/t/default/session-outputs/${f.sessionId}`);
+ expect(drainCommand).toContain('"endpoint":"https://control.test"');
+ expect(drainCommand).toContain(`"sessionId":"${f.sessionId}"`);
+ expect(drainCommand).not.toContain(":s3:");
  expect(remote.snapshots).toBe(1);expect(remote.deleted).toEqual([]);
 });
 it("CAS loser deletes only its own newly allocated E2B snapshot",async()=>{

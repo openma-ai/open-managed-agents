@@ -1,88 +1,14 @@
-// Object storage over the S3 API: scoped mount credentials and output upload.
-// Only fetch + WebCrypto (aws4fetch), so it runs in Workers and Node alike.
-// Used by adapters that mount Memory Stores with s3fs and by createSyncStorage
-// deployments that publish outputs to an S3-compatible bucket.
+// Object storage over the S3 API: control-plane output upload and sandbox
+// output reads. Only fetch + WebCrypto (aws4fetch), so it runs in Workers and
+// Node alike. Used by createSyncStorage deployments that publish outputs to an
+// S3-compatible bucket without putting any object-store credential in the
+// sandbox.
 
 import { AwsClient } from "aws4fetch";
 import type { RuntimeResourceScope } from "@open-managed-agents/runtime-resource-contract";
 import type { SandboxOutputSinkPort, SandboxVendorPort } from "./ports";
 
 export const SESSION_OUTPUTS_DIR = "/mnt/session/outputs";
-
-/** Short-lived S3 credentials bound to one bucket prefix. The sandbox gets
- * these; the parent key that minted them never leaves the control plane. */
-export interface ScopedObjectStoreCredentials {
-  endpoint: string;
-  bucket: string;
-  /** Key prefix the credential is restricted to, with a trailing slash. */
-  prefix: string;
-  accessKeyId: string;
-  secretAccessKey: string;
-  sessionToken: string;
-  expiresAt: number;
-}
-
-/** Issues prefix-scoped credentials for a sandbox mount. */
-export interface ObjectStoreCredentialPort {
-  issue(input: { prefix: string; access: "read_only" | "read_write"; ttlSeconds: number }): Promise<ScopedObjectStoreCredentials>;
-}
-
-export interface R2ParentKey {
-  /** Cloudflare account id (the JWT subject). */
-  accountId: string;
-  /** https://<account>.r2.cloudflarestorage.com */
-  endpoint: string;
-  bucket: string;
-  accessKeyId: string;
-  secretAccessKey: string;
-}
-
-/**
- * R2 temporary credentials signed locally (R2 "client-side signing"): an
- * HS256 JWT over { bucket, scope, paths } signed with the parent secret; the
- * temporary secret is sha256-hex(jwt) and the session token is
- * base64("jwt/" + jwt). The parent access key id is reused as the temporary
- * key id. https://developers.cloudflare.com/r2/api/s3/temporary-credentials/
- */
-export function createR2TemporaryCredentials(
-  parent: R2ParentKey,
-  now: () => number = Date.now,
-): ObjectStoreCredentialPort {
-  return {
-    async issue(input) {
-      const prefix = normalizePrefix(input.prefix);
-      if (!Number.isSafeInteger(input.ttlSeconds) || input.ttlSeconds <= 0) {
-        throw new TypeError("R2 temporary credential ttlSeconds must be a positive integer");
-      }
-      const issuedAt = Math.floor(now() / 1000);
-      const expiresAt = issuedAt + input.ttlSeconds;
-      const jwt = await signHs256({
-        bucket: parent.bucket,
-        scope: input.access === "read_only" ? "object-read-only" : "object-read-write",
-        // rclone probes the directory root with HeadObject before listing it.
-        // The root key has no trailing slash, so a prefix-only temporary
-        // credential rejects that probe even though every child is allowed.
-        // Delegate that one marker key explicitly while keeping child access
-        // restricted to the normalized prefix.
-        paths: { prefixPaths: [prefix], objectPaths: [prefix.replace(/\/$/u, "")] },
-        sub: parent.accountId,
-        iss: parent.accessKeyId,
-        aud: new URL(parent.endpoint).host,
-        iat: issuedAt,
-        exp: expiresAt,
-      }, parent.secretAccessKey);
-      return {
-        endpoint: parent.endpoint,
-        bucket: parent.bucket,
-        prefix,
-        accessKeyId: parent.accessKeyId,
-        secretAccessKey: await sha256Hex(jwt),
-        sessionToken: btoa(`jwt/${jwt}`),
-        expiresAt: expiresAt * 1000,
-      };
-    },
-  };
-}
 
 /** Publishes a Session's outputs into an S3-compatible bucket under
  * `keyPrefix(scope)`, replacing the previous set (stale keys are deleted
@@ -234,24 +160,4 @@ export function assertLogicalPath(path: string): void {
   if (path === "" || path.includes("\0") || path.split("/").some((part) => part === "" || part === "." || part === "..")) {
     throw new Error(`Unsafe Session output path: ${JSON.stringify(path)}`);
   }
-}
-
-async function signHs256(claims: Record<string, unknown>, secret: string): Promise<string> {
-  const encoder = new TextEncoder();
-  const header = base64Url(encoder.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
-  const payload = base64Url(encoder.encode(JSON.stringify(claims)));
-  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(`${header}.${payload}`)));
-  return `${header}.${payload}.${base64Url(signature)}`;
-}
-
-function base64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
-}
-
-async function sha256Hex(value: string): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
-  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }

@@ -85,14 +85,22 @@ const session = {
   agent: { id: "agent", version: 1 },
   skills: [{ skillId: "skill-demo", version: "1" }],
   fileIds: [],
-  memoryStores: [{ memoryStoreId: "store", access: "read_write" as const }],
+  memoryStores: [
+    { memoryStoreId: "store", access: "read_write" as const },
+    { memoryStoreId: "store_ro", access: "read_only" as const },
+  ],
 } satisfies SandboxTokenSession;
 
-function appFor(storage: ReturnType<typeof bucket>, sent: R2EventMessage[] = [], manifest: string | null = null) {
+function appFor(
+  storage: ReturnType<typeof bucket>,
+  sent: R2EventMessage[] = [],
+  manifest: string | null = null,
+  sessionOverride: SandboxTokenSession = session,
+) {
   const app = new Hono();
   app.use("*", async (c, next) => {
-    c.set("tenant_id", "tenant");
-    c.set("sandbox_session", session);
+    c.set("tenant_id", sessionOverride.workspaceId);
+    c.set("sandbox_session", sessionOverride);
     c.set("services", { kv: { get: async (key: string) => key === "t:tenant:skillver:skill-demo:1" ? manifest : null } });
     await next();
   });
@@ -165,6 +173,49 @@ describe("sandbox storage gateway", () => {
     const response = await app.request("/v1/oma/storage/sessions/sess/objects/memory/store/a.txt", { headers: { range: "bytes=20-" } }, env);
     expect(response.status).toBe(416);
     expect(response.headers.get("content-range")).toBe("bytes */10");
+  });
+
+  it("enforces read_only memory stores server-side while allowing reads and listings", async () => {
+    const storage = bucket({ "store_ro/seed.md": "immutable" });
+    const sent: R2EventMessage[] = [];
+    const { app, env } = appFor(storage, sent);
+
+    expect((await app.request("/v1/oma/storage/sessions/sess/objects/memory/store_ro?prefix=", {}, env)).status).toBe(200);
+    expect((await app.request("/v1/oma/storage/sessions/sess/objects/memory/store_ro/seed.md", { method: "HEAD" }, env)).status).toBe(200);
+    const read = await app.request("/v1/oma/storage/sessions/sess/objects/memory/store_ro/seed.md", {}, env);
+    expect(read.status).toBe(200);
+    expect(await read.text()).toBe("immutable");
+
+    expect((await app.request("/v1/oma/storage/sessions/sess/objects/memory/store_ro/seed.md", { method: "PUT", body: "tampered" }, env)).status).toBe(403);
+    expect((await app.request("/v1/oma/storage/sessions/sess/objects/memory/store_ro/seed.md", { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ mod_time: "2026-02-03T04:05:06.000Z" }) }, env)).status).toBe(403);
+    expect((await app.request("/v1/oma/storage/sessions/sess/objects/memory/store_ro/seed.md", { method: "DELETE" }, env)).status).toBe(403);
+    expect((await app.request("/v1/oma/storage/sessions/sess/objects/directories/memory/store_ro/sub", { method: "POST" }, env)).status).toBe(403);
+    expect((await app.request("/v1/oma/storage/sessions/sess/objects/directories/memory/store_ro/sub", { method: "DELETE" }, env)).status).toBe(403);
+    expect((await app.request("/v1/oma/storage/sessions/sess/objects/memory/unattached/x.md", {}, env)).status).toBe(403);
+
+    expect(new TextDecoder().decode(storage.values.get("store_ro/seed.md")!.bytes)).toBe("immutable");
+    expect(sent).toEqual([]);
+  });
+
+  it("lets two sessions sharing one memory store observe each other's writes", async () => {
+    const storage = bucket({});
+    const sent: R2EventMessage[] = [];
+    const appA = appFor(storage, sent, null, { ...session, sessionId: "sess_a" });
+    const appB = appFor(storage, sent, null, { ...session, sessionId: "sess_b" });
+
+    expect((await appA.app.request("/v1/oma/storage/sessions/sess_a/objects/memory/store/shared.md", { method: "PUT", body: "from A" }, appA.env)).status).toBe(204);
+    const bReadsA = await appB.app.request("/v1/oma/storage/sessions/sess_b/objects/memory/store/shared.md", {}, appB.env);
+    expect(bReadsA.status).toBe(200);
+    expect(await bReadsA.text()).toBe("from A");
+
+    expect((await appB.app.request("/v1/oma/storage/sessions/sess_b/objects/memory/store/shared.md", { method: "PUT", body: "updated by B" }, appB.env)).status).toBe(204);
+    const aReadsB = await appA.app.request("/v1/oma/storage/sessions/sess_a/objects/memory/store/shared.md", {}, appA.env);
+    expect(aReadsB.status).toBe(200);
+    expect(await aReadsB.text()).toBe("updated by B");
+    expect(sent.map((event) => event.actor)).toEqual([
+      { type: "agent_session", id: "sess_a" },
+      { type: "agent_session", id: "sess_b" },
+    ]);
   });
 });
 

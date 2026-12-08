@@ -1,7 +1,7 @@
 // Renewals at exec boundaries (design §0.1 step 5; Workers cannot keep a
 // timer), single-flight, a failure fails the call:
 //   - storage.sync("interval") every STORAGE_SYNC_INTERVAL_MS (write back
-//     only; native mounts use it to renew temporary credentials);
+//     only; gateway mounts use it to pick up rotated sandbox tokens);
 //   - sandbox.keepAlive every `keepAliveMs` (a provider lease); "gone"
 //     marks the sandbox lost;
 //   - egress.attach again every `egressRenewMs` (an expiring credential such

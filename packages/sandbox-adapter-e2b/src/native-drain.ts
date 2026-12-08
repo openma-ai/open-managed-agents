@@ -6,7 +6,7 @@ export function e2bMountControlDirectory(target: string): string {
   return `/run/oma-rclone/${target.slice(5).replaceAll("/", "_")}`;
 }
 
-export interface E2BDrainMount { target: string; remote: string; endpoint: string }
+export interface E2BDrainMount { target: string; remote: string; endpoint: string; sessionId?: string }
 
 /** rclone fsync only saves local VFS cache (vfscache/item.go Item.Sync).
  * vfs/queue includes in-flight/retrying uploads; writeback removes an entry
@@ -52,15 +52,22 @@ def check(m):
         if fields[4] == m['target'] and fs[0] == 'fuse.rclone' and same_remote(fs[1], m['remote']): found = True
     if not found: raise RuntimeError('exact rclone mount missing')
     # Verify root-owned daemon arguments bind this socket to this mount/remote.
+    is_oma = isinstance(m.get('remote'), str) and m['remote'].startswith(':oma:')
+    expected_bin = 'rclone-oma' if is_oma else 'rclone'
     daemon = None
     for pid in os.listdir('/proc'):
         if not pid.isdigit(): continue
         try:
             args = open('/proc/'+pid+'/cmdline','rb').read().decode().rstrip('\0').split('\0')
-            if os.stat('/proc/'+pid).st_uid == 0 and os.path.basename(args[0]) == 'rclone' and 'mount' in args and m['target'] in args and m['remote'] in args and '--rc-addr=unix://'+m['socket'] in args:
+            if os.stat('/proc/'+pid).st_uid == 0 and os.path.basename(args[0]) == expected_bin and 'mount' in args and m['target'] in args and m['remote'] in args and '--rc-addr=unix://'+m['socket'] in args:
                 if daemon is not None: raise RuntimeError('ambiguous rclone daemon')
                 environ = dict(x.split('=',1) for x in open('/proc/'+pid+'/environ','rb').read().decode().split('\0') if '=' in x)
-                if environ.get('RCLONE_S3_ENDPOINT') != m['endpoint']: raise RuntimeError('rclone endpoint mismatch')
+                if is_oma:
+                    if environ.get('OMA_GATEWAY_ENDPOINT') != m['endpoint']: raise RuntimeError('rclone endpoint mismatch')
+                    if m.get('sessionId') is not None and environ.get('OMA_SESSION_ID') != m['sessionId']: raise RuntimeError('rclone session mismatch')
+                    if any(k.startswith('RCLONE_S3_') or k.startswith('AWS_') for k in environ): raise RuntimeError('unexpected S3 credential in oma mount daemon')
+                else:
+                    if environ.get('RCLONE_S3_ENDPOINT') != m['endpoint']: raise RuntimeError('rclone endpoint mismatch')
                 daemon = pid
         except (FileNotFoundError, ProcessLookupError): continue
     if daemon is None: raise RuntimeError('bound rclone daemon missing')
@@ -84,7 +91,7 @@ def check(m):
 def same_remote(actual, expected):
     # rclone ConfigString adds {config-hash} for environment overrides.
     # Exact root/backend plus root-owned argv+endpoint establish identity.
-    return isinstance(actual, str) and re.sub(r'^:s3\{[A-Za-z0-9_-]+\}:', ':s3:', actual) == expected
+    return isinstance(actual, str) and isinstance(expected, str) and re.sub(r'^:(s3|oma)\{[A-Za-z0-9_-]+\}:', r':\1:', actual) == expected
 def observe(m):
     s = rc(m, 'vfs/stats', {})
     if not same_remote(s.get('fs'), m['remote']): raise RuntimeError('RC remote mismatch')

@@ -210,6 +210,15 @@ ACP 的 `PromptResponse.usage` 被投影成成对的 `span.model_request_start` 
 
 最终收集会枚举路径、校验限制、读取字节、计算哈希、上传内容寻址的 blob、必要时重新读取以检测变更，并写入一份不可变清单。已有 blob 仅在其字节与期望的 SHA-256 匹配时才被接受。清单只有通过一次成功的有栅栏发布才变为可见。
 
+## Memory Store 同步与沙箱凭据
+
+沙箱绝不接收 R2 或 S3 临时凭据（`RCLONE_S3_*`、`AWS_*`）。沙箱内最多只持有当次执行尝试的 `oma_sbx_` 令牌（在 Cloudflare E2B 配置了 `OMA_STORAGE_GATEWAY_ENDPOINT` 时供 `rclone-oma` 访问 `/v1/oma/storage`，或供沙箱内 API 客户端使用），而在控制面复制同步 / `file_sync` 模式下沙箱内不含任何存储凭据。
+
+- **按尝试吊销：** 执行尝试结束后，使用旧 `oma_sbx_` 令牌发起的写入会被拒绝并返回 `401`。
+- **服务端强制 `read_only`：** 即使绕过沙箱内文件权限，服务端仍会拒绝针对 `read_only` Memory Store 的写入和删除。
+- **多 Session 可见性：** 同一 Memory Store 上一个 Session 已提交的修改，会在其他 Session 下一次同步或读取时可见。
+- **沙箱被杀死：** 如果沙箱在回合中途被杀死或消失，自上次同步屏障或 `rclone-oma` VFS 回写排空以来的本地 Memory Store 修改会丢失；已提交到存储的修改不受影响。
+
 ## 销毁、崩溃与恢复
 
 正常事务是：
@@ -231,6 +240,7 @@ ACP 的 `PromptResponse.usage` 被投影成成对的 `span.model_request_start` 
 | 上传之后、指针 CAS 之前 | 用同一个幂等键重试；过期的代次会被拒绝 |
 | 丢失 Work 认领（心跳 `412`、重新认领、停止） | 先协作中止，再硬杀死；迟到的事件、发布和沙箱令牌都会被拒绝 |
 | 沙箱消失 | 冷获取，恢复最后的活跃 workspace，回放 Session 事件 |
+| 沙箱在回合中途被杀死（Memory Store） | 自上次同步或 `rclone-oma` VFS 排空以来的本地修改会丢失；已结束尝试的写入返回 `401` |
 | 硬杀死失败 | 持久化不含令牌的孤儿，并重试幂等的 provider 回收 |
 | 已发布的检查点缺失或损坏 | 失败即拒绝；绝不静默用空 workspace 替换已有的 workspace。选择更早的已验证修订需要一次显式的恢复操作 |
 

@@ -80,3 +80,26 @@ The factory also accepts a per-scope `environment` function, an explicit
   implementation via `options.credentialEgress`. Provider-side egress policy
   is not assumed: the adapter supplies no network wire point by default.
 </Aside>
+
+## Sandbox credentials and memory stores
+
+E2B sandboxes never receive R2 or S3 temporary credentials (`RCLONE_S3_*`,
+`AWS_*`). Each execution attempt receives only its per-attempt `oma_sbx_`
+sandbox token, which is revoked as soon as the attempt ends (late writes fail
+with `401`):
+
+- **Node (`SANDBOX_PROVIDER=e2b`):** Memory Stores use control-plane `file_sync`
+  (no storage keys enter the sandbox), and `FILES_S3_*` credentials stay on the
+  control plane for output collection.
+- **Cloudflare (`SANDBOX_ADAPTER=e2b`):** Setting `OMA_STORAGE_GATEWAY_ENDPOINT`
+  mounts Memory Stores and Session outputs through `/usr/local/bin/rclone-oma`
+  (`:oma:` remote) authenticated solely with `OPENMA_SANDBOX_TOKEN`
+  (`oma_sbx_`), with server-side `read_only` enforcement (`403`) and VFS
+  write-back drain at `checkpoint`, `turn_end`, and `before_stop`. Omitting
+  `OMA_STORAGE_GATEWAY_ENDPOINT` uses control-plane copy sync over the Worker's
+  `MEMORY_BUCKET` and `FILES_BUCKET` bindings with zero storage credentials in
+  the sandbox.
+- **Killed-sandbox behavior:** If an E2B microVM is killed or disappears
+  mid-turn, local Memory Store edits made since the last sync barrier or
+  `rclone-oma` VFS drain are lost. Committed edits remain in the store and are
+  visible to other Sessions on their next sync or mount.
