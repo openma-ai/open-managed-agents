@@ -11,8 +11,16 @@ import { log, logError, recordEvent, errFields } from "@open-managed-agents/shar
 import { forEachShardServices } from "@open-managed-agents/services";
 import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
 import { createCfScheduler, type CfScheduler } from "@open-managed-agents/scheduler/cf";
+import { createSqlScheduleLease } from "@open-managed-agents/scheduler/lease/sql";
 import { memoryRetentionTick } from "@open-managed-agents/scheduler/jobs/memory-retention";
 import { webhookEventsRetentionTick } from "@open-managed-agents/scheduler/jobs/webhook-events-retention";
+import {
+  createSqlOAuthKeepaliveStateStore,
+  oauthKeepaliveJob,
+  type OAuthKeepaliveSweepSummary,
+} from "@open-managed-agents/scheduler/jobs/oauth-keepalive";
+import type { ScheduleRunOutcome } from "@open-managed-agents/scheduler/ports";
+import { createManagedCredentialResolver } from "./managed-credential-resolver";
 import { tickEvalRuns } from "../eval-runner";
 import { SqlManagedSessionsComposition, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
 import { EnvironmentWorkEnqueuerService, admitAllSessionCreates, recoverClaimableWorkWakeups } from "@open-managed-agents/managed-agents-application";
@@ -63,11 +71,25 @@ function envCron(env: Env, key: string, fallback: string): string {
   return raw && raw.trim() ? raw : fallback;
 }
 
-export function buildCfScheduler(env: Env): CfScheduler {
-  const scheduler = createCfScheduler();
+export function buildCfScheduler(
+  env: Env,
+  opts?: { onOutcome?: (outcome: ScheduleRunOutcome) => void },
+): CfScheduler {
+  const leaseDb = (env as unknown as Record<string, D1Database | undefined>).MAIN_DB;
+  const scheduler = createCfScheduler({
+    ...(leaseDb ? { lease: createSqlScheduleLease(new CfD1SqlClient(leaseDb)) } : {}),
+    ownerId: "cf-worker",
+    logger: {
+      info: (ctx, msg) => log(ctx, msg),
+      warn: (ctx, msg) => logError(ctx, msg),
+      error: (ctx, msg) => logError(ctx, msg),
+    },
+    ...(opts?.onOutcome ? { onOutcome: opts.onOutcome } : {}),
+  });
   const tickCron = envCron(env, "EVAL_TICK_CRON", "* * * * *");
   const memoryCron = envCron(env, "MEMORY_RETENTION_CRON", "* * * * *");
   const webhookCron = envCron(env, "WEBHOOK_EVENTS_RETENTION_CRON", "* * * * *");
+  const oauthKeepaliveCron = envCron(env, "OAUTH_KEEPALIVE_CRON", "* * * * *");
   scheduler.register({
     name: "session-work-recovery", cron: "* * * * *",
     handler: async () => {
@@ -150,6 +172,62 @@ export function buildCfScheduler(env: Env): CfScheduler {
       log({ op: "cron.sandbox_orphan_reclaim", ...(await response.json() as Record<string, unknown>) }, "sandbox orphan reclaim ok");
     },
   });
+
+  // Proactive OAuth keepalive for managed Vault credentials (`mcp_oauth` + `cap_cli`)
+  // across every configured D1 shard. Wrangler ticks every minute; `minIntervalMs`
+  // keeps sweeps bounded to once every 5 minutes via the shared SQL cooldown lease.
+  if (env.PLATFORM_ROOT_SECRET) {
+    scheduler.register(
+      oauthKeepaliveJob({
+        cron: oauthKeepaliveCron,
+        minIntervalMs: 5 * 60_000,
+        logger: {
+          info: (ctx, msg) => log(ctx, msg),
+          warn: (ctx, msg) => logError(ctx, msg),
+          error: (ctx, msg) => logError(ctx, msg),
+        },
+        runSweep: async (ctx) => {
+          const totals = {
+            scanned: 0,
+            eligible: 0,
+            refreshed: 0,
+            alreadyRotated: 0,
+            skippedInactive: 0,
+            skippedLeaseHeld: 0,
+            skippedBackoff: 0,
+            skippedTerminal: 0,
+            transientFailures: 0,
+            terminalFailures: 0,
+            truncated: false,
+          };
+          await forEachShardServices(env, async (_services, shardName) => {
+            const db = (env as unknown as Record<string, D1Database | undefined>)[shardName];
+            if (!db) return;
+            const sql = new CfD1SqlClient(db);
+            const resolver = createManagedCredentialResolver(env, db);
+            const report = await resolver.runKeepaliveSweep({
+              lease: createSqlScheduleLease(sql),
+              stateStore: createSqlOAuthKeepaliveStateStore(sql),
+              ownerId: `cf-worker:${shardName}`,
+              ...(ctx?.signal ? { signal: ctx.signal } : {}),
+            });
+            totals.scanned += report.scanned;
+            totals.eligible += report.eligible;
+            totals.refreshed += report.refreshed;
+            totals.alreadyRotated += report.alreadyRotated;
+            totals.skippedInactive += report.skippedInactive;
+            totals.skippedLeaseHeld += report.skippedLeaseHeld;
+            totals.skippedBackoff += report.skippedBackoff;
+            totals.skippedTerminal += report.skippedTerminal;
+            totals.transientFailures += report.transientFailures;
+            totals.terminalFailures += report.terminalFailures;
+            totals.truncated = totals.truncated || report.truncated;
+          });
+          return totals satisfies OAuthKeepaliveSweepSummary;
+        },
+      }),
+    );
+  }
 
   return scheduler;
 }

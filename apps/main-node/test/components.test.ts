@@ -254,4 +254,18 @@ describe("createNodeControlPlane(components)", () => {
     const alice = await cp.fetch(new Request("http://localhost/v1/agents", { headers: { ...v1, "x-test-user": "alice" } }));
     expect(alice.status).toBe(200);
   });
+
+  it("registers and executes the oauth-keepalive scheduled job when PLATFORM_ROOT_SECRET is configured", async () => {
+    const withoutSecret = await boot(await nodeDefaults(testConfig({ PLATFORM_ROOT_SECRET: undefined })));
+    expect(withoutSecret.scheduler.list().some((j) => j.name === "oauth-keepalive")).toBe(false);
+
+    const cp = await boot(await nodeDefaults(testConfig({ PLATFORM_ROOT_SECRET: "keepalive-secret-0123456789" })));
+    const job = cp.scheduler.list().find((j) => j.name === "oauth-keepalive");
+    expect(job).toBeDefined();
+    expect(job?.cron).toBe("*/5 * * * *");
+    expect(job?.lease?.ttlMs).toBeGreaterThan(0);
+
+    const outcome = await cp.scheduler.run("oauth-keepalive", { force: true });
+    expect(outcome.status).toBe("completed");
+  });
 });

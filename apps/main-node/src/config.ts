@@ -250,6 +250,7 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
       memoryRetention: cron("MEMORY_RETENTION_CRON", "* * * * *"),
       webhookEventsRetention: cron("WEBHOOK_EVENTS_RETENTION_CRON", "* * * * *"),
       linearDispatch: cron("LINEAR_DISPATCH_CRON", "* * * * *"),
+      oauthKeepalive: cron("OAUTH_KEEPALIVE_CRON", "*/5 * * * *"),
     },
     sandbox: {
       environment: env,

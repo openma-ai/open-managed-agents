@@ -147,6 +147,7 @@ export interface NodeConfig {
     memoryRetention: string;
     webhookEventsRetention: string;
     linearDispatch: string;
+    oauthKeepalive: string;
   };
   sandbox: {
     /**

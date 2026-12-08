@@ -5,11 +5,18 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./ports": "./src/ports.ts",
+    "./runner": "./src/runner.ts",
     "./cf": "./src/adapters/cf.ts",
     "./node": "./src/adapters/node.ts",
+    "./manual": "./src/adapters/manual.ts",
+    "./http": "./src/adapters/http.ts",
+    "./lease/memory": "./src/lease/memory.ts",
+    "./lease/sql": "./src/lease/sql.ts",
     "./jobs/memory-retention": "./src/jobs/memory-retention.ts",
     "./jobs/webhook-events-retention": "./src/jobs/webhook-events-retention.ts",
-    "./jobs/linear-dispatch": "./src/jobs/linear-dispatch.ts"
+    "./jobs/linear-dispatch": "./src/jobs/linear-dispatch.ts",
+    "./jobs/oauth-keepalive": "./src/jobs/oauth-keepalive.ts"
   },
   "dependencies": {
     "@open-managed-agents/shared": "workspace:*",

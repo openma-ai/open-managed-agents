@@ -51,6 +51,20 @@ export interface ListCredentialRecords {
   position?: CredentialListPosition;
 }
 
+export interface ActiveCredentialCursor {
+  workspaceId: string;
+  credentialId: string;
+}
+
+export interface ListActiveCredentialRecords {
+  limit: number;
+  after?: ActiveCredentialCursor;
+}
+
+export interface ScopedStoredCredential extends StoredCredential {
+  workspaceId: string;
+}
+
 export interface CredentialStore {
   insert(input: InsertCredential): Promise<StoredCredential>;
   find(input: CredentialLocation): Promise<StoredCredential | null>;
@@ -58,4 +72,8 @@ export interface CredentialStore {
   archive(input: ArchiveCredentialRecord): Promise<ArchiveCredentialRecordResult>;
   delete(input: CredentialLocation): Promise<DeleteCredentialRecordResult>;
   list(input: ListCredentialRecords): Promise<StoredCredential[]>;
+  /** Paginated cross-workspace scan of active (non-archived) credentials ordered
+   *  deterministically by `(workspaceId, credentialId)` for background maintenance
+   *  (e.g. proactive OAuth keepalive). */
+  listActive?(input: ListActiveCredentialRecords): Promise<ScopedStoredCredential[]>;
 }

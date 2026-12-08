@@ -51,6 +51,7 @@ describe("loadNodeConfig", () => {
       memoryRetention: "* * * * *",
       webhookEventsRetention: "* * * * *",
       linearDispatch: "* * * * *",
+      oauthKeepalive: "*/5 * * * *",
     });
     expect(config.sandbox.environment).toBe(minimal);
   });

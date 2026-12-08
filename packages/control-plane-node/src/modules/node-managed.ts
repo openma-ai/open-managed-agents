@@ -1251,6 +1251,7 @@ export async function createManagedNodeRuntime(
   );
 
   return {
+    managedCredentialResolver,
     managedCredentialEgressRoutes,
     mcpProxyPorts,
     inferenceProxyPorts,

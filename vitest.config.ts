@@ -301,11 +301,18 @@ export default defineConfig({
       { find: "@open-managed-agents/oma-api", replacement: "./packages/oma-api/src/index.ts" },
 
       // ─── scheduler (subpaths matter) ──────────────────────────────────
+      { find: "@open-managed-agents/scheduler/ports", replacement: "./packages/scheduler/src/ports.ts" },
+      { find: "@open-managed-agents/scheduler/runner", replacement: "./packages/scheduler/src/runner.ts" },
       { find: "@open-managed-agents/scheduler/cf", replacement: "./packages/scheduler/src/adapters/cf.ts" },
       { find: "@open-managed-agents/scheduler/node", replacement: "./packages/scheduler/src/adapters/node.ts" },
+      { find: "@open-managed-agents/scheduler/manual", replacement: "./packages/scheduler/src/adapters/manual.ts" },
+      { find: "@open-managed-agents/scheduler/http", replacement: "./packages/scheduler/src/adapters/http.ts" },
+      { find: "@open-managed-agents/scheduler/lease/memory", replacement: "./packages/scheduler/src/lease/memory.ts" },
+      { find: "@open-managed-agents/scheduler/lease/sql", replacement: "./packages/scheduler/src/lease/sql.ts" },
       { find: "@open-managed-agents/scheduler/jobs/memory-retention", replacement: "./packages/scheduler/src/jobs/memory-retention.ts" },
       { find: "@open-managed-agents/scheduler/jobs/webhook-events-retention", replacement: "./packages/scheduler/src/jobs/webhook-events-retention.ts" },
       { find: "@open-managed-agents/scheduler/jobs/linear-dispatch", replacement: "./packages/scheduler/src/jobs/linear-dispatch.ts" },
+      { find: "@open-managed-agents/scheduler/jobs/oauth-keepalive", replacement: "./packages/scheduler/src/jobs/oauth-keepalive.ts" },
       { find: "@open-managed-agents/scheduler", replacement: "./packages/scheduler/src/index.ts" },
 
       // ─── queue ────────────────────────────────────────────────────────

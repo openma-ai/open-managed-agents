@@ -5,9 +5,11 @@ import type {
   CredentialStore,
   DeleteCredentialRecordResult,
   InsertCredential,
+  ListActiveCredentialRecords,
   ListCredentialRecords,
   ReplaceCredential,
   ReplaceCredentialResult,
+  ScopedStoredCredential,
   StoredCredential,
 } from "@open-managed-agents/credential-store";
 
@@ -124,5 +126,34 @@ export class MemoryCredentialStore implements CredentialStore {
         || left.credential.id.localeCompare(right.credential.id))
       .slice(0, input.limit)
       .map(clone);
+  }
+
+  async listActive(input: ListActiveCredentialRecords): Promise<ScopedStoredCredential[]> {
+    if (!Number.isInteger(input.limit) || input.limit < 1) {
+      throw new Error("Credential listActive limit must be a positive integer");
+    }
+    const items: ScopedStoredCredential[] = [];
+    for (const [workspaceId, vaults] of this.workspaces.entries()) {
+      for (const records of vaults.values()) {
+        for (const record of records.values()) {
+          if (record.credential.archivedAt !== null) continue;
+          if (
+            input.after !== undefined
+            && (workspaceId < input.after.workspaceId
+              || (workspaceId === input.after.workspaceId
+                && record.credential.id <= input.after.credentialId))
+          ) {
+            continue;
+          }
+          items.push({ workspaceId, ...clone(record) });
+        }
+      }
+    }
+    items.sort((a, b) =>
+      a.workspaceId !== b.workspaceId
+        ? (a.workspaceId < b.workspaceId ? -1 : 1)
+        : (a.credential.id < b.credential.id ? -1 : a.credential.id > b.credential.id ? 1 : 0),
+    );
+    return items.slice(0, input.limit);
   }
 }

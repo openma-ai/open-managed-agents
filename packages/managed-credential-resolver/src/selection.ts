@@ -15,6 +15,9 @@ export interface ManagedCredentialRefresh {
   tokenEndpoint: string;
   clientId?: string;
   clientSecret?: string;
+  tokenEndpointAuth?: "none" | "client_secret_post" | "client_secret_basic";
+  resource?: string;
+  scope?: string;
 }
 
 export interface ManagedCredentialTarget {
@@ -60,12 +63,17 @@ function mcpOAuthRefresh(credential: Credential): ManagedCredentialRefresh | und
   if (!auth.refresh.refreshToken || !auth.refresh.tokenEndpoint) return undefined;
   const endpointAuth = auth.refresh.tokenEndpointAuth;
   const clientSecret = endpointAuth.type === "none" ? null : endpointAuth.clientSecret;
+  const resource = auth.refresh.resource?.trim() || undefined;
+  const scope = auth.refresh.scope?.trim() || undefined;
   return {
     credentialId: credential.id,
     vaultId: credential.vaultId,
     tokenEndpoint: auth.refresh.tokenEndpoint,
     clientId: auth.refresh.clientId,
+    tokenEndpointAuth: endpointAuth.type,
     ...(clientSecret ? { clientSecret } : {}),
+    ...(resource ? { resource } : {}),
+    ...(scope ? { scope } : {}),
   };
 }
 
@@ -74,12 +82,35 @@ function capCliRefresh(credential: Credential, spec: CapSpec): ManagedCredential
   if (auth.type !== "cap_cli" || !auth.refreshToken) return undefined;
   const deviceFlow = spec.oauth?.device_flow;
   if (!deviceFlow?.token_url) return undefined;
+  const clientId = deviceFlow.client_id.trim();
+  if (!clientId || clientId.startsWith("__cap_")) return undefined;
   return {
     credentialId: credential.id,
     vaultId: credential.vaultId,
     tokenEndpoint: deviceFlow.token_url,
-    clientId: deviceFlow.client_id,
+    clientId,
+    tokenEndpointAuth: "none",
   };
+}
+
+/**
+ * Resolve OAuth refresh metadata for any managed Vault credential (`mcp_oauth`
+ * or `cap_cli`), or `null` when the credential cannot be refreshed automatically.
+ */
+export function refreshSpecForCredential(
+  credential: Credential,
+  registry: SpecRegistry,
+): ManagedCredentialRefresh | null {
+  if (credential.archivedAt !== null) return null;
+  if (credential.auth.type === "mcp_oauth") {
+    return mcpOAuthRefresh(credential) ?? null;
+  }
+  if (credential.auth.type === "cap_cli") {
+    const spec = registry.byCliId(credential.auth.cliId);
+    if (spec === null) return null;
+    return capCliRefresh(credential, spec) ?? null;
+  }
+  return null;
 }
 
 /**

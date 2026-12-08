@@ -1,13 +1,15 @@
-// Node Scheduler adapter — wraps `croner`. Each registered job becomes
-// one Cron instance on start(); stop() cancels them all.
-//
-// Multi-replica safety is handled per-job: retention sweeps use SQL
-// `DELETE WHERE` which is naturally idempotent across replicas; eval-tick
-// scans `evals.listActive()` which uses status-indexed selects (and the
-// PG queue's SKIP LOCKED makes message handlers safe). We do NOT add any
-// distributed-lock layer here — overkill for the workloads we have.
+// Node Scheduler adapter — drives the shared ScheduleRunner via `croner`.
+// Each registered job becomes one Cron instance on start(); stop() cancels all.
 
-import type { CronHandler, RegisteredJob, Scheduler } from "../ports";
+import type {
+  CronHandler,
+  RegisteredJob,
+  RunJobOptions,
+  ScheduleRunOutcome,
+  ScheduleRunnerOptions,
+  Scheduler,
+} from "../ports";
+import { createScheduleRunner } from "../runner";
 
 interface CronInstance {
   stop(): void;
@@ -21,39 +23,46 @@ interface CronCtor {
   ): CronInstance;
 }
 
-export interface NodeSchedulerOptions {
-  /** Optional logger; defaults to console. Errors thrown by handlers are
-   *  reported here — a failing handler must NEVER kill the scheduler. */
-  logger?: { warn: (msg: string, err?: unknown) => void };
-}
+export interface NodeSchedulerOptions extends ScheduleRunnerOptions {}
 
 export function createNodeScheduler(opts: NodeSchedulerOptions = {}): Scheduler {
-  const log = opts.logger ?? { warn: (m, e) => console.warn(m, e) };
-  const jobs: RegisteredJob[] = [];
+  const logger = opts.logger;
+  const runner = createScheduleRunner(opts);
   const live: CronInstance[] = [];
   let started = false;
 
   return {
     register(job) {
       if (started) throw new Error("Scheduler.register called after start()");
-      jobs.push(job);
+      runner.register(job);
+    },
+    list() {
+      return runner.list();
+    },
+    run(name: string, runOpts?: RunJobOptions): Promise<ScheduleRunOutcome> {
+      return runner.run(name, runOpts);
+    },
+    dispatch(cronExpr: string, runOpts?: RunJobOptions): Promise<ScheduleRunOutcome[]> {
+      return runner.dispatch(cronExpr, runOpts);
     },
     async start() {
       if (started) return;
       started = true;
-      // Lazy-import croner so consumers that only use the CF adapter
+      // Lazy-import croner so consumers that only use CF/manual/http adapters
       // don't need it installed.
       const Cron = (await import(/* @vite-ignore */ "croner" as string)).Cron as CronCtor;
-      for (const job of jobs) {
+      for (const job of runner.list()) {
         const c = new Cron(
           job.cron,
           {
-            protect: true,
-            catch: (err) => log.warn(`[scheduler] job=${job.name} threw`, err),
+            protect: job.singleton !== false,
+            catch: (err) =>
+              (logger ?? { warn: (ctx, m) => console.warn(m, ctx) }).warn(
+                { op: `scheduler.${job.name}.cron_error`, job: job.name, err },
+                `[scheduler] job=${job.name} threw`,
+              ),
           },
-          () => Promise.resolve(job.handler() as Promise<void> | void).catch((err) =>
-            log.warn(`[scheduler] job=${job.name} threw`, err),
-          ),
+          () => runner.run(job.name).then(() => undefined),
         );
         live.push(c);
       }
@@ -67,3 +76,5 @@ export function createNodeScheduler(opts: NodeSchedulerOptions = {}): Scheduler 
     },
   };
 }
+
+export type { CronHandler, RegisteredJob, ScheduleRunOutcome };

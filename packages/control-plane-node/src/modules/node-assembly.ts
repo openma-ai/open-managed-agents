@@ -8,6 +8,9 @@ import { createNodeRoleSupervisor } from "../lib/node-role-layers.js";
 import { setDbBoundaryLogger } from "@open-managed-agents/sql-client";
 import { Disposables } from "../lifecycle.js";
 import { installDbUnhandledRejectionNet } from "../lib/db-unhandled-rejection.js";
+import type { Scheduler } from "@open-managed-agents/scheduler/ports";
+import { createSqlScheduleLease } from "@open-managed-agents/scheduler/lease/sql";
+import { createSqlOAuthKeepaliveStateStore } from "@open-managed-agents/scheduler/jobs/oauth-keepalive";
 import { buildNodeScheduler } from "../lib/node-scheduler-jobs.js";
 import { nodeEvalDeps } from "../lib/node-eval-runtime.js";
 import { createNodeRuntime } from "./node-runtime.js";
@@ -35,6 +38,8 @@ export interface NodeControlPlane {
   /** What this control plane was assembled from. */
   readonly components: NodeComponents;
   readonly logger: Logger;
+  /** Runtime scheduler owning background cron jobs (evals, retention, OAuth keepalive). */
+  readonly scheduler: Scheduler;
   fetch(request: Request): Response | Promise<Response>;
   /** Start background work owned by a standalone process (execution poller, scheduler). */
   start(): Promise<void>;
@@ -84,6 +89,7 @@ async function buildNodeControlPlaneUnlocked(
     config, processMode, logger, metrics, backendDescription, platformRootSecret, sql,
     evalsService, kv,
     memoryService, managedSessionExecutionWorker, managedToolWorker, managedEnvironmentWorkWorker, sharedSessionOutputs,
+    managedCredentialResolver,
   } = runtime;
   setDbBoundaryLogger((record) => {
     const level = record.outcome === "error" ? "error" : record.retryCount > 0 ? "warn" : "info";
@@ -92,17 +98,31 @@ async function buildNodeControlPlaneUnlocked(
 
   const app = await mountNodeHttp(runtime, disposables, runtime.workFinalizationHost);
 
-  // Cron — eval-tick + memory retention sweep + (when integrations schema is
-  // applied) webhook-events retention. Linear dispatch is left un-wired here
-  // because main-node doesn't construct a LinearProvider; pass `linearSweeper`
-  // when an in-process gateway lands.
+  // Cron — eval-tick + memory retention sweep + OAuth keepalive + (when
+  // integrations schema is applied) webhook-events retention. Linear dispatch
+  // is left un-wired here because main-node doesn't construct a LinearProvider;
+  // pass `linearSweeper` when an in-process gateway lands.
+  const scheduleLease = createSqlScheduleLease(sql);
+  const oauthKeepaliveStateStore = createSqlOAuthKeepaliveStateStore(sql);
   const scheduler = buildNodeScheduler({
     evalServices: { evals: evalsService, kv },
     evalRuntime: nodeEvalDeps(runtime),
     memory: memoryService,
+    sql,
+    lease: scheduleLease,
+    ownerId: config.execution.ownerId,
     integrationsSql: platformRootSecret ? sql : null,
     sessionOutputGarbageCollection: sharedSessionOutputs
       ? () => sharedSessionOutputs.collectGarbage() : null,
+    oauthKeepalive: platformRootSecret
+      ? (ctx) =>
+          managedCredentialResolver.runKeepaliveSweep({
+            lease: scheduleLease,
+            stateStore: oauthKeepaliveStateStore,
+            ownerId: config.execution.ownerId,
+            ...(ctx?.signal ? { signal: ctx.signal } : {}),
+          })
+      : null,
     cron: config.cron,
   });
   const role: NodeRole = config.role ?? "all";
@@ -149,6 +169,7 @@ async function buildNodeControlPlaneUnlocked(
     capabilities: roleSupervisor.capabilities,
     backendDescription,
     logger,
+    scheduler,
     fetch: (request) => app.fetch(request),
     async start() {
       if (started) return;

@@ -108,4 +108,29 @@ describe("SqlCredentialStore", () => {
       credentialId: first.id,
     })).resolves.toEqual({ credential: first, revision: 1 });
   });
+
+  it("paginates active credentials across workspaces via listActive and skips archived rows", async () => {
+    const store = new SqlCredentialStore(client, new TestCipher());
+    await store.insert({ workspaceId: "ws_b", credential: credential("c_01", "2026-08-26T10:00:00.000Z") });
+    await store.insert({ workspaceId: "ws_a", credential: credential("c_02", "2026-08-26T10:00:00.000Z") });
+    await store.insert({ workspaceId: "ws_a", credential: credential("c_01", "2026-08-26T10:00:00.000Z") });
+    await store.insert({ workspaceId: "ws_a", credential: credential("c_archived", "2026-08-26T10:00:00.000Z") });
+    await store.archive({
+      workspaceId: "ws_a",
+      vaultId: "vlt_01",
+      credentialId: "c_archived",
+      archivedAt: "2026-08-26T11:00:00.000Z",
+    });
+
+    const page1 = await store.listActive({ limit: 2 });
+    expect(page1.map((r) => `${r.workspaceId}:${r.credential.id}`)).toEqual([
+      "ws_a:c_01",
+      "ws_a:c_02",
+    ]);
+    const page2 = await store.listActive({
+      limit: 2,
+      after: { workspaceId: "ws_a", credentialId: "c_02" },
+    });
+    expect(page2.map((r) => `${r.workspaceId}:${r.credential.id}`)).toEqual(["ws_b:c_01"]);
+  });
 });

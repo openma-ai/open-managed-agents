@@ -1,45 +1,57 @@
-// CF Scheduler adapter — bridges wrangler `triggers.crons` to registered
-// handlers via cron-expression match.
+// Cloudflare Workers Scheduler adapter — bridges wrangler `triggers.crons`
+// (`scheduled(controller, env, ctx)`) into the shared ScheduleRunner.
 //
-// Wrangler still owns the cron schedule (it has to — CF dispatches based
-// on its own config); this adapter is the lookup table from the
-// `controller.cron` string the runtime hands the worker into the matching
-// handler. start()/stop() are no-ops because CF is the cron source.
+// Wrangler owns the tick cadence; this adapter runs matching jobs through the
+// shared gate -> singleton -> distributed-lease -> handler pipeline.
 
-import type { CronHandler, RegisteredJob, Scheduler } from "../ports";
+import type {
+  CronHandler,
+  RegisteredJob,
+  RunJobOptions,
+  ScheduleRunOutcome,
+  ScheduleRunnerOptions,
+  Scheduler,
+} from "../ports";
+import { createScheduleRunner } from "../runner";
 
 export interface CfScheduler extends Scheduler {
-  /** Look up the handler whose cron matches `cronExpr` and invoke it. Returns
-   *  the names of dispatched handlers (CF schedules can match multiple
-   *  registrations if two share the same expression). */
-  dispatch(cronExpr: string): Promise<string[]>;
-  /** All registered jobs, for diagnostics / health endpoints. */
-  list(): RegisteredJob[];
+  /** Schedule every job matching `cronExpr` independently via `ctx.waitUntil`
+   *  so a slow job cannot block sibling jobs on the same tick. */
+  dispatchWithWaitUntil(
+    cronExpr: string,
+    waitUntil: (promise: Promise<unknown>) => void,
+    opts?: RunJobOptions,
+  ): string[];
 }
 
-export function createCfScheduler(): CfScheduler {
-  const jobs: RegisteredJob[] = [];
+export function createCfScheduler(opts: ScheduleRunnerOptions = {}): CfScheduler {
+  const runner = createScheduleRunner(opts);
+
   return {
     register(job) {
-      jobs.push(job);
+      runner.register(job);
     },
     start() {},
     stop() {},
     list() {
-      return [...jobs];
+      return runner.list();
     },
-    async dispatch(cronExpr) {
-      const matches = jobs.filter((j) => j.cron === cronExpr);
+    run(name, runOpts) {
+      return runner.run(name, runOpts);
+    },
+    dispatch(cronExpr, runOpts) {
+      return runner.dispatch(cronExpr, runOpts);
+    },
+    dispatchWithWaitUntil(cronExpr, waitUntil, runOpts) {
       const dispatched: string[] = [];
-      // Run all matches sequentially — CF entry already wraps each in
-      // ctx.waitUntil, so a slow handler doesn't block the dispatcher.
-      for (const job of matches) {
-        await Promise.resolve(job.handler() as Promise<void> | void);
+      for (const job of runner.list()) {
+        if (job.cron !== cronExpr) continue;
         dispatched.push(job.name);
+        waitUntil(runner.run(job.name, runOpts));
       }
       return dispatched;
     },
   };
 }
 
-export type { CronHandler, RegisteredJob };
+export type { CronHandler, RegisteredJob, ScheduleRunOutcome };

@@ -1774,19 +1774,19 @@ export default {
   // Each registered handler runs under ctx.waitUntil so a slow tick
   // doesn't block the runtime.
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    const scheduler = buildCfScheduler(env);
-    for (const job of scheduler.list()) {
-      if (job.cron !== controller.cron) continue;
-      ctx.waitUntil(
-        Promise.resolve(job.handler()).catch((err) => {
-          logError({ op: `cron.${job.name}`, err }, `cron job ${job.name} failed`);
-          recordEvent(env.ANALYTICS, {
-            op: `cron.${job.name}.failed`,
-            ...errFields(err),
-          });
-        }),
-      );
-    }
+    const scheduler = buildCfScheduler(env, {
+      onOutcome: (outcome) => {
+        if (outcome.status !== "failed") return;
+        logError({ op: `cron.${outcome.job}`, err: outcome.error }, `cron job ${outcome.job} failed`);
+        recordEvent(env.ANALYTICS, {
+          op: `cron.${outcome.job}.failed`,
+          ...errFields(outcome.error),
+        });
+      },
+    });
+    scheduler.dispatchWithWaitUntil(controller.cron, (promise) => ctx.waitUntil(promise), {
+      now: new Date(controller.scheduledTime),
+    });
   },
   // Cloudflare Queue consumer for R2 Event Notifications on MEMORY_BUCKET.
   // The runtime-agnostic dispatcher routes to the main consumer or the

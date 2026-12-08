@@ -3,6 +3,13 @@ import type { StoredCredential } from "@open-managed-agents/credential-store";
 import type { ManagedCredentialResolverPorts } from "./ports";
 import { findActiveCredential, refreshCredential } from "./refresh";
 import {
+  runOAuthKeepaliveSweep,
+  type KeepaliveLeasePort,
+  type OAuthKeepalivePolicy,
+  type OAuthKeepaliveStateStore,
+  type OAuthKeepaliveSweepReport,
+} from "./keepalive";
+import {
   compileVaultSubstitutions,
   vaultSandboxCredentialIds,
   type VaultSubstitutionSecret,
@@ -183,5 +190,23 @@ export class ManagedCredentialResolver {
         /* already consumed */
       }
     }
+  }
+
+  /**
+   * Proactively keep active `mcp_oauth` and refreshable `cap_cli` credentials
+   * fresh before expiry or idle-window expiration.
+   */
+  runKeepaliveSweep(opts?: {
+    lease?: KeepaliveLeasePort;
+    stateStore?: OAuthKeepaliveStateStore;
+    ownerId?: string;
+    policy?: Partial<OAuthKeepalivePolicy>;
+    signal?: AbortSignal;
+  }): Promise<OAuthKeepaliveSweepReport> {
+    return runOAuthKeepaliveSweep({
+      ports: this.ports,
+      registry: this.registry,
+      ...opts,
+    });
   }
 }

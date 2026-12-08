@@ -5,9 +5,11 @@ import type {
   CredentialStore,
   DeleteCredentialRecordResult,
   InsertCredential,
+  ListActiveCredentialRecords,
   ListCredentialRecords,
   ReplaceCredential,
   ReplaceCredentialResult,
+  ScopedStoredCredential,
   StoredCredential,
 } from "@open-managed-agents/credential-store";
 import type { Credential } from "@open-managed-agents/domain/credentials";
@@ -26,6 +28,10 @@ interface CredentialRow {
   created_at: number;
   updated_at: number;
   archived_at: number | null;
+}
+
+interface ScopedCredentialRow extends CredentialRow {
+  workspace_id: string;
 }
 
 function timestamp(value: string): number {
@@ -221,6 +227,36 @@ export class SqlCredentialStore implements CredentialStore {
       .all<CredentialRow>();
     return Promise.all(
       (rows.results ?? []).map((row) => this.toStoredCredential(row)),
+    );
+  }
+
+  async listActive(input: ListActiveCredentialRecords): Promise<ScopedStoredCredential[]> {
+    if (!Number.isInteger(input.limit) || input.limit < 1) {
+      throw new Error("Credential listActive limit must be a positive integer");
+    }
+    const conditions = ["archived_at IS NULL"];
+    const parameters: Array<string | number> = [];
+    if (input.after !== undefined) {
+      conditions.push("(workspace_id > ? OR (workspace_id = ? AND id > ?))");
+      parameters.push(input.after.workspaceId, input.after.workspaceId, input.after.credentialId);
+    }
+    parameters.push(input.limit);
+    const rows = await this.client
+      .prepare(
+        `SELECT workspace_id, id, vault_id, sealed_document, revision,
+                created_at, updated_at, archived_at
+           FROM managed_credentials
+          WHERE ${conditions.join(" AND ")}
+          ORDER BY workspace_id ASC, id ASC
+          LIMIT ?`,
+      )
+      .bind(...parameters)
+      .all<ScopedCredentialRow>();
+    return Promise.all(
+      (rows.results ?? []).map(async (row) => ({
+        workspaceId: row.workspace_id,
+        ...(await this.toStoredCredential(row)),
+      })),
     );
   }
 }

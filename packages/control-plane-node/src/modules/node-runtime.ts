@@ -106,6 +106,7 @@ export async function createNodeRuntime(
     managedMcpOAuthRoutes,
     managedMcpOAuthCliRoutes,
     managedMcpOAuthCliCallback,
+    managedCredentialResolver,
     managedCredentialEgressRoutes,
     managedUserProfilesRoutes,
   } = managed;
@@ -329,6 +330,7 @@ export async function createNodeRuntime(
     managedMcpOAuthRoutes,
     managedMcpOAuthCliRoutes,
     managedMcpOAuthCliCallback,
+    managedCredentialResolver,
     managedCredentialEgressRoutes,
     managedUserProfilesRoutes,
     kv,
