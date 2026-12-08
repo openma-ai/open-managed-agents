@@ -16,7 +16,7 @@
     "zod": "4.3.6"
   },
   "devDependencies": {
-    "@anthropic-ai/sdk": "1.3.0",
+    "@anthropic-ai/sdk": "1.17.0",
     "@open-managed-agents/managed-agents-adapters-runtime": "workspace:*",
     "@open-managed-agents/managed-agents-application": "workspace:*"
   }
