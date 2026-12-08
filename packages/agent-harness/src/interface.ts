@@ -366,7 +366,14 @@ export interface HarnessContext {
         }[];
       };
     };
-    environmentConfig?: { networking?: { type: string; allowed_hosts?: string[] } };
+    environmentConfig?: {
+      networking?: {
+        type: string;
+        allowed_hosts?: string[];
+        allow_mcp_servers?: boolean;
+        allow_package_managers?: boolean;
+      };
+    };
     /** Register a background task for completion notification (CC-style task_notification). */
     watchBackgroundTask?: (taskId: string, pid: string, outputFile: string, proc: ProcessHandle | null) => void;
     /** LLM full-body logging context. When set, the harness wraps each

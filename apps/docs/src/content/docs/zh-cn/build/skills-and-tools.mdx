@@ -29,7 +29,18 @@ import { Aside, Tabs, TabItem, LinkCard } from '@astrojs/starlight/components';
 }
 ```
 
-`web_fetch` 与 `web_search` 经 openma 的出站代理路由，因此沙箱没有直接的互联网访问时它们仍然可用。
+`web_fetch` 与 `web_search` 经由 OpenMA 宿主运行时执行，因此沙箱没有直接互联网访问时它们仍然可用。
+
+### Web 域名限制（`web_fetch` 与 `web_search`）
+
+`agent_toolset_20260401.configs` 中的 `web_fetch` 和 `web_search` 均支持配置 `allowed_domains` 或 `blocked_domains`（两者互斥；各 1–64 项，每项 1–255 个 ASCII 字符，不允许空数组或大小写不敏感重复；不限制时省略或传 `null`）。列出的域名同时覆盖该主机及其全部子域（`example.com` 覆盖 `example.com` 与 `sub.example.com`）。拒绝 scheme、端口、通配符（`*`）、IP 地址、单标签主机名、裸公共后缀、非 ASCII 字符以及 `localhost` / `.local` / `.internal` / `.localdomain` / `.invalid`，并返回 `400 invalid_request_error`（错误信息注明列表名与下标）。`web_search` 允许带路径后缀（如 `example.com/docs`），`web_fetch` 不允许路径。
+
+当 Session 运行在 `limited` Environment 中时：
+
+- `allowed_hosts` 同时约束 `web_fetch`（拦截时返回 `url_not_allowed`，重定向每一跳都会重新校验）和 `web_search`（过滤未放行结果；`allowed_hosts` 为空时两者都拿不到结果）。
+- 工具级 `allowed_domains` 只能在 Environment `allowed_hosts` 范围内收窄：由于工具域名同时覆盖裸域和所有子域，而 `allowed_hosts` 裸主机仅精确匹配、`*.example.com` 仅匹配子域，任何超出 `allowed_hosts` 覆盖范围的条目都会在创建或更新 Session 时返回 `400 invalid_request_error`。
+- `unrestricted` 与 `self_hosted` Environment 不限制 `web_fetch` / `web_search`。
+- 多 Agent 委派时，子 Agent 生效策略对 `allowed_domains` 取交集，对 `blocked_domains` 取并集。
 
 ## 自定义工具
 

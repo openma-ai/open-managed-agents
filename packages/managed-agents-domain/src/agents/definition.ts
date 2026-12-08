@@ -110,14 +110,14 @@ export type AgentToolConfigInput =
   | AgentSimpleToolConfigInput<"grep">
   | AgentSimpleToolConfigInput<"codemode">
   | (AgentSimpleToolConfigInput<"web_fetch"> & {
-      allowedDomains?: string[];
-      blockedDomains?: string[];
+      allowedDomains?: string[] | null;
+      blockedDomains?: string[] | null;
       maxContentTokens?: number | null;
       urlSources?: AgentWebFetchURLSources | null;
     })
   | (AgentSimpleToolConfigInput<"web_search"> & {
-      allowedDomains?: string[];
-      blockedDomains?: string[];
+      allowedDomains?: string[] | null;
+      blockedDomains?: string[] | null;
       userLocation?: AgentToolUserLocationInput | null;
     });
 

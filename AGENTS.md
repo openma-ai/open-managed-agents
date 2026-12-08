@@ -374,12 +374,17 @@ Environments define the sandbox where tools execute:
 {
   "networking": {
     "type": "limited",
-    "allowed_hosts": ["api.github.com", "registry.npmjs.org"],
+    "allowed_hosts": ["api.github.com", "*.npmjs.org"],
     "allow_mcp_servers": true,
     "allow_package_managers": true
   }
 }
 ```
+
+- `allowed_hosts` accepts bare hostnames (`example.com` — exact match only, case-insensitive, trailing dot normalized) or leading wildcards (`*.example.com` — subdomains only, excluding apex). Schemes, ports, paths, IPs, and invalid wildcards are rejected with `400 invalid_request_error` on create/update.
+- `allow_mcp_servers` defaults to `false`. Under `limited` networking with `allow_mcp_servers: false`, Session create/update returns `400 invalid_request_error` if the agent (or a predefined subagent) declares an MCP server whose host is not matched by `allowed_hosts`.
+- `allow_package_managers` defaults to `false`. Under `limited` networking with any non-empty `packages` list, `allow_package_managers` must be `true` or create/update returns `400 invalid_request_error`.
+- Under `limited` networking, `allowed_hosts` also constrains `web_fetch` and `web_search`; tool-level `allowed_domains` / `blocked_domains` can only narrow within `allowed_hosts` (otherwise Session create/update returns `400 invalid_request_error`). Legacy stored records remain readable/listable without breaking deserialization.
 
 ### Environment Status
 

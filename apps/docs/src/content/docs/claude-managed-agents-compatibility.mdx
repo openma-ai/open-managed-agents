@@ -174,11 +174,19 @@ narrates it.
   binding is the GKE dispatch Port's `warmPool` field
   (`packages/environment-dispatch-gke`).
 - **`fork` — planned.** There is no session/sandbox fork surface.
-- **General egress allowlist proxy — planned** (tracked in
+- **Sandbox-layer general egress allowlist proxy — in progress** (tracked in
+  [#295](https://github.com/openma-ai/open-managed-agents/issues/295) /
   [#297](https://github.com/openma-ai/open-managed-agents/issues/297)).
-  `Environment.config.networking` `type: "limited"` with `allowed_hosts` is
-  enforced **only inside the `web_fetch` tool**. `bash`/`curl`, `web_search`,
-  and MCP calls are not restricted by it.
+  `Environment.config.networking` `type: "limited"` (`allowed_hosts` exact bare
+  hostnames & `*.example.com` subdomains-only, `allow_mcp_servers`,
+  `allow_package_managers`) and tool-level `web_fetch` / `web_search`
+  `allowed_domains` / `blocked_domains` are validated on create/update and
+  enforced across `web_fetch`, `web_search`, and MCP tool registration on both
+  Node and Cloudflare paths. Universal sandbox-layer `bash`/`curl` egress
+  filtering across every driver is tracked separately in #295. Existing stored
+  legacy environments and agents remain readable/listable and keep non-config /
+  non-tool updates working; malformed legacy host entries fail closed at
+  runtime without throwing.
 - **Credential egress is enforced on one driver.** Only
   `managed-runtime-cloudflare` declares enforced live HTTPS interception.
   Every other driver reports `unsupported` unless the operator injects a

@@ -14,6 +14,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@open-managed-agents/domain": "workspace:*",
     "@open-managed-agents/managed-runtime-sandbox": "workspace:*",
     "@open-managed-agents/runtime-resource-contract": "workspace:*",
     "@open-managed-agents/sandbox": "workspace:*",

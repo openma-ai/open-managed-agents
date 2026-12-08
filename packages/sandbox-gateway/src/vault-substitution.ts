@@ -5,6 +5,8 @@
 // forwarder gateway run this one implementation. No plaintext ever leaves
 // VaultSubstitutionSecret (gateway side only).
 
+import { matchesAllowedHost } from "@open-managed-agents/domain/networking";
+
 export type HostPattern = string;
 
 /** Same shape as @open-managed-agents/sandbox `Substitution`: no plaintext. */
@@ -57,9 +59,7 @@ export function normalizeHost(host: string): string {
 /** CMA host patterns: exact, or `*.example.com` (subdomains, not the apex); `*` = any. */
 export function hostMatches(pattern: HostPattern, host: string): boolean {
   if (pattern === "*") return true;
-  const target = normalizeHost(host);
-  if (pattern.startsWith("*.")) return target.endsWith(`.${normalizeHost(pattern.slice(2))}`);
-  return normalizeHost(pattern) === target;
+  return matchesAllowedHost(host, pattern);
 }
 
 export const substitutesOnHost = (secret: VaultSubstitutionSecret, host: string): boolean =>

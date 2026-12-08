@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
 import { buildTools, ToolFailureError } from "../../packages/agent-harness/src/tools";
+import { resolvePinnedSubagent } from "../../packages/agent-harness/src/agent-snapshot";
 import * as toolHttpFetch from "../../packages/agent-harness/src/tool-http-fetch";
 import { TestSandbox } from "../../apps/agent/src/runtime/sandbox";
 import type { AgentConfig } from "@open-managed-agents/shared";
@@ -478,5 +479,303 @@ describe("glob / grep default directory (ADR 0016)", () => {
     const tools = await buildTools(makeAgentConfig(), sandbox);
     await tools.grep.execute({ pattern: "needle" }, TOOL_EXEC_OPTS).catch(() => "");
     expect(commands.some((c) => c.includes("/workspace"))).toBe(true);
+  });
+});
+
+describe("web_fetch & web_search domain restrictions and limited environment (#294 & #296)", () => {
+  it("web_fetch enforces allowed_domains, blocked_domains, and fast-fails blocked redirects during toMarkdown", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(null, {
+        status: 302,
+        headers: { Location: "https://blocked.example.com/secret" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const tools = await buildTools(
+      makeAgentConfig({
+        tools: [
+          {
+            type: "agent_toolset_20260401",
+            configs: [
+              {
+                name: "web_fetch",
+                allowed_domains: ["docs.example.com"],
+              },
+            ],
+          } as any,
+        ],
+      }),
+      new TestSandbox(),
+      {
+        toMarkdown: async () => ({ format: "markdown", data: "unused" }),
+        environmentConfig: {
+          networking: { type: "limited", allowed_hosts: ["*.example.com"] },
+        },
+      },
+    );
+
+    // Disallowed before fetch
+    const preErr = await failureText(
+      tools.web_fetch.execute({ url: "https://other.example.com/a" }, TOOL_EXEC_OPTS),
+    );
+    expect(preErr).toMatch(/url_not_allowed/);
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    // Allowed host redirects to disallowed host -> fast-fails without second raw fetch
+    const redirectErr = await failureText(
+      tools.web_fetch.execute({ url: "https://sub.docs.example.com/start" }, TOOL_EXEC_OPTS),
+    );
+    expect(redirectErr).toMatch(/url_not_allowed/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("web_search (DDG) enforces limited allowed_hosts, tool allowed_domains (with path prefix), blocked_domains, and empty allowed_hosts", async () => {
+    const ddgResults = [
+      { t: "Docs API", u: "https://docs.example.com/api/v1", a: "ok" },
+      { t: "Docs Evil Prefix", u: "https://docs.example.com/api-evil/x", a: "nope" },
+      { t: "Apex", u: "https://example.com/api/v1", a: "apex not matched by *.example.com" },
+      { t: "Blocked Sub", u: "https://secret.docs.example.com/api/x", a: "blocked" },
+      { t: "Other Host", u: "https://other.org/api", a: "outside" },
+    ];
+    const fetchSpy = vi.spyOn(toolHttpFetch, "fetchWebSearchGet").mockImplementation(async (url) => {
+      if (url.startsWith("https://duckduckgo.com/")) {
+        return new Response(`vqd='4-123456'`, { status: 200 });
+      }
+      return new Response(
+        `DDG.pageLayout.load('d',${JSON.stringify(ddgResults)});DDG.duckbar.load()`,
+        { status: 200 },
+      );
+    });
+
+    // Empty allowed_hosts yields [] without calling DDG
+    const emptyEnvTools = await buildTools(makeAgentConfig(), new TestSandbox(), {
+      environmentConfig: {
+        networking: { type: "limited", allowed_hosts: [] },
+      },
+    });
+    expect(await emptyEnvTools.web_search.execute({ query: "test" }, TOOL_EXEC_OPTS)).toBe("[]");
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+    // Combined limited allowed_hosts + tool allowed_domains with path prefix + blocked_domains
+    const filteredTools = await buildTools(
+      makeAgentConfig({
+        tools: [
+          {
+            type: "agent_toolset_20260401",
+            configs: [
+              {
+                name: "web_search",
+                allowed_domains: ["docs.example.com/api"],
+                blocked_domains: ["secret.docs.example.com"],
+              },
+            ],
+          } as any,
+        ],
+      }),
+      new TestSandbox(),
+      {
+        environmentConfig: {
+          networking: { type: "limited", allowed_hosts: ["*.example.com"] },
+        },
+      },
+    );
+    const out = JSON.parse(
+      String(await filteredTools.web_search.execute({ query: "docs", max_results: 5 }, TOOL_EXEC_OPTS)),
+    );
+    expect(out).toEqual([
+      { title: "Docs API", url: "https://docs.example.com/api/v1", description: "ok" },
+    ]);
+
+    // Unrestricted environment does not filter by allowed_hosts
+    const unrestrictedTools = await buildTools(makeAgentConfig(), new TestSandbox(), {
+      environmentConfig: { networking: { type: "unrestricted" } },
+    });
+    const allOut = JSON.parse(
+      String(await unrestrictedTools.web_search.execute({ query: "all", max_results: 10 }, TOOL_EXEC_OPTS)),
+    );
+    expect(allOut).toHaveLength(5);
+  });
+
+  it("web_search (Tavily) enforces limited allowed_hosts, empty allowed_hosts, and tool domain lists", async () => {
+    const capturedPayloads: Array<Record<string, unknown>> = [];
+    const postSpy = vi.spyOn(toolHttpFetch, "postTavilySearch").mockImplementation(async (body) => {
+      capturedPayloads.push(JSON.parse(body));
+      return new Response(
+        JSON.stringify({
+          results: [
+            { title: "Allowed", url: "https://docs.example.com/guide/1", content: "yes" },
+            { title: "Wrong Path", url: "https://docs.example.com/blog/1", content: "no" },
+            { title: "Outside", url: "https://evil.org/guide/1", content: "no" },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    // Empty allowed_hosts returns [] without contacting Tavily
+    const emptyTools = await buildTools(
+      makeAgentConfig({ tools: [{ type: "web_search_tavily" } as any] }),
+      new TestSandbox(),
+      {
+        TAVILY_API_KEY: "tvly-test",
+        environmentConfig: { networking: { type: "limited", allowed_hosts: [] } },
+      },
+    );
+    expect(await emptyTools.web_search.execute({ query: "q" }, TOOL_EXEC_OPTS)).toBe("[]");
+    expect(postSpy).toHaveBeenCalledTimes(0);
+
+    // Tool allowed_domains with path suffix passes include_domains and filters strictly on response
+    const tools = await buildTools(
+      makeAgentConfig({
+        tools: [
+          {
+            type: "agent_toolset_20260401",
+            configs: [{ name: "web_search", allowed_domains: ["docs.example.com/guide"] }],
+          } as any,
+          { type: "web_search_tavily" } as any,
+        ],
+      }),
+      new TestSandbox(),
+      {
+        TAVILY_API_KEY: "tvly-test",
+        environmentConfig: { networking: { type: "limited", allowed_hosts: ["*.example.com"] } },
+      },
+    );
+    const out = JSON.parse(
+      String(await tools.web_search.execute({ query: "q" }, TOOL_EXEC_OPTS)),
+    );
+    expect(capturedPayloads[0]?.include_domains).toEqual(["docs.example.com"]);
+    expect(out).toEqual([
+      { title: "Allowed", url: "https://docs.example.com/guide/1", snippet: "yes" },
+    ]);
+  });
+
+  it("web_search (Anthropic web_search_20250305) forwards allowedDomains / blockedDomains / userLocation and fails closed on empty allowed_hosts", async () => {
+    // Empty allowed_hosts replaces server tool with local empty-results tool
+    const emptyTools = await buildTools(
+      makeAgentConfig({ tools: [{ type: "web_search_20250305" } as any] }),
+      new TestSandbox(),
+      {
+        environmentConfig: { networking: { type: "limited", allowed_hosts: [] } },
+      },
+    );
+    expect(await emptyTools.web_search.execute({ query: "anything" }, TOOL_EXEC_OPTS)).toBe("[]");
+
+    // Limited environment without explicit tool allowed_domains derives allowedDomains from allowed_hosts
+    const limitedDerived = await buildTools(
+      makeAgentConfig({ tools: [{ type: "web_search_20250305" } as any] }),
+      new TestSandbox(),
+      {
+        environmentConfig: {
+          networking: { type: "limited", allowed_hosts: ["api.example.com", "*.docs.org"] },
+        },
+      },
+    );
+    expect((limitedDerived.web_search as any).args).toMatchObject({
+      allowedDomains: ["api.example.com", "docs.org"],
+    });
+
+    // Tool allowed_domains + user_location forwarded to Anthropic provider tool
+    const withAllowed = await buildTools(
+      makeAgentConfig({
+        tools: [
+          {
+            type: "agent_toolset_20260401",
+            configs: [
+              {
+                name: "web_search",
+                allowed_domains: ["docs.example.com/en"],
+                user_location: { type: "approximate", country: "US", city: "SF" },
+              },
+            ],
+          } as any,
+          { type: "web_search_20250305" } as any,
+        ],
+      }),
+      new TestSandbox(),
+      {
+        environmentConfig: {
+          networking: { type: "limited", allowed_hosts: ["*.example.com"] },
+        },
+      },
+    );
+    expect((withAllowed.web_search as any).args).toMatchObject({
+      allowedDomains: ["docs.example.com/en"],
+      userLocation: { type: "approximate", country: "US", city: "SF" },
+    });
+
+    // Unrestricted environment forwards blockedDomains
+    const withBlocked = await buildTools(
+      makeAgentConfig({
+        tools: [
+          {
+            type: "agent_toolset_20260401",
+            configs: [{ name: "web_search", blocked_domains: ["spam.example.org"] }],
+          } as any,
+          { type: "web_search_20250305" } as any,
+        ],
+      }),
+      new TestSandbox(),
+      {
+        environmentConfig: { networking: { type: "unrestricted" } },
+      },
+    );
+    expect((withBlocked.web_search as any).args).toMatchObject({
+      blockedDomains: ["spam.example.org"],
+    });
+  });
+
+  it("CF resolvePinnedSubagent narrows child web_fetch/web_search allowed_domains (intersect) and blocked_domains (union)", () => {
+    const parent = makeAgentConfig({
+      id: "agent_parent",
+      tools: [
+        {
+          type: "agent_toolset_20260401",
+          configs: [
+            { name: "web_fetch", allowed_domains: ["example.com", "other.org"] },
+            { name: "web_search", blocked_domains: ["bad1.org"] },
+          ],
+        } as any,
+      ],
+      multiagent: {
+        type: "multiagent_20261001",
+        advisor: { type: "disabled" },
+        workflows: { type: "disabled" },
+        subagents: {
+          type: "enabled",
+          inline_agents: { type: "disabled" },
+          predefined_agents: [
+            {
+              id: "agent_child",
+              name: "Child",
+              model: "claude-sonnet-4-6",
+              system: "Child",
+              version: 1,
+              mcp_servers: [],
+              skills: [],
+              tools: [
+                {
+                  type: "agent_toolset_20260401",
+                  configs: [
+                    { name: "web_fetch", allowed_domains: ["docs.example.com", "third.net"] },
+                    { name: "web_search", blocked_domains: ["bad2.org"] },
+                  ],
+                },
+              ],
+            } as any,
+          ],
+        },
+      } as any,
+    });
+
+    const child = resolvePinnedSubagent(parent, "agent_child");
+    const toolset = child.tools.find((t: any) => t.type === "agent_toolset_20260401") as any;
+    expect(toolset.configs.find((c: any) => c.name === "web_fetch")).toMatchObject({
+      allowed_domains: ["docs.example.com"],
+    });
+    expect(toolset.configs.find((c: any) => c.name === "web_search")).toMatchObject({
+      blocked_domains: ["bad1.org", "bad2.org"],
+    });
   });
 });

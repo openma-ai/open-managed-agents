@@ -455,10 +455,10 @@ describe("Networking limited mode", () => {
     expect(String(result)).toContain("stub");
   });
 
-  it("web_fetch allows subdomain matching for allowed hosts", async () => {
+  it("web_fetch enforces exact bare host vs leading-wildcard subdomain matching", async () => {
     mockWebFetchNetwork();
     const sandbox = new TestSandbox();
-    const tools = await buildTools(makeAgentConfig(), sandbox, {
+    const bareTools = await buildTools(makeAgentConfig(), sandbox, {
       environmentConfig: {
         networking: {
           type: "limited",
@@ -466,13 +466,30 @@ describe("Networking limited mode", () => {
         },
       },
     });
+    const bareSubErr = await failureText(
+      bareTools.web_fetch.execute({ url: "https://sub.example.com/data" }, TOOL_EXEC_OPTS),
+    );
+    expect(bareSubErr).toContain("url_not_allowed");
 
-    const result = await tools.web_fetch.execute(
+    const wildcardTools = await buildTools(makeAgentConfig(), sandbox, {
+      environmentConfig: {
+        networking: {
+          type: "limited",
+          allowed_hosts: ["*.example.com"],
+        },
+      },
+    });
+    const result = await wildcardTools.web_fetch.execute(
       { url: "https://sub.example.com/data" },
       TOOL_EXEC_OPTS
     );
     expect(result).not.toContain("not allowed");
     expect(String(result)).toContain("stub");
+
+    const apexErr = await failureText(
+      wildcardTools.web_fetch.execute({ url: "https://example.com/data" }, TOOL_EXEC_OPTS),
+    );
+    expect(apexErr).toContain("url_not_allowed");
   });
 
   it("web_fetch rejects invalid URLs when networking is limited", async () => {

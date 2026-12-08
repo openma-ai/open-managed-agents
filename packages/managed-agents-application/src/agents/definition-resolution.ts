@@ -42,10 +42,10 @@ function resolveToolConfig(
         ...common,
         name: input.name,
         type: input.name,
-        ...(input.allowedDomains !== undefined && {
+        ...(input.allowedDomains != null && {
           allowedDomains: input.allowedDomains,
         }),
-        ...(input.blockedDomains !== undefined && {
+        ...(input.blockedDomains != null && {
           blockedDomains: input.blockedDomains,
         }),
         ...(input.maxContentTokens !== undefined && {
@@ -60,10 +60,10 @@ function resolveToolConfig(
         ...common,
         name: input.name,
         type: input.name,
-        ...(input.allowedDomains !== undefined && {
+        ...(input.allowedDomains != null && {
           allowedDomains: input.allowedDomains,
         }),
-        ...(input.blockedDomains !== undefined && {
+        ...(input.blockedDomains != null && {
           blockedDomains: input.blockedDomains,
         }),
         ...(input.userLocation !== undefined && {

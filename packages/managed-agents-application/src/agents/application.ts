@@ -33,6 +33,7 @@ import {
   resolveAgentTools,
 } from "./definition-resolution";
 import { mergeMultiagent } from "./multiagent-merge";
+import { validateAgentWebToolDomainConfigs } from "@open-managed-agents/domain/networking";
 import {
   validateAcpStoredToolPermissions,
   validateAcpToolPermissionInput,
@@ -491,6 +492,12 @@ export class AgentsApplicationService implements AgentsApplicationPort {
     if (invalidAcpPermissions !== null) {
       return { type: "invalid_request", message: invalidAcpPermissions };
     }
+    const invalidWebToolDomains = validateAgentWebToolDomainConfigs(
+      command.tools ?? [],
+    );
+    if (invalidWebToolDomains !== null) {
+      return { type: "invalid_request", message: invalidWebToolDomains };
+    }
     let normalizedModel = normalizeModel(command.model);
     normalizedModel = applyOpenAiModelMaxTokens(normalizedModel, command.openma);
     const invalidModel = validateAgentModelCapacity(normalizedModel);
@@ -605,6 +612,12 @@ export class AgentsApplicationService implements AgentsApplicationPort {
       : validateAcpToolPermissionInput(nextHarness, command.tools ?? []);
     if (invalidAcpPermissions !== null) {
       return { type: "invalid_request", message: invalidAcpPermissions };
+    }
+    const invalidWebToolDomains = command.tools === undefined
+      ? null
+      : validateAgentWebToolDomainConfigs(command.tools ?? []);
+    if (invalidWebToolDomains !== null) {
+      return { type: "invalid_request", message: invalidWebToolDomains };
     }
     const resolvedMultiagent =
       command.multiagent === undefined

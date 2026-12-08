@@ -628,7 +628,7 @@ export async function processSessionDoUserMessage(
   void port.warmUpSandbox().catch(() => { /* surfaces via tool exec */ });
 
   const envId = port.state.environment_id;
-  let environmentConfig: { networking?: { type: string; allowed_hosts?: string[] } } | undefined;
+  let environmentConfig: { networking?: { type: string; allowed_hosts?: string[]; allow_mcp_servers?: boolean; allow_package_managers?: boolean } } | undefined;
   if (envId) {
     const envCfg = await port.getEnvConfig(envId);
     if (envCfg) {

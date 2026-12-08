@@ -158,10 +158,14 @@ managed-runtime 符合性表。每驱动生命周期/工作区能力写在同一
 - **Warm pools——规划中。** 没有可移植的 warm-pool 面。唯一真实绑定是 GKE
   dispatch Port 的 `warmPool` 字段（`packages/environment-dispatch-gke`）。
 - **`fork`——规划中。** 没有 session/沙箱 fork 面。
-- **通用出口白名单代理——规划中**（见
+- **沙箱层通用出口白名单代理——进行中**（见
+  [#295](https://github.com/openma-ai/open-managed-agents/issues/295) /
   [#297](https://github.com/openma-ai/open-managed-agents/issues/297)）。
-  `Environment.config.networking` `type: "limited"` 与 `allowed_hosts` **仅在
-  `web_fetch` 工具内**强制。`bash`/`curl`、`web_search` 与 MCP 调用不受其限制。
+  `Environment.config.networking` `type: "limited"`（`allowed_hosts` 裸主机精确匹配与
+  `*.example.com` 仅匹配子域、`allow_mcp_servers`、`allow_package_managers`）以及工具级
+  `web_fetch` / `web_search` 的 `allowed_domains` / `blocked_domains` 已在 API 创建/更新时校验，并在
+  Node 与 Cloudflare 两条路径的 `web_fetch`、`web_search` 与 MCP 工具注册中生效；跨所有沙箱驱动的
+  `bash`/`curl` 出口拦截由 #295 单独跟进。数据库中已存在的旧版 Environment 与 Agent 仍可正常读取、列表并更新非配置/非工具字段；运行时遇到格式不合法的旧规则会安全 fail-closed，不会抛异常。
 - **凭据出口仅在一个驱动上强制。** 只有 `managed-runtime-cloudflare` 声明强制
   的 live HTTPS 拦截。除非运营方通过 `options.credentialEgress` 注入经认证的
   实现，其他驱动报告 `unsupported`。

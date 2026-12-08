@@ -14,6 +14,7 @@
     "./files": "./src/files/index.ts",
     "./memory-stores": "./src/memory-stores/index.ts",
     "./memories": "./src/memories/index.ts",
+    "./networking": "./src/networking.ts",
     "./sessions": "./src/sessions/index.ts",
     "./skills": "./src/skills/index.ts",
     "./tunnels": "./src/tunnels/index.ts",

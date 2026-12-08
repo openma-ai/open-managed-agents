@@ -168,7 +168,7 @@ export function ensureSessionDoSandboxCreated(port: SessionDoSandboxPort): void 
         const envId = port.state.environment_id;
         const config = envId ? await port.getEnvConfig(envId) : null;
         return (config?.config as {
-          networking?: { type?: string; allowed_hosts?: string[]; allow_package_managers?: boolean };
+          networking?: { type?: string; allowed_hosts?: string[]; allow_mcp_servers?: boolean; allow_package_managers?: boolean };
         } | undefined)?.networking;
       },
       fence: () => port.executionFences.values().next().value,

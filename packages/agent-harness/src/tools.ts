@@ -33,13 +33,22 @@ import { buildPermissionReviewTranscript } from "./permission-review-context";
 // Concrete adapters (CF / Node / CDP / Disabled) live in the package and
 // dynamic-import their workerd / Node peers only at first launch().
 import type { BrowserHarness, BrowserBillingHook } from "@open-managed-agents/browser-harness";
+import {
+  evaluateWebToolUrlPolicy,
+  isMcpServerHostAllowed,
+  matchesWebDomainEntry,
+  parseHostPattern,
+  parseWebDomainEntry,
+} from "@open-managed-agents/domain/networking";
 import { fetchWebSearchGet, postTavilySearch, WEB_SEARCH_DDG_TIMEOUT_MS } from "./tool-http-fetch";
 import {
   fetchWebFetchUrl,
+  WebFetchHttpError,
   webFetchGuardError,
   webFetchHttpErrorMessage,
   WEB_FETCH_RAW_TIMEOUT_MS,
   WEB_FETCH_TIMEOUT_MS,
+  type WebFetchDomainPolicy,
   type WebFetchNetworking,
 } from "./web-fetch-http";
 import { CODEMODE_TOOL_NAME, createCodemodeTool, type CodemodeRuntime } from "./codemode";
@@ -531,7 +540,9 @@ function getEnabledTools(tools: AgentConfig["tools"]): Set<string> {
       }
 
       for (const c of ts.configs) {
-        if (c.enabled) enabled.add(c.name);
+        if (c.enabled === true) enabled.add(c.name);
+        else if (c.enabled === false) enabled.delete(c.name);
+        else if (defaultEnabled && defaultSet.has(c.name)) enabled.add(c.name);
         else enabled.delete(c.name);
       }
       return enabled;
@@ -819,7 +830,91 @@ export async function buildTools(
   }
 
 
+interface ExtractedWebToolConfig {
+  allowed_domains?: string[];
+  blocked_domains?: string[];
+  user_location?: {
+    type: "approximate";
+    city?: string | null;
+    country?: string | null;
+    region?: string | null;
+    timezone?: string | null;
+  } | null;
+}
+
+function readWebToolConfigFields(
+  raw: Record<string, unknown>,
+): ExtractedWebToolConfig | undefined {
+  const allowed = Array.isArray(raw.allowed_domains)
+    ? (raw.allowed_domains as string[])
+    : undefined;
+  const blocked = Array.isArray(raw.blocked_domains)
+    ? (raw.blocked_domains as string[])
+    : undefined;
+  const userLocation = raw.user_location as ExtractedWebToolConfig["user_location"];
+  if (allowed === undefined && blocked === undefined && userLocation === undefined) {
+    return undefined;
+  }
+  return {
+    ...(allowed !== undefined && { allowed_domains: allowed }),
+    ...(blocked !== undefined && { blocked_domains: blocked }),
+    ...(userLocation !== undefined && { user_location: userLocation }),
+  };
+}
+
+function extractWebToolConfig(
+  agentTools: AgentConfig["tools"] | undefined,
+  toolName: "web_fetch" | "web_search",
+): ExtractedWebToolConfig | undefined {
+  for (const entry of agentTools ?? []) {
+    if (entry.type !== "agent_toolset_20260401") continue;
+    const cfg = (entry as ToolsetConfig).configs?.find((c) => c.name === toolName) as
+      | (Record<string, unknown> & { name: string })
+      | undefined;
+    if (cfg) {
+      const parsed = readWebToolConfigFields(cfg);
+      if (parsed !== undefined) return parsed;
+    }
+  }
+  if (toolName === "web_search") {
+    for (const entry of agentTools ?? []) {
+      if (
+        entry.type === "web_search_20250305" ||
+        entry.type === "web_search_ddg" ||
+        entry.type === "web_search_tavily"
+      ) {
+        const parsed = readWebToolConfigFields(entry as unknown as Record<string, unknown>);
+        if (parsed !== undefined) return parsed;
+      }
+    }
+  }
+  return undefined;
+}
+
+function isWebSearchCompletelyRestricted(
+  networking: WebFetchNetworking | undefined,
+  cfg: ExtractedWebToolConfig | undefined,
+): boolean {
+  if (networking?.type === "limited" && (networking.allowed_hosts?.length ?? 0) === 0) {
+    return true;
+  }
+  if (cfg?.allowed_domains !== undefined && cfg.allowed_domains.length === 0) {
+    return true;
+  }
+  return false;
+}
+
   if (enabled.has("web_fetch")) {
+    const webFetchConfig = extractWebToolConfig(agentConfig.tools, "web_fetch");
+    const fetchDomainPolicy: WebFetchDomainPolicy | undefined =
+      webFetchConfig &&
+      (webFetchConfig.allowed_domains !== undefined ||
+        webFetchConfig.blocked_domains !== undefined)
+        ? {
+            allowed_domains: webFetchConfig.allowed_domains,
+            blocked_domains: webFetchConfig.blocked_domains,
+          }
+        : undefined;
     tools.web_fetch = withToolExecutionCapability(tool({
       description:
         "Fetch a URL and return clean markdown — strips boilerplate (nav/ads/scripts), " +
@@ -841,6 +936,7 @@ export async function buildTools(
           env?.environmentConfig?.networking;
         const fetchOpts = {
           networking: fetchNetworking,
+          domainPolicy: fetchDomainPolicy,
           abortSignal: toolOpts?.abortSignal,
           timeoutMs: WEB_FETCH_TIMEOUT_MS,
         };
@@ -849,7 +945,7 @@ export async function buildTools(
           Accept: "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8",
         };
 
-        const guardErr = webFetchGuardError(url, fetchNetworking);
+        const guardErr = webFetchGuardError(url, fetchNetworking, fetchDomainPolicy);
         if (guardErr) throw new ToolFailureError(guardErr);
 
         const cap = max_length || 50000;
@@ -887,6 +983,9 @@ export async function buildTools(
               console.warn(`[web_fetch] origin returned HTTP ${r.status} for ${url}`);
             }
           } catch (err) {
+            if (err instanceof WebFetchHttpError) {
+              throw new ToolFailureError(`Error: ${err.message}`);
+            }
             const e = err as Error & { cause?: unknown };
             console.warn(
               `[web_fetch] toMarkdown threw for ${url}: ${e.message}` +
@@ -1069,12 +1168,115 @@ export async function buildTools(
   //   "web_search_20250305" → Anthropic built-in server-side (Claude only)
   //   "web_search_tavily"   → Tavily API (needs TAVILY_API_KEY)
   const toolTypes = new Set((agentConfig.tools || []).map(t => t.type));
+  const webSearchConfig = extractWebToolConfig(agentConfig.tools, "web_search");
+  const searchNetworking: WebFetchNetworking | undefined =
+    env?.environmentConfig?.networking;
+  const searchBlockedCompletely = isWebSearchCompletelyRestricted(
+    searchNetworking,
+    webSearchConfig,
+  );
+  const isSearchResultUrlAllowed = (resultUrl: string): boolean =>
+    evaluateWebToolUrlPolicy(resultUrl, {
+      toolName: "web_search",
+      networking: searchNetworking,
+      allowedDomains: webSearchConfig?.allowed_domains,
+      blockedDomains: webSearchConfig?.blocked_domains,
+      allowPathSuffix: true,
+    }).allowed;
 
   if (toolTypes.has("web_search_20250305")) {
-    tools.web_search = withToolExecutionCapability(
-      anthropic.tools.webSearch_20250305(),
-      { concurrency: "parallel_safe", sideEffects: false },
-    );
+    const emptySearchTool = () =>
+      withToolExecutionCapability(tool({
+        description:
+          "Search the web for information. Currently restricted by environment or tool domain policy.",
+        inputSchema: z.object({
+          query: z.string().describe("Search query"),
+        }),
+        execute: safe(async () => JSON.stringify([])),
+      }), { concurrency: "parallel_safe", sideEffects: false });
+
+    if (searchBlockedCompletely) {
+      tools.web_search = emptySearchTool();
+    } else {
+      type AnthropicWebSearchArgs = NonNullable<
+        Parameters<typeof anthropic.tools.webSearch_20250305>[0]
+      >;
+      const anthropicArgs: AnthropicWebSearchArgs = {};
+      if (webSearchConfig?.user_location) {
+        const loc = webSearchConfig.user_location;
+        anthropicArgs.userLocation = {
+          type: "approximate",
+          ...(loc.city != null && { city: loc.city }),
+          ...(loc.country != null && { country: loc.country }),
+          ...(loc.region != null && { region: loc.region }),
+          ...(loc.timezone != null && { timezone: loc.timezone }),
+        };
+      }
+      let effectiveAllowed: string[] | undefined;
+      if (webSearchConfig?.allowed_domains !== undefined) {
+        effectiveAllowed = webSearchConfig.allowed_domains.filter((entry) => {
+          if (!webSearchConfig.blocked_domains?.length) return true;
+          const parsed = parseWebDomainEntry(entry, { allowPathSuffix: true });
+          if (parsed === null) return false;
+          const sampleUrl = new URL(
+            `https://${parsed.host}${parsed.pathPrefix ?? "/"}`,
+          );
+          return !webSearchConfig.blocked_domains.some((blocked) =>
+            matchesWebDomainEntry(sampleUrl, blocked, { allowPathSuffix: true }),
+          );
+        });
+      } else if (searchNetworking?.type === "limited") {
+        const envHosts = Array.from(
+          new Set(
+            (searchNetworking.allowed_hosts ?? [])
+              .map((pattern) => parseHostPattern(pattern)?.host)
+              .filter((h): h is string => h !== undefined),
+          ),
+        );
+        effectiveAllowed = webSearchConfig?.blocked_domains?.length
+          ? envHosts.filter((host) => {
+              const sampleUrl = new URL(`https://${host}/`);
+              return !webSearchConfig.blocked_domains!.some((blocked) => {
+                const parsedBlocked = parseWebDomainEntry(blocked, {
+                  allowPathSuffix: true,
+                });
+                if (
+                  parsedBlocked === null ||
+                  (parsedBlocked.pathPrefix !== null &&
+                    parsedBlocked.pathPrefix !== "/")
+                ) {
+                  return false;
+                }
+                return matchesWebDomainEntry(sampleUrl, blocked, {
+                  allowPathSuffix: false,
+                });
+              });
+            })
+          : envHosts;
+      }
+
+      if (effectiveAllowed !== undefined) {
+        if (effectiveAllowed.length === 0) {
+          tools.web_search = emptySearchTool();
+        } else {
+          anthropicArgs.allowedDomains = effectiveAllowed;
+          tools.web_search = withToolExecutionCapability(
+            anthropic.tools.webSearch_20250305(anthropicArgs),
+            { concurrency: "parallel_safe", sideEffects: false },
+          );
+        }
+      } else {
+        if (webSearchConfig?.blocked_domains?.length) {
+          anthropicArgs.blockedDomains = [...webSearchConfig.blocked_domains];
+        }
+        tools.web_search = withToolExecutionCapability(
+          Object.keys(anthropicArgs).length > 0
+            ? anthropic.tools.webSearch_20250305(anthropicArgs)
+            : anthropic.tools.webSearch_20250305(),
+          { concurrency: "parallel_safe", sideEffects: false },
+        );
+      }
+    }
   } else if (toolTypes.has("web_search_ddg") || enabled.has("web_search")) {
     // DuckDuckGo — default web search, free, no API key
     tools.web_search = withToolExecutionCapability(tool({
@@ -1085,6 +1287,7 @@ export async function buildTools(
         max_results: z.number().optional().describe("Max results (default 5)"),
       }),
       execute: safe(async ({ query, max_results }, toolOpts) => {
+        if (searchBlockedCompletely) return JSON.stringify([]);
         const count = max_results || 5;
         // Step 1: Get VQD token from DuckDuckGo
         const vqdRes = await fetchWebSearchGet(
@@ -1120,7 +1323,7 @@ export async function buildTools(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const raw = JSON.parse(match[1].replace(/\t/g, "    ")) as any[];
         const results = raw
-          .filter((r) => r.u && !("n" in r))
+          .filter((r) => typeof r.u === "string" && r.u && !("n" in r) && isSearchResultUrlAllowed(r.u))
           .slice(0, count)
           .map((r) => ({
             title: r.t,
@@ -1145,14 +1348,50 @@ export async function buildTools(
       execute: safe(async ({ query, max_results }, toolOpts) => {
         if (!tavilyKey)
           return "web_search unavailable: TAVILY_API_KEY not configured";
+        if (searchBlockedCompletely) return JSON.stringify([]);
+        const payload: Record<string, unknown> = {
+          api_key: tavilyKey,
+          query,
+          max_results: max_results || 5,
+        };
+        if (webSearchConfig?.allowed_domains?.length) {
+          const includeHosts = Array.from(
+            new Set(
+              webSearchConfig.allowed_domains
+                .map((entry) => parseWebDomainEntry(entry, { allowPathSuffix: true })?.host)
+                .filter((h): h is string => h !== undefined),
+            ),
+          );
+          if (includeHosts.length > 0) payload.include_domains = includeHosts;
+        } else if (searchNetworking?.type === "limited" && searchNetworking.allowed_hosts?.length) {
+          const includeHosts = Array.from(
+            new Set(
+              searchNetworking.allowed_hosts
+                .map((pattern) => parseHostPattern(pattern)?.host)
+                .filter((h): h is string => h !== undefined),
+            ),
+          );
+          if (includeHosts.length > 0) payload.include_domains = includeHosts;
+        }
+        if (webSearchConfig?.blocked_domains?.length) {
+          const excludeHosts = Array.from(
+            new Set(
+              webSearchConfig.blocked_domains
+                .map((entry) => parseWebDomainEntry(entry, { allowPathSuffix: true }))
+                .filter(
+                  (parsed): parsed is NonNullable<typeof parsed> =>
+                    parsed !== null &&
+                    (parsed.pathPrefix === null || parsed.pathPrefix === "/"),
+                )
+                .map((parsed) => parsed.host),
+            ),
+          );
+          if (excludeHosts.length > 0) payload.exclude_domains = excludeHosts;
+        }
         let res: Response;
         try {
           res = await postTavilySearch(
-            JSON.stringify({
-              api_key: tavilyKey,
-              query,
-              max_results: max_results || 5,
-            }),
+            JSON.stringify(payload),
             toolOpts?.abortSignal,
           );
         } catch (err) {
@@ -1160,14 +1399,21 @@ export async function buildTools(
         }
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const data = (await res.json()) as any;
-        return JSON.stringify(
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          data.results?.map((r: any) => ({
-            title: r.title,
-            url: r.url,
-            snippet: r.content,
-          })) || data
-        );
+        if (Array.isArray(data.results)) {
+          return JSON.stringify(
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            data.results
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              .filter((r: any) => typeof r?.url === "string" && isSearchResultUrlAllowed(r.url))
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              .map((r: any) => ({
+                title: r.title,
+                url: r.url,
+                snippet: r.content,
+              })),
+          );
+        }
+        return JSON.stringify(data);
       }),
     }), { concurrency: "parallel_safe", sideEffects: false });
   }
@@ -1211,20 +1457,24 @@ export async function buildTools(
   // streaming Request/Response service-binding call.
   //
   // Network policy ("model can only call declared mcp_servers"): enforced
-  // at the tool-registration layer below — only declared servers get
-  // registered, and the model has no other tool that takes an arbitrary URL.
-  const mcpDisabledByEnvironment =
-    env?.environmentConfig?.networking?.type === "limited"
-    && env.environmentConfig.networking.allow_mcp_servers !== true;
+  // at the tool-registration layer below — only declared servers permitted by
+  // environment networking get registered, and the model has no other tool that
+  // takes an arbitrary URL. Under `limited` networking with
+  // `allow_mcp_servers !== true`, URL MCP servers whose host matches
+  // `allowed_hosts` are still registered while disallowed hosts are excluded.
+  const allowedMcpServers = (agentConfig.mcp_servers ?? []).filter((server) => {
+    if (server.type === "stdio") return true;
+    return isMcpServerHostAllowed(server.url, env?.environmentConfig?.networking).allowed;
+  });
   const targetToolName = options?.targetToolName;
   const mcpNeededForTarget = targetToolName === undefined
     || targetToolName === CODEMODE_TOOL_NAME
     || targetToolName === "mcp_invoke"
     || targetToolName.startsWith("mcp__");
-  if (agentConfig.mcp_servers?.length && !mcpDisabledByEnvironment && mcpNeededForTarget) {
+  if (allowedMcpServers.length && mcpNeededForTarget) {
     const targetedMcpCall = targetToolName?.startsWith("mcp__")
       ? (() => {
-          const matches = agentConfig.mcp_servers
+          const matches = allowedMcpServers
             .filter((server) => targetToolName.startsWith(`mcp__${server.name}__`))
             .sort((a, b) => b.name.length - a.name.length);
           const matched = matches[0];
@@ -1237,7 +1487,7 @@ export async function buildTools(
         })()
       : undefined;
     const stdioServer = targetedMcpCall === undefined
-      ? agentConfig.mcp_servers.find((server) => server.type === "stdio")
+      ? allowedMcpServers.find((server) => server.type === "stdio")
       : targetedMcpCall?.server.type === "stdio"
         ? targetedMcpCall.server
         : undefined;
@@ -1261,7 +1511,7 @@ export async function buildTools(
         const sessionId = env.sessionId;
         const serversToConnect = targetedMcpCall
           ? [targetedMcpCall.server]
-          : agentConfig.mcp_servers;
+          : allowedMcpServers;
         for (const server of serversToConnect) {
           if (server.type === "stdio") continue;
           const serverName = server.name;

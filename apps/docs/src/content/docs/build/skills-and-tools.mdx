@@ -29,7 +29,18 @@ The `agent_toolset_20260401` toolset ships with: `bash`, `read`, `write`, `edit`
 }
 ```
 
-`web_fetch` and `web_search` route through openma's outbound proxy, so they work without the sandbox having direct internet access.
+`web_fetch` and `web_search` route through openma's host runtime, so they work without the sandbox having direct internet access.
+
+### Web domain restrictions (`web_fetch` & `web_search`)
+
+Each `web_fetch` or `web_search` entry inside `agent_toolset_20260401.configs` accepts either `allowed_domains` or `blocked_domains` (mutually exclusive; 1–64 entries, 1–255 ASCII chars each, no duplicates; omit or pass `null` for unrestricted). Listed domains cover the host **and all its subdomains** (`example.com` covers `example.com` and `sub.example.com`). Schemes, ports, wildcards (`*`), IP addresses, single-label hostnames, bare public suffixes, non-ASCII characters, and `localhost`/`.local`/`.internal`/`.localdomain`/`.invalid` are rejected with `400 invalid_request_error` naming the field and index. `web_search` also allows path suffixes (e.g. `example.com/docs`), while `web_fetch` rejects paths.
+
+When a Session runs in a `limited` Environment:
+
+- `allowed_hosts` constrains both `web_fetch` (returning `url_not_allowed`, including on redirects) and `web_search` (filtering out disallowed URLs; empty `allowed_hosts` yields zero results).
+- Tool `allowed_domains` can only narrow the Environment's `allowed_hosts`. Because a tool domain covers both apex and subdomains while `allowed_hosts` treats bare hostnames as exact-only and `*.example.com` as subdomains-only, any `allowed_domains` entry not fully covered by `allowed_hosts` returns `400 invalid_request_error` on Session create or update.
+- `unrestricted` and `self_hosted` Environments impose no host restriction on `web_fetch` or `web_search`.
+- In multi-agent delegation, effective subagent policies intersect `allowed_domains` and union `blocked_domains`.
 
 ## Custom tools
 

@@ -327,14 +327,14 @@ export function EnvironmentDetail() {
             {networking.type === "limited" && (
               <Field
                 label="Allowed Hosts"
-                hint="Comma-separated hostnames (e.g. www.example1.com, api.example2.com)"
+                hint='Comma-separated bare hostnames (exact match, e.g. api.example.com) or leading wildcards for subdomains only (e.g. *.example.com — does not match apex). Do not include schemes (https://), ports, or paths. Enable "Allow package manager network access" if packages are configured.'
               >
                 <Textarea
                   value={allowedHostsText}
                   onChange={(e) => setAllowedHostsText(e.target.value)}
                   rows={2}
                   className="w-full border border-border rounded-md px-3 py-2 text-sm bg-bg text-fg outline-none focus:border-brand transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] placeholder:text-fg-subtle resize-y"
-                  placeholder="www.example1.com, www.example2.com"
+                  placeholder="api.example.com, *.example.com"
                 />
               </Field>
             )}

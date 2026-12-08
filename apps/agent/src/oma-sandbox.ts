@@ -32,6 +32,7 @@ import {
   EGRESS_SANDBOX_CONTROL_HEADERS,
   egressRequestHeaders,
 } from "@open-managed-agents/managed-credential-resolver";
+import { matchesAllowedHost } from "@open-managed-agents/domain/networking";
 import { carriesVaultPlaceholder } from "@open-managed-agents/sandbox-gateway/vault-substitution";
 import {
   DirectoryBackup,
@@ -700,8 +701,8 @@ export class OmaOutbound extends WorkerEntrypoint<Env, StoredRules> {
     const hostname = url.hostname.replace(/\.+$/, "");
     const blocked = new Response("Origin is disallowed", { status: 520 });
 
-    if (rules.deniedHosts?.some((p) => matches(p, hostname))) return blocked;
-    if (rules.allowedHosts && !rules.allowedHosts.some((p) => matches(p, hostname))) {
+    if (rules.deniedHosts?.some((p) => matchesAllowedHost(hostname, p))) return blocked;
+    if (rules.allowedHosts && !rules.allowedHosts.some((p) => matchesAllowedHost(hostname, p))) {
       return blocked;
     }
 

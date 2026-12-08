@@ -176,6 +176,7 @@ export default defineConfig({
       { find: "@open-managed-agents/domain/files", replacement: "./packages/managed-agents-domain/src/files/index.ts" },
       { find: "@open-managed-agents/domain/memory-stores", replacement: "./packages/managed-agents-domain/src/memory-stores/index.ts" },
       { find: "@open-managed-agents/domain/memories", replacement: "./packages/managed-agents-domain/src/memories/index.ts" },
+      { find: "@open-managed-agents/domain/networking", replacement: "./packages/managed-agents-domain/src/networking.ts" },
       { find: "@open-managed-agents/domain/sessions", replacement: "./packages/managed-agents-domain/src/sessions/index.ts" },
       { find: "@open-managed-agents/domain/skills", replacement: "./packages/managed-agents-domain/src/skills/index.ts" },
       { find: "@open-managed-agents/domain/tunnels", replacement: "./packages/managed-agents-domain/src/tunnels/index.ts" },
