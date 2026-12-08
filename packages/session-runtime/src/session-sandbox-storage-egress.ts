@@ -40,7 +40,7 @@ export async function attachStorage<R>(state: LiveSessionSandbox<R>, open: OpenS
 }
 
 /** Turn end / before stop: storage.sync (copy: Memory write-back + pull
- * and the outputs upload; native: credential renewal or a no-op). Any
+ * and the outputs upload; native: VFS write-back drain). Any
  * failure, including a sandbox lost during the turn, is an error. */
 export async function syncStorage<R>(state: LiveSessionSandbox<R>, reason: "turn_end" | "before_stop" | "checkpoint"): Promise<void> {
   await state.quiesce();

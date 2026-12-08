@@ -39,6 +39,11 @@ filesystem, and it makes no attempt to be one:
   copy. In native mount mode the drop is logged as
   `main-node.managed_memory.conflicts`. File sync drops the edit the same
   way but does not write that log line today.
+- **A killed sandbox loses unsynced local edits.** If a sandbox is killed or
+  disappears mid-turn, edits made since the last sync barrier or `rclone-oma`
+  VFS write-back drain are lost. Committed edits remain in the store, and any
+  late write attempted with an ended execution attempt's `oma_sbx_` token is
+  rejected with `401`.
 
 If you need edits from concurrent Sessions to be visible to each other
 mid-turn, or never lost, a file-synced Memory Store is the wrong tool.
@@ -158,8 +163,8 @@ Storage selection is composition-specific:
 | --- | --- | --- |
 | Default Node managed Session | `SqlMemoryDocumentStore` is canonical; `file_sync` materializes and fenced-CAS synchronizes attached stores. `MEMORY_S3_*` alone does not switch this to native FUSE. | Remote E2B requires durable Outputs. Configured `FILES_S3_ENDPOINT`, `FILES_S3_BUCKET`, `FILES_S3_ACCESS_KEY`, `FILES_S3_SECRET_KEY` select shared object-backed Outputs. Workspace defaults to ephemeral; `checkpoint_restore` requires durable Files storage. |
 | Node factory declaring `nativeMemoryStoreMount` | Native generation-scoped Memory workspaces are materialized from canonical Memory and reconciled back; S3 snapshot namespaces are not the legacy `storeId/path` namespace. Node Work rclone uses `MEMORY_S3_*`. | Native Work Outputs (when shared Outputs are absent) use `session-outputs/<workspace>/<session>` in that configured bucket. Fenced drain must acknowledge upload before publication. |
-| Cloudflare E2B with no parent S3 key | Required `MEMORY_BUCKET` and `FILES_BUCKET` Worker bindings provide copy-sync persistence. | Output publication uses the Files binding; it needs no S3 key. |
-| Cloudflare E2B native | Complete `CLOUDFLARE_ACCOUNT_ID`, `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `MEMORY_BUCKET_NAME`, `FILES_BUCKET_NAME`; optional complete `R2_FILES_*` pair for separate Files credentials. Prefix-scoped temporary credentials back verified rclone mounts. | Native mounts, not local fallback; partial configuration, mount failure and failed upload acknowledgement are errors. |
+| Cloudflare E2B without `OMA_STORAGE_GATEWAY_ENDPOINT` (default) | Required `MEMORY_BUCKET` and `FILES_BUCKET` Worker bindings provide control-plane copy-sync persistence (`createSyncStorage`). Zero storage credentials enter the sandbox; any `R2_*` keys in Worker env are ignored by the E2B path. | Output publication uses the Files binding; it needs no S3/R2 key inside the sandbox. |
+| Cloudflare E2B with `OMA_STORAGE_GATEWAY_ENDPOINT` | `/usr/local/bin/rclone-oma` mounts `:oma:memory/<storeId>` against the control-plane File API using only the per-attempt `OPENMA_SANDBOX_TOKEN` (`oma_sbx_`). No R2/S3 temporary credentials are minted or passed to the sandbox. Server-side checks enforce session membership, active attempt (`401` once ended), and `read_only` access (`403`). | `/usr/local/bin/rclone-oma` mounts `:oma:outputs/<prefix>` via the same `oma_sbx_` token. Writable `:oma:` mounts drain VFS write-back via the root-only RC socket at `checkpoint`, `turn_end`, and `before_stop`; invalid endpoint config, mount failure, or failed drain are errors. |
 
 `memory_blobs: s3` in health reports describes a configured blob service, not
 which managed Memory composition is selected. A managed Memory API/SQL read
@@ -204,7 +209,7 @@ Every failure is an error that fails the turn. Nothing is silently skipped.
 | `litebox` | File sync | A shared `memoryRoot`/`MEMORY_BLOB_DIR` bound into the VM before the first command |
 | `boxrun` | File sync | Not possible: the HTTP API has no mount primitive |
 | `sprites` | File sync | Not implemented |
-| Cloudflare agent (`apps/agent`) | Native (R2 + FUSE), its own runtime path | R2 credentials for the FUSE mount |
+| Cloudflare agent (`apps/agent`) | Cloudflare Sandbox (`mountBucket` with R2 keys) or Cloudflare E2B (`OMA_STORAGE_GATEWAY_ENDPOINT` + `rclone-oma` over `oma_sbx_`, else copy sync over R2 bindings) | Cloudflare Sandbox uses R2 keys; E2B never receives R2/S3 credentials |
 
 "File sync" in this table is the default. Any adapter with a working
 `mountMemoryStore` can be switched to native mode by a composer that

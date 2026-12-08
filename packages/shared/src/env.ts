@@ -454,12 +454,18 @@ export interface Env {
   /** E2B continuous-run cap of the account plan in ms (Hobby 3600000, Pro
    *  86400000). Required when SANDBOX_ADAPTER=e2b; no default. */
   E2B_MAX_LIFETIME_MS?: string;
-  /** Files bucket parent key and bucket name for SANDBOX_ADAPTER=e2b native
+  /** Files bucket S3 key and bucket name for Cloudflare Sandbox `mountBucket`
    *  output mounts (set together with R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY,
-   *  or neither for the copy sync). */
+   *  or omit R2_FILES_* to reuse R2_ACCESS_KEY_ID across both buckets). Not
+   *  used by SANDBOX_ADAPTER=e2b, which never passes R2/S3 credentials into
+   *  sandboxes. */
   R2_FILES_ACCESS_KEY_ID?: string;
   R2_FILES_SECRET_ACCESS_KEY?: string;
   FILES_BUCKET_NAME?: string;
+  /** Optional control-plane File API origin for SANDBOX_ADAPTER=e2b unified
+   *  sandbox-token (`rclone-oma`) mounts. When unset, E2B uses control-plane
+   *  copy sync over the Worker R2 bindings. */
+  OMA_STORAGE_GATEWAY_ENDPOINT?: string;
   /** Public HTTPS origin of the control plane; the E2B Vault relay calls
    *  <PUBLIC_BASE_URL>/v1/oma/egress. */
   PUBLIC_BASE_URL?: string;

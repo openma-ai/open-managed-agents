@@ -344,6 +344,25 @@ and writes an immutable manifest. Existing blobs are accepted only when their
 bytes match the expected SHA-256. The manifest becomes visible only through a
 successful fenced publication.
 
+## Memory Store sync and sandbox credentials
+
+Sandboxes never receive R2 or S3 temporary credentials (`RCLONE_S3_*`, `AWS_*`).
+A sandbox holds at most its per-attempt `oma_sbx_` token (used by `rclone-oma`
+against `/v1/oma/storage` when `OMA_STORAGE_GATEWAY_ENDPOINT` is configured on
+Cloudflare E2B, or by in-sandbox API clients), or zero storage credentials under
+control-plane copy sync / `file_sync`.
+
+- **Attempt-scoped revocation:** writes attempted with an ended execution
+  attempt's `oma_sbx_` token are rejected with `401`.
+- **Server-side `read_only` enforcement:** attached `read_only` Memory Stores
+  reject writes and deletes on the server even if guest permissions are
+  bypassed.
+- **Multi-session visibility:** committed edits from one Session become visible
+  to other Sessions sharing the same Memory Store on their next sync or read.
+- **Killed sandboxes:** if a sandbox is killed or disappears mid-turn, local
+  Memory Store edits made since the last sync barrier or `rclone-oma` VFS
+  write-back drain are lost. Committed edits in the store are unaffected.
+
 ## Destruction, crashes and recovery
 
 The normal transaction is:
@@ -366,6 +385,7 @@ Failure behavior is intentionally asymmetric:
 | After upload, before pointer CAS | Retry with the same idempotency key; a stale generation is rejected |
 | Lost Work claim (heartbeat `412`, reclaim, stop) | Abort cooperatively, then hard-kill; late events, publications and the sandbox token are rejected |
 | Sandbox disappears | Cold acquire, restore last active workspace, replay Session events |
+| Sandbox killed mid-turn (Memory Stores) | Local edits since the last sync or `rclone-oma` VFS drain are lost; ended-attempt writes fail with `401` |
 | Hard kill fails | Persist token-free orphan and retry idempotent provider reap |
 | Published checkpoint is missing or corrupt | Fail closed; never silently replace an existing workspace with an empty one. Selecting an older verified revision requires an explicit recovery operation |
 

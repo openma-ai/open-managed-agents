@@ -148,12 +148,16 @@ describe("createSessionSandbox", () => {
 
   it("still selects E2B with SANDBOX_ADAPTER=e2b and rejects unknown adapters", () => {
     const { deps } = cfDeps();
-    const e2bEnv = {
-      E2B_API_KEY: "k", E2B_TEMPLATE: "t", E2B_MAX_LIFETIME_MS: "3600000", CLOUDFLARE_ACCOUNT_ID: "a", R2_ENDPOINT: "https://r2.example",
-      R2_ACCESS_KEY_ID: "id", R2_SECRET_ACCESS_KEY: "secret", MEMORY_BUCKET_NAME: "memory",
-      R2_FILES_ACCESS_KEY_ID: "fid", R2_FILES_SECRET_ACCESS_KEY: "fsecret", FILES_BUCKET_NAME: "files",
+    const e2bGatewayEnv = {
+      E2B_API_KEY: "k", E2B_TEMPLATE: "t", E2B_MAX_LIFETIME_MS: "3600000",
+      OMA_STORAGE_GATEWAY_ENDPOINT: "https://control.example",
     } as never;
-    expect(createSessionSandbox("e2b", { ...deps, env: e2bEnv })).toBeInstanceOf(E2BSessionSandbox);
+    const e2bSyncEnv = {
+      E2B_API_KEY: "k", E2B_TEMPLATE: "t", E2B_MAX_LIFETIME_MS: "3600000",
+      MEMORY_BUCKET: {} as never, FILES_BUCKET: {} as never,
+    } as never;
+    expect(createSessionSandbox("e2b", { ...deps, env: e2bGatewayEnv })).toBeInstanceOf(E2BSessionSandbox);
+    expect(createSessionSandbox("e2b", { ...deps, env: e2bSyncEnv })).toBeInstanceOf(E2BSessionSandbox);
     expect(() => createSessionSandbox("e2b", deps)).toThrow(/^SANDBOX_ADAPTER=e2b requires/);
     expect(() => createSessionSandbox("modal", deps)).toThrow("Unknown SANDBOX_ADAPTER: modal");
     expect(vi.mocked(createSandboxPorts)).not.toHaveBeenCalled();

@@ -201,6 +201,29 @@ Missing capability is reported as unsupported, never faked. Do not detect
 optional methods with `typeof x === "function"` on RPC stubs (always true on
 Workers RPC) — capability comes from declarations only.
 
+#### Amendment: E2B v2 storage over the sandbox token (#572, #618)
+
+E2B v2 sandboxes never mint or inject R2/S3 temporary credentials (`:s3:`,
+`RCLONE_S3_*`, and `createR2TemporaryCredentials` are retired):
+
+- When `OMA_STORAGE_GATEWAY_ENDPOINT` is configured on Cloudflare
+  `SANDBOX_ADAPTER=e2b`, `e2bObjectStorage` mounts `/mnt/memory/<name>` and
+  `/mnt/session/outputs` via `/usr/local/bin/rclone-oma` (`:oma:` remote)
+  authenticated solely by the current execution attempt's `OPENMA_SANDBOX_TOKEN`
+  (`oma_sbx_`). The gateway verifies the token, attempt lease, session
+  membership, and `read_only` access server-side on every request, and rejects
+  writes with `401` once the attempt ends or rotates. Writable `:oma:` mounts
+  drain VFS write-back via the root-only RC socket at `checkpoint`, `turn_end`,
+  and `before_stop`.
+- When `OMA_STORAGE_GATEWAY_ENDPOINT` is unset, Cloudflare `SANDBOX_ADAPTER=e2b`
+  uses control-plane copy sync (`createSyncStorage`) over Worker R2 bindings
+  (`MEMORY_BUCKET`, `FILES_BUCKET`) — zero storage credentials enter the
+  sandbox.
+- **Killed-sandbox boundary:** if a sandbox is killed or disappears before the
+  next sync or VFS write-back drain, local Memory Store edits made since the
+  last sync/drain are lost. Committed edits from other Sessions remain intact in
+  the store and appear on the next sync or mount.
+
 ### 8. Legacy compatibility wrapper
 
 Existing adapters (E2B, Daytona, OpenSandbox, BoxRun, LiteBox,

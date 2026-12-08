@@ -43,8 +43,10 @@ and route share this deliberately narrow contract:
   create and remove directories.
 
 The gateway owns path and access checks. The rclone process must not be given
-parent S3 credentials or a second mount-specific token. The existing `:s3:`
-path remains available for deployments that have not selected the OMA gateway.
+parent S3 credentials or a second mount-specific token. The legacy E2B `:s3:` /
+R2 temporary-credential fallback is retired (#572); deployments that have not
+configured `OMA_STORAGE_GATEWAY_ENDPOINT` use control-plane copy sync with zero
+storage credentials in the sandbox.
 
 ### Read-only skill folders (Cloudflare)
 
@@ -72,6 +74,7 @@ go build -trimpath -ldflags='-s -w' -o rclone-oma ./cmd/rclone-oma
 ```
 
 The image build should copy the resulting binary into `/usr/local/bin` and
-install `fuse3`. A deployment can then select the OMA command only when both
-`gatewayEndpoint` and `sandboxToken` are configured on the E2B object storage
-options.
+install `fuse3`. `e2bObjectStorage` requires both `gatewayEndpoint` and
+`sandboxToken` and fails closed when either is missing or invalid. On Cloudflare
+`SANDBOX_ADAPTER=e2b`, setting `OMA_STORAGE_GATEWAY_ENDPOINT` selects
+`rclone-oma`; omitting it uses control-plane copy sync over Worker R2 bindings.

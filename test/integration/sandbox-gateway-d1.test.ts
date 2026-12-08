@@ -122,6 +122,106 @@ it("serves the allowlisted skill through the outer Worker and an execution egres
   expect((await fetch("/1/docs/guide.txt", "DELETE")).status).toBe(403);
 });
 
+it("memory storage File API: enforces read_only, shares edits across two sessions, and returns 401 after attempt ends", async () => {
+  const sql = sqlClientFromD1(env.MAIN_DB);
+  const workspaceId = `ws_mem_gw_${runId}`;
+  const storeRw = `ms_rw_${runId}`;
+  const storeRo = `ms_ro_${runId}`;
+  const executions = new SqlSessionExecutionStore(sql);
+  const { issueSandboxToken } = await import("../../packages/sandbox-gateway/src/index");
+  const store = cfSandboxTokenStore(env);
+
+  const claimInWorkspace = async (
+    suffix: string,
+    resources: Array<{ type: "memory_store"; memoryStoreId: string; access: "read_only" | "read_write" }>,
+    scope: "egress" | "all" = "egress",
+  ) => {
+    const sessionId = `${workspaceId}_${suffix}`;
+    const environmentId = `env_${sessionId}`;
+    const agent = { id: "agent_01", version: 3 };
+    await seedSandboxGatewaySessionRows(sql, workspaceId, {
+      id: sessionId, environmentId, vaultIds: [], agent, archivedAt: null,
+      document: { agent: { ...agent, name: "agent", skills: [] }, resources },
+    });
+    const now = new Date().toISOString();
+    await executions.admit({
+      execution: {
+        id: `exe_${suffix}_${runId}`,
+        workspaceId,
+        sessionId,
+        admittedAt: now,
+        events: [{ id: `evt_${suffix}_${runId}`, type: "user.message", content: [], processedAt: now }],
+      },
+    });
+    const claimed = await executions.claim({
+      workspaceId,
+      sessionId,
+      ownerId: `owner_${suffix}`,
+      attemptId: `attempt_${suffix}`,
+      claimedAt: now,
+      leaseTtlMs: 60_000,
+    });
+    if (claimed.type !== "claimed") throw new Error("expected a claim");
+    const token = await issueSandboxToken(store, claimed.fence, { scope });
+    return { sessionId, fence: claimed.fence, token };
+  };
+
+  const sessionA = await claimInWorkspace("a", [
+    { type: "memory_store", memoryStoreId: storeRw, access: "read_write" },
+    { type: "memory_store", memoryStoreId: storeRo, access: "read_only" },
+  ], "egress");
+  const sessionB = await claimInWorkspace("b", [
+    { type: "memory_store", memoryStoreId: storeRw, access: "read_write" },
+  ], "egress");
+
+  await env.MEMORY_BUCKET.put(`${storeRo}/seed.md`, "read-only seed");
+
+  const callStorage = (sessionId: string, token: string, path: string, init: RequestInit = {}) =>
+    exports.default.fetch(new Request(`http://localhost/v1/oma/storage/sessions/${sessionId}/objects/${path}`, {
+      ...init,
+      headers: { Authorization: `Bearer ${token}`, ...(init.headers ?? {}) },
+    }));
+
+  // Session A writes to shared read_write store; Session B observes it and writes back; Session A observes B's edit.
+  const putA = await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRw}/shared.md`, { method: "PUT", body: "written by session A" });
+  expect(putA.status).toBe(204);
+  const bReads = await callStorage(sessionB.sessionId, sessionB.token, `memory/${storeRw}/shared.md`);
+  expect(bReads.status).toBe(200);
+  expect(await bReads.text()).toBe("written by session A");
+  const putB = await callStorage(sessionB.sessionId, sessionB.token, `memory/${storeRw}/shared.md`, { method: "PUT", body: "updated by session B" });
+  expect(putB.status).toBe(204);
+  const aReads = await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRw}/shared.md`);
+  expect(aReads.status).toBe(200);
+  expect(await aReads.text()).toBe("updated by session B");
+
+  // Server-side read_only enforcement: reads succeed, mutations are rejected with 403.
+  const roRead = await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRo}/seed.md`);
+  expect(roRead.status).toBe(200);
+  expect(await roRead.text()).toBe("read-only seed");
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRo}/seed.md`, { method: "HEAD" })).status).toBe(200);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRo}/seed.md`, { method: "PUT", body: "tampered" })).status).toBe(403);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRo}/seed.md`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ mod_time: new Date().toISOString() }) })).status).toBe(403);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRo}/seed.md`, { method: "DELETE" })).status).toBe(403);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `directories/memory/${storeRo}/nested`, { method: "POST" })).status).toBe(403);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `directories/memory/${storeRo}/nested`, { method: "DELETE" })).status).toBe(403);
+  expect(await (await env.MEMORY_BUCKET.get(`${storeRo}/seed.md`))?.text()).toBe("read-only seed");
+
+  // Session B cannot reach storeRo (not attached to Session B) or Session A's URL.
+  expect((await callStorage(sessionB.sessionId, sessionB.token, `memory/${storeRo}/seed.md`)).status).toBe(403);
+  expect((await callStorage(sessionA.sessionId, sessionB.token, `memory/${storeRw}/shared.md`)).status).toBe(401);
+
+  // End Session A's execution attempt: subsequent memory writes/deletes/reads with its token are rejected with 401.
+  await executions.settle({ fence: sessionA.fence, settledAt: new Date().toISOString(), outcome: "completed" });
+  const writeAfterEnd = await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRw}/after-end.md`, { method: "PUT", body: "must be rejected" });
+  expect(writeAfterEnd.status).toBe(401);
+  expect(await env.MEMORY_BUCKET.head(`${storeRw}/after-end.md`)).toBeNull();
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRw}/shared.md`, { method: "DELETE" })).status).toBe(401);
+  expect((await callStorage(sessionA.sessionId, sessionA.token, `memory/${storeRw}/shared.md`)).status).toBe(401);
+
+  // Session B's still-active attempt token remains valid.
+  expect((await callStorage(sessionB.sessionId, sessionB.token, `memory/${storeRw}/still-alive.md`, { method: "PUT", body: "ok" })).status).toBe(204);
+});
+
 // The CF path hands acp-sandbox-loop the card's upstream model id
 // (hostedInference.model.wireModel), not the handle: pi silently falls back
 // to its default model on an id it does not know (same as Node, 3b698424).

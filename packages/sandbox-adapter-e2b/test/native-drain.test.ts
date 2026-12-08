@@ -57,5 +57,83 @@ it("accepts only rclone's hashed config suffix, not a different backend or prefi
 assert same_remote(':s3{abc_12}:bucket/prefix', ':s3:bucket/prefix')
 assert not same_remote(':s3{abc_12}:bucket/other', ':s3:bucket/prefix')
 assert not same_remote(':local:bucket/prefix', ':s3:bucket/prefix')
+assert same_remote(':oma{abc_12}:memory/store', ':oma:memory/store')
+assert same_remote(':oma:memory/store', ':oma:memory/store')
+assert not same_remote(':oma{abc_12}:memory/other', ':oma:memory/store')
+assert not same_remote(':s3{abc_12}:memory/store', ':oma:memory/store')
+assert not same_remote(':oma{abc_12}:memory/store', ':s3:memory/store')
+assert not same_remote(':local:memory/store', ':oma:memory/store')
 `],{encoding:"utf8"});expect(result.status,result.stderr).toBe(0);
+});
+
+it("drains :oma: mounts over the Unix RC socket and carries gateway endpoint and sessionId",()=>{
+ const cmd = e2bNativeDrainCommand([{ target: "/mnt/memory/notes", remote: ":oma:memory/store_rw", endpoint: "https://control.example", sessionId: "sess_1" }]);
+ expect(cmd).toContain('":oma:memory/store_rw"');
+ expect(cmd).toContain('"endpoint":"https://control.example"');
+ expect(cmd).toContain('"sessionId":"sess_1"');
+ expect(cmd).not.toContain(":s3:");
+ const result=spawnSync("python3",["-c",E2B_NATIVE_DRAIN_PYTHON+String.raw`
+import tempfile, threading, socketserver, http.server
+with tempfile.TemporaryDirectory() as directory:
+    count=[0]
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self,*args): pass
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            if self.path=='/vfs/stats':
+                count[0]+=1
+                value={'fs':':oma{cfg_1}:memory/store_rw','diskCache':{'uploadsQueued':int(count[0]<2),'uploadsInProgress':0,'erroredFiles':0,'outOfSpace':False}}
+            elif self.path=='/vfs/queue': value={'queue':[{'id':1,'uploading':False}] if count[0]<2 else []}
+            else: value={}
+            raw=json.dumps(value).encode();self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+    with socketserver.UnixStreamServer(directory+'/rc.sock',Handler) as server:
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        check=lambda m:'pid:start';time.sleep=lambda n:None
+        main([{'target':'/mnt/memory/notes','remote':':oma:memory/store_rw','endpoint':'https://control.example','sessionId':'sess_1','socket':directory+'/rc.sock'}])
+        server.shutdown();thread.join()
+`],{encoding:"utf8"});
+ expect(result.status,result.stderr).toBe(0);
+ expect(JSON.parse(result.stdout)).toEqual({type:"drained",version:1});
+});
+
+it("rejects :oma: mount daemons carrying S3/AWS credentials or mismatched sessionId",()=>{
+ const runCheck = (envPayload: string, bin = "/usr/local/bin/rclone-oma") => spawnSync("python3",["-c",E2B_NATIVE_DRAIN_PYTHON+`
+import builtins, io, types
+real_open = builtins.open
+real_lstat = os.lstat
+real_stat = os.stat
+real_listdir = os.listdir
+class FakeStat:
+    def __init__(self, mode, uid=0): self.st_mode = mode; self.st_uid = uid
+os.lstat = lambda p: FakeStat(stat.S_IFSOCK | 0o600 if p.endswith('.sock') else stat.S_IFDIR | 0o700, 0)
+os.stat = lambda p: FakeStat(stat.S_IFDIR | 0o700, 0)
+os.listdir = lambda p: ['999'] if p == '/proc' else []
+def fake_open(p, mode='r', *a, **kw):
+    if p == '/proc/self/mountinfo':
+        return io.StringIO('1 2 0:1 / /mnt/memory/notes rw - fuse.rclone :oma:memory/store_rw rw\\n')
+    if p == '/proc/999/cmdline':
+        return io.BytesIO(b${JSON.stringify(bin)} + b'\\x00mount\\x00:oma:memory/store_rw\\x00/mnt/memory/notes\\x00--rc-addr=unix:///run/oma-rclone/memory_notes/rc.sock\\x00')
+    if p == '/proc/999/environ':
+        return io.BytesIO(${JSON.stringify(envPayload)}.encode())
+    if p == '/proc/999/stat':
+        return io.StringIO('999 (rclone-oma) S ' + ' '.join(['0']*25))
+    return real_open(p, mode, *a, **kw)
+builtins.open = fake_open
+print(check({'target':'/mnt/memory/notes','remote':':oma:memory/store_rw','endpoint':'https://control.example','sessionId':'sess_1','socket':'/run/oma-rclone/memory_notes/rc.sock'}))
+`],{encoding:"utf8"});
+ const ok = runCheck("OMA_GATEWAY_ENDPOINT=https://control.example\0OMA_SESSION_ID=sess_1\0OPENMA_SANDBOX_TOKEN=oma_sbx_x\0");
+ expect(ok.status, ok.stderr).toBe(0);
+ expect(ok.stdout.trim()).toBe("999:0");
+ const leakedRcloneS3 = runCheck("OMA_GATEWAY_ENDPOINT=https://control.example\0OMA_SESSION_ID=sess_1\0RCLONE_S3_ACCESS_KEY_ID=leak\0");
+ expect(leakedRcloneS3.status).not.toBe(0);
+ expect(leakedRcloneS3.stderr).toContain("unexpected S3 credential");
+ const leakedAws = runCheck("OMA_GATEWAY_ENDPOINT=https://control.example\0OMA_SESSION_ID=sess_1\0AWS_SECRET_ACCESS_KEY=leak\0");
+ expect(leakedAws.status).not.toBe(0);
+ expect(leakedAws.stderr).toContain("unexpected S3 credential");
+ const wrongSession = runCheck("OMA_GATEWAY_ENDPOINT=https://control.example\0OMA_SESSION_ID=other\0OPENMA_SANDBOX_TOKEN=oma_sbx_x\0");
+ expect(wrongSession.status).not.toBe(0);
+ expect(wrongSession.stderr).toContain("rclone session mismatch");
+ const wrongBin = runCheck("OMA_GATEWAY_ENDPOINT=https://control.example\0OMA_SESSION_ID=sess_1\0OPENMA_SANDBOX_TOKEN=oma_sbx_x\0", "/usr/local/bin/rclone");
+ expect(wrongBin.status).not.toBe(0);
+ expect(wrongBin.stderr).toContain("bound rclone daemon missing");
 });
