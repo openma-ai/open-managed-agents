@@ -8,9 +8,9 @@ import {
   EnvironmentsApplicationService,
   SessionsApplicationService,
 } from "../src/index";
-import type { Agent } from "../src/domain/agent";
-import type { Environment } from "../src/domain/environment";
-import type { Session } from "../src/domain/session";
+import type { Agent } from "@open-managed-agents/managed-agents-ports/domain/agent";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
+import type { Session } from "@open-managed-agents/managed-agents-ports/domain/session";
 
 class InMemoryEnvironmentStore implements EnvironmentStore {
   readonly records = new Map<string, StoredEnvironment>();
@@ -114,6 +114,20 @@ class InMemoryAgentStore implements AgentStore {
       .filter(([k]) => k.startsWith(`${input.workspaceId}:${input.agentId}:`))
       .map(([, v]) => structuredClone(v))
       .slice(0, input.limit);
+  }
+  async countCurrent(input: { workspaceId: string; includeArchived: boolean }) {
+    return [...this.current.entries()]
+      .filter(([k]) => k.startsWith(`${input.workspaceId}:`))
+      .filter(([, v]) => input.includeArchived || v.archivedAt === null)
+      .length;
+  }
+  async deleteCurrent(input: { workspaceId: string; agentId: string }) {
+    const key = `${input.workspaceId}:${input.agentId}`;
+    if (!this.current.delete(key)) return { type: "not_found" as const };
+    for (const versionKey of [...this.versions.keys()]) {
+      if (versionKey.startsWith(`${key}:`)) this.versions.delete(versionKey);
+    }
+    return { type: "deleted" as const };
   }
 }
 
