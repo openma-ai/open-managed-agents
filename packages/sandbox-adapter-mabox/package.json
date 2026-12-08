@@ -1,0 +1,24 @@
+{
+  "name": "@open-managed-agents/sandbox-adapter-mabox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./v2": "./src/v2.ts"
+  },
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts",
+    "test:live": "MABOX_LIVE_TEST=1 vitest run --config vitest.config.ts test/mabox.live.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@open-managed-agents/sandbox": "workspace:*",
+    "@open-managed-agents/sandbox-port-kit": "workspace:*"
+  },
+  "devDependencies": {
+    "@open-managed-agents/managed-runtime-sandbox": "workspace:*",
+    "@types/node": "^26.6.11",
+    "vitest": "^5.0.5"
+  }
+}

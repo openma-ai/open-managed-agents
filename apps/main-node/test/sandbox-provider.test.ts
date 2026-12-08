@@ -28,6 +28,10 @@ describe("main-node sandbox provider selection", () => {
       provider: "sprites",
       modulePath: "@open-managed-agents/managed-runtime-sprites",
     });
+    expect(resolveSandboxProviderModule(" Mabox ")).toEqual({
+      provider: "mabox",
+      modulePath: "@open-managed-agents/sandbox-adapter-mabox",
+    });
   });
 
   it.each([undefined, "", "   "])(
@@ -66,6 +70,16 @@ describe("main-node sandbox provider selection", () => {
     expect(adapter.sandboxProvider.restore).toBeTypeOf("function");
   });
 
+  it("loads the Mabox factory and provider port from the selected package", async () => {
+    const selection = resolveSandboxProviderModule("mabox");
+    const adapter = await import(selection.modulePath);
+    expect(adapter.sandboxFactory).toBeTypeOf("function");
+    expect(adapter.sandboxProvider.create).toBeTypeOf("function");
+    expect(adapter.sandboxProvider.resume).toBeTypeOf("function");
+    expect(adapter.sandboxProvider.restore).toBeTypeOf("function");
+    expect(adapter.sandboxProvider.discard).toBeTypeOf("function");
+  });
+
   it("does not expose subprocess as a production provider", () => {
     expect(SANDBOX_PROVIDER_PATHS).not.toHaveProperty("subprocess");
   });
@@ -87,7 +101,7 @@ describe("main-node sandbox provider selection", () => {
 
   it("lists the isolated providers when selection is invalid", () => {
     expect(() => resolveSandboxProviderModule("unknown")).toThrow(
-      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b, groundbox/,
+      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b, groundbox, cloudflare-bridge, mabox/,
     );
   });
 });

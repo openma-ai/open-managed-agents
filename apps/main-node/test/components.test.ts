@@ -83,6 +83,27 @@ describe("nodeDefaults", () => {
     } finally { await components.database.stop?.(); }
   });
 
+  it("composes the mabox factory and Sandbox SDK v2 Session adapter", async () => {
+    const config = testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "mabox",
+      MABOX_ENDPOINT: "http://127.0.0.1:8080",
+    });
+    const components = await nodeDefaults(config);
+    try {
+      expect(typeof components.sandbox).toBe("function");
+      expect(components.sessionSandboxAdapter?.adapter.name).toBe("mabox");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.acquire).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.attach).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.pause).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.checkpoint).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.resume).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.list).toBe("function");
+      expect(components.sessionSandboxProvider).toBeUndefined();
+    } finally { await components.database.stop?.(); }
+  });
+
   it("keeps a component the caller already chose instead of building its own", async () => {
     const realtime = { hub: new InProcessEventStreamHub(), replicaSync: null, description: "mine" };
     const components = await nodeDefaults(testConfig(), { realtime, email: null });

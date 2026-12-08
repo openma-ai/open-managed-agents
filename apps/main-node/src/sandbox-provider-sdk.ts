@@ -16,8 +16,9 @@ import { createRequire } from "node:module";
 import type { NodeSandboxProvider } from "./sandbox-provider.js";
 
 /**
- * Vendor SDK each provider's adapter imports at runtime. `boxrun` speaks HTTP
- * to an external `boxlite serve` and has no client SDK.
+ * Vendor SDK each provider's adapter imports at runtime. `boxrun` and `mabox`
+ * speak HTTP to external servers (`boxlite serve` / `mabox dev`) and have no
+ * client SDK.
  */
 export const SANDBOX_PROVIDER_SDK_PACKAGES: Partial<Record<NodeSandboxProvider, string>> = {
   sprites: "@fly/sprites",
@@ -54,7 +55,7 @@ const resolveFromAdapter: SandboxSdkResolver = (adapterModulePath, packageName) 
 
 /**
  * Throws when the selected provider needs a vendor SDK that cannot be resolved.
- * Providers without an SDK (`boxrun`) and the local test adapter pass through.
+ * Providers without an SDK (`boxrun`, `mabox`) and the local test adapter pass through.
  */
 export function assertSandboxProviderSdk(
   selection: { provider: NodeSandboxProvider | "test-local-subprocess"; modulePath: string },

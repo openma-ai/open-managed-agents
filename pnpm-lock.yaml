@@ -845,6 +845,9 @@ importers:
       '@open-managed-agents/sandbox-adapter-litebox':
         specifier: workspace:*
         version: link:../../packages/sandbox-adapter-litebox
+      '@open-managed-agents/sandbox-adapter-mabox':
+        specifier: workspace:*
+        version: link:../../packages/sandbox-adapter-mabox
       '@open-managed-agents/sandbox-adapter-opensandbox':
         specifier: workspace:*
         version: link:../../packages/sandbox-adapter-opensandbox
@@ -4247,6 +4250,25 @@ importers:
       '@boxlite-ai/boxlite':
         specifier: 0.16.1
         version: 0.16.1(playwright-core@1.59.1)
+      '@types/node':
+        specifier: ^26.6.11
+        version: 26.6.11
+      vitest:
+        specifier: ^5.0.5
+        version: 5.0.5(@opentelemetry/api@1.9.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@7.3.8(@types/node@26.6.11)(jiti@2.6.1)(lightningcss@1.33.0)(tsx@4.21.0)(yaml@2.9.1))
+
+  packages/sandbox-adapter-mabox:
+    dependencies:
+      '@open-managed-agents/sandbox':
+        specifier: workspace:*
+        version: link:../sandbox
+      '@open-managed-agents/sandbox-port-kit':
+        specifier: workspace:*
+        version: link:../sandbox-port-kit
+    devDependencies:
+      '@open-managed-agents/managed-runtime-sandbox':
+        specifier: workspace:*
+        version: link:../managed-runtime-sandbox
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11

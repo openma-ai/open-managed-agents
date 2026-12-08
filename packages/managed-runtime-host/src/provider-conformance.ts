@@ -17,7 +17,8 @@ export type ManagedRuntimeProviderId =
   | "sprites"
   | "vercel"
   | "modal"
-  | "superserve";
+  | "superserve"
+  | "mabox";
 
 export type ManagedRuntimeProviderStatus =
   | "managed-runtime"
@@ -117,8 +118,8 @@ const profiles = [
       orphanReap: "host-managed",
     },
     workspace: {
-      strategies: ["checkpoint_restore"],
-      durability: "durable",
+      strategies: ["ephemeral"],
+      durability: "unavailable",
     },
     outputs: {
       strategies: ["final_collect"],
@@ -129,16 +130,16 @@ const profiles = [
       available: [
         "http_bridge",
         "argv_sse_process",
+        "interactive_stdin_without_pty",
         "workspace_file_io",
-        "workspace_tar_checkpoint",
       ],
       unavailable: [
-        "interactive_stdin_without_pty",
         "provider_lease",
+        "workspace_checkpoint",
         "process_memory_checkpoint",
       ],
     },
-    reason: "Node reaches an operator-deployed official Cloudflare Sandbox Bridge; OpenMA retains Work and fencing authority.",
+    reason: "Node reaches an operator-deployed HTTP adapter compatible with Cloudflare Sandbox SDK 0.x Bridge routes; OpenMA retains Work and fencing authority. The adapter is not the Cloudflare Sandbox SDK 1.0 native path.",
   },
   {
     id: "e2b",
@@ -436,6 +437,41 @@ const profiles = [
       unavailable: ["portable_workspace_checkpoint", "stable_process_memory_checkpoint"],
     },
     reason: "The managed Superserve driver uses the official SDK's retained pause/resume lifecycle, token-rotating reconnect, full-duplex commands, provider-side secret substitution, strict egress policy, and owner-validated idempotent deletion. OpenMA remains the Work/fence authority; provider retention is not advertised as a portable checkpoint.",
+  },
+  {
+    id: "mabox",
+    managedRuntime: true,
+    status: "managed-runtime",
+    driverLanes: ["ama_worker", "openma_supervised"],
+    lifecycle: {
+      lease: "host-fenced",
+      suspendResume: "supported",
+      hardTerminate: "supported",
+      orphanReap: "host-managed",
+    },
+    workspace: {
+      strategies: ["retained_runtime", "checkpoint_restore"],
+      durability: "durable",
+    },
+    outputs: {
+      strategies: ["final_collect"],
+      durability: "durable",
+    },
+    runtimeCheckpoints: [],
+    sandboxPortFacts: {
+      available: [
+        "duplex_process",
+        "managed_process_replacement_env",
+        "workspace_file_io",
+        "native_binary_fs_rpc",
+        "pause_resume_preserves_processes_and_files",
+        "portable_checkpoint_cow_fork",
+        "sandbox_sdk_v2_lifecycle",
+        "airgapped_vsock_egress_proxy",
+      ],
+      unavailable: ["native_host_memory_store_mount"],
+    },
+    reason: "The mabox adapter speaks mabox's HTTP control plane and native 3-pipe Virtio-VSOCK / Edge WebSocket stdio directly with zero external SDK dependencies, implementing FullHarnessSandboxPort and Sandbox SDK v2 (acquire/attach/keepAlive/checkpoint/pause/resume/snapshotEnvironment/list/release/discard).",
   },
 ] as const satisfies readonly ManagedRuntimeProviderConformance[];
 
