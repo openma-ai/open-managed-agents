@@ -122,4 +122,10 @@ describe("official /v1 namespace", () => {
     expect(nodeComposition).not.toContain("buildLegacyVaultRoutes");
     expect(nodeComposition).toContain('v1.route("/oma/vaults", managedCapCliDeviceFlowRoutes)');
   });
+
+  it("retires legacy per-event pending DELETE routes on Cloudflare and Node", () => {
+    expect(cloudflareComposition).not.toContain("managedSessionQueueRoutes");
+    expect(cloudflareComposition).not.toContain("/pending/:eventId");
+    expect(nodeComposition).not.toContain("/pending/:eventId");
+  });
 });

@@ -1062,83 +1062,12 @@ describe("SqlSessionExecutionCoordinator", () => {
     })).resolves.toMatchObject({ type: "claimed", execution: { id: "queued" } });
   });
 
-  it("removes one queued execution and refuses to cancel started work", async () => {
-    await coordinator.admit(admitted("running", "session_q", at(1)));
-    await coordinator.admit(admitted("queued_a", "session_q", at(2)));
-    await coordinator.admit(admitted("queued_b", "session_q", at(3)));
-    await coordinator.claim({ ownerId: "node", attemptId: "a1", claimedAt: at(4), leaseTtlMs: 30_000 });
-    await expect(coordinator.cancelQueued({
-      workspaceId: "workspace_01", sessionId: "session_q", executionId: "running", cancelledAt: at(5),
-    })).resolves.toMatchObject({ type: "not_queued", reason: "already_processing" });
-    await expect(coordinator.cancelQueued({
-      workspaceId: "workspace_01", sessionId: "session_q", executionId: "queued_a", cancelledAt: at(5),
-    })).resolves.toMatchObject({ type: "cancelled", execution: { id: "queued_a", state: "cancelled" } });
-    await expect(coordinator.cancelQueued({
-      workspaceId: "workspace_01", sessionId: "session_q", executionId: "queued_a", cancelledAt: at(6),
-    })).resolves.toMatchObject({ type: "not_queued", reason: "already_cancelled" });
-    await expect(coordinator.find({ workspaceId: "workspace_01", executionId: "queued_b" }))
-      .resolves.toMatchObject({ state: "queued" });
-  });
-
-  it("cancelQueued response discriminates cancelled vs already_processing for the edit race", async () => {
-    await coordinator.admit(admitted("q_late", "session_c", at(1)));
-    await coordinator.admit(admitted("q_ok", "session_c", at(2)));
-    // Claim drains FIFO: q_late becomes running; q_ok stays queued.
-    await coordinator.claim({ ownerId: "host", attemptId: "a1", claimedAt: at(3), leaseTtlMs: 30_000 });
-    const ok = await coordinator.cancelQueued({
-      workspaceId: "workspace_01", sessionId: "session_c", executionId: "q_ok", cancelledAt: at(4),
-    });
-    expect(ok).toMatchObject({ type: "cancelled", execution: { id: "q_ok", state: "cancelled" } });
-    // HTTP shape the Console branches on: cancelled true vs false + reason.
-    expect({ cancelled: true as const, id: "q_ok", cancelled_at: at(4) }.cancelled).toBe(true);
-    const late = await coordinator.cancelQueued({
-      workspaceId: "workspace_01", sessionId: "session_c", executionId: "q_late", cancelledAt: at(5),
-    });
-    expect(late).toMatchObject({ type: "not_queued", reason: "already_processing", execution: { id: "q_late", state: "running" } });
-    const httpLate = {
-      cancelled: false as const,
-      reason: late.type === "not_queued" ? late.reason : "not_found",
-      id: "q_late",
-      processed_at: late.type === "not_queued"
-        ? (late.execution?.attempt?.claimedAt ?? late.execution?.settledAt ?? undefined)
-        : undefined,
-    };
-    expect(httpLate).toMatchObject({ cancelled: false, reason: "already_processing", id: "q_late" });
-    expect(httpLate.processed_at).toBeTruthy();
-  });
-
-  it("edit race: cancel after the item was promoted is rejected and the original runs unchanged", async () => {
-    await coordinator.admit(admitted("queued_edit", "session_r", at(1)));
-    // The host dequeues the item while the user is still editing it.
-    const claimed = await coordinator.claim({ ownerId: "host", attemptId: "a1", claimedAt: at(2), leaseTtlMs: 30_000 });
-    expect(claimed).toMatchObject({ type: "claimed", execution: { id: "queued_edit" } });
-    await expect(coordinator.cancelQueued({
-      workspaceId: "workspace_01", sessionId: "session_r", executionId: "queued_edit", cancelledAt: at(3),
-    })).resolves.toMatchObject({ type: "not_queued", reason: "already_processing" });
-    await expect(coordinator.find({ workspaceId: "workspace_01", executionId: "queued_edit" }))
-      .resolves.toMatchObject({ state: "running" });
-  });
-
   async function seedSteeringEvents(sessionId: string, ids: string[]) {
     for (const id of ids) await sql.prepare(`INSERT INTO managed_session_events
       (workspace_id, session_id, id, document, processed_at) VALUES (?, ?, ?, ?, ?)`)
       .bind("workspace_01", sessionId, id, JSON.stringify({ ...admitted(id, sessionId, at(1)).execution.events[0],
         source_position: { revision: 1, index: 0, execution_id: id } }), Date.parse(at(1))).run();
   }
-
-  it("edit race: cancel after steer is rejected", async () => {
-    await coordinator.admit(admitted("consumer", "session_r", at(0)));
-    const consumer = await coordinator.claim({ ownerId: "host", attemptId: "a", claimedAt: at(1), leaseTtlMs: 30_000 });
-    if (consumer.type !== "claimed") throw new Error("expected consumer");
-    await coordinator.admit(admitted("queued_steer", "session_r", at(1)));
-    await seedSteeringEvents("session_r", ["queued_steer"]);
-    await expect(coordinator.steerPendingExecution({
-      workspaceId: "workspace_01", sessionId: "session_r", executionId: "queued_steer", steeredAt: at(2), consumer: consumer.fence,
-    })).resolves.toMatchObject({ type: "steered" });
-    await expect(coordinator.cancelQueued({
-      workspaceId: "workspace_01", sessionId: "session_r", executionId: "queued_steer", cancelledAt: at(3),
-    })).resolves.toMatchObject({ type: "not_queued", reason: "already_completed" });
-  });
 
   it("after-call steer: mid-run queued user.message is absorbed into the running turn, not run after it", async () => {
     await coordinator.admit(admitted("turn_1", "session_s", at(1)));
@@ -1162,7 +1091,7 @@ describe("SqlSessionExecutionCoordinator", () => {
       .resolves.toMatchObject({ state: "running" });
   });
 
-  it("exhausted hold: mid-run rows are retained, not claimable alone, and not withdrawable", async () => {
+  it("exhausted hold: mid-run rows are retained and not claimable alone", async () => {
     await coordinator.admit(admitted("turn_x", "session_x", at(1)));
     const claimed = await coordinator.claim({ ownerId: "host", attemptId: "a1", claimedAt: at(2), leaseTtlMs: 30_000 });
     if (claimed.type !== "claimed") throw new Error("expected claim");
@@ -1179,10 +1108,6 @@ describe("SqlSessionExecutionCoordinator", () => {
     // Not claimable alone.
     await expect(coordinator.claim({ ownerId: "host", attemptId: "a2", claimedAt: at(6), leaseTtlMs: 30_000 }))
       .resolves.toMatchObject({ type: "empty" });
-    // User cannot withdraw.
-    await expect(coordinator.cancelQueued({
-      workspaceId: "workspace_01", sessionId: "session_x", executionId: "mid_x", cancelledAt: at(7),
-    })).resolves.toMatchObject({ type: "not_queued", reason: "held_after_exhausted" });
   });
 
   it("exhausted hold: next admitted event absorbs held rows into one turn in enqueue order", async () => {
@@ -1221,21 +1146,6 @@ describe("SqlSessionExecutionCoordinator", () => {
       .resolves.toMatchObject({ state: "queued", heldAfterExhaustedAt: null });
     await expect(coordinator.claim({ ownerId: "host", attemptId: "a2", claimedAt: at(5), leaseTtlMs: 30_000 }))
       .resolves.toMatchObject({ type: "claimed", execution: { id: "mid_r" } });
-  });
-
-  it("edit race: concurrent claim and cancel have exactly one winner", async () => {
-    await coordinator.admit(admitted("queued_both", "session_r", at(1)));
-    const [claim, cancel] = await Promise.all([
-      coordinator.claim({ ownerId: "host", attemptId: "a1", claimedAt: at(2), leaseTtlMs: 30_000 }),
-      coordinator.cancelQueued({
-        workspaceId: "workspace_01", sessionId: "session_r", executionId: "queued_both", cancelledAt: at(2),
-      }),
-    ]);
-    const claimWon = claim.type === "claimed";
-    const cancelWon = cancel.type === "cancelled";
-    expect(claimWon !== cancelWon).toBe(true);
-    const row = await coordinator.find({ workspaceId: "workspace_01", executionId: "queued_both" });
-    expect(row?.state).toBe(claimWon ? "running" : "cancelled");
   });
 
   it("has a single atomic winner when replicas race for one execution", async () => {

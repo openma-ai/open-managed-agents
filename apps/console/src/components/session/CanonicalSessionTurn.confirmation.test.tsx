@@ -112,6 +112,24 @@ describe("always_ask tool confirmation (#355)", () => {
     expect(html).not.toContain("waiting on tool");
   });
 
+  it("SessionDetail QueueDock renders pending prompts without legacy edit/remove controls while keeping Interrupt", () => {
+    const html = renderToStaticMarkup(
+      <QueueDock
+        blocked={{
+          reason: "requires_action",
+          toolNames: ["bash"],
+          toolCallIds: ["tool_ask"],
+          onInterrupt: () => undefined,
+        }}
+        prompts={[{ id: "sevt_steer_1", text: "Follow-up steer note" }]}
+      />,
+    );
+    expect(html).toContain("Follow-up steer note");
+    expect(html).toContain('data-queue-interrupt="true"');
+    expect(html).not.toContain("Edit queued message");
+    expect(html).not.toContain("Remove queued message");
+  });
+
   it("encodeGuiToolConfirmation payload matches CMA user.tool_confirmation", () => {
     const allow = encodeGuiToolConfirmation({
       sessionId: "sess",

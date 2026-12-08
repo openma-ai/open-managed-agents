@@ -33,10 +33,6 @@ import {
   projectCanonicalChat,
   type WireSessionEvent,
 } from "@openma/common/session-events/managed";
-import {
-  decodeOmaQueueCancelResponse,
-  type OmaQueueCancelResponse,
-} from "@openma/common/gui";
 import { ManagedSessionConversation } from "../components/session/ManagedSessionConversation";
 import { isQueuedSessionEvent } from "../lib/session-event-queue";
 import { upsertSessionEvent } from "../lib/session-event-upsert";
@@ -68,7 +64,7 @@ import { SessionComposer } from "../components/session/SessionComposer";
 import { QueueDock, ToolConfirmationAsk, type QueuedPrompt } from "@openma/common/chat-ui";
 import { settleOnlySendFailureNotice } from "../lib/send-rejection";
 import { awaitedToolNames } from "../components/session/CanonicalSessionTurn";
-import { CONSOLE_API_BETAS, getActiveTenantId, useApi } from "../lib/api";
+import { useApi } from "../lib/api";
 import { useI18n } from "../i18n";
 import { SessionTokenUsage } from "./session-detail/SessionTokenUsage";
 
@@ -129,10 +125,8 @@ export function SessionDetail() {
   /** True when the optimistic send was made mid-turn, so its echo belongs in
    *  the queue dock (Backchat) rather than in the transcript. */
   const [localPendingQueued, setLocalPendingQueued] = useState(false);
-  /** Queue rows with a local action awaiting the server's lifecycle event. */
-  const [queueBusy, setQueueBusy] = useState<Map<string, "removing" | "editing">>(new Map());
-  /** Edit lost the race (server already started the item): the edited text
-   *  goes back to the composer so it can be sent as a new message. */
+  /** Settle-only send rejection (requires_action / budget_reached): put the
+   *  rejected text back in the composer so the user can resend after settle. */
   const [composerRestore, setComposerRestore] = useState<{ text: string; nonce: number } | null>(null);
   const [composerNotice, setComposerNotice] = useState<string | null>(null);
   useEffect(() => {
@@ -387,10 +381,9 @@ export function SessionDetail() {
     // pending-queue notifications, but the Console does not depend on them
     // for the send/outbox path (official MA send response is authoritative).
     // Ignore them so they never become unknown user-visible rows in the
-    // canonical events list. Queue-lifecycle frames (cancelled / steered)
-    // arrive here already decoded by openma-common as OpenMA
-    // `turn.cancelled` / `turn.steered` events and are kept: the canonical
-    // projection uses them to drop or absorb queued rows.
+    // canonical events list. Queue-lifecycle steer frames arrive here already
+    // decoded by openma-common as OpenMA `turn.steered` events and are kept:
+    // the canonical projection uses them to absorb queued rows.
     if (
       ev.type === "system.user_message_pending"
       || ev.type === "system.user_message_promoted"
@@ -770,10 +763,9 @@ export function SessionDetail() {
 
   // Stop button — posts user.interrupt to abort whatever turn(s) are
   // running on the active thread. Server-side this triggers the
-  // thread-scoped AbortController, marks pending events cancelled, and
-  // emits status_idle. Recovery path for the "stuck Running" failure
-  // mode where a DO eviction killed an in-flight stream and no clean
-  // status_idle was ever broadcast.
+  // thread-scoped AbortController and emits status_idle. Recovery path for
+  // the "stuck Running" failure mode where a DO eviction killed an in-flight
+  // stream and no clean status_idle was ever broadcast.
   const [interrupting, setInterrupting] = useState(false);
   const {
     turns: canonicalTurns,
@@ -864,97 +856,16 @@ export function SessionDetail() {
     });
   };
 
-  const markQueueBusy = (messageId: string, state: "removing" | "editing" | null) => {
-    setQueueBusy((prev) => {
-      const next = new Map(prev);
-      if (state) next.set(messageId, state);
-      else next.delete(messageId);
-      return next;
-    });
-  };
-  /**
-   * Compare-and-cancel via the DELETE pending cancel shim. Queued state
-   * itself comes from the events list/stream: the same user.message id with
-   * `processed_at` null (wire seq null) until the server promotes it in
-   * place. Body is OmaQueueCancelResponse (openma-common):
-   * `{ cancelled: true, id }` vs `{ cancelled: false, reason, id,
-   * processed_at? }`. Stream still emits turn.cancelled on success as backup.
-   */
-  const cancelQueued = async (
-    messageId: string,
-    busy: "removing" | "editing" = "removing",
-  ): Promise<OmaQueueCancelResponse | { cancelled: false; reason: "failed"; id: string }> => {
-    if (!id) return { cancelled: false, reason: "failed", id: messageId };
-    markQueueBusy(messageId, busy);
-    try {
-      const res = await fetch(
-        `/v1/oma/sessions/${encodeURIComponent(id)}/pending/${encodeURIComponent(messageId)}`,
-        {
-          method: "DELETE",
-          credentials: "include",
-          headers: {
-            "anthropic-beta": CONSOLE_API_BETAS,
-            ...(getActiveTenantId() ? { "x-active-tenant": getActiveTenantId()! } : {}),
-          },
-        },
-      );
-      const raw = await res.json().catch(() => null);
-      const decoded = decodeOmaQueueCancelResponse(raw);
-      if (decoded) {
-        if (!decoded.cancelled) markQueueBusy(messageId, null);
-        return decoded;
-      }
-      markQueueBusy(messageId, null);
-      if (res.status === 409) {
-        return { cancelled: false, reason: "already_processing", id: messageId };
-      }
-      return { cancelled: false, reason: "failed", id: messageId };
-    } catch {
-      markQueueBusy(messageId, null);
-      return { cancelled: false, reason: "failed", id: messageId };
-    }
-  };
-  /** Save an edit: compare-and-cancel the queued row, then re-enqueue the
-   * edited text (joins end of queue). If the server already started it, the
-   * edited text goes back to the composer instead. */
-  const updateQueued = async (messageId: string, text: string) => {
-    const result = await cancelQueued(messageId, "editing");
-    if (result.cancelled) {
-      await send(text);
-      return;
-    }
-    abandonQueueEdit(messageId, text, result.reason);
-  };
-  const abandonQueueEdit = (_messageId: string, draft: string, reason: string) => {
-    setComposerRestore({ text: draft, nonce: Date.now() });
-    setComposerNotice(
-      reason === "already_processing" || reason === "already_completed"
-        ? "Already sent, can't edit. Your text is in the composer: send it as a new message."
-        : "Couldn't edit the queued message. Your text is in the composer.",
-    );
-  };
   const queueDockItems: QueuedPrompt[] = [
     ...canonicalQueued.map((item) => ({
       id: item.id,
       text: item.text,
-      busy: queueBusy.has(item.id),
-      // Retained after retries_exhausted: advances with the next events and
-      // cannot be withdrawn — QueueDock hides edit/remove for it.
       ...(item.retained ? { retained: true } : {}),
     })),
     ...(localPending !== null && localPendingQueued && activeThreadId === "sthr_primary"
       ? [{ id: "optimistic", text: localPending, busy: true }]
       : []),
   ];
-  // A row that left the queue (started, steered, cancelled) drops its busy flag.
-  useEffect(() => {
-    setQueueBusy((prev) => {
-      if (prev.size === 0) return prev;
-      const live = new Set(canonicalQueued.map((item) => item.id));
-      const next = new Map([...prev].filter(([key]) => live.has(key)));
-      return next.size === prev.size ? prev : next;
-    });
-  }, [canonicalQueued]);
   const composerPlaceholder = status === "running"
     ? queueDockItems.length > 0 ? `${queueDockItems.length} queued…` : "Add to queue…"
     : "Send a message…";
@@ -1262,8 +1173,8 @@ export function SessionDetail() {
           afterTurns={transientActivity}
           composer={<>
           {/* Shared queue + Backchat-style parked confirmation.
-              Console has no reorder API, so no reorder callback → no drag
-              handle / arrows. Mid-run accept is already CMA steer.
+              Mid-run accept is CMA steer, so Console does not expose per-item
+              edit/remove/reorder controls on pending prompts.
               Empty queue must stay hidden (no "0 queued · waiting on tool…").
               When always_ask parks, ToolConfirmationAsk occupies the composer
               slot the same way Backchat's ComposerBrokerAsk does. */}
@@ -1277,10 +1188,6 @@ export function SessionDetail() {
                     onInterrupt: interrupt,
                   }
                 : undefined}
-              callbacks={{
-                update: updateQueued,
-                remove: async (messageId) => { await cancelQueued(messageId); },
-              }}
               prompts={queueDockItems}
             />
           ) : needsAction && pendingConfirmations.length === 0 ? (
@@ -1290,10 +1197,6 @@ export function SessionDetail() {
                 toolNames: blockedToolNames,
                 toolCallIds: activeTurn?.awaitingToolCallIds,
                 onInterrupt: interrupt,
-              }}
-              callbacks={{
-                update: updateQueued,
-                remove: async (messageId) => { await cancelQueued(messageId); },
               }}
               prompts={queueDockItems}
             />

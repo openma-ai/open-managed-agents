@@ -333,7 +333,6 @@ export function getSessionDoRuntimeAdapter(port: SessionDoConfigEventsPort): Run
 
 function socketsForSessionDoEvent(port: SessionDoConfigEventsPort, event: SessionEvent): WebSocket[] {
   const isQueueLifecycle =
-    event.type === "system.user_message_cancelled" ||
     (event.type as string) === "system.user_message_steered";
   return isSpecEvent(event.type)
     ? port.getWebSockets()

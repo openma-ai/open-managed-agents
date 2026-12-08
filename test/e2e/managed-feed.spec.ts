@@ -151,10 +151,6 @@ test("opens the official Managed session event stream from the product conversat
       });
       return;
     }
-    if (path === "/v1/oma/sessions/session_browser/pending") {
-      await route.fulfill({ json: { data: [] } });
-      return;
-    }
     if (path === "/v1/oma/sessions/session_browser/trajectory") {
       await route.fulfill({ status: 404, json: { error: "not found" } });
       return;

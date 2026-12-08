@@ -67,8 +67,9 @@ HTTP call does not need the header.
 | `user.define_outcome` | Outcome rubric for evaluation (`max_iterations` ≤ 20) |
 | `system.message` | System-injected text blocks |
 
-There is **no** separate `POST .../pending/:id/steer` extension. Ordinary mid-run
-`user.message` **is** steer. The DO-local `pending_events` table has been
+There is **no** separate `POST .../pending/:id/steer` or `DELETE .../pending/:id`
+extension. Ordinary mid-run `user.message` **is** steer, and stopping an active
+turn uses `user.interrupt`. The DO-local `pending_events` table has been
 retired: queued mid-turn inputs live as unstamped rows in the append-only
 `events` log (`processed_at` null until consumed). See
 [`docs/implementation/cma-steer-coherent-turn.md`](https://github.com/openma-ai/open-managed-agents/blob/main/docs/implementation/cma-steer-coherent-turn.md).

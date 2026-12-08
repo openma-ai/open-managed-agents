@@ -112,8 +112,9 @@ only on `SessionExecutionStorePort` (ADR 0006):
   marks remaining `queued` rows on the lane (`heldAfterExhaustedAt`). Claim
   skips held rows (they never auto-run alone). When a later unheld admission
   exists, claim absorbs held events into that admission in enqueue order and
-  completes the held rows. `cancelQueued` rejects held rows
-  (`held_after_exhausted`). Events.list surfaces `held_after_exhausted: true`
+  completes the held rows. Per-item pending cancellation (`cancelQueued` /
+  `DELETE .../pending/:id`) has been removed; users cannot withdraw queued
+  inputs. Events.list surfaces `held_after_exhausted: true`
   on still-null `processed_at` documents (patched at hold). Same store path
   for CF `SessionExecutionHost` / SessionDO.
 
@@ -198,8 +199,8 @@ pending endpoint.
 - When any unheld queued admission exists on the lane, claim absorbs held
   events into that admission (enqueue order), completes the held rows, and
   clears the hold marker on documents.
-- `cancelQueued` rejects held rows (`held_after_exhausted`); user cannot
-  withdraw them.
+- Per-item pending cancellation (`DELETE .../pending/:id` / `cancelQueued`)
+  has been removed; users cannot withdraw held or queued rows.
 - Retrying / ordinary failure does **not** set the hold (unchanged).
 - CF SessionDO returns `{ holdQueuedOnLane: true }` from `runAcceptedTurn`
   into the shared `SessionExecutionHost` settle path (same port semantics),

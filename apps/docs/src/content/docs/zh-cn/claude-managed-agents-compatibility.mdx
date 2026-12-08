@@ -63,8 +63,9 @@ Anthropic SDK 会自动带上矩阵中列出的 `anthropic-beta` 标志。OpenMA
 | `user.define_outcome` | 评估用结果量规（`max_iterations` ≤ 20） |
 | `system.message` | 系统注入的文本块 |
 
-**没有**单独的 `POST .../pending/:id/steer` 扩展。普通的运行中 `user.message`
-**就是** steer。DO 本地的 `pending_events` 表已退役：排队的中途输入作为
+**没有**单独的 `POST .../pending/:id/steer` 或 `DELETE .../pending/:id` 扩展。
+普通的运行中 `user.message` **就是** steer，停止/中断当前回合请发送
+`user.interrupt`。DO 本地的 `pending_events` 表已退役：排队的中途输入作为
 append-only `events` 日志里未盖章的行存在（消费前 `processed_at` 为 null）。
 见 [`docs/implementation/cma-steer-coherent-turn.md`](https://github.com/openma-ai/open-managed-agents/blob/main/docs/implementation/cma-steer-coherent-turn.md)。
 

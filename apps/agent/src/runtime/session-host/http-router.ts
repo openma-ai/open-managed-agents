@@ -2,7 +2,7 @@
  * Cloudflare `SessionDO` HTTP & WebSocket Transport Port.
  *
  * Isolates DO request routing (`/init`, `/destroy`, `/event`, `/ws`,
- * `/wakeups/cancel`, `/status`, `/pending/:id`, `/events`, `/usage`, `/exec`,
+ * `/wakeups/cancel`, `/status`, `/events`, `/usage`, `/exec`,
  * `/threads/*`, `/full-status`, `/model-egress`, `/file`, `/__debug_recovery__`,
  * and brain/tool-request internal wakes) behind a typed `SessionDoHttpPort`.
  */
@@ -43,7 +43,6 @@ import {
   type Env,
   type MonotonicClock,
   type SessionEvent,
-  type SystemUserMessageCancelledEvent,
   type SystemUserMessagePendingEvent,
   type UserCustomToolResultEvent,
   type UserDefineOutcomeEvent,
@@ -669,71 +668,6 @@ export async function handleSessionDoHttpRequest(
         output_tokens: port.state.output_tokens,
       },
     });
-  }
-
-  // DELETE /pending/:event_id
-  if (request.method === "DELETE" && url.pathname.startsWith("/pending/")) {
-    const eventId = decodeURIComponent(url.pathname.slice("/pending/".length));
-    const cancelledAt = Date.now();
-    const cancelledAtIso = new Date(cancelledAt).toISOString();
-    const store = await port.getExecutionStore();
-    type NotQueuedReason = "already_processing" | "already_cancelled" | "already_completed" | "held_after_exhausted" | "not_found";
-    let notQueued: { reason: NotQueuedReason; processedAt?: string } | null = null;
-    let durableCancelled = store === null;
-    if (store !== null) {
-      const result = await store.cancelQueued({
-        workspaceId: port.state.tenant_id!,
-        sessionId: port.state.session_id!,
-        executionId: eventId,
-        cancelledAt: cancelledAtIso,
-      });
-      if (result.type === "cancelled") {
-        durableCancelled = true;
-      } else {
-        durableCancelled = false;
-        notQueued = {
-          reason: result.reason,
-          ...(result.execution?.attempt?.claimedAt
-            ? { processedAt: result.execution.attempt.claimedAt }
-            : result.execution?.settledAt
-              ? { processedAt: result.execution.settledAt }
-              : {}),
-        };
-      }
-    }
-    const localRow = durableCancelled
-      ? port.queue.cancelQueueByEventId(eventId, cancelledAt)
-      : null;
-    if (store === null && localRow === null) {
-      durableCancelled = false;
-      notQueued = { reason: "not_found" };
-    }
-    if (!durableCancelled) {
-      return new Response(JSON.stringify({
-        cancelled: false,
-        reason: notQueued?.reason ?? "already_processing",
-        id: eventId,
-        ...(notQueued?.processedAt ? { processed_at: notQueued.processedAt } : {}),
-      }), { status: 409, headers: { "content-type": "application/json" } });
-    }
-    const row = localRow ?? {
-      seq: 0,
-      event_id: eventId,
-      session_thread_id: "sthr_primary",
-      enqueued_at: cancelledAt,
-      type: "",
-      data: "",
-      cancelled_at: cancelledAt,
-    };
-    port.broadcastEvent({
-      type: "system.user_message_cancelled",
-      pending_seq: row.seq,
-      event_id: row.event_id,
-      session_thread_id: row.session_thread_id,
-      cancelled_at: cancelledAt,
-    } as SystemUserMessageCancelledEvent);
-    return new Response(JSON.stringify({ cancelled: true, id: row.event_id, cancelled_at: cancelledAtIso }),
-      { status: 200, headers: { "content-type": "application/json" } });
   }
 
   // GET /events

@@ -1266,6 +1266,69 @@ describe("Cloudflare official Managed Agents route", () => {
       parent.beta.sessions.retrieve(session.id),
     ).resolves.toMatchObject({ id: session.id });
   }, 60_000);
+
+  it("returns 404 for legacy DELETE .../pending/:eventId on official /v1/sessions without mutating admitted events, and preserves user.interrupt", async () => {
+    const client = new Anthropic({
+      apiKey: "test-key",
+      baseURL: "http://localhost",
+      fetch: workerFetch,
+      maxRetries: 0,
+    });
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const modelId = `pending-del-model-${suffix}`;
+    const card = await workerFetch("http://localhost/v1/oma/model_cards", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": "test-key" },
+      body: JSON.stringify({ provider: "ant", model_id: modelId, api_key: "sk-ant-test" }),
+    });
+    expect(card.status).toBe(201);
+
+    const environment = await client.beta.environments.create({
+      name: `pending-del-env-${suffix}`,
+      config: { type: "self_hosted" },
+    });
+    const agent = await client.beta.agents.create({
+      name: `pending-del-agent-${suffix}`,
+      model: modelId,
+      metadata: { "oma.session.steering": "enabled" },
+    });
+    const session = await client.beta.sessions.create({
+      agent: agent.id,
+      environment_id: environment.id,
+    });
+
+    const sent = await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: "steer me" }] }],
+    });
+    const eventId = sent.data[0]?.id;
+    expect(eventId).toBeTruthy();
+
+    const headers = {
+      "x-api-key": "test-key",
+      "anthropic-beta": "managed-agents-2026-04-01",
+    };
+    const omaDel = await workerFetch(
+      `http://localhost/v1/oma/sessions/${encodeURIComponent(session.id)}/pending/${encodeURIComponent(eventId!)}`,
+      { method: "DELETE", headers },
+    );
+    expect(omaDel.status).toBe(404);
+
+    const officialDel = await workerFetch(
+      `http://localhost/v1/sessions/${encodeURIComponent(session.id)}/pending/${encodeURIComponent(eventId!)}`,
+      { method: "DELETE", headers },
+    );
+    expect(officialDel.status).toBe(404);
+
+    // Event remains in the official event log, and user.interrupt still succeeds.
+    const listed = await client.beta.sessions.events.list(session.id);
+    expect(listed.data).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: eventId, type: "user.message" })]),
+    );
+    const interrupted = await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.interrupt" }],
+    });
+    expect(interrupted.data[0]).toMatchObject({ type: "user.interrupt" });
+  }, 30_000);
 });
 
 function decodeWorkSecret(secret: string): Record<string, unknown> {

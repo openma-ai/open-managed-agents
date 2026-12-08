@@ -433,9 +433,8 @@ export class SqlSessionEventStore
         );
     });
     const interrupt = [...interruptLanes].flatMap((laneId) => [
-          // Queued executions survive an interrupt (Backchat policy); only
-          // the running execution is cancelled. Per-item removal goes
-          // through SessionExecutionStorePort.cancelQueued.
+          // Queued executions survive an interrupt; only the running execution
+          // is signalled/cancelled.
           this.client.prepare(
             `UPDATE managed_session_executions
                 SET state = 'cancelled', settled_at_ms = ?,
