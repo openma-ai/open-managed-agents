@@ -656,6 +656,17 @@ export interface AgentThreadMessageReceivedEvent extends EventBase {
   content: ContentBlock[];
 }
 
+export interface AgentCompactionCoverage {
+  session_thread_id: string;
+  from_revision: number;
+  from_index: number;
+  through_revision: number;
+  through_index: number;
+  through_event_id: string;
+  snapshot_revision: number;
+  snapshot_index: number;
+}
+
 export interface AgentThreadContextCompactedEvent extends EventBase {
   type: "agent.thread_context_compacted";
   original_message_count: number;
@@ -686,6 +697,8 @@ export interface AgentThreadContextCompactedEvent extends EventBase {
   trigger?: "auto" | "manual";
   /** Token count before compaction (best-effort estimate). Telemetry only. */
   pre_tokens?: number;
+  /** Canonical source-position range and thread provenance covered by this summary. */
+  coverage?: AgentCompactionCoverage;
 }
 
 // Session events

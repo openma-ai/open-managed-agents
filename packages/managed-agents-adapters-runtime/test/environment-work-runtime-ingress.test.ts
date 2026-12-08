@@ -144,4 +144,92 @@ describe("Environment Work runtime event ingress", () => {
     })).resolves.toEqual(collision);
     expect(published).toBe(false);
   });
+
+  it("validates compaction coverage events, forwards dialect, and propagates fenced reasons", async () => {
+    const validCompaction = {
+      id: "comp_01",
+      type: "agent.thread_context_compacted",
+      session_thread_id: "sthr_primary",
+      summary: [{ type: "text", text: "Compacted conversation summary." }],
+      original_message_count: 6,
+      compacted_message_count: 1,
+      pre_tokens: 1200,
+      trigger: "auto",
+      processed_at: "2026-09-08T02:01:00.000Z",
+      coverage: {
+        session_thread_id: "sthr_primary",
+        from_revision: 1,
+        from_index: 0,
+        through_revision: 4,
+        through_index: 0,
+        through_event_id: "evt_4",
+        snapshot_revision: 5,
+        snapshot_index: 0,
+      },
+    };
+
+    const calls: object[] = [];
+    const ok = await ingestEnvironmentWorkRuntimeEvents({
+      claim,
+      dialect: "postgres",
+      sessionId: claim.sessionId,
+      body: { events: [validCompaction] },
+      projection: projection(async (input) => {
+        calls.push(input);
+        return { type: "recorded", session: {} as never };
+      }),
+      publish: async () => {},
+    });
+    expect(ok).toEqual({ type: "recorded", eventIds: ["comp_01"] });
+    expect(calls[0]).toMatchObject({
+      sessionId: "session_01",
+      workRootDialect: "postgres",
+      events: [
+        expect.objectContaining({
+          id: "comp_01",
+          type: "agent.thread_context_compacted",
+          coverage: {
+            sessionThreadId: "sthr_primary",
+            fromRevision: 1,
+            fromIndex: 0,
+            throughRevision: 4,
+            throughIndex: 0,
+            throughEventId: "evt_4",
+            snapshotRevision: 5,
+            snapshotIndex: 0,
+          },
+        }),
+      ],
+    });
+
+    // Propagates specific fence loss reason on stale_claim
+    await expect(ingestEnvironmentWorkRuntimeEvents({
+      claim,
+      sessionId: claim.sessionId,
+      body: { events: [validCompaction] },
+      projection: projection(async () => ({
+        type: "execution_fence_lost",
+        reason: "compaction_concurrent_input",
+      })),
+      publish: async () => { throw new Error("must not publish"); },
+    })).resolves.toEqual({ type: "stale_claim", reason: "compaction_concurrent_input" });
+
+    // Rejects empty summary, thread mismatch, out-of-order range, and unknown keys
+    for (const invalidEvent of [
+      { ...validCompaction, summary: [{ type: "text", text: "   " }] },
+      { ...validCompaction, session_thread_id: "sthr_child" },
+      { ...validCompaction, coverage: { ...validCompaction.coverage, from_revision: 6 } },
+      { ...validCompaction, coverage: { ...validCompaction.coverage, snapshot_revision: 3 } },
+      { ...validCompaction, coverage: { ...validCompaction.coverage, extra: true } },
+    ]) {
+      const rejected = await ingestEnvironmentWorkRuntimeEvents({
+        claim,
+        sessionId: claim.sessionId,
+        body: { events: [invalidEvent] },
+        projection: projection(async () => { throw new Error("projection must not run"); }),
+        publish: async () => { throw new Error("publish must not run"); },
+      });
+      expect(rejected.type).toBe("invalid_request");
+    }
+  });
 });

@@ -28,8 +28,10 @@ import { getApiProvider } from "@earendil-works/pi-ai/compat";
 export { toAiSdkLanguageModel } from "./pi-ai-sdk";
 
 export {
+  findPiCatalogModel,
   PI_UNKNOWN_MODEL_CONTEXT_WINDOW,
   PI_UNKNOWN_MODEL_MAX_TOKENS,
+  resolvePiCatalogContextWindow,
   resolvePiCatalogModelId,
 } from "@open-managed-agents/managed-agents-application/agents/pi-model-catalog";
 

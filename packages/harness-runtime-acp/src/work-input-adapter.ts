@@ -4,8 +4,8 @@ export interface WorkWireInput extends Record<string, unknown> { id: string; typ
 
 // Only protocol field names are translated. Tool inputs, metadata and arbitrary
 // user JSON remain opaque; source_position and exact CAS bytes are never rebuilt.
-const names: Record<string,string> = {heldAfterExhausted:"held_after_exhausted",denyMessage:"deny_message",processedAt:"processed_at",sessionThreadId:"session_thread_id",toolUseId:"tool_use_id",customToolUseId:"custom_tool_use_id",isError:"is_error",stopReason:"stop_reason",eventIds:"event_ids",actionType:"action_type",maxIterations:"max_iterations",outcomeId:"outcome_id",fileId:"file_id",mediaType:"media_type",cacheControl:"cache_control",retryStatus:"retry_status",mcpServerName:"mcp_server_name",evaluatedPermission:"evaluated_permission"};
-const nested = new Set(["content","source","stopReason","error","rubric"]);
+const names: Record<string,string> = {heldAfterExhausted:"held_after_exhausted",denyMessage:"deny_message",processedAt:"processed_at",sessionThreadId:"session_thread_id",toolUseId:"tool_use_id",customToolUseId:"custom_tool_use_id",isError:"is_error",stopReason:"stop_reason",eventIds:"event_ids",actionType:"action_type",maxIterations:"max_iterations",outcomeId:"outcome_id",fileId:"file_id",mediaType:"media_type",cacheControl:"cache_control",retryStatus:"retry_status",mcpServerName:"mcp_server_name",evaluatedPermission:"evaluated_permission",originalMessageCount:"original_message_count",compactedMessageCount:"compacted_message_count",preTokens:"pre_tokens",replacedRange:"replaced_range",startSeq:"start_seq",endSeq:"end_seq",fromRevision:"from_revision",fromIndex:"from_index",throughRevision:"through_revision",throughIndex:"through_index",throughEventId:"through_event_id",snapshotRevision:"snapshot_revision",snapshotIndex:"snapshot_index"};
+const nested = new Set(["content","source","stopReason","error","rubric","summary","replacedRange","coverage"]);
 function wire(value: unknown): unknown {
  if(Array.isArray(value)) return value.map(wire);
  if(value===null || typeof value!=="object") return value;

@@ -187,7 +187,9 @@ export class SessionRuntimeProjectionApplicationService
     });
     if (projected.type === "not_found") return { type: "not_found" };
     if (projected.type === "execution_fence_lost") {
-      return { type: "execution_fence_lost" };
+      return projected.reason === undefined
+        ? { type: "execution_fence_lost" }
+        : { type: "execution_fence_lost", reason: projected.reason };
     }
     if (projected.type === "event_id_collision") return projected;
     if (projected.type === "revision_conflict") {

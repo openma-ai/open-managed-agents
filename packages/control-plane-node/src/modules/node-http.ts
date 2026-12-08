@@ -412,7 +412,12 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
     }
     if (result.type === "not_found") return c.json({ error: "Session not found" }, 404);
     if (result.type === "forbidden") return c.json({ error: "Forbidden" }, 403);
-    return c.json({ error: result.type }, 409);
+    return c.json(
+      "reason" in result && result.reason !== undefined
+        ? { error: result.type, reason: result.reason }
+        : { error: result.type },
+      409,
+    );
   });
 
   // Mount route bundles. Same paths CF uses; behavior preserved. Once a tenant

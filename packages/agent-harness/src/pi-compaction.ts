@@ -75,6 +75,8 @@ export interface PiSummaryCompactionOptions {
   triggerFraction?: number;
   maxSummaryTokens?: number;
   summaryPrompt?: string;
+  /** Minimum message count before compacting (default 4; recovery uses 1). */
+  minMessages?: number;
 }
 
 /**
@@ -113,7 +115,8 @@ export class PiSummaryCompactionPolicy implements PiCompactionPolicy {
     _events: SessionEvent[],
     { messages, models, model, systemPrompt, tools, runtime, sessionId, abortSignal, requestOptions }: PiCompactionRunContext,
   ): Promise<PiCompactionResult | null> {
-    if (messages.length < 4) return null;
+    const minMessages = this.options.minMessages ?? 4;
+    if (messages.length < minMessages) return null;
 
     const preTokens = estimatePiMessagesTokens(messages);
     const cacheAware = this.name === "summarize";

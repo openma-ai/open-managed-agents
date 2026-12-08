@@ -16,8 +16,16 @@ import {
   type AcpSandboxAgentPreparation,
   type AcpSandboxAgentStatePort,
 } from "@open-managed-agents/acp-runtime/sandbox-agent";
-import { randomUUID } from "node:crypto";
-import { buildManagedEventRecoveryPrompt, type ManagedRecoveryEvent } from "./semantic-recovery.js";
+import {
+  recoverAcpContext,
+  type AcpCanonicalPosition,
+  type AcpCompactionBoundaryPayload,
+  type AcpCompactionPersistenceResult,
+  type AcpRecoveryEvent,
+  type AcpRecoverySummarizer,
+  type RecoverAcpContextResult,
+} from "@open-managed-agents/agent-harness";
+import type { ManagedRecoveryEvent } from "./semantic-recovery.js";
 import type { AcpSession, AcpRuntime, SessionOptions } from "@open-managed-agents/acp-runtime";
 import type {
   SessionHostEvent,
@@ -25,6 +33,7 @@ import type {
 } from "@openma/common/session-kernel";
 
 import type {
+  ManagedHarnessRecoveryReason,
   ManagedHarnessSessionStartCommand,
   ManagedHarnessSessionStatePort,
   ManagedHarnessSessionStatePreparation,
@@ -322,12 +331,14 @@ export function createAcpNativeSessionState(
   return new AcpNativeSessionState(options);
 }
 
-/** Resident consumers check the native allowlist between canonical roots, not
- * between continuation/revision prompts. A missing allowlist closes the actual
- * old process and starts a fresh session before permission verification/consume.
- * The stable proxy lets the common host keep its dispatch identity; it does not
- * invent a native session or replay any input. */
-export function createRecoverableNativeSession(options: {
+export type RecoverableNativeHistoryResult =
+  | readonly ManagedRecoveryEvent[]
+  | {
+      events: readonly ManagedRecoveryEvent[];
+      snapshotPosition?: AcpCanonicalPosition | null;
+    };
+
+export interface RecoverableNativeSessionOptions {
   session: AcpSession;
   sessionOptions: SessionOptions;
   runtime: AcpRuntime;
@@ -335,66 +346,112 @@ export function createRecoverableNativeSession(options: {
   sessionId(): string;
   nativeReady(session: AcpSession): void;
   instructions(): string;
-  history(): Promise<readonly ManagedRecoveryEvent[]>;
+  history(): Promise<RecoverableNativeHistoryResult>;
+  /** Initial recovery reason when startup native state was missing or stale. */
+  initialRecoveryReason?: ManagedHarnessRecoveryReason;
+  /** Active thread lane for canonical compaction window selection. */
+  threadId?(): string;
+  /** Canonical IDs of the current prompt (and batch siblings) to exclude by identity. */
+  currentInputIds?(): ReadonlySet<string>;
+  /** Resolved model context budget (tokens) and optional character ceiling. */
+  budget?(): { budgetTokens: number; maxCharacters?: number };
+  /** Optional character trigger ceiling (compacts instead of truncating). */
   maxCharacters?: number;
-}): {session: AcpSession; beforeRootPrompt(): Promise<void>} {
+  /** Portable compaction summarizer seam. */
+  summarize?: AcpRecoverySummarizer;
+  /** Host-owned fenced persistence seam for newly produced compaction boundaries. */
+  persistCompaction?: (
+    boundary: AcpCompactionBoundaryPayload,
+  ) => Promise<AcpCompactionPersistenceResult>;
+  /** Observer/publisher notified after recovery completes (before model dispatch). */
+  onRecovered?(report: {
+    reason: ManagedHarnessRecoveryReason;
+    result: RecoverAcpContextResult;
+  }): Promise<void> | void;
+}
+
+const DEFAULT_RECOVERY_BUDGET_TOKENS = 8_000;
+
+/** Resident consumers check the native allowlist between canonical roots, not
+ * between continuation/revision prompts. A missing allowlist closes the actual
+ * old process and starts a fresh session before permission verification/consume.
+ * The stable proxy lets the common host keep its dispatch identity; it does not
+ * invent a native session or replay any input. */
+export function createRecoverableNativeSession(
+  options: RecoverableNativeSessionOptions,
+): { session: AcpSession; beforeRootPrompt(): Promise<void> } {
   let session = options.session;
   let firstPrompt = true;
   let completedPrompt = false;
-  let recover = false;
-  const wrapped = new Proxy(session, {get(_target, property) {
-    if (property === "prompt") return async function*(...args: Parameters<AcpSession["prompt"]>) {
-      let text = args[0];
-      const platform = firstPrompt && options.instructions()
-        ? `<openma-platform>\n${options.instructions()}\n</openma-platform>\n\n` : "";
-      if (recover) {
-        if (typeof text !== "string") throw new Error("Native recovery requires canonical text input");
-        // Never deduplicate canonical history by the current request's text:
-        // a prior, completed input can legitimately have identical wording.
-        const placeholder = `current-${randomUUID()}`;
-        const maximum = Math.max(1024, options.maxCharacters ?? 32000);
-        const template = buildManagedEventRecoveryPrompt(await options.history(), placeholder, {
-          reason: "native-state-missing", maxCharacters: maximum,
-        });
-        const historyStart = template.indexOf("Recovered conversation:\n") + "Recovered conversation:\n".length;
-        const currentStart = template.lastIndexOf(`\nCurrent request:\n${placeholder}\n</openma-recovery>`);
-        if (currentStart < historyStart) throw new Error("Invalid native recovery envelope");
-        const prefix = template.slice(0, historyStart);
-        const closing = "\n</openma-recovery>";
-        const label = "\nCurrent request:\n";
-        const payloadBudget = maximum - platform.length - prefix.length - label.length - closing.length;
-        if (payloadBudget < 256) throw new Error("Platform context exceeds native recovery budget");
-        const currentBudget = Math.floor(payloadBudget * 0.6);
-        const marker = "\n… [current request truncated] …\n";
-        const available = Math.max(0, currentBudget - marker.length);
-        const current = text.length <= currentBudget ? text
-          : text.slice(0, Math.ceil(available / 2)) + marker + text.slice(text.length - Math.floor(available / 2));
-        let history = template.slice(historyStart, currentStart);
-        const historyBudget = payloadBudget - current.length;
-        if (history.length > historyBudget) {
-          const omitted = "… earlier history omitted …\n";
-          history = omitted + history.slice(-(historyBudget - omitted.length));
-        }
-        text = prefix + history + label + current + closing;
-        recover = false;
+  let recoverReason: ManagedHarnessRecoveryReason | undefined = options.initialRecoveryReason;
+  const wrapped = new Proxy(session, {
+    get(_target, property) {
+      if (property === "prompt") {
+        return async function*(...args: Parameters<AcpSession["prompt"]>) {
+          let text = args[0];
+          const instructions = firstPrompt ? options.instructions() : "";
+          if (recoverReason !== undefined) {
+            if (typeof text !== "string") {
+              throw new Error("Native recovery requires canonical text input");
+            }
+            const reason = recoverReason;
+            const rawHistory = await options.history();
+            const isSnapshot = !Array.isArray(rawHistory);
+            const events = isSnapshot ? (rawHistory as { events: readonly ManagedRecoveryEvent[] }).events : rawHistory;
+            const snapshotPosition = isSnapshot
+              ? ((rawHistory as { snapshotPosition?: AcpCanonicalPosition | null }).snapshotPosition ?? null)
+              : null;
+            const resolvedBudget = options.budget?.() ?? {
+              budgetTokens: options.maxCharacters === undefined
+                ? DEFAULT_RECOVERY_BUDGET_TOKENS
+                : Math.max(1, Math.floor(options.maxCharacters / 4)),
+              ...(options.maxCharacters === undefined ? {} : { maxCharacters: options.maxCharacters }),
+            };
+            const result = await recoverAcpContext({
+              events: events as readonly AcpRecoveryEvent[],
+              currentRequest: text,
+              reason,
+              threadId: options.threadId?.(),
+              excludeEventIds: options.currentInputIds?.(),
+              platformInstructions: instructions,
+              snapshotPosition,
+              budgetTokens: resolvedBudget.budgetTokens,
+              maxCharacters: resolvedBudget.maxCharacters,
+              summarize: options.summarize,
+              persistCompaction: options.persistCompaction,
+              abortSignal: args[1]?.abortSignal,
+            });
+            await options.onRecovered?.({ reason, result });
+            text = result.prompt;
+            recoverReason = undefined;
+            firstPrompt = false;
+          } else if (instructions && typeof text === "string") {
+            text = `<openma-platform>\n${instructions}\n</openma-platform>\n\n${text}`;
+            firstPrompt = false;
+          } else {
+            firstPrompt = false;
+          }
+          for await (const event of session.prompt(text, args[1])) yield event;
+          completedPrompt = true;
+        };
       }
-      if (platform && typeof text === "string") text = platform + text;
-      firstPrompt = false;
-      for await (const event of session.prompt(text,args[1])) yield event;
-      completedPrompt = true;
-    };
-    const value = Reflect.get(session,property,session);
-    return typeof value === "function" ? value.bind(session) : value;
-  }});
+      const value = Reflect.get(session, property, session);
+      return typeof value === "function" ? value.bind(session) : value;
+    },
+  });
   return {
     session: wrapped,
     async beforeRootPrompt() {
       if (!completedPrompt || await options.state.hasRuntimeState(options.sessionId())) return;
       await session.dispose();
-      session = await options.runtime.start({...options.sessionOptions,resumeAcpSessionId:undefined});
+      session = await options.runtime.start({ ...options.sessionOptions, resumeAcpSessionId: undefined });
       options.nativeReady(wrapped);
-      await options.state.onReady({type:"session.ready",sessionId:options.sessionId(),acpSessionId:session.acpSessionId});
-      recover = true;
+      await options.state.onReady({
+        type: "session.ready",
+        sessionId: options.sessionId(),
+        acpSessionId: session.acpSessionId,
+      });
+      recoverReason = "native-state-missing";
       firstPrompt = true;
     },
   };

@@ -412,7 +412,7 @@ it("resident native validity checks live artifact paths, not only the durable ch
   }
 });
 
-it.each([1024, 2048, 32000])("restarts a missing resident native session once before each new root, preserving identical historical text and bounded recovery (%i characters)", async maximum => {
+it.each([1024, 2048, 32000])("restarts a missing resident native session once before each new root, preserving identical historical text, verbatim current input, and explicit oversize reporting (%i characters)", async maximum => {
   const { createRecoverableNativeSession } = await import("../src/node");
   const workspace = await mkdtemp(join(tmpdir(), "oma-recovery-prompt-"));
   const sessionId = crypto.randomUUID();
@@ -440,15 +440,19 @@ it.each([1024, 2048, 32000])("restarts a missing resident native session once be
     expect(prompts[2]).toBe("continuation");
     expect(events).toHaveLength(3);
     await native.beforeRootPrompt();
-    for await (const _ of native.session.prompt("head-" + "x".repeat(maximum * 4) + "-tail")) { /* drain */ }
-    expect(String(prompts[3]).length).toBeLessThanOrEqual(maximum);
+    const hugeRequest = "head-" + "x".repeat(maximum * 4) + "-tail";
+    for await (const _ of native.session.prompt(hugeRequest)) { /* drain */ }
+    // Without a summarizer, usable context and the full current request +
+    // platform instructions are preserved verbatim and oversize is reported explicitly.
+    expect(String(prompts[3])).toContain("<openma-platform>\nPinned\n</openma-platform>");
     expect(String(prompts[3])).toContain("Assistant: completed result");
-    expect(String(prompts[3])).toContain("earlier history omitted");
-    expect(String(prompts[3])).toContain("[current request truncated]");
-    expect(String(prompts[3])).toContain("Current request:\nhead-");
-    expect(String(prompts[3])).toMatch(/-tail\n<\/openma-recovery>$/);
+    expect(String(prompts[3])).toContain("Warning: Recovered history exceeded the available context budget");
+    expect(String(prompts[3])).toContain("summarizer_unavailable");
+    expect(String(prompts[3])).not.toContain("[current request truncated]");
+    expect(String(prompts[3])).toContain(`Current request:\n${hugeRequest}\n</openma-recovery>`);
     expect(events).toEqual(["dispose-0","start-1","ready","dispose-1","start-2","ready"]);
-    expect(String(prompts[3])).toContain("</openma-recovery>");
+    await native.beforeRootPrompt();
+    await expect((async () => { for await (const _ of native.session.prompt([{ type: "text", text: "non-string" }] as never)) { /* drain */ } })()).rejects.toThrow("Native recovery requires canonical text input");
   } finally {
     await rm(workspace,{recursive:true,force:true});
     await rm(join(tmpdir(),"openma-harness-state/acp",sessionId),{recursive:true,force:true});

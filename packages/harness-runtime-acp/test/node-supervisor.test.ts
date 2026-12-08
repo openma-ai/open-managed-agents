@@ -911,7 +911,7 @@ describe("preinstalled Node managed ACP supervisor", () => {
     },
   );
 
-  it("falls back from a missing native checkpoint to bounded Managed Events history", async () => {
+  it("falls back from a missing native checkpoint to canonical compaction-window history via inputs-read", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "oma-node-recovery-"));
     roots.push(workspace);
     const prompts: string[] = [];
@@ -939,31 +939,26 @@ describe("preinstalled Node managed ACP supervisor", () => {
       }
       if (request.url.includes(`/v1/sessions/${scope.sessionId}/events`)) {
         eventRequest += 1;
-        if (eventRequest === 1) {
-          return json({
-            data: [
-              {
-                id: "turn_recover",
-                type: "user.message",
-                processed_at: "2026-09-08T01:00:00.000Z",
-                content: [{ type: "text", text: "continue after crash" }],
-              },
-              {
-                id: "terminated_recover",
-                type: "session.status_terminated",
-                processed_at: "2026-09-08T01:00:01.000Z",
-              },
-            ],
-            next_page: null,
-          });
-        }
         return json({
-          data: [{
-            id: "history_1",
-            type: "agent.message",
-            processed_at: "2026-09-07T23:59:59.000Z",
-            content: [{ type: "text", text: "The repository was inspected." }],
-          }],
+          data: [
+            {
+              id: "history_1",
+              type: "agent.message",
+              processed_at: "2026-09-07T23:59:59.000Z",
+              content: [{ type: "text", text: "The repository was inspected." }],
+            },
+            {
+              id: "turn_recover",
+              type: "user.message",
+              processed_at: "2026-09-08T01:00:00.000Z",
+              content: [{ type: "text", text: "continue after crash" }],
+            },
+            {
+              id: "terminated_recover",
+              type: "session.status_terminated",
+              processed_at: "2026-09-08T01:00:01.000Z",
+            },
+          ],
           next_page: null,
         });
       }
@@ -1007,7 +1002,7 @@ describe("preinstalled Node managed ACP supervisor", () => {
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain("The repository was inspected.");
     expect(prompts[0]).toContain("continue after crash");
-    expect(eventRequest).toBe(2);
+    expect(eventRequest).toBe(1);
     expect(writes.some((path) => path.endsWith("session-binding.json"))).toBe(true);
   });
 
