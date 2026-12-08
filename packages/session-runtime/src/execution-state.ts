@@ -16,11 +16,20 @@ export const executionTransitions = {
   completed: {}, failed: {}, cancelled: {},
 } as const;
 export interface ExecutionTransition { expectedRevision: number; from: ExecutionState["state"]; next: ExecutionState }
+function baseFields(current: ExecutionState): ExecutionFields {
+  return {
+    revision: current.revision + 1,
+    attemptCount: current.attemptCount,
+    maxAttempts: current.maxAttempts,
+    deadlineAtMs: current.deadlineAtMs,
+    interruptRequested: current.interruptRequested,
+  };
+}
 export function transitionExecution(current: ExecutionState, signal: ExecutionSignal): ExecutionTransition | null {
   if (current.state !== "queued" && current.state !== "running") return null;
   if (!(signal.type in executionTransitions[current.state])) return null;
   let next: ExecutionState;
-  const fields = { ...current, revision: current.revision + 1 };
+  const fields = baseFields(current);
   if (current.interruptRequested || signal.type === "user_cancelled") next = { ...fields, state: "cancelled", reason: "user_cancelled" };
   else if (signal.type === "deadline" || current.deadlineAtMs !== null && current.deadlineAtMs <= signal.nowMs) next = { ...fields, state: "failed", reason: "deadline" };
   else if (signal.type === "lease_lost") {

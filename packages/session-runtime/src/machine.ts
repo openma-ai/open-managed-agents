@@ -37,6 +37,39 @@ import type { LanguageModel } from "ai";
 import { recoverInterruptedState } from "./recovery";
 import type { OrphanTurn, RuntimeAdapter, TurnId } from "./ports";
 import type { SandboxPort } from "@open-managed-agents/sandbox";
+import {
+  activeSessionTurnId,
+  assertSessionMachineInvariants,
+  hasInflightSessionTurn,
+  initialSessionMachineState,
+  isSessionMachineTerminal,
+  SessionMachineTransitionError,
+  transitionSessionMachine,
+  type SessionMachineEvent,
+  type SessionMachineState,
+  type SessionMachineStepResult,
+} from "./machine-state";
+
+export {
+  activeSessionTurnId,
+  assertSessionMachineInvariants,
+  checkSessionMachineInvariants,
+  checkSessionMachineTransitionInvariants,
+  hasInflightSessionTurn,
+  initialSessionMachineState,
+  isSessionMachineTerminal,
+  SESSION_MACHINE_EVENT_TYPES,
+  SESSION_MACHINE_PHASES,
+  SessionMachineTransitionError,
+  transitionSessionMachine,
+  type SessionMachineEffect,
+  type SessionMachineEvent,
+  type SessionMachineEventType,
+  type SessionMachinePhaseName,
+  type SessionMachineRejectionReason,
+  type SessionMachineState,
+  type SessionMachineStepResult,
+} from "./machine-state";
 
 /**
  * Pluggable harness — both CF and Node want the same Pi host loop
@@ -125,8 +158,9 @@ export interface SessionMachineDeps {
 }
 
 export class SessionStateMachine {
-  private activeTurnId: TurnId | null = null;
+  private state: SessionMachineState = initialSessionMachineState();
   private activeHarness: { key: string; harness: SessionHarness } | null = null;
+  private destroyPromise: Promise<void> | null = null;
   private logger: NonNullable<SessionMachineDeps["logger"]>;
 
   constructor(private deps: SessionMachineDeps) {
@@ -136,19 +170,28 @@ export class SessionStateMachine {
     };
   }
 
-  /** Currently-running turn id, or null if idle. Used by per-platform
-   *  shells to decide whether to keep the alarm armed (CF) or skip a
-   *  recovery scan that would race the active turn. */
+  /** Read-only snapshot of the current explicit lifecycle FSM state. */
+  getState(): SessionMachineState {
+    return this.state;
+  }
+
+  /** Whether a turn is actively loading, starting, or running. Used by
+   *  per-platform shells to decide whether to keep the alarm armed (CF),
+   *  queue incoming user messages, or avoid overlapping turns. */
   hasInflightTurn(): boolean {
-    return this.activeTurnId !== null;
+    return hasInflightSessionTurn(this.state);
   }
 
   /**
-   * Drive one harness turn. beginTurn → harness.run → endTurn.
+   * Drive one harness turn. loadAgent → beginTurn → harness.run → endTurn.
    *
-   * Throws on any harness failure; caller (the shell's HTTP route or
-   * registry) decides whether to mark session error or just let the
-   * status flip back to idle for the user to retry.
+   * Every lifecycle boundary advances through `transitionSessionMachine` with
+   * a monotonic epoch fence so concurrent `destroy()` calls cannot resurrect a
+   * destroyed session, leak `activeHarness`, or overwrite `"destroyed"` with
+   * `"idle"`, and `beginTurn()` failures roll back cleanly to `"idle"`.
+   *
+   * Throws on illegal entry (already destroyed or overlapping turn) or on any
+   * load/beginTurn/harness failure.
    */
   async runHarnessTurn(
     agentId: string,
@@ -161,12 +204,83 @@ export class SessionStateMachine {
       takeSteeringInputs?: () => Promise<SessionEvent[]>;
     } = {},
   ): Promise<void> {
-    const agent = await this.deps.loadAgent(agentId);
-    if (!agent) throw new Error(`agent ${agentId} not found`);
+    const loadStep = this.dispatch({ type: "begin_load_agent" });
+    if (!loadStep.ok) {
+      throw new SessionMachineTransitionError(
+        this.state.phase,
+        "begin_load_agent",
+        loadStep.reason,
+      );
+    }
+    const loadEpoch = loadStep.state.epoch;
+
+    let agent: AgentConfig | null;
+    try {
+      agent = await this.deps.loadAgent(agentId);
+    } catch (err) {
+      this.dispatch({ type: "load_agent_failed", epoch: loadEpoch });
+      throw err;
+    }
+
+    if (!agent) {
+      const failStep = this.dispatch({ type: "load_agent_failed", epoch: loadEpoch });
+      if (!failStep.ok && isSessionMachineTerminal(this.state)) {
+        return;
+      }
+      throw new Error(`agent ${agentId} not found`);
+    }
 
     const turnId = nanoid();
-    this.activeTurnId = turnId;
-    await this.deps.adapter.beginTurn(this.deps.sessionId, turnId);
+    const startStep = this.dispatch({
+      type: "begin_turn",
+      epoch: loadEpoch,
+      turnId,
+    });
+    if (!startStep.ok) {
+      if (startStep.reason === "session_destroyed") {
+        return;
+      }
+      throw new SessionMachineTransitionError(
+        this.state.phase,
+        "begin_turn",
+        startStep.reason,
+      );
+    }
+    const startingEpoch = startStep.state.epoch;
+
+    try {
+      await this.deps.adapter.beginTurn(this.deps.sessionId, turnId);
+    } catch (err) {
+      this.dispatch({
+        type: "begin_turn_failed",
+        epoch: startingEpoch,
+        turnId,
+      });
+      throw err;
+    }
+
+    const runningStep = this.dispatch({
+      type: "turn_started",
+      epoch: startingEpoch,
+      turnId,
+    });
+    if (!runningStep.ok) {
+      if (runningStep.reason === "session_destroyed") {
+        // beginTurn() succeeded against storage while destroy() took over.
+        // Wait for any in-flight destroy teardown to settle, then issue an
+        // idempotent endTurn(..., "destroyed") so the row cannot remain
+        // stuck in "running" and is never regressed to "idle".
+        await this.destroyPromise?.catch(() => {});
+        await this.deps.adapter.endTurn(this.deps.sessionId, turnId, "destroyed");
+        return;
+      }
+      throw new SessionMachineTransitionError(
+        this.state.phase,
+        "turn_started",
+        runningStep.reason,
+      );
+    }
+    const runningEpoch = runningStep.state.epoch;
     this.deps.adapter.hintTurnInFlight?.(this.deps.sessionId, turnId);
 
     try {
@@ -175,6 +289,7 @@ export class SessionStateMachine {
       // user.message without restarting.
       if (this.deps.mountMemoryStores) {
         await this.deps.mountMemoryStores({ sandbox: this.deps.sandbox });
+        if (!this.isActiveRunningTurn(runningEpoch, turnId)) return;
       }
 
       // /mnt/session/outputs/ mount. Idempotent on the supported adapters
@@ -183,10 +298,15 @@ export class SessionStateMachine {
       // for a fresh sandbox that warmed in this turn.
       if (this.deps.mountSessionOutputs) {
         await this.deps.mountSessionOutputs({ sandbox: this.deps.sandbox });
+        if (!this.isActiveRunningTurn(runningEpoch, turnId)) return;
       }
 
       const tools = await this.deps.buildTools(agent, this.deps.sandbox);
+      if (!this.isActiveRunningTurn(runningEpoch, turnId)) return;
+
       const model = await this.deps.buildModel(agent);
+      if (!this.isActiveRunningTurn(runningEpoch, turnId)) return;
+
       const ctx = await this.deps.buildHarnessContext({
         agent,
         userMessage,
@@ -194,6 +314,7 @@ export class SessionStateMachine {
         tools,
         model,
       });
+      if (!this.isActiveRunningTurn(runningEpoch, turnId)) return;
 
       if (opts.takeSteeringInputs && ctx !== null && typeof ctx === "object") {
         const runtime = (ctx as { runtime?: { takeSteeringInputs?: unknown } }).runtime;
@@ -202,11 +323,23 @@ export class SessionStateMachine {
         }
       }
 
-      const harness = await this.resolveHarness(agent);
+      const harness = await this.resolveHarness(agent, runningEpoch, turnId);
+      if (!harness) return;
+
       await harness.run(ctx);
     } finally {
-      this.activeTurnId = null;
-      await this.deps.adapter.endTurn(this.deps.sessionId, turnId, "idle");
+      const finishStep = this.dispatch({
+        type: "turn_finished",
+        epoch: runningEpoch,
+        turnId,
+      });
+      if (finishStep.ok) {
+        for (const effect of finishStep.effects) {
+          if (effect.type === "end_turn_idle") {
+            await this.deps.adapter.endTurn(this.deps.sessionId, effect.turnId, "idle");
+          }
+        }
+      }
     }
   }
 
@@ -216,12 +349,14 @@ export class SessionStateMachine {
    * for each. Recovery injects placeholder events into the event log so
    * the next user.message sees a clean tool-use bijection.
    *
-   * Idempotent + safe to call repeatedly.
+   * Idempotent + safe to call repeatedly. No-op once destroying/destroyed.
    */
   async onWake(): Promise<void> {
+    if (isSessionMachineTerminal(this.state)) return;
     const orphans = await this.deps.adapter.listOrphanTurns(this.deps.sessionId);
     for (const o of orphans) {
-      if (o.turn_id === this.activeTurnId) continue; // we own it
+      if (isSessionMachineTerminal(this.state)) return;
+      if (o.turn_id === activeSessionTurnId(this.state)) continue; // we own it
       await this.recoverOrphan(o);
     }
   }
@@ -230,16 +365,30 @@ export class SessionStateMachine {
    * Externally-driven destroy. The shell calls this on graceful
    * shutdown of a session (DELETE /v1/sessions/:id). Kills any
    * in-flight sandbox + flips status to 'destroyed'.
+   *
+   * Idempotent: concurrent callers share the single in-flight teardown
+   * promise; subsequent calls after reaching `"destroyed"` are no-ops.
    */
   async destroy(): Promise<void> {
-    const turnId = this.activeTurnId;
-    this.activeTurnId = null;
-    await this.releaseSandbox("destroy");
-    if (turnId) {
-      await this.deps.adapter.endTurn(this.deps.sessionId, turnId, "destroyed");
-    } else {
-      // No active turn — directly mark the row destroyed.
-      await this.deps.adapter.endTurn(this.deps.sessionId, "", "destroyed");
+    const step = this.dispatch({ type: "request_destroy" });
+    if (!step.ok) {
+      throw new SessionMachineTransitionError(
+        this.state.phase,
+        "request_destroy",
+        step.reason,
+      );
+    }
+    for (const effect of step.effects) {
+      if (effect.type === "await_destroy") {
+        await this.destroyPromise;
+        return;
+      }
+      if (effect.type === "release_and_destroy") {
+        const promise = this.performDestroy(effect.epoch, effect.interruptedTurnId);
+        this.destroyPromise = promise;
+        await promise;
+        return;
+      }
     }
   }
 
@@ -247,15 +396,73 @@ export class SessionStateMachine {
    * Stateful harness children are released before the sandbox resource so
    * protocol close/cancel can still use the live transport. */
   async shutdown(): Promise<void> {
+    if (this.state.phase === "destroying") {
+      await this.destroyPromise;
+      return;
+    }
+    if (this.state.phase === "destroyed") {
+      return;
+    }
     await this.releaseSandbox("shutdown");
   }
 
   // ── helpers ─────────────────────────────────────────────────────────
 
-  private async resolveHarness(agent: AgentConfig): Promise<SessionHarness> {
+  private dispatch(event: SessionMachineEvent): SessionMachineStepResult {
+    const result = transitionSessionMachine(this.state, event);
+    if (result.ok) {
+      assertSessionMachineInvariants(result.state, `session ${this.deps.sessionId}`);
+      this.state = result.state;
+    }
+    return result;
+  }
+
+  private isActiveRunningTurn(runningEpoch: number, turnId: TurnId): boolean {
+    return (
+      this.state.phase === "running" &&
+      this.state.epoch === runningEpoch &&
+      this.state.turnId === turnId
+    );
+  }
+
+  private async performDestroy(
+    destroyingEpoch: number,
+    interruptedTurnId: TurnId | null,
+  ): Promise<void> {
+    try {
+      await this.releaseSandbox("destroy");
+      await this.deps.adapter.endTurn(
+        this.deps.sessionId,
+        interruptedTurnId ?? "",
+        "destroyed",
+      );
+    } finally {
+      this.dispatch({ type: "destroy_completed", epoch: destroyingEpoch });
+      this.destroyPromise = null;
+    }
+  }
+
+  private async resolveHarness(
+    agent: AgentConfig,
+    runningEpoch: number,
+    turnId: TurnId,
+  ): Promise<SessionHarness | null> {
     const key = `${agent.id}:${agent.version}:${agent.harness ?? "default"}`;
-    if (this.activeHarness?.key === key) return this.activeHarness.harness;
+    if (this.activeHarness?.key === key) {
+      const attachCheck = this.dispatch({
+        type: "attach_harness",
+        epoch: runningEpoch,
+        turnId,
+      });
+      return attachCheck.ok ? this.activeHarness.harness : null;
+    }
     await this.disposeHarness("replace");
+    const attachStep = this.dispatch({
+      type: "attach_harness",
+      epoch: runningEpoch,
+      turnId,
+    });
+    if (!attachStep.ok) return null;
     const harness = this.deps.buildHarness(agent);
     this.activeHarness = { key, harness };
     return harness;
@@ -286,6 +493,7 @@ export class SessionStateMachine {
   }
 
   private async recoverOrphan(o: OrphanTurn): Promise<void> {
+    if (isSessionMachineTerminal(this.state)) return;
     this.logger.warn(
       `recovering orphan turn ${o.turn_id} (started ${
         Date.now() - o.turn_started_at
@@ -308,6 +516,7 @@ export class SessionStateMachine {
         getEventsAsync(): Promise<SessionEvent[]>;
       }
     ).getEventsAsync();
+    if (isSessionMachineTerminal(this.state)) return;
 
     const syncLog: Pick<typeof this.deps.adapter.eventLog, "append" | "getEvents"> = {
       append: (event: SessionEvent) => this.deps.adapter.eventLog.append(event),
@@ -318,6 +527,7 @@ export class SessionStateMachine {
       this.deps.adapter.streams,
       syncLog,
     );
+    if (isSessionMachineTerminal(this.state)) return;
 
     // Broadcast warnings so live SSE subscribers see what happened.
     for (const w of report.warnings) {
