@@ -59,6 +59,7 @@ import { startNodeMemoryQueue } from "../lib/node-memory-queue.js";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { NodeSessionSandboxOptions } from "../lib/node-session-sandbox.js";
+import { createSandboxFactoryFromV2Adapter } from "../lib/v2-sandbox-factory.js";
 
 import type { EventStreamHub } from "../lib/event-stream-hub";
 import { NodeHarnessRuntime } from "../lib/node-harness-runtime";
@@ -269,12 +270,22 @@ export async function createNodeFoundation(
     return { ...scope, sessionId, workdir, memoryRoot: memoryBlobLocalDir ?? "", outputsRoot };
   }
 
+  const resolvedSandboxFactory = components.sandbox
+    ?? (components.sessionSandboxAdapter === undefined
+      ? undefined
+      : createSandboxFactoryFromV2Adapter(components.sessionSandboxAdapter));
+  if (resolvedSandboxFactory === undefined) {
+    throw new TypeError(
+      "Node control plane requires components.sessionSandboxAdapter (Sandbox SDK v2) or components.sandbox (legacy v1)",
+    );
+  }
+
   async function buildSandbox(
     sessionId: string,
     workdir: string,
     scope: Parameters<typeof sandboxFactoryContext>[2] = {},
   ): Promise<import("@open-managed-agents/sandbox").SandboxExecutor> {
-    return components.sandbox(sandboxFactoryContext(sessionId, workdir, scope), sandboxEnvironment);
+    return resolvedSandboxFactory!(sandboxFactoryContext(sessionId, workdir, scope), sandboxEnvironment);
   }
 
   /** The deployment's v1 provider (when its module exports one) with the

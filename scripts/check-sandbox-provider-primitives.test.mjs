@@ -11,6 +11,39 @@ import {
 
 const allTrue = () => Object.fromEntries(REQUIRED_PRIMITIVES.map((p) => [p, true]));
 
+test("accepts a pure Sandbox SDK v2 provider without legacy v1 sandboxFactory or sandboxProvider", () => {
+  const violations = evaluateProviderPrimitives({
+    providers: ["pure-v2"],
+    observedByProvider: {
+      "pure-v2": {
+        ...allTrue(),
+        sandboxFactory: false,
+      },
+    },
+    legacyGaps: {},
+  });
+  assert.deepEqual(violations, []);
+});
+
+test("requires legacy providers without v2Adapter to keep sandboxFactory until migrated", () => {
+  const violations = evaluateProviderPrimitives({
+    providers: ["legacy-broken"],
+    observedByProvider: {
+      "legacy-broken": {
+        ...allTrue(),
+        v2Adapter: false,
+        sandboxFactory: false,
+      },
+    },
+    legacyGaps: {
+      "legacy-broken": { v2Adapter: "still migrating to v2" },
+    },
+  });
+  assert.deepEqual(violations, [
+    "legacy-broken: legacy provider without v2Adapter must keep exporting sandboxFactory until migrated to Sandbox SDK v2",
+  ]);
+});
+
 test("rejects a new sandbox provider missing any required harness primitive", () => {
   const violations = evaluateProviderPrimitives({
     providers: ["acme"],

@@ -299,7 +299,7 @@ export async function createManagedNodeRuntime(
     info: (message, { workspaceId, session }) => logger.info({ op: "main-node.session_sandbox", workspaceId, sessionId: session.id }, message),
     images: config.sandbox.images,
     createV1: createManagedSandboxBuilder({
-      capabilities: components.sandbox.capabilities,
+      capabilities: components.sandbox?.capabilities,
       images: config.sandbox.images,
       workdir: (sessionId) => join(config.paths.sandboxWorkdir, sessionId),
       build: buildSandbox,
@@ -324,7 +324,7 @@ export async function createManagedNodeRuntime(
       : { issue: (attempt, harness, sandbox) => managedAcpCapabilities.issueEgress(attempt, harness, sandbox), endpoint: config.http.publicBaseUrl },
     isFenceActive: isManagedSessionExecutionFenceActive,
     idlePauseMs: sandboxIdlePauseMs(config.sandbox.environment.SANDBOX_IDLE_PAUSE_MS),
-    warmAtCreate: config.workspace.strategy !== "checkpoint_restore", mountOutputsAtCreate: sharedSessionOutputs === undefined && components.sandbox.capabilities?.mountsFixedAtCreate === true,
+    warmAtCreate: config.workspace.strategy !== "checkpoint_restore", mountOutputsAtCreate: sharedSessionOutputs === undefined && components.sandbox?.capabilities?.mountsFixedAtCreate === true,
     warn: nodeSessionSandboxWarning(sql, logger, foundation.dialect),
   });
   const managedToolRequestStore = new SqlToolRequestStore(sql, { dialect: foundation.dialect });

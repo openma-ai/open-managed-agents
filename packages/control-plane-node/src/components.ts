@@ -41,9 +41,11 @@ export interface NodeComponents {
   /** null: every request is the "default" tenant (AUTH_DISABLED). */
   auth: NodeAuth | null;
   email: EmailSender | null;
-  sandbox: SandboxFactory;
-  /** The provider's Sandbox SDK v2 adapter for Session sandboxes; omitted:
-   * `sandbox` through the v1 bridge. */
+  /** Legacy v1 SandboxFactory; optional when `sessionSandboxAdapter` (Sandbox SDK v2)
+   * is supplied, in which case legacy callers automatically derive a factory from v2. */
+  sandbox?: SandboxFactory;
+  /** The provider's Sandbox SDK v2 adapter for Session sandboxes; preferred over v1
+   * `sandbox` / `sessionSandboxProvider`. */
   sessionSandboxAdapter?: NodeSessionSandboxAdapter;
   /** The provider's v1 SandboxProviderPort, when its module exports one: Session
    * sandboxes are then found again by handle through it (design §0.0b A.8)
