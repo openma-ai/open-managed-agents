@@ -447,6 +447,7 @@ export function createCfStatelessStepExecutor(
           environment && environment.config.type === "cloud"
             ? { id: environment.id, config: { packages: environment.config.packages as EnvironmentPackages } }
             : null,
+        acpAgent: () => (runtimeAgent.harness === "acp-sandbox" ? runtimeAgent.acp?.agent : undefined),
       });
 
     let portsSandbox: PortsSessionSandbox<unknown> | null = null;

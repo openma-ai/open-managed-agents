@@ -9,7 +9,7 @@ import { isDispatchedUnknown, requestUnknownToolRetry } from "./unknown-tool-ret
  * uncertain attempt, including a crash before the installer catch runs. */
 export async function installAcpAgentWithHistory(runtime: HarnessRuntime, preparation: AcpSandboxAgentPreparation): Promise<AcpSandboxAgentPreparation> {
   if (!preparation.install) return preparation;
-  const registry = preparation.install.id + "@" + preparation.install.version;
+  const registry = preparation.install.id + "@" + preparation.install.installVersion;
   return installAcpSandboxAgent({ exec: async (command, timeout) => {
     const events = asWireEvents(runtime.history.getEvents()).filter(event =>
       (event.session_thread_id ?? "sthr_primary") === (runtime.sessionThreadId ?? "sthr_primary"));

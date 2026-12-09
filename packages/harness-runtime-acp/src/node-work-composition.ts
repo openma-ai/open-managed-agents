@@ -183,11 +183,11 @@ export class WorkTurnActivities {
       // contract or actual host joins; a self-reported generic ACP version is
       // not enough to certify detached execution.
       const info = session.agentInfo;
-      // @openma/pi-acp 0.1.8: pi's agent loop resolves a prompt only after
-      // every tool execution ended, and its shell tool emits the terminal
+      // @openma/pi-acp 0.1.8 / 0.1.9: pi's agent loop resolves a prompt only
+      // after every tool execution ended, and its shell tool emits the terminal
       // tool_call_update only after waiting for the shell's exit (no exit_code
       // field is projected). A terminal execute status is therefore its exit.
-      const pi = info?.version === "0.1.8" && info?.name === "openma-pi-acp";
+      const pi = ["0.1.8", "0.1.9"].includes(info?.version ?? "") && info?.name === "openma-pi-acp";
       this.nativeContract = (["0.75.1", "0.94.0"].includes(info?.version ?? "") && ["claude-agent-acp", "@agentclientprotocol/claude-agent-acp"].includes(info?.name ?? ""))
         || (info?.version === "1.8.0" && ["codex-acp", "@agentclientprotocol/codex-acp"].includes(info?.name ?? ""))
         || pi;

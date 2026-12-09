@@ -35,6 +35,7 @@ import {
   restoreAcpSandboxAgentState,
   type AcpSandboxAgentPreparation,
 } from "@open-managed-agents/acp-runtime/sandbox-agent";
+import { extractReportedPiVersion } from "@open-managed-agents/acp-runtime/registry-pins";
 import { InferenceEndpointsMissingError } from "@open-managed-agents/acp-runtime/inference-config";
 import { wireHostedInferenceForAcpLaunch } from "@open-managed-agents/harness-inference-adapters";
 import {
@@ -132,7 +133,12 @@ export class AcpSandboxHarness implements HarnessInterface {
     }
     const stateBinding = preparation.binding;
     this.#contextState = harnessContextFromEvents([...(ctx.acpRecoveryHistory ?? []), ...runtime.history.getEvents()]);
-    const configKey = JSON.stringify({ config, stateAdapter: stateBinding.adapterId, resourceFacts: resumeResourceFacts(ctx.resourceFacts) });
+    const configKey = JSON.stringify({
+      config,
+      stateAdapter: stateBinding.adapterId,
+      ...(preparation.install?.peer ? { installVersion: preparation.install.installVersion } : {}),
+      resourceFacts: resumeResourceFacts(ctx.resourceFacts),
+    });
     await materializeAcpSandboxAgentState(runtime.sandbox, preparation);
     if (!this.#session && this.#configKey !== null && this.#configKey !== configKey) {
       // The previous execution's child ran another configuration: its ACP
@@ -243,7 +249,7 @@ export class AcpSandboxHarness implements HarnessInterface {
           }),
           servers: ctx.agent.mcp_servers ?? [],
         });
-        this.#session = await acpRuntime.start({
+        const started = await acpRuntime.start({
           agent: {
             ...preparation.launch,
             env: launchEnv,
@@ -269,6 +275,21 @@ export class AcpSandboxHarness implements HarnessInterface {
               : answerAcpPermission(ctx.agent, params),
           },
         });
+        const expectedPiVersion = preparation.install?.peer?.version;
+        const reportedPiVersion = extractReportedPiVersion(started.agentCapabilities);
+        const reportedAdapterIsOpenmaPi = started.agentInfo?.name === "openma-pi-acp"
+          && started.agentInfo?.version === preparation.install?.version;
+        if (
+          expectedPiVersion !== undefined
+          && (reportedPiVersion !== undefined || reportedAdapterIsOpenmaPi)
+          && reportedPiVersion !== expectedPiVersion
+        ) {
+          await started.dispose().catch(() => undefined);
+          throw new Error(
+            `ACP adapter loaded Pi ${reportedPiVersion ?? "unknown"}, expected ${expectedPiVersion}`,
+          );
+        }
+        this.#session = started;
         this.#configKey = configKey;
         this.#preparation = preparation;
         // The engine falls back to session/new when the agent cannot resume
@@ -282,7 +303,15 @@ export class AcpSandboxHarness implements HarnessInterface {
         // before prompting so a failed first execution cannot look like none.
         if (this.#session.acpSessionId) {
           this.#contextState = {state:"started", acp_session_id:this.#session.acpSessionId, checkpoint_fingerprint:"", configuration_sha256:await configurationDigest(configKey)};
-          runtime.broadcast({type:"session.warning", source:"oma.acp_context", message:"ACP session started; context checkpoint is not yet committed.", details:{...this.#contextState}});
+          runtime.broadcast({
+            type:"session.warning",
+            source:"oma.acp_context",
+            message:"ACP session started; context checkpoint is not yet committed.",
+            details:{
+              ...this.#contextState,
+              ...(reportedPiVersion === undefined ? {} : { pi_version: reportedPiVersion }),
+            },
+          });
         }
       }
 

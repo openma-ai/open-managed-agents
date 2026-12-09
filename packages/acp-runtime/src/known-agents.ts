@@ -192,15 +192,16 @@ export const OMA_OVERLAY_AGENTS: KnownAgentEntry[] = [
     homepage: "https://github.com/XiaomiMiMo/MiMo-Code",
   },
   // Keep the persisted harness id, but override the official registry
-  // adapter: only our pinned package advertises HTTP MCP support.
+  // adapter: our pinned adapter advertises HTTP MCP support and takes the Pi
+  // SDK as a peer dependency (`>=1.3.0 <2`).
   {
     id: "pi-acp",
     label: "Pi",
     spec: { command: "openma-pi-acp" },
     wraps: "pi",
-    install: { kind: "npm", package: "@openma/pi-acp@0.1.8" },
+    install: { kind: "npm", package: "@openma/pi-acp@0.1.9" },
     installHint:
-      "npm install -g @openma/pi-acp@0.1.8",
+      "npm install -g @earendil-works/pi-coding-agent@1.5.2 && npm install -g @openma/pi-acp@0.1.9",
     homepage: "https://github.com/openma-ai/pi-acp",
   },
   // MiniMax Code already exposes a native ACP server (`mcode acp`) but has

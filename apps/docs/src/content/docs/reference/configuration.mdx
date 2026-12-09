@@ -115,6 +115,46 @@ responses fail closed rather than silently selecting a more permissive mode.
 This is a runtime contract, not a claim that every adapter/provider combination
 has completed live certification.
 
+### ACP sandbox Pi version (`pi-acp`)
+
+For an Agent using `_oma.harness: "acp-sandbox"` with the pinned `pi-acp@0.1.9`
+registry adapter, `_oma.acp.agent.pi_version` selects the exact
+`@earendil-works/pi-coding-agent` version installed alongside `@openma/pi-acp@0.1.9`:
+
+```json
+{
+  "_oma": {
+    "harness": "acp-sandbox",
+    "acp": {
+      "agent": {
+        "registry": "pi-acp@0.1.9",
+        "pi_version": "1.5.2"
+      }
+    }
+  }
+}
+```
+
+- **Default:** omitting `pi_version` with `pi-acp@0.1.9` installs the platform's
+  certified default (`1.5.2`).
+- **Validation:** `pi_version` must be an exact semver (`X.Y.Z` or prerelease)
+  within `>=1.3.0 <2` (ranges, tags such as `latest`, `v`-prefixes, and versions
+  outside `>=1.3.0 <2` are rejected). `pi_version` is only accepted with
+  `pi-acp@0.1.9` — specifying it with legacy `pi-acp@0.1.8` (which bundles Pi),
+  another registry agent, or an explicit `command` returns
+  `400 invalid_request_error`.
+- **Fail-closed runtime:** if the requested version cannot be installed, if the
+  installed `@earendil-works/pi-*` package family is inconsistent, or if
+  `pi-acp` reports a different `_meta.pi.piVersion` during ACP `initialize`,
+  startup fails loudly with `session.error` before the first turn rather than
+  falling back to another Pi version.
+- **Environment cache & sessions:** the chosen `pi_version` is included in the
+  Environment build cache key (both Node and Cloudflare) so Agents with
+  different Pi versions do not share a prepared snapshot. Existing Sessions keep
+  the `pi_version` frozen on their bound Agent version; if a restored native
+  state checkpoint mismatches the running Pi version, the runtime safely falls
+  back to canonical history recovery with a warning.
+
 ### MCP server config
 
 ```ts

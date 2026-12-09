@@ -45,6 +45,7 @@ export interface CloudflareEnvironmentSetup {
   environmentId: string;
   packages: EnvironmentPackages;
   acpRegistry?: string;
+  acpPiVersion?: string;
 }
 
 /** kv_entries of the tenant's D1, scoped to one workspace. */
@@ -118,7 +119,18 @@ export function createCloudflareEnvironmentCache(options: CloudflareEnvironmentC
   return {
     async acquire({ scope, plan, signal }) {
       const setup = await options.setup();
-      const key = setup === null ? null : await environmentKey(setup, plan.from);
+      let key: string | null = null;
+      if (setup !== null) {
+        try {
+          key = await environmentKey(setup, plan.from);
+        } catch (error) {
+          logWarn(
+            { op: OP, path: "miss", workspaceId: scope.workspaceId, environmentId: scope.environmentId, error: error instanceof Error ? error.message : String(error) },
+            "Environment cache key could not be computed; starting from the image",
+          );
+          key = null;
+        }
+      }
       return cache.acquire({
         scope, plan, signal, key, warn: options.warn,
         setup: setup as CloudflareEnvironmentSetup,
@@ -137,7 +149,13 @@ export function createCloudflareEnvironmentCache(options: CloudflareEnvironmentC
  * snapshots of an older image after a deploy. */
 export async function environmentKey(setup: CloudflareEnvironmentSetup, from: { image: string } | object): Promise<string | null> {
   if (!("image" in from) || from.image === UNKNOWN_SANDBOX_IMAGE || from.image.length === 0) return null;
-  return environmentCacheKey({ adapter: CLOUDFLARE_ADAPTER, image: from.image, packages: setup.packages, acp: environmentAcpInstall(setup.acpRegistry) });
+  const acp = setup.acpRegistry === undefined && setup.acpPiVersion === undefined
+    ? null
+    : environmentAcpInstall({
+        ...(setup.acpRegistry === undefined ? {} : { registry: setup.acpRegistry }),
+        ...(setup.acpPiVersion === undefined ? {} : { pi_version: setup.acpPiVersion }),
+      });
+  return environmentCacheKey({ adapter: CLOUDFLARE_ADAPTER, image: from.image, packages: setup.packages, acp });
 }
 
 /** The Session's own setup steps on the build sandbox; a failure fails the build. */
@@ -157,7 +175,9 @@ export function prepareCloudflareEnvironmentRuntime(input: {
   installedHarnesses?: string;
 }) {
   return prepareEnvironmentAcp({ runtime: input.runtime, sessionId: input.sessionId,
-    agent: input.agent ?? (input.setup.acpRegistry ? { registry: input.setup.acpRegistry } : undefined),
+    agent: input.agent ?? (input.setup.acpRegistry
+      ? { registry: input.setup.acpRegistry, ...(input.setup.acpPiVersion === undefined ? {} : { pi_version: input.setup.acpPiVersion }) }
+      : undefined),
     installedHarnesses: input.installedHarnesses,
     assertCurrent: input.assertCurrent,
     preparePackages: async () => {

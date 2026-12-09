@@ -318,7 +318,7 @@ Agent extensions under `_oma`; arbitrary root fields are rejected.
 | `aux_model` | Auxiliary model used for tool-internal LLM work (e.g. `web_fetch` summarization). When unset, tools fall back to returning raw content. |
 | `appendable_prompts` | Versioned prompt IDs appended to the Agent system context. |
 | `harness` | Selects the agent loop harness implementation. Reserved for OMA-managed runtimes. |
-| `acp` | Process, restart, idle-timeout, and per-turn-timeout configuration used when `harness` is `acp-sandbox`. The command runs through the selected sandbox provider's duplex-process Port. |
+| `acp` | Process, restart, idle-timeout, and per-turn-timeout configuration used when `harness` is `acp-sandbox`. The command runs through the selected sandbox provider's duplex-process Port. For `registry: "pi-acp@0.1.9"`, `acp.agent.pi_version` optionally selects the exact `@earendil-works/pi-coding-agent` version (`>=1.3.0 <2`, default `1.5.2`). |
 | `runtime_binding` | Selects which sandbox runtime services the agent's sessions. Reserved for OMA-managed runtimes. |
 
 TypeScript gets strong request and response types from `@openma/sdk`. Python and Go continue to use their official SDK escape hatches:

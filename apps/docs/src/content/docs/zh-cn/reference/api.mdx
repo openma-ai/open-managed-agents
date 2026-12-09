@@ -15,7 +15,7 @@ import { Aside, LinkCard } from '@astrojs/starlight/components';
 ### `POST /v1/agents`
 创建一个 Agent。请求体：`AgentConfig` 去掉平台分配的字段（`id`、`version`、时间戳）。
 
-对于 ACP 沙箱 Agent，权限配置是全局的。显式设置的逐工具权限策略以及相互冲突的工具集默认值会返回 `400 invalid_request_error`；工具的启用/禁用设置仍可接受。更新 Agent 或在创建/更新 Session 时提供工具覆盖，适用同样的校验规则。关于三种模式以及历史数据的局限性，见 [ACP 沙箱权限模式](/reference/configuration/#acp-sandbox-permission-mode)。
+对于 ACP 沙箱 Agent，权限配置是全局的。显式设置的逐工具权限策略以及相互冲突的工具集默认值会返回 `400 invalid_request_error`；工具的启用/禁用设置仍可接受。更新 Agent 或在创建/更新 Session 时提供工具覆盖，适用同样的校验规则。关于三种模式以及历史数据的局限性，见 [ACP 沙箱权限模式](/reference/configuration/#acp-sandbox-permission-mode)。使用 `_oma.acp.agent.registry: "pi-acp@0.1.9"` 时，可选的 `_oma.acp.agent.pi_version` 可指定 `>=1.3.0 <2` 范围内的精确 `@earendil-works/pi-coding-agent` 版本（默认 `1.5.2`；非法格式、超范围或与其他适配器搭配均返回 `400 invalid_request_error`），详见 [ACP 沙箱 Pi 版本](/reference/configuration/#acp-sandbox-pi-version)。
 
 ### `GET /v1/agents/:id`
 获取单个 Agent 的当前版本。
