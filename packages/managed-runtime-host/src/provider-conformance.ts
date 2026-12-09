@@ -18,7 +18,8 @@ export type ManagedRuntimeProviderId =
   | "vercel"
   | "modal"
   | "superserve"
-  | "mabox";
+  | "mabox"
+  | "boxd";
 
 export type ManagedRuntimeProviderStatus =
   | "managed-runtime"
@@ -472,6 +473,46 @@ const profiles = [
       unavailable: ["native_host_memory_store_mount"],
     },
     reason: "The mabox adapter speaks mabox's HTTP control plane and native 3-pipe Virtio-VSOCK / Edge WebSocket stdio directly with zero external SDK dependencies, implementing FullHarnessSandboxPort and Sandbox SDK v2 (acquire/attach/keepAlive/checkpoint/pause/resume/snapshotEnvironment/list/release/discard).",
+  },
+  {
+    id: "boxd",
+    managedRuntime: true,
+    status: "managed-runtime",
+    driverLanes: ["ama_worker", "openma_supervised"],
+    lifecycle: {
+      lease: "host-fenced",
+      suspendResume: "supported",
+      hardTerminate: "supported",
+      orphanReap: "host-managed",
+    },
+    workspace: {
+      strategies: ["retained_runtime"],
+      durability: "best_effort",
+    },
+    outputs: {
+      strategies: ["final_collect"],
+      durability: "durable",
+    },
+    runtimeCheckpoints: [],
+    sandboxPortFacts: {
+      available: [
+        "isolated_vm_per_session",
+        "duplex_process",
+        "managed_process_replacement_env",
+        "workspace_file_io",
+        "hibernate_and_wake_preserves_processes_and_files",
+        "sandbox_sdk_v2_lifecycle",
+        "label_based_orphan_listing",
+      ],
+      unavailable: [
+        "portable_workspace_checkpoint",
+        "process_memory_checkpoint",
+        "environment_snapshot",
+        "provider_firewall",
+        "native_storage_mount",
+      ],
+    },
+    reason: "The boxd adapter runs each Session in its own isolated boxd machine through the official @boxd-sh/sdk and implements Sandbox SDK v2 with explicit degradation: pause hibernates the machine in place and attach wakes it (kind self), checkpoint returns kind self because boxd snapshots are not mapped, environment snapshots are omitted, and storage and egress use the sandbox-port-kit defaults with no provider firewall. A retained machine is not advertised as a portable checkpoint; OpenMA remains the Work/fence authority.",
   },
 ] as const satisfies readonly ManagedRuntimeProviderConformance[];
 
