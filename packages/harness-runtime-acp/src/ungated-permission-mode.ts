@@ -9,7 +9,7 @@ import type { WorkControlRuntime } from "./work-control-runtime.js";
 const UNGATED_PROFILES = [
   // @openma/pi-acp: pi has no tool permission system; requestPermission is
   // used only for extension UI choices, never to gate tool execution.
-  { id: "pi-acp", name: "openma-pi-acp", versions: ["0.1.8"] },
+  { id: "pi-acp", name: "openma-pi-acp", versions: ["0.1.8", "0.1.9"] },
 ] as const;
 
 type Apply = WorkControlRuntime["applyPermissionMode"];

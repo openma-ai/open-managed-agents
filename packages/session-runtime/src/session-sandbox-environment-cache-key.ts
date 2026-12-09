@@ -17,6 +17,8 @@ export interface EnvironmentCacheAcpInstall {
   package: string;
   version: string;
   nodeMajor: number;
+  /** Exact peer package specifiers installed alongside the adapter (e.g. `@earendil-works/pi-coding-agent@1.5.2`). */
+  peerPackages?: readonly string[];
 }
 
 export interface EnvironmentCacheKeyInput {
@@ -55,7 +57,14 @@ export async function environmentCacheKey(input: EnvironmentCacheKeyInput): Prom
       go: [...(packages?.go ?? [])],
     },
     pipIndexUrl: pipIndexUrl ? await sha256(pipIndexUrl) : null,
-    acp: input.acp === null ? null : { package: input.acp.package, version: input.acp.version, nodeMajor: input.acp.nodeMajor },
+    acp: input.acp === null ? null : {
+      package: input.acp.package,
+      version: input.acp.version,
+      nodeMajor: input.acp.nodeMajor,
+      ...(input.acp.peerPackages && input.acp.peerPackages.length > 0
+        ? { peerPackages: [...input.acp.peerPackages] }
+        : {}),
+    },
     setup: input.setupVersion ?? ENVIRONMENT_CACHE_SETUP_VERSION,
   }));
 }

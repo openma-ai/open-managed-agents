@@ -37,12 +37,21 @@ export interface EnvironmentCacheSetup {
   environment: PackagedEnvironment;
   /** Pinned ACP registry reference when the Agent is acp-sandbox. */
   acpRegistry?: string;
+  /** Exact Pi SDK version when the Agent is `pi-acp` (`acp-sandbox`). */
+  acpPiVersion?: string;
 }
 
 /** The pinned install for an ACP registry reference; throws for one that is
- * not pinned (the Session itself fails on the same reference). */
-export function environmentCacheAcpInstall(registry: string | undefined): EnvironmentCacheAcpInstall | null {
-  return environmentAcpInstall(registry);
+ * not pinned or has an unsupported Pi version (the Session itself fails on the same config). */
+export function environmentCacheAcpInstall(
+  registry: string | undefined,
+  piVersion?: string,
+): EnvironmentCacheAcpInstall | null {
+  if (registry === undefined && piVersion === undefined) return null;
+  return environmentAcpInstall({
+    ...(registry === undefined ? {} : { registry }),
+    ...(piVersion === undefined ? {} : { pi_version: piVersion }),
+  });
 }
 
 export interface NodeEnvironmentCacheOptions extends EnvironmentCacheExpiry {
@@ -124,7 +133,7 @@ export class NodeEnvironmentCache {
     const packages = environment.config.type === "cloud" ? environment.config.packages : undefined;
     let acp: EnvironmentCacheAcpInstall | null;
     try {
-      acp = environmentCacheAcpInstall(setup.acpRegistry);
+      acp = environmentCacheAcpInstall(setup.acpRegistry, setup.acpPiVersion);
     } catch (error) {
       // An unpinned ACP reference: the Session fails on it later, clearly.
       this.#options.logger.warn({ op: OP, path: "miss", workspaceId, environmentId: environment.id, error: redact(error instanceof Error ? error.message : String(error), this.#options.pipIndexUrl) }, "Environment cache key could not be computed; starting from the image");
@@ -219,7 +228,9 @@ export async function prepareEnvironmentBuildSandbox(
   options: { pipIndexUrl?: string; agent?: Parameters<typeof prepareEnvironmentAcp>[0]["agent"]; installedHarnesses?: string; assertCurrent?(): Promise<void> } = {},
 ): Promise<PreparedEnvironmentAcp | null> {
   return await prepareEnvironmentAcp({ sessionId: buildId, runtime: sandbox,
-    agent: options.agent ?? (setup.acpRegistry ? { registry: setup.acpRegistry } : undefined),
+    agent: options.agent ?? (setup.acpRegistry
+      ? { registry: setup.acpRegistry, ...(setup.acpPiVersion === undefined ? {} : { pi_version: setup.acpPiVersion }) }
+      : undefined),
     installedHarnesses: options.installedHarnesses, assertCurrent: options.assertCurrent,
     preparePackages: () => installEnvironmentPackages(sandbox, setup.environment, options),
   });

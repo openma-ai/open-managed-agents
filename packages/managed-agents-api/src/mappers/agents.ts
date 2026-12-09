@@ -33,6 +33,7 @@ function toOpenMaInput(extension: NonNullable<AgentCreateBody["_oma"]>) {
         ...(acpAgent.id !== undefined && { id: acpAgent.id }),
         ...(acpAgent.command !== undefined && { command: acpAgent.command }),
         ...(acpAgent.registry !== undefined && { registry: acpAgent.registry }),
+        ...(acpAgent.pi_version !== undefined && { pi_version: acpAgent.pi_version }),
         ...(acpAgent.args !== undefined && { args: acpAgent.args }),
         ...(acpAgent.cwd !== undefined && { cwd: acpAgent.cwd }),
       };

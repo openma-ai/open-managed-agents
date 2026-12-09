@@ -49,8 +49,10 @@ export interface AgentAcpProcess {
   id?: string;
   /** Explicit process; exactly one of `command` or `registry` is set. */
   command?: string;
-  /** Pinned ACP registry reference such as `claude-acp@0.94.0`. */
+  /** Pinned ACP registry reference such as `claude-acp@0.94.0` or `pi-acp@0.1.9`. */
   registry?: string;
+  /** Exact Pi SDK version (`@earendil-works/pi-coding-agent`, `>=1.3.0 <2`) for `pi-acp@0.1.9`. */
+  pi_version?: string;
   args?: string[];
   env?: Record<string, string | undefined>;
   cwd?: string;

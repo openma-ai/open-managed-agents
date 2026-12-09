@@ -3,7 +3,7 @@ import type { EnvironmentWorkStore } from "@open-managed-agents/environment-work
 import { isCurrentEnvironmentWorkClaim } from "@open-managed-agents/environment-work-store";
 import { SqlSessionSource, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
 import { managedMcpProxyFromWorkEnvironment } from "@open-managed-agents/acp-runtime/sandbox-agent";
-import { parseAcpRegistryRef } from "@open-managed-agents/acp-runtime/registry-pins";
+import { resolvePinnedAcpHarnessIdentity } from "@open-managed-agents/acp-runtime/registry-pins";
 import { environmentWorkSecretMatchesToken, isEnvironmentWorkTokenShaped, sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
 import type { Session } from "@open-managed-agents/domain/sessions";
 import type { EnvironmentWorkRuntimeDelivery } from "@open-managed-agents/runtime-resource-contract";
@@ -42,8 +42,21 @@ export function createCfWorkRunnerAuthority(input: {
     if (!session || session.archivedAt !== null || session.environmentId !== delivery.environmentId || !environment || environment.archivedAt !== null) return null;
     const selection = sessionExecutionPlacement(environment, session);
     if (selection.authority !== "environment_work" || selection.harnessPlacement !== "in_sandbox") return null;
-    const registry = session.agent.openma?.acp?.agent.registry;
-    const harness = registry ? parseAcpRegistryRef(registry) : await input.installedHarnessResolver?.resolve({ scope: { workspaceId: delivery.workspaceId, environmentId: delivery.environmentId, sessionId: delivery.sessionId, workId: delivery.workId }, pinnedSession: session, signal });
+    const acpAgent = session.agent.openma?.acp?.agent;
+    const registry = acpAgent?.registry;
+    let harness: { id: string; version: string } | null | undefined;
+    if (registry) {
+      try {
+        harness = resolvePinnedAcpHarnessIdentity({
+          registry,
+          ...(acpAgent?.pi_version === undefined ? {} : { pi_version: acpAgent.pi_version }),
+        });
+      } catch {
+        return null;
+      }
+    } else {
+      harness = await input.installedHarnessResolver?.resolve({ scope: { workspaceId: delivery.workspaceId, environmentId: delivery.environmentId, sessionId: delivery.sessionId, workId: delivery.workId }, pinnedSession: session, signal });
+    }
     if (!harness?.id || !harness.version) return null;
     return { generation: stored.claim.generation, environment, session, harness };
   };

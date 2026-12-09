@@ -167,6 +167,20 @@ describe("Cloudflare environment cache", () => {
     expect(await environmentKey(setup, { image: "deployment" })).toBeNull();
   });
 
+  it("differentiates environment cache keys by Pi version and shares the default certified version key", async () => {
+    const key130 = await environmentKey({ environmentId: "env", packages: {}, acpRegistry: "pi-acp@0.1.9", acpPiVersion: "1.3.0" }, { image: IMAGE });
+    const key152 = await environmentKey({ environmentId: "env", packages: {}, acpRegistry: "pi-acp@0.1.9", acpPiVersion: "1.5.2" }, { image: IMAGE });
+    const keyDefault = await environmentKey({ environmentId: "env", packages: {}, acpRegistry: "pi-acp@0.1.9" }, { image: IMAGE });
+    const keyLegacy = await environmentKey({ environmentId: "env", packages: {}, acpRegistry: "pi-acp@0.1.8" }, { image: IMAGE });
+    expect(key130).not.toBeNull();
+    expect(key152).not.toBeNull();
+    expect(key130).not.toBe(key152);
+    expect(keyDefault).toBe(key152);
+    expect(keyLegacy).not.toBe(key152);
+    await expect(environmentKey({ environmentId: "env", packages: {}, acpRegistry: "pi-acp@0.1.9", acpPiVersion: "1.2.0" }, { image: IMAGE }))
+      .rejects.toThrow(/outside the supported range/);
+  });
+
   it("snapshot fails: the Session is unaffected, warned, and the next Session builds again", async () => {
     const h = harness({ failSnapshot: true });
     await h.session("s1");

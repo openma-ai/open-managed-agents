@@ -141,6 +141,60 @@ describe("OpenMA-owned ACP native session durability", () => {
     )).rejects.toThrow();
   });
 
+  it("falls back to canonical recovery when a pi-acp checkpoint was written by a different Pi version", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "oma-acp-pi-ver-workspace-"));
+    roots.push(workspace);
+    const sessionId = `session_pi_ver_${Date.now()}`;
+    const launcher130 = "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.3.0/acp-launch.sh";
+    const launcher152 = "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.5.2/acp-launch.sh";
+    const binding = bindAcpAgentState({
+      sessionId,
+      agent: { id: "pi-acp", command: launcher130 },
+    });
+    roots.push(join(tmpdir(), "openma-harness-state/acp", encodeURIComponent(sessionId)));
+    const io = createNodeAcpHarnessStateIo({ workspacePath: workspace });
+
+    const first = createAcpNativeSessionState({
+      harness: { id: "pi-acp", version: "0.1.9+pi-1.3.0" },
+      io,
+      resolveSession: async () => ({ agent: { id: "pi-acp", command: launcher130 } }),
+    });
+    const start = {
+      type: "session.start" as const,
+      sessionId,
+      agentId: "pi-acp",
+      runtime: "cloud" as const,
+    };
+    await first.beforeStart(start);
+    await first.onReady({ type: "session.ready", sessionId, acpSessionId: "pi_sess_130" });
+    await mkdir(`${binding.nativePath}/home/.pi/agent/sessions`, { recursive: true });
+    await writeFile(`${binding.nativePath}/home/.pi/agent/sessions/s.jsonl`, '{"type":"session"}\n');
+    await first.checkpoint({ sessionId, turnId: "turn_1" });
+    await first.release({ sessionId, reason: "shutdown" });
+
+    // Resuming under a different Pi version on the same pi-acp adapter falls back safely.
+    const nextPi = createAcpNativeSessionState({
+      harness: { id: "pi-acp", version: "0.1.9+pi-1.5.2" },
+      io,
+      resolveSession: async () => ({ agent: { id: "pi-acp", command: launcher152 } }),
+    });
+    const prepared = await nextPi.beforeStart({ ...start, canonicalCompletedTurnId: "turn_1" });
+    expect(prepared).toEqual({
+      command: { ...start, acpSessionId: undefined },
+      semanticRecoveryReason: "native-state-stale",
+    });
+    // Incompatible native files must not have been restored into the new runtime home.
+    await expect(readFile(`${binding.nativePath}/home/.pi/agent/sessions/s.jsonl`, "utf8")).rejects.toThrow();
+
+    // Switching adapter versions (0.1.9 -> 0.1.8) still fails closed.
+    const differentAdapter = createAcpNativeSessionState({
+      harness: { id: "pi-acp", version: "0.1.8" },
+      io,
+      resolveSession: async () => ({ agent: { id: "pi-acp", command: "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.8/acp-launch.sh" } }),
+    });
+    await expect(differentAdapter.beforeStart(start)).rejects.toThrow(/harness version/);
+  });
+
   it("rejects a native checkpoint behind the canonical completed-turn watermark", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "oma-acp-stale-workspace-"));
     roots.push(workspace);

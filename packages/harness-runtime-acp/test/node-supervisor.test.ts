@@ -1138,3 +1138,168 @@ it("preserves existing common clientCallbacks through native Session preparation
  await state.beforeStart(command);
  expect((await state.prepare(command)).clientCallbacks).toBe(callbacks);
 });
+
+it("fails fast without retrying when openma-pi-acp@0.1.9 reports a mismatched Pi version on initialize", async () => {
+  const { NodeManagedAcpStartupConfigurationFailure } = await import("../src/work-item-failure.js");
+  let starts = 0;
+  let disposed = 0;
+  const launcher = "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.3.0/acp-launch.sh";
+  const app = createNodeManagedAcpSupervisorApp({
+    environment: {
+      ANTHROPIC_BASE_URL: "https://control.test",
+      ANTHROPIC_ENVIRONMENT_ID: scope.environmentId,
+      ANTHROPIC_SESSION_ID: scope.sessionId,
+      ANTHROPIC_WORK_ID: scope.workId,
+      ANTHROPIC_WORK_SECRET: workSecret({ sessions_token: "work_token", api_base_url: "https://control.test" }),
+      OPENMA_ACP_HARNESSES: JSON.stringify([{ id: "pi-acp", version: "0.1.9+pi-1.3.0", command: launcher }]),
+    },
+    fetch: async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith(`/v1/sessions/${scope.sessionId}`)) {
+        return json(sessionSnapshot(agentSnapshot({
+          _oma: { harness: "acp-sandbox", acp: { agent: { registry: "pi-acp@0.1.9", pi_version: "1.3.0" } } },
+        })));
+      }
+      if (url.includes("/events")) return json({ data: [], next_page: null });
+      return json({});
+    },
+    acpRuntime: {
+      async start(options) {
+        starts += 1;
+        return {
+          id: "internal_pi",
+          acpSessionId: "pi_native_1",
+          options,
+          authMethods: [],
+          protocolVersion: 1,
+          agentInfo: { name: "openma-pi-acp", version: "0.1.9" },
+          agentCapabilities: { _meta: { pi: { version: "0.1.9", piVersion: "1.5.2" } } },
+          initializeMeta: null,
+          sessionSetupMeta: null,
+          configOptions: [],
+          modes: null,
+          promptCapabilities: {},
+          supportsSessionFork: false,
+          supportsSessionList: false,
+          supportsSessionDelete: false,
+          supportsSessionResume: true,
+          supportsSessionClose: true,
+          supportsAdditionalDirectories: false,
+          supportsLogout: false,
+          supportsProviders: false,
+          supportsNes: false,
+          nesCapabilities: null,
+          positionEncoding: null,
+          supportsSteering: true,
+          isAlive: () => true,
+          async dispose() { disposed += 1; },
+        } as never;
+      },
+    },
+    stateIo: {
+      readFile: async () => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); },
+      writeFile: async () => {},
+      writeFileBytes: async () => {},
+      exec: async () => "",
+    },
+    lifecycle: { startupRetry: { attempts: 3, delayMs: () => 0 } },
+  });
+
+  const harness = await app.resolveHarness({ id: "pi-acp", version: "0.1.9+pi-1.3.0" });
+  expect(harness).not.toBeNull();
+  const controller = new AbortController();
+  const started = await harness!.start({
+    scope,
+    harness: { id: "pi-acp", version: "0.1.9+pi-1.3.0" },
+    workspacePath: "/workspace",
+    outputPath: null,
+    checkpoint: async () => {},
+    signal: controller.signal,
+  });
+  await expect(started.completed).rejects.toBeInstanceOf(NodeManagedAcpStartupConfigurationFailure);
+  expect(starts).toBe(1);
+  expect(disposed).toBe(1);
+});
+
+it("accepts openma-pi-acp@0.1.9 when reported _meta.pi.piVersion matches the pinned Pi version", async () => {
+  let starts = 0;
+  let disposed = 0;
+  const launcher = "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.3.0/acp-launch.sh";
+  const configOptions = [{ id: "mode", name: "Mode", type: "select" as const, currentValue: "agent-full-access", options: [{ value: "agent-full-access", name: "Full" }] }];
+  const workspacePath = await mkdtemp(join(tmpdir(), "pi-supervisor-")) as `/${string}`;
+  try {
+    const app = createNodeManagedAcpSupervisorApp({
+      workspacePath,
+      environment: {
+        ANTHROPIC_BASE_URL: "https://control.test",
+        ANTHROPIC_ENVIRONMENT_ID: scope.environmentId,
+        ANTHROPIC_SESSION_ID: scope.sessionId,
+        ANTHROPIC_WORK_ID: scope.workId,
+        ANTHROPIC_WORK_SECRET: workSecret({ sessions_token: "work_token", api_base_url: "https://control.test" }),
+        OPENMA_ACP_HARNESSES: JSON.stringify([{ id: "pi-acp", version: "0.1.9+pi-1.3.0", command: launcher }]),
+      },
+      fetch: productionFetch({
+        agent: agentSnapshot({
+          _oma: { harness: "acp-sandbox", acp: { agent: { registry: "pi-acp@0.1.9", pi_version: "1.3.0" } } },
+        }),
+      }),
+      acpRuntime: {
+        async start(options) {
+          starts += 1;
+          return {
+            id: "internal_pi",
+            acpSessionId: "pi_native_ok",
+            options,
+            authMethods: [],
+            protocolVersion: 1,
+            agentInfo: { name: "openma-pi-acp", version: "0.1.9" },
+            agentCapabilities: { _meta: { pi: { version: "0.1.9", piVersion: "1.3.0" } } },
+            initializeMeta: null,
+            sessionSetupMeta: null,
+            configOptions,
+            modes: null,
+            promptCapabilities: {},
+            supportsSessionFork: false,
+            supportsSessionList: false,
+            supportsSessionDelete: false,
+            supportsSessionResume: true,
+            supportsSessionClose: true,
+            supportsAdditionalDirectories: false,
+            supportsLogout: false,
+            supportsProviders: false,
+            supportsNes: false,
+            nesCapabilities: null,
+            positionEncoding: null,
+            supportsSteering: true,
+            async setConfigOption() { return configOptions; },
+            isAlive: () => true,
+            async dispose() { disposed += 1; },
+          } as never;
+        },
+      },
+      stateIo: {
+        readFile: async () => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); },
+        writeFile: async () => {},
+        writeFileBytes: async () => {},
+        exec: async () => "",
+      },
+    });
+
+    const harness = await app.resolveHarness({ id: "pi-acp", version: "0.1.9+pi-1.3.0" });
+    expect(harness).not.toBeNull();
+    const controller = new AbortController();
+    const started = await harness!.start({
+      scope,
+      harness: { id: "pi-acp", version: "0.1.9+pi-1.3.0" },
+      workspacePath,
+      outputPath: null,
+      checkpoint: async () => {},
+      signal: controller.signal,
+    });
+    await started.completed;
+    expect(starts).toBe(1);
+    expect(disposed).toBe(1);
+  } finally {
+    await rm(workspacePath, { recursive: true, force: true });
+  }
+});

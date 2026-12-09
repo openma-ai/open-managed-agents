@@ -30,9 +30,13 @@ it("rejects runtime package installation or untrusted harness inventory in the r
 it("accepts a pinned registry harness installed by the Environment setup step at its exact launcher only", () => {
  const inventory = (entry: object) => ({OPENMA_ACP_HARNESSES: JSON.stringify([entry])});
  expect(() => assertE2BInstalledHarness(inventory({id:"pi-acp",version:"0.1.8",command:"/home/oma-worker/.oma/installed-agent/pi-acp/0.1.8/acp-launch.sh"}))).not.toThrow();
+ expect(() => assertE2BInstalledHarness(inventory({id:"pi-acp",version:"0.1.9+pi-1.5.2",command:"/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.5.2/acp-launch.sh"}))).not.toThrow();
+ expect(() => assertE2BInstalledHarness(inventory({id:"pi-acp",version:"0.1.9+pi-1.3.0",command:"/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.3.0/acp-launch.sh"}))).not.toThrow();
  expect(() => assertE2BInstalledHarness(inventory({id:"claude-acp",version:"0.94.0",command:"/home/oma-worker/.oma/installed-agent/claude-acp/0.94.0/acp-launch.sh"}))).not.toThrow();
  for (const entry of [
-  {id:"pi-acp",version:"0.1.9",command:"/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9/acp-launch.sh"}, // not pinned
+  {id:"pi-acp",version:"0.1.9",command:"/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9/acp-launch.sh"}, // missing bound Pi version
+  {id:"pi-acp",version:"0.1.9+pi-1.2.0",command:"/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.2.0/acp-launch.sh"}, // out-of-range Pi
+  {id:"pi-acp",version:"0.1.99",command:"/home/oma-worker/.oma/installed-agent/pi-acp/0.1.99/acp-launch.sh"}, // not pinned
   {id:"pi-acp",version:"0.1.8",command:"/workspace/.oma/installed-agent/pi-acp/0.1.8/acp-launch.sh"}, // wrong root
   {id:"pi-acp",version:"0.1.8",command:"/home/oma-worker/.oma/installed-agent/codex-acp/1.8.0/acp-launch.sh"}, // another agent's launcher
   {id:"unknown-acp",version:"1.0.0",command:"/home/oma-worker/.oma/installed-agent/unknown-acp/1.0.0/acp-launch.sh"},
@@ -60,11 +64,12 @@ it("does not pass the unified sandbox token to a user-selected ACP child", async
 
 const codex = { id: "codex-acp", version: "1.8.0", command: "/home/oma-worker/.oma/installed-agent/codex-acp/1.8.0/acp-launch.sh" };
 const pi = { id: "pi-acp", version: "0.1.8", command: "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.8/acp-launch.sh" };
-it.each([[pi], [codex]])("accepts exactly one Environment-setup installed pinned entry: %j", (...entries) => {
+const pi019 = { id: "pi-acp", version: "0.1.9+pi-1.5.2", command: "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.5.2/acp-launch.sh" };
+it.each([[pi], [pi019], [codex]])("accepts exactly one Environment-setup installed pinned entry: %j", (...entries) => {
  expect(() => assertE2BInstalledHarness({ OPENMA_ACP_HARNESSES: JSON.stringify(entries) })).not.toThrow();
 });
 it.each([
- [], [pi, pi], [codex, pi], [{ ...pi, command: "/opt/oma-harnesses/pi-acp/bin/openma-pi-acp" }], [{ ...pi, version: "0.1.9" }], [{ ...pi, command: "/workspace/openma-pi-acp" }],
+ [], [pi, pi], [codex, pi], [{ ...pi, command: "/opt/oma-harnesses/pi-acp/bin/openma-pi-acp" }], [{ ...pi, version: "0.1.99" }], [{ ...pi, command: "/workspace/openma-pi-acp" }],
  [{ ...pi, args: ["--loader", "/workspace/hook.js"] }], [{ ...pi, id: "unknown" }], [pi, null],
 ])("rejects inventory outside the fixed installed closure: %j", (...entries) => {
  expect(() => assertE2BInstalledHarness({ OPENMA_ACP_HARNESSES: JSON.stringify(entries) })).toThrow(/pinned ACP harness/);

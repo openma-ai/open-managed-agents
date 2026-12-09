@@ -10,7 +10,7 @@ it("launches our MCP-capable pi adapter even when the official registry has the 
   await loadRegistry({ forceRefresh: true });
   expect(resolveKnownAgent("pi-acp")).toMatchObject({
     spec: { command: "openma-pi-acp" },
-    install: { kind: "npm", package: "@openma/pi-acp@0.1.8" },
+    install: { kind: "npm", package: "@openma/pi-acp@0.1.9" },
     homepage: "https://github.com/openma-ai/pi-acp",
   });
 });
