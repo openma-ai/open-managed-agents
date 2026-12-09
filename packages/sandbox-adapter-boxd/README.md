@@ -116,6 +116,7 @@ Run the unit tests without a boxd account:
 
 ```sh
 pnpm --filter @open-managed-agents/sandbox-adapter-boxd test
+pnpm --filter @open-managed-agents/sandbox-adapter-boxd test:coverage
 pnpm --filter @open-managed-agents/sandbox-adapter-boxd typecheck
 ```
 

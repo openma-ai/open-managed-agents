@@ -9,6 +9,7 @@
   },
   "scripts": {
     "test": "vitest run --config vitest.config.ts",
+    "test:coverage": "vitest run --config vitest.coverage.config.ts",
     "typecheck": "tsc --noEmit",
     "test:certification": "OMA_BOXD_CERTIFICATION=1 vitest run --config vitest.config.ts test/boxd-certification.e2e.test.ts"
   },

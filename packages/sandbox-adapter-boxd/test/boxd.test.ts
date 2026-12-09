@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { parseExecResult, SandboxGoneError } from "@open-managed-agents/sandbox";
 import {
   BoxdSandbox,
+  commandMatchesPrefix,
   createBoxdSandboxFactory,
   labelValue,
   labelsFromEnvironment,
@@ -213,6 +214,28 @@ describe("exec", () => {
     await sandbox.exec("gh repo view");
     await sandbox.exec("git status");
     expect(calls(boxd, "exec").map((call) => (call.params as { env: unknown }).env)).toEqual([{ GH_TOKEN: "placeholder" }, {}]);
+  });
+
+  it("matches a command secret's prefix only at a word boundary", async () => {
+    const { boxd, sandbox } = await created();
+    sandbox.registerCommandSecrets("gh", { GH_TOKEN: "placeholder" });
+    await sandbox.exec("gh-other --version");
+    await sandbox.exec("gh");
+    await sandbox.exec("gh\tpr list");
+    expect(calls(boxd, "exec").map((call) => (call.params as { env: unknown }).env))
+      .toEqual([{}, { GH_TOKEN: "placeholder" }, { GH_TOKEN: "placeholder" }]);
+  });
+
+  it.each([
+    ["gh pr list", "gh", true],
+    ["gh", "gh", true],
+    ["gh-other", "gh", false],
+    ["ghx", "gh", false],
+    ["git push", "gh", false],
+    ["git push origin", "git push ", true],
+    ["anything", "", true],
+  ])("commandMatchesPrefix(%j, %j) is %s", (command, prefix, expected) => {
+    expect(commandMatchesPrefix(command, prefix)).toBe(expected);
   });
 
   it("returns combined output with the exit suffix that parseExecResult reads", async () => {

@@ -236,6 +236,16 @@ function messageOf(error: unknown): string {
 
 // ── Sandbox ────────────────────────────────────────────────────────────
 
+/** Whether `command` runs the program `prefix` names. A prefix that ends in
+ * whitespace matches as given; otherwise the next character must end the
+ * word, so `gh` matches `gh pr list` but not `gh-other`. */
+export function commandMatchesPrefix(command: string, prefix: string): boolean {
+  if (!command.startsWith(prefix)) return false;
+  if (prefix === "" || /\s$/u.test(prefix)) return true;
+  const next = command.charAt(prefix.length);
+  return next === "" || /\s/u.test(next);
+}
+
 export class BoxdSandbox implements FullHarnessSandboxPort {
   private env: Record<string, string> = {};
   private secrets: Array<{ prefix: string; values: Record<string, string> }> = [];
@@ -291,7 +301,7 @@ export class BoxdSandbox implements FullHarnessSandboxPort {
   /** Session env, then the secrets registered for this command's prefix. */
   commandEnv(command: string): Record<string, string> {
     const result = { ...this.env };
-    for (const item of this.secrets) if (command.startsWith(item.prefix)) Object.assign(result, item.values);
+    for (const item of this.secrets) if (commandMatchesPrefix(command, item.prefix)) Object.assign(result, item.values);
     return result;
   }
 
