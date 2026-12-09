@@ -42,12 +42,20 @@ describe("fetch abort rejection classification", () => {
 describe("process failure net", () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  function run(reason: unknown) {
+  function run(reason: unknown, kind: "unhandled_rejection" | "uncaught_exception" = "unhandled_rejection") {
     vi.stubEnv("NODE_ENV", "production");
     const { logger, fatal } = loggerStub();
+    const counters: Array<{ name: string; value: number; labels?: Record<string, string> }> = [];
+    const metrics = {
+      counter: (name: string, value = 1, labels?: Record<string, string>) => {
+        counters.push({ name, value, labels });
+      },
+      gauge: () => {},
+      histogram: () => {},
+    };
     const exit = vi.fn();
-    handleProcessFailure("unhandled_rejection", reason, { logger }, exit);
-    return { exit, fatal };
+    handleProcessFailure(kind, reason, { logger, metrics }, exit);
+    return { exit, fatal, counters };
   }
 
   it("logs but does not terminate for post-response undici termination", () => {
@@ -56,8 +64,63 @@ describe("process failure net", () => {
     expect(result.fatal).toHaveBeenCalledOnce();
   });
 
-  it("still terminates for an unrelated process failure", () => {
-    expect(run(new Error("assertion failed")).exit).toHaveBeenCalledWith(1);
+  it("logs and survives an isolated unrelated failure in no-exit mode for both rejections and exceptions", () => {
+    const rejection = run(new Error("assertion failed"), "unhandled_rejection");
+    expect(rejection.exit).not.toHaveBeenCalled();
+    expect(rejection.fatal).toHaveBeenCalledOnce();
+    expect(rejection.counters.map((c) => c.name)).toContain("oma_process_failure_survived_total");
+
+    const exception = run(new Error("sync boom"), "uncaught_exception");
+    expect(exception.exit).not.toHaveBeenCalled();
+    expect(exception.fatal).toHaveBeenCalledOnce();
+    expect(exception.counters.map((c) => c.name)).toContain("oma_process_failure_survived_total");
+  });
+
+  it("trips the sliding-window circuit breaker and exits when repeated fatals exceed the threshold", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    let nowMs = 1_000;
+    const { logger, fatal } = loggerStub();
+    const counters: string[] = [];
+    const metrics = {
+      counter: (name: string) => { counters.push(name); },
+      gauge: () => {},
+      histogram: () => {},
+    };
+    const exit = vi.fn();
+    const deps = {
+      logger,
+      metrics,
+      now: () => nowMs,
+      circuitBreaker: { maxFatals: 3, windowMs: 10_000 },
+    };
+
+    // Exempt failures never count toward the breaker.
+    for (let i = 0; i < 5; i += 1) {
+      handleProcessFailure("unhandled_rejection", new TypeError("terminated"), deps, exit);
+      handleProcessFailure("unhandled_rejection", new Timeout({ op: "sql" }), deps, exit);
+    }
+    expect(exit).not.toHaveBeenCalled();
+
+    // 3 non-exempt fatals within window survive.
+    handleProcessFailure("unhandled_rejection", new Error("fatal-1"), deps, exit);
+    nowMs += 2_000;
+    handleProcessFailure("uncaught_exception", new Error("fatal-2"), deps, exit);
+    nowMs += 2_000;
+    handleProcessFailure("unhandled_rejection", new Error("fatal-3"), deps, exit);
+    expect(exit).not.toHaveBeenCalled();
+
+    // Advance past fatal-1's window so fatal-1 expires -> next fatal brings active count back to 3 (survives).
+    nowMs = 12_000;
+    handleProcessFailure("uncaught_exception", new Error("fatal-4"), deps, exit);
+    expect(exit).not.toHaveBeenCalled();
+
+    // One more within the active window pushes count to 4 (> 3) -> trips breaker and exits(1)!
+    nowMs += 100;
+    handleProcessFailure("unhandled_rejection", new Error("fatal-5"), deps, exit);
+    expect(exit).toHaveBeenCalledOnce();
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(counters).toContain("oma_process_failure_circuit_breaker_tripped_total");
+    expect(fatal.mock.calls.length).toBeGreaterThanOrEqual(16);
   });
 
   it("retains the existing lease-safe exception", () => {

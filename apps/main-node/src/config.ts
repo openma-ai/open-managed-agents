@@ -186,6 +186,9 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
   const sandboxImages = attempt(EMPTY_SANDBOX_IMAGE_CATALOG, () => parseSandboxImageCatalog(env.SANDBOX_IMAGES));
   const executionLeaseTtlMs = integer("OMA_SESSION_EXECUTION_LEASE_TTL_MS", DEFAULT_SESSION_EXECUTION_LEASE_TTL_MS, { min: 3 });
   const executionProgressTimeoutMs = integer("OMA_SESSION_EXECUTION_PROGRESS_TIMEOUT_MS", executionLeaseTtlMs, { min: 1 });
+  const executionReconcileIntervalMs = env.OMA_SESSION_EXECUTION_RECONCILE_INTERVAL_MS?.trim()
+    ? integer("OMA_SESSION_EXECUTION_RECONCILE_INTERVAL_MS", 45_000, { min: 1_000 })
+    : undefined;
 
   const config: NodeConfig = {
     processMode,
@@ -210,6 +213,7 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
       concurrency: integer("OMA_SESSION_EXECUTION_CONCURRENCY", 8, { min: 1 }),
       leaseTtlMs: executionLeaseTtlMs,
       progressTimeoutMs: executionProgressTimeoutMs,
+      ...(executionReconcileIntervalMs !== undefined ? { reconcileIntervalMs: executionReconcileIntervalMs } : {}),
     },
     workspace: {
       strategy: workspaceStrategy === "checkpoint_restore" ? "checkpoint_restore" : "ephemeral",

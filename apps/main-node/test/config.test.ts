@@ -137,6 +137,9 @@ describe("loadNodeConfig", () => {
     expect(config.memoryQueue).toBe("disabled");
     expect(config.dreamCurator).toBe("dedup");
     expect(config.execution).toEqual({ concurrency: 3, ownerId: "replica-a", leaseTtlMs: 90_000, progressTimeoutMs: 90_000 });
+    expect(loadNodeConfig({ ...minimal, OMA_SESSION_EXECUTION_RECONCILE_INTERVAL_MS: "30000" }).execution.reconcileIntervalMs).toBe(30_000);
+    expect(() => loadNodeConfig({ ...minimal, OMA_SESSION_EXECUTION_RECONCILE_INTERVAL_MS: "500" }))
+      .toThrow(/OMA_SESSION_EXECUTION_RECONCILE_INTERVAL_MS/);
     expect(config.email).toEqual({ host: "smtp", port: 465, secure: true, user: "u", pass: "p", fromAddress: "noreply@x" });
     expect(config.http.gatewayOrigin).toBe("https://gw");
     expect(config.http.publicBaseUrl).toBe("https://pub");

@@ -115,6 +115,8 @@ interface SubagentsInput {
   toolDispatcherForThread?(threadId: string): ToolDispatcherPort | undefined;
   run(input: { session: Session; runtime: ManagedNodeHarnessRuntime; sandbox: SandboxExecutor; acceptedEvents: Extract<SessionEventView, { type: "user.message" }>[] }): Promise<void>;
   output(frame: unknown): Promise<void>;
+  /** Marks observable subagent output as forward progress for the parent attempt. */
+  markProgress?: () => void;
   clock: { now(): Date };
   ids: { nextEventId(): string };
 }
@@ -305,6 +307,7 @@ export class ManagedNodeSubagents implements ManagedNodeSubagentControl {
     const toolDispatcher = this.input.toolDispatcherForThread?.(thread.id);
     const runtime = new ManagedNodeHarnessRuntime({ sessionThreadId: thread.id, initialEvents: [], events: childHistory(log),
       sandbox, abortSignal, clock: this.input.clock, ids: this.input.ids,
+      ...(this.input.markProgress !== undefined ? { markProgress: this.input.markProgress } : {}),
       ...(toolDispatcher !== undefined ? { toolDispatcher } : {}),
       output: (raw) => {
         const frame = raw as Record<string, unknown>;

@@ -392,5 +392,82 @@ export function sessionExecutionStoreConformance(
           },
         });
       }));
+
+    it("releases a running lease immediately when fenced and ignores stale or settled releases", () =>
+      harness.withStore("release", async (store) => {
+        await store.admit(admitted("execution_rel", "session_rel", at(1)));
+        const first = await store.claim({
+          ownerId: "owner_a",
+          attemptId: "attempt_a",
+          claimedAt: at(2),
+          leaseTtlMs: 60_000,
+        });
+        expect(first.type).toBe("claimed");
+        if (first.type !== "claimed") return;
+
+        // Wrong attempt/owner/generation is fenced out.
+        await expect(store.release({
+          fence: { ...first.fence, attemptId: "wrong_attempt" },
+          releasedAt: at(3),
+        })).resolves.toEqual({ type: "lost" });
+        await expect(store.release({
+          fence: { ...first.fence, ownerId: "wrong_owner" },
+          releasedAt: at(3),
+        })).resolves.toEqual({ type: "lost" });
+        await expect(store.release({
+          fence: { ...first.fence, generation: first.fence.generation + 1 },
+          releasedAt: at(3),
+        })).resolves.toEqual({ type: "lost" });
+
+        // Matching fence releases immediately (lease_expires_at_ms = releasedAt).
+        await expect(store.release({
+          fence: first.fence,
+          releasedAt: at(3),
+        })).resolves.toMatchObject({
+          type: "released",
+          execution: {
+            id: "execution_rel",
+            state: "running",
+            attempt: {
+              id: "attempt_a",
+              leaseExpiresAt: at(3),
+            },
+          },
+        });
+
+        // Another owner can claim immediately at at(3) without waiting 60s TTL.
+        const second = await store.claim({
+          ownerId: "owner_b",
+          attemptId: "attempt_b",
+          claimedAt: at(3),
+          leaseTtlMs: 30_000,
+        });
+        expect(second).toMatchObject({
+          type: "claimed",
+          fence: {
+            ownerId: "owner_b",
+            attemptId: "attempt_b",
+            generation: 2,
+          },
+        });
+        if (second.type !== "claimed") return;
+
+        // Stale release from owner_a cannot expire owner_b's new lease.
+        await expect(store.release({
+          fence: first.fence,
+          releasedAt: at(4),
+        })).resolves.toEqual({ type: "lost" });
+
+        // Settled execution rejects release.
+        await expect(store.settle({
+          fence: second.fence,
+          settledAt: at(4),
+          outcome: "completed",
+        })).resolves.toMatchObject({ type: "settled" });
+        await expect(store.release({
+          fence: second.fence,
+          releasedAt: at(5),
+        })).resolves.toEqual({ type: "lost" });
+      }));
   });
 }
