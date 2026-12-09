@@ -81,14 +81,18 @@ function egressCore(ports: CredentialEgressCorePorts) {
       for (const name of substituted.substitutedHeaders) if (!headers.has(name)) headers.set(name, substituted.headers.get(name)!);
       return headers;
     };
-    const send = (token: string | null) => ports.send(new Request(url, { method,
-      headers: outbound(egressRequestHeaders(substituted.headers, token === null
-        ? { token: null, stripAuthorization: false }
-        : { token, stripAuthorization: true, ...(credential!.header ? { header: credential!.header } : {}) })),
-      body, redirect: "manual",
-    }));
+    const injectedTokens: string[] = [];
+    const send = (token: string | null) => {
+      if (token !== null) injectedTokens.push(token);
+      return ports.send(new Request(url, { method,
+        headers: outbound(egressRequestHeaders(substituted.headers, token === null
+          ? { token: null, stripAuthorization: false }
+          : { token, stripAuthorization: true, ...(credential!.header ? { header: credential!.header } : {}) })),
+        body, redirect: "manual",
+      }));
+    };
     const response = credential === null ? await send(null) : (await ports.credentials.forward(scope.workspaceId, credential, send)).response;
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers: scrubVaultValues(relayHeaders(response.headers), substitutions) });
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers: scrubVaultValues(relayHeaders(response.headers), substitutions, injectedTokens) });
   };
   return {
     async resolve(scope: CredentialEgressScope, target: string) {

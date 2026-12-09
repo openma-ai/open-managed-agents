@@ -209,6 +209,23 @@ describe("VaultDetail cap_cli credentials", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("creates a feishu (lark-cli) cap_cli credential through the managed /v1 API", async () => {
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
+    managed.vaults.credentials.create.mockResolvedValue({ ...capCredential, auth: { type: "cap_cli", cli_id: "feishu" } });
+    renderPage();
+    const dialog = await openCliTab();
+    fireEvent.click(within(dialog).getByRole("combobox"));
+    fireEvent.click(await screen.findByRole("option", { name: /Feishu \/ Lark \(lark-cli\)/ }));
+    fireEvent.change(within(dialog).getByLabelText(/^Token/), { target: { value: "u-feishu-manual-test" } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Create" })); });
+    expect(managed.vaults.credentials.create).toHaveBeenCalledWith("vault-1", {
+      display_name: "Feishu / Lark (lark-cli)",
+      auth: { type: "cap_cli", cli_id: "feishu", token: "u-feishu-manual-test" },
+    });
+    expect(managed.vaults.credentials.capCliDeviceFlow.start).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("runs the device flow against /v1, following slow_down's re-sealed token", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     managed.vaults.credentials.capCliDeviceFlow.start.mockResolvedValue({

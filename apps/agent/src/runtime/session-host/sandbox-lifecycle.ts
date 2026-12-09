@@ -39,7 +39,7 @@ import {
   type EnvironmentConfig,
   type SessionEvent,
 } from "@open-managed-agents/shared";
-import { applyCapCliPlaceholderEnvironment } from "../cap-placeholder-env";
+import { applyCapCliPlaceholderEnvironment, attachCapBootstrapFiles } from "../cap-placeholder-env";
 import type { SandboxExecutionFence } from "../cloudflare-session-sandbox";
 import {
   installGhCli,
@@ -429,7 +429,8 @@ export async function doWarmUpSessionDoSandbox(port: SessionDoSandboxPort): Prom
               }
             }
             if (Object.keys(sentinelEnv).length > 0) {
-              await sandbox.setEnvVars(sentinelEnv);
+              const envWithFiles = await attachCapBootstrapFiles(sentinelEnv, sandbox);
+              await sandbox.setEnvVars(envWithFiles);
             }
           } catch (err) {
             console.error(

@@ -18,8 +18,16 @@ export const npmSpec: CapSpec = {
     set: { name: "Authorization", value: "Bearer ${token}" },
   },
   bootstrap: {
-    // Classic npm convention: NPM_TOKEN is read by `npm publish` and
-    // many CI tools. Sentinel rather than a real value.
+    // Classic npm convention: NPM_TOKEN is read when referenced by .npmrc
+    // (`//registry.npmjs.org/:_authToken=${NPM_TOKEN}`). Sentinel rather than
+    // a real value; L4 exposes the stub via NPM_CONFIG_GLOBALCONFIG so npm
+    // sends the placeholder without clobbering user/project .npmrc files.
     env: { NPM_TOKEN: "__cap_managed__" },
+    files: [
+      {
+        path: ".npmrc",
+        content: "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n",
+      },
+    ],
   },
 };
