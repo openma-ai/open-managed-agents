@@ -292,6 +292,8 @@ Sessions communicate through a typed event log. Events fall into four categories
 | `agent.mcp_tool_use` | Agent calls an MCP server tool |
 | `agent.mcp_tool_result` | Result from an MCP tool |
 
+All tool-result shapes, error/exception classifications (`ToolFailureError`, unexpected throws, `deny`, `dispatched_unknown`, fence loss, interrupted placeholders, duplicate settles), and `HarnessRuntime.broadcast` writebacks are locked by one shared contract across Cloudflare and Node; see [docs/tool-result-contract.md](docs/tool-result-contract.md) (#412 / #413).
+
 **Session events** (lifecycle signals):
 
 | Event | Description |

@@ -27,6 +27,8 @@ import {
   mintApiKeyOnStorage,
   buildSandboxImageRoutes,
   buildHarnessCatalogRoutes,
+  loadManagedSessionTrajectory,
+  formatManagedSessionTrajectory,
 } from "@open-managed-agents/http-routes";
 import { CLOUDFLARE_HARNESS_CATALOG } from "./routes/harnesses";
 import {
@@ -937,6 +939,17 @@ const legacySessionsRoutes = new Hono<{
     outputs: cfOutputsAdapter(env),
     debugRecoveryToken: (env as { DEBUG_TOKEN?: string }).DEBUG_TOKEN,
     lifecycle: cfSessionLifecycle(c as never),
+    loadManagedTrajectory: ({ tenantId: workspaceId, sessionId }) => {
+      const ports = managedSessionsCompositionFor(ctx).portsFor(workspaceId);
+      return loadManagedSessionTrajectory({
+        sessions: ports.sessions,
+        sessionEvents: ports.sessionEvents,
+        environments: managedCoreApplicationFor(ctx).port(
+          managedAgentsPortTokens.environments,
+        ),
+        sessionId,
+      });
+    },
   });
   return invokePackage(c, app);
 });
@@ -1151,6 +1164,19 @@ const managedSessionsRoutes = new Hono<{
       outputs: {
         workspaceId: () => ctx.var.tenant_id,
         store: cfOutputsAdapter(ctx.env),
+      },
+      trajectory: {
+        workspaceId: () => ctx.var.tenant_id,
+        load: (_workspaceId, sessionId, format) =>
+          formatManagedSessionTrajectory({
+            sessions: ports.sessions,
+            sessionEvents: ports.sessionEvents,
+            environments: managedCoreApplicationFor(ctx).port(
+              managedAgentsPortTokens.environments,
+            ),
+            sessionId,
+            format,
+          }),
       },
     }),
   );

@@ -25,6 +25,7 @@ import {
   mainModelToolOptions,
   resolveHarness,
   toAiSdkLanguageModel,
+  toToolResultDomainContentBlocks,
   type HarnessRuntime,
 } from "@open-managed-agents/agent-harness";
 import { createCfBrowserHarness } from "@open-managed-agents/browser-harness/cf";
@@ -222,10 +223,9 @@ function mapEnvironmentNetworking(environment: Environment | null) {
 }
 
 function normalizeHeldToolContent(content: unknown): ToolResultContentBlock[] {
-  if (Array.isArray(content)) return content as ToolResultContentBlock[];
-  if (typeof content === "string") return [{ type: "text", text: content }];
   if (content === undefined || content === null) return [];
-  return [{ type: "text", text: JSON.stringify(content) }];
+  if (Array.isArray(content) && content.length === 0) return [];
+  return toToolResultDomainContentBlocks(content);
 }
 
 const STATELESS_SANDBOX_STATE_TTL_SECONDS = 86_400;
@@ -874,7 +874,7 @@ function createHeldToolAppender(sql: SqlClient, dialect: "sqlite" | "postgres") 
       type: "agent.tool_result",
       toolUseId: input.toolUseId,
       content: normalizeHeldToolContent(input.content),
-      isError: input.isError ?? false,
+      ...(input.isError === true ? { isError: true } : {}),
       processedAt,
       ...(input.threadId !== PRIMARY_SESSION_THREAD_ID ? { sessionThreadId: input.threadId } : {}),
     };

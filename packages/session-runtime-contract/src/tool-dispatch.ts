@@ -1711,14 +1711,22 @@ export class ToolRequestWorker {
             concurrency: lease.request.concurrency,
           });
         }
-        const dispatchedUnknown = error !== null && typeof error === "object" &&
-          "outcome" in error && (error as { outcome?: unknown }).outcome === "dispatched_unknown";
-        result = {
-          status: "failed",
-          isError: true,
-          ...(dispatchedUnknown ? { outcome: "dispatched_unknown" as const } : {}),
-          content: error instanceof Error ? error.message : String(error),
-        };
+        if (
+          error instanceof Error
+          && (error.name === "SessionExecutionLostError" || error.name === "ExecutionFenceLostError")
+        ) {
+          lost = true;
+          result = { status: "failed", isError: true, content: error.message };
+        } else {
+          const dispatchedUnknown = error !== null && typeof error === "object" &&
+            "outcome" in error && (error as { outcome?: unknown }).outcome === "dispatched_unknown";
+          result = {
+            status: "failed",
+            isError: true,
+            ...(dispatchedUnknown ? { outcome: "dispatched_unknown" as const } : {}),
+            content: error instanceof Error ? error.message : String(error),
+          };
+        }
       }
       // Stop scheduling further renewals and await any in-flight renewal so
       // `complete()` always presents the latest post-renewal fence.

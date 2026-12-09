@@ -1,4 +1,13 @@
+/**
+ * Node Managed Harness Runtime adapter (`HarnessRuntime` + `HarnessBroadcastPort`).
+ * Tool-result contract & unified broadcast port: `docs/tool-result-contract.md` (#412 / #413).
+ */
 import type { ToolDispatcherPort } from "@open-managed-agents/session-runtime-contract/tool-dispatch";
+import {
+  buildCustomToolResultProjection,
+  buildToolResultEvent,
+  normalizeToolResultContentBlocks,
+} from "@open-managed-agents/session-runtime-contract/tool-result";
 import { outcomeFeedbackText } from "@open-managed-agents/session-outcomes";
 import { processSessionClocks, type SessionClockRegistry } from "@open-managed-agents/shared";
 import type { SessionBudgetGate } from "@open-managed-agents/domain/sessions";
@@ -9,13 +18,12 @@ import {
 } from "@open-managed-agents/agent-harness";
 import type { SandboxExecutor } from "@open-managed-agents/sandbox";
 import { getLogger } from "@open-managed-agents/observability";
-import type { ContentBlock, SessionEvent } from "@open-managed-agents/shared";
+import type { SessionEvent } from "@open-managed-agents/shared";
 import type {
   SessionBootstrapEvent,
   RuntimeProducedSessionEvent,
   SessionEventView,
   SessionUsage,
-  ToolResultContentBlock,
 } from "@open-managed-agents/managed-agents-application";
 import {
   createSessionUsageMeter,
@@ -53,6 +61,8 @@ class ManagedNodeHistoryStore implements HistoryStore {
     // orphan tool_result that providers reject.
     const toolUseIds = new Set(events.flatMap((event) =>
       event.type === "agent.tool_use" || event.type === "agent.custom_tool_use" || event.type === "agent.mcp_tool_use" ? [event.id] : []));
+    const mcpToolUseIds = new Set(events.flatMap((event) =>
+      event.type === "agent.mcp_tool_use" ? [event.id] : []));
     const canonicalToolResultIds = new Set(events.flatMap((event) =>
       event.type === "agent.tool_result" ? [event.toolUseId]
         : event.type === "agent.mcp_tool_result" ? [event.mcpToolUseId]
@@ -69,7 +79,7 @@ class ManagedNodeHistoryStore implements HistoryStore {
           }
           return true;
         })
-        .map(toHarnessHistoryEvent),
+        .map((event) => toHarnessHistoryEvent(event, mcpToolUseIds)),
     ];
   }
 
@@ -153,7 +163,10 @@ export async function managedNodeEventsToMessagesAsync(
   return messages;
 }
 
-function toHarnessHistoryEvent(event: SessionEventView): SessionEvent {
+function toHarnessHistoryEvent(
+  event: SessionEventView,
+  mcpToolUseIds?: ReadonlySet<string>,
+): SessionEvent {
   if (event.type === "user.define_outcome") {
     const rubric = event.rubric.type === "text"
       ? event.rubric.content
@@ -191,85 +204,29 @@ function toHarnessHistoryEvent(event: SessionEventView): SessionEvent {
     };
     return feedback;
   }
-  if (
-    event.type === "user.custom_tool_result" ||
-    event.type === "user.tool_result"
-  ) {
-    const result: Extract<SessionEvent, { type: "agent.tool_result" }> = {
+  if (event.type === "user.custom_tool_result") {
+    return buildCustomToolResultProjection({
+      customToolUseId: event.customToolUseId,
+      content: event.content,
+      isError: event.isError === true,
       id: event.id,
-      type: "agent.tool_result",
-      tool_use_id:
-        event.type === "user.custom_tool_result"
-          ? event.customToolUseId
-          : event.toolUseId,
-      content: (event.content ?? []).map(toHarnessToolResultContent),
-      ...(event.isError === true && { is_error: true }),
-      ...(event.processedAt != null && { processed_at: event.processedAt }),
-    };
-    return result;
+      processedAt: event.processedAt,
+      sessionThreadId: event.sessionThreadId,
+    }) as SessionEvent;
+  }
+  if (event.type === "user.tool_result") {
+    return buildToolResultEvent({
+      family: mcpToolUseIds?.has(event.toolUseId) ? "mcp" : "builtin",
+      toolUseId: event.toolUseId,
+      content: normalizeToolResultContentBlocks(event.content),
+      isError: event.isError === true,
+      id: event.id,
+      processedAt: event.processedAt,
+      sessionThreadId: event.sessionThreadId,
+      transcriptOnly: true,
+    }) as SessionEvent;
   }
   return encodeRuntimeHistoryEvent(event) as SessionEvent;
-}
-
-function toHarnessToolResultContent(
-  block: ToolResultContentBlock,
-): ContentBlock {
-  if (block.type === "text") return block;
-  if (block.type === "search_result") {
-    return {
-      type: "text",
-      text: JSON.stringify({
-        title: block.title,
-        source: block.source,
-        content: block.content,
-        citations: block.citations,
-      }),
-    };
-  }
-  if (block.type === "image") {
-    switch (block.source.type) {
-      case "base64":
-        return {
-          type: "image",
-          source: {
-            type: "base64",
-            data: block.source.data,
-            media_type: block.source.mediaType,
-          },
-        };
-      case "url":
-        return {
-          type: "image",
-          source: { type: "url", url: block.source.url },
-        };
-      case "file":
-        return {
-          type: "image",
-          source: { type: "file", file_id: block.source.fileId },
-        };
-    }
-  }
-  const source = (() => {
-    switch (block.source.type) {
-      case "base64":
-      case "text":
-        return {
-          type: block.source.type,
-          data: block.source.data,
-          media_type: block.source.mediaType,
-        };
-      case "url":
-        return { type: "url" as const, url: block.source.url };
-      case "file":
-        return { type: "file" as const, file_id: block.source.fileId };
-    }
-  })();
-  return {
-    type: "document",
-    source,
-    ...(typeof block.title === "string" && { title: block.title }),
-    ...(typeof block.context === "string" && { context: block.context }),
-  };
 }
 
 export interface ManagedNodeHarnessRuntimeInput {

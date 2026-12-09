@@ -71,6 +71,7 @@ describe("CapDeviceFlow", () => {
     const http = recordingFetch([]);
     const flow = createBuiltinCapDeviceFlow({ fetch: http.fetch });
     expect(await flow.initiate("glab")).toMatchObject({ type: "upstream_error", message: expect.stringMatching(/client.*not configured.*personal access token/i) });
+    expect(await flow.initiate("gcloud")).toMatchObject({ type: "upstream_error", message: expect.stringMatching(/client.*not configured.*personal access token/i) });
     expect(http.calls).toEqual([]);
   });
 

@@ -38,7 +38,8 @@ import {
   resolveCompactionSummaryInstructions,
   resolveCompactionTriggerInputTokens,
 } from "./compaction-config";
-import { bindHarnessToolPermissionRuntime, emitHarnessToolUseFromCall, isMcpTool } from "./tool-events";
+import { bindHarnessToolPermissionRuntime, emitHarnessToolUseFromCall } from "./tool-events";
+import { emitToolResult, toolResultFamilyForToolName } from "@open-managed-agents/session-runtime-contract/tool-result";
 import { withPiRuntimeRequestOptions } from "./pi-provider";
 import { createPiToolAssembly } from "./assembly/adapters/pi";
 import { toolsToPi, valueToPiContent } from "./pi-loop-tools";
@@ -554,23 +555,13 @@ async function translatePiEvent(
       } as unknown as SessionEvent);
     } else if (!details?.openmaPendingConfirmation) {
       const content = piContentToWire(message.content ?? []);
-      if (isMcpTool(message.toolName)) {
-        runtime.broadcast({
-          type: "agent.mcp_tool_result",
-          mcp_tool_use_id: message.toolCallId,
-          content,
-          parent_event_id: message.toolCallId,
-          ...((message.isError || details?.openmaDispatchedUnknown) && { is_error: true }),
-        } as SessionEvent);
-      } else {
-        runtime.broadcast({
-          type: "agent.tool_result",
-          tool_use_id: message.toolCallId,
-          content,
-          parent_event_id: message.toolCallId,
-          is_error: message.isError || details?.openmaDispatchedUnknown,
-        } as SessionEvent);
-      }
+      emitToolResult(runtime, {
+        family: toolResultFamilyForToolName(message.toolName),
+        toolUseId: message.toolCallId,
+        content,
+        isError: Boolean(message.isError || details?.openmaDispatchedUnknown),
+        normalizeEventContent: true,
+      });
     }
   }
 

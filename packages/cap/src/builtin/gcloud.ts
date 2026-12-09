@@ -10,9 +10,11 @@
 // The required `Metadata-Flavor: Google` header is enforced by L2 — a
 // real GCE metadata server rejects requests missing it with 403.
 //
-// OAuth device flow: gcloud's published public client_id works for the
-// device authorization grant. Production deployments may want to register
-// their own Google OAuth client.
+// OAuth device flow: Google's `/device/code` endpoint only accepts OAuth
+// clients of type "TVs and Limited Input devices" (it rejects gcloud's public
+// Desktop App client with 401 `invalid_client: Invalid client type.`).
+// Register your own Google device OAuth client and override `client_id`, or
+// supply an access token manually.
 
 import type { CapSpec } from "../types";
 
@@ -40,9 +42,10 @@ export const gcloudSpec: CapSpec = {
       // Google's OAuth 2.0 device authorization endpoint.
       initiate_url: "https://oauth2.googleapis.com/device/code",
       token_url: "https://oauth2.googleapis.com/token",
-      // gcloud CLI's public OAuth client. Registered by Google for
-      // first-party CLI use; replace with your own for production.
-      client_id: "32555940559.apps.googleusercontent.com",
+      // Placeholder — Google rejects gcloud's Desktop App client_id on
+      // /device/code (`Invalid client type.`). Register a "TVs and Limited
+      // Input devices" OAuth client and override this value.
+      client_id: "__cap_register_gcloud_device_oauth_client__",
       scopes: [
         "openid",
         "https://www.googleapis.com/auth/userinfo.email",

@@ -5,6 +5,12 @@
 // managed-Session runtime, the benchmark store and an upload reader.
 
 import { Hono } from "hono";
+import {
+  formatTrajectory,
+  parseTrajectoryFormat,
+  TRAJECTORY_FORMATS,
+  type Trajectory,
+} from "@open-managed-agents/shared";
 import type { EvalRunService, EvalRunRow, EvalRunStatus } from "@open-managed-agents/evals-store";
 import type {
   AddEvalCasesRequest,
@@ -17,6 +23,7 @@ import type {
 } from "@open-managed-agents/api-types";
 import {
   benchmarkToApi,
+  buildEvalTrialTrajectory,
   caseDetail,
   collectHarborBundles,
   EvalBenchmarkError,
@@ -54,6 +61,8 @@ export interface EvalRoutesDeps {
   benchmarksFor(tenantId: string): EvalBenchmarkStore | Promise<EvalBenchmarkStore>;
   /** Files API read for upload-sourced harbor cases. */
   readUpload(tenantId: string, fileId: string): Promise<{ bytes: Uint8Array; filename?: string } | null>;
+  /** Optional reader for persisted messages-eval trajectories stored by trajectory_id. */
+  readTrajectory?(tenantId: string, trajectoryId: string): Promise<Trajectory | null>;
   /** Outbound fetch for registry / GitHub imports; defaults to global fetch. */
   fetch?: typeof fetch;
 }
@@ -492,6 +501,72 @@ export function buildEvalRoutes(deps: EvalRoutesDeps) {
     const run = await deps.evals.get({ tenantId: c.var.tenant_id, runId: c.req.param("id") });
     if (!run) return c.json(bad("Run not found"), 404);
     return c.json(recordToApi(rowToRecord(run)));
+  });
+
+  app.get("/runs/:id/tasks/:taskId/trials/:trialIndex/trajectory", async (c) => {
+    const rawFormat = c.req.query("format");
+    const format = parseTrajectoryFormat(rawFormat);
+    if (format === null) {
+      return c.json(
+        bad(`Invalid format '${rawFormat}'; expected one of ${TRAJECTORY_FORMATS.join("|")}.`),
+        400,
+      );
+    }
+
+    const trialIndexRaw = c.req.param("trialIndex");
+    if (!/^\d+$/.test(trialIndexRaw)) {
+      return c.json(
+        bad(`Invalid trial index '${trialIndexRaw}'; expected a non-negative integer.`),
+        400,
+      );
+    }
+    const trialIndex = Number(trialIndexRaw);
+
+    const t = c.var.tenant_id;
+    const row = await deps.evals.get({ tenantId: t, runId: c.req.param("id") });
+    if (!row) return c.json(bad("Run not found"), 404);
+    const run = rowToRecord(row);
+
+    const taskId = c.req.param("taskId");
+    const task = run.tasks.find((entry) => entry.id === taskId);
+    if (!task) return c.json(bad("Task not found"), 404);
+
+    const trial = task.trials.find((entry) => entry.trial_index === trialIndex);
+    if (!trial) return c.json(bad("Trial not found"), 404);
+
+    let trajectory: Trajectory | null = null;
+    let totalCostUsd: number | undefined;
+
+    if (trial.trajectory_id && deps.readTrajectory) {
+      const stored = await deps.readTrajectory(t, trial.trajectory_id);
+      if (stored !== null) {
+        trajectory = {
+          ...stored,
+          ...(stored.task_id ? {} : { task_id: task.id }),
+          ...(stored.group_id ? {} : { group_id: run.id }),
+        };
+      }
+    }
+
+    if (trajectory === null && trial.session_id) {
+      const built = await buildEvalTrialTrajectory(await deps.runtimeFor(t), run, task, trial);
+      if (built !== null) {
+        trajectory = built.trajectory;
+        totalCostUsd = built.totalCostUsd;
+      }
+    }
+
+    if (trajectory === null) {
+      return c.json(bad("Trial has no trajectory yet"), 404);
+    }
+
+    return c.json(
+      formatTrajectory(
+        trajectory,
+        format,
+        totalCostUsd !== undefined ? { totalCostUsd } : undefined,
+      ),
+    );
   });
 
   async function cancel(t: string, row: EvalRunRow): Promise<EvalRunRecord> {

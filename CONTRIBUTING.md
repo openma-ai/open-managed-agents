@@ -254,6 +254,8 @@ Handle dependency advisories in separate fixes (for example Backchat's `chore: p
 
 `docs/github-pr-flow.md` describes how product agents attach GitHub repositories and open PRs; it is not this contribution guide. `apps/main-node/Dockerfile` exposes port `8787`.
 
+Runtime parity contract: Cloudflare (`apps/agent`) and Node (`packages/control-plane-node`) share one canonical tool-result contract, error/exception classifier, and `HarnessRuntime.broadcast` writeback port in `packages/session-runtime-contract/src/tool-result.ts`. Only Triggers and Storage Adapters may differ between hosts; do not add host-local `agent.tool_result` / `agent.mcp_tool_result` builders. See [docs/tool-result-contract.md](docs/tool-result-contract.md) (#412 / #413).
+
 Use the Node version in `.node-version` (24.18.0 in the source guide, with `engines.node` set to `24.x`) and the root `package.json`'s `packageManager` (then `pnpm@11.0.8`). Use Corepack and install with `--frozen-lockfile`, as CI does.
 
 ```bash

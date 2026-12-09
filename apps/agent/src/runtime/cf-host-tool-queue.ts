@@ -24,6 +24,7 @@ import {
   isHostIoToolName,
   MCP_TOOL_NAME_PREFIX,
   ToolRequestWorker,
+  toToolRequestErrorResult,
   type ToolRequest,
 } from "@open-managed-agents/session-runtime-contract";
 import type { Env, HostToolQueueMessage } from "@open-managed-agents/shared";
@@ -232,15 +233,7 @@ export async function drainHostIoToolsForSession(
         });
         return { status: "succeeded", content: value, isError: false };
       } catch (error) {
-        if (signal.aborted) throw error;
-        const dispatchedUnknown = error !== null && typeof error === "object"
-          && "outcome" in error && (error as { outcome?: unknown }).outcome === "dispatched_unknown";
-        return {
-          status: "failed",
-          isError: true,
-          ...(dispatchedUnknown ? { outcome: "dispatched_unknown" as const } : {}),
-          content: error instanceof Error ? error.message : String(error),
-        };
+        return toToolRequestErrorResult(error, { signal });
       } finally {
         await disposeTools(tools);
       }

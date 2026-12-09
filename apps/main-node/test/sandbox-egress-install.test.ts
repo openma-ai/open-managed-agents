@@ -103,6 +103,40 @@ describe("sandbox credential egress installation boundary", () => {
     expect(commands.at(-1)!.env).toMatchObject({ HTTPS_PROXY: "http://127.0.0.1:18080", GITHUB_TOKEN: "__cap_managed__" });
   });
 
+  it("writes a global npmrc stub and sets NPM_CONFIG_GLOBALCONFIG when NPM_TOKEN is present", async () => {
+    const writes: Array<{ path: string; content: string }> = [];
+    const envHistory: Array<Record<string, string>> = [];
+    const sandbox: SandboxPort = {
+      exec: async (command) => command.includes("EGRESS_DIR:")
+        ? "EGRESS_DIR:/workspace/.oma-egress"
+        : command.includes("echo EGRESS_DELIVERED")
+          ? "EGRESS_DELIVERED"
+          : command.includes("EGRESS_READY:")
+            ? 'EGRESS_READY:{"pid":44,"port":18080,"caFile":"/workspace/.oma-egress/ca.crt","caBundleFile":"/workspace/.oma-egress/ca-bundle.crt"}'
+            : "",
+      readFile: async () => "",
+      writeFile: async (path, content) => { writes.push({ path, content }); return path; },
+      setEnvVars: async (env) => { envHistory.push(env); },
+    };
+    await prepareSandboxEgress({
+      ...input(sandbox),
+      placeholders: async () => ({ NPM_TOKEN: "oma_vault_npm_placeholder" }),
+    });
+    expect(writes).toContainEqual({
+      path: "/workspace/.oma-egress/npmrc",
+      content: "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n",
+    });
+    expect(envHistory.at(-1)).toMatchObject({
+      NPM_TOKEN: "oma_vault_npm_placeholder",
+      NPM_CONFIG_GLOBALCONFIG: "/workspace/.oma-egress/npmrc",
+    });
+    await clearSandboxEgress(sandbox);
+    expect(envHistory.at(-1)).toMatchObject({
+      NPM_TOKEN: "",
+      NPM_CONFIG_GLOBALCONFIG: "",
+    });
+  });
+
   it("propagates sandbox.egressUpstreamProxy() into the delivered relay binding", async () => {
     const writes: Array<{ path: string; content: string }> = [];
     const sandbox: SandboxPort = {

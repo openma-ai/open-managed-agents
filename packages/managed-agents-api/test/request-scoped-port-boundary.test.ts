@@ -28,6 +28,7 @@ describe("Managed Agents HTTP application-port boundary", () => {
       "../src/routes/session-outputs.ts",
       "../src/routes/session-resources.ts",
       "../src/routes/session-threads.ts",
+      "../src/routes/session-trajectory.ts",
       "../src/routes/sessions.ts",
       "../src/routes/skill-versions.ts",
       "../src/routes/skills.ts",

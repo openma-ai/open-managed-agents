@@ -72,12 +72,16 @@ describe("credential relay shared HTTP contract", () => {
   it.each([
     { cliId: "glab", target: "https://gitlab.com/api/v4/user", alias: "PRIVATE-TOKEN" },
     { cliId: "gh", target: "https://api.github.com/user", alias: "X-Github-Token" },
-  ])("applies $cliId spec header stripping before injecting the real token", async ({ cliId, target, alias }) => {
+    { cliId: "feishu", target: "https://open.feishu.cn/open-apis/authen/v1/user_info", alias: null },
+    { cliId: "feishu", target: "https://open.larksuite.com/open-apis/im/v1/chats", alias: null },
+  ])("applies $cliId spec header stripping before injecting the real token ($target)", async ({ cliId, target, alias }) => {
     const f = fixture(cliId);
-    const response = await call(f, "/forward", { target, headers: { [alias]: "__cap_managed__", authorization: "Bearer __cap_managed__", "x-client": "keep" } });
+    const headers: Record<string, string> = { authorization: "Bearer __cap_managed__", "x-client": "keep" };
+    if (alias !== null) headers[alias] = "__cap_managed__";
+    const response = await call(f, "/forward", { target, headers });
     expect(response.status).toBe(200);
     expect(f.seen[0]!.headers.get("authorization")).toBe("Bearer real-token");
-    expect(f.seen[0]!.headers.has(alias)).toBe(false);
+    if (alias !== null) expect(f.seen[0]!.headers.has(alias)).toBe(false);
     expect(f.seen[0]!.headers.get("x-client")).toBe("keep");
   });
 
