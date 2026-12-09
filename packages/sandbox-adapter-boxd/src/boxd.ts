@@ -14,22 +14,34 @@
 // SDK mapping:
 //   exec              → machines.exec (cwd /workspace, env per call, timeout)
 //   spawnDuplexProcess → machines.streamExec (live stdin, stdout, stderr)
+//   startManagedProcess → spawnDuplexProcess under `/usr/bin/env -i`
+//                       (startManagedProcessViaDuplex from sandbox-port-kit)
 //   read/writeFile*   → machines.files.download / upload
+//   suspend / resume  → machines.hibernate / wake (disk and memory kept)
 //   destroy           → machines.delete (by the id create returned)
+//
+// The Sandbox SDK v2 adapter over this runtime is in ./v2.
 
 import { randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
 import type {
+  FullHarnessSandboxPort,
+  SandboxCheckpointHandle,
+  SandboxCheckpointKind,
   SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
   SandboxDuplexProcessSpec,
   SandboxFactory,
   SandboxFactoryContext,
   SandboxFactoryEnv,
-  SandboxPort,
+  SandboxManagedProcessHandle,
+  SandboxManagedProcessSpec,
+  SandboxRuntimeCapabilities,
+  SandboxRuntimeHandle,
+  SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
-import { DEFAULT_WORKSPACE_ROOT, PLATFORM_ROOT } from "@open-managed-agents/sandbox";
+import { DEFAULT_WORKSPACE_ROOT, PLATFORM_ROOT, SandboxGoneError } from "@open-managed-agents/sandbox";
 import { SESSION_OUTPUTS_PATH } from "@open-managed-agents/runtime-resource-contract";
+import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit";
 
 export const BOXD_PROVIDER = "boxd";
 
@@ -54,8 +66,24 @@ export interface BoxdExecStream {
   close(): void;
 }
 
+/** The machine fields the adapter reads. */
+export interface BoxdMachineInfo {
+  id: string;
+  name: string;
+  /** pending, starting, running, suspended, hibernated, stopped, failed, destroyed, migrating */
+  status: string;
+  labels: Record<string, string>;
+  createdAt: Date | null;
+}
+
 export interface BoxdMachinesClient {
   create(params: Record<string, unknown>): Promise<{ id: string; name: string }>;
+  get(id: string): Promise<BoxdMachineInfo>;
+  list(params: { org?: string; labels?: Record<string, string> }): Promise<BoxdMachineInfo[]>;
+  hibernate(id: string): Promise<void>;
+  /** Brings a machine in standby or hibernated back to running. */
+  wake(id: string): Promise<void>;
+  start(id: string): Promise<void>;
   waitUntilReady(id: string, params?: { timeout?: number }): Promise<unknown>;
   exec(id: string, params: {
     command: string | string[];
@@ -84,7 +112,12 @@ export interface BoxdClient {
 /** What the adapter needs from the `@boxd-sh/sdk` module. */
 export interface BoxdSdkModule {
   Boxd: new (options: { apiKey: string; region?: string }) => BoxdClient;
+  /** A missing machine, or a missing file on files.download. */
   NotFoundError: abstract new (...args: never[]) => Error;
+  /** Too many requests: retry after a pause. */
+  RateLimitError?: abstract new (...args: never[]) => Error;
+  /** The machine is in a state that refuses the call right now. */
+  ConflictError?: abstract new (...args: never[]) => Error;
 }
 
 // ── Configuration ──────────────────────────────────────────────────────
@@ -107,6 +140,21 @@ export interface BoxdSandboxOptions {
   readyTimeoutMs: number;
   /** exec timeout when the caller passes none. */
   defaultTimeoutMs: number;
+}
+
+/** Label naming the machine it was created on. A fork or a restore copies
+ * the labels but gets a new name, so the copy never passes for the sandbox. */
+export const BOXD_MACHINE_LABEL = "oma-machine";
+
+/** Machine states that will not run again: the sandbox is gone. */
+export const GONE_STATUSES: ReadonlySet<string> = new Set(["failed", "destroyed"]);
+
+/** SandboxRuntimePort status of a machine status. */
+export function runtimeStatusOf(status: string): SandboxRuntimeStatus {
+  if (status === "running") return "running";
+  if (status === "suspended" || status === "hibernated") return "suspended";
+  if (status === "stopped" || GONE_STATUSES.has(status)) return "stopped";
+  return "unknown";
 }
 
 function positiveInteger(value: string | undefined, fallback: number, name: string): number {
@@ -174,7 +222,7 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/gu, `'\\''`)}'`;
 }
 
-async function loadSdk(): Promise<BoxdSdkModule> {
+export async function loadSdk(): Promise<BoxdSdkModule> {
   try {
     return await import(/* @vite-ignore */ "@boxd-sh/sdk" as string) as BoxdSdkModule;
   } catch {
@@ -188,7 +236,7 @@ function messageOf(error: unknown): string {
 
 // ── Sandbox ────────────────────────────────────────────────────────────
 
-export class BoxdSandbox implements SandboxPort, SandboxDuplexProcessPort {
+export class BoxdSandbox implements FullHarnessSandboxPort {
   private env: Record<string, string> = {};
   private secrets: Array<{ prefix: string; values: Record<string, string> }> = [];
   private destroyed = false;
@@ -199,13 +247,24 @@ export class BoxdSandbox implements SandboxPort, SandboxDuplexProcessPort {
     /** The machine id create returned. Every call addresses it by id. */
     readonly id: string,
     readonly name: string,
-    private readonly options: Pick<BoxdSandboxOptions, "defaultTimeoutMs">,
+    private readonly options: Pick<BoxdSandboxOptions, "defaultTimeoutMs" | "readyTimeoutMs">,
     private readonly isNotFound: (error: unknown) => boolean,
     readonly workspaceRoot: string = DEFAULT_WORKSPACE_ROOT,
+    /** Whether destroy closes the client. The v2 adapter shares one client
+     * across its sandboxes and keeps it open. */
+    private readonly ownsClient = true,
   ) {}
 
   private live(): void {
     if (this.destroyed) throw new Error("boxd sandbox has been destroyed");
+  }
+
+  /** The error for a failed call. Not found means the machine is gone (exec
+   * and upload never report a missing path that way), which the core treats
+   * as a lost sandbox. */
+  private failure(operation: string, error: unknown): Error {
+    const message = `boxd ${operation} failed: ${messageOf(error)}`;
+    return this.isNotFound(error) ? new SandboxGoneError(message, { cause: error }) : new Error(message, { cause: error });
   }
 
   async resolveWorkspaceRoot(): Promise<string> { return this.workspaceRoot; }
@@ -251,13 +310,57 @@ export class BoxdSandbox implements SandboxPort, SandboxDuplexProcessPort {
       // The SDK cancels the call at the deadline and the machine kills the
       // command's process group. Report it like any other failed command.
       if (/^exec timed out after /u.test(messageOf(error))) return `[exit timeout after ${timeoutMs}ms]`;
-      throw new Error(`boxd exec failed: ${messageOf(error)}`, { cause: error });
+      throw this.failure("exec", error);
     }
     const { stdout, stderr, exitCode } = result;
     // Same shape as the other adapters: combined output, then an exit suffix
     // on a non-zero exit. parseExecResult reads it back.
     const combined = (stdout + (stderr ? `${stdout && !stdout.endsWith("\n") ? "\n" : ""}${stderr}` : "")).trimEnd();
     return combined + (exitCode !== 0 ? `\n[exit ${exitCode}]` : "");
+  }
+
+  /** One command with its exit code and separate output, optionally fed
+   * `stdin`. Errors other than a non-zero exit throw. */
+  async execRaw(command: string, opts: { stdin?: string; timeoutMs?: number } = {}): Promise<BoxdExecResult> {
+    this.live();
+    const timeoutMs = opts.timeoutMs ?? this.options.defaultTimeoutMs;
+    if (opts.stdin === undefined) {
+      try {
+        const { stdout, stderr, exitCode } = await this.client.machines.exec(this.id, {
+          command,
+          cwd: this.workspaceRoot,
+          env: this.commandEnv(command),
+          timeout: timeoutMs,
+        });
+        // Exactly these three: the SDK's result carries more.
+        return { stdout, stderr, exitCode };
+      } catch (error) {
+        throw this.failure("exec", error);
+      }
+    }
+    // exec takes no stdin: stream it in and collect the output.
+    const stream = this.client.machines.streamExec(this.id, {
+      command: ["/bin/sh", "-c", command],
+      cwd: this.workspaceRoot,
+      env: this.commandEnv(command),
+    });
+    const collect = async (source: AsyncIterable<Uint8Array>) => {
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of source) chunks.push(chunk);
+      return Buffer.concat(chunks).toString("utf8");
+    };
+    try {
+      return await withDeadline(timeoutMs, `exec timed out after ${timeoutMs}ms`, async () => {
+        stream.write(Buffer.from(opts.stdin!, "utf8"));
+        stream.end();
+        const [stdout, stderr, exitCode] = await Promise.all([collect(stream.stdout), collect(stream.stderr), stream.wait()]);
+        return { stdout, stderr, exitCode };
+      });
+    } catch (error) {
+      // Cancelling the call stops the remote process group.
+      stream.close();
+      throw this.failure("exec", error);
+    }
   }
 
   async startProcess(): Promise<null> {
@@ -286,7 +389,7 @@ export class BoxdSandbox implements SandboxPort, SandboxDuplexProcessPort {
       // Upload creates missing parent directories.
       await this.client.machines.files.upload(this.id, target, bytes);
     } catch (error) {
-      throw new Error(`boxd writeFile ${target} failed: ${messageOf(error)}`, { cause: error });
+      throw this.failure(`writeFile ${target}`, error);
     }
     return target;
   }
@@ -327,6 +430,61 @@ export class BoxdSandbox implements SandboxPort, SandboxDuplexProcessPort {
     return process;
   }
 
+  /** A clean-environment launch for Environment Work: `/usr/bin/env -i` over
+   * the duplex channel, so no Session or image variable reaches it. */
+  async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
+    return startManagedProcessViaDuplex(this, spec, { idPrefix: "boxd" });
+  }
+
+  runtimeHandle(): SandboxRuntimeHandle {
+    return { provider: BOXD_PROVIDER, runtimeId: this.id };
+  }
+
+  /** No provider lease (commands keep the machine awake) and no portable
+   * checkpoint (boxd snapshots are not mapped). Suspend hibernates the
+   * machine: disk and memory are kept. */
+  runtimeCapabilities(): SandboxRuntimeCapabilities {
+    return { lease: false, suspend: ["memory"], checkpoint: [] };
+  }
+
+  async status(): Promise<SandboxRuntimeStatus> {
+    if (this.destroyed) return "stopped";
+    try {
+      return runtimeStatusOf((await this.client.machines.get(this.id)).status);
+    } catch (error) {
+      if (this.isNotFound(error)) return "stopped";
+      throw new Error(`boxd get failed: ${messageOf(error)}`, { cause: error });
+    }
+  }
+
+  /** No lease to renew: a machine is never reclaimed while it exists. */
+  async renewLease(): Promise<void> {
+    this.live();
+  }
+
+  async suspend(input: { kind: SandboxCheckpointKind }): Promise<SandboxCheckpointHandle> {
+    this.live();
+    if (input.kind !== "memory") throw new Error(`boxd sandboxes suspend with memory, not ${input.kind}`);
+    try {
+      await this.client.machines.hibernate(this.id);
+    } catch (error) {
+      throw new Error(`boxd hibernate failed: ${messageOf(error)}`, { cause: error });
+    }
+    return { provider: BOXD_PROVIDER, checkpointId: this.id, sourceRuntimeId: this.id, kind: "memory", scope: "runtime" };
+  }
+
+  async resume(checkpoint: SandboxCheckpointHandle): Promise<void> {
+    this.live();
+    if (checkpoint.provider !== BOXD_PROVIDER || checkpoint.sourceRuntimeId !== this.id) {
+      throw new Error("boxd sandbox can only resume its own suspend");
+    }
+    await wakeMachine(this.client, await this.client.machines.get(this.id), this.options.readyTimeoutMs);
+  }
+
+  async checkpoint(): Promise<SandboxCheckpointHandle> {
+    throw new Error("the boxd adapter takes no portable checkpoints");
+  }
+
   /** Deletes the machine by id, then closes the client. A failed delete
    * throws and leaves the sandbox open, so the caller can retry. */
   async destroy(): Promise<void> {
@@ -339,7 +497,21 @@ export class BoxdSandbox implements SandboxPort, SandboxDuplexProcessPort {
       if (!this.isNotFound(error)) throw new Error(`boxd delete failed: ${messageOf(error)}`, { cause: error });
     }
     this.destroyed = true;
-    await this.client.close().catch(() => undefined);
+    if (this.ownsClient) await this.client.close().catch(() => undefined);
+  }
+}
+
+/** Brings a machine back to running: wakes it from standby or hibernation,
+ * starts it when stopped, then waits until commands run. */
+export async function wakeMachine(client: BoxdClient, machine: BoxdMachineInfo, timeoutMs: number): Promise<void> {
+  const { id } = machine;
+  try {
+    // waitUntilReady alone does not wake a sleeping machine.
+    if (machine.status === "hibernated" || machine.status === "suspended") await client.machines.wake(id);
+    else if (machine.status === "stopped") await client.machines.start(id);
+    if (machine.status !== "running") await client.machines.waitUntilReady(id, { timeout: timeoutMs });
+  } catch (error) {
+    throw new Error(`boxd machine ${id} did not wake: ${messageOf(error)}`, { cause: error });
   }
 }
 
@@ -419,19 +591,42 @@ export function machineName(prefix: string): string {
   return `${prefix}${randomBytes(6).toString("hex")}`;
 }
 
+export function newClient(sdk: BoxdSdkModule, options: Pick<BoxdSandboxOptions, "apiKey" | "region">): BoxdClient {
+  return new sdk.Boxd({ apiKey: options.apiKey, ...(options.region ? { region: options.region } : {}) });
+}
+
 export async function createBoxdSandbox(
   sdk: BoxdSdkModule,
   ctx: SandboxFactoryContext,
   env: SandboxFactoryEnv,
 ): Promise<BoxdSandbox> {
   const options = optionsFromEnvironment(env);
-  // An Environment-selected catalog image is a boxd snapshot name here.
-  const snapshot = ctx.image?.reference ?? options.snapshot;
+  const client = newClient(sdk, options);
+  return createMachine(client, (error) => error instanceof sdk.NotFoundError, options, {
+    // An Environment-selected catalog image is a boxd snapshot name here.
+    snapshot: ctx.image?.reference ?? options.snapshot,
+    labels: sessionLabels(ctx),
+    ownsClient: true,
+  });
+}
+
+/** Creates one isolated machine, waits until it runs commands and prepares
+ * it. On any failure the machine is deleted (and an owned client closed). */
+export async function createMachine(
+  client: BoxdClient,
+  isNotFound: (error: unknown) => boolean,
+  options: BoxdSandboxOptions,
+  machineOptions: {
+    snapshot: string | undefined;
+    labels: Record<string, string>;
+    ownsClient: boolean;
+  },
+): Promise<BoxdSandbox> {
+  const { snapshot, ownsClient } = machineOptions;
   if (snapshot !== undefined && options.vcpu !== undefined) {
+    if (ownsClient) await client.close().catch(() => undefined);
     throw new Error("BOXD_VCPU cannot be combined with a snapshot: a machine keeps its snapshot's size");
   }
-  const client = new sdk.Boxd({ apiKey: options.apiKey, ...(options.region ? { region: options.region } : {}) });
-  const isNotFound = (error: unknown) => error instanceof sdk.NotFoundError;
   const name = machineName(options.namePrefix);
   const config: Record<string, unknown> = {
     // A long, quiet command must not be paused for inactivity mid-turn.
@@ -447,14 +642,14 @@ export async function createBoxdSandbox(
       ...(options.org ? { org: options.org } : {}),
       ...(snapshot !== undefined ? { fromSnapshot: snapshot } : {}),
       isolated: true,
-      labels: { ...options.labels, ...sessionLabels(ctx) },
+      labels: { ...options.labels, ...machineOptions.labels, [BOXD_MACHINE_LABEL]: name },
       config,
     });
   } catch (error) {
-    await client.close().catch(() => undefined);
+    if (ownsClient) await client.close().catch(() => undefined);
     throw new Error(`boxd create failed: ${messageOf(error)}`, { cause: error });
   }
-  const sandbox = new BoxdSandbox(client, machine.id, machine.name, options, isNotFound);
+  const sandbox = new BoxdSandbox(client, machine.id, machine.name, options, isNotFound, DEFAULT_WORKSPACE_ROOT, ownsClient);
   try {
     // One deadline for readiness and preparation, enforced here as well:
     // a call that never answers must not hold the factory forever.

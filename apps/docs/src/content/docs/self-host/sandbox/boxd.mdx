@@ -1,15 +1,16 @@
 ---
 title: Self-host on boxd machines
-description: Run sessions on boxd machines via SANDBOX_PROVIDER=boxd. One isolated Ubuntu VM per Session sandbox, created through the official SDK and deleted when the sandbox is destroyed.
+description: Run sessions on boxd machines via SANDBOX_PROVIDER=boxd. One isolated Ubuntu VM per Session sandbox, created through the official SDK and deleted when the sandbox is released.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
 [boxd](https://boxd.sh?ref=open-managed-agents) runs each Session sandbox as
 its own machine: a full Ubuntu 24.04 VM with Node.js, Python, git and
-passwordless `sudo`. The adapter drives the official `@boxd-sh/sdk`, creates
-every machine with `isolated: true`, and deletes it by id when OpenMA destroys
-the sandbox.
+passwordless `sudo`. The adapter is a Sandbox SDK v2 adapter over the official
+`@boxd-sh/sdk`. It creates every machine with `isolated: true`, hibernates it
+when the Session goes idle, wakes it on the next turn, and deletes it by id
+when OpenMA releases the sandbox.
 
 ## Prerequisites
 
@@ -64,27 +65,32 @@ BOXD_API_KEY=...
 
 | | |
 |---|---|
-| Seam | Tool sandbox (`sandboxFactory`). Not a managed-runtime driver. |
+| Seam | Sandbox SDK v2 adapter (`./v2`), composed by the Node server |
 | Commands | `exec` in `/workspace` as an unprivileged user with `sudo` |
 | Environment packages | Yes, `apt` included (the adapter routes `apt-get` through `sudo`) |
 | Live stdio | `spawnDuplexProcess`, byte-exact stdin, stdout and stderr |
+| Environment Work | `startManagedProcess` with a clean environment (`env -i`) |
 | Files | Binary safe read and write |
 | Memory Stores | File sync (the Node default); no native mount |
 | Session outputs | `FILES_S3_*` shared outputs; no mount |
-| Suspend/resume | Not wired; a new sandbox is a new machine |
+| Pause/resume | Idle pause hibernates the machine; resume wakes it with its disk, memory and processes |
+| Checkpoints | Not mapped to boxd snapshots: a lost machine is replaced by a new one |
+| Environment snapshots | Not supported |
 
 <Aside type="caution">
   Machines are isolated from your organization's private network and hold no
   boxd credential, but they have outbound internet access, and each one has a
   public HTTPS URL (`https://<machine-name>.<region>.boxd.sh`) that forwards
-  to port 8000 inside it. SSH is off. The public
-  `Environment.config.networking` setting is stored and not enforced by this
-  adapter.
+  to port 8000 inside it. SSH is off. The adapter sets no provider firewall:
+  `Environment.config.networking` applies only to traffic through OpenMA's
+  egress relay.
 </Aside>
 
-A sandbox's machine is deleted when OpenMA destroys the sandbox. Machines
-left behind by a server that stopped first carry the label
-`oma-managed=true`: `boxd machine list --label oma-managed=true` finds them.
+A sandbox's machine is deleted when OpenMA releases the sandbox. The Node
+server's orphan reaping finds machines by their labels and deletes those whose
+Session ended or now uses another machine. Forks and restores of a sandbox are
+never reaped. Every machine carries the label `oma-managed=true`:
+`boxd machine list --label oma-managed=true` finds leftovers.
 
 ## Verification
 

@@ -104,6 +104,46 @@ describe("nodeDefaults", () => {
     } finally { await components.database.stop?.(); }
   });
 
+  it("composes the boxd factory and Sandbox SDK v2 Session adapter", async () => {
+    const config = testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "boxd",
+      BOXD_API_KEY: "test-key",
+    });
+    const components = await nodeDefaults(config);
+    try {
+      expect(typeof components.sandbox).toBe("function");
+      const session = components.sessionSandboxAdapter;
+      expect(session?.adapter.name).toBe("boxd");
+      expect(session?.adapter.lifecycle.handle).toBe("changes");
+      expect(session?.adapter.lifecycle.maxLifetimeMs).toBeNull();
+      for (const method of ["acquire", "attach", "keepAlive", "checkpoint", "pause", "resume", "release", "discard", "list"] as const) {
+        expect(typeof session?.adapter.lifecycle[method]).toBe("function");
+      }
+      // No environment snapshots: the core builds no environment cache.
+      expect(session?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
+      expect(session?.adapter.lifecycle.deleteEnvironmentSnapshot).toBeUndefined();
+      // No native storage or egress: createSandboxPorts composes the defaults.
+      expect(session?.adapter.native).toBeUndefined();
+      expect(session?.image(undefined)).toBe("boxd-default");
+      expect(session?.image({ alias: "py", reference: "my-snapshot" })).toBe("my-snapshot");
+      expect(components.sessionSandboxProvider).toBeUndefined();
+    } finally { await components.database.stop?.(); }
+  });
+
+  it("composes boxd with BOXD_SNAPSHOT as the default image", async () => {
+    const config = testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "boxd",
+      BOXD_API_KEY: "test-key",
+      BOXD_SNAPSHOT: "team-base",
+    });
+    const components = await nodeDefaults(config);
+    try {
+      expect(components.sessionSandboxAdapter?.image(undefined)).toBe("team-base");
+    } finally { await components.database.stop?.(); }
+  });
+
   it("keeps a component the caller already chose instead of building its own", async () => {
     const realtime = { hub: new InProcessEventStreamHub(), replicaSync: null, description: "mine" };
     const components = await nodeDefaults(testConfig(), { realtime, email: null });

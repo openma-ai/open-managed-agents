@@ -324,7 +324,7 @@ Anything else must be on `PATH` (`command -v`). Success prints
 | Daytona / BoxRun `sandboxFactory` | `SANDBOX_IMAGE`, default `node:22-slim` when unset |
 | Groundbox `sandboxFactory` | `GROUNDBOX_TEMPLATE`, else `SANDBOX_IMAGE`, else the Groundbox account's default template |
 | LiteBox `sandboxFactory` | `SANDBOX_IMAGE`, default `node:22-bookworm` when unset |
-| boxd `sandboxFactory` | `BOXD_SNAPSHOT` (a boxd snapshot name), else boxd's default Ubuntu image. `SANDBOX_IMAGE` is not read |
+| boxd (Sandbox SDK v2) | `BOXD_SNAPSHOT` (a boxd snapshot name), else boxd's default Ubuntu image. `SANDBOX_IMAGE` is not read |
 
 Those factory defaults apply to the tool-sandbox path. They are not a promise
 that the managed-runtime preset will fill in an image.

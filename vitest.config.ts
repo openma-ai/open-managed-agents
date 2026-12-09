@@ -369,6 +369,7 @@ export default defineConfig({
       { find: "@open-managed-agents/sandbox-port-kit/ports", replacement: "./packages/sandbox-port-kit/src/ports.ts" },
       { find: "@open-managed-agents/sandbox-port-kit", replacement: "./packages/sandbox-port-kit/src/index.ts" },
       { find: "@open-managed-agents/sandbox-adapter-boxrun", replacement: "./packages/sandbox-adapter-boxrun/src/index.ts" },
+      { find: "@open-managed-agents/sandbox-adapter-boxd/v2", replacement: "./packages/sandbox-adapter-boxd/src/v2.ts" },
       { find: "@open-managed-agents/sandbox-adapter-boxd", replacement: "./packages/sandbox-adapter-boxd/src/index.ts" },
       { find: "@open-managed-agents/sandbox", replacement: "./packages/sandbox/src/index.ts" },
       { find: "@open-managed-agents/runtime-resource-contract", replacement: "./packages/runtime-resource-contract/src/index.ts" },

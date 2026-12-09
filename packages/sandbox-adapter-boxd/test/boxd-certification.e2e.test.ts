@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
 import { Boxd, NotFoundError } from "@boxd-sh/sdk";
-import { buildAptScript, parseExecResult } from "@open-managed-agents/sandbox";
-import { sandboxFactory, type BoxdSandbox } from "../src/index";
+import { buildAptScript, parseExecResult, type SandboxPlan } from "@open-managed-agents/sandbox";
+import { optionsFromEnvironment, sandboxFactory, type BoxdSandbox } from "../src/index";
+import { BOXD_DEFAULT_IMAGE, createBoxdV2Adapter } from "../src/v2";
 
 const enabled = process.env.OMA_BOXD_CERTIFICATION === "1";
 
@@ -96,3 +97,89 @@ it.skipIf(!enabled)("fails clearly, and creates nothing, with a wrong API key", 
   await expect(sandboxFactory({ sessionId: "bad-key", workdir: "/workspace" }, { ...process.env, BOXD_API_KEY: "not-a-real-key" }))
     .rejects.toThrow(/^boxd create failed: /u);
 }, 60_000);
+
+it.skipIf(!enabled)("runs the Sandbox SDK v2 lifecycle against real boxd machines", async () => {
+  const sessionId = `v2-certification-${randomUUID()}`;
+  const scope = { workspaceId: "ws_certification", environmentId: "env_certification", sessionId, workId: `work_${sessionId}` };
+  const plan: SandboxPlan = {
+    from: { image: BOXD_DEFAULT_IMAGE },
+    egress: null,
+    stores: [],
+    outputs: { bindingId: `outputs_${sessionId}`, mountPath: "/mnt/session/outputs" },
+    idleMs: 60_000,
+    labels: { workspaceId: scope.workspaceId, sessionId },
+  };
+  const signal = new AbortController().signal;
+  const { lifecycle, vendor } = createBoxdV2Adapter({ connection: optionsFromEnvironment(process.env) });
+  const client = new Boxd({ apiKey: process.env.BOXD_API_KEY!, ...(process.env.BOXD_REGION ? { region: process.env.BOXD_REGION } : {}) });
+  let handle: { provider: string; runtimeId: string } | undefined;
+  try {
+    let started = Date.now();
+    const acquired = await lifecycle.acquire({ scope, plan, signal });
+    if (acquired === "gone") throw new Error("acquire returned gone");
+    handle = acquired.handle;
+    const runtime = acquired.runtime;
+    console.log(`v2 acquire: boxd machine ${handle.runtimeId} ready and prepared in ${Date.now() - started}ms`);
+    const machine = await client.machines.get(handle.runtimeId);
+    expect(machine.labels).toMatchObject({
+      "oma-managed": "true", "oma-workspace-id": "ws_certification", "oma-session-id": sessionId.slice(0, 63), "oma-machine": machine.name,
+    });
+
+    // Vendor primitives the port-kit storage and egress defaults use.
+    expect(await vendor.exec(runtime, "printf out; printf err >&2; exit 3")).toEqual({ stdout: "out", stderr: "err", exitCode: 3 });
+    expect(await vendor.exec(runtime, "wc -c", { stdin: "héllo" })).toMatchObject({ stdout: "6\n", exitCode: 0 });
+    await vendor.writeFile(runtime, "/mnt/session/outputs/v2.txt", new TextEncoder().encode("v2 output"));
+    expect(new TextDecoder().decode((await vendor.readFile(runtime, "/mnt/session/outputs/v2.txt"))!)).toBe("v2 output");
+    expect(await vendor.readFile(runtime, "/workspace/does-not-exist")).toBeNull();
+    await vendor.setEnv(runtime, { OMA_V2_SESSION: "session-only" });
+
+    // A managed process gets only its own environment, without Session env.
+    const managed = await runtime.startManagedProcess({
+      command: "/bin/sh", args: ["-c", "env > /workspace/managed-env.txt"], env: { WORK_ID: "w1" },
+    });
+    await expect.poll(() => managed.getStatus(), { timeout: 20_000 }).toBe("completed");
+    const managedEnv = await runtime.exec("cat /workspace/managed-env.txt");
+    expect(managedEnv).toContain("WORK_ID=w1");
+    expect(managedEnv).not.toContain("OMA_V2_SESSION");
+
+    // keepAlive and orphan listing find the machine by its Session labels.
+    expect(await lifecycle.keepAlive({ runtime, handle })).toBe("alive");
+    const listed = await lifecycle.list({ labels: { workspaceId: scope.workspaceId, sessionId }, signal });
+    expect(listed.map((item) => item.handle.runtimeId)).toEqual([handle.runtimeId]);
+    expect(listed[0]!.labels).toEqual({ workspaceId: scope.workspaceId, sessionId: sessionId.slice(0, 63) });
+    expect(await lifecycle.checkpoint({ scope, runtime, handle, signal })).toMatchObject({ kind: "self" });
+
+    // pause hibernates in place; a process and files survive resume.
+    await runtime.exec("node -e \"require('child_process').spawn('sleep', ['302'], { detached: true, stdio: 'ignore' }).unref()\"");
+    await runtime.exec("echo kept > /workspace/kept.txt");
+    started = Date.now();
+    const ref = await lifecycle.pause({ scope, runtime, handle, signal });
+    expect(ref).toEqual({ provider: "boxd", ref: handle.runtimeId, kind: "self" });
+    await expect.poll(async () => (await client.machines.get(handle!.runtimeId)).status, { timeout: 60_000 }).toBe("hibernated");
+    console.log(`v2 pause: hibernated in ${Date.now() - started}ms`);
+    // A second pause of a hibernated machine leaves it as it is.
+    await lifecycle.pause({ scope, runtime, handle, signal });
+    expect(await lifecycle.keepAlive({ runtime, handle })).toBe("alive");
+    started = Date.now();
+    const resumed = await lifecycle.resume({ scope, ref, plan, signal });
+    if (resumed === "gone") throw new Error("resume returned gone");
+    console.log(`v2 resume: running again in ${Date.now() - started}ms`);
+    expect(resumed.handle.runtimeId).toBe(handle.runtimeId);
+    expect((await client.machines.get(handle.runtimeId)).status).toBe("running");
+    expect(await resumed.runtime.exec("cat /workspace/kept.txt")).toBe("kept");
+    expect(await resumed.runtime.exec("ps -eo args | grep -c '^sleep 302$'")).toBe("1");
+
+    // release deletes the machine by id; after it the handle is gone.
+    await lifecycle.release({ scope, handle });
+    await lifecycle.release({ scope, handle });
+    await expect(client.machines.get(handle.runtimeId)).rejects.toBeInstanceOf(NotFoundError);
+    // A gone machine fails a command as a lost sandbox.
+    await expect(resumed.runtime.exec("true")).rejects.toMatchObject({ name: "SandboxGoneError" });
+    expect(await lifecycle.attach({ scope, handle, signal })).toBe("gone");
+    expect(await lifecycle.keepAlive({ runtime, handle })).toBe("gone");
+    expect(await lifecycle.list({ labels: { sessionId }, signal })).toEqual([]);
+    handle = undefined;
+  } finally {
+    if (handle !== undefined) await lifecycle.release({ scope, handle }).catch(() => undefined);
+  }
+}, 300_000);
