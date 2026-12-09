@@ -110,6 +110,8 @@ import { NodeManagedMemorySnapshotMaterializer } from "../lib/node-managed-memor
 import { NodeSessionSandboxes, sandboxIdlePauseMs, sandboxSnapshotIntervalMs } from "../lib/node-session-sandbox.js";
 import { createNodeSessionStorage } from "../lib/node-session-storage.js";
 import { NodeSessionExecutionWorker } from "../lib/node-session-execution-worker.js";
+import { createNodeExecutionRedeliveryDecider } from "../lib/node-execution-redelivery-decider.js";
+import { createNodeExecutionReconciler } from "../lib/node-execution-reconciler.js";
 import { createManagedNodeToolWorker, shouldAttachWorkerMcp } from "../lib/node-managed-tool-worker.js";
 import { isToolRequestSandboxFenceActive, isToolRequestSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import {
@@ -231,6 +233,7 @@ export async function createManagedNodeRuntime(
   const managedSessionExecutionCoordinator = new SqlSessionExecutionCoordinator(sql, {
     serializeSessionClaims: config.workspace.strategy === "checkpoint_restore",
     sweepIntervalMs: 5_000,
+    decideForRecord: createNodeExecutionRedeliveryDecider({ sql, logger }),
     onFailedExecution: execution => managedRuntimeDriver.finalizeDeadExecution(execution),
     onError: (error, op) => logger.error(
       { err: error, op },
@@ -630,7 +633,7 @@ export async function createManagedNodeRuntime(
   const managedSessionExecutionWorker = new NodeSessionExecutionWorker({
     coordinator: managedSessionExecutionCoordinator,
     context: managedRuntimeReaders.executionContext,
-    runtime: createNodeSessionExecutionRuntime(managedRuntimeDriver, (input) => managedRuntimeRunner.cancel(input)),
+    runtime: createNodeSessionExecutionRuntime(managedRuntimeDriver, (input) => managedRuntimeRunner.cancel(input), (input) => managedRuntimeRunner.cleanupAttempt(input)),
     ownerId: config.execution.ownerId,
     clock: { now: () => new Date() },
     ids: { nextAttemptId: () => `attempt_${nanoid()}` },
@@ -647,6 +650,12 @@ export async function createManagedNodeRuntime(
       { err, op: "main-node.session_execution.background_failed" },
       "managed Session execution background operation failed",
     ),
+  });
+  const managedSessionExecutionReconciler = createNodeExecutionReconciler({
+    ownerId: config.execution.ownerId, sql, coordinator: managedSessionExecutionCoordinator,
+    driver: managedRuntimeDriver, runner: managedRuntimeRunner,
+    lifecycle: components.sessionSandboxAdapter?.adapter.lifecycle,
+    intervalMs: config.execution.reconcileIntervalMs, logger,
   });
   const managedSessionRuntime = new NodeManagedSessionRuntimeAdapter(
     managedRuntimeDriver,
@@ -1258,6 +1267,7 @@ export async function createManagedNodeRuntime(
     managedRuntimeRunner,
     managedRuntimeReaders,
     managedSessionExecutionWorker,
+    managedSessionExecutionReconciler,
     managedToolWorker,
     managedSessionExecutionCoordinator,
     managedSessionRealtime,

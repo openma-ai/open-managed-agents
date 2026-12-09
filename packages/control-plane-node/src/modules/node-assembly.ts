@@ -83,7 +83,7 @@ async function buildNodeControlPlaneUnlocked(
   const {
     config, processMode, logger, metrics, backendDescription, platformRootSecret, sql,
     evalsService, kv,
-    memoryService, managedSessionExecutionWorker, managedToolWorker, managedEnvironmentWorkWorker, sharedSessionOutputs,
+    memoryService, managedSessionExecutionWorker, managedSessionExecutionReconciler, managedToolWorker, managedEnvironmentWorkWorker, sharedSessionOutputs,
   } = runtime;
   setDbBoundaryLogger((record) => {
     const level = record.outcome === "error" ? "error" : record.retryCount > 0 ? "warn" : "info";
@@ -117,6 +117,11 @@ async function buildNodeControlPlaneUnlocked(
         name: "managed_session_execution_worker",
         start: () => managedSessionExecutionWorker.start(),
         stop: () => managedSessionExecutionWorker.stop(),
+      },
+      {
+        name: "managed_session_execution_reconciler",
+        start: () => managedSessionExecutionReconciler.start(),
+        stop: () => managedSessionExecutionReconciler.stop(),
       },
       {
         name: "managed_environment_work_worker",

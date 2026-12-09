@@ -57,6 +57,13 @@ export interface NodeSessionExecutionRunHooks {
 export interface NodeSessionExecutionRuntime {
   run(input: RunNodeSessionExecution, hooks?: NodeSessionExecutionRunHooks): Promise<void>;
   cancel(input: CancelNodeSessionExecution): Promise<void>;
+  /** Deterministically clear all in-process state keyed to this attemptId on scope close. */
+  cleanupAttempt?(input: {
+    workspaceId: string;
+    sessionId: string;
+    executionId: string;
+    attemptId: string;
+  }): Promise<void> | void;
 }
 
 export interface NodeSessionExecutionWorkerDependencies {
@@ -88,6 +95,7 @@ interface ActiveExecution {
   context: SessionExecutionContext | null;
   cancelled: boolean;
   leaseLost: boolean;
+  leaseLostCancelled: boolean;
   promise: Promise<void>;
   lastProgressAtMs: number;
 }
@@ -306,6 +314,11 @@ export class NodeSessionExecutionWorker implements SessionEventDispatchPort {
     }
   }
 
+  /** Attempt IDs currently running inside this worker process (for diagnostics/reconciler). */
+  activeAttemptIds(): Set<string> {
+    return new Set([...this.#active.values()].map((entry) => entry.fence.attemptId));
+  }
+
   async #fillCapacity(): Promise<void> {
     while (this.#active.size < this.#maxConcurrent) {
       const claimedAt = this.dependencies.clock.now().toISOString();
@@ -320,6 +333,7 @@ export class NodeSessionExecutionWorker implements SessionEventDispatchPort {
       const key = JSON.stringify([
         claimed.execution.workspaceId,
         claimed.execution.id,
+        claimed.fence.attemptId,
       ]);
       const active: ActiveExecution = {
         execution: claimed.execution,
@@ -327,19 +341,13 @@ export class NodeSessionExecutionWorker implements SessionEventDispatchPort {
         context: null,
         cancelled: false,
         leaseLost: false,
+        leaseLostCancelled: false,
         promise: Promise.resolve(),
         lastProgressAtMs: this.dependencies.clock.now().getTime(),
       };
       this.#active.set(key, active);
       const fiber = runSupervised(
-        Effect.tryPromise({
-          try: () => this.#run(active),
-          catch: (error: unknown) => error,
-        }).pipe(
-          Effect.ensuring(Effect.sync(() => {
-            if (this.#active.get(key) === active) this.#active.delete(key);
-            this.#pollInBackground();
-          })),
+        this.#run(key, active).pipe(
           Effect.catchAll((error) => Effect.sync(() => {
             this.#reportError(error);
           })),
@@ -355,99 +363,181 @@ export class NodeSessionExecutionWorker implements SessionEventDispatchPort {
     }
   }
 
-  async #run(active: ActiveExecution): Promise<void> {
-    const heartbeat = runSupervised(
+  /**
+   * Attempt-scoped lifecycle (`Effect.scoped`): every per-attempt in-process
+   * binding (`#active`, runtime/runner/budget-gate attempt entries, heartbeat
+   * fiber) is acquired via `Effect.acquireRelease` so closing the scope clears
+   * it deterministically on ANY exit (normal completion, throw, abort, defect,
+   * or fiber interruption).
+   */
+  #run(key: string, active: ActiveExecution): Effect.Effect<void, unknown> {
+    return Effect.scoped(
       Effect.gen(this, function* () {
-        while (!active.leaseLost) {
-          yield* Effect.sleep(this.#heartbeatIntervalMs);
-          if (active.leaseLost) return;
-          yield* Effect.tryPromise({
-            try: () => this.#heartbeat(active),
+        let skipImmediateRepoll = false;
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            if (!this.#active.has(key)) this.#active.set(key, active);
+          }),
+          () => Effect.sync(() => {
+            if (this.#active.get(key) === active) this.#active.delete(key);
+            if (!skipImmediateRepoll) this.#pollInBackground();
+          }),
+        );
+        yield* Effect.acquireRelease(
+          Effect.void,
+          () => Effect.tryPromise({
+            try: async () => {
+              await this.dependencies.runtime.cleanupAttempt?.({
+                workspaceId: active.execution.workspaceId,
+                sessionId: active.execution.sessionId,
+                executionId: active.execution.id,
+                attemptId: active.fence.attemptId,
+              });
+            },
             catch: (error: unknown) => error,
-          }).pipe(Effect.catchAll((error) => Effect.tryPromise({
-            try: () => this.#loseLease(active, error),
-            catch: (cancelError: unknown) => cancelError,
-          }).pipe(Effect.catchAll((cancelError) => Effect.sync(() => {
-            this.#reportError(cancelError);
-          })))));
-        }
-      }),
-      (error) => this.#reportError(error),
-    );
-    let outcome: "completed" | "failed" | "cancelled" = "completed";
-    let failure: string | undefined;
-    let holdQueuedOnLane = false;
-    try {
-      const context = await this.dependencies.context.find({
-        workspaceId: active.execution.workspaceId,
-        sessionId: active.execution.sessionId,
-      });
-      active.context = context;
-      this.#markProgress(active);
-      if (context === null) {
-        throw new Error(`Session ${active.execution.sessionId} execution context was not found`);
-      }
-      // An interrupt (or lease loss) that landed while the context was being
-      // loaded already reached the runtime's cancel; never start the turn.
-      if (active.cancelled || active.leaseLost) {
-        outcome = "cancelled";
-      } else {
-        this.#markProgress(active);
-        await this.dependencies.runtime.run({
-          executionId: active.execution.id,
-          workspaceId: active.execution.workspaceId,
-          sessionId: active.execution.sessionId,
-          session: context.session,
-          environment: context.environment,
-          events: active.execution.events,
-          fence: active.fence,
-        }, {
-          markProgress: () => this.#markProgress(active),
-          takeSteeringInputs: async () => {
-            if (active.cancelled || active.leaseLost) return [];
-            return takeQueuedSteeringInputs(this.dependencies.coordinator, {
-              workspaceId: active.execution.workspaceId,
-              sessionId: active.execution.sessionId,
-              laneId: active.execution.laneId,
-              steeredAt: this.dependencies.clock.now().toISOString(),
-              consumer: active.fence,
+          }).pipe(
+            Effect.catchAll((error) => Effect.sync(() => {
+              this.#reportError(error);
+            })),
+          ),
+        );
+
+        let outcome: "completed" | "failed" | "cancelled" = "completed";
+        let failure: string | undefined;
+        let holdQueuedOnLane = false;
+        let executionLost = false;
+
+        yield* Effect.scoped(
+          Effect.gen(this, function* () {
+            yield* Effect.acquireRelease(
+              Effect.sync(() => runSupervised(
+                Effect.gen(this, function* () {
+                  while (!active.leaseLost) {
+                    yield* Effect.sleep(this.#heartbeatIntervalMs);
+                    if (active.leaseLost) return;
+                    yield* Effect.tryPromise({
+                      try: () => this.#heartbeat(active),
+                      catch: (error: unknown) => error,
+                    }).pipe(Effect.catchAll((error) => Effect.tryPromise({
+                      try: () => this.#loseLease(active, error),
+                      catch: (cancelError: unknown) => cancelError,
+                    }).pipe(Effect.catchAll((cancelError) => Effect.sync(() => {
+                      this.#reportError(cancelError);
+                    })))));
+                  }
+                }),
+                (error) => this.#reportError(error),
+              )),
+              (heartbeat) => Effect.promise(() => interruptFiber(heartbeat)),
+            );
+
+            yield* Effect.tryPromise({
+              try: async () => {
+                const context = await this.dependencies.context.find({
+                  workspaceId: active.execution.workspaceId,
+                  sessionId: active.execution.sessionId,
+                });
+                active.context = context;
+                this.#markProgress(active);
+                if (context === null) {
+                  throw new Error(`Session ${active.execution.sessionId} execution context was not found`);
+                }
+                // An interrupt (or lease loss) that landed while the context was being
+                // loaded already reached the runtime's cancel; never start the turn.
+                if (active.cancelled || active.leaseLost) {
+                  outcome = "cancelled";
+                } else {
+                  this.#markProgress(active);
+                  await this.dependencies.runtime.run({
+                    executionId: active.execution.id,
+                    workspaceId: active.execution.workspaceId,
+                    sessionId: active.execution.sessionId,
+                    session: context.session,
+                    environment: context.environment,
+                    events: active.execution.events,
+                    fence: active.fence,
+                  }, {
+                    markProgress: () => this.#markProgress(active),
+                    takeSteeringInputs: async () => {
+                      if (active.cancelled || active.leaseLost) return [];
+                      return takeQueuedSteeringInputs(this.dependencies.coordinator, {
+                        workspaceId: active.execution.workspaceId,
+                        sessionId: active.execution.sessionId,
+                        laneId: active.execution.laneId,
+                        steeredAt: this.dependencies.clock.now().toISOString(),
+                        consumer: active.fence,
+                      });
+                    },
+                  });
+                }
+                if (active.cancelled) outcome = "cancelled";
+              },
+              catch: (error: unknown) => error,
+            }).pipe(
+              Effect.catchAll((error) => Effect.sync(() => {
+                if (error instanceof SessionExecutionLostError && !active.cancelled) {
+                  executionLost = true;
+                  return;
+                }
+                outcome = active.cancelled ? "cancelled" : "failed";
+                failure = errorMessage(error);
+                holdQueuedOnLane = errorHoldsQueuedOnLane(error);
+              })),
+            );
+          }),
+        );
+
+        if (executionLost || active.leaseLost) return;
+
+        yield* Effect.tryPromise({
+          try: async () => {
+            const settled = await this.dependencies.coordinator.settle({
+              fence: active.fence,
+              settledAt: this.dependencies.clock.now().toISOString(),
+              outcome,
+              ...(failure !== undefined && { failure }),
+              ...(outcome === "failed" && holdQueuedOnLane ? { holdQueuedOnLane: true } : {}),
             });
+            if (settled.type === "lost") {
+              active.leaseLost = true;
+              this.#logLeaseLost(active);
+              await this.#cancel(active, "lease_lost");
+            }
           },
-        });
-      }
-      if (active.cancelled) outcome = "cancelled";
-    } catch (error) {
-      if (error instanceof SessionExecutionLostError && !active.cancelled) return;
-      outcome = active.cancelled ? "cancelled" : "failed";
-      failure = errorMessage(error);
-      holdQueuedOnLane = errorHoldsQueuedOnLane(error);
-    } finally {
-      await interruptFiber(heartbeat);
-    }
-    if (active.leaseLost) return;
-    try {
-      const settled = await this.dependencies.coordinator.settle({
-        fence: active.fence,
-        settledAt: this.dependencies.clock.now().toISOString(),
-        outcome,
-        ...(failure !== undefined && { failure }),
-        ...(outcome === "failed" && holdQueuedOnLane ? { holdQueuedOnLane: true } : {}),
-      });
-      if (settled.type === "lost") {
-        active.leaseLost = true;
-        this.#logLeaseLost(active);
-        await this.#cancel(active, "lease_lost");
-      }
-    } catch (error) {
-      // The settle transaction rolled back. Leave the row running so the
-      // lease can expire and another replica can recover it. Do not crash.
-      this.#reportError(error);
-    }
+          catch: (error: unknown) => error,
+        }).pipe(
+          Effect.catchAll((error) => Effect.tryPromise({
+            try: async () => {
+              // The settle transaction failed or rolled back. Proactively release
+              // the lease (lease_expires_at_ms = now) so another replica can
+              // reclaim immediately without waiting for lease TTL. Skip the
+              // synchronous self-repoll so this worker does not spin through
+              // maxAttempts on the row it just released; the periodic poll or
+              // a healthy peer will pick it up.
+              skipImmediateRepoll = true;
+              this.#reportError(error);
+              await this.dependencies.coordinator.release({
+                fence: active.fence,
+                releasedAt: this.dependencies.clock.now().toISOString(),
+              });
+              await this.#cancel(active, "lease_lost").catch((cancelError) => {
+                this.#reportError(cancelError);
+              });
+            },
+            catch: (releaseError: unknown) => releaseError,
+          }).pipe(
+            Effect.catchAll((releaseError) => Effect.sync(() => {
+              this.#reportError(releaseError);
+            })),
+          )),
+        );
+      }),
+    );
   }
 
   async #heartbeat(active: ActiveExecution): Promise<void> {
     if (active.leaseLost) return;
-    if (this.dependencies.clock.now().getTime() - active.lastProgressAtMs > this.#progressTimeoutMs) {
+    if (this.dependencies.clock.now().getTime() - active.lastProgressAtMs >= this.#progressTimeoutMs) {
       await this.#expireStalledAttempt(active);
       return;
     }
@@ -557,8 +647,14 @@ export class NodeSessionExecutionWorker implements SessionEventDispatchPort {
     active: ActiveExecution,
     reason: CancelNodeSessionExecution["reason"],
   ): Promise<void> {
-    if (active.cancelled) return;
-    active.cancelled = true;
+    if (reason === "lease_lost") {
+      if (active.leaseLostCancelled) return;
+      active.leaseLostCancelled = true;
+      active.cancelled = true;
+    } else {
+      if (active.cancelled) return;
+      active.cancelled = true;
+    }
     await this.dependencies.runtime.cancel({
       workspaceId: active.execution.workspaceId,
       sessionId: active.execution.sessionId,
