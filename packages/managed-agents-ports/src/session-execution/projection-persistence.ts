@@ -78,7 +78,7 @@ export type ProjectSessionRuntimeStateResult =
   | { type: "projected"; record: StoredSession }
   | ProjectionEventIdCollision
   | { type: "not_found" }
-  | { type: "execution_fence_lost" }
+  | { type: "execution_fence_lost"; reason?: string }
   | { type: "revision_conflict"; actualRevision: number };
 
 export interface SessionRuntimeProjectionPersistencePort {

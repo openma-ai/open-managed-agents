@@ -66,7 +66,7 @@ export interface RecordSessionRuntimeEventsCommand {
 export type RecordSessionRuntimeEventsResult =
   | { type: "recorded"; session: Session }
   | { type: "not_found" }
-  | { type: "execution_fence_lost" }
+  | { type: "execution_fence_lost"; reason?: string }
   | { type: "version_conflict"; message: string }
   | ProjectionEventIdCollision;
 

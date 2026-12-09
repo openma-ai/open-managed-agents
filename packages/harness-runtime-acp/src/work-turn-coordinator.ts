@@ -1,7 +1,9 @@
 import { log as logInfo, logWarn } from "@open-managed-agents/shared/log";
 import { randomUUID } from "node:crypto";
+import type { AcpCompactionPersistenceResult } from "@open-managed-agents/agent-harness";
 import type { AcpSession, ClientCallbacks } from "@openma/common/acp-runtime";
-import type { ManagedHarnessHttpScheduler, ManagedHarnessWireSession, RuntimeResourceScope } from "@openma/common/managed-runtime";
+import type { ManagedHarnessHttpScheduler, ManagedHarnessWireSession, ManagedRuntimeEventWire, RuntimeResourceScope } from "@openma/common/managed-runtime";
+import { classifyCompactionPersistenceResponse } from "./work-recovery.js";
 import { createWorkTurnFinalizer } from "./work-finalization-input-http.js";
 import { createWorkInputsHttpClient } from "./work-inputs-http.js";
 import { createWorkInputReader } from "./work-input-adapter.js";
@@ -48,6 +50,8 @@ export interface WorkTurnCoordinator {
   nativeReady(session: AcpSession): void;
   requestPermission: NonNullable<ClientCallbacks["requestPermission"]>;
   connect(input: WorkTurnConnection): WorkControlChannel;
+  publishWarning(event: ManagedRuntimeEventWire): Promise<void>;
+  persistCompaction(event: ManagedRuntimeEventWire, signal?: AbortSignal): Promise<AcpCompactionPersistenceResult>;
   checkpoint(turnId?: string): Promise<void>;
   afterTerminal(turnId: string): Promise<void>;
 }
@@ -63,6 +67,8 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
   let verifiedMode: string | undefined;
   let finalizer: ReturnType<typeof createWorkTurnFinalizer> | undefined;
   let workInputClient: ReturnType<typeof createWorkInputsHttpClient> | undefined;
+  let activePublishWarning: ((event: ManagedRuntimeEventWire) => Promise<void>) | undefined;
+  let activePersistCompaction: ((event: ManagedRuntimeEventWire, signal?: AbortSignal) => Promise<AcpCompactionPersistenceResult>) | undefined;
   let finalizationBlocked = false;
   let releaseFinalizationBlock: (() => void) | undefined;
   let finalizationBlock = Promise.resolve();
@@ -91,6 +97,8 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
       priorPermissionBridges.length = 0;
       nativeSession = undefined;
       verifiedMode = undefined;
+      activePublishWarning = undefined;
+      activePersistCompaction = undefined;
       signal.addEventListener("abort", closePermissions, { once: true });
     },
     selectNativeHarness(harnessId) { nativeHarnessId = harnessId; },
@@ -176,6 +184,26 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
             call_id:event.id},"Native custom call durably published; awaiting client result");
         },
       });
+      activePublishWarning = (event) => output.canonical([event]);
+      activePersistCompaction = async (event, signal) => {
+        const effectiveSignal = signal ? AbortSignal.any([input.signal, signal]) : input.signal;
+        effectiveSignal.throwIfAborted();
+        const body = JSON.stringify({ events: [event], ...(activeRootProof ? { root: activeRootProof } : {}) });
+        let response: Response;
+        try {
+          response = await fetcher(outputUrl, {
+            method: "POST",
+            redirect: "error",
+            signal: effectiveSignal,
+            headers: { authorization: `Bearer ${input.sessionsToken}`, "content-type": "application/json" },
+            body,
+          });
+        } catch (error) {
+          if (effectiveSignal.aborted) throw effectiveSignal.reason;
+          return { status: "failed", message: error instanceof Error ? error.message : String(error) };
+        }
+        return classifyCompactionPersistenceResponse(response, event.id);
+      };
       const channel = runtime.createControlChannel({
         scope: input.scope,
         harness: input.harness,
@@ -370,6 +398,8 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
           if (event.type === "session.complete" || event.type === "session.disposed") { await options.coreMcp?.clear(); priorPermissionBridges.length = 0; activeRootProof = undefined; emittedParentTools.clear(); readyChildLanes.clear(); }
         },
         async close() {
+          activePublishWarning = undefined;
+          activePersistCompaction = undefined;
           finalizationBlocked = false;
           releaseFinalizationBlock?.();
           releaseFinalizationBlock = undefined;
@@ -379,6 +409,12 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
           await channel.close();
         },
       };
+    },
+    async publishWarning(event) {
+      await activePublishWarning!(event);
+    },
+    async persistCompaction(event, signal) {
+      return activePersistCompaction!(event, signal);
     },
     async checkpoint(turnId) {
       if (!finalizer || !turnId) throw new Error("Work canonical checkpoint turn is unavailable");

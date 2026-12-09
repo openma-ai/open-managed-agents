@@ -59,9 +59,12 @@ async function resolveCfAcpExecutionChannels(env: Env, input: ManagedAcpExecutio
     if (checked.type === "unavailable") throw checked.error;
     if (checked.type !== "accepted" || checked.session.workspaceId !== input.tenantId) return failed(phase, "token_rejected", "ACP sandbox channels need this Session's current sandbox token (scope all)");
     const capability = { gatewayBaseUrl, sessionsToken: input.sessionsToken };
+    const piConfig = card.pi_config && typeof card.pi_config === "object" ? card.pi_config as { contextWindow?: unknown; maxTokens?: unknown } : undefined;
+    const contextWindow = typeof piConfig?.contextWindow === "number" && Number.isFinite(piConfig.contextWindow) && piConfig.contextWindow > 0 ? piConfig.contextWindow : undefined;
+    const maxTokens = typeof piConfig?.maxTokens === "number" && Number.isFinite(piConfig.maxTokens) && piConfig.maxTokens > 0 ? piConfig.maxTokens : undefined;
     return { type: "ready", channels: {
       mcpProxy: capability,
-      hostedInference: { ...capability, model: { providerId: card.provider, baseUrl: card.base_url ?? null, wireModel: card.model, protocolEndpoints: resolveProtocolEndpointsFromModelCard({ providerId: card.provider, baseUrl: card.base_url, wireModel: card.model, piConfig: card.pi_config ?? undefined }) } },
+      hostedInference: { ...capability, model: { providerId: card.provider, baseUrl: card.base_url ?? null, wireModel: card.model, ...(contextWindow === undefined ? {} : { contextWindow }), ...(maxTokens === undefined ? {} : { maxTokens }), protocolEndpoints: resolveProtocolEndpointsFromModelCard({ providerId: card.provider, baseUrl: card.base_url, wireModel: card.model, piConfig: card.pi_config ?? undefined }) } },
     } };
   } catch (error) {
     console.error("acp_channels_authority_unavailable", { sessionId: input.sessionId, phase, code: "unavailable" });

@@ -17,6 +17,10 @@ export interface ManagedAcpExecutionChannels {
       baseUrl: string | null;
       /** The card's upstream model id, not its handle. */
       wireModel?: string;
+      /** Model context window in tokens when declared by the model card. */
+      contextWindow?: number;
+      /** Model max output tokens when declared by the model card. */
+      maxTokens?: number;
       protocolEndpoints?: readonly {
         protocol: "anthropic-messages" | "openai-responses" | "gemini";
         proxyPathSegment: string;

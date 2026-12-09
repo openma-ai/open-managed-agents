@@ -39,14 +39,64 @@ export {
   PI_HARNESS_DESCRIPTOR,
 } from "@open-managed-agents/api-types";
 export { PiHarness } from "./pi-loop";
-export { rebuildAcpContext, type AcpSemanticRecoveryReason } from "./acp-recovery";
+export {
+  AcpRecoveryFenceError,
+  buildAcpSemanticRecoveryPrompt,
+  createPiRecoverySummarizer,
+  rebuildAcpContext,
+  recoverAcpContext,
+  renderAcpRecoveryPrompt,
+  selectAcpRecoveryWindow,
+  type AcpCanonicalPosition,
+  type AcpCompactionBoundaryPayload,
+  type AcpCompactionCoverage,
+  type AcpCompactionPersistenceResult,
+  type AcpRecoveryCompactionStatus,
+  type AcpRecoveryContentBlock,
+  type AcpRecoveryEvent,
+  type AcpRecoverySummarizer,
+  type AcpRecoverySummarizerInput,
+  type AcpRecoveryWindow,
+  type AcpRecoveryWindowOptions,
+  type AcpSemanticRecoveryOptions,
+  type AcpSemanticRecoveryReason,
+  type RecoverAcpContextOptions,
+  type RecoverAcpContextResult,
+  type StructuredAcpRecoveryPrompt,
+} from "./acp-recovery";
 export { answerAcpPermission, type AcpPermissionRequest, type AcpPermissionResponse } from "./acp-permission";
 export { AcpSandboxHarness } from "./acp-sandbox-loop";
 export { resolveRepositoryLocalPath } from "./acp-proxy-delivery";
 
 export { readHarnessAgentModelSettings } from "./agent-model-settings";
-export { createPiModelRuntime, toAiSdkLanguageModel, type PiModelCardBinding, type PiModelConfig, type PiModelRuntime } from "./pi-provider";
-export type { PiCompactionPolicy } from "./pi-compaction";
+export {
+  createPiModelRuntime,
+  findPiCatalogModel,
+  toAiSdkLanguageModel,
+  PI_UNKNOWN_MODEL_CONTEXT_WINDOW,
+  PI_UNKNOWN_MODEL_MAX_TOKENS,
+  resolvePiCatalogContextWindow,
+  resolvePiCatalogModelId,
+  type PiModelCardBinding,
+  type PiModelConfig,
+  type PiModelRuntime,
+} from "./pi-provider";
+export {
+  PI_CONTEXT_OUTPUT_RESERVE_TOKENS,
+  PiSummaryCompactionPolicy,
+  estimatePiMessagesTokens,
+  piCompactionInputBudget,
+  resolvePiCompactionPolicy,
+  type PiCompactionCheckContext,
+  type PiCompactionPolicy,
+  type PiCompactionResult,
+  type PiCompactionRunContext,
+  type PiSummaryCompactionOptions,
+} from "./pi-compaction";
+export {
+  resolveCompactionSummaryInstructions,
+  resolveCompactionTriggerInputTokens,
+} from "./compaction-config";
 export {
   bindStoredModelCardCredentials,
   delegationCredentials,

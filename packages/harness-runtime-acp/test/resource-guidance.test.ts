@@ -177,13 +177,14 @@ function sessionFetch(input: { resources?: unknown; skills?: unknown[]; history?
       if (eventPoll === 1) {
         return json({
           data: [
+            ...(input.history ?? []),
             { id: "turn_rg", type: "user.message", processed_at: "2026-11-13T01:00:00.000Z", content: [{ type: "text", text: "build the Q4 report" }] },
             { id: "terminated_rg", type: "session.status_terminated", processed_at: "2026-11-13T01:00:01.000Z" },
           ],
           next_page: null,
         });
       }
-      return json({ data: input.history ?? [], next_page: null });
+      return json({ data: [], next_page: null });
     }
     if (request.url.endsWith(`/v1/oma/sessions/${scope.sessionId}/runtime-events`)) {
       return json({ data: (await request.json() as { events: { id: string }[] }).events.map((event) => ({ id: event.id })) });

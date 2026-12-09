@@ -61,6 +61,17 @@ export type ToolResultContentBlock =
   | DocumentContentBlock
   | SearchResultContentBlock;
 
+export interface CompactionCoverageProvenance {
+  sessionThreadId: string;
+  fromRevision: number;
+  fromIndex: number;
+  throughRevision: number;
+  throughIndex: number;
+  throughEventId: string;
+  snapshotRevision: number;
+  snapshotIndex: number;
+}
+
 export type OutcomeRubric =
   | { type: "text"; content: string }
   | { type: "file"; fileId: string };
@@ -270,6 +281,14 @@ export type HistorySessionEvent =
       id: string;
       type: "agent.thread_context_compacted";
       processedAt: string;
+      sessionThreadId?: string | null;
+      summary?: UserMessageContentBlock[];
+      originalMessageCount?: number;
+      compactedMessageCount?: number;
+      preTokens?: number;
+      trigger?: "auto" | "manual";
+      replacedRange?: { startSeq: number; endSeq: number };
+      coverage?: CompactionCoverageProvenance;
     }
   | {
       id: string;
