@@ -340,25 +340,35 @@ export function prepareAcpSandboxAgent(input: {
 /**
  * An ACP process declaration: either an explicit `command` (Harbor's `local`
  * distribution) or a pinned `registry` reference such as `claude-acp@0.94.0`
- * that is installed in the sandbox before the child is spawned.
+ * or `pi-acp@0.1.9` (with optional exact `pi_version`) that is installed in
+ * the sandbox before the child is spawned.
  */
 export type AcpSandboxAgentSpec = Omit<AcpStatefulAgentSpec, "command"> & {
   command?: string;
   registry?: string;
+  /** Exact `@earendil-works/pi-coding-agent` version for `pi-acp@0.1.9` (`>=1.3.0 <2`). */
+  pi_version?: string;
 };
 
 function resolveAcpSandboxAgentSpec(spec: AcpSandboxAgentSpec): {
   agent: AcpStatefulAgentSpec;
   install?: PinnedAcpRegistryAgent;
 } {
-  const { registry, command, ...rest } = spec;
+  const { registry, command, pi_version: piVersion, ...rest } = spec;
   const hasCommand = typeof command === "string" && command.length > 0;
   const hasRegistry = typeof registry === "string" && registry.length > 0;
   if (hasCommand === hasRegistry) {
     throw new Error("ACP sandbox agent requires exactly one of command or registry");
   }
-  if (hasCommand) return { agent: { ...rest, command } };
-  const install = resolvePinnedAcpRegistryAgent(registry!);
+  if (hasCommand) {
+    if (piVersion !== undefined) {
+      throw new Error("pi_version requires a pi-acp registry reference, not an explicit command");
+    }
+    return { agent: { ...rest, command } };
+  }
+  const install = resolvePinnedAcpRegistryAgent(registry!, {
+    ...(piVersion === undefined ? {} : { piVersion }),
+  });
   if (rest.id !== undefined && rest.id !== install.id) {
     throw new Error(
       `ACP sandbox agent id "${rest.id}" does not match registry agent "${install.id}"`,
@@ -397,7 +407,7 @@ export async function installAcpSandboxAgent(
 ): Promise<AcpSandboxAgentPreparation> {
   const install = preparation.install;
   if (!install) return preparation;
-  const label = `${install.id}@${install.version}`;
+  const label = `${install.id}@${install.installVersion}`;
   let output: string;
   try {
     output = await sandbox.exec(buildAcpSandboxInstallScript(install), INSTALL_TIMEOUT_MS);
@@ -456,9 +466,7 @@ function buildAcpSandboxLauncherScript(install: PinnedAcpRegistryAgent): string 
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([key, value]) => `export ${key}=${shellQuote(value)}\n`)
     .join("");
-  const exec = ["npx", "-y", shellQuote(install.package), ...install.args.map(shellQuote), '"$@"']
-    .join(" ");
-  return "#!/usr/bin/env sh\n"
+  const base = "#!/usr/bin/env sh\n"
     + "set -eu\n"
     // dash does not abort on `set -u` inside $(...); check HOME explicitly so a
     // missing HOME never silently falls through to whatever npx is on PATH.
@@ -470,16 +478,59 @@ function buildAcpSandboxLauncherScript(install: PinnedAcpRegistryAgent): string 
     + 'if [ -z "$nvm_node_bin" ] && [ -n "$oma_install_home" ]; then nvm_node_bin="$(ls -d "$oma_install_home/.nvm"/versions/node/*/bin 2>/dev/null | sort -V | tail -n 1)"; fi\n'
     + 'if [ -n "$nvm_node_bin" ]; then PATH="$nvm_node_bin:$PATH"; export PATH; fi\n'
     + 'if [ -z "${npm_config_cache:-}" ] && [ -n "$oma_install_home" ] && [ -d "$oma_install_home/.npm" ]; then npm_config_cache="$oma_install_home/.npm"; export npm_config_cache; fi\n'
-    + exports
-    + `exec ${exec}\n`;
+    + exports;
+  if (install.peer) {
+    const peer = install.peer;
+    const extraArgs = install.args.map(shellQuote);
+    const execParts = [
+      `"$oma_install_dir/pkg/node_modules/.bin/${peer.adapterBin}"`,
+      shellQuote(peer.packageDirFlag),
+      `"$oma_install_dir/pkg/node_modules/${peer.name}"`,
+      ...extraArgs,
+      '"$@"',
+    ];
+    return base
+      + 'oma_install_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\n'
+      + `export ${peer.packageDirEnv}="$oma_install_dir/pkg/node_modules/${peer.name}"\n`
+      + `exec ${execParts.join(" ")}\n`;
+  }
+  const exec = ["npx", "-y", shellQuote(install.package), ...install.args.map(shellQuote), '"$@"']
+    .join(" ");
+  return base + `exec ${exec}\n`;
 }
+
+function adapterPackageName(pkgSpec: string): string {
+  const split = pkgSpec.lastIndexOf("@");
+  return split > 0 ? pkgSpec.slice(0, split) : pkgSpec;
+}
+
+/** Inline Node check that enforces exact adapter + peer versions and a single
+ * consistent `@earendil-works/pi-*` family across all nested `node_modules`. */
+const VERIFY_PEER_TREE_SCRIPT = [
+  'const fs=require("node:fs"),path=require("node:path");',
+  'const [root,adapterName,adapterVer,adapterBin,peerName,peerVer]=process.argv.slice(1);',
+  'const fail=(m)=>{console.error(m);process.exit(1);};',
+  'const readPkg=(p)=>{try{return JSON.parse(fs.readFileSync(p,"utf8"));}catch(e){fail("missing or unreadable "+p+": "+e.message);}};',
+  'const nm=path.join(root,"node_modules");',
+  'const bin=path.join(nm,".bin",adapterBin);',
+  'if(!fs.existsSync(bin))fail("missing adapter executable "+bin);',
+  'const ap=readPkg(path.join(nm,...adapterName.split("/"),"package.json"));',
+  'if(ap.version!==adapterVer)fail("adapter "+adapterName+" version mismatch: found "+ap.version+", expected "+adapterVer);',
+  'const pp=readPkg(path.join(nm,...peerName.split("/"),"package.json"));',
+  'if(pp.version!==peerVer)fail("peer "+peerName+" version mismatch: found "+pp.version+", expected "+peerVer);',
+  'const scope=peerName.startsWith("@")?peerName.split("/")[0]:null;',
+  'if(scope){',
+  'const walk=(dir)=>{if(!fs.existsSync(dir))return;for(const ent of fs.readdirSync(dir,{withFileTypes:true})){if(ent.name===".bin")continue;const full=path.join(dir,ent.name);if(ent.name===scope){for(const pkg of fs.readdirSync(full,{withFileTypes:true})){const p=path.join(full,pkg.name,"package.json");if(pkg.name.startsWith("pi-")&&fs.existsSync(p)){const v=readPkg(p).version;if(v!==peerVer)fail("mixed "+scope+" Pi family: "+scope+"/"+pkg.name+"@"+v+" != "+peerVer);}walk(path.join(full,pkg.name,"node_modules"));}}else if(ent.name.startsWith("@")){for(const pkg of fs.readdirSync(full,{withFileTypes:true})){walk(path.join(full,pkg.name,"node_modules"));}}else{walk(path.join(full,"node_modules"));}}};',
+  'walk(nm);',
+  '}',
+].join("");
 
 function buildAcpSandboxInstallScript(install: PinnedAcpRegistryAgent): string {
   const launcher = buildAcpSandboxLauncherScript(install);
   if (launcher.includes(LAUNCHER_EOF)) {
     throw new Error("ACP launcher content collides with the install heredoc delimiter");
   }
-  const dir = `$HOME/.oma/installed-agent/${install.id}/${install.version}`;
+  const dir = `$HOME/.oma/installed-agent/${install.id}/${install.installVersion}`;
   const major = install.nodeMajor;
   const nvm = [
     "set -eo pipefail",
@@ -489,6 +540,51 @@ function buildAcpSandboxInstallScript(install: PinnedAcpRegistryAgent): string {
     `nvm alias default ${major}`,
   ].join("; ");
   const unsetSecrets = ACP_PROVIDER_SECRET_ENV_KEYS.map((key) => `-u ${key}`).join(" ");
+  const installSteps: string[] = install.peer
+    ? [
+        `oma_dir="${dir}"`,
+        'mkdir -p "$oma_dir"',
+        "oma_verify_peer_tree() {",
+        `  node -e ${shellQuote(VERIFY_PEER_TREE_SCRIPT)} "$1" `
+          + `${shellQuote(adapterPackageName(install.package))} ${shellQuote(install.version)} `
+          + `${shellQuote(install.peer.adapterBin)} ${shellQuote(install.peer.name)} ${shellQuote(install.peer.version)}`,
+        "}",
+        'if ! oma_verify_peer_tree "$oma_dir/pkg" >/dev/null 2>&1; then',
+        '  oma_pkg_tmp="$oma_dir/.pkg.$$"',
+        '  rm -rf "$oma_pkg_tmp"',
+        '  mkdir -p "$oma_pkg_tmp"',
+        '  printf \'{"private":true}\\n\' > "$oma_pkg_tmp/package.json"',
+        `  if ! env ${unsetSecrets} npm install --prefix "$oma_pkg_tmp" --no-audit --no-fund --save-exact `
+          + `${shellQuote(install.package)} ${shellQuote(install.peer.package)} </dev/null; then`,
+        '    rm -rf "$oma_pkg_tmp"',
+        `    echo "npm failed to install ${install.package} with ${install.peer.package}" >&2`,
+        "    exit 1",
+        "  fi",
+        '  if ! oma_verify_peer_tree "$oma_pkg_tmp"; then',
+        '    rm -rf "$oma_pkg_tmp"',
+        `    echo "Installed package tree verification failed for ${install.package} with ${install.peer.package}" >&2`,
+        "    exit 1",
+        "  fi",
+        '  if [ -d "$oma_dir/pkg" ]; then',
+        '    oma_pkg_old="$oma_dir/.pkg-old.$$"',
+        '    mv "$oma_dir/pkg" "$oma_pkg_old"',
+        '    mv "$oma_pkg_tmp" "$oma_dir/pkg"',
+        '    rm -rf "$oma_pkg_old"',
+        "  else",
+        '    mv "$oma_pkg_tmp" "$oma_dir/pkg"',
+        "  fi",
+        "fi",
+      ]
+    : [
+        // Prefetch the exact pinned package into the npx cache with the same
+        // node/npm the launcher resolves, so the first spawn does not download it.
+        // `node -e 0` exits at once; the agent binary itself would wait on stdin.
+        // Provider secrets are stripped; npm config (cache, registry) is kept.
+        `env ${unsetSecrets} npm exec --yes --package=${shellQuote(install.package)} -- node -e 0 </dev/null`
+          + ` || { echo "npm failed to prefetch ${install.package}" >&2; exit 1; }`,
+        `oma_dir="${dir}"`,
+        'mkdir -p "$oma_dir"',
+      ];
   return [
     // One ordered stream, so the success marker is reliably the last line.
     "exec 2>&1",
@@ -505,14 +601,7 @@ function buildAcpSandboxInstallScript(install: PinnedAcpRegistryAgent): string {
     "  oma_nvm_path",
     `  oma_node_ok || { echo "Node >= ${major} with npx and npm is unavailable after nvm install" >&2; exit 1; }`,
     "fi",
-    // Prefetch the exact pinned package into the npx cache with the same
-    // node/npm the launcher resolves, so the first spawn does not download it.
-    // `node -e 0` exits at once; the agent binary itself would wait on stdin.
-    // Provider secrets are stripped; npm config (cache, registry) is kept.
-    `env ${unsetSecrets} npm exec --yes --package=${shellQuote(install.package)} -- node -e 0 </dev/null`
-      + ` || { echo "npm failed to prefetch ${install.package}" >&2; exit 1; }`,
-    `oma_dir="${dir}"`,
-    'mkdir -p "$oma_dir"',
+    ...installSteps,
     'oma_tmp="$oma_dir/.acp-launch.sh.$$"',
     `cat > "$oma_tmp" <<'${LAUNCHER_EOF}'`,
     launcher.trimEnd(),

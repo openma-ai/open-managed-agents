@@ -181,6 +181,7 @@ export function ensureSessionDoSandboxCreated(port: SessionDoSandboxPort): void 
       idleTimer: createSandboxIdleAlarm(port.idleScheduler, "pauseIdleSandbox"),
       waitUntil: (p) => port.waitUntil(p.catch(() => undefined)),
       environmentConfig: async () => (port.state.environment_id ? await port.getEnvConfig(port.state.environment_id) : null),
+      acpAgent: () => (port.state.agent_snapshot?.harness === "acp-sandbox" ? port.state.agent_snapshot?.acp?.agent : undefined),
     });
     port.sandbox = port.portsSandbox;
     port.wrappedSandbox = wrapSessionDoSandboxWithLazyWarmup(port, port.sandbox);

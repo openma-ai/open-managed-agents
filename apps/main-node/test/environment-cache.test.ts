@@ -65,10 +65,22 @@ describe("persistent environment cache CAS", () => {
 });
 
 describe("environmentCacheAcpInstall", () => {
-  it("pins ACP installs and refuses an unpinned one", () => {
+  it("pins ACP installs, differentiates Pi versions, and refuses unpinned or unsupported versions", () => {
     expect(environmentCacheAcpInstall(undefined)).toBeNull();
     expect(environmentCacheAcpInstall("claude-acp@0.94.0")).not.toBeNull();
     expect(() => environmentCacheAcpInstall("claude-acp@0.0.1")).toThrow(/not pinned/);
+    const piDefault = environmentCacheAcpInstall("pi-acp@0.1.9");
+    const pi152 = environmentCacheAcpInstall("pi-acp@0.1.9", "1.5.2");
+    const pi130 = environmentCacheAcpInstall("pi-acp@0.1.9", "1.3.0");
+    expect(piDefault).toEqual(pi152);
+    expect(pi130).not.toEqual(pi152);
+    expect(pi130).toMatchObject({
+      package: "@openma/pi-acp@0.1.9",
+      version: "0.1.9+pi-1.3.0",
+      peerPackages: ["@earendil-works/pi-coding-agent@1.3.0"],
+    });
+    expect(() => environmentCacheAcpInstall("pi-acp@0.1.9", "1.2.0")).toThrow(/outside the supported range/);
+    expect(() => environmentCacheAcpInstall("pi-acp@0.1.8", "1.5.2")).toThrow(/bundles Pi/);
   });
 });
 
@@ -171,5 +183,18 @@ describe("NodeEnvironmentCache per Session", () => {
     await h.run("s1", "base", null);
     expect(h.store.data.size).toBe(0);
     expect(h.setups).toEqual([]);
+  });
+
+  it("never shares a prepared environment snapshot between two Agents with different Pi versions", async () => {
+    const h = harness();
+    const emptyEnv: EnvironmentCacheSetup["environment"] = { id: "env_pi", config: { type: "cloud", packages: {} } };
+    await h.run("s1", "base", { environment: emptyEnv, acpRegistry: "pi-acp@0.1.9", acpPiVersion: "1.3.0" });
+    await h.run("s2", "base", { environment: emptyEnv, acpRegistry: "pi-acp@0.1.9", acpPiVersion: "1.5.2" });
+    expect(h.life.froms.at(-1)).toEqual({ image: "base" });
+    expect(h.store.data.size).toBe(2);
+    // An Agent omitting pi_version shares the certified default (1.5.2) snapshot.
+    await h.run("s3", "base", { environment: emptyEnv, acpRegistry: "pi-acp@0.1.9" });
+    expect(h.life.froms.at(-1)).toMatchObject({ environmentSnapshot: { adapter: "e2b" } });
+    expect(h.store.data.size).toBe(2);
   });
 });

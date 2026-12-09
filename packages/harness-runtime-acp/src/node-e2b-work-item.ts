@@ -1,4 +1,4 @@
-import { acpInstalledLauncherPath, resolvePinnedAcpRegistryAgent } from "@open-managed-agents/acp-runtime/registry-pins";
+import { acpInstalledLauncherPath, resolveInstalledAcpHarnessPin } from "@open-managed-agents/acp-runtime/registry-pins";
 export { createE2BStateIo } from "./node-e2b-state-io.js";
 import type { Spawner } from "@open-managed-agents/acp-runtime";
 import { NodeSpawner } from "@open-managed-agents/acp-runtime/node-spawner";
@@ -25,8 +25,8 @@ export function assertE2BInstalledHarness(environment: Readonly<Record<string,st
   const { id, version, command } = entry as Record<string, unknown>;
   if (typeof id !== "string" || typeof version !== "string" || typeof command !== "string") return fail();
   try {
-    const pinned = resolvePinnedAcpRegistryAgent(`${id}@${version}`);
-    if (pinned.id !== id || pinned.version !== version || command !== acpInstalledLauncherPath(E2B_AGENT_HOME, id, version)) fail();
+    const pinned = resolveInstalledAcpHarnessPin(id, version);
+    if (pinned.id !== id || pinned.installVersion !== version || command !== acpInstalledLauncherPath(E2B_AGENT_HOME, id, version)) fail();
   } catch { fail(); }
 }
 

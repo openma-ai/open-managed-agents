@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import type {
   AcpStatefulAgentSpec,
 } from "@open-managed-agents/acp-runtime/native-state";
+import { parsePiInstalledHarnessVersion } from "@open-managed-agents/acp-runtime/registry-pins";
 import {
   captureAcpSandboxAgentState,
   hasRequiredAcpSandboxAgentState,
@@ -144,18 +145,38 @@ export class AcpNativeSessionState implements ManagedHarnessSessionStatePort {
     });
     await materializeAcpSandboxAgentState(this.options.io, preparation);
     const checkpoint = await this.#readCheckpoint(preparation);
+    let piVersionMismatch = false;
     if (checkpoint !== null && (
       checkpoint.harness?.id !== this.options.harness?.id
       || checkpoint.harness?.version !== this.options.harness?.version
       || checkpoint.harness?.digest !== this.options.harness?.digest
     )) {
-      throw new Error("Native checkpoint harness version does not match the selected harness; create a new Session");
+      const samePiAdapterDifferentPi = checkpoint.harness?.id === "pi-acp"
+        && this.options.harness?.id === "pi-acp"
+        && checkpoint.harness?.digest === this.options.harness?.digest
+        && checkpoint.harness?.version !== undefined
+        && this.options.harness?.version !== undefined
+        && (() => {
+          const prev = parsePiInstalledHarnessVersion(checkpoint.harness!.version);
+          const next = parsePiInstalledHarnessVersion(this.options.harness!.version);
+          return prev !== null && next !== null && prev.adapterVersion === next.adapterVersion && prev.piVersion !== next.piVersion;
+        })();
+      if (samePiAdapterDifferentPi) {
+        // Pi session files written by one Pi version may not load in another;
+        // fall back safely to canonical history recovery instead of crashing resume.
+        piVersionMismatch = true;
+      } else {
+        throw new Error("Native checkpoint harness version does not match the selected harness; create a new Session");
+      }
     }
     const resumeAcpSessionId = checkpoint?.acp_session_id
       ?? sessionCommand.acpSessionId;
     let semanticRecoveryReason: ManagedHarnessSessionStatePreparation["semanticRecoveryReason"];
     let usableResumeId = resumeAcpSessionId;
-    if (canonicalCompletedTurnId !== undefined
+    if (piVersionMismatch) {
+      usableResumeId = undefined;
+      semanticRecoveryReason = "native-state-stale";
+    } else if (canonicalCompletedTurnId !== undefined
       && checkpoint?.last_completed_turn_id !== canonicalCompletedTurnId) {
       usableResumeId = undefined;
       semanticRecoveryReason = "native-state-stale";

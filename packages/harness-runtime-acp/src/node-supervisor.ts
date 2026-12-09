@@ -10,6 +10,11 @@ import { createWorkTurnCoordinator, type WorkTurnCoordinator } from "./work-turn
 import type { WorkControlRuntime, WorkFinalizationPort, WorkTurnCompletion } from "./work-control-runtime.js";
 export type { WorkControlRuntime, WorkFinalizationPort, WorkTurnCompletion } from "./work-control-runtime.js";
 import { parseInstalledHarnesses } from "@open-managed-agents/acp-runtime/installed-harnesses";
+import {
+  expectedPiVersionForHarness,
+  extractReportedPiVersion,
+  parsePiInstalledHarnessVersion,
+} from "@open-managed-agents/acp-runtime/registry-pins";
 import { createExecutionChannelsHttpResolver } from "./execution-channels-http.js";
 import {
   resolveAcpRelease, prepareAcpRelease, validateAcpRelease, acpReleaseMatchesSource,
@@ -295,6 +300,36 @@ export function createNodeManagedAcpSupervisorApp(
         for (let attempt = 1; ; attempt += 1) {
           try {
             const session = await acpRuntime.start(sessionOptions);
+            const expectedPiVersion = expectedPiVersionForHarness(harness);
+            const reportedPiVersion = extractReportedPiVersion(session.agentCapabilities);
+            const parsedPiHarness = harness.id === "pi-acp" ? parsePiInstalledHarnessVersion(harness.version) : null;
+            const reportedAdapterIsOpenmaPi = session.agentInfo?.name === "openma-pi-acp"
+              && parsedPiHarness !== null
+              && session.agentInfo?.version === parsedPiHarness.adapterVersion;
+            if (
+              expectedPiVersion !== undefined
+              && (reportedPiVersion !== undefined || reportedAdapterIsOpenmaPi)
+              && reportedPiVersion !== expectedPiVersion
+            ) {
+              await session.dispose().catch(() => undefined);
+              throw new NodeManagedAcpStartupConfigurationFailure(
+                "preparation_failed",
+                new Error(`ACP adapter loaded Pi ${reportedPiVersion ?? "unknown"}, expected ${expectedPiVersion}`),
+              );
+            }
+            if (reportedPiVersion !== undefined) {
+              logInfo(
+                {
+                  op: "acp.pi.initialized",
+                  session_id: activeSession.id,
+                  work_id: environment.ANTHROPIC_WORK_ID,
+                  harness_id: harness.id,
+                  harness_version: harness.version,
+                  pi_version: reportedPiVersion,
+                },
+                "Pi ACP adapter initialized",
+              );
+            }
             const initialRecoveryReason = pendingStartupRecoveryReason;
             pendingStartupRecoveryReason = undefined;
             const sessionMetadata = isRecord(activeSession.metadata)
@@ -347,6 +382,10 @@ export function createNodeManagedAcpSupervisorApp(
             return native.session;
           } catch (error) {
             if (run.signal.aborted) throw error;
+            if (error instanceof NodeManagedAcpStartupConfigurationFailure) {
+              run.exhausted(error);
+              throw error;
+            }
             let retry = attempt < startupRetry.attempts;
             if (retry) {
               retry = await active.reportStartupRetry(`${run.nonce}:${attempt}`).then(() => true, () => false);

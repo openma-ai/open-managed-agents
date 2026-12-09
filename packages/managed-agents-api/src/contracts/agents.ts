@@ -5,7 +5,7 @@ import type {
   AgentUpdateParams,
 } from "@anthropic-ai/sdk/resources/beta/agents/agents";
 import type { VersionListParams } from "@anthropic-ai/sdk/resources/beta/agents/versions";
-import { acpRegistryRefError } from "@open-managed-agents/acp-runtime/registry-pins";
+import { acpAgentConfigError } from "@open-managed-agents/acp-runtime/registry-pins";
 import { z } from "zod";
 import {
   agentMcpServerInputSchema,
@@ -72,8 +72,10 @@ export interface OpenMaAgentAcpBody {
     id?: string;
     /** Explicit process; exactly one of `command` or `registry` is set. */
     command?: string;
-    /** Pinned ACP registry reference such as `claude-acp@0.94.0`. */
+    /** Pinned ACP registry reference such as `claude-acp@0.94.0` or `pi-acp@0.1.9`. */
     registry?: string;
+    /** Exact Pi SDK version (`@earendil-works/pi-coding-agent`, `>=1.3.0 <2`) for `pi-acp@0.1.9`. */
+    pi_version?: string;
     args?: string[];
     env?: Record<string, string | null>;
     cwd?: string;
@@ -198,6 +200,7 @@ const agentAcpSchema: z.ZodType<OpenMaAgentAcpBody> = z
         id: z.string().min(1).optional(),
         command: z.string().min(1).optional(),
         registry: z.string().min(1).optional(),
+        pi_version: z.string().min(1).optional(),
         args: z.array(z.string()).optional(),
         env: z.record(z.string(), z.string().nullable()).optional(),
         cwd: z.string().min(1).optional(),
@@ -207,9 +210,9 @@ const agentAcpSchema: z.ZodType<OpenMaAgentAcpBody> = z
         message: "ACP agent requires exactly one of command or registry",
       })
       .superRefine((agent, context) => {
-        // Same pinned catalog the sandbox install resolves; reject at save time.
-        const error = agent.registry === undefined ? undefined : acpRegistryRefError(agent.registry);
-        if (error) context.addIssue({ code: "custom", path: ["registry"], message: error });
+        // Same pinned catalog and Pi version validation the sandbox install uses; reject at save time.
+        const error = acpAgentConfigError(agent);
+        if (error) context.addIssue({ code: "custom", path: [error.path], message: error.message });
       }),
     restart: z
       .object({

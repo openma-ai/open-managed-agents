@@ -58,14 +58,19 @@ const piShell = (status: string) => [
   { sessionUpdate: "tool_call_update", toolCallId: "sh", status, rawOutput: { content: [{ type: "text", text: "ok" }] } },
   { type: "promptComplete", response: { stopReason: "end_turn" } },
 ];
-it.each(["completed", "failed"])("certifies a pinned pi-acp 0.1.8 terminal shell update (%s) as its exit", async status => {
-  const f = fixture(piShell(status), { name: "openma-pi-acp", version: "0.1.8" });
+it.each([
+  ["0.1.8", "completed"],
+  ["0.1.8", "failed"],
+  ["0.1.9", "completed"],
+  ["0.1.9", "failed"],
+] as const)("certifies a pinned pi-acp %s terminal shell update (%s) as its exit", async (version, status) => {
+  const f = fixture(piShell(status), { name: "openma-pi-acp", version });
   f.activity.admit("t"); const session = await f.runtime.start({ agent: { command: "fixture" } });
   for await (const _ of session.prompt("hi")) {}
   await expect(f.activity.drain(context)).resolves.toBeUndefined();
 });
 it.each([
-  ["unpinned pi version", piShell("completed"), { name: "openma-pi-acp", version: "0.1.9" }],
+  ["unpinned pi version", piShell("completed"), { name: "openma-pi-acp", version: "0.1.99" }],
   ["codex without exit_code", piShell("completed"), { name: "@agentclientprotocol/codex-acp", version: "1.8.0" }],
   ["pi shell still running", piShell("in_progress"), { name: "openma-pi-acp", version: "0.1.8" }],
   ["pi execute-labelled MCP tool without a shell command", [{ sessionUpdate: "tool_call", toolCallId: "sh", kind: "execute", status: "in_progress", rawInput: { job: "x" } }, { sessionUpdate: "tool_call_update", toolCallId: "sh", status: "completed" }, { type: "promptComplete", response: { stopReason: "end_turn" } }], { name: "openma-pi-acp", version: "0.1.8" }],
@@ -87,17 +92,20 @@ it("loads gated capabilities from the formally installed common package", async 
   // Pinned codex keeps the common setter's verification (no advertised mode -> refused).
   await expect(modules.control.applyPermissionMode({ agentInfo: { name: "@agentclientprotocol/codex-acp", version: "1.8.0" }, configOptions: [] } as never,
     { harnessId: "codex-acp", mode: "always_allow", abortSignal: signal })).rejects.toThrow(/advertised/);
-  // Certified ungated pi-acp: always_allow is inherent, stricter modes are refused.
-  const pi = { agentInfo: { name: "openma-pi-acp", version: "0.1.8" }, configOptions: [] } as never;
-  await expect(modules.control.applyPermissionMode(pi, { harnessId: "pi-acp", mode: "always_allow", abortSignal: signal }))
-    .resolves.toEqual({ status: "inherent", verification: "ungated-harness-profile" });
-  await expect(modules.control.applyPermissionMode(pi, { harnessId: "pi-acp", mode: "always_allow", toolModes: ["always_allow", "always_ask"], abortSignal: signal } as never))
-    .rejects.toThrow(/no native permission gate/);
-  for (const mode of ["always_ask", "auto"] as const) {
-    await expect(modules.control.applyPermissionMode(pi, { harnessId: "pi-acp", mode, abortSignal: signal })).rejects.toThrow(/no native permission gate/);
+  // Certified ungated pi-acp (0.1.8 and 0.1.9): always_allow is inherent, stricter modes are refused.
+  for (const version of ["0.1.8", "0.1.9"]) {
+    const pi = { agentInfo: { name: "openma-pi-acp", version }, configOptions: [] } as never;
+    await expect(modules.control.applyPermissionMode(pi, { harnessId: "pi-acp", mode: "always_allow", abortSignal: signal }))
+      .resolves.toEqual({ status: "inherent", verification: "ungated-harness-profile" });
+    await expect(modules.control.applyPermissionMode(pi, { harnessId: "pi-acp", mode: "always_allow", toolModes: ["always_allow", "always_ask"], abortSignal: signal } as never))
+      .rejects.toThrow(/no native permission gate/);
+    for (const mode of ["always_ask", "auto"] as const) {
+      await expect(modules.control.applyPermissionMode(pi, { harnessId: "pi-acp", mode, abortSignal: signal })).rejects.toThrow(/no native permission gate/);
+    }
   }
+  const pi = { agentInfo: { name: "openma-pi-acp", version: "0.1.8" }, configOptions: [] } as never;
   // Unpinned version, mismatched id, or an advertised native mode fall back / fail closed.
-  await expect(modules.control.applyPermissionMode({ agentInfo: { name: "openma-pi-acp", version: "0.1.9" }, configOptions: [] } as never,
+  await expect(modules.control.applyPermissionMode({ agentInfo: { name: "openma-pi-acp", version: "0.1.99" }, configOptions: [] } as never,
     { harnessId: "pi-acp", mode: "always_allow", abortSignal: signal })).rejects.toThrow(/Unproven/);
   await expect(modules.control.applyPermissionMode(pi, { harnessId: "codex-acp", mode: "always_allow", abortSignal: signal })).rejects.toThrow(/Unproven/);
   await expect(modules.control.applyPermissionMode({ agentInfo: { name: "openma-pi-acp", version: "0.1.8" }, configOptions: [{ id: "mode" }] } as never,

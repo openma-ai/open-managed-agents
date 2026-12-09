@@ -918,10 +918,13 @@ export class NodeSessionSandbox implements SandboxPort {
     const { environment, session } = this.context;
     if (environment.config === undefined) return null;
     const openma = session.agent?.openma;
-    const acp = openma?.harness === "acp-sandbox" ? openma.acp?.agent.registry : undefined;
+    const acpAgent = openma?.harness === "acp-sandbox" ? openma.acp?.agent : undefined;
+    const acp = acpAgent?.registry;
+    const acpPiVersion = acpAgent?.pi_version;
     return {
       environment: { id: environment.id, config: environment.config, ...(environment.openma === undefined ? {} : { openma: environment.openma }) },
       ...(acp === undefined ? {} : { acpRegistry: acp }),
+      ...(acpPiVersion === undefined ? {} : { acpPiVersion }),
     };
   }
 

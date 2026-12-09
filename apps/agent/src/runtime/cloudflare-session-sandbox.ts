@@ -63,6 +63,8 @@ export interface CloudflareSessionSandboxDeps {
   idleTimer: Omit<SessionSandboxIdleTimer, "pauseMs">;
   /** The Session's Environment config now (environment cache); omitted = cache off. */
   environmentConfig?(): Promise<{ config?: { packages?: EnvironmentPackages } } | null>;
+  /** Pinned ACP agent selection for `acp-sandbox` sessions (environment cache key). */
+  acpAgent?(): { registry?: string; pi_version?: string } | undefined;
   /** The Durable Object's waitUntil, for the background environment snapshot build. */
   waitUntil?(promise: Promise<unknown>): void;
 }
@@ -162,8 +164,18 @@ function cloudflareEnvironmentCache(
   if (environmentConfig === undefined || waitUntil === undefined || !deps.env.MAIN_DB) return undefined;
   const environmentSetup = async (): Promise<CloudflareEnvironmentSetup | null> => {
     const environmentId = deps.session().environmentId;
-    const packages = environmentId ? (await environmentConfig())?.config?.packages : undefined;
-    return environmentId && packages ? { environmentId, packages } : null;
+    if (!environmentId) return null;
+    const packages = (await environmentConfig())?.config?.packages;
+    const acpAgent = deps.acpAgent?.();
+    const acpRegistry = acpAgent?.registry;
+    const acpPiVersion = acpAgent?.pi_version;
+    if (!packages && !acpRegistry) return null;
+    return {
+      environmentId,
+      packages: packages ?? {},
+      ...(acpRegistry === undefined ? {} : { acpRegistry }),
+      ...(acpPiVersion === undefined ? {} : { acpPiVersion }),
+    };
   };
   const dbFor = new Map<string, Promise<D1Database>>();
   const tenantDb = (workspaceId: string) => {

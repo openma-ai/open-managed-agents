@@ -522,6 +522,96 @@ describe("Managed Agents API — POST /v1/agents", () => {
   });
 
   it.each([
+    [{ registry: "pi-acp@0.1.9" }],
+    [{ registry: "pi-acp@0.1.9", pi_version: "1.3.0" }],
+    [{ registry: "pi-acp@0.1.9", pi_version: "1.5.2", cwd: "/workspace" }],
+  ])("accepts pi-acp@0.1.9 with optional supported pi_version: %j", async (acpAgent) => {
+    const createCalls: unknown[] = [];
+    const api = buildAgentsTestApi(
+      makeAgentsPort({
+        createAgent: async (input) => {
+          createCalls.push(input);
+          return {
+            type: "created",
+            agent: {
+              ...agentView,
+              openma: {
+                harness: "acp-sandbox",
+                acp: { agent: acpAgent },
+              },
+            },
+          };
+        },
+      }),
+    );
+
+    const response = await api.request("/v1/agents", {
+      method: "POST",
+      headers: {
+        "anthropic-beta": "managed-agents-2026-04-01",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "Pi Agent",
+        model: "claude-opus-5",
+        _oma: {
+          harness: "acp-sandbox",
+          acp: { agent: acpAgent },
+        },
+      }),
+    });
+
+    expect(response.status).toBe(201);
+    expect((createCalls[0] as { openma: unknown }).openma).toEqual({
+      harness: "acp-sandbox",
+      acp: { agent: acpAgent },
+    });
+    expect(await response.json()).toHaveProperty("_oma", {
+      harness: "acp-sandbox",
+      acp: { agent: acpAgent },
+    });
+  });
+
+  it.each([
+    [{ registry: "pi-acp@0.1.9", pi_version: "1.2.0" }, /outside the supported range/],
+    [{ registry: "pi-acp@0.1.9", pi_version: "2.0.0" }, /outside the supported range/],
+    [{ registry: "pi-acp@0.1.9", pi_version: "latest" }, /exact semver/],
+    [{ registry: "pi-acp@0.1.9", pi_version: "^1.5.0" }, /exact semver/],
+    [{ registry: "pi-acp@0.1.8", pi_version: "1.5.2" }, /bundles Pi/],
+    [{ registry: "claude-acp@0.94.0", pi_version: "1.5.2" }, /only supported for pi-acp/],
+    [{ command: "/usr/local/bin/openma-pi-acp", pi_version: "1.5.2" }, /requires a pi-acp registry reference/],
+  ])("rejects invalid pi_version configuration %j before persistence", async (acpAgent, pattern) => {
+    const createCalls: unknown[] = [];
+    const api = buildAgentsTestApi(
+      makeAgentsPort({
+        createAgent: async (input) => {
+          createCalls.push(input);
+          throw new Error("agent create port must not run for an invalid pi_version");
+        },
+      }),
+    );
+
+    const response = await api.request("/v1/agents", {
+      method: "POST",
+      headers: {
+        "anthropic-beta": "managed-agents-2026-04-01",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "Invalid Pi",
+        model: "claude-opus-5",
+        _oma: { harness: "acp-sandbox", acp: { agent: acpAgent } },
+      }),
+    });
+
+    expect(response.status).toBe(400);
+    const payload = await response.json() as { error: { type: string; message: string } };
+    expect(payload.error.type).toBe("invalid_request_error");
+    expect(payload.error.message).toMatch(pattern);
+    expect(createCalls).toEqual([]);
+  });
+
+  it.each([
     [{ cwd: "/workspace" }],
     [{ command: "claude-agent-acp", registry: "claude-acp@0.94.0" }],
   ])("rejects an ACP agent without exactly one of command or registry: %j", async (agent) => {

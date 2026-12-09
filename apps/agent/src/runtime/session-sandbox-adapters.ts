@@ -34,6 +34,8 @@ export interface SessionSandboxDeps {
   idleTimer: Omit<SessionSandboxIdleTimer, "pauseMs">;
   /** Environment cache (Cloudflare adapter): the Session's Environment config now. */
   environmentConfig?(): Promise<{ id?: string; config?: { packages?: EnvironmentPackages } } | null>;
+  /** Pinned ACP agent selection for `acp-sandbox` sessions (environment cache key). */
+  acpAgent?(): { registry?: string; pi_version?: string } | undefined;
   /** The Durable Object's waitUntil, for background environment snapshot builds. */
   waitUntil?(promise: Promise<unknown>): void;
 }

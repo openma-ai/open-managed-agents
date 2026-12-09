@@ -71,7 +71,8 @@ export async function dispatchCfWorkRunnerRequest(request: Request, env: Env, ow
         log({ ...diagnostic, op: "work.dispatch.authorized", claim_generation: authority.generation }, "Work claim authorized");
         const setup = { environmentId: delivery.environmentId,
           packages: (authority.environment.config as { packages?: import("@open-managed-agents/sandbox").EnvironmentPackages }).packages ?? {},
-          acpRegistry: authority.agent?.registry };
+          acpRegistry: authority.agent?.registry,
+          ...(authority.agent?.pi_version === undefined ? {} : { acpPiVersion: authority.agent.pi_version }) };
         if (provider === "cloudflare") {
           const sandbox = new CloudflareSandbox(env, delivery.sessionId);
           sandbox.sessionOutputsMount({ tenantId: delivery.workspaceId, sessionId: delivery.sessionId });
