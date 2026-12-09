@@ -13,6 +13,7 @@ export type {
   SandboxCheckpointKind,
   SandboxCheckpointScope,
   SandboxPort,
+  FullHarnessSandboxPort,
   SandboxFactoryCapabilities,
   SandboxExecutor,
   SandboxFactory,

@@ -223,6 +223,9 @@ export async function workspaceRootOf(sandbox: Pick<SandboxPort, "resolveWorkspa
 export interface SandboxPort {
   /** Stable loopback relay port for runtimes sharing a host network. */
   egressRelayPort?(): Promise<number>;
+  /** Optional guest-local HTTP proxy URL (for example an air-gapped microVM's
+   *  vsock forwarder) that the in-sandbox credential relay chains through. */
+  egressUpstreamProxy?(): Promise<string | undefined>;
   exec(command: string, timeout?: number): Promise<string>;
   /**
    * Absolute directory the agent works in, resolved once when the sandbox
@@ -282,6 +285,15 @@ export interface SandboxPort {
    */
   renewActivityTimeout?(): Promise<void>;
 }
+
+/** Full harness-ready sandbox surface required by new providers
+ * (CONTRIBUTING.md "Harness primitive completeness"): base tool execution,
+ * runtime lifecycle, 3-pipe ACP duplex stdio, and pure-env managed launch. */
+export type FullHarnessSandboxPort =
+  & SandboxPort
+  & SandboxRuntimePort
+  & SandboxDuplexProcessPort
+  & SandboxManagedProcessPort;
 
 /**
  * @deprecated Use `SandboxPort`. Kept as a source-compatible migration alias

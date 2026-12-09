@@ -77,6 +77,7 @@ test("root Cloudflare test discovery excludes generated and Node-only trees", ()
     );
     const nodeOnlyPackageTests = collectedFiles.filter((path) =>
       path === "scripts/record-worker-source.test.mjs" ||
+      path === "scripts/check-sandbox-provider-primitives.test.mjs" ||
       path === "scripts/check-dependency-sources.test.mjs" ||
       path === "scripts/ci-console-e2e-scope.test.mjs" ||
       path === "scripts/migration-compatibility.test.mjs" ||

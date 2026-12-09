@@ -1,5 +1,10 @@
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { connect as tcpConnect, type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { prepareSandboxEgress, clearSandboxEgress } from "../../../packages/sandbox-egress/src/install";
+import { createEgressCertificateAuthority, loadOrCreateEgressCa } from "../../../packages/sandbox-egress/src/ca";
+import { sendDirectHttps } from "../../../packages/sandbox-egress/src/direct-https";
 import { sandboxProvider } from "../../../packages/sandbox-adapter-opensandbox/src/index";
 import { mockSdkServer } from "../../../packages/sandbox-adapter-opensandbox/test/sdk-http";
 import { SpritesRuntime } from "../../../packages/managed-runtime-sprites/src/sprites";
@@ -130,5 +135,82 @@ describe("sandbox credential egress installation boundary", () => {
       NPM_TOKEN: "",
       NPM_CONFIG_GLOBALCONFIG: "",
     });
+  });
+
+  it("propagates sandbox.egressUpstreamProxy() into the delivered relay binding", async () => {
+    const writes: Array<{ path: string; content: string }> = [];
+    const sandbox: SandboxPort = {
+      egressUpstreamProxy: async () => "http://127.0.0.1:8118",
+      exec: async (command) => command.includes("EGRESS_DIR:")
+        ? "EGRESS_DIR:/workspace/.oma-egress"
+        : command.includes("echo EGRESS_DELIVERED")
+          ? "EGRESS_DELIVERED"
+          : command.includes("EGRESS_READY:")
+            ? 'EGRESS_READY:{"pid":45,"port":18080,"caFile":"/workspace/.oma-egress/ca.crt","caBundleFile":"/workspace/.oma-egress/ca-bundle.crt"}'
+            : "",
+      readFile: async () => "",
+      writeFile: async (path, content) => { writes.push({ path, content }); return path; },
+      setEnvVars: async () => {},
+    };
+    await prepareSandboxEgress(input(sandbox));
+    const bindingWrite = writes.find((w) => /binding\.[0-9a-f]{24}\.next\.json$/u.test(w.path));
+    expect(bindingWrite).toBeDefined();
+    expect(JSON.parse(bindingWrite!.content)).toMatchObject({
+      upstreamProxy: "http://127.0.0.1:8118",
+    });
+  });
+
+  it("tunnels sendDirectHttps end-to-end TLS through an explicit upstream HTTP CONNECT proxy", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "oma-relay-proxy-"));
+    const ca = await loadOrCreateEgressCa(directory);
+    const authority = await createEgressCertificateAuthority(ca);
+    const leaf = await authority.leafFor("127.0.0.1");
+    const connectAuthorities: string[] = [];
+
+    const httpsServer = createHttpsServer({ key: leaf.key, cert: leaf.cert }, (req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(`ok:${req.method}:${req.url}`);
+    });
+    const proxyServer = createHttpServer();
+    const proxySockets = new Set<{ destroy(): void }>();
+    proxyServer.on("connect", (req, client, head) => {
+      proxySockets.add(client);
+      connectAuthorities.push(req.url ?? "");
+      const [host, portStr] = (req.url ?? "").split(":");
+      const upstream = tcpConnect({ host: host!, port: Number(portStr) }, () => {
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length) upstream.write(head);
+        upstream.pipe(client);
+        client.pipe(upstream);
+      });
+      proxySockets.add(upstream);
+      upstream.on("error", () => client.destroy());
+      client.on("error", () => upstream.destroy());
+      upstream.on("close", () => client.destroy());
+      client.on("close", () => upstream.destroy());
+    });
+
+    await new Promise<void>((resolve) => httpsServer.listen(0, "127.0.0.1", resolve));
+    await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+    const httpsPort = (httpsServer.address() as AddressInfo).port;
+    const proxyPort = (proxyServer.address() as AddressInfo).port;
+
+    try {
+      const response = await sendDirectHttps(
+        new Request(`https://127.0.0.1:${httpsPort}/v1/oma/egress/resolve`, { method: "POST", body: "{}" }),
+        ca.cert,
+        `http://127.0.0.1:${proxyPort}`,
+      );
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("ok:POST:/v1/oma/egress/resolve");
+      expect(connectAuthorities).toEqual([`127.0.0.1:${httpsPort}`]);
+    } finally {
+      for (const s of proxySockets) s.destroy();
+      httpsServer.closeAllConnections();
+      proxyServer.closeAllConnections();
+      await new Promise<void>((resolve) => httpsServer.close(() => resolve()));
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

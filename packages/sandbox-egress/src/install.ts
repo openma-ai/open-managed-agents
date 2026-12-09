@@ -115,7 +115,15 @@ export async function prepareSandboxEgress(input: {
   // Vault placeholders in the env → the relay inspects every HTTPS host (local-relay.ts).
   const inspect = Object.values(placeholders).some(value => value.startsWith("oma_vault_"));
   const port = await sandbox.egressRelayPort?.() ?? SANDBOX_RELAY_PORT;
-  const binding = { ...input.relay, ...(port === SANDBOX_RELAY_PORT ? {} : { port }), sessionId: scope.sessionId, token: await input.issueToken(), ...(inspect ? { inspect } : {}) };
+  const upstreamProxy = await sandbox.egressUpstreamProxy?.();
+  const binding = {
+    ...input.relay,
+    ...(port === SANDBOX_RELAY_PORT ? {} : { port }),
+    ...(upstreamProxy === undefined ? {} : { upstreamProxy }),
+    sessionId: scope.sessionId,
+    token: await input.issueToken(),
+    ...(inspect ? { inspect } : {}),
+  };
   if (new URL(binding.endpoint).protocol !== "https:") throw new Error("Credential relay endpoint must use HTTPS");
   // No provider daemon API is assumed: exec + files work even on adapters
   // without startProcess. A bounded probe distinguishes failure from success.

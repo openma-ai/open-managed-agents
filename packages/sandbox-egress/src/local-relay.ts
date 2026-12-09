@@ -4,7 +4,7 @@ import { TLSSocket, createSecureContext } from "node:tls";
 import { Readable } from "node:stream";
 import type { Duplex } from "node:stream";
 import { createEgressCertificateAuthority, loadOrCreateEgressCa } from "./ca.js";
-import { sendDirectHttps } from "./direct-https.js";
+import { openProxyConnectTunnel, sendDirectHttps } from "./direct-https.js";
 import { SANDBOX_RELAY_PORT } from "./relay-port.js";
 import { relayAuthorization, type RelayBinding } from "./relay-binding.js";
 /** `inspect`: the sandbox env holds Vault placeholders (oma_vault_…), so every
@@ -62,7 +62,7 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
     return sendDirectHttps(new Request(endpoint, { method: "POST", headers: {
       authorization: relayAuthorization(current), "x-oma-egress-target": target,
       "x-oma-egress-method": method, "x-oma-egress-headers": JSON.stringify(Object.fromEntries(headers)),
-    }, body }), current.ca);
+    }, body }), current.ca, current.upstreamProxy);
   };
   const intercepted = createServer(async (request, response) => {
     const target = tunnels.get(request.socket);
@@ -74,7 +74,8 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
       const headers = headersOf(request); const body = await bytes(request);
       // Inspected (not a credential host): only placeholder-bearing requests reach the gateway.
       if (!target.inject && !carriesPlaceholder(headers, body)) {
-        await respond(await sendDirectHttps(new Request(url, { method: request.method, headers, ...(["GET", "HEAD"].includes(request.method ?? "GET") ? {} : { body }) }), config().upstreamCa), response);
+        const current = config();
+        await respond(await sendDirectHttps(new Request(url, { method: request.method, headers, ...(["GET", "HEAD"].includes(request.method ?? "GET") ? {} : { body }) }), current.upstreamCa, current.upstreamProxy), response);
         return;
       }
       await respond(await relay("forward", url, request.method, headers, body), response);
@@ -86,10 +87,19 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
     try {
       const url = new URL(request.url ?? ""); if (url.protocol !== "http:") throw new Error("Invalid HTTP URL");
       if (config().inspect === true && carriesPlaceholder(headersOf(request), Buffer.alloc(0))) { response.writeHead(403).end("Credential relay request denied: plaintext_http"); request.resume(); return; }
-      const upstream = httpRequest(url.toString(), { method: request.method, headers: Object.fromEntries(headersOf(request)), agent: false }, incoming => {
-        const headers = { ...incoming.headers }; for (const name of HOP) delete headers[name];
-        response.writeHead(incoming.statusCode ?? 502, headers); incoming.pipe(response);
-      });
+      const upstreamProxy = config().upstreamProxy;
+      const upstream = upstreamProxy !== undefined
+        ? (() => {
+            const proxy = new URL(upstreamProxy);
+            return httpRequest({ host: proxy.hostname, port: Number(proxy.port || 80), method: request.method, path: url.toString(), headers: { ...Object.fromEntries(headersOf(request)), host: url.host }, agent: false }, incoming => {
+              const headers = { ...incoming.headers }; for (const name of HOP) delete headers[name];
+              response.writeHead(incoming.statusCode ?? 502, headers); incoming.pipe(response);
+            });
+          })()
+        : httpRequest(url.toString(), { method: request.method, headers: Object.fromEntries(headersOf(request)), agent: false }, incoming => {
+            const headers = { ...incoming.headers }; for (const name of HOP) delete headers[name];
+            response.writeHead(incoming.statusCode ?? 502, headers); incoming.pipe(response);
+          });
       upstream.once("error", () => response.writeHead(502).end()); request.pipe(upstream);
     } catch { response.writeHead(400).end(); }
   });
@@ -105,6 +115,13 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
       const { inject } = await resolved.json() as { inject: boolean };
       if (inject) interceptedHosts.add(hostname);
       if (!inject && !interceptedHosts.has(hostname) && config().inspect !== true) {
+        const upstreamProxy = config().upstreamProxy;
+        if (upstreamProxy !== undefined) {
+          const upstream = await openProxyConnectTunnel(upstreamProxy, hostname, port); track(upstream);
+          client.write("HTTP/1.1 200 Connection Established\r\n\r\n"); if (head.length) upstream.write(head);
+          upstream.pipe(client); client.pipe(upstream);
+          upstream.once("error", () => client.destroy()); client.once("close", () => upstream.destroy()); return;
+        }
         const upstream = connect({ host: hostname, port }); track(upstream);
         upstream.once("connect", () => { client.write("HTTP/1.1 200 Connection Established\r\n\r\n"); if (head.length) upstream.write(head); upstream.pipe(client); client.pipe(upstream); });
         upstream.once("error", () => reject(client, 502)); client.once("close", () => upstream.destroy()); return;

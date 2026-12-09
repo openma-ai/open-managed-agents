@@ -200,6 +200,28 @@ After release, open separate downstream bump PRs that use the released version a
 - Before merge, run a live certification test against a real service. Keep it opt-in and disabled by default; see #364's `test:certification`. Record the service and version in the PR's verification evidence.
 - Do not claim support in blogs, docs, or the README before live verification.
 
+### Harness primitive completeness (mandatory merge gate)
+
+A sandbox provider registered in `apps/main-node/src/sandbox-provider.ts` (`SANDBOX_PROVIDER_PATHS`) or packaged under `packages/sandbox-adapter-*` must **not** be merged half-wired. Do not declare a provider "integrated" when it only passes `DefaultHarness` shell/file tools while silently dropping ACP harnesses, managed workers, lifecycle recovery, or Sandbox SDK v2 composition.
+
+Every **new** sandbox provider adapter must implement and wire **all** required harness primitives (`FullHarnessSandboxPort` + Sandbox SDK v2) before merge:
+
+| Primitive | Contract | Why it is mandatory |
+|---|---|---|
+| Base compute & binary files | `SandboxPort` (`exec`, `readFile`, `readFileBytes`, `writeFile`, `writeFileBytes`, `setEnvVars`, `registerCommandSecrets`, `startProcess`, `resolveWorkspaceRoot`, `destroy`) | Required by `DefaultHarness` tools and session input staging |
+| Lifecycle & persistence | `SandboxRuntimePort` + `SandboxProviderPort` (`sandboxProvider`: `create`, `resume`, `restore`, `discard`) + `sandboxFactory` (`capabilities.allocationIsolation: true`) | Required for lease renewal, idle suspend/resume, checkpoint/restore, and crash recovery |
+| 3-pipe duplex stdio | `SandboxDuplexProcessPort` (`spawnDuplexProcess` — clean `stdin`/`stdout`/`stderr`, no PTY mangling) | Required by **all** ACP harnesses (`claude-code`, `codex`, `pi`, `kimi`, `opencode`) via `SandboxSpawner` |
+| Pure-env managed launch | `SandboxManagedProcessPort` (`startManagedProcess` — argv launch without shell, replacement env) | Required by Environment Work workers without leaking session/image env |
+| Sandbox SDK v2 adapter | `SandboxAdapterPort` (`./v2` export: `lifecycle` with `acquire`/`attach`/`keepAlive`/`checkpoint`/`pause`/`resume`/`release`/`discard`/`list`/`snapshotEnvironment`/`deleteEnvironmentSnapshot` + `vendor`), wired in `apps/main-node/src/components.ts` | Required for orphan reaping, 1:N environment setup snapshots, and provider-native egress/storage composition |
+| Conformance & live gate | Entry in `packages/managed-runtime-host/src/provider-conformance.ts` + live certification/integration test run against the real provider | Prevents silent drift between `SANDBOX_PROVIDER_PATHS`, host conformance profiles, and live behavior |
+
+**Enforcement (`scripts/check-sandbox-provider-primitives.mjs`, run by `pnpm run test:architecture`):**
+
+- Every provider registered in `SANDBOX_PROVIDER_PATHS` is checked automatically against the table above.
+- **No new exceptions**: pre-existing legacy providers with known gaps are recorded in `LEGACY_PRIMITIVE_GAPS` inside `scripts/check-sandbox-provider-primitives.mjs` solely as a shrinking ratchet. New providers must pass with **zero** entries in `LEGACY_PRIMITIVE_GAPS`.
+- **Ratchet only shrinks**: once a legacy provider closes a gap, the gate fails until its stale exception entry is deleted.
+- If a provider genuinely cannot support a primitive at the platform layer (for example, no provider-side snapshot API), it must still satisfy the v2 contract's explicit degradation semantics (`kind: "self"`, omitting optional `snapshotEnvironment`) rather than omitting the adapter or silently failing at runtime; omitting `spawnDuplexProcess` or `startManagedProcess` on a new provider is not permitted unless explicitly approved in an ADR.
+
 ## Release
 
 Follow the repository's actual workflow. The organization uses two approaches.

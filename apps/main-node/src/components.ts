@@ -28,6 +28,7 @@ import { createFilesBlobs, createMemoryBlobs } from "./blobs.js";
 import type { NodeConfig } from "./config.js";
 import { openNodeDatabase } from "./database.js";
 import { createNodeE2BSessionAdapter } from "./e2b-session-adapter.js";
+import { createNodeMaboxSessionAdapter } from "./mabox-session-adapter.js";
 import { createNodeRealtime } from "./realtime.js";
 import { resolveSandboxProviderForEnvironment } from "./sandbox-provider.js";
 import { assertSandboxProviderSdk } from "./sandbox-provider-sdk.js";
@@ -171,15 +172,18 @@ async function loadSandboxFactory(config: NodeConfig): Promise<SandboxFactory> {
 
 /**
  * The provider's Sandbox SDK v2 adapter for Session sandboxes, where one
- * exists (SANDBOX_PROVIDER=e2b); every other provider runs its v1 factory
- * through the v1 bridge. Standalone only: a serverless process hands its
- * sessions to an Environment Worker.
+ * exists (SANDBOX_PROVIDER=e2b | mabox); every other provider runs its v1
+ * factory through the v1 bridge. Standalone only: a serverless process hands
+ * its sessions to an Environment Worker.
  */
 async function loadSessionSandboxAdapter(config: NodeConfig) {
   if (config.processMode !== "standalone") return undefined;
   const selection = resolveSandboxProviderForEnvironment(config.sandbox.environment);
   const environment = config.sandbox.environment;
-  return selection.provider === "e2b" ? createNodeE2BSessionAdapter(environment, sandboxIdlePauseMs(environment.SANDBOX_IDLE_PAUSE_MS)) : undefined;
+  const idlePauseMs = sandboxIdlePauseMs(environment.SANDBOX_IDLE_PAUSE_MS);
+  if (selection.provider === "e2b") return createNodeE2BSessionAdapter(environment, idlePauseMs);
+  if (selection.provider === "mabox") return createNodeMaboxSessionAdapter(environment, idlePauseMs);
+  return undefined;
 }
 
 /** The provider names whose module exports a v1 SandboxProviderPort
@@ -188,6 +192,7 @@ const SESSION_SANDBOX_PROVIDERS: Partial<Record<string, string>> = {
   "test-local-subprocess": "local-subprocess",
   opensandbox: "opensandbox",
   groundbox: "groundbox",
+  mabox: "mabox",
 };
 
 /** The provider's v1 SandboxProviderPort, when its module exports one

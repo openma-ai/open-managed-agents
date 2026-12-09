@@ -42,7 +42,7 @@ void (async () => {
   setInterval(() => {
     void checkRelayCredential({
       read: () => holder.current(),
-      probe: (binding) => probeRelayToken(binding, (request) => sendDirectHttps(request, binding.ca), relayAuthorization(binding)),
+      probe: (binding) => probeRelayToken(binding, (request) => sendDirectHttps(request, binding.ca, binding.upstreamProxy), relayAuthorization(binding)),
       exit: close,
     });
   }, 30000).unref();

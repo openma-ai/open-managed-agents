@@ -23,6 +23,8 @@ export interface RelayBinding {
   inspect?: boolean;
   /** Trust for direct upstreams instead of the public roots (fixtures only). */
   upstreamCa?: string;
+  /** Optional guest-local HTTP CONNECT proxy for air-gapped sandboxes without a NIC. */
+  upstreamProxy?: string;
 }
 
 export interface RelayBindingDelivery extends Omit<RelayBinding, "directory"> {
@@ -38,6 +40,9 @@ export function parseRelayBindingDelivery(text: string, directory: string): { bi
   if (!nonEmpty(parsed.token)) throw new Error("token is missing");
   if (!nonEmpty(parsed.deliveryId)) throw new Error("deliveryId is missing");
   if (parsed.port !== undefined && (!Number.isSafeInteger(parsed.port) || parsed.port < 1 || parsed.port > 65535)) throw new Error("relay port is invalid");
+  if (parsed.upstreamProxy !== undefined) {
+    if (!nonEmpty(parsed.upstreamProxy) || new URL(parsed.upstreamProxy).protocol !== "http:") throw new Error("upstreamProxy must be an http URL");
+  }
   const { deliveryId, ...binding } = parsed as RelayBindingDelivery;
   return { binding: { ...binding, directory }, deliveryId };
 }

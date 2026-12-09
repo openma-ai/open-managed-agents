@@ -43,6 +43,18 @@ describe("assertSandboxProviderSdk", () => {
     expect(calls).toEqual([]);
   });
 
+  it("does not resolve anything for mabox, which talks to mabox over HTTP", () => {
+    const calls: string[] = [];
+    assertSandboxProviderSdk(
+      { provider: "mabox", modulePath: "@open-managed-agents/sandbox-adapter-mabox" },
+      (_adapterModulePath, packageName) => {
+        calls.push(packageName);
+        return "";
+      },
+    );
+    expect(calls).toEqual([]);
+  });
+
   it("does not resolve anything for the local test adapter", () => {
     const calls: string[] = [];
     assertSandboxProviderSdk(

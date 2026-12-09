@@ -69,6 +69,11 @@ describe("managed runtime provider conformance", () => {
         status: "managed-runtime",
         driverLanes: ["ama_worker", "openma_supervised"],
       }),
+      expect.objectContaining({
+        id: "mabox",
+        status: "managed-runtime",
+        driverLanes: ["ama_worker", "openma_supervised"],
+      }),
     ]);
   });
 
@@ -224,6 +229,10 @@ describe("managed runtime provider conformance", () => {
     });
     expect(requireManagedRuntimeProvider("superserve")).toMatchObject({
       id: "superserve",
+      managedRuntime: true,
+    });
+    expect(requireManagedRuntimeProvider("mabox")).toMatchObject({
+      id: "mabox",
       managedRuntime: true,
     });
   });

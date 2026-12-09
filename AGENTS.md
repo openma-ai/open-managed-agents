@@ -16,6 +16,12 @@ Validation must stay proportional. Small, localized changes require only targete
 
 Concrete gate for a storage-backend adapter change, such as adding PostgreSQL or MySQL support: run real PostgreSQL and MySQL targeted authority tests, plus one already-working representative official harness full call chain per affected backend. That is sufficient. Do not block backend work on rerunning all twelve official harness lifecycle rows, and do not require a Cartesian product of every storage backend with every harness. Reuse existing unchanged harness evidence. If the harness protocol or harness adapter itself changes, run regressions for the affected harnesses only.
 
+## Sandbox provider primitive merge gates
+
+Adding or registering a sandbox provider in `apps/main-node/src/sandbox-provider.ts` is governed by the **Harness primitive completeness** gate in [CONTRIBUTING.md](CONTRIBUTING.md#harness-primitive-completeness-mandatory-merge-gate) and enforced by `scripts/check-sandbox-provider-primitives.mjs` (part of `pnpm run test:architecture`).
+
+Do not merge a partial sandbox adapter that only implements `SandboxPort` shell/file calls while leaving ACP harnesses or Environment Work broken. Every new provider must implement `FullHarnessSandboxPort` (`SandboxPort & SandboxRuntimePort & SandboxDuplexProcessPort & SandboxManagedProcessPort`), export `sandboxFactory` (`allocationIsolation: true`), `sandboxProvider`, and a Sandbox SDK v2 `./v2` `SandboxAdapterPort` wired in `apps/main-node/src/components.ts`, register a profile in `packages/managed-runtime-host/src/provider-conformance.ts`, and pass a real live verification run against the provider service with **zero** entries in `LEGACY_PRIMITIVE_GAPS`.
+
 ## Core Concepts
 
 Open Managed Agents is built around a **meta-harness** architecture with four key abstractions:
