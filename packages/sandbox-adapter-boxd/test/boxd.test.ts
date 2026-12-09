@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
-import { parseExecResult } from "@open-managed-agents/sandbox";
+import { parseExecResult, SandboxGoneError } from "@open-managed-agents/sandbox";
 import {
   BoxdSandbox,
   createBoxdSandboxFactory,
   labelValue,
   labelsFromEnvironment,
   optionsFromEnvironment,
+  runtimeStatusOf,
+  wakeMachine,
   type BoxdSdkModule,
 } from "../src/index";
 import { fakeBoxd, FakeNotFoundError, type FakeBoxd } from "./fake-sdk";
@@ -79,7 +81,10 @@ describe("allocation", () => {
       name: expect.stringMatching(/^oma-[0-9a-f]{12}$/u),
       org: "acme",
       isolated: true,
-      labels: { team: "agents", "oma-managed": "true", "oma-session-id": "sess_01ABC", "oma-allocation-id": "alloc-7" },
+      labels: {
+        team: "agents", "oma-managed": "true", "oma-session-id": "sess_01ABC", "oma-allocation-id": "alloc-7",
+        "oma-machine": expect.stringMatching(/^oma-[0-9a-f]{12}$/u),
+      },
       config: { autoSuspendTimeout: 0, ssh: false, vcpu: 2 },
     });
     expect(calls(boxd, "waitUntilReady")).toEqual([{ method: "waitUntilReady", id: "machine-1", params: { timeout: 4000 } }]);
@@ -172,6 +177,13 @@ describe("allocation", () => {
       .rejects.toThrow("did not become ready: not ready within 4000ms; deleting it failed (boxd delete failed: unavailable), delete machine machine-1 by hand");
   });
 
+  it("leaves out Session labels that trim to nothing", async () => {
+    const boxd = fakeBoxd();
+    await createBoxdSandboxFactory(async () => boxd.sdk)({ ...ctx, sessionId: "///", allocationId: "::" }, env);
+    const create = calls(boxd, "create")[0]!.params as { name: string; labels: unknown };
+    expect(create.labels).toEqual({ "oma-managed": "true", "oma-machine": create.name });
+  });
+
   it("routes apt through sudo for the unprivileged user", async () => {
     const boxd = fakeBoxd();
     await createBoxdSandboxFactory(async () => boxd.sdk)(ctx, env);
@@ -219,10 +231,25 @@ describe("exec", () => {
     expect(parseExecResult(raw).exitCode).not.toBe(0);
   });
 
-  it("throws when the machine cannot run the command", async () => {
+  it("reports a machine that is gone as a lost sandbox", async () => {
     const { boxd, sandbox } = await created();
     boxd.execResults.push(new FakeNotFoundError("machine not found"));
-    await expect(sandbox.exec("true")).rejects.toThrow("boxd exec failed: machine not found");
+    const error = await sandbox.exec("true").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SandboxGoneError);
+    expect((error as Error).message).toBe("boxd exec failed: machine not found");
+    boxd.execResults.push(new FakeNotFoundError("machine not found"));
+    await expect(sandbox.execRaw("true")).rejects.toBeInstanceOf(SandboxGoneError);
+    const client = new boxd.sdk.Boxd({ apiKey: "k" });
+    client.machines.files.upload = async () => { throw new FakeNotFoundError("machine not found"); };
+    await expect(sandbox.writeFile("a.txt", "x")).rejects.toBeInstanceOf(SandboxGoneError);
+  });
+
+  it("keeps other failures plain errors", async () => {
+    const { boxd, sandbox } = await created();
+    boxd.execResults.push(new Error("unavailable"));
+    const error = await sandbox.exec("true").catch((e: unknown) => e);
+    expect(error).not.toBeInstanceOf(SandboxGoneError);
+    expect((error as Error).message).toBe("boxd exec failed: unavailable");
   });
 
   it("does not mistake other errors that mention a timeout for a killed command", async () => {
@@ -346,5 +373,227 @@ describe("destroy", () => {
     boxd.failDelete = undefined;
     await sandbox.destroy();
     expect(calls(boxd, "delete")).toHaveLength(2);
+  });
+});
+
+describe("raw exec", () => {
+  it("returns the exit code and separate output", async () => {
+    const { boxd, sandbox } = await created();
+    sandbox.registerCommandSecrets("gh", { GH_TOKEN: "placeholder" });
+    // The real SDK's result has more fields (success); only these three come back.
+    boxd.execResults.push({ stdout: "out", stderr: "err", exitCode: 3, success: false } as never);
+    expect(await sandbox.execRaw("gh api user", { timeoutMs: 7000 })).toStrictEqual({ stdout: "out", stderr: "err", exitCode: 3 });
+    expect(calls(boxd, "exec")[0]!.params).toEqual({
+      command: "gh api user", cwd: "/workspace", env: { GH_TOKEN: "placeholder" }, timeout: 7000,
+    });
+    await sandbox.execRaw("true");
+    expect((calls(boxd, "exec")[1]!.params as { timeout: number }).timeout).toBe(120_000);
+  });
+
+  it("throws when the call fails", async () => {
+    const { boxd, sandbox } = await created();
+    boxd.execResults.push(new Error("unavailable"));
+    await expect(sandbox.execRaw("true")).rejects.toThrow("boxd exec failed: unavailable");
+  });
+
+  it("streams stdin into the command and collects its output", async () => {
+    const { boxd, sandbox } = await created();
+    const result = sandbox.execRaw("cat > f && wc -c < f", { stdin: "héllo" });
+    await vi.waitFor(() => expect(boxd.streams).toHaveLength(1));
+    const stream = boxd.streams[0]!;
+    expect(calls(boxd, "streamExec")[0]!.params).toEqual({
+      command: ["/bin/sh", "-c", "cat > f && wc -c < f"], cwd: "/workspace", env: {},
+    });
+    expect(new TextDecoder().decode(stream.written[0])).toBe("héllo");
+    expect(stream.ended).toBe(true);
+    stream.stdout.push(new TextEncoder().encode("6\n"));
+    stream.stderr.push(new TextEncoder().encode("warn"));
+    stream.exit(0);
+    expect(await result).toEqual({ stdout: "6\n", stderr: "warn", exitCode: 0 });
+  });
+
+  it("cancels a stdin command at its deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const { boxd, sandbox } = await created();
+      const result = sandbox.execRaw("sleep 60", { stdin: "", timeoutMs: 2000 });
+      const settled = expect(result).rejects.toThrow("boxd exec failed: exec timed out after 2000ms");
+      await vi.advanceTimersByTimeAsync(2000);
+      await settled;
+      expect(boxd.streams[0]!.closed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses calls after destroy", async () => {
+    const { sandbox } = await created();
+    await sandbox.destroy();
+    await expect(sandbox.execRaw("true")).rejects.toThrow("destroyed");
+  });
+});
+
+describe("managed processes", () => {
+  it("launches argv under env -i over the duplex channel, without Session env", async () => {
+    const { boxd, sandbox } = await created();
+    await sandbox.setEnvVars({ SESSION_SECRET: "x" });
+    const handle = await sandbox.startManagedProcess({
+      command: "/usr/local/bin/worker", args: ["--once"], env: { WORK_ID: "w1" }, cwd: "/workspace/job",
+    });
+    const params = calls(boxd, "streamExec")[0]!.params as { command: string[]; cwd: string; env: Record<string, string> };
+    expect(params.command).toEqual(["/usr/bin/env", "-i", "--", "WORK_ID=w1", "/usr/local/bin/worker", "--once"]);
+    expect(params.cwd).toBe("/workspace/job");
+    // The Session env still reaches `env` itself, which -i clears before the worker starts.
+    expect(params.env).toEqual({ SESSION_SECRET: "x" });
+    expect(handle.id).toMatch(/^boxd_/u);
+    expect(await handle.getStatus()).toBe("running");
+    boxd.streams[0]!.exit(0);
+    await vi.waitFor(async () => expect(await handle.getStatus()).toBe("completed"));
+  });
+
+  it("rejects a relative executable", async () => {
+    const { sandbox } = await created();
+    await expect(sandbox.startManagedProcess({ command: "worker", env: {} })).rejects.toThrow("absolute executable");
+  });
+});
+
+describe("runtime port", () => {
+  it("names the machine and declares memory suspend without checkpoints or lease", async () => {
+    const { sandbox } = await created();
+    expect(sandbox.runtimeHandle()).toEqual({ provider: "boxd", runtimeId: "machine-1" });
+    expect(sandbox.runtimeCapabilities()).toEqual({ lease: false, suspend: ["memory"], checkpoint: [] });
+    await expect(sandbox.renewLease()).resolves.toBeUndefined();
+    await expect(sandbox.checkpoint()).rejects.toThrow("no portable checkpoint");
+  });
+
+  it.each([
+    ["running", "running"],
+    ["suspended", "suspended"],
+    ["hibernated", "suspended"],
+    ["stopped", "stopped"],
+    ["failed", "stopped"],
+    ["destroyed", "stopped"],
+    ["starting", "unknown"],
+  ])("maps machine status %s to %s", (status, expected) => {
+    expect(runtimeStatusOf(status)).toBe(expected);
+  });
+
+  it("reads status from the machine, and a missing or destroyed one is stopped", async () => {
+    const { boxd, sandbox } = await created();
+    expect(await sandbox.status()).toBe("running");
+    boxd.machines.get("machine-1")!.status = "hibernated";
+    expect(await sandbox.status()).toBe("suspended");
+    boxd.failGet = new Error("unavailable");
+    await expect(sandbox.status()).rejects.toThrow("boxd get failed: unavailable");
+    boxd.failGet = undefined;
+    boxd.machines.delete("machine-1");
+    expect(await sandbox.status()).toBe("stopped");
+    boxd.machines.set("machine-1", { id: "machine-1", name: "m", status: "running", labels: {}, createdAt: null });
+    await sandbox.destroy();
+    expect(await sandbox.status()).toBe("stopped");
+  });
+
+  it("suspends by hibernating and resumes by waking the same machine", async () => {
+    const { boxd, sandbox } = await created();
+    const checkpoint = await sandbox.suspend({ kind: "memory" });
+    expect(checkpoint).toEqual({ provider: "boxd", checkpointId: "machine-1", sourceRuntimeId: "machine-1", kind: "memory", scope: "runtime" });
+    expect(calls(boxd, "hibernate")).toEqual([{ method: "hibernate", id: "machine-1" }]);
+    boxd.machines.get("machine-1")!.status = "hibernated";
+    await sandbox.resume(checkpoint);
+    expect(boxd.machines.get("machine-1")!.status).toBe("running");
+    expect(calls(boxd, "wake")).toEqual([{ method: "wake", id: "machine-1" }]);
+  });
+
+  it("refuses a filesystem suspend, a failed hibernate and a foreign checkpoint", async () => {
+    const { boxd, sandbox } = await created();
+    await expect(sandbox.suspend({ kind: "filesystem" })).rejects.toThrow("suspend with memory, not filesystem");
+    boxd.failHibernate = new Error("conflict");
+    await expect(sandbox.suspend({ kind: "memory" })).rejects.toThrow("boxd hibernate failed: conflict");
+    await expect(sandbox.resume({ provider: "e2b", checkpointId: "x", sourceRuntimeId: "machine-1", kind: "memory", scope: "runtime" }))
+      .rejects.toThrow("can only resume its own suspend");
+    await expect(sandbox.resume({ provider: "boxd", checkpointId: "x", sourceRuntimeId: "machine-9", kind: "memory", scope: "runtime" }))
+      .rejects.toThrow("can only resume its own suspend");
+  });
+});
+
+describe("wakeMachine", () => {
+  const machine = (status: string) => ({ id: "machine-1", name: "m", status, labels: {}, createdAt: null });
+
+  it.each([
+    ["hibernated", ["wake", "waitUntilReady"]],
+    ["suspended", ["wake", "waitUntilReady"]],
+    ["stopped", ["start", "waitUntilReady"]],
+    ["starting", ["waitUntilReady"]],
+    ["running", []],
+  ])("brings a %s machine to running with %j", async (status, expected) => {
+    const boxd = fakeBoxd();
+    const client = new boxd.sdk.Boxd({ apiKey: "k" });
+    boxd.machines.set("machine-1", machine(status));
+    await wakeMachine(client, machine(status), 3000);
+    expect(boxd.calls.map((call) => call.method)).toEqual(expected);
+    expect(boxd.machines.get("machine-1")!.status).toBe("running");
+  });
+
+  it("names the machine when it does not wake", async () => {
+    const boxd = fakeBoxd();
+    boxd.failWake = new Error("capacity");
+    await expect(wakeMachine(new boxd.sdk.Boxd({ apiKey: "k" }), machine("hibernated"), 3000))
+      .rejects.toThrow("boxd machine machine-1 did not wake: capacity");
+  });
+});
+
+describe("failure edges", () => {
+  it("reports non-Error failures and joins output after a trailing newline", async () => {
+    const { boxd, sandbox } = await created();
+    const client = new boxd.sdk.Boxd({ apiKey: "k" });
+    const exec = client.machines.exec;
+    client.machines.exec = async () => { throw "plain failure"; };
+    await expect(sandbox.exec("true")).rejects.toThrow("boxd exec failed: plain failure");
+    client.machines.exec = exec;
+    boxd.execResults.push({ stdout: "out\n", stderr: "err", exitCode: 0 });
+    expect(await sandbox.exec("x")).toBe("out\nerr");
+  });
+
+  it("names the path when a write fails", async () => {
+    const { boxd, sandbox } = await created();
+    const client = new boxd.sdk.Boxd({ apiKey: "k" });
+    client.machines.files.upload = async () => { throw new Error("disk full"); };
+    await expect(sandbox.writeFile("a.txt", "x")).rejects.toThrow("boxd writeFile /workspace/a.txt failed: disk full");
+  });
+
+  it("rejects duplex env names a shell cannot export", async () => {
+    const { sandbox } = await created();
+    await expect(sandbox.spawnDuplexProcess({ command: "x", env: { "BAD-NAME": "1" } })).rejects.toThrow("Invalid environment variable name");
+  });
+
+  it("closes the stream when stdin aborts and stops reading when stdout is cancelled", async () => {
+    const { boxd, sandbox } = await created();
+    const child = await sandbox.spawnDuplexProcess({ command: "cat" });
+    await child.stdin.abort();
+    expect(boxd.streams[0]!.ended).toBe(true);
+    await child.stdout.cancel();
+    boxd.streams[0]!.exit(0);
+    expect(await child.exited).toEqual({ code: 0, signal: null });
+  });
+
+  it("destroy still deletes when a kill or the client close fails", async () => {
+    const { boxd, sandbox } = await created();
+    await sandbox.spawnDuplexProcess({ command: "sleep", args: ["60"] });
+    boxd.streams[0]!.stream.close = () => { throw new Error("already closed"); };
+    boxd.failClose = new Error("close failed");
+    await expect(sandbox.destroy()).resolves.toBeUndefined();
+    expect(boxd.closed).toBe(1);
+    expect(calls(boxd, "delete")).toEqual([{ method: "delete", id: "machine-1" }]);
+  });
+
+  it("ignores a failing client close after a failed create or a refused size", async () => {
+    const boxd = fakeBoxd();
+    boxd.sdk.Boxd = class {
+      machines = { create: async () => { throw new Error("invalid API key"); } };
+      async close() { throw new Error("close failed"); }
+    } as unknown as BoxdSdkModule["Boxd"];
+    const factory = createBoxdSandboxFactory(async () => boxd.sdk);
+    await expect(factory(ctx, env)).rejects.toThrow("boxd create failed: invalid API key");
+    await expect(factory(ctx, { ...env, BOXD_SNAPSHOT: "base", BOXD_VCPU: "2" })).rejects.toThrow("BOXD_VCPU cannot be combined");
   });
 });

@@ -1,11 +1,11 @@
 ---
 title: 在 boxd 机器上自托管
-description: 通过 SANDBOX_PROVIDER=boxd 在 boxd 机器上运行 Session。每个 Session 沙箱一台隔离的 Ubuntu 虚机，经官方 SDK 创建，沙箱销毁时删除。
+description: 通过 SANDBOX_PROVIDER=boxd 在 boxd 机器上运行 Session。每个 Session 沙箱一台隔离的 Ubuntu 虚机，经官方 SDK 创建，沙箱释放时删除。
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-[boxd](https://boxd.sh?ref=open-managed-agents) 把每个 Session 沙箱作为一台独立的机器运行：一台完整的 Ubuntu 24.04 虚机，自带 Node.js、Python、git 和免密 `sudo`。适配器使用官方 `@boxd-sh/sdk`，每台机器都以 `isolated: true` 创建，OpenMA 销毁沙箱时按 id 删除它。
+[boxd](https://boxd.sh?ref=open-managed-agents) 把每个 Session 沙箱作为一台独立的机器运行：一台完整的 Ubuntu 24.04 虚机，自带 Node.js、Python、git 和免密 `sudo`。该适配器是基于官方 `@boxd-sh/sdk` 的 Sandbox SDK v2 适配器。每台机器都以 `isolated: true` 创建，Session 空闲时休眠，下一回合时唤醒，OpenMA 释放沙箱时按 id 删除它。
 
 ## 前置条件
 
@@ -55,20 +55,23 @@ BOXD_API_KEY=...
 
 | | |
 |---|---|
-| 接入点 | 工具沙箱（`sandboxFactory`），不是托管运行时驱动 |
+| 接入点 | Sandbox SDK v2 适配器（`./v2`），由 Node 服务器组装 |
 | 命令 | 在 `/workspace` 中以带 `sudo` 的非特权用户执行 `exec` |
 | Environment 软件包 | 支持，包括 `apt`（适配器让 `apt-get` 经由 `sudo` 运行） |
 | 实时 stdio | `spawnDuplexProcess`，stdin、stdout、stderr 字节精确 |
+| Environment Work | `startManagedProcess`，使用干净的环境（`env -i`） |
 | 文件 | 二进制安全的读写 |
 | Memory Store | 文件同步（Node 默认），无原生挂载 |
 | Session 输出 | `FILES_S3_*` 共享输出，无挂载 |
-| 挂起/恢复 | 未接入；新沙箱就是新机器 |
+| 暂停/恢复 | 空闲暂停时休眠机器；恢复时唤醒，磁盘、内存和进程都保留 |
+| 检查点 | 未映射到 boxd 快照：丢失的机器由新机器替代 |
+| Environment 快照 | 不支持 |
 
 <Aside type="caution">
-  机器与组织的私有网络隔离，也不持有任何 boxd 凭据，但可以访问公网，并且每台机器都有一个公开的 HTTPS 地址（`https://<machine-name>.<region>.boxd.sh`），转发到机器内的 8000 端口。SSH 已关闭。公开的 `Environment.config.networking` 设置会被保存，但该适配器不强制执行。
+  机器与组织的私有网络隔离，也不持有任何 boxd 凭据，但可以访问公网，并且每台机器都有一个公开的 HTTPS 地址（`https://<machine-name>.<region>.boxd.sh`），转发到机器内的 8000 端口。SSH 已关闭。适配器不设置提供方防火墙：`Environment.config.networking` 只作用于经过 OpenMA 出口中继的流量。
 </Aside>
 
-OpenMA 销毁沙箱时会删除对应的机器。若服务器先于此停止，遗留的机器带有标签 `oma-managed=true`，可用 `boxd machine list --label oma-managed=true` 找到。
+OpenMA 释放沙箱时会删除对应的机器。Node 服务器的孤儿回收按标签找到机器，并删除其 Session 已结束或已改用另一台机器的机器。沙箱的分叉和恢复副本不会被回收。每台机器都带有标签 `oma-managed=true`，可用 `boxd machine list --label oma-managed=true` 找到遗留机器。
 
 ## 验证
 

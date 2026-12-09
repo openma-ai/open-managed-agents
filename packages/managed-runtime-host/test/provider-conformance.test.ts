@@ -79,6 +79,11 @@ describe("managed runtime provider conformance", () => {
         status: "managed-runtime",
         driverLanes: ["ama_worker", "openma_supervised"],
       }),
+      expect.objectContaining({
+        id: "boxd",
+        status: "managed-runtime",
+        driverLanes: ["ama_worker", "openma_supervised"],
+      }),
     ]);
   });
 
@@ -192,6 +197,24 @@ describe("managed runtime provider conformance", () => {
       },
       runtimeCheckpoints: [],
     });
+    expect(getManagedRuntimeProviderConformance("boxd")).toMatchObject({
+      status: "managed-runtime",
+      managedRuntime: true,
+      workspace: {
+        strategies: ["retained_runtime"],
+        durability: "best_effort",
+      },
+      lifecycle: {
+        lease: "host-fenced",
+        suspendResume: "supported",
+        hardTerminate: "supported",
+        orphanReap: "host-managed",
+      },
+      runtimeCheckpoints: [],
+      sandboxPortFacts: {
+        unavailable: expect.arrayContaining(["portable_workspace_checkpoint", "environment_snapshot"]),
+      },
+    });
   });
 
   it("fails closed for an unknown provider", () => {
@@ -248,6 +271,10 @@ describe("managed runtime provider conformance", () => {
         available: expect.arrayContaining(["duplex_process_over_exec", "managed_process_replacement_env"]),
         unavailable: expect.arrayContaining(["native_stdin", "provider_labels"]),
       },
+    });
+    expect(requireManagedRuntimeProvider("boxd")).toMatchObject({
+      id: "boxd",
+      managedRuntime: true,
     });
   });
 });
