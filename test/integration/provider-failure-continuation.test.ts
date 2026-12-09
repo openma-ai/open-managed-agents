@@ -12,7 +12,7 @@ beforeAll(() => ensureModelCards(["provider-failure-model"]));
 // Real Workerd Session/Work/D1 and PortsSessionSandbox ownership. Only the
 // provider executor is faulted; the successful filesystem capability writes
 // actual test R2 bytes. This is not a Cloudflare container SDK/live-provider test.
-it.each([["gone",false],["transport",false],["gone",true],["transport",true],["lease",false]] as const)("provider %s returns a correlated error (mixed custom: %s)", async (failure,mixed) => {
+it.each([["gone",false],["transport",false],["gone",true],["transport",true],["lease",false],["lease",true]] as const)("provider %s returns a correlated error (mixed custom: %s)", async (failure,mixed) => {
   const model = providerFailureModel(mixed);
   const { faux, models } = model;
   const harness = `provider-failure-${crypto.randomUUID()}`;

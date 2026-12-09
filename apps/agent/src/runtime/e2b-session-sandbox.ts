@@ -42,7 +42,7 @@ import { createE2BV2Adapter, E2B_MANAGED_SYNC_SETUP, E2B_OMA_SANDBOX_SETUP, type
 import type { E2BSandboxExecutor } from "@open-managed-agents/sandbox-adapter-e2b";
 import { EGRESS_RELAY_PATH } from "@open-managed-agents/managed-credential-resolver";
 import { UNFENCED_SANDBOX_TOKEN, type SessionExecutionAttemptRef } from "@open-managed-agents/sandbox-gateway";
-import { sandboxExecutionFenceKey, type SandboxExecutionFence } from "./cloudflare-session-sandbox";
+import { isSandboxExecutionFenceCurrent, type SandboxExecutionFence } from "./cloudflare-session-sandbox";
 import { sessionOutputsPrefix } from "@open-managed-agents/shared";
 import { createR2MemoryPrefixAccess, type MemoryPrefixBucket } from "./r2-memory-access";
 import { sandboxIdlePauseMs, DEFAULT_SANDBOX_IDLE_PAUSE_MS, PortsSessionSandbox, type PortsSessionSandboxOptions, type SessionSandboxExecutor, type SessionSandboxIdleTimer } from "@open-managed-agents/session-runtime";
@@ -95,6 +95,8 @@ export interface E2BSessionSandboxOptions {
   fence?(): SandboxExecutionFence | undefined;
   /** Stable sandbox fence held by the durable tool worker while parked tools execute. */
   toolWorkerFence?(): SandboxExecutionFence | undefined;
+  /** Checks whether a fence captured by an overlapping tool worker still belongs to the active continuous drain. */
+  isToolWorkerFenceCurrent?(fence: SandboxExecutionFence): boolean;
   workAuthority?: E2BWorkAuthority;
   /** The host's idle timer (SessionDO alarm); omitted = never paused. */
   idle?: SessionSandboxIdleTimer;
@@ -126,8 +128,11 @@ export class E2BSessionSandbox extends PortsSessionSandbox<E2BSandboxExecutor> {
       }),
       ...(options.workAuthority !== undefined || (options.fence === undefined && options.toolWorkerFence === undefined) ? {} : {
         execution: () => options.toolWorkerFence?.() ?? options.fence?.(),
-        isCurrent: async (execution) =>
-          sandboxExecutionFenceKey(options.toolWorkerFence?.() ?? options.fence?.()) === sandboxExecutionFenceKey(execution),
+        isCurrent: async (execution) => isSandboxExecutionFenceCurrent(execution, {
+          fence: options.fence?.(),
+          toolWorkerFence: options.toolWorkerFence?.(),
+          isToolWorkerFenceCurrent: options.isToolWorkerFenceCurrent,
+        }),
       }),
       now: options.now,
     });
@@ -193,6 +198,7 @@ export function createE2BSessionSandbox(input: {
   networking(): Promise<SessionNetworking | undefined>;
   fence(): SandboxExecutionFence | undefined;
   toolWorkerFence?(): SandboxExecutionFence | undefined;
+  isToolWorkerFenceCurrent?(fence: SandboxExecutionFence): boolean;
   /** The sandbox token for one relay delivery of `attempt` (SessionDO's
    * attemptSandboxTokens over the main worker's issueSandboxToken). */
   relayToken(attempt: SessionExecutionAttemptRef, sandbox?: object | string): Promise<string>;
@@ -311,6 +317,7 @@ export function createE2BSessionSandbox(input: {
     now: Date.now,
     fence: input.fence,
     ...(input.toolWorkerFence === undefined ? {} : { toolWorkerFence: input.toolWorkerFence }),
+    ...(input.isToolWorkerFenceCurrent === undefined ? {} : { isToolWorkerFenceCurrent: input.isToolWorkerFenceCurrent }),
     workAuthority: input.workAuthority,
     ...(input.idleTimer === undefined ? {} : { idle: { pauseMs: idleMs, ...input.idleTimer } }),
   });
