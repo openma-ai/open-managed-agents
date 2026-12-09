@@ -28,7 +28,11 @@ describe("OpenMA SDK composition facade", () => {
     await client.beta.agents.list({ limit: 1 });
 
     expect(requests).toHaveLength(1);
-    expect(new URL(requests[0]!.url).origin).toBe("https://app.openma.ai");
+    const origin = new URL(requests[0]!.url).origin;
+    expect(origin).toBe("https://app.openma.ai");
+    expect(origin).not.toContain("openma.dev");
+    expect(origin).not.toBe("https://openma.ai");
+    expect(origin).not.toContain("api.openma.");
   });
 
   it("runs the Managed Agents lane through the exact official SDK beta resource", async () => {

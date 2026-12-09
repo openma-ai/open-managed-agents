@@ -18,7 +18,12 @@ import {
   decodeManagedStreamEvent,
   type ManagedStreamEvent,
 } from "@openma/common/protocol/managed";
-import { DEFAULT_API_BASE_URL, currentProfile } from "./profile.js";
+import {
+  buildCliLoginUrl,
+  currentProfile,
+  resolveApiBaseUrl,
+  resolveLoginBaseUrl,
+} from "./profile.js";
 import { withNetworkCause } from "./network-error.js";
 import { parseAgentWrite } from "./agent-write.js";
 import { EVALS_COMMANDS, runEvalsCommand } from "./evals.js";
@@ -160,7 +165,7 @@ function loadConfig(): Config {
   const stored = readCredentials();
   if (envKey) {
     return {
-      baseUrl: envBase || stored?.base_url || DEFAULT_API_BASE_URL,
+      baseUrl: resolveApiBaseUrl({ envBaseUrl: envBase, storedBaseUrl: stored?.base_url }),
       apiKey: envKey,
       json: false,
       source: "env",
@@ -174,7 +179,7 @@ function loadConfig(): Config {
       process.exit(1);
     }
     return {
-      baseUrl: envBase || stored.base_url,
+      baseUrl: resolveApiBaseUrl({ envBaseUrl: envBase, storedBaseUrl: stored.base_url }),
       apiKey: profile.token,
       json: false,
       source: "stored",
@@ -195,16 +200,31 @@ function loadConfigOptional(): Config {
   const envTenant = process.env.OMA_TENANT_ID;
   const stored = readCredentials();
   if (envKey) {
-    return { baseUrl: envBase || stored?.base_url || DEFAULT_API_BASE_URL, apiKey: envKey, json: false, source: "env" };
+    return {
+      baseUrl: resolveApiBaseUrl({ envBaseUrl: envBase, storedBaseUrl: stored?.base_url }),
+      apiKey: envKey,
+      json: false,
+      source: "env",
+    };
   }
   if (stored) {
     const activeId = envTenant || stored.active_tenant_id;
     const profile = stored.tenants[activeId];
     if (profile) {
-      return { baseUrl: envBase || stored.base_url, apiKey: profile.token, json: false, source: "stored" };
+      return {
+        baseUrl: resolveApiBaseUrl({ envBaseUrl: envBase, storedBaseUrl: stored.base_url }),
+        apiKey: profile.token,
+        json: false,
+        source: "stored",
+      };
     }
   }
-  return { baseUrl: envBase || DEFAULT_API_BASE_URL, apiKey: "", json: false, source: "missing" };
+  return {
+    baseUrl: resolveApiBaseUrl({ envBaseUrl: envBase }),
+    apiKey: "",
+    json: false,
+    source: "missing",
+  };
 }
 
 // ─── API Client ───
@@ -577,13 +597,13 @@ async function authLogin(baseUrl: string, requestedTenant?: string): Promise<voi
   const state = randomBytes(16).toString("hex");
   const port = 19500 + Math.floor(Math.random() * 500);
   const callback = `http://127.0.0.1:${port}/callback`;
-  const params = new URLSearchParams({
+  const loginUrl = buildCliLoginUrl({
+    baseUrl,
     callback,
     state,
     hostname: hostname(),
+    tenant: requestedTenant,
   });
-  if (requestedTenant) params.set("tenant", requestedTenant);
-  const loginUrl = `${baseUrl}/cli/login?${params.toString()}`;
 
   interface CallbackToken {
     tenant_id: string;
@@ -789,7 +809,10 @@ const commands: Cmd[] = [
     usage: "oma auth login [--base-url <url>] [--tenant <id>]", desc: "Open browser to authenticate; --tenant pre-picks a workspace",
     http: "POST   /v1/oma/me/cli-tokens (browser handoff via /cli/login)",
     async run(_config, args) {
-      const baseUrl = (flag(args, "--base-url") ?? process.env.OMA_BASE_URL ?? DEFAULT_API_BASE_URL).replace(/\/+$/, "");
+      const baseUrl = resolveLoginBaseUrl({
+        baseUrlFlag: flag(args, "--base-url"),
+        envBaseUrl: process.env.OMA_BASE_URL,
+      });
       const tenant = flag(args, "--tenant");
       await authLogin(baseUrl, tenant);
     },

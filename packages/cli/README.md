@@ -14,6 +14,14 @@ This installs an `oma` binary on your `PATH`. (If a different `oma` is already i
 
 ## Configure
 
+Authenticate interactively with a browser (defaults to `https://app.openma.ai`; override with `--base-url` or `OMA_BASE_URL` for self-hosted deployments):
+
+```bash
+oma auth login
+```
+
+Or configure headless API key auth via environment variables:
+
 ```bash
 export OMA_API_KEY=sk_...
 export OMA_BASE_URL=https://app.openma.ai   # default (Console + API)
