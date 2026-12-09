@@ -26,13 +26,29 @@
  * The publish path keeps the stricter rule: the tag it publishes must point at
  * the exact commit that is published.
  *
+ * `node scripts/release-check.mjs --check-cut [--base-ref HEAD] [--release-ref origin/release]`
+ * blocks cutting `release` from `main` when `origin/release` still carries a
+ * published package version ahead of `main` (unsynced release).
+ *
+ * `node scripts/release-check.mjs --pack-check` runs `npm pack --dry-run --json`
+ * on every public package after build, validating package visibility, OIDC
+ * repository metadata, packed entrypoints, and absence of secret files.
+ *
+ * `node scripts/release-check.mjs --publish-plan [--write-github-output]`
+ * checks npm to list unpublished public package versions and fails loudly when
+ * a Version Packages commit has nothing unpublished to ship.
+ *
+ * `node scripts/release-check.mjs --verify-published` verifies after
+ * `changesets/action` that every expected package version is live on npm with
+ * the expected dist-tag, SLSA OIDC provenance attestation, and remote git tag.
+ *
  * `node scripts/release-check.mjs --audit` reports historical tags. It always
  * exits 0. `--registry` also compares npm dist-tags.
  *
  * This does not bump versions, publish, or create tags.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -50,6 +66,193 @@ const PUBLISH_JSON_KEYS = [
   "exports",
   "engines",
 ];
+const FORBIDDEN_PACK_FILE_RE = /(?:^|\/)(?:\.env(?:\..+)?|\.dev\.vars(?:\..+)?|credentials(?:\.[^/]+)?\.json)$|\.(?:pem|key|p12|pfx)$/i;
+const GITHUB_REPO_URL_RE = /^https:\/\/github\.com\/[^/]+\/[^/]+$/i;
+const RUNTIME_DEP_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
+
+function normalizeRepoUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return "";
+  return rawUrl.trim().replace(/^git\+/, "").replace(/\.git$/, "").replace(/\/+$/, "");
+}
+
+function normalizePackPath(rawPath) {
+  return String(rawPath).replace(/^\.\//, "").replaceAll("\\", "/");
+}
+
+function collectExportPaths(value, out) {
+  if (typeof value === "string") {
+    if (value.startsWith("./") || !value.startsWith("#")) out.add(normalizePackPath(value));
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectExportPaths(item, out);
+    return;
+  }
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) collectExportPaths(child, out);
+  }
+}
+
+export function requiredPackEntrypoints(manifest) {
+  const required = new Set(["package.json"]);
+  if (Array.isArray(manifest.files) && manifest.files.includes("README.md")) {
+    required.add("README.md");
+  }
+  if (typeof manifest.bin === "string" && manifest.bin.trim()) {
+    required.add(normalizePackPath(manifest.bin));
+  } else if (manifest.bin && typeof manifest.bin === "object") {
+    for (const target of Object.values(manifest.bin)) {
+      if (typeof target === "string" && target.trim()) required.add(normalizePackPath(target));
+    }
+  }
+  if (typeof manifest.main === "string" && manifest.main.trim()) {
+    required.add(normalizePackPath(manifest.main));
+  }
+  if (typeof manifest.types === "string" && manifest.types.trim()) {
+    required.add(normalizePackPath(manifest.types));
+  }
+  if (manifest.exports) collectExportPaths(manifest.exports, required);
+  return [...required].sort();
+}
+
+export function validatePublishManifest(manifest, pkgDir, { expectedRepoUrl } = {}) {
+  const name = typeof manifest?.name === "string" ? manifest.name : pkgDir;
+  const errors = [];
+  if (manifest?.private === true) {
+    errors.push(`${name}: public package must not set private: true`);
+  }
+  if (manifest?.publishConfig?.access !== "public") {
+    errors.push(`${name}: publishConfig.access must be "public" for scoped npm publishing`);
+  }
+  const repoUrl = normalizeRepoUrl(
+    typeof manifest?.repository === "string" ? manifest.repository : manifest?.repository?.url,
+  );
+  if (!GITHUB_REPO_URL_RE.test(repoUrl)) {
+    errors.push(`${name}: repository.url must be a canonical https://github.com/<owner>/<repo> URL for npm OIDC provenance`);
+  } else if (expectedRepoUrl && repoUrl.toLowerCase() !== normalizeRepoUrl(expectedRepoUrl).toLowerCase()) {
+    errors.push(`${name}: repository.url is ${repoUrl}, expected ${normalizeRepoUrl(expectedRepoUrl)}`);
+  }
+  const repoDir = typeof manifest?.repository === "object" && manifest.repository ? manifest.repository.directory : null;
+  if (repoDir !== pkgDir) {
+    errors.push(`${name}: repository.directory must be ${JSON.stringify(pkgDir)} for npm OIDC provenance (got ${JSON.stringify(repoDir ?? null)})`);
+  }
+  if (!Array.isArray(manifest?.files) || !manifest.files.includes("dist")) {
+    errors.push(`${name}: files must include "dist"`);
+  }
+  for (const section of RUNTIME_DEP_SECTIONS) {
+    const deps = manifest?.[section];
+    if (!deps || typeof deps !== "object") continue;
+    for (const [depName, spec] of Object.entries(deps)) {
+      if (typeof spec === "string" && spec.trim().startsWith("workspace:")) {
+        errors.push(`${name}: ${section}.${depName} uses ${JSON.stringify(spec)}; publishable packages cannot ship workspace: specifiers`);
+      }
+    }
+  }
+  return errors;
+}
+
+export function validatePackResult(pkg, manifest, packEntry) {
+  const errors = [];
+  const files = Array.isArray(packEntry?.files)
+    ? packEntry.files.map((entry) => normalizePackPath(entry?.path ?? "")).filter(Boolean)
+    : null;
+  if (!files || files.length === 0) {
+    return [`${pkg.name}: npm pack --dry-run returned no files`];
+  }
+  const fileSet = new Set(files);
+  for (const requiredPath of requiredPackEntrypoints(manifest)) {
+    if (!fileSet.has(requiredPath)) {
+      errors.push(`${pkg.name}: packed tarball is missing declared entrypoint ${requiredPath} (did build run?)`);
+    }
+  }
+  for (const file of files) {
+    if (FORBIDDEN_PACK_FILE_RE.test(file)) {
+      errors.push(`${pkg.name}: packed tarball includes forbidden secret/config file ${file}`);
+    }
+  }
+  return errors;
+}
+
+export function expectedDistTag(version, preState) {
+  const parsed = parseVersion(version);
+  if (parsed.prerelease) {
+    return preState?.mode === "pre" && typeof preState.tag === "string"
+      ? preState.tag
+      : parsed.prerelease.split(".")[0];
+  }
+  return preState?.mode === "pre" && typeof preState.tag === "string" ? preState.tag : "latest";
+}
+
+export function evaluatePublishPlan(packages, registryVersionsByName, { isVersionCommit = false } = {}) {
+  const unpublished = [];
+  const alreadyPublished = [];
+  for (const pkg of packages) {
+    const published = new Set(registryVersionsByName[pkg.name] ?? []);
+    if (published.has(pkg.version)) {
+      alreadyPublished.push({ name: pkg.name, version: pkg.version });
+    } else {
+      unpublished.push({ name: pkg.name, version: pkg.version, distTag: pkg.distTag });
+    }
+  }
+  const errors = [];
+  if (unpublished.length === 0 && isVersionCommit) {
+    const summary = alreadyPublished.map((entry) => `${entry.name}@${entry.version}`).join(", ") || "(none)";
+    errors.push(
+      `HEAD is a version commit on release but every public package version is already published on npm (${summary}); refusing silent no-op publish`,
+    );
+  }
+  return {
+    shouldPublish: unpublished.length > 0,
+    unpublished,
+    alreadyPublished,
+    errors,
+  };
+}
+
+export function evaluatePublishedPackageState(expected, { publishedOutput, registryByName, remoteTags } = {}) {
+  const errors = [];
+  if (!Array.isArray(expected) || expected.length === 0) {
+    return {
+      errors: ["no expected packages were provided for post-publish verification"],
+      rows: [],
+    };
+  }
+  if (publishedOutput !== "true") {
+    const list = expected.map((entry) => `${entry.name}@${entry.version}`).join(", ");
+    errors.push(`changesets/action reported published=${JSON.stringify(publishedOutput ?? "")} when ${expected.length} package(s) were expected to publish (${list})`);
+  }
+  const rows = [];
+  for (const item of expected) {
+    const info = registryByName?.[item.name] ?? null;
+    const tag = `${item.name}@${item.version}`;
+    const tagPresent = Boolean(remoteTags?.[tag]);
+    const liveVersionOk = info?.version === item.version;
+    const distTagOk = info?.distTags?.[item.distTag] === item.version;
+    const provenanceOk = Boolean(info?.hasProvenance);
+    if (!liveVersionOk) {
+      errors.push(`${tag}: not found on npm registry (observed ${JSON.stringify(info?.version ?? null)})`);
+    }
+    if (!distTagOk) {
+      errors.push(`${tag}: npm dist-tag ${JSON.stringify(item.distTag)} points to ${JSON.stringify(info?.distTags?.[item.distTag] ?? null)}, expected ${JSON.stringify(item.version)}`);
+    }
+    if (!provenanceOk) {
+      errors.push(`${tag}: npm registry metadata is missing OIDC SLSA provenance attestation`);
+    }
+    if (!tagPresent) {
+      errors.push(`${tag}: expected git tag is missing on origin`);
+    }
+    rows.push({
+      name: item.name,
+      version: item.version,
+      distTag: item.distTag,
+      liveVersionOk,
+      distTagOk,
+      provenanceOk,
+      tagPresent,
+    });
+  }
+  return { errors, rows };
+}
 
 export function parseVersion(version) {
   const match = VERSION_RE.exec(version);
@@ -537,9 +740,13 @@ function fail(title, errors) {
   process.exitCode = 1;
 }
 
-function workingVersion(cwd, pkg) {
+function workingManifest(cwd, pkg) {
   const manifestPath = path.join(cwd, pkg.dir, "package.json");
-  const manifest = readJsonText(readFileSync(manifestPath, "utf8"), manifestPath);
+  return readJsonText(readFileSync(manifestPath, "utf8"), manifestPath);
+}
+
+function workingVersion(cwd, pkg) {
+  const manifest = workingManifest(cwd, pkg);
   if (typeof manifest.version !== "string") throw new Error(`${pkg.dir}/package.json has no string version`);
   return manifest.version;
 }
@@ -744,6 +951,7 @@ function checkPullRequest(cwd, env) {
   errors.push(...missingChangesetErrors(cwd, base.ref, packages, files));
 
   for (const pkg of packages) {
+    errors.push(...validatePublishManifest(workingManifest(cwd, pkg), pkg.dir));
     const tags = packageTags(cwd, pkg.name);
     const baseSha = git(cwd, ["rev-parse", `${base.ref}^{commit}`]);
     const previous = closestAncestorTag(cwd, tags, baseSha);
@@ -792,6 +1000,7 @@ function checkPublish(cwd, env) {
   const headSha = git(cwd, ["rev-parse", "HEAD"]);
   const errors = [];
   for (const pkg of packages) {
+    errors.push(...validatePublishManifest(workingManifest(cwd, pkg), pkg.dir));
     const tags = packageTags(cwd, pkg.name);
     const previous = closestAncestorTag(cwd, tags, headSha);
     const headVersion = workingVersion(cwd, pkg);
@@ -873,15 +1082,249 @@ function printAudit(cwd, registry) {
   }
 }
 
+export function cutSafetyErrors(cwd, { baseRef = "HEAD", releaseRef = "origin/release" } = {}) {
+  const baseSha = gitOk(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]);
+  if (!baseSha) return [`cannot resolve base ref ${baseRef}`];
+  const releaseSha = gitOk(cwd, ["rev-parse", "--verify", "--quiet", `${releaseRef}^{commit}`]);
+  if (!releaseSha) return [];
+  if (execStatus(cwd, ["merge-base", "--is-ancestor", releaseSha, baseSha]) === 0) return [];
+
+  const errors = [];
+  for (const pkg of loadPublishedPackages(cwd)) {
+    const releaseVer = versionAt(cwd, releaseSha, pkg);
+    const baseVer = versionAt(cwd, baseSha, pkg);
+    if (!releaseVer || !baseVer) continue;
+    try {
+      if (compareVersions(parseVersion(releaseVer), parseVersion(baseVer)) > 0) {
+        errors.push(
+          `${pkg.name} on ${releaseRef} (${releaseVer}) is ahead of ${baseRef} (${baseVer}); merge the release → main sync PR before cutting a new release`,
+        );
+      }
+    } catch (error) {
+      errors.push(`${pkg.name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return errors;
+}
+
+function npmBinary() {
+  return process.platform === "win32" ? "npm.cmd" : "npm";
+}
+
+function npmExec(cwd, args) {
+  return execFileSync(npmBinary(), args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function parseJsonArrayFromStdout(raw, label) {
+  const start = raw.indexOf("[");
+  if (start === -1) throw new Error(`Expected JSON array from ${label}`);
+  return JSON.parse(raw.slice(start));
+}
+
+function checkPackDryRun(cwd) {
+  const packages = loadPublishedPackages(cwd);
+  const errors = [];
+  for (const pkg of packages) {
+    const manifest = workingManifest(cwd, pkg);
+    errors.push(...validatePublishManifest(manifest, pkg.dir));
+    let packOutput;
+    try {
+      packOutput = npmExec(path.join(cwd, pkg.dir), ["pack", "--dry-run", "--json"]);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      errors.push(`${pkg.name}: npm pack --dry-run failed: ${detail}`);
+      continue;
+    }
+    let parsed;
+    try {
+      parsed = parseJsonArrayFromStdout(packOutput, `npm pack --dry-run (${pkg.name})`);
+    } catch (error) {
+      errors.push(`${pkg.name}: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    const entry = parsed[0];
+    const packErrors = validatePackResult(pkg, manifest, entry);
+    errors.push(...packErrors);
+    if (packErrors.length === 0) {
+      console.log(`PACK OK ${pkg.name}@${manifest.version} (${entry.files.length} files, ${entry.unpackedSize} bytes unpacked)`);
+    }
+  }
+  if (errors.length > 0) fail("release pack check failed", errors);
+  else console.log("release pack check passed.");
+}
+
+function fetchNpmVersions(cwd, packageName) {
+  try {
+    const raw = npmExec(cwd, ["view", packageName, "versions", "--json"]);
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : typeof parsed === "string" ? [parsed] : [];
+  } catch (error) {
+    const stderr = typeof error === "object" && error && "stderr" in error ? String(error.stderr ?? "") : "";
+    const stdout = typeof error === "object" && error && "stdout" in error ? String(error.stdout ?? "") : "";
+    if (/E404|404 Not Found/i.test(`${stderr}\n${stdout}`)) return [];
+    throw error;
+  }
+}
+
+function isHeadVersionCommit(cwd, packages) {
+  const subject = gitOk(cwd, ["log", "-1", "--format=%s", "HEAD"]) ?? "";
+  if (/^chore:\s*version packages\b/i.test(subject.trim())) return true;
+  const parent = gitOk(cwd, ["rev-parse", "--verify", "--quiet", "HEAD^^{commit}"]);
+  if (!parent) return false;
+  for (const pkg of packages) {
+    const before = versionAt(cwd, parent, pkg);
+    const after = workingVersion(cwd, pkg);
+    if (before && before !== after) return true;
+  }
+  return false;
+}
+
+function runPublishPlan(cwd, env, argv) {
+  const packages = loadPublishedPackages(cwd);
+  const prePath = path.join(cwd, ".changeset", "pre.json");
+  const preState = existsSync(prePath) ? readPreState(readFileSync(prePath, "utf8")) : null;
+  const enriched = packages.map((pkg) => {
+    const version = workingVersion(cwd, pkg);
+    return {
+      ...pkg,
+      version,
+      distTag: expectedDistTag(version, preState),
+    };
+  });
+  const registryVersionsByName = {};
+  for (const pkg of enriched) {
+    registryVersionsByName[pkg.name] = fetchNpmVersions(cwd, pkg.name);
+  }
+  const plan = evaluatePublishPlan(enriched, registryVersionsByName, {
+    isVersionCommit: isHeadVersionCommit(cwd, packages),
+  });
+  console.log(JSON.stringify(plan, null, 2));
+  if (argv.includes("--write-github-output") && env.GITHUB_OUTPUT) {
+    appendFileSync(
+      env.GITHUB_OUTPUT,
+      `should_publish=${plan.shouldPublish ? "true" : "false"}\nexpected_packages=${JSON.stringify(plan.unpublished)}\n`,
+    );
+  }
+  if (plan.errors.length > 0) {
+    fail("release publish plan failed", plan.errors);
+  }
+}
+
+function fetchRegistryPackageInfo(cwd, name, version) {
+  try {
+    const pkgRaw = npmExec(cwd, ["view", `${name}@${version}`, "--json"]);
+    const pkgMeta = JSON.parse(pkgRaw);
+    const distTagsRaw = npmExec(cwd, ["view", name, "dist-tags", "--json"]);
+    const distTags = JSON.parse(distTagsRaw);
+    return {
+      version: typeof pkgMeta?.version === "string" ? pkgMeta.version : null,
+      distTags: distTags && typeof distTags === "object" ? distTags : {},
+      hasProvenance: Boolean(pkgMeta?.dist?.attestations?.provenance?.predicateType),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function remoteTagExists(cwd, tag) {
+  const output = gitOk(cwd, ["ls-remote", "--tags", "origin", `refs/tags/${tag}`]);
+  return Boolean(output && output.trim().length > 0);
+}
+
+function writePublishSummary(env, rows, errors) {
+  if (!env.GITHUB_STEP_SUMMARY) return;
+  const lines = [
+    "### npm Publish Verification",
+    "",
+    "| Package | Version | Dist-tag | Live on npm | Provenance (OIDC) | Git tag |",
+    "|---|---|---|---|---|---|",
+  ];
+  for (const row of rows) {
+    const url = `https://www.npmjs.com/package/${row.name}/v/${row.version}`;
+    lines.push(
+      `| [\`${row.name}\`](${url}) | \`${row.version}\` | \`${row.distTag}\` | ${row.liveVersionOk && row.distTagOk ? "yes" : "NO"} | ${row.provenanceOk ? "SLSA OIDC" : "MISSING"} | ${row.tagPresent ? "yes" : "NO"} |`,
+    );
+  }
+  if (errors.length > 0) {
+    lines.push("", "**Verification failures:**", ...errors.map((error) => `- ${error}`));
+  }
+  lines.push("");
+  appendFileSync(env.GITHUB_STEP_SUMMARY, `${lines.join("\n")}\n`);
+}
+
+async function runVerifyPublished(cwd, env) {
+  let expected = [];
+  if (env.EXPECTED_PACKAGES) {
+    expected = readJsonText(env.EXPECTED_PACKAGES, "EXPECTED_PACKAGES");
+  }
+  const publishedOutput = env.CHANGESETS_PUBLISHED ?? "";
+  const maxAttempts = Number(env.PUBLISH_VERIFY_ATTEMPTS ?? 6);
+  const delayMs = Number(env.PUBLISH_VERIFY_DELAY_MS ?? 5000);
+
+  let evaluation = { errors: [], rows: [] };
+  for (let attempt = 1; attempt <= Math.max(1, maxAttempts); attempt += 1) {
+    const registryByName = {};
+    const remoteTags = {};
+    for (const item of expected) {
+      registryByName[item.name] = fetchRegistryPackageInfo(cwd, item.name, item.version);
+      remoteTags[`${item.name}@${item.version}`] = remoteTagExists(cwd, `${item.name}@${item.version}`);
+    }
+    evaluation = evaluatePublishedPackageState(expected, {
+      publishedOutput,
+      registryByName,
+      remoteTags,
+    });
+    if (evaluation.errors.length === 0 || attempt === maxAttempts) break;
+    console.log(`Waiting for npm registry/tag propagation (attempt ${attempt}/${maxAttempts})...`);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  writePublishSummary(env, evaluation.rows, evaluation.errors);
+  if (evaluation.errors.length > 0) {
+    fail("post-publish verification failed", evaluation.errors);
+  } else {
+    console.log(`Verified ${evaluation.rows.length} published package(s) on npm with OIDC provenance and git tags.`);
+  }
+}
+
+function argValue(argv, flagName) {
+  const index = argv.indexOf(flagName);
+  return index !== -1 && index + 1 < argv.length ? argv[index + 1] : undefined;
+}
+
 function isDirectRun() {
   const entry = process.argv[1];
   if (!entry) return false;
   return import.meta.url === pathToFileURL(path.resolve(entry)).href;
 }
 
-export function runReleaseCheck(cwd, env, argv) {
+export async function runReleaseCheck(cwd, env, argv) {
   if (argv.includes("--audit")) {
     printAudit(cwd, argv.includes("--registry"));
+    return;
+  }
+  if (argv.includes("--check-cut")) {
+    const errors = cutSafetyErrors(cwd, {
+      baseRef: argValue(argv, "--base-ref") ?? "HEAD",
+      releaseRef: argValue(argv, "--release-ref") ?? "origin/release",
+    });
+    if (errors.length > 0) fail("release cut blocked", errors);
+    else console.log("release cut safety check passed.");
+    return;
+  }
+  if (argv.includes("--pack-check")) {
+    checkPackDryRun(cwd);
+    return;
+  }
+  if (argv.includes("--publish-plan")) {
+    runPublishPlan(cwd, env, argv);
+    return;
+  }
+  if (argv.includes("--verify-published")) {
+    await runVerifyPublished(cwd, env);
     return;
   }
   if (argv.includes("--publish")) checkPublish(cwd, env);
@@ -894,7 +1337,7 @@ export function runReleaseCheck(cwd, env, argv) {
 
 if (isDirectRun()) {
   try {
-    runReleaseCheck(process.cwd(), process.env, process.argv.slice(2));
+    await runReleaseCheck(process.cwd(), process.env, process.argv.slice(2));
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

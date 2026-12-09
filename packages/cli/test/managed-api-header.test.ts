@@ -33,6 +33,33 @@ afterEach(async () => {
   ));
 });
 
+async function findClosedNonEphemeralPort(): Promise<number> {
+  // Stay below both Linux (32768+) and macOS (49152+) OS ephemeral ranges and
+  // outside WHATWG Fetch's bad-port list so parallel `listen(0)` test servers
+  // never reuse this closed port before the CLI child process connects.
+  const start = 29_000 + Math.floor(Math.random() * 900);
+  for (let offset = 0; offset < 50; offset++) {
+    const port = start + offset;
+    const server = createServer();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, "127.0.0.1", () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+      return port;
+    } catch {
+      server.close();
+    }
+  }
+  throw new Error("could not find an unbound loopback port in 29000-29950");
+}
+
 describe("Managed Agents CLI transport", () => {
   it("advertises POST CLI OAuth instead of the removed GET authorize endpoint", async () => {
     const result = await runCli("https://cp.example.test", "api", "mcp");
@@ -41,18 +68,8 @@ describe("Managed Agents CLI transport", () => {
   });
 
   it("surfaces the socket error code when agents list cannot reach the server", async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const address = server.address();
-    if (!address || typeof address === "string") {
-      throw new Error("test server did not bind TCP");
-    }
-    const baseURL = `http://127.0.0.1:${address.port}`;
-    await new Promise<void>((resolve, reject) =>
-      server.close((error) => (error ? reject(error) : resolve())),
-    );
-
-    await expect(runCli(baseURL, "agents", "list")).rejects.toMatchObject({
+    const port = await findClosedNonEphemeralPort();
+    await expect(runCli(`http://127.0.0.1:${port}`, "agents", "list")).rejects.toMatchObject({
       stderr: expect.stringContaining("ECONNREFUSED"),
     });
   });
