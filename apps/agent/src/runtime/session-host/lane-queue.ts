@@ -443,6 +443,10 @@ export async function drainSessionDoEventQueue(
     const executionStore = await port.getExecutionStore();
 
     if (executionStore !== null) {
+      // Once runSessionDoLaneExecution finishes and removes its fence, the
+      // host's final pre-settle renewNow() must not re-insert that finished
+      // attempt back into port.executionFences.
+      let finishedAttemptId: string | null = null;
       const host = new SessionExecutionHost({
         store: executionStore,
         scope: {
@@ -456,6 +460,7 @@ export async function drainSessionDoEventQueue(
         leaseTtlMs: sessionExecutionLeaseTtlMs(port.env.OMA_SESSION_EXECUTION_LEASE_TTL_MS),
         heartbeatIntervalMs: Math.floor(sessionExecutionLeaseTtlMs(port.env.OMA_SESSION_EXECUTION_LEASE_TTL_MS) / 3),
         onFenceChanged: (fence) => {
+          if (fence.attemptId === finishedAttemptId) return;
           const previous = port.executionFences.get(threadId);
           port.executionFences.set(threadId, fence);
           if (previous?.attemptId !== fence.attemptId) {
@@ -482,7 +487,14 @@ export async function drainSessionDoEventQueue(
             port.broadcastedMessageIds.clear();
             return port.getPendingToolCalls(threadId).length > 0;
           },
-          run: (execution, fence, signal) => runSessionDoLaneExecution(port, threadId, history, execution, fence, signal),
+          run: async (execution, fence, signal) => {
+            if (finishedAttemptId === fence.attemptId) finishedAttemptId = null;
+            try {
+              return await runSessionDoLaneExecution(port, threadId, history, execution, fence, signal);
+            } finally {
+              finishedAttemptId = fence.attemptId;
+            }
+          },
           admitUnclaimed: () => port.admitQueueFallback(executionStore, threadId),
           failed: (error) => {
             if (port.reportedTurnErrors.has(error) || isTurnCancellationError(error)) return;
