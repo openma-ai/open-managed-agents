@@ -80,6 +80,16 @@ describe("main-node sandbox provider selection", () => {
     expect(adapter.sandboxProvider.discard).toBeTypeOf("function");
   });
 
+  it("loads the SandboxPlease factory and provider port from the selected package", async () => {
+    const selection = resolveSandboxProviderModule("sandboxplease");
+    const adapter = await import(selection.modulePath);
+    expect(adapter.sandboxFactory).toBeTypeOf("function");
+    expect(adapter.sandboxFactory.capabilities).toEqual({ allocationIsolation: true });
+    expect(adapter.sandboxProvider.create).toBeTypeOf("function");
+    expect(adapter.sandboxProvider.resume).toBeTypeOf("function");
+    expect(adapter.sandboxProvider.restore).toBeTypeOf("function");
+  });
+
   it("does not expose subprocess as a production provider", () => {
     expect(SANDBOX_PROVIDER_PATHS).not.toHaveProperty("subprocess");
   });

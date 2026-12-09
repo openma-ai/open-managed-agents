@@ -851,6 +851,9 @@ importers:
       '@open-managed-agents/sandbox-adapter-opensandbox':
         specifier: workspace:*
         version: link:../../packages/sandbox-adapter-opensandbox
+      '@open-managed-agents/sandbox-adapter-sandboxplease':
+        specifier: workspace:*
+        version: link:../../packages/sandbox-adapter-sandboxplease
       '@open-managed-agents/schema':
         specifier: workspace:*
         version: link:../../packages/schema
@@ -4294,6 +4297,22 @@ importers:
       undici:
         specifier: 8.12.4
         version: 8.12.4
+      vitest:
+        specifier: ^5.0.5
+        version: 5.0.5(@opentelemetry/api@1.10.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.21.0)(yaml@2.9.1))
+
+  packages/sandbox-adapter-sandboxplease:
+    dependencies:
+      '@open-managed-agents/sandbox':
+        specifier: workspace:*
+        version: link:../sandbox
+    devDependencies:
+      '@types/node':
+        specifier: ^26.6.11
+        version: 26.6.11
+      sandboxplease:
+        specifier: 0.5.0
+        version: 0.5.0
       vitest:
         specifier: ^5.0.5
         version: 5.0.5(@opentelemetry/api@1.10.0)(@types/node@26.6.11)(@vitest/coverage-v8@5.0.5)(jsdom@29.1.1(@noble/hashes@2.2.0))(msw@2.14.6(@types/node@26.6.11)(typescript@7.0.2))(vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.6.1)(tsx@4.21.0)(yaml@2.9.1))
@@ -14119,6 +14138,10 @@ packages:
   sax@1.6.1:
     resolution: {integrity: sha512-42tBVwLWnaQvW5zc4HbZrTuWccECCZfBi92FDuwtqxasH+JbPB3/FOKb1m222K42R4WxuxzzMsTswfzgtSu64Q==}
     engines: {node: '>=11.0.0'}
+
+  sandboxplease@0.5.0:
+    resolution: {integrity: sha512-tdTD5ydywbrBcQ/WIQabGCQa53uNx9GHNjjOceCUnVpo1iV6MYxYhNWirF02fS4qB0XKzKG0lFNmrt9HMV7F8Q==}
+    engines: {node: '>=20'}
 
   saxes@6.0.0:
     resolution: {integrity: sha512-xAg7SOnEhrm5zI3puOOKyy1OMcMlIJZYNJY7xLBwSze0UjhPLnWfj2GF2EpT0jmzaJKIWKHLsaSSajf35bcYnA==}
@@ -25229,6 +25252,8 @@ snapshots:
       '@bruits/satteri-win32-x64-msvc': 0.11.7
 
   sax@1.6.1: {}
+
+  sandboxplease@0.5.0: {}
 
   saxes@6.0.0:
     dependencies:

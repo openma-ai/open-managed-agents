@@ -216,6 +216,7 @@ const SESSION_SANDBOX_PROVIDERS: Partial<Record<string, string>> = {
   opensandbox: "opensandbox",
   groundbox: "groundbox",
   mabox: "mabox",
+  sandboxplease: "sandboxplease",
 };
 
 /** The provider's v1 SandboxProviderPort, when its module exports one

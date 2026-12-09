@@ -73,6 +73,18 @@ factory reads only its own keys (`E2B_API_KEY`, `BOXRUN_URL`, `SANDBOX_IMAGE`,
 | `opensandbox` | `@open-managed-agents/sandbox-adapter-opensandbox` |
 | `e2b` | `@open-managed-agents/sandbox-adapter-e2b` |
 | `groundbox` | `@open-managed-agents/sandbox-adapter-groundbox` |
+| `sandboxplease` | `@open-managed-agents/sandbox-adapter-sandboxplease` |
+
+For the Node sandbox backend, select `SANDBOX_PROVIDER=sandboxplease` and set
+`SANDBOXPLEASE_API_KEY`. Install the optional `sandboxplease@0.5.0` SDK in the
+workspace root or include that package in the Docker build's `SANDBOX_PROVIDERS`.
+Set `SANDBOXPLEASE_SANDBOX=e2b` to pin E2B, or omit it to use automatic routing.
+
+Allocations use a small sandbox with a 15-minute lifetime. Foreground commands
+and file operations are supported. Detached commands, ACP, lease renewal, and
+session checkpoints are unavailable. Session outputs use final collection.
+Leave `SANDBOX_IMAGE` unset for the default template. E2B on credits cannot
+boot an arbitrary container image.
 
 An empty, unknown, or `subprocess` value throws. `OPENMA_TEST_SANDBOX_PROVIDER=local-subprocess`
 loads `@open-managed-agents/sandbox/adapters/local-subprocess` only when
