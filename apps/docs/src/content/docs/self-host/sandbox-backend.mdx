@@ -80,11 +80,17 @@ For the Node sandbox backend, select `SANDBOX_PROVIDER=sandboxplease` and set
 workspace root or include that package in the Docker build's `SANDBOX_PROVIDERS`.
 Set `SANDBOXPLEASE_SANDBOX=e2b` to pin E2B, or omit it to use automatic routing.
 
-Allocations use a small sandbox with a 15-minute lifetime. Foreground commands
-and file operations are supported. Detached commands, ACP, lease renewal, and
-session checkpoints are unavailable. Session outputs use final collection.
-Leave `SANDBOX_IMAGE` unset for the default template. E2B on credits cannot
-boot an arbitrary container image.
+Sessions use the Sandbox SDK v2 adapter: commands, files, background and ACP
+processes, managed workers, pause and resume, and snapshots where the chosen
+provider has them. SandboxPlease has no stdin on exec, so a process's stdin is
+a FIFO written by one call per write, which adds a round trip per write.
+`SANDBOXPLEASE_SIZE` sets the size (`small` by default),
+`SANDBOXPLEASE_IDLE_TIMEOUT_MS` the idle timeout (the idle pause plus 15
+minutes by default) and `SANDBOXPLEASE_MAX_LIFETIME_MS` the lifetime of one run
+(1 hour by default). SandboxPlease has no labels, so a sandbox whose handle was
+lost ends on its idle timeout instead of being listed and reaped. Leave
+`SANDBOX_IMAGE` unset for the default template. E2B on credits cannot boot an
+arbitrary container image.
 
 An empty, unknown, or `subprocess` value throws. `OPENMA_TEST_SANDBOX_PROVIDER=local-subprocess`
 loads `@open-managed-agents/sandbox/adapters/local-subprocess` only when

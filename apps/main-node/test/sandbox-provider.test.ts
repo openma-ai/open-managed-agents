@@ -80,14 +80,13 @@ describe("main-node sandbox provider selection", () => {
     expect(adapter.sandboxProvider.discard).toBeTypeOf("function");
   });
 
-  it("loads the SandboxPlease factory and provider port from the selected package", async () => {
+  it("loads the SandboxPlease Sandbox SDK v2 adapter from the selected package", async () => {
     const selection = resolveSandboxProviderModule("sandboxplease");
+    const v2 = await import(`${selection.modulePath}/v2`);
+    expect(v2.createSandboxPleaseV2Adapter).toBeTypeOf("function");
     const adapter = await import(selection.modulePath);
-    expect(adapter.sandboxFactory).toBeTypeOf("function");
-    expect(adapter.sandboxFactory.capabilities).toEqual({ allocationIsolation: true });
-    expect(adapter.sandboxProvider.create).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.resume).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.restore).toBeTypeOf("function");
+    expect(adapter).not.toHaveProperty("sandboxFactory");
+    expect(adapter).not.toHaveProperty("sandboxProvider");
   });
 
   it("does not expose subprocess as a production provider", () => {
@@ -111,7 +110,7 @@ describe("main-node sandbox provider selection", () => {
 
   it("lists the isolated providers when selection is invalid", () => {
     expect(() => resolveSandboxProviderModule("unknown")).toThrow(
-      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b, groundbox, cloudflare-bridge, mabox/,
+      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b, groundbox, sandboxplease, cloudflare-bridge, mabox/,
     );
   });
 });

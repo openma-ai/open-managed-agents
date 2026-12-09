@@ -1,36 +1,61 @@
 import type {
+  FullHarnessSandboxPort,
+  ProcessHandle,
   SandboxCheckpointHandle,
   SandboxCheckpointKind,
-  SandboxFactory,
-  SandboxFactoryContext,
-  SandboxFactoryEnv,
-  SandboxPort,
-  SandboxProviderPort,
-  SandboxRuntimePort,
+  SandboxDuplexProcess,
+  SandboxDuplexProcessSpec,
+  SandboxManagedProcessHandle,
+  SandboxManagedProcessSpec,
   SandboxRuntimeStatus,
   SandboxSessionOutputMountPort,
 } from "@open-managed-agents/sandbox";
 import { PLATFORM_ROOT, SandboxGoneError, workspaceRootFromProbe } from "@open-managed-agents/sandbox";
+import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit";
 import type { Sandbox, SandboxPlease } from "sandboxplease";
+import { quote, spawnDuplex, startBackground, type ProcessExecutor } from "./process";
 
-const PROVIDER = "sandboxplease";
+export const SANDBOXPLEASE_PROVIDER = "sandboxplease";
 const OUTPUTS = "/mnt/session/outputs";
+/** Longest single exec the SandboxPlease API runs. */
+const MAX_EXEC_SECONDS = 600;
 
-async function clientFor(env: SandboxFactoryEnv): Promise<SandboxPlease> {
+export interface SandboxPleaseConnection {
+  apiKey: string;
+  /** `"auto"`, a provider (`"e2b"`) or a provider and size (`"e2b/large"`). */
+  sandbox: string;
+  size: string;
+  baseURL?: string;
+}
+
+export function optionsFromEnvironment(env: Readonly<Record<string, string | undefined>>): SandboxPleaseConnection {
   const apiKey = env.SANDBOXPLEASE_API_KEY?.trim();
   if (!apiKey) throw new Error("SandboxPlease requires SANDBOXPLEASE_API_KEY");
+  const baseURL = env.SANDBOXPLEASE_BASE_URL?.trim();
+  return {
+    apiKey,
+    sandbox: env.SANDBOXPLEASE_SANDBOX?.trim() || "auto",
+    size: env.SANDBOXPLEASE_SIZE?.trim() || "small",
+    ...(baseURL ? { baseURL } : {}),
+  };
+}
+
+export async function createSandboxPleaseClient(connection: SandboxPleaseConnection): Promise<SandboxPlease> {
   const { SandboxPlease } = await import("sandboxplease").catch(() => {
     throw new Error("SandboxPlease requires the optional sandboxplease SDK");
   });
-  return new SandboxPlease({ apiKey });
+  return new SandboxPlease({
+    apiKey: connection.apiKey,
+    ...(connection.baseURL ? { baseURL: connection.baseURL } : {}),
+  });
 }
 
-function errorCode(error: unknown): string | undefined {
+export function errorCode(error: unknown): string | undefined {
   return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
     ? error.code : undefined;
 }
 
-function isGone(error: unknown): boolean {
+export function isGone(error: unknown): boolean {
   return errorCode(error) === "sandbox_ended" || errorCode(error) === "not_found";
 }
 
@@ -42,23 +67,31 @@ async function call<T>(operation: string, run: () => Promise<T>, { sandbox = fal
       throw new SandboxGoneError("SandboxPlease sandbox no longer exists");
     }
     if (file && isGone(error)) throw new Error("No such file in the SandboxPlease sandbox");
-    throw new Error(`SandboxPlease ${operation} failed (${errorCode(error) ?? "unknown error"})`);
+    throw new Error(`SandboxPlease ${operation} failed (${errorCode(error) ?? "unknown error"})`, { cause: error });
   }
 }
 
-function quote(value: string): string {
-  return "'" + value.replaceAll("'", "'\\''") + "'";
-}
-
-export class SandboxPleaseSandbox implements SandboxPort, SandboxRuntimePort, SandboxSessionOutputMountPort {
+export class SandboxPleaseSandbox implements FullHarnessSandboxPort, SandboxSessionOutputMountPort {
   private env: Record<string, string> = {};
   private secrets: Array<{ prefix: string; values: Record<string, string> }> = [];
+  private readonly processes: ProcessExecutor;
 
   constructor(
     private readonly client: SandboxPlease,
     private readonly sandbox: Sandbox,
     private readonly workspaceRoot: string,
-  ) {}
+  ) {
+    this.processes = {
+      run: (cmd, options) => call("exec", () => this.sandbox.exec(cmd, {
+        cwd: options.cwd ?? this.workspaceRoot,
+        timeout: options.timeoutSeconds,
+        ...(options.env ? { env: options.env } : {}),
+        ...(options.onStdout ? { onStdout: options.onStdout } : {}),
+        ...(options.onStderr ? { onStderr: options.onStderr } : {}),
+      }), { sandbox: true }),
+      isGone: async () => (await this.status()) === "stopped",
+    };
+  }
 
   get id(): string { return this.sandbox.id; }
   get provider(): string { return this.sandbox.provider; }
@@ -74,23 +107,38 @@ export class SandboxPleaseSandbox implements SandboxPort, SandboxRuntimePort, Sa
     this.secrets.push({ prefix, values });
   }
 
-  async exec(command: string, timeout = 120_000): Promise<string> {
+  commandEnv(command: string): Record<string, string> {
     const env = { ...this.env };
     for (const { prefix, values } of this.secrets) {
       if (command.startsWith(prefix)) Object.assign(env, values);
     }
-    const { stdout, stderr, exitCode } = await call("exec", () => this.sandbox.exec(command, {
-      cwd: this.workspaceRoot,
-      timeout: Math.min(600, Math.max(1, Math.ceil(timeout / 1000))),
-      env,
-    }), { sandbox: true });
+    return env;
+  }
+
+  async execRaw(command: string, options: { timeoutMs?: number; env?: Record<string, string> } = {}) {
+    return this.processes.run(command, {
+      env: options.env ?? this.commandEnv(command),
+      timeoutSeconds: Math.min(MAX_EXEC_SECONDS, Math.max(1, Math.ceil((options.timeoutMs ?? 120_000) / 1000))),
+    });
+  }
+
+  async exec(command: string, timeout = 120_000): Promise<string> {
+    const { stdout, stderr, exitCode } = await this.execRaw(command, { timeoutMs: timeout });
     const separator = stdout && !stdout.endsWith("\n") ? "\n" : "";
     return (stdout + (stderr ? separator + stderr : "")).trimEnd()
       + (exitCode === 0 ? "" : `\n[exit ${exitCode}]`);
   }
 
-  async startProcess(): Promise<never> {
-    throw new Error("SandboxPlease SDK 0.5.0 does not support detached commands");
+  async startProcess(command: string): Promise<ProcessHandle> {
+    return startBackground(this.processes, command, { cwd: this.workspaceRoot, env: this.commandEnv(command) });
+  }
+
+  async spawnDuplexProcess(spec: SandboxDuplexProcessSpec): Promise<SandboxDuplexProcess> {
+    return spawnDuplex(this.processes, spec, { cwd: this.workspaceRoot, env: this.commandEnv(spec.command) });
+  }
+
+  async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
+    return startManagedProcessViaDuplex(this, spec, { idPrefix: "sandboxplease", defaultCwd: this.workspaceRoot });
   }
 
   private path(path: string): string {
@@ -125,7 +173,7 @@ export class SandboxPleaseSandbox implements SandboxPort, SandboxRuntimePort, Sa
     }), { sandbox: true });
   }
 
-  runtimeHandle() { return { provider: PROVIDER, runtimeId: this.id }; }
+  runtimeHandle() { return { provider: SANDBOXPLEASE_PROVIDER, runtimeId: this.id }; }
 
   runtimeCapabilities() {
     return { lease: false, suspend: [], checkpoint: [] };
@@ -142,19 +190,19 @@ export class SandboxPleaseSandbox implements SandboxPort, SandboxRuntimePort, Sa
   }
 
   async renewLease(): Promise<never> {
-    throw new Error("SandboxPlease SDK 0.5.0 does not support lease renewal");
+    throw new Error("SandboxPlease has no lease renewal: any call resets its idle timeout");
   }
 
   async suspend(_input: { kind: SandboxCheckpointKind }): Promise<never> {
-    throw new Error("SandboxPlease adapter does not support session suspension");
+    throw new Error("SandboxPlease pauses through the Sandbox SDK v2 lifecycle");
   }
 
   async resume(_checkpoint: SandboxCheckpointHandle): Promise<never> {
-    throw new Error("SandboxPlease adapter does not support session suspension");
+    throw new Error("SandboxPlease resumes through the Sandbox SDK v2 lifecycle");
   }
 
   async checkpoint(_input: { kind: SandboxCheckpointKind }): Promise<never> {
-    throw new Error("SandboxPlease adapter does not support session checkpoints");
+    throw new Error("SandboxPlease snapshots through the Sandbox SDK v2 lifecycle");
   }
 
   async destroy(): Promise<void> {
@@ -169,57 +217,18 @@ function writableDirectory(path: string): string {
   return `(mkdir -p ${directory} && test -w ${directory}) || (sudo -n mkdir -p ${directory} && sudo -n chown "$(id -u):$(id -g)" ${directory})`;
 }
 
-async function prepare(client: SandboxPlease, sandbox: Sandbox): Promise<SandboxPleaseSandbox> {
+/** Resolves the workspace root and makes the platform directories writable. */
+export async function prepareSandboxPleaseRuntime(
+  client: SandboxPlease,
+  sandbox: Sandbox,
+  setup?: string,
+): Promise<SandboxPleaseSandbox> {
   const workspaceRoot = workspaceRootFromProbe((await call("probe workspace", () =>
     sandbox.exec("pwd", { check: true, timeout: 30 }), { sandbox: true })).stdout);
+  const directories = [workspaceRoot, PLATFORM_ROOT, OUTPUTS, "/mnt/memory"].map(writableDirectory).join(" && ");
   await call("prepare workspace", () => sandbox.exec(
-    `${writableDirectory(workspaceRoot)} && ${writableDirectory(PLATFORM_ROOT)}`,
-    { check: true, timeout: 30 },
+    [directories, setup].filter(Boolean).join("\n"),
+    { check: true, timeout: 120 },
   ), { sandbox: true });
   return new SandboxPleaseSandbox(client, sandbox, workspaceRoot);
 }
-
-export const sandboxProvider: SandboxProviderPort<SandboxPleaseSandbox> = {
-  async create(ctx, env) {
-    const sandbox = env.SANDBOXPLEASE_SANDBOX?.trim() || "auto";
-    const template = ctx.image?.reference ?? env.SANDBOX_IMAGE?.trim();
-    if (template && /^e2b(?:\/|$)/.test(sandbox)) {
-      throw new Error("SandboxPlease cannot use a custom OpenMA container image on E2B");
-    }
-    const client = await clientFor(env);
-    const created = await call("create", () => client.sandboxes.create({
-      sandbox,
-      ...(template && { template }),
-      size: "small",
-      timeout: 900,
-    }));
-    try {
-      return await prepare(client, created);
-    } catch (error) {
-      try {
-        await call("clean up", () => created.kill());
-      } catch (cleanup) {
-        throw new AggregateError([error, cleanup], `SandboxPlease could not prepare or clean up sandbox ${created.id}`);
-      }
-      throw error;
-    }
-  },
-
-  async resume(handle, _ctx, env) {
-    if (handle.provider !== PROVIDER || !handle.runtimeId) throw new Error("Incompatible SandboxPlease runtime handle");
-    const client = await clientFor(env);
-    const sandbox = await call("attach", () => client.sandboxes.get(handle.runtimeId), { sandbox: true });
-    if (sandbox.status === "killed") throw new SandboxGoneError("SandboxPlease sandbox no longer exists");
-    if (sandbox.status === "paused") await call("resume", () => sandbox.resume(), { sandbox: true });
-    return prepare(client, sandbox);
-  },
-
-  async restore() {
-    throw new Error("SandboxPlease adapter does not support session checkpoints");
-  },
-};
-
-export const sandboxFactory: SandboxFactory = Object.assign(
-  (ctx: SandboxFactoryContext, env: SandboxFactoryEnv) => sandboxProvider.create(ctx, env),
-  { capabilities: { allocationIsolation: true } },
-);
