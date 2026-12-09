@@ -18,7 +18,8 @@ export type ManagedRuntimeProviderId =
   | "vercel"
   | "modal"
   | "superserve"
-  | "mabox";
+  | "mabox"
+  | "sandboxplease";
 
 export type ManagedRuntimeProviderStatus =
   | "managed-runtime"
@@ -472,6 +473,47 @@ const profiles = [
       unavailable: ["native_host_memory_store_mount"],
     },
     reason: "The mabox adapter speaks mabox's HTTP control plane and native 3-pipe Virtio-VSOCK / Edge WebSocket stdio directly with zero external SDK dependencies, implementing FullHarnessSandboxPort and Sandbox SDK v2 (acquire/attach/keepAlive/checkpoint/pause/resume/snapshotEnvironment/list/release/discard).",
+  },
+  {
+    id: "sandboxplease",
+    managedRuntime: true,
+    status: "managed-runtime",
+    driverLanes: ["ama_worker", "openma_supervised"],
+    lifecycle: {
+      lease: "host-fenced",
+      suspendResume: "provider-specific",
+      hardTerminate: "supported",
+      orphanReap: "provider-specific",
+    },
+    workspace: {
+      strategies: ["retained_runtime", "checkpoint_restore"],
+      durability: "best_effort",
+    },
+    outputs: {
+      strategies: ["final_collect"],
+      durability: "durable",
+    },
+    runtimeCheckpoints: [],
+    sandboxPortFacts: {
+      available: [
+        "duplex_process_over_exec",
+        "managed_process_replacement_env",
+        "workspace_file_io",
+        "binary_file_io",
+        "sandbox_sdk_v2_lifecycle",
+        "provider_pause_resume",
+        "provider_snapshot",
+        "idle_timeout_reclaim",
+      ],
+      unavailable: [
+        "native_stdin",
+        "provider_labels",
+        "provider_lease_renewal",
+        "provider_firewall_update",
+        "process_memory_checkpoint",
+      ],
+    },
+    reason: "SandboxPlease routes one API to several sandbox providers. Its exec has no stdin and no detached mode, so live processes run detached with a FIFO for stdin, written by one exec per write, and output streamed by a tail exec. Pause and snapshots depend on the provider the sandbox runs on; orphans end on the idle timeout because SandboxPlease has no labels to list by.",
   },
 ] as const satisfies readonly ManagedRuntimeProviderConformance[];
 

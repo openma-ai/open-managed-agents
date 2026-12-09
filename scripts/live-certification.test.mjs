@@ -357,6 +357,7 @@ test("default matrix names every supported provider and system certification lan
       "daytona",
       "e2b",
       "groundbox",
+      "sandboxplease",
       "modal",
       "sprites",
       "superserve",

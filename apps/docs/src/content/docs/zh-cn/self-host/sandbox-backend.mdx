@@ -54,6 +54,20 @@ export type SandboxFactory = (
 | `opensandbox` | `@open-managed-agents/sandbox-adapter-opensandbox` |
 | `e2b` | `@open-managed-agents/sandbox-adapter-e2b` |
 | `groundbox` | `@open-managed-agents/sandbox-adapter-groundbox` |
+| `sandboxplease` | `@open-managed-agents/sandbox-adapter-sandboxplease` |
+
+在 Node 沙箱后端中，设置 `SANDBOX_PROVIDER=sandboxplease` 和
+`SANDBOXPLEASE_API_KEY`。在工作区根目录安装可选 SDK `sandboxplease@0.5.0`，
+或在 Docker 构建的 `SANDBOX_PROVIDERS` 中包含该包。
+设置 `SANDBOXPLEASE_SANDBOX=e2b` 可固定使用 E2B，省略则自动路由。
+
+会话使用 Sandbox SDK v2 适配器：命令、文件、后台与 ACP 进程、托管 worker，
+以及所选提供商支持时的暂停/恢复和快照。SandboxPlease 的 exec 没有 stdin，
+进程的 stdin 是一个 FIFO，每次写入需要一次调用。
+`SANDBOXPLEASE_SIZE` 设置规格（默认 `small`），`SANDBOXPLEASE_IDLE_TIMEOUT_MS`
+设置空闲超时（默认为空闲暂停时间加 15 分钟），`SANDBOXPLEASE_MAX_LIFETIME_MS`
+设置单次运行时长（默认 1 小时）。SandboxPlease 没有标签，丢失句柄的沙箱会在空闲超时后结束，
+而不是被列出回收。不设置 `SANDBOX_IMAGE` 时使用默认模板。E2B 的积分模式无法启动任意容器镜像。
 
 空值、未知值或 `subprocess` 会抛错。仅当 `NODE_ENV=test` 时，`OPENMA_TEST_SANDBOX_PROVIDER=local-subprocess` 才加载 `@open-managed-agents/sandbox/adapters/local-subprocess`。该适配器没有隔离边界。
 
