@@ -4,15 +4,22 @@
  * (CONTRIBUTING.md "Harness primitive completeness (mandatory merge gate)").
  *
  * Every provider registered in `apps/main-node/src/sandbox-provider.ts`
- * (`SANDBOX_PROVIDER_PATHS`) must implement the complete OpenMA harness
+ * (`SANDBOX_PROVIDER_PATHS`) must implement the pure Sandbox SDK v2 harness
  * primitive surface:
- *   - sandboxFactory   (with `allocationIsolation: true`)
- *   - sandboxProvider  (SandboxProviderPort: create/resume/restore)
- *   - duplexProcess    (SandboxDuplexProcessPort: spawnDuplexProcess for ACP)
- *   - managedProcess   (SandboxManagedProcessPort: startManagedProcess for Work)
  *   - v2Adapter        (Sandbox SDK v2 `./v2` SandboxAdapterPort wired in main-node)
+ *   - duplexProcess    (SandboxDuplexProcessPort: spawnDuplexProcess for ACP)
+ *   - managedProcess   (SandboxManagedProcessPort: startManagedProcess for Work;
+ *                       can delegate in one line to `startManagedProcessViaDuplex`
+ *                       from `@open-managed-agents/sandbox-port-kit`)
  *   - conformance      (registered in packages/managed-runtime-host/src/provider-conformance.ts)
  *   - liveTest         (opt-in live/certification test against the real service)
+ *
+ * New providers do NOT need legacy v1 `sandboxFactory` or `sandboxProvider`
+ * exports — Node composes pure-v2 providers directly via `sessionSandboxAdapter`.
+ * Platform capabilities a vendor genuinely lacks (pause, checkpoint,
+ * environment snapshots, native egress/storage) degrade explicitly inside the
+ * v2 contract (`{ kind: "self" }`, omitting optional `snapshotEnvironment`,
+ * port-kit fallbacks).
  *
  * Pre-existing legacy providers with known gaps are recorded in
  * `LEGACY_PRIMITIVE_GAPS` as a strictly shrinking ratchet:
@@ -25,11 +32,9 @@ import { extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const REQUIRED_PRIMITIVES = [
-  "sandboxFactory",
-  "sandboxProvider",
+  "v2Adapter",
   "duplexProcess",
   "managedProcess",
-  "v2Adapter",
   "conformance",
   "liveTest",
 ];
@@ -43,28 +48,23 @@ export const REQUIRED_PRIMITIVES = [
  * legacy provider closes that gap (stale entries fail CI).
  */
 export const LEGACY_PRIMITIVE_GAPS = {
-  e2b: {},
   sprites: {
-    sandboxProvider: "legacy managed-runtime-sprites exports sandboxFactory without v1 SandboxProviderPort",
     managedProcess: "legacy managed-runtime-sprites does not yet implement startManagedProcess",
     v2Adapter: "legacy managed-runtime-sprites does not yet export a Sandbox SDK v2 ./v2 adapter",
   },
   litebox: {
-    sandboxProvider: "legacy sandbox-adapter-litebox predates SandboxProviderPort",
     duplexProcess: "legacy sandbox-adapter-litebox predates SandboxDuplexProcessPort (ACP)",
     managedProcess: "legacy sandbox-adapter-litebox predates SandboxManagedProcessPort",
     v2Adapter: "legacy sandbox-adapter-litebox predates Sandbox SDK v2 ./v2 adapter",
     liveTest: "legacy sandbox-adapter-litebox runs only mocked unit tests inside package",
   },
   boxrun: {
-    sandboxProvider: "legacy sandbox-adapter-boxrun predates SandboxProviderPort",
     duplexProcess: "legacy sandbox-adapter-boxrun predates SandboxDuplexProcessPort (ACP)",
     managedProcess: "legacy sandbox-adapter-boxrun predates SandboxManagedProcessPort",
     v2Adapter: "legacy sandbox-adapter-boxrun predates Sandbox SDK v2 ./v2 adapter",
     liveTest: "legacy sandbox-adapter-boxrun has no live certification test yet",
   },
   daytona: {
-    sandboxProvider: "legacy sandbox-adapter-daytona predates SandboxProviderPort",
     duplexProcess: "legacy sandbox-adapter-daytona predates SandboxDuplexProcessPort (ACP)",
     managedProcess: "legacy sandbox-adapter-daytona predates SandboxManagedProcessPort",
     v2Adapter: "legacy sandbox-adapter-daytona predates Sandbox SDK v2 ./v2 adapter",
@@ -81,8 +81,6 @@ export const LEGACY_PRIMITIVE_GAPS = {
     conformance: "legacy sandbox-adapter-groundbox is not yet registered in provider-conformance.ts",
   },
   "cloudflare-bridge": {
-    sandboxFactory: "cloudflare-bridge composes its factory in apps/main-node/src/components.ts instead of exporting sandboxFactory",
-    sandboxProvider: "cloudflare-bridge composes its provider in apps/main-node/src/components.ts instead of exporting sandboxProvider",
     managedProcess: "cloudflare-bridge does not yet implement startManagedProcess",
     v2Adapter: "cloudflare-bridge does not yet export a Sandbox SDK v2 ./v2 adapter",
   },
@@ -167,13 +165,9 @@ export function inspectProviderPrimitives({
     /\bexport\s+(?:const|function|async\s+function)\s+sandboxFactory\b/u.test(combinedSrc)
     || /\bexport\s*\{[^}]*\bsandboxFactory\b/u.test(combinedSrc);
 
-  const hasSandboxProvider =
-    /\bexport\s+(?:const|function)\s+sandboxProvider\b/u.test(combinedSrc)
-    || /\bexport\s*\{[^}]*\bsandboxProvider\b/u.test(combinedSrc);
+  const hasDuplexProcess = /\bspawnDuplexProcess\s*(?:\(|:)/u.test(combinedSrc);
 
-  const hasDuplexProcess = /\bspawnDuplexProcess\s*\(/u.test(combinedSrc);
-
-  const hasManagedProcess = /\bstartManagedProcess\s*\(/u.test(combinedSrc);
+  const hasManagedProcess = /\bstartManagedProcess\s*(?:\(|:)/u.test(combinedSrc);
 
   const hasV2Export = Boolean(pkg.exports && typeof pkg.exports === "object" && "./v2" in pkg.exports);
   const hasV2AdapterImpl =
@@ -189,13 +183,14 @@ export function inspectProviderPrimitives({
   const hasLiveTest = hasLiveScript || hasLiveTestFile;
 
   return {
-    sandboxFactory: hasSandboxFactory,
-    sandboxProvider: hasSandboxProvider,
+    v2Adapter: hasV2AdapterImpl,
     duplexProcess: hasDuplexProcess,
     managedProcess: hasManagedProcess,
-    v2Adapter: hasV2AdapterImpl,
     conformance: hasConformance,
     liveTest: hasLiveTest,
+    // Informational for legacy fallback guard: providers still lacking v2Adapter
+    // rely on v1 sandboxFactory until migrated to Sandbox SDK v2.
+    sandboxFactory: hasSandboxFactory,
   };
 }
 
@@ -223,6 +218,11 @@ export function evaluateProviderPrimitives({
           `${provider}: stale LEGACY_PRIMITIVE_GAPS entry for "${primitive}" — delete it now that the primitive is implemented`,
         );
       }
+    }
+    if (!observed?.v2Adapter && provider !== "cloudflare-bridge" && observed?.sandboxFactory === false) {
+      violations.push(
+        `${provider}: legacy provider without v2Adapter must keep exporting sandboxFactory until migrated to Sandbox SDK v2`,
+      );
     }
     for (const key of Object.keys(allowed)) {
       if (!REQUIRED_PRIMITIVES.includes(key)) {

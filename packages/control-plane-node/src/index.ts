@@ -16,6 +16,7 @@ export { serveNodeControlPlane, type NodeServer, type ServeNodeControlPlaneOptio
 
 export type { NodeComponentOverrides, NodeComponents, NodeRealtime } from "./components.js";
 export { sandboxIdlePauseMs, type NodeSessionSandboxAdapter, type NodeSessionSandboxProvider } from "./lib/node-session-sandbox.js";
+export { createSandboxFactoryFromV2Adapter } from "./lib/v2-sandbox-factory.js";
 export type { NodeAuth, NodeAuthSession, NodeSignInMethods } from "./auth.js";
 export type {
   FilesBlobs,

@@ -202,25 +202,26 @@ After release, open separate downstream bump PRs that use the released version a
 
 ### Harness primitive completeness (mandatory merge gate)
 
-A sandbox provider registered in `apps/main-node/src/sandbox-provider.ts` (`SANDBOX_PROVIDER_PATHS`) or packaged under `packages/sandbox-adapter-*` must **not** be merged half-wired. Do not declare a provider "integrated" when it only passes `DefaultHarness` shell/file tools while silently dropping ACP harnesses, managed workers, lifecycle recovery, or Sandbox SDK v2 composition.
+A sandbox provider registered in `apps/main-node/src/sandbox-provider.ts` (`SANDBOX_PROVIDER_PATHS`) or packaged under `packages/sandbox-adapter-*` must **not** be merged half-wired. Do not declare a provider "integrated" when it only passes `DefaultHarness` shell/file tools while silently dropping ACP harnesses, managed workers, or Sandbox SDK v2 lifecycle composition.
 
-Every **new** sandbox provider adapter must implement and wire **all** required harness primitives (`FullHarnessSandboxPort` + Sandbox SDK v2) before merge:
+**Sandbox SDK v2 (`./v2` `SandboxAdapterPort`) is the sole required provider interface for new adapters.** Do **not** implement legacy v1 `sandboxFactory` or `sandboxProvider` (`SandboxProviderPort`) on new providers — Node composes pure-v2 providers directly through `sessionSandboxAdapter` and derives any remaining compatibility `SandboxFactory` view automatically via `createSandboxFactoryFromV2Adapter`.
 
-| Primitive | Contract | Why it is mandatory |
+Every **new** sandbox provider adapter must implement and wire the pure-v2 harness primitive surface before merge, using explicit v2 degradation wherever the vendor platform lacks an optional capability:
+
+| Primitive | Contract | Best-effort degradation / reusable helper |
 |---|---|---|
-| Base compute & binary files | `SandboxPort` (`exec`, `readFile`, `readFileBytes`, `writeFile`, `writeFileBytes`, `setEnvVars`, `registerCommandSecrets`, `startProcess`, `resolveWorkspaceRoot`, `destroy`) | Required by `DefaultHarness` tools and session input staging |
-| Lifecycle & persistence | `SandboxRuntimePort` + `SandboxProviderPort` (`sandboxProvider`: `create`, `resume`, `restore`, `discard`) + `sandboxFactory` (`capabilities.allocationIsolation: true`) | Required for lease renewal, idle suspend/resume, checkpoint/restore, and crash recovery |
+| Base compute & binary files | `SandboxPort` (`exec`, `readFile`, `readFileBytes`, `writeFile`, `writeFileBytes`, `setEnvVars`, `registerCommandSecrets`, `startProcess`, `resolveWorkspaceRoot`, `destroy`) + `SandboxRuntimePort` returned by v2 `lifecycle.acquire` / `attach` / `resume` | Required by `DefaultHarness` tools and session input staging |
 | 3-pipe duplex stdio | `SandboxDuplexProcessPort` (`spawnDuplexProcess` — clean `stdin`/`stdout`/`stderr`, no PTY mangling) | Required by **all** ACP harnesses (`claude-code`, `codex`, `pi`, `kimi`, `opencode`) via `SandboxSpawner` |
-| Pure-env managed launch | `SandboxManagedProcessPort` (`startManagedProcess` — argv launch without shell, replacement env) | Required by Environment Work workers without leaking session/image env |
-| Sandbox SDK v2 adapter | `SandboxAdapterPort` (`./v2` export: `lifecycle` with `acquire`/`attach`/`keepAlive`/`checkpoint`/`pause`/`resume`/`release`/`discard`/`list`/`snapshotEnvironment`/`deleteEnvironmentSnapshot` + `vendor`), wired in `apps/main-node/src/components.ts` | Required for orphan reaping, 1:N environment setup snapshots, and provider-native egress/storage composition |
+| Pure-env managed launch | `SandboxManagedProcessPort` (`startManagedProcess` — argv launch without shell, replacement env) | Required by Environment Work workers. If the vendor API has no dedicated clean-env launcher, implement it in one line via `startManagedProcessViaDuplex(this, spec)` from `@open-managed-agents/sandbox-port-kit` |
+| Sandbox SDK v2 adapter | `SandboxAdapterPort` (`./v2` export wired in `apps/main-node/src/components.ts` `createSessionSandboxAdapter`) | Degrade unsupported vendor capabilities explicitly inside v2: return `{ kind: "self" }` from `pause` / `checkpoint` if native pause/snapshot is absent; omit optional `snapshotEnvironment` / `deleteEnvironmentSnapshot` if environment snapshots are unsupported; use `createSandboxPorts` from `@open-managed-agents/sandbox-port-kit` when native egress proxy or object storage mounts are unavailable |
 | Conformance & live gate | Entry in `packages/managed-runtime-host/src/provider-conformance.ts` + live certification/integration test run against the real provider | Prevents silent drift between `SANDBOX_PROVIDER_PATHS`, host conformance profiles, and live behavior |
 
 **Enforcement (`scripts/check-sandbox-provider-primitives.mjs`, run by `pnpm run test:architecture`):**
 
-- Every provider registered in `SANDBOX_PROVIDER_PATHS` is checked automatically against the table above.
-- **No new exceptions**: pre-existing legacy providers with known gaps are recorded in `LEGACY_PRIMITIVE_GAPS` inside `scripts/check-sandbox-provider-primitives.mjs` solely as a shrinking ratchet. New providers must pass with **zero** entries in `LEGACY_PRIMITIVE_GAPS`.
+- Every provider registered in `SANDBOX_PROVIDER_PATHS` is checked automatically against the pure-v2 surface above (`v2Adapter`, `duplexProcess`, `managedProcess`, `conformance`, `liveTest`).
+- **No new exceptions**: pre-existing legacy v1 providers with known gaps are recorded in `LEGACY_PRIMITIVE_GAPS` inside `scripts/check-sandbox-provider-primitives.mjs` solely as a shrinking ratchet. New providers must pass with **zero** entries in `LEGACY_PRIMITIVE_GAPS`.
 - **Ratchet only shrinks**: once a legacy provider closes a gap, the gate fails until its stale exception entry is deleted.
-- If a provider genuinely cannot support a primitive at the platform layer (for example, no provider-side snapshot API), it must still satisfy the v2 contract's explicit degradation semantics (`kind: "self"`, omitting optional `snapshotEnvironment`) rather than omitting the adapter or silently failing at runtime; omitting `spawnDuplexProcess` or `startManagedProcess` on a new provider is not permitted unless explicitly approved in an ADR.
+- **Explicit degradation over omission**: if a vendor genuinely cannot support pause, checkpoint, environment snapshots, native egress, or native storage mounts, satisfy the v2 contract's explicit degradation semantics (`{ kind: "self" }`, omitting optional `snapshotEnvironment`, port-kit fallbacks) rather than omitting the `./v2` adapter or silently failing at runtime. Omitting `spawnDuplexProcess` or `startManagedProcess` on a new provider is not permitted unless explicitly approved in an ADR.
 
 ## Release
 

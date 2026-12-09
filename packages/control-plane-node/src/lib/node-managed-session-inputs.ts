@@ -144,9 +144,9 @@ export type NodeManagedMemoryStoreMode =
 /** The Memory Store mode for a composed sandbox factory. Native mounts are
  * opt-in at factory level; there is no runtime switch and no fallback. */
 export function nodeManagedMemoryStoreModeName(
-  factory: { capabilities?: { nativeMemoryStoreMount?: boolean } },
+  factory?: { capabilities?: { nativeMemoryStoreMount?: boolean } },
 ): NodeManagedMemoryStoreMode["mode"] {
-  return factory.capabilities?.nativeMemoryStoreMount === true ? "native" : "file_sync";
+  return factory?.capabilities?.nativeMemoryStoreMount === true ? "native" : "file_sync";
 }
 
 /** Host-materialized root of one custom Skill version; {@link

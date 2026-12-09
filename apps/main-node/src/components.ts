@@ -15,13 +15,14 @@
 import { NodemailerSender } from "@open-managed-agents/email/adapters/nodemailer";
 import {
   createNodeSecrets,
+  createSandboxFactoryFromV2Adapter,
   sandboxIdlePauseMs,
   type NodeComponentOverrides,
   type NodeComponents,
+  type NodeSessionSandboxAdapter,
   type NodeSessionSandboxProvider,
 } from "@open-managed-agents/control-plane-node";
 import type { SandboxFactory, SandboxPort, SandboxProviderPort, SandboxRuntimePort } from "@open-managed-agents/sandbox";
-import type { E2BModule } from "@open-managed-agents/sandbox-adapter-e2b";
 
 import { createBetterAuthComponent } from "./auth/node-auth.js";
 import { createFilesBlobs, createMemoryBlobs } from "./blobs.js";
@@ -80,7 +81,7 @@ export { PgEventStreamHub } from "./lib/pg-event-stream-hub.js";
 export async function nodeDefaults(
   config: NodeConfig,
   overrides: NodeComponentOverrides = {},
-): Promise<NodeComponents> {
+): Promise<NodeComponents & { sandbox: SandboxFactory }> {
   const database = overrides.database ?? await openNodeDatabase(config.database);
   const email = overrides.email !== undefined
     ? overrides.email
@@ -95,12 +96,17 @@ export async function nodeDefaults(
     memory: await createMemoryBlobs(config.blobs.memory),
     files: createFilesBlobs(config.blobs.files),
   };
-  const bridge = overrides.sandbox === undefined && config.processMode === "standalone"
+  const bridge = overrides.sandbox === undefined && overrides.sessionSandboxAdapter === undefined
+    && config.processMode === "standalone"
     && resolveSandboxProviderForEnvironment(config.sandbox.environment).provider === "cloudflare-bridge"
     ? await createBridgeComposition(config, blobs.files.store) : undefined;
-  const sandbox = overrides.sandbox ?? bridge?.factory ?? await loadSandboxFactory(config);
   const sessionSandboxAdapter = overrides.sessionSandboxAdapter
     ?? (overrides.sandbox === undefined ? await loadSessionSandboxAdapter(config) : undefined);
+  const sandbox = overrides.sandbox
+    ?? bridge?.factory
+    ?? (sessionSandboxAdapter !== undefined
+      ? createSandboxFactoryFromV2Adapter(sessionSandboxAdapter)
+      : await loadSandboxFactory(config));
   const sessionSandboxProvider = overrides.sessionSandboxProvider
     ?? bridge?.sessionProvider
     ?? (overrides.sandbox === undefined && sessionSandboxAdapter === undefined ? await loadSessionSandboxProvider(config) : undefined);
@@ -156,13 +162,16 @@ async function loadSandboxFactory(config: NodeConfig): Promise<SandboxFactory> {
   const load = async (): Promise<SandboxFactory> => {
     const selection = resolveSandboxProviderForEnvironment(config.sandbox.environment);
     assertSandboxProviderSdk(selection);
-    if (selection.provider === "e2b") {
-      // The adapter declares `e2b` only as an optional peer: main-node's own
-      // dependency is the install that resolves, so the SDK is injected.
-      const [adapter, sdk] = await Promise.all([import("@open-managed-agents/sandbox-adapter-e2b"), import("e2b")]);
-      return adapter.createE2BSandboxFactory(sdk as unknown as E2BModule);
+    const v2Adapter = await createSessionSandboxAdapter(config);
+    if (v2Adapter !== undefined) {
+      return createSandboxFactoryFromV2Adapter(v2Adapter);
     }
-    const mod = (await import(selection.modulePath)) as { sandboxFactory: SandboxFactory };
+    const mod = (await import(selection.modulePath)) as { sandboxFactory?: SandboxFactory };
+    if (typeof mod.sandboxFactory !== "function") {
+      throw new Error(
+        `SANDBOX_PROVIDER=${selection.provider}: ${selection.modulePath} exports neither a Sandbox SDK v2 session adapter nor a legacy sandboxFactory`,
+      );
+    }
     return mod.sandboxFactory;
   };
   if (config.processMode === "standalone") return load();
@@ -171,19 +180,33 @@ async function loadSandboxFactory(config: NodeConfig): Promise<SandboxFactory> {
 }
 
 /**
- * The provider's Sandbox SDK v2 adapter for Session sandboxes, where one
- * exists (SANDBOX_PROVIDER=e2b | mabox); every other provider runs its v1
- * factory through the v1 bridge. Standalone only: a serverless process hands
- * its sessions to an Environment Worker.
+ * Resolves a provider's native Sandbox SDK v2 adapter, where one exists
+ * (`SANDBOX_PROVIDER=e2b | mabox`, and every new provider going forward).
+ * Legacy providers without a v2 adapter return `undefined` and fall back to
+ * their legacy v1 `sandboxFactory` through the v1 bridge.
  */
-async function loadSessionSandboxAdapter(config: NodeConfig) {
-  if (config.processMode !== "standalone") return undefined;
+async function createSessionSandboxAdapter(config: NodeConfig): Promise<NodeSessionSandboxAdapter | undefined> {
   const selection = resolveSandboxProviderForEnvironment(config.sandbox.environment);
   const environment = config.sandbox.environment;
   const idlePauseMs = sandboxIdlePauseMs(environment.SANDBOX_IDLE_PAUSE_MS);
-  if (selection.provider === "e2b") return createNodeE2BSessionAdapter(environment, idlePauseMs);
-  if (selection.provider === "mabox") return createNodeMaboxSessionAdapter(environment, idlePauseMs);
+  if (selection.provider === "e2b") {
+    assertSandboxProviderSdk(selection);
+    return createNodeE2BSessionAdapter(environment, idlePauseMs);
+  }
+  if (selection.provider === "mabox") {
+    assertSandboxProviderSdk(selection);
+    return createNodeMaboxSessionAdapter(environment, idlePauseMs);
+  }
   return undefined;
+}
+
+/**
+ * The provider's Sandbox SDK v2 adapter for Session sandboxes. Standalone
+ * only: a serverless process hands its sessions to an Environment Worker.
+ */
+async function loadSessionSandboxAdapter(config: NodeConfig): Promise<NodeSessionSandboxAdapter | undefined> {
+  if (config.processMode !== "standalone") return undefined;
+  return createSessionSandboxAdapter(config);
 }
 
 /** The provider names whose module exports a v1 SandboxProviderPort
