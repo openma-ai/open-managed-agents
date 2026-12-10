@@ -1,0 +1,66 @@
+---
+title: Self-host on Floo sandboxes
+description: Run sessions on hosted Floo sandboxes via SANDBOX_PROVIDER=floo — a durable workspace per Session, a micro-VM that attaches while commands run, and pause/resume plus memory snapshots.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+[Floo](https://getfloo.com) runs each Session in a hosted sandbox whose files
+live in a durable workspace: reading and editing them needs no machine, and a
+micro-VM attaches while a command runs, then detaches when the sandbox goes
+idle. The sandbox keeps its files, env and id between machines, so a Session
+survives idle periods without a lease to renew.
+
+## Prerequisites
+
+```bash
+FLOO_KEY=             # a Floo API key (FLOO_API_KEY also works)
+SANDBOX_IMAGE=        # registry reference, Dockerfile, or snapshot im-… id
+```
+
+For a person's key (rather than an org key), also set `FLOO_ORG_ID` to the org
+the deployment acts in. `FLOO_APP` names the Floo app sandboxes are created
+under (default `open-managed-agents`), and `FLOO_IMAGE` overrides
+`SANDBOX_IMAGE` for this provider.
+
+## Configuration
+
+On the standalone Node server, select the adapter directly:
+
+```bash
+SANDBOX_PROVIDER=floo
+FLOO_KEY=...
+SANDBOX_IMAGE=debian:bookworm-slim
+```
+
+No vendor SDK is installed: the adapter speaks Floo's sandbox wire over HTTPS
+directly (the official SDK, `floo-sandbox`, is Python-only). An
+Environment-selected catalog image overrides `SANDBOX_IMAGE`; a registry
+reference is built as `FROM <reference>`, a Dockerfile is used as given, and a
+snapshot `im-…` id starts from that snapshot.
+
+## Capabilities
+
+| | |
+|---|---|
+| Harness lanes | `ama_worker`, `openma_supervised` |
+| suspendResume | supported (pause in place, memory-snapshot checkpoint) |
+| Workspace | `retained_runtime` + `checkpoint_restore`, durable |
+| Outputs | `final_collect`, durable |
+| Process checkpoints | none |
+| Credential egress | generic gateway (no provider firewall) |
+
+Sandboxes are created persistent with memory snapshots enabled: pause keeps
+the machine's state to resume in place, checkpoint takes a memory snapshot a
+new sandbox can restore from, and environment snapshots are filesystem images
+later sandboxes start from. Floo has no idle reclaim, so there is no provider
+lease to renew, and the wire has no snapshot delete, so discarded snapshots
+wait for Floo's own expiry.
+
+<Aside type="caution">
+  This provider ships with an opt-in live certification test
+  (`packages/sandbox-adapter-floo/test/floo.live.test.ts`, run with
+  `FLOO_LIVE_TEST=1` and a real `FLOO_KEY`). Until that run is recorded in the
+  PR's verification evidence, treat Floo support as unverified against the
+  live service.
+</Aside>

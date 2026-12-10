@@ -101,7 +101,7 @@ describe("main-node sandbox provider selection", () => {
 
   it("lists the isolated providers when selection is invalid", () => {
     expect(() => resolveSandboxProviderModule("unknown")).toThrow(
-      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b, groundbox, cloudflare-bridge, mabox/,
+      /sprites, litebox, boxlite, boxrun, daytona, opensandbox, e2b, groundbox, cloudflare-bridge, mabox, floo/,
     );
   });
 });

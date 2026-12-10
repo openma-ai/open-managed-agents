@@ -74,6 +74,11 @@ describe("managed runtime provider conformance", () => {
         status: "managed-runtime",
         driverLanes: ["ama_worker", "openma_supervised"],
       }),
+      expect.objectContaining({
+        id: "floo",
+        status: "sandbox-port-only",
+        driverLanes: ["ama_worker", "openma_supervised"],
+      }),
     ]);
   });
 

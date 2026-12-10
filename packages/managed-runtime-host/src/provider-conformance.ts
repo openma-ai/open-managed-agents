@@ -18,7 +18,8 @@ export type ManagedRuntimeProviderId =
   | "vercel"
   | "modal"
   | "superserve"
-  | "mabox";
+  | "mabox"
+  | "floo";
 
 export type ManagedRuntimeProviderStatus =
   | "managed-runtime"
@@ -472,6 +473,40 @@ const profiles = [
       unavailable: ["native_host_memory_store_mount"],
     },
     reason: "The mabox adapter speaks mabox's HTTP control plane and native 3-pipe Virtio-VSOCK / Edge WebSocket stdio directly with zero external SDK dependencies, implementing FullHarnessSandboxPort and Sandbox SDK v2 (acquire/attach/keepAlive/checkpoint/pause/resume/snapshotEnvironment/list/release/discard).",
+  },
+  {
+    id: "floo",
+    managedRuntime: false,
+    status: "sandbox-port-only",
+    driverLanes: ["ama_worker", "openma_supervised"],
+    lifecycle: {
+      lease: "unavailable",
+      suspendResume: "supported",
+      hardTerminate: "supported",
+      orphanReap: "host-managed",
+    },
+    workspace: {
+      strategies: ["retained_runtime", "checkpoint_restore"],
+      durability: "durable",
+    },
+    outputs: {
+      strategies: ["final_collect"],
+      durability: "durable",
+    },
+    runtimeCheckpoints: [],
+    sandboxPortFacts: {
+      available: [
+        "duplex_process",
+        "managed_process_replacement_env",
+        "workspace_file_io",
+        "pause_resume_preserves_processes_and_files",
+        "provider_memory_snapshot",
+        "portable_filesystem_snapshot",
+        "sandbox_sdk_v2_lifecycle",
+      ],
+      unavailable: ["provider_lease_renewal", "provider_firewall", "snapshot_delete"],
+    },
+    reason: "The Floo adapter speaks Floo's sandbox wire over HTTPS directly with zero external SDK dependencies (the official SDK is Python-only), implementing FullHarnessSandboxPort and Sandbox SDK v2. It is composed through the Node Session sandbox core, not a managed-runtime driver. Floo has no idle reclaim to renew and no snapshot delete on the wire; egress policy is enforced by the generic gateway, not a provider firewall.",
   },
 ] as const satisfies readonly ManagedRuntimeProviderConformance[];
 
