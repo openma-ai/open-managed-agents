@@ -180,9 +180,6 @@ managed-runtime 符合性表。每驱动生命周期/工作区能力写在同一
 
 - **不要求 beta 标志。** 托管 CMA 会拒绝缺少文档中 `anthropic-beta` 值的请求；
   OpenMA 带不带都接受。
-- **Session 列表过滤。** `metadata_key` / `metadata_value` 查询参数以 400 拒绝——
-  列表过滤覆盖 `agent_id`、`agent_version`、`created_at` 边界、`deployment_id`、
-  `memory_store_id`、`statuses[]`、`order`、`include_archived`。
 - **Exhausted 时中途输入保留。** 在 `retries_exhausted` 时，OpenMA 保留未处理的
   中途输入而不是清空（见上文 steer 文档）。
 - **OpenAI 适配器限制。** `/openai/v1` 适配器支持无沙箱 Session
