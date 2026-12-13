@@ -68,7 +68,6 @@ export interface FakeBoxd {
   failList?: Error;
   failHibernate?: Error;
   failWake?: Error;
-  failClose?: Error;
   closed: number;
   sdk: BoxdSdkModule;
 }
@@ -82,7 +81,6 @@ export function fakeBoxd(): FakeBoxd {
   const client: BoxdClient = {
     async close() {
       state.closed += 1;
-      if (state.failClose) throw state.failClose;
     },
     machines: {
       async create(params) {

@@ -134,7 +134,7 @@ export function createBoxdV2Adapter(options: BoxdV2AdapterOptions): SandboxAdapt
   });
 
   const sandboxOf = (connected: Connected, machine: BoxdMachineInfo) =>
-    new BoxdSandbox(connected.client, machine.id, machine.name, connection, connected.isNotFound, DEFAULT_WORKSPACE_ROOT, false);
+    new BoxdSandbox(connected.client, machine.id, machine.name, connection, connected.isNotFound, DEFAULT_WORKSPACE_ROOT);
 
   async function attachHandle(handle: SandboxHandle, signal: AbortSignal): Promise<Acquired<BoxdSandbox> | "gone"> {
     requireOwn(handle);
@@ -178,7 +178,6 @@ export function createBoxdV2Adapter(options: BoxdV2AdapterOptions): SandboxAdapt
         const runtime = await createMachine(connected.client, connected.isNotFound, connection, {
           snapshot: image === BOXD_DEFAULT_IMAGE ? undefined : image,
           labels: planLabels(input.plan),
-          ownsClient: false,
         });
         return { runtime, handle: handleOf(runtime) };
       } catch (error) {

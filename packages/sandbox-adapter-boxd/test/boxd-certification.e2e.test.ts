@@ -2,19 +2,44 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
 import { Boxd, NotFoundError } from "@boxd-sh/sdk";
 import { buildAptScript, parseExecResult, type SandboxPlan } from "@open-managed-agents/sandbox";
-import { optionsFromEnvironment, sandboxFactory, type BoxdSandbox } from "../src/index";
+import { optionsFromEnvironment, type BoxdSandbox } from "../src/index";
 import { BOXD_DEFAULT_IMAGE, createBoxdV2Adapter } from "../src/v2";
 
 const enabled = process.env.OMA_BOXD_CERTIFICATION === "1";
 
-it.skipIf(!enabled)("runs the SDK-backed adapter against real boxd machines", async () => {
-  const ctx = { sessionId: `sdk-certification-${randomUUID()}`, workdir: "/workspace" };
+function certificationPlan(sessionId: string): SandboxPlan {
+  return {
+    from: { image: BOXD_DEFAULT_IMAGE },
+    egress: null,
+    stores: [],
+    outputs: { bindingId: `outputs_${sessionId}`, mountPath: "/mnt/session/outputs" },
+    idleMs: 60_000,
+    labels: { workspaceId: "ws_certification", sessionId },
+  };
+}
+
+function certificationScope(sessionId: string) {
+  return { workspaceId: "ws_certification", environmentId: "env_certification", sessionId, workId: `work_${sessionId}` };
+}
+
+/** One machine from the v2 adapter, for the runtime checks. */
+async function acquireRuntime(env: NodeJS.ProcessEnv, sessionId: string): Promise<BoxdSandbox> {
+  const { lifecycle } = createBoxdV2Adapter({ connection: optionsFromEnvironment(env) });
+  const acquired = await lifecycle.acquire({
+    scope: certificationScope(sessionId), plan: certificationPlan(sessionId), signal: new AbortController().signal,
+  });
+  if (acquired === "gone") throw new Error("acquire returned gone");
+  return acquired.runtime;
+}
+
+it.skipIf(!enabled)("runs the SDK-backed runtime against real boxd machines", async () => {
+  const sessionId = `sdk-certification-${randomUUID()}`;
   const marker = `OPENMA_BOXD_${randomUUID()}`;
   const binary = Uint8Array.of(0, 255, 1, 0, 10, 13, 194, 169);
   let sandbox: BoxdSandbox | undefined;
   try {
     const started = Date.now();
-    sandbox = await sandboxFactory(ctx, process.env) as BoxdSandbox;
+    sandbox = await acquireRuntime(process.env, sessionId);
     console.log(`boxd machine ${sandbox.id} (${sandbox.name}) ready and prepared in ${Date.now() - started}ms`);
     const client = new Boxd({ apiKey: process.env.BOXD_API_KEY!, ...(process.env.BOXD_REGION ? { region: process.env.BOXD_REGION } : {}) });
     expect(await client.machines.get(sandbox.id)).toMatchObject({ ssh: false, idle: { suspendAfter: 0 } });
@@ -94,21 +119,14 @@ it.skipIf(!enabled)("runs the SDK-backed adapter against real boxd machines", as
 }, 300_000);
 
 it.skipIf(!enabled)("fails clearly, and creates nothing, with a wrong API key", async () => {
-  await expect(sandboxFactory({ sessionId: "bad-key", workdir: "/workspace" }, { ...process.env, BOXD_API_KEY: "not-a-real-key" }))
+  await expect(acquireRuntime({ ...process.env, BOXD_API_KEY: "not-a-real-key" }, "bad-key"))
     .rejects.toThrow(/^boxd create failed: /u);
 }, 60_000);
 
 it.skipIf(!enabled)("runs the Sandbox SDK v2 lifecycle against real boxd machines", async () => {
   const sessionId = `v2-certification-${randomUUID()}`;
-  const scope = { workspaceId: "ws_certification", environmentId: "env_certification", sessionId, workId: `work_${sessionId}` };
-  const plan: SandboxPlan = {
-    from: { image: BOXD_DEFAULT_IMAGE },
-    egress: null,
-    stores: [],
-    outputs: { bindingId: `outputs_${sessionId}`, mountPath: "/mnt/session/outputs" },
-    idleMs: 60_000,
-    labels: { workspaceId: scope.workspaceId, sessionId },
-  };
+  const scope = certificationScope(sessionId);
+  const plan = certificationPlan(sessionId);
   const signal = new AbortController().signal;
   const { lifecycle, vendor } = createBoxdV2Adapter({ connection: optionsFromEnvironment(process.env) });
   const client = new Boxd({ apiKey: process.env.BOXD_API_KEY!, ...(process.env.BOXD_REGION ? { region: process.env.BOXD_REGION } : {}) });

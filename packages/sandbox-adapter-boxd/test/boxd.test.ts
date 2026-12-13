@@ -3,9 +3,10 @@ import { parseExecResult, SandboxGoneError } from "@open-managed-agents/sandbox"
 import {
   BoxdSandbox,
   commandMatchesPrefix,
-  createBoxdSandboxFactory,
+  createMachine,
   labelValue,
   labelsFromEnvironment,
+  newClient,
   optionsFromEnvironment,
   runtimeStatusOf,
   wakeMachine,
@@ -13,24 +14,35 @@ import {
 } from "../src/index";
 import { fakeBoxd, FakeNotFoundError, type FakeBoxd } from "./fake-sdk";
 
-const ctx = { sessionId: "sess_01ABC", workdir: "/tmp/unused" };
 const env = { BOXD_API_KEY: "test-key" };
+const sessionLabels = { "oma-managed": "true", "oma-session-id": "sess_01ABC" };
 
-async function created(overrides: Record<string, string> = {}, context: Parameters<ReturnType<typeof createBoxdSandboxFactory>>[0] = ctx) {
+/** Creates a machine the way the v2 adapter does: one shared client. */
+function make(
+  boxd: FakeBoxd,
+  overrides: Record<string, string> = {},
+  machine: { snapshot?: string; labels?: Record<string, string> } = {},
+) {
+  const options = optionsFromEnvironment({ ...env, ...overrides });
+  const client = newClient(boxd.sdk, options);
+  return createMachine(client, (error) => error instanceof FakeNotFoundError, options, {
+    snapshot: machine.snapshot,
+    labels: machine.labels ?? sessionLabels,
+  });
+}
+
+async function created(overrides: Record<string, string> = {}) {
   const boxd = fakeBoxd();
-  const factory = createBoxdSandboxFactory(async () => boxd.sdk);
-  const sandbox = await factory(context, { ...env, ...overrides }) as BoxdSandbox;
+  const sandbox = await make(boxd, overrides);
   boxd.calls.length = 0;
-  return { boxd, sandbox, factory };
+  return { boxd, sandbox };
 }
 
 const calls = (boxd: FakeBoxd, method: string) => boxd.calls.filter((call) => call.method === method);
 
 describe("configuration", () => {
-  it("requires BOXD_API_KEY before it loads the SDK", async () => {
-    const load = vi.fn(async () => fakeBoxd().sdk);
-    await expect(createBoxdSandboxFactory(load)(ctx, {})).rejects.toThrow("SANDBOX_PROVIDER=boxd requires BOXD_API_KEY");
-    expect(load).not.toHaveBeenCalled();
+  it("requires BOXD_API_KEY", () => {
+    expect(() => optionsFromEnvironment({})).toThrow("SANDBOX_PROVIDER=boxd requires BOXD_API_KEY");
   });
 
   it("reads every option from the environment", () => {
@@ -69,13 +81,14 @@ describe("configuration", () => {
   });
 });
 
-describe("allocation", () => {
+describe("createMachine", () => {
   it("creates an isolated machine, waits for it and prepares /workspace", async () => {
     const boxd = fakeBoxd();
-    const sandbox = await createBoxdSandboxFactory(async () => boxd.sdk)(
-      { ...ctx, allocationId: "alloc-7" },
-      { ...env, BOXD_ORG: "acme", BOXD_REGION: "nyc", BOXD_VCPU: "2", BOXD_LABELS: "team=agents", BOXD_READY_TIMEOUT_MS: "4000" },
-    ) as BoxdSandbox;
+    const sandbox = await make(
+      boxd,
+      { BOXD_ORG: "acme", BOXD_REGION: "nyc", BOXD_VCPU: "2", BOXD_LABELS: "team=agents", BOXD_READY_TIMEOUT_MS: "4000" },
+      { labels: { ...sessionLabels, "oma-workspace-id": "ws_1" } },
+    );
     expect(boxd.constructed).toEqual([{ apiKey: "test-key", region: "nyc" }]);
     const [create] = calls(boxd, "create");
     expect(create!.params).toEqual({
@@ -83,7 +96,7 @@ describe("allocation", () => {
       org: "acme",
       isolated: true,
       labels: {
-        team: "agents", "oma-managed": "true", "oma-session-id": "sess_01ABC", "oma-allocation-id": "alloc-7",
+        team: "agents", "oma-managed": "true", "oma-session-id": "sess_01ABC", "oma-workspace-id": "ws_1",
         "oma-machine": expect.stringMatching(/^oma-[0-9a-f]{12}$/u),
       },
       config: { autoSuspendTimeout: 0, ssh: false, vcpu: 2 },
@@ -102,42 +115,39 @@ describe("allocation", () => {
 
   it("gives every machine a unique name", async () => {
     const boxd = fakeBoxd();
-    const factory = createBoxdSandboxFactory(async () => boxd.sdk);
-    await factory(ctx, env);
-    await factory(ctx, env);
+    await make(boxd);
+    await make(boxd);
     const [a, b] = calls(boxd, "create").map((call) => (call.params as { name: string }).name);
     expect(a).not.toBe(b);
-    expect(factory.capabilities).toEqual({ allocationIsolation: true });
   });
 
-  it("boots from BOXD_SNAPSHOT, and an Environment's catalog image overrides it", async () => {
+  it("boots from a snapshot without a size", async () => {
     const boxd = fakeBoxd();
-    const factory = createBoxdSandboxFactory(async () => boxd.sdk);
-    await factory(ctx, { ...env, BOXD_SNAPSHOT: "base" });
-    await factory({ ...ctx, image: { alias: "py", reference: "python-base" } }, { ...env, BOXD_SNAPSHOT: "base" });
-    expect(calls(boxd, "create").map((call) => (call.params as { fromSnapshot?: string }).fromSnapshot)).toEqual(["base", "python-base"]);
-    expect((calls(boxd, "create")[0]!.params as { config: unknown }).config).toEqual({ autoSuspendTimeout: 0, ssh: false });
+    await make(boxd, {}, { snapshot: "python-base" });
+    const [create] = calls(boxd, "create");
+    expect((create!.params as { fromSnapshot?: string }).fromSnapshot).toBe("python-base");
+    expect((create!.params as { config: unknown }).config).toEqual({ autoSuspendTimeout: 0, ssh: false });
   });
 
   it("refuses a size next to a snapshot, before creating anything", async () => {
     const boxd = fakeBoxd();
-    await expect(createBoxdSandboxFactory(async () => boxd.sdk)(ctx, { ...env, BOXD_SNAPSHOT: "base", BOXD_VCPU: "4" }))
+    await expect(make(boxd, { BOXD_VCPU: "4" }, { snapshot: "base" }))
       .rejects.toThrow("BOXD_VCPU cannot be combined with a snapshot");
     expect(calls(boxd, "create")).toEqual([]);
   });
 
-  it("deletes the machine it created when readiness fails", async () => {
+  it("deletes the machine it created when readiness fails, and keeps the shared client open", async () => {
     const boxd = fakeBoxd();
     boxd.failReady = new Error("not ready within 4000ms");
-    await expect(createBoxdSandboxFactory(async () => boxd.sdk)(ctx, env))
-      .rejects.toThrow("boxd machine machine-1 did not become ready: not ready within 4000ms");
+    await expect(make(boxd)).rejects.toThrow("boxd machine machine-1 did not become ready: not ready within 4000ms");
     expect(calls(boxd, "delete")).toEqual([{ method: "delete", id: "machine-1" }]);
+    expect(boxd.closed).toBe(0);
   });
 
   it("deletes the machine it created when /workspace cannot be prepared", async () => {
     const boxd = fakeBoxd();
     boxd.execResults.push({ stdout: "", stderr: "sudo: a password is required\n", exitCode: 1 });
-    await expect(createBoxdSandboxFactory(async () => boxd.sdk)(ctx, env))
+    await expect(make(boxd))
       .rejects.toThrow("could not prepare /workspace (exit 1): sudo: a password is required");
     expect(calls(boxd, "delete")).toEqual([{ method: "delete", id: "machine-1" }]);
   });
@@ -149,9 +159,9 @@ describe("allocation", () => {
       machines = { create: async () => { throw new Error("invalid API key"); } };
       async close() { closed += 1; }
     } as unknown as BoxdSdkModule["Boxd"];
-    await expect(createBoxdSandboxFactory(async () => boxd.sdk)(ctx, env)).rejects.toThrow("boxd create failed: invalid API key");
+    await expect(make(boxd)).rejects.toThrow("boxd create failed: invalid API key");
     expect(calls(boxd, "delete")).toEqual([]);
-    expect(closed).toBe(1);
+    expect(closed).toBe(0);
   });
 
   it("enforces BOXD_READY_TIMEOUT_MS even when a readiness call never answers", async () => {
@@ -159,12 +169,11 @@ describe("allocation", () => {
     try {
       const boxd = fakeBoxd();
       boxd.hangReady = true;
-      const result = createBoxdSandboxFactory(async () => boxd.sdk)(ctx, { ...env, BOXD_READY_TIMEOUT_MS: "5000" });
+      const result = make(boxd, { BOXD_READY_TIMEOUT_MS: "5000" });
       const settled = expect(result).rejects.toThrow("boxd machine machine-1 did not become ready: not ready within 5000ms");
       await vi.advanceTimersByTimeAsync(5_000);
       await settled;
       expect(calls(boxd, "delete")).toEqual([{ method: "delete", id: "machine-1" }]);
-      expect(boxd.closed).toBe(1);
     } finally {
       vi.useRealTimers();
     }
@@ -174,20 +183,13 @@ describe("allocation", () => {
     const boxd = fakeBoxd();
     boxd.failReady = new Error("not ready within 4000ms");
     boxd.failDelete = new Error("unavailable");
-    await expect(createBoxdSandboxFactory(async () => boxd.sdk)(ctx, env))
+    await expect(make(boxd))
       .rejects.toThrow("did not become ready: not ready within 4000ms; deleting it failed (boxd delete failed: unavailable), delete machine machine-1 by hand");
-  });
-
-  it("leaves out Session labels that trim to nothing", async () => {
-    const boxd = fakeBoxd();
-    await createBoxdSandboxFactory(async () => boxd.sdk)({ ...ctx, sessionId: "///", allocationId: "::" }, env);
-    const create = calls(boxd, "create")[0]!.params as { name: string; labels: unknown };
-    expect(create.labels).toEqual({ "oma-managed": "true", "oma-machine": create.name });
   });
 
   it("routes apt through sudo for the unprivileged user", async () => {
     const boxd = fakeBoxd();
-    await createBoxdSandboxFactory(async () => boxd.sdk)(ctx, env);
+    await make(boxd);
     const command = (calls(boxd, "exec")[0]!.params as { command: string }).command;
     expect(command).toContain("sudo -n tee /usr/local/sbin/apt-get");
     expect(command).toContain("exec sudo -n -E");
@@ -377,7 +379,8 @@ describe("destroy", () => {
     await sandbox.destroy();
     await sandbox.destroy();
     expect(calls(boxd, "delete")).toEqual([{ method: "delete", id: "machine-1" }]);
-    expect(boxd.closed).toBe(1);
+    // The client is shared by every sandbox of the adapter: it stays open.
+    expect(boxd.closed).toBe(0);
     await expect(sandbox.exec("true")).rejects.toThrow("boxd sandbox has been destroyed");
   });
 
@@ -599,24 +602,11 @@ describe("failure edges", () => {
     expect(await child.exited).toEqual({ code: 0, signal: null });
   });
 
-  it("destroy still deletes when a kill or the client close fails", async () => {
+  it("destroy still deletes when a kill fails", async () => {
     const { boxd, sandbox } = await created();
     await sandbox.spawnDuplexProcess({ command: "sleep", args: ["60"] });
     boxd.streams[0]!.stream.close = () => { throw new Error("already closed"); };
-    boxd.failClose = new Error("close failed");
     await expect(sandbox.destroy()).resolves.toBeUndefined();
-    expect(boxd.closed).toBe(1);
     expect(calls(boxd, "delete")).toEqual([{ method: "delete", id: "machine-1" }]);
-  });
-
-  it("ignores a failing client close after a failed create or a refused size", async () => {
-    const boxd = fakeBoxd();
-    boxd.sdk.Boxd = class {
-      machines = { create: async () => { throw new Error("invalid API key"); } };
-      async close() { throw new Error("close failed"); }
-    } as unknown as BoxdSdkModule["Boxd"];
-    const factory = createBoxdSandboxFactory(async () => boxd.sdk);
-    await expect(factory(ctx, env)).rejects.toThrow("boxd create failed: invalid API key");
-    await expect(factory(ctx, { ...env, BOXD_SNAPSHOT: "base", BOXD_VCPU: "2" })).rejects.toThrow("BOXD_VCPU cannot be combined");
   });
 });

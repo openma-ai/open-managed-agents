@@ -71,7 +71,6 @@ egress relay). All sandboxes of one adapter share one SDK client.
 
 | OpenMA call | boxd |
 | --- | --- |
-| `sandboxFactory` | `machines.create` with `isolated: true`, labels `oma-managed`, `oma-session-id` and `oma-allocation-id`, then `waitUntilReady`. One machine per call, never reused. Kept for callers that take a `SandboxFactory`. |
 | `exec` | `machines.exec` in `/workspace`, with the Session environment and the per-call timeout. A timed-out command is stopped on the machine. A machine that is gone raises `SandboxGoneError`. |
 | `spawnDuplexProcess` | `machines.streamExec`: live stdin, stdout and stderr, byte-exact, with the process's exit code. `kill` ends the call, which stops the process group. |
 | `startManagedProcess` | `spawnDuplexProcess` of `/usr/bin/env -i` (`startManagedProcessViaDuplex`): the process gets only its own environment. |
@@ -79,7 +78,7 @@ egress relay). All sandboxes of one adapter share one SDK client.
 | `readFile*` / `writeFile*` | `machines.files.download` / `upload`. Binary safe. Relative paths resolve against `/workspace`. Upload creates missing parent directories. |
 | `destroy` | `machines.delete` by the id create returned. A machine that is already gone counts as destroyed. |
 
-Before `acquire` or the factory returns, it creates `/workspace`, `/oma`,
+Before `acquire` returns, it creates `/workspace`, `/oma`,
 `/mnt/session/outputs` and `/mnt/memory` and gives them to the machine's
 unprivileged user, and routes `apt-get` and `apt` through `sudo`, so an
 Environment's `packages.apt` installs. If the machine is not ready within

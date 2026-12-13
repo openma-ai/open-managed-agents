@@ -120,7 +120,7 @@ describe("nodeDefaults", () => {
     } finally { await components.database.stop?.(); }
   });
 
-  it("composes the boxd factory and Sandbox SDK v2 Session adapter", async () => {
+  it("composes boxd through its Sandbox SDK v2 Session adapter", async () => {
     const config = testConfig({
       OPENMA_TEST_SANDBOX_PROVIDER: undefined,
       SANDBOX_PROVIDER: "boxd",

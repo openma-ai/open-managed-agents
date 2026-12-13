@@ -93,11 +93,13 @@ describe("main-node sandbox provider selection", () => {
     expect(adapter).not.toHaveProperty("sandboxProvider");
   });
 
-  it("loads the boxd factory from the selected package", async () => {
+  it("loads boxd as a pure Sandbox SDK v2 provider", async () => {
     const selection = resolveSandboxProviderModule("boxd");
     const adapter = await import(selection.modulePath);
-    expect(adapter.sandboxFactory).toBeTypeOf("function");
-    expect(adapter.sandboxFactory.capabilities).toEqual({ allocationIsolation: true });
+    expect(adapter.sandboxFactory).toBeUndefined();
+    expect(adapter.optionsFromEnvironment).toBeTypeOf("function");
+    const v2 = await import(`${selection.modulePath}/v2`);
+    expect(v2.createBoxdV2Adapter).toBeTypeOf("function");
   });
 
   it("does not expose subprocess as a production provider", () => {

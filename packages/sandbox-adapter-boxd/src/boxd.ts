@@ -5,7 +5,7 @@
 // package compiles and loads without it. A deployment that selects
 // SANDBOX_PROVIDER=boxd installs it: `pnpm add -w @boxd-sh/sdk`.
 //
-// The factory creates the machine, waits until an exec round trip works,
+// createMachine makes the machine, waits until an exec round trip works,
 // and prepares /workspace before it returns. Every machine is created with
 // `isolated: true`: it never joins the account's private network, has no
 // metadata endpoint and holds no boxd credential. The API key stays in this
@@ -30,8 +30,6 @@ import type {
   SandboxCheckpointKind,
   SandboxDuplexProcess,
   SandboxDuplexProcessSpec,
-  SandboxFactory,
-  SandboxFactoryContext,
   SandboxFactoryEnv,
   SandboxManagedProcessHandle,
   SandboxManagedProcessSpec,
@@ -207,17 +205,6 @@ export function labelValue(value: string): string {
   return value.replace(/[^A-Za-z0-9_.-]/gu, "-").slice(0, 63).replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/gu, "");
 }
 
-function sessionLabels(ctx: SandboxFactoryContext): Record<string, string> {
-  const labels: Record<string, string> = { "oma-managed": "true" };
-  const session = labelValue(ctx.sessionId);
-  if (session) labels["oma-session-id"] = session;
-  if (ctx.allocationId !== undefined) {
-    const allocation = labelValue(ctx.allocationId);
-    if (allocation) labels["oma-allocation-id"] = allocation;
-  }
-  return labels;
-}
-
 function shellQuote(value: string): string {
   return `'${value.replace(/'/gu, `'\\''`)}'`;
 }
@@ -264,9 +251,6 @@ export class BoxdSandbox implements FullHarnessSandboxPort {
     private readonly options: Pick<BoxdSandboxOptions, "defaultTimeoutMs" | "readyTimeoutMs">,
     private readonly isNotFound: (error: unknown) => boolean,
     readonly workspaceRoot: string = DEFAULT_WORKSPACE_ROOT,
-    /** Whether destroy closes the client. The v2 adapter shares one client
-     * across its sandboxes and keeps it open. */
-    private readonly ownsClient = true,
   ) {}
 
   private live(): void {
@@ -499,8 +483,8 @@ export class BoxdSandbox implements FullHarnessSandboxPort {
     throw new Error("the boxd adapter takes no portable checkpoints");
   }
 
-  /** Deletes the machine by id, then closes the client. A failed delete
-   * throws and leaves the sandbox open, so the caller can retry. */
+  /** Deletes the machine by id. The client is shared and stays open. A
+   * failed delete throws and leaves the sandbox open, so the caller can retry. */
   async destroy(): Promise<void> {
     if (this.destroyed) return;
     // Live processes end as killed, not as lost streams.
@@ -511,7 +495,6 @@ export class BoxdSandbox implements FullHarnessSandboxPort {
       if (!this.isNotFound(error)) throw new Error(`boxd delete failed: ${messageOf(error)}`, { cause: error });
     }
     this.destroyed = true;
-    if (this.ownsClient) await this.client.close().catch(() => undefined);
   }
 }
 
@@ -609,23 +592,8 @@ export function newClient(sdk: BoxdSdkModule, options: Pick<BoxdSandboxOptions, 
   return new sdk.Boxd({ apiKey: options.apiKey, ...(options.region ? { region: options.region } : {}) });
 }
 
-export async function createBoxdSandbox(
-  sdk: BoxdSdkModule,
-  ctx: SandboxFactoryContext,
-  env: SandboxFactoryEnv,
-): Promise<BoxdSandbox> {
-  const options = optionsFromEnvironment(env);
-  const client = newClient(sdk, options);
-  return createMachine(client, (error) => error instanceof sdk.NotFoundError, options, {
-    // An Environment-selected catalog image is a boxd snapshot name here.
-    snapshot: ctx.image?.reference ?? options.snapshot,
-    labels: sessionLabels(ctx),
-    ownsClient: true,
-  });
-}
-
 /** Creates one isolated machine, waits until it runs commands and prepares
- * it. On any failure the machine is deleted (and an owned client closed). */
+ * it. On any failure the machine is deleted. */
 export async function createMachine(
   client: BoxdClient,
   isNotFound: (error: unknown) => boolean,
@@ -633,12 +601,10 @@ export async function createMachine(
   machineOptions: {
     snapshot: string | undefined;
     labels: Record<string, string>;
-    ownsClient: boolean;
   },
 ): Promise<BoxdSandbox> {
-  const { snapshot, ownsClient } = machineOptions;
+  const { snapshot } = machineOptions;
   if (snapshot !== undefined && options.vcpu !== undefined) {
-    if (ownsClient) await client.close().catch(() => undefined);
     throw new Error("BOXD_VCPU cannot be combined with a snapshot: a machine keeps its snapshot's size");
   }
   const name = machineName(options.namePrefix);
@@ -660,13 +626,12 @@ export async function createMachine(
       config,
     });
   } catch (error) {
-    if (ownsClient) await client.close().catch(() => undefined);
     throw new Error(`boxd create failed: ${messageOf(error)}`, { cause: error });
   }
-  const sandbox = new BoxdSandbox(client, machine.id, machine.name, options, isNotFound, DEFAULT_WORKSPACE_ROOT, ownsClient);
+  const sandbox = new BoxdSandbox(client, machine.id, machine.name, options, isNotFound, DEFAULT_WORKSPACE_ROOT);
   try {
     // One deadline for readiness and preparation, enforced here as well:
-    // a call that never answers must not hold the factory forever.
+    // a call that never answers must not hold acquire forever.
     await withDeadline(options.readyTimeoutMs, `not ready within ${options.readyTimeoutMs}ms`, async () => {
       await client.machines.waitUntilReady(machine.id, { timeout: options.readyTimeoutMs });
       const prepared = await client.machines.exec(machine.id, { command: PREPARE_COMMAND, cwd: "/", timeout: 30_000 });
@@ -695,18 +660,3 @@ async function withDeadline<T>(ms: number, message: string, run: () => Promise<T
     clearTimeout(timer);
   }
 }
-
-/** A factory over a given SDK loader (tests pass a fake module). */
-export function createBoxdSandboxFactory(load: () => Promise<BoxdSdkModule> = loadSdk): SandboxFactory {
-  return Object.assign(
-    async (ctx: SandboxFactoryContext, env: SandboxFactoryEnv) => {
-      // Configuration errors come first, so they never depend on the SDK.
-      optionsFromEnvironment(env);
-      return createBoxdSandbox(await load(), ctx, env);
-    },
-    // Every call creates a new machine with a unique name.
-    { capabilities: { allocationIsolation: true } },
-  );
-}
-
-export const sandboxFactory: SandboxFactory = createBoxdSandboxFactory();
