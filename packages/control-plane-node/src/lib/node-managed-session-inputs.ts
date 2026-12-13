@@ -336,7 +336,10 @@ export class NodeManagedSessionInputPreparer {
 
     await this.prepareMemoryStores(input);
 
-    if (this.dependencies.sharedOutputs) {
+    // Shared outputs and provider-local outputs (a sandbox without a native
+    // output mount, collected by the Node-local collector) both need the
+    // directory to exist before the turn-end enumeration lists it.
+    if (this.dependencies.sharedOutputs || !supportsSessionOutputMount(input.sandbox)) {
       const command = `mkdir -p ${SESSION_OUTPUTS_PATH}`;
       assertCommandSucceeded(command, await input.sandbox.exec(command, 30_000));
     }
