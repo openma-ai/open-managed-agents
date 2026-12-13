@@ -12,7 +12,19 @@ import {
   resolveAcpSandboxAgentAdapter,
   type AcpSandboxAgentStatePort,
 } from "./sandbox-agent.js";
-import { resolvePinnedAcpRegistryAgent } from "./acp-registry-pins.js";
+import {
+  DEFAULT_PI_CODING_AGENT_VERSION,
+  PI_ACP_ADAPTER_VERSION,
+  PI_CODING_AGENT_PACKAGE,
+  PI_CODING_AGENT_SUPPORTED_RANGE,
+  acpAgentConfigError,
+  expectedPiVersionForHarness,
+  extractReportedPiVersion,
+  resolveInstalledAcpHarnessPin,
+  resolvePinnedAcpHarnessIdentity,
+  resolvePinnedAcpRegistryAgent,
+  validatePiVersion,
+} from "./acp-registry-pins.js";
 
 const execFileAsync = promisify(execFile);
 const roots: string[] = [];
@@ -462,4 +474,191 @@ it("preserves typed dispatched-unknown from the real ACP install caller without 
 });
 it("ordinary ACP install errors retain install context and do not acquire unknown certainty",async()=>{
  await expect(installAcpSandboxAgent({exec:async()=>{throw Error("rejected before dispatch")}},registryPreparation())).rejects.toMatchObject({message:expect.stringContaining("ACP agent install failed")});
+});
+
+describe("pi-acp peer Pi version selection and validation", () => {
+  it("defaults pi-acp@0.1.9 to the certified Pi version and accepts supported versions in >=1.3.0 <2", () => {
+    const defaulted = resolvePinnedAcpRegistryAgent(`pi-acp@${PI_ACP_ADAPTER_VERSION}`);
+    expect(defaulted.version).toBe(PI_ACP_ADAPTER_VERSION);
+    expect(defaulted.installVersion).toBe(`${PI_ACP_ADAPTER_VERSION}+pi-${DEFAULT_PI_CODING_AGENT_VERSION}`);
+    expect(defaulted.peer).toMatchObject({
+      name: PI_CODING_AGENT_PACKAGE,
+      version: DEFAULT_PI_CODING_AGENT_VERSION,
+      package: `${PI_CODING_AGENT_PACKAGE}@${DEFAULT_PI_CODING_AGENT_VERSION}`,
+      supportedRange: PI_CODING_AGENT_SUPPORTED_RANGE,
+      adapterBin: "openma-pi-acp",
+      packageDirFlag: "--pi-package-dir",
+      packageDirEnv: "PI_ACP_PI_PACKAGE_DIR",
+    });
+
+    for (const piVersion of ["1.3.0", "1.4.0", "1.5.0", "1.5.2", "1.8.0"]) {
+      const resolved = resolvePinnedAcpRegistryAgent(`pi-acp@${PI_ACP_ADAPTER_VERSION}`, { piVersion });
+      expect(resolved.installVersion).toBe(`${PI_ACP_ADAPTER_VERSION}+pi-${piVersion}`);
+      expect(resolved.peer?.version).toBe(piVersion);
+      expect(resolved.peer?.package).toBe(`${PI_CODING_AGENT_PACKAGE}@${piVersion}`);
+      expect(resolvePinnedAcpHarnessIdentity({ registry: `pi-acp@${PI_ACP_ADAPTER_VERSION}`, pi_version: piVersion }))
+        .toEqual({ id: "pi-acp", version: `${PI_ACP_ADAPTER_VERSION}+pi-${piVersion}` });
+      expect(resolveInstalledAcpHarnessPin("pi-acp", `${PI_ACP_ADAPTER_VERSION}+pi-${piVersion}`).peer?.version)
+        .toBe(piVersion);
+      expect(expectedPiVersionForHarness({ id: "pi-acp", version: `${PI_ACP_ADAPTER_VERSION}+pi-${piVersion}` }))
+        .toBe(piVersion);
+    }
+  });
+
+  it.each([
+    ["", /exact semver/],
+    ["latest", /exact semver/],
+    ["^1.5.0", /exact semver/],
+    ["~1.5.0", /exact semver/],
+    ["v1.5.0", /exact semver/],
+    ["1.5.0-beta.1", /exact semver/],
+    ["1.5.0+meta", /exact semver/],
+    ["1.05.0", /exact semver/],
+    ["1.5.0; rm -rf /", /exact semver/],
+    ["0.84.4", /outside the supported range >=1\.3\.0 <2/],
+    ["1.1.0", /outside the supported range >=1\.3\.0 <2/],
+    ["1.2.0", /outside the supported range >=1\.3\.0 <2/],
+    ["1.2.9", /outside the supported range >=1\.3\.0 <2/],
+    ["2.0.0", /outside the supported range >=1\.3\.0 <2/],
+  ])("rejects unsupported or malformed Pi version %j loudly", (piVersion, pattern) => {
+    expect(() => validatePiVersion(piVersion)).toThrow(pattern);
+    expect(() => resolvePinnedAcpRegistryAgent(`pi-acp@${PI_ACP_ADAPTER_VERSION}`, { piVersion })).toThrow(pattern);
+    expect(() => prepareAcpSandboxAgent({
+      sessionId: "s",
+      agent: { registry: `pi-acp@${PI_ACP_ADAPTER_VERSION}`, pi_version: piVersion },
+    })).toThrow(pattern);
+    expect(acpAgentConfigError({ registry: `pi-acp@${PI_ACP_ADAPTER_VERSION}`, pi_version: piVersion }))
+      .toEqual({ path: "pi_version", message: expect.stringMatching(pattern) });
+  });
+
+  it("rejects pi_version on legacy pi-acp@0.1.8, non-pi-acp registry agents, and explicit commands", () => {
+    expect(acpAgentConfigError({ registry: "pi-acp@0.1.8", pi_version: "1.5.2" }))
+      .toEqual({ path: "pi_version", message: expect.stringMatching(/bundles Pi.*pi-acp@0\.1\.9/) });
+    expect(acpAgentConfigError({ registry: "claude-acp@0.94.0", pi_version: "1.5.2" }))
+      .toEqual({ path: "pi_version", message: expect.stringMatching(/only supported for pi-acp/) });
+    expect(acpAgentConfigError({ command: "/usr/local/bin/openma-pi-acp", pi_version: "1.5.2" }))
+      .toEqual({ path: "pi_version", message: expect.stringMatching(/requires a pi-acp registry reference/) });
+    expect(() => prepareAcpSandboxAgent({
+      sessionId: "s",
+      agent: { command: "/usr/local/bin/openma-pi-acp", pi_version: "1.5.2" },
+    })).toThrow(/requires a pi-acp registry reference/);
+    expect(() => resolveInstalledAcpHarnessPin("pi-acp", PI_ACP_ADAPTER_VERSION)).toThrow(/does not match pinned identity/);
+    expect(() => resolveInstalledAcpHarnessPin("pi-acp", `${PI_ACP_ADAPTER_VERSION}+pi-1.2.0`)).toThrow(/outside the supported range/);
+  });
+
+  it("extracts reported Pi version from ACP initialize capabilities", () => {
+    expect(extractReportedPiVersion({ _meta: { pi: { version: "0.1.9", piVersion: "1.3.0" } } })).toBe("1.3.0");
+    expect(extractReportedPiVersion({ _meta: { pi: { version: "0.1.8" } } })).toBeUndefined();
+    expect(extractReportedPiVersion({})).toBeUndefined();
+    expect(extractReportedPiVersion(null)).toBeUndefined();
+  });
+
+  it("installs @openma/pi-acp@0.1.9 together with the requested Pi version, strips secrets, verifies consistency, and launches with --pi-package-dir", async () => {
+    const host = await fakeHost();
+    // Delegate `node -e` to the real Node binary while answering `node --version` with v22.19.0.
+    await tool(host.bin, "node", [
+      'if [ "${1:-}" = "--version" ]; then echo v22.19.0; exit 0; fi',
+      `exec ${JSON.stringify(process.execPath)} "$@"`,
+    ].join("\n"));
+    await tool(host.bin, "npx", "true");
+    // Fake npm populates a consistent @openma/pi-acp@0.1.9 + @earendil-works/pi-* tree at --prefix.
+    await tool(host.bin, "npm", [
+      `echo "npm $* | anthropic=\${ANTHROPIC_API_KEY:-unset} openai=\${OPENAI_API_KEY:-unset}" >> ${JSON.stringify(host.log)}`,
+      'prefix=""',
+      'pi_ver=""',
+      'while [ $# -gt 0 ]; do',
+      '  case "$1" in',
+      '    --prefix) prefix="$2"; shift 2 ;;',
+      '    @earendil-works/pi-coding-agent@*) pi_ver="${1#@earendil-works/pi-coding-agent@}"; shift ;;',
+      '    *) shift ;;',
+      '  esac',
+      'done',
+      'mkdir -p "$prefix/node_modules/.bin" "$prefix/node_modules/@openma/pi-acp" "$prefix/node_modules/@earendil-works/pi-coding-agent" "$prefix/node_modules/@earendil-works/pi-codemode"',
+      'printf \'{"name":"@openma/pi-acp","version":"0.1.9"}\\n\' > "$prefix/node_modules/@openma/pi-acp/package.json"',
+      'printf \'{"name":"@earendil-works/pi-coding-agent","version":"%s"}\\n\' "$pi_ver" > "$prefix/node_modules/@earendil-works/pi-coding-agent/package.json"',
+      'printf \'{"name":"@earendil-works/pi-codemode","version":"%s"}\\n\' "$pi_ver" > "$prefix/node_modules/@earendil-works/pi-codemode/package.json"',
+      'cat > "$prefix/node_modules/.bin/openma-pi-acp" <<\'BIN\'',
+      '#!/bin/sh',
+      'printf \'env=%s args=%s\\n\' "${PI_ACP_PI_PACKAGE_DIR:-unset}" "$*"',
+      'BIN',
+      'chmod +x "$prefix/node_modules/.bin/openma-pi-acp"',
+    ].join("\n"));
+
+    const sandbox = shellSandbox({
+      HOME: host.home,
+      PATH: host.path,
+      ANTHROPIC_API_KEY: "sk-ant-secret",
+      OPENAI_API_KEY: "sk-openai-secret",
+    });
+
+    const prep130 = prepareAcpSandboxAgent({
+      sessionId: "s_130",
+      agent: { registry: "pi-acp@0.1.9", pi_version: "1.3.0" },
+    });
+    const prep152 = prepareAcpSandboxAgent({
+      sessionId: "s_152",
+      agent: { registry: "pi-acp@0.1.9", pi_version: "1.5.2" },
+    });
+    const installed130 = await installAcpSandboxAgent(sandbox, prep130);
+    const installed152 = await installAcpSandboxAgent(sandbox, prep152);
+
+    const launcher130 = join(host.home, ".oma/installed-agent/pi-acp/0.1.9+pi-1.3.0/acp-launch.sh");
+    const launcher152 = join(host.home, ".oma/installed-agent/pi-acp/0.1.9+pi-1.5.2/acp-launch.sh");
+    expect(installed130.launch.command).toBe(launcher130);
+    expect(installed152.launch.command).toBe(launcher152);
+
+    // Run each launcher under an overridden ephemeral HOME (as native-state isolation does).
+    const ephemeralHome = join(host.home, "..", "ephemeral-home");
+    await mkdir(ephemeralHome, { recursive: true });
+    const out130 = (await execFileAsync("/bin/dash", [launcher130, "--quiet-startup"], {
+      env: { HOME: ephemeralHome, PATH: host.path },
+    })).stdout.trim();
+    const out152 = (await execFileAsync("/bin/dash", [launcher152, "--quiet-startup"], {
+      env: { HOME: ephemeralHome, PATH: host.path },
+    })).stdout.trim();
+
+    const expectedDir130 = join(host.home, ".oma/installed-agent/pi-acp/0.1.9+pi-1.3.0/pkg/node_modules/@earendil-works/pi-coding-agent");
+    const expectedDir152 = join(host.home, ".oma/installed-agent/pi-acp/0.1.9+pi-1.5.2/pkg/node_modules/@earendil-works/pi-coding-agent");
+    expect(out130).toBe(`env=${expectedDir130} args=--pi-package-dir ${expectedDir130} --quiet-startup`);
+    expect(out152).toBe(`env=${expectedDir152} args=--pi-package-dir ${expectedDir152} --quiet-startup`);
+
+    const npmCalls = (await readFile(host.log, "utf8")).trim().split("\n");
+    expect(npmCalls).toHaveLength(2);
+    expect(npmCalls[0]).toContain("@openma/pi-acp@0.1.9 @earendil-works/pi-coding-agent@1.3.0");
+    expect(npmCalls[0]).toContain("anthropic=unset openai=unset");
+    expect(npmCalls[1]).toContain("@openma/pi-acp@0.1.9 @earendil-works/pi-coding-agent@1.5.2");
+
+    // Re-running install when already verified skips npm install (offline snapshot reuse).
+    await installAcpSandboxAgent(sandbox, prep130);
+    expect((await readFile(host.log, "utf8")).trim().split("\n")).toHaveLength(2);
+  });
+
+  it("fails loudly without writing a launcher when npm produces a mixed @earendil-works/pi-* family", async () => {
+    const host = await fakeHost();
+    await tool(host.bin, "node", [
+      'if [ "${1:-}" = "--version" ]; then echo v22.19.0; exit 0; fi',
+      `exec ${JSON.stringify(process.execPath)} "$@"`,
+    ].join("\n"));
+    await tool(host.bin, "npx", "true");
+    await tool(host.bin, "npm", [
+      'prefix=""',
+      'while [ $# -gt 0 ]; do case "$1" in --prefix) prefix="$2"; shift 2 ;; *) shift ;; esac; done',
+      'mkdir -p "$prefix/node_modules/.bin" "$prefix/node_modules/@openma/pi-acp" "$prefix/node_modules/@earendil-works/pi-coding-agent" "$prefix/node_modules/@earendil-works/pi-codemode"',
+      'printf \'{"name":"@openma/pi-acp","version":"0.1.9"}\\n\' > "$prefix/node_modules/@openma/pi-acp/package.json"',
+      'printf \'{"name":"@earendil-works/pi-coding-agent","version":"1.3.0"}\\n\' > "$prefix/node_modules/@earendil-works/pi-coding-agent/package.json"',
+      'printf \'{"name":"@earendil-works/pi-codemode","version":"1.5.2"}\\n\' > "$prefix/node_modules/@earendil-works/pi-codemode/package.json"',
+      'printf \'#!/bin/sh\\nexit 0\\n\' > "$prefix/node_modules/.bin/openma-pi-acp"',
+      'chmod +x "$prefix/node_modules/.bin/openma-pi-acp"',
+    ].join("\n"));
+
+    const sandbox = shellSandbox({ HOME: host.home, PATH: host.path });
+    const prep = prepareAcpSandboxAgent({
+      sessionId: "s_mixed",
+      agent: { registry: "pi-acp@0.1.9", pi_version: "1.3.0" },
+    });
+    await expect(installAcpSandboxAgent(sandbox, prep)).rejects.toThrow(
+      /mixed @earendil-works Pi family.*pi-codemode@1\.5\.2 != 1\.3\.0/,
+    );
+    await expect(stat(join(host.home, ".oma/installed-agent/pi-acp/0.1.9+pi-1.3.0/acp-launch.sh"))).rejects.toThrow();
+  });
 });

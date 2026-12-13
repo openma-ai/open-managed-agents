@@ -84,6 +84,31 @@ type ToolDefinition =
 
 派发之前，worker 会检查原生适配器声明的模式及其配置响应。不受支持的版本、不可用的模式或被降级的响应均会 fail-closed（直接拒绝），而不会静默落到更宽松的模式。这是一项运行时契约，并非声明所有适配器与提供方组合均已完成线上实测认证。
 
+<span id="acp-sandbox-pi-version"></span>
+
+### ACP 沙箱 Pi 版本（`pi-acp`）
+
+对于使用 `_oma.harness: "acp-sandbox"` 且选用钉住的 `pi-acp@0.1.9` 注册表适配器的 Agent，可以通过 `_oma.acp.agent.pi_version` 指定与 `@openma/pi-acp@0.1.9` 一并安装的精确 `@earendil-works/pi-coding-agent` 版本：
+
+```json
+{
+  "_oma": {
+    "harness": "acp-sandbox",
+    "acp": {
+      "agent": {
+        "registry": "pi-acp@0.1.9",
+        "pi_version": "1.5.2"
+      }
+    }
+  }
+}
+```
+
+- **默认值：** 使用 `pi-acp@0.1.9` 且省略 `pi_version` 时，默认安装平台认证版本（`1.5.2`）。
+- **校验规则：** `pi_version` 必须是满足 `>=1.3.0 <2` 的精确语义化版本（`X.Y.Z` 或带 prerelease）；范围表达式、`latest` 等标签、`v` 前缀或超出 `>=1.3.0 <2` 的版本均会被拒绝。`pi_version` 仅允许与 `pi-acp@0.1.9` 同时使用——与旧版 `pi-acp@0.1.8`（内置绑定 Pi）、其他注册表适配器或显式 `command` 同时传入会返回 `400 invalid_request_error`。
+- **Fail-closed 运行时：** 若指定版本无法安装、沙箱内 `@earendil-works/pi-*` 包族版本不一致，或 `pi-acp` 在 ACP `initialize` 响应中上报的 `_meta.pi.piVersion` 与目标版本不符，运行时会在首轮执行前直接以 `session.error` 明确失败，绝不静默回退到其他 Pi 版本。
+- **环境缓存与 Session 隔离：** 所选 `pi_version` 会参与 Environment 构建缓存键（Node 与 Cloudflare 均生效），不同 Pi 版本的 Agent 不会共享同一预热快照。已有 Session 会沿用其绑定 Agent 版本上冻结的 `pi_version`；若原生状态检查点的 Pi 版本与当前运行的 Pi 版本不一致，运行时会安全回退到规范历史恢复并记录告警。
+
 ### MCP 服务器配置
 
 ```ts
