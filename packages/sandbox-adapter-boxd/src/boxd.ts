@@ -222,9 +222,13 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/gu, `'\\''`)}'`;
 }
 
+// Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+// resolve it and pull the optional SDK into their output.
+const SDK_PACKAGE = ["@boxd-sh", "sdk"].join("/");
+
 export async function loadSdk(): Promise<BoxdSdkModule> {
   try {
-    return await import(/* @vite-ignore */ "@boxd-sh/sdk" as string) as BoxdSdkModule;
+    return await import(/* @vite-ignore */ SDK_PACKAGE) as BoxdSdkModule;
   } catch {
     throw new Error("boxd provider requires '@boxd-sh/sdk'; install it in the selected deployment");
   }
