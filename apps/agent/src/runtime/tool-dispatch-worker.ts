@@ -65,7 +65,7 @@ import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
 import { SqlToolRequestStore } from "@open-managed-agents/managed-agents-adapters-sql";
 import { buildCfTenantDbProvider } from "@open-managed-agents/services";
 import { cfWorkersAiToMarkdown } from "@open-managed-agents/markdown";
-import type { SandboxExecutionFence } from "./cloudflare-session-sandbox";
+import { sandboxExecutionFenceKey, type SandboxExecutionFence } from "./cloudflare-session-sandbox";
 import type { CloudflareSandbox } from "./sandbox";
 
 export interface ToolDispatchState {
@@ -188,6 +188,8 @@ export class SessionToolDispatchController {
       holderRequestId: string;
       holderFence: SandboxExecutionFence;
       entries: Map<string, SandboxExecutionFence>;
+      /** All holder fences issued during this continuous non-empty drain; cleared when entries empties. */
+      drainFenceKeys: Set<string>;
     }
   >();
 
@@ -201,6 +203,15 @@ export class SessionToolDispatchController {
     const sessionId = this.host.state.session_id;
     if (!sessionId) return undefined;
     return this.activeDrainFences.get(sessionId)?.holderFence;
+  }
+
+  /** Whether a fence captured during parked tool execution still belongs to this continuous drain. */
+  isSandboxFenceCurrent(fence: SandboxExecutionFence): boolean {
+    const sessionId = this.host.state.session_id;
+    if (!sessionId) return false;
+    const active = this.activeDrainFences.get(sessionId);
+    if (active === undefined) return false;
+    return active.drainFenceKeys.has(sandboxExecutionFenceKey(fence));
   }
 
   /** Whether a durable tool worker drain or sandbox execution is active in memory. */
@@ -774,11 +785,13 @@ export class SessionToolDispatchController {
       const existing = this.activeDrainFences.get(request.sessionId);
       if (existing) {
         existing.entries.set(request.id, requestFence);
+        existing.drainFenceKeys.add(sandboxExecutionFenceKey(requestFence));
       } else {
         this.activeDrainFences.set(request.sessionId, {
           holderRequestId: request.id,
           holderFence: requestFence,
           entries: new Map([[request.id, requestFence]]),
+          drainFenceKeys: new Set([sandboxExecutionFenceKey(requestFence)]),
         });
       }
     }
@@ -849,6 +862,7 @@ export class SessionToolDispatchController {
             if (next !== undefined) {
               active.holderRequestId = next[0];
               active.holderFence = next[1];
+              active.drainFenceKeys.add(sandboxExecutionFenceKey(next[1]));
               await this.host.rebindSandboxEgress?.().catch(() => undefined);
             }
           }

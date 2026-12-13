@@ -56,6 +56,8 @@ export interface CloudflareSessionSandboxDeps {
   fence(): SandboxExecutionFence | undefined;
   /** Stable sandbox fence held by the durable tool worker while parked tools execute. */
   toolWorkerFence?(): SandboxExecutionFence | undefined;
+  /** Checks whether a fence captured by an overlapping tool worker still belongs to the active continuous drain. */
+  isToolWorkerFenceCurrent?(fence: SandboxExecutionFence): boolean;
   /** The sandbox token for one egress binding of `attempt` (#561). */
   relayToken(attempt: SessionExecutionAttemptRef, sandbox?: object | string): Promise<string>;
   warn(message: string): void;
@@ -76,6 +78,38 @@ class BuildSandbox extends CloudflareSandbox {
 export interface SandboxExecutionFence { executionId: string; attemptId: string; ownerId: string; generation: number }
 export const sandboxExecutionFenceKey = (fence: SandboxExecutionFence | undefined): string =>
   fence === undefined ? "" : `${fence.executionId}/${fence.attemptId}/${fence.ownerId}/${fence.generation}`;
+
+/**
+ * Verifies whether a fence captured at sandbox-open / lifecycle entry is still
+ * authorized by the Session host.
+ *
+ * - `undefined` (creation warm-up, idle pause) requires both lane and tool
+ *   worker fences to remain absent.
+ * - A captured fence stays current if it still matches the active lane fence,
+ *   the active tool-worker holder fence, or an earlier holder fence from the
+ *   same continuous non-empty tool-worker drain (preventing spurious fence loss
+ *   when concurrent parked tools rotate `holderFence` mid-open).
+ */
+export function isSandboxExecutionFenceCurrent(
+  captured: SandboxExecutionFence | undefined,
+  current: {
+    fence?: SandboxExecutionFence | undefined;
+    toolWorkerFence?: SandboxExecutionFence | undefined;
+    isToolWorkerFenceCurrent?: (fence: SandboxExecutionFence) => boolean;
+  },
+): boolean {
+  if (captured === undefined) {
+    return current.toolWorkerFence === undefined && current.fence === undefined;
+  }
+  const capturedKey = sandboxExecutionFenceKey(captured);
+  if (current.fence !== undefined && sandboxExecutionFenceKey(current.fence) === capturedKey) {
+    return true;
+  }
+  if (current.toolWorkerFence !== undefined && sandboxExecutionFenceKey(current.toolWorkerFence) === capturedKey) {
+    return true;
+  }
+  return current.isToolWorkerFenceCurrent?.(captured) ?? false;
+}
 
 /** idlePauseMs; OmaSandbox's idle backstop (OMA_SANDBOX_IDLE_TIMEOUT_MS) is longer. */
 const START_ATTEMPTS = 3;
@@ -144,7 +178,11 @@ export function createCloudflareSessionSandbox(deps: CloudflareSessionSandboxDep
     // §0.0 rule 10); the one SessionDO holds now is the current one.
     egressRenewMs: null,
     execution: activeExecution,
-    isCurrent: async (execution) => sandboxExecutionFenceKey(activeExecution()) === sandboxExecutionFenceKey(execution),
+    isCurrent: async (execution) => isSandboxExecutionFenceCurrent(execution, {
+      fence: deps.fence?.(),
+      toolWorkerFence: deps.toolWorkerFence?.(),
+      isToolWorkerFenceCurrent: deps.isToolWorkerFenceCurrent,
+    }),
     idle: { pauseMs: idleMs, ...deps.idleTimer },
     ...(environmentCache === undefined ? {} : { environmentCache }),
   });
