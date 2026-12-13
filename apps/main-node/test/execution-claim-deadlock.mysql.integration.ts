@@ -329,6 +329,7 @@ describe("MySQL execution claim/renew/settle concurrency", () => {
           requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
           cancelSession: coordinator.cancelSession.bind(coordinator),
           settle: coordinator.settle.bind(coordinator),
+          release: coordinator.release.bind(coordinator),
           renew: coordinator.renew.bind(coordinator),
         },
         context: { find: async () => ({ session: {} as never, environment: {} as never, revision: 1 }) },

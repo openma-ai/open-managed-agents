@@ -33,6 +33,8 @@ export type CoordinationExecutionState =
 
 /** Minimal execution shape the policy needs. Adapters map their row to this. */
 export interface ExecutionLeaseRecord {
+  workspaceId?: string;
+  sessionId?: string;
   executionId: string;
   laneId?: string;
   state: CoordinationExecutionState;

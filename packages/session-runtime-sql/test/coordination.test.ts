@@ -11,8 +11,11 @@ import type {
 import {
   createBetterSqlite3SqlClient,
   Deadlock,
+  Mysql2SqlClient,
   type SqlClient,
 } from "@open-managed-agents/sql-client";
+import { PostgresSqlClient } from "@open-managed-agents/sql-client/adapters/postgres";
+import { CfD1SqlClient } from "@open-managed-agents/sql-client/adapters/cf-d1";
 import {
   ensureSessionExecutionCoordinatorSchema,
   SqlSessionExecutionCoordinator,
@@ -1236,6 +1239,240 @@ describe("SqlSessionExecutionCoordinator", () => {
       claimedAt: at(6),
       leaseTtlMs: 30_000,
     })).resolves.toMatchObject({ type: "claimed", execution: { id: "b1" } });
+  });
+
+  it("releases a fenced lease immediately and clears sandbox_token_hashes", async () => {
+    await coordinator.admit(admitted("rel_1", "session_rel", at(1)));
+    const claimed = await coordinator.claim({
+      ownerId: "node_a",
+      attemptId: "att_a",
+      claimedAt: at(2),
+      leaseTtlMs: 60_000,
+    });
+    expect(claimed.type).toBe("claimed");
+    if (claimed.type !== "claimed") return;
+
+    await sql.prepare(
+      "UPDATE managed_session_executions SET sandbox_token_hashes = ? WHERE workspace_id = ? AND id = ?",
+    ).bind(JSON.stringify(["hash_123"]), "workspace_01", "rel_1").run();
+
+    // Wrong generation / owner / attempt must return lost without releasing.
+    await expect(coordinator.release({
+      fence: { ...claimed.fence, generation: claimed.fence.generation + 1 },
+      releasedAt: at(3),
+    })).resolves.toEqual({ type: "lost" });
+    await expect(coordinator.release({
+      fence: { ...claimed.fence, ownerId: "other_owner" },
+      releasedAt: at(3),
+    })).resolves.toEqual({ type: "lost" });
+
+    // Valid fence releases immediately (leaseExpiresAt === releasedAt).
+    const released = await coordinator.release({
+      fence: claimed.fence,
+      releasedAt: at(3),
+    });
+    expect(released).toMatchObject({
+      type: "released",
+      execution: {
+        id: "rel_1",
+        state: "running",
+        attempt: { leaseExpiresAt: at(3) },
+      },
+    });
+    const tokenRow = await sql.prepare(
+      "SELECT sandbox_token_hashes FROM managed_session_executions WHERE workspace_id = ? AND id = ?",
+    ).bind("workspace_01", "rel_1").first<{ sandbox_token_hashes: string | null }>();
+    expect(tokenRow?.sandbox_token_hashes).toBeNull();
+
+    // Another owner can claim at the exact same timestamp (0ms TTL wait).
+    const reclaimed = await coordinator.claim({
+      ownerId: "node_b",
+      attemptId: "att_b",
+      claimedAt: at(3),
+      leaseTtlMs: 30_000,
+    });
+    expect(reclaimed).toMatchObject({
+      type: "claimed",
+      execution: { id: "rel_1" },
+      fence: { ownerId: "node_b", generation: 2 },
+    });
+  });
+
+  it("lists unexpired owned running executions and distinct running session keys", async () => {
+    await coordinator.admit(admitted("e_a1", "session_a", at(1)));
+    await coordinator.admit(admitted("e_a2", "session_a_exp", at(2)));
+    await coordinator.admit(admitted("e_b1", "session_b", at(3)));
+    await coordinator.admit(admitted("e_q1", "session_q", at(4)));
+
+    await coordinator.claim({ ownerId: "owner_a", attemptId: "att_a1", claimedAt: at(5), leaseTtlMs: 30_000 });
+    await coordinator.claim({ ownerId: "owner_a", attemptId: "att_a2", claimedAt: at(5), leaseTtlMs: 2_000 });
+    await coordinator.claim({ ownerId: "owner_b", attemptId: "att_b1", claimedAt: at(5), leaseTtlMs: 30_000 });
+
+    // At t=10s: e_a1 (owner_a) and e_b1 (owner_b) are unexpired; e_a2 expired at t=7s; e_q1 is queued.
+    const ownedA = await coordinator.listOwnedRunning({ ownerId: "owner_a", now: at(10) });
+    expect(ownedA.map((e) => e.id)).toEqual(["e_a1"]);
+
+    const runningSessions = await coordinator.listRunningSessionKeys({ now: at(10) });
+    expect(runningSessions).toEqual(expect.arrayContaining([
+      { workspaceId: "workspace_01", sessionId: "session_a" },
+      { workspaceId: "workspace_01", sessionId: "session_b" },
+    ]));
+    expect(runningSessions).toHaveLength(2);
+  });
+
+  it("invokes async decideForRecord on expired rows during throttled claim() as well as sweepExpired()", async () => {
+    const decidedIds: string[] = [];
+    const customCoordinator = new SqlSessionExecutionCoordinator(sql, {
+      sweepIntervalMs: 60_000, // throttles periodic sweepExpired on claim
+      decideForRecord: async (record) => {
+        decidedIds.push(record.executionId);
+        return {
+          type: "finalize-interrupted",
+          reason: "unpaired_tool_call",
+        };
+      },
+    });
+    await customCoordinator.admit(admitted("e_side_effect", "session_se", at(1)));
+    const first = await customCoordinator.claim({
+      ownerId: "owner_a",
+      attemptId: "att_1",
+      claimedAt: at(2),
+      leaseTtlMs: 1_000,
+    });
+    expect(first.type).toBe("claimed");
+
+    // Claim again after expiry while sweepIntervalMs throttles sweepExpired:
+    // claim() must STILL consult decideForRecord and finalize instead of redelivering!
+    const second = await customCoordinator.claim({
+      ownerId: "owner_b",
+      attemptId: "att_2",
+      claimedAt: at(5),
+      leaseTtlMs: 30_000,
+    });
+    expect(second).toEqual({ type: "empty" });
+    expect(decidedIds).toEqual(["e_side_effect"]);
+    await expect(customCoordinator.find({
+      workspaceId: "workspace_01",
+      executionId: "e_side_effect",
+    })).resolves.toMatchObject({
+      state: "failed",
+      failure: "execution interrupted on unpaired tool call",
+    });
+  });
+
+  it("executes release, listOwnedRunning, and listRunningSessionKeys cleanly through Postgres, MySQL, and D1 adapters", async () => {
+    const sampleRow = executionRow({
+      id: "exec_dialect",
+      session_id: "session_dialect",
+      state: "running",
+      attempt_id: "att_1",
+      owner_id: "owner_a",
+      generation: 1,
+      attempt_count: 1,
+      claimed_at: at(1),
+      lease_expires_at: at(2),
+      lease_expires_at_ms: Date.parse(at(2)),
+      heartbeat_at: at(1),
+    });
+    const fence: SessionExecutionFence = {
+      workspaceId: "workspace_01",
+      executionId: "exec_dialect",
+      sessionId: "session_dialect",
+      laneId: "sthr_primary",
+      attemptId: "att_1",
+      ownerId: "owner_a",
+      generation: 1,
+      leaseExpiresAt: at(30),
+    };
+
+    // 1. PostgreSQL adapter ($1..$N parameter rewriting + native RETURNING)
+    const pgQueries: string[] = [];
+    const pgClient = new PostgresSqlClient({
+      unsafe: async (text) => {
+        pgQueries.push(text);
+        if (text.includes("SELECT DISTINCT")) return [{ workspace_id: "workspace_01", session_id: "session_dialect" }];
+        return [sampleRow];
+      },
+      begin: async () => { throw new Error("unexpected"); },
+    });
+    const pgCoord = new SqlSessionExecutionCoordinator(pgClient);
+    expect(await pgCoord.release({ fence, releasedAt: at(2) })).toMatchObject({ type: "released" });
+    expect(await pgCoord.listOwnedRunning({ ownerId: "owner_a", now: at(1) })).toHaveLength(1);
+    expect(await pgCoord.listRunningSessionKeys({ now: at(1) })).toEqual([
+      { workspaceId: "workspace_01", sessionId: "session_dialect" },
+    ]);
+    expect(pgQueries[0]).toContain("UPDATE managed_session_executions");
+    expect(pgQueries[0]).toContain("$1");
+    expect(pgQueries[0]).toContain("RETURNING");
+
+    // 2. MySQL2 adapter (transactional UPDATE ... RETURNING emulation via PK readback)
+    const mysqlQueries: string[] = [];
+    const mysqlConn = {
+      beginTransaction: async () => { mysqlQueries.push("BEGIN"); },
+      commit: async () => { mysqlQueries.push("COMMIT"); },
+      rollback: async () => { mysqlQueries.push("ROLLBACK"); },
+      release: () => { mysqlQueries.push("RELEASE"); },
+      execute: async (text: string) => {
+        mysqlQueries.push(text);
+        const trimmed = text.trimStart();
+        if (trimmed.startsWith("SHOW KEYS")) {
+          return [[
+            { Column_name: "workspace_id", Seq_in_index: 1 },
+            { Column_name: "id", Seq_in_index: 2 },
+          ], []];
+        }
+        if (trimmed.startsWith("SELECT")) {
+          if (trimmed.includes("SELECT DISTINCT")) {
+            return [[{ workspace_id: "workspace_01", session_id: "session_dialect" }], []];
+          }
+          return [[sampleRow], []];
+        }
+        return [{ affectedRows: 1 }, []];
+      },
+    };
+    const mysqlClient = new Mysql2SqlClient({
+      getConnection: async () => mysqlConn,
+      execute: mysqlConn.execute,
+    } as never);
+    const mysqlCoord = new SqlSessionExecutionCoordinator(mysqlClient);
+    expect(await mysqlCoord.release({ fence, releasedAt: at(2) })).toMatchObject({ type: "released" });
+    expect(await mysqlCoord.listOwnedRunning({ ownerId: "owner_a", now: at(1) })).toHaveLength(1);
+    expect(await mysqlCoord.listRunningSessionKeys({ now: at(1) })).toEqual([
+      { workspaceId: "workspace_01", sessionId: "session_dialect" },
+    ]);
+    expect(mysqlQueries.some((q) => /^UPDATE\s+`?managed_session_executions`?\b/i.test(q.trimStart()) && !q.includes("RETURNING"))).toBe(true);
+    expect(mysqlQueries.some((q) => q.trimStart().startsWith("SELECT ") && q.includes("`managed_session_executions`"))).toBe(true);
+
+    // 3. Cloudflare D1 adapter (passthrough ? parameters + native SQLite RETURNING)
+    const d1Queries: string[] = [];
+    const makeD1Stmt = (sqlText: string) => ({
+      bind: () => makeD1Stmt(sqlText),
+      first: async () => {
+        d1Queries.push(sqlText);
+        return sampleRow;
+      },
+      all: async () => {
+        d1Queries.push(sqlText);
+        if (sqlText.includes("SELECT DISTINCT")) {
+          return { results: [{ workspace_id: "workspace_01", session_id: "session_dialect" }], success: true };
+        }
+        return { results: [sampleRow], success: true };
+      },
+      run: async () => ({ results: [], meta: { changes: 1 }, success: true }),
+    });
+    const d1Client = new CfD1SqlClient({
+      prepare: (sqlText: string) => makeD1Stmt(sqlText),
+      batch: async () => [],
+      exec: async () => ({ count: 0, duration: 0 }),
+    } as never);
+    const d1Coord = new SqlSessionExecutionCoordinator(d1Client);
+    expect(await d1Coord.release({ fence, releasedAt: at(2) })).toMatchObject({ type: "released" });
+    expect(await d1Coord.listOwnedRunning({ ownerId: "owner_a", now: at(1) })).toHaveLength(1);
+    expect(await d1Coord.listRunningSessionKeys({ now: at(1) })).toEqual([
+      { workspaceId: "workspace_01", sessionId: "session_dialect" },
+    ]);
+    expect(d1Queries[0]).toContain("UPDATE managed_session_executions");
+    expect(d1Queries[0]).toContain("RETURNING");
   });
 });
 

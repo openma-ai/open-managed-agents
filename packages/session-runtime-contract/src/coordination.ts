@@ -114,6 +114,10 @@ export type SettleSessionExecutionResult =
   | { type: "settled"; execution: SessionExecution }
   | { type: "lost" };
 
+export type ReleaseSessionExecutionResult =
+  | { type: "released"; execution: SessionExecution }
+  | { type: "lost" };
+
 export interface SessionExecutionStorePort {
   admit(input: AdmitSessionExecution): Promise<AdmitSessionExecutionResult>;
   claim(input: ClaimSessionExecution): Promise<ClaimSessionExecutionResult>;
@@ -122,6 +126,10 @@ export interface SessionExecutionStorePort {
     renewedAt: string;
     leaseTtlMs: number;
   }): Promise<RenewSessionExecutionResult>;
+  release(input: {
+    fence: SessionExecutionFence;
+    releasedAt: string;
+  }): Promise<ReleaseSessionExecutionResult>;
   settle(input: {
     fence: SessionExecutionFence;
     settledAt: string;

@@ -57,11 +57,11 @@ describe("db boundary retry", () => {
 });
 
 describe("process failure log", () => {
-  it("prints one structured line and exits on an unhandled rejection", async () => {
+  async function runFixture(env: Record<string, string>) {
     const tsx = resolve(import.meta.dirname, "../node_modules/.bin/tsx");
     const fixture = resolve(import.meta.dirname, "helpers/process-failure-fixture.ts");
     const child = spawn(tsx, [fixture], {
-      env: { ...process.env, NODE_ENV: "production" },
+      env: { ...process.env, NODE_ENV: "production", ...env },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let output = "";
@@ -77,15 +77,41 @@ describe("process failure log", () => {
         resolvePromise(status ?? -1);
       });
     });
-    expect(code).toBe(1);
-    const line = output.split("\n").map((entry) => entry.trim()).find((entry) => entry.includes("process.failure"));
-    console.log(line);
+    return { code, output };
+  }
+
+  it("prints one structured line and stays alive on an isolated unhandled rejection", async () => {
+    const { code, output } = await runFixture({
+      OMA_FIXTURE_MAX_FATALS: "2",
+      OMA_FIXTURE_FAILURE_COUNT: "1",
+    });
+    expect(code).toBe(0);
+    const line = output.split("\n").map((entry) => entry.trim()).find((entry) => entry.includes('"msg":"process.failure"'));
     expect(line).toBeDefined();
     expect(JSON.parse(line ?? "{}")).toMatchObject({
       msg: "process.failure",
       op: "process.unhandled_rejection",
       errorTag: "CasConflict",
       sessionId: "session_fatal",
+    });
+  });
+
+  it("trips the circuit breaker and exits 1 when repeated fatals exceed the threshold", async () => {
+    const { code, output } = await runFixture({
+      OMA_FIXTURE_MAX_FATALS: "2",
+      OMA_FIXTURE_FAILURE_COUNT: "3",
+    });
+    expect(code).toBe(1);
+    const lines = output
+      .split("\n")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.startsWith("{"))
+      .map((entry) => JSON.parse(entry) as Record<string, unknown>);
+    expect(lines.filter((entry) => entry.msg === "process.failure")).toHaveLength(3);
+    expect(lines.find((entry) => entry.msg === "process.failure.circuit_breaker_tripped")).toMatchObject({
+      op: "process.circuit_breaker",
+      count: 3,
+      maxFatals: 2,
     });
   });
 });

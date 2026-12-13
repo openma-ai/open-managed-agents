@@ -496,6 +496,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         settle: coordinator.settle.bind(coordinator),
         renew: async () => ({ type: "lost" }),
       },
@@ -531,6 +532,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         settle: coordinator.settle.bind(coordinator),
         renew: async () => { throw new Error("database unavailable"); },
       },
@@ -623,6 +625,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         settle: coordinator.settle.bind(coordinator),
         renew: async () => {
           renews += 1;
@@ -680,6 +683,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         settle: coordinator.settle.bind(coordinator),
         renew: async () => {
           renewalStarted();
@@ -728,6 +732,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         claim: async () => { throw "poll failed"; },
       },
     });
@@ -905,6 +910,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         claim: async () => { throw "string polling failure"; },
       },
     });
@@ -930,6 +936,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         settle: coordinator.settle.bind(coordinator),
         renew: async () => ({ type: "lost" as const }),
       },
@@ -974,6 +981,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         renew: coordinator.renew.bind(coordinator),
         claim: async () => ++claimCount <= 2 ? claimed : { type: "empty" },
         settle: async () => ({ type: "settled", execution: claimed.execution }),
@@ -1002,6 +1010,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         claim: async () => {
           observedClaim?.();
           throw new Error("unobserved poll failure");
@@ -1108,6 +1117,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         settle: coordinator.settle.bind(coordinator),
         renew: async ({ fence }) => ({
           type: "renewed",
@@ -1141,6 +1151,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         settle: coordinator.settle.bind(coordinator),
         renew: async ({ fence }) => ({
           type: "renewed" as const,
@@ -1167,6 +1178,7 @@ describe("NodeSessionExecutionWorker", () => {
         find: coordinator.find.bind(coordinator),
         requestInterrupt: coordinator.requestInterrupt.bind(coordinator),
         cancelSession: coordinator.cancelSession.bind(coordinator),
+        release: coordinator.release.bind(coordinator),
         settle: async () => ({ type: "lost" }),
       },
     });

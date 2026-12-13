@@ -52,6 +52,7 @@ import {
   type SandboxLiveness,
 } from "@open-managed-agents/sandbox";
 import { randomUUID } from "node:crypto";
+import { Cause, Effect, Exit, Option } from "effect";
 import { SessionExecutionLostError, SessionRetriesExhaustedError } from "@open-managed-agents/session-runtime-contract/coordination";
 import {
   parkUnknownToolRetry, requestUnknownToolRetry, resolveToolCapability,
@@ -92,7 +93,7 @@ import {
 import type { ModelPricing } from "@open-managed-agents/api-types";
 import type { WorkspaceBinding, WorkspacePersistencePort, RuntimeResourceScope } from "@open-managed-agents/runtime-resource-contract";
 import type { NodeManagedWorkspaceCheckpoints } from "./node-managed-workspace-checkpoints.js";
-import { ScopedSessionMap } from "./scoped-session-map.js";
+import { AttemptScopedSessionMap, ScopedSessionMap } from "./scoped-session-map.js";
 import { clampOutcomeMaxIterations, createSessionOutcomes } from "@open-managed-agents/session-outcomes";
 import {
   ManagedNodeSubagents,
@@ -328,6 +329,30 @@ function findLastMatching<T>(
   return undefined;
 }
 
+interface PendingSandboxDisposal {
+  promise: Promise<void>;
+  sandbox: SandboxExecutor;
+  workspace?: ManagedWorkspaceState;
+  failed: boolean;
+  attempts: number;
+  lastAttemptAtMs: number;
+  lastError?: Error;
+}
+
+export interface NodeManagedSessionRunnerStateSnapshot {
+  abortControllers: Array<{ workspaceId: string; sessionId: string; attemptId: string }>;
+  startupAborts: Array<{ workspaceId: string; sessionId: string; attemptId: string }>;
+  subagentExecutions: Array<{ workspaceId: string; sessionId: string; attemptId: string }>;
+  activeToolFences: Array<{ workspaceId: string; sessionId: string; attemptId: string }>;
+  sandboxes: Array<{ workspaceId: string; sessionId: string; attemptId?: string }>;
+  pendingSandboxDisposals: Array<{
+    workspaceId: string;
+    sessionId: string;
+    failed: boolean;
+    attempts: number;
+  }>;
+}
+
 export class DefaultNodeManagedSessionRunner
   implements NodeManagedSessionRunner
 {
@@ -335,17 +360,18 @@ export class DefaultNodeManagedSessionRunner
   private readonly sandboxes = new ScopedSessionMap<SandboxExecutor>();
   private readonly runtimeGenerations = new ScopedSessionMap<string>();
   private readonly sandboxConfigurationFingerprints = new ScopedSessionMap<string>();
-  private readonly abortControllers = new ScopedSessionMap<AbortController>();
-  private readonly startupAborts = new ScopedSessionMap<AbortController>();
+  private readonly sandboxAttemptBindings = new ScopedSessionMap<string>();
+  private readonly abortControllers = new AttemptScopedSessionMap<AbortController>();
+  private readonly startupAborts = new AttemptScopedSessionMap<AbortController>();
   private readonly sandboxStarts = new ScopedSessionMap<Promise<void>>();
-  private readonly subagentExecutions = new ScopedSessionMap<ManagedNodeSubagents>();
+  private readonly subagentExecutions = new AttemptScopedSessionMap<ManagedNodeSubagents>();
   private readonly workspaces = new ScopedSessionMap<ManagedWorkspaceState>();
   private readonly activeToolFences = new ScopedSessionMap<{
     holderAttemptId: string;
     holderFence: SessionExecutionFence;
     entries: Map<string, SessionExecutionFence>;
   }>();
-  private readonly pendingSandboxDisposals = new ScopedSessionMap<Promise<void>>();
+  private readonly pendingSandboxDisposals = new ScopedSessionMap<PendingSandboxDisposal>();
   private readonly sandboxRefreshes = new WeakMap<SandboxExecutor, {
     sandbox: SandboxExecutor;
     revoke: AbortController;
@@ -358,10 +384,208 @@ export class DefaultNodeManagedSessionRunner
   ) {}
 
   /** `lease_lost` means another owner will reclaim and re-run this execution:
-   * the stale attempt must not tell the client its turn failed. */
-  cancel(input: { workspaceId: string; sessionId: string; reason?: string }): void {
-    this.abortControllers.get(input)?.abort(input.reason ?? "cancelled");
-    this.startupAborts.get(input)?.abort(input.reason ?? "cancelled");
+   * the stale attempt must not tell the client its turn failed, and must
+   * proactively unbind/tear down its local sandbox so two sandboxes cannot
+   * coexist after takeover. */
+  cancel(input: {
+    workspaceId: string;
+    sessionId: string;
+    reason?: string;
+    attemptId?: string;
+  }): Promise<void> | void {
+    const reason = input.reason ?? "cancelled";
+    let matchedTurn = false;
+    let matchedStartup = false;
+    if (input.attemptId !== undefined) {
+      const turnController = this.abortControllers.get(input, input.attemptId);
+      if (turnController !== undefined) {
+        matchedTurn = true;
+        turnController.abort(reason);
+      }
+      const startController = this.startupAborts.get(input, input.attemptId);
+      if (startController !== undefined) {
+        matchedStartup = true;
+        startController.abort(reason);
+      }
+    } else {
+      const turnControllers = this.abortControllers.forSession(input);
+      if (turnControllers !== undefined && turnControllers.size > 0) {
+        matchedTurn = true;
+        for (const controller of turnControllers.values()) controller.abort(reason);
+      }
+      const startControllers = this.startupAborts.forSession(input);
+      if (startControllers !== undefined && startControllers.size > 0) {
+        matchedStartup = true;
+        for (const controller of startControllers.values()) controller.abort(reason);
+      }
+    }
+    if (reason === "lease_lost" && !matchedTurn && !matchedStartup) {
+      const boundAttemptId = this.sandboxAttemptBindings.get(input);
+      if (
+        this.sandboxes.has(input) &&
+        (input.attemptId === undefined || boundAttemptId === undefined || boundAttemptId === input.attemptId)
+      ) {
+        return this.discardSandbox(input, { abortTurn: false }).catch(() => undefined);
+      }
+    }
+  }
+
+  /** Deterministically clear every attempt-scoped runner entry for `attemptId`. */
+  cleanupAttempt(input: {
+    workspaceId: string;
+    sessionId: string;
+    attemptId: string;
+  }): void {
+    this.abortControllers.delete(input, input.attemptId);
+    this.startupAborts.delete(input, input.attemptId);
+    this.subagentExecutions.delete(input, input.attemptId);
+    clearNodeSessionBudgetGate(input.sessionId, input.attemptId);
+    const toolGroup = this.activeToolFences.get(input);
+    if (toolGroup !== undefined) {
+      toolGroup.entries.delete(input.attemptId);
+      if (toolGroup.entries.size === 0) {
+        this.activeToolFences.delete(input);
+      }
+    }
+  }
+
+  /** Retry failed `pendingSandboxDisposals` until physical deletion clears the gate. */
+  async retryPendingSandboxDisposals(): Promise<{
+    attempted: number;
+    cleared: number;
+    remaining: number;
+  }> {
+    let attempted = 0;
+    let cleared = 0;
+    for (const [scope, entry] of [...this.pendingSandboxDisposals.entries()]) {
+      if (!entry.failed) continue;
+      attempted += 1;
+      entry.failed = false;
+      entry.attempts += 1;
+      entry.lastAttemptAtMs = this.dependencies.clock.now().getTime();
+      try {
+        if (entry.workspace !== undefined && this.dependencies.workspaceCheckpoints !== undefined) {
+          await entry.workspace.port.release({
+            scope: entry.workspace.scope,
+            fence: this.dependencies.workspaceCheckpoints.runtimeFence(
+              entry.workspace.fence,
+              entry.workspace.scope.environmentId,
+            ),
+            binding: entry.workspace.binding,
+          }).catch(() => undefined);
+        }
+        await entry.sandbox.destroy?.();
+        if (this.pendingSandboxDisposals.get(scope) === entry) {
+          this.pendingSandboxDisposals.delete(scope);
+        }
+        cleared += 1;
+      } catch (error) {
+        entry.failed = true;
+        entry.lastError = error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    return {
+      attempted,
+      cleared,
+      remaining: this.pendingSandboxDisposals.size,
+    };
+  }
+
+  /** Reconcile in-process runner maps against DB-owned attempts/sessions. */
+  async reconcileOwnedAttempts(input: {
+    ownedAttemptIds: ReadonlySet<string>;
+    ownedSessionKeys: ReadonlySet<string>;
+  }): Promise<{
+    abortControllers: number;
+    startupAborts: number;
+    subagentExecutions: number;
+    activeToolFences: number;
+    orphanSandboxes: number;
+    disposalsAttempted: number;
+    disposalsCleared: number;
+    disposalsRemaining: number;
+  }> {
+    let abortControllers = 0;
+    let startupAborts = 0;
+    let subagentExecutions = 0;
+    let activeToolFences = 0;
+    let orphanSandboxes = 0;
+
+    for (const [key, controller] of [...this.abortControllers.entries()]) {
+      if (!input.ownedAttemptIds.has(key.attemptId)) {
+        controller.abort("lease_lost");
+        if (this.abortControllers.deleteIf(key, key.attemptId, controller)) abortControllers += 1;
+      }
+    }
+    for (const [key, controller] of [...this.startupAborts.entries()]) {
+      if (!input.ownedAttemptIds.has(key.attemptId)) {
+        controller.abort("lease_lost");
+        if (this.startupAborts.deleteIf(key, key.attemptId, controller)) startupAborts += 1;
+      }
+    }
+    for (const [key, subagents] of [...this.subagentExecutions.entries()]) {
+      if (!input.ownedAttemptIds.has(key.attemptId)) {
+        if (this.subagentExecutions.deleteIf(key, key.attemptId, subagents)) subagentExecutions += 1;
+      }
+    }
+    for (const [scope, group] of [...this.activeToolFences.entries()]) {
+      for (const attemptId of [...group.entries.keys()]) {
+        if (!input.ownedAttemptIds.has(attemptId)) {
+          group.entries.delete(attemptId);
+          activeToolFences += 1;
+        }
+      }
+      if (group.entries.size === 0) this.activeToolFences.delete(scope);
+    }
+    for (const [scope] of [...this.sandboxes.entries()]) {
+      const sessionKey = `${scope.workspaceId}\u0000${scope.sessionId}`;
+      if (
+        !input.ownedSessionKeys.has(sessionKey) &&
+        !this.activeToolFences.has(scope) &&
+        !this.sandboxStarts.has(scope)
+      ) {
+        await this.discardSandbox(scope, { abortTurn: false }).catch(() => undefined);
+        orphanSandboxes += 1;
+      }
+    }
+    const disposals = await this.retryPendingSandboxDisposals();
+    return {
+      abortControllers,
+      startupAborts,
+      subagentExecutions,
+      activeToolFences,
+      orphanSandboxes,
+      disposalsAttempted: disposals.attempted,
+      disposalsCleared: disposals.cleared,
+      disposalsRemaining: disposals.remaining,
+    };
+  }
+
+  /** Snapshot of runner maps for diagnostics, reconciler, and fault-injection tests. */
+  inspectState(): NodeManagedSessionRunnerStateSnapshot {
+    const activeToolFences: Array<{ workspaceId: string; sessionId: string; attemptId: string }> = [];
+    for (const [scope, group] of this.activeToolFences.entries()) {
+      for (const attemptId of group.entries.keys()) {
+        activeToolFences.push({ ...scope, attemptId });
+      }
+    }
+    return {
+      abortControllers: [...this.abortControllers.entries()].map(([key]) => key),
+      startupAborts: [...this.startupAborts.entries()].map(([key]) => key),
+      subagentExecutions: [...this.subagentExecutions.entries()].map(([key]) => key),
+      activeToolFences,
+      sandboxes: [...this.sandboxes.entries()].map(([scope]) => ({
+        ...scope,
+        ...(this.sandboxAttemptBindings.get(scope) !== undefined
+          ? { attemptId: this.sandboxAttemptBindings.get(scope) }
+          : {}),
+      })),
+      pendingSandboxDisposals: [...this.pendingSandboxDisposals.entries()].map(([scope, entry]) => ({
+        ...scope,
+        failed: entry.failed,
+        attempts: entry.attempts,
+      })),
+    };
   }
 
   /** Returns only a prepared live runtime, scoped exactly like execution. */
@@ -566,12 +790,14 @@ export class DefaultNodeManagedSessionRunner
     const startup = new AbortController();
     const unlinkParent = linkAbort(input.signal, startup);
     const signal = startup.signal;
-    this.startupAborts.set(input, startup);
+    const startupAttemptKey = input.executionFence?.attemptId ?? `start_${randomUUID()}`;
+    this.startupAborts.set(input, startupAttemptKey, startup);
+    const existingAtStart = this.sandboxes.get(input);
     try {
       if (signal.aborted) throw abortedError(signal);
       this.assertSandboxDisposed(input);
       const fingerprint = this.sandboxFingerprint(input);
-      const existing = this.sandboxes.get(input);
+      const existing = existingAtStart;
       if (this.dependencies.workspaceCheckpoints !== undefined && input.executionFence === undefined) {
         throw new Error("Managed workspace checkpoint_restore requires a Session Execution fence");
       }
@@ -602,18 +828,28 @@ export class DefaultNodeManagedSessionRunner
           }
           throw failure;
         }
+        if (input.executionFence !== undefined) {
+          this.sandboxAttemptBindings.set(input, input.executionFence.attemptId);
+        }
         return;
       }
       if (existing !== undefined) {
         await untilAborted(this.discardSandbox(input, { abortTurn: false }).catch(() => undefined), signal);
       }
       const acquired = await this.acquireSandbox(input, signal);
-      this.installSandbox(input, acquired, fingerprint);
+      this.installSandbox(input, acquired, fingerprint, input.executionFence?.attemptId);
+    } catch (error) {
+      if (
+        isLeaseLostAbortSignal(signal) &&
+        existingAtStart !== undefined &&
+        this.sandboxes.get(input) === existingAtStart
+      ) {
+        await this.discardSandbox(input, { abortTurn: false }).catch(() => undefined);
+      }
+      throw error;
     } finally {
       unlinkParent();
-      if (this.startupAborts.get(input) === startup) {
-        this.startupAborts.delete(input);
-      }
+      this.startupAborts.deleteIf(input, startupAttemptKey, startup);
     }
   }
 
@@ -741,6 +977,7 @@ export class DefaultNodeManagedSessionRunner
     input: { workspaceId: string; sessionId: string },
     acquired: AcquiredSandbox,
     fingerprint: string,
+    attemptId?: string,
   ): void {
     if (acquired.workspace !== undefined) this.workspaces.set(input, acquired.workspace);
     else this.workspaces.delete(input);
@@ -748,6 +985,8 @@ export class DefaultNodeManagedSessionRunner
     this.sandboxes.set(input, acquired.sandbox);
     this.runtimeGenerations.set(input, acquired.runtimeGeneration);
     this.sandboxConfigurationFingerprints.set(input, fingerprint);
+    if (attemptId !== undefined) this.sandboxAttemptBindings.set(input, attemptId);
+    else this.sandboxAttemptBindings.delete(input);
   }
 
   /** ADR 0005 "Sandbox disappears": reacquire, restore the last committed
@@ -769,7 +1008,7 @@ export class DefaultNodeManagedSessionRunner
     // Until this turn reaches its barrier the replacement is as dirty as every
     // sandbox a turn has written to.
     if (acquired.workspace !== undefined) acquired.workspace.trusted = false;
-    this.installSandbox(input, acquired, fingerprint);
+    this.installSandbox(input, acquired, fingerprint, input.executionFence?.attemptId);
     const root = await workspaceRootOf(acquired.sandbox);
     if (acquired.workspace === undefined) {
       // The Session sandbox core started it from its latest snapshot (design §0.0b A.4).
@@ -784,7 +1023,10 @@ export class DefaultNodeManagedSessionRunner
   }
 
   async stop(input: StopNodeManagedSessionRuntime): Promise<void> {
-    this.startupAborts.get(input)?.abort();
+    const startControllers = this.startupAborts.forSession(input);
+    if (startControllers !== undefined) {
+      for (const controller of startControllers.values()) controller.abort();
+    }
     await this.dependencies.toolDispatch?.cancelSession?.({
       workspaceId: input.workspaceId,
       sessionId: input.sessionId,
@@ -804,8 +1046,11 @@ export class DefaultNodeManagedSessionRunner
     options: { abortTurn?: boolean } = {},
   ): Promise<void> {
     if (options.abortTurn !== false) {
-      this.abortControllers.get(input)?.abort();
-      this.abortControllers.delete(input);
+      const turnControllers = this.abortControllers.forSession(input);
+      if (turnControllers !== undefined) {
+        for (const controller of turnControllers.values()) controller.abort();
+      }
+      this.abortControllers.deleteSession(input);
     }
     const workspace = this.workspaces.get(input);
     this.workspaces.delete(input);
@@ -814,6 +1059,7 @@ export class DefaultNodeManagedSessionRunner
     this.sandboxRuntimes.delete(input);
     this.runtimeGenerations.delete(input);
     this.sandboxConfigurationFingerprints.delete(input);
+    this.sandboxAttemptBindings.delete(input);
     await this.disposeSandbox(input, sandbox, workspace);
   }
 
@@ -834,30 +1080,55 @@ export class DefaultNodeManagedSessionRunner
       });
     };
     const previous = this.pendingSandboxDisposals.get(input);
-    let physicallyDeleted = false;
-    const destroy = previous ?? (async () => {
-      // Revocation blocks late calls, but an already-started provider call may
-      // still finish. Drain refresh before deleting a deterministic resource.
-      await refresh?.pending?.catch(() => undefined);
-      try {
-        if (sandbox !== undefined && refresh !== undefined) {
-          const cleanups = await Promise.allSettled([...refresh.cleanups].map((cleanup) => cleanup(sandbox)));
-          for (const result of cleanups) if (result.status === "rejected") throw result.reason;
+    let entry: PendingSandboxDisposal | undefined = previous;
+    let destroy: Promise<void>;
+    if (previous !== undefined && !previous.failed) {
+      destroy = previous.promise;
+    } else if (sandbox !== undefined) {
+      let physicallyDeleted = false;
+      const nextEntry: PendingSandboxDisposal = {
+        promise: Promise.resolve(),
+        sandbox,
+        ...(workspace !== undefined ? { workspace } : {}),
+        failed: false,
+        attempts: (previous?.attempts ?? 0) + 1,
+        lastAttemptAtMs: this.dependencies.clock.now().getTime(),
+      };
+      destroy = (async () => {
+        // Revocation blocks late calls, but an already-started provider call may
+        // still finish. Drain refresh before deleting a deterministic resource.
+        await refresh?.pending?.catch(() => undefined);
+        try {
+          if (refresh !== undefined) {
+            const cleanups = await Promise.allSettled([...refresh.cleanups].map((cleanup) => cleanup(sandbox)));
+            for (const result of cleanups) if (result.status === "rejected") throw result.reason;
+          }
+        } finally {
+          await sandbox.destroy?.();
+          physicallyDeleted = true;
         }
-      } finally {
-        await sandbox?.destroy?.();
-        physicallyDeleted = true;
-      }
-    })();
-    if (previous === undefined && sandbox !== undefined) {
-      this.pendingSandboxDisposals.set(input, destroy);
-      const clearIfDeleted = () => {
+      })();
+      nextEntry.promise = destroy;
+      entry = nextEntry;
+      this.pendingSandboxDisposals.set(input, nextEntry);
+      const settleDisposal = (error?: Error) => {
         // Ancillary cleanup errors still reach the caller, but a successful
         // physical deletion cannot threaten the next allocation.
-        if (physicallyDeleted && this.pendingSandboxDisposals.get(input) === destroy) this.pendingSandboxDisposals.delete(input);
+        if (physicallyDeleted && this.pendingSandboxDisposals.get(input) === nextEntry) {
+          this.pendingSandboxDisposals.delete(input);
+        } else if (!physicallyDeleted) {
+          nextEntry.failed = true;
+          nextEntry.lastError = error;
+        }
       };
-      void destroy.then(clearIfDeleted, clearIfDeleted);
+      void destroy.then(
+        () => settleDisposal(),
+        (error) => settleDisposal(error instanceof Error ? error : new Error(String(error))),
+      );
+    } else {
+      destroy = Promise.resolve();
     }
+    void entry;
     // Bound the caller's wait, not the provider lifecycle. Keep the allocation
     // gate closed until deletion succeeds, including after timeout or rejection.
     const cleanup = new AbortController();
@@ -877,15 +1148,20 @@ export class DefaultNodeManagedSessionRunner
     const turnInput = classifyTurnInput(input.events);
     if (turnInput.type === "interrupt") {
       // Abort live model turns AND cancel durable worker requests for this session.
-      const activeController = this.abortControllers.get(input);
-      activeController?.abort(INTERRUPT_REQUESTED);
+      const activeControllers = this.abortControllers.forSession(input);
+      const hadActiveController = activeControllers !== undefined && activeControllers.size > 0;
+      if (activeControllers !== undefined) {
+        for (const controller of activeControllers.values()) {
+          controller.abort(INTERRUPT_REQUESTED);
+        }
+      }
       await this.dependencies.toolDispatch?.cancelSession?.({
         workspaceId: input.workspaceId,
         sessionId: input.sessionId,
       });
       // If the session was parked running on durable worker calls (no active
       // local model turn), close the interrupted running turn with idle end_turn.
-      if (activeController === undefined) {
+      if (!hadActiveController) {
         const incomingIds = new Set(input.events.map((candidate) => candidate.id));
         const priorPrimaryWire = asWireEvents(
           input.historyEvents
@@ -977,8 +1253,73 @@ export class DefaultNodeManagedSessionRunner
     // Until the turn, Memory/output sync and due checkpoints all settle,
     // a replacement attempt must cold-restore rather than reuse dirty bytes.
     if (workspace !== undefined) workspace.trusted = false;
-    const abortController = new AbortController();
-    this.abortControllers.set(input, abortController);
+    const attemptKey = input.executionFence?.attemptId ?? `local_${randomUUID()}`;
+    if (input.executionFence !== undefined && this.sandboxes.has(input)) {
+      this.sandboxAttemptBindings.set(input, attemptKey);
+    }
+    const exit = await Effect.runPromiseExit(
+      Effect.scoped(
+        Effect.gen(this, function* () {
+          const abortController = yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              const controller = new AbortController();
+              this.abortControllers.set(input, attemptKey, controller);
+              return controller;
+            }),
+            (controller) => Effect.sync(() => {
+              this.abortControllers.deleteIf(input, attemptKey, controller);
+              clearNodeSessionBudgetGate(input.session.id, attemptKey);
+              this.subagentExecutions.delete(input, attemptKey);
+            }),
+          );
+          yield* Effect.tryPromise({
+            try: () => this.runAcceptedTurn({
+              input,
+              event,
+              remainingAfterAnswers,
+              deferred,
+              rawSandbox,
+              runtimeGeneration,
+              checkpointService,
+              workspace,
+              attemptKey,
+              abortController,
+            }),
+            catch: (error) => error,
+          });
+        }),
+      ),
+    );
+    if (Exit.isSuccess(exit)) return;
+    const failure = Cause.failureOption(exit.cause);
+    if (Option.isSome(failure)) throw failure.value;
+    throw Cause.squash(exit.cause);
+  }
+
+  private async runAcceptedTurn(params: {
+    input: NodeManagedSessionRunnerAcceptInput;
+    event: NodeManagedSessionRunnerAcceptInput["events"][number];
+    remainingAfterAnswers: string[] | null;
+    deferred: boolean;
+    rawSandbox: SandboxExecutor;
+    runtimeGeneration: string;
+    checkpointService: NodeManagedWorkspaceCheckpoints | undefined;
+    workspace: ManagedWorkspaceState | undefined;
+    attemptKey: string;
+    abortController: AbortController;
+  }): Promise<void> {
+    const {
+      input,
+      event,
+      remainingAfterAnswers,
+      deferred,
+      rawSandbox,
+      runtimeGeneration,
+      checkpointService,
+      workspace,
+      attemptKey,
+      abortController,
+    } = params;
     // The Node execution worker owns the durable fence and cancels this
     // controller when renewal fails. The guard keeps provider calls from a
     // stale runner from continuing after that cancellation; canonical frame
@@ -1191,10 +1532,11 @@ export class DefaultNodeManagedSessionRunner
             }
           },
           output: input.output,
+          ...(input.markProgress !== undefined ? { markProgress: input.markProgress } : {}),
           clock: this.dependencies.clock,
           ids: this.dependencies.ids,
         });
-        this.subagentExecutions.set(input, subagents);
+        this.subagentExecutions.set(input, attemptKey, subagents);
         subagentContext = {
           subagents,
           delegateToAgent: (agentId, message) => subagents.delegate({ agentId, message }),
@@ -1352,8 +1694,13 @@ export class DefaultNodeManagedSessionRunner
         budgetGate = harnessContext.budget ?? null;
         runtime.setBudgetGate(budgetGate);
         subagentContext.subagents?.setBudgetGate?.(budgetGate);
-        // Harness-in-sandbox inference-proxy meters via the same gate.
-        registerNodeSessionBudgetGate(input.session.id, budgetGate);
+        // Harness-in-sandbox inference-proxy meters via the same gate, keyed by attempt.
+        registerNodeSessionBudgetGate(
+          input.session.id,
+          budgetGate,
+          attemptKey,
+          this.dependencies.clock.now().getTime(),
+        );
         const retry = this.dependencies.harnessRetry ?? TURN_RETRY;
         const result = await runTurnAttempts({
           run: () => this.dependencies.buildHarness().run(harnessContext),
@@ -1566,14 +1913,16 @@ export class DefaultNodeManagedSessionRunner
       let persistenceError: Error | undefined;
       // An interrupted or fenced-out turn is not a failed one.
       const executionFailed = runFailed && !abortController.signal.aborted;
-      const subagents = this.subagentExecutions.get(input);
+      const subagents = this.subagentExecutions.get(input, attemptKey);
       try {
         if (runFailed) abortController.abort();
         await subagents?.drain();
       } catch (error) {
         finalizationError = new Error(sessionErrorMessage(error, "subagents.drain"), { cause: error });
       } finally {
-        if (this.subagentExecutions.get(input) === subagents) this.subagentExecutions.delete(input);
+        if (subagents !== undefined) {
+          this.subagentExecutions.deleteIf(input, attemptKey, subagents);
+        }
       }
       try {
         if (turnTools !== undefined) {
@@ -1734,17 +2083,25 @@ export class DefaultNodeManagedSessionRunner
           });
         }
       } finally {
-        clearNodeSessionBudgetGate(input.session.id);
+        clearNodeSessionBudgetGate(input.session.id, attemptKey);
         // ADR 0005: keep the sandbox lease through drain, checkpoint and
         // output publication, not only while the harness runs.
         await stopHeartbeat();
-        if (this.abortControllers.get(input) === abortController) {
-          this.abortControllers.delete(input);
-        }
-        // A runtime confirmed lost is not a prepared live runtime: uninstall
-        // it so the next turn acquires a replacement restored from the last
-        // committed workspace instead of reporting the dead one as connected.
-        if (lostAtPersistence !== undefined && this.sandboxes.get(input) === lostAtPersistence) {
+        this.abortControllers.deleteIf(input, attemptKey, abortController);
+        // On lease_lost, proactively discard/unbind the local sandbox owned by
+        // this attempt so two sandboxes cannot coexist after takeover.
+        const currentHeld = this.sandboxes.get(input);
+        const boundAttempt = this.sandboxAttemptBindings.get(input);
+        const ownsCurrentSandbox = currentHeld !== undefined && (
+          boundAttempt === attemptKey ||
+          (boundAttempt === undefined && currentHeld === rawSandbox)
+        );
+        if (leaseLost && ownsCurrentSandbox) {
+          await this.discardSandbox(input, { abortTurn: false }).catch(() => undefined);
+        } else if (lostAtPersistence !== undefined && currentHeld === lostAtPersistence) {
+          // A runtime confirmed lost is not a prepared live runtime: uninstall
+          // it so the next turn acquires a replacement restored from the last
+          // committed workspace instead of reporting the dead one as connected.
           await this.discardSandbox(input, { abortTurn: false }).catch(() => undefined);
         }
       }
@@ -1907,8 +2264,19 @@ export class DefaultNodeManagedSessionRunner
   async archiveThread(
     input: ArchiveNodeManagedSessionThread,
   ): Promise<void> {
-    await this.subagentExecutions.get(input)?.archiveThread(input.threadId);
+    const active = this.subagentExecutions.forSession(input);
+    if (active === undefined) return;
+    for (const subagents of active.values()) {
+      await subagents.archiveThread(input.threadId);
+    }
   }
+}
+
+function isLeaseLostAbortSignal(signal: AbortSignal): boolean {
+  if (!signal.aborted) return false;
+  const reason = signal.reason;
+  if (reason === "lease_lost") return true;
+  return reason instanceof Error && reason.message === "lease_lost";
 }
 
 /** Non-retryable harness failures use ConfigError (detected by error.name). */
