@@ -36,10 +36,10 @@ CLI 位于本仓库（`packages/cli`）。
 
 ### 配置
 
-通过浏览器进行交互式认证（会按 profile 将 `base_url` 与凭据保存在 `~/.config/oma/credentials.json` 中）：
+通过浏览器进行交互式认证（默认连接 `https://app.openma.ai`，并按 profile 将 `base_url` 与凭据保存在 `~/.config/oma/credentials.json` 中；自托管时可通过 `--base-url` 或 `OMA_BASE_URL` 覆盖）：
 
 ```bash
-oma auth login --base-url https://app.openma.ai
+oma auth login
 oma whoami
 ```
 

@@ -121,6 +121,7 @@
     "db:check": "pnpm db:check:cf-auth && pnpm db:check:cf-integrations && pnpm db:check:cf-router && pnpm db:check:node-pg && pnpm db:check:node-sqlite",
     "changeset": "changeset",
     "version-packages": "changeset version",
+    "release:dry-run": "pnpm -r --filter='@openma/*' build && node scripts/release-check.mjs --pack-check",
     "release": "pnpm -r --filter='@openma/*' build && node scripts/publish-changesets.mjs",
     "audit:openai-agents": "pnpm --filter @open-managed-agents/openai-agents-sdk-audit run audit",
     "test:openai-agents": "pnpm run audit:openai-agents && pnpm --filter @open-managed-agents/openai-agents-sdk-audit test && pnpm --filter @open-managed-agents/openai-agents-api test && pnpm --filter @open-managed-agents/openai-agents-api typecheck && pnpm --filter @open-managed-agents/openai-agents-compat test && pnpm --filter @open-managed-agents/openai-agents-compat typecheck",

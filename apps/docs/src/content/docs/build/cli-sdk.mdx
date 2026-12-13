@@ -36,10 +36,10 @@ The CLI lives in this repo (`packages/cli`).
 
 ### Configure
 
-Authenticate interactively with a browser (stores `base_url` and credentials per profile in `~/.config/oma/credentials.json`):
+Authenticate interactively with a browser (defaults to `https://app.openma.ai` and stores `base_url` and credentials per profile in `~/.config/oma/credentials.json`; pass `--base-url` or set `OMA_BASE_URL` to override):
 
 ```bash
-oma auth login --base-url https://app.openma.ai
+oma auth login
 oma whoami
 ```
 

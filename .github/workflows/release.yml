@@ -64,7 +64,8 @@ concurrency:
 jobs:
   cut-release:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: read
@@ -77,6 +78,12 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
 
       - name: Cut or fast-forward release from main
         id: cut
@@ -101,6 +108,37 @@ jobs:
             echo "should_version=false" >> "$GITHUB_OUTPUT"
             echo "release_sha=" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          # Never clobber an unsynced release → main sync PR (doing so wipes
+          # published version bumps off `release` and turns the sync PR into an
+          # empty 0-commit PR, leaving `main` behind npm).
+          sync_pr=$(gh pr list --base main --head release --state open \
+            --json number,url --jq '.[0] // empty')
+          if [ -n "$sync_pr" ]; then
+            sync_num=$(printf '%s' "$sync_pr" | jq -r '.number')
+            sync_url=$(printf '%s' "$sync_pr" | jq -r '.url')
+            msg="Release sync PR #$sync_num ($sync_url) is still open; merge it into main before cutting a new release."
+            echo "should_version=false" >> "$GITHUB_OUTPUT"
+            echo "release_sha=" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Release cut skipped — sync PR pending"
+              echo ""
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$FORCE_CUT" = "true" ]; then
+              echo "::error::$msg"
+              exit 1
+            fi
+            echo "::warning::$msg"
+            exit 0
+          fi
+
+          # Also refuse to overwrite `origin/release` if it carries any public
+          # package version ahead of `main`, even if the sync PR was closed.
+          git fetch origin release --tags 2>/dev/null || true
+          if git rev-parse --verify origin/release >/dev/null 2>&1; then
+            node scripts/release-check.mjs --check-cut --base-ref HEAD --release-ref origin/release
           fi
 
           open_vp=$(gh pr list --base release --state open \
@@ -133,12 +171,12 @@ jobs:
           # Prefer fast-forward when release is an ancestor of main (normal
           # path after release→main sync). Otherwise reset to main so the
           # cut is a real freeze of current main (force_cut / first cut /
-          # abandoned soak).
+          # squash-merged sync).
           if git rev-parse --verify origin/release >/dev/null 2>&1; then
             if git merge-base --is-ancestor origin/release "$main_sha"; then
               git push origin "HEAD:release"
             else
-              echo "release is not an ancestor of main; resetting release to main."
+              echo "release is not an ancestor of main (already synced or force_cut); resetting release to main."
               git push --force-with-lease=release:origin/release origin "HEAD:release"
             fi
           else
@@ -152,7 +190,8 @@ jobs:
   version-pr:
     needs: cut-release
     if: needs.cut-release.outputs.should_version == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     permissions:
       contents: write       # push bump commits to changeset-release/release
       pull-requests: write  # open / update the Version Packages PR
@@ -177,11 +216,22 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Install native storage test dependency
+        run: bash scripts/install-ci-rclone.sh
+
       - name: Typecheck
         run: pnpm typecheck
 
       - name: Test
+        env:
+          # Match CI's serialized workerd pool so Cloudflare tests do not hit
+          # teardown races during release cuts.
+          OMA_CF_VITEST_MAX_WORKERS: 1
+          OMA_CF_VITEST_SERIAL: "1"
         run: pnpm test
+
+      - name: Verify publishable packages (dry-run pack)
+        run: pnpm run release:dry-run
 
       - name: Storage integration tests
         run: pnpm test:integration:storage
@@ -210,17 +260,26 @@ jobs:
   prepare-publish:
     # Separate workflow run from the cut: fires on every push to release
     # (cut tip or Version Packages merge). Decide whether publish should
-    # run before requesting production environment approval.
+    # run before requesting production environment approval, and fail loudly
+    # if a Version Packages merge has zero unpublished package versions.
     if: github.event_name == 'push' && github.ref == 'refs/heads/release'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       should_publish: ${{ steps.decide.outputs.should_publish }}
+      expected_packages: ${{ steps.decide.outputs.expected_packages }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           ref: release
-          fetch-depth: 1
+          fetch-depth: 2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          registry-url: 'https://registry.npmjs.org'
 
       - name: Decide whether to publish
         id: decide
@@ -238,15 +297,16 @@ jobs:
           if [ "$pending" -gt 0 ]; then
             echo "Pending changesets on release (likely a fresh cut); skip publish."
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "No pending changesets on release; publish path may run."
-            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "expected_packages=[]" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          node scripts/release-check.mjs --publish-plan --write-github-output
 
   publish:
     needs: prepare-publish
     if: needs.prepare-publish.outputs.should_publish == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     environment: production  # ← the one approval gate, only for the publish
     permissions:
       contents: write        # git tag (@openma/cli@x.y.z) after publish
@@ -273,21 +333,29 @@ jobs:
           cache-dependency-path: pnpm-lock.yaml
           registry-url: 'https://registry.npmjs.org'
 
+      - name: Compute publish plan
+        id: plan
+        run: node scripts/release-check.mjs --publish-plan --write-github-output
+
       # Refuses to publish when CHANGELOG does not cover pull requests merged
-      # since the previous @openma/<pkg>@* tag, or when the version and
-      # .changeset/pre.json disagree about the npm dist-tag. Does not bump,
-      # tag, or publish; `pnpm release` below is unchanged.
-      - name: Check release notes before publish
+      # since the previous @openma/<pkg>@* tag, when package manifests fail
+      # visibility/OIDC metadata checks, or when the version and
+      # .changeset/pre.json disagree about the npm dist-tag.
+      - name: Check release notes and manifests before publish
         run: node scripts/release-check.mjs --publish
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Verify publishable packages (dry-run pack)
+        run: pnpm run release:dry-run
 
       - name: Publish to npm
         # `changesets/action` again, but this time only the publish path
         # — no version step. It detects nothing to bump and runs the
         # publish script directly. create-github-releases mirrors the
         # CHANGELOG entries to GitHub Releases.
+        id: changesets
         uses: changesets/action@v2
         with:
           publish-script: pnpm release
@@ -298,6 +366,28 @@ jobs:
         env:
           # Clear setup-node's placeholder so npm publish falls back to OIDC.
           NODE_AUTH_TOKEN: ''
+
+      - name: Verify published packages on npm
+        env:
+          EXPECTED_PACKAGES: ${{ steps.plan.outputs.expected_packages }}
+          CHANGESETS_PUBLISHED: ${{ steps.changesets.outputs.published }}
+        run: node scripts/release-check.mjs --verify-published
+
+      - name: Report publish failure
+        if: failure()
+        run: |
+          msg="npm publish job failed on release (${GITHUB_SHA:0:7}). Check npm registry state before retrying; do not assume packages were published."
+          echo "::error::$msg"
+          {
+            echo "### Publish Failed"
+            echo ""
+            echo "$msg"
+            echo ""
+            echo "Recovery checklist:"
+            echo "1. Inspect the failed step above (401/audience mismatch = npm Trusted Publisher config for \`release.yml\` + environment \`production\`)."
+            echo "2. Check live npm versions with \`node scripts/release-check.mjs --audit --registry\`."
+            echo "3. Re-run this \`publish\` job after fixing config, or cut a corrective patch version if a partial publish already landed on npm."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Sync release back to main
         # Version bumps + consumed changesets live on `release` until this
@@ -312,7 +402,9 @@ jobs:
             --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then
             echo "Sync PR already open: #$existing"
-            gh pr view "$existing" --json url --jq .url
+            url=$(gh pr view "$existing" --json url --jq .url)
+            echo "$url"
+            echo "Sync PR: $url" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           # No-op when main already contains release (e.g. re-run).
@@ -334,3 +426,4 @@ jobs:
             --title "chore: sync release to main" \
             --body "$body")
           echo "Opened sync PR: $url"
+          echo "Sync PR: $url" >> "$GITHUB_STEP_SUMMARY"
