@@ -54,7 +54,7 @@ way you want it and save it with `boxd snapshots save <machine> <name>`.
 
 | v2 call | boxd |
 | --- | --- |
-| `acquire` | `machines.create` with `isolated: true`, labels `oma-managed`, `oma-workspace-id`, `oma-session-id` and `oma-machine` (the machine's own name), then `waitUntilReady` and the preparation below. The plan's image is `boxd-default` (boxd's Ubuntu image) or a snapshot name. |
+| `acquire` | `machines.create` with `isolated: true`, labels `oma-managed`, `oma-workspace-id`, `oma-session-id` and `oma-machine` (the machine's own name), then `waitUntilReady` and the preparation below. The plan's image is `boxd-default` (boxd's Ubuntu image) or a snapshot name. If the signal aborts while the machine is being made, the machine is deleted once creation finishes (within `BOXD_READY_TIMEOUT_MS`) and `acquire` throws. |
 | `attach` | `machines.get`, then `wake` for a machine that hibernated or is in standby, `start` for a stopped one. A machine that is not found, failed or destroyed is `"gone"`. |
 | `keepAlive` | `machines.get`: alive while the machine exists and is not stopped. A machine has no lease, so `ttlMs` is ignored. |
 | `pause` | `machines.hibernate`: disk, memory and processes are kept. Returns `kind: "self"`; `resume` wakes the same machine. A machine already in standby or hibernated is left as it is. |

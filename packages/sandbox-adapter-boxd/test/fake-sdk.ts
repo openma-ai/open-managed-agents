@@ -61,6 +61,8 @@ export interface FakeBoxd {
   failReady?: Error;
   /** waitUntilReady never settles. */
   hangReady?: boolean;
+  /** Runs when waitUntilReady is called, while the machine is being made. */
+  onReady?: () => void;
   failDelete?: Error;
   /** Machines by id, as get and list see them. Deleted machines are removed. */
   machines: Map<string, BoxdMachineInfo>;
@@ -129,6 +131,7 @@ export function fakeBoxd(): FakeBoxd {
       },
       async waitUntilReady(id, params) {
         state.calls.push({ method: "waitUntilReady", id, params });
+        state.onReady?.();
         if (state.hangReady) await new Promise(() => undefined);
         if (state.failReady) throw state.failReady;
         const machine = state.machines.get(id);

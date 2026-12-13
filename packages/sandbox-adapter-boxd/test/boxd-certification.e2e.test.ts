@@ -112,6 +112,7 @@ it.skipIf(!enabled)("runs the SDK-backed runtime against real boxd machines", as
     await sandbox.destroy();
     await sandbox.destroy();
     await expect(client.machines.get(id)).rejects.toBeInstanceOf(NotFoundError);
+    await client.close();
     sandbox = undefined;
   } finally {
     await sandbox?.destroy().catch(() => undefined);
@@ -199,5 +200,44 @@ it.skipIf(!enabled)("runs the Sandbox SDK v2 lifecycle against real boxd machine
     handle = undefined;
   } finally {
     if (handle !== undefined) await lifecycle.release({ scope, handle }).catch(() => undefined);
+    await client.close().catch(() => undefined);
+  }
+}, 300_000);
+
+it.skipIf(!enabled)("deletes the machine when acquire is aborted while it is being made", async () => {
+  const sessionId = `abort-certification-${randomUUID()}`;
+  const controller = new AbortController();
+  const createdIds: string[] = [];
+  const sdk = await import("@boxd-sh/sdk");
+  // The real SDK, with the signal aborted as soon as create returns: the
+  // machine exists and is still being made ready.
+  const load = async () => ({
+    ...sdk,
+    Boxd: class extends sdk.Boxd {
+      constructor(options: ConstructorParameters<typeof sdk.Boxd>[0]) {
+        super(options);
+        const machines = this.machines;
+        const create = machines.create.bind(machines);
+        machines.create = (async (params: Parameters<typeof create>[0]) => {
+          const machine = await create(params);
+          createdIds.push(machine.id);
+          controller.abort(new Error("certification abort"));
+          return machine;
+        }) as typeof create;
+      }
+    },
+  }) as unknown as Awaited<ReturnType<NonNullable<Parameters<typeof createBoxdV2Adapter>[0]["load"]>>>;
+  const { lifecycle } = createBoxdV2Adapter({ connection: optionsFromEnvironment(process.env), load });
+  const client = new Boxd({ apiKey: process.env.BOXD_API_KEY!, ...(process.env.BOXD_REGION ? { region: process.env.BOXD_REGION } : {}) });
+  try {
+    await expect(lifecycle.acquire({
+      scope: certificationScope(sessionId), plan: certificationPlan(sessionId), signal: controller.signal,
+    })).rejects.toThrow("certification abort");
+    expect(createdIds).toHaveLength(1);
+    console.log(`v2 abort: boxd machine ${createdIds[0]} deleted by acquire`);
+    await expect(client.machines.get(createdIds[0]!)).rejects.toBeInstanceOf(NotFoundError);
+  } finally {
+    for (const id of createdIds) await client.machines.delete(id).catch(() => undefined);
+    await client.close().catch(() => undefined);
   }
 }, 300_000);

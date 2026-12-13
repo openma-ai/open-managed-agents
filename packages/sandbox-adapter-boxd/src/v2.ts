@@ -1,6 +1,6 @@
 // Sandbox SDK v2 adapter for boxd (`SandboxAdapterPort<BoxdSandbox>`): one
-// isolated boxd machine per Session sandbox, over the same runtime as the
-// factory in ./boxd.
+// isolated boxd machine per Session sandbox, over the BoxdSandbox runtime in
+// ./boxd.
 //
 // lifecycle      handle "changes" (boxd assigns machine ids); no
 //                continuous-run cap (maxLifetimeMs null)
@@ -8,7 +8,9 @@
 //                the plan's image: BOXD_DEFAULT_IMAGE or a snapshot name, with
 //                oma-workspace-id / oma-session-id labels and oma-machine = its
 //                own name; then readiness and /workspace preparation. An
-//                environment snapshot → "gone".
+//                environment snapshot → "gone". When the signal aborts while
+//                the machine is being made, it is deleted once creation
+//                finishes (within BOXD_READY_TIMEOUT_MS) and acquire throws.
 // attach         machines.get, then wake / resume / start a machine that
 //                hibernated, is in standby or was stopped ("gone" when not
 //                found, failed or destroyed)
@@ -174,16 +176,30 @@ export function createBoxdV2Adapter(options: BoxdV2AdapterOptions): SandboxAdapt
       if (!("image" in input.plan.from)) return "gone";
       const image = input.plan.from.image;
       const connected = await connect();
+      input.signal.throwIfAborted();
+      let runtime: BoxdSandbox;
       try {
-        const runtime = await createMachine(connected.client, connected.isNotFound, connection, {
+        runtime = await createMachine(connected.client, connected.isNotFound, connection, {
           snapshot: image === BOXD_DEFAULT_IMAGE ? undefined : image,
           labels: planLabels(input.plan),
         });
-        return { runtime, handle: handleOf(runtime) };
       } catch (error) {
         // Not found here is a missing snapshot: configuration, not a lost sandbox.
         throw mapError(connected.sdk, error, "error");
       }
+      if (input.signal.aborted) {
+        // The caller gave up while the machine was being made, so nobody
+        // will release it: delete it here, by the id create returned.
+        // destroy() only rejects with an Error ("boxd delete failed: ...").
+        await runtime.destroy().catch((deleteError: Error) => {
+          throw new Error(
+            `boxd acquire was aborted; deleting machine ${runtime.id} failed (${deleteError.message}), delete it by hand`,
+            { cause: input.signal.reason },
+          );
+        });
+        input.signal.throwIfAborted();
+      }
+      return { runtime, handle: handleOf(runtime) };
     },
 
     attach(input) {

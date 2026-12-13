@@ -101,6 +101,41 @@ describe("boxd v2 adapter: acquire", () => {
     expect(boxd.calls).toEqual([]);
   });
 
+  it("deletes the machine it made when the signal aborts while it is being made", async () => {
+    const { boxd, lifecycle } = adapter();
+    const controller = new AbortController();
+    boxd.onReady = () => controller.abort(new Error("session ended"));
+    await expect(lifecycle.acquire({ scope, plan: plan(), signal: controller.signal })).rejects.toThrow("session ended");
+    expect(calls(boxd, "delete")).toEqual([{ method: "delete", id: "machine-1" }]);
+    expect(boxd.machines.size).toBe(0);
+    expect(boxd.closed).toBe(0);
+  });
+
+  it("creates nothing when the signal aborts while the SDK loads", async () => {
+    const boxd = fakeBoxd();
+    const controller = new AbortController();
+    const port = createBoxdV2Adapter({
+      connection: optionsFromEnvironment({ BOXD_API_KEY: "test-key" }),
+      load: async () => { controller.abort(new Error("session ended")); return boxd.sdk; },
+    });
+    await expect(port.lifecycle.acquire({ scope, plan: plan(), signal: controller.signal })).rejects.toThrow("session ended");
+    expect(boxd.calls).toEqual([]);
+  });
+
+  it("names the machine when the delete after an abort fails", async () => {
+    const { boxd, lifecycle } = adapter();
+    const controller = new AbortController();
+    boxd.onReady = () => controller.abort(new Error("session ended"));
+    boxd.failDelete = new Error("service unavailable");
+    const error = await lifecycle.acquire({ scope, plan: plan(), signal: controller.signal }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(
+      "boxd acquire was aborted; deleting machine machine-1 failed (boxd delete failed: service unavailable), delete it by hand",
+    );
+    expect(((error as Error).cause as Error).message).toBe("session ended");
+    expect(calls(boxd, "delete")).toEqual([{ method: "delete", id: "machine-1" }]);
+  });
+
   it("deletes the machine but keeps the shared client when preparation fails", async () => {
     const { boxd, lifecycle } = adapter();
     boxd.execResults.push({ stdout: "", stderr: "no sudo", exitCode: 1 });
