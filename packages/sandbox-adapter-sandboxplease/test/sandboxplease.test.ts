@@ -20,7 +20,7 @@ function apiError(code: string, status = 409) {
   return Object.assign(new Error(code), { code, status });
 }
 
-function fakeService(options: { pause?: Error; snapshot?: Error; create?: Error } = {}) {
+function fakeService(options: { pause?: Error; snapshot?: Error; create?: Error; onCreate?: () => void } = {}) {
   const calls: string[] = [];
   const created: Record<string, unknown>[] = [];
   const sandboxes = new Map<string, Sandbox>();
@@ -44,6 +44,7 @@ function fakeService(options: { pause?: Error; snapshot?: Error; create?: Error 
       create: async (params: Record<string, unknown>) => {
         created.push(params);
         if (options.create) throw options.create;
+        options.onCreate?.();
         return make(`sbx_${created.length}`);
       },
       get: async (id: string) => {
@@ -151,6 +152,25 @@ describe("SandboxPlease adapter", () => {
     const throttled = createSandboxPleaseV2Adapter({ connection, leaseMs: 960_000, client: busy.client });
     await expect(throttled.lifecycle.acquire({ scope, plan: plan(), signal }))
       .rejects.toMatchObject({ name: "RetryableSandboxError", retryAfterMs: 3000 });
+  });
+
+  it("kills the sandbox and aborts when the signal fires while it is being created", async () => {
+    const controller = new AbortController();
+    const service = fakeService({ onCreate: () => controller.abort(new Error("caller gave up")) });
+    const adapter = createSandboxPleaseV2Adapter({ connection, leaseMs: 960_000, client: service.client });
+    await expect(adapter.lifecycle.acquire({ scope, plan: plan(), signal: controller.signal })).rejects.toThrow("caller gave up");
+    expect(service.calls).toEqual(["kill sbx_1"]);
+  });
+
+  it("reports a sandbox that disappeared before a checkpoint, pause or snapshot as gone", async () => {
+    const service = fakeService();
+    const adapter = createSandboxPleaseV2Adapter({ connection, leaseMs: 960_000, client: service.client });
+    const acquired = await adapter.lifecycle.acquire({ scope, plan: plan(), signal });
+    if (acquired === "gone") throw new Error("gone");
+    const input = { scope, runtime: acquired.runtime, handle: { provider: "sandboxplease", runtimeId: "sbx_none" }, signal };
+    await expect(adapter.lifecycle.checkpoint(input)).rejects.toMatchObject({ name: "SandboxGoneError" });
+    await expect(adapter.lifecycle.pause(input)).rejects.toMatchObject({ name: "SandboxGoneError" });
+    await expect(adapter.lifecycle.snapshotEnvironment!(input)).rejects.toMatchObject({ name: "SandboxGoneError" });
   });
 
   it("releases idempotently and lists nothing without provider labels", async () => {

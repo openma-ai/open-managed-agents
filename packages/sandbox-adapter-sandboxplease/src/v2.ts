@@ -62,7 +62,7 @@ function mapError(error: unknown): Error {
       ? error.retryAfter * 1000 : 1_000;
     return new RetryableSandboxError(`SandboxPlease is busy (${errorCode(error) ?? status})`, retryAfter, { cause: error });
   }
-  if (errorCode(error) === "sandbox_ended") return new SandboxGoneError("SandboxPlease sandbox no longer exists", { cause: error });
+  if (isGone(error)) return new SandboxGoneError("SandboxPlease sandbox no longer exists", { cause: error });
   return error instanceof Error ? error : new Error(String(error));
 }
 
@@ -130,12 +130,21 @@ export function createSandboxPleaseV2Adapter(options: SandboxPleaseV2AdapterOpti
       if ("snapshot" in from && isGone(error)) return "gone" as const;
       throw mapError(error);
     }
+    const abandon = async () => {
+      await sandbox.kill().catch(() => undefined);
+      signal.throwIfAborted();
+    };
+    if (signal.aborted) await abandon();
+    let acquired: Acquired<SandboxPleaseSandbox>;
     try {
-      return await ready(sp, sandbox, "image" in from ? { ...(options.setup ? { setup: options.setup } : {}) } : {});
+      acquired = await ready(sp, sandbox, "image" in from ? { ...(options.setup ? { setup: options.setup } : {}) } : {});
     } catch (error) {
+      if (signal.aborted) await abandon();
       if ("snapshot" in from && error instanceof SandboxGoneError) return "gone" as const;
       throw error;
     }
+    if (signal.aborted) await abandon();
+    return acquired;
   }
 
   async function attach(handle: SandboxHandle, signal: AbortSignal): Promise<Acquired<SandboxPleaseSandbox> | "gone"> {

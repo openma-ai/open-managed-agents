@@ -7,6 +7,7 @@ import { createSandboxPleaseV2Adapter, SANDBOXPLEASE_BASE_IMAGE } from "../src/v
 import { readAll } from "./local-shell";
 
 const log = (line: string) => process.stdout.write(line + "\n");
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 it.skipIf(process.env.OMA_SANDBOXPLEASE_CERTIFICATION !== "1")("runs every harness primitive on SandboxPlease pinned to E2B", async () => {
   const connection = optionsFromEnvironment({ ...process.env, SANDBOXPLEASE_SANDBOX: "e2b" });
@@ -76,10 +77,17 @@ it.skipIf(process.env.OMA_SANDBOXPLEASE_CERTIFICATION !== "1")("runs every harne
     expect(await duplexErr).toBe('err:{"jsonrpc":"2.0","id":1}\nerr:dé ✓\n');
     log(`duplex=stdin,stdout,stderr,exit-code round_trip_ms=${Date.now() - started}`);
 
-    const sleeper = await runtime.spawnDuplexProcess({ command: "/bin/sleep", args: ["600"] });
+    const sleeper = await runtime.spawnDuplexProcess({
+      command: "/bin/sh",
+      args: ["-c", "sleep 600 & echo $! > /tmp/oma-grandchild; wait"],
+    });
+    for (let i = 0; i < 20 && !await runtime.exec("cat /tmp/oma-grandchild 2>/dev/null || true"); i++) await pause(250);
     await sleeper.kill("SIGTERM");
     expect(await sleeper.exited).toEqual({ code: null, signal: "SIGTERM" });
-    log("duplex_kill=SIGTERM");
+    const grandchild = 's=$(cut -d" " -f3 "/proc/$(cat /tmp/oma-grandchild)/stat" 2>/dev/null); [ -z "$s" ] || [ "$s" = Z ] && echo gone || echo alive';
+    for (let i = 0; i < 20 && await runtime.exec(grandchild) !== "gone"; i++) await pause(250);
+    expect(await runtime.exec(grandchild)).toBe("gone");
+    log("duplex_kill=SIGTERM grandchild=killed");
 
     const managed = await runtime.startManagedProcess({
       command: "/bin/sh",
@@ -97,7 +105,10 @@ it.skipIf(process.env.OMA_SANDBOXPLEASE_CERTIFICATION !== "1")("runs every harne
     for (let i = 0; i < 30 && await background.getStatus() === "running"; i++) await new Promise((r) => setTimeout(r, 500));
     expect(await background.getStatus()).toBe("completed");
     expect((await background.getLogs()).stdout).toBe("bg-ok\n");
-    log("background_process=logs,status");
+    const leftover = "ls -A /tmp/oma-processes | wc -l";
+    for (let i = 0; i < 20 && await runtime.exec(leftover) !== "0"; i++) await pause(250);
+    expect(await runtime.exec(leftover)).toBe("0");
+    log("background_process=logs,status process_dirs_left=0");
 
     expect(await lifecycle.keepAlive({ runtime, handle })).toBe("alive");
 
@@ -140,6 +151,6 @@ it.skipIf(process.env.OMA_SANDBOXPLEASE_CERTIFICATION !== "1")("runs every harne
       const info = (await client.sandboxes.get(owned.runtimeId)).info;
       log(`final sandbox=${info.id} status=${info.status} cost_usd=${info.cost}`);
     }
-    log(`snapshots_deleted=${snapshots.map((ref) => ref.ref).join(",")}`);
+    log(`cleanup sandboxes_released=${handles.length} snapshots_deleted=${snapshots.map((ref) => ref.ref).join(",")}`);
   }
 }, 900_000);

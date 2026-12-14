@@ -1,8 +1,10 @@
 // Live processes over SandboxPlease exec, which has no stdin and no detached
-// mode. One exec starts the argv detached (setsid) with a FIFO as stdin and
-// files for stdout/stderr; a streamed `tail -f --pid` exec carries the
-// output, restarted from the byte offset already received when the stream
-// ends early; each stdin write is one exec of base64 into the FIFO.
+// mode. One exec starts the argv detached in its own process group, with a
+// FIFO as stdin and files for stdout/stderr in a private directory; a
+// streamed `tail -f --pid` exec carries the output, restarted from the byte
+// offset already received when the stream ends early, and one plain `tail`
+// drains what is left once the process exited; each stdin write is one exec
+// of base64 into the FIFO. The directory is removed once the output is read.
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import type { ProcessHandle, SandboxDuplexProcess, SandboxDuplexProcessSpec } from "@open-managed-agents/sandbox";
@@ -39,7 +41,7 @@ export function quote(value: string): string {
 const RUNNER = [
   'D="$1"; shift',
   'sleep 2147483647 > "$D/in" & echo $! > "$D/holder"',
-  '"$@" < "$D/in" > "$D/out" 2> "$D/err" & P=$!',
+  'setsid -w "$@" < "$D/in" > "$D/out" 2> "$D/err" & P=$!',
   'echo $P > "$D/pid.tmp"; mv "$D/pid.tmp" "$D/pid"',
   'wait $P; echo $? > "$D/exit.tmp"; mv "$D/exit.tmp" "$D/exit"',
   'kill "$(cat "$D/holder")" 2>/dev/null',
@@ -61,7 +63,8 @@ export async function launchDetached(
   const d = quote(dir);
   const script = [
     "set -e",
-    `mkdir -p ${d} && mkfifo ${d}/in && : > ${d}/out && : > ${d}/err`,
+    "umask 077",
+    `mkdir -p -m 700 ${d} && mkfifo ${d}/in && : > ${d}/out && : > ${d}/err`,
     `printf '%s\\n' ${quote(RUNNER)} > ${d}/run.sh`,
     `cd ${quote(options.cwd)}`,
     `setsid nohup sh ${d}/run.sh ${d} ${command} > /dev/null 2>&1 < /dev/null &`,
@@ -98,7 +101,12 @@ function exitOf(status: number, requested: string | null): { code: number | null
 }
 
 async function signalProcess(executor: ProcessExecutor, proc: DetachedProcess, signal: "SIGTERM" | "SIGKILL"): Promise<void> {
-  await executor.run(`kill -${signal.slice(3)} ${proc.pid} 2>/dev/null || true`, { timeoutSeconds: 30 });
+  const name = signal.slice(3);
+  await executor.run(`kill -${name} -${proc.pid} 2>/dev/null || kill -${name} ${proc.pid} 2>/dev/null || true`, { timeoutSeconds: 30 });
+}
+
+async function removeDir(executor: ProcessExecutor, proc: DetachedProcess): Promise<void> {
+  await executor.run(`rm -rf ${quote(proc.dir)}`, { timeoutSeconds: 30 }).catch(() => undefined);
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -183,7 +191,13 @@ export async function spawnDuplex(
         );
         const status = await readExit(executor, proc);
         if (status !== null) {
+          await executor.run(`tail -c +${offsets.out + 1} ${d}/out; tail -c +${offsets.err + 1} ${d}/err >&2`, {
+            timeoutSeconds: 60,
+            onStdout: (data) => deliver(stdoutController, "out", data),
+            onStderr: (data) => deliver(stderrController, "err", data),
+          }).catch(() => undefined);
           finish(exitOf(status, requested));
+          await removeDir(executor, proc);
           return;
         }
         failingSince = null;
@@ -248,18 +262,31 @@ export async function startBackground(
 ): Promise<ProcessHandle> {
   const proc = await launchDetached(executor, ["/bin/sh", "-c", command], options);
   const d = quote(proc.dir);
+  let ended: { status: number; logs: { stdout: string; stderr: string } } | undefined;
+  const statusOf = (status: number) => (status === 0 ? "completed" : "failed");
   return {
     id: proc.dir.slice(PROCESS_ROOT.length + 1),
     pid: proc.pid,
-    kill: (signal) => signalProcess(executor, proc, signal === "SIGKILL" ? "SIGKILL" : "SIGTERM"),
-    getLogs: async () => ({
-      stdout: (await executor.run(`cat ${d}/out`, { timeoutSeconds: 60 })).stdout,
-      stderr: (await executor.run(`cat ${d}/err`, { timeoutSeconds: 60 })).stdout,
-    }),
-    getStatus: async () => {
+    kill: async (signal) => {
+      if (!ended) await signalProcess(executor, proc, signal === "SIGKILL" ? "SIGKILL" : "SIGTERM");
+    },
+    getLogs: async () => {
+      if (ended) return ended.logs;
       const status = await readExit(executor, proc);
-      if (status === null) return "running";
-      return status === 0 ? "completed" : "failed";
+      const logs = {
+        stdout: (await executor.run(`cat ${d}/out`, { timeoutSeconds: 60 })).stdout,
+        stderr: (await executor.run(`cat ${d}/err`, { timeoutSeconds: 60 })).stdout,
+      };
+      if (status !== null) {
+        ended = { status, logs };
+        await removeDir(executor, proc);
+      }
+      return logs;
+    },
+    getStatus: async () => {
+      if (ended) return statusOf(ended.status);
+      const status = await readExit(executor, proc);
+      return status === null ? "running" : statusOf(status);
     },
   };
 }
