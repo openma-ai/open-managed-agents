@@ -19,7 +19,7 @@
     "@open-managed-agents/platform-vercel": "workspace:*",
     "@open-managed-agents/vercel-sandbox-contract": "workspace:*",
     "@cloudflare/workers-types": "^5.20261202.1",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@vercel/functions": "^3.0.0",
     "@vercel/sandbox": "^3.2.1"
   },
