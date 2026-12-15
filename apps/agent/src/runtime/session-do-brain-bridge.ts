@@ -44,6 +44,7 @@ import {
 } from "@open-managed-agents/managed-agents-application";
 import type { SessionMemoryResourceFact } from "@open-managed-agents/runtime-resource-contract";
 import {
+  acpSessionMcpReceiptsFact,
   classifyTurnInput,
   executionContinuationEvents,
   finishTurn,
@@ -525,6 +526,7 @@ export async function prepareSessionTurnPromptContext(input: {
     sandbox,
     skills: skillFileFacts,
     memoryStores: input.mountedMemoryFacts,
+    mcpReceipts: acpSessionMcpReceiptsFact({ harness: agent.harness, mcpServers: agent.mcp_servers }),
   });
   platformReminders.push(...resourceReminders);
   const systemPrompt = composeSystemPrompt(rawSystemPrompt, platformReminders);

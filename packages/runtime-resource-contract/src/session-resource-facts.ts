@@ -46,6 +46,36 @@ export const SESSION_OUTPUTS_PATH = "/mnt/session/outputs";
 /** Host-materialized canonical Skill root (`/oma/skills/<id>/<version>/…`). */
 export const SESSION_SKILLS_ROOT = "/oma/skills";
 
+/** Read-only session-scoped raw MCP receipts root (`/oma/mcp-receipts`). */
+export const SESSION_MCP_RECEIPTS_ROOT = "/oma/mcp-receipts";
+
+/** Canonical session-scoped MCP receipt index file (`/oma/mcp-receipts/index.json`). */
+export const SESSION_MCP_RECEIPTS_INDEX_PATH = `${SESSION_MCP_RECEIPTS_ROOT}/index.json`;
+
+/** Canonical session-scoped MCP receipt capability manifest (`/oma/mcp-receipts/capabilities.json`). */
+export const SESSION_MCP_RECEIPTS_CAPABILITIES_PATH = `${SESSION_MCP_RECEIPTS_ROOT}/capabilities.json`;
+
+/** Directory holding per-call raw MCP receipt bundles (`/oma/mcp-receipts/calls`). */
+export const SESSION_MCP_RECEIPTS_CALLS_PATH = `${SESSION_MCP_RECEIPTS_ROOT}/calls`;
+
+export type SessionMcpReceiptsMode = "files" | "message_only";
+
+export interface SessionMcpReceiptsResourceFact {
+  /** `"files"` when session-scoped read-only receipt files are exposed;
+   * `"message_only"` when MCP tool results are delivered as inline messages only. */
+  mode: SessionMcpReceiptsMode;
+  /** Absolute read-only root directory when `mode === "files"`. */
+  directory?: string;
+  /** Absolute read-only index path when `mode === "files"`. */
+  indexPath?: string;
+  /** Absolute read-only capability manifest path when `mode === "files"`. */
+  capabilitiesPath?: string;
+  /** Enabled optional receipt adapters (e.g. compression/chunk codecs). Empty in core. */
+  adapters: readonly string[];
+  /** Optional reason when `mode === "message_only"`. */
+  reason?: string;
+}
+
 export type SessionMemoryAccess = "read_write" | "read_only";
 
 export interface SessionSkillResourceFact {
@@ -82,6 +112,8 @@ export interface SessionResourceFacts {
   memoryStores: readonly SessionMemoryResourceFact[];
   /** null: this runtime attaches/collects no Session outputs directory. */
   outputs: SessionOutputResourceFact | null;
+  /** Present when the host advertises MCP receipt capability (`files` or `message_only`). */
+  mcpReceipts?: SessionMcpReceiptsResourceFact;
 }
 
 export interface SessionResourceReminder {
@@ -171,11 +203,48 @@ export function sessionSkillResourceFact(input: {
   };
 }
 
+/** Fact describing whether raw MCP receipt files are exposed to the sandbox
+ * (`files`) or unavailable (`message_only`). Normalizes paths and adapter ids
+ * so env vars and prompt guidance stay byte-stable. */
+export function sessionMcpReceiptsResourceFact(input: {
+  mode: SessionMcpReceiptsMode;
+  directory?: string | null;
+  indexPath?: string | null;
+  capabilitiesPath?: string | null;
+  adapters?: readonly string[] | null;
+  reason?: string | null;
+}): SessionMcpReceiptsResourceFact {
+  const adapters = [...new Set((input.adapters ?? []).map((id) => id.trim()).filter(Boolean))].sort();
+  if (input.mode === "message_only") {
+    const reason = input.reason?.trim();
+    return {
+      mode: "message_only",
+      adapters,
+      ...(reason ? { reason } : {}),
+    };
+  }
+  const directory = trimTrailingSlash(input.directory ?? SESSION_MCP_RECEIPTS_ROOT);
+  assertAbsolute(directory, "MCP receipts directory");
+  if (directory === "/") throw new Error("MCP receipts directory must be a dedicated directory");
+  const indexPath = trimTrailingSlash(input.indexPath ?? `${directory}/index.json`);
+  assertAbsolute(indexPath, "MCP receipts index path");
+  const capabilitiesPath = trimTrailingSlash(input.capabilitiesPath ?? `${directory}/capabilities.json`);
+  assertAbsolute(capabilitiesPath, "MCP receipts capabilities path");
+  return {
+    mode: "files",
+    directory,
+    indexPath,
+    capabilitiesPath,
+    adapters,
+  };
+}
+
 export function sessionResourceFacts(input: {
   workspaceRoot?: string;
   skills?: readonly SessionSkillResourceFact[];
   memoryStores?: readonly SessionMemoryResourceFact[];
   outputs?: SessionOutputResourceFact | null;
+  mcpReceipts?: SessionMcpReceiptsResourceFact | null;
 }): SessionResourceFacts {
   const workspaceRoot = trimTrailingSlash(input.workspaceRoot ?? SESSION_WORKSPACE_ROOT);
   assertAbsolute(workspaceRoot, "Workspace root");
@@ -193,11 +262,15 @@ export function sessionResourceFacts(input: {
     }
     seen.add(store.path);
   }
+  const mcpReceipts = input.mcpReceipts === undefined || input.mcpReceipts === null
+    ? undefined
+    : sessionMcpReceiptsResourceFact(input.mcpReceipts);
   return {
     workspaceRoot,
     skills: [...(input.skills ?? [])],
     memoryStores: [...(input.memoryStores ?? [])],
     outputs,
+    ...(mcpReceipts === undefined ? {} : { mcpReceipts }),
   };
 }
 
@@ -207,14 +280,24 @@ export function sessionMemoryEnvKey(storeName: string): string {
 }
 
 /** Env values derived from the facts (`OMA_MEMORY_DIR`, `OMA_MEMORY_<NAME>`,
- * `OMA_OUTPUTS_DIR`). Only resources present in the facts produce keys. */
+ * `OMA_OUTPUTS_DIR`, `OMA_MCP_RECEIPTS_*`). Only resources present in the facts
+ * produce keys. */
 export function sessionResourceEnvironment(
-  facts: Pick<SessionResourceFacts, "memoryStores" | "outputs">,
+  facts: Pick<SessionResourceFacts, "memoryStores" | "outputs" | "mcpReceipts">,
 ): Record<string, string> {
   const env: Record<string, string> = {};
   if (facts.memoryStores.length > 0) env.OMA_MEMORY_DIR = SESSION_MEMORY_ROOT;
   for (const store of facts.memoryStores) env[sessionMemoryEnvKey(store.storeName)] = store.path;
   if (facts.outputs !== null) env.OMA_OUTPUTS_DIR = facts.outputs.path;
+  if (facts.mcpReceipts !== undefined) {
+    env.OMA_MCP_RECEIPTS_MODE = facts.mcpReceipts.mode;
+    env.OMA_MCP_RECEIPTS_ADAPTERS = facts.mcpReceipts.adapters.join(",");
+    if (facts.mcpReceipts.mode === "files") {
+      env.OMA_MCP_RECEIPTS_DIR = facts.mcpReceipts.directory ?? SESSION_MCP_RECEIPTS_ROOT;
+      env.OMA_MCP_RECEIPTS_INDEX = facts.mcpReceipts.indexPath ?? SESSION_MCP_RECEIPTS_INDEX_PATH;
+      env.OMA_MCP_RECEIPTS_CAPABILITIES = facts.mcpReceipts.capabilitiesPath ?? SESSION_MCP_RECEIPTS_CAPABILITIES_PATH;
+    }
+  }
   return env;
 }
 
@@ -223,13 +306,15 @@ export function sessionResourceEnvironment(
  * mounts, where clearing other mounts would be incorrect. Undefined explicitly
  * removes inherited values at the process transport boundary. */
 export function reconcileSessionResourceEnvironment(
-  facts: Pick<SessionResourceFacts, "memoryStores" | "outputs">,
+  facts: Pick<SessionResourceFacts, "memoryStores" | "outputs" | "mcpReceipts">,
   inherited: Readonly<Record<string, string | undefined>>,
   ambientKeys: readonly string[] = [],
 ): Record<string, string | undefined> {
   const env = { ...inherited };
   for (const key of [...Object.keys(env), ...ambientKeys]) {
-    if (key === "OMA_OUTPUTS_DIR" || key.startsWith("OMA_MEMORY_")) env[key] = undefined;
+    if (key === "OMA_OUTPUTS_DIR" || key.startsWith("OMA_MEMORY_") || key.startsWith("OMA_MCP_RECEIPTS_")) {
+      env[key] = undefined;
+    }
   }
   return { ...env, ...sessionResourceEnvironment(facts) };
 }
@@ -265,6 +350,37 @@ export function sessionOutputsReminder(outputs: SessionOutputResourceFact): Sess
   };
 }
 
+export function sessionMcpReceiptsReminder(
+  mcpReceipts: SessionMcpReceiptsResourceFact,
+  context?: { workspaceRoot?: string; outputsPath?: string | null },
+): SessionResourceReminder {
+  if (mcpReceipts.mode === "message_only") {
+    const reasonSuffix = mcpReceipts.reason ? ` (${mcpReceipts.reason})` : "";
+    return {
+      source: "session_mcp_receipts",
+      text: `MCP receipt file exposure is unavailable in this runtime (mode: message_only${reasonSuffix}). MCP tool results are delivered inline as messages only; do not guess receipt directories or depend on harness-internal cache paths.`,
+    };
+  }
+  const directory = mcpReceipts.directory ?? SESSION_MCP_RECEIPTS_ROOT;
+  const indexPath = mcpReceipts.indexPath ?? SESSION_MCP_RECEIPTS_INDEX_PATH;
+  const capabilitiesPath = mcpReceipts.capabilitiesPath ?? SESSION_MCP_RECEIPTS_CAPABILITIES_PATH;
+  const adapters = mcpReceipts.adapters.length > 0 ? mcpReceipts.adapters.join(", ") : "none";
+  const workspaceRoot = context?.workspaceRoot ?? SESSION_WORKSPACE_ROOT;
+  const outputsPart = context?.outputsPath
+    ? ` and published outputs (\`${context.outputsPath}/\`)`
+    : "";
+  return {
+    source: "session_mcp_receipts",
+    text: [
+      `Session-scoped raw MCP tool receipts are exposed read-only under \`${directory}/\`:`,
+      `- Capabilities manifest: \`${capabilitiesPath}\` (enabled adapters: ${adapters})`,
+      `- Per-call receipt index: \`${indexPath}\``,
+      `- Per-call files: \`${directory}/calls/<receipt_id>/meta.json\`, \`response.raw\`, and \`result.json\` (when JSON)`,
+      `Use \`${indexPath}\` (or the \`_meta["openma/mcp_receipt"]\` locator returned on MCP tool calls) rather than harness-internal cache directories. \`${directory}/\` is read-only session evidence retained across restarts, separate from temporary working files (\`${workspaceRoot}/\`)` + `${outputsPart}.`,
+    ].join("\n"),
+  };
+}
+
 export interface SessionResourceReminderOptions {
   /** Set by hosts whose prompt already carries the platform outputs guidance
    * (`@open-managed-agents/agent-harness` `composeSystemPrompt`) for the same
@@ -275,7 +391,8 @@ export interface SessionResourceReminderOptions {
 }
 
 /** Model-visible guidance for the facts, in a stable order: Skill locations,
- * Memory Stores, then outputs. Byte-stable for equal facts (prompt cache). */
+ * Memory Stores, outputs, then MCP receipt capability. Byte-stable for equal
+ * facts (prompt cache). */
 export function sessionResourceReminders(
   facts: SessionResourceFacts,
   options: SessionResourceReminderOptions = {},
@@ -288,6 +405,12 @@ export function sessionResourceReminders(
   if (facts.outputs !== null) {
     const platformCovers = options.outputsGuidedByPlatform === true && facts.outputs.path === SESSION_OUTPUTS_PATH;
     if (!platformCovers) reminders.push(sessionOutputsReminder(facts.outputs));
+  }
+  if (facts.mcpReceipts !== undefined) {
+    reminders.push(sessionMcpReceiptsReminder(facts.mcpReceipts, {
+      workspaceRoot: facts.workspaceRoot,
+      outputsPath: facts.outputs?.path ?? null,
+    }));
   }
   return reminders;
 }

@@ -81,7 +81,11 @@ import { execManagedSandbox, ManagedSandboxExecError } from "../lib/managed-sand
 import { buildSkillSourcesRoutes, createSourceFetcher } from "../lib/skill-sources.js";
 import { SqlKvStore } from "@open-managed-agents/kv-store/adapters/sql";
 
-import { createInferenceProxyRoutes, createMcpProxyRoutes } from "@open-managed-agents/http-routes/proxy";
+import {
+  createInferenceProxyRoutes,
+  createMcpProxyRoutes,
+  createMcpReceiptStorageRoutes,
+} from "@open-managed-agents/http-routes/proxy";
 
 import { Disposables } from "../lifecycle.js";
 
@@ -120,6 +124,7 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
     realtimeDescription,
     sessionRegistry,
     mcpProxyPorts,
+    mcpReceiptStore,
     inferenceProxyPorts,
     managedAcpCapabilities,
     managedRuntimeRunner,
@@ -556,6 +561,15 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
   // The parent v1 middleware authenticates the caller (sandbox-gateway) and
   // sets tenant_id; the gateways never take the workspace from the request.
   v1.route("/oma/mcp-proxy", createMcpProxyRoutes(() => mcpProxyPorts));
+  v1.route("/oma/storage", createMcpReceiptStorageRoutes(() => ({
+    store: mcpReceiptStore,
+    verifyWorkspaceSession: async ({ workspaceId, sessionId }) => {
+      const managed = await mcpProxyPorts.sessions.managed.find({ workspaceId, sessionId });
+      if (managed !== null && managed.archivedAt === null) return true;
+      const legacy = await mcpProxyPorts.sessions.legacy.get({ tenantId: workspaceId, sessionId });
+      return legacy !== null && legacy.archived_at == null;
+    },
+  })));
   v1.route("/oma/inference-proxy", createInferenceProxyRoutes(async (workspaceId,c) => {
     const sessionId = c.req.param("sessionId") ?? "";
     const credential = c.get("auth_credential" as never) as ApiKeyResolution["credential"];

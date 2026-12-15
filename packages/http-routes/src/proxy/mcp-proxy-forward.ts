@@ -16,9 +16,13 @@ export interface McpProxyExchange {
   signal?: AbortSignal | null;
   /** Log correlation only. */
   audit: { sessionId?: string; serverName?: string; callerKind: "http" | "rpc-mcp" | "rpc-outbound" };
-  /** Sees the final upstream response (access-loss classification). The
-   * body is then buffered; without it the response streams through. */
+  /** Sees the final upstream response (access-loss classification). For
+   * non-SSE responses the body is buffered; SSE responses stream through
+   * and report once the stream closes. */
   onFinal?: (result: McpProxyFinalResult) => Promise<void>;
+  /** Observes every upstream bearer token injected on send/refresh so receipt
+   * capture can scrub echoed credentials without storing them. */
+  onUpstreamToken?: (token: string) => void;
 }
 
 /**
@@ -33,15 +37,18 @@ export async function forwardMcpProxyTarget(
 ): Promise<Response> {
   const started = Date.now();
   const { target } = exchange;
-  const send = (accessToken: string | null) => sendMcpUpstream({
-    upstreamUrl: target.upstreamUrl,
-    method: exchange.method,
-    headers: exchange.headers,
-    body: exchange.body,
-    accessToken,
-    signal: exchange.signal,
-    ...(ports.fetch !== undefined && { fetcher: ports.fetch }),
-  });
+  const send = (accessToken: string | null) => {
+    if (accessToken) exchange.onUpstreamToken?.(accessToken);
+    return sendMcpUpstream({
+      upstreamUrl: target.upstreamUrl,
+      method: exchange.method,
+      headers: exchange.headers,
+      body: exchange.body,
+      accessToken,
+      signal: exchange.signal,
+      ...(ports.fetch !== undefined && { fetcher: ports.fetch }),
+    });
+  };
   const outcome = target.upstreamToken === null
     ? sentOnce(await send(null))
     : "managed" in target
@@ -114,6 +121,36 @@ async function finish(
 ): Promise<Response> {
   if (onFinal === undefined) return outcome.response;
   const { response } = outcome;
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (contentType.includes("text/event-stream") && response.body !== null) {
+    const decoder = new TextDecoder();
+    let collected = "";
+    const tap = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (collected.length < 256 * 1024) {
+          collected += decoder.decode(chunk, { stream: true });
+        }
+        controller.enqueue(chunk);
+      },
+      async flush() {
+        collected += decoder.decode();
+        await onFinal({
+          status: response.status,
+          bodyText: collected,
+          refreshed: outcome.refreshed,
+          refreshFailed: outcome.refreshFailed,
+          refreshFailureCode: outcome.refreshFailureCode,
+        });
+      },
+    });
+    const headers = new Headers(response.headers);
+    for (const name of ["content-length", "content-encoding", "transfer-encoding"]) headers.delete(name);
+    return new Response(response.body.pipeThrough(tap), {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
   const bodyText = await response.text();
   await onFinal({
     status: response.status,

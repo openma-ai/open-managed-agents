@@ -69,6 +69,7 @@ export async function createNodeRuntime(
   const managed = await createManagedNodeRuntime(foundation, components, disposables);
   const {
     mcpProxyPorts,
+    mcpReceiptStore,
     inferenceProxyPorts,
     managedAcpCapabilities,
     managedRuntimeRunner,
@@ -293,6 +294,7 @@ export async function createNodeRuntime(
     sessionRegistry,
     resolveDreamModelCredentials: foundation.resolveDreamModelCredentials,
     mcpProxyPorts,
+    mcpReceiptStore,
     inferenceProxyPorts,
     managedAcpCapabilities,
     managedRuntimeRunner,

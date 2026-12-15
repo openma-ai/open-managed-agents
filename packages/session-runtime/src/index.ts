@@ -65,7 +65,7 @@ export type {
   FileIdResolver,
 } from "./router";
 
-export { sessionTurnResourceGuidance, type SessionTurnResourceGuidance } from "./session-resource-guidance";
+export { acpSessionMcpReceiptsFact, sessionTurnResourceGuidance, type SessionTurnResourceGuidance } from "./session-resource-guidance";
 export {
   mountSessionResources,
   type SessionResourceMountPorts,

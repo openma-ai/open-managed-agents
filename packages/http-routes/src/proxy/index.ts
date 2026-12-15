@@ -27,5 +27,22 @@ export {
   type McpProxyBinding,
   type McpProxyRequest,
 } from "./mcp-proxy-routes";
+export {
+  BlobMcpReceiptStore,
+  type BlobMcpReceiptStoreOptions,
+  type McpReceiptFileMetadata,
+  type McpReceiptFileObject,
+  type McpReceiptFinishArtifacts,
+  type McpReceiptScope,
+  type McpReceiptStorageEntry,
+  type McpReceiptStore,
+} from "./mcp-receipt-store";
+export { captureMcpProxyCall, type CaptureMcpProxyCallInput } from "./mcp-receipt-capture";
+export {
+  createMcpReceiptStorageRoutes,
+  handleMcpReceiptStorageRequest,
+  type McpReceiptStorageAuthContext,
+  type McpReceiptStorageHandlerOptions,
+} from "./mcp-receipt-storage-routes";
 export type { SessionModelPorts } from "./inference-proxy-model";
 export { createInferenceProxyRoutes, type InferenceProxyPorts } from "./inference-proxy-routes";

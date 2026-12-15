@@ -34,6 +34,8 @@ function bucket(initial: Record<string, string>) {
           controller.close();
         },
       }),
+      text: async () => new TextDecoder().decode(value.bytes),
+      arrayBuffer: async () => value.bytes.buffer.slice(value.bytes.byteOffset, value.bytes.byteOffset + value.bytes.byteLength),
     };
   };
   const port = {
@@ -282,5 +284,99 @@ describe("sandbox skills storage", () => {
     expect((await request(base + "/internal.txt")).status).toBe(404);
     expect((await make(null)(base + "/SKILL.md")).status).toBe(404);
     expect((await make("{}")(base + "?prefix=")).status).toBe(500);
+  });
+});
+
+describe("sandbox mcp-receipts storage", () => {
+  const base = "/v1/oma/storage/sessions/sess/objects/mcp-receipts";
+  const receiptId = "mcpr_000000001_aabbccdd";
+  const metaJson = JSON.stringify({
+    schema_version: "openma.mcp_receipt.v1",
+    receipt_id: receiptId,
+    sequence: 1,
+    state: "complete",
+    files: {
+      raw_path: `/oma/mcp-receipts/calls/${receiptId}/response.raw`,
+      meta_path: `/oma/mcp-receipts/calls/${receiptId}/meta.json`,
+      result_path: `/oma/mcp-receipts/calls/${receiptId}/result.json`,
+      index_path: "/oma/mcp-receipts/index.json",
+    },
+    adapter_artifacts: [],
+  });
+  const indexJson = JSON.stringify({
+    schema_version: "openma.mcp_receipts.index.v1",
+    session_id: "sess",
+    updated_at: "2026-01-01T00:00:00.000Z",
+    capabilities_path: "/oma/mcp-receipts/capabilities.json",
+    receipts: [{
+      receipt_id: receiptId,
+      sequence: 1,
+      execution_id: "exec_cf_1",
+      server_name: "docs",
+      tool_name: "get_doc",
+      jsonrpc_id: "1",
+      state: "complete",
+      transport_kind: "json",
+      http_status: 200,
+      captured_bytes: 14,
+      raw_sha256: "abc",
+      offloaded_inline: false,
+      arguments_sha256: "def",
+      arguments_preview: "{}",
+      output_summary: "hello",
+      meta_path: `/oma/mcp-receipts/calls/${receiptId}/meta.json`,
+      raw_path: `/oma/mcp-receipts/calls/${receiptId}/response.raw`,
+      result_path: `/oma/mcp-receipts/calls/${receiptId}/result.json`,
+      adapter_artifacts: [],
+      error: null,
+      started_at: "2026-01-01T00:00:00.000Z",
+      completed_at: "2026-01-01T00:00:00.000Z",
+    }],
+  });
+
+  const make = () => {
+    const storage = bucket({
+      "t/tenant/sessions/sess/mcp-receipts/index.json": indexJson,
+      [`t/tenant/sessions/sess/mcp-receipts/calls/${receiptId}/meta.json`]: metaJson,
+      [`t/tenant/sessions/sess/mcp-receipts/calls/${receiptId}/response.raw`]: '{"hello":"cf"}',
+      [`t/tenant/sessions/sess/mcp-receipts/calls/${receiptId}/result.json`]: '{"content":[]}',
+    });
+    const { app, env } = appFor(storage);
+    return (path: string, init?: RequestInit) => app.request(path, init, env);
+  };
+
+  it("lists and reads session-scoped MCP receipts, enforces read-only, and isolates across sessions", async () => {
+    const request = make();
+    const root = await request(`${base}?prefix=`);
+    expect(root.status).toBe(200);
+    expect(((await root.json()) as { entries: Array<{ path: string }> }).entries.map((e) => e.path)).toEqual([
+      "capabilities.json",
+      "index.json",
+      "calls",
+    ]);
+
+    const cap = await request(`${base}/capabilities.json`);
+    expect(cap.status).toBe(200);
+    expect(await cap.json()).toMatchObject({ mode: "files", read_only: true, session_id: "sess", adapters: [] });
+
+    const calls = await request(`${base}?prefix=calls`);
+    expect(calls.status).toBe(200);
+    expect(((await calls.json()) as { entries: Array<{ path: string; is_dir: boolean }> }).entries).toEqual([
+      expect.objectContaining({ path: receiptId, is_dir: true }),
+    ]);
+
+    const raw = await request(`${base}/calls/${receiptId}/response.raw`);
+    expect(raw.status).toBe(200);
+    expect(await raw.text()).toBe('{"hello":"cf"}');
+
+    const ranged = await request(`${base}/calls/${receiptId}/response.raw`, { headers: { Range: "bytes=2-6" } });
+    expect(ranged.status).toBe(206);
+    expect(await ranged.text()).toBe("hello");
+
+    for (const method of ["PUT", "POST", "PATCH", "DELETE"]) {
+      expect((await request(`${base}/calls/${receiptId}/response.raw`, { method })).status).toBe(403);
+    }
+    expect((await request("/v1/oma/storage/sessions/sess/objects/directories/mcp-receipts/x", { method: "POST" })).status).toBe(403);
+    expect((await request(base.replace("/sess/", "/other/") + "/index.json")).status).toBe(403);
   });
 });
