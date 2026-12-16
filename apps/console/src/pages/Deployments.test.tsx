@@ -626,6 +626,32 @@ describe("strict #448 acceptance", () => {
     expect(screen.getByPlaceholderText("Search vaults by name or exact ID")).toBeVisible();
   });
 
+  it.each(["Sample title", ""])("submits an optional session title %j", async (title) => {
+    const user = userEvent.setup();
+    let body: Record<string, unknown> | undefined;
+    server.use(
+      http.get("*/v1/sessions", () => page([])),
+      http.get("*/v1/deployments", () => page([])),
+      http.post("*/v1/sessions", async ({ request }) => {
+        body = await request.json() as Record<string, unknown>;
+        return HttpResponse.json({ id: "s1", ...body }, { status: 201 });
+      }),
+    );
+    renderAt("/sessions");
+    await screen.findByText("No active sessions");
+    await user.click(screen.getByRole("button", { name: /create session/i }));
+    const field = await screen.findByLabelText(/Title/i);
+    expect(field).toHaveAttribute("autocomplete", "off");
+    expect(field).toHaveAttribute("name", "oma-session-title");
+    if (title) await user.type(field, title);
+    const create = screen.getByRole("button", { name: "Create" });
+    await waitFor(() => expect(create).toBeEnabled());
+    await user.click(create);
+    await screen.findByText("Session page");
+    if (title) expect(body?.title).toBe(title);
+    else expect(body).not.toHaveProperty("title");
+  });
+
   it("shows active Sessions empty copy, then includes archived sessions when showing all", async () => {
     const user = userEvent.setup();
     const queries: URLSearchParams[] = [];
