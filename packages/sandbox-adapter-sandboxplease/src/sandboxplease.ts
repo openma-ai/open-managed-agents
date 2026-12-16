@@ -19,6 +19,7 @@ export const SANDBOXPLEASE_PROVIDER = "sandboxplease";
 const OUTPUTS = "/mnt/session/outputs";
 /** Longest single exec the SandboxPlease API runs. */
 const MAX_EXEC_SECONDS = 600;
+const SDK_PACKAGE = ["sandbox", "please"].join("");
 
 export interface SandboxPleaseConnection {
   apiKey: string;
@@ -41,7 +42,7 @@ export function optionsFromEnvironment(env: Readonly<Record<string, string | und
 }
 
 export async function createSandboxPleaseClient(connection: SandboxPleaseConnection): Promise<SandboxPlease> {
-  const { SandboxPlease } = await import("sandboxplease").catch(() => {
+  const { SandboxPlease } = await (import(/* @vite-ignore */ SDK_PACKAGE) as Promise<typeof import("sandboxplease")>).catch(() => {
     throw new Error("SandboxPlease requires the optional sandboxplease SDK");
   });
   return new SandboxPlease({
