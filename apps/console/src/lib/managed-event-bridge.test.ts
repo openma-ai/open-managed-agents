@@ -4,6 +4,7 @@ import {
   encodeGuiToolConfirmation,
   encodeGuiUserMessage,
   ingestManagedWireEvent,
+  newEventId,
 } from "./managed-event-bridge";
 
 describe("ingestManagedWireEvent", () => {
@@ -46,6 +47,25 @@ describe("ingestManagedWireEvent", () => {
 });
 
 describe("encodeGuiUserMessage / encodeGuiInterrupt / encodeGuiToolConfirmation", () => {
+  it("encodes without crypto.randomUUID (plain-HTTP, non-secure context)", () => {
+    const original = Object.getOwnPropertyDescriptor(crypto, "randomUUID");
+    Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
+    try {
+      const id = newEventId();
+      expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      expect(newEventId()).not.toBe(id);
+      const result = encodeGuiUserMessage({
+        sessionId: "sess_1",
+        content: [{ type: "text", text: "hi" }],
+        text: "hi",
+      });
+      expect(result.ok).toBe(true);
+    } finally {
+      if (original) Object.defineProperty(crypto, "randomUUID", original);
+      else Reflect.deleteProperty(crypto, "randomUUID");
+    }
+  });
+
   it("encodes OpenMA user.message to CMA wire without delivery fields", () => {
     const result = encodeGuiUserMessage({
       sessionId: "sess_1",

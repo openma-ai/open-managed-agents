@@ -17,6 +17,21 @@ import type { Event } from "./events";
 
 const STRIP_KEYS = new Set(["processed_at"]);
 
+/**
+ * crypto.randomUUID() exists only in secure contexts (HTTPS or localhost).
+ * A self-hosted Console opened over plain HTTP on a LAN address has no
+ * randomUUID, so every send threw before any request was made.
+ * crypto.getRandomValues() is available in every context.
+ */
+export function newEventId(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
 type ManagedWireEvent = Parameters<typeof decodeManagedSessionEvent>[0];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -149,7 +164,7 @@ export function encodeGuiUserMessage(input: {
 }): { ok: true; wire: Record<string, unknown> } | { ok: false; error: string } {
   const encoded = encodeManagedSessionInput({
     schema_version: "oma.event.v1",
-    event_id: input.eventId ?? crypto.randomUUID(),
+    event_id: input.eventId ?? newEventId(),
     type: "user.message",
     session_id: input.sessionId,
     ...(input.sessionThreadId ? { session_thread_id: input.sessionThreadId } : {}),
@@ -176,7 +191,7 @@ export function encodeGuiInterrupt(input: {
 }): { ok: true; wire: Record<string, unknown> } | { ok: false; error: string } {
   const encoded = encodeManagedSessionInput({
     schema_version: "oma.event.v1",
-    event_id: input.eventId ?? crypto.randomUUID(),
+    event_id: input.eventId ?? newEventId(),
     type: "user.interrupt",
     session_id: input.sessionId,
     ...(input.sessionThreadId ? { session_thread_id: input.sessionThreadId } : {}),
@@ -204,7 +219,7 @@ export function encodeGuiToolConfirmation(input: {
 }): { ok: true; wire: Record<string, unknown> } | { ok: false; error: string } {
   const encoded = encodeManagedSessionInput({
     schema_version: "oma.event.v1",
-    event_id: input.eventId ?? crypto.randomUUID(),
+    event_id: input.eventId ?? newEventId(),
     type: "user.permission_response",
     session_id: input.sessionId,
     ...(input.sessionThreadId ? { session_thread_id: input.sessionThreadId } : {}),
