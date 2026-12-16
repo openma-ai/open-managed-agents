@@ -489,10 +489,11 @@ export function SessionsList() {
         }
       }
 
+      const title = data.title.trim();
       const body: SessionCreateParams = {
         agent: data.agent,
         environment_id: data.environment_id,
-        title: data.title || undefined,
+        title: title || undefined,
         ...(user?.email ? { metadata: { created_by: user.email } } : {}),
       };
       if (data.vault_ids.length > 0) body.vault_ids = data.vault_ids;
@@ -870,16 +871,25 @@ export function SessionsList() {
             {/* autoComplete=off + an unrecognised name to defeat Chrome /
                 Safari email autofill — first text input in the dialog
                 got pre-filled with the user's saved email otherwise.
-                Spread register() first, then override name so the input
-                renders the autofill-defeating attribute while RHF still
-                tracks the field by its registered name internally. */}
-            <Input
-              id="session-title"
-              {...register("title")}
-              name="oma-session-title"
-              className={inputCls}
-              placeholder="My conversation"
-              autoComplete="off"
+                Use Controller (not register() + name override) because
+                RHF's register() looks up fields by event.target.name,
+                which silently dropped updates to `data.title`. */}
+            <Controller
+              control={control}
+              name="title"
+              render={({ field }) => (
+                <Input
+                  id="session-title"
+                  ref={field.ref}
+                  name="oma-session-title"
+                  value={field.value}
+                  onChange={(e) => field.onChange(e.target.value)}
+                  onBlur={field.onBlur}
+                  className={inputCls}
+                  placeholder="My conversation"
+                  autoComplete="off"
+                />
+              )}
             />
           </div>
 
