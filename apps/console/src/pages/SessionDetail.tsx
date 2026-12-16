@@ -16,6 +16,7 @@ import { EmptyState } from "../components/EmptyState";
 import { Button } from "@/components/ui/button";
 import { AgentIcon, ClockIcon, DurationIcon, EnvIcon, VaultIcon } from "../components/icons";
 import { FilesPanel, ResourcePanel } from "./session-detail/Panels";
+import { isSessionActiveStatus, nextSessionStatusFromEvent } from "./session-detail/status";
 import {
   SessionTrace,
   TrajectoryOutcomeChip,
@@ -405,20 +406,13 @@ export function SessionDetail() {
     if (upserted.action === "update") return;
 
     // addEvent ingests through the OpenMA codec: CMA session.status_running /
-    // status_idle arrive as OpenMA session.running / session.idle.
-    if (ev.type === "session.running") setStatus("running");
-    if (ev.type === "session.idle") setStatus("idle");
-    // session.error → idle: defense-in-depth for the catch-all status_idle
-    // emit (processUserMessage finally) in case a future code path forgets
-    // to pair status_running with status_idle. Note: do NOT also map
-    // status_rescheduled — that's a transient retry-pending state, not a
-    // terminal one. Mapping it caused observed pill flicker
-    // running→idle→running→idle×3 during exponential-backoff retries
-    // (sess-y2bfxm1de4e1zqxm 2026-05-11). The next status_running event
-    // for the retry attempt naturally restores the pill.
-    if (ev.type === "session.error") {
-      setStatus("idle");
-    }
+    // status_idle / status_rescheduled / status_terminated arrive as
+    // session.running / session.idle / session.rescheduled / session.terminated.
+    // session.error respects CMA retry_status: retrying stays active
+    // ("rescheduling"), terminal becomes "terminated", exhausted and untyped
+    // legacy errors settle to "idle".
+    const nextStatus = nextSessionStatusFromEvent(ev);
+    if (nextStatus !== null) setStatus(nextStatus);
 
     // Official-path handoff for the optimistic bubble: when the send
     // response carried no data (or SSE redelivers the canonical event),
@@ -671,7 +665,7 @@ export function SessionDetail() {
     const optimisticText =
       text || (files?.length ? (files.length === 1 ? "🖼️ Image" : `🖼️ ${files.length} images`) : "");
     setLocalPending(optimisticText);
-    setLocalPendingQueued(status === "running");
+    setLocalPendingQueued(isSessionActiveStatus(status));
     setSending(true);
     try {
       // Upload attachments first so the user.message can reference them
@@ -782,8 +776,9 @@ export function SessionDetail() {
     [activeThreadId, events, status],
   );
   const customResults = useMemo(() => pendingCustomResults(events as WireSessionEvent[], activeThreadId), [events, activeThreadId]);
+  const isSessionActive = isSessionActiveStatus(status);
   /** Confirmation parking and resource status remain separate from early custom replies. */
-  const needsAction = status !== "running" && projectedSessionState === "requires_action";
+  const needsAction = !isSessionActive && projectedSessionState === "requires_action";
   const activeTurn = activeTurnId ? canonicalTurns.find((turn) => turn.id === activeTurnId) : undefined;
   const blockedToolNames = needsAction && activeTurn ? awaitedToolNames(activeTurn) : [];
   const pendingConfirmations = useMemo(
@@ -866,7 +861,7 @@ export function SessionDetail() {
       ? [{ id: "optimistic", text: localPending, busy: true }]
       : []),
   ];
-  const composerPlaceholder = status === "running"
+  const composerPlaceholder = isSessionActive
     ? queueDockItems.length > 0 ? `${queueDockItems.length} queued…` : "Add to queue…"
     : "Send a message…";
 
@@ -892,13 +887,13 @@ export function SessionDetail() {
     || thinkingStreams.size > 0
     || toolInputStreams.size > 0
     || streams.size > 0
-    || status === "running"
+    || isSessionActive
   );
   const transientActivity = (
     <>
       <SessionTransientActivity
         localPending={activeThreadId === "sthr_primary" && !localPendingQueued ? localPending : null}
-        running={status === "running"}
+        running={isSessionActive}
         streams={streams}
         thinkingStreams={thinkingStreams}
         toolInputStreams={toolInputStreams}
@@ -978,7 +973,7 @@ export function SessionDetail() {
         <div className="flex items-center gap-2 flex-wrap">
           <StatusPill
             label={needsAction ? "Needs action" : undefined}
-            status={needsAction ? "awaiting" : status as "idle" | "running" | "terminated" | "error" | string}
+            status={needsAction ? "awaiting" : status as "idle" | "running" | "rescheduling" | "terminated" | "error" | string}
           />
           {/* Trajectory outcome chip — only when the trajectory has actually
               finished. While the session is still running we let StatusPill
@@ -1028,7 +1023,7 @@ export function SessionDetail() {
                 status_idle. Recovery path for stuck-Running sessions where a
                 DO eviction killed the stream and no clean status_idle ever
                 landed. */}
-            {status === "running" && view !== "chat" && (
+            {isSessionActive && view !== "chat" && (
               <Button variant="ghost"
                 onClick={() => void interrupt()}
                 disabled={interrupting}
@@ -1235,7 +1230,7 @@ export function SessionDetail() {
                   .filter((file): file is File => file instanceof File);
                 await send(text, rawFiles);
               }}
-              running={status === "running"}
+              running={isSessionActive}
               sending={sending}
             />
           )}

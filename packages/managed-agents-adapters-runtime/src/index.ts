@@ -628,7 +628,7 @@ export interface RuntimeAgentSnapshot {
   appendable_prompts?: string[];
   harness?: string;
   acp?: {
-    agent: { id?: string; command?: string; registry?: string; args?: string[]; env?: Record<string, string | undefined>; cwd?: string };
+    agent: { id?: string; command?: string; registry?: string; pi_version?: string; args?: string[]; env?: Record<string, string | undefined>; cwd?: string };
     restart?: { mode: "never" | "on-crash" | "always"; max_restarts?: number; window_ms?: number };
     idle_timeout_ms?: number;
     per_turn_timeout_ms?: number;

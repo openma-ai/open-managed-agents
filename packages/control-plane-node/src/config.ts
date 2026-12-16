@@ -85,6 +85,7 @@ export interface NodeConfig {
     concurrency: number;
     leaseTtlMs?: number;
     progressTimeoutMs?: number;
+    reconcileIntervalMs?: number;
   };
   workspace: {
     strategy: "ephemeral" | "checkpoint_restore";

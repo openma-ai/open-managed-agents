@@ -24,11 +24,15 @@ import {
 } from "@open-managed-agents/sandbox";
 import {
   mountSessionResources,
+  SessionSandboxFenceLostError,
   sessionSandboxWarningEvent,
   type PortsSessionSandbox,
   type SessionSandboxRuntime,
 } from "@open-managed-agents/session-runtime";
-import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
+import {
+  SessionExecutionLostError,
+  type SessionExecutionFence,
+} from "@open-managed-agents/session-runtime-contract/coordination";
 import { asWireEvents } from "@open-managed-agents/session-runtime-contract/requires-action";
 import { shouldAppendWorkerAgentResult } from "@open-managed-agents/session-runtime-contract/worker-continuation";
 import {
@@ -73,6 +77,7 @@ export interface SessionDoSandboxPort {
   browserSession: BrowserSession | null;
   sessionSandboxRuntime(): SessionSandboxRuntime;
   activeSandboxFence(): SandboxExecutionFence | undefined;
+  isToolWorkerSandboxFenceCurrent?(fence: SandboxExecutionFence): boolean;
   isExecutionFenceCurrent(fence: SessionExecutionFence): boolean;
   toolUseAlreadyAnswered(toolUseId: string, history: HistoryStore): boolean;
   persistAndBroadcastEvent(event: SessionEvent): void;
@@ -173,6 +178,7 @@ export function ensureSessionDoSandboxCreated(port: SessionDoSandboxPort): void 
       },
       fence: () => port.executionFences.values().next().value,
       toolWorkerFence: () => port.activeSandboxFence(),
+      isToolWorkerFenceCurrent: (fence) => port.isToolWorkerSandboxFenceCurrent?.(fence) ?? false,
       warn: (message) => {
         try {
           port.persistAndBroadcastEvent(sessionSandboxWarningEvent(message));
@@ -181,6 +187,7 @@ export function ensureSessionDoSandboxCreated(port: SessionDoSandboxPort): void 
       idleTimer: createSandboxIdleAlarm(port.idleScheduler, "pauseIdleSandbox"),
       waitUntil: (p) => port.waitUntil(p.catch(() => undefined)),
       environmentConfig: async () => (port.state.environment_id ? await port.getEnvConfig(port.state.environment_id) : null),
+      acpAgent: () => (port.state.agent_snapshot?.harness === "acp-sandbox" ? port.state.agent_snapshot?.acp?.agent : undefined),
     });
     port.sandbox = port.portsSandbox;
     port.wrappedSandbox = wrapSessionDoSandboxWithLazyWarmup(port, port.sandbox);
@@ -448,7 +455,13 @@ export async function doWarmUpSessionDoSandbox(port: SessionDoSandboxPort): Prom
     console.error(
       `[warmup] failed session=${port.state.session_id ?? "unknown"}: ${err instanceof Error ? err.message : String(err)}`,
     );
-    port.broadcastEvent(createSandboxWarmupFailureEvent(err));
+    const fenceLost =
+      err instanceof SessionSandboxFenceLostError
+      || err instanceof SessionExecutionLostError
+      || (err instanceof Error && err.name === "ExecutionFenceLostError");
+    if (!fenceLost) {
+      port.broadcastEvent(createSandboxWarmupFailureEvent(err));
+    }
     throw err;
   }
 }

@@ -100,18 +100,27 @@ The accepted path, end to end:
    `.changeset/<random>.md` describing the user-visible change
    (`pnpm changeset`).
 2. **Cut `release`** — the `Release` workflow (scheduled, ~every 2 days, or
-   `workflow_dispatch`) fast-forwards the frozen `release` branch to
-   current `main` and opens/updates the **Version Packages** PR against
-   `release`.
+   `workflow_dispatch`) checks that no `chore: sync release to main` PR is
+   open and that `origin/release` has no unsynced published version ahead of
+   `main` (`node scripts/release-check.mjs --check-cut`), fast-forwards the
+   frozen `release` branch to current `main`, runs the full verification suite
+   plus `pnpm run release:dry-run` (build + `npm pack --dry-run --json`), and
+   opens/updates the **Version Packages** PR against `release`.
 3. **Version Packages → `release`** — the user 「发」 approves by merging
    the Version Packages PR **into `release`**, never straight into `main`.
-4. **OIDC publish** — that merge triggers the `publish` job, which runs
-   `node scripts/release-check.mjs --publish` and then `pnpm release`.
-   Changesets publishes the bumped packages to npm through npm's **OIDC
-   trusted publisher** (no `NPM_TOKEN`): `@openma/cli` and `@openma/sdk`
-   today, and any other public `@openma/*` package added later rides the
-   same changesets + OIDC path — one trusted publisher per package, one
-   workflow (`release.yml`). See
+4. **OIDC publish & verification** — that merge triggers `prepare-publish`
+   (`node scripts/release-check.mjs --publish-plan`, which fails loudly if a
+   version commit has zero unpublished versions on npm) and then `publish`
+   (gated by the `production` GitHub Environment). `publish` runs
+   `node scripts/release-check.mjs --publish`, `pnpm run release:dry-run`,
+   `pnpm release` via npm's **OIDC trusted publisher** (no `NPM_TOKEN`), and
+   `node scripts/release-check.mjs --verify-published` to assert every
+   expected package version is live on npm with the right dist-tag, SLSA OIDC
+   provenance attestation, and pushed git tag. Failures fail the job and emit
+   recovery guidance in the Actions summary. `@openma/cli` and `@openma/sdk`
+   publish through this path today, and any other public `@openma/*` package
+   added later rides the same changesets + OIDC path — one trusted publisher
+   per package, one workflow (`release.yml`). See
    [Trusted publisher setup](#trusted-publisher-setup).
 5. **Sync PR → `main`** — after a successful publish the workflow opens (or
    reuses) a `chore: sync release to main` PR so bumped versions and
@@ -126,9 +135,17 @@ its changeset on `main`, run **Actions → Release → Run workflow**
 Acceptance checklist for #411 Scope B:
 
 - [x] One changesets-based publish pipeline for the public packages.
-- [x] Releases cut from a frozen `release` branch, not on every `main` push.
+- [x] Releases cut from a frozen `release` branch, not on every `main` push,
+      with cut-safety checks that refuse to clobber an unsynced `release`
+      branch or open `release` → `main` sync PR.
 - [x] npm publish via OIDC trusted publisher — no long-lived `NPM_TOKEN`.
-- [x] Merging Version Packages into `release` (user 「发」) is the publish trigger.
+- [x] Pre-publish manifest visibility / OIDC metadata checks and
+      `pnpm run release:dry-run` (`npm pack --dry-run --json`) in both
+      `version-pr` and `publish`.
+- [x] Merging Version Packages into `release` (user 「发」) is the publish
+      trigger, with `--publish-plan` and `--verify-published` failing loudly
+      if nothing publishes or npm lacks the version / dist-tag / OIDC
+      provenance / git tag.
 - [x] `release` → `main` sync PR closes the loop.
 - [x] Hotfix path available on demand via `workflow_dispatch`.
 
@@ -172,16 +189,30 @@ It fails the pull request when:
   disagrees with the dist-tag changesets will publish (`latest` when not in
   pre mode, otherwise the `pre.json` tag, which must match the version's
   prerelease id).
+- Any public package manifest fails publishability checks (`private: true`,
+  missing `publishConfig.access: "public"`, non-canonical `repository.url` /
+  mismatched `repository.directory` needed for npm OIDC provenance, missing
+  `"dist"` in `files`, or `workspace:` specifiers in runtime dependencies).
 
 Package READMEs in this repo do not pin a version, and `dist/` is built at
-publish time and gitignored, so those openma-common checks are not repeated.
+publish time and gitignored, so those openma-common checks are not repeated
+at PR time; `pnpm run release:dry-run` (`pnpm -r --filter='@openma/*' build &&
+node scripts/release-check.mjs --pack-check`) builds the packages and runs
+`npm pack --dry-run --json` in both `version-pr` and `publish` to verify
+every declared `bin` / `main` / `types` / `exports` entrypoint is present and
+no secret files (`.env`, `.dev.vars`, `*.pem`, `*.key`) are packed.
 The tag changesets will create is `@openma/<name>@<version>`.
 
 The `publish` job in `release.yml` runs `node scripts/release-check.mjs
---publish` before `pnpm release` on the `release` branch. On a push that
-is not publishing a new version it only prints the unreleased notices and
-exits 0. `version-pr` runs only after a scheduled/manual cut, not on every
-`main` push.
+--publish-plan`, `node scripts/release-check.mjs --publish`,
+`pnpm run release:dry-run`, `pnpm release`, and finally
+`node scripts/release-check.mjs --verify-published` on the `release` branch.
+`--publish-plan` fails loudly if a `chore: version packages` commit merges
+with zero unpublished versions on npm; `--verify-published` fails loudly and
+writes a verification table to the Actions summary if any expected package is
+missing from npm, has the wrong dist-tag, lacks OIDC SLSA provenance, or is
+missing its remote git tag. `version-pr` runs only after a scheduled/manual
+cut, not on every `main` push.
 
 `node scripts/release-check.mjs --audit` prints the same checks against
 existing tags and lists CHANGELOG versions that have no git tag. It exits 0.

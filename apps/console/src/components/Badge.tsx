@@ -8,11 +8,12 @@ import type { ReactNode } from "react";
  * Tones map to design-system status colors. `running` gets an animated dot
  * to communicate "in progress" without users staring for a status change.
  */
-export type StatusTone = "idle" | "running" | "awaiting" | "completed" | "errored" | "terminated" | "neutral";
+export type StatusTone = "idle" | "running" | "rescheduling" | "awaiting" | "completed" | "errored" | "terminated" | "neutral";
 
 const TONE_CLASS: Record<StatusTone, string> = {
   idle: "bg-bg-surface text-fg-muted",
   running: "bg-info-subtle text-info",
+  rescheduling: "bg-warning-subtle text-warning",
   /** requires_action: parked on a tool result / confirmation. */
   awaiting: "bg-warning-subtle text-warning",
   completed: "bg-success-subtle text-success",
@@ -26,8 +27,12 @@ export function StatusPill({ status, label }: { status: StatusTone | string; lab
   const text = label ?? (status[0]?.toUpperCase() + status.slice(1));
   return (
     <span className={`text-xs px-2 py-0.5 rounded font-medium ${TONE_CLASS[tone]}`}>
-      {tone === "running" && (
-        <span className="inline-block w-1.5 h-1.5 rounded-full bg-info animate-pulse mr-1.5 align-middle" />
+      {(tone === "running" || tone === "rescheduling") && (
+        <span
+          className={`inline-block w-1.5 h-1.5 rounded-full ${
+            tone === "rescheduling" ? "bg-warning" : "bg-info"
+          } animate-pulse mr-1.5 align-middle`}
+        />
       )}
       {text}
     </span>

@@ -213,7 +213,9 @@ describe("NodeManagedSessionInputPreparer", () => {
       memoryStores: { mode: "file_sync", memories: {} as never },
     });
     const setEnvVars = vi.fn(async () => undefined);
-    const sandbox = { setEnvVars } as unknown as SandboxExecutor;
+    const commands: string[] = [];
+    const exec = vi.fn(async (command: string) => { commands.push(command); return ""; });
+    const sandbox = { setEnvVars, exec } as unknown as SandboxExecutor;
 
     await expect(preparer.prepareStorage({
       workspaceId: "default",
@@ -222,6 +224,9 @@ describe("NodeManagedSessionInputPreparer", () => {
       runtimeGeneration: "runtime_1",
     })).resolves.toBeUndefined();
     expect(setEnvVars).toHaveBeenCalledWith({ OMA_OUTPUTS_DIR: "/mnt/session/outputs" });
+    // The turn-end collector enumerates this directory; without it every turn
+    // fails with "Sandbox failed to enumerate Session outputs".
+    expect(commands).toEqual(["mkdir -p /mnt/session/outputs"]);
   });
 
   it("still mounts provider-native session outputs when the local collector is enabled", async () => {

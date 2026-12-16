@@ -4,6 +4,7 @@ import type {
   AdmitSessionExecutionResult,
   ClaimSessionExecution,
   ClaimSessionExecutionResult,
+  ReleaseSessionExecutionResult,
   RenewSessionExecutionResult,
   SessionExecution,
   SessionExecutionStorePort,
@@ -376,6 +377,8 @@ function toExecution(row: ExecutionRow): SessionExecution {
 
 function toLeaseRecord(row: ExecutionRow): ExecutionLeaseRecord {
   return {
+    workspaceId: row.workspace_id,
+    sessionId: row.session_id,
     executionId: row.id,
     laneId: row.lane_id,
     state: row.state,
@@ -394,9 +397,13 @@ function toLeaseRecord(row: ExecutionRow): ExecutionLeaseRecord {
 
 function toLeaseRecordFromExecution(execution: SessionExecution): ExecutionLeaseRecord {
   return {
+    workspaceId: execution.workspaceId,
+    sessionId: execution.sessionId,
     executionId: execution.id,
     laneId: execution.laneId,
     state: execution.state,
+    attemptId: execution.attempt?.id ?? null,
+    interruptRequested: execution.interruptRequestedAt !== null,
     attemptCount: execution.attemptCount,
     maxAttempts: execution.maxAttempts,
     admittedAtMs: Date.parse(execution.admittedAt),
@@ -445,6 +452,16 @@ export interface SqlSessionExecutionStoreOptions {
   onError?(error: unknown, op: string): void;
   /** Retry public settlement of failed executions still leaving a running Session. */
   onFailedExecution?(execution: SessionExecution): Promise<void>;
+  /**
+   * Optional default canonical-stream redelivery decider used during expiry
+   * sweeps and before claiming an expired running row. Allows Node to inspect
+   * persisted turn events and finalize applied-but-unfinished turns as
+   * interrupted instead of re-running side-effecting tools.
+   */
+  decideForRecord?(
+    record: ExecutionLeaseRecord,
+    nowMs: number,
+  ): CoordinationAction | null | Promise<CoordinationAction | null>;
 }
 
 export interface SweepExpiredOptions {
@@ -459,7 +476,10 @@ export interface SweepExpiredOptions {
    * turn is finalized as interrupted instead of re-dispatched. Return null
    * to leave the row alone.
    */
-  decideForRecord?(record: ExecutionLeaseRecord): CoordinationAction | null;
+  decideForRecord?(
+    record: ExecutionLeaseRecord,
+    nowMs?: number,
+  ): CoordinationAction | null | Promise<CoordinationAction | null>;
   /** Observe each policy decision (CF logs one line per transition). */
   onDecision?(action: CoordinationAction): void;
 }
@@ -573,24 +593,80 @@ export class SqlSessionExecutionStore
     ])).supported) {
       return this.claimSkipLocked(input, claimedAt, serial);
     }
-    const candidate = await this.selectCandidate(input, claimedAt, serial);
-    if (candidate === null) return { type: "empty" };
-    // Shared policy is the final gate: a candidate that is still leased,
-    // held, over-budget, or past its deadline is never claimable even if a
-    // future SQL predicate regresses.
-    if (!decideClaim(candidate.lease, claimedAt).claim) return { type: "empty" };
-    annotateDbBoundary({ sessionId: candidate.session_id });
-    const claimed = serial
-      ? await this.claimSerial(input, claimedAt, candidate)
-      : await this.claimByRevision(input, claimedAt, candidate);
-    if (claimed !== null) return claimed;
-    const already = await this.findOwnedAttempt(input.ownerId, input.attemptId, input.workspaceId, input.sessionId);
-    if (already !== null) return already;
-    throw new CasConflict({
-      op: "session_execution.claim",
-      sessionId: candidate.session_id,
-      cause: "conditional update matched no row",
-    });
+    const excluded: Array<{ workspace_id: string; session_id: string }> = [];
+    for (let scan = 0; scan < 64; scan++) {
+      const candidate = await this.selectCandidate(
+        input,
+        claimedAt,
+        serial,
+        this.sql,
+        excluded.length === 0 ? {} : { excluded },
+      );
+      if (candidate === null) return { type: "empty" };
+      // Shared policy is the final gate: a candidate that is still leased,
+      // held, over-budget, or past its deadline is never claimable even if a
+      // future SQL predicate regresses.
+      if (!decideClaim(candidate.lease, claimedAt).claim) return { type: "empty" };
+      if (candidate.lease.state === "running" && this.options.decideForRecord !== undefined) {
+        const verdict = await this.evaluateExpiredCandidateForClaim(candidate, claimedAt);
+        if (verdict === "handled") continue;
+        if (verdict === "skip") {
+          excluded.push(candidate);
+          continue;
+        }
+      }
+      annotateDbBoundary({ sessionId: candidate.session_id });
+      const claimed = serial
+        ? await this.claimSerial(input, claimedAt, candidate)
+        : await this.claimByRevision(input, claimedAt, candidate);
+      if (claimed !== null) return claimed;
+      const already = await this.findOwnedAttempt(input.ownerId, input.attemptId, input.workspaceId, input.sessionId);
+      if (already !== null) return already;
+      throw new CasConflict({
+        op: "session_execution.claim",
+        sessionId: candidate.session_id,
+        cause: "conditional update matched no row",
+      });
+    }
+    return { type: "empty" };
+  }
+
+  private async evaluateExpiredCandidateForClaim(
+    candidate: {
+      workspace_id: string;
+      session_id: string;
+      id: string;
+      revision: number | string;
+      lease: ExecutionLeaseRecord;
+    },
+    claimedAt: number,
+  ): Promise<"allow" | "handled" | "skip"> {
+    const decision = await this.options.decideForRecord!(candidate.lease, claimedAt);
+    if (decision === null) return "skip";
+    if (decision.type === "requeue") return "allow";
+    const changed = await this.applySweepDecision(
+      {
+        workspace_id: candidate.workspace_id,
+        id: candidate.id,
+        revision: candidate.revision,
+      } as ExecutionRow,
+      decision,
+      claimedAt,
+    );
+    if (changed && this.options.onFailedExecution !== undefined) {
+      const finalized = await this.find({
+        workspaceId: candidate.workspace_id,
+        executionId: candidate.id,
+      });
+      if (finalized !== null && finalized.state === "failed") {
+        try {
+          await this.options.onFailedExecution(finalized);
+        } catch (error) {
+          this.options.onError?.(error, "session_execution.finalize_dead");
+        }
+      }
+    }
+    return "handled";
   }
 
   /** Discovery is nonlocking; only the PK read inside run grants authority. */
@@ -607,6 +683,14 @@ export class SqlSessionExecutionStore
     for (let scan = 0; scan < 64; scan++) {
       const candidate = await this.selectCandidate(input, claimedAt, serial, this.sql, { excluded, sessionOrder: serial });
       if (!candidate) return { type: "empty" };
+      if (candidate.lease.state === "running" && this.options.decideForRecord !== undefined) {
+        const verdict = await this.evaluateExpiredCandidateForClaim(candidate, claimedAt);
+        if (verdict === "handled") continue;
+        if (verdict === "skip") {
+          excluded.push(candidate);
+          continue;
+        }
+      }
       if (serial) {
         // Avoid duplicate-key INSERT locking an existing session mutex before
         // we can SKIP it. Admission of a new session may race initialization.
@@ -824,6 +908,8 @@ export class SqlSessionExecutionStore
     const row = await sql.prepare(`
       SELECT candidate.workspace_id, candidate.session_id, candidate.lane_id,
              candidate.id, candidate.revision, candidate.state,
+             candidate.admitted_at_ms, candidate.attempt_id,
+             candidate.interrupt_requested_at_ms,
              candidate.attempt_count, candidate.max_attempts,
              candidate.deadline_at_ms, candidate.lease_expires_at_ms,
              candidate.owner_id, candidate.held_after_exhausted_ms
@@ -876,6 +962,9 @@ export class SqlSessionExecutionStore
       id: string;
       revision: number | string;
       state: SessionExecution["state"];
+      admitted_at_ms?: number | string | null;
+      attempt_id?: string | null;
+      interrupt_requested_at_ms?: number | string | null;
       attempt_count: number | string;
       max_attempts: number | string;
       deadline_at_ms: number | string;
@@ -890,9 +979,16 @@ export class SqlSessionExecutionStore
       id: row.id,
       revision: row.revision,
       lease: {
+        workspaceId: row.workspace_id,
+        sessionId: row.session_id,
         executionId: row.id,
         laneId: row.lane_id,
         state: row.state,
+        ...(row.admitted_at_ms != null
+          ? { admittedAtMs: safeInteger(row.admitted_at_ms, "execution admitted at") }
+          : {}),
+        attemptId: row.attempt_id ?? null,
+        interruptRequested: row.interrupt_requested_at_ms != null,
         attemptCount: safeInteger(row.attempt_count, "execution attempt count"),
         maxAttempts: safeInteger(row.max_attempts, "execution max attempts"),
         leaseExpiresAtMs: row.lease_expires_at_ms === null
@@ -1097,6 +1193,47 @@ export class SqlSessionExecutionStore
             interruptRequestedAt: toExecution(row).interruptRequestedAt,
           };
     }),
+      catch: (error: unknown) => error,
+    }));
+  }
+
+  /**
+   * Proactively expire a running attempt's lease so another owner can claim
+   * immediately instead of waiting for lease TTL. Fenced on attempt identity,
+   * owner, and generation so a stale or already-settled attempt returns lost.
+   */
+  release(input: {
+    fence: SessionExecutionFence;
+    releasedAt: string;
+  }): Promise<ReleaseSessionExecutionResult> {
+    return runCoordinatorPort(Effect.tryPromise({
+      try: () => withDbBoundary({
+        op: "session_execution.release",
+        sessionId: input.fence.sessionId,
+      }, async () => {
+        const releasedAt = timestamp(input.releasedAt, "release");
+        const row = await this.sql.prepare(`
+          UPDATE managed_session_executions
+             SET lease_expires_at_ms = ?,
+                 sandbox_token_hashes = NULL,
+                 revision = revision + 1
+           WHERE workspace_id = ? AND id = ? AND session_id = ?
+             AND state = 'running' AND attempt_id = ? AND owner_id = ?
+             AND generation = ?
+          RETURNING ${columns()}
+        `).bind(
+          releasedAt,
+          input.fence.workspaceId,
+          input.fence.executionId,
+          input.fence.sessionId,
+          input.fence.attemptId,
+          input.fence.ownerId,
+          input.fence.generation,
+        ).first<ExecutionRow>();
+        return row === null
+          ? { type: "lost" as const }
+          : { type: "released" as const, execution: toExecution(row) };
+      }),
       catch: (error: unknown) => error,
     }));
   }
@@ -1467,6 +1604,40 @@ export class SqlSessionExecutionStore
     return (rows.results ?? []).map(toExecution);
   }
 
+  /** Active running rows currently owned by `ownerId` with an unexpired lease. */
+  async listOwnedRunning(input: {
+    ownerId: string;
+    now: string;
+  }): Promise<SessionExecution[]> {
+    const nowMs = timestamp(input.now, "reconcile");
+    const rows = await this.sql.prepare(`
+      SELECT ${columns()}
+        FROM managed_session_executions
+       WHERE state = 'running'
+         AND owner_id = ?
+         AND lease_expires_at_ms > ?
+       ORDER BY admitted_at_ms ASC, id ASC
+    `).bind(input.ownerId, nowMs).all<ExecutionRow>();
+    return (rows.results ?? []).map(toExecution);
+  }
+
+  /** Distinct sessions that currently have any unexpired running execution (any owner). */
+  async listRunningSessionKeys(input: {
+    now: string;
+  }): Promise<Array<{ workspaceId: string; sessionId: string }>> {
+    const nowMs = timestamp(input.now, "reconcile");
+    const rows = await this.sql.prepare(`
+      SELECT DISTINCT workspace_id, session_id
+        FROM managed_session_executions
+       WHERE state = 'running'
+         AND lease_expires_at_ms > ?
+    `).bind(nowMs).all<{ workspace_id: string; session_id: string }>();
+    return (rows.results ?? []).map((row) => ({
+      workspaceId: row.workspace_id,
+      sessionId: row.session_id,
+    }));
+  }
+
   /**
    * Apply the shared lease policy to every expired/deadline-missed execution.
    * Public so the CF alarm can use the exact same sweep as Node's claim/renew
@@ -1505,8 +1676,9 @@ export class SqlSessionExecutionStore
           let changed = 0;
           for (const row of rows) {
             const lease = toLeaseRecord(row);
-            const decision = options.decideForRecord
-              ? options.decideForRecord(lease)
+            const decider = options.decideForRecord ?? this.options.decideForRecord;
+            const decision = decider
+              ? await decider(lease, now)
               : decideExpiredExecution(lease, now);
             if (decision === null) continue;
             // Only the explicit, evidence-aware recovery pass may requeue

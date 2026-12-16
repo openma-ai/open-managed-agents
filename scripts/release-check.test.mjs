@@ -12,7 +12,11 @@ import {
   classifyBump,
   compareVersions,
   coverageErrors,
+  cutSafetyErrors,
   distIntentErrors,
+  evaluatePublishedPackageState,
+  evaluatePublishPlan,
+  expectedDistTag,
   extractPrNumbers,
   loadPublishedPackages,
   mentionsPr,
@@ -21,6 +25,9 @@ import {
   parseChangeset,
   parseVersion,
   registryDistTagErrors,
+  requiredPackEntrypoints,
+  validatePackResult,
+  validatePublishManifest,
   versionBumpLabel,
   versionLabelErrors,
 } from "./release-check.mjs";
@@ -308,6 +315,181 @@ test("--publish keeps failing when the tag to publish points at another commit",
   assert.match(result.stderr, /@openma\/cli@0\.1\.1 already points at/);
 });
 
+test("real repo public packages pass publish manifest visibility and OIDC provenance checks", () => {
+  for (const pkg of loadPublishedPackages(repoRoot)) {
+    const manifest = JSON.parse(readFileSync(path.join(repoRoot, pkg.dir, "package.json"), "utf8"));
+    assert.deepEqual(
+      validatePublishManifest(manifest, pkg.dir, {
+        expectedRepoUrl: "https://github.com/openma-ai/open-managed-agents",
+      }),
+      [],
+      `${pkg.name} manifest failed publish validation`,
+    );
+  }
+});
+
+test("validatePublishManifest rejects private, non-public access, bad OIDC repository metadata, missing dist, and workspace: runtime deps", () => {
+  const errors = validatePublishManifest(
+    {
+      name: "@openma/example",
+      private: true,
+      publishConfig: { access: "restricted" },
+      repository: { type: "git", url: "https://example.com/repo", directory: "packages/other" },
+      files: ["README.md"],
+      dependencies: { "@open-managed-agents/internal": "workspace:*" },
+      peerDependencies: { "@open-managed-agents/peer": "workspace:^" },
+    },
+    "packages/example",
+  );
+  assert.match(errors.join("\n"), /private: true/);
+  assert.match(errors.join("\n"), /publishConfig\.access must be "public"/);
+  assert.match(errors.join("\n"), /repository\.url must be a canonical https:\/\/github\.com/);
+  assert.match(errors.join("\n"), /repository\.directory must be "packages\/example"/);
+  assert.match(errors.join("\n"), /files must include "dist"/);
+  assert.match(errors.join("\n"), /dependencies\.@open-managed-agents\/internal/);
+  assert.match(errors.join("\n"), /peerDependencies\.@open-managed-agents\/peer/);
+});
+
+test("validatePackResult verifies declared entrypoints and rejects leaked secret files", () => {
+  const cliManifest = {
+    name: "@openma/cli",
+    bin: { oma: "./dist/index.js" },
+    files: ["dist", "README.md"],
+  };
+  assert.deepEqual(requiredPackEntrypoints(cliManifest), ["README.md", "dist/index.js", "package.json"]);
+  assert.deepEqual(
+    validatePackResult({ name: "@openma/cli" }, cliManifest, {
+      files: [{ path: "package.json" }, { path: "README.md" }, { path: "dist/index.js" }],
+    }),
+    [],
+  );
+
+  const missingDist = validatePackResult({ name: "@openma/cli" }, cliManifest, {
+    files: [{ path: "package.json" }, { path: "README.md" }],
+  });
+  assert.match(missingDist.join("\n"), /missing declared entrypoint dist\/index\.js/);
+
+  const leakedSecret = validatePackResult({ name: "@openma/cli" }, cliManifest, {
+    files: [
+      { path: "package.json" },
+      { path: "README.md" },
+      { path: "dist/index.js" },
+      { path: ".dev.vars" },
+      { path: "dist/private.pem" },
+    ],
+  });
+  assert.match(leakedSecret.join("\n"), /forbidden secret\/config file \.dev\.vars/);
+  assert.match(leakedSecret.join("\n"), /forbidden secret\/config file dist\/private\.pem/);
+});
+
+test("--check-cut blocks clobbering an unsynced release branch ahead of main, and allows synced squash merges", () => {
+  const cwd = releaseRepo({ changelogBody: "Shipped (#2).\n", consume: true });
+  // Simulate main moving ahead without syncing release (release has 0.1.1, main has 0.1.0).
+  git(cwd, ["checkout", "main"]);
+  writeFileSync(path.join(cwd, "README.md"), "unrelated main change\n");
+  commit(cwd, "docs: update readme (#3)");
+
+  const blocked = run(cwd, {}, ["--check-cut", "--base-ref", "HEAD", "--release-ref", "release"]);
+  assert.equal(blocked.code, 1);
+  assert.match(blocked.stderr, /@openma\/cli on release \(0\.1\.1\) is ahead of HEAD \(0\.1\.0\)/);
+  assert.equal(cutSafetyErrors(cwd, { baseRef: "HEAD", releaseRef: "release" }).length, 1);
+
+  // Now simulate squash-merging the sync PR onto main (same version 0.1.1, different commit SHA).
+  writePackage(cwd, "0.1.1");
+  commit(cwd, "chore: sync release to main (#4)");
+  const synced = run(cwd, {}, ["--check-cut", "--base-ref", "HEAD", "--release-ref", "release"]);
+  assert.equal(synced.code, 0, synced.stderr + synced.stdout);
+});
+
+test("evaluatePublishPlan detects unpublished versions and refuses silent no-op version commits", () => {
+  assert.equal(expectedDistTag("0.8.2", null), "latest");
+  assert.equal(expectedDistTag("0.9.0-beta.1", { mode: "pre", tag: "beta" }), "beta");
+
+  const ready = evaluatePublishPlan(
+    [
+      { name: "@openma/cli", version: "0.8.2", distTag: "latest" },
+      { name: "@openma/sdk", version: "1.2.1", distTag: "latest" },
+    ],
+    {
+      "@openma/cli": ["0.8.0", "0.8.1"],
+      "@openma/sdk": ["1.2.0", "1.2.1"],
+    },
+    { isVersionCommit: true },
+  );
+  assert.equal(ready.shouldPublish, true);
+  assert.deepEqual(ready.errors, []);
+  assert.deepEqual(ready.unpublished, [{ name: "@openma/cli", version: "0.8.2", distTag: "latest" }]);
+
+  const silentTrap = evaluatePublishPlan(
+    [{ name: "@openma/cli", version: "0.8.1", distTag: "latest" }],
+    { "@openma/cli": ["0.8.0", "0.8.1"] },
+    { isVersionCommit: true },
+  );
+  assert.equal(silentTrap.shouldPublish, false);
+  assert.match(silentTrap.errors.join("\n"), /refusing silent no-op publish/);
+
+  const benign = evaluatePublishPlan(
+    [{ name: "@openma/cli", version: "0.8.1", distTag: "latest" }],
+    { "@openma/cli": ["0.8.0", "0.8.1"] },
+    { isVersionCommit: false },
+  );
+  assert.equal(benign.shouldPublish, false);
+  assert.deepEqual(benign.errors, []);
+});
+
+test("evaluatePublishedPackageState requires published=true, live npm version, dist-tag, OIDC provenance, and remote git tag", () => {
+  const expected = [{ name: "@openma/cli", version: "0.8.2", distTag: "latest" }];
+
+  const ok = evaluatePublishedPackageState(expected, {
+    publishedOutput: "true",
+    registryByName: {
+      "@openma/cli": {
+        version: "0.8.2",
+        distTags: { latest: "0.8.2" },
+        hasProvenance: true,
+      },
+    },
+    remoteTags: { "@openma/cli@0.8.2": true },
+  });
+  assert.deepEqual(ok.errors, []);
+  assert.equal(ok.rows.length, 1);
+
+  const failed = evaluatePublishedPackageState(expected, {
+    publishedOutput: "false",
+    registryByName: {
+      "@openma/cli": {
+        version: "0.8.2",
+        distTags: { latest: "0.8.1" },
+        hasProvenance: false,
+      },
+    },
+    remoteTags: { "@openma/cli@0.8.2": false },
+  });
+  assert.match(failed.errors.join("\n"), /reported published="false"/);
+  assert.match(failed.errors.join("\n"), /npm dist-tag "latest" points to "0\.8\.1"/);
+  assert.match(failed.errors.join("\n"), /missing OIDC SLSA provenance attestation/);
+  assert.match(failed.errors.join("\n"), /expected git tag is missing on origin/);
+});
+
+test("release.yml preserves the single Changesets + npm OIDC pipeline and enforces cut/pack/verify/failure gates", () => {
+  const workflow = readFileSync(path.join(repoRoot, ".github/workflows/release.yml"), "utf8");
+  assert.match(workflow, /runs-on:\s*ubuntu-24\.04/);
+  assert.doesNotMatch(workflow, /runs-on:\s*ubuntu-latest/);
+  assert.match(workflow, /bash scripts\/install-ci-rclone\.sh/);
+  assert.match(workflow, /OMA_CF_VITEST_MAX_WORKERS:\s*1/);
+  assert.match(workflow, /OMA_CF_VITEST_SERIAL:\s*["']1["']/);
+  assert.match(workflow, /node scripts\/release-check\.mjs --check-cut/);
+  assert.match(workflow, /gh pr list --base main --head release --state open/);
+  assert.match(workflow, /pnpm run release:dry-run/);
+  assert.match(workflow, /node scripts\/release-check\.mjs --publish-plan --write-github-output/);
+  assert.match(workflow, /node scripts\/release-check\.mjs --publish/);
+  assert.match(workflow, /node scripts\/release-check\.mjs --verify-published/);
+  assert.match(workflow, /environment:\s*production/);
+  assert.match(workflow, /id-token:\s*write/);
+  assert.match(workflow, /NODE_AUTH_TOKEN:\s*''/);
+  assert.match(workflow, /if:\s*failure\(\)/);
+});
+
 function run(cwd, extra, args = []) {
   const env = { ...process.env };
   for (const key of ["GITHUB_EVENT_NAME", "GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_BASE_REF", "BASE_REF", "RELEASE_LABELS", "PR_LABELS", "GITHUB_ACTIONS"]) {
@@ -369,6 +551,13 @@ function writePackage(cwd, version) {
   writeFileSync(path.join(cwd, "packages/cli/package.json"), `${JSON.stringify({
     name: "@openma/cli",
     version,
+    files: ["dist", "README.md"],
+    publishConfig: { access: "public" },
+    repository: {
+      type: "git",
+      url: "https://github.com/openma-ai/open-managed-agents",
+      directory: "packages/cli",
+    },
     dependencies: { zod: "1.0.0" },
     devDependencies: { typescript: "5.0.0" },
   }, null, 2)}\n`);

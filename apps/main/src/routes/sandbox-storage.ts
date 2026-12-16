@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { blobStoreFromR2 } from "@open-managed-agents/blob-store";
+import { BlobMcpReceiptStore, handleMcpReceiptStorageRequest } from "@open-managed-agents/http-routes/proxy";
 import type { Env, R2EventMessage } from "@open-managed-agents/shared";
 import { fileR2Key, sessionOutputsPrefix, skillFileR2Key } from "@open-managed-agents/shared";
 import type { Services } from "@open-managed-agents/services";
@@ -225,7 +227,30 @@ async function handleStorageRequest(c: import("hono").Context<StorageContext>): 
   const markerIndex = c.req.path.indexOf(marker);
   const wildcard = markerIndex < 0 ? "" : c.req.path.slice(markerIndex + marker.length);
   const parts = decodeSegments(wildcard);
-  if (parts === null || parts.length < 2) return c.json({ error: "Invalid storage path" }, 400);
+  if (parts === null || parts.length < 1) return c.json({ error: "Invalid storage path" }, 400);
+
+  if (parts[0] === "directories" && parts[1] === "mcp-receipts") {
+    return c.json({ error: "Read-only storage" }, 403);
+  }
+  if (parts[0] === "mcp-receipts") {
+    const blobs = blobStoreFromR2(c.env.FILES_BUCKET);
+    if (!blobs) return c.json({ error: "Storage path denied" }, 403);
+    return handleMcpReceiptStorageRequest(
+      {
+        method: c.req.method,
+        relativeParts: parts.slice(1),
+        prefixQuery: c.req.query("prefix"),
+        rangeHeader: c.req.header("range") ?? null,
+        auth: {
+          tenantId,
+          sessionId,
+          sandboxSession: session,
+        },
+      },
+      { store: new BlobMcpReceiptStore({ blobs }) },
+    );
+  }
+  if (parts.length < 2) return c.json({ error: "Invalid storage path" }, 400);
 
   // rclone's directory operations use a separate protocol path. They are
   // metadata-only for R2, which has no native directory entries.

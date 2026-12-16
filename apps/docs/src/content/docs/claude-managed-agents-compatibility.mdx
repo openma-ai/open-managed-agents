@@ -204,10 +204,6 @@ narrates it.
 - **Beta flags are not required.** Hosted CMA rejects a request that lacks
   the documented `anthropic-beta` value; OpenMA accepts it with or without
   the header.
-- **Session list filters.** `metadata_key` / `metadata_value` query params are
-  rejected with a 400 — list filters cover `agent_id`, `agent_version`,
-  `created_at` bounds, `deployment_id`, `memory_store_id`, `statuses[]`,
-  `order`, and `include_archived`.
 - **Exhausted mid-turn retain.** On `retries_exhausted`, OpenMA retains
   unprocessed mid-turn inputs instead of flushing them (see steer doc above).
 - **OpenAI adapter limits.** The `/openai/v1` adapter supports sandbox-free

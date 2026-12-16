@@ -44,6 +44,7 @@ import type {
 import { executionContinuationEvents, settleDeadExecutionFailure, failedExecutionSettlementFence } from "@open-managed-agents/session-runtime";
 import type { SessionExecution } from "@open-managed-agents/session-runtime-contract/coordination";
 import { randomUUID } from "node:crypto";
+import { Cause, Effect, Exit, Option } from "effect";
 import {
   abortableDelay,
   abortedError,
@@ -52,7 +53,7 @@ import {
   isAbortError,
 } from "@open-managed-agents/session-runtime-contract";
 import { processSessionClocks, type SessionClockRegistry } from "./session-clocks.js";
-import { ScopedSessionMap } from "./scoped-session-map.js";
+import { AttemptScopedSessionMap, ScopedSessionMap } from "./scoped-session-map.js";
 import { managedEventThread } from "./node-managed-subagents.js";
 import { outstandingRequiresAction, rejectMessageForRequiresActionBatch } from "@open-managed-agents/session-runtime-contract/requires-action";
 import { openBatchToolCalls } from "@open-managed-agents/session-runtime-contract/worker-continuation";
@@ -97,8 +98,20 @@ export interface NodeManagedSessionRuntimeDriver {
 }
 
 export function createNodeSessionExecutionRuntime(
-  driver: Pick<DefaultNodeManagedSessionRuntimeDriver, "accept" | "cancel">,
-  cancelRunner: (input: { workspaceId: string; sessionId: string; reason: string }) => void,
+  driver: Pick<DefaultNodeManagedSessionRuntimeDriver, "accept" | "cancel"> & {
+    cleanupAttempt?: DefaultNodeManagedSessionRuntimeDriver["cleanupAttempt"];
+  },
+  cancelRunner: (input: {
+    workspaceId: string;
+    sessionId: string;
+    reason: string;
+    attemptId?: string;
+  }) => void | Promise<void>,
+  cleanupRunnerAttempt?: (input: {
+    workspaceId: string;
+    sessionId: string;
+    attemptId: string;
+  }) => void | Promise<void>,
 ): NodeSessionExecutionRuntime {
   return {
     run: async ({ executionId: _executionId, fence, ...input }, hooks) => {
@@ -118,11 +131,16 @@ export function createNodeSessionExecutionRuntime(
         reason: input.reason,
         attemptId: input.fence.attemptId,
       });
-      cancelRunner({
+      await cancelRunner({
         workspaceId: input.workspaceId,
         sessionId: input.sessionId,
         reason: input.reason,
+        attemptId: input.fence.attemptId,
       });
+    },
+    cleanupAttempt: async (input) => {
+      driver.cleanupAttempt?.(input);
+      await cleanupRunnerAttempt?.(input);
     },
   };
 }
@@ -185,6 +203,8 @@ export interface DefaultNodeManagedSessionRuntimeDriverDependencies {
   eventProcessing?: {
     storeFor(workspaceId: string): SessionEventProcessingStore;
   };
+  /** TTL for unclaimed `pendingCancels` entries (claim -> accept race). Default: 5 minutes. */
+  pendingCancelTtlMs?: number;
 }
 
 export interface NodeManagedSessionRunnerAcceptInput
@@ -380,54 +400,86 @@ function createLiveSubscription(onClose: () => void): LiveSubscription {
   };
 }
 
+const UNSCOPED_ATTEMPT_KEY = "__unscoped__";
+const DEFAULT_PENDING_CANCEL_TTL_MS = 5 * 60_000;
+
+export interface NodeManagedSessionRuntimeDriverStateSnapshot {
+  executionFences: Array<{ workspaceId: string; sessionId: string; attemptId: string }>;
+  starts: Array<{ workspaceId: string; sessionId: string; attemptId: string }>;
+  startAborts: Array<{ workspaceId: string; sessionId: string; attemptId: string }>;
+  outputChains: Array<{ workspaceId: string; sessionId: string; attemptId: string }>;
+  pendingCancels: Array<{ workspaceId: string; sessionId: string; attemptId: string; createdAtMs: number }>;
+}
+
 export class DefaultNodeManagedSessionRuntimeDriver
   implements NodeManagedSessionRuntimeDriver
 {
-  private readonly outputChains = new ScopedSessionMap<Promise<void>>();
-  private readonly starts = new ScopedSessionMap<Promise<void>>();
-  private readonly executionFences = new ScopedSessionMap<SessionExecutionFence>();
-  private readonly startAborts = new ScopedSessionMap<{
+  private readonly outputChains = new AttemptScopedSessionMap<Promise<void>>();
+  private readonly starts = new AttemptScopedSessionMap<Promise<void>>();
+  private readonly executionFences = new AttemptScopedSessionMap<SessionExecutionFence>();
+  private readonly startAborts = new AttemptScopedSessionMap<{
     controller: AbortController;
-    attemptId?: string;
+    attemptId: string;
   }>();
   /** Cancels that named an execution attempt before its accept registered an
-   *  abort controller (claim → context lookup → accept race). Consumed by the
-   *  accept for that attempt so the turn never starts. */
-  private readonly pendingCancels = new ScopedSessionMap<Map<string, string>>();
+   *  abort controller (claim -> context lookup -> accept race). Bounded by TTL
+   *  and cleared on attempt scope exit so an unaccepted attempt never leaks. */
+  private readonly pendingCancels = new AttemptScopedSessionMap<{
+    reason: string;
+    createdAtMs: number;
+  }>();
+  private readonly pendingCancelTtlMs: number;
   private readonly realtime: SessionRealtimeHub;
 
   constructor(
     private readonly dependencies: DefaultNodeManagedSessionRuntimeDriverDependencies,
   ) {
     this.realtime = dependencies.realtime;
+    this.pendingCancelTtlMs = dependencies.pendingCancelTtlMs ?? DEFAULT_PENDING_CANCEL_TTL_MS;
+  }
+
+  private nowMs(): number {
+    return (this.dependencies.clock ?? { now: () => new Date() }).now().getTime();
+  }
+
+  private currentExecutionFence(
+    scope: { workspaceId: string; sessionId: string },
+    attemptId?: string,
+  ): SessionExecutionFence | undefined {
+    if (attemptId !== undefined) {
+      const bound = this.executionFences.get(scope, attemptId);
+      if (bound !== undefined) return bound;
+    }
+    return this.executionFences.latest(scope);
   }
 
   async start(input: StartNodeManagedSessionRuntime): Promise<void> {
-    const previous = this.starts.get(input);
-    const start = (previous ?? Promise.resolve()).then(() =>
-      this.dependencies.engine.start(input, (frame) =>
-        this.enqueueOutput(
-          input.workspaceId,
-          input.sessionId,
-          frame,
-          this.executionFences.get(input),
-        )),
-    );
-    this.starts.set(input, start);
+    const attemptKey = input.executionFence?.attemptId ?? UNSCOPED_ATTEMPT_KEY;
+    const boundAttemptId = input.executionFence?.attemptId;
+    const previous = this.starts.latest(input);
+    const start = (previous ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() =>
+        this.dependencies.engine.start(input, (frame) =>
+          this.enqueueOutput(
+            input.workspaceId,
+            input.sessionId,
+            frame,
+            this.currentExecutionFence(input, boundAttemptId),
+          )),
+      );
+    this.starts.set(input, attemptKey, start);
     try {
       await start;
-    } catch (error) {
-      if (this.starts.get(input) === start) {
-        this.starts.delete(input);
-      }
-      throw error;
+    } finally {
+      this.starts.deleteIf(input, attemptKey, start);
     }
   }
 
   /** Stops an in-flight (or not-yet-accepted) startup. What the session
    * reports afterwards is the shared cancellation semantics
-   * (`idleStopReasonForCancelledTurn`): interrupt → idle end_turn,
-   * lease_lost / session_* → silent. */
+   * (`idleStopReasonForCancelledTurn`): interrupt -> idle end_turn,
+   * lease_lost / session_* -> silent. */
   cancel(input: {
     workspaceId: string;
     sessionId: string;
@@ -435,21 +487,41 @@ export class DefaultNodeManagedSessionRuntimeDriver
     attemptId?: string;
   }): void {
     const reason = input.reason ?? "cancelled";
-    const active = this.startAborts.get(input);
-    if (
-      active !== undefined &&
-      (input.attemptId === undefined || active.attemptId === undefined ||
-        active.attemptId === input.attemptId)
-    ) {
+    const nowMs = this.nowMs();
+    this.pruneExpiredPendingCancels(nowMs);
+    if (input.attemptId === undefined) {
+      const activeForSession = this.startAborts.forSession(input);
+      if (activeForSession !== undefined) {
+        for (const active of activeForSession.values()) {
+          active.controller.abort(cancellationError(reason));
+        }
+      }
+      return;
+    }
+    const active = this.startAborts.get(input, input.attemptId);
+    if (active !== undefined) {
       active.controller.abort(cancellationError(reason));
       return;
     }
-    if (input.attemptId === undefined) return;
-    const pending = this.pendingCancels.get(input) ?? new Map<string, string>();
-    if (!pending.has(input.attemptId)) pending.set(input.attemptId, reason);
+    if (!this.pendingCancels.has(input, input.attemptId)) {
+      this.pendingCancels.set(input, input.attemptId, { reason, createdAtMs: nowMs });
+    }
     // Bounded: an attempt the worker never runs leaves no unbounded residue.
-    while (pending.size > 16) pending.delete(pending.keys().next().value as string);
-    this.pendingCancels.set(input, pending);
+    const pendingForSession = this.pendingCancels.forSession(input);
+    if (pendingForSession !== undefined && pendingForSession.size > 16) {
+      const oldestKey = pendingForSession.keys().next().value as string | undefined;
+      if (oldestKey !== undefined) this.pendingCancels.delete(input, oldestKey);
+    }
+  }
+
+  private pruneExpiredPendingCancels(nowMs: number): number {
+    let pruned = 0;
+    for (const [key, entry] of [...this.pendingCancels.entries()]) {
+      if (nowMs - entry.createdAtMs >= this.pendingCancelTtlMs) {
+        if (this.pendingCancels.deleteIf(key, key.attemptId, entry)) pruned += 1;
+      }
+    }
+    return pruned;
   }
 
   private takePendingCancel(
@@ -457,12 +529,85 @@ export class DefaultNodeManagedSessionRuntimeDriver
     attemptId: string | undefined,
   ): string | undefined {
     if (attemptId === undefined) return undefined;
-    const pending = this.pendingCancels.get(input);
-    const reason = pending?.get(attemptId);
-    if (pending === undefined || reason === undefined) return undefined;
-    pending.delete(attemptId);
-    if (pending.size === 0) this.pendingCancels.delete(input);
-    return reason;
+    const nowMs = this.nowMs();
+    const entry = this.pendingCancels.get(input, attemptId);
+    if (entry === undefined) return undefined;
+    this.pendingCancels.delete(input, attemptId);
+    if (nowMs - entry.createdAtMs >= this.pendingCancelTtlMs) return undefined;
+    return entry.reason;
+  }
+
+  /** Deterministically drop all in-process entries keyed to `attemptId`. */
+  cleanupAttempt(input: {
+    workspaceId: string;
+    sessionId: string;
+    attemptId: string;
+  }): void {
+    this.executionFences.delete(input, input.attemptId);
+    this.startAborts.delete(input, input.attemptId);
+    this.starts.delete(input, input.attemptId);
+    this.outputChains.delete(input, input.attemptId);
+    this.pendingCancels.delete(input, input.attemptId);
+  }
+
+  /** Snapshot of all attempt-scoped driver maps (reconciler & fault-injection tests). */
+  inspectState(): NodeManagedSessionRuntimeDriverStateSnapshot {
+    return {
+      executionFences: [...this.executionFences.entries()].map(([key]) => key),
+      starts: [...this.starts.entries()].map(([key]) => key),
+      startAborts: [...this.startAborts.entries()].map(([key]) => key),
+      outputChains: [...this.outputChains.entries()].map(([key]) => key),
+      pendingCancels: [...this.pendingCancels.entries()].map(([key, value]) => ({
+        ...key,
+        createdAtMs: value.createdAtMs,
+      })),
+    };
+  }
+
+  /** Drop in-process map entries whose attemptId is no longer owned in DB. */
+  reconcileOwnedAttempts(
+    ownedAttemptIds: ReadonlySet<string>,
+    nowMs: number = this.nowMs(),
+  ): {
+    executionFences: number;
+    starts: number;
+    startAborts: number;
+    outputChains: number;
+    pendingCancels: number;
+  } {
+    let executionFences = 0;
+    let starts = 0;
+    let startAborts = 0;
+    let outputChains = 0;
+    let pendingCancels = this.pruneExpiredPendingCancels(nowMs);
+
+    for (const [key, fence] of [...this.executionFences.entries()]) {
+      if (!ownedAttemptIds.has(key.attemptId)) {
+        if (this.executionFences.deleteIf(key, key.attemptId, fence)) executionFences += 1;
+      }
+    }
+    for (const [key, start] of [...this.starts.entries()]) {
+      if (!ownedAttemptIds.has(key.attemptId)) {
+        if (this.starts.deleteIf(key, key.attemptId, start)) starts += 1;
+      }
+    }
+    for (const [key, abort] of [...this.startAborts.entries()]) {
+      if (!ownedAttemptIds.has(key.attemptId)) {
+        abort.controller.abort(cancellationError("lease_lost"));
+        if (this.startAborts.deleteIf(key, key.attemptId, abort)) startAborts += 1;
+      }
+    }
+    for (const [key, chain] of [...this.outputChains.entries()]) {
+      if (!ownedAttemptIds.has(key.attemptId)) {
+        if (this.outputChains.deleteIf(key, key.attemptId, chain)) outputChains += 1;
+      }
+    }
+    for (const [key, entry] of [...this.pendingCancels.entries()]) {
+      if (!ownedAttemptIds.has(key.attemptId)) {
+        if (this.pendingCancels.deleteIf(key, key.attemptId, entry)) pendingCancels += 1;
+      }
+    }
+    return { executionFences, starts, startAborts, outputChains, pendingCancels };
   }
 
   async stop(input: StopNodeManagedSessionRuntime): Promise<void> {
@@ -473,10 +618,18 @@ export class DefaultNodeManagedSessionRuntimeDriver
     });
     try {
       await this.dependencies.engine.stop(input);
-      await this.outputChains.get(input);
+      const chains = this.outputChains.forSession(input);
+      if (chains !== undefined) {
+        for (const chain of [...chains.values()]) {
+          await chain;
+        }
+      }
     } finally {
-      this.starts.delete(input);
-      this.pendingCancels.delete(input);
+      this.starts.deleteSession(input);
+      this.startAborts.deleteSession(input);
+      this.executionFences.deleteSession(input);
+      this.outputChains.deleteSession(input);
+      this.pendingCancels.deleteSession(input);
       this.closeSession(input);
     }
   }
@@ -490,134 +643,177 @@ export class DefaultNodeManagedSessionRuntimeDriver
     ) {
       throw new Error("Session execution fence scope does not match runtime input");
     }
-    if (fence !== undefined) this.executionFences.set(input, fence);
-    const abortController = new AbortController();
-    const startAbort = {
-      controller: abortController,
-      ...(fence !== undefined && { attemptId: fence.attemptId }),
+    const attemptKey = fence?.attemptId ?? `local_${randomUUID()}`;
+    const exit = await Effect.runPromiseExit(
+      Effect.scoped(
+        Effect.gen(this, function* () {
+          if (fence !== undefined) {
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                this.executionFences.set(input, attemptKey, fence);
+              }),
+              () => Effect.sync(() => {
+                this.executionFences.deleteIf(input, attemptKey, fence);
+              }),
+            );
+          }
+          const abortController = new AbortController();
+          const startAbort = { controller: abortController, attemptId: attemptKey };
+          yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              this.startAborts.set(input, attemptKey, startAbort);
+              const earlyCancel = this.takePendingCancel(input, fence?.attemptId);
+              if (earlyCancel !== undefined) {
+                abortController.abort(cancellationError(earlyCancel));
+              }
+            }),
+            () => Effect.sync(() => {
+              this.startAborts.deleteIf(input, attemptKey, startAbort);
+              if (fence !== undefined) {
+                this.pendingCancels.delete(input, fence.attemptId);
+              }
+              this.starts.delete(input, attemptKey);
+              this.outputChains.delete(input, attemptKey);
+            }),
+          );
+          yield* Effect.tryPromise({
+            try: () => this.runAccepted(input, attemptKey, abortController.signal, fence),
+            catch: (error: unknown) => error,
+          });
+        }),
+      ),
+    );
+    if (Exit.isSuccess(exit)) return;
+    const failure = Cause.failureOption(exit.cause);
+    if (Option.isSome(failure)) throw failure.value;
+    throw Cause.squash(exit.cause);
+  }
+
+  private async runAccepted(
+    input: ExecuteNodeManagedSessionEvents,
+    attemptKey: string,
+    signal: AbortSignal,
+    fence: SessionExecutionFence | undefined,
+  ): Promise<void> {
+    if (signal.aborted) {
+      await this.finishCancelledStart(input, signal);
+      throw abortedError(signal);
+    }
+    const plan = await this.dependencies.engine.planQueuedInputs?.(input) ??
+      { defer: [], release: [] };
+    if (plan.reject) {
+      throw Object.assign(new Error(plan.reject), {
+        name: "RequiresActionSettleOnlyError",
+        status: 400,
+      });
+    }
+    const deferred = new Set(plan.defer);
+    const interrupting = input.events.some((event) => event.type === "user.interrupt");
+    // Answers that unpark the thread carry queued messages into the
+    // resumed run (steer / consume at its next LLM call — coherent turn).
+    // user.interrupt is separate: it ends the turn first; following
+    // messages then drain as the next turn (not mid-turn steer).
+    const runEvents = [
+      ...input.events.filter((event) => !deferred.has(event.id)),
+      ...(interrupting ? [] : plan.release),
+    ];
+    const run = { ...input, events: runEvents };
+    await this.markQueuedInputsProcessed(run);
+    if (!runEvents.some((event) => event.type !== "system.message")) return;
+    const retry = this.dependencies.startRetry ?? {
+      attempts: 3,
+      delayMs: (attempt: number) => Math.min(30_000, 2_000 * 2 ** (attempt - 1)),
     };
-    this.startAborts.set(input, startAbort);
-    const signal = abortController.signal;
-    const earlyCancel = this.takePendingCancel(input, fence?.attemptId);
-    if (earlyCancel !== undefined) abortController.abort(cancellationError(earlyCancel));
-    try {
+    for (let attempt = 1; ; attempt++) {
       if (signal.aborted) {
         await this.finishCancelledStart(input, signal);
         throw abortedError(signal);
       }
-      const plan = await this.dependencies.engine.planQueuedInputs?.(input) ??
-        { defer: [], release: [] };
-      if (plan.reject) {
-        throw Object.assign(new Error(plan.reject), {
-          name: "RequiresActionSettleOnlyError",
-          status: 400,
+      try {
+        await this.start({
+          workspaceId: input.workspaceId,
+          sessionId: input.sessionId,
+          session: input.session,
+          environment: input.environment,
+          initialEvents: [],
+          ...(fence !== undefined && { executionFence: fence }),
+          signal,
         });
-      }
-      const deferred = new Set(plan.defer);
-      const interrupting = input.events.some((event) => event.type === "user.interrupt");
-      // Answers that unpark the thread carry queued messages into the
-      // resumed run (steer / consume at its next LLM call — coherent turn).
-      // user.interrupt is separate: it ends the turn first; following
-      // messages then drain as the next turn (not mid-turn steer).
-      const runEvents = [
-        ...input.events.filter((event) => !deferred.has(event.id)),
-        ...(interrupting ? [] : plan.release),
-      ];
-      const run = { ...input, events: runEvents };
-      await this.markQueuedInputsProcessed(run);
-      if (!runEvents.some((event) => event.type !== "system.message")) return;
-      const retry = this.dependencies.startRetry ?? {
-        attempts: 3,
-        delayMs: (attempt: number) => Math.min(30_000, 2_000 * 2 ** (attempt - 1)),
-      };
-      for (let attempt = 1; ; attempt++) {
+        input.markProgress?.();
+        break;
+      } catch (error) {
+        if (signal.aborted || isAbortError(error)) {
+          await this.finishCancelledStart(input, signal);
+          throw signal.aborted ? abortedError(signal) : error;
+        }
+        if (attempt >= Math.max(1, retry.attempts) || isNonRetryableStartError(error)) {
+          await this.projectStartFailure(input, error, "exhausted");
+          throw new SessionRetriesExhaustedError(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        await this.projectStartFailure(input, error, "retrying");
         if (signal.aborted) {
           await this.finishCancelledStart(input, signal);
           throw abortedError(signal);
         }
-        try {
-          await this.start({
-            workspaceId: input.workspaceId,
-            sessionId: input.sessionId,
-            session: input.session,
-            environment: input.environment,
-            initialEvents: [],
-            ...(fence !== undefined && { executionFence: fence }),
-            signal,
-          });
-          break;
-        } catch (error) {
-          if (signal.aborted || isAbortError(error)) {
-            await this.finishCancelledStart(input, signal);
-            throw signal.aborted ? abortedError(signal) : error;
-          }
-          if (attempt >= Math.max(1, retry.attempts) || isNonRetryableStartError(error)) {
-            await this.projectStartFailure(input, error, "exhausted");
-            throw new SessionRetriesExhaustedError(
-              error instanceof Error ? error.message : String(error),
-            );
-          }
-          await this.projectStartFailure(input, error, "retrying");
-          if (signal.aborted) {
-            await this.finishCancelledStart(input, signal);
-            throw abortedError(signal);
-          }
-          await abortableDelay(retry.delayMs(attempt), signal);
-          if (signal.aborted) {
-            await this.finishCancelledStart(input, signal);
-            throw abortedError(signal);
-          }
+        await abortableDelay(retry.delayMs(attempt), signal);
+        if (signal.aborted) {
+          await this.finishCancelledStart(input, signal);
+          throw abortedError(signal);
         }
       }
-      if (signal.aborted) {
-        await this.finishCancelledStart(input, signal);
-        throw abortedError(signal);
-      }
-      const {
-        executionFence: _executionFence,
-        takeSteeringInputs: rawTakeSteering,
-        markProgress,
-        ...accepted
-      } = run;
-      // After-call steer: mid-run inputs are taken only once the harness is
-      // running (never during start retry: retrying/rescheduled holds them
-      // unstamped) and are stamped at consume, so processed_at + seq land
-      // inside the continuing turn.
-      const takeSteeringInputs = rawTakeSteering === undefined
-        ? undefined
-        : async () => {
-            if (signal.aborted) return [];
-            const steered = await rawTakeSteering();
-            if (steered.length === 0) return steered;
-            const stamp = { ...accepted, events: steered };
-            await this.markQueuedInputsProcessed({ ...stamp, executionFence: fence });
-            return steered;
-          };
+    }
+    if (signal.aborted) {
+      await this.finishCancelledStart(input, signal);
+      throw abortedError(signal);
+    }
+    const {
+      executionFence: _executionFence,
+      takeSteeringInputs: rawTakeSteering,
+      markProgress,
+      ...accepted
+    } = run;
+    // After-call steer: mid-run inputs are taken only once the harness is
+    // running (never during start retry: retrying/rescheduled holds them
+    // unstamped) and are stamped at consume, so processed_at + seq land
+    // inside the continuing turn.
+    const takeSteeringInputs = rawTakeSteering === undefined
+      ? undefined
+      : async () => {
+          if (signal.aborted) return [];
+          const steered = await rawTakeSteering();
+          if (steered.length === 0) return steered;
+          const stamp = { ...accepted, events: steered };
+          await this.markQueuedInputsProcessed({ ...stamp, executionFence: fence });
+          markProgress?.();
+          return steered;
+        };
+    await this.dependencies.engine.accept({
+      ...accepted,
+      ...(fence !== undefined && { executionFence: fence }),
+      ...(takeSteeringInputs !== undefined && { takeSteeringInputs }),
+      ...(markProgress !== undefined && { markProgress }),
+    });
+    await this.drainOutputChain(input, fence?.attemptId ?? UNSCOPED_ATTEMPT_KEY);
+    if (interrupting && plan.release.length > 0 && !signal.aborted) {
+      const drain = { ...accepted, events: plan.release };
+      await this.markQueuedInputsProcessed({ ...drain, executionFence: fence });
       await this.dependencies.engine.accept({
-        ...accepted,
+        ...drain,
         ...(fence !== undefined && { executionFence: fence }),
-        ...(takeSteeringInputs !== undefined && { takeSteeringInputs }),
         ...(markProgress !== undefined && { markProgress }),
       });
-      await this.outputChains.get(input);
-      if (interrupting && plan.release.length > 0 && !signal.aborted) {
-        const drain = { ...accepted, events: plan.release };
-        await this.markQueuedInputsProcessed({ ...drain, executionFence: fence });
-        await this.dependencies.engine.accept({
-          ...drain,
-          ...(fence !== undefined && { executionFence: fence }),
-          ...(markProgress !== undefined && { markProgress }),
-        });
-        await this.outputChains.get(input);
-      }
-    } finally {
-      if (this.startAborts.get(input) === startAbort) {
-        this.startAborts.delete(input);
-      }
-      if (fence !== undefined && this.executionFences.get(input) === fence) {
-        this.executionFences.delete(input);
-      }
+      await this.drainOutputChain(input, fence?.attemptId ?? UNSCOPED_ATTEMPT_KEY);
     }
+    void attemptKey;
+  }
+
+  private async drainOutputChain(
+    scope: { workspaceId: string; sessionId: string },
+    attemptKey: string,
+  ): Promise<void> {
+    await this.outputChains.get(scope, attemptKey);
   }
 
   /** Serialize durable warnings with Session output. Turn-owned finalization
@@ -839,7 +1035,8 @@ export class DefaultNodeManagedSessionRuntimeDriver
     executionFence?: SessionExecutionFence,
   ): Promise<void> {
     const scope = { workspaceId, sessionId };
-    const previous = this.outputChains.get(scope) ?? Promise.resolve();
+    const attemptKey = executionFence?.attemptId ?? UNSCOPED_ATTEMPT_KEY;
+    const previous = this.outputChains.get(scope, attemptKey) ?? Promise.resolve();
     const current = previous
       .catch(() => undefined)
       .then(() => this.handleOutput(
@@ -848,21 +1045,20 @@ export class DefaultNodeManagedSessionRuntimeDriver
         frame,
         executionFence,
       ));
-    this.outputChains.set(scope, current);
+    this.outputChains.set(scope, attemptKey, current);
     current.then(
-      () => this.removeOutputChain(scope, current),
-      () => this.removeOutputChain(scope, current),
+      () => this.removeOutputChain(scope, attemptKey, current),
+      () => this.removeOutputChain(scope, attemptKey, current),
     );
     return current;
   }
 
   private removeOutputChain(
     scope: { workspaceId: string; sessionId: string },
+    attemptKey: string,
     chain: Promise<void>,
   ): void {
-    if (this.outputChains.get(scope) === chain) {
-      this.outputChains.delete(scope);
-    }
+    this.outputChains.deleteIf(scope, attemptKey, chain);
   }
 
   private closeSession(scope: { workspaceId: string; sessionId: string }): void {

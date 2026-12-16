@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { rememberSessionEventSortTime } from "@open-managed-agents/session-event-store";
 import type {
   SessionEventView,
   StreamSessionEvent,
@@ -69,6 +70,30 @@ const session: Session = {
 };
 
 describe("SessionThreadEventsApplicationService", () => {
+  it("uses the stored ordering time for the next thread page", async () => {
+    const first = event("event_01", "2026-08-26T01:00:00.000Z");
+    const storedAt = "2026-08-26T02:00:00.000Z";
+    const second = event("event_02", "2026-08-26T03:00:00.000Z");
+    const service = new SessionThreadEventsApplicationService({
+      workspaceId: "workspace_01",
+      threads: { find: async () => ({ session, thread }) },
+      store: {
+        listThread: async ({ position }) => {
+          if (!position) return [rememberSessionEventSortTime(first, storedAt), second];
+          expect(position).toEqual({ processedAt: storedAt, eventId: first.id });
+          return [second];
+        },
+      },
+      stream: { subscribe: () => (async function* () {})() },
+    });
+    const query = { sessionId: session.id, threadId: thread.id, pageSize: 1 };
+    const result = await service.listSessionThreadEvents(query);
+    if (result.type !== "page" || !result.page.nextCursor) throw new Error("expected next cursor");
+    expect(result.page.events[0]?.processedAt).toBe("2026-08-26T01:00:00.000Z");
+    await expect(service.listSessionThreadEvents({ ...query, cursor: result.page.nextCursor }))
+      .resolves.toMatchObject({ type: "page", page: { events: [second], nextCursor: null } });
+  });
+
   it("lists only a known thread and rejects malformed application cursors", async () => {
     const records = [
       event("event_01", "2026-08-26T01:00:00.000Z"),

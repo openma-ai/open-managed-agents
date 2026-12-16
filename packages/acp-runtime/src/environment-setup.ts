@@ -20,7 +20,14 @@ export async function prepareEnvironmentAcp(input: {
   prepared?(): void;
   assertCurrent?(): Promise<void>;
 }): Promise<PreparedEnvironmentAcp | null> {
-  const registry = input.agent?.registry ? resolvePinnedAcpRegistryAgent(input.agent.registry) : undefined;
+  const registry = input.agent?.registry
+    ? resolvePinnedAcpRegistryAgent(input.agent.registry, {
+        ...(input.agent.pi_version === undefined ? {} : { piVersion: input.agent.pi_version }),
+      })
+    : undefined;
+  if (!registry && input.agent?.pi_version !== undefined) {
+    throw new Error("pi_version requires a pi-acp registry reference, not an explicit command");
+  }
   const preparation = registry ? prepareAcpSandboxAgent({ sessionId: input.sessionId, agent: input.agent! }) : undefined;
   const inventory = parseInstalledHarnesses(input.installedHarnesses);
   let selected: InstalledAcpHarness | undefined;
@@ -38,11 +45,11 @@ export async function prepareEnvironmentAcp(input: {
     await input.assertCurrent?.();
     // The installer reports a HOME-dependent path. Validate the exact pinned
     // suffix rather than assuming every provider uses the same agent HOME.
-    const suffix = acpInstalledLauncherPath("/", registry.id, registry.version);
+    const suffix = acpInstalledLauncherPath("/", registry.id, registry.installVersion);
     if (!installed.launch.command.endsWith(suffix) || !installed.launch.command.startsWith("/")) {
       throw new Error("Environment ACP install returned a launcher with a mismatched registry version");
     }
-    selected = { id: registry.id, version: registry.version, command: installed.launch.command,
+    selected = { id: registry.id, version: registry.installVersion, command: installed.launch.command,
       ...(installed.launch.args ? { args: installed.launch.args } : {}) };
   }
   input.prepared?.();
@@ -63,8 +70,24 @@ export function assertPreparedEnvironmentAcp(prepared: PreparedEnvironmentAcp | 
 }
 
 /** Snapshot cache key uses the same immutable install selection as preparation. */
-export function environmentAcpInstall(registry: string | undefined) {
-  if (!registry) return null;
-  const pinned = resolvePinnedAcpRegistryAgent(registry);
-  return { package: pinned.package, version: pinned.version, nodeMajor: pinned.nodeMajor };
+export function environmentAcpInstall(
+  registryOrAgent: string | { registry?: string; pi_version?: string } | undefined,
+) {
+  const registry = typeof registryOrAgent === "string" ? registryOrAgent : registryOrAgent?.registry;
+  const piVersion = typeof registryOrAgent === "string" ? undefined : registryOrAgent?.pi_version;
+  if (!registry) {
+    if (piVersion !== undefined) {
+      throw new Error("pi_version requires a pi-acp registry reference, not an explicit command");
+    }
+    return null;
+  }
+  const pinned = resolvePinnedAcpRegistryAgent(registry, {
+    ...(piVersion === undefined ? {} : { piVersion }),
+  });
+  return {
+    package: pinned.package,
+    version: pinned.installVersion,
+    nodeMajor: pinned.nodeMajor,
+    ...(pinned.peer ? { peerPackages: [pinned.peer.package] } : {}),
+  };
 }

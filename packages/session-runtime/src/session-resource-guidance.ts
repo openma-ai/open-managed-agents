@@ -9,8 +9,10 @@
 import { workspaceRootOf, type SandboxPort } from "@open-managed-agents/sandbox";
 import {
   SESSION_OUTPUTS_PATH,
+  sessionMcpReceiptsResourceFact,
   sessionResourceFacts,
   sessionResourceReminders,
+  type SessionMcpReceiptsResourceFact,
   type SessionMemoryResourceFact,
   type SessionResourceFacts,
   type SessionResourceReminder,
@@ -22,16 +24,28 @@ export interface SessionTurnResourceGuidance {
   reminders: SessionResourceReminder[];
 }
 
+export function acpSessionMcpReceiptsFact(input: {
+  harness?: string | null;
+  mcpServers?: ReadonlyArray<{ type?: string }> | null;
+  adapters?: readonly string[];
+}): SessionMcpReceiptsResourceFact | undefined {
+  if (input.harness !== "acp-sandbox") return undefined;
+  if (!(input.mcpServers ?? []).some((server) => server.type !== "stdio")) return undefined;
+  return sessionMcpReceiptsResourceFact({ mode: "files", adapters: input.adapters ?? [] });
+}
+
 export async function sessionTurnResourceGuidance(input: {
   sandbox: Pick<SandboxPort, "resolveWorkspaceRoot">;
   skills: readonly SessionSkillResourceFact[];
   memoryStores: readonly SessionMemoryResourceFact[];
+  mcpReceipts?: SessionMcpReceiptsResourceFact | null;
 }): Promise<SessionTurnResourceGuidance> {
   const facts = sessionResourceFacts({
     workspaceRoot: await workspaceRootOf(input.sandbox),
     skills: input.skills,
     memoryStores: input.memoryStores,
     outputs: { path: SESSION_OUTPUTS_PATH },
+    ...(input.mcpReceipts !== undefined ? { mcpReceipts: input.mcpReceipts } : {}),
   });
   return { facts, reminders: sessionResourceReminders(facts, { outputsGuidedByPlatform: true, includeWorkspace: true }) };
 }

@@ -490,6 +490,7 @@ export function createSessionDoPorts(
     set browserSession(next) { host.browserSession = next; },
     sessionSandboxRuntime,
     activeSandboxFence: () => host._toolDispatchController?.activeSandboxFence(),
+    isToolWorkerSandboxFenceCurrent: (fence) => host._toolDispatchController?.isSandboxFenceCurrent(fence) ?? false,
     isExecutionFenceCurrent,
     toolUseAlreadyAnswered: (id, history) => sessionDoToolUseAlreadyAnswered(turnExecutor, id, history),
     persistAndBroadcastEvent: (event) => persistAndBroadcastSessionDoEvent(configEvents, event),

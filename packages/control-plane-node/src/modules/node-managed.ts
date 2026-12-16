@@ -90,7 +90,7 @@ import { NodeManagedOutcomeEvaluator } from "../lib/node-managed-outcome-evaluat
 import { ManagedCredentialResolver, createCredentialEgressRelay } from "@open-managed-agents/managed-credential-resolver";
 import { authenticateSandboxEgress, createVaultPlaceholders } from "@open-managed-agents/sandbox-gateway";
 import { isSessionExecutionFenceActive, sessionExecutionLeasesFrom, type SessionExecutionAttemptRef } from "@open-managed-agents/session-runtime/execution-lease";
-import { sessionTurnResourceGuidance } from "@open-managed-agents/session-runtime";
+import { acpSessionMcpReceiptsFact, sessionTurnResourceGuidance } from "@open-managed-agents/session-runtime";
 import { HttpMcpOAuth, webCryptoMcpOAuthPkce, webCryptoMcpOAuthCliSecrets } from "@open-managed-agents/managed-agents-adapters-http";
 import { builtinSpecs, createSpecRegistry } from "@open-managed-agents/cap";
 import { createNodeRepositoryEgress } from "../lib/node-repository-egress.js";
@@ -110,9 +110,12 @@ import { NodeManagedMemorySnapshotMaterializer } from "../lib/node-managed-memor
 import { NodeSessionSandboxes, sandboxIdlePauseMs, sandboxSnapshotIntervalMs } from "../lib/node-session-sandbox.js";
 import { createNodeSessionStorage } from "../lib/node-session-storage.js";
 import { NodeSessionExecutionWorker } from "../lib/node-session-execution-worker.js";
+import { createNodeExecutionRedeliveryDecider } from "../lib/node-execution-redelivery-decider.js";
+import { createNodeExecutionReconciler } from "../lib/node-execution-reconciler.js";
 import { createManagedNodeToolWorker, shouldAttachWorkerMcp } from "../lib/node-managed-tool-worker.js";
 import { isToolRequestSandboxFenceActive, isToolRequestSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import {
+  BlobMcpReceiptStore,
   createMcpProxyBinding,
   type InferenceProxyPorts,
   type McpProxyPorts,
@@ -186,11 +189,13 @@ export async function createManagedNodeRuntime(
     warn: (fields: Record<string, unknown>, message: string) => logger.warn(fields, message),
   };
   const proxySessions = { managed: new SqlSessionSource(sql), legacy: sessionsService };
+  const mcpReceiptStore = new BlobMcpReceiptStore({ blobs: filesBlob });
   const mcpProxyPorts: McpProxyPorts = {
     sessions: proxySessions,
     legacyCredentials: credentialService,
     managedCredentials: () => managedCredentialResolver,
     accessLoss: await createNodeAccessLossRuntime(sql),
+    receipts: mcpReceiptStore,
     log: proxyLog,
   };
   const inferenceProxyPorts: InferenceProxyPorts = {
@@ -231,6 +236,7 @@ export async function createManagedNodeRuntime(
   const managedSessionExecutionCoordinator = new SqlSessionExecutionCoordinator(sql, {
     serializeSessionClaims: config.workspace.strategy === "checkpoint_restore",
     sweepIntervalMs: 5_000,
+    decideForRecord: createNodeExecutionRedeliveryDecider({ sql, logger }),
     onFailedExecution: execution => managedRuntimeDriver.finalizeDeadExecution(execution),
     onError: (error, op) => logger.error(
       { err: error, op },
@@ -558,7 +564,8 @@ export async function createManagedNodeRuntime(
         )
         : undefined;
       const { facts: resourceFacts, reminders } = await sessionTurnResourceGuidance({ sandbox: input.runtime.sandbox,
-        skills: assemblySkills ? [] : preparedNodeManagedSkillFacts(input.runtime.sandbox), memoryStores: nodeManagedMemoryFacts(input.session) });
+        skills: assemblySkills ? [] : preparedNodeManagedSkillFacts(input.runtime.sandbox), memoryStores: nodeManagedMemoryFacts(input.session),
+        mcpReceipts: acpSessionMcpReceiptsFact({ harness: agent.harness, mcpServers: agent.mcp_servers, adapters: mcpReceiptStore.adapters.map((a) => a.id) }) });
       const platformReminders = [...reminders, ...buildNodeManagedAppendablePromptReminders(input.session)];
       const feishuTools = await resolveFeishuAgentTools(input.session.id);
       return {
@@ -630,7 +637,7 @@ export async function createManagedNodeRuntime(
   const managedSessionExecutionWorker = new NodeSessionExecutionWorker({
     coordinator: managedSessionExecutionCoordinator,
     context: managedRuntimeReaders.executionContext,
-    runtime: createNodeSessionExecutionRuntime(managedRuntimeDriver, (input) => managedRuntimeRunner.cancel(input)),
+    runtime: createNodeSessionExecutionRuntime(managedRuntimeDriver, (input) => managedRuntimeRunner.cancel(input), (input) => managedRuntimeRunner.cleanupAttempt(input)),
     ownerId: config.execution.ownerId,
     clock: { now: () => new Date() },
     ids: { nextAttemptId: () => `attempt_${nanoid()}` },
@@ -647,6 +654,12 @@ export async function createManagedNodeRuntime(
       { err, op: "main-node.session_execution.background_failed" },
       "managed Session execution background operation failed",
     ),
+  });
+  const managedSessionExecutionReconciler = createNodeExecutionReconciler({
+    ownerId: config.execution.ownerId, sql, coordinator: managedSessionExecutionCoordinator,
+    driver: managedRuntimeDriver, runner: managedRuntimeRunner,
+    lifecycle: components.sessionSandboxAdapter?.adapter.lifecycle,
+    intervalMs: config.execution.reconcileIntervalMs, logger,
   });
   const managedSessionRuntime = new NodeManagedSessionRuntimeAdapter(
     managedRuntimeDriver,
@@ -1253,11 +1266,13 @@ export async function createManagedNodeRuntime(
   return {
     managedCredentialEgressRoutes,
     mcpProxyPorts,
+    mcpReceiptStore,
     inferenceProxyPorts,
     managedAcpCapabilities,
     managedRuntimeRunner,
     managedRuntimeReaders,
     managedSessionExecutionWorker,
+    managedSessionExecutionReconciler,
     managedToolWorker,
     managedSessionExecutionCoordinator,
     managedSessionRealtime,
