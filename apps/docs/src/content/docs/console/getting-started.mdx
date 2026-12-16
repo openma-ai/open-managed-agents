@@ -19,7 +19,7 @@ The left sidebar groups everything into three areas:
 
 - **Dashboard** — a one-page view of your agents, recent sessions, and usage, plus a 3-step CLI quickstart pre-filled with the current Console origin (`oma auth login --base-url`, `OMA_BASE_URL` / `OMA_API_KEY`, and a copyable setup prompt with the `openma` skill).
 - **Agents** — list, create, edit, archive. Click an agent to see its config and version history.
-- **Sessions** — every conversation across every agent, with the live event stream when one is running.
+- **Sessions** — every conversation across every agent, with the live event stream when one is running. During an automatic retry, the session stays **Running** even if the conversation shows a rate limit error. Wait for the retry to finish before sending the same request again.
 - **Environments** — sandbox templates. Define which Python / Node / apt packages are pre-installed, set network rules.
 
 ### Configuration
@@ -61,8 +61,6 @@ The left sidebar groups everything into three areas:
 </Aside>
 
 ## Common workflows
-
-During an automatic retry, the session stays **Running** even if the conversation shows a rate limit error. Wait for the retry to finish before sending the same request again.
 
 ### Add a Vault so an agent can call a private API
 
