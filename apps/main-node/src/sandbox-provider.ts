@@ -9,6 +9,7 @@ export const SANDBOX_PROVIDER_PATHS = {
   groundbox: "@open-managed-agents/sandbox-adapter-groundbox",
   "cloudflare-bridge": "@open-managed-agents/managed-runtime-cloudflare-bridge",
   mabox: "@open-managed-agents/sandbox-adapter-mabox",
+  floo: "@open-managed-agents/sandbox-adapter-floo",
 } as const;
 
 export type NodeSandboxProvider = keyof typeof SANDBOX_PROVIDER_PATHS;

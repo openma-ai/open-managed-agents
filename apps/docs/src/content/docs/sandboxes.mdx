@@ -40,6 +40,7 @@ can suspend and resume it.
 | Driver | Service |
 |---|---|
 | `e2b` | E2B sandboxes. Provider suspend/resume plus a provider memory snapshot (still not an OpenMA checkpoint). |
+| `floo` | Floo sandboxes. Durable workspace per Session, micro-VM attaches while commands run; pause/resume plus memory-snapshot checkpoints. |
 | `daytona` | Daytona workspaces: stable names, ownership labels, stop/start, portable filesystem snapshots, activity-renewal lease. |
 | `litebox` / `boxrun` | See class 1 — BoxLite retained boxes also implement suspend/resume, but their storage is best-effort, host-local. |
 

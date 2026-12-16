@@ -222,6 +222,7 @@ export default defineConfig({
               collapsed: true,
               items: [
                 { label: 'E2B', slug: 'self-host/sandbox/e2b' },
+                { label: 'Floo', slug: 'self-host/sandbox/floo' },
                 { label: 'Daytona', slug: 'self-host/sandbox/daytona' },
                 { label: 'Groundbox', slug: 'self-host/sandbox/groundbox' },
                 { label: 'Modal', slug: 'self-host/sandbox/modal' },

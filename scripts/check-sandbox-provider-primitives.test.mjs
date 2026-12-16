@@ -100,5 +100,6 @@ test("real repository passes the sandbox provider primitive gate with mabox at z
   for (const primitive of REQUIRED_PRIMITIVES) {
     assert.equal(observedByProvider.mabox?.[primitive], true, `mabox must satisfy ${primitive}`);
     assert.equal(observedByProvider.e2b?.[primitive], true, `e2b must satisfy ${primitive}`);
+    assert.equal(observedByProvider.floo?.[primitive], true, `floo must satisfy ${primitive}`);
   }
 });

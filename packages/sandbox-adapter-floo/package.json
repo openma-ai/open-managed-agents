@@ -1,0 +1,23 @@
+{
+  "name": "@open-managed-agents/sandbox-adapter-floo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./v2": "./src/v2.ts"
+  },
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts",
+    "test:live": "FLOO_LIVE_TEST=1 vitest run --config vitest.config.ts test/floo.live.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@open-managed-agents/sandbox": "workspace:*",
+    "@open-managed-agents/sandbox-port-kit": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "vitest": "^5.0.5"
+  }
+}
