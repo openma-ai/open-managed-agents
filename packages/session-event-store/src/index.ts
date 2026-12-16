@@ -99,11 +99,11 @@ export function rememberSessionEventSortTime<T extends object>(event: T, sortTim
 }
 
 /**
- * Ordering time of a stored event: its processing time, or the acceptance time
- * a store kept for a still-queued input (whose public `processedAt` is null).
+ * A cursor must match the storage order. Consumption can move a row without
+ * changing its public processing time. Unannotated events use the public time.
  */
 export function sessionEventSortTime(
   event: { processedAt?: string | null },
 ): string | undefined {
-  return event.processedAt ?? sortTimes.get(event);
+  return sortTimes.get(event) ?? event.processedAt ?? undefined;
 }

@@ -6,7 +6,7 @@ import type {
   StreamSessionThreadEventsResult,
 } from "../ports/session-thread-events";
 import type { SessionEventView } from "../ports/session-events";
-import type { SessionThreadEventStore } from "@open-managed-agents/session-event-store";
+import { sessionEventSortTime, type SessionThreadEventStore } from "@open-managed-agents/session-event-store";
 import type { SessionThreadEventStreamPort } from "@open-managed-agents/managed-agents-ports/session-thread-events/stream";
 import type {
   SessionThreadContext,
@@ -36,8 +36,9 @@ function decodeCursorPart(value: string): string | null {
 }
 
 function encodeEventCursor(event: SessionEventView): string | null {
-  if (event.processedAt == null) return null;
-  return `session-thread-events.${encodeCursorPart(event.processedAt)}.${encodeCursorPart(event.id)}`;
+  const position = sessionEventSortTime(event);
+  if (position === undefined) return null;
+  return `session-thread-events.${encodeCursorPart(position)}.${encodeCursorPart(event.id)}`;
 }
 
 function decodeEventCursor(
