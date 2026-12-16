@@ -143,7 +143,7 @@ async function fixture(options: { rowsPerQuery?: number } = {}) {
       "UPDATE managed_sessions SET archived_at = ? WHERE workspace_id = ? AND id = ?",
     ).bind(Date.parse("2026-09-08T00:01:00.000Z"), "workspace_01", sessionId).run();
   };
-  return { append, archiveSession, deleteSession, local, stream, timers: () => timers };
+  return { append, archiveSession, client, deleteSession, local, stream, timers: () => timers };
 }
 
 function message(id: string, second: number) {
@@ -164,6 +164,7 @@ async function subscribe(
   stream: SqlReplicatedSessionEventStream,
   extra: Record<string, unknown> = {},
   sessionId = session.id,
+  onDelivery?: () => void,
 ) {
   const received: StreamSessionEvent[] = [];
   const iterator = stream.subscribe({
@@ -180,6 +181,7 @@ async function subscribe(
         finished = true;
         return;
       }
+      onDelivery?.();
       received.push(next.value);
     }
   })();
@@ -313,6 +315,70 @@ describe("SqlReplicatedSessionEventStream", () => {
     expect(timers()).toBe(1);
     await empty.close();
     expect(timers()).toBe(0);
+  });
+
+  it("finds late commits on a legacy table without replaying history", async () => {
+    const { append, stream } = await fixture({ rowsPerQuery: 2 });
+    await append(message("history", 6));
+    const a = await subscribe(stream);
+    const b = await subscribe(stream, {}, "session_a");
+    for (let i = 1; i <= 8; i++) await append(message("a" + i, i));
+    await append(message("only", 10), "session_a");
+    await stream.pollOnce();
+    await settle();
+    expect(a.ids()).toEqual(["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]);
+    expect(b.ids()).toEqual(["only"]);
+    await append(message("late", 4));
+    await append(message("control", 15));
+    await stream.pollOnce();
+    await stream.pollOnce();
+    await settle();
+    expect(a.ids().slice(8)).toEqual(["late", "control"]);
+    await a.close();
+    await b.close();
+  });
+
+  it.each([1, 4])("keeps independent sequence and legacy positions with page budget %i", async (rowsPerQuery) => {
+    const { append, client, stream } = await fixture({ rowsPerQuery });
+    await client.exec("ALTER TABLE managed_session_events ADD COLUMN event_seq BIGINT");
+    const sequenced = async (id: string, second: number, seq: number) => {
+      await append(message(id, second));
+      await client.prepare("UPDATE managed_session_events SET event_seq = ? WHERE id = ?")
+        .bind(seq, id).run();
+    };
+    await append(message("legacy-history", 12));
+    await sequenced("seq-history", 14, 1);
+    const early = await subscribe(stream);
+    await sequenced("first", 10, 2);
+    const late = await subscribe(stream);
+    await sequenced("second", 2, 3);
+    await append(message("legacy-new", 1));
+    await stream.pollOnce();
+    await stream.pollOnce();
+    await settle();
+    expect(early.ids().filter((id) => id !== "legacy-new")).toEqual(["first", "second"]);
+    expect(early.ids().filter((id) => id === "legacy-new")).toHaveLength(1);
+    expect(late.ids().sort()).toEqual(["legacy-new", "second"]);
+    await early.close();
+    await late.close();
+  });
+
+  it("serves a quiet session before draining another session's backlog", async () => {
+    const { append, client, stream } = await fixture({ rowsPerQuery: 2 });
+    await client.exec("ALTER TABLE managed_session_events ADD COLUMN event_seq BIGINT");
+    const delivery: string[] = [];
+    const a = await subscribe(stream, {}, session.id, () => delivery.push("busy"));
+    const b = await subscribe(stream, {}, "session_a", () => delivery.push("quiet"));
+    for (let i = 1; i <= 8; i++) await append(message("a" + i, i));
+    await append(message("only", 10), "session_a");
+    await client.exec("UPDATE managed_session_events SET event_seq = processed_at");
+    await stream.pollOnce();
+    await settle();
+    expect(delivery.indexOf("quiet")).toBeLessThan(2);
+    expect(b.ids()).toEqual(["only"]);
+    expect(a.ids()).toHaveLength(8);
+    await a.close();
+    await b.close();
   });
 
   it("ends when another replica deletes the Session, which writes no terminal event", async () => {
