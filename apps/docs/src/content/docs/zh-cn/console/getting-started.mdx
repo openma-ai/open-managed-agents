@@ -62,6 +62,8 @@ import { Steps, Aside, LinkCard } from '@astrojs/starlight/components';
 
 ## 常见工作流
 
+自动重试期间，即使对话中显示限流错误，正在运行的 Session 也会保持 **Running**。请等重试结束后再决定是否重发。
+
 ### 添加 Vault，让 Agent 能调用私有 API
 
 1. **Vaults → New vault** — 选择 “Bearer token”，粘贴令牌，并绑定到主机（例如 `api.example.com`）。

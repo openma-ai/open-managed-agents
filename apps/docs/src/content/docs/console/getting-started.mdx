@@ -62,6 +62,8 @@ The left sidebar groups everything into three areas:
 
 ## Common workflows
 
+During an automatic retry, the session stays **Running** even if the conversation shows a rate limit error. Wait for the retry to finish before sending the same request again.
+
 ### Add a Vault so an agent can call a private API
 
 1. **Vaults → New vault** — pick "Bearer token", paste it, bind it to the host (e.g. `api.example.com`).

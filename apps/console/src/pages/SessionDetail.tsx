@@ -24,6 +24,7 @@ import {
   useTrajectoryLoader,
 } from "./session-detail/Trajectory";
 import type { Event } from "../lib/events";
+import type { ListedSessionEvent } from "../lib/session-exhausted-reconcile";
 import {
   reduceManagedDeltaFrame,
   type ManagedDeltaState,
@@ -408,15 +409,10 @@ export function SessionDetail() {
     // status_idle arrive as OpenMA session.running / session.idle.
     if (ev.type === "session.running") setStatus("running");
     if (ev.type === "session.idle") setStatus("idle");
-    // session.error → idle: defense-in-depth for the catch-all status_idle
-    // emit (processUserMessage finally) in case a future code path forgets
-    // to pair status_running with status_idle. Note: do NOT also map
-    // status_rescheduled — that's a transient retry-pending state, not a
-    // terminal one. Mapping it caused observed pill flicker
-    // running→idle→running→idle×3 during exponential-backoff retries
-    // (sess-y2bfxm1de4e1zqxm 2026-05-11). The next status_running event
-    // for the retry attempt naturally restores the pill.
-    if (ev.type === "session.error") {
+    // The codec can flatten the error message. Check the original retry
+    // disposition before applying the idle fallback for terminal errors.
+    // A rescheduled attempt still belongs to the running turn.
+    if (ev.type === "session.error" && (e as ListedSessionEvent).error?.retry_status?.type !== "retrying") {
       setStatus("idle");
     }
 

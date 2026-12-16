@@ -132,3 +132,42 @@ describe("SessionDetail gates history/stream/threads on the session lookup", () 
     expect(shouldSilenceApiErrorToast("/v1/sessions/sesn_x/threads?limit=100", 404)).toBe(false);
   });
 });
+
+it.each(["success", "exhausted", "terminal"] as const)(
+  "keeps the session running during a 429 retry until %s",
+  async (outcome) => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const at = (n: number) => new Date(1800000000000 + n).toISOString();
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const error = (type: string) => ({
+      type: "model_rate_limited_error", message: "HTTP 429", retry_status: { type },
+    });
+    managedApi.sessions.retrieve.mockResolvedValue({
+      id: "s1", status: "idle", agent: { id: "agent_1", metadata: {} },
+      created_at: at(0), metadata: {},
+    });
+    managedApi.sessions.threads.list.mockResolvedValue({ data: [] });
+    managedApi.sessions.events.list.mockResolvedValue({ data: [], next_page: null });
+    managedApi.sessions.events.stream.mockResolvedValue({
+      async *[Symbol.asyncIterator]() {
+        yield { id: "r", type: "session.status_running", processed_at: at(1) };
+        yield { id: "e", type: "session.error", error: error("retrying"), processed_at: at(2) };
+        yield { id: "s", type: "session.status_rescheduled", processed_at: at(3) };
+        await pending;
+        if (outcome === "success") {
+          yield { id: "r2", type: "session.status_running", processed_at: at(4) };
+          yield { id: "i", type: "session.status_idle", processed_at: at(5) };
+        } else {
+          yield { id: "end", type: "session.error", error: error(outcome), processed_at: at(4) };
+        }
+        await never();
+      },
+    });
+    mount("s1");
+    await screen.findByText(/HTTP 429/);
+    expect(screen.getByText(/^Running$/i)).toBeVisible();
+    finish();
+    expect(await screen.findByText(/^Idle$/i)).toBeVisible();
+  },
+);
