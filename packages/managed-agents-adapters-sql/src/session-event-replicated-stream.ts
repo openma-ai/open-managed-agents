@@ -25,22 +25,31 @@ import type {
  * subscribers see each event once. Remote subscribers receive canonical
  * events only (no token deltas), within one poll interval.
  *
- * One poll loop serves every subscriber in the process: each tick issues one
- * Session state query plus one event query per workspace chunk of subscribed
- * Sessions, and none when idle. A tail ends once its Session is deleted or
- * archived, after the rows committed before that are delivered.
+ * One poll loop serves every subscriber in the process. Each tick takes a
+ * bounded snapshot per workspace chunk and shares the page budget across
+ * Sessions. A tail ends after draining the snapshot on archive or deletion.
  */
 
 interface Position {
-  processedAt: number;
-  eventId: string;
+  seq: number;
+  // Older writers have no monotone sequence. A processing timestamp can
+  // move in either direction, so only identity distinguishes a late insert.
+  legacyIds: Set<string>;
+}
+
+interface Scan {
+  sessionId: string;
+  sequenced: boolean;
+  through: number;
+  cursor: number;
+  id: string;
 }
 
 interface EventRow {
-  session_id: string;
+  lane: number;
   thread_id: string | null;
   id: string;
-  processed_at: number | string;
+  sort_key: number | string;
   document: string;
 }
 
@@ -48,7 +57,7 @@ interface Tail {
   workspaceId: string;
   sessionId: string;
   threadId: string | undefined;
-  position: Position | undefined;
+  position: Position;
   deliver(event: StreamSessionEvent): void;
   /** End the stream after already delivered events (Session removed). */
   end(): void;
@@ -92,12 +101,6 @@ function isTerminal(event: StreamSessionEvent, thread: boolean): boolean {
     : event.type === "session.status_terminated" || event.type === "session.deleted";
 }
 
-function after(row: { processedAt: number; eventId: string }, position: Position | undefined): boolean {
-  if (position === undefined) return true;
-  return row.processedAt > position.processedAt
-    || (row.processedAt === position.processedAt && row.eventId > position.eventId);
-}
-
 class BoundedIdSet {
   readonly #ids = new Set<string>();
   constructor(private readonly capacity: number) {}
@@ -123,6 +126,7 @@ export class SqlReplicatedSessionEventStream
   readonly #rowsPerQuery: number;
   readonly #dedupeWindow: number;
   readonly #schedule: NonNullable<SqlReplicatedSessionEventStreamOptions["schedule"]>;
+  #sequenceColumn?: Promise<boolean>;
   #timer: { stop(): void } | null = null;
   #polling: Promise<void> | null = null;
 
@@ -136,6 +140,9 @@ export class SqlReplicatedSessionEventStream
     this.#rowsPerQuery = options.rowsPerQuery ?? 500;
     this.#dedupeWindow = options.dedupeWindow ?? 2048;
     this.#schedule = options.schedule ?? defaultSchedule;
+    if (![this.#rowsPerQuery, this.#sessionsPerQuery].every((n) => Number.isSafeInteger(n) && n > 0)) {
+      throw new Error("Session event query sizes must be positive integers");
+    }
     if (!Number.isSafeInteger(this.#pollIntervalMs) || this.#pollIntervalMs < 1) {
       throw new Error("Session event poll interval must be a positive integer");
     }
@@ -226,11 +233,7 @@ export class SqlReplicatedSessionEventStream
     const ready = (async () => {
       // Start the SQL tail at the current end of the log, so the stream stays
       // live-only like the local runtime stream it wraps.
-      const position = await this.latestPosition(
-        input.workspaceId,
-        input.sessionId,
-        threadId,
-      );
+      const position = await this.latestPosition(input.workspaceId, input.sessionId);
       if (finished) return;
       tail = {
         workspaceId: input.workspaceId,
@@ -330,8 +333,9 @@ export class SqlReplicatedSessionEventStream
         bySession.set(tail.sessionId, list);
       }
       const sessionIds = [...bySession.keys()];
-      for (let i = 0; i < sessionIds.length; i += this.#sessionsPerQuery) {
-        const chunk = sessionIds.slice(i, i + this.#sessionsPerQuery);
+      const size = Math.min(this.#sessionsPerQuery, this.#rowsPerQuery);
+      for (let i = 0; i < sessionIds.length; i += size) {
+        const chunk = sessionIds.slice(i, i + size);
         await this.pollChunk(workspaceId, chunk, bySession);
       }
     }
@@ -342,105 +346,142 @@ export class SqlReplicatedSessionEventStream
     sessionIds: string[],
     bySession: Map<string, Tail[]>,
   ): Promise<void> {
-    // One index range per Session, starting at the oldest subscriber
-    // position for that Session: (workspace_id, session_id, processed_at, id).
-    // Rows at or before an individual subscriber's position are filtered in
-    // memory, so subscribers of the same Session can sit at different points.
-    const cursors = new Map<string, Position>();
-    for (const sessionId of sessionIds) {
-      let floor: Position | undefined;
-      let unbounded = false;
-      for (const tail of bySession.get(sessionId) ?? []) {
-        if (tail.position === undefined) unbounded = true;
-        else if (floor === undefined || after(floor, tail.position)) floor = tail.position;
+    // Read state before draining. Stop at this tick's high-water mark even
+    // if one producer appends faster than we can deliver its backlog.
+    const hasSeq = await this.hasSequenceColumn();
+    const scope = "e.workspace_id = s.workspace_id AND e.session_id = s.id";
+    const states = await this.client.prepare(
+      `SELECT s.id, s.archived_at,
+              ${hasSeq ? `(SELECT MAX(e.event_seq) FROM managed_session_events e WHERE ${scope})` : "0"} AS high,
+              (SELECT COUNT(*) FROM managed_session_events e WHERE ${scope}
+                ${hasSeq ? "AND e.event_seq IS NULL" : ""}) AS legacy_count
+         FROM managed_sessions s
+        WHERE s.workspace_id = ? AND s.id IN (${sessionIds.map(() => "?").join(", ")})`,
+    ).bind(workspaceId, ...sessionIds).all<{
+      id: string; archived_at: number | null; high: number | string | null; legacy_count: number | string;
+    }>();
+
+    const removed = new Set(sessionIds);
+    const scans: Scan[] = [];
+    for (const state of states.results ?? []) {
+      if (state.archived_at === null) removed.delete(state.id);
+      const tails = bySession.get(state.id)!;
+      const low = Math.min(...tails.map((tail) => tail.position.seq));
+      const high = Number(state.high ?? -1);
+      if (hasSeq && high > low) {
+        scans.push({ sessionId: state.id, sequenced: true, cursor: low, through: high, id: "" });
       }
-      cursors.set(sessionId, unbounded || floor === undefined
-        ? { processedAt: -1, eventId: "" }
-        : floor);
-    }
-    // Deleting or archiving a Session writes no terminal event (and delete
-    // removes its event rows), so the log alone never ends these tails. Read
-    // Session state before draining, so rows written before the removal are
-    // still delivered ahead of the end of the stream.
-    const removed = await this.removedSessions(workspaceId, sessionIds);
-    for (;;) {
-      const active = [...cursors.entries()];
-      if (active.length === 0) break;
-      const where = active
-        .map(() => "(session_id = ? AND (processed_at > ? OR (processed_at = ? AND id > ?)))")
-        .join(" OR ");
-      const result = await this.client.prepare(
-        `SELECT session_id, thread_id, id, processed_at, document
-           FROM managed_session_events
-          WHERE workspace_id = ? AND (${where})
-          ORDER BY processed_at ASC, id ASC
-          LIMIT ?`,
-      ).bind(
-        workspaceId,
-        ...active.flatMap(([sessionId, position]) => [
-          sessionId,
-          position.processedAt,
-          position.processedAt,
-          position.eventId,
-        ]),
-        this.#rowsPerQuery,
-      ).all<EventRow>();
-      const rows = result.results ?? [];
-      for (const row of rows) {
-        const position = { processedAt: Number(row.processed_at), eventId: row.id };
-        cursors.set(row.session_id, position);
-        let event: StreamSessionEvent | null = null;
-        for (const tail of bySession.get(row.session_id) ?? []) {
-          if (!this.#tails.has(tail)) continue;
-          if (tail.threadId !== undefined && row.thread_id !== tail.threadId) continue;
-          if (!after(position, tail.position)) continue;
-          event ??= decodeSessionEventDocument(row.document).event;
-          tail.position = position;
-          tail.deliver(event);
-        }
+      // Legacy rows are append-only. Only revisit them when an ID is missing,
+      // never just because markProcessed changed a timestamp.
+      const count = Number(state.legacy_count);
+      if (tails.some((tail) => tail.position.legacyIds.size < count)) {
+        scans.push({ sessionId: state.id, sequenced: false, cursor: -Number.MAX_SAFE_INTEGER, through: count, id: "" });
       }
-      if (rows.length < this.#rowsPerQuery) break;
     }
+
+    await this.drainPages(workspaceId, scans, bySession, hasSeq);
     for (const sessionId of removed) {
-      for (const tail of bySession.get(sessionId) ?? []) {
+      for (const tail of bySession.get(sessionId)!) {
         if (this.#tails.has(tail)) tail.end();
       }
     }
   }
 
-  private async removedSessions(
+  private async drainPages(
     workspaceId: string,
-    sessionIds: string[],
-  ): Promise<string[]> {
-    const result = await this.client.prepare(
-      `SELECT id, archived_at FROM managed_sessions
-        WHERE workspace_id = ? AND id IN (${sessionIds.map(() => "?").join(", ")})`,
-    ).bind(workspaceId, ...sessionIds).all<{ id: string; archived_at: number | null }>();
-    const live = new Set(
-      (result.results ?? [])
-        .filter((row) => row.archived_at === null)
-        .map((row) => row.id),
-    );
-    return sessionIds.filter((sessionId) => !live.has(sessionId));
+    scans: Scan[],
+    bySession: Map<string, Tail[]>,
+    hasSeq: boolean,
+  ): Promise<void> {
+    while (scans.length) {
+      const batch = scans.splice(0, this.#rowsPerQuery);
+      const limit = Math.floor(this.#rowsPerQuery / batch.length);
+      const params: unknown[] = [];
+      // Each arm has its own LIMIT. A single global ORDER BY / LIMIT can
+      // keep a quiet Session behind every older row in a busy Session.
+      const arms = batch.map((scan, index) => {
+        params.push(workspaceId, scan.sessionId);
+        const key = scan.sequenced ? "event_seq" : "processed_at";
+        const predicate = scan.sequenced
+          ? "event_seq > ? AND event_seq <= ?"
+          : `${hasSeq ? "event_seq IS NULL AND " : ""}(processed_at > ? OR (processed_at = ? AND id > ?))`;
+        if (scan.sequenced) params.push(scan.cursor, scan.through);
+        else params.push(scan.cursor, scan.cursor, scan.id);
+        params.push(limit);
+        return `SELECT ${index} AS lane, page.* FROM (
+          SELECT thread_id, id, ${key} AS sort_key, document FROM managed_session_events
+           WHERE workspace_id = ? AND session_id = ? AND ${predicate}
+           ORDER BY ${key}, id LIMIT ?
+        ) AS page`;
+      });
+      const rows = await this.client.prepare(
+        `${arms.join(" UNION ALL ")} ORDER BY lane, sort_key, id`,
+      ).bind(...params).all<EventRow>();
+      const counts = batch.map(() => 0);
+      for (const row of rows.results ?? []) {
+        const scan = batch[row.lane]!;
+        counts[row.lane] = counts[row.lane]! + 1;
+        scan.cursor = Number(row.sort_key);
+        scan.id = row.id;
+        let event: StreamSessionEvent | undefined;
+        for (const tail of bySession.get(scan.sessionId)!) {
+          if (!this.#tails.has(tail)) continue;
+          const position = tail.position;
+          if (scan.sequenced ? scan.cursor <= position.seq : position.legacyIds.has(row.id)) continue;
+          if (tail.threadId === undefined || row.thread_id === tail.threadId) {
+            event ??= decodeSessionEventDocument(row.document).event;
+            tail.deliver(event);
+          }
+          // Advance over other threads as well, without publishing to them.
+          if (scan.sequenced) position.seq = scan.cursor;
+          else position.legacyIds.add(row.id);
+        }
+      }
+      batch.forEach((scan, i) => {
+        if (counts[i] !== limit) return;
+        if (bySession.get(scan.sessionId)!.some((tail) => this.#tails.has(tail) &&
+          (scan.sequenced ? tail.position.seq : tail.position.legacyIds.size) < scan.through)) {
+          scans.push(scan);
+        }
+      });
+    }
   }
 
-  private async latestPosition(
-    workspaceId: string,
-    sessionId: string,
-    threadId: string | undefined,
-  ): Promise<Position | undefined> {
-    const row = await this.client.prepare(
-      `SELECT id, processed_at FROM managed_session_events
+  private async hasSequenceColumn(): Promise<boolean> {
+    try {
+      this.#sequenceColumn ??= (async () => {
+        await this.client.prepare("SELECT event_seq FROM managed_session_events LIMIT 0").all();
+        return true;
+      })();
+      return await this.#sequenceColumn;
+    } catch (error) {
+      if (/no such column|unknown column|column .* does not exist/i.test(String(error))) {
+        this.#sequenceColumn = Promise.resolve(false);
+        return false;
+      }
+      this.#sequenceColumn = undefined;
+      throw error;
+    }
+  }
+
+  private async latestPosition(workspaceId: string, sessionId: string): Promise<Position> {
+    const hasSeq = await this.hasSequenceColumn();
+    // Capture both lanes in one statement. Do not replay pre-subscription
+    // history, including legacy rows with an earlier processing timestamp.
+    const rows = await this.client.prepare(
+      `SELECT id, ${hasSeq ? "event_seq" : "NULL AS event_seq"}
+         FROM managed_session_events
         WHERE workspace_id = ? AND session_id = ?
-          ${threadId === undefined ? "" : "AND thread_id = ?"}
-        ORDER BY processed_at DESC, id DESC
-        LIMIT 1`,
-    ).bind(
-      workspaceId,
-      sessionId,
-      ...(threadId === undefined ? [] : [threadId]),
-    ).first<{ id: string; processed_at: number | string }>();
-    if (row === null) return undefined;
-    return { processedAt: Number(row.processed_at), eventId: row.id };
+        ${hasSeq ? `AND (event_seq IS NULL OR event_seq = (
+          SELECT MAX(event_seq) FROM managed_session_events WHERE workspace_id = ? AND session_id = ?
+        ))` : ""}`,
+    ).bind(workspaceId, sessionId, ...(hasSeq ? [workspaceId, sessionId] : []))
+      .all<{ id: string; event_seq: number | string | null }>();
+    const position: Position = { seq: -1, legacyIds: new Set() };
+    for (const row of rows.results ?? []) {
+      if (row.event_seq === null) position.legacyIds.add(row.id);
+      else position.seq = Number(row.event_seq);
+    }
+    return position;
   }
 }
