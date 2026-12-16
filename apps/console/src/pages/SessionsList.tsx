@@ -867,19 +867,21 @@ export function SessionsList() {
           </div>
           <div>
             <Label htmlFor="session-title" className="text-sm text-fg-muted block mb-1">Title <span className="text-fg-subtle">(optional)</span></Label>
-            {/* autoComplete=off + an unrecognised name to defeat Chrome /
-                Safari email autofill — first text input in the dialog
-                got pre-filled with the user's saved email otherwise.
-                Spread register() first, then override name so the input
-                renders the autofill-defeating attribute while RHF still
-                tracks the field by its registered name internally. */}
-            <Input
-              id="session-title"
-              {...register("title")}
-              name="oma-session-title"
-              className={inputCls}
-              placeholder="My conversation"
-              autoComplete="off"
+            {/* Keep the autofill-resistant DOM name. Controller binds changes
+                to the form field independently of the input's name. */}
+            <Controller
+              control={control}
+              name="title"
+              render={({ field }) => (
+                <Input
+                  {...field}
+                  id="session-title"
+                  name="oma-session-title"
+                  className={inputCls}
+                  placeholder="My conversation"
+                  autoComplete="off"
+                />
+              )}
             />
           </div>
 
