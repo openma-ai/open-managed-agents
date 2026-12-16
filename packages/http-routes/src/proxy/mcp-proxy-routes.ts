@@ -5,6 +5,7 @@ import { bufferRequestBody, type ReplayableBody } from "./forward";
 import { forwardMcpProxyTarget } from "./mcp-proxy-forward";
 import type { McpProxyPorts } from "./mcp-proxy-ports";
 import { resolveMcpProxyTarget, type McpProxyTargetRequest } from "./mcp-proxy-target";
+import { captureMcpProxyCall } from "./mcp-receipt-capture";
 
 export interface McpProxyRequest extends McpProxyTargetRequest {
   method: string;
@@ -14,6 +15,8 @@ export interface McpProxyRequest extends McpProxyTargetRequest {
   /** The caller's lifecycle signal, if the host exposes one. */
   signal?: AbortSignal | null;
   callerKind: "http" | "rpc-mcp";
+  /** Execution / work attribution when authenticated by a sandbox or Work token. */
+  executionId?: string | null;
 }
 
 /**
@@ -38,16 +41,70 @@ export async function forwardMcpProxyRequest(
   const hooks = ports.accessLoss === undefined
     ? undefined
     : await bindAccessLossHooks(ports.accessLoss, { ...scope, requestBody: mcpRequestBodyText(body) });
-  const response = await forwardMcpProxyTarget(ports, {
+  const usedUpstreamTokens: string[] = [];
+  if (target.upstreamToken) usedUpstreamTokens.push(target.upstreamToken);
+  const requestBody = selection?.body ?? body;
+
+  const executeForward = () => forwardMcpProxyTarget(ports, {
     workspaceId: request.workspaceId,
     target,
     method: request.method,
     headers: request.headers,
-    body: selection?.body ?? body,
+    body: requestBody,
     signal: request.signal,
     audit: { sessionId: request.sessionId, serverName: request.serverName, callerKind: request.callerKind },
     ...(hooks !== undefined && { onFinal: (result) => hooks.onFinal(result) }),
+    onUpstreamToken: (token) => { usedUpstreamTokens.push(token); },
   });
+
+  let adapterCallSeq = 0;
+  const response = ports.receipts === undefined
+    ? await executeForward()
+    : await captureMcpProxyCall({
+        store: ports.receipts,
+        log: ports.log,
+        workspaceId: request.workspaceId,
+        sessionId: request.sessionId,
+        executionId: request.executionId ?? null,
+        serverName: request.serverName,
+        callerKind: request.callerKind,
+        method: request.method,
+        requestHeaders: request.headers,
+        requestBody,
+        signal: request.signal,
+        getUsedUpstreamTokens: () => usedUpstreamTokens,
+        forward: executeForward,
+        callUpstreamTool: async (toolInput, callSignal) => {
+          const forwardHeaders = new Headers({
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          });
+          const mcpSessionId = request.headers.get("mcp-session-id");
+          if (mcpSessionId) forwardHeaders.set("mcp-session-id", mcpSessionId);
+          const protocolVersion = request.headers.get("mcp-protocol-version");
+          if (protocolVersion) forwardHeaders.set("mcp-protocol-version", protocolVersion);
+          const subResponse = await forwardMcpProxyTarget(ports, {
+            workspaceId: request.workspaceId,
+            target,
+            method: "POST",
+            headers: forwardHeaders,
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: `oma-adapter-${++adapterCallSeq}`,
+              method: "tools/call",
+              params: { name: toolInput.name, arguments: toolInput.arguments },
+            }),
+            signal: callSignal ?? request.signal,
+            audit: { sessionId: request.sessionId, serverName: request.serverName, callerKind: request.callerKind },
+            onUpstreamToken: (token) => { usedUpstreamTokens.push(token); },
+          });
+          return {
+            status: subResponse.status,
+            bodyText: await subResponse.text(),
+            contentType: subResponse.headers.get("content-type"),
+          };
+        },
+      });
   return selection === undefined ? response : selection.filterResponse(response);
 }
 
@@ -62,9 +119,17 @@ export function createMcpProxyRoutes<E extends Env>(
 ) {
   const routes = new Hono<E>();
   routes.all("/:sessionId/:serverName", async (context) => {
-    const workspaceId = (context.var as { tenant_id?: string }).tenant_id;
+    const vars = context.var as {
+      tenant_id?: string;
+      auth_credential?: { type?: string; workId?: string };
+    };
+    const workspaceId = vars.tenant_id;
     if (!workspaceId) return Response.json({ error: "Unauthorized" }, { status: 401 });
     const request = context.req.raw;
+    const executionId = vars.auth_credential?.type === "environment_work_session"
+      && typeof vars.auth_credential.workId === "string"
+      ? vars.auth_credential.workId
+      : null;
     return forwardMcpProxyRequest(await portsFor(workspaceId, context), {
       workspaceId,
       sessionId: context.req.param("sessionId"),
@@ -74,6 +139,7 @@ export function createMcpProxyRoutes<E extends Env>(
       body: () => bufferRequestBody(request),
       signal: request.signal,
       callerKind: "http",
+      executionId,
     });
   });
   return routes;
@@ -111,6 +177,7 @@ export function createMcpProxyBinding(
         body: () => bufferRequestBody(request),
         signal: request.signal,
         callerKind: "rpc-mcp",
+        executionId: request.headers.get("x-oma-execution-id") ?? null,
       });
     },
   };

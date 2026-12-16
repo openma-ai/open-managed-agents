@@ -151,4 +151,15 @@ export type {
 } from "./environment-packages";
 
 export { reconcileSandboxResourceEnvironment } from "./resource-environment";
-export type { SessionResourceFacts } from "@open-managed-agents/runtime-resource-contract";
+export {
+  SESSION_MCP_RECEIPTS_CALLS_PATH,
+  SESSION_MCP_RECEIPTS_CAPABILITIES_PATH,
+  SESSION_MCP_RECEIPTS_INDEX_PATH,
+  SESSION_MCP_RECEIPTS_ROOT,
+  sessionMcpReceiptsResourceFact,
+} from "@open-managed-agents/runtime-resource-contract";
+export type {
+  SessionMcpReceiptsMode,
+  SessionMcpReceiptsResourceFact,
+  SessionResourceFacts,
+} from "@open-managed-agents/runtime-resource-contract";

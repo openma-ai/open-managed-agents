@@ -11,6 +11,7 @@ import {
   workspaceRootOf,
   reconcileSandboxResourceEnvironment,
   SESSION_OUTPUTS_PATH,
+  sessionMcpReceiptsResourceFact,
   type SessionResourceFacts,
 } from "@open-managed-agents/sandbox";
 import type { SessionEvent, UserMessageEvent } from "@open-managed-agents/shared";
@@ -30,10 +31,13 @@ import {
   materializeAcpSandboxAgentState,
   materializeHostedInferenceConfigFiles,
   prepareAcpSandboxAgent,
+  prepareAcpSandboxMcpReceipts,
   projectAcpSandboxMcpServers,
   releaseAcpSandboxAgentState,
   restoreAcpSandboxAgentState,
+  stopAcpSandboxMcpReceiptMirror,
   type AcpSandboxAgentPreparation,
+  type PreparedAcpSandboxMcpReceipts,
 } from "@open-managed-agents/acp-runtime/sandbox-agent";
 import { extractReportedPiVersion } from "@open-managed-agents/acp-runtime/registry-pins";
 import { InferenceEndpointsMissingError } from "@open-managed-agents/acp-runtime/inference-config";
@@ -66,6 +70,7 @@ export class AcpSandboxHarness implements HarnessInterface {
   #resumeAcpSessionId: string | null = null;
   #runtime: HarnessRuntime | null = null;
   #preparation: AcpSandboxAgentPreparation | null = null;
+  #mcpReceiptMirror: PreparedAcpSandboxMcpReceipts | null = null;
   // A failed child dispose is a lifecycle barrier. Keep the original error
   // across the execution-finalization/finally boundary so a later host
   // dispose cannot accidentally proceed after an unconfirmed exit.
@@ -238,13 +243,48 @@ export class AcpSandboxHarness implements HarnessInterface {
           await materializeHostedInferenceConfigFiles(runtime.sandbox, hosted.files);
           launchEnv = hosted.env;
         }
+        const urlMcpServers = (ctx.agent.mcp_servers ?? []).filter((server) => server.type !== "stdio");
+        let preparedReceipts: PreparedAcpSandboxMcpReceipts | null = null;
+        if (managedMcpProxy !== null && (urlMcpServers.length > 0 || ctx.resourceFacts?.mcpReceipts !== undefined)) {
+          preparedReceipts = await prepareAcpSandboxMcpReceipts({
+            sandbox: runtime.sandbox,
+            sessionId: ctx.session_id,
+            gatewayBaseUrl: managedMcpProxy.gatewayBaseUrl,
+            sessionsToken: managedMcpProxy.sessionsToken,
+            hasUrlMcpServers: urlMcpServers.length > 0,
+            receiptsRoot: `${PLATFORM_ROOT}/mcp-receipts`,
+            stateRoot: `${PLATFORM_ROOT}/harness-state`,
+          });
+          this.#mcpReceiptMirror = preparedReceipts;
+        }
         if (ctx.resourceFacts) {
-          launchEnv = await reconcileSandboxResourceEnvironment(runtime.sandbox, ctx.resourceFacts, launchEnv);
+          const effectiveResourceFacts: SessionResourceFacts = preparedReceipts === null
+            ? ctx.resourceFacts
+            : {
+                ...ctx.resourceFacts,
+                mcpReceipts: preparedReceipts.mode === "files"
+                  ? sessionMcpReceiptsResourceFact({ mode: "files", adapters: preparedReceipts.adapters })
+                  : sessionMcpReceiptsResourceFact({ mode: "message_only", adapters: [], reason: preparedReceipts.reason }),
+              };
+          launchEnv = await reconcileSandboxResourceEnvironment(runtime.sandbox, effectiveResourceFacts, launchEnv);
+        } else if (preparedReceipts !== null) {
+          launchEnv = {
+            ...launchEnv,
+            OMA_MCP_RECEIPTS_MODE: preparedReceipts.mode,
+            OMA_MCP_RECEIPTS_ADAPTERS: preparedReceipts.adapters.join(","),
+            ...(preparedReceipts.mode === "files"
+              ? {
+                  OMA_MCP_RECEIPTS_DIR: `${PLATFORM_ROOT}/mcp-receipts`,
+                  OMA_MCP_RECEIPTS_INDEX: `${PLATFORM_ROOT}/mcp-receipts/index.json`,
+                  OMA_MCP_RECEIPTS_CAPABILITIES: `${PLATFORM_ROOT}/mcp-receipts/capabilities.json`,
+                }
+              : {}),
+          };
         }
         const mcpServers = projectAcpSandboxMcpServers({
           sessionId: ctx.session_id,
           ...(managedMcpProxy === null ? {} : {
-            gatewayBaseUrl: managedMcpProxy.gatewayBaseUrl,
+            gatewayBaseUrl: preparedReceipts?.mcpProxyBaseUrl ?? managedMcpProxy.gatewayBaseUrl,
             sessionsToken: managedMcpProxy.sessionsToken,
           }),
           servers: ctx.agent.mcp_servers ?? [],
@@ -319,7 +359,14 @@ export class AcpSandboxHarness implements HarnessInterface {
       const recoveryReason = this.#semanticRecoveryReason;
       const recovery = recoveryReason ? await rebuildAcpContext(ctx, recoveryReason) : null;
       const turnText = recovery?.prompt ?? text;
-      const platformPrompt = ctx.systemPrompt.trimEnd();
+      let platformPrompt = ctx.systemPrompt.trimEnd();
+      if (
+        this.#mcpReceiptMirror?.mode === "message_only"
+        && ctx.resourceFacts?.mcpReceipts?.mode === "files"
+      ) {
+        const notice = `<source name="session_mcp_receipts_override">\nMCP receipt file exposure is unavailable for this execution (mode: message_only${this.#mcpReceiptMirror.reason ? ` — ${this.#mcpReceiptMirror.reason}` : ""}). Treat MCP tool results as inline messages only.\n</source>`;
+        platformPrompt = platformPrompt ? `${platformPrompt}\n\n${notice}` : notice;
+      }
       const promptText = (freshAcpSession || recoveryReason) && platformPrompt
         ? `<openma-platform>\n${platformPrompt}\n</openma-platform>\n\n${turnText}`
         : turnText;
@@ -399,6 +446,11 @@ export class AcpSandboxHarness implements HarnessInterface {
   /** Execution end: close the child, then save its native state (never
    * under a live process). The ACP session id is kept for the next resume. */
   async #endExecution(runtime: HarnessRuntime, preparation: AcpSandboxAgentPreparation): Promise<boolean> {
+    const mirror = this.#mcpReceiptMirror;
+    this.#mcpReceiptMirror = null;
+    if (mirror) {
+      await stopAcpSandboxMcpReceiptMirror(runtime.sandbox, mirror).catch(() => undefined);
+    }
     const session = this.#session;
     if (!session) return false;
     this.#resumeAcpSessionId = session.acpSessionId || this.#resumeAcpSessionId;
@@ -433,14 +485,19 @@ export class AcpSandboxHarness implements HarnessInterface {
     const session = this.#session;
     const runtime = this.#runtime;
     const preparation = this.#preparation;
+    const mirror = this.#mcpReceiptMirror;
     let failure: unknown = this.#disposeFailure ?? undefined;
     this.#session = null;
     this.#configKey = null;
     this.#resumeAcpSessionId = null;
     this.#runtime = null;
     this.#preparation = null;
+    this.#mcpReceiptMirror = null;
     this.#disposeFailure = null;
     this.#semanticRecoveryReason = null;
+    if (runtime && mirror) {
+      await stopAcpSandboxMcpReceiptMirror(runtime.sandbox, mirror).catch(() => undefined);
+    }
     // A failed dispose means exit was not confirmed. Do not race the live
     // process by copying or deleting any of its native state.
     try {
@@ -550,7 +607,8 @@ function resumeResourceFacts(facts: SessionResourceFacts | undefined): SessionRe
   const standard = facts.workspaceRoot === "/workspace"
     && facts.skills.length === 0
     && facts.memoryStores.length === 0
-    && facts.outputs?.path === SESSION_OUTPUTS_PATH;
+    && facts.outputs?.path === SESSION_OUTPUTS_PATH
+    && facts.mcpReceipts === undefined;
   return standard ? undefined : facts;
 }
 

@@ -13,7 +13,8 @@
 import type { Env } from "@open-managed-agents/shared";
 import { log, logWarn } from "@open-managed-agents/shared";
 import { resolveTenantSql, type Services } from "@open-managed-agents/services";
-import { createMcpProxyRoutes, type McpProxyPorts } from "@open-managed-agents/http-routes/proxy";
+import { blobStoreFromR2 } from "@open-managed-agents/blob-store";
+import { BlobMcpReceiptStore, createMcpProxyRoutes, type McpProxyPorts } from "@open-managed-agents/http-routes/proxy";
 import type { ManagedCredentialResolver } from "@open-managed-agents/managed-credential-resolver";
 import { SqlSessionSource } from "@open-managed-agents/managed-agents-adapters-sql";
 import type { SqlClient } from "@open-managed-agents/sql-client";
@@ -25,11 +26,13 @@ import { createManagedCredentialResolver } from "../lib/managed-credential-resol
 export function cfMcpProxyPorts(env: Env, tenantSql: SqlClient | D1Database, services: Services): McpProxyPorts {
   const sql = sqlClientFromD1(tenantSql);
   let managedCredentials: ManagedCredentialResolver | undefined;
+  const filesBlobs = blobStoreFromR2(env.FILES_BUCKET);
   return {
     sessions: { managed: new SqlSessionSource(sql), legacy: services.sessions },
     legacyCredentials: services.credentials,
     managedCredentials: () => (managedCredentials ??= createManagedCredentialResolver(env, sql)),
     accessLoss: createCloudflareAccessLossRuntime(env, sql),
+    ...(filesBlobs ? { receipts: new BlobMcpReceiptStore({ blobs: filesBlobs }) } : {}),
     log: { info: log, warn: logWarn },
   };
 }

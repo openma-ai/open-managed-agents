@@ -1,9 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  reconcileSessionResourceEnvironment,
+  SESSION_MCP_RECEIPTS_CAPABILITIES_PATH,
+  SESSION_MCP_RECEIPTS_INDEX_PATH,
+  SESSION_MCP_RECEIPTS_ROOT,
   SESSION_MEMORY_ROOT,
   SESSION_OUTPUTS_PATH,
   SESSION_SKILLS_ROOT,
   SESSION_WORKSPACE_ROOT,
+  sessionMcpReceiptsResourceFact,
   sessionMemoryResourceFact,
   sessionMemoryStorePath,
   sessionResourceEnvironment,
@@ -132,5 +137,45 @@ describe("Session resource facts contract", () => {
     expect(a.map(r => r.source)).toEqual(["skill_files:sk", "memory:ms", "session_outputs"]);
     expect(a[0]!.text).toContain('Skill "sk"');
     expect(JSON.stringify(sessionResourceReminders(build()))).toBe(JSON.stringify(a));
+  });
+
+  it("advertises MCP receipt file capability and message_only mode explicitly in env and guidance", () => {
+    const filesFacts = sessionResourceFacts({
+      outputs: { path: SESSION_OUTPUTS_PATH },
+      mcpReceipts: sessionMcpReceiptsResourceFact({ mode: "files", adapters: ["zlib-base64-v1", "zlib-base64-v1"] }),
+    });
+    expect(sessionResourceEnvironment(filesFacts)).toEqual({
+      OMA_OUTPUTS_DIR: SESSION_OUTPUTS_PATH,
+      OMA_MCP_RECEIPTS_MODE: "files",
+      OMA_MCP_RECEIPTS_ADAPTERS: "zlib-base64-v1",
+      OMA_MCP_RECEIPTS_DIR: SESSION_MCP_RECEIPTS_ROOT,
+      OMA_MCP_RECEIPTS_INDEX: SESSION_MCP_RECEIPTS_INDEX_PATH,
+      OMA_MCP_RECEIPTS_CAPABILITIES: SESSION_MCP_RECEIPTS_CAPABILITIES_PATH,
+    });
+    const [filesReminder] = sessionResourceReminders(filesFacts, { outputsGuidedByPlatform: true });
+    expect(filesReminder?.source).toBe("session_mcp_receipts");
+    expect(filesReminder?.text).toContain("/oma/mcp-receipts/index.json");
+    expect(filesReminder?.text).toContain("enabled adapters: zlib-base64-v1");
+
+    const messageOnlyFacts = sessionResourceFacts({
+      mcpReceipts: sessionMcpReceiptsResourceFact({ mode: "message_only", reason: "storage unavailable" }),
+    });
+    expect(reconcileSessionResourceEnvironment(
+      messageOnlyFacts,
+      { OMA_MCP_RECEIPTS_DIR: "/stale", OMA_MCP_RECEIPTS_INDEX: "/stale/index.json", KEEP: "1" },
+    )).toEqual({
+      OMA_MCP_RECEIPTS_DIR: undefined,
+      OMA_MCP_RECEIPTS_INDEX: undefined,
+      OMA_MCP_RECEIPTS_MODE: "message_only",
+      OMA_MCP_RECEIPTS_ADAPTERS: "",
+      KEEP: "1",
+    });
+    const [msgOnlyReminder] = sessionResourceReminders(messageOnlyFacts);
+    expect(msgOnlyReminder?.source).toBe("session_mcp_receipts");
+    expect(msgOnlyReminder?.text).toContain("mode: message_only");
+    expect(msgOnlyReminder?.text).toContain("storage unavailable");
+
+    expect(() => sessionMcpReceiptsResourceFact({ mode: "files", directory: "relative/path" })).toThrow("absolute");
+    expect(() => sessionMcpReceiptsResourceFact({ mode: "files", directory: "/" })).toThrow("dedicated");
   });
 });

@@ -52,9 +52,10 @@ describe("Vercel Function build", () => {
     // Soft budget: SDK 1.3.0 grew the vercel function artifact ~130KB over 16MiB.
     // Shared MCP tool authorization (#568) adds ~2.5KB, ATIF v1.6 trajectory
     // projection (#452) adds ~26KB, the mabox sandbox adapter (#682) adds ~49KB,
-    // and stateless execution consumers (#525) plus selectable pi-acp Pi versions
-    // (#570) add ~30KB; retain a narrow soft margin.
-    expect(firstBuild.bytes).toBeLessThan(17_150_000);
+    // stateless execution consumers (#525) plus selectable pi-acp Pi versions
+    // (#570) add ~30KB, and session-scoped MCP receipt files (#567) add ~65KB;
+    // retain a narrow soft margin.
+    expect(firstBuild.bytes).toBeLessThan(17_210_000);
   });
 
   it("loads as a Node ESM handler and fails closed without deployment config", async () => {

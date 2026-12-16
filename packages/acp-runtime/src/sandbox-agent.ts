@@ -17,6 +17,12 @@ import {
   resolvePinnedAcpRegistryAgent,
   type PinnedAcpRegistryAgent,
 } from "./acp-registry-pins.js";
+export {
+  prepareAcpSandboxMcpReceipts,
+  stopAcpSandboxMcpReceiptMirror,
+  type PrepareAcpSandboxMcpReceiptsInput,
+  type PreparedAcpSandboxMcpReceipts,
+} from "./mcp-receipt-mirror.js";
 
 /**
  * The small amount of per-agent knowledge needed before an ACP child starts.
