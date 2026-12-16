@@ -14,6 +14,7 @@ import {
 } from "@open-managed-agents/queue";
 import { InMemoryBlobStore } from "@open-managed-agents/blob-store";
 import { ensureSessionExecutionClaimLockSchema, SqlSessionExecutionCoordinator } from "@open-managed-agents/session-runtime-sql";
+import { ensureTenantSqlite } from "@open-managed-agents/control-plane-node";
 import { NodeManagedWorkspaceCheckpoints } from "../../../packages/control-plane-node/src/lib/node-managed-workspace-checkpoints";
 import {
   createMysql2SqlClient,
@@ -590,6 +591,75 @@ describe("main-node MySQL composition root", () => {
       expect(rows[0]?.tenant_id).toBeTruthy();
     } finally {
       await db.end();
+    }
+  });
+
+  it("provisions exactly one default workspace under concurrent first access across two MySQL pools", async () => {
+    const userId = `mysql-concurrent-${Date.now()}`;
+    const displayName = `MySQL Concurrent ${userId}`;
+    const poolA = await createMysql2SqlClient(mysqlContainer.getConnectionUri());
+    const poolB = await createMysql2SqlClient(mysqlContainer.getConnectionUri());
+    try {
+      const ids = await Promise.all(
+        Array.from({ length: 12 }, (_, index) =>
+          ensureTenantSqlite(
+            index % 2 === 0 ? poolA : poolB,
+            userId,
+            displayName,
+            null,
+          ),
+        ),
+      );
+      expect(new Set(ids).size).toBe(1);
+      const tenantId = ids[0]!;
+
+      const tenants = await poolA
+        .prepare(`SELECT id FROM "tenant" WHERE name = ?`)
+        .bind(`${displayName}'s workspace`)
+        .all<{ id: string }>();
+      expect(tenants.results).toEqual([{ id: tenantId }]);
+
+      const memberships = await poolA
+        .prepare(
+          "SELECT user_id, tenant_id, role FROM membership WHERE user_id = ?",
+        )
+        .bind(userId)
+        .all<{ user_id: string; tenant_id: string; role: string }>();
+      expect(memberships.results).toEqual([
+        { user_id: userId, tenant_id: tenantId, role: "owner" },
+      ]);
+
+      // Explicit creation of an additional workspace remains allowed.
+      const extraTenantId = `tn_mysql_extra_${Date.now()}`;
+      const now = Date.now() + 1000;
+      await poolA
+        .prepare(
+          `INSERT INTO "tenant" (id, name, "createdAt", "updatedAt") VALUES (?, ?, ?, ?)`,
+        )
+        .bind(extraTenantId, "Extra MySQL Workspace", now, now)
+        .run();
+      await poolA
+        .prepare(
+          `INSERT INTO "membership" (user_id, tenant_id, role, created_at) VALUES (?, ?, 'owner', ?)`,
+        )
+        .bind(userId, extraTenantId, now)
+        .run();
+      expect(
+        await ensureTenantSqlite(poolB, userId, displayName, null),
+      ).toBe(tenantId);
+    } finally {
+      await poolA
+        .prepare(
+          `DELETE FROM "tenant" WHERE id IN (SELECT tenant_id FROM membership WHERE user_id = ?) OR name = ?`,
+        )
+        .bind(userId, `${displayName}'s workspace`)
+        .run();
+      await poolA
+        .prepare("DELETE FROM membership WHERE user_id = ?")
+        .bind(userId)
+        .run();
+      await poolA.close();
+      await poolB.close();
     }
   });
 });
