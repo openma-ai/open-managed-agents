@@ -203,6 +203,35 @@ describe("SqlSessionEventStore queued input processing", () => {
       for (const event of events) expect(event).not.toHaveProperty('source_position');
     });
   }
+  it("pages once in both directions when consumption moves a timestamped result", async () => {
+    const scope = { workspaceId: "w", sessionId: "session_01" };
+    await append([{
+      id: "b", type: "user.tool_result", toolUseId: "u",
+      content: [{ type: "text", text: "ok" }], processedAt: at(5),
+    }], at(5));
+    await append([message("a")], at(10));
+    await store.markProcessed({
+      ...scope, eventIds: ["b"], consumedByExecutionId: "exec", processedAt: at(20),
+    });
+    await append([message("c")], at(30));
+
+    const events = await list();
+    expect(events.map((event) => event.id)).toEqual(["a", "b", "c"]);
+    expect(events[1]!.processedAt).toBe(at(5));
+    for (const order of ["asc", "desc"] as const) {
+      const ids: string[] = [];
+      let position: { processedAt: string; eventId: string } | undefined;
+      // One extra page detects loops without letting a bad cursor hang the test.
+      for (let page = 0; page <= events.length; page++) {
+        const [row] = await store.list({ ...scope, order, limit: 1, ...(position && { position }) });
+        if (!row) break;
+        ids.push(row.id);
+        position = { processedAt: sessionEventSortTime(row)!, eventId: row.id };
+      }
+      expect.soft(ids).toEqual(order === "asc" ? ["a", "b", "c"] : ["c", "b", "a"]);
+    }
+  });
+
   it('B1 atomically binds every batch input to its lane execution and losing appends leave no rows', async () => {
     const coordinator = await coordinated();
     await append([{ id: 'D', type: 'user.define_outcome', description: 'goal', rubric: 'ok', maxIterations: 1, outcomeId: 'o', processedAt: at(1) }, message('M'), { ...message('C'), sessionThreadId: 'child' }], at(1));
