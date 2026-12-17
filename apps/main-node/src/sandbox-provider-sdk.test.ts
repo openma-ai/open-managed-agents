@@ -29,6 +29,7 @@ describe("assertSandboxProviderSdk", () => {
       sprites: "@fly/sprites",
       groundbox: "@groundbox/sdk",
       sandboxplease: "sandboxplease",
+      boxd: "@boxd-sh/sdk",
     });
   });
 

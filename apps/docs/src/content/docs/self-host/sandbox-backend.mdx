@@ -74,6 +74,7 @@ factory reads only its own keys (`E2B_API_KEY`, `BOXRUN_URL`, `SANDBOX_IMAGE`,
 | `e2b` | `@open-managed-agents/sandbox-adapter-e2b` |
 | `groundbox` | `@open-managed-agents/sandbox-adapter-groundbox` |
 | `sandboxplease` | `@open-managed-agents/sandbox-adapter-sandboxplease` |
+| `boxd` | `@open-managed-agents/sandbox-adapter-boxd` |
 
 For the Node sandbox backend, select `SANDBOX_PROVIDER=sandboxplease` and set
 `SANDBOXPLEASE_API_KEY`. Install the optional `sandboxplease@0.5.0` SDK in the
@@ -341,6 +342,7 @@ Anything else must be on `PATH` (`command -v`). Success prints
 | Daytona / BoxRun `sandboxFactory` | `SANDBOX_IMAGE`, default `node:22-slim` when unset |
 | Groundbox `sandboxFactory` | `GROUNDBOX_TEMPLATE`, else `SANDBOX_IMAGE`, else the Groundbox account's default template |
 | LiteBox `sandboxFactory` | `SANDBOX_IMAGE`, default `node:22-bookworm` when unset |
+| boxd (Sandbox SDK v2) | `BOXD_SNAPSHOT` (a boxd snapshot name), else boxd's default Ubuntu image. `SANDBOX_IMAGE` is not read |
 
 Those factory defaults apply to the tool-sandbox path. They are not a promise
 that the managed-runtime preset will fill in an image.

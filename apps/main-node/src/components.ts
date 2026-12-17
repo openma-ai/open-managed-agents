@@ -26,6 +26,7 @@ import type { SandboxFactory, SandboxPort, SandboxProviderPort, SandboxRuntimePo
 
 import { createBetterAuthComponent } from "./auth/node-auth.js";
 import { createFilesBlobs, createMemoryBlobs } from "./blobs.js";
+import { createNodeBoxdSessionAdapter } from "./boxd-session-adapter.js";
 import type { NodeConfig } from "./config.js";
 import { openNodeDatabase } from "./database.js";
 import { createNodeE2BSessionAdapter } from "./e2b-session-adapter.js";
@@ -182,7 +183,7 @@ async function loadSandboxFactory(config: NodeConfig): Promise<SandboxFactory> {
 
 /**
  * Resolves a provider's native Sandbox SDK v2 adapter, where one exists
- * (`SANDBOX_PROVIDER=e2b | mabox | sandboxplease`, and every new provider going forward).
+ * (`SANDBOX_PROVIDER=e2b | mabox | sandboxplease | boxd`, and every new provider going forward).
  * Legacy providers without a v2 adapter return `undefined` and fall back to
  * their legacy v1 `sandboxFactory` through the v1 bridge.
  */
@@ -201,6 +202,10 @@ async function createSessionSandboxAdapter(config: NodeConfig): Promise<NodeSess
   if (selection.provider === "sandboxplease") {
     assertSandboxProviderSdk(selection);
     return createNodeSandboxPleaseSessionAdapter(environment, idlePauseMs);
+  }
+  if (selection.provider === "boxd") {
+    assertSandboxProviderSdk(selection);
+    return createNodeBoxdSessionAdapter(environment);
   }
   return undefined;
 }

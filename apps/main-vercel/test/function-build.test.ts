@@ -53,9 +53,9 @@ describe("Vercel Function build", () => {
     // Shared MCP tool authorization (#568) adds ~2.5KB, ATIF v1.6 trajectory
     // projection (#452) adds ~26KB, the mabox sandbox adapter (#682) adds ~49KB,
     // stateless execution consumers (#525) plus selectable pi-acp Pi versions
-    // (#570) add ~30KB, and session-scoped MCP receipt files (#567) add ~65KB;
-    // retain a narrow soft margin.
-    expect(firstBuild.bytes).toBeLessThan(17_210_000);
+    // (#570) add ~30KB, session-scoped MCP receipt files (#567) add ~65KB, and
+    // the boxd sandbox adapter adds ~15KB; retain a narrow soft margin.
+    expect(firstBuild.bytes).toBeLessThan(17_230_000);
   });
 
   it("loads as a Node ESM handler and fails closed without deployment config", async () => {
