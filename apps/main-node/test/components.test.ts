@@ -104,6 +104,22 @@ describe("nodeDefaults", () => {
     } finally { await components.database.stop?.(); }
   });
 
+  it("composes SandboxPlease through its Sandbox SDK v2 Session adapter", async () => {
+    const config = testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "sandboxplease",
+      SANDBOXPLEASE_API_KEY: "test-key",
+    });
+    const components = await nodeDefaults(config);
+    try {
+      expect(typeof components.sandbox).toBe("function");
+      expect(components.sessionSandboxAdapter?.adapter.name).toBe("sandboxplease");
+      expect(components.sessionSandboxAdapter?.image(undefined)).toBe("sandboxplease/base");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBe("function");
+      expect(components.sessionSandboxProvider).toBeUndefined();
+    } finally { await components.database.stop?.(); }
+  });
+
   it("keeps a component the caller already chose instead of building its own", async () => {
     const realtime = { hub: new InProcessEventStreamHub(), replicaSync: null, description: "mine" };
     const components = await nodeDefaults(testConfig(), { realtime, email: null });

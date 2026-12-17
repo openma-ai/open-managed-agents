@@ -28,6 +28,7 @@ export const SANDBOX_PROVIDER_SDK_PACKAGES: Partial<Record<NodeSandboxProvider, 
   opensandbox: "@alibaba-group/opensandbox",
   e2b: "e2b",
   groundbox: "@groundbox/sdk",
+  sandboxplease: "sandboxplease",
 };
 
 export function sandboxProviderSdkMissingMessage(provider: NodeSandboxProvider, packageName: string, cause: unknown): string {

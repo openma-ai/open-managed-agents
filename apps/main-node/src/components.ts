@@ -30,6 +30,7 @@ import type { NodeConfig } from "./config.js";
 import { openNodeDatabase } from "./database.js";
 import { createNodeE2BSessionAdapter } from "./e2b-session-adapter.js";
 import { createNodeMaboxSessionAdapter } from "./mabox-session-adapter.js";
+import { createNodeSandboxPleaseSessionAdapter } from "./sandboxplease-session-adapter.js";
 import { createNodeRealtime } from "./realtime.js";
 import { resolveSandboxProviderForEnvironment } from "./sandbox-provider.js";
 import { assertSandboxProviderSdk } from "./sandbox-provider-sdk.js";
@@ -181,7 +182,7 @@ async function loadSandboxFactory(config: NodeConfig): Promise<SandboxFactory> {
 
 /**
  * Resolves a provider's native Sandbox SDK v2 adapter, where one exists
- * (`SANDBOX_PROVIDER=e2b | mabox`, and every new provider going forward).
+ * (`SANDBOX_PROVIDER=e2b | mabox | sandboxplease`, and every new provider going forward).
  * Legacy providers without a v2 adapter return `undefined` and fall back to
  * their legacy v1 `sandboxFactory` through the v1 bridge.
  */
@@ -196,6 +197,10 @@ async function createSessionSandboxAdapter(config: NodeConfig): Promise<NodeSess
   if (selection.provider === "mabox") {
     assertSandboxProviderSdk(selection);
     return createNodeMaboxSessionAdapter(environment, idlePauseMs);
+  }
+  if (selection.provider === "sandboxplease") {
+    assertSandboxProviderSdk(selection);
+    return createNodeSandboxPleaseSessionAdapter(environment, idlePauseMs);
   }
   return undefined;
 }

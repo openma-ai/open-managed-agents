@@ -74,6 +74,11 @@ describe("managed runtime provider conformance", () => {
         status: "managed-runtime",
         driverLanes: ["ama_worker", "openma_supervised"],
       }),
+      expect.objectContaining({
+        id: "sandboxplease",
+        status: "managed-runtime",
+        driverLanes: ["ama_worker", "openma_supervised"],
+      }),
     ]);
   });
 
@@ -234,6 +239,15 @@ describe("managed runtime provider conformance", () => {
     expect(requireManagedRuntimeProvider("mabox")).toMatchObject({
       id: "mabox",
       managedRuntime: true,
+    });
+    expect(requireManagedRuntimeProvider("sandboxplease")).toMatchObject({
+      id: "sandboxplease",
+      managedRuntime: true,
+      lifecycle: { orphanReap: "provider-specific" },
+      sandboxPortFacts: {
+        available: expect.arrayContaining(["duplex_process_over_exec", "managed_process_replacement_env"]),
+        unavailable: expect.arrayContaining(["native_stdin", "provider_labels"]),
+      },
     });
   });
 });

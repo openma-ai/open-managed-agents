@@ -1,0 +1,32 @@
+{
+  "name": "@open-managed-agents/sandbox-adapter-sandboxplease",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./v2": "./src/v2.ts"
+  },
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts",
+    "test:certification": "OMA_SANDBOXPLEASE_CERTIFICATION=1 vitest run --config vitest.config.ts test/sandboxplease-certification.e2e.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@open-managed-agents/sandbox": "workspace:*",
+    "@open-managed-agents/sandbox-port-kit": "workspace:*"
+  },
+  "peerDependencies": {
+    "sandboxplease": "0.5.0"
+  },
+  "peerDependenciesMeta": {
+    "sandboxplease": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "sandboxplease": "0.5.0",
+    "@types/node": "^26.6.11",
+    "vitest": "^5.0.5"
+  }
+}
