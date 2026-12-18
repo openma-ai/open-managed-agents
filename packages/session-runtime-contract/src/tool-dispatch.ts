@@ -4,6 +4,8 @@
  * types. Storage adapters implement these CAS operations for their backend.
  */
 
+import { ToolReceiptPublisher } from "./tool-receipts";
+
 export const SANDBOX_LOCAL_TOOL_NAMES = [
   "bash",
   "read",
@@ -1269,6 +1271,11 @@ export interface ToolWorkerMetricEvent {
   activeConcurrency?: number;
 }
 
+type ToolPollScope = Pick<
+  PollToolRequests,
+  "workspaceId" | "sessionId" | "toolNames" | "excludeToolNames" | "toolNamePrefixes" | "excludeToolNamePrefixes"
+>;
+
 export interface ToolRequestWorkerOptions {
   store: ToolRequestStorePort;
   workerId: string;
@@ -1290,7 +1297,9 @@ export interface ToolRequestWorkerOptions {
     signal: AbortSignal,
     fence: ToolRequestFence,
   ) => Promise<Pick<ToolRequestResult, "status" | "content" | "isError" | "outcome">>;
-  /** Called strictly in admission order for every settled request. */
+  /** Report recoverable errors from the continuous worker. */
+  onError?: (error: Error) => void;
+  /** Called in admission order within each thread. */
   onCompleted?: (request: ToolRequest) => Promise<void> | void;
   onMetric?: (event: ToolWorkerMetricEvent) => void;
 }
@@ -1336,6 +1345,7 @@ export class ToolRequestWorker {
     controller: AbortController;
   }>();
   private readonly wakeListeners = new Set<() => void>();
+  // Bounded ticks (including Cloudflare queue delivery) await their own receipts.
   private publishChain: Promise<void> = Promise.resolve();
   private readonly metricsState = {
     claimedTotal: 0,
@@ -1424,17 +1434,45 @@ export class ToolRequestWorker {
 
   async run(signal: AbortSignal): Promise<void> {
     let delayMs = this.options.pollIntervalMs;
+    let retryMs = this.options.pollIntervalMs;
     const inFlight = new Set<Promise<void>>();
+    const report = (error: unknown) => {
+      if (signal.aborted) return;
+      try {
+        this.options.onError?.(error instanceof Error ? error : new Error(String(error)));
+      } catch {
+        // An observer must not terminate the worker.
+      }
+    };
+    // Delivery has its own concurrency budget, independent of execution slots.
+    const publisher = this.options.onCompleted && new ToolReceiptPublisher({
+      store: this.options.store, signal, report, limit: 8,
+      wake: () => this.wake(),
+      send: (request) => this.publishReceipt(request),
+    });
     try {
       while (!signal.aborted) {
-        const { didWork, started } = await this.pollAndStart(signal);
+        let batch;
+        try {
+          batch = await this.claimAndStart(signal, {}, "background");
+        } catch (error) {
+          report(error);
+          // Wake hints cannot bypass the outage backoff. Shutdown can.
+          await dispatcherDelay(retryMs, signal);
+          retryMs = Math.min(this.options.maxPollIntervalMs, retryMs * 2);
+          continue;
+        }
+        retryMs = this.options.pollIntervalMs;
+        const { didWork, started } = batch;
         for (const task of started) {
-          inFlight.add(task);
-          void task.finally(() => {
-            inFlight.delete(task);
+          const observed = task.catch(report);
+          inFlight.add(observed);
+          void observed.then(() => {
+            inFlight.delete(observed);
             this.wake();
           });
         }
+        publisher?.poll();
         if (didWork) {
           delayMs = this.options.pollIntervalMs;
           // If slots remain, loop immediately to pick up newly-eligible work;
@@ -1452,9 +1490,8 @@ export class ToolRequestWorker {
         }
       }
     } finally {
-      if (inFlight.size > 0) {
-        await Promise.allSettled([...inFlight]);
-      }
+      await Promise.allSettled(inFlight);
+      await publisher?.stop();
     }
   }
 
@@ -1463,10 +1500,18 @@ export class ToolRequestWorker {
    * already-publishable results. */
   async pollAndStart(
     signal: AbortSignal,
-    scope: Pick<
-      PollToolRequests,
-      "workspaceId" | "sessionId" | "toolNames" | "excludeToolNames" | "toolNamePrefixes" | "excludeToolNamePrefixes"
-    > = {},
+    scope: ToolPollScope = {},
+  ): Promise<{ didWork: boolean; started: Promise<void>[] }> {
+    const batch = await this.claimAndStart(signal, scope, "inline");
+    if (signal.aborted) return batch;
+    const published = await this.drainPublishable(scope);
+    return { didWork: batch.didWork || published > 0, started: batch.started };
+  }
+
+  private async claimAndStart(
+    signal: AbortSignal,
+    scope: ToolPollScope,
+    delivery: "inline" | "background",
   ): Promise<{ didWork: boolean; started: Promise<void>[] }> {
     if (signal.aborted) return { didWork: false, started: [] };
     let didWork = false;
@@ -1525,12 +1570,10 @@ export class ToolRequestWorker {
       if (claimed.type === "claimed") {
         didWork = true;
         for (const lease of claimed.leases) {
-          started.push(this.executeLease(lease, signal, scope));
+          started.push(this.executeLease(lease, signal, delivery));
         }
       }
     }
-    const published = await this.drainPublishable(scope);
-    if (published > 0) didWork = true;
     return { didWork, started };
   }
 
@@ -1538,10 +1581,7 @@ export class ToolRequestWorker {
    * the leases started by this tick. */
   async runOnce(
     signal: AbortSignal,
-    scope: Pick<
-      PollToolRequests,
-      "workspaceId" | "sessionId" | "toolNames" | "excludeToolNames" | "toolNamePrefixes" | "excludeToolNamePrefixes"
-    > = {},
+    scope: ToolPollScope = {},
   ): Promise<boolean> {
     const { didWork, started } = await this.pollAndStart(signal, scope);
     if (started.length > 0) {
@@ -1564,24 +1604,29 @@ export class ToolRequestWorker {
         sessionId: scope.sessionId,
       });
       for (const request of ready) {
-        await this.options.onCompleted!(request);
-        await this.options.store.markPublished({
-          requestId: request.id,
-          publishedAt: this.now(),
-        });
-        this.emitMetric({
-          type: "published",
-          requestId: request.id,
-          sessionId: request.sessionId,
-          toolName: request.toolName,
-          concurrency: request.concurrency,
-        });
+        await this.publishReceipt(request);
         published += 1;
       }
     });
     this.publishChain = step;
     await step;
     return published;
+  }
+
+  private async publishReceipt(request: ToolRequest): Promise<void> {
+    await this.options.onCompleted!(request);
+    const acknowledged = await this.options.store.markPublished({
+      requestId: request.id,
+      publishedAt: this.now(),
+    });
+    if (!acknowledged) throw new Error("Tool receipt acknowledgement failed");
+    this.emitMetric({
+      type: "published",
+      requestId: request.id,
+      sessionId: request.sessionId,
+      toolName: request.toolName,
+      concurrency: request.concurrency,
+    });
   }
 
   private emitMetric(event: ToolWorkerMetricEvent): void {
@@ -1595,7 +1640,7 @@ export class ToolRequestWorker {
   private async executeLease(
     lease: { request: ToolRequest; fence: ToolRequestFence },
     shutdownSignal: AbortSignal,
-    scope: Pick<PollToolRequests, "workspaceId" | "sessionId">,
+    delivery: "inline" | "background",
   ): Promise<void> {
     let fence = lease.fence;
     let lost = false;
@@ -1767,10 +1812,12 @@ export class ToolRequestWorker {
         toolName: lease.request.toolName,
         concurrency: lease.request.concurrency,
       });
-      await this.drainPublishable({
-        workspaceId: scope.workspaceId ?? lease.request.workspaceId,
-        sessionId: scope.sessionId ?? lease.request.sessionId,
-      });
+      if (delivery === "inline") {
+        await this.drainPublishable({
+          workspaceId: lease.request.workspaceId,
+          sessionId: lease.request.sessionId,
+        });
+      }
     } finally {
       resourceLock?.release();
       stopHeartbeat();

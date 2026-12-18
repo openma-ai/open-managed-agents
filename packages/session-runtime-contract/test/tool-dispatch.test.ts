@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   classifyToolExecutionPlane,
   FencedResourceLockTable,
@@ -37,6 +37,113 @@ function request(overrides: Partial<ToolRequestInput> = {}): ToolRequestInput {
 }
 
 describe("tool request lifecycle contract", () => {
+  it("backs off after a poll failure, recovers and can stop during backoff", async () => {
+    vi.useFakeTimers();
+    const store = new InMemoryToolRequestStore();
+    const poll = vi.spyOn(store, "poll").mockRejectedValueOnce(new Error("queue unavailable"));
+    const controller = new AbortController();
+    const worker = new ToolRequestWorker({
+      store, workerId: "worker", leaseTtlMs: 1_000, pollIntervalMs: 50, maxPollIntervalMs: 200, now: () => at(10),
+      execute: async () => ({ status: "succeeded", isError: false }),
+    });
+    const running = worker.run(controller.signal);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await store.enqueue(request());
+      worker.wake();
+      await vi.advanceTimersByTimeAsync(49);
+      expect(poll).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(worker.getMetrics().completedTotal).toBe(1);
+      poll.mockClear().mockRejectedValue(new Error("queue unavailable again"));
+      worker.wake();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(poll).toHaveBeenCalledTimes(3); // 0, 50, 150
+    } finally {
+      controller.abort();
+      await running.finally(() => vi.useRealTimers());
+    }
+  });
+
+  it("releases the execution slot while an older receipt is pending and preserves thread order", async () => {
+    const store = new InMemoryToolRequestStore();
+    const seen: string[] = [];
+    let resume!: () => void;
+    const blocked = new Promise<void>(resolve => { resume = resolve; });
+    const controller = new AbortController();
+    const worker = new ToolRequestWorker({
+      store, workerId: "worker", leaseTtlMs: 1_000, pollLimit: 1, pollIntervalMs: 5, now: () => at(10),
+      execute: async () => ({ status: "succeeded", isError: false }),
+      onCompleted: async ({ id }) => {
+        seen.push(id);
+        if (id === "first") await blocked;
+      },
+    });
+    await store.enqueue(request({ id: "first" }));
+    const running = worker.run(controller.signal);
+    try {
+      await vi.waitFor(() => expect(seen).toEqual(["first"]));
+      await store.enqueue(request({ id: "next", createdAt: at(1) }));
+      await store.enqueue(request({ id: "other", sessionThreadId: "other", createdAt: at(2) }));
+      worker.wake();
+      await vi.waitFor(() => expect(seen).toEqual(["first", "other"]));
+      expect(worker.getMetrics().completedTotal).toBe(3);
+      resume();
+      await vi.waitFor(() => expect(seen).toEqual(["first", "other", "next"]));
+    } finally {
+      resume();
+      controller.abort();
+      await running;
+    }
+  });
+
+  it("retries a rejected acknowledgement before publishing the next receipt in that thread", async () => {
+    const store = new InMemoryToolRequestStore();
+    vi.spyOn(store, "markPublished").mockResolvedValueOnce(false);
+    const seen: string[] = [];
+    const controller = new AbortController();
+    const worker = new ToolRequestWorker({
+      store, workerId: "worker", leaseTtlMs: 1_000, pollIntervalMs: 5, maxPollIntervalMs: 50,
+      execute: async () => ({ status: "succeeded", isError: false }),
+      onCompleted: ({ id }) => { seen.push(id); },
+    });
+    await store.enqueue(request({ id: "one", createdAt: new Date(0).toISOString() }));
+    await store.enqueue(request({ id: "two", createdAt: new Date(1).toISOString() }));
+    const running = worker.run(controller.signal);
+    try {
+      await vi.waitFor(() => expect(worker.getMetrics().completedTotal).toBe(2));
+      await vi.waitFor(async () => expect(await store.listPublishable()).toEqual([]), { timeout: 3_000 });
+      expect(seen).toEqual(["one", "one", "two"]);
+    } finally {
+      controller.abort();
+      await running;
+    }
+  });
+
+  it("observes a failed lease task and keeps polling even if error reporting throws", async () => {
+    const store = new InMemoryToolRequestStore();
+    const failure = new Error("completion unavailable");
+    vi.spyOn(store, "complete").mockRejectedValueOnce(failure);
+    const onError = vi.fn(() => { throw new Error("observer unavailable"); });
+    const controller = new AbortController();
+    const worker = new ToolRequestWorker({
+      store, workerId: "worker", leaseTtlMs: 30_000, pollIntervalMs: 5, now: () => at(10), onError,
+      execute: async () => ({ status: "succeeded", isError: false }),
+    });
+    await store.enqueue(request({ id: "first" }));
+    const running = worker.run(controller.signal);
+    try {
+      await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(failure));
+      await store.enqueue(request({ id: "second", sessionId: "s2" }));
+      worker.wake();
+      await vi.waitFor(() => expect(worker.getMetrics().completedTotal).toBe(1));
+      expect((await store.find({ requestId: "second" }))?.state).toBe("completed");
+    } finally {
+      controller.abort();
+      await running;
+    }
+  });
+
   it("deduplicates enqueue and rejects an idempotency conflict", async () => {
     const store = new InMemoryToolRequestStore();
     const first = await store.enqueue(request());
