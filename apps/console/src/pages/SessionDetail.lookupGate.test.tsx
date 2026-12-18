@@ -122,6 +122,31 @@ describe("SessionDetail gates history/stream/threads on the session lookup", () 
     await waitFor(() => expect(screen.queryByText("Submit result")).toBeNull());
   });
 
+  it("recovers a missing live interrupt before its idle event without reloading the page", async () => {
+    const input = { type: "user.message", id: "ask", content: [{ type: "text", text: "Run the check" }] };
+    const call = { type: "agent.tool_use", id: "call", name: "bash", input: { command: "sleep 6" } };
+    const stop = { type: "user.interrupt", id: "stop" };
+    const idle = { type: "session.status_idle", id: "closed", stop_reason: { type: "end_turn" } };
+    const stamp = (e: object) => ({ ...e, processed_at: "2026-11-12T00:00:01Z" });
+    managedApi.sessions.retrieve.mockResolvedValue({
+      id: "session_stop", status: "running", agent: { id: "agent_1", metadata: {} },
+      created_at: "2026-11-12T00:00:00Z", metadata: {},
+    });
+    managedApi.sessions.threads.list.mockResolvedValue({ data: [] });
+    managedApi.sessions.events.list.mockImplementation(async (_id, params) => ({
+      data: params.order === "desc" ? [idle, stop, call, input].map(stamp) : [],
+    }));
+    managedApi.sessions.events.stream.mockResolvedValue({ async *[Symbol.asyncIterator]() {
+      for (const event of [input, call, idle]) yield stamp(event);
+      await never();
+    } });
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    mount("session_stop");
+    fireEvent.click(await screen.findByRole("tab", { name: "Trace" }));
+    await waitFor(() => expect(screen.getByRole("tree")).toHaveTextContent("turn interrupted"));
+    expect(managedApi.sessions.events.list).toHaveBeenCalledTimes(2);
+  });
+
   it("silences the toast only for a 404 on GET /v1/sessions/:id", () => {
     expect(shouldSilenceApiErrorToast("/v1/sessions/sesn_x", 404)).toBe(true);
     expect(shouldSilenceApiErrorToast("/v1/oma/sessions/sesn_x/trajectory", 404)).toBe(true);

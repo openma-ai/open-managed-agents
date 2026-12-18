@@ -75,6 +75,8 @@ export interface TraceStep {
   isError: boolean;
   /** Paired kind whose end/result never arrived. */
   pending: boolean;
+  /** The turn closed after an interrupt, without a recorded tool result. */
+  interrupted?: boolean;
   /** Result whose call is not in the stream. */
   orphan: boolean;
   toolName?: string;

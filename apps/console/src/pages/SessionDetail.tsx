@@ -37,6 +37,7 @@ import {
 import { ManagedSessionConversation } from "../components/session/ManagedSessionConversation";
 import { isQueuedSessionEvent } from "../lib/session-event-queue";
 import { upsertSessionEvent } from "../lib/session-event-upsert";
+import { needsInterruptCheck, restoreInterrupt } from "../lib/session-interrupt";
 import { mergeSendResponseIntoOutbox } from "../lib/session-send-outbox";
 import {
   encodeGuiInterrupt,
@@ -593,6 +594,22 @@ export function SessionDetail() {
         }
       }
     };
+    // Live SSE can omit a stop, including one sent from another client.
+    // Check one bounded history page without blocking the stream.
+    const checkInterrupt = async (close: Event) => {
+      try {
+        const { data } = await managedApi.sessions.events.list(id, { limit: 100, order: "desc" });
+        if (abort.signal.aborted) return;
+        const recent = data.map(row => ingestManagedWireEvent(row, { sessionId: id }))
+          .filter((e): e is Event => e !== null);
+        const next = restoreInterrupt(eventsRef.current, close, recent);
+        if (next === eventsRef.current) return;
+        eventsRef.current = next;
+        setEvents(next);
+      } catch {
+        // Keep pending until a later history load supplies evidence.
+      }
+    };
     const connectStream = async () => {
       const backoffMs = [1_000, 2_000, 4_000, 8_000];
       let failures = 0;
@@ -611,7 +628,11 @@ export function SessionDetail() {
           void loadHistory();
           for await (const event of liveEvents) {
             if (abort.signal.aborted) break;
+            const before = eventsRef.current;
             addEvent(event as unknown as Record<string, unknown>);
+            const close = eventsRef.current.at(-1);
+            if (before === eventsRef.current || !close || !needsInterruptCheck(eventsRef.current, close)) continue;
+            void checkInterrupt(close);
           }
         } catch (error) {
           if (abort.signal.aborted) break;

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ingestManagedWireEvent } from "./managed-event-bridge";
 import {
   EMPTY_FILTER,
   MIN_GROUP_SIZE,
@@ -40,6 +41,119 @@ const iso = (ms: number) => new Date(T0 + ms).toISOString();
 function stored(seq: number, ms: number, ev: Record<string, unknown>) {
   return { seq, type: ev.type, data: JSON.stringify(ev), ts: iso(ms) };
 }
+
+describe("worker receipts and canonical tool results", () => {
+  const use = { id: "call", type: "agent.tool_use", name: "bash", input: { command: "wc -c probe" } };
+  const content = [{ type: "text", text: "23 probe" }];
+  const receipt = { id: "receipt", type: "user.tool_result", tool_use_id: use.id, content };
+  const result = { ...receipt, id: "result", type: "agent.tool_result" };
+  const gui = (rows: unknown[]) => rows.map((row, i) =>
+    ingestManagedWireEvent(row, { sessionId: "s", seq: i + 1, ingestedAt: iso(i * 100) }));
+
+  it("keeps both sources on one step for live events and stored history", () => {
+    const rows = [use, receipt, result];
+    for (const input of [gui(rows), rows.map((r, i) => stored(i + 1, i * 100, r))]) {
+      const p = buildTrace(input);
+      expect(p.events).toHaveLength(3);
+      expect(p.steps).toHaveLength(1);
+      expect(p.steps[0]).toMatchObject({ output: "23 probe", orphan: false, pending: false, durationMs: 200 });
+      expect(p.steps[0]!.events.map(e => [e.id, e.type])).toEqual(rows.map(e => [e.id, e.type]));
+    }
+  });
+
+  it("uses a receipt alone, but prefers the final status and output regardless of delivery order", () => {
+    expect(buildTrace(gui([use, receipt])).steps).toMatchObject([{ output: "23 probe", pending: false }]);
+    const failure = { ...result, is_error: true, content: [{ type: "text", text: "outcome unknown" }] };
+    for (const pair of [[receipt, failure], [failure, receipt]]) {
+      const steps = buildTrace(gui([use, ...pair])).steps;
+      expect(steps).toHaveLength(1);
+      expect(steps[0]).toMatchObject({ output: "outcome unknown", isError: true });
+      expect(steps[0]!.events.map(e => e.id)).toEqual([use.id, ...pair.map(r => r.id)]);
+    }
+  });
+
+  it("does not pair across threads or coalesce distinct results with similar content", () => {
+    const child = { session_thread_id: "child" };
+    const rows = [use, { ...use, ...child }, receipt, { ...result, ...child, content: "child output" },
+      result, { ...result, id: "extra", content: "unexpected" }, { ...receipt, tool_use_id: "missing", id: "lost" }];
+    const steps = buildTrace(rows).steps;
+    expect(steps.map(s => s.events.map(e => e.id))).toEqual([
+      ["call", "receipt", "result"], ["call", "result"], ["extra"], ["lost"],
+    ]);
+    expect(steps[0]!.key).not.toBe(steps[1]!.key);
+    expect(steps.map(s => s.output)).toEqual(["23 probe", "child output", "unexpected", "23 probe"]);
+    expect(steps.map(s => s.orphan)).toEqual([false, false, true, true]);
+  });
+
+  it("pairs an MCP result with its worker receipt without losing the MCP call ID", () => {
+    const mcp = { ...use, type: "agent.mcp_tool_use", mcp_server_name: "test" };
+    const final = { id: "final", type: "agent.mcp_tool_result", mcp_tool_use_id: use.id, content };
+    const steps = buildTrace(gui([mcp, receipt, final])).steps;
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toMatchObject({ toolSource: "mcp", output: "23 probe" });
+    expect(steps[0]!.events.at(-1)?.type).toBe(final.type);
+  });
+
+  it("pairs interleaved calls by ID even when all outputs are identical", () => {
+    const rows = [use, { ...use, id: "other" }, { ...receipt, id: "r2", tool_use_id: "other" },
+      receipt, result, { ...result, id: "f2", tool_use_id: "other" }];
+    expect(buildTrace(gui(rows)).steps.map(s => s.events.map(e => e.id))).toEqual([
+      ["call", "receipt", "result"], ["other", "r2", "f2"],
+    ]);
+  });
+
+  it("retains the turn boundary of a user-supplied custom tool response", () => {
+    const rows = [{ ...use, type: "agent.custom_tool_use" },
+      { type: "user.custom_tool_result", id: "custom", custom_tool_use_id: use.id, content }];
+    const p = buildTrace(gui(rows));
+    expect(p.turns.map(t => t.turn.triggerKind)).toEqual(["init", "custom_tool_result"]);
+    expect(p.steps.filter(s => s.kind === "tool")).toMatchObject([{ pending: false, output: "23 probe" }]);
+  });
+});
+
+describe("interrupted tool calls", () => {
+  const call = { type: "agent.tool_use", id: "bash1", name: "bash" };
+  const stop = { type: "user.interrupt" };
+  const idle = { type: "session.status_idle", stop_reason: "end_turn" };
+  const tool = (events: unknown[]) => buildTrace(events).steps.find((s) => s.callId === call.id)!;
+
+  it("waits for the turn to close and never fabricates a result, error or duration", () => {
+    const rows = [call, stop, idle].map((e, i) => stored(i + 1, i * 100, e));
+    expect(tool(rows.slice(0, 2)).pending).toBe(true);
+    expect(tool(rows)).toMatchObject({ pending: false, interrupted: true, endTs: null, durationMs: null, isError: false });
+    expect(tool(rows).output).toBeUndefined();
+    expect(transcriptText(buildTrace(rows))).toContain("turn interrupted");
+  });
+
+  it("does not span turn boundaries, threads, or calls made after the interrupt", () => {
+    expect(tool([call, idle, stop, idle]).pending).toBe(true);
+    expect(tool([call, { type: "user.message" }, stop, idle]).pending).toBe(true);
+    expect(tool([call, { ...stop, session_thread_id: "other" }, idle]).pending).toBe(true);
+    expect(tool([call, stop, { ...idle, session_thread_id: "other" }]).pending).toBe(true);
+    expect(tool([call, stop, { type: "session.error", error: { retry_status: { type: "retrying" } } }]).pending).toBe(true);
+    expect(tool([call, stop, { type: "session.status_terminated" }]).interrupted).toBe(true);
+    expect(tool([stop, call, idle]).pending).toBe(true);
+    expect(tool([call, { type: "user.message", delivery: "queued" }, stop, idle]).pending).toBe(false);
+  });
+
+  it("closes only the interrupted child when a sibling reuses the same call id", () => {
+    const rows = [
+      { ...call, session_thread_id: "child" }, call,
+      { ...stop, session_thread_id: "child" },
+      { type: "session.thread_status_idle", session_thread_id: "child" },
+    ];
+    expect(buildTrace(rows).steps.filter(s => s.kind === "tool")).toMatchObject([
+      { pending: false, interrupted: true }, { pending: true },
+    ]);
+  });
+
+  it.each([false, true])("prefers an actual late result (error=%s)", (is_error) => {
+    const step = tool([call, stop, idle, { type: "agent.tool_result", tool_use_id: call.id, is_error, content: "done" }]);
+    expect(step.interrupted).toBeFalsy();
+    expect(step.pending).toBe(false);
+    expect(step.isError).toBe(is_error);
+  });
+});
 
 describe("normalizeEvent", () => {
   it("unwraps StoredEvent rows and keeps envelope seq/ts", () => {
