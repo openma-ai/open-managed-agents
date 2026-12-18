@@ -61,3 +61,25 @@ it("never saves the error response and allows a retry", async () => {
   await waitFor(() => expect(save).toHaveBeenCalledOnce());
   expect(screen.queryByRole("alert")).toBeNull();
 });
+
+it("does not start a second download while the first request is pending", async () => {
+  let requests = 0;
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  server.use(http.get(base + "/:name", async () => {
+    requests++;
+    await wait;
+    return HttpResponse.text("one");
+  }));
+  render(<FilesPanel sessionId="s_demo" onClose={() => {}} />);
+  const button = await screen.findByRole("button", { name: filename });
+  fireEvent.click(button);
+  try {
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+  } finally {
+    release();
+  }
+  await waitFor(() => expect(save).toHaveBeenCalledOnce());
+  expect(requests).toBe(1);
+});

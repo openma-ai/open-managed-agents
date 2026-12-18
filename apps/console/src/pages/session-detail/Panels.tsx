@@ -2,6 +2,7 @@ import { Button } from "@/components/ui/button";
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
 
+import { useAsyncAction } from "../../hooks/useAsyncAction";
 import { useApi } from "../../lib/api";
 
 /**
@@ -198,12 +199,10 @@ export function FilesPanel({
 
 function OutputDownload({ sessionId, filename }: { sessionId: string; filename: string }) {
   const { apiRaw } = useApi();
-  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function download() {
+  const download = useAsyncAction(async () => {
     setError(null);
-    setSaving(true);
     try {
       // A native link bypasses the active workspace header used by the list.
       const response = await apiRaw(`/v1/sessions/${sessionId}/outputs/${encodeURIComponent(filename)}`);
@@ -219,23 +218,21 @@ function OutputDownload({ sessionId, filename }: { sessionId: string; filename: 
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Download failed");
-    } finally {
-      setSaving(false);
     }
-  }
+  });
 
   return (
     <>
-      <button
+      <Button
+        variant="link"
         type="button"
-        className="block max-w-full truncate text-left font-mono text-fg hover:text-info disabled:opacity-60"
+        className="block h-auto max-w-full truncate p-0 text-left font-mono text-xs text-fg hover:text-info"
         title={filename}
-        disabled={saving}
-        aria-busy={saving}
-        onClick={download}
+        loading={download.loading}
+        onClick={download.run}
       >
         {filename}
-      </button>
+      </Button>
       {error && <div role="alert" className="text-danger">{error}</div>}
     </>
   );
