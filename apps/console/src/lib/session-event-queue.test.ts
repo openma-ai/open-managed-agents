@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hasQueuedUserMessage, isQueuedSessionEvent } from "./session-event-queue";
+import { hasQueuedUserMessage, isQueuedSessionEvent, withProcessedInputHints } from "./session-event-queue";
 
 describe("isQueuedSessionEvent", () => {
   it("treats turn.queued as queued", () => {
@@ -72,5 +72,24 @@ describe("hasQueuedUserMessage", () => {
         { type: "user.tool_confirmation", delivery: "queued" },
       ]),
     ).toBe(false);
+  });
+});
+
+describe("withProcessedInputHints", () => {
+  const first = { id: "a", type: "user.message", delivery: "processed" };
+  const next = { ...first, id: "b" };
+  const thread = "sthr_primary";
+
+  it("only supplies projection hints for processed follow-ups on the selected thread", () => {
+    const input = [first, { ...next, session_thread_id: "child" }, { ...next, delivery: "queued" }, next];
+    const output = withProcessedInputHints(input, thread);
+    expect(output).toEqual([...input, { type: "turn.steered", message_id: "b", session_thread_id: thread }]);
+    expect(withProcessedInputHints(input, "child")).toBe(input);
+    expect(input).toHaveLength(4);
+  });
+
+  it.each(["user.interrupt", "session.idle", "session.terminated"])("does not infer steering across %s", type => {
+    const input = [first, { type }, next];
+    expect(withProcessedInputHints(input, thread)).toBe(input);
   });
 });

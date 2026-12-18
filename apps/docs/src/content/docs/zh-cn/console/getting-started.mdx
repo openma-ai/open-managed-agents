@@ -64,6 +64,8 @@ import { Steps, Aside, LinkCard } from '@astrojs/starlight/components';
 
 在 **Sessions → Create session** 中可以填写 **Title**，方便在列表中识别会话。留空即可创建无标题会话。
 
+会话运行中追加的消息会先显示在队列中。处理后，消息显示在当前轮次里，刷新页面也能看到。
+
 ### 添加 Vault，让 Agent 能调用私有 API
 
 1. **Vaults → New vault** — 选择 “Bearer token”，粘贴令牌，并绑定到主机（例如 `api.example.com`）。
