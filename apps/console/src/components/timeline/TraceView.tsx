@@ -1107,6 +1107,7 @@ function TraceTree({
             <span className="ml-auto flex items-center gap-1.5 shrink-0">
               {s.isError && <Badge tone="danger">Failed</Badge>}
               {s.pending && <Badge tone="warning">pending</Badge>}
+              {s.interrupted && <Badge tone="warning">turn interrupted</Badge>}
               {s.orphan && <Badge tone="muted">{s.compaction ? "unpaired" : "orphan"}</Badge>}
               {s.startTs === null && <Badge tone="muted">no time</Badge>}
               <span className="font-mono tabular-nums text-fg-subtle w-14 text-right" title={s.durationMs === null && !s.instant ? "duration unknown" : undefined}>
@@ -1380,6 +1381,7 @@ function Inspector({
           <span className="truncate">{s.label}</span>
           {s.isError && <Badge tone="danger">Failed</Badge>}
           {s.pending && <Badge tone="warning">pending</Badge>}
+          {s.interrupted && <Badge tone="warning">turn interrupted</Badge>}
           {s.orphan && <Badge tone="muted">{s.compaction ? "unpaired" : "orphan"}</Badge>}
           <span className="ml-auto pl-2 font-mono tabular-nums text-xs font-normal text-fg-subtle shrink-0">{stepDurationText(s)}</span>
         </>
@@ -1473,7 +1475,7 @@ function StepDetails({ s, turn }: { s: TraceStep; turn: TraceTurn }) {
       ? clockOrUnknown(s.endTs)
       : s.pending
         ? s.kind === "tool" ? "pending — no result recorded" : "pending — no end event recorded"
-        : "unknown";
+        : s.interrupted ? "turn interrupted — no result recorded" : "unknown";
   const timing: Array<[string, ReactNode]> = [
     ["Started", clockOrUnknown(s.startTs)],
     ["Ended", ended],
@@ -1520,7 +1522,7 @@ function StepDetails({ s, turn }: { s: TraceStep; turn: TraceTurn }) {
           <Section title={s.isError ? "Output (error)" : "Output"}>
             <Pre tone={s.isError ? "error" : undefined}>{s.output === "" ? "(empty)" : stringifyCapped(s.output)}</Pre>
           </Section>
-        ) : s.pending ? (
+        ) : s.pending || s.interrupted ? (
           <Section title="Output"><p className="text-xs text-fg-subtle">No result recorded for this call.</p></Section>
         ) : null
       )}

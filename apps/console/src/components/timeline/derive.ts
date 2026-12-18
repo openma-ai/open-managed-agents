@@ -161,6 +161,44 @@ const THREAD_MARKERS = new Set([
 
 interface Timed { e: Event; t: number | null; i: number }
 
+function threadOf(e: Event): string {
+  return str(field(e, "session_thread_id")) ?? "sthr_primary";
+}
+
+function callKey(e: Event, id: string): string {
+  return JSON.stringify([threadOf(e), id]);
+}
+
+function isToolResult(e: Event): boolean {
+  return e.type === "agent.tool_result" || e.type === "agent.mcp_tool_result"
+    || e.type === "user.tool_result" || e.type === "user.custom_tool_result";
+}
+
+// Scan backwards: only calls *before* a stop request followed by a close
+// in the same turn can stop waiting. A late result always takes precedence.
+function interruptedCalls(events: readonly Timed[]): Set<number> {
+  const state = new Map<string, "closed" | "interrupted">();
+  const calls = new Set<number>();
+  for (let i = events.length - 1; i >= 0; i--) {
+    const { e } = events[i]!;
+    const thread = threadOf(e);
+    if (e.type === "session.status_idle" || e.type === "session.status_terminated"
+      || e.type === "session.thread_idle" || e.type === "session.thread_status_idle"
+      || e.type === "session.thread_status_terminated") {
+      state.set(thread, "closed");
+    } else if ((e.type === "user.message" && !isQueuedSessionEvent(e))
+      || e.type === "user.tool_confirmation" || e.type === "user.custom_tool_result") {
+      state.delete(thread);
+    } else if (e.type === "user.interrupt" && state.has(thread)) {
+      state.set(thread, "interrupted");
+    } else if (state.get(thread) === "interrupted" &&
+      (e.type === "agent.tool_use" || e.type === "agent.mcp_tool_use" || e.type === "agent.custom_tool_use")) {
+      calls.add(i);
+    }
+  }
+  return calls;
+}
+
 /**
  * Derive Trace steps from a whole session's event stream.
  *
@@ -175,7 +213,7 @@ interface Timed { e: Event; t: number | null; i: number }
  *   - untimed events stay visible with `null` times instead of being
  *     dropped;
  *   - unpaired results surface as orphan steps; unanswered calls stay
- *     `pending`;
+ *     `pending` unless their turn closed after an interrupt;
  *   - tool errors (is_error / error) and model errors are flagged.
  *
  * timestamp basis is OpenMA `occurred_at` / client `ts` (see eventTsMs).
@@ -184,26 +222,29 @@ export function deriveTraceSteps(events: readonly Event[]): TraceStep[] {
   const timed: Timed[] = events.map((e, i) => ({ e, t: eventTsOrNull(e), i }));
 
   // ── Pass 1: index pairings ──────────────────────────────────────────
-  const useIds = new Set<string>();
+  const interrupted = interruptedCalls(timed);
+  const calls = new Map<string, { receipt?: Timed; result?: Timed }>();
   for (const { e } of timed) {
     if (e.type === "agent.tool_use" || e.type === "agent.mcp_tool_use" || e.type === "agent.custom_tool_use") {
       const id = str(e.id);
-      if (id) useIds.add(id);
+      if (id) calls.set(callKey(e, id), {});
     }
   }
   const resultCallId = (e: Event): string | undefined =>
     str(e.tool_use_id) ?? str(e.mcp_tool_use_id) ?? str(field(e, "custom_tool_use_id")) ?? str(field(e, "parent_event_id"));
-  const results = new Map<string, Timed>();
   const pairedResults = new Set<number>();
   for (const x of timed) {
-    if (x.e.type !== "agent.tool_result" && x.e.type !== "agent.mcp_tool_result" && x.e.type !== "user.custom_tool_result") continue;
+    if (!isToolResult(x.e)) continue;
     let cid = resultCallId(x.e);
     // Legacy custom tool results carried the call id as their own id.
     if (!cid && x.e.type === "user.custom_tool_result") cid = str(x.e.id);
-    if (cid && useIds.has(cid) && !results.has(cid)) {
-      results.set(cid, x);
-      pairedResults.add(x.i);
-    }
+    const call = cid && calls.get(callKey(x.e, cid));
+    if (!call) continue;
+    // Pair at most one of each. Extra same-kind results remain visible as orphans.
+    const slot = x.e.type === "user.tool_result" ? "receipt" : "result";
+    if (call[slot]) continue;
+    call[slot] = x;
+    pairedResults.add(x.i);
   }
 
   type ModelEnd = Timed & { sid?: string };
@@ -267,13 +308,18 @@ export function deriveTraceSteps(events: readonly Event[]): TraceStep[] {
     const id = str(e.id);
 
     if (e.type === "agent.tool_use" || e.type === "agent.mcp_tool_use" || e.type === "agent.custom_tool_use") {
-      const result = id ? results.get(id) : undefined;
+      const key = callKey(e, id ?? String(i));
+      const call = id ? calls.get(key) : undefined;
+      const result = call?.result ?? call?.receipt;
+      const both = call?.result && call.receipt
+        ? [call.receipt, call.result].sort((a, b) => a.i - b.i)
+        : undefined;
       const name = str(e.name) ?? "tool";
       const isMcp = e.type === "agent.mcp_tool_use";
       const server = str(e.mcp_server_name);
       const out = result ? eventText(result.e as Rec) : undefined;
       ranged({
-        key: `${isMcp ? "mcp" : "tool"}-${id ?? i}`,
+        key: `${isMcp ? "mcp" : "tool"}-${key}`,
         family: isMcp ? "mcp" : e.type === "agent.tool_use" ? "tool" : "custom_tool",
         kind: "tool",
         label: isMcp ? `${server ?? "mcp"}:${name}` : name,
@@ -282,12 +328,14 @@ export function deriveTraceSteps(events: readonly Event[]): TraceStep[] {
         toolSource: isMcp ? "mcp" : e.type === "agent.custom_tool_use" ? "custom" : "builtin",
         mcpServer: server,
         callId: id,
+        ...(both ? { events: [e, ...both.map(row => row.e)] } : {}),
+        ...(!result && interrupted.has(i) ? { interrupted: true, pending: false } : {}),
         input: e.input,
         output: out,
         isError: result ? resultIsError(result.e as Rec) : false,
         errorText: result && resultIsError(result.e as Rec) ? out || eventText({ error: (result.e as Rec).error }) : undefined,
       }, result);
-    } else if (e.type === "agent.tool_result" || e.type === "agent.mcp_tool_result" || e.type === "user.custom_tool_result") {
+    } else if (isToolResult(e)) {
       if (pairedResults.has(i)) {
         // A paired custom tool result still opens its own turn (it is a
         // turn trigger); keep a lifecycle marker there so the trigger row
@@ -301,7 +349,7 @@ export function deriveTraceSteps(events: readonly Event[]): TraceStep[] {
       const err = resultIsError(e as Rec);
       instant({
         key: `orphan-${id ?? i}`,
-        family: e.type === "agent.mcp_tool_result" ? "mcp" : e.type === "agent.tool_result" ? "tool" : "custom_tool",
+        family: e.type === "agent.mcp_tool_result" ? "mcp" : e.type === "user.custom_tool_result" ? "custom_tool" : "tool",
         kind: "tool",
         label: "tool result (no matching call)",
         detail: oneLine(out) || undefined,

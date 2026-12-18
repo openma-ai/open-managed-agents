@@ -112,8 +112,11 @@ function normalizeManagedGuiEvent(input: Record<string, unknown>): Record<string
     }
     return {
       ...base,
-      type: managedType === "agent.mcp_tool_use" ? "agent.mcp_tool_result" : "agent.tool_result",
-      ...(mcp ? { mcp_tool_use_id: callId } : { tool_use_id: callId }),
+      // Preserve the source. A worker receipt can precede the agent's result.
+      type: managedType,
+      ...(managedType === "user.custom_tool_result"
+        ? { custom_tool_use_id: callId }
+        : mcp ? { mcp_tool_use_id: callId } : { tool_use_id: callId }),
       content: data.content ?? data.raw_output,
       ...(type === "tool.failed" ? { is_error: true } : {}),
     };
@@ -664,7 +667,7 @@ function stringifyInput(input: unknown): string {
 function stepText(s: TraceStep): string {
   const dur = s.durationMs !== null && !s.instant ? ` · ${formatDuration(s.durationMs)}` : "";
   if (s.kind === "tool") {
-    const head = `[tool ${s.toolName ?? s.label}${s.isError ? " · error" : ""}${s.pending ? " · pending" : ""}${s.orphan ? " · orphan" : ""}${dur}]`;
+    const head = `[tool ${s.toolName ?? s.label}${s.isError ? " · error" : ""}${s.pending ? " · pending" : ""}${s.interrupted ? " · turn interrupted" : ""}${s.orphan ? " · orphan" : ""}${dur}]`;
     const lines = [head];
     const input = stringifyInput(s.input);
     if (input) lines.push(`input: ${input}`);

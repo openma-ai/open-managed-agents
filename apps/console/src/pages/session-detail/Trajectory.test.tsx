@@ -420,3 +420,22 @@ describe("trajectory loading", () => {
     expect(result.current.trajectory).toBeUndefined();
   });
 });
+
+it("shows one tool step per call and stops showing pending after interruption", () => {
+  const call = { type: "agent.tool_use", name: "bash", input: { command: "echo hello" } };
+  const result = { tool_use_id: "one", content: "hello" };
+  const events = [
+    stored(0, { type: "user.message", content: "Run two commands" }),
+    stored(10, { ...call, id: "one" }),
+    stored(20, { ...result, type: "user.tool_result" }),
+    stored(30, { ...result, type: "agent.tool_result" }),
+    stored(40, { ...call, id: "two" }),
+    stored(50, { type: "user.interrupt" }),
+    stored(60, { type: "session.status_idle" }),
+  ];
+  renderTrace({ trajectory: envelope(events) });
+  expect(within(tree()).getAllByText("bash")).toHaveLength(2);
+  expect(tree()).not.toHaveTextContent("no matching call");
+  expect(tree()).not.toHaveTextContent("pending");
+  expect(tree()).toHaveTextContent("turn interrupted");
+});
