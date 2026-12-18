@@ -2,6 +2,7 @@ import { Button } from "@/components/ui/button";
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
 
+import { useAsyncAction } from "../../hooks/useAsyncAction";
 import { useApi } from "../../lib/api";
 
 /**
@@ -182,14 +183,7 @@ export function FilesPanel({
                 className="flex items-center gap-3 py-2"
               >
                 <div className="min-w-0 flex-1">
-                  <a
-                    href={`/v1/sessions/${sessionId}/outputs/${encodeURIComponent(f.filename)}`}
-                    download={f.filename}
-                    className="font-mono text-fg hover:text-info truncate block"
-                    title={f.filename}
-                  >
-                    {f.filename}
-                  </a>
+                  <OutputDownload sessionId={sessionId} filename={f.filename} />
                   <div className="text-xs text-fg-subtle mt-0.5">
                     {formatBytes(f.size_bytes)} · {f.media_type} · {new Date(f.uploaded_at).toLocaleString()}
                   </div>
@@ -200,5 +194,46 @@ export function FilesPanel({
         )}
       </div>
     </aside>
+  );
+}
+
+function OutputDownload({ sessionId, filename }: { sessionId: string; filename: string }) {
+  const { apiRaw } = useApi();
+  const [error, setError] = useState<string | null>(null);
+
+  const download = useAsyncAction(async () => {
+    setError(null);
+    try {
+      // A native link bypasses the active workspace header used by the list.
+      const response = await apiRaw(`/v1/sessions/${sessionId}/outputs/${encodeURIComponent(filename)}`);
+      const url = URL.createObjectURL(await response.blob());
+      try {
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = filename;
+        link.click();
+      } finally {
+        // Let the browser start the download before releasing the URL.
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Download failed");
+    }
+  });
+
+  return (
+    <>
+      <Button
+        variant="link"
+        type="button"
+        className="block h-auto max-w-full truncate p-0 text-left font-mono text-xs text-fg hover:text-info"
+        title={filename}
+        loading={download.loading}
+        onClick={download.run}
+      >
+        {filename}
+      </Button>
+      {error && <div role="alert" className="text-danger">{error}</div>}
+    </>
   );
 }
