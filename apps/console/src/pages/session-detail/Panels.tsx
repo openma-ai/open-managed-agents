@@ -182,14 +182,7 @@ export function FilesPanel({
                 className="flex items-center gap-3 py-2"
               >
                 <div className="min-w-0 flex-1">
-                  <a
-                    href={`/v1/sessions/${sessionId}/outputs/${encodeURIComponent(f.filename)}`}
-                    download={f.filename}
-                    className="font-mono text-fg hover:text-info truncate block"
-                    title={f.filename}
-                  >
-                    {f.filename}
-                  </a>
+                  <OutputDownload sessionId={sessionId} filename={f.filename} />
                   <div className="text-xs text-fg-subtle mt-0.5">
                     {formatBytes(f.size_bytes)} · {f.media_type} · {new Date(f.uploaded_at).toLocaleString()}
                   </div>
@@ -200,5 +193,50 @@ export function FilesPanel({
         )}
       </div>
     </aside>
+  );
+}
+
+function OutputDownload({ sessionId, filename }: { sessionId: string; filename: string }) {
+  const { apiRaw } = useApi();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function download() {
+    setError(null);
+    setSaving(true);
+    try {
+      // A native link bypasses the active workspace header used by the list.
+      const response = await apiRaw(`/v1/sessions/${sessionId}/outputs/${encodeURIComponent(filename)}`);
+      const url = URL.createObjectURL(await response.blob());
+      try {
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = filename;
+        link.click();
+      } finally {
+        // Let the browser start the download before releasing the URL.
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Download failed");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="block max-w-full truncate text-left font-mono text-fg hover:text-info disabled:opacity-60"
+        title={filename}
+        disabled={saving}
+        aria-busy={saving}
+        onClick={download}
+      >
+        {filename}
+      </button>
+      {error && <div role="alert" className="text-danger">{error}</div>}
+    </>
   );
 }
