@@ -101,9 +101,11 @@ function managedTurnSlots(source: CanonicalChatTurn): AgentUITurnSlots {
         ))}
       </ol>
     ) : null,
-    renderAssistant: ({ item, prefixSkip }) => (
+    // prefixSkip indexes a turn-wide stream. This slot renders the text of
+    // one projected timeline item, which already starts at the segment boundary.
+    renderAssistant: ({ item }) => (
       <div className="min-w-0 text-sm leading-6">
-        <Markdown>{item.text.slice(prefixSkip)}</Markdown>
+        <Markdown>{item.text}</Markdown>
       </div>
     ),
     renderThought: ({ item, prefixSkip }) => (
