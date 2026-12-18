@@ -22,6 +22,8 @@ import { Steps, Aside, LinkCard } from '@astrojs/starlight/components';
 - **Sessions** — 所有 Agent 的全部对话；某个 Session 正在运行时，可看实时事件流。
 - **Environments** — 沙箱模板。定义预先安装哪些 Python / Node / apt 包，并设置网络规则。
 
+同一轮中，最终答复前可以有多条进度消息。展开工作过程可以查看中间步骤，每条消息都保留自己的完整文字。
+
 ### 配置
 
 - **技能** — 上传一份 `SKILL.md` 以及任意配套文件。平台会把它们挂载到选择启用这些技能的沙箱中。
