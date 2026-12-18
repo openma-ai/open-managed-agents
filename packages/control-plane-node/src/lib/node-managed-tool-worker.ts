@@ -243,6 +243,7 @@ export class NodeManagedToolWorker {
       maxPollIntervalMs: dependencies.maxPollIntervalMs ?? 500,
       now: () => this.clock.now().toISOString(),
       onMetric: dependencies.onMetric,
+      onError: dependencies.onError,
       execute: async (request, signal, fence) => this.executeRequest(request, signal, fence),
       onCompleted: async (request) => this.publishCompleted(request),
     });
