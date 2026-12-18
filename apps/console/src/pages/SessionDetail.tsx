@@ -35,7 +35,7 @@ import {
   type WireSessionEvent,
 } from "@openma/common/session-events/managed";
 import { ManagedSessionConversation } from "../components/session/ManagedSessionConversation";
-import { isQueuedSessionEvent } from "../lib/session-event-queue";
+import { isQueuedSessionEvent, withProcessedInputHints } from "../lib/session-event-queue";
 import { upsertSessionEvent } from "../lib/session-event-upsert";
 import { mergeSendResponseIntoOutbox } from "../lib/session-send-outbox";
 import {
@@ -767,7 +767,7 @@ export function SessionDetail() {
     activeTurnId,
     sessionState: projectedSessionState,
   } = useMemo(
-    () => projectCanonicalChat(events as WireSessionEvent[], {
+    () => projectCanonicalChat(withProcessedInputHints(events as WireSessionEvent[], activeThreadId), {
       threadId: activeThreadId,
       // Host status is authoritative for settle: idle/terminated → no turn
       // stays running (requires_action stays awaiting).
