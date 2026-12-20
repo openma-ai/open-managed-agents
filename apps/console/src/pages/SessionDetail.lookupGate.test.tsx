@@ -132,3 +132,49 @@ describe("SessionDetail gates history/stream/threads on the session lookup", () 
     expect(shouldSilenceApiErrorToast("/v1/sessions/sesn_x/threads?limit=100", 404)).toBe(false);
   });
 });
+
+describe("SessionDetail processed mid-turn input", () => {
+  const user = (id: string, text: string, processed_at: string | null) => ({
+    type: "user.message", id, processed_at, content: [{ type: "text", text }],
+  });
+  const at = "2026-11-01T01:00:00Z";
+  const first = user("one", "First request", at);
+  const running = { type: "session.status_running", id: "running", processed_at: at };
+  const next = user("two", "Use the shorter version", at);
+  const answer = { type: "agent.message", id: "reply", processed_at: at, content: [{ type: "text", text: "Short reply" }] };
+  const idle = { type: "session.status_idle", id: "idle", processed_at: at };
+
+  async function replay(rows: { type: string; processed_at: string | null }[], status = "idle") {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    managedApi.sessions.retrieve.mockResolvedValue({ id: "s", status, created_at: at, agent: { id: "a", metadata: {} }, metadata: {} });
+    managedApi.sessions.threads.list.mockResolvedValue({ data: [] });
+    const data = rows.map((row, index) => ({
+      ...row, processed_at: row.processed_at && new Date(Date.parse(at) + index * 100).toISOString(),
+    }));
+    managedApi.sessions.events.list.mockResolvedValue({ data, next_page: null });
+    managedApi.sessions.events.stream.mockReturnValue(openedStream());
+    mount("s");
+    await screen.findByText("First request");
+    return screen.getByRole("log");
+  }
+
+  it("restores the consumed message before its answer without a transient steer notification", async () => {
+    const log = await replay([first, running, next, answer, idle]);
+    expect(log.textContent).toMatch(/First request.*Use the shorter version.*Short reply/s);
+    expect(screen.getAllByText("Use the shorter version")).toHaveLength(1);
+    expect(screen.queryByRole("list", { name: "1 queued" })).toBeNull();
+    expect(log.querySelectorAll("[data-session-turn-status]")).toHaveLength(1);
+  });
+
+  it("keeps genuinely unprocessed input in the queue while running", async () => {
+    const log = await replay([first, running, { ...next, processed_at: null }], "running");
+    expect(log).not.toHaveTextContent("Use the shorter version");
+    expect(screen.getByRole("list", { name: "1 queued" })).toHaveTextContent("Use the shorter version");
+  });
+
+  it("opens a separate turn after idle", async () => {
+    const log = await replay([first, running, answer, idle, next], "running");
+    expect(log.textContent).toMatch(/Short reply.*Use the shorter version/s);
+    expect(log.querySelectorAll("[data-session-turn-status]")).toHaveLength(2);
+  });
+});

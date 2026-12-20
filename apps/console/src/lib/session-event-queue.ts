@@ -6,6 +6,7 @@
  * or `delivery: "queued" | "processed"`. GUI code must use those fields only.
  */
 
+import { eventStableId, eventThreadId, type WireSessionEvent } from "@openma/common/session-events/managed";
 import { isOpenMAQueuedEvent } from "@openma/common/gui";
 
 /** User event types that the official API processes on receipt (never queued). */
@@ -57,4 +58,30 @@ export function hasQueuedUserMessage(
       (event?.type === "user.message" || event?.type === "turn.queued") &&
       isQueuedSessionEvent(event),
   );
+}
+
+/**
+ * Managed stamps input at consumption. The corresponding turn.steered
+ * notification is transient, so history can lack the hint common uses to
+ * distinguish in-turn input from legacy accept-time stamps. Supply it only
+ * to the chat projection. Common still decides whether a turn is active.
+ */
+export function withProcessedInputHints(events: readonly WireSessionEvent[], threadId: string): readonly WireSessionEvent[] {
+  const hints: WireSessionEvent[] = [];
+  let hasPrompt = false;
+  for (const event of events) {
+    if (eventThreadId(event) !== threadId) continue;
+    if (event.type === "session.idle" || event.type === "session.terminated" || event.type === "user.interrupt") {
+      hasPrompt = false;
+      continue;
+    }
+    if (event.type !== "user.message" || event.delivery !== "processed") continue;
+    if (!hasPrompt) {
+      hasPrompt = true;
+      continue;
+    }
+    const id = eventStableId(event, "");
+    if (id) hints.push({ type: "turn.steered", message_id: id, session_thread_id: threadId });
+  }
+  return hints.length ? [...events, ...hints] : events;
 }
