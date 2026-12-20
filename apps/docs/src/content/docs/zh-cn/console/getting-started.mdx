@@ -80,6 +80,8 @@ import { Steps, Aside, LinkCard } from '@astrojs/starlight/components';
 2. 编辑你的 Agent → **Environment** → 选择新建的 Environment。
 3. 该 Agent 现在可以在按 Session 隔离的容器里使用 `bash`、`read`、`write`、`edit`、`glob`、`grep`。
 
+在 **Trace** 中，同一次调用的执行回执和正式结果显示为一个步骤，展开来源事件可查看两条记录。**turn interrupted** 表示发出中断请求后轮次已结束，但尚未收到工具结果。仅凭该提示无法确认命令是否已停止。
+
 ### 接入自定义 MCP 服务器
 
 1. 编辑某个 Agent → **MCP servers** → 粘贴 URL。
