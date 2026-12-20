@@ -92,3 +92,38 @@ describe("CanonicalSessionTurn queued state", () => {
     expect(screen.queryByText("queued")).toBeNull();
   });
 });
+
+describe("CanonicalSessionTurn segment boundaries", () => {
+  it.each([
+    ["Progress", "Reply is complete."],
+    ["Reading the output…", "OK"],
+    ["列出文件 🧪", "一切正常"],
+    ["Checking", "Checking is complete"],
+  ])("renders the full answer after %s during streaming and replay", (progress, answer) => {
+    const turn: CanonicalChatTurn = {
+      id: "turn",
+      status: "running",
+      userText: "Check the output",
+      rawEvents: [],
+      render: {
+        thoughtText: "",
+        currentThoughtText: "",
+        assistantText: progress + answer,
+        tools: [],
+        plan: [],
+        notes: [],
+        timeline: [
+          { kind: "assistant_text", text: progress },
+          { kind: "thought", messageId: "reason", text: "Checking the result" },
+          { kind: "assistant_text", text: answer },
+        ],
+      },
+    };
+
+    const { container, rerender } = render(<CanonicalSessionTurn turn={turn} />);
+    const finalText = () => container.querySelector("[data-session-turn-answer]")?.textContent;
+    expect(finalText()).toBe(answer);
+    rerender(<CanonicalSessionTurn turn={{ ...turn, status: "completed" }} />);
+    expect(finalText()).toBe(answer);
+  });
+});
