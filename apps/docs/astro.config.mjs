@@ -231,6 +231,7 @@ export default defineConfig({
                 { label: 'Cloudflare', slug: 'self-host/sandbox/cloudflare' },
                 { label: 'Docker', slug: 'self-host/sandbox/docker' },
                 { label: 'GKE', slug: 'self-host/sandbox/gke' },
+                { label: 'boxd', slug: 'self-host/sandbox/boxd' },
               ],
             },
             {
