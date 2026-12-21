@@ -65,7 +65,7 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
     if (found.orderedInitialEvents) {
       for (const entry of found.orderedInitialEvents) state = applyManagedEventsInPlace(state, [entry.event as ManagedProjectionEvent], { observedAt: base.created_at, session: base, executionId: entry.executionId, consumedByExecutionId: entry.consumedByExecutionId }).state;
     } else state = applyManagedEventsInPlace(state,initial,{observedAt:base.created_at,session:base}).state;
-    for (const entry of found.orderedEvents ?? []) state = applyManagedEventsInPlace(state,[entry.event as ManagedProjectionEvent],{observedAt:observedAt(entry.event as ManagedProjectionEvent,base.last_active_at),executionId:entry.executionId,consumedByExecutionId:entry.consumedByExecutionId,session:base}).state;
+    for (const entry of found.orderedEvents ?? []) state = applyManagedEventsInPlace(state,[entry.event as ManagedProjectionEvent],{observedAt:observedAt(entry.event as ManagedProjectionEvent,base.last_active_at),executionId:entry.executionId,consumedByExecutionId:entry.consumedByExecutionId,batchId:entry.position ? `${entry.position.revision}:${entry.position.index}` : undefined,session:base}).state;
     return {native,base,state,initial,found,session:projectedSession(base,state)};
   }
   async function* stream(sessionId: string, signal: AbortSignal, includeCreation: boolean, baseline: Awaited<ReturnType<typeof snapshot>>) {
@@ -83,7 +83,7 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
       const native = await nativeSession(sessionId);
       const base = await deps.mapping.sessionView(native);
       for (const entry of [...(found.orderedInitialEvents ?? []), ...(found.orderedEvents ?? [])]) {
-        const result = applyManagedEventsInPlace(state,[entry.event as ManagedProjectionEvent],{observedAt:observedAt(entry.event as ManagedProjectionEvent,base.last_active_at),executionId:entry.executionId,consumedByExecutionId:entry.consumedByExecutionId,session:base});
+        const result = applyManagedEventsInPlace(state,[entry.event as ManagedProjectionEvent],{observedAt:observedAt(entry.event as ManagedProjectionEvent,base.last_active_at),executionId:entry.executionId,consumedByExecutionId:entry.consumedByExecutionId,batchId:entry.position ? `${entry.position.revision}:${entry.position.index}` : undefined,session:base});
         state = result.state;
         for (const event of result.events) { if (signal.aborted) return; yield event as unknown as Record<string,unknown>; }
       }
@@ -114,7 +114,7 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
     const stagedNow: DeferredSteer[] = [];
     const validatedCalls = new Set<string>();
     const prefix = key ? await sessionInputIdentityPrefix(deps.workspaceId, sessionId, key) : null;
-    const previouslyAccepted = Boolean(prefix && current.found.events.some(event => event.id.startsWith(prefix)));
+    const previouslyAccepted = Boolean(prefix && current.found.events.some(event => typeof event.id === "string" && event.id.startsWith(prefix)));
     let validatedState = current.state;
     const validationId = crypto.randomUUID();
     const parked = current.state.status === "requires_action" || current.state.requiredActions.length > 0;
