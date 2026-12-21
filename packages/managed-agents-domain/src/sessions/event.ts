@@ -287,6 +287,8 @@ export type HistorySessionEvent =
       compactedMessageCount?: number;
       preTokens?: number;
       trigger?: "auto" | "manual";
+      policy?: "summary" | "window_reset";
+      windowIndex?: number;
       replacedRange?: { startSeq: number; endSeq: number };
       coverage?: CompactionCoverageProvenance;
     }

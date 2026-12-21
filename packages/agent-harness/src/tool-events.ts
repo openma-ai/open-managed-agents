@@ -1,19 +1,48 @@
-import type { SessionEvent } from "@open-managed-agents/shared";
+import type { RuntimeAgentConfig as AgentConfig } from "@open-managed-agents/api-types";
+import type { SessionEvent, ToolsetConfig } from "@open-managed-agents/shared";
 import { isMcpToolName } from "@open-managed-agents/session-runtime-contract/tool-result";
 import type { HarnessContext } from "./interface";
 import { ALL_TOOLS } from "./tools";
 import { MCP_INVOKE_TOOL_NAME, resolveProxiedToolCall } from "./tool-proxy";
+import {
+  resolveSkillAssemblyConfig,
+  resolveSkillPermission,
+} from "./assembly/skill-config";
+import type { SkillMountDescriptor } from "./skills";
 
 const BUILTIN_TOOLS = new Set(ALL_TOOLS);
+const ASSEMBLY_BUILTIN_TOOLS = new Set(["tool_search", "skill", "history", "notes"]);
 
-/** MCP calls use their own event family; the proxy tool itself is built-in. */
+/** MCP calls use their own event family; the proxy and assembly tools are built-in. */
 export const isMcpTool = (name: string): boolean => isMcpToolName(name);
 
 export const isBuiltinTool = (name: string): boolean =>
   BUILTIN_TOOLS.has(name)
+  || ASSEMBLY_BUILTIN_TOOLS.has(name)
   || isMcpTool(name)
   || name === MCP_INVOKE_TOOL_NAME
   || name.startsWith("call_agent_");
+
+function assemblyToolRequiresConfirmation(
+  toolName: string,
+  input: Record<string, unknown>,
+  options?: { agent?: AgentConfig; skillMounts?: readonly SkillMountDescriptor[] },
+): boolean {
+  if (!options?.agent) return false;
+  if (toolName === "skill") {
+    const skillId = typeof input.skill_id === "string" ? input.skill_id : "";
+    if (!skillId) return false;
+    const mount = options.skillMounts?.find((m) => m.skillId === skillId)
+      ?? { skillId, name: skillId };
+    const skillConfig = resolveSkillAssemblyConfig(options.agent);
+    return resolveSkillPermission(mount, skillConfig) === "ask";
+  }
+  const toolset = (options.agent.tools ?? []).find(
+    (entry) => entry.type === "agent_toolset_20260401",
+  ) as ToolsetConfig | undefined;
+  const specific = toolset?.configs?.find((candidate) => candidate.name === toolName);
+  return specific?.permission_policy?.type === "always_ask";
+}
 
 /** Bind permission telemetry and history before the first tool can execute.
  *
@@ -58,6 +87,7 @@ export async function emitHarnessToolUseFromCall(
   toolCallId: string,
   toolName: string,
   input: Record<string, unknown>,
+  options?: { agent?: AgentConfig; skillMounts?: readonly SkillMountDescriptor[] },
 ): Promise<void> {
   const resolved = resolveProxiedToolCall(toolName, input);
   const target = tools[resolved.toolName] as {
@@ -96,6 +126,8 @@ export async function emitHarnessToolUseFromCall(
     });
     return;
   }
+  const isAssemblyBuiltin = ASSEMBLY_BUILTIN_TOOLS.has(toolName);
+  const assemblyAsk = isAssemblyBuiltin && assemblyToolRequiresConfirmation(toolName, input, options);
   const event: SessionEvent = isBuiltinTool(toolName) || tools[toolName]?.metadata?.openmaBuiltin === true
     ? {
         type: "agent.tool_use",
@@ -104,7 +136,9 @@ export async function emitHarnessToolUseFromCall(
         input,
         ...(evaluated
           ? { evaluated_permission: evaluated.decision }
-          : (tools[resolved.toolName]?.execute ? {} : { evaluated_permission: "ask" as const })),
+          : assemblyAsk
+            ? { evaluated_permission: "ask" as const }
+            : (isAssemblyBuiltin || tools[resolved.toolName]?.execute ? {} : { evaluated_permission: "ask" as const })),
       }
     : {
         type: "agent.custom_tool_use",

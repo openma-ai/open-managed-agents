@@ -38,26 +38,58 @@ export interface ToolExposureStrategy {
      * through `mcp_invoke` and the exposed tool list stays fixed. Defaults to true.
      */
     nativeToolLoading?: boolean;
+    /**
+     * Optional non-MCP assembly-policy tool names (e.g. `history`, `notes`) that
+     * should be treated as deferrable behind `tool_search` when native tool loading
+     * is available.
+     */
+    deferrableToolNames?: ReadonlySet<string>;
   }): ToolExposurePlan;
 }
 
 const ASSEMBLY_TOOL_NAMES = new Set(["tool_search", MCP_INVOKE_TOOL_NAME]);
 
-function isResidentTool(name: string, alwaysLoad: ReadonlySet<string>): boolean {
+function isDeferrableTool(
+  name: string,
+  deferrableToolNames: ReadonlySet<string> | undefined,
+  invocation: DeferredToolInvocation,
+): boolean {
+  if (isMcpToolName(name)) return true;
+  if (invocation === "direct" && deferrableToolNames?.has(name)) return true;
+  return false;
+}
+
+function isResidentTool(
+  name: string,
+  alwaysLoad: ReadonlySet<string>,
+  deferrableToolNames: ReadonlySet<string> | undefined,
+  invocation: DeferredToolInvocation,
+): boolean {
   if (ASSEMBLY_TOOL_NAMES.has(name)) return false;
-  if (!isMcpToolName(name)) return true;
+  if (!isDeferrableTool(name, deferrableToolNames, invocation)) return true;
   return alwaysLoad.has(name);
 }
 
 export function createToolExposureStrategy(): ToolExposureStrategy {
   return {
-    plan({ allTools, loadedToolNames, config, model, forceToolSearch = false, nativeToolLoading = true }) {
+    plan({
+      allTools,
+      loadedToolNames,
+      config,
+      model,
+      forceToolSearch = false,
+      nativeToolLoading = true,
+      deferrableToolNames,
+    }) {
       const byName = new Map(allTools.map((tool) => [tool.name, tool]));
-      const mcpTools = allTools.filter((tool) => isMcpToolName(tool.name));
-      const deferredCandidates = mcpTools.filter(
-        (tool) => !isResidentTool(tool.name, config.alwaysLoad),
-      );
       const invocation: DeferredToolInvocation = nativeToolLoading ? "direct" : "proxy";
+      const deferrableTools = allTools.filter((tool) =>
+        isDeferrableTool(tool.name, deferrableToolNames, invocation),
+      );
+      const deferredCandidates = deferrableTools.filter(
+        (tool) => !isResidentTool(tool.name, config.alwaysLoad, deferrableToolNames, invocation),
+      );
+      const hasDeferredMcp = deferredCandidates.some((tool) => isMcpToolName(tool.name));
 
       let toolSearchEnabled = forceToolSearch;
       if (!toolSearchEnabled) {
@@ -81,7 +113,7 @@ export function createToolExposureStrategy(): ToolExposureStrategy {
       const exposed: AgentTool[] = [];
       for (const tool of allTools) {
         if (ASSEMBLY_TOOL_NAMES.has(tool.name)) continue;
-        if (isResidentTool(tool.name, config.alwaysLoad)) {
+        if (isResidentTool(tool.name, config.alwaysLoad, deferrableToolNames, invocation)) {
           exposed.push(tool);
           continue;
         }
@@ -97,7 +129,7 @@ export function createToolExposureStrategy(): ToolExposureStrategy {
 
       const searchTool = byName.get("tool_search");
       if (searchTool) exposed.push(searchTool);
-      if (invocation === "proxy" && deferredCandidates.length > 0) {
+      if (invocation === "proxy" && hasDeferredMcp) {
         const invokeTool = byName.get(MCP_INVOKE_TOOL_NAME);
         if (invokeTool) exposed.push(invokeTool);
       }

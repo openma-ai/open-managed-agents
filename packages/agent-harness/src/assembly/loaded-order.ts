@@ -17,9 +17,10 @@ export function restoreLoadedSkillOrder(events: readonly SessionEvent[]): string
   const order: string[] = [];
   for (const event of events) {
     if (event.type === "session.warning" && event.source === SKILL_ASSEMBLY_WARNING_SOURCE) {
-      const details = event.details as { loadedSkillIds?: unknown } | undefined;
-      if (!Array.isArray(details?.loadedSkillIds)) continue;
-      for (const id of details.loadedSkillIds) {
+      const details = event.details as { loadedSkillIds?: unknown; loaded_skill_ids?: unknown } | undefined;
+      const ids = details?.loadedSkillIds ?? details?.loaded_skill_ids;
+      if (!Array.isArray(ids)) continue;
+      for (const id of ids) {
         if (typeof id === "string") pushUnique(order, id);
       }
       continue;
@@ -42,9 +43,10 @@ export function restoreLoadedToolOrder(events: readonly SessionEvent[]): string[
   const order: string[] = [];
   for (const event of events) {
     if (event.type === "session.warning" && event.source === TOOL_ASSEMBLY_WARNING_SOURCE) {
-      const details = event.details as { loadedToolNames?: unknown } | undefined;
-      if (!Array.isArray(details?.loadedToolNames)) continue;
-      for (const name of details.loadedToolNames) {
+      const details = event.details as { loadedToolNames?: unknown; loaded_tool_names?: unknown } | undefined;
+      const names = details?.loadedToolNames ?? details?.loaded_tool_names;
+      if (!Array.isArray(names)) continue;
+      for (const name of names) {
         if (typeof name === "string") pushUnique(order, name);
       }
     }

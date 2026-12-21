@@ -80,7 +80,7 @@ You can also execute tools entirely inside the sandbox by setting `execution: { 
 
 ## Custom skills
 
-A skill is a `SKILL.md` describing the capability, plus any reference files (templates, schemas, examples) the model needs. The platform mounts everything at `/home/user/.skills/{name}/` (using the SKILL.md `name`, not the skill id) and **inlines the SKILL.md body directly into the system prompt** at session start — no lazy read, no follow-up `read` tool call to discover what's there. Format is compatible with Anthropic's [Claude Code skills](https://github.com/anthropics/skills).
+A skill is a `SKILL.md` describing the capability, plus any reference files (templates, schemas, examples) the model needs. The platform mounts skill files into the sandbox at `/oma/skills/<skill_id>/<version>/` (with a compatibility mirror at `/home/user/.skills/<name>/`). On the default / Pi harness, skills use **`progressive` mounting by default** — the system prompt lists each skill's name, description, and sandbox path, and the model reads `SKILL.md` on demand rather than inlining every body up front (configure `skill_mount: "inline"` for legacy full-body inlining). Format is compatible with Anthropic's [Claude Code skills](https://github.com/anthropics/skills).
 
 ### Create a skill
 
@@ -134,17 +134,7 @@ Skills attach as **objects, not bare strings** (a bare string array silently doe
 { "skills": [{ "skill_id": "skill_abc123", "type": "custom" }] }
 ```
 
-On session start the system prompt receives:
-
-```text
-<source name="skill:skill_abc123">
-<skill name="invoice-parser">
-{full SKILL.md body}
-</skill>
-</source>
-```
-
-and the files mount at `/home/user/.skills/invoice-parser/SKILL.md` etc.
+On session start with the default `progressive` strategy, the system prompt receives an `<available-skills>` list containing each skill's name, id, description, and `Read: /oma/skills/skill_abc123/latest/SKILL.md` path (with files also mirrored under `/home/user/.skills/invoice-parser/`). Set `metadata.skill_mount: "inline"` if you want the full `SKILL.md` body embedded directly into the system prompt instead.
 
 ### Install from a URL
 
@@ -209,6 +199,107 @@ Auth modes — credentials never enter the sandbox:
 Host-side OpenMA harnesses support URL-based MCP servers. Standard `stdio` (`command`, `args`, `env`) is accepted when an external Worker or harness running inside the sandbox owns the child process and speaks MCP over stdin/stdout. There is no localhost HTTP conversion. Harness-out-of-sandbox runtimes reject stdio explicitly. Tool discovery is bounded at 15 s per URL server; up to 20 servers per agent.
 
 `stdio` does not install anything. Its `command` must already exist in the selected Environment, and the Environment owns every supporting package and system dependency. OpenMA-managed base Environments guarantee Node.js/npm (`npx`) and uv (`uvx`) regardless of the sandbox provider; each embedded provider adapter is responsible for launching the equivalent OpenMA image, template, or snapshot. Extra tools belong in the Environment package list or image. BYO images and external Workers must provide their own runtime contents. A missing executable is reported as an MCP startup failure.
+
+## Assembly strategies (Pi / default harness)
+
+On the default / Pi harness (identical across Node and Cloudflare hosts), the assembly layer controls how skills, deferred MCP tools, and context window boundaries are exposed to the model. All settings below are configured via `agent.metadata` (either top-level or nested under `agent.metadata._oma` / `agent.metadata.openma`). ACP harnesses manage their own skill and MCP loading natively.
+
+### Skill mount strategies (`skill_mount`)
+
+| Metadata key | Default | Values / range | Behavior |
+|---|---|---|---|
+| `skill_mount` | `progressive` | `progressive` \| `budgeted` \| `tool` \| `inline` | Controls how skills appear in the system prompt (details below). |
+| `skill_list_budget` | `0.02` | `0.005`–`0.5` | Fraction of `model.contextWindow` allocated to the skill list in `budgeted` mode. |
+| `skill_description_max_chars` | `1024` | `64`–`4096` | Per-skill description character cap in list modes (`progressive` and `budgeted`). |
+
+- **`progressive`** (default): Lists each accessible skill's name, id, truncated description, and `Read: <mountRoot>SKILL.md` path in `<available-skills>`. Full bodies stay out of the system prompt until read.
+- **`budgeted`**: Caps the `<available-skills>` list at `skill_list_budget` of the model context window (always keeping at least one accessible skill). Overflow skills are deferred to `tool_search` under `skill__<skill_id>`.
+- **`tool`**: Lists accessible skills by name/id in `<available-skills>` and exposes a built-in `skill` tool (`{ "skill_id": "..." }`) that returns `SKILL.md` and persists the loaded skill in the session event log.
+- **`inline`**: Embeds full `SKILL.md` bodies directly into the system prompt for accessible `allow` skills (legacy behavior).
+
+### Skill visibility and permissions
+
+Override visibility and permission per skill via `skill_visibility` and `skill_permissions`. Keys match an exact `skill_id`, an exact skill `name`, or a `*` wildcard glob (precedence: exact `skill_id` > exact `name` > most specific wildcard pattern > default).
+
+```json
+{
+  "metadata": {
+    "skill_mount": "progressive",
+    "skill_visibility": {
+      "skill_internal_*": "off",
+      "skill_manual_runbook": "user-only",
+      "skill_reference": "name-only"
+    },
+    "skill_permissions": {
+      "deploy_*": "ask",
+      "legacy_*": "deny"
+    }
+  }
+}
+```
+
+- **`skill_visibility`**:
+  - `on` (default): Normal visibility according to `skill_mount`.
+  - `name-only`: Lists only the skill name, id, and `Read:` path — omits description and never auto-inlines the body.
+  - `user-only` (alias `user-invocable-only`): Hidden from model discovery (`<available-skills>`, `tool_search`, `skill` tool, and post-compaction / window-reset reassembly).
+  - `off`: Completely hidden and disabled for the model.
+- **`skill_permissions`**:
+  - `allow` (default): Model can discover, load, and retain the skill across context boundaries.
+  - `deny`: Blocked from `<available-skills>`, `tool_search`, the `skill` tool, and reassembly.
+  - `ask`: Never auto-inlined in `inline` mode, `tool_search`, or reassembly; calling the `skill` tool parks for explicit user confirmation (`evaluated_permission: "ask"`).
+- **Tool permissions**: Built-in (`agent_toolset_20260401`) and MCP (`mcp_toolset`) `enabled` flags and `permission_policy` (`always_allow`, `always_ask`, `auto`) remain enforced across `tool_search`, `mcp_invoke`, compaction, and `window_reset` reassembly. Disabled tools are never restored across boundaries, and `always_ask` / `auto` tools retain their confirmation and review checks.
+
+### Deferred MCP tools (`tool_search`)
+
+Large MCP catalogs can be deferred behind the built-in `tool_search` tool instead of sending every schema on every request:
+
+| Metadata key | Default | Values / range | Behavior |
+|---|---|---|---|
+| `tool_search` | `auto` | `auto` \| `on` \| `off` | `auto` enables search when deferred MCP tool definitions exceed `tool_search_auto_threshold` of `model.contextWindow`; `on` always defers; `off` exposes all MCP tools directly. Also enabled automatically when `budgeted` skills overflow or `window_reset_defer_tools` is `true`. |
+| `tool_search_limit` | `8` | `1`–`32` | Default max results returned per `tool_search` call. |
+| `tool_search_auto_threshold` | `0.1` | `0.01`–`0.95` | Fraction of `model.contextWindow` triggering deferral in `auto` mode. |
+| `tool_search_always_load` | `[]` | `string[]` | MCP tool names always kept resident in the exposed tool list. |
+| `tool_search_deferred_hints` | by model compat | `claude_code` \| `pi` \| `codex` \| `incremental` | How unloaded tool names are hinted: `claude_code` (user-turn reminder), `pi` (system-prompt `<deferred-tools>` index), `incremental` (index + change reminders), or `codex` (none). Defaults to `claude_code` for models with native mid-conversation tool declarations and `pi` when proxied through `mcp_invoke`. |
+
+**Query syntax** (`tool_search` runs locally in pure TypeScript with BM25 ranking across tool names, descriptions, server names, and parameter schemas):
+
+- `select:name1,name2` — Exact lookup by tool name or deferred skill name (`skill__<skill_id>`).
+- `<server_name>` — Single token matching an MCP server name returns tools from that server.
+- `+term` — Case-insensitive required substring (every `+` term must match).
+- Free-text keywords — BM25 ranked search (supports camelCase/snake_case identifier splitting and CJK bigrams).
+
+When the model supports mid-conversation tool changes (`supportsMidConvoSystemMessages` plus `supportsMidConvoToolChanges` or `supportsMidConvoToolAdditions`), found tools are declared on the next turn and persisted in the event log; otherwise the exposed tool list stays fixed and found MCP tools are called through `mcp_invoke` with schema validation and permission preservation.
+
+### Context window policies (`summary` vs `window_reset`)
+
+When a session approaches or reaches its input-token budget, the pluggable context-window policy decides how to transition the window. Both policies share the same trigger threshold resolution order:
+
+1. `_oma.context_management.edits[]` (`type: "compact"` or `"compact_20260112"`, `trigger: { type: "input_tokens", value }`)
+2. `_oma.model_settings.context_management[]` (`type: "compaction"`, `compact_threshold`)
+3. `compaction_trigger_fraction` (`0.01`–`0.95`) × `piCompactionInputBudget(model)`
+4. Default: `piCompactionInputBudget(model) = max(0, contextWindow - maxTokens - 4096)`
+
+| Metadata key | Default | Values / range | Behavior |
+|---|---|---|---|
+| `context_window_policy` | `summary` | `summary` \| `window_reset` | Selects LLM summarization (`summary`) or Codex-style fresh-window resets (`window_reset`; alias `window-reset`). |
+| `compaction_strategy` | `cc-style` | `cc-style` \| `opencode-style` \| `summarize` | Summarization prompt/isolation shape used by `summary`. |
+| `window_reset_warning_fraction` | `0.8` | `0.1`–`0.98` | Fraction of trigger budget at which `window_reset` injects a `<context-window-usage status="nearing_limit">` reminder to save notes before reset. |
+| `window_reset_note_max_chars` | `16384` | `512`–`65536` | Max characters per durable note in the `notes` tool. |
+| `window_reset_max_notes` | `32` | `1`–`128` | Max active durable notes in the `notes` tool. |
+| `window_reset_defer_tools` | `false` | `boolean` | When `true` (on native-loading models), defers `history` and `notes` behind `tool_search` instead of keeping them resident. |
+| `skill_reassembly_per_skill_tokens` | `5000` | `256`–`50000` | Per-skill token cap when re-inlining loaded skills after compaction or `window_reset` (larger skills emit a `reload="true"` pointer). |
+| `skill_reassembly_total_tokens` | `25000` | `1000`–`200000` | Total token budget for `<post-compaction-loaded-skills>` across all re-inlined skills. |
+| `tool_search_post_compaction_retention` | `recent` | `recent` \| `all` \| `clear` | How loaded deferred tools are retained after compaction or `window_reset`. |
+| `tool_search_post_compaction_recent_limit` | `32` | `1`–`256` | Max recently loaded tools kept when retention is `recent`. |
+
+- **`summary`** (default): Runs the configured LLM summarizer, persists `agent.thread_context_compacted`, and projects `<conversation-summary>` plus a preserved recent tail (`10,000`–`40,000` tokens, at least `5` messages).
+- **`window_reset`**: Performs no LLM summarization. Instead:
+  - Adds static `<context-window-policy mode="window_reset">` guidance and injects a dynamic `<context-window-usage>` warning once usage reaches `window_reset_warning_fraction` of the trigger threshold.
+  - On threshold or overflow recovery, persists `agent.thread_context_compacted` with `policy: "window_reset"`, `window_index`, and a deterministic `<window-reset>` handoff (saved note index + bounded initial task and current request), starting the new window cleanly without replaying a pre-boundary tail.
+  - Exposes two built-in tools (configurable via `agent_toolset_20260401.configs` if you need `enabled: false` or `always_ask`):
+    - **`history`**: Read-only inspection over persisted prior-window events with `list_windows`, paginated `list` (`window`, `role`, `offset`, `limit`, `snippet_chars`), `search` (BM25 + exact substring with bounded match snippets), and chunked `read` (`entry_index`, `char_offset`, `char_limit` capped at `8000` chars).
+    - **`notes`**: Durable virtual-path working notes (`list`, `read`, `write` with optional `append`, `delete`) persisted in the session event log (`oma.window_notes`) so notes survive window resets and session crash recovery.
+  - Reassembles loaded skills (within budget) and retained tools while strictly re-checking tool and skill visibility/permissions, rebuilding identically across Node and Cloudflare recovery.
 
 ## Where to go next
 
