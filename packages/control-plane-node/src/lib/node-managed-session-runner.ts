@@ -46,6 +46,7 @@ import {
   probeSandboxLiveness,
   startSandboxHeartbeat,
   withSandboxExecutionGuard,
+  withSandboxReadinessBarrier,
   withSandboxRecovery,
   workspaceRootOf,
   type SandboxExecutor,
@@ -55,6 +56,7 @@ import { randomUUID } from "node:crypto";
 import { Cause, Effect, Exit, Option } from "effect";
 import { SessionExecutionLostError, SessionRetriesExhaustedError } from "@open-managed-agents/session-runtime-contract/coordination";
 import {
+  DISPATCHER_WORKSPACE_ROOT_UNKNOWN,
   parkUnknownToolRetry, requestUnknownToolRetry, resolveToolCapability,
   type HarnessContext, type HarnessInterface,
 } from "@open-managed-agents/agent-harness";
@@ -216,8 +218,20 @@ export interface DefaultNodeManagedSessionRunnerDependencies {
   confirmedTools: ManagedNodeConfirmedToolExecutionPort;
   outcomes: ManagedNodeOutcomeEvaluationPort;
   sandboxMode?(input: ManagedRunnerContext): SessionSandboxMode | Promise<SessionSandboxMode>;
-  /** Start Pi's sandbox alongside the model; only sandbox operations wait for readiness. */
+  /**
+   * Start the sandbox alongside model execution and gate sandbox operations
+   * behind the readiness barrier for all host-side harnesses (ADR 0014).
+   * Sandbox-placed harnesses (e.g. `acp-sandbox`) and `checkpoint_restore`
+   * still wait at start for a prepared sandbox.
+   */
+  backgroundSandbox?: boolean;
+  /**
+   * @deprecated Use {@link backgroundSandbox}. Kept as a backward-compatible
+   * alias/fallback when `backgroundSandbox` is omitted.
+   */
   backgroundPiSandbox?: boolean;
+  /** Optional bounded wait (ms) at the sandbox readiness barrier per operation. */
+  sandboxReadinessTimeoutMs?: number;
   /** `runtimeGeneration` and `executionFence`: the allocation and execution this sandbox opens for. */
   buildSandbox(input: ManagedRunnerContext & {
     signal?: AbortSignal;
@@ -363,7 +377,11 @@ export class DefaultNodeManagedSessionRunner
   private readonly sandboxAttemptBindings = new ScopedSessionMap<string>();
   private readonly abortControllers = new AttemptScopedSessionMap<AbortController>();
   private readonly startupAborts = new AttemptScopedSessionMap<AbortController>();
-  private readonly sandboxStarts = new ScopedSessionMap<Promise<void>>();
+  private readonly sandboxStarts = new ScopedSessionMap<{
+    promise: Promise<void>;
+    controller: AbortController;
+    attemptId?: string;
+  }>();
   private readonly subagentExecutions = new AttemptScopedSessionMap<ManagedNodeSubagents>();
   private readonly workspaces = new ScopedSessionMap<ManagedWorkspaceState>();
   private readonly activeToolFences = new ScopedSessionMap<{
@@ -406,6 +424,14 @@ export class DefaultNodeManagedSessionRunner
       if (startController !== undefined) {
         matchedStartup = true;
         startController.abort(reason);
+      } else if (reason === "lease_lost") {
+        // An earlier completed text-only attempt may have left background
+        // provisioning running for this session; abort it on lease takeover.
+        const pendingStart = this.sandboxStarts.get(input);
+        if (pendingStart !== undefined) {
+          matchedStartup = true;
+          pendingStart.controller.abort(reason);
+        }
       }
     } else {
       const turnControllers = this.abortControllers.forSession(input);
@@ -417,6 +443,11 @@ export class DefaultNodeManagedSessionRunner
       if (startControllers !== undefined && startControllers.size > 0) {
         matchedStartup = true;
         for (const controller of startControllers.values()) controller.abort(reason);
+      }
+      const pendingStart = this.sandboxStarts.get(input);
+      if (pendingStart !== undefined) {
+        matchedStartup = true;
+        pendingStart.controller.abort(reason);
       }
     }
     if (reason === "lease_lost" && !matchedTurn && !matchedStartup) {
@@ -628,7 +659,12 @@ export class DefaultNodeManagedSessionRunner
     let stopHeartbeat: () => Promise<void> = async () => undefined;
     let closeRecovery: () => Promise<void> = async () => undefined;
     try {
-      if (this.sandboxes.get(scope) === undefined || this.sandboxStarts.get(scope) !== undefined) {
+      const expectedFingerprint = this.sandboxFingerprint(input);
+      if (
+        this.sandboxes.get(scope) === undefined
+        || this.sandboxStarts.get(scope) !== undefined
+        || this.sandboxConfigurationFingerprints.get(scope) !== expectedFingerprint
+      ) {
         await this.beginSandboxStartup({
           ...scope,
           session: input.session,
@@ -637,6 +673,19 @@ export class DefaultNodeManagedSessionRunner
           ...(effectiveFence !== undefined ? { executionFence: effectiveFence } : {}),
           signal: input.abortSignal,
         });
+        if (input.abortSignal.aborted) throw abortedError(input.abortSignal);
+        // A prior text-only turn may have been provisioning an older
+        // resource/environment/image configuration when the tool worker joined it.
+        if (this.sandboxConfigurationFingerprints.get(scope) !== expectedFingerprint) {
+          await this.beginSandboxStartup({
+            ...scope,
+            session: input.session,
+            environment: input.environment,
+            initialEvents: [],
+            ...(effectiveFence !== undefined ? { executionFence: effectiveFence } : {}),
+            signal: input.abortSignal,
+          });
+        }
       } else {
         const existing = this.sandboxes.get(scope);
         if (existing !== undefined && await untilAborted(this.probe(existing), input.abortSignal) === "lost") {
@@ -760,9 +809,15 @@ export class DefaultNodeManagedSessionRunner
     await startup;
   }
 
+  private isBackgroundSandboxEnabled(): boolean {
+    return this.dependencies.backgroundSandbox !== undefined
+      ? this.dependencies.backgroundSandbox
+      : this.dependencies.backgroundPiSandbox === true;
+  }
+
   private canOverlapSandboxStartup(input: ManagedRunnerContext): boolean {
-    return this.dependencies.backgroundPiSandbox === true
-      && input.session.agent.openma?.harness === "pi"
+    return this.isBackgroundSandboxEnabled()
+      && !isSandboxPlacedHarness(input.session.agent.openma?.harness)
       && this.dependencies.workspaceCheckpoints === undefined;
   }
 
@@ -776,18 +831,57 @@ export class DefaultNodeManagedSessionRunner
     });
   }
 
-  private beginSandboxStartup(input: StartNodeManagedSessionRuntime): Promise<void> {
+  private async beginSandboxStartup(
+    input: StartNodeManagedSessionRuntime,
+    foreignRetriesRemaining = 2,
+  ): Promise<void> {
+    const callerAttemptId = input.executionFence?.attemptId;
     const pending = this.sandboxStarts.get(input);
-    if (pending !== undefined) return pending;
-    const startup = this.startSandbox(input).finally(() => {
-      if (this.sandboxStarts.get(input) === startup) this.sandboxStarts.delete(input);
+    if (pending !== undefined) {
+      const joined = input.signal === undefined
+        ? pending.promise
+        : untilAborted(pending.promise, input.signal);
+      try {
+        await joined;
+        return;
+      } catch (error) {
+        // A prior turn's background startup may fail once that turn settles
+        // its execution fence. When a different active attempt (e.g. a durable
+        // tool worker or subsequent turn) joined it, retry with this caller's
+        // own execution fence instead of inheriting the stale attempt's failure.
+        if (
+          foreignRetriesRemaining > 0
+          && !input.signal?.aborted
+          && pending.attemptId !== callerAttemptId
+          && this.sandboxes.get(input) === undefined
+        ) {
+          return this.beginSandboxStartup(input, foreignRetriesRemaining - 1);
+        }
+        throw error;
+      }
+    }
+    const controller = new AbortController();
+    const entry: {
+      promise: Promise<void>;
+      controller: AbortController;
+      attemptId?: string;
+    } = {
+      promise: Promise.resolve(),
+      controller,
+      ...(callerAttemptId !== undefined ? { attemptId: callerAttemptId } : {}),
+    };
+    const promise = this.startSandbox(input, controller).finally(() => {
+      if (this.sandboxStarts.get(input) === entry) this.sandboxStarts.delete(input);
     });
-    this.sandboxStarts.set(input, startup);
-    return startup;
+    entry.promise = promise;
+    this.sandboxStarts.set(input, entry);
+    return promise;
   }
 
-  private async startSandbox(input: StartNodeManagedSessionRuntime): Promise<void> {
-    const startup = new AbortController();
+  private async startSandbox(
+    input: StartNodeManagedSessionRuntime,
+    startup: AbortController,
+  ): Promise<void> {
     const unlinkParent = linkAbort(input.signal, startup);
     const signal = startup.signal;
     const startupAttemptKey = input.executionFence?.attemptId ?? `start_${randomUUID()}`;
@@ -1027,17 +1121,19 @@ export class DefaultNodeManagedSessionRunner
     if (startControllers !== undefined) {
       for (const controller of startControllers.values()) controller.abort();
     }
+    const pendingStart = this.sandboxStarts.get(input);
+    pendingStart?.controller.abort();
     await this.dependencies.toolDispatch?.cancelSession?.({
       workspaceId: input.workspaceId,
       sessionId: input.sessionId,
     });
-    await this.sandboxStarts.get(input)?.catch(() => undefined);
+    await pendingStart?.promise.catch(() => undefined);
     await this.discardSandbox(input);
   }
 
   /**
    * @param abortTurn cancel the Session turn that owns `abortControllers`.
-   * Sandbox startup passes `false`: with `backgroundPiSandbox` the turn is
+   * Sandbox startup passes `false`: with `backgroundSandbox` the turn is
    * already running and is the caller awaiting this startup, so cancelling it
    * here would abort the very turn that is waiting for the sandbox.
    */
@@ -1161,6 +1257,7 @@ export class DefaultNodeManagedSessionRunner
       });
       // If the session was parked running on durable worker calls (no active
       // local model turn), close the interrupted running turn with idle end_turn.
+      let interruptedParkedWorker = false;
       if (!hadActiveController) {
         const incomingIds = new Set(input.events.map((candidate) => candidate.id));
         const priorPrimaryWire = asWireEvents(
@@ -1174,6 +1271,7 @@ export class DefaultNodeManagedSessionRunner
         });
         const priorOpen = priorProjection.openCalls(priorPrimaryWire);
         if (priorOpen.workerIds.length > 0 || priorOpen.heldIds.length > 0) {
+          interruptedParkedWorker = true;
           const clock = (this.dependencies.sessionClocks ?? processSessionClocks)
             .forSession(input.workspaceId, input.sessionId);
           await input.output({
@@ -1201,6 +1299,15 @@ export class DefaultNodeManagedSessionRunner
           }
         }
       }
+      if (hadActiveController || interruptedParkedWorker) {
+        const startControllers = this.startupAborts.forSession(input);
+        if (startControllers !== undefined) {
+          for (const controller of startControllers.values()) {
+            controller.abort(INTERRUPT_REQUESTED);
+          }
+        }
+        this.sandboxStarts.get(input)?.controller.abort(INTERRUPT_REQUESTED);
+      }
       return;
     }
     const event = turnInput.trigger;
@@ -1220,8 +1327,8 @@ export class DefaultNodeManagedSessionRunner
     if (answers.type === "no_effect") return;
     const remainingAfterAnswers = answers.remaining;
     const deferred = this.canOverlapSandboxStartup(input);
-    // Only the three execution primitives are needed by Pi's host-side tools.
-    // Capability inspection must not allocate a provider resource.
+    // Unallocated placeholder kept only until the readiness barrier resolves a
+    // real prepared sandbox; non-sandbox turns never allocate a provider resource.
     const unallocated: SandboxExecutor = {
       exec: async () => { throw new Error("Sandbox has not been acquired"); },
       readFile: async () => { throw new Error("Sandbox has not been acquired"); },
@@ -1349,9 +1456,12 @@ export class DefaultNodeManagedSessionRunner
     const useDurableToolDispatch = this.dependencies.toolDispatch !== undefined
       && !isSandboxPlacedHarness(input.session.agent.openma?.harness);
     let sandboxReady = !deferred;
+    let heartbeatStarted = false;
+    let turnClosed = false;
     let stopHeartbeat: () => Promise<void> = async () => undefined;
     const beginHeartbeat = () => {
-      if (this.dependencies.sandboxLease === undefined) return;
+      if (this.dependencies.sandboxLease === undefined || heartbeatStarted || turnClosed) return;
+      heartbeatStarted = true;
       stopHeartbeat = startSandboxHeartbeat(currentSandbox, {
         ...this.dependencies.sandboxLease,
         onRenewFailed: (renewed, error) => recovery.check(renewed, error),
@@ -1365,34 +1475,97 @@ export class DefaultNodeManagedSessionRunner
           isValid: this.dependencies.isExecutionFenceActive === undefined ? undefined
             : () => this.dependencies.isExecutionFenceActive!(input.executionFence!),
         });
-    let acquisition: Promise<void> | undefined;
-    const ensureSandbox = (): Promise<void> => acquisition ??= this.beginSandboxStartup({
-      ...input,
-      signal: abortController.signal,
-    }).then(async () => {
-      if (abortController.signal.aborted) throw abortedError(abortController.signal);
-      // A prior text-only turn may still have been preparing an older
-      // resource/environment snapshot when this turn began.
-      if (this.sandboxConfigurationFingerprints.get(input) !== this.sandboxFingerprint(input)) {
-        await this.beginSandboxStartup({ ...input, signal: abortController.signal });
+    const ensureSandbox = async (signal?: AbortSignal): Promise<SandboxExecutor> => {
+      const waitSignal = signal ?? abortController.signal;
+      if (turnClosed || waitSignal.aborted || abortController.signal.aborted) {
+        throw abortedError(waitSignal.aborted ? waitSignal : abortController.signal);
       }
-      if (abortController.signal.aborted) throw abortedError(abortController.signal);
+      const expectedFingerprint = this.sandboxFingerprint(input);
+      const alreadyReady =
+        this.sandboxes.get(input) !== undefined
+        && this.sandboxStarts.get(input) === undefined
+        && this.sandboxConfigurationFingerprints.get(input) === expectedFingerprint;
+      if (!alreadyReady) {
+        await this.beginSandboxStartup({
+          ...input,
+          signal: waitSignal,
+        });
+        if (turnClosed || waitSignal.aborted || abortController.signal.aborted) {
+          throw abortedError(waitSignal.aborted ? waitSignal : abortController.signal);
+        }
+        // A prior text-only turn may still have been preparing an older
+        // resource/environment/image snapshot when this turn began.
+        if (this.sandboxConfigurationFingerprints.get(input) !== expectedFingerprint) {
+          await this.beginSandboxStartup({ ...input, signal: waitSignal });
+        }
+      }
+      if (turnClosed || waitSignal.aborted || abortController.signal.aborted) {
+        throw abortedError(waitSignal.aborted ? waitSignal : abortController.signal);
+      }
+      const live = this.sandboxes.get(input);
+      if (live === undefined) {
+        throw new Error(`Session ${input.sessionId} sandbox was not started`);
+      }
+      if (
+        input.executionFence !== undefined
+        && this.sandboxAttemptBindings.get(input) !== input.executionFence.attemptId
+      ) {
+        await this.refreshSandboxEnvironment(
+          {
+            workspaceId: input.workspaceId,
+            session: input.session,
+            environment: input.environment,
+            executionFence: input.executionFence,
+          },
+          live,
+          waitSignal,
+        );
+        if (turnClosed || waitSignal.aborted || abortController.signal.aborted) {
+          throw abortedError(waitSignal.aborted ? waitSignal : abortController.signal);
+        }
+        this.sandboxAttemptBindings.set(input, input.executionFence.attemptId);
+      }
       sandboxReady = true;
       if (!useDurableToolDispatch) beginHeartbeat();
-    }).catch((error) => {
-      acquisition = undefined;
-      throw error;
-    });
-    const sandbox: SandboxExecutor = deferred ? {
-      exec: async (...args) => { await ensureSandbox(); return guardedSandbox.exec(...args); },
-      readFile: async (...args) => { await ensureSandbox(); return guardedSandbox.readFile(...args); },
-      writeFile: async (...args) => { await ensureSandbox(); return guardedSandbox.writeFile(...args); },
-      resolveWorkspaceRoot: async () => { await ensureSandbox(); return workspaceRootOf(guardedSandbox); },
-    } : guardedSandbox;
-    const workspaceRootPending = deferred
-      && (this.sandboxes.get(input) === undefined || this.sandboxStarts.get(input) !== undefined);
+      return guardedSandbox;
+    };
+    const isWorkspaceRootPending = () =>
+      deferred && (this.sandboxes.get(input) === undefined || this.sandboxStarts.get(input) !== undefined);
+    const readinessBarrier = deferred
+      ? withSandboxReadinessBarrier({
+          ensureReady: ensureSandbox,
+          current: () => (
+            this.sandboxes.get(input) !== undefined
+            && this.sandboxStarts.get(input) === undefined
+            && this.sandboxConfigurationFingerprints.get(input) === this.sandboxFingerprint(input)
+              ? guardedSandbox
+              : undefined
+          ),
+          signal: abortController.signal,
+          ...(this.dependencies.sandboxReadinessTimeoutMs !== undefined
+            ? { timeoutMs: this.dependencies.sandboxReadinessTimeoutMs }
+            : {}),
+        })
+      : null;
+    const sandbox: SandboxExecutor = readinessBarrier === null
+      ? guardedSandbox
+      : new Proxy(readinessBarrier.sandbox, {
+          get(target, prop, receiver) {
+            if (prop === DISPATCHER_WORKSPACE_ROOT_UNKNOWN) {
+              return isWorkspaceRootPending() ? true : undefined;
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+          has(target, prop) {
+            if (prop === DISPATCHER_WORKSPACE_ROOT_UNKNOWN) {
+              return isWorkspaceRootPending();
+            }
+            return Reflect.has(target, prop);
+          },
+        });
     const dispatcherSandbox: SandboxExecutor = useDurableToolDispatch
-      ? toDispatcherForbiddenSandbox(sandbox, { workspaceRootPending })
+      ? toDispatcherForbiddenSandbox(sandbox, { workspaceRootPending: isWorkspaceRootPending })
       : sandbox;
     const primaryToolDispatcher = useDurableToolDispatch
       ? new ToolRequestDispatcher({
@@ -1513,7 +1686,7 @@ export class DefaultNodeManagedSessionRunner
           run: async ({ session, runtime: childRuntime, sandbox: childSandbox, acceptedEvents }) => {
             const childContext = { ...context, session };
             const childDispatcherSandbox = useDurableToolDispatch
-              ? toDispatcherForbiddenSandbox(childSandbox)
+              ? toDispatcherForbiddenSandbox(childSandbox, { workspaceRootPending: isWorkspaceRootPending })
               : childSandbox;
             let childTools: HarnessContext["tools"] | undefined;
             try {
@@ -1941,6 +2114,18 @@ export class DefaultNodeManagedSessionRunner
           openAfterRun.heldIds.length > 0 ||
           runtime.pendingDispatches.some((id) => !closedAfterRun.has(id)));
       try {
+        if (
+          !parkedOnWorker &&
+          !sandboxReady &&
+          !sandboxLost &&
+          !runFailed &&
+          !interrupted &&
+          !abortController.signal.aborted &&
+          batchHasWorkerResult &&
+          this.sandboxes.get(input) !== undefined
+        ) {
+          await ensureSandbox(abortController.signal);
+        }
         const barrier = executionFailed
           ? this.dependencies.failSandbox ?? this.dependencies.synchronizeSandbox
           : this.dependencies.synchronizeSandbox;
@@ -2083,6 +2268,7 @@ export class DefaultNodeManagedSessionRunner
           });
         }
       } finally {
+        turnClosed = true;
         clearNodeSessionBudgetGate(input.session.id, attemptKey);
         // ADR 0005: keep the sandbox lease through drain, checkpoint and
         // output publication, not only while the harness runs.
@@ -2233,7 +2419,9 @@ export class DefaultNodeManagedSessionRunner
     terminal: CommittedExecutionTerminal,
   ): Promise<void> {
     if (this.dependencies.afterExecution !== undefined) {
-      if (this.sandboxes.get(input) === undefined) await this.beginSandboxStartup(input);
+      if (this.sandboxes.get(input) === undefined || this.sandboxStarts.get(input) !== undefined) {
+        await this.beginSandboxStartup(input);
+      }
       const sandbox = this.sandboxes.get(input);
       const runtimeGeneration = this.runtimeGenerations.get(input);
       if (sandbox === undefined || runtimeGeneration === undefined) {

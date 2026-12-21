@@ -1,9 +1,9 @@
-// Characterization (#545 sandbox core move): what a Node v1 Session does to
-// its sandbox today, observed through the real local sandbox on disk. The
-// Session sandbox core move keeps this green; deliberate changes are made in
-// their own commit. Since a failed execution releases its sandbox (design
-// §0.0 rule 16), the turn gets a local model that answers, so the sandbox
-// outlives it.
+// Characterization (#545 sandbox core move; updated for ADR 0014 #447 tool-wall
+// barrier): what a Node v1 Session does to its sandbox, observed through the
+// real local sandbox on disk. Because text-only turns no longer block on
+// sandbox provisioning, the local model calls a sandbox tool so the tool wall
+// opens and prepares the sandbox with the attached Memory Store, then answers
+// so the sandbox outlives the turn.
 
 import { afterEach, describe, expect, it } from "vitest";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -28,27 +28,41 @@ afterEach(async () => {
 const beta = { "anthropic-beta": "managed-agents-2026-04-01" };
 const post = (body: unknown) => ({ method: "POST", headers: { "content-type": "application/json", ...beta }, body: JSON.stringify(body) });
 
-/** An Anthropic Messages endpoint that answers every turn with "pong". */
+/** An Anthropic Messages endpoint that reads `/mnt/memory/notes/hello.md` via
+ * the `read` tool on its first call, then answers with "pong". */
 async function localModel(): Promise<string> {
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk as Buffer);
-    const input = JSON.parse(Buffer.concat(chunks).toString() || "{}") as { stream?: boolean };
+    const input = JSON.parse(Buffer.concat(chunks).toString() || "{}") as {
+      stream?: boolean;
+      messages?: Array<{ content?: unknown }>;
+    };
     const message = { id: "msg_1", type: "message", role: "assistant", model: "claude-sonnet-4-6", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 } };
-    const events = [
-      { type: "message_start", message },
-      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "pong" } },
-      { type: "content_block_stop", index: 0 },
-      { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
-      { type: "message_stop" },
-    ];
     if (input.stream !== true) {
       // The model card capability probe.
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ ...message, content: [{ type: "text", text: "" }], stop_reason: "end_turn" }));
       return;
     }
+    const hasToolResult = JSON.stringify(input.messages ?? []).includes("tool_result");
+    const events = hasToolResult
+      ? [
+          { type: "message_start", message: { ...message, id: "msg_2" } },
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "pong" } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
+          { type: "message_stop" },
+        ]
+      : [
+          { type: "message_start", message },
+          { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_mem_1", name: "read", input: {} } },
+          { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ file_path: "/mnt/memory/notes/hello.md" }) } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 1 } },
+          { type: "message_stop" },
+        ];
     response.writeHead(200, { "content-type": "text/event-stream" });
     response.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
   });
@@ -124,5 +138,10 @@ describe("Node v1 Session sandbox today (characterization)", () => {
     }
     expect(copied).not.toBeNull();
     expect(readFileSync(copied!, "utf8")).toBe("remembered");
+    await expect.poll(async () => {
+      const response = await cp.fetch(new Request(`http://cp/v1/sessions/${session.id}/events?limit=100`, { headers: beta }));
+      const payload = await response.json() as { data: Array<{ type: string; stop_reason?: { type: string } }> };
+      return payload.data.some((e) => e.type === "session.status_idle" && e.stop_reason?.type === "end_turn");
+    }, { timeout: 10_000 }).toBe(true);
   });
 });
