@@ -80,7 +80,7 @@ import { Aside, Tabs, TabItem, LinkCard } from '@astrojs/starlight/components';
 
 ## 自定义技能
 
-技能是一份描述该能力的 `SKILL.md`，加上模型需要的任意参考文件（模板、schema、示例）。平台把全部内容挂载到 `/home/user/.skills/{name}/`（使用 SKILL.md 的 `name`，不是 skill id），并在 Session 开始时**把 SKILL.md 正文直接内联进 system prompt**——没有惰性读取，也不需要再调用 `read` 工具去发现里面有什么。格式与 Anthropic 的 [Claude Code skills](https://github.com/anthropics/skills) 兼容。
+技能是一份描述该能力的 `SKILL.md`，加上模型需要的任意参考文件（模板、schema、示例）。平台把技能文件挂载到沙箱的 `/oma/skills/<skill_id>/<version>/`（同时保留 `/home/user/.skills/<name>/` 兼容镜像）。在默认 / Pi Harness 上，技能默认采用 **`progressive` 渐进式挂载**——system prompt 只列出每个技能的名称、描述与沙箱路径，模型按需读取 `SKILL.md`，不再默认把整份正文塞进 system prompt（如需旧版整份内联行为，可配置 `skill_mount: "inline"`）。格式与 Anthropic 的 [Claude Code skills](https://github.com/anthropics/skills) 兼容。
 
 ### 创建技能
 
@@ -134,17 +134,7 @@ See `/home/user/.skills/invoice-parser/example_invoice.pdf` for a reference layo
 { "skills": [{ "skill_id": "skill_abc123", "type": "custom" }] }
 ```
 
-Session 开始时 system prompt 会收到：
-
-```text
-<source name="skill:skill_abc123">
-<skill name="invoice-parser">
-{full SKILL.md body}
-</skill>
-</source>
-```
-
-文件则挂载在 `/home/user/.skills/invoice-parser/SKILL.md` 等路径。
+Session 开始时，默认 `progressive` 策略会在 system prompt 中注入 `<available-skills>` 清单，列出技能的名称、id、描述以及 `Read: /oma/skills/skill_abc123/latest/SKILL.md` 路径（文件同时镜像在 `/home/user/.skills/invoice-parser/`）。如果你希望直接把完整 `SKILL.md` 正文内联进 system prompt，可将 `metadata.skill_mount` 设为 `"inline"`。
 
 ### 从 URL 安装
 
@@ -209,6 +199,107 @@ curl "$OMA_BASE_URL/v1/oma/skill-sources/installed"
 宿主侧的 OpenMA Harness 支持基于 URL 的 MCP 服务器。当外部 Worker 或在沙箱内运行的 Harness 拥有子进程并通过 stdin/stdout 说 MCP 时，接受标准 `stdio`（`command`、`args`、`env`）。没有 localhost HTTP 转换。Harness 在沙箱外的运行时会明确拒绝 stdio。每个 URL 服务器的工具发现上限为 15 秒；每个 Agent 最多 20 个服务器。
 
 `stdio` 不会安装任何东西。它的 `command` 必须已经存在于所选 Environment 中，并且该 Environment 拥有全部配套软件包和系统依赖。OpenMA 托管的基础 Environment 保证提供 Node.js/npm（`npx`）和 uv（`uvx`），与沙箱提供商无关；每个内嵌的提供商适配器负责启动对等的 OpenMA 镜像、模板或快照。额外工具属于 Environment 的软件包列表或镜像。自带镜像（BYO）和外部 Worker 必须自行提供运行时内容。缺少可执行文件会报告为 MCP 启动失败。
+
+## 装配策略（Pi / 默认 Harness）
+
+在默认 / Pi Harness 上（Node 与 Cloudflare 宿主共用同一套逻辑），装配层统一控制技能挂载、延迟 MCP 工具检索与上下文窗口切换策略。下面所有配置项均通过 `agent.metadata` 传入（顶层键或嵌套在 `agent.metadata._oma` / `agent.metadata.openma` 下均可）。ACP 接入的 Harness 由其自身管理技能与 MCP 加载。
+
+### 技能挂载策略（`skill_mount`）
+
+| Metadata 键 | 默认值 | 取值 / 范围 | 说明 |
+|---|---|---|---|
+| `skill_mount` | `progressive` | `progressive` \| `budgeted` \| `tool` \| `inline` | 控制技能如何暴露到 system prompt（详见下文）。 |
+| `skill_list_budget` | `0.02` | `0.005`–`0.5` | `budgeted` 模式下技能清单占 `model.contextWindow` 的 token 预算比例。 |
+| `skill_description_max_chars` | `1024` | `64`–`4096` | 列表模式（`progressive`、`budgeted`）下单个技能描述的最大字符数。 |
+
+- **`progressive`**（默认）：在 `<available-skills>` 中列出可访问技能的名称、id、截断后的描述以及 `Read: <mountRoot>SKILL.md` 路径，不内联正文。
+- **`budgeted`**：按 `skill_list_budget` 限制 `<available-skills>` 列表总 token 数（至少保留一个可访问技能）；超出预算的技能转为延迟加载，通过 `tool_search` 以 `skill__<skill_id>` 检索。
+- **`tool`**：在 `<available-skills>` 中列出名称与 id，并暴露内置 `skill` 工具（`{ "skill_id": "..." }`），调用后返回 `SKILL.md` 并把已加载状态持久化到会话事件日志。
+- **`inline`**：将权限为 `allow` 且可见的技能 `SKILL.md` 正文直接嵌入 system prompt（旧版行为）。
+
+### 技能可见状态与权限
+
+通过 `skill_visibility` 与 `skill_permissions` 对单个技能或通配分组叠加可见状态与权限。键可匹配精确 `skill_id`、精确技能 `name` 或 `*` 通配模式（优先级：精确 `skill_id` > 精确 `name` > 字面字符最多的通配模式 > 默认值）。
+
+```json
+{
+  "metadata": {
+    "skill_mount": "progressive",
+    "skill_visibility": {
+      "skill_internal_*": "off",
+      "skill_manual_runbook": "user-only",
+      "skill_reference": "name-only"
+    },
+    "skill_permissions": {
+      "deploy_*": "ask",
+      "legacy_*": "deny"
+    }
+  }
+}
+```
+
+- **`skill_visibility`**：
+  - `on`（默认）：按 `skill_mount` 正常展示。
+  - `name-only`：仅展示名称、id 与 `Read:` 路径，不附带描述也不自动内联正文。
+  - `user-only`（别名 `user-invocable-only`）：对模型隐藏（不出现在 `<available-skills>`、`tool_search`、`skill` 工具以及压缩/窗口重置后的重新装配中）。
+  - `off`：完全关闭并隐藏。
+- **`skill_permissions`**：
+  - `allow`（默认）：模型可发现、加载并在上下文边界后按预算保留。
+  - `deny`：禁止出现在 `<available-skills>`、`tool_search`、`skill` 工具以及重新装配中。
+  - `ask`：绝不在 `inline` 模式、`tool_search` 或重新装配中自动内联；调用 `skill` 工具时会暂停等待用户显式确认（`evaluated_permission: "ask"`）。
+- **工具权限**：`agent_toolset_20260401` 与 `mcp_toolset` 中的 `enabled` 与 `permission_policy`（`always_allow`、`always_ask`、`auto`）在 `tool_search`、`mcp_invoke`、压缩与 `window_reset` 重新装配后均严格生效。被禁用的工具不会被带回，需要确认或自动评审的工具保持原有门禁。
+
+### 延迟加载 MCP 工具（`tool_search`）
+
+当 MCP 工具数量较多时，可通过内置 `tool_search` 延迟暴露，避免每轮发送全部工具 schema：
+
+| Metadata 键 | 默认值 | 取值 / 范围 | 说明 |
+|---|---|---|---|
+| `tool_search` | `auto` | `auto` \| `on` \| `off` | `auto` 在可延迟 MCP 工具定义超过 `model.contextWindow` 的 `tool_search_auto_threshold` 时自动开启；`on` 始终延迟；`off` 全量暴露。当 `budgeted` 技能溢出或 `window_reset_defer_tools` 开启时也会自动启用。 |
+| `tool_search_limit` | `8` | `1`–`32` | 每次 `tool_search` 默认返回的最大条目数。 |
+| `tool_search_auto_threshold` | `0.1` | `0.01`–`0.95` | `auto` 模式启用延迟加载的上下文占比阈值。 |
+| `tool_search_always_load` | `[]` | `string[]` | 始终常驻暴露的 MCP 工具名称列表。 |
+| `tool_search_deferred_hints` | 按模型能力 | `claude_code` \| `pi` \| `codex` \| `incremental` | 未加载工具名的提示方式：`claude_code`（轮次提醒）、`pi`（system prompt `<deferred-tools>` 索引）、`incremental`（索引 + 变更增量提醒）或 `codex`（不提示）。支持对话中动态增删工具的模型默认 `claude_code`，经 `mcp_invoke` 代理调用时默认 `pi`。 |
+
+**查询语法**（纯 TypeScript 本地 BM25 索引，覆盖工具名、描述、服务器名与参数 schema）：
+
+- `select:name1,name2` — 按精确名称取回工具或延迟技能（`skill__<skill_id>`）。
+- `<server_name>` — 单个词匹配已知 MCP 服务器名时，返回该服务器的工具。
+- `+词` — 大小写不敏感的必含子串过滤（所有 `+` 词均须命中）。
+- 关键词检索 — BM25 相关性排序（支持驼峰/下划线分词与中文二元组）。
+
+当模型支持对话中声明工具（`supportsMidConvoSystemMessages` 且具备 `supportsMidConvoToolChanges` 或 `supportsMidConvoToolAdditions`）时，搜到的工具会在下一轮加入工具列表并写入会话事件日志；否则工具列表保持固定，模型通过 `mcp_invoke` 调用目标工具（同样执行参数校验与权限确认）。
+
+### 上下文窗口策略（`summary` 与 `window_reset`）
+
+当会话接近或触达输入 token 预算时，可插拔的上下文窗口策略决定如何切换窗口。两种内置策略共用同一套触发阈值解析顺序：
+
+1. `_oma.context_management.edits[]`（`type: "compact"` 或 `"compact_20260112"`，`trigger: { type: "input_tokens", value }`）
+2. `_oma.model_settings.context_management[]`（`type: "compaction"`，`compact_threshold`）
+3. `compaction_trigger_fraction`（`0.01`–`0.95`）× `piCompactionInputBudget(model)`
+4. 默认值：`piCompactionInputBudget(model) = max(0, contextWindow - maxTokens - 4096)`
+
+| Metadata 键 | 默认值 | 取值 / 范围 | 说明 |
+|---|---|---|---|
+| `context_window_policy` | `summary` | `summary` \| `window_reset` | 选择 LLM 摘要压缩（`summary`）或 Codex 式免压缩新窗口（`window_reset`，别名 `window-reset`）。 |
+| `compaction_strategy` | `cc-style` | `cc-style` \| `opencode-style` \| `summarize` | `summary` 策略使用的摘要提示与隔离模式。 |
+| `window_reset_warning_fraction` | `0.8` | `0.1`–`0.98` | `window_reset` 注入 `<context-window-usage status="nearing_limit">` 提醒的触发预算比例。 |
+| `window_reset_note_max_chars` | `16384` | `512`–`65536` | `notes` 工具单篇笔记最大字符数。 |
+| `window_reset_max_notes` | `32` | `1`–`128` | `notes` 工具允许保存的最大活跃笔记数。 |
+| `window_reset_defer_tools` | `false` | `boolean` | 为 `true`（且模型支持动态加载工具）时，将 `history` 与 `notes` 纳入 `tool_search` 延迟加载而非常驻暴露。 |
+| `skill_reassembly_per_skill_tokens` | `5000` | `256`–`50000` | 压缩或 `window_reset` 后重新内联单个已加载技能的 token 上限（超出时仅保留 `reload="true"` 路径指针）。 |
+| `skill_reassembly_total_tokens` | `25000` | `1000`–`200000` | `<post-compaction-loaded-skills>` 合计 token 预算上限。 |
+| `tool_search_post_compaction_retention` | `recent` | `recent` \| `all` \| `clear` | 压缩或 `window_reset` 后已加载延迟工具的保留策略。 |
+| `tool_search_post_compaction_recent_limit` | `32` | `1`–`256` | 保留策略为 `recent` 时最多保留的最近加载工具数。 |
+
+- **`summary`**（默认）：调用配置的 LLM 摘要器，写入 `agent.thread_context_compacted`，以 `<conversation-summary>` 加上保留的近期对话尾部（`10,000`–`40,000` token，至少 `5` 条消息）继续对话。
+- **`window_reset`**：不做 LLM 摘要压缩，改为：
+  - 在 system prompt 注入缓存稳定的 `<context-window-policy mode="window_reset">` 说明；当窗口用量达到 `window_reset_warning_fraction` 时动态注入 `<context-window-usage>` 用量提示，提醒模型用 `notes` 保存关键状态并收尾。
+  - 达到触发阈值或发生溢出恢复时，持久化写入带 `policy: "window_reset"` 与 `window_index` 的 `agent.thread_context_compacted` 边界事件及确定性 `<window-reset>` 交接信息（已存笔记索引 + 截断限长的初始任务与当前请求），不调用摘要模型，也不回放旧窗口尾部。
+  - 提供两个内置工具（如需禁用或要求确认，可在 `agent_toolset_20260401.configs` 中显式配置 `enabled: false` 或 `always_ask`）：
+    - **`history`**：只读检索会话事件日志中的历史窗口条目，支持 `list_windows`、分页 `list`（`window`、`role`、`offset`、`limit`、`snippet_chars`）、`search`（BM25 + 精确子串及限长摘要）与分段 `read`（`entry_index`、`char_offset`、`char_limit` 上限 `8000` 字符）。
+    - **`notes`**：跨窗口持久的虚拟路径笔记（`list`、`read`、支持 `append` 的 `write`、`delete`），以 `oma.window_notes` 写入会话事件日志，窗口重置与崩溃恢复后均保持一致。
+  - 新窗口按预算重新装配已加载技能并按保留策略保留工具，同时严格复核技能与工具的可见状态及权限，Node 与 Cloudflare 恢复结果一致。
 
 ## 接下来
 

@@ -119,9 +119,67 @@ export {
 } from "./skills";
 export {
   agentUsesAssemblySkillMount,
+  isSkillAutoInlinable,
+  isSkillModelAccessible,
+  matchSkillPattern,
   resolveSkillAssemblyConfig,
+  resolveSkillPermission,
+  resolveSkillVisibility,
   skillMountsShouldFetchBodies,
+  type SkillAssemblyConfig,
+  type SkillMountMode,
+  type SkillPermission,
+  type SkillVisibility,
 } from "./assembly/skill-config";
+export {
+  DEFAULT_WINDOW_RESET_MAX_NOTES,
+  DEFAULT_WINDOW_RESET_NOTE_MAX_CHARS,
+  DEFAULT_WINDOW_RESET_WARNING_FRACTION,
+  resolveReassemblyConfig,
+  type ContextWindowPolicy,
+  type PostCompactionToolRetention,
+  type ReassemblyConfig,
+} from "./assembly/reassembly-config";
+export {
+  SummaryContextWindowPolicy,
+  WindowResetContextWindowPolicy,
+  listRegisteredContextWindowPolicies,
+  measureContextWindowUsage,
+  registerContextWindowPolicy,
+  resolveContextWindowPolicy,
+  unregisterContextWindowPolicy,
+  type ContextWindowPolicyFactory,
+  type ContextWindowPolicyStrategy,
+  type ContextWindowPolicyToolContext,
+  type ContextWindowTransitionContext,
+  type ContextWindowTransitionResult,
+  type ContextWindowUsageHintContext,
+  type ContextWindowUsageSnapshot,
+} from "./assembly/strategies/context-window";
+export {
+  HISTORY_TOOL_NAME,
+  buildSessionHistoryIndex,
+  createHistoryTool,
+  type CreateHistoryToolOptions,
+  type HistoryEntryRole,
+  type HistoryWindowSummary,
+  type IndexedHistoryEntry,
+  type SessionHistoryIndex,
+} from "./assembly/components/history-tool";
+export {
+  NOTES_TOOL_NAME,
+  createNotesTool,
+  type CreateNotesToolOptions,
+} from "./assembly/components/notes-tool";
+export {
+  WINDOW_NOTES_WARNING_SOURCE,
+  broadcastWindowNoteDelete,
+  broadcastWindowNoteWrite,
+  formatWindowNotesIndex,
+  normalizeWindowNotePath,
+  restoreWindowNotes,
+  type WindowNoteRecord,
+} from "./assembly/window-notes-state";
 export { resolveRuntimeSkillFiles, resolveSubagentSkillReminders } from "./runtime-skills";
 export { assertRuntimeAgentSnapshot, resolvePinnedSubagent, resolveThreadAgentSnapshot } from "./agent-snapshot";
 

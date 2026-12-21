@@ -80,6 +80,7 @@ export function eventsToMessages(inputEvents: SessionEvent[]): ModelMessage[] {
   // event is written.
   let boundaryIdx = -1;
   let boundarySummary: ContentBlock[] | undefined;
+  let boundaryIsWindowReset = false;
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
     if (e.type === "agent.thread_context_compacted") {
@@ -92,6 +93,7 @@ export function eventsToMessages(inputEvents: SessionEvent[]): ModelMessage[] {
       if (hasContent) {
         boundaryIdx = i;
         boundarySummary = ce.summary;
+        boundaryIsWindowReset = ce.policy === "window_reset";
         break;
       }
     }
@@ -102,9 +104,19 @@ export function eventsToMessages(inputEvents: SessionEvent[]): ModelMessage[] {
     return buildMessages(events, 0, events.length, toolNameById);
   }
 
-  // Boundary exists. Build pre/post separately; pick CC-style tail from pre.
-  const preBoundary = buildMessages(events, 0, boundaryIdx, toolNameById);
   const postBoundary = buildMessages(events, boundaryIdx + 1, events.length, toolNameById);
+  if (boundaryIsWindowReset) {
+    // Fresh-window reset: start cleanly from the persisted window handoff
+    // without replaying a pre-boundary tail into the new window.
+    const resetMessage: ModelMessage = {
+      role: "user",
+      content: [{ type: "text", text: serializeWindowResetAsText(boundarySummary!) }],
+    };
+    return [resetMessage, ...postBoundary];
+  }
+
+  // Summary boundary exists. Build pre/post separately; pick CC-style tail from pre.
+  const preBoundary = buildMessages(events, 0, boundaryIdx, toolNameById);
   const tail = pickPreservedTail(preBoundary, {
     minTokens: TAIL_MIN_TOKENS,
     maxTokens: TAIL_MAX_TOKENS,
@@ -185,6 +197,7 @@ export async function eventsToMessagesAsync(
   // need to invoke async block builders downstream.
   let boundaryIdx = -1;
   let boundarySummary: ContentBlock[] | undefined;
+  let boundaryIsWindowReset = false;
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
     if (e.type === "agent.thread_context_compacted") {
@@ -197,6 +210,7 @@ export async function eventsToMessagesAsync(
       if (hasContent) {
         boundaryIdx = i;
         boundarySummary = ce.summary;
+        boundaryIsWindowReset = ce.policy === "window_reset";
         break;
       }
     }
@@ -206,8 +220,16 @@ export async function eventsToMessagesAsync(
     return buildMessagesAsync(events, 0, events.length, toolNameById, cachedResolve);
   }
 
-  const preBoundary = await buildMessagesAsync(events, 0, boundaryIdx, toolNameById, cachedResolve);
   const postBoundary = await buildMessagesAsync(events, boundaryIdx + 1, events.length, toolNameById, cachedResolve);
+  if (boundaryIsWindowReset) {
+    const resetMessage: ModelMessage = {
+      role: "user",
+      content: [{ type: "text", text: serializeWindowResetAsText(boundarySummary!) }],
+    };
+    return [resetMessage, ...postBoundary];
+  }
+
+  const preBoundary = await buildMessagesAsync(events, 0, boundaryIdx, toolNameById, cachedResolve);
   const tail = pickPreservedTail(preBoundary, {
     minTokens: TAIL_MIN_TOKENS,
     maxTokens: TAIL_MAX_TOKENS,
@@ -563,5 +585,16 @@ function serializeSummaryAsText(summary: ContentBlock[]): string {
     else if (block.type === "document") parts.push(block.title ? `[document: ${block.title}]` : "[document]");
   }
   parts.push("</conversation-summary>");
+  return parts.join("\n");
+}
+
+function serializeWindowResetAsText(summary: ContentBlock[]): string {
+  const parts: string[] = ["<window-reset>"];
+  for (const block of summary) {
+    if (block.type === "text") parts.push(block.text);
+    else if (block.type === "image") parts.push("[image elided]");
+    else if (block.type === "document") parts.push(block.title ? `[document: ${block.title}]` : "[document]");
+  }
+  parts.push("</window-reset>");
   return parts.join("\n");
 }

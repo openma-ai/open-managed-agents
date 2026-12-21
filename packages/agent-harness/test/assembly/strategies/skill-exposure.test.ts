@@ -81,4 +81,64 @@ describe("skill exposure strategies", () => {
     expect(plan.systemSection).toContain("`skill` tool");
     expect(plan.systemSection).toContain("Body A");
   });
+
+  it("enforces skill visibility (on / name-only / user-only / off) and wildcard permissions (allow / deny / ask)", () => {
+    const extraMounts: SkillMountDescriptor[] = [
+      ...mounts,
+      {
+        skillId: "skill_hidden",
+        name: "Hidden Skill",
+        description: "Should not appear",
+        mountRoot: "/oma/skills/skill_hidden/latest/",
+        body: "HIDDEN_BODY",
+        source: "custom",
+      },
+      {
+        skillId: "skill_manual",
+        name: "Manual Skill",
+        description: "User only",
+        mountRoot: "/oma/skills/skill_manual/latest/",
+        body: "MANUAL_BODY",
+        source: "custom",
+      },
+      {
+        skillId: "deploy_prod",
+        name: "Deploy Prod",
+        description: "Production deploy",
+        mountRoot: "/oma/skills/deploy_prod/latest/",
+        body: "DEPLOY_BODY",
+        source: "custom",
+      },
+    ];
+
+    const plan = planSkillExposure({
+      mounts: extraMounts,
+      loadedSkillIds: new Set(),
+      config: {
+        mode: "inline",
+        listBudgetFraction: 0.02,
+        maxDescriptionChars: 1024,
+        visibility: {
+          skill_a: "name-only",
+          skill_hidden: "off",
+          skill_manual: "user-only",
+        },
+        permissions: {
+          "deploy_*": "deny",
+          skill_b: "ask",
+        },
+      },
+      model,
+    });
+
+    expect(plan.listedSkillIds).toEqual(["skill_a", "skill_b"]);
+    expect(plan.inlinedSkillIds).toEqual([]);
+    expect(plan.systemSection).not.toContain("Does A things");
+    expect(plan.systemSection).not.toContain("Body A");
+    expect(plan.systemSection).not.toContain("Body B");
+    expect(plan.systemSection).toContain("[requires confirmation]");
+    expect(plan.systemSection).not.toContain("skill_hidden");
+    expect(plan.systemSection).not.toContain("skill_manual");
+    expect(plan.systemSection).not.toContain("deploy_prod");
+  });
 });

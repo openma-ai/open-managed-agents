@@ -699,6 +699,10 @@ export interface AgentThreadContextCompactedEvent extends EventBase {
   trigger?: "auto" | "manual";
   /** Token count before compaction (best-effort estimate). Telemetry only. */
   pre_tokens?: number;
+  /** Context window boundary policy: "summary" (default) or "window_reset". */
+  policy?: "summary" | "window_reset";
+  /** Zero-based index of the new window started by this boundary (for window_reset). */
+  window_index?: number;
   /** Canonical source-position range and thread provenance covered by this summary. */
   coverage?: AgentCompactionCoverage;
 }

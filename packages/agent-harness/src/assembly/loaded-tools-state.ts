@@ -2,6 +2,8 @@ import type { ContentBlock, SessionEvent } from "@open-managed-agents/shared";
 import { mcpServerNameFromToolName } from "./catalog";
 import {
   indexOfLastCompactionBoundary,
+  indexOfLastContextReassembled,
+  matchesCompactionBoundary,
   readContextReassembledDetails,
 } from "./context-reassembled-state";
 
@@ -50,9 +52,10 @@ function restoreLoadedToolNamesFromEvents(events: readonly SessionEvent[]): Set<
 
   for (const event of events) {
     if (event.type === "session.warning" && event.source === TOOL_ASSEMBLY_WARNING_SOURCE) {
-      const details = event.details as { loadedToolNames?: unknown } | undefined;
-      if (Array.isArray(details?.loadedToolNames)) {
-        for (const name of details.loadedToolNames) {
+      const details = event.details as { loadedToolNames?: unknown; loaded_tool_names?: unknown } | undefined;
+      const names = details?.loadedToolNames ?? details?.loaded_tool_names;
+      if (Array.isArray(names)) {
+        for (const name of names) {
           if (typeof name === "string" && name.length > 0) loaded.add(name);
         }
       }
@@ -82,13 +85,14 @@ function restoreLoadedToolNamesFromEvents(events: readonly SessionEvent[]): Set<
 }
 
 export function restoreLoadedToolNames(events: readonly SessionEvent[]): Set<string> {
-  const loaded = restoreLoadedToolNamesFromEvents(events);
   const compactionIdx = indexOfLastCompactionBoundary(events);
+  const reassemblyIdx = indexOfLastContextReassembled(events);
   const details = readContextReassembledDetails(events);
-  if (details && compactionIdx >= 0 && details.afterCompactionIndex === compactionIdx) {
-    return new Set(details.loadedToolNames);
+  if (compactionIdx >= 0 && reassemblyIdx > compactionIdx && matchesCompactionBoundary(events, compactionIdx, details)) {
+    const postReassembly = restoreLoadedToolNamesFromEvents(events.slice(reassemblyIdx + 1));
+    return new Set([...details!.loadedToolNames, ...postReassembly]);
   }
-  return loaded;
+  return restoreLoadedToolNamesFromEvents(events);
 }
 
 export function groupDeferredNamesByServer(names: string[]): Map<string, string[]> {
