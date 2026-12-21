@@ -57,10 +57,14 @@ export function toToolResultContentBlocks(value: unknown): ToolResultContentBloc
  */
 export function toDispatcherForbiddenSandbox(
   sandbox: SandboxExecutor,
-  options: { workspaceRootPending?: boolean } = {},
+  options: { workspaceRootPending?: boolean | (() => boolean) } = {},
 ): SandboxExecutor {
+  const isWorkspaceRootPending = () =>
+    typeof options.workspaceRootPending === "function"
+      ? options.workspaceRootPending()
+      : options.workspaceRootPending === true;
   const forbidden = createDispatcherForbiddenSandbox(
-    options.workspaceRootPending === true ? null : undefined,
+    isWorkspaceRootPending() ? null : undefined,
   );
   const blocked = new Set<string | symbol>([
     "exec",
@@ -72,8 +76,11 @@ export function toDispatcherForbiddenSandbox(
   ]);
   return new Proxy(sandbox, {
     get(target, prop, receiver) {
-      if (prop === DISPATCHER_WORKSPACE_ROOT_UNKNOWN && options.workspaceRootPending === true) {
-        return true;
+      if (prop === DISPATCHER_WORKSPACE_ROOT_UNKNOWN) {
+        return isWorkspaceRootPending() ? true : undefined;
+      }
+      if (prop === "resolveWorkspaceRoot" && isWorkspaceRootPending()) {
+        return undefined;
       }
       if (blocked.has(prop)) {
         const fn = Reflect.get(forbidden, prop, forbidden);
@@ -81,6 +88,15 @@ export function toDispatcherForbiddenSandbox(
       }
       const value = Reflect.get(target, prop, receiver);
       return typeof value === "function" ? value.bind(target) : value;
+    },
+    has(target, prop) {
+      if (prop === DISPATCHER_WORKSPACE_ROOT_UNKNOWN) {
+        return isWorkspaceRootPending();
+      }
+      if (prop === "resolveWorkspaceRoot" && isWorkspaceRootPending()) {
+        return false;
+      }
+      return Reflect.has(target, prop);
     },
   });
 }
@@ -161,8 +177,11 @@ export { buildDispatchedUnknownWarningEvent, hasDispatchedUnknownWarning };
 export function isSandboxPlacedHarness(harnessName?: string): boolean {
   const id = harnessName || "default";
   if (id === "acp-sandbox") return true;
-  return getHarnessCatalog().data.some(
-    (descriptor) => descriptor.id === id && descriptor.execution.placement === "sandbox",
+  const catalog = getHarnessCatalog();
+  const resolvedId = id === "default" ? (catalog.default_harness_id ?? "default") : id;
+  if (resolvedId === "acp-sandbox") return true;
+  return catalog.data.some(
+    (descriptor) => descriptor.id === resolvedId && descriptor.execution.placement === "sandbox",
   );
 }
 

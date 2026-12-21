@@ -63,6 +63,13 @@ export {
 } from "./execution-guard";
 
 export {
+  withSandboxReadinessBarrier,
+  SandboxReadinessTimeoutError,
+  type SandboxReadinessBarrier,
+  type SandboxReadinessBarrierOptions,
+} from "./readiness-barrier";
+
+export {
   initialLazySandboxFsmState,
   isLazySandboxActive,
   isLazySandboxDestroyedOrDestroying,

@@ -36,6 +36,7 @@ import {
   nodeManagedMemoryStoreName,
 } from "./node-managed-memory-stores.js";
 import {
+  DISPATCHER_WORKSPACE_ROOT_UNKNOWN,
   resolveAppendablePrompts, type SkillMountDescriptor, resolveSkillAssemblyConfig,
   skillMountsShouldFetchBodies,
 } from "@open-managed-agents/agent-harness";
@@ -298,10 +299,34 @@ function safeArchivePath(value: string): string {
 // A private runtime property survives recovery/execution-guard proxies, unlike
 // a WeakMap indexed by wrapper identity. It is never serialized or public API.
 const materializedSkillFacts = Symbol("node-managed-materialized-skill-facts");
+export function tryPreparedNodeManagedSkillFacts(
+  sandbox: SandboxExecutor,
+): readonly SessionSkillResourceFact[] | undefined {
+  return Reflect.get(sandbox, materializedSkillFacts) as readonly SessionSkillResourceFact[] | undefined;
+}
 export function preparedNodeManagedSkillFacts(sandbox: SandboxExecutor): readonly SessionSkillResourceFact[] {
-  const facts = Reflect.get(sandbox, materializedSkillFacts) as readonly SessionSkillResourceFact[] | undefined;
+  const facts = tryPreparedNodeManagedSkillFacts(sandbox);
   if (facts === undefined) throw new Error("Managed Session Skill facts are unavailable before input preparation");
   return facts;
+}
+/** Skill facts for a turn: prefer materialized facts once prepared, otherwise
+ * derive from configuration so first-turn cold start never blocks on the sandbox. */
+export async function resolveNodeManagedTurnSkillFacts(
+  session: Session,
+  sandbox: SandboxExecutor,
+  skillVersions: SkillVersionSource,
+): Promise<readonly SessionSkillResourceFact[]> {
+  return tryPreparedNodeManagedSkillFacts(sandbox)
+    ?? await resolveNodeManagedSkillFacts(session, skillVersions);
+}
+/** Avoid probing `resolveWorkspaceRoot()` while background sandbox provisioning is still pending. */
+export function nodeManagedGuidanceSandbox(
+  sandbox: SandboxExecutor,
+): Pick<SandboxExecutor, "resolveWorkspaceRoot"> {
+  const pending = (sandbox as { [DISPATCHER_WORKSPACE_ROOT_UNKNOWN]?: boolean })[
+    DISPATCHER_WORKSPACE_ROOT_UNKNOWN
+  ] === true;
+  return pending ? {} : sandbox;
 }
 
 /** Materializes the immutable inputs needed by the in-process Node harness.

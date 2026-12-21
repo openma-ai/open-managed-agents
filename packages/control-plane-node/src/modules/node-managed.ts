@@ -99,9 +99,10 @@ import { buildCredentialEgressRoutes } from "@open-managed-agents/managed-agents
 import { ApplicationBackedNodeManagedSessionRuntimeEngine, createNodeSessionExecutionRuntime, DefaultNodeManagedSessionRuntimeDriver, NodeManagedSessionRuntimeAdapter } from "../lib/node-managed-session-runtime.js";
 import { DefaultNodeManagedSessionRunner } from "../lib/node-managed-session-runner.js";
 import {
+  nodeManagedGuidanceSandbox,
   nodeManagedMemoryFacts,
-  preparedNodeManagedSkillFacts,
   resolveNodeManagedSkillMounts,
+  resolveNodeManagedTurnSkillFacts,
   buildNodeManagedAppendablePromptReminders,
   NodeManagedSessionInputPreparer,
   nodeManagedMemoryStoreModeName,
@@ -342,7 +343,7 @@ export async function createManagedNodeRuntime(
     return buildTools(agent, sandbox, { ANTHROPIC_API_KEY: creds.apiKey, ANTHROPIC_BASE_URL: creds.baseURL, toMarkdown: toMarkdownProvider, tenantId: workspaceId, sessionId: session.id, ...(attachMcp ? { mcpBinding: nodeMcpProxyBinding } : {}), environmentConfig: toLegacyHarnessEnvironmentConfig(environment), auxModel: auxiliary?.model, auxModelInfo: auxiliary?.modelInfo, auxProviderOptions: auxiliary?.providerOptions, codeMode }, { enforcePermissions: false, targetToolName: toolName });
   };
   const managedRuntimeRunner = new DefaultNodeManagedSessionRunner({
-    backgroundPiSandbox: true,
+    backgroundSandbox: true,
     ...(workspaceCheckpoints === undefined ? {} : { workspaceCheckpoints }),
     ...(config.workspace.sandboxLeaseTtlMs === undefined
       ? {}
@@ -555,17 +556,14 @@ export async function createManagedNodeRuntime(
       });
       const rawSystemPrompt = input.session.agent.system ?? "";
       const assemblySkills = agentUsesAssemblySkillMount(agent);
-      const skillMounts = assemblySkills
-        ? await resolveNodeManagedSkillMounts(
-          input.session,
-          managedPlatform
-            .app({ workspaceId: input.workspaceId })
-            .port(managedAgentsPortTokens.skillVersions),
-        )
-        : undefined;
-      const { facts: resourceFacts, reminders } = await sessionTurnResourceGuidance({ sandbox: input.runtime.sandbox,
-        skills: assemblySkills ? [] : preparedNodeManagedSkillFacts(input.runtime.sandbox), memoryStores: nodeManagedMemoryFacts(input.session),
-        mcpReceipts: acpSessionMcpReceiptsFact({ harness: agent.harness, mcpServers: agent.mcp_servers, adapters: mcpReceiptStore.adapters.map((a) => a.id) }) });
+      const skillVersions = managedPlatform.app({ workspaceId: input.workspaceId }).port(managedAgentsPortTokens.skillVersions);
+      const skillMounts = assemblySkills ? await resolveNodeManagedSkillMounts(input.session, skillVersions) : undefined;
+      const { facts: resourceFacts, reminders } = await sessionTurnResourceGuidance({
+        sandbox: nodeManagedGuidanceSandbox(input.runtime.sandbox),
+        skills: assemblySkills ? [] : await resolveNodeManagedTurnSkillFacts(input.session, input.runtime.sandbox, skillVersions),
+        memoryStores: nodeManagedMemoryFacts(input.session),
+        mcpReceipts: acpSessionMcpReceiptsFact({ harness: agent.harness, mcpServers: agent.mcp_servers, adapters: mcpReceiptStore.adapters.map((a) => a.id) }),
+      });
       const platformReminders = [...reminders, ...buildNodeManagedAppendablePromptReminders(input.session)];
       const feishuTools = await resolveFeishuAgentTools(input.session.id);
       return {
