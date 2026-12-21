@@ -53,13 +53,38 @@ npx skills add openma-ai/open-managed-agents --skill deploy-openma
 | --- | --- |
 | **模型** | Anthropic、OpenAI、DeepSeek、OpenRouter 等 Pi provider；通过 [Model Card](packages/sdk/README.md#pi-backed-model-cards) 配置自定义端点 |
 | **Harness** | 内置 Pi；通过 [ACP 适配](packages/harness-runtime-acp/README.md) 接入 Claude Code、Codex 等 Agent；[自定义 harness](#架构平台harness-与沙箱) |
-| **沙箱** | E2B、Daytona、Groundbox、LiteBox、Cloudflare Sandbox 等；详见[供应商能力](apps/docs/src/content/docs/self-host/managed-runtime-host.mdx) |
+| **沙箱** | E2B、Daytona、Modal、Fly Sprites、Vercel、Blaxel、Cloudflare、Docker、Groundbox、boxd、mabox、BoxLite、OpenSandbox 等；详见[沙箱提供方](#沙箱提供方) |
 | **部署** | 原生 Node.js、Docker、Fly.io、Vercel（Beta）、Cloudflare；[部署入口](#自部署) |
 | **数据库** | SQLite、PostgreSQL、MySQL、Cloudflare D1、Durable Object SQL 适配器；[SQL client 与 Store 接口](docs/v1-architecture.md) |
 | **队列** | SQL 持久队列、Cloudflare Queues、内存适配器；[Queue 与死信合同](packages/queue/src/ports.ts) |
 | **对象存储** | S3 兼容存储、Cloudflare R2、本地文件系统及内存 Blob 适配器；[BlobStore](packages/blob-store/src/ports.ts) |
 
 使用现成适配器，或实现自己的扩展。Any 表示接口可扩展，具体功能和配置取决于所选适配器；要求见表中的供应商与部署指南。
+
+### 沙箱提供方
+
+OpenMA 将控制面与沙箱计算解耦，你可以按隔离等级、持久化需求和计费方式选择后端。完整契约与一致性表见[沙箱总览](https://docs.openma.ai/zh-cn/sandboxes/)与[托管运行时宿主](https://docs.openma.ai/zh-cn/self-host/managed-runtime-host/)。
+
+| 提供方 | 隔离 / 部署形态 | 配置方式 | 说明与文档 |
+| --- | --- | --- | --- |
+| **E2B** | 托管 Firecracker 微虚机 | `SANDBOX_PROVIDER=e2b` 或 `@open-managed-agents/managed-runtime-e2b` | 支持挂起/恢复、可移植快照、持久工作区 · [指南](https://docs.openma.ai/zh-cn/self-host/sandbox/e2b/) |
+| **Daytona** | 托管云工作区 | `SANDBOX_PROVIDER=daytona` 或 `@open-managed-agents/managed-runtime-daytona` | 稳定命名、启停、可移植快照、持久工作区 · [指南](https://docs.openma.ai/zh-cn/self-host/sandbox/daytona/) |
+| **Modal** | Serverless 云沙箱 | Runtime Host（`@open-managed-agents/managed-runtime-modal`） | 在 `/workspace` 挂载 Session 作用域的 Volume v2，并在持久卷上重建计算 · [指南](https://docs.openma.ai/zh-cn/self-host/sandbox/modal/) |
+| **Fly Sprites** | Serverless 微虚机 | `SANDBOX_PROVIDER=sprites` 或 `@open-managed-agents/managed-runtime-sprites` | 持久 ext4 文件系统、自动暂停/唤醒、原生网络策略 · [指南](https://docs.openma.ai/zh-cn/self-host/sandbox/sprites/) |
+| **Vercel Sandbox** | Serverless 命名微虚机 | Runtime Host（`@open-managed-agents/managed-runtime-vercel`） | 持久命名沙箱，支持自动快照恢复（仅 `ama_worker` 通道）· [指南](https://docs.openma.ai/zh-cn/self-host/sandbox/vercel/) |
+| **Blaxel** | Serverless 沙箱计算 | Runtime Host（`@open-managed-agents/managed-runtime-blaxel`） | 归档/解档保留文件系统（best-effort）、命名进程 · [指南](https://docs.openma.ai/zh-cn/self-host/sandbox/blaxel/) |
+| **Superserve** | Serverless 云沙箱 | Runtime Host（`@open-managed-agents/managed-runtime-superserve`） | 保留式暂停/恢复、令牌轮换重连、持久工作区 · [一致性表](packages/managed-runtime-host/src/provider-conformance.ts) |
+| **Cloudflare Sandbox** | 边缘容器（Workers Containers） | Cloudflare 部署（`@open-managed-agents/managed-runtime-cloudflare`）或 `SANDBOX_PROVIDER=cloudflare-bridge` | 唯一内置强制实时 HTTP/HTTPS 凭据出口的驱动（`cloudflare`）；不支持挂起/恢复 · [指南](https://docs.openma.ai/zh-cn/self-host/sandbox/cloudflare/) |
+| **Groundbox** | 托管 Linux 虚拟机 | `SANDBOX_PROVIDER=groundbox`（`@open-managed-agents/sandbox-adapter-groundbox`） | 每次分配一台 VM、暂停/恢复保留内存、内存快照、实时 stdio · [指南](https://docs.openma.ai/zh-cn/self-host/sandbox/groundbox/) |
+| **boxd** | 托管隔离 Ubuntu 虚拟机 | `SANDBOX_PROVIDER=boxd`（`@open-managed-agents/sandbox-adapter-boxd`） | Sandbox SDK v2；原地休眠/唤醒，保留文件系统（best-effort）· [指南](https://docs.openma.ai/zh-cn/self-host/sandbox/boxd/) |
+| **mabox** | 本地或云端微虚机（Apple VZ / Firecracker） | `SANDBOX_PROVIDER=mabox`（`@open-managed-agents/sandbox-adapter-mabox`） | Sandbox SDK v2；暂停/恢复、CoW 检查点、三通道 Virtio-VSOCK/WebSocket stdio · [适配器](packages/sandbox-adapter-mabox/README.md) |
+| **BoxLite（`litebox` / `boxrun`）** | 自托管微虚机（嵌入式或 REST） | `SANDBOX_PROVIDER=litebox`（别名 `boxlite`）或 `boxrun`；`@open-managed-agents/managed-runtime-boxlite` | `litebox` 为宿主机本地保留（best-effort）；`boxrun` 支持 REST 文件系统检查点 · [一致性表](packages/managed-runtime-host/src/provider-conformance.ts) |
+| **OpenSandbox** | 自托管 Docker、Kubernetes 或 Fast Sandbox | `SANDBOX_PROVIDER=opensandbox`（`@open-managed-agents/sandbox-adapter-opensandbox`） | 官方 SDK；暂停/恢复与快照能力取决于服务端运行时 · [适配器](packages/sandbox-adapter-opensandbox/README.md) |
+| **SandboxPlease** | 托管多后端路由 API | `SANDBOX_PROVIDER=sandboxplease`（`@open-managed-agents/sandbox-adapter-sandboxplease`） | Sandbox SDK v2；暂停与快照能力取决于所路由的底层后端 · [一致性表](packages/managed-runtime-host/src/provider-conformance.ts) |
+| **Node + Docker** | 本地 Docker 容器 | Runtime Host（`@open-managed-agents/managed-runtime-node`） | 共享宿主机内核；文件系统级检查点/恢复，不支持挂起/恢复 · [指南](https://docs.openma.ai/zh-cn/self-host/sandbox/docker/) |
+| **GKE / AWS MicroVMs** | Kubernetes `SandboxClaim` / 按需 VM | 分发/激活包（`packages/environment-dispatch-gke`、`packages/environment-activation-aws`） | GKE 支持从 Kubernetes `warmPool` 绑定；AWS 通过持久激活队列拉起 · [GKE 指南](https://docs.openma.ai/zh-cn/self-host/sandbox/gke/) |
+
+*能力边界：* 当前没有任何驱动声明进程内存检查点（`runtimeCheckpoints: []`）。内置的强制透明 HTTP/HTTPS 凭据出口仅在 `cloudflare` 驱动上提供（其他驱动需运维方注入经认证的 `CredentialEgressPort`）。Environment 的 `networking.allowed_hosts` 仅作用于 `web_fetch`、`web_search` 与 MCP 服务器访问，而非跨全部沙箱驱动的通用网络防火墙。仅供测试的 `local-subprocess` 在 `NODE_ENV=test` 之外会被拒绝。
 
 ## 架构：平台、harness 与沙箱
 
@@ -152,7 +177,7 @@ cp .env.example .env
 启动前编辑 `.env`：
 
 - 用 `openssl rand -hex 32` 生成 `BETTER_AUTH_SECRET`，用 `openssl rand -base64 32` 生成 `PLATFORM_ROOT_SECRET`。安全保管两者，并随数据备份加密根密钥。
-- 选择隔离的 `SANDBOX_PROVIDER` 并提供其配置。部署入口不会退回到非隔离的宿主机子进程执行 Agent 命令。
+- 选择隔离的 `SANDBOX_PROVIDER`（`e2b`、`daytona`、`sprites`、`groundbox`、`boxd`、`mabox`、`litebox` / `boxlite`、`boxrun`、`opensandbox`、`sandboxplease` 或 `cloudflare-bridge`，见[沙箱提供方](#沙箱提供方)）并提供其配置。部署入口不会退回到非隔离的宿主机子进程执行 Agent 命令。
 - 配置该供应商的网络、存储和凭证代理。远程沙箱必须能访问所需服务，仅有 Docker 内网主机名并不够。
 - 设置部署的 `PUBLIC_BASE_URL`，保持认证开启。在 Console 中添加 Model Card，或使用文档说明的环境变量回退方式配置模型。
 

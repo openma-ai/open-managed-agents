@@ -46,7 +46,8 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'openma',
-      description: 'Open-source Claude Managed Agents alternative with OpenAI Agents API support. Self-host on Node + Docker or Cloudflare, or use hosted openma.ai.',
+      description:
+        'Open-source, self-hosted Claude Managed Agents and OpenAI Agents API platform with pluggable sandboxes (E2B, Daytona, Modal, Fly Sprites, Vercel, Blaxel, Cloudflare, Docker).',
       // Root keeps the existing English URLs. `zh-cn` is Starlight's locale
       // directory; the language picker switches `/…` and `/zh-cn/…`.
       defaultLocale: 'root',
@@ -60,6 +61,9 @@ export default defineConfig({
       },
       favicon: '/favicon.svg',
       customCss: ['./src/styles/custom.css'],
+      components: {
+        Head: './src/components/Head.astro',
+      },
       head: [
         {
           tag: 'link',

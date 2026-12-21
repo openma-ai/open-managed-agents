@@ -1,6 +1,6 @@
 ---
 title: Vault & MCP Credentials
-description: How OMA isolates upstream credentials from the agent and the sandbox using a main-side credential proxy.
+description: How OpenMA keeps upstream MCP and API credentials out of the agent and sandbox using a main-side credential proxy, live Vault lookup, and automatic OAuth 401 refresh.
 ---
 
 OMA's vault is the single source of truth for upstream credentials (MCP-server tokens, OAuth tokens, API keys). The agent itself — whether the cloud DO running `generateText`, the local daemon spawning `claude-agent-acp`, or the sandbox container running `curl` — **never holds plaintext credentials in memory**. All three callers know only `(tenantId, sessionId, server-name | hostname)` and ask the **main worker** to make the actual upstream call on their behalf. Main looks up the credential **live on every call**, injects the bearer, and forwards.

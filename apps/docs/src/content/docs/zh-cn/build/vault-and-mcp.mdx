@@ -1,6 +1,6 @@
 ---
 title: Vault 与 MCP 凭据
-description: OMA 如何用主侧凭据代理，把上游凭据与 Agent 和沙箱隔离开。
+description: "了解 OpenMA 如何通过主侧凭据代理、Vault 实时查找与自动 OAuth 401 刷新，将上游 MCP 与 API 凭据与 Agent 及沙箱隔离。"
 ---
 
 OMA 的 Vault 是上游凭据（MCP 服务器令牌、OAuth 令牌、API key）的唯一事实来源。Agent 本身——无论是运行 `generateText` 的云端 DO、拉起 `claude-agent-acp` 的本地守护进程，还是运行 `curl` 的沙箱容器——**内存中从不持有明文凭据**。三个调用方都只知道 `(tenantId, sessionId, server-name | hostname)`，并请 **main worker** 代为发起实际上游调用。Main 在**每次调用时实时**查找凭据，注入 bearer，然后转发。

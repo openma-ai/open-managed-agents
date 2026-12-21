@@ -1,13 +1,13 @@
 ---
-title: OpenMA — Claude Managed Agents & OpenAI Agents API on any cloud
-description: OpenMA is an open-source Claude Managed Agents alternative with OpenAI Agents API support. Run agents on Node + Docker or Cloudflare — hosted or self-hosted, with durable sessions, sandboxes, tools, memory, and vault-backed credentials.
+title: OpenMA — Open-source, self-hosted Claude Managed Agents & OpenAI Agents API
+description: "Open-source, self-hosted Claude Managed Agents and OpenAI Agents API platform on Node, Docker, or Cloudflare. Plug in your sandbox: E2B, Daytona, Modal, Fly Sprites, Vercel, Blaxel, Cloudflare, or Docker."
 template: splash
 head:
   # Starlight's auto-generated <title> would tack on " | openma" (the
   # site title) and produce a redundant brand-after-brand suffix.
   # Override so the keyword-rich page title stands alone for SERP.
   - tag: title
-    content: OpenMA — Claude Managed Agents & OpenAI Agents API on any cloud
+    content: OpenMA — Open-source, self-hosted Claude Managed Agents & OpenAI Agents API
 hero:
   tagline: Run Claude and OpenAI agents on your own infrastructure. Durable sessions, sandboxed tools, vault-backed credentials, MCP + skills built in. Compatible APIs — hosted or self-hosted.
   image:
@@ -82,7 +82,7 @@ Most agent frameworks tell you *how* to build an agent — the loop, the prompt 
     Append-only event log per session. Resume from anywhere; survive restarts and crashes.
   </Card>
   <Card title="Sandboxed execution" icon="seti:docker">
-    Tool calls run in per-session sandboxes. Pick Docker, E2B, Daytona, Cloudflare Containers, and more.
+    Tool calls run in per-session sandboxes. Pick Docker, E2B, Daytona, Modal, Fly Sprites, Vercel, Blaxel, Cloudflare Containers, and more.
   </Card>
   <Card title="Vault-backed credentials" icon="seti:lock">
     Secrets never enter the sandbox. An outbound proxy injects auth headers per-host so tools can hit private APIs without ever seeing the key.
