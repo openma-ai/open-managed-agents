@@ -52,6 +52,11 @@ export function nextSessionStatusFromEvent(ev: Event): ManagedSessionStatus | nu
     case "session.status_terminated":
       return "terminated";
     case "session.error": {
+      const threadId =
+        typeof ev.session_thread_id === "string" && ev.session_thread_id.length > 0
+          ? ev.session_thread_id
+          : undefined;
+      if (threadId !== undefined && threadId !== "sthr_primary") return null;
       const retryStatus = readSessionErrorRetryStatus(ev);
       if (retryStatus === "retrying") return "rescheduling";
       if (retryStatus === "terminal") return "terminated";
