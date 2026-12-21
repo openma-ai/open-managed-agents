@@ -31,6 +31,10 @@ test('prefixes all docs roots and leaves non-doc or external hrefs unchanged', (
     prefixZhDocHref('/self-host/sandbox-persistence/#acp-native-session-persistence'),
     '/zh-cn/self-host/sandbox-persistence/#acp-native-session-persistence',
   );
+  assert.equal(
+    prefixZhDocHref('/concepts/egress-and-credentials/'),
+    '/zh-cn/concepts/egress-and-credentials/',
+  );
   assert.equal(prefixZhDocHref('/sandboxes/'), '/zh-cn/sandboxes/');
   assert.equal(prefixZhDocHref('/sandboxes'), '/zh-cn/sandboxes');
   assert.equal(

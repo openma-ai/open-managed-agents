@@ -16,9 +16,23 @@ const SECTIONS: Array<{ title: string; match: (id: string) => boolean; first?: s
   {
     title: 'Get Started',
     match: (id) =>
-      ['index', 'quickstart', 'concepts', 'sandboxes', 'claude-managed-agents-compatibility'].includes(id) ||
+      [
+        'index',
+        'quickstart',
+        'concepts',
+        'concepts/egress-and-credentials',
+        'sandboxes',
+        'claude-managed-agents-compatibility',
+      ].includes(id) ||
       id.startsWith('ecosystem/'),
-    first: ['index', 'quickstart', 'concepts', 'sandboxes', 'claude-managed-agents-compatibility'],
+    first: [
+      'index',
+      'quickstart',
+      'concepts',
+      'concepts/egress-and-credentials',
+      'sandboxes',
+      'claude-managed-agents-compatibility',
+    ],
   },
   { title: 'Use the Console', match: (id) => id.startsWith('console/'), first: ['console/getting-started'] },
   {
