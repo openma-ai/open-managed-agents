@@ -54,13 +54,38 @@ Then ask: **“Deploy OpenMA on this machine.”** Your agent checks the environ
 | --- | --- |
 | **Models** | Anthropic, OpenAI, DeepSeek, OpenRouter and other Pi providers; custom endpoints through [Model Cards](packages/sdk/README.md#pi-backed-model-cards) |
 | **Harnesses** | Built-in Pi; Claude Code, Codex and other agents through [ACP adapters](packages/harness-runtime-acp/README.md); [custom harnesses](#architecture-platform-harness-sandbox) |
-| **Sandboxes** | E2B, Daytona, Groundbox, LiteBox, Cloudflare Sandbox and more; see [provider capabilities](apps/docs/src/content/docs/self-host/managed-runtime-host.mdx) |
+| **Sandboxes** | E2B, Daytona, Modal, Fly Sprites, Vercel, Blaxel, Cloudflare, Docker, Groundbox, boxd, mabox, BoxLite, OpenSandbox, and more; see [Sandbox providers](#sandbox-providers) |
 | **Deployment** | Native Node.js, Docker, Fly.io, Vercel (Beta), Cloudflare; [deployment paths](#self-hosting) |
 | **Database** | SQLite, PostgreSQL, MySQL, Cloudflare D1 and Durable Object SQL adapters; [SQL client and Store interfaces](docs/v1-architecture.md) |
 | **Queue** | SQL-backed queues, Cloudflare Queues and an in-memory adapter; [Queue and dead-letter contracts](packages/queue/src/ports.ts) |
 | **Object storage** | S3-compatible storage, Cloudflare R2, local filesystem and in-memory blob adapters; [BlobStore](packages/blob-store/src/ports.ts) |
 
 Use the included adapters or implement an extension. “Any” means you can extend these interfaces; available features and setup depend on the selected adapters. Follow the linked provider and deployment guides for requirements.
+
+### Sandbox providers
+
+OpenMA separates the control plane from sandbox compute so you can match isolation, persistence, and billing to your deployment. See the [Sandboxes overview](https://docs.openma.ai/sandboxes/) and [Managed Runtime Host conformance](https://docs.openma.ai/self-host/managed-runtime-host/) for full driver contracts.
+
+| Provider | Isolation / deployment class | How to configure | Notes & docs |
+| --- | --- | --- | --- |
+| **E2B** | Hosted Firecracker microVMs | `SANDBOX_PROVIDER=e2b` or `@open-managed-agents/managed-runtime-e2b` | Suspend/resume, portable snapshots, durable workspace · [Guide](https://docs.openma.ai/self-host/sandbox/e2b/) |
+| **Daytona** | Hosted cloud workspaces | `SANDBOX_PROVIDER=daytona` or `@open-managed-agents/managed-runtime-daytona` | Stable names, stop/start, portable snapshots, durable workspace · [Guide](https://docs.openma.ai/self-host/sandbox/daytona/) |
+| **Modal** | Serverless cloud sandboxes | Runtime Host (`@open-managed-agents/managed-runtime-modal`) | Session-scoped Volume v2 at `/workspace`, compute recreate over durable volume · [Guide](https://docs.openma.ai/self-host/sandbox/modal/) |
+| **Fly Sprites** | Serverless microVMs | `SANDBOX_PROVIDER=sprites` or `@open-managed-agents/managed-runtime-sprites` | Persistent ext4 filesystem, automatic pause/wake, native network policy · [Guide](https://docs.openma.ai/self-host/sandbox/sprites/) |
+| **Vercel Sandbox** | Serverless named microVMs | Runtime Host (`@open-managed-agents/managed-runtime-vercel`) | Persistent named sandbox with automatic snapshot restore (`ama_worker` lane) · [Guide](https://docs.openma.ai/self-host/sandbox/vercel/) |
+| **Blaxel** | Serverless sandbox compute | Runtime Host (`@open-managed-agents/managed-runtime-blaxel`) | Archive/unarchive retained filesystem (best-effort), named processes · [Guide](https://docs.openma.ai/self-host/sandbox/blaxel/) |
+| **Superserve** | Serverless cloud sandboxes | Runtime Host (`@open-managed-agents/managed-runtime-superserve`) | Retained pause/resume, token-rotating reconnect, durable workspace · [Conformance](packages/managed-runtime-host/src/provider-conformance.ts) |
+| **Cloudflare Sandbox** | Edge containers (Workers Containers) | Cloudflare deploy (`@open-managed-agents/managed-runtime-cloudflare`) or `SANDBOX_PROVIDER=cloudflare-bridge` | Only driver with enforced live HTTP/HTTPS credential egress (`cloudflare`); no suspend/resume · [Guide](https://docs.openma.ai/self-host/sandbox/cloudflare/) |
+| **Groundbox** | Hosted Linux VMs | `SANDBOX_PROVIDER=groundbox` (`@open-managed-agents/sandbox-adapter-groundbox`) | One VM per allocation, pause/resume with memory, memory snapshots, live stdio · [Guide](https://docs.openma.ai/self-host/sandbox/groundbox/) |
+| **boxd** | Hosted isolated Ubuntu VMs | `SANDBOX_PROVIDER=boxd` (`@open-managed-agents/sandbox-adapter-boxd`) | Sandbox SDK v2; hibernate/wake in place, retained filesystem (best-effort) · [Guide](https://docs.openma.ai/self-host/sandbox/boxd/) |
+| **mabox** | Local or cloud microVMs (Apple VZ / Firecracker) | `SANDBOX_PROVIDER=mabox` (`@open-managed-agents/sandbox-adapter-mabox`) | Sandbox SDK v2; pause/resume, CoW checkpoints, 3-pipe Virtio-VSOCK/WebSocket stdio · [Adapter](packages/sandbox-adapter-mabox/README.md) |
+| **BoxLite (`litebox` / `boxrun`)** | Self-hosted microVMs (embedded or REST) | `SANDBOX_PROVIDER=litebox` (alias `boxlite`) or `boxrun`; `@open-managed-agents/managed-runtime-boxlite` | Host-local retained boxes on `litebox` (best-effort); REST filesystem checkpoint on `boxrun` · [Conformance](packages/managed-runtime-host/src/provider-conformance.ts) |
+| **OpenSandbox** | Self-hosted Docker, Kubernetes, or Fast Sandbox | `SANDBOX_PROVIDER=opensandbox` (`@open-managed-agents/sandbox-adapter-opensandbox`) | Official SDK; pause/resume and snapshots depend on server runtime · [Adapter](packages/sandbox-adapter-opensandbox/README.md) |
+| **SandboxPlease** | Hosted multi-provider router API | `SANDBOX_PROVIDER=sandboxplease` (`@open-managed-agents/sandbox-adapter-sandboxplease`) | Sandbox SDK v2; pause and snapshots depend on routed backend · [Conformance](packages/managed-runtime-host/src/provider-conformance.ts) |
+| **Node + Docker** | Local Docker containers | Runtime Host (`@open-managed-agents/managed-runtime-node`) | Shares host kernel; filesystem checkpoint/restore, no suspend/resume · [Guide](https://docs.openma.ai/self-host/sandbox/docker/) |
+| **GKE / AWS MicroVMs** | Kubernetes `SandboxClaim` / on-demand VMs | Dispatch/activation (`packages/environment-dispatch-gke`, `packages/environment-activation-aws`) | GKE binds from a Kubernetes `warmPool`; AWS launches via durable activation queue · [GKE guide](https://docs.openma.ai/self-host/sandbox/gke/) |
+
+*Capability boundaries:* No driver advertises process-memory checkpointing (`runtimeCheckpoints: []`). Enforced transparent HTTP/HTTPS credential egress is built into `cloudflare` (other drivers require an operator-supplied `CredentialEgressPort`). Environment `networking.allowed_hosts` is enforced for `web_fetch`, `web_search`, and MCP servers rather than as a universal sandbox-layer firewall. Test-only `local-subprocess` is rejected outside `NODE_ENV=test`.
 
 ## Architecture: platform, harness, sandbox
 
@@ -151,7 +176,7 @@ cp .env.example .env
 Edit `.env` before starting:
 
 - Generate `BETTER_AUTH_SECRET` with `openssl rand -hex 32` and `PLATFORM_ROOT_SECRET` with `openssl rand -base64 32`. Store both securely; back up the encryption root with your data.
-- Select an isolated `SANDBOX_PROVIDER` (`litebox`, `boxrun`, `daytona`, `e2b`, `groundbox`, [OpenSandbox](packages/sandbox-adapter-opensandbox/README.md), or [boxd](packages/sandbox-adapter-boxd/README.md)) and supply its configuration. The deployment does not fall back to running agent commands in an unisolated host subprocess.
+- Select an isolated `SANDBOX_PROVIDER` (`e2b`, `daytona`, `sprites`, `groundbox`, `boxd`, `mabox`, `litebox` / `boxlite`, `boxrun`, `opensandbox`, `sandboxplease`, or `cloudflare-bridge` — see [Sandbox providers](#sandbox-providers)) and supply its configuration. The deployment does not fall back to running agent commands in an unisolated host subprocess.
 - Configure the provider's network, storage, and credential-proxy requirements. Remote sandboxes need reachable services; a private Docker hostname alone is not enough.
 - Set `PUBLIC_BASE_URL` for your deployment. Leave authentication enabled. Configure model access through Console Model Cards, or the documented environment fallback.
 

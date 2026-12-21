@@ -1,0 +1,23 @@
+---
+import Default from '@astrojs/starlight/components/Head.astro';
+import { buildPageStructuredData, serializeJsonLd } from '../structured-data.mjs';
+
+const route = Astro.locals.starlightRoute;
+const pageSchema = buildPageStructuredData({
+  id: route.id,
+  pathname: Astro.url.pathname,
+  site: Astro.site?.href,
+  head: route.head,
+  title: route.entry.data.title,
+  description: route.entry.data.description,
+  lang: route.lang,
+  lastUpdated: route.lastUpdated,
+});
+---
+
+<Default {...Astro.props} />
+{
+  pageSchema && (
+    <script type="application/ld+json" set:html={serializeJsonLd(pageSchema)} />
+  )
+}
