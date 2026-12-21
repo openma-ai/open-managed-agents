@@ -37,7 +37,7 @@ openma 有九个核心概念。把这一页过一遍，后面的文档大多就�
 
 对于 OAuth 凭据（`mcp_oauth` 类型），平台还会自动处理由 401 触发的刷新，并把轮换后的 token 写回 Vault——Session 可以在 token 轮换后继续存活，无需人工介入。通过 D1 重新读取做并发刷新去重，避免使用轮换 refresh token 的提供方（Linear、Notion）在并发负载下把自己作废。
 
-Vault 在 Console（**Vaults** 页面）和 `/v1/vaults` 中管理。绑定到特定主机，这样泄漏的或恶意的工具无法横向移动。完整架构：[Vault 与 MCP 凭据](/build/vault-and-mcp/)。
+Vault 在 Console（**Vaults** 页面）和 `/v1/vaults` 中管理。绑定到特定主机，这样泄漏的或恶意的工具无法横向移动。关于 `CredentialEgressPort` 等级、沙箱令牌与 `environment.networking` 现状，请参阅 [出站代理与凭据隔离](/concepts/egress-and-credentials/)；MCP 代理与 OAuth 刷新细节见 [Vault 与 MCP 凭据](/build/vault-and-mcp/)。
 
 <Aside type="caution">
   任何敏感内容都属于 Vault。不要把凭据放进 Agent 的 `system` 提示词，也不要放进工具输入里。
@@ -136,6 +136,11 @@ openma 负责 Session 内部的 **Harness**。如果需要在可替换 Harness �
 | 集成核心 | `packages/integrations-core` |
 | Linear / GitHub / Slack | `apps/integrations/src/routes/{linear,github,slack}` |
 
+<LinkCard
+  title="出站代理与凭据隔离"
+  href="/concepts/egress-and-credentials/"
+  description="CredentialEgressPort 等级、占位符替换、沙箱令牌与 environment.networking 真实状态。"
+/>
 <LinkCard
   title="配置参考"
   href="/reference/configuration/"

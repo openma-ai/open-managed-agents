@@ -118,6 +118,11 @@ export default defineConfig({
             { label: 'Welcome', translations: { 'zh-CN': '欢迎' }, link: '/' },
             { label: 'Quickstart', translations: { 'zh-CN': '5 分钟上手' }, slug: 'quickstart' },
             { label: 'Concepts', translations: { 'zh-CN': '核心概念' }, slug: 'concepts' },
+            {
+              label: 'Egress & credentials',
+              translations: { 'zh-CN': '出站代理与凭据隔离' },
+              slug: 'concepts/egress-and-credentials',
+            },
             { label: 'Sandboxes', translations: { 'zh-CN': '沙箱' }, slug: 'sandboxes' },
             {
               label: 'CMA compatibility',

@@ -37,7 +37,7 @@ The platform's credential-isolation property: **secrets never leave the main wor
 
 For OAuth credentials (`mcp_oauth` type), the platform also handles 401-triggered refresh automatically and persists the rotated tokens back to the vault — sessions survive token rollovers without intervention. Concurrent refresh dedup via D1 re-fetch keeps rotating-refresh-token providers (Linear, Notion) from invalidating themselves under concurrent load.
 
-Vaults are managed in the Console (**Vaults** page) and via `/v1/vaults`. Bound to specific hosts so a leaked or hostile tool can't pivot. Full architecture: [Vault & MCP Credentials](/build/vault-and-mcp/).
+Vaults are managed in the Console (**Vaults** page) and via `/v1/vaults`. Bound to specific hosts so a leaked or hostile tool can't pivot. See [Egress & credentials](/concepts/egress-and-credentials/) for the `CredentialEgressPort` tiers, sandbox tokens, and `environment.networking` status, and [Vault & MCP Credentials](/build/vault-and-mcp/) for the MCP proxy and OAuth refresh flow.
 
 <Aside type="caution">
   Anything sensitive belongs in a Vault. Never put secrets in an Agent's `system` prompt or in tool inputs.
@@ -159,6 +159,11 @@ If you're reading the source, here's the rough mapping:
 | Integrations core | `packages/integrations-core` |
 | Linear / GitHub / Slack | `apps/integrations/src/routes/{linear,github,slack}` |
 
+<LinkCard
+  title="Egress & credentials"
+  href="/concepts/egress-and-credentials/"
+  description="CredentialEgressPort tiers, placeholder substitution, sandbox tokens, and environment.networking status."
+/>
 <LinkCard
   title="Configuration reference"
   href="/reference/configuration/"
