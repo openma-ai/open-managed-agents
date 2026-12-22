@@ -922,8 +922,9 @@ export class DefaultNodeManagedSessionRunner
           }
           throw failure;
         }
-        if (input.executionFence !== undefined) {
-          this.sandboxAttemptBindings.set(input, input.executionFence.attemptId);
+        const boundAttemptId = this.activeToolFences.get(input)?.holderAttemptId ?? input.executionFence?.attemptId;
+        if (boundAttemptId !== undefined) {
+          this.sandboxAttemptBindings.set(input, boundAttemptId);
         }
         return;
       }
@@ -968,12 +969,24 @@ export class DefaultNodeManagedSessionRunner
       };
       this.sandboxRefreshes.set(sandbox, refresh);
     }
+    // While durable tool workers hold active tool-request leases on this
+    // Session's sandbox, never let a concurrent model turn's soon-to-settle
+    // execution fence clobber the active tool-worker fence bound on the sandbox.
+    const activeToolHolder = this.activeToolFences.get({
+      workspaceId: context.workspaceId,
+      sessionId: context.session.id,
+    })?.holderFence;
+    const effectiveContext = activeToolHolder !== undefined
+      && context.executionFence !== undefined
+      && context.executionFence.attemptId !== activeToolHolder.attemptId
+      ? { ...context, executionFence: activeToolHolder }
+      : context;
     // Keep proxy identity stable for sandbox-local credential lifecycle state.
     const unlink = linkAbort(signal, refresh.revoke);
     const pending = Promise.resolve().then(() => {
       if (signal.aborted) throw abortedError(signal);
       return this.dependencies.refreshSandboxEnvironment?.({
-        ...context, sandbox: refresh.sandbox,
+        ...effectiveContext, sandbox: refresh.sandbox,
         registerCleanup: (cleanup) => { refresh.cleanups.add(cleanup); },
       });
     });
