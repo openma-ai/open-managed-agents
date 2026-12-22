@@ -112,6 +112,7 @@ The connection stays open. Each `data:` line is a single JSON event.
 | Event | When |
 |---|---|
 | `user.message` | Echo of the turn you posted |
+| `user.interrupt` | On Node, a processed interrupt precedes the resulting `session.status_idle`. |
 | `session.status_running` / `_idle` / `_rescheduled` / `_terminated` / `error` | Lifecycle |
 | `agent.thinking` | Extended-thinking block (whole) |
 | `agent.message` | Assistant message (whole) |

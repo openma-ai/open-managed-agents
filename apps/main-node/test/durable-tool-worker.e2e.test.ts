@@ -533,6 +533,11 @@ describe("Node durable tool worker end-to-end", () => {
         environment_id: env.id,
       });
 
+      const stream = await fetch(rig.base + `/v1/sessions/${session.id}/events/stream`, {
+        headers: { accept: "text/event-stream" },
+        signal: AbortSignal.timeout(15_000),
+      });
+      expect(stream.status).toBe(200);
       await rig.request(`/v1/sessions/${session.id}/events`, {
         events: [{ type: "user.message", content: [{ type: "text", text: "Start slow work." }] }],
       });
@@ -548,6 +553,22 @@ describe("Node durable tool worker end-to-end", () => {
         async () => rig.settled(session.id) && (await rig.request(`/v1/sessions/${session.id}`)).status === "idle",
         { timeout: 15_000 },
       ).toBe(true);
+
+      const live: { type: string; id: string; processed_at: string }[] = [];
+      let buffer = "";
+      for await (const chunk of stream.body!.pipeThrough(new TextDecoderStream())) {
+        const lines = (buffer + chunk).split("\n");
+        buffer = lines.pop()!;
+        for (const line of lines) {
+          if (line.startsWith("data:")) live.push(JSON.parse(line.slice(5)));
+        }
+        if (live.some(event => event.type === "session.status_idle")) break;
+      }
+      const boundary = ["agent.tool_use", "user.interrupt", "session.status_idle"];
+      const history = (await rig.history(session.id)).filter(event => boundary.includes(event.type));
+      expect(history.slice(0, 3).map(event => event.type)).toEqual(boundary);
+      const throughIdle = live.slice(0, live.findIndex(event => event.type === "session.status_idle") + 1);
+      expect(throughIdle.filter(event => boundary.includes(event.type))).toEqual(history.slice(0, 3));
 
       const row = rig.db.prepare(
         "SELECT state FROM managed_tool_requests WHERE session_id = ? AND tool_use_id = 'slow_bash_1'",

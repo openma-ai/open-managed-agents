@@ -80,6 +80,8 @@ Pass `Accept: text/event-stream` to switch to the SSE variant (or call `/v1/sess
 - `?include=chunks` — admit OMA extension events (token chunks, lifecycle, `system.user_message_*`, `session.warning`, extra spans like `aux.model_call`)
 - `?replay=1` (or `Last-Event-ID: <seq>` header) — replay persisted history before tailing
 
+On Node, the live `user.interrupt` event carries the same ID and `processed_at` as the history entry. Use it to distinguish an interrupted turn from normal completion.
+
 See [REST API → Stream session events](/build/api/#stream-session-events-sse) for the full event tables.
 
 ### `GET /v1/sessions/:id/log`

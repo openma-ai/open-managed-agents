@@ -777,6 +777,28 @@ describe("NodeSessionExecutionWorker", () => {
     } as Parameters<typeof executor.sessionEventsAccepted>[0]);
   });
 
+  it("publishes a newly stamped interrupt before cancellation and skips an already processed receipt", async () => {
+    const order: string[] = [];
+    const published: unknown[] = [];
+    const stored = { id: "stop", type: "user.interrupt" as const, processedAt: now.toISOString() };
+    const executor = worker("node_01", {
+      eventProcessing: {
+        storeFor: () => ({ markProcessed: async () => [stored] }),
+        realtime: { publish: frame => { published.push(frame); order.push("publish"); } },
+      },
+      onSessionCancelled: () => { order.push("cancel"); },
+    });
+    const input = { ...accepted("stop", "user.interrupt"), events: [{ ...stored, processedAt: null }] };
+    await executor.sessionEventsAccepted(input);
+    await executor.waitForIdle();
+    await executor.sessionEventsAccepted(input);
+    await executor.waitForIdle();
+    expect(order).toEqual(["publish", "cancel", "cancel"]);
+    expect(published).toEqual([{
+      workspaceId: input.workspaceId, sessionId: input.sessionId, frame: { event: stored },
+    }]);
+  });
+
   it("stamps same-ms interrupts strictly increasing per session over the injected clock (#398)", async () => {
     const requested: string[] = [];
     const stamped: string[] = [];
@@ -785,6 +807,7 @@ describe("NodeSessionExecutionWorker", () => {
         requestInterrupt: async (input: { requestedAt: string }) => { requested.push(input.requestedAt); },
       }),
       eventProcessing: {
+        realtime: new MemorySessionRealtimeHub(),
         storeFor: () => ({
           markProcessed: async (input: { eventIds: string[]; processedAt: string }) => {
             stamped.push(input.processedAt);
@@ -811,6 +834,7 @@ describe("NodeSessionExecutionWorker", () => {
       sessionClocks,
       coordinator: Object.assign(Object.create(coordinator), { requestInterrupt: async () => {} }),
       eventProcessing: {
+        realtime: new MemorySessionRealtimeHub(),
         storeFor: () => ({
           markProcessed: async (input: { eventIds: string[]; processedAt: string }) => {
             stamps.push({ type: "user.interrupt", at: input.processedAt });
