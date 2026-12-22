@@ -121,6 +121,16 @@ obligation INV-S12 {
   anti_vacuity: "test_neg_environment_cache_post_dispose_resurrection",
 }
 
+obligation INV-S13 {
+  category: Safety,
+  description: "Node turn lifecycle phase exclusivity, absorbing sandbox loss, single-entry failure reporting, and closed heartbeat quiescence",
+  formal: "In `node_turn_lifecycle` v1 (`DefaultNodeManagedSessionRunner.runAcceptedTurn`), `phase == Closed => heartbeat == Stopped`; `heartbeat == Running => phase != Closed && sandbox_state != Deferred`; `outcome == LeaseLost => sandbox_state == Lost`; `phase == Active <=> outcome == Pending` (terminal outcomes `Completed`/`Interrupted`/`Failed`/`LeaseLost` are mutually exclusive); `outcome == Completed => failure_reported == false`; `phase` (`Active(0) -> Finalizing(1) -> Closed(2)`) and `sandbox_state` (`Deferred(0) -> Ready(1) -> Lost(2)`) advance monotonically with strictly absorbing `Closed` and `Lost` states",
+  modules: ["packages/session-runtime-contract/src/ilvm/node_turn_lifecycle_v1.ts", "packages/control-plane-node/src/lib/node-managed-session-runner.ts"],
+  spec: "spec/protocols/node_turn_lifecycle.ilvm",
+  gate: "ILVM BFS + Mutation Gate (zero-drift TS codegen) + `node-turn-lifecycle.ilvm.test.ts` (also `test_neg_node_turn_sandbox_lost_resurrection`) + `apps/main-node` runner suite",
+  anti_vacuity: "test_neg_node_turn_heartbeat_after_close",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "Fair lease expiry and reclaim progress",
@@ -191,6 +201,16 @@ obligation INV-L8 {
   modules: ["packages/session-fsm/src/eval-trial/invariants.ts"],
   gate: "Slot 2 (BFS Liveness) + Slot 5 (DST)",
   anti_vacuity: "test_neg_eval_trial_deadlock",
+}
+
+obligation INV-L9 {
+  category: Liveness,
+  description: "Node turn lifecycle bounded convergence to Closed with stopped heartbeat",
+  formal: "Under weak fairness (`phase == Active ~> phase == Closed && heartbeat == Stopped`), every reachable active or finalizing `NodeTurnLifecycle` state converges to absorbing `Closed` with `heartbeat == Stopped` (including fail-closed `@stop_heartbeat` drain under `Ok`, `Rejected`, and `Ambiguous` outcomes)",
+  modules: ["packages/session-runtime-contract/src/ilvm/node_turn_lifecycle_v1.ts", "packages/control-plane-node/src/lib/node-managed-session-runner.ts"],
+  spec: "spec/protocols/node_turn_lifecycle.ilvm",
+  gate: "ILVM Tarjan SCC Weak-Fairness Liveness Gate + `node-turn-lifecycle.ilvm.test.ts` BFS convergence suite",
+  anti_vacuity: "test_neg_node_turn_close_deadlock",
 }
 
 obligation INV-SEC1 {
