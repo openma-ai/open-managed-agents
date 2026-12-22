@@ -29,7 +29,9 @@ function fakeClient(): Fake {
     create_sandbox: vi.fn(async () => ({ id: "sbx_1", status: "running" })),
     wait_for_sandbox: vi.fn(async (id: string) => ({ id, status: "running" })),
     get_sandbox: vi.fn(async (id: string) => ({ id, status: "running" })),
+    list_sandboxes: vi.fn(async () => ({ data: [], next_cursor: null })),
     update_sandbox: vi.fn(async (id: string) => ({ id, status: "running" })),
+    set_egress: vi.fn(async (id: string) => ({ id, status: "running" })),
     delete_sandbox: vi.fn(async (id: string) => ({ id, status: "stopped" })),
     pause_sandbox: vi.fn(async (id: string) => ({ id, status: "paused" })),
     resume_sandbox: vi.fn(async (id: string) => ({ id, status: "running" })),
@@ -458,6 +460,7 @@ describe("GroundboxSandbox", () => {
     expect(await sandbox.status()).toBe("stopped");
     await expect(sandbox.exec("true")).rejects.toThrow(/has been destroyed/);
     await expect(sandbox.spawnDuplexProcess({ command: "true" })).rejects.toThrow(/has been destroyed/);
+    await expect(sandbox.startManagedProcess({ command: "/bin/true", env: {} })).rejects.toThrow(/has been destroyed/);
 
     const gone = await created();
     client.delete_sandbox.mockRejectedValueOnce(new ApiError("not_found", 404));
@@ -534,5 +537,38 @@ describe("live stdio", () => {
     expect(await child.confirmSandboxGone!()).toBe(true);
     client.get_sandbox.mockRejectedValueOnce(new ApiError("internal", 500));
     await expect(child.confirmSandboxGone!()).rejects.toThrow("Groundbox status failed (HTTP 500 internal)");
+  });
+
+  it("launches clean-env managed processes via startManagedProcess and runs execRaw with optional stdin", async () => {
+    const sandbox = await created();
+    await sandbox.setEnvVars({ SESSION_VAR: "leaked" });
+    const { stream, finish } = fakeStream();
+    client.stream_command.mockReturnValueOnce(stream);
+
+    const managed = await sandbox.startManagedProcess({
+      command: "/usr/local/bin/worker",
+      args: ["--once"],
+      env: { WORK_ID: "w1" },
+    });
+    expect(managed.id).toMatch(/^groundbox_/);
+    expect(client.stream_command).toHaveBeenCalledWith(
+      "sbx_1",
+      ["/usr/bin/env", "-i", "--", "WORK_ID=w1", "/usr/local/bin/worker", "--once"],
+      expect.objectContaining({ cwd: "/home/runner", stdin: true }),
+      expect.any(Object),
+    );
+    expect(await managed.getStatus()).toBe("running");
+    finish({ exit_code: 0, duration_ms: 1, timed_out: false });
+    await vi.waitFor(async () => expect(await managed.getStatus()).toBe("completed"));
+
+    client.run_command.mockResolvedValueOnce({ exit_code: 2, stdout: "o", stderr: "e" });
+    expect(await sandbox.execRaw("cat", { stdin: "hi's", timeoutMs: 5_000 })).toEqual({ exitCode: 2, stdout: "o", stderr: "e" });
+    expect(client.run_command).toHaveBeenLastCalledWith(
+      "sbx_1",
+      expect.stringContaining("base64 -d | /bin/sh -c 'cat'"),
+      expect.objectContaining({ timeout_s: 5 }),
+    );
+    client.run_command.mockResolvedValueOnce({ exit_code: 0, stdout: "ok", stderr: "" });
+    expect(await sandbox.execRaw("echo ok")).toEqual({ exitCode: 0, stdout: "ok", stderr: "" });
   });
 });

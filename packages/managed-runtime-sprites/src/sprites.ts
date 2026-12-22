@@ -14,23 +14,25 @@ import type {
   SessionInputMaterializerPort,
 } from "@open-managed-agents/runtime-resource-contract";
 import type {
+  FullHarnessSandboxPort,
   SandboxCheckpointHandle,
   SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
   SandboxDuplexProcessSpec,
   SandboxFactoryContext,
   SandboxFactoryEnv,
   SandboxFactory,
-  SandboxPort,
-  SandboxRuntimePort,
+  SandboxManagedProcessHandle,
+  SandboxManagedProcessSpec,
   SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
 import { rejectSandboxImageSelection } from "@open-managed-agents/sandbox";
+import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit/managed-process";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { Readable, Writable } from "node:stream";
 
-const providerName = "sprites";
+export const SPRITES_PROVIDER = "sprites";
+const providerName = SPRITES_PROVIDER;
 const keepAliveTaskName = "openma-runtime";
 const processLockPath = "/run/openma-managed-agent.lock";
 
@@ -61,6 +63,7 @@ export interface SpriteSdkPort {
   readonly name: string;
   readonly id?: string;
   status?: string;
+  createdAt?: Date;
   labels: string[];
   filesystem(workingDir?: string): SpriteFilesystemPort;
   execFileHTTP(
@@ -111,6 +114,7 @@ export interface SpritesClientPort {
   getSprite(name: string): Promise<SpriteSdkPort>;
   createSprite(name: string, options?: SpritesCreateOptions): Promise<SpriteSdkPort>;
   deleteSprite(name: string): Promise<void>;
+  listAllSprites?(prefix?: string): Promise<SpriteSdkPort[]>;
 }
 
 type SafeCreateOptions = Omit<SpritesCreateOptions, "labels">;
@@ -134,7 +138,7 @@ export interface SpritesProviderOptions {
   }): Promise<SpritesNetworkPolicy | null> | SpritesNetworkPolicy | null;
 }
 
-function isTransientProviderError(error: unknown): boolean {
+export function isTransientProviderError(error: unknown): boolean {
   if (typeof error === "object" && error !== null) {
     const status = "statusCode" in error
       ? error.statusCode
@@ -166,7 +170,7 @@ async function waitForRetry(
   });
 }
 
-async function retryLifecycle<T>(
+export async function retryLifecycle<T>(
   operation: () => Promise<T>,
   signal: AbortSignal,
   options: SpritesProviderOptions["lifecycleRetry"],
@@ -208,15 +212,18 @@ interface SpritesModulePort {
   ) => SpritesClientPort;
 }
 
-async function loadClient(options: SpritesProviderOptions): Promise<SpritesClientPort> {
+export async function loadClient(options: SpritesProviderOptions): Promise<SpritesClientPort> {
   if (options.client !== undefined) return options.client;
   const token = options.token ?? process.env.SPRITES_TOKEN;
   if (token === undefined || token === "") {
     throw new Error("Sprites managed runtime requires token or SPRITES_TOKEN");
   }
+  // Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+  // resolve it and pull the optional SDK into their output.
+  const spritesSdkPackage = ["@fly", "sprites"].join("/");
   let module: SpritesModulePort;
   try {
-    module = await import(/* @vite-ignore */ "@fly/sprites" as string) as unknown as SpritesModulePort;
+    module = await import(/* @vite-ignore */ spritesSdkPackage) as unknown as SpritesModulePort;
   } catch (error) {
     throw new Error(`Sprites managed runtime requires '@fly/sprites': ${String(error)}`);
   }
@@ -312,7 +319,7 @@ function validateSprite(
   }
 }
 
-function isNotFound(error: unknown): boolean {
+export function isNotFound(error: unknown): boolean {
   if (typeof error === "object" && error !== null) {
     if ("statusCode" in error && error.statusCode === 404) return true;
     if ("status" in error && error.status === 404) return true;
@@ -328,7 +335,7 @@ function isConflict(error: unknown): boolean {
   return error instanceof Error && /already exists|conflict/i.test(error.message);
 }
 
-async function ensureReady(sprite: SpriteSdkPort, signal: AbortSignal): Promise<void> {
+export async function ensureReady(sprite: SpriteSdkPort, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
   const result = await sprite.execFileHTTP("/bin/mkdir", ["-p", "/workspace"], {
     cwd: "/",
@@ -341,8 +348,7 @@ async function ensureReady(sprite: SpriteSdkPort, signal: AbortSignal): Promise<
   signal.throwIfAborted();
 }
 
-export class SpritesRuntime
-  implements SandboxPort, SandboxRuntimePort, SandboxDuplexProcessPort {
+export class SpritesRuntime implements FullHarnessSandboxPort {
   readonly #client: SpritesClientPort;
   readonly #sprite: SpriteSdkPort;
   readonly #commandSecrets: Array<{ prefix: string; secrets: Record<string, string> }> = [];
@@ -433,6 +439,23 @@ export class SpritesRuntime
     throw new Error(
       "Sprite filesystem checkpoints are not promoted to portable OpenMA workspace checkpoints",
     );
+  }
+
+  async execRaw(
+    command: string,
+    opts: { stdin?: string; timeoutMs?: number } = {},
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const result = await this.#sprite.execFileHTTP("/bin/sh", ["-lc", command], {
+      cwd: "/workspace",
+      env: this.#environmentForCommand(command),
+      ...(opts.stdin === undefined ? {} : { input: opts.stdin }),
+      timeout: opts.timeoutMs ?? 120_000,
+    });
+    return {
+      exitCode: result.exitCode,
+      stdout: String(result.stdout),
+      stderr: String(result.stderr),
+    };
   }
 
   async exec(command: string, timeoutMs = 120_000): Promise<string> {
@@ -542,6 +565,10 @@ export class SpritesRuntime
         command.kill(signal);
       },
     };
+  }
+
+  async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
+    return startManagedProcessViaDuplex(this, spec, { idPrefix: providerName, defaultCwd: "/workspace" });
   }
 
   async destroy(): Promise<void> {

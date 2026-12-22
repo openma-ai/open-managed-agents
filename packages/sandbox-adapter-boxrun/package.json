@@ -4,16 +4,19 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./v2": "./src/v2.ts"
   },
   "scripts": {
     "test": "vitest run --config vitest.config.ts",
     "test:coverage": "vitest run --config vitest.coverage.config.ts",
+    "test:certification": "OMA_BOXRUN_CERTIFICATION=1 vitest run --config vitest.config.ts test/boxrun-certification.e2e.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@open-managed-agents/observability": "workspace:*",
-    "@open-managed-agents/sandbox": "workspace:*"
+    "@open-managed-agents/sandbox": "workspace:*",
+    "@open-managed-agents/sandbox-port-kit": "workspace:*"
   },
   "peerDependencies": {
     "ws": "^8.21.0"

@@ -47,39 +47,7 @@ export const REQUIRED_PRIMITIVES = [
  * Do NOT add entries here for new providers. Delete an entry as soon as the
  * legacy provider closes that gap (stale entries fail CI).
  */
-export const LEGACY_PRIMITIVE_GAPS = {
-  sprites: {
-    managedProcess: "legacy managed-runtime-sprites does not yet implement startManagedProcess",
-    v2Adapter: "legacy managed-runtime-sprites does not yet export a Sandbox SDK v2 ./v2 adapter",
-  },
-  litebox: {
-    duplexProcess: "legacy sandbox-adapter-litebox predates SandboxDuplexProcessPort (ACP)",
-    managedProcess: "legacy sandbox-adapter-litebox predates SandboxManagedProcessPort",
-    v2Adapter: "legacy sandbox-adapter-litebox predates Sandbox SDK v2 ./v2 adapter",
-    liveTest: "legacy sandbox-adapter-litebox runs only mocked unit tests inside package",
-  },
-  boxrun: {
-    duplexProcess: "legacy sandbox-adapter-boxrun predates SandboxDuplexProcessPort (ACP)",
-    managedProcess: "legacy sandbox-adapter-boxrun predates SandboxManagedProcessPort",
-    v2Adapter: "legacy sandbox-adapter-boxrun predates Sandbox SDK v2 ./v2 adapter",
-    liveTest: "legacy sandbox-adapter-boxrun has no live certification test yet",
-  },
-  daytona: {
-    duplexProcess: "legacy sandbox-adapter-daytona predates SandboxDuplexProcessPort (ACP)",
-    managedProcess: "legacy sandbox-adapter-daytona predates SandboxManagedProcessPort",
-    v2Adapter: "legacy sandbox-adapter-daytona predates Sandbox SDK v2 ./v2 adapter",
-    liveTest: "legacy sandbox-adapter-daytona has no live certification test yet",
-  },
-  groundbox: {
-    managedProcess: "legacy sandbox-adapter-groundbox does not yet implement startManagedProcess",
-    v2Adapter: "legacy sandbox-adapter-groundbox does not yet export a Sandbox SDK v2 ./v2 adapter",
-    conformance: "legacy sandbox-adapter-groundbox is not yet registered in provider-conformance.ts",
-  },
-  "cloudflare-bridge": {
-    managedProcess: "cloudflare-bridge does not yet implement startManagedProcess",
-    v2Adapter: "cloudflare-bridge does not yet export a Sandbox SDK v2 ./v2 adapter",
-  },
-};
+export const LEGACY_PRIMITIVE_GAPS = {};
 
 /** Parses `export const SANDBOX_PROVIDER_PATHS = { ... } as const;` into
  *  `Array<{ provider, modulePath }>`. */

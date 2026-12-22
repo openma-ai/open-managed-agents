@@ -56,9 +56,10 @@ describe("Vercel Function build", () => {
     // (#570) add ~30KB, session-scoped MCP receipt files (#567) add ~65KB,
     // the boxd sandbox adapter adds ~15KB, the generalized sandbox readiness
     // barrier (#447) adds ~12KB, the window_reset context policy + history/
-    // notes tools (#282) add ~35KB, and the OpenSandbox v2 adapter (#582) adds
-    // ~58KB; retain a narrow soft margin.
-    expect(firstBuild.bytes).toBeLessThan(17_360_000);
+    // notes tools (#282) add ~35KB, the OpenSandbox v2 adapter (#582) adds ~58KB,
+    // and the six Wave 1 v2 sandbox adapters (#687) add ~63KB; retain a narrow
+    // soft margin.
+    expect(firstBuild.bytes).toBeLessThan(17_430_000);
   });
 
   it("loads as a Node ESM handler and fails closed without deployment config", async () => {

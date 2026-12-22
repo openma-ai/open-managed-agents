@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  LEGACY_PRIMITIVE_GAPS,
   REQUIRED_PRIMITIVES,
   evaluateProviderPrimitives,
   parseConformanceProviderIds,
@@ -94,12 +95,25 @@ test("parsers read SANDBOX_PROVIDER_PATHS and ManagedRuntimeProviderId accuratel
   assert.deepEqual([...ids].sort(), ["e2b", "mabox"]);
 });
 
-test("real repository passes the sandbox provider primitive gate with mabox at zero gaps", () => {
+test("real repository passes the sandbox provider primitive gate with zero LEGACY_PRIMITIVE_GAPS", () => {
   const { observedByProvider, violations } = sandboxProviderPrimitiveViolations(process.cwd());
   assert.deepEqual(violations, []);
-  for (const primitive of REQUIRED_PRIMITIVES) {
-    assert.equal(observedByProvider.mabox?.[primitive], true, `mabox must satisfy ${primitive}`);
-    assert.equal(observedByProvider.e2b?.[primitive], true, `e2b must satisfy ${primitive}`);
-    assert.equal(observedByProvider.opensandbox?.[primitive], true, `opensandbox must satisfy ${primitive}`);
+  assert.deepEqual(Object.keys(LEGACY_PRIMITIVE_GAPS), []);
+  for (const provider of [
+    "e2b",
+    "mabox",
+    "opensandbox",
+    "sandboxplease",
+    "boxd",
+    "groundbox",
+    "sprites",
+    "cloudflare-bridge",
+    "litebox",
+    "boxrun",
+    "daytona",
+  ]) {
+    for (const primitive of REQUIRED_PRIMITIVES) {
+      assert.equal(observedByProvider[provider]?.[primitive], true, `${provider} must satisfy ${primitive}`);
+    }
   }
 });

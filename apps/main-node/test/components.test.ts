@@ -61,7 +61,7 @@ describe("nodeDefaults", () => {
     await components.database.stop?.();
   });
 
-  it("composes the Bridge factory and persistent Session provider from one configuration", async () => {
+  it("composes the Bridge factory and Sandbox SDK v2 Session adapter from one configuration", async () => {
     const config = testConfig({
       OPENMA_TEST_SANDBOX_PROVIDER: undefined, SANDBOX_PROVIDER: "cloudflare-bridge",
       CLOUDFLARE_SANDBOX_BRIDGE_URL: "https://bridge.example.test",
@@ -70,17 +70,74 @@ describe("nodeDefaults", () => {
     });
     const components = await nodeDefaults(config);
     try {
-      expect(components.sessionSandboxProvider?.name).toBe("cloudflare-sandbox-bridge");
+      expect(components.sessionSandboxAdapter?.adapter.name).toBe("cloudflare-sandbox-bridge");
+      expect(components.sessionSandboxProvider).toBeUndefined();
       // A fixed-image Bridge must reject an incompatible Environment before
       // remote allocation. Do not silently substitute its deployment image.
       await expect(components.sandbox({
         sessionId: "session", workdir: "/workspace",
         image: { alias: "other", reference: "other-image" },
       }, {})).rejects.toThrow("fixed deployment image");
-      const provider = components.sessionSandboxProvider!.provider;
-      const attached = await provider.resume({ provider: "cloudflare-sandbox-bridge", runtimeId: "existing" }, { sessionId: "session", workdir: "/workspace" }, {});
-      expect(attached.runtimeHandle()).toEqual({ provider: "cloudflare-sandbox-bridge", runtimeId: "existing" });
+      expect(components.sessionSandboxAdapter?.image(undefined)).toBe("registry.example/runtime@sha256:fixed");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.attach).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.checkpoint).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.pause).toBe("function");
+      expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.resume).toBe("function");
+      expect(components.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
     } finally { await components.database.stop?.(); }
+  });
+
+  it("composes groundbox, sprites, litebox, boxlite, and boxrun through Sandbox SDK v2 Session adapters", async () => {
+    const groundbox = await nodeDefaults(testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "groundbox",
+      GROUNDBOX_API_KEY: "gbx_test",
+    }));
+    try {
+      expect(groundbox.sessionSandboxAdapter?.adapter.name).toBe("groundbox");
+      expect(groundbox.sessionSandboxAdapter?.image(undefined)).toBe("groundbox-default");
+      expect(typeof groundbox.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBe("function");
+      expect(groundbox.sessionSandboxProvider).toBeUndefined();
+    } finally { await groundbox.database.stop?.(); }
+
+    const sprites = await nodeDefaults(testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "sprites",
+      SPRITES_TOKEN: "spr_test",
+    }));
+    try {
+      expect(sprites.sessionSandboxAdapter?.adapter.name).toBe("sprites");
+      expect(sprites.sessionSandboxAdapter?.image(undefined)).toBe("sprites:preinstalled");
+      expect(() => sprites.sessionSandboxAdapter?.image({ alias: "custom", reference: "custom:1" }))
+        .toThrow(/sprites/i);
+      expect(sprites.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
+      expect(sprites.sessionSandboxProvider).toBeUndefined();
+    } finally { await sprites.database.stop?.(); }
+
+    for (const provider of ["litebox", "boxlite"] as const) {
+      const litebox = await nodeDefaults(testConfig({
+        OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+        SANDBOX_PROVIDER: provider,
+      }));
+      try {
+        expect(litebox.sessionSandboxAdapter?.adapter.name).toBe("litebox");
+        expect(litebox.sessionSandboxAdapter?.image(undefined)).toBe("node:22-bookworm");
+        expect(litebox.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
+        expect(litebox.sessionSandboxProvider).toBeUndefined();
+      } finally { await litebox.database.stop?.(); }
+    }
+
+    const boxrun = await nodeDefaults(testConfig({
+      OPENMA_TEST_SANDBOX_PROVIDER: undefined,
+      SANDBOX_PROVIDER: "boxrun",
+      BOXRUN_URL: "http://127.0.0.1:8080/v1/default",
+    }));
+    try {
+      expect(boxrun.sessionSandboxAdapter?.adapter.name).toBe("boxrun");
+      expect(boxrun.sessionSandboxAdapter?.image(undefined)).toBe("node:22-slim");
+      expect(boxrun.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
+      expect(boxrun.sessionSandboxProvider).toBeUndefined();
+    } finally { await boxrun.database.stop?.(); }
   });
 
   it("composes the mabox factory and Sandbox SDK v2 Session adapter", async () => {

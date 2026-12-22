@@ -89,6 +89,11 @@ describe("managed runtime provider conformance", () => {
         status: "managed-runtime",
         driverLanes: ["ama_worker", "openma_supervised"],
       }),
+      expect.objectContaining({
+        id: "groundbox",
+        status: "managed-runtime",
+        driverLanes: ["ama_worker", "openma_supervised"],
+      }),
     ]);
   });
 
@@ -251,6 +256,31 @@ describe("managed runtime provider conformance", () => {
         ]),
       },
     });
+    expect(getManagedRuntimeProviderConformance("groundbox")).toMatchObject({
+      status: "managed-runtime",
+      managedRuntime: true,
+      workspace: {
+        strategies: ["retained_runtime", "checkpoint_restore"],
+        durability: "durable",
+      },
+      lifecycle: {
+        lease: "host-fenced",
+        suspendResume: "supported",
+        hardTerminate: "supported",
+        orphanReap: "host-managed",
+      },
+      runtimeCheckpoints: [],
+      sandboxPortFacts: {
+        available: expect.arrayContaining([
+          "duplex_process",
+          "managed_process_replacement_env",
+          "portable_snapshot_and_environment_cache",
+          "provider_egress_allowlist",
+          "sandbox_sdk_v2_lifecycle",
+        ]),
+        unavailable: expect.arrayContaining(["process_memory_checkpoint"]),
+      },
+    });
   });
 
   it("fails closed for an unknown provider", () => {
@@ -314,6 +344,10 @@ describe("managed runtime provider conformance", () => {
     });
     expect(requireManagedRuntimeProvider("opensandbox")).toMatchObject({
       id: "opensandbox",
+      managedRuntime: true,
+    });
+    expect(requireManagedRuntimeProvider("groundbox")).toMatchObject({
+      id: "groundbox",
       managedRuntime: true,
     });
   });

@@ -21,7 +21,8 @@ export type ManagedRuntimeProviderId =
   | "mabox"
   | "sandboxplease"
   | "boxd"
-  | "opensandbox";
+  | "opensandbox"
+  | "groundbox";
 
 export type ManagedRuntimeProviderStatus =
   | "managed-runtime"
@@ -601,6 +602,45 @@ const profiles = [
       ],
     },
     reason: "The OpenSandbox adapter uses the official @alibaba-group/opensandbox SDK with explicit Docker, Kubernetes, or Fast backend configuration and implements FullHarnessSandboxPort and Sandbox SDK v2. Pause retains processes on Docker/Fast and files only on Kubernetes, and expires at absolute expires_at; snapshots poll until Ready and produce a changed handle on restore. Egress defaults to OpenMA gateway substitution and supports opt-in OpenSandbox Credential Vault via native.egress (single non-expiring substitution, revoked before snapshot and teardown).",
+  },
+  {
+    id: "groundbox",
+    managedRuntime: true,
+    status: "managed-runtime",
+    driverLanes: ["ama_worker", "openma_supervised"],
+    lifecycle: {
+      lease: "host-fenced",
+      suspendResume: "supported",
+      hardTerminate: "supported",
+      orphanReap: "host-managed",
+    },
+    workspace: {
+      strategies: ["retained_runtime", "checkpoint_restore"],
+      durability: "durable",
+    },
+    outputs: {
+      strategies: ["final_collect"],
+      durability: "durable",
+    },
+    runtimeCheckpoints: [],
+    sandboxPortFacts: {
+      available: [
+        "isolated_vm_per_session",
+        "duplex_process",
+        "managed_process_replacement_env",
+        "workspace_file_io",
+        "pause_resume_retained_runtime",
+        "portable_snapshot_and_environment_cache",
+        "provider_egress_allowlist",
+        "sandbox_sdk_v2_lifecycle",
+        "label_based_orphan_listing",
+      ],
+      unavailable: [
+        "process_memory_checkpoint",
+        "native_storage_mount",
+      ],
+    },
+    reason: "The groundbox adapter runs each Session in its own isolated Groundbox microVM through @groundbox/sdk and implements FullHarnessSandboxPort and Sandbox SDK v2 (acquire/attach/keepAlive/checkpoint/pause/resume/snapshotEnvironment/list/release/discard) with native egress allowlists and portable snapshots; OpenMA remains the Work/fence authority.",
   },
 ] as const satisfies readonly ManagedRuntimeProviderConformance[];
 

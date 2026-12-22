@@ -3208,6 +3208,9 @@ importers:
       '@open-managed-agents/sandbox':
         specifier: workspace:*
         version: link:../sandbox
+      '@open-managed-agents/sandbox-port-kit':
+        specifier: workspace:*
+        version: link:../sandbox-port-kit
     devDependencies:
       '@types/node':
         specifier: ^26.6.12
@@ -3377,6 +3380,9 @@ importers:
       '@open-managed-agents/sandbox':
         specifier: workspace:*
         version: link:../sandbox
+      '@open-managed-agents/sandbox-port-kit':
+        specifier: workspace:*
+        version: link:../sandbox-port-kit
     devDependencies:
       '@fly/sprites':
         specifier: 0.2.2
@@ -4201,6 +4207,9 @@ importers:
       '@open-managed-agents/sandbox':
         specifier: workspace:*
         version: link:../sandbox
+      '@open-managed-agents/sandbox-port-kit':
+        specifier: workspace:*
+        version: link:../sandbox-port-kit
     devDependencies:
       '@types/node':
         specifier: ^26.6.12
@@ -4223,6 +4232,9 @@ importers:
       '@open-managed-agents/sandbox':
         specifier: workspace:*
         version: link:../sandbox
+      '@open-managed-agents/sandbox-port-kit':
+        specifier: workspace:*
+        version: link:../sandbox-port-kit
     devDependencies:
       '@types/node':
         specifier: ^26.6.12
@@ -4255,6 +4267,9 @@ importers:
       '@open-managed-agents/sandbox':
         specifier: workspace:*
         version: link:../sandbox
+      '@open-managed-agents/sandbox-port-kit':
+        specifier: workspace:*
+        version: link:../sandbox-port-kit
     devDependencies:
       '@groundbox/sdk':
         specifier: 0.6.0
@@ -4274,6 +4289,9 @@ importers:
       '@open-managed-agents/sandbox':
         specifier: workspace:*
         version: link:../sandbox
+      '@open-managed-agents/sandbox-port-kit':
+        specifier: workspace:*
+        version: link:../sandbox-port-kit
     devDependencies:
       '@boxlite-ai/boxlite':
         specifier: 0.16.1
