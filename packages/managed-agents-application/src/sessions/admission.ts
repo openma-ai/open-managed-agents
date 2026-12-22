@@ -17,7 +17,9 @@ import type {
   SessionCreateDailyCounterPort,
   SessionCreateRateLimiterPort,
   SessionUsageMeterPort,
+  SessionVaultAdmissionInput,
 } from "@open-managed-agents/managed-agents-ports/sessions/admission";
+import { validateEnvironmentVaultEnvConflicts } from "@open-managed-agents/domain/env-vars";
 
 export {
   admitAllSessionCreates,
@@ -29,6 +31,7 @@ export {
   type SessionCreateDailyCounterPort,
   type SessionCreateRateLimiterPort,
   type SessionUsageMeterPort,
+  type SessionVaultAdmissionInput,
 } from "@open-managed-agents/managed-agents-ports/sessions/admission";
 
 export interface SessionCreateAdmissionServiceDependencies {
@@ -121,6 +124,10 @@ export class SessionCreateAdmissionService implements SessionCreateAdmissionPort
  * that cannot substitute (no forwarder gateway, no vendor substitution)
  * rejects such Sessions with 400; it never falls back to plaintext. Only
  * cloud placement: a self-hosted / local runtime brings its own egress.
+ *
+ * Also rejects Sessions whose Environment plain `env` collides with any
+ * attached Vault `environment_variable` `secret_name` or `cap_cli` bootstrap
+ * env var name (on both create and `vault_ids` update).
  */
 export class SandboxCredentialAdmission implements SessionCreateAdmissionPort {
   constructor(
@@ -130,12 +137,15 @@ export class SandboxCredentialAdmission implements SessionCreateAdmissionPort {
       substitutes(): boolean;
       /** Credential ids in these Vaults that need substitution. */
       credentialIds(input: { workspaceId: string; vaultIds: readonly string[] }): Promise<readonly string[]>;
+      /** Env var names claimed by attached Vault `environment_variable` / `cap_cli` credentials. */
+      envNames?(input: { workspaceId: string; vaultIds: readonly string[] }): Promise<readonly string[]>;
     },
   ) {}
 
-  async admit(input: SessionCreateAdmissionInput): Promise<SessionCreateAdmissionDecision> {
-    const vaultIds = input.vaultIds ?? [];
-    if (vaultIds.length > 0 && !input.isLocalRuntime && !this.sandbox.substitutes()) {
+  private async checkVaults(input: SessionVaultAdmissionInput): Promise<SessionCreateAdmissionDecision> {
+    const vaultIds = input.vaultIds;
+    if (vaultIds.length === 0) return { type: "admitted" };
+    if (!input.isLocalRuntime && !this.sandbox.substitutes()) {
       const ids = await this.sandbox.credentialIds({ workspaceId: input.workspaceId, vaultIds });
       if (ids.length > 0) {
         return {
@@ -144,6 +154,40 @@ export class SandboxCredentialAdmission implements SessionCreateAdmissionPort {
         };
       }
     }
+    if (
+      this.sandbox.envNames !== undefined
+      && input.environmentPlainEnv !== undefined
+      && Object.keys(input.environmentPlainEnv).length > 0
+    ) {
+      const vaultNames = await this.sandbox.envNames({ workspaceId: input.workspaceId, vaultIds });
+      const conflict = validateEnvironmentVaultEnvConflicts(input.environmentPlainEnv, vaultNames);
+      if (conflict !== null) {
+        return { type: "invalid_request", message: conflict };
+      }
+    }
+    return { type: "admitted" };
+  }
+
+  async admit(input: SessionCreateAdmissionInput): Promise<SessionCreateAdmissionDecision> {
+    const vaultDecision = await this.checkVaults({
+      workspaceId: input.workspaceId,
+      environmentId: input.environmentId,
+      isLocalRuntime: input.isLocalRuntime,
+      vaultIds: input.vaultIds ?? [],
+      ...(input.environmentPlainEnv !== undefined && {
+        environmentPlainEnv: input.environmentPlainEnv,
+      }),
+    });
+    if (vaultDecision.type !== "admitted") return vaultDecision;
     return this.next.admit(input);
+  }
+
+  async admitVaultUpdate(input: SessionVaultAdmissionInput): Promise<SessionCreateAdmissionDecision> {
+    const vaultDecision = await this.checkVaults(input);
+    if (vaultDecision.type !== "admitted") return vaultDecision;
+    if (this.next.admitVaultUpdate !== undefined) {
+      return this.next.admitVaultUpdate(input);
+    }
+    return { type: "admitted" };
   }
 }

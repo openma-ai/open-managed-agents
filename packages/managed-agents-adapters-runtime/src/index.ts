@@ -898,6 +898,20 @@ export function encodeRuntimeSessionStart(
       }),
       config: runtimeEnvironmentConfig(environment),
       metadata: environment.metadata,
+      ...(environment.openma !== undefined &&
+        (environment.openma.sandboxImage !== undefined ||
+          (environment.openma.env !== undefined &&
+            Object.keys(environment.openma.env).length > 0)) && {
+          _oma: {
+            ...(environment.openma.sandboxImage !== undefined && {
+              sandbox_image: environment.openma.sandboxImage,
+            }),
+            ...(environment.openma.env !== undefined &&
+              Object.keys(environment.openma.env).length > 0 && {
+                env: { ...environment.openma.env },
+              }),
+          },
+        }),
       created_at: environment.createdAt,
       updated_at: environment.updatedAt,
       ...(environment.archivedAt !== null && {

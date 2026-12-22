@@ -1,6 +1,7 @@
 import { validateBudgetUpdate } from "./budget";
 import { sessionBootstrapExecutionEvents } from "@open-managed-agents/session-runtime-contract/coordination";
 import type { Agent } from "@open-managed-agents/managed-agents-ports/domain/agent";
+import type { Environment } from "@open-managed-agents/managed-agents-ports/domain/environment";
 import type { Session, SessionAgent } from "@open-managed-agents/managed-agents-ports/domain/session";
 import type { SessionBootstrapEvent } from "@open-managed-agents/managed-agents-ports/domain/session-bootstrap";
 import type { SessionThreadAgent } from "@open-managed-agents/managed-agents-ports/domain/session-thread";
@@ -357,6 +358,7 @@ export class SessionsApplicationService
       return { type: "invalid_request", message: invalidSessionNetworking };
     }
 
+    const plainEnv = environmentPlainEnv(environment);
     const admission = await this.dependencies.admission.admit({
       workspaceId: this.dependencies.workspaceId,
       agentId: agent.id,
@@ -364,6 +366,7 @@ export class SessionsApplicationService
       isLocalRuntime:
         environment.config.type === "self_hosted" || agent.openma?.runtimeBinding != null,
       vaultIds: command.vaultIds ?? [],
+      ...(plainEnv !== undefined && { environmentPlainEnv: plainEnv }),
     });
     if (admission.type !== "admitted") return admission;
 
@@ -575,18 +578,35 @@ export class SessionsApplicationService
       ...(command.vaultIds !== undefined && { vaultIds: command.vaultIds }),
       updatedAt: this.dependencies.clock.now().toISOString(),
     };
-    if (updatesAgent) {
+    const updatesVaults = command.vaultIds !== undefined;
+    if (updatesAgent || updatesVaults) {
       const environment = await this.dependencies.environments.find({
         workspaceId: this.dependencies.workspaceId,
         environmentId: current.session.environmentId,
       });
       if (environment !== null) {
-        const invalidSessionNetworking = validateSessionAgentNetworking(
-          next.agent,
-          environment,
-        );
-        if (invalidSessionNetworking !== null) {
-          return { type: "invalid_request", message: invalidSessionNetworking };
+        if (updatesAgent) {
+          const invalidSessionNetworking = validateSessionAgentNetworking(
+            next.agent,
+            environment,
+          );
+          if (invalidSessionNetworking !== null) {
+            return { type: "invalid_request", message: invalidSessionNetworking };
+          }
+        }
+        if (updatesVaults && this.dependencies.admission.admitVaultUpdate !== undefined) {
+          const plainEnv = environmentPlainEnv(environment);
+          const vaultDecision = await this.dependencies.admission.admitVaultUpdate({
+            workspaceId: this.dependencies.workspaceId,
+            environmentId: environment.id,
+            isLocalRuntime:
+              environment.config.type === "self_hosted" || next.agent.openma?.runtimeBinding != null,
+            vaultIds: next.vaultIds,
+            ...(plainEnv !== undefined && { environmentPlainEnv: plainEnv }),
+          });
+          if (vaultDecision.type !== "admitted") {
+            return { type: "invalid_request", message: vaultDecision.message };
+          }
         }
       }
     }
@@ -738,6 +758,16 @@ export class SessionsApplicationService
       },
     };
   }
+}
+
+function environmentPlainEnv(
+  environment: Environment,
+): Record<string, string> | undefined {
+  const merged = {
+    ...environment.openma?.runtime?.env,
+    ...environment.openma?.env,
+  };
+  return Object.keys(merged).length === 0 ? undefined : merged;
 }
 
 function sameBudget(

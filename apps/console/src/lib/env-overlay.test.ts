@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { formatEnvOverlay, parseEnvOverlay, runtimeAttachmentPatch } from "./env-overlay";
+import {
+  formatEnvOverlay,
+  isReservedEnvName,
+  parseEnvOverlay,
+  plainEnvPatch,
+  runtimeAttachmentPatch,
+} from "./env-overlay";
 
 describe("env overlay text", () => {
   it("parses KEY=value lines, skipping blanks and comments", () => {
@@ -10,14 +16,30 @@ describe("env overlay text", () => {
     expect(parseEnvOverlay("EMPTY=")).toEqual({ env: { EMPTY: "" }, errors: [] });
   });
 
-  it("reports malformed, invalid and duplicate lines by line number", () => {
-    const { errors } = parseEnvOverlay("JUST_A_NAME\n1BAD=x\nA=1\nA=2\nBAD-NAME=y");
+  it("reports malformed, invalid, reserved, and duplicate lines by line number", () => {
+    const { errors } = parseEnvOverlay("JUST_A_NAME\n1BAD=x\nA=1\nA=2\nBAD-NAME=y\nOMA_SECRET=z\nHTTPS_PROXY=http://p");
     expect(errors).toEqual([
       "Line 1: expected KEY=value",
       'Line 2: invalid variable name "1BAD"',
       "Line 4: duplicate variable A",
       'Line 5: invalid variable name "BAD-NAME"',
+      'Line 6: reserved variable name "OMA_SECRET" cannot be set',
+      'Line 7: reserved variable name "HTTPS_PROXY" cannot be set',
     ]);
+    expect(isReservedEnvName("PATH")).toBe(true);
+    expect(isReservedEnvName("CODEX_HOME")).toBe(true);
+    expect(isReservedEnvName("OPENAI_API_KEY")).toBe(true);
+    expect(isReservedEnvName("OMA_TOKEN")).toBe(true);
+    expect(isReservedEnvName("SSL_CERT_FILE")).toBe(true);
+    expect(isReservedEnvName("NODE_ENV")).toBe(false);
+  });
+
+  it("builds a minimal _oma.env patch for cloud environments", () => {
+    expect(plainEnvPatch(undefined, {})).toBeUndefined();
+    expect(plainEnvPatch({ APP_ENV: "prod" }, { APP_ENV: "prod" })).toBeUndefined();
+    expect(plainEnvPatch(undefined, { APP_ENV: "staging" })).toEqual({ APP_ENV: "staging" });
+    expect(plainEnvPatch({ APP_ENV: "staging" }, { APP_ENV: "prod" })).toEqual({ APP_ENV: "prod" });
+    expect(plainEnvPatch({ APP_ENV: "staging" }, {})).toBeNull();
   });
 
   it("builds a minimal _oma.runtime patch", () => {

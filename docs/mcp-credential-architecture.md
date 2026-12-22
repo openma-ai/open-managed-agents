@@ -4,7 +4,10 @@
 
 ## TL;DR
 
-OMA's **vault** is the single source of truth for upstream credentials (MCP-server tokens, OAuth tokens, API keys). An untrusted agent/container receives only an OpenMA capability; it does not receive the upstream credential. The trusted gateway resolves the Session's declared MCP server and active `vault_ids`, overwrites any caller-supplied `Authorization`, and performs the upstream request. Cloudflare transparent egress performs a fenced live lookup in the trusted Worker outside the container.
+OMA cleanly separates **non-secret Environment plain `env`** from **Vault credentials**, matching the **OpenAI Agents API** reference split while staying 100% compatible with Anthropic's **Claude Managed Agents (CMA)** wire schema:
+
+- **Plain environment variables** (`Environment._oma.env` in CMA, `environment.env` on OpenAI `type: "openai_hosted"` sessions, or `RuntimeEnvironmentExtensionPort` on self-hosted workers) inject **real string values** directly into the sandbox process environment so agent code can read configuration like `NODE_ENV` or `APP_REGION`. Reserved names (`PATH`, `CODEX_*`, `OPENAI_API_KEY`, `OMA_*`, proxy & CA variables) and names overlapping attached Vault credentials are rejected with `400`.
+- **Vault credentials** (`static_bearer`, `mcp_oauth`, `environment_variable`, `cap_cli`) are the single source of truth for upstream secrets. Plaintext secrets **never enter the sandbox**: `environment_variable` and `cap_cli` inject only opaque `oma_vault_*` placeholders substituted at outbound egress on `networking.allowed_hosts` (failing closed with `400` when egress substitution is unavailable), while MCP requests route through the trusted gateway which overwrites any caller-supplied `Authorization`.
 
 This mirrors [Anthropic Managed Agents' "credential proxy outside the harness"](https://www.anthropic.com/engineering/managed-agents) pattern — a prompt-injected agent has no credential to leak because there isn't one in its address space.
 
@@ -39,14 +42,18 @@ Rate limits and destination policy remain necessary blast-radius controls.
 
 | Path | Status | Boundary |
 |---|---|---|
+| Environment plain `env` (`_oma.env`, OpenAI `environment.env`, Runtime Host `plainEnv`) | implemented (Node & Cloudflare) | Real values in sandbox; reserved names & Vault `secret_name`/`cap_cli` collisions rejected with `400` on create/update |
+| Vault `environment_variable` & `cap_cli` placeholder substitution | implemented (Node & Cloudflare) | Opaque `oma_vault_*` placeholders in sandbox; real value substituted only on credential `allowed_hosts`; response headers scrubbed; fails closed with `400` when egress substitution is unavailable |
 | Harness in sandbox → HTTP MCP gateway, Cloudflare and Node | implemented | current Work token + exact Session/server/Vault resolution; upstream bearer is replaced |
 | Cloudflare transparent HTTP/HTTPS egress | enforced | Internet disabled, outbound handler required, complete runtime fence checked before and after Vault lookup, revoke swaps to deny handler |
-| Node sandbox egress proxy (all Node providers) | best effort | signed per-Session pass, selection only in the Session's Vaults via the shared resolver; proxy environment variables are bypassable, so it injects but does not confine egress |
-| E2B, Daytona, LiteBox, BoxRun, OpenSandbox, Sprites (`enforced`) | not implemented | only after a native network/substitution adapter passes conformance |
+| Node sandbox egress proxy (all Node providers) | best effort (`advisory`) | signed/fenced per-attempt token (`oma_sbx_`), gateway-signed leaf certs (#590), selection only in the Session's Vaults via the shared resolver; proxy environment variables are bypassable, so it injects but does not confine egress |
+| E2B, Daytona, LiteBox, BoxRun, OpenSandbox, Sprites (`enforced`) | fail-closed until certified | `ManagedRuntimeHost` rejects `credentialEgress.requirement: "required"` unless a certified `enforced` `CredentialEgressPort` is supplied |
 
-The portable policy/lifecycle contract is `CredentialEgressPort`; it is an
-OpenMA Runtime Host extension and does not add fields to the official Managed
-Agents Work/Environment protocol. See
+The portable policy/lifecycle contract is `CredentialEgressPort` paired with
+`RuntimeEnvironmentExtensionPort` (`createRuntimeEnvironmentExtension` in
+`@open-managed-agents/managed-runtime-host`); both are OpenMA Runtime Host
+extensions that keep Anthropic's public CMA `Environment.config` and Work
+schemas untouched. See
 [`adr/0007-sandbox-credential-egress.md`](./adr/0007-sandbox-credential-egress.md).
 
 ## Architecture diagram

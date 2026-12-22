@@ -22,6 +22,7 @@ import type {
   UpdateEnvironmentCommand,
   UpdateEnvironmentResult,
 } from "../ports/environments";
+import { validatePlainEnvironmentVars } from "@open-managed-agents/domain/env-vars";
 import { validateEnvironmentNetworking } from "@open-managed-agents/domain/networking";
 import type { EnvironmentStore } from "@open-managed-agents/environment-store";
 
@@ -117,15 +118,17 @@ function patchOpenMa(
   const next: EnvironmentOpenMaExtensions = { ...current };
   if (patch?.sandboxImage === null) delete next.sandboxImage;
   else if (patch?.sandboxImage !== undefined) next.sandboxImage = patch.sandboxImage;
+  if (patch?.env === null) delete next.env;
+  else if (patch?.env !== undefined) {
+    if (Object.keys(patch.env).length === 0) delete next.env;
+    else next.env = { ...patch.env };
+  }
   if (patch?.runtime === null) delete next.runtime;
   else if (patch?.runtime !== undefined) {
     next.runtime = { runtimeId: patch.runtime.runtimeId, placement: patch.runtime.placement ?? "host", env: { ...patch.runtime.env } };
   }
   return Object.keys(next).length === 0 ? undefined : next;
 }
-
-// POSIX-portable env names; keeps the overlay safe to export in any shell.
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function openMaConflict(
   config: EnvironmentConfig,
@@ -145,6 +148,10 @@ function openMaConflict(
   if (config.type === "cloud" && openma?.runtime !== undefined) {
     return "_oma.runtime is only supported for self_hosted environments";
   }
+  if (openma?.env !== undefined) {
+    const badEnv = validatePlainEnvironmentVars(openma.env, "_oma.env");
+    if (badEnv !== null) return badEnv;
+  }
   if (openma?.runtime !== undefined) {
     if (!["host", "sandbox"].includes(openma.runtime.placement ?? "host")) {
       return "_oma.runtime.placement must be sandbox or host";
@@ -152,8 +159,8 @@ function openMaConflict(
     if (openma.runtime.runtimeId.trim().length === 0) {
       return "_oma.runtime.runtime_id must not be empty";
     }
-    const bad = Object.keys(openma.runtime.env).find((name) => !ENV_NAME.test(name));
-    if (bad !== undefined) return `_oma.runtime.env has an invalid variable name: ${bad}`;
+    const badRuntimeEnv = validatePlainEnvironmentVars(openma.runtime.env, "_oma.runtime.env");
+    if (badRuntimeEnv !== null) return badRuntimeEnv;
   }
   return null;
 }

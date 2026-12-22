@@ -11,6 +11,7 @@ import type {
 import type Anthropic from "@anthropic-ai/sdk";
 import type { APIPromise } from "@anthropic-ai/sdk/api-promise";
 import type { BidirectionalPageCursor, PageCursor, PagePromise } from "@anthropic-ai/sdk/core/pagination";
+import type { OpenMaEnvironments } from "./environments.js";
 
 export type OpenMaJsonValue =
   | string
@@ -124,8 +125,9 @@ export type OpenMaSessions = Omit<OfficialSessions, "create" | "retrieve" | "upd
 } & {
   list(...args: Parameters<OfficialSessions["list"]>): PagePromise<BidirectionalPageCursor<OpenMaSession>, OpenMaSession>;
 };
-export type OpenMaBeta = Omit<Anthropic["beta"], "agents" | "sessions"> & {
+export type OpenMaBeta = Omit<Anthropic["beta"], "agents" | "environments" | "sessions"> & {
   agents: OpenMaAgents;
+  environments: OpenMaEnvironments;
   sessions: OpenMaSessions;
 };
 

@@ -222,15 +222,18 @@ export type OpenMaFileListParams = WithoutBetas<FileListParams> & {
   after_id?: string;
 };
 
-/** OpenMA Environment extension: an alias from GET /v1/oma/sandbox_images.
- * `null` on update returns the Environment to the deployment default. */
+/** OpenMA Environment extension: `sandbox_image` alias from
+ * GET /v1/oma/sandbox_images, plain `env` variables (OpenAI `environment.env`
+ * aligned — real values in sandbox; never secrets), and `self_hosted`
+ * Runtime attachment. `null` on update clears a field. */
 export interface OpenMaEnvironmentExtension {
   sandbox_image?: string | null;
+  env?: Record<string, string> | null;
   /** Attach a `self_hosted` Environment to a paired Runtime; `null` detaches. */
   runtime?: { runtime_id: string; placement?: "host" | "sandbox"; env?: Record<string, string> } | null;
 }
 export type OpenMaEnvironment = BetaEnvironment & {
-  _oma?: { sandbox_image?: string; runtime?: { runtime_id: string; placement?: "host" | "sandbox"; env: Record<string, string> } };
+  _oma?: { sandbox_image?: string; env?: Record<string, string>; runtime?: { runtime_id: string; placement?: "host" | "sandbox"; env: Record<string, string> } };
 };
 type EnvironmentWriteExtension = { _oma?: OpenMaEnvironmentExtension };
 

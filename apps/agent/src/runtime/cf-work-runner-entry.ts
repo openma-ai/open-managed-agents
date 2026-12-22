@@ -17,6 +17,7 @@ import { CloudflareSandbox } from "./sandbox";
 import { createE2BSessionSandbox } from "./e2b-session-sandbox";
 import { startE2BWorkProcess } from "./e2b-work-handoff";
 import { prepareCloudflareEnvironmentRuntime } from "./cloudflare-environment-cache";
+import { applyCloudflareEnvironmentPlainEnv } from "./environment-plain-env";
 import type { SessionSandboxStateStorage } from "./session-sandbox-do-state";
 import { environmentWorkSandboxTokenRef, createSqlEnvironmentWorkSandboxTokenStore } from "@open-managed-agents/sandbox-gateway-sql";
 import { EGRESS_CA_CIPHER_PURPOSE, issueSandboxCredential } from "@open-managed-agents/sandbox-gateway";
@@ -84,6 +85,7 @@ export async function dispatchCfWorkRunnerRequest(request: Request, env: Env, ow
             && latest.ref.kind === "snapshot" && latest.ref.metadata?.kind === "container"
             ? { id: latest.ref.ref } : undefined;
           const resources = await prepareNativeWorkStorage({ env, sql, scope: delivery, runtime: sandbox, containerSnapshot, assertCurrent: authority.assertCurrent });
+          await applyCloudflareEnvironmentPlainEnv(sandbox, authority.environment.openma?.env);
           const preparedAcp = await prepareCloudflareEnvironmentRuntime({ runtime: sandbox, setup, agent: authority.agent, installedHarnesses: inventoryRaw, sessionId: delivery.sessionId, assertCurrent: authority.assertCurrent });
           const start = sandbox.startWorkRunner.bind(sandbox);
           return Object.assign(sandbox, { preparedAcp, startWorkRunner: (input: Parameters<CloudflareSandbox["startWorkRunner"]>[0]) => start({ ...input, resources }) });
@@ -116,6 +118,7 @@ export async function dispatchCfWorkRunnerRequest(request: Request, env: Env, ow
           workAuthority: { attempt, async isCurrent() { await authority.assertCurrent(); return true; }, token, credential },
         });
         await sandbox.mountSessionOutputs();
+        await applyCloudflareEnvironmentPlainEnv(sandbox, authority.environment.openma?.env);
         const runtime = await sandbox.runtime();
         log({ ...diagnostic, op: "work.e2b.resources.bootstrap", stores: (owner.storage.kv.get("e2b_sandbox_state") as { stores?: unknown } | undefined)?.stores }, "E2B Work mounted resource observation");
         await authority.assertCurrent();

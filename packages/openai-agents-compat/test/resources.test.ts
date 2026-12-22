@@ -167,6 +167,24 @@ describe("OpenAI resource compatibility using real application services", () => 
     await expect(f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: template.id, network: { access: "enabled" } })).rejects.toMatchObject({ status: 400 });
     await expect(f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: template.id, network: { access: "restricted", allowed_domains: ["evil.example"] } })).rejects.toMatchObject({ status: 400 });
     expect(await f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: template.id, network: { access: "disabled" }, env: null })).toMatchObject({ network: { access: "disabled" }, env: null });
+    expect(await f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: template.id, env: { APP_ENV: "staging" } })).toMatchObject({ env: { TOKEN: "secret", APP_ENV: "staging" } });
+    expect(await f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", environment_template_id: template.id, env: { TOKEN: "override", EXTRA: "1" } })).toMatchObject({ env: { TOKEN: "override", EXTRA: "1" } });
+  });
+
+  it("rejects reserved and invalid env var names on templates and resolved session environments", async () => {
+    const f = fixture();
+    for (const badName of ["PATH", "OMA_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "HTTPS_PROXY", "SSL_CERT_FILE", "BAD-NAME"]) {
+      await expect(
+        f.run("environments.templates.create", { env: { [badName]: "x" } }),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        f.handler.resolveEnvironmentConfiguration({ type: "openai_hosted", env: { [badName]: "x" } }),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    const valid = await f.run("environments.templates.create", { env: { APP_ENV: "dev" } });
+    await expect(
+      f.run("environments.templates.update", { env: { OMA_SECRET: "x" } }, { environment_template_id: valid.id }),
+    ).rejects.toMatchObject({ status: 400 });
   });
 
   it("deletes the actual credential secret records when a vault is deleted", async () => {

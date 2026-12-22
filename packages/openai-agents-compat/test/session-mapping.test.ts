@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Session } from '@open-managed-agents/managed-agents-application';
 import { resourcesFixture } from './helpers/resources';
 import { createManagedSessionMapping, readSessionMappingMetadata, toManagedInputContent } from '../src/session-mapping';
+import { createSandboxOptionalSessionMapping } from '../src/sandbox-optional-mapping';
 import { validateOpenAIAgentsSchema } from '@open-managed-agents/openai-agents-api';
 
 async function fixture() {
@@ -146,6 +147,88 @@ describe('Managed Session semantic mapping', () => {
     await expect(mapping.prepareCreate({ agent: { model: 'model' }, environment: { type: 'none' }, input: 'Go' })).rejects.toThrow('cannot enact');
     expect(seen).toEqual([{ model: 'model', findings: [], type: 'none' }]);
     expect(await f.agents.listAgents({})).toMatchObject({ page: { agents: [] } });
+  });
+
+  it('maps openai_hosted environment.env (with template merge) into native Environment _oma.env and rejects reserved names', async () => {
+    const f = resourcesFixture();
+    const mapping = createManagedSessionMapping({ agents: f.agents, environments: f.environments, resources: f.handler, secrets: f.secrets });
+
+    // Direct plain env on openai_hosted session.
+    const direct = await mapping.prepareCreate({
+      agent: { model: 'model' },
+      environment: { type: 'openai_hosted', env: { APP_ENV: 'staging', LOG_LEVEL: 'debug' } },
+      input: 'Go',
+    });
+    expect(await f.environments.retrieveEnvironment({ environmentId: direct.environmentId })).toMatchObject({
+      type: 'found',
+      environment: {
+        config: { type: 'cloud' },
+        openma: { env: { APP_ENV: 'staging', LOG_LEVEL: 'debug' } },
+      },
+    });
+    const directSaved = await readSessionMappingMetadata(direct.metadata!, f.secrets);
+    expect(directSaved?.environment).not.toHaveProperty('env');
+
+    // Template env inherited and merged with session overrides.
+    const template = await f.run('environments.templates.create', {
+      name: 'Base',
+      env: { BASE_URL: 'https://api.example.test', APP_ENV: 'base' },
+    });
+    const merged = await mapping.prepareCreate({
+      agent: { model: 'model' },
+      environment: { type: 'openai_hosted', environment_template_id: template.id, env: { APP_ENV: 'override', FEATURE_X: '1' } },
+      input: 'Go',
+    });
+    expect(await f.environments.retrieveEnvironment({ environmentId: merged.environmentId })).toMatchObject({
+      type: 'found',
+      environment: {
+        openma: { env: { BASE_URL: 'https://api.example.test', APP_ENV: 'override', FEATURE_X: '1' } },
+      },
+    });
+
+    // Clearing inherited template env via env: null yields no _oma.env.
+    const cleared = await mapping.prepareCreate({
+      agent: { model: 'model' },
+      environment: { type: 'openai_hosted', environment_template_id: template.id, env: null },
+      input: 'Go',
+    });
+    const clearedEnv = await f.environments.retrieveEnvironment({ environmentId: cleared.environmentId });
+    expect(clearedEnv.type === 'found' && clearedEnv.environment.openma).toBeUndefined();
+
+    // Sandbox-optional mapping also accepts openai_hosted environment.env instead of returning 501.
+    const optionalMapping = createManagedSessionMapping({
+      agents: f.agents,
+      environments: f.environments,
+      resources: f.handler,
+      secrets: f.secrets,
+      runtime: createSandboxOptionalSessionMapping(f.environments),
+    });
+    const optCmd = await optionalMapping.prepareCreate({
+      agent: { model: 'model' },
+      environment: { type: 'openai_hosted', env: { REGION: 'us-east-1' } },
+      input: 'Go',
+    });
+    expect(await f.environments.retrieveEnvironment({ environmentId: optCmd.environmentId })).toMatchObject({
+      type: 'found',
+      environment: { openma: { env: { REGION: 'us-east-1' } } },
+    });
+
+    // Reserved names are rejected with 400 before creating support resources.
+    const beforeCount = (await f.environments.listEnvironments({})).type === 'page'
+      ? ((await f.environments.listEnvironments({})) as { type: 'page'; page: { environments: unknown[] } }).page.environments.length
+      : 0;
+    await expect(mapping.prepareCreate({
+      agent: { model: 'model' },
+      environment: { type: 'openai_hosted', env: { HTTPS_PROXY: 'http://evil.test' } },
+      input: 'Go',
+    })).rejects.toMatchObject({ status: 400 });
+    await expect(optionalMapping.prepareCreate({
+      agent: { model: 'model' },
+      environment: { type: 'openai_hosted', env: { OMA_SECRET: 'nope' } },
+      input: 'Go',
+    })).rejects.toMatchObject({ status: 400 });
+    const afterList = await f.environments.listEnvironments({});
+    expect(afterList.type === 'page' ? afterList.page.environments.length : -1).toBe(beforeCount);
   });
 
 });

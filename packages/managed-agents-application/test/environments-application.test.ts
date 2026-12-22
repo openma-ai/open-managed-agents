@@ -329,6 +329,115 @@ describe("EnvironmentsApplicationService", () => {
       .toMatchObject({ type: "invalid_request" });
   });
 
+  it("stores, preserves, updates, and clears _oma.env while rejecting invalid or reserved names", async () => {
+    let nextId = 0;
+    const service = new EnvironmentsApplicationService({
+      workspaceId: "workspace_01",
+      store: new InMemoryEnvironmentPersistence(),
+      clock: { now: () => new Date("2026-08-26T22:00:00.000Z") },
+      ids: { nextEnvironmentId: () => `env_0${++nextId}` },
+    });
+
+    const created = await service.createEnvironment({
+      name: "Cloud with plain env",
+      openma: { env: { APP_ENV: "staging", LOG_LEVEL: "debug" } },
+    });
+    expect(created).toMatchObject({
+      type: "created",
+      environment: {
+        openma: { env: { APP_ENV: "staging", LOG_LEVEL: "debug" } },
+      },
+    });
+
+    // Unrelated updates preserve _oma.env.
+    const renamed = await service.updateEnvironment({
+      environmentId: "env_01",
+      name: "Cloud renamed",
+    });
+    expect(renamed).toMatchObject({
+      type: "updated",
+      environment: {
+        name: "Cloud renamed",
+        openma: { env: { APP_ENV: "staging", LOG_LEVEL: "debug" } },
+      },
+    });
+
+    // Updating _oma.env replaces the map.
+    const replaced = await service.updateEnvironment({
+      environmentId: "env_01",
+      openma: { env: { APP_ENV: "production" } },
+    });
+    expect(replaced).toMatchObject({
+      type: "updated",
+      environment: { openma: { env: { APP_ENV: "production" } } },
+    });
+
+    // Clearing via null or empty object removes _oma.env (and omits empty _oma).
+    const clearedNull = await service.updateEnvironment({
+      environmentId: "env_01",
+      openma: { env: null },
+    });
+    if (clearedNull.type !== "updated") throw new Error("expected updated");
+    expect(clearedNull.environment).not.toHaveProperty("openma");
+
+    await service.updateEnvironment({
+      environmentId: "env_01",
+      openma: { env: { FEATURE_X: "1" }, sandboxImage: "analytics" },
+    });
+    const clearedEmpty = await service.updateEnvironment({
+      environmentId: "env_01",
+      openma: { env: {} },
+    });
+    expect(clearedEmpty).toMatchObject({
+      type: "updated",
+      environment: { openma: { sandboxImage: "analytics" } },
+    });
+    if (clearedEmpty.type === "updated") {
+      expect(clearedEmpty.environment.openma).not.toHaveProperty("env");
+    }
+
+    // Invalid and reserved variable names are rejected on create and update.
+    for (const badName of [
+      "1BAD",
+      "BAD-NAME",
+      "PATH",
+      "CODEX_HOME",
+      "OPENAI_API_KEY",
+      "OMA_TOKEN",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "ALL_PROXY",
+      "NO_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "all_proxy",
+      "no_proxy",
+      "SSL_CERT_FILE",
+      "NODE_EXTRA_CA_CERTS",
+      "REQUESTS_CA_BUNDLE",
+      "CURL_CA_BUNDLE",
+    ]) {
+      await expect(
+        service.createEnvironment({ name: "Bad", openma: { env: { [badName]: "v" } } }),
+      ).resolves.toMatchObject({ type: "invalid_request", message: expect.stringContaining(badName) });
+      await expect(
+        service.updateEnvironment({ environmentId: "env_01", openma: { env: { [badName]: "v" } } }),
+      ).resolves.toMatchObject({ type: "invalid_request", message: expect.stringContaining(badName) });
+    }
+
+    // Reserved names are also rejected on _oma.runtime.env.
+    await expect(
+      service.createEnvironment({
+        name: "Self hosted reserved",
+        config: { type: "self_hosted" },
+        openma: { runtime: { runtimeId: "rt_1", env: { OMA_SECRET: "x" } } },
+      }),
+    ).resolves.toMatchObject({
+      type: "invalid_request",
+      message: "_oma.runtime.env cannot use reserved variable name: OMA_SECRET",
+    });
+  });
+
   it("keeps an archived environment read-only", async () => {
     const persistence = new InMemoryEnvironmentPersistence();
     const service = new EnvironmentsApplicationService({

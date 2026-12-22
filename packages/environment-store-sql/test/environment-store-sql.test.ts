@@ -64,4 +64,30 @@ describe("SqlEnvironmentStore", () => {
       environmentId: first.id,
     })).resolves.toEqual({ environment: first, revision: 1 });
   });
+
+  it("persists and updates openma.env in the JSON document across all SQL dialects", async () => {
+    const store = new SqlEnvironmentStore(client);
+    const withEnv: EnvironmentRecord = {
+      ...environment("env_plain", "2026-01-03T00:00:00.000Z"),
+      config: {
+        type: "cloud",
+        networking: { type: "unrestricted" },
+        packages: { apt: [], cargo: [], gem: [], go: [], npm: [], pip: [] },
+      },
+      openma: { env: { APP_ENV: "staging", FEATURE_FLAG: "on" } },
+    };
+    await store.insert({ workspaceId: "workspace_a", environment: withEnv });
+    await expect(store.find({ workspaceId: "workspace_a", environmentId: "env_plain" }))
+      .resolves.toEqual({ environment: withEnv, revision: 1 });
+
+    const next: EnvironmentRecord = { ...withEnv, openma: { env: { APP_ENV: "prod" } } };
+    await expect(store.replace({
+      workspaceId: "workspace_a",
+      environmentId: "env_plain",
+      expectedRevision: 1,
+      next,
+    })).resolves.toEqual({ type: "replaced", record: { environment: next, revision: 2 } });
+    await expect(store.find({ workspaceId: "workspace_a", environmentId: "env_plain" }))
+      .resolves.toEqual({ environment: next, revision: 2 });
+  });
 });

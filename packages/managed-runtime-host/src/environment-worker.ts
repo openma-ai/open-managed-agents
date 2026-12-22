@@ -3,11 +3,13 @@ import type { BetaSelfHostedWork } from "@anthropic-ai/sdk/resources/beta/enviro
 import type { BetaManagedAgentsSession } from "@anthropic-ai/sdk/resources/beta/sessions/sessions";
 import type {
   ManagedRuntimeProfile,
+  RuntimeEnvironmentExtensionPort,
   RuntimeSessionSnapshot,
 } from "@open-managed-agents/runtime-resource-contract";
 import { ExecutionLeaseController } from "@open-managed-agents/execution-control";
 
 import type { ManagedRuntimeHost, ManagedRuntimeRunResult } from "./host";
+import { resolveRuntimeEnvironmentProfile } from "./runtime-environment-extension";
 
 export interface ManagedEnvironmentWorkPoller extends AsyncIterable<BetaSelfHostedWork> {
   readonly signal: AbortSignal;
@@ -171,6 +173,9 @@ export interface ManagedEnvironmentWorkerOptions {
   webhookKey?: string;
   /** Base URL reachable from inside the sandbox; defaults to client.baseURL. */
   sandboxApiBaseUrl?: string;
+  /** Optional OpenMA CMA extension hook for plain `env` + Vault `environment_variable`
+   * egress binding without altering Anthropic's public `Environment` schema. */
+  environmentExtension?: RuntimeEnvironmentExtensionPort;
   scheduler?: ManagedEnvironmentWorkerScheduler;
   onRunResult?: (
     work: BetaSelfHostedWork,
@@ -408,8 +413,23 @@ export function createManagedEnvironmentWorker(
         `Claimed Session ${session.id} belongs to ${session.environment_id}; expected ${work.environment_id}`,
       );
     }
+    const scope = {
+      workspaceId: options.workspaceId,
+      environmentId: work.environment_id,
+      sessionId: work.data.id,
+      workId: work.id,
+    };
+    const projectedSession = projectClaimedSession(session);
     const declared = await options.profileFor(work, session);
-    const profile = withClaimedWorkEnvironment(declared, {
+    const resolvedExtension = options.environmentExtension === undefined
+      ? undefined
+      : await options.environmentExtension.resolve({
+          scope,
+          profile: declared,
+          session: projectedSession,
+        });
+    const extended = resolveRuntimeEnvironmentProfile(declared, resolvedExtension).profile;
+    const profile = withClaimedWorkEnvironment(extended, {
       apiBaseUrl: options.sandboxApiBaseUrl
         ?? claim.apiBaseUrl
         ?? options.client.baseURL,
@@ -418,12 +438,6 @@ export function createManagedEnvironmentWorker(
       work,
     });
     signal.throwIfAborted();
-    const scope = {
-      workspaceId: options.workspaceId,
-      environmentId: work.environment_id,
-      sessionId: work.data.id,
-      workId: work.id,
-    };
     const hostClaim = { generation: claim.claimGeneration, token: claim.sessionsToken };
     const sessionInputAccess = {
       async downloadFile(input: { fileId: string; signal: AbortSignal }) {

@@ -28,7 +28,7 @@ import {
 } from "../components/SandboxImageSelect";
 import type { OpenMaEnvironment, OpenMaEnvironmentExtension } from "../lib/managed-api";
 import { RuntimeAttachmentFields } from "../components/RuntimeAttachmentFields";
-import { formatEnvOverlay, parseEnvOverlay, runtimeAttachmentPatch } from "../lib/env-overlay";
+import { formatEnvOverlay, parseEnvOverlay, plainEnvPatch, runtimeAttachmentPatch } from "../lib/env-overlay";
 
 // =================================================================
 // Types
@@ -96,6 +96,8 @@ export function EnvironmentDetail() {
   const [metadataRows, setMetadataRows] = useState<MetadataRow[]>([]);
   const [sandboxImage, setSandboxImage] = useState(DEFAULT_SANDBOX_IMAGE);
   const sandboxImages = useSandboxImages();
+  const [plainEnvText, setPlainEnvText] = useState("");
+  const plainEnv = parseEnvOverlay(plainEnvText);
   const [placement, setPlacement] = useState<"host" | "sandbox">("host");
   const [runtimeId, setRuntimeId] = useState("");
   const [envOverlayText, setEnvOverlayText] = useState("");
@@ -143,6 +145,7 @@ export function EnvironmentDetail() {
 
     setMetadataRows(metadataToRows(e.metadata));
     setSandboxImage(e._oma?.sandbox_image ?? DEFAULT_SANDBOX_IMAGE);
+    setPlainEnvText(formatEnvOverlay(e._oma?.env));
     setPlacement(e._oma?.runtime?.placement ?? "host");
     setRuntimeId(e._oma?.runtime?.runtime_id ?? "");
     setEnvOverlayText(formatEnvOverlay(e._oma?.runtime?.env));
@@ -162,10 +165,12 @@ export function EnvironmentDetail() {
           : { type: "self_hosted" };
 
       const storedImage = env._oma?.sandbox_image ?? DEFAULT_SANDBOX_IMAGE;
+      const envPatch = env.config.type === "cloud" ? plainEnvPatch(env._oma?.env, plainEnv.env) : undefined;
       const runtimePatch = runtimeAttachmentPatch(env._oma?.runtime, runtimeId, envOverlay.env, placement);
       const omaPatch: OpenMaEnvironmentExtension = {
         // Only sent when changed, so an untouched form stays plain CMA.
         ...(sandboxImage !== storedImage && { sandbox_image: sandboxImageWireValue(sandboxImage) }),
+        ...(envPatch !== undefined && { env: envPatch }),
         ...(runtimePatch !== undefined && { runtime: runtimePatch }),
       };
       const body: EnvironmentUpdateParams & { _oma?: OpenMaEnvironmentExtension } = {
@@ -265,6 +270,47 @@ export function EnvironmentDetail() {
                 value={sandboxImage}
                 onValueChange={setSandboxImage}
               />
+            </div>
+          </SectionCard>
+        )}
+
+        {/* Plain Environment Variables — cloud/hosted environments (OpenAI Agents API `environment.env` aligned). */}
+        {env.config.type === "cloud" && (
+          <SectionCard
+            title="Plain Environment Variables"
+            subtitle="Real string values injected directly into the sandbox process environment (aligned with OpenAI Agents API environment.env). Visible to agent code and shell commands."
+          >
+            <div className="space-y-2">
+              <Label className="block text-sm font-medium text-fg" htmlFor="env-plain-vars">
+                Variables (KEY=value per line)
+              </Label>
+              <Textarea
+                id="env-plain-vars"
+                value={plainEnvText}
+                onChange={(e) => setPlainEnvText(e.target.value)}
+                rows={4}
+                aria-invalid={plainEnv.errors.length > 0}
+                className="w-full border border-border rounded-md px-3 py-2 text-sm font-mono bg-bg text-fg outline-none focus:border-brand transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] placeholder:text-fg-subtle resize-y"
+                placeholder={"NODE_ENV=production\nAPP_REGION=us-east-1"}
+              />
+              {plainEnv.errors.length > 0 ? (
+                <ul className="text-xs text-danger space-y-0.5">
+                  {plainEnv.errors.map((e) => <li key={e}>{e}</li>)}
+                </ul>
+              ) : (
+                <p className="text-xs text-fg-subtle">
+                  Do not put API keys or secrets here — use Vault{" "}
+                  <span className="font-mono">environment_variable</span> credentials
+                  instead (the sandbox receives an opaque{" "}
+                  <span className="font-mono">oma_vault_*</span> placeholder and the
+                  egress proxy substitutes the real secret only for allowed hosts).
+                  Reserved names (<span className="font-mono">PATH</span>,{" "}
+                  <span className="font-mono">CODEX_*</span>,{" "}
+                  <span className="font-mono">OPENAI_API_KEY</span>,{" "}
+                  <span className="font-mono">OMA_*</span>, proxy and CA variables)
+                  and names colliding with attached Vault credentials are rejected.
+                </p>
+              )}
             </div>
           </SectionCard>
         )}
@@ -473,7 +519,14 @@ export function EnvironmentDetail() {
 
         {/* Footer actions */}
         <div className="console-settings-actions" data-testid="settings-actions">
-          <Button onClick={save} loading={saving} disabled={!name.trim() || envOverlay.errors.length > 0}>
+          <Button
+            onClick={save}
+            loading={saving}
+            disabled={
+              !name.trim() ||
+              (env.config.type === "cloud" ? plainEnv.errors.length > 0 : envOverlay.errors.length > 0)
+            }
+          >
             Save changes
           </Button>
           <Button variant="ghost" onClick={cancel} disabled={saving}>

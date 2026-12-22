@@ -12,6 +12,7 @@ import { synchronizeNodeManagedMemoryStores } from "./node-managed-memory-stores
 import type { NodeManagedSessionOutputCollector } from "./node-managed-session-outputs.js";
 import type { NodeSharedSessionOutputs } from "./node-shared-session-outputs.js";
 import type { NodeSessionSandboxOptions, NodeWorkStorageInput } from "./node-session-sandbox.js";
+import { applyEnvironmentPlainEnv } from "./node-environment-env.js";
 
 export interface NodeSessionStorageDeps {
   memoryStoreMode: "native" | "file_sync";
@@ -74,7 +75,7 @@ export function createNodeSessionStorage(deps: NodeSessionStorageDeps): NodeSess
       await deps.workOutputs.synchronize(input);
       if (!await authorize()) throw new Error("Work claim lost during output synchronization");
     },
-    async attach({ workspaceId, session, sandbox, runtimeGeneration, executionFence, authorizeMemoryMutation, signal }) {
+    async attach({ workspaceId, session, environment, sandbox, runtimeGeneration, executionFence, authorizeMemoryMutation, signal }) {
       // Shared outputs are not a live mount: hydrate canonical files into a
       // fresh sandbox before inputs are staged, so input mounts under the
       // outputs directory win and the next turn can read prior outputs.
@@ -87,6 +88,7 @@ export function createNodeSessionStorage(deps: NodeSessionStorageDeps): NodeSess
         ...(authorizeMemoryMutation !== undefined ? { authorizeMemoryMutation } : executionFence === undefined ? {} : { authorizeMemoryMutation: () => deps.isFenceActive(executionFence) }),
         signal,
       });
+      await applyEnvironmentPlainEnv(sandbox, environment);
     },
     async synchronize({ workspaceId, session, sandbox, runtimeGeneration, executionFence }) {
       const memories = deps.memories(workspaceId);

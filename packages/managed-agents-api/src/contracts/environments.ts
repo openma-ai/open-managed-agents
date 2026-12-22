@@ -12,6 +12,11 @@ import { z } from "zod";
  * operator's SANDBOX_IMAGES catalog (GET /v1/oma/sandbox_images); `null`
  * on update clears it back to the deployment default image.
  *
+ * `env` carries plain (non-secret) environment variables injected as real
+ * string values inside the sandbox (OpenAI Agents API `environment.env`
+ * aligned); `null` (or `{}`) on update clears them. Secrets belong in Vault
+ * `environment_variable` credentials, not here.
+ *
  * `runtime` attaches a `self_hosted` Environment to an existing Runtime
  * (`/v1/oma/runtimes`) with a plain env overlay for the host runner.
  * It replaces the whole attachment on update; `null` detaches.
@@ -23,10 +28,12 @@ export interface OpenMaEnvironmentRuntimeAttachment {
 }
 export interface OpenMaEnvironmentExtensionBody {
   sandbox_image?: string | null;
+  env?: Record<string, string> | null;
   runtime?: OpenMaEnvironmentRuntimeAttachment | null;
 }
 export interface OpenMaEnvironmentExtensionResponse {
   sandbox_image?: string;
+  env?: Record<string, string>;
   runtime?: Required<OpenMaEnvironmentRuntimeAttachment>;
 }
 
@@ -53,6 +60,7 @@ const openMaRuntimeAttachmentSchema = z
 const openMaEnvironmentExtensionSchema = z
   .object({
     sandbox_image: z.string().min(1).nullable().optional(),
+    env: z.record(z.string(), z.string()).nullable().optional(),
     runtime: openMaRuntimeAttachmentSchema.nullable().optional(),
   })
   .strict();
@@ -60,6 +68,7 @@ const openMaEnvironmentExtensionSchema = z
 const openMaEnvironmentExtensionResponseSchema = z
   .object({
     sandbox_image: z.string().min(1).optional(),
+    env: z.record(z.string(), z.string()).optional(),
     runtime: openMaRuntimeAttachmentSchema.required().optional(),
   })
   .strict();

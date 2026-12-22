@@ -101,6 +101,7 @@ import type { Env, SessionEvent, UserMessageEvent } from "@open-managed-agents/s
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import { nanoid } from "nanoid";
 import { applyCapCliPlaceholderEnvironment } from "./cap-placeholder-env";
+import { applyCloudflareEnvironmentPlainEnv } from "./environment-plain-env";
 import { installGhCli, loadManagedSessionResources, proxiedRepositoryAccess } from "./managed-session-resources";
 import { createSessionSandbox } from "./session-sandbox-adapters";
 import type { SessionSandboxStateStorage } from "./session-sandbox-do-state";
@@ -496,6 +497,8 @@ export function createCfStatelessStepExecutor(
       await portsSandbox.setEnvVars(
         sessionResourceEnvironment({ memoryStores: [], outputs: { path: SESSION_OUTPUTS_PATH } }),
       );
+
+      await applyCloudflareEnvironmentPlainEnv(portsSandbox, environment.openma?.env);
 
       if (env.MAIN_MCP) {
         const loaded = await loadManagedSessionResources(env.MAIN_MCP, {

@@ -24,11 +24,24 @@ export interface SessionCreateAdmissionInput {
   isLocalRuntime: boolean;
   /** The Session's `vault_ids` (absent = none). */
   vaultIds?: readonly string[];
+  /** Plain env keys from the Environment (`_oma.env` / `_oma.runtime.env`),
+   * checked for name collisions with attached Vault credentials. */
+  environmentPlainEnv?: Readonly<Record<string, string>>;
+}
+
+export interface SessionVaultAdmissionInput {
+  workspaceId: string;
+  environmentId: string;
+  isLocalRuntime: boolean;
+  vaultIds: readonly string[];
+  environmentPlainEnv?: Readonly<Record<string, string>>;
 }
 
 /** Inbound port consumed by the Sessions application service. */
 export interface SessionCreateAdmissionPort {
   admit(input: SessionCreateAdmissionInput): Promise<SessionCreateAdmissionDecision>;
+  /** Optional check invoked by `updateSession` when `vault_ids` changes. */
+  admitVaultUpdate?(input: SessionVaultAdmissionInput): Promise<SessionCreateAdmissionDecision>;
 }
 
 /** Short-window rate limiter adapter (e.g. CF Rate Limiting binding). */

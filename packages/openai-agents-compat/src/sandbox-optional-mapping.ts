@@ -1,6 +1,7 @@
 import type { EnvironmentsApplicationPort } from "@open-managed-agents/managed-agents-application/ports/environments";
 import type { SessionView } from "@open-managed-agents/managed-agents-application/ports/sessions";
 import { OpenAIAgentsProtocolError } from "@open-managed-agents/openai-agents-api";
+import { validatePlainEnvironmentVars } from "@open-managed-agents/managed-agents-application";
 import { toCoreEnvironmentConfig } from "./resource-mappers";
 import { createSessionRuntimeEnvironmentMetadata } from "./resources";
 import type { ManagedSessionMappingRuntime } from "./session-mapping";
@@ -31,13 +32,27 @@ export function createSandboxOptionalSessionMapping(
       if (configuration.type !== "none") {
         if (configuration.network?.access && configuration.network.access !== "enabled") unsupported("environment.network");
         if (hasValues(configuration.packages)) unsupported("environment.packages");
-        for (const key of ["env", "setup_commands", "files", "plugins", "skills", "capability_directories"]) {
+        for (const key of ["setup_commands", "files", "plugins", "skills", "capability_directories"]) {
           if (hasValues(configuration[key])) unsupported(`environment.${key}`);
         }
+        if (configuration.env != null) {
+          const envError = validatePlainEnvironmentVars(configuration.env as Record<string, string>, "environment.env");
+          if (envError !== null) throw new OpenAIAgentsProtocolError(400, envError, "environment.env");
+        }
       }
+      const plainEnv = configuration.type === "openai_hosted"
+        && configuration.env != null
+        && Object.keys(configuration.env).length > 0
+        ? { ...(configuration.env as Record<string, string>) }
+        : undefined;
       // A native configuration relation is required by the Session aggregate.
       // The none runner hook never constructs or prepares a physical sandbox.
-      const created = await environments.createEnvironment({ name: configuration.name ?? "Session runtime", config: toCoreEnvironmentConfig(configuration), metadata: createSessionRuntimeEnvironmentMetadata() });
+      const created = await environments.createEnvironment({
+        name: configuration.name ?? "Session runtime",
+        config: toCoreEnvironmentConfig(configuration),
+        metadata: createSessionRuntimeEnvironmentMetadata(),
+        ...(plainEnv !== undefined && { openma: { env: plainEnv } }),
+      });
       if (created.type !== "created") throw new OpenAIAgentsProtocolError(400, created.message, "environment");
       return { environmentId: created.environment.id };
     },

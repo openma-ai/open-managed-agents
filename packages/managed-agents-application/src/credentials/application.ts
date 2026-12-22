@@ -34,6 +34,7 @@ import type {
 } from "@open-managed-agents/managed-agents-ports/credentials/validation";
 import type { CredentialCliCatalogPort } from "@open-managed-agents/managed-agents-ports/credentials/cli-catalog";
 import type { CredentialVaultSourcePort } from "@open-managed-agents/managed-agents-ports/credentials/vault-source";
+import { validateVaultSecretName } from "@open-managed-agents/domain/env-vars";
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 100;
@@ -344,6 +345,12 @@ export class CredentialsApplicationService implements CredentialsApplicationPort
       };
     }
     const auth = resolveCreateAuth(command.auth);
+    if (auth.type === "environment_variable") {
+      const invalidSecretName = validateVaultSecretName(auth.secretName);
+      if (invalidSecretName !== null) {
+        return { type: "invalid_request", message: invalidSecretName };
+      }
+    }
     if (disablesEveryInjectionLocation(auth)) return NO_INJECTION_LOCATION;
     const timestamp = this.dependencies.clock.now().toISOString();
     const credential: Credential = {
@@ -396,6 +403,12 @@ export class CredentialsApplicationService implements CredentialsApplicationPort
         type: "invalid_request",
         message: "Credential auth type is immutable",
       };
+    }
+    if (command.auth !== undefined && auth.type === "environment_variable") {
+      const invalidSecretName = validateVaultSecretName(auth.secretName);
+      if (invalidSecretName !== null) {
+        return { type: "invalid_request", message: invalidSecretName };
+      }
     }
     if (disablesEveryInjectionLocation(auth)) return NO_INJECTION_LOCATION;
     const next: Credential = {

@@ -526,6 +526,72 @@ describe("environment_variable injection_location (CMA create / update rules)", 
         .toMatchObject({ credential: { auth: { injectionLocation: { header: true, body: false } } } });
     });
 
+    it("rejects invalid and reserved secret_name values on create and update", async () => {
+      const persistence = new InMemoryCredentialPersistence();
+      const svc = service(persistence);
+      for (const badName of [
+        "BAD-NAME",
+        "1BAD",
+        "PATH",
+        "OMA_SECRET",
+        "CODEX_API_KEY",
+        "OPENAI_API_KEY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+      ]) {
+        expect(
+          await svc.createCredential({
+            vaultId: "vlt_01",
+            auth: {
+              type: "environment_variable",
+              secretName: badName,
+              secretValue: "secret",
+              networking: { type: "limited", allowedHosts: ["api.example.com"] },
+            },
+          }),
+        ).toMatchObject({ type: "invalid_request", message: expect.stringContaining(badName) });
+      }
+      expect(persistence.records.size).toBe(0);
+
+      // Legacy stored credential with a reserved secretName is also blocked on auth update.
+      await persistence.insert({
+        workspaceId: "workspace_01",
+        credential: {
+          id: "vcrd_legacy_reserved",
+          archivedAt: null,
+          vaultId: "vlt_01",
+          metadata: {},
+          createdAt: "2026-08-26T19:00:00.000Z",
+          updatedAt: "2026-08-26T19:00:00.000Z",
+          auth: {
+            type: "environment_variable",
+            secretName: "OMA_FORBIDDEN",
+            secretValue: "old-secret",
+            networking: { type: "limited", allowedHosts: ["api.example.com"] },
+            injectionLocation: { header: true, body: false },
+          },
+        },
+      });
+      expect(
+        await svc.updateCredential({
+          vaultId: "vlt_01",
+          credentialId: "vcrd_legacy_reserved",
+          auth: { type: "environment_variable", secretValue: "new-secret" },
+        }),
+      ).toMatchObject({
+        type: "invalid_request",
+        message: expect.stringContaining("OMA_FORBIDDEN"),
+      });
+      expect(
+        persistence.records.get("workspace_01:vlt_01:vcrd_legacy_reserved")?.credential.auth,
+      ).toMatchObject({
+        secretName: "OMA_FORBIDDEN",
+        secretValue: "old-secret",
+      });
+    });
+
     it("refuses a create or update that disables both locations", async () => {
       const persistence = new InMemoryCredentialPersistence();
       const svc = service(persistence);

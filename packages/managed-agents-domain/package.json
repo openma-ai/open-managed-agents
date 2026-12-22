@@ -9,6 +9,7 @@
     "./credentials": "./src/credentials/index.ts",
     "./deployments": "./src/deployments/index.ts",
     "./dreams": "./src/dreams/index.ts",
+    "./env-vars": "./src/env-vars.ts",
     "./environments": "./src/environments/index.ts",
     "./environment-work": "./src/environment-work/index.ts",
     "./files": "./src/files/index.ts",

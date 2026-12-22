@@ -44,6 +44,7 @@ import {
   type SessionEvent,
 } from "@open-managed-agents/shared";
 import { applyCapCliPlaceholderEnvironment, attachCapBootstrapFiles } from "../cap-placeholder-env";
+import { applyCloudflareEnvironmentPlainEnv } from "../environment-plain-env";
 import type { SandboxExecutionFence } from "../cloudflare-session-sandbox";
 import {
   installGhCli,
@@ -413,6 +414,8 @@ export async function doWarmUpSessionDoSandbox(port: SessionDoSandboxPort): Prom
         });
       }
     }
+
+    await applyCloudflareEnvironmentPlainEnv(sandbox, environmentConfig?._oma?.env);
 
     await applyCapCliPlaceholderEnvironment({
       source: port.env.MAIN_MCP,

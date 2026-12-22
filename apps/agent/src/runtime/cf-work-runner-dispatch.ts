@@ -14,7 +14,7 @@ export type CfWorkRunnerSandbox = { preparedAcp?: PreparedEnvironmentAcp | null 
 
 type Authorized = {
   generation: number;
-  environment: { config: { type: string } };
+  environment: { config: { type: string }; openma?: { env?: Record<string, string> } };
   session: { id: string; environmentId: string; agent: { openma?: { harness?: string | null; acp?: { agent?: Parameters<typeof import("@open-managed-agents/acp-runtime/environment-setup").prepareEnvironmentAcp>[0]["agent"] } } | null } };
   harness: { id: string; version: string };
 };

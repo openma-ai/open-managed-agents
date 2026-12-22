@@ -5,6 +5,7 @@ import { findActiveCredential, refreshCredential } from "./refresh";
 import {
   compileVaultSubstitutions,
   vaultSandboxCredentialIds,
+  vaultSandboxEnvNames,
   type VaultSubstitutionSecret,
 } from "@open-managed-agents/sandbox-gateway/vault-substitution";
 import {
@@ -117,6 +118,12 @@ export class ManagedCredentialResolver {
   /** Credentials of the Session's Vaults that only work through egress substitution. */
   async sandboxCredentialIds(scope: Pick<ManagedSessionScope, "workspaceId" | "vaultIds">): Promise<string[]> {
     return vaultSandboxCredentialIds(await this.recordsFor({ ...scope, sessionId: "" }));
+  }
+
+  /** Env var names claimed by the Session's active Vault `environment_variable`
+   * and `cap_cli` credentials (for rejecting collisions with Environment plain `env`). */
+  async sandboxEnvNames(scope: Pick<ManagedSessionScope, "workspaceId" | "vaultIds">): Promise<string[]> {
+    return vaultSandboxEnvNames(await this.recordsFor({ ...scope, sessionId: "" }), this.registry);
   }
 
   private async recordsFor(scope: ManagedSessionScope): Promise<StoredCredential[]> {
