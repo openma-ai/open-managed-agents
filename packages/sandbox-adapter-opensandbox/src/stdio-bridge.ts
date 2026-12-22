@@ -2,9 +2,13 @@ import { randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { setTimeout as delay } from "node:timers/promises";
 import { Readable } from "node:stream";
-import { request as httpRequest } from "undici";
 import type { SandboxDuplexProcess, SandboxDuplexProcessSpec } from "@open-managed-agents/sandbox";
 import type { OpenSandbox } from "./opensandbox";
+
+// Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+// resolve optional peer `undici` into deployments that do not use OpenSandbox.
+const UNDICI_PACKAGE = ["und", "ici"].join("");
+const loadUndici = () => import(/* @vite-ignore */ UNDICI_PACKAGE) as Promise<typeof import("undici")>;
 
 // Execd has no stdin API. A small sandbox-resident Node relay preserves raw
 // stdio (unlike a PTY) over an authenticated OpenSandbox service endpoint.
@@ -408,6 +412,7 @@ export async function spawnBridge(
     // AbortSignal. Raw stdio may be silent for an entire turn; it cannot carry
     // heartbeat bytes. The relay retains a bounded byte history and accepts
     // the delivered offset so a reconnect can resume without replaying data.
+    const { request: httpRequest } = await loadUndici();
     const response = await httpRequest(`${endpoint.endpoint}${path}`, {
       headers: { ...headers(), "X-OpenMA-Stdio-Offset": String(offset) }, headersTimeout: 30_000, bodyTimeout: 0, signal: streamsAbort.signal,
     });

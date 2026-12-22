@@ -176,8 +176,12 @@ export function optionsFromEnvironment(env: SandboxFactoryEnv): OpenSandboxOptio
   };
 }
 
+// Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+// resolve it and pull the optional SDK into their output.
+const OPENSANDBOX_SDK_PACKAGE = ["@alibaba-group", "opensandbox"].join("/");
+
 export async function loadSdk() {
-  return import(/* @vite-ignore */ "@alibaba-group/opensandbox" as string)
+  return import(/* @vite-ignore */ OPENSANDBOX_SDK_PACKAGE)
     .catch(() => { throw new Error("OpenSandbox provider requires '@alibaba-group/opensandbox'; install it in the selected deployment"); }) as Promise<typeof import("@alibaba-group/opensandbox")>;
 }
 
