@@ -20,6 +20,16 @@ import {
 } from "@open-managed-agents/session-runtime";
 import { abortedError, linkAbort, untilAborted } from "@open-managed-agents/session-runtime-contract";
 import {
+  checkInvariants as checkNodeTurnLifecycleInvariants,
+  initialMachine as initialNodeTurnLifecycleMachine,
+  observe as observeNodeTurnLifecycle,
+  type EffectOutcome as NodeTurnLifecycleEffectOutcome,
+  type Input as NodeTurnLifecycleInput,
+  type Machine as NodeTurnLifecycleMachine,
+  type NodeTurnLifecycle as NodeTurnLifecycleState,
+  type StepResult as NodeTurnLifecycleStepResult,
+} from "@open-managed-agents/session-runtime-contract/ilvm/node-turn-lifecycle";
+import {
   answeredToolCallIds,
   asWireEvents,
   knownToolCallIds,
@@ -117,6 +127,152 @@ export type { ManagedNodeSubagentControl } from "./node-managed-subagents.js";
 
 /** Abort reason of a turn ended by user.interrupt (worker cancel and accept). */
 const INTERRUPT_REQUESTED = "interrupt_requested";
+
+/**
+ * Runtime controller backed by the ILVM-verified `node_turn_lifecycle_v1` core.
+ * Every transition runs online fail-fast invariant and CALM monotonicity checks
+ * via `observe(..., "FailFast")`.
+ */
+class NodeTurnLifecycleController {
+  private machine: NodeTurnLifecycleMachine;
+
+  constructor(deferred: boolean) {
+    this.machine = initialNodeTurnLifecycleMachine();
+    const initialViolation = checkNodeTurnLifecycleInvariants(this.machine.state);
+    if (initialViolation !== null) {
+      throw new Error(`${initialViolation.id}: ${initialViolation.description}`);
+    }
+    if (!deferred) {
+      this.transition({ kind: "StartMarkSandboxReady" });
+    }
+  }
+
+  private transition(input: NodeTurnLifecycleInput): NodeTurnLifecycleStepResult {
+    const res = observeNodeTurnLifecycle(this.machine, input, "FailFast");
+    if (!res.ok) {
+      throw new Error(`NodeTurnLifecycle invalid transition ${input.kind}: ${res.code} (${res.message})`);
+    }
+    this.machine = res.machine;
+    return res;
+  }
+
+  private tryTransition(input: NodeTurnLifecycleInput): boolean {
+    const res = observeNodeTurnLifecycle(this.machine, input, "FailFast");
+    if (!res.ok) return false;
+    this.machine = res.machine;
+    return true;
+  }
+
+  get sandboxState(): NodeTurnLifecycleState["sandbox_state"] {
+    return this.machine.state.sandbox_state;
+  }
+
+  get isTurnClosedOrClosing(): boolean {
+    return this.machine.state.phase === "Closed" || this.machine.activeFrame !== null;
+  }
+
+  get isRunningEmitted(): boolean {
+    return this.machine.state.running_emitted;
+  }
+
+  get isDispatchedConfirmedWorker(): boolean {
+    return this.machine.state.dispatched_confirmed_worker;
+  }
+
+  get isFailureReported(): boolean {
+    return this.machine.state.failure_reported;
+  }
+
+  get isInterrupted(): boolean {
+    return this.machine.state.outcome === "Interrupted";
+  }
+
+  get isFailedOrLeaseLost(): boolean {
+    return this.machine.state.outcome === "Failed" || this.machine.state.outcome === "LeaseLost";
+  }
+
+  get isLeaseLost(): boolean {
+    return this.machine.state.outcome === "LeaseLost";
+  }
+
+  markSandboxReadyIfDeferred(): void {
+    if (this.machine.state.sandbox_state === "Deferred") {
+      this.tryTransition({ kind: "StartMarkSandboxReady" });
+    }
+  }
+
+  tryStartHeartbeat(): boolean {
+    return this.tryTransition({ kind: "StartStartHeartbeat" });
+  }
+
+  markSandboxLostIfActive(): void {
+    this.tryTransition({ kind: "StartMarkSandboxLost" });
+  }
+
+  ensureRunningEmitted(): void {
+    if (!this.machine.state.running_emitted) {
+      this.transition({ kind: "StartEmitRunning" });
+    }
+  }
+
+  ensureConfirmedWorkerDispatched(): void {
+    if (!this.machine.state.dispatched_confirmed_worker) {
+      this.transition({ kind: "StartRecordConfirmedWorkerDispatch" });
+    }
+  }
+
+  ensureFailureReported(): void {
+    if (!this.machine.state.failure_reported) {
+      this.transition({ kind: "StartReportFailure" });
+    }
+  }
+
+  completeTurn(): void {
+    this.transition({ kind: "StartCompleteTurn" });
+  }
+
+  interruptTurn(): void {
+    this.transition({ kind: "StartInterruptTurn" });
+  }
+
+  failTurn(): void {
+    this.transition({ kind: "StartFailTurn" });
+  }
+
+  loseLease(): void {
+    this.transition({ kind: "StartLoseLease" });
+  }
+
+  settleIfActive(reason: unknown): void {
+    if (this.machine.state.phase !== "Active") return;
+    if (reason === "lease_lost") {
+      this.loseLease();
+    } else if (reason === INTERRUPT_REQUESTED) {
+      this.interruptTurn();
+    } else {
+      this.failTurn();
+    }
+  }
+
+  async closeTurn(stopHeartbeat: () => Promise<void>): Promise<void> {
+    if (this.machine.state.phase === "Closed") return;
+    if (this.machine.state.phase === "Active") {
+      this.failTurn();
+    }
+    const start = this.transition({ kind: "StartCloseTurn" });
+    if (start.effects.length === 0) {
+      await stopHeartbeat();
+      return;
+    }
+    let outcome: NodeTurnLifecycleEffectOutcome = { kind: "StopHeartbeatOk" };
+    try {
+      await stopHeartbeat();
+    } catch {
+      outcome = { kind: "Ambiguous" };
+    }
+    this.transition({ kind: "Resume", outcome });
+  }
+}
 
 interface ManagedRunnerSubagentContext {
   subagents?: ManagedNodeSubagentControl;
@@ -1465,9 +1621,8 @@ export class DefaultNodeManagedSessionRunner
     // a lost sandbox is replaced (workspace restored from the last checkpoint)
     // and only the operations that hit the loss fail, explicitly.
     const currentSandbox = () => this.sandboxes.get(input) ?? rawSandbox;
-    /** The sandbox was lost and could not be replaced: nothing can be
-     * synchronized from or published out of it. */
-    let sandboxLost = false;
+    // Verified turn-scoped lifecycle state machine (`spec/protocols/node_turn_lifecycle.ilvm`).
+    const lifecycle = new NodeTurnLifecycleController(deferred);
     const recovery = withSandboxRecovery({
       current: currentSandbox,
       probe: (candidate) => this.probe(candidate),
@@ -1480,18 +1635,14 @@ export class DefaultNodeManagedSessionRunner
         console.warn(`[managed-runner] session ${input.sessionId}: ${error.message}`, error.cause);
         // Provider recovery owns this failure. Each affected tool receives its
         // error; it cannot revoke the independent Session execution lease.
-        sandboxLost = true;
+        lifecycle.markSandboxLostIfActive();
       },
     });
     const useDurableToolDispatch = this.dependencies.toolDispatch !== undefined
       && !isSandboxPlacedHarness(input.session.agent.openma?.harness);
-    let sandboxReady = !deferred;
-    let heartbeatStarted = false;
-    let turnClosed = false;
     let stopHeartbeat: () => Promise<void> = async () => undefined;
     const beginHeartbeat = () => {
-      if (this.dependencies.sandboxLease === undefined || heartbeatStarted || turnClosed) return;
-      heartbeatStarted = true;
+      if (this.dependencies.sandboxLease === undefined || !lifecycle.tryStartHeartbeat()) return;
       stopHeartbeat = startSandboxHeartbeat(currentSandbox, {
         ...this.dependencies.sandboxLease,
         onRenewFailed: (renewed, error) => recovery.check(renewed, error),
@@ -1507,7 +1658,7 @@ export class DefaultNodeManagedSessionRunner
         });
     const ensureSandbox = async (signal?: AbortSignal): Promise<SandboxExecutor> => {
       const waitSignal = signal ?? abortController.signal;
-      if (turnClosed || waitSignal.aborted || abortController.signal.aborted) {
+      if (lifecycle.isTurnClosedOrClosing || waitSignal.aborted || abortController.signal.aborted) {
         throw abortedError(waitSignal.aborted ? waitSignal : abortController.signal);
       }
       const expectedFingerprint = this.sandboxFingerprint(input);
@@ -1520,7 +1671,7 @@ export class DefaultNodeManagedSessionRunner
           ...input,
           signal: waitSignal,
         });
-        if (turnClosed || waitSignal.aborted || abortController.signal.aborted) {
+        if (lifecycle.isTurnClosedOrClosing || waitSignal.aborted || abortController.signal.aborted) {
           throw abortedError(waitSignal.aborted ? waitSignal : abortController.signal);
         }
         // A prior text-only turn may still have been preparing an older
@@ -1529,7 +1680,7 @@ export class DefaultNodeManagedSessionRunner
           await this.beginSandboxStartup({ ...input, signal: waitSignal });
         }
       }
-      if (turnClosed || waitSignal.aborted || abortController.signal.aborted) {
+      if (lifecycle.isTurnClosedOrClosing || waitSignal.aborted || abortController.signal.aborted) {
         throw abortedError(waitSignal.aborted ? waitSignal : abortController.signal);
       }
       const live = this.sandboxes.get(input);
@@ -1550,12 +1701,12 @@ export class DefaultNodeManagedSessionRunner
           live,
           waitSignal,
         );
-        if (turnClosed || waitSignal.aborted || abortController.signal.aborted) {
+        if (lifecycle.isTurnClosedOrClosing || waitSignal.aborted || abortController.signal.aborted) {
           throw abortedError(waitSignal.aborted ? waitSignal : abortController.signal);
         }
         this.sandboxAttemptBindings.set(input, input.executionFence.attemptId);
       }
-      sandboxReady = true;
+      lifecycle.markSandboxReadyIfDeferred();
       if (!useDurableToolDispatch) beginHeartbeat();
       return guardedSandbox;
     };
@@ -1634,19 +1785,12 @@ export class DefaultNodeManagedSessionRunner
     const parkedStill = (remainingAfterAnswers?.length ?? 0) > 0;
     const batchHasWorkerResult = input.events.some((candidate) => candidate.type === "user.tool_result");
     const alreadyRunning = isLastPrimaryStatusRunning(priorPrimaryWire);
-    let runningEmitted = false;
     if (!parkedStill && (!useDurableToolDispatch || (!batchHasWorkerResult && !alreadyRunning))) {
       runtime.broadcastProducedEvent({ type: "session.status_running" });
-      runningEmitted = true;
+      lifecycle.ensureRunningEmitted();
     }
     let budgetGate: SessionBudgetGate | null = null as SessionBudgetGate | null;
     let turnTools: HarnessContext["tools"] | undefined;
-    let runFailed = false;
-    // The retry loop already announced this turn's final failure.
-    let failureReported = false;
-    // user.interrupt ended the turn (abort reason INTERRUPT_REQUESTED).
-    let interrupted = false;
-    let dispatchedConfirmedWorker = false;
     const turnProjection = new IncrementalWireProjection({
       workspaceId: input.workspaceId,
       sessionId: input.sessionId,
@@ -1809,7 +1953,7 @@ export class DefaultNodeManagedSessionRunner
             onDispatchedUnknown: (id) => requestUnknownToolRetry(runtime, id),
           });
           if (outcome === "dispatched") {
-            dispatchedConfirmedWorker = true;
+            lifecycle.ensureConfirmedWorkerDispatched();
           }
           continue;
         }
@@ -1836,7 +1980,7 @@ export class DefaultNodeManagedSessionRunner
         asWireEvents(runtime.history.getEvents()),
       );
       const workerOpenBefore = useDurableToolDispatch && (
-        openBeforeHarness.workerIds.length > 0 || openBeforeHarness.heldIds.length > 0 || dispatchedConfirmedWorker
+        openBeforeHarness.workerIds.length > 0 || openBeforeHarness.heldIds.length > 0 || lifecycle.isDispatchedConfirmedWorker
       );
       const clientOpenBefore = parkedStill || (useDurableToolDispatch && openBeforeHarness.clientIds.length > 0);
       const shouldRunHarness = !workerOpenBefore && !clientOpenBefore && !parkUnknownToolRetry(runtime);
@@ -1855,10 +1999,10 @@ export class DefaultNodeManagedSessionRunner
             stopReason: { type: "requires_action", eventIds: openBeforeHarness.turnCustomIds },
           });
           runtime.broadcastProducedEvent({ type: "session.status_running" });
-          runningEmitted = true;
-        } else if (!runningEmitted && !alreadyRunning && (shouldRunHarness || dispatchedConfirmedWorker)) {
+          lifecycle.ensureRunningEmitted();
+        } else if (!lifecycle.isRunningEmitted && !alreadyRunning && (shouldRunHarness || lifecycle.isDispatchedConfirmedWorker)) {
           runtime.broadcastProducedEvent({ type: "session.status_running" });
-          runningEmitted = true;
+          lifecycle.ensureRunningEmitted();
         }
       }
 
@@ -1916,7 +2060,9 @@ export class DefaultNodeManagedSessionRunner
           describe: (error) => error.message,
         });
         if (result.type === "completed") return;
-        failureReported = result.type === "exhausted";
+        if (result.type === "exhausted") {
+          lifecycle.ensureFailureReported();
+        }
         throw result.error;
       };
       const hasParkedWorkerCalls = (): boolean => {
@@ -1957,7 +2103,7 @@ export class DefaultNodeManagedSessionRunner
                 outcome: "parked_worker",
                 workerCallCount: Math.max(
                   1,
-                  openBeforeHarness.workerIds.length + openBeforeHarness.heldIds.length + (dispatchedConfirmedWorker ? 1 : 0),
+                  openBeforeHarness.workerIds.length + openBeforeHarness.heldIds.length + (lifecycle.isDispatchedConfirmedWorker ? 1 : 0),
                 ),
                 clientCallCount: openBeforeHarness.clientIds.length,
               };
@@ -1987,7 +2133,7 @@ export class DefaultNodeManagedSessionRunner
             if (abortController.signal.reason === INTERRUPT_REQUESTED || abortController.signal.aborted) {
               return { outcome: "cancelled", error: errObj };
             }
-            return { outcome: "fatal_error", error: errObj, alreadyReported: failureReported };
+            return { outcome: "fatal_error", error: errObj, alreadyReported: lifecycle.isFailureReported };
           }
           if (hasParkedWorkerCalls()) {
             const wire = asWireEvents(runtime.history.getEvents());
@@ -2069,13 +2215,13 @@ export class DefaultNodeManagedSessionRunner
       }
       if (turnResult.disposition === "cancelled") {
         if (abortController.signal.reason !== INTERRUPT_REQUESTED && turnResult.error !== undefined) {
-          if (turnResult.errorAlreadyReported) failureReported = true;
+          if (turnResult.errorAlreadyReported) lifecycle.ensureFailureReported();
           throw turnResult.error;
         }
         await recovery.close();
-        interrupted = true;
+        lifecycle.interruptTurn();
       } else if (turnResult.disposition === "retries_exhausted") {
-        if (turnResult.errorAlreadyReported) failureReported = true;
+        if (turnResult.errorAlreadyReported) lifecycle.ensureFailureReported();
         throw turnResult.error ?? new Error("Turn execution failed");
       } else {
         // The turn's sandbox work is done. A sandbox replaced after the agent's
@@ -2086,10 +2232,11 @@ export class DefaultNodeManagedSessionRunner
           runtime.broadcastProducedEvent({ type: "session.warning", source: "sandbox.persistence",
             message: `The environment restarted after the agent's last step. ${unreported} Unpublished changes may have been lost.` });
         }
+        lifecycle.completeTurn();
       }
     } catch (error) {
       if (error instanceof SessionExecutionLostError) {
-        sandboxLost = true; runFailed = true;
+        lifecycle.loseLease();
         abortController.abort("lease_lost");
         throw error;
       }
@@ -2100,24 +2247,30 @@ export class DefaultNodeManagedSessionRunner
         // not an execution error (no session.error type covers it) and not
         // retries_exhausted ("repeated errors exhausted the retry budget");
         // the turn ends idle end_turn, as on Cloudflare.
-        interrupted = true;
+        lifecycle.interruptTurn();
+      } else if (abortController.signal.reason === "lease_lost") {
+        lifecycle.loseLease();
+        throw error;
       } else {
-        runFailed = true;
-        if (abortController.signal.reason === "lease_lost") throw error;
         // The turn may have produced side effects (tool calls), so it is not
         // retried automatically: CMA semantics for a dead turn are `exhausted`.
-        if (!failureReported) {
+        if (!lifecycle.isFailureReported) {
+          lifecycle.ensureFailureReported();
           reportTurnFailure(
             { type: "exhausted" },
             sessionErrorMessage(error, "turn.execution"),
             nodeTurnFailureEvents(runtime),
           );
         }
+        lifecycle.failTurn();
         throw new SessionRetriesExhaustedError(
           sessionErrorMessage(error, "turn.execution"),
         );
       }
     } finally {
+      lifecycle.settleIfActive(abortController.signal.reason);
+      const runFailed = lifecycle.isFailedOrLeaseLost;
+      const interrupted = lifecycle.isInterrupted;
       let finalizationError: Error | undefined;
       let persistenceError: Error | undefined;
       // An interrupted or fenced-out turn is not a failed one.
@@ -2152,8 +2305,7 @@ export class DefaultNodeManagedSessionRunner
       try {
         if (
           !parkedOnWorker &&
-          !sandboxReady &&
-          !sandboxLost &&
+          lifecycle.sandboxState === "Deferred" &&
           !runFailed &&
           !interrupted &&
           !abortController.signal.aborted &&
@@ -2167,7 +2319,7 @@ export class DefaultNodeManagedSessionRunner
           : this.dependencies.synchronizeSandbox;
         if (
           !parkedOnWorker &&
-          sandboxReady && !sandboxLost &&
+          lifecycle.sandboxState === "Ready" &&
           input.executionFence !== undefined &&
           barrier !== undefined
         ) {
@@ -2217,7 +2369,7 @@ export class DefaultNodeManagedSessionRunner
           persistenceError = new Error(sessionErrorMessage(error, "workspace.checkpoint"), { cause: error });
         }
       }
-      const leaseLost = abortController.signal.reason === "lease_lost";
+      const leaseLost = lifecycle.isLeaseLost || abortController.signal.reason === "lease_lost";
       // Execution completion and artifact durability are separate. When the
       // provider is confirmed lost after the turn completed, the turn stands:
       // keep the runtime/dirty publication state for retry, expose the
@@ -2232,7 +2384,7 @@ export class DefaultNodeManagedSessionRunner
         // chain) or confirmed by a probe now. Only a confirmed-lost runtime
         // is uninstalled; one that answers again stays for the next turn.
         // A probe that fails is not a confirmed loss.
-        const confirmedLost = sandboxLost
+        const confirmedLost = lifecycle.sandboxState === "Lost"
           || await this.probe(persisted).then(liveness => liveness === "lost", () => false);
         persistenceProviderLost = confirmedLost || isSandboxLossError(persistenceError);
         if (confirmedLost) lostAtPersistence = persisted;
@@ -2293,7 +2445,7 @@ export class DefaultNodeManagedSessionRunner
       }
       try {
         await runtime.drain();
-        if (!parkedOnWorker && sandboxReady && !sandboxLost && persistenceError === undefined && input.executionFence !== undefined) {
+        if (!parkedOnWorker && lifecycle.sandboxState === "Ready" && persistenceError === undefined && input.executionFence !== undefined) {
           await this.dependencies.afterExecution?.({
             workspaceId: input.workspaceId,
             session: input.session,
@@ -2304,11 +2456,10 @@ export class DefaultNodeManagedSessionRunner
           });
         }
       } finally {
-        turnClosed = true;
         clearNodeSessionBudgetGate(input.session.id, attemptKey);
         // ADR 0005: keep the sandbox lease through drain, checkpoint and
         // output publication, not only while the harness runs.
-        await stopHeartbeat();
+        await lifecycle.closeTurn(stopHeartbeat);
         this.abortControllers.deleteIf(input, attemptKey, abortController);
         // On lease_lost, proactively discard/unbind the local sandbox owned by
         // this attempt so two sandboxes cannot coexist after takeover.

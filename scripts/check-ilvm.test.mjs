@@ -4,9 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  GENERATED_ILVM_TS_DIR,
   buildIlvmChecks,
   discoverProtocolSpecs,
+  discoverProtocolTsTargets,
   isCiEnv,
+  parseProtocolModuleHeader,
   resolveIlvmBinary,
   runIlvmChecks,
 } from "./check-ilvm.mjs";
@@ -66,25 +69,45 @@ test("resolveIlvmBinary checks ILVM_BIN, then PATH, then $HOME/.local/bin/ilvm",
   }
 });
 
-test("discoverProtocolSpecs and buildIlvmChecks include spec/protocols/*.ilvm when present", () => {
+test("discoverProtocolSpecs, discoverProtocolTsTargets, and buildIlvmChecks cover spec/protocols/*.ilvm", () => {
   const root = makeTempDir();
   try {
     assert.deepEqual(discoverProtocolSpecs(root), []);
+    assert.deepEqual(discoverProtocolTsTargets(root), []);
     assert.equal(buildIlvmChecks(root).length, 3);
 
     const protocolsDir = join(root, "spec", "protocols");
     mkdirSync(protocolsDir, { recursive: true });
-    writeFileSync(join(protocolsDir, "z_proto.ilvm"), "module z version 1\n");
-    writeFileSync(join(protocolsDir, "a_proto.ilvm"), "module a version 1\n");
+    writeFileSync(join(protocolsDir, "z_proto.ilvm"), "module z_proto version 2\n");
+    writeFileSync(join(protocolsDir, "a_proto.ilvm"), "module a_proto version 1\n");
     writeFileSync(join(protocolsDir, "README.md"), "# ignored\n");
+
+    assert.deepEqual(parseProtocolModuleHeader("// comment\nmodule foo_bar version 3\n"), {
+      name: "foo_bar",
+      version: "3",
+      emittedFile: "foo_bar_v3.ts",
+    });
 
     assert.deepEqual(discoverProtocolSpecs(root), [
       "spec/protocols/a_proto.ilvm",
       "spec/protocols/z_proto.ilvm",
     ]);
+    assert.deepEqual(discoverProtocolTsTargets(root), []);
+
+    // Adding a matching generated TS file under packages/session-runtime-contract/src/ilvm/ registers it automatically.
+    const generatedDir = join(root, GENERATED_ILVM_TS_DIR);
+    mkdirSync(generatedDir, { recursive: true });
+    writeFileSync(join(generatedDir, "a_proto_v1.ts"), "// generated\n");
+    assert.deepEqual(discoverProtocolTsTargets(root), [
+      {
+        protocolPath: "spec/protocols/a_proto.ilvm",
+        emittedFile: "a_proto_v1.ts",
+        targetPath: `${GENERATED_ILVM_TS_DIR}/a_proto_v1.ts`,
+      },
+    ]);
 
     const checks = buildIlvmChecks(root);
-    assert.equal(checks.length, 5);
+    assert.equal(checks.length, 7);
     assert.deepEqual(checks[0].args, [
       "check",
       "spec/ledger.ilvm",
@@ -115,9 +138,21 @@ test("discoverProtocolSpecs and buildIlvmChecks include spec/protocols/*.ilvm wh
       "spec/protocols/a_proto.ilvm",
       "--fairness",
       "weak",
-      "--mutate",
     ]);
     assert.deepEqual(checks[4].args, [
+      "check",
+      "spec/protocols/a_proto.ilvm",
+      "--fairness",
+      "weak",
+      "--mutate",
+    ]);
+    assert.deepEqual(checks[5].args, [
+      "check",
+      "spec/protocols/z_proto.ilvm",
+      "--fairness",
+      "weak",
+    ]);
+    assert.deepEqual(checks[6].args, [
       "check",
       "spec/protocols/z_proto.ilvm",
       "--fairness",
@@ -179,11 +214,13 @@ test("runIlvmChecks skips with install hint locally when ilvm is missing, and fa
   }
 });
 
-test("runIlvmChecks executes all checks sequentially and fails fast on non-zero exit", () => {
+test("runIlvmChecks executes all checks sequentially, verifies zero-drift TS codegen, and fails fast on drift or error", () => {
   const root = makeTempDir();
   try {
     mkdirSync(join(root, "spec", "protocols"), { recursive: true });
     writeFileSync(join(root, "spec", "protocols", "lease.ilvm"), "module lease version 1\n");
+    mkdirSync(join(root, GENERATED_ILVM_TS_DIR), { recursive: true });
+    writeFileSync(join(root, GENERATED_ILVM_TS_DIR, "lease_v1.ts"), "// @generated exact\n");
     const fakeBin = createFakeBinary(join(root, "ilvm"));
 
     const calls = [];
@@ -195,12 +232,42 @@ test("runIlvmChecks executes all checks sequentially and fails fast on non-zero 
       errorLog: () => {},
       spawn: (bin, args) => {
         calls.push({ bin, args });
+        if (args[0] === "build" && args[2] === "--emit" && args[3] === "ts") {
+          const outDir = args[5];
+          writeFileSync(join(outDir, "lease_v1.ts"), "// @generated exact\n");
+        }
         return { status: 0 };
       },
     });
     assert.equal(passResult.ok, true);
-    assert.equal(passResult.checksRun, 4);
-    assert.equal(calls.length, 4);
+    assert.equal(passResult.checksRun, 6);
+    assert.equal(calls.length, 6);
+
+    // Drift in committed generated TS file must fail with clear regeneration instructions.
+    const driftErrors = [];
+    const driftResult = runIlvmChecks({
+      root,
+      argv: ["--require"],
+      env: { ILVM_BIN: fakeBin },
+      log: () => {},
+      errorLog: (m) => driftErrors.push(m),
+      spawn: (_bin, args) => {
+        if (args[0] === "build" && args[2] === "--emit" && args[3] === "ts") {
+          const outDir = args[5];
+          writeFileSync(join(outDir, "lease_v1.ts"), "// @generated fresh\n");
+        }
+        return { status: 0 };
+      },
+    });
+    assert.equal(driftResult.ok, false);
+    assert.equal(driftResult.exitCode, 1);
+    assert.ok(
+      driftErrors.some((m) =>
+        m.includes("drifted") &&
+        m.includes("ilvm build spec/protocols/lease.ilvm --emit ts --out packages/session-runtime-contract/src/ilvm"),
+      ),
+      `expected drift message with regen command, got: ${JSON.stringify(driftErrors)}`,
+    );
 
     const failCalls = [];
     const failErrors = [];
@@ -217,8 +284,40 @@ test("runIlvmChecks executes all checks sequentially and fails fast on non-zero 
     });
     assert.equal(failResult.ok, false);
     assert.equal(failResult.exitCode, 2);
-    assert.equal(failCalls.length, 2, "must fail fast on step 2 without running steps 3 or 4");
+    assert.equal(failCalls.length, 2, "must fail fast on step 2 without running later steps");
     assert.ok(failErrors.some((m) => m.includes("exit 2")));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runIlvmChecks fails closed when a required protocol TS target file is missing", () => {
+  const root = makeTempDir();
+  try {
+    mkdirSync(join(root, "spec", "protocols"), { recursive: true });
+    writeFileSync(
+      join(root, "spec", "protocols", "node_turn_lifecycle.ilvm"),
+      "module node_turn_lifecycle version 1\n",
+    );
+    const fakeBin = createFakeBinary(join(root, "ilvm"));
+    const errors = [];
+    const result = runIlvmChecks({
+      root,
+      argv: ["--require"],
+      env: { ILVM_BIN: fakeBin },
+      log: () => {},
+      errorLog: (m) => errors.push(m),
+      spawn: () => ({ status: 0 }),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 1);
+    assert.ok(
+      errors.some((m) =>
+        m.includes("missing committed file") &&
+        m.includes("packages/session-runtime-contract/src/ilvm/node_turn_lifecycle_v1.ts"),
+      ),
+      `expected missing file error, got: ${JSON.stringify(errors)}`,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

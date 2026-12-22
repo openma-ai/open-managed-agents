@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * ILVM compiled ledger, Ring-1 AST/purity, and protocol verification gate.
+ * ILVM compiled ledger, Ring-1 AST/purity, protocol verification, and
+ * zero-drift TypeScript codegen gate.
  *
  * Resolves `ilvm` in order:
  *   1. `process.env.ILVM_BIN`
@@ -15,12 +16,27 @@
  *   1. `ilvm check spec/ledger.ilvm --root . --require-prefix INV-S,INV-L,INV-SEC --verify-markdown spec/invariants.md`
  *   2. `ilvm build spec/ledger.ilvm --emit markdown --out spec/invariants.md --check`
  *   3. `ilvm fsm-scan packages/session-fsm/src --ast --purity-check`
- *   4. For each `spec/protocols/*.ilvm` file (if present): `ilvm check <file> --fairness weak --mutate`
+ *   4. For each `spec/protocols/*.ilvm` file (if present):
+ *      - `ilvm check <file> --fairness weak` (BFS + Tarjan SCC liveness)
+ *      - `ilvm check <file> --fairness weak --mutate` (anti-vacuity mutation gate)
+ *   5. For each `spec/protocols/*.ilvm` with a mapped generated TS target under
+ *      `packages/session-runtime-contract/src/ilvm/`:
+ *      - `ilvm build <file> --emit ts --out <tmpDir>` and assert byte-for-byte
+ *        equality with the committed TypeScript file.
  */
 
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join, posix, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -30,6 +46,18 @@ export const SPEC_LEDGER_PATH = "spec/ledger.ilvm";
 export const SPEC_INVARIANTS_PATH = "spec/invariants.md";
 export const SPEC_PROTOCOLS_DIR = "spec/protocols";
 export const RING1_FSM_SRC_DIR = "packages/session-fsm/src";
+export const GENERATED_ILVM_TS_DIR = "packages/session-runtime-contract/src/ilvm";
+
+/**
+ * Explicit zero-drift codegen targets that MUST exist when their protocol spec
+ * exists (so accidentally deleting the generated TS file fails closed instead
+ * of silently skipping the drift check). Additional `spec/protocols/*.ilvm`
+ * specs with a matching `<module>_v<version>.ts` file under
+ * `GENERATED_ILVM_TS_DIR` are also discovered automatically.
+ */
+export const REQUIRED_PROTOCOL_TS_TARGETS = Object.freeze({
+  "spec/protocols/node_turn_lifecycle.ilvm": `${GENERATED_ILVM_TS_DIR}/node_turn_lifecycle_v1.ts`,
+});
 
 export function isCiEnv(env = process.env) {
   return env.CI === "true" || env.CI === "1";
@@ -115,6 +143,46 @@ export function discoverProtocolSpecs(root = process.cwd()) {
 }
 
 /**
+ * Parse `module <name> version <n>` from an `.ilvm` protocol spec.
+ */
+export function parseProtocolModuleHeader(source) {
+  const match = /^\s*module\s+([A-Za-z0-9_]+)\s+version\s+([0-9]+)\b/mu.exec(source);
+  if (!match) return null;
+  return { name: match[1], version: match[2], emittedFile: `${match[1]}_v${match[2]}.ts` };
+}
+
+/**
+ * Discover protocol specs under `spec/protocols/` that map to a generated TS
+ * core under `packages/session-runtime-contract/src/ilvm/`.
+ */
+export function discoverProtocolTsTargets(root = process.cwd()) {
+  const targets = [];
+  for (const protocolPath of discoverProtocolSpecs(root)) {
+    const explicitTarget = REQUIRED_PROTOCOL_TS_TARGETS[protocolPath];
+    const source = readFileSync(join(root, protocolPath), "utf8");
+    const header = parseProtocolModuleHeader(source);
+
+    if (explicitTarget !== undefined) {
+      const emittedFile = header?.emittedFile ?? posix.basename(explicitTarget);
+      targets.push({ protocolPath, emittedFile, targetPath: explicitTarget });
+      continue;
+    }
+
+    if (header !== null) {
+      const candidateTarget = posix.join(GENERATED_ILVM_TS_DIR, header.emittedFile);
+      if (existsSync(join(root, candidateTarget))) {
+        targets.push({
+          protocolPath,
+          emittedFile: header.emittedFile,
+          targetPath: candidateTarget,
+        });
+      }
+    }
+  }
+  return targets;
+}
+
+/**
  * Build the ordered list of ILVM CLI checks to run against `root`.
  */
 export function buildIlvmChecks(root = process.cwd()) {
@@ -152,7 +220,11 @@ export function buildIlvmChecks(root = process.cwd()) {
 
   for (const protocolPath of discoverProtocolSpecs(root)) {
     checks.push({
-      name: `protocol check (${protocolPath})`,
+      name: `protocol BFS & liveness check (${protocolPath})`,
+      args: ["check", protocolPath, "--fairness", "weak"],
+    });
+    checks.push({
+      name: `protocol mutation check (${protocolPath})`,
       args: ["check", protocolPath, "--fairness", "weak", "--mutate"],
     });
   }
@@ -169,6 +241,71 @@ export function formatInstallHint(env = process.env) {
     prefix,
     `Install hrhrng/ilvm ${ILVM_VERSION} from ${ILVM_RELEASE_URL} into $HOME/.local/bin/ilvm (or set ILVM_BIN).`,
   ].join(" ");
+}
+
+/**
+ * Emit TS for a protocol spec into a temporary directory and assert
+ * byte-for-byte equality against the committed target file.
+ */
+export function verifyProtocolTsZeroDrift({
+  root = process.cwd(),
+  bin,
+  target,
+  env = process.env,
+  spawn = spawnSync,
+  log = (msg) => console.log(msg),
+  errorLog = (msg) => console.error(msg),
+}) {
+  const checkName = `zero-drift TS codegen (${target.protocolPath} -> ${target.targetPath})`;
+  const committedFullPath = join(root, target.targetPath);
+  const regenCmd = `ilvm build ${target.protocolPath} --emit ts --out ${GENERATED_ILVM_TS_DIR}`;
+
+  if (!existsSync(committedFullPath)) {
+    errorLog(
+      `[ilvm] ${checkName} failed: missing committed file ${target.targetPath}. Regenerate with: ${regenCmd}`,
+    );
+    return { ok: false, exitCode: 1, failedCheck: checkName };
+  }
+
+  const tmpDir = mkdtempSync(join(tmpdir(), "oma-ilvm-ts-"));
+  try {
+    const args = ["build", target.protocolPath, "--emit", "ts", "--out", tmpDir];
+    log(`[ilvm] ${checkName}: ${bin} ${args.join(" ")}`);
+    const result = spawn(bin, args, {
+      cwd: root,
+      stdio: "inherit",
+      env,
+    });
+    if (result.error) {
+      errorLog(`[ilvm] failed to execute "${checkName}": ${result.error.message}`);
+      return { ok: false, exitCode: 1, failedCheck: checkName };
+    }
+    if (result.status !== 0) {
+      errorLog(`[ilvm] check failed (${checkName}, exit ${result.status ?? 1})`);
+      return { ok: false, exitCode: result.status ?? 1, failedCheck: checkName };
+    }
+
+    const emittedFullPath = join(tmpDir, target.emittedFile);
+    if (!existsSync(emittedFullPath)) {
+      errorLog(
+        `[ilvm] ${checkName} failed: expected emitted file ${target.emittedFile} was not produced in ${tmpDir}.`,
+      );
+      return { ok: false, exitCode: 1, failedCheck: checkName };
+    }
+
+    const expectedBytes = readFileSync(emittedFullPath);
+    const committedBytes = readFileSync(committedFullPath);
+    if (Buffer.compare(expectedBytes, committedBytes) !== 0) {
+      errorLog(
+        `[ilvm] ${checkName} failed: ${target.targetPath} drifted from ${target.protocolPath}. Regenerate with: ${regenCmd}`,
+      );
+      return { ok: false, exitCode: 1, failedCheck: checkName };
+    }
+
+    return { ok: true, exitCode: 0 };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 export function runIlvmChecks({
@@ -223,8 +360,31 @@ export function runIlvmChecks({
     }
   }
 
-  log(`[ilvm] passed all ${checks.length} check(s).`);
-  return { ok: true, exitCode: 0, skipped: false, binary: bin, checksRun: checks.length };
+  const tsTargets = discoverProtocolTsTargets(root);
+  for (const target of tsTargets) {
+    const drift = verifyProtocolTsZeroDrift({
+      root,
+      bin,
+      target,
+      env,
+      spawn,
+      log,
+      errorLog,
+    });
+    if (!drift.ok) {
+      return {
+        ok: false,
+        exitCode: drift.exitCode,
+        skipped: false,
+        binary: bin,
+        failedCheck: drift.failedCheck,
+      };
+    }
+  }
+
+  const totalChecks = checks.length + tsTargets.length;
+  log(`[ilvm] passed all ${totalChecks} check(s).`);
+  return { ok: true, exitCode: 0, skipped: false, binary: bin, checksRun: totalChecks };
 }
 
 export function main(argv = process.argv.slice(2), root = process.cwd(), env = process.env) {
