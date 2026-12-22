@@ -354,3 +354,46 @@ it("reports a failed child spawn and allows idempotent termination", async () =>
   await child.kill();
   await Promise.all([stdout, stderr]);
 });
+
+it("launches startManagedProcess with a wiped replacement environment and keeps secrets off argv", async () => {
+  const { sandbox, run } = await fixture();
+  await sandbox.setEnvVars({ LEAKED_SESSION_ENV: "must-not-appear" });
+  const probeFile = `/tmp/openma-managed-probe-${Date.now()}.json`;
+  const handle = await sandbox.startManagedProcess({
+    command: process.execPath,
+    cwd: process.cwd(),
+    env: { MANAGED_ONLY: "clean-secret-value", PROBE_FILE: probeFile },
+    args: ["-e", "require('node:fs').writeFileSync(process.env.PROBE_FILE, JSON.stringify({ managed: process.env.MANAGED_ONLY, leaked: process.env.LEAKED_SESSION_ENV ?? null, path: process.env.PATH ?? null }))"],
+  });
+  try {
+    expect(handle.id).toMatch(/^opensandbox-managed_/);
+    await vi.waitFor(async () => {
+      expect(await handle.getStatus()).toBe("completed");
+    }, { timeout: 5_000 });
+    const { readFileSync } = await import("node:fs");
+    expect(JSON.parse(readFileSync(probeFile, "utf8"))).toEqual({
+      managed: "clean-secret-value",
+      leaked: null,
+      path: null,
+    });
+    expect(run.mock.calls[0]![0]).not.toContain("clean-secret-value");
+  } finally {
+    rmSync(probeFile, { force: true });
+  }
+});
+
+it("rejects non-absolute managed executables and supports killing a running managed process", async () => {
+  const { sandbox } = await fixture();
+  await expect(sandbox.startManagedProcess({ command: "node", env: {} })).rejects.toThrow(/absolute executable/i);
+  const handle = await sandbox.startManagedProcess({
+    command: process.execPath,
+    cwd: process.cwd(),
+    env: {},
+    args: ["-e", "setInterval(() => {}, 1000)"],
+  });
+  expect(await handle.getStatus()).toBe("running");
+  await handle.kill("SIGKILL");
+  await vi.waitFor(async () => {
+    expect(await handle.getStatus()).toBe("failed");
+  }, { timeout: 5_000 });
+});

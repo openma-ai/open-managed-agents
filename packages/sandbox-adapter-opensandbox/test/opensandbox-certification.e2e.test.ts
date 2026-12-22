@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
 import { SandboxManager } from "@alibaba-group/opensandbox";
-import { sandboxProvider, type OpenSandbox } from "../src/index";
+import { createSandboxPorts } from "@open-managed-agents/sandbox-port-kit";
+import { optionsFromEnvironment, sandboxProvider, type OpenSandbox } from "../src/index";
+import { createOpenSandboxV2Adapter, type OpenSandboxBackend } from "../src/v2";
 
 it.skipIf(process.env.OMA_OPENSANDBOX_CERTIFICATION !== "1")("runs the SDK-backed adapter against a real OpenSandbox server", async () => {
   const ctx = { sessionId: `sdk-certification-${randomUUID()}`, workdir: "/workspace" };
@@ -164,5 +166,167 @@ it.skipIf(process.env.OMA_OPENSANDBOX_CERTIFICATION !== "1")("hot-pauses within 
   } finally {
     await sandbox?.destroy().catch(() => undefined);
     await manager.close();
+  }
+}, 300_000);
+
+it.skipIf(process.env.OMA_OPENSANDBOX_CERTIFICATION !== "1")("certifies Sandbox SDK v2 lifecycle, ownership list, Ready snapshot restore, and managed process against a real OpenSandbox server", async () => {
+  const backend = (process.env.OPENSANDBOX_RUNTIME ?? "docker") as OpenSandboxBackend;
+  const deploymentId = `cert-${randomUUID().slice(0, 8)}`;
+  const scope = {
+    workspaceId: `ws_cert_${randomUUID().slice(0, 8)}`,
+    environmentId: "env_cert",
+    sessionId: `sess_cert_${randomUUID().slice(0, 8)}_`,
+    workId: `work_cert_${randomUUID().slice(0, 8)}`,
+  };
+  const signal = new AbortController().signal;
+  const connection = optionsFromEnvironment({ ...process.env, OPENSANDBOX_RUNTIME: backend });
+  const adapter = createOpenSandboxV2Adapter({
+    connection,
+    backend,
+    deploymentId,
+    leaseMs: Math.max(connection.timeoutSeconds * 1000, 1_200_000),
+    networkEnforcement: process.env.OPENSANDBOX_NETWORK_ENFORCEMENT !== "false",
+  });
+  const plan = {
+    from: { image: backend === "fast" ? connection.templateId! : connection.image },
+    egress: null,
+    stores: [],
+    outputs: { bindingId: `outputs:${scope.sessionId}`, mountPath: "/mnt/session/outputs" },
+    idleMs: 300_000,
+    labels: { workspaceId: scope.workspaceId, sessionId: scope.sessionId },
+  };
+  const marker = `OPENMA_V2_${randomUUID()}`;
+  const handles: Array<{ provider: string; runtimeId: string; metadata?: Readonly<Record<string, string | number | boolean | null>> }> = [];
+  const refs: Array<{ provider: string; ref: string; kind: "self" | "snapshot"; metadata?: Readonly<Record<string, string | number | boolean | null>> }> = [];
+  try {
+    const acquired = await adapter.lifecycle.acquire({ scope, plan, signal });
+    expect(acquired).not.toBe("gone");
+    if (acquired === "gone") return;
+    handles.push(acquired.handle);
+
+    // Ownership-scoped orphan listing finds our sandbox
+    const listed = await adapter.lifecycle.list({ labels: { workspaceId: scope.workspaceId }, signal });
+    expect(listed.some((item) => item.handle.runtimeId === acquired.handle.runtimeId && item.labels.sessionId === scope.sessionId)).toBe(true);
+
+    // File + exec + managed process
+    await adapter.vendor.writeFile(acquired.runtime, "/workspace/v2.txt", new TextEncoder().encode(marker));
+    expect(await adapter.vendor.readFile(acquired.runtime, "/workspace/missing-v2-file.txt")).toBeNull();
+    const managed = await acquired.runtime.startManagedProcess({
+      command: "/usr/bin/env",
+      args: ["sh", "-c", "printf '%s' \"$MANAGED_TOKEN\" > /workspace/managed.txt"],
+      env: { MANAGED_TOKEN: marker },
+    });
+    await expect.poll(() => managed.getStatus(), { timeout: 15_000 }).toBe("completed");
+    expect(await acquired.runtime.readFile("/workspace/managed.txt")).toBe(marker);
+
+    // Ready snapshot + pause + same-handle attach
+    const snapRef = await adapter.lifecycle.checkpoint({ scope, runtime: acquired.runtime, handle: acquired.handle, signal });
+    refs.push(snapRef);
+    expect(snapRef.kind).toBe("snapshot");
+
+    const pauseRef = await adapter.lifecycle.pause({ scope, runtime: acquired.runtime, handle: acquired.handle, signal });
+    expect(pauseRef.kind).toBe("self");
+    const attached = await adapter.lifecycle.attach({ scope, handle: acquired.handle, signal });
+    expect(attached).not.toBe("gone");
+    if (attached !== "gone") {
+      expect(attached.handle.runtimeId).toBe(acquired.handle.runtimeId);
+      expect(await attached.runtime.readFile("/workspace/v2.txt")).toBe(marker);
+    }
+
+    // Snapshot restore produces a changed handle with preserved files
+    const restored = await adapter.lifecycle.resume({ scope, ref: snapRef, plan, signal });
+    expect(restored).not.toBe("gone");
+    if (restored !== "gone") {
+      handles.push(restored.handle);
+      expect(restored.handle.runtimeId).not.toBe(acquired.handle.runtimeId);
+      expect(await restored.runtime.readFile("/workspace/v2.txt")).toBe(marker);
+    }
+  } finally {
+    for (const handle of handles.reverse()) {
+      await adapter.lifecycle.release({ scope, handle }).catch(() => undefined);
+    }
+    for (const ref of refs) {
+      await adapter.lifecycle.discard({ scope, ref }).catch(() => undefined);
+    }
+  }
+}, 600_000);
+
+it.skipIf(
+  process.env.OMA_OPENSANDBOX_CERTIFICATION !== "1"
+  || process.env.OMA_OPENSANDBOX_NATIVE_VAULT_CERTIFICATION !== "1",
+)("certifies opt-in native OpenSandbox Credential Vault attach, rotation, and revocation with synthetic tokens", async () => {
+  const backend = (process.env.OPENSANDBOX_RUNTIME ?? "docker") as OpenSandboxBackend;
+  const deploymentId = `cert-vault-${randomUUID().slice(0, 8)}`;
+  const scope = {
+    workspaceId: `ws_vault_${randomUUID().slice(0, 8)}`,
+    environmentId: "env_vault",
+    sessionId: `sess_vault_${randomUUID().slice(0, 8)}`,
+    workId: `work_vault_${randomUUID().slice(0, 8)}`,
+  };
+  const fence = { ...scope, ownerId: "cert", generation: 1, token: "att-cert", expiresAt: "2099-01-01T00:00:00.000Z" };
+  const signal = new AbortController().signal;
+  const connection = optionsFromEnvironment({ ...process.env, OPENSANDBOX_RUNTIME: backend });
+  const adapter = createOpenSandboxV2Adapter({
+    connection,
+    backend,
+    deploymentId,
+    leaseMs: Math.max(connection.timeoutSeconds * 1000, 1_200_000),
+    egressMode: "native",
+  });
+  let currentToken = `oma_synthetic_tok_${randomUUID()}`;
+  const { ports } = createSandboxPorts(adapter, {
+    storage: {} as never,
+    egress: {
+      gateway: {
+        endpoint: { url: "https://gw.invalid" },
+        issueToken: async () => "oma_sbx_cert",
+        authenticate: async () => null,
+        handle: async () => new Response(null, { status: 404 }),
+      },
+      secrets: {
+        read: async () => ({ value: currentToken, expiresAt: null }),
+      },
+    },
+  });
+  const targetHost = process.env.OMA_OPENSANDBOX_VAULT_TEST_HOST ?? "httpbin.org";
+  const policy = {
+    scope: { workspaceId: scope.workspaceId, sessionId: scope.sessionId, generation: 1 },
+    networking: { type: "limited" as const, hosts: [targetHost], packageSources: [], mcpHosts: [] },
+    substitutions: [{
+      credentialId: "synthetic-cert",
+      envName: "SYNTHETIC_API_KEY",
+      placeholder: "oma_vault_synthetic_placeholder",
+      hosts: [targetHost],
+      inject: { header: true, body: false },
+    }],
+  };
+  const plan = {
+    from: { image: backend === "fast" ? connection.templateId! : connection.image },
+    egress: policy,
+    stores: [],
+    outputs: { bindingId: `outputs:${scope.sessionId}`, mountPath: "/mnt/session/outputs" },
+    idleMs: 300_000,
+    labels: { workspaceId: scope.workspaceId, sessionId: scope.sessionId },
+  };
+  let handle: { provider: string; runtimeId: string; metadata?: Readonly<Record<string, string | number | boolean | null>> } | undefined;
+  try {
+    const acquired = await ports.sandbox.acquire({ scope, plan, signal });
+    expect(acquired).not.toBe("gone");
+    if (acquired === "gone") return;
+    handle = acquired.handle;
+    await ports.egress.attach({ runtime: acquired.runtime, scope, fence, policy, signal });
+    // Sandbox env contains placeholder, never the synthetic secret
+    const envOut = await acquired.runtime.exec("printf '%s' \"$SYNTHETIC_API_KEY\"");
+    expect(envOut).toBe("oma_vault_synthetic_placeholder");
+
+    // Rotate synthetic secret
+    currentToken = `oma_synthetic_tok_rotated_${randomUUID()}`;
+    await ports.egress.update({ runtime: acquired.runtime, scope, fence, policy, changedCredentialIds: ["synthetic-cert"] });
+
+    // Revoke clears vault and placeholder env
+    await ports.egress.revoke({ runtime: acquired.runtime, scope, fence, reason: "completed" });
+    expect(await acquired.runtime.exec("printf '%s' \"$SYNTHETIC_API_KEY\"")).toBe("");
+  } finally {
+    if (handle) await ports.sandbox.release({ scope, handle }).catch(() => undefined);
   }
 }, 300_000);

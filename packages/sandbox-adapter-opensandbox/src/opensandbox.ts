@@ -1,22 +1,35 @@
 // OpenMA ports backed by the official OpenSandbox SDK. Provider credentials
 // stay in the control-plane connection config, never in the sandbox environment.
-import { randomInt } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { Buffer } from "node:buffer";
-import type { CommandExecution, Sandbox as SdkSandbox, Volume } from "@alibaba-group/opensandbox";
 import type {
-  SandboxCheckpointHandle, SandboxCheckpointKind, SandboxDuplexProcessPort, SandboxDuplexProcessSpec,
-  SandboxFactory, SandboxFactoryEnv, SandboxPort, SandboxProviderPort,
-  SandboxRuntimeHandle, SandboxRuntimePort, SandboxRuntimeStatus,
+  CommandExecution,
+  CredentialVaultCreateRequest,
+  CredentialVaultPatchRequest,
+  CredentialVaultState,
+  NetworkPolicy,
+  NetworkRule,
+  Sandbox as SdkSandbox,
+  Volume,
+} from "@alibaba-group/opensandbox";
+import type {
+  FullHarnessSandboxPort,
+  SandboxCheckpointHandle, SandboxCheckpointKind, SandboxDuplexProcessSpec,
+  SandboxFactory, SandboxFactoryEnv, SandboxManagedProcessHandle, SandboxManagedProcessSpec,
+  SandboxProviderPort, SandboxRuntimeHandle, SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
 import { DEFAULT_WORKSPACE_ROOT, PLATFORM_ROOT, workspaceRootFromProbe } from "@open-managed-agents/sandbox";
+import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit/managed-process";
 import { spawnBridge, type CheckpointableDuplexProcess } from "./stdio-bridge";
+
+export type OpenSandboxRuntime = "docker" | "kubernetes" | "fast";
 
 export interface OpenSandboxOptions {
   domain: string;
   protocol: "http" | "https";
   apiKey?: string;
   image: string;
-  runtime?: string;
+  runtime?: OpenSandboxRuntime;
   templateId?: string;
   timeoutSeconds: number;
   readyTimeoutMs: number;
@@ -27,6 +40,8 @@ export interface OpenSandboxOptions {
   /** What a pause retains on the declared backend; memory only when the operator declares it. */
   suspendKind: "filesystem" | "memory";
   volumes: Volume[];
+  /** Explicit loopback port for OpenMA's in-sandbox forwarder relay when overriding defaults. */
+  egressRelayPort?: number;
 }
 
 /** Backends whose pause retains memory and processes (Docker freeze; Fast Sandbox vmstate per docs). */
@@ -137,11 +152,17 @@ export function optionsFromEnvironment(env: SandboxFactoryEnv): OpenSandboxOptio
   if (env.OPENSANDBOX_RUNTIME === "fast" && volumes.length) {
     throw new Error("Fast Sandbox does not support OPENSANDBOX_VOLUMES");
   }
+  const egressRelayPort = env.OPENSANDBOX_EGRESS_RELAY_PORT === undefined
+    ? undefined
+    : positive(env.OPENSANDBOX_EGRESS_RELAY_PORT, 18080, "OPENSANDBOX_EGRESS_RELAY_PORT", 1);
+  if (egressRelayPort !== undefined && egressRelayPort > 65535) {
+    throw new Error("OPENSANDBOX_EGRESS_RELAY_PORT must be between 1 and 65535");
+  }
   return {
     domain, protocol,
     apiKey: env.OPENSANDBOX_API_KEY ?? env.OPEN_SANDBOX_API_KEY,
     image: env.SANDBOX_IMAGE ?? "node:22-slim",
-    runtime: env.OPENSANDBOX_RUNTIME,
+    runtime: env.OPENSANDBOX_RUNTIME as OpenSandboxRuntime | undefined,
     templateId,
     timeoutSeconds: positive(env.OPENSANDBOX_TIMEOUT_SECONDS, 1800, "OPENSANDBOX_TIMEOUT_SECONDS", 60),
     readyTimeoutMs: positive(env.OPENSANDBOX_READY_TIMEOUT_MS, 120_000, "OPENSANDBOX_READY_TIMEOUT_MS"),
@@ -151,27 +172,42 @@ export function optionsFromEnvironment(env: SandboxFactoryEnv): OpenSandboxOptio
     snapshotPollMs: positive(env.OPENSANDBOX_SNAPSHOT_POLL_MS, 1_000, "OPENSANDBOX_SNAPSHOT_POLL_MS"),
     suspendKind,
     volumes,
+    ...(egressRelayPort === undefined ? {} : { egressRelayPort }),
   };
 }
 
-async function loadSdk() {
-  return import(/* @vite-ignore */ "@alibaba-group/opensandbox" as string)
+// Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+// resolve it and pull the optional SDK into their output.
+const OPENSANDBOX_SDK_PACKAGE = ["@alibaba-group", "opensandbox"].join("/");
+
+export async function loadSdk() {
+  return import(/* @vite-ignore */ OPENSANDBOX_SDK_PACKAGE)
     .catch(() => { throw new Error("OpenSandbox provider requires '@alibaba-group/opensandbox'; install it in the selected deployment"); }) as Promise<typeof import("@alibaba-group/opensandbox")>;
 }
 
-function statusCode(error: unknown): number | undefined {
+export class OpenSandboxError extends Error {
+  readonly statusCode?: number;
+
+  constructor(message: string, statusCode?: number) {
+    super(message);
+    this.name = "OpenSandboxError";
+    if (statusCode !== undefined) this.statusCode = statusCode;
+  }
+}
+
+export function statusCode(error: unknown): number | undefined {
   if (typeof error !== "object" || error === null || !("statusCode" in error)) return undefined;
   return typeof error.statusCode === "number" ? error.statusCode : undefined;
 }
 
-function providerError(operation: string, error: unknown): Error {
+export function providerError(operation: string, error: unknown): OpenSandboxError {
   const status = statusCode(error);
   // SDK exceptions can include upstream bodies, URLs and headers. Keep those
   // out of Session events, including when an upstream gateway echoes a key.
-  return new Error(`OpenSandbox ${operation} failed${status === undefined ? "" : ` (HTTP ${status})`}`);
+  return new OpenSandboxError(`OpenSandbox ${operation} failed${status === undefined ? "" : ` (HTTP ${status})`}`, status);
 }
 
-function configuration(sdk: Awaited<ReturnType<typeof loadSdk>>, options: OpenSandboxOptions) {
+export function configuration(sdk: Awaited<ReturnType<typeof loadSdk>>, options: OpenSandboxOptions) {
   return new sdk.ConnectionConfig({
     domain: options.domain,
     protocol: options.protocol,
@@ -181,7 +217,7 @@ function configuration(sdk: Awaited<ReturnType<typeof loadSdk>>, options: OpenSa
   });
 }
 
-export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDuplexProcessPort {
+export class OpenSandbox implements FullHarnessSandboxPort {
   private env: Record<string, string> = {};
   private secrets: Array<{ prefix: string; values: Record<string, string> }> = [];
   private readonly activeDuplexProcesses = new Set<CheckpointableDuplexProcess>();
@@ -193,8 +229,17 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
     private readonly options: OpenSandboxOptions,
     /** The image's WORKDIR, or /workspace when it declares none (ADR 0016). */
     readonly workspaceRoot: string = DEFAULT_WORKSPACE_ROOT,
+    /** True when the OpenSandbox egress sidecar is active inside the sandbox netns (port 18080). */
+    private readonly hasEgressSidecar = false,
   ) {
     this.id = client.id;
+  }
+
+  /** Loopback port for OpenMA's in-sandbox forwarder relay. Avoids port 18080
+   * when OpenSandbox's own egress sidecar already binds 18080 in the netns. */
+  async egressRelayPort(): Promise<number> {
+    if (this.options.egressRelayPort !== undefined) return this.options.egressRelayPort;
+    return this.hasEgressSidecar ? 18081 : 18080;
   }
 
   private async call<T>(operation: () => Promise<T>): Promise<T> {
@@ -243,16 +288,14 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
     if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) throw new Error("ttlMs must be a positive integer");
     await this.call(() => this.client.renew(ttlMs / 1000));
   }
-  async suspend({ kind }: { kind: SandboxCheckpointKind }): Promise<SandboxCheckpointHandle> {
-    if (kind !== "filesystem" && kind !== "memory") throw new Error("Unsupported OpenSandbox suspend kind");
-    if (kind === "memory" && this.options.suspendKind !== "memory") {
-      throw new Error("OpenSandbox memory suspend requires OPENSANDBOX_RUNTIME=docker or fast");
-    }
-    // A.10: suspend is also called from idle pause. Never renew here.
+  async pauseRuntime(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    // A.10: suspend/pause is also called from idle pause. Never renew here.
     // expires_at stays absolute; independent snapshots provide recovery.
     await this.call(() => this.client.pause());
     const deadline = Date.now() + this.options.readyTimeoutMs;
     while (true) {
+      signal?.throwIfAborted();
       const state = (await this.call(() => this.client.getInfo())).status.state.toLowerCase();
       if (state === "paused") break;
       if (["terminated", "failed", "deleted", "error"].includes(state)) throw new Error(`OpenSandbox pause failed (state ${state})`);
@@ -260,7 +303,71 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
       if (remaining <= 0) throw new Error("OpenSandbox pause did not complete in time");
       await new Promise(resolve => setTimeout(resolve, Math.min(500, remaining)));
     }
+  }
+  async suspend({ kind }: { kind: SandboxCheckpointKind }): Promise<SandboxCheckpointHandle> {
+    if (kind !== "filesystem" && kind !== "memory") throw new Error("Unsupported OpenSandbox suspend kind");
+    if (kind === "memory" && this.options.suspendKind !== "memory") {
+      throw new Error("OpenSandbox memory suspend requires OPENSANDBOX_RUNTIME=docker or fast");
+    }
+    await this.pauseRuntime();
     return { provider: "opensandbox", checkpointId: this.id, sourceRuntimeId: this.id, kind, scope: "runtime" };
+  }
+  async waitUntilReady(signal?: AbortSignal): Promise<void> {
+    await this.call(() => this.client.waitUntilReady({
+      readyTimeoutSeconds: this.options.readyTimeoutMs / 1000,
+      pollingIntervalMillis: 500,
+      ...(signal === undefined ? {} : { signal }),
+    }));
+  }
+  /** Detaches all active duplex stdio relays across a snapshot handoff and
+   * returns an idempotent callback that reconnects them in reverse order. */
+  async suspendActiveDuplexProcesses(): Promise<() => Promise<void>> {
+    const resumes: Array<() => Promise<void>> = [];
+    try {
+      for (const process of this.activeDuplexProcesses) {
+        resumes.push(await process.suspendForCheckpoint());
+      }
+    } catch (error) {
+      for (const resume of resumes.reverse()) await resume().catch(() => undefined);
+      throw error;
+    }
+    let resumed = false;
+    return async () => {
+      if (resumed) return;
+      resumed = true;
+      let firstError: unknown;
+      for (const resume of resumes.reverse()) {
+        try { await resume(); }
+        catch (error) { firstError ??= error; }
+      }
+      if (firstError !== undefined) {
+        throw new Error("OpenSandbox stdio relay did not reconnect after checkpoint", { cause: firstError });
+      }
+    };
+  }
+  async getEgressPolicy(): Promise<NetworkPolicy> {
+    return this.call(() => this.client.getEgressPolicy());
+  }
+  async patchEgressRules(rules: NetworkRule[]): Promise<void> {
+    await this.call(() => this.client.patchEgressRules(rules));
+  }
+  async deleteEgressRules(targets: string[]): Promise<void> {
+    await this.call(() => this.client.deleteEgressRules(targets));
+  }
+  async getCredentialVault(): Promise<CredentialVaultState> {
+    return this.call(() => this.client.credentialVault.get());
+  }
+  async createCredentialVault(request: CredentialVaultCreateRequest): Promise<CredentialVaultState> {
+    return this.call(() => this.client.credentialVault.create(request));
+  }
+  async patchCredentialVault(request: CredentialVaultPatchRequest): Promise<CredentialVaultState> {
+    return this.call(() => this.client.credentialVault.patch(request));
+  }
+  async deleteCredentialVault(): Promise<void> {
+    await this.call(() => this.client.credentialVault.delete());
+  }
+  async closeClient(): Promise<void> {
+    await this.client.close();
   }
   async resume(checkpoint: SandboxCheckpointHandle): Promise<void> {
     if (checkpoint.provider !== "opensandbox" || checkpoint.scope !== "runtime"
@@ -284,7 +391,7 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
     if (this.destroyed) throw new Error("OpenSandbox has been destroyed");
     const sdk = await loadSdk();
     const manager = sdk.SandboxManager.create({ connectionConfig: configuration(sdk, this.options) });
-    const resumes: Array<() => Promise<void>> = [];
+    let resumeDuplex: (() => Promise<void>) | undefined;
     let resumeFailure: unknown;
     let operationFailure: unknown;
     let closeFailure: unknown;
@@ -294,7 +401,7 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
       // routes. Detach every live ACP relay stream first; its bridge resumes
       // the same relay after the route is ready and drains bytes buffered in
       // the relay while the snapshot was being taken.
-      for (const process of this.activeDuplexProcesses) resumes.push(await process.suspendForCheckpoint());
+      resumeDuplex = await this.suspendActiveDuplexProcesses();
       let snapshot = await manager.createSnapshot(this.id, name === undefined ? {} : { name })
         .catch((error: unknown) => { throw providerError("snapshot", error); });
       const deadline = Date.now() + this.options.snapshotTimeoutMs;
@@ -307,7 +414,7 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
       }
       if (this.options.runtime === "fast") {
         // The artifact can become Ready before the source route has recovered.
-        await this.call(() => this.client.waitUntilReady({ readyTimeoutSeconds: this.options.readyTimeoutMs / 1000, pollingIntervalMillis: 500 }));
+        await this.waitUntilReady();
       }
       result = {
         provider: "opensandbox", checkpointId: snapshot.id, sourceRuntimeId: this.id,
@@ -316,9 +423,9 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
     } catch (error) {
       operationFailure = error;
     } finally {
-      for (const resume of resumes.reverse()) {
-        try { await resume(); }
-        catch (error) { resumeFailure ??= error; }
+      if (resumeDuplex !== undefined) {
+        try { await resumeDuplex(); }
+        catch (error) { resumeFailure = error; }
       }
       try { await manager.close(); }
       catch (error) { closeFailure = error; }
@@ -327,7 +434,7 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
     // the manager also fails; those are secondary diagnostics, not a false
     // replacement for the operation that was requested.
     if (operationFailure !== undefined) throw operationFailure;
-    if (resumeFailure !== undefined) throw new Error("OpenSandbox stdio relay did not reconnect after checkpoint", { cause: resumeFailure });
+    if (resumeFailure !== undefined) throw resumeFailure;
     if (closeFailure !== undefined) throw closeFailure;
     return result!;
   }
@@ -353,6 +460,32 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
     // separate execution_complete event. An empty/truncated stream is neither.
     if (!execution.complete && !execution.error) throw new Error("OpenSandbox command stream ended before execution_complete");
     return execution;
+  }
+  async execRaw(
+    command: string,
+    opts?: { stdin?: string; timeoutMs?: number },
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    let effectiveCommand = command;
+    let stdinPath: string | undefined;
+    if (opts?.stdin !== undefined) {
+      stdinPath = `/tmp/.oma-stdin-${randomBytes(12).toString("hex")}`;
+      await this.call(() => this.client.files.writeFiles([
+        { path: stdinPath!, data: Buffer.from(opts.stdin!, "utf8"), mode: 600 },
+      ]));
+      effectiveCommand = `(${command}) < '${stdinPath}'; s=$?; rm -f '${stdinPath}'; exit $s`;
+    }
+    try {
+      const result = await this.run(effectiveCommand, opts?.timeoutMs);
+      const stdout = joinOutputLines(result.logs.stdout);
+      const stderr = joinOutputLines(result.logs.stderr);
+      const exitCode = result.exitCode ?? 0;
+      if (result.error && !exitCode) throw new Error("OpenSandbox command failed to execute");
+      return { exitCode, stdout, stderr };
+    } finally {
+      if (stdinPath !== undefined) {
+        await this.client.files.deleteFiles([stdinPath]).catch(() => undefined);
+      }
+    }
   }
   async exec(command: string, timeout?: number): Promise<string> {
     const result = await this.run(command, timeout);
@@ -393,6 +526,16 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
     );
     return process;
   }
+  /** Clean-env managed process launch (SandboxManagedProcessPort) over the
+   * private stdio relay using `/usr/bin/env -i --` so no inherited or session
+   * env leaks into management workers and no secret values touch execd argv. */
+  async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
+    if (this.destroyed) throw new Error("OpenSandbox has been destroyed");
+    return startManagedProcessViaDuplex(this, spec, {
+      idPrefix: "opensandbox-managed",
+      defaultCwd: this.workspaceRoot,
+    });
+  }
   async destroy(): Promise<void> {
     if (this.destroyed) return;
     try { await this.client.kill(); }
@@ -418,7 +561,7 @@ export function joinOutputLines(messages: ReadonlyArray<{ text: string }>): stri
  * Resolve the workspace root (ADR 0016): a command without an explicit cwd
  * runs in the image's WORKDIR. Then make sure it and the platform root exist.
  */
-async function prepareWorkspace(client: SdkSandbox): Promise<string> {
+export async function prepareWorkspace(client: SdkSandbox): Promise<string> {
   const probe = await client.commands.run("pwd", {});
   if (!probe.complete || probe.exitCode) throw new Error("OpenSandbox could not resolve the working directory");
   const workspaceRoot = workspaceRootFromProbe(joinOutputLines(probe.logs.stdout));

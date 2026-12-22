@@ -55,9 +55,10 @@ describe("Vercel Function build", () => {
     // stateless execution consumers (#525) plus selectable pi-acp Pi versions
     // (#570) add ~30KB, session-scoped MCP receipt files (#567) add ~65KB,
     // the boxd sandbox adapter adds ~15KB, the generalized sandbox readiness
-    // barrier (#447) adds ~12KB, and the window_reset context policy + history/
-    // notes tools (#282) add ~35KB; retain a narrow soft margin.
-    expect(firstBuild.bytes).toBeLessThan(17_280_000);
+    // barrier (#447) adds ~12KB, the window_reset context policy + history/
+    // notes tools (#282) add ~35KB, and the OpenSandbox v2 adapter (#582) adds
+    // ~58KB; retain a narrow soft margin.
+    expect(firstBuild.bytes).toBeLessThan(17_360_000);
   });
 
   it("loads as a Node ESM handler and fails closed without deployment config", async () => {
