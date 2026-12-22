@@ -108,7 +108,7 @@ export type CreateSessionResult =
       type: "admission_denied";
       status: number;
       message: string;
-      body: Record<string, unknown>;
+      body: object;
       code?: string;
     };
 
