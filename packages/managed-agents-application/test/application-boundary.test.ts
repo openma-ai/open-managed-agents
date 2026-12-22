@@ -28,6 +28,7 @@ describe("Managed Agents application boundary", () => {
         || specifier === "@open-managed-agents/domain/credentials"
         || specifier === "@open-managed-agents/domain/deployments"
         || specifier === "@open-managed-agents/domain/dreams"
+        || specifier === "@open-managed-agents/domain/env-vars"
         || specifier === "@open-managed-agents/domain/environments"
         || specifier === "@open-managed-agents/domain/environment-work"
         || specifier === "@open-managed-agents/domain/files"
