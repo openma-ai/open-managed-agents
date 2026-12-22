@@ -70,11 +70,6 @@ export const LEGACY_PRIMITIVE_GAPS = {
     v2Adapter: "legacy sandbox-adapter-daytona predates Sandbox SDK v2 ./v2 adapter",
     liveTest: "legacy sandbox-adapter-daytona has no live certification test yet",
   },
-  opensandbox: {
-    managedProcess: "legacy sandbox-adapter-opensandbox does not yet implement startManagedProcess",
-    v2Adapter: "legacy sandbox-adapter-opensandbox does not yet export a Sandbox SDK v2 ./v2 adapter",
-    conformance: "legacy sandbox-adapter-opensandbox is not yet registered in provider-conformance.ts",
-  },
   groundbox: {
     managedProcess: "legacy sandbox-adapter-groundbox does not yet implement startManagedProcess",
     v2Adapter: "legacy sandbox-adapter-groundbox does not yet export a Sandbox SDK v2 ./v2 adapter",

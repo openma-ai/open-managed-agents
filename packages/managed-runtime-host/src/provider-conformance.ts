@@ -20,7 +20,8 @@ export type ManagedRuntimeProviderId =
   | "superserve"
   | "mabox"
   | "sandboxplease"
-  | "boxd";
+  | "boxd"
+  | "opensandbox";
 
 export type ManagedRuntimeProviderStatus =
   | "managed-runtime"
@@ -555,6 +556,51 @@ const profiles = [
       ],
     },
     reason: "The boxd adapter runs each Session in its own isolated boxd machine through the official @boxd-sh/sdk and implements Sandbox SDK v2 with explicit degradation: pause hibernates the machine in place and attach wakes it (kind self), checkpoint returns kind self because boxd snapshots are not mapped, environment snapshots are omitted, and storage and egress use the sandbox-port-kit defaults with no provider firewall. A retained machine is not advertised as a portable checkpoint; OpenMA remains the Work/fence authority.",
+  },
+  {
+    id: "opensandbox",
+    managedRuntime: true,
+    status: "managed-runtime",
+    driverLanes: ["ama_worker", "openma_supervised"],
+    lifecycle: {
+      lease: "host-fenced",
+      suspendResume: "supported",
+      hardTerminate: "supported",
+      orphanReap: "host-managed",
+    },
+    workspace: {
+      strategies: ["retained_runtime", "checkpoint_restore"],
+      durability: "durable",
+    },
+    outputs: {
+      strategies: ["final_collect"],
+      durability: "durable",
+    },
+    runtimeCheckpoints: [],
+    sandboxPortFacts: {
+      available: [
+        "official_opensandbox_sdk",
+        "duplex_process_relay",
+        "managed_process_replacement_env",
+        "workspace_file_io",
+        "binary_file_io",
+        "sandbox_sdk_v2_lifecycle",
+        "provider_pause_resume_within_ttl",
+        "portable_filesystem_snapshot",
+        "workspace_scoped_environment_snapshot",
+        "label_based_orphan_listing",
+        "provider_network_policy",
+        "selectable_native_credential_vault",
+      ],
+      unavailable: [
+        "process_memory_checkpoint",
+        "paused_ttl_freeze",
+        "runtime_default_action_flip",
+        "native_vault_expiring_credentials",
+        "native_vault_multiple_substitutions",
+      ],
+    },
+    reason: "The OpenSandbox adapter uses the official @alibaba-group/opensandbox SDK with explicit Docker, Kubernetes, or Fast backend configuration and implements FullHarnessSandboxPort and Sandbox SDK v2. Pause retains processes on Docker/Fast and files only on Kubernetes, and expires at absolute expires_at; snapshots poll until Ready and produce a changed handle on restore. Egress defaults to OpenMA gateway substitution and supports opt-in OpenSandbox Credential Vault via native.egress (single non-expiring substitution, revoked before snapshot and teardown).",
   },
 ] as const satisfies readonly ManagedRuntimeProviderConformance[];
 
