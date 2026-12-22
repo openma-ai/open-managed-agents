@@ -21,13 +21,14 @@
 //   )
 
 import type { SqlClient } from "@open-managed-agents/sql-client";
-import type {
-  DeadLetterQueue,
-  EnqueueOptions,
-  Queue,
-  QueueHandler,
-  QueueMessage,
-  QueueStats,
+import {
+  queueRetryDelaySec,
+  type DeadLetterQueue,
+  type EnqueueOptions,
+  type Queue,
+  type QueueHandler,
+  type QueueMessage,
+  type QueueStats,
 } from "../ports";
 
 export interface SqlQueueOptions {
@@ -45,6 +46,8 @@ export interface SqlQueueOptions {
   pollIntervalMs?: number;
   /** How many rows to claim per poll. */
   batchSize?: number;
+  /** Max concurrent in-flight messages processed across batches (default 1 = sequential batches). */
+  maxConcurrency?: number;
   /** Max delivery attempts before the message lands in `status='dlq'`. */
   maxRetries?: number;
   /** Visibility window — if a worker dies mid-handler, after this duration
@@ -135,7 +138,7 @@ export async function ensureSqlQueueSchema(
           (queue_name, status, locked_until),
         INDEX idx_queue_messages_dlq
           (queue_name, status)
-      )
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
     return;
   }
@@ -174,6 +177,7 @@ export function createSqlQueue<T>(opts: SqlQueueOptions): Queue<T> {
   const workerId = opts.workerId ?? `sql-worker-${crypto.randomUUID()}`;
   const pollIntervalMs = opts.pollIntervalMs ?? 1000;
   const batchSize = opts.batchSize ?? 10;
+  const maxConcurrency = Math.max(1, Math.floor(opts.maxConcurrency ?? 1));
   const maxRetries = opts.maxRetries ?? 5;
   const visibilityTimeoutMs = opts.visibilityTimeoutMs ?? 60_000;
   const log = opts.logger ?? consoleLogger;
@@ -193,21 +197,46 @@ export function createSqlQueue<T>(opts: SqlQueueOptions): Queue<T> {
     subscribe(handler) {
       let stopped = false;
       const subscription = new AbortController();
+      const activeBatches = new Set<Promise<void>>();
+      let inflightMessages = 0;
       const loop = (async function runSubscription() {
         while (!stopped) {
+          if (maxConcurrency > 1 && inflightMessages >= maxConcurrency) {
+            await Promise.race([
+              ...activeBatches,
+              sleep(pollIntervalMs, subscription.signal),
+            ]);
+            continue;
+          }
+          const claimLimit = maxConcurrency > 1
+            ? Math.min(batchSize, Math.max(1, maxConcurrency - inflightMessages))
+            : batchSize;
           const claimed = await claimBatch<T>(
             opts.sql,
             dialect,
             opts.name,
             workerId,
-            batchSize,
+            claimLimit,
             visibilityTimeoutMs,
           );
           if (claimed.length === 0) {
             await sleep(pollIntervalMs, subscription.signal);
             continue;
           }
-          await runClaimedBatch(
+          if (maxConcurrency <= 1) {
+            await runClaimedBatch(
+              opts.sql,
+              opts.name,
+              claimed,
+              handler,
+              maxRetries,
+              visibilityTimeoutMs,
+              log,
+            );
+            continue;
+          }
+          inflightMessages += claimed.length;
+          const task = runClaimedBatch(
             opts.sql,
             opts.name,
             claimed,
@@ -215,7 +244,18 @@ export function createSqlQueue<T>(opts: SqlQueueOptions): Queue<T> {
             maxRetries,
             visibilityTimeoutMs,
             log,
-          );
+          ).catch((error: unknown) => {
+            if (!subscription.signal.aborted) {
+              log.warn(`[sql-queue:${opts.name}] claimed batch failed`, error);
+            }
+          }).finally(() => {
+            inflightMessages = Math.max(0, inflightMessages - claimed.length);
+            activeBatches.delete(task);
+          });
+          activeBatches.add(task);
+        }
+        if (activeBatches.size > 0) {
+          await Promise.allSettled(activeBatches);
         }
       })().catch((error: unknown) => {
         if (!subscription.signal.aborted) {
@@ -537,9 +577,13 @@ async function runOne<T>(
         .run();
       log.warn(`[sql-queue:${name}] message ${row.id} DLQed after ${row.attempts} attempts: ${reason}`);
     } else {
-      // Retry: bounce back to pending with a small backoff to avoid
-      // tight-loop on a poison message.
-      const backoffMs = 1000 * row.attempts;
+      // Retry: bounce back to pending with a small backoff (or caller-requested
+      // retry delay, e.g. aligned with an active DB execution lease) to avoid
+      // tight-looping on a poison message or unexpired lease.
+      const retryDelay = queueRetryDelaySec(err);
+      const backoffMs = retryDelay !== undefined
+        ? Math.max(1, Math.round(retryDelay * 1000))
+        : 1000 * row.attempts;
       await sql
         .prepare(
           `UPDATE queue_messages

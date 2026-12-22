@@ -14,7 +14,13 @@ export {
 } from "./control-plane.js";
 export { serveNodeControlPlane, type NodeServer, type ServeNodeControlPlaneOptions } from "./serve.js";
 
-export type { NodeComponentOverrides, NodeComponents, NodeRealtime } from "./components.js";
+export type {
+  NodeComponentOverrides,
+  NodeComponents,
+  NodeRealtime,
+  NodeSessionWakeupQueueComponent,
+  NodeSessionWakeupQueueOverride,
+} from "./components.js";
 export { sandboxIdlePauseMs, type NodeSessionSandboxAdapter } from "./lib/node-session-sandbox.js";
 export type { SandboxAdapterPort, SandboxVendorPort } from "@open-managed-agents/sandbox-port-kit";
 export type { NodeAuth, NodeAuthSession, NodeSignInMethods } from "./auth.js";
@@ -42,9 +48,19 @@ export {
   type NodeUsageConfig,
   type RealtimeFanoutConfig,
   type RealtimeFanoutMode,
+  type SessionWakeupQueueConfig,
+  type SessionWakeupQueueMode,
   type VirtualUnitPricingCatalog,
   type WorkspaceQuotaPolicy,
 } from "./config.js";
+export {
+  createNodeSessionWakeupMetrics,
+  defaultSessionWakeupQueueConfig,
+  NodeSessionWakeupOutboxPublisher,
+  normalizeNodeSessionWakeupQueue,
+  type NodeSessionWakeupOutboxPublisherDependencies,
+  type NodeSessionWakeupPublishReport,
+} from "./lib/node-session-wakeup-queue.js";
 export {
   createNodeWhiteBoxAdmission,
   type NodeWhiteBoxAdmissionDeps,

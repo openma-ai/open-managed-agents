@@ -11,6 +11,10 @@
 // way from CF's `queue(batch, env)` entry and from the Node memory-blob
 // watcher.
 
+export {
+  QueueRetryError,
+  queueRetryDelaySec,
+} from "./ports";
 export type {
   Queue,
   DeadLetterQueue,
@@ -21,7 +25,7 @@ export type {
 } from "./ports";
 
 export { createCfQueue, createCfDlq, dispatchCfBatch } from "./adapters/cf";
-export type { CfQueueDeps } from "./adapters/cf";
+export type { CfBatch, CfBatchMessage, CfQueueDeps } from "./adapters/cf";
 
 export { createInMemoryQueue, createInMemoryDlq } from "./adapters/in-memory";
 
@@ -38,3 +42,22 @@ export type {
   SqlQueueOptions,
   PgQueueOptions,
 } from "./adapters/pg";
+
+export {
+  SESSION_WAKEUP_DISPATCHES_TABLE,
+  SqlSessionWakeupOutboxStore,
+  computeLeaseRetryDelaySec,
+  createInMemorySessionWakeupMetrics,
+  createSessionExecutionWakeupMessage,
+  ensureSessionWakeupOutboxSchema,
+  isSessionExecutionWakeupMessage,
+} from "./handlers/session-wakeup";
+export type {
+  PendingSessionWakeupRecord,
+  SessionExecutionWakeupMessage,
+  SessionExecutionWakeupReason,
+  SessionWakeupMetrics,
+  SessionWakeupMetricsSnapshot,
+  SessionWakeupOutboxDialect,
+  SessionWakeupOutboxStorePort,
+} from "./handlers/session-wakeup";

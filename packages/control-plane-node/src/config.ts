@@ -46,6 +46,36 @@ export interface RealtimeFanoutConfig {
   pollIntervalMs: number;
 }
 
+/**
+ * How session-execution wakeups reach Node workers (#589).
+ *
+ *  - `auto`:     `memory` on single-replica SQLite/in-process realtime,
+ *                `sql` on shared SQL (PostgreSQL/MySQL) or replicated realtime.
+ *                If `components.sessionWakeupQueue` is injected, native queue
+ *                mode is selected automatically.
+ *  - `memory`:   in-process `Queue<SessionExecutionWakeupMessage>` (zero 1s
+ *                execution-table polling on idle workers).
+ *  - `sql`:      durable `queue_messages` table fallback across PG/MySQL/SQLite.
+ *  - `external`: requires an injected `components.sessionWakeupQueue` broker
+ *                adapter; fails closed at startup if omitted.
+ *  - `poll`:     legacy 1s `managed_session_executions` worker polling fallback.
+ */
+export type SessionWakeupQueueMode = "auto" | "memory" | "sql" | "external" | "poll";
+
+export interface SessionWakeupQueueConfig {
+  mode: SessionWakeupQueueMode;
+  /** Bounded outbox publisher / reconciler interval in ms (default 15_000). */
+  reconcileIntervalMs: number;
+  /** Max executions published per bounded outbox scan (default 50). */
+  reconcileBatchSize: number;
+  /** SQL queue adapter poll cadence in ms (default 250). */
+  sqlPollIntervalMs: number;
+  /** SQL queue adapter visibility lease timeout in ms (default 60_000). */
+  visibilityTimeoutMs: number;
+  /** Max delivery attempts before dead-lettering (default 5). */
+  maxRetries: number;
+}
+
 export type DatabaseConfig =
   | { kind: "sqlite"; path: string }
   | { kind: "postgres"; url: string }
@@ -107,6 +137,8 @@ export interface NodeConfig {
   };
   /** MEMORY_QUEUE: "disabled" turns off the SQL-backed memory ingestion queue. */
   memoryQueue: "auto" | "disabled";
+  /** SESSION_WAKEUP_QUEUE: queue-backed session execution wakeup configuration (#589). */
+  sessionWakeupQueue?: SessionWakeupQueueConfig;
   realtime: RealtimeFanoutConfig;
   /** "model" curates with the Dream workspace's own model card; "dedup" is offline. */
   dreamCurator: "model" | "dedup";

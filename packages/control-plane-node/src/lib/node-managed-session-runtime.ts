@@ -148,6 +148,7 @@ export function createNodeSessionExecutionRuntime(
 export interface NodeManagedSessionRuntimeCoordination
   extends SessionEventDispatchPort
 {
+  sessionStarted?(input: StartSessionExecution): Promise<void>;
   cancelSession(input: {
     workspaceId: string;
     sessionId: string;
@@ -1103,7 +1104,10 @@ export class NodeManagedSessionRuntimeAdapter
   ) {}
 
   async sessionStarted(input: StartSessionExecution): Promise<void> {
-    if (this.coordination !== undefined) return;
+    if (this.coordination !== undefined) {
+      await this.coordination.sessionStarted?.(input);
+      return;
+    }
     await this.driver.start(input);
   }
 

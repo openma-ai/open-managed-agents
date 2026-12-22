@@ -20,6 +20,7 @@ import { EnvironmentAwareSessionEventDispatchRouter, EnvironmentWorkSessionToken
 import { SqlEnvironmentWorkStore } from "@open-managed-agents/environment-work-store-sql";
 import { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-cf";
 import type { SqlClient } from "@open-managed-agents/sql-client";
+import { reconcileCfSessionExecutionWakeups } from "./cf-session-wakeup-queue";
 
 /** Same Work credential namespaces as the HTTP composition. No turn runtime
  * is mounted here: cron may repair scheduling, never execute a model/tool. */
@@ -135,6 +136,35 @@ export function buildCfScheduler(env: Env): CfScheduler {
       resolveIntegrationsDb: () =>
         env.INTEGRATIONS_DB ? new CfD1SqlClient(env.INTEGRATIONS_DB) : null,
     }),
+  });
+
+  // Bounded D1 outbox wakeup reconciler (#589): recovers cloud-mode sessions
+  // whose initial SessionDO notification was lost and which have no DO alarm.
+  scheduler.register({
+    name: "session-execution-wakeup-recovery",
+    cron: envCron(env, "SESSION_WAKEUP_RECOVERY_CRON", "* * * * *"),
+    handler: async () => {
+      await forEachShardServices(env, async (_services, shardName) => {
+        const db = (env as unknown as Record<string, D1Database | undefined>)[shardName];
+        if (!db) return;
+        const report = await reconcileCfSessionExecutionWakeups({
+          env,
+          sql: new CfD1SqlClient(db),
+          limit: 20,
+          onError: (err) =>
+            logError(
+              { op: "cron.session_execution_wakeup_recovery", shard: shardName, err },
+              "Session execution wakeup recovery deferred",
+            ),
+        });
+        if (report.dispatched > 0 || report.failed > 0) {
+          log(
+            { op: "cron.session_execution_wakeup_recovery", shard: shardName, ...report },
+            "session execution wakeup recovery pass finished",
+          );
+        }
+      });
+    },
   });
 
   // Design §0.0 rule 14: the agent worker reaches the Sandbox DOs, so it runs

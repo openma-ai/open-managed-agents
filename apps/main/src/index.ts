@@ -183,6 +183,13 @@ import { cfApiKeyStorage } from "./lib/cf-api-key-storage";
 import { CfSessionRouter } from "./lib/cf-session-router";
 import { CfManagedRuntimeFetcher } from "./lib/cf-managed-runtime-fetcher";
 import { CfManagedSessionRuntimeAdapter } from "./lib/cf-managed-session-runtime";
+import { dispatchCfSessionWakeupBatch } from "./lib/cf-session-wakeup-queue";
+import {
+  createCfQueue,
+  isSessionExecutionWakeupMessage,
+  type CfBatch,
+  type SessionExecutionWakeupMessage,
+} from "@open-managed-agents/queue";
 import { buildCfManagedSandboxExecRoutes, execCfManagedSandbox } from "./lib/cf-managed-sandbox-exec";
 import { registerCfEvalDeps } from "./eval-runner";
 import { createManagedEvalRuntime, EvalBenchmarkStore } from "@open-managed-agents/evals-runner";
@@ -1015,6 +1022,19 @@ function managedSessionsCompositionFor(ctx: AppCtx): SqlManagedSessionsCompositi
           doRuntime: new CfManagedSessionRuntimeAdapter(
             new CfManagedRuntimeFetcher(ctx.env),
             () => cfSandboxImageCatalog(ctx.env as unknown as { SANDBOX_IMAGES?: string }),
+            ctx.env.SESSION_WAKEUP_QUEUE
+              ? {
+                  wakeupQueue: createCfQueue<SessionExecutionWakeupMessage>({
+                    binding: ctx.env.SESSION_WAKEUP_QUEUE,
+                  }),
+                  onWakeupPublishError: (err, msg) => {
+                    logError(
+                      { op: "cf.session_wakeup.publish_failed", session_id: msg.sessionId, err },
+                      "failed to publish fallback session execution wakeup",
+                    );
+                  },
+                }
+              : undefined,
           ),
         })
       : createCfSessionRuntimeBackend({
@@ -1844,14 +1864,25 @@ export default {
       );
     }
   },
-  // Cloudflare Queue consumer for R2 Event Notifications on MEMORY_BUCKET.
-  // The runtime-agnostic dispatcher routes to the main consumer or the
-  // DLQ subscriber based on `batch.queue`. Handler bodies live in
-  // packages/queue/handlers/* (main) and lib/cf-queue-handlers.ts (DLQ
-  // notification + AE recording, which is CF-specific plumbing).
-  async queue(batch: MessageBatch<R2EventMessage>, env: Env, _ctx: ExecutionContext): Promise<void> {
+  // Cloudflare Queue consumer for R2 Event Notifications on MEMORY_BUCKET
+  // and session-execution wakeups (SESSION_WAKEUP_QUEUE, #589).
+  async queue(
+    batch: MessageBatch<R2EventMessage | SessionExecutionWakeupMessage>,
+    env: Env,
+    _ctx: ExecutionContext,
+  ): Promise<void> {
+    if (
+      batch.queue.includes("session-wakeup")
+      || (batch.messages.length > 0 && batch.messages.every((m) => isSessionExecutionWakeupMessage(m.body)))
+    ) {
+      await dispatchCfSessionWakeupBatch(
+        batch as unknown as CfBatch<SessionExecutionWakeupMessage>,
+        env,
+      );
+      return;
+    }
     const q = buildCfMemoryQueue(env);
-    await dispatchCfMemoryQueueBatch(batch, q);
+    await dispatchCfMemoryQueueBatch(batch as MessageBatch<R2EventMessage>, q);
   },
 };
 

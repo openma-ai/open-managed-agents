@@ -27,6 +27,14 @@ describe("loadNodeConfig", () => {
     expect(config.blobs.memory).toEqual({ kind: "localfs", dir: "./data/memory-blobs" });
     expect(config.blobs.files).toEqual({ kind: "localfs", dir: "./data/files-blobs" });
     expect(config.memoryQueue).toBe("auto");
+    expect(config.sessionWakeupQueue).toEqual({
+      mode: "auto",
+      reconcileIntervalMs: 15_000,
+      reconcileBatchSize: 50,
+      sqlPollIntervalMs: 250,
+      visibilityTimeoutMs: 60_000,
+      maxRetries: 5,
+    });
     expect(config.realtime).toEqual({ mode: "memory", pollIntervalMs: 300 });
     expect(config.execution.concurrency).toBe(8);
     expect(config.workspace).toEqual({ strategy: "ephemeral", checkpointIntervalMs: 60_000, sandboxLeaseTtlMs: 1_800_000 });
@@ -186,6 +194,34 @@ describe("loadNodeConfig", () => {
   it("keeps the serverless-mode requirements", () => {
     expect(() => loadNodeConfig({ ...minimal, OPENMA_PROCESS_MODE: "serverless", DATABASE_URL: "mysql://u:p@h/db" }))
       .toThrow(/DATABASE_URL must be PostgreSQL in serverless mode/);
+  });
+
+  it("parses and validates SESSION_WAKEUP_QUEUE settings", () => {
+    const custom = loadNodeConfig({
+      ...minimal,
+      SESSION_WAKEUP_QUEUE: "sql",
+      SESSION_WAKEUP_RECONCILE_INTERVAL_MS: "5000",
+      SESSION_WAKEUP_RECONCILE_BATCH_SIZE: "25",
+      SESSION_WAKEUP_SQL_POLL_INTERVAL_MS: "100",
+      SESSION_WAKEUP_VISIBILITY_TIMEOUT_MS: "30000",
+      SESSION_WAKEUP_MAX_RETRIES: "3",
+    });
+    expect(custom.sessionWakeupQueue).toEqual({
+      mode: "sql",
+      reconcileIntervalMs: 5_000,
+      reconcileBatchSize: 25,
+      sqlPollIntervalMs: 100,
+      visibilityTimeoutMs: 30_000,
+      maxRetries: 3,
+    });
+    expect(loadNodeConfig({ ...minimal, SESSION_WAKEUP_QUEUE: "external" }).sessionWakeupQueue?.mode).toBe("external");
+    expect(loadNodeConfig({ ...minimal, SESSION_WAKEUP_QUEUE: "poll" }).sessionWakeupQueue?.mode).toBe("poll");
+    expect(() => loadNodeConfig({ ...minimal, SESSION_WAKEUP_QUEUE: "kafka" }))
+      .toThrow(/SESSION_WAKEUP_QUEUE must be/);
+    expect(() => loadNodeConfig({ ...minimal, SESSION_WAKEUP_RECONCILE_INTERVAL_MS: "50" }))
+      .toThrow(/SESSION_WAKEUP_RECONCILE_INTERVAL_MS/);
+    expect(() => loadNodeConfig({ ...minimal, SESSION_WAKEUP_RECONCILE_BATCH_SIZE: "0" }))
+      .toThrow(/SESSION_WAKEUP_RECONCILE_BATCH_SIZE/);
   });
 
   it("parses OMA_VIRTUAL_UNIT_PRICES, OMA_WORKSPACE_QUOTA, and OMA_WORKSPACE_QUOTA_ON_ERROR with strict validation", () => {

@@ -237,6 +237,23 @@ export async function handleSessionDoHttpRequest(
     await port.ensureToolDispatchController().wakeFromExternal();
     return new Response(null, { status: 204 });
   }
+  if (request.method === "POST" && url.pathname === "/__internal/execution/wake") {
+    if (port.rawState?.terminated_at != null || port.rawState?.status === "terminated") {
+      return new Response(null, { status: 204 });
+    }
+    if (!port.rawState?.session_id) {
+      return Response.json(
+        { error: "session_uninitialized" },
+        { status: 409 },
+      );
+    }
+    await port.multiplexAlarm({
+      reason: "queue_wakeup",
+      atMs: Date.now() + ENQUEUE_WAKE_DELAY_MS,
+    });
+    await port.recoverExecutionQueue();
+    return new Response(null, { status: 204 });
+  }
   if (request.method === "POST" && url.pathname.startsWith(BRAIN_INTERNAL_PREFIX)) {
     return handleSessionDoBrainRequest(port.brainBridgeHost(), url.pathname, request);
   }

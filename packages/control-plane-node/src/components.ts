@@ -8,6 +8,11 @@
 
 import type { EmailSender } from "@open-managed-agents/email";
 import type {
+  DeadLetterQueue,
+  Queue,
+  SessionExecutionWakeupMessage,
+} from "@open-managed-agents/queue";
+import type {
   SessionCreateAdmissionPort,
   WorkspaceUsageSourcePort,
 } from "@open-managed-agents/managed-agents-application";
@@ -36,6 +41,20 @@ export interface NodeRealtime {
   stop?(): Promise<void> | void;
 }
 
+export interface NodeSessionWakeupQueueComponent {
+  queue: Queue<SessionExecutionWakeupMessage>;
+  dlq?: DeadLetterQueue<SessionExecutionWakeupMessage> | null;
+  /** `"native"` = broker/push queue (zero execution-table polling); `"sql"` = SQL-table queue fallback. */
+  kind?: "native" | "sql";
+  /** Shown in /health as backends.session_wakeup_queue. */
+  description: string;
+  stop?(): Promise<void> | void;
+}
+
+export type NodeSessionWakeupQueueOverride =
+  | NodeSessionWakeupQueueComponent
+  | Queue<SessionExecutionWakeupMessage>;
+
 export interface NodeComponents {
   config: NodeConfig;
   database: NodeDatabase;
@@ -49,6 +68,10 @@ export interface NodeComponents {
    * runs Session sandboxes). */
   sessionSandboxAdapter?: NodeSessionSandboxAdapter;
   realtime: NodeRealtime;
+  /** Optional custom session-execution wakeup queue adapter (#589).
+   *  Overrides `SESSION_WAKEUP_QUEUE` default adapter selection (and is required
+   *  when `SESSION_WAKEUP_QUEUE=external`). */
+  sessionWakeupQueue?: NodeSessionWakeupQueueOverride;
   blobs: NodeBlobs;
   /** Replace individual managed-platform stores; anything omitted is SQL-backed. */
   stores?: Partial<NodePlatformStores>;
