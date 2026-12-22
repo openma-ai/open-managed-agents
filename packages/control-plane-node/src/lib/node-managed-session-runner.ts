@@ -243,11 +243,11 @@ class NodeTurnLifecycleController {
     this.transition({ kind: "StartLoseLease" });
   }
 
-  settleIfActive(reason: unknown): void {
+  settleIfActive(signal: AbortSignal): void {
     if (this.machine.state.phase !== "Active") return;
-    if (reason === "lease_lost") {
+    if (signal.reason === "lease_lost") {
       this.loseLease();
-    } else if (reason === INTERRUPT_REQUESTED) {
+    } else if (signal.reason === INTERRUPT_REQUESTED) {
       this.interruptTurn();
     } else {
       this.failTurn();
@@ -2268,7 +2268,7 @@ export class DefaultNodeManagedSessionRunner
         );
       }
     } finally {
-      lifecycle.settleIfActive(abortController.signal.reason);
+      lifecycle.settleIfActive(abortController.signal);
       const runFailed = lifecycle.isFailedOrLeaseLost;
       const interrupted = lifecycle.isInterrupted;
       let finalizationError: Error | undefined;
