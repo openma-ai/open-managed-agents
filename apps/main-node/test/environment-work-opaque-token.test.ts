@@ -11,6 +11,7 @@ import { WebCryptoAesGcm } from "../../../packages/integrations-adapters-cf/src/
 import { loadNodeConfig } from "../src/config";
 import { nodeDefaults } from "../src/components";
 import { createNodeControlPlane } from "../src/control-plane";
+import { createFakeNodeSessionSandboxAdapter } from "./helpers/fake-v2-adapter";
 
 const SKILL_MD = `---
 name: skill-guide
@@ -100,9 +101,11 @@ describe("Node HTTP opaque Environment Work sessions_token (#561)", () => {
         SESSION_OUTPUTS_DIR: join(root, "outputs"),
       }),
       {
-        sandbox: async () => {
-          throw new Error("No sandbox launch in HTTP auth test");
-        },
+        sessionSandboxAdapter: createFakeNodeSessionSandboxAdapter({
+          create: async () => {
+            throw new Error("No sandbox launch in HTTP auth test");
+          },
+        }),
       },
     );
     const rawSql = components.database.sql;

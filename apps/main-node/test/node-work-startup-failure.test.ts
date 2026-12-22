@@ -4,6 +4,7 @@ import { expect, it } from "vitest";
 import { loadNodeConfig } from "../src/config";
 import { nodeDefaults } from "../src/components";
 import { createNodeControlPlane } from "../src/control-plane";
+import { createFakeNodeSessionSandboxAdapter } from "./helpers/fake-v2-adapter";
 import { WebCryptoAesGcm } from "../../../packages/integrations-adapters-cf/src/index";
 import { seedSandboxGatewaySessionRows } from "../../../packages/sandbox-gateway/test/gateway-store-conformance";
 
@@ -11,7 +12,7 @@ it("actual Node HTTP atomically settles startup failure, fences later inputs and
   const root = await mkdtemp(join(process.cwd(),".test-artifacts/startup-"));
   const secretRoot = "test-root-secret-not-production";
   const components = await nodeDefaults(loadNodeConfig({NODE_ENV:"test",AUTH_DISABLED:"0",API_KEY:"admin",PLATFORM_ROOT_SECRET:secretRoot,PUBLIC_BASE_URL:"https://control.test",MEMORY_QUEUE:"disabled",LOG_LEVEL:"silent",PROCESS_MODE:"api",
-    DATABASE_PATH:join(root,"db.sqlite"),AUTH_DATABASE_PATH:join(root,"auth.sqlite"),SANDBOX_WORKDIR:join(root,"sandboxes"),MEMORY_BLOB_DIR:join(root,"memory"),FILES_BLOB_DIR:join(root,"files"),SESSION_OUTPUTS_DIR:join(root,"outputs")}),{sandbox:async()=>{throw new Error("No launch");}});
+    DATABASE_PATH:join(root,"db.sqlite"),AUTH_DATABASE_PATH:join(root,"auth.sqlite"),SANDBOX_WORKDIR:join(root,"sandboxes"),MEMORY_BLOB_DIR:join(root,"memory"),FILES_BLOB_DIR:join(root,"files"),SESSION_OUTPUTS_DIR:join(root,"outputs")}),{sessionSandboxAdapter:createFakeNodeSessionSandboxAdapter({create:async()=>{throw new Error("No launch");}})});
   const cp = await createNodeControlPlane(components);
   const sql = components.database.sql;
   try {

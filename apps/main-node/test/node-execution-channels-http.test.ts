@@ -4,6 +4,7 @@ import { expect, it } from "vitest";
 import { loadNodeConfig } from "../src/config";
 import { nodeDefaults } from "../src/components";
 import { createNodeControlPlane } from "../src/control-plane";
+import { createFakeNodeSessionSandboxAdapter } from "./helpers/fake-v2-adapter";
 import { SqlSessionExecutionCoordinator } from "@open-managed-agents/session-runtime-sql/coordination";
 import { createSqlGatewaySandboxTokenStore } from "../../../packages/sandbox-gateway-sql/src/index";
 import { issueSandboxToken } from "../../../packages/sandbox-gateway/src/index";
@@ -11,7 +12,7 @@ import { issueSandboxToken } from "../../../packages/sandbox-gateway/src/index";
 it("actual Node HTTP authority returns only current all-scope channels, never creates a token", async () => {
   const root = await mkdtemp(join(process.cwd(), ".test-artifacts/channels-"));
   const components = await nodeDefaults(loadNodeConfig({NODE_ENV:"test",AUTH_DISABLED:"0",API_KEY:"admin",PLATFORM_ROOT_SECRET:"test-root-secret-not-production",PUBLIC_BASE_URL:"https://control.test",MEMORY_QUEUE:"disabled",LOG_LEVEL:"silent",PROCESS_MODE:"api",
-    DATABASE_PATH:join(root,"db.sqlite"),AUTH_DATABASE_PATH:join(root,"auth.sqlite"),SANDBOX_WORKDIR:join(root,"sandboxes"),MEMORY_BLOB_DIR:join(root,"memory"),FILES_BLOB_DIR:join(root,"files"),SESSION_OUTPUTS_DIR:join(root,"outputs")}),{sandbox:async()=>{throw new Error("No provider launch in channels authority");}});
+    DATABASE_PATH:join(root,"db.sqlite"),AUTH_DATABASE_PATH:join(root,"auth.sqlite"),SANDBOX_WORKDIR:join(root,"sandboxes"),MEMORY_BLOB_DIR:join(root,"memory"),FILES_BLOB_DIR:join(root,"files"),SESSION_OUTPUTS_DIR:join(root,"outputs")}),{sessionSandboxAdapter:createFakeNodeSessionSandboxAdapter({create:async()=>{throw new Error("No provider launch in channels authority");}})});
   const cp = await createNodeControlPlane(components);
   try {
     const admin = async (path:string, body:unknown) => {
