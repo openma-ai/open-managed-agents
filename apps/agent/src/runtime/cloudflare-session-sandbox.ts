@@ -336,10 +336,9 @@ export function executionEgress(
   ) => {
     const s = deps.session();
     if (!s.sessionId || !s.tenantId) return;
-    if (policy !== undefined) {
-      const channels = await deps.channelHosts?.() ?? [];
-      lastNetworking = outboundNetworkingFromEgressPolicy(policy, channels);
-    }
+    const nextNetworking = policy !== undefined
+      ? outboundNetworkingFromEgressPolicy(policy, await deps.channelHosts?.() ?? [])
+      : lastNetworking;
     const incarnation = current === undefined ? null : (await runtime.describeSandbox()).incarnation;
     if (current !== undefined && !incarnation) throw new Error("Sandbox token requires a physical container incarnation");
     const tokenSha256 = current === undefined ? null : await tokenFor({ workspaceId: s.tenantId, sessionId: s.sessionId, ...current }, incarnation!);
@@ -350,8 +349,9 @@ export function executionEgress(
       ...(deps.env?.PUBLIC_BASE_URL ? { controlPlaneBaseUrl: deps.env.PUBLIC_BASE_URL } : {}),
       // Preserve limited networking even on revoke (between turns) so
       // background processes cannot bypass environment policy while idle.
-      ...(lastNetworking === undefined ? {} : { networking: lastNetworking }),
+      ...(nextNetworking === undefined ? {} : { networking: nextNetworking }),
     });
+    lastNetworking = nextNetworking;
   };
   return {
     attach: ({ runtime, policy }) => bind(runtime, fence?.(), policy),

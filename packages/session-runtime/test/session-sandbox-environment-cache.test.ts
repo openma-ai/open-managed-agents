@@ -26,7 +26,7 @@ const planOf = (sessionId: string): SandboxPlan => ({
 
 /** A fake adapter: its refs are arbitrary strings the core must not read. */
 function harness(options: {
-  acquire?: (from: SandboxPlan["from"]) => "gone" | Error | undefined;
+  acquire?: (from: SandboxPlan["from"]) => "gone" | Error | Promise<"gone" | Error | undefined> | undefined;
   snapshot?: () => Promise<EnvironmentSnapshotRef>;
   restrictEgress?: () => Promise<void>;
   setup?: () => Promise<void>;
@@ -51,12 +51,13 @@ function harness(options: {
   const deleted: string[] = [];
   const logs: string[] = [];
   const warnReasons: string[] = [];
+  const warnFields: Array<Record<string, unknown>> = [];
   const warnings: EnvironmentCacheWarning[] = [];
   const lifecycle = {
     handle: "changes", maxLifetimeMs: null,
     acquire: async ({ scope, plan }: { scope: { sessionId: string }; plan: SandboxPlan }) => {
       acquires.push({ sessionId: scope.sessionId, plan });
-      const result = options.acquire?.(plan.from);
+      const result = await options.acquire?.(plan.from);
       if (result === "gone") return "gone";
       if (result instanceof Error) throw result;
       return { runtime: "rt_" + ++n, handle: { provider: "fake", runtimeId: "h_" + n } };
@@ -86,6 +87,7 @@ function harness(options: {
       info: (f) => logs.push(String(f.path)),
       warn: (f) => {
         logs.push(String(f.path));
+        warnFields.push(f);
         if (f.reason !== undefined) warnReasons.push(String(f.reason));
       },
     },
@@ -110,7 +112,7 @@ function harness(options: {
     return acquired;
   };
   const storeKey = "sandbox_prepared_base:v1:fake:k1";
-  return { cache, data, stores, acquire, session, acquires, sessionFroms, builds, released, setups, deleted, logs, warnReasons, warnings, storeKey, advance: (ms: number) => { now += ms; } };
+  return { cache, data, stores, acquire, session, acquires, sessionFroms, builds, released, setups, deleted, logs, warnReasons, warnFields, warnings, storeKey, advance: (ms: number) => { now += ms; } };
 }
 
 const snapshotFrom = (ref: string): SandboxPlan["from"] => ({ environmentSnapshot: { adapter: "fake", ref } });
@@ -581,6 +583,76 @@ describe("EnvironmentCache", () => {
     await h.cache.dispose();
     await h.acquire("s3");
     expect(h.warnReasons.filter((r) => r === "malformed_entry")).toHaveLength(2);
+  });
+
+  it("INV-S12 anti-vacuity (test_neg_environment_cache_post_dispose_resurrection): concurrent dispose() during acquire() prevents #pending and #hitFailures resurrection", async () => {
+    // 1. Concurrent dispose() while acquire() is awaiting cold image start.
+    let coldEntered!: () => void;
+    const coldEnteredPromise = new Promise<void>((resolve) => { coldEntered = resolve; });
+    let releaseCold!: () => void;
+    const coldGate = new Promise<undefined>((resolve) => { releaseCold = () => resolve(undefined); });
+
+    const h1 = harness({
+      acquire: (from) => {
+        if ("image" in from) {
+          coldEntered();
+          return coldGate;
+        }
+        return undefined;
+      },
+    });
+
+    const acquirePromise = h1.acquire("s1");
+    await coldEnteredPromise;
+    await h1.cache.dispose();
+    releaseCold();
+    const acquired = await acquirePromise;
+    expect(acquired).not.toBe("gone");
+
+    // Subsequent prepared() must start zero background builds and record nothing.
+    h1.cache.prepared(scopeOf("s1"));
+    await h1.cache.idle();
+    expect(h1.builds()).toHaveLength(0);
+    expect(h1.data.size).toBe(0);
+
+    // 2. Concurrent dispose() while acquire() is awaiting a failing snapshot start must not repopulate #hitFailures.
+    let snapEntered!: () => void;
+    const snapEnteredPromise = new Promise<void>((resolve) => { snapEntered = resolve; });
+    let failSnapshot!: (err: Error) => void;
+    let interceptSnapshot = true;
+
+    const h2 = harness({
+      acquire: (from) => {
+        if ("environmentSnapshot" in from) {
+          if (interceptSnapshot) {
+            interceptSnapshot = false;
+            snapEntered();
+            return new Promise<Error>((resolve) => { failSnapshot = resolve; });
+          }
+          return new Error("503 transient");
+        }
+        return undefined;
+      },
+    });
+    h2.data.set(h2.storeKey, JSON.stringify({
+      state: "ready",
+      snapshot: { adapter: "fake", ref: "snap-ref-1" },
+      createdAtMs: 0,
+    }));
+
+    const snapAcquirePromise = h2.acquire("s1");
+    await snapEnteredPromise;
+    await h2.cache.dispose();
+    failSnapshot(new Error("503 during dispose"));
+    await snapAcquirePromise;
+
+    // A later post-dispose snapshot start failure must observe consecutiveFailures === 1
+    // (proving the resumed acquire() did not resurrect #hitFailures after dispose()).
+    await h2.acquire("s2");
+    const startFailures = h2.warnFields.filter((f) => f.path === "start_failed");
+    expect(startFailures).toHaveLength(2);
+    expect(startFailures[0]?.consecutiveFailures).toBe(1);
+    expect(startFailures[1]?.consecutiveFailures).toBe(1);
   });
 });
 

@@ -1,0 +1,239 @@
+// Compiled Formal Verification Ledger — Single Source of Truth
+//
+// Ring 0 source of truth for Formal-Verification-Driven Design (FVDD / VGD / PDD).
+// Every Safety (`INV-S*`), Liveness (`INV-L*`), and Security (`INV-SEC*`) invariant
+// is bound to concrete module owners, verification gates, and anti-vacuity negative
+// tests. `spec/invariants.md` is an auto-rendered read-only view; narrative CALM
+// tables and 5-ring topology documentation live in `spec/architecture.md`.
+//
+// Verify directly (lex/parse/type/path/zero-drift view):
+//   ilvm check spec/ledger.ilvm --root . --require-prefix INV-S,INV-L,INV-SEC --verify-markdown spec/invariants.md
+// Regenerate read-only Markdown view:
+//   ilvm build spec/ledger.ilvm --emit markdown --out spec/invariants.md
+
+ledger openma_invariants version 1
+
+obligation INV-S1 {
+  category: Safety,
+  description: "Projection event-log monotonicity and deterministic rebuildability",
+  formal: "`appliedSeq` never decreases; `lastCompactedSeq <= appliedSeq`, `lastStatusSeq <= appliedSeq`, `interruptRequestedSeq <= appliedSeq`; `rebuildSessionProjection(1..N)` produces byte-identical state to incremental `foldSessionEvent`; SQLite/D1 `applyEvents` refuses stale `applied_seq` overwrites via CAS",
+  modules: ["packages/session-fsm/src/session-projection/invariants.ts"],
+  gate: "Slot 2 (BFS) + Slot 5 (DST + Differential Oracle) + Slot 6 (SQL Authority)",
+  anti_vacuity: "test_neg_seq_regression",
+}
+
+obligation INV-S2 {
+  category: Safety,
+  description: "Open-call counters and projection phase consistency",
+  formal: "`openWorkerCount`, `openClientCount`, `openUnknownCount` always equal exact counts in `openCalls`; `openWorkerCount > 0 <=> phase === \"parked_worker\"` with `readyKind === \"none\"`; `openWorkerCount === 0 && openClientCount > 0 => phase === \"requires_action\"` with `readyKind === \"none\"`; `phase === \"requires_action\" => readyKind === \"none\"`",
+  modules: ["packages/session-fsm/src/session-projection/invariants.ts"],
+  gate: "Slot 2 (BFS) + Slot 5 (DST + Differential Oracle)",
+  anti_vacuity: "test_neg_open_call_phase_drift",
+}
+
+obligation INV-S3 {
+  category: Safety,
+  description: "Single active claim fence and strictly monotonic `claimGeneration`",
+  formal: "Any active `claim` has non-empty `ownerId`/`attemptId` and `claim.generation === claimGeneration >= 1`; stale `(ownerId, attemptId, generation)` renewals or settles are rejected; reclaiming an expired claim strictly increments `claimGeneration`",
+  modules: ["packages/session-fsm/src/session-projection/invariants.ts"],
+  gate: "Slot 2 (BFS) + Slot 6 (SQL Authority)",
+  anti_vacuity: "test_neg_stale_fence_settle",
+}
+
+obligation INV-S4 {
+  category: Safety,
+  description: "Absorbing `terminated` phase and Persist-Before-Effect turn exclusivity",
+  formal: "In `session-projection`, `phase === \"terminated\"` implies `readyKind === \"none\"`, `readyAtMs === null`, `openCalls.size === 0`, and `activeOutcomeId === null` (even after `claim_settled`); in `session-turn`, no external model/tool/settle effect fires while `pendingPersist === true`, stale `fenceGeneration`/`opId` outcomes are rejected, `lease_lost` stops work with zero commits, and `terminated` rejects all transitions",
+  modules: ["packages/session-fsm/src/session-projection/invariants.ts", "packages/session-fsm/src/session-turn/invariants.ts"],
+  gate: "Slot 2 (BFS) + Slot 5 (DST + Per-await Cancel-Safety; also `test_neg_effect_before_persist`, `test_neg_driver_settle_after_lease_lost`, `test_neg_driver_effect_before_persist`) + Slot 6 (SQL Authority)",
+  anti_vacuity: "test_neg_resurrect_terminated",
+}
+
+obligation INV-S5 {
+  category: Safety,
+  description: "Tool concurrency lock compatibility and fail-closed path/capability resolution",
+  formal: "`exclusive` never overlaps any claimed call; `resource_serial` never overlaps same normalized `resourceKey` or overlapping dir/file path; per-session active claimed count never exceeds `maxSessionConcurrency`; malformed or throwing `resolveCall` fails closed to `{ concurrency: \"exclusive\", sideEffects: true }`",
+  modules: ["packages/session-fsm/src/tool-request/invariants.ts", "packages/session-runtime-contract/src/tool-dispatch.ts"],
+  gate: "Slot 2 (BFS) + Slot 3 (Property Harness) + Slot 5 (DST + Differential Oracle) + Slot 6 (SQL Authority; also `test_neg_overlapping_exclusive_claim`)",
+  anti_vacuity: "test_neg_tool_path_traversal",
+}
+
+obligation INV-S6 {
+  category: Safety,
+  description: "Bounded outcome supervision loop",
+  formal: "`0 <= outcomeIteration <= maxOutcomeIterations` with `maxOutcomeIterations >= 1`; `evaluating_outcome` requires `outcomeActive === true` and `outcomeIteration < maxOutcomeIterations`; terminal outcome results clear `outcomeActive`",
+  modules: ["packages/session-fsm/src/session-turn/invariants.ts"],
+  gate: "Slot 2 (BFS)",
+  anti_vacuity: "test_neg_unbounded_outcome_loop",
+}
+
+obligation INV-S7 {
+  category: Safety,
+  description: "ToolRequest lifecycle shape, lease fencing, idempotency, and non-idempotent expiry safety",
+  formal: "`revision >= 1`; `attemptCount >= 0`; strict state-field exclusivity (`queued` => no claim/result/cancel; `claimed` => active claim with `generation === attemptCount >= 1`; `completed` => non-null result, no claim/cancel; `cancelled` => non-null `cancelledAtMs`, no claim/result); non-idempotent (`resource_serial` or `exclusive`) requests never return to `queued` after claim and settle expired leases permanently to `completed` with `outcome: \"dispatched_unknown\"`; idempotent (`parallel_safe`) requests with `attemptCount >= maxAttempts` settle permanently to `completed` with `exhausted: true`; active `renew`/`complete`/fenced `cancel` require exact `(requestId, workspaceId, sessionId, ownerId, attemptId, generation, leaseExpiresAtMs)` match and `leaseExpiresAtMs > nowMs`; same-fence `complete` replay is idempotent (`replayed`) while mismatched fences return `lost`; `enqueue` enforces exact `(id, idempotencyKey, payloadFingerprint)` parity",
+  modules: ["packages/session-fsm/src/tool-request/invariants.ts"],
+  gate: "Slot 2 (BFS) + Slot 5 (DST + Differential Oracle) + Slot 6 (SQL Authority; also `test_neg_stale_fence_complete`)",
+  anti_vacuity: "test_neg_mutating_requeue_on_expiry",
+}
+
+obligation INV-S8 {
+  category: Safety,
+  description: "EnvironmentWork lifecycle shape, single consumable work, monotonic generation, and ADR 0005 confinement",
+  formal: "Single consumable session work with monotonic `claimGeneration`, non-reclaimable `stopping`/`stopped`, fresh lease TTL on claim/reclaim, and ADR 0005 bearer/host claim confinement: `queued` allows only live `ack`; `starting`/`active` allow `work_control` after TTL and `session_access` only while live; `stopping` allows `work_control` and live host `isCurrent`/`publish` only, never `session_access` or host `open`; `stopped` exposes `claim === null` and rejects all bearer/`open`/`isCurrent` access, permitting only `publish_final` when `stoppedAtMs <= lastClaimAtMs + heartbeatTtlSeconds * 1000`",
+  modules: ["packages/session-fsm/src/environment-work/invariants.ts"],
+  gate: "Slot 2 (BFS) + Slot 5 (DST + Differential Oracle) + Slot 6 (SQL Authority; also `test_neg_expired_bearer_session_write`, `test_neg_duplicate_consumable_session_work`, `test_neg_generation_reset_after_stop`)",
+  anti_vacuity: "test_neg_reclaim_stopping_work",
+}
+
+obligation INV-S9 {
+  category: Safety,
+  description: "SessionSandbox phase exclusivity, retired-handle tombstones, and snapshot discard disjointness",
+  formal: "`none` and `released` carry no handle/runStartedAt/pauseRef; `released` always clears `latestSnapshot` to `none` and rejects all lifecycle transitions; `running` requires handle and finite `runStartedAt`; `paused` requires handle and `pauseRef`; `lost` carries no handle; fresh `acquire` refuses to overwrite a `taken` `latestSnapshot` unless `preparedFallback` is true; `retiredHandles` tombstones are unique, grow-only, monotonic (`released: false -> true`), and never overlap live `recordedHandle`; `pendingDiscards` contains unique snapshot refs disjoint from all live referenced snapshots (`latestSnapshot` and `pauseRef`); condemned snapshots in `pendingDiscards` cannot be resurrected by lifecycle transitions; `version` increments by `+1` per transition; `lifecycleRevision` advances by `+1` on lifecycle actions while staying unchanged (and never synthesized when absent) on metadata-only actions",
+  modules: ["packages/session-fsm/src/session-sandbox/invariants.ts"],
+  gate: "Slot 2 (BFS) + Slot 5 (DST) + SessionSandbox CAS Suite (also `test_neg_acquire_overwrites_snapshot`, `test_neg_discard_live_snapshot`, `test_neg_released_reopen`)",
+  anti_vacuity: "test_neg_resurrect_retired_handle",
+}
+
+obligation INV-S10 {
+  category: Safety,
+  description: "Subagent pool concurrency bound, active-turn coupling, and idempotent close",
+  formal: "`activeTurnCount + pendingCreates <= maxConcurrent` with `maxConcurrent >= 1`, `pendingCreates >= 0`; strict active-turn status coupling (`activeTurn === true` iff `status === \"running\"`); closed-child send rejection (`send` rejected while `status === \"closed\"`); unique FIFO pending message queue (restored `running` facts always fold to `\"interrupted\"` with `activeTurn === false` and delivered message IDs excluded from `pending`); non-aborted `turn_failed` always stops the loop (`activeTurn === false`) without dropping queued messages; idempotent `close` (closing an already-closed child emits zero `emit_thread_terminated` effects)",
+  modules: ["packages/session-fsm/src/subagent/invariants.ts"],
+  gate: "Slot 2 (BFS) + Slot 5 (DST) + SessionSubagents Suite (also `test_neg_send_to_closed_subagent`, `test_neg_restored_running_active_turn`, `test_neg_failed_subagent_infinite_loop`)",
+  anti_vacuity: "test_neg_subagent_over_capacity",
+}
+
+obligation INV-S11 {
+  category: Safety,
+  description: "EvalTrial lifecycle exclusivity, bounded retries, terminal absorption, and scheduling order",
+  formal: "`pending` carries no phase/session/endedAt; `running` carries non-empty `sessionId`, phase in `provisioning`/`agent`/`verifying`, `attempts < maxAttempts`, and `finalizeRetryCount < maxFinalizeRetries`; `messages` trials never enter `verifying` and keep `0 <= currentMessageIndex < totalMessages`; `agent` phase in `messages` or `harbor/agent` requires `messageEventId`; terminal trials (`completed`/`failed`/`cancelled`) always set `phase === \"done\"` and `endedAtMs`; `completed` requires finite `reward`; terminal trials reject all further transitions; `selectNextEvalTrialSlots` never exceeds `concurrencyLimit` and strictly obeys trial-index-major ordering",
+  modules: ["packages/session-fsm/src/eval-trial/invariants.ts"],
+  gate: "Slot 2 (BFS) + Slot 5 (DST) + EvalsRunner Suite (also `test_neg_eval_failed_missing_done_phase`, `test_neg_eval_unbounded_retries`, `test_neg_eval_concurrency_overflow`)",
+  anti_vacuity: "test_neg_eval_terminal_reopen",
+}
+
+obligation INV-S12 {
+  category: Safety,
+  description: "`EnvironmentCache` post-dispose non-resurrection across concurrent `acquire()` awaits",
+  formal: "`dispose()` is absorbing: once `#disposed === true`, any concurrent `acquire()` resuming across `await` (including cold image start or snapshot start failure) never repopulates `#pending` or `#hitFailures`, and a subsequent `prepared(scope)` starts zero background snapshot builds",
+  modules: ["packages/session-runtime/src/session-sandbox-environment-cache.ts"],
+  gate: "ILVM Tier 2 BFS + EnvironmentCache concurrency regression suite",
+  anti_vacuity: "test_neg_environment_cache_post_dispose_resurrection",
+}
+
+obligation INV-L1 {
+  category: Liveness,
+  description: "Fair lease expiry and reclaim progress",
+  formal: "Any claimed thread becomes reclaimable once `claimExpiresAtMs <= nowMs`, preventing permanent runner-crash deadlock",
+  modules: ["packages/session-fsm/src/session-projection/transition.ts"],
+  gate: "Slot 2 (BFS Liveness) + Slot 6 (SQL Authority)",
+  anti_vacuity: "test_neg_stuck_expired_lease",
+}
+
+obligation INV-L2 {
+  category: Liveness,
+  description: "Parked-tool and client-action wakeup convergence",
+  formal: "`readyKind !== \"none\"` implies `phase !== \"terminated\"`, zero open worker/client calls, `readyKind === \"outcome\" => activeOutcomeId !== null`, and `decideSessionStep` returns neither `\"idle\"` nor `\"terminated\"`; resolving the final blocking call wakes `\"model\"`",
+  modules: ["packages/session-fsm/src/session-projection/invariants.ts"],
+  gate: "Slot 2 (BFS Liveness) + Slot 5 (DST)",
+  anti_vacuity: "test_neg_lost_wakeup",
+}
+
+obligation INV-L3 {
+  category: Liveness,
+  description: "Turn progress and deadlock freedom",
+  formal: "Active phases (`preflight`, `calling_model`, `dispatching_tools`, `evaluating_outcome`, `settling`) always carry non-null `pendingOp`, `awaiting_tools` implies `openWorkerCalls > 0`, `awaiting_client` implies `openWorkerCalls === 0 && openClientCalls > 0`, and every non-terminated reachable `SessionTurnState` can reach `\"idle\"` or `\"terminated\"`",
+  modules: ["packages/session-fsm/src/session-turn/invariants.ts"],
+  gate: "Slot 2 (BFS Liveness) + Slot 5 (Per-await Cancel-Safety)",
+  anti_vacuity: "test_neg_turn_deadlock",
+}
+
+obligation INV-L4 {
+  category: Liveness,
+  description: "ToolRequest admission-order fairness, head-of-line publication, and terminal convergence",
+  formal: "Admission-order claim barriers block later conflicting requests behind earlier queued ones; `selectPublishableItems` partitions by `(workspaceId, sessionId, sessionThreadId ?? \"sthr_primary\")`, stops at the first `queued` or `claimed` request, skips `cancelled` and already-published requests, and emits unpublished `completed` results in strict `(createdAtMs, id)` order; every reachable non-terminal `ToolRequestPoolState` can converge to an absorbing published/cancelled terminal state without deadlock",
+  modules: ["packages/session-fsm/src/tool-request/invariants.ts"],
+  gate: "Slot 2 (BFS Liveness) + Slot 5 (DST + Differential Oracle) + Slot 6 (SQL Authority; also `test_neg_tool_request_deadlock`)",
+  anti_vacuity: "test_neg_out_of_order_publish",
+}
+
+obligation INV-L5 {
+  category: Liveness,
+  description: "EnvironmentWork starvation-free reclaim priority and terminal convergence",
+  formal: "Reclaim priority obeys `COALESCE(claim.claimedAtMs, createdAtMs) ASC, createdAtMs ASC, id ASC`: failed reservations yield to unoffered newer work, expired reservations/leases become reclaimable without worker-crash deadlock, and every reachable non-stopped state can reach `stopped`",
+  modules: ["packages/session-fsm/src/environment-work/invariants.ts"],
+  gate: "Slot 2 (BFS Liveness) + Slot 5 (DST + Differential Oracle) + Slot 6 (SQL Authority; also `test_neg_environment_work_deadlock`)",
+  anti_vacuity: "test_neg_retry_starvation_order",
+}
+
+obligation INV-L6 {
+  category: Liveness,
+  description: "SessionSandbox cleanup completeness and terminal convergence",
+  formal: "Every snapshot held before a transition and no longer held after (including snapshot `pauseRef` on `paused` and `lost` phases) enters `pendingDiscards`; every live handle on `release` or `lose` with `retire: true` enters `retiredHandles`; every reachable state has a finite path to clean `released` with empty `pendingDiscards` and all `retiredHandles` marked `released: true`; every non-`released` state with an unretired handle can return to `running`",
+  modules: ["packages/session-fsm/src/session-sandbox/invariants.ts"],
+  gate: "Slot 2 (BFS Liveness) + Slot 5 (DST)",
+  anti_vacuity: "test_neg_sandbox_cleanup_deadlock",
+}
+
+obligation INV-L7 {
+  category: Liveness,
+  description: "Subagent turn quiescence, FIFO queue drain, and parent-abort termination",
+  formal: "Every active child can settle to `activeTurn === false` via completion, failure, interrupt, or parent abort; every non-closed child with queued messages and available capacity can drain its `pending` queue to empty; every reachable `SubagentPoolState` can converge to a drained closed state (`pendingCreates === 0`, zero active turns, all children `closed`)",
+  modules: ["packages/session-fsm/src/subagent/invariants.ts"],
+  gate: "Slot 2 (BFS Liveness) + Slot 5 (DST)",
+  anti_vacuity: "test_neg_subagent_drain_deadlock",
+}
+
+obligation INV-L8 {
+  category: Liveness,
+  description: "EvalTrial bounded convergence and starvation-free scheduling",
+  formal: "Bounded retries and phase/interrupt timeouts ensure every reachable trial across `messages`, `harbor/agent`, and `harbor/oracle` can converge to terminal `done` (`completed`, `failed`, or `cancelled`), every non-terminal non-exhausted trial can reach `completed(done)`, and `selectNextEvalTrialSlots` never starves eligible pending trials while `active < limit`",
+  modules: ["packages/session-fsm/src/eval-trial/invariants.ts"],
+  gate: "Slot 2 (BFS Liveness) + Slot 5 (DST)",
+  anti_vacuity: "test_neg_eval_trial_deadlock",
+}
+
+obligation INV-SEC1 {
+  category: Security,
+  description: "Workspace/tenant and session isolation for projections and sandbox tokens",
+  formal: "Projection scopes and sandbox token verifications are strictly bound to `(workspaceId, sessionId)` and reject cross-session tokens",
+  modules: ["packages/sandbox-gateway/src/sandbox-token-authority.ts"],
+  gate: "Slot 3 (Property Harness) + Slot 6 (SQL Authority)",
+  anti_vacuity: "test_neg_cross_session_token",
+}
+
+obligation INV-SEC2 {
+  category: Security,
+  description: "Vault plaintext non-exfiltration and strict host matching",
+  formal: "`*.example.com` matches subdomains only, never apex `example.com` or suffix-spoofed `evil-example.com`; `normalizeHost` is idempotent, case-insensitive, and strips trailing dot; `compileVaultSubstitutions` never emits raw secret values in `env` or `placeholder` and skips archived credentials",
+  modules: ["packages/sandbox-gateway/src/vault-substitution.ts"],
+  gate: "Slot 3 (Property Harness)",
+  anti_vacuity: "test_neg_suffix_spoof_host_match",
+}
+
+obligation INV-SEC3 {
+  category: Security,
+  description: "Sandbox token immediate single-hash revocation and scope confinement",
+  formal: "`egress` tokens are rejected on `\"api\"` channels; expired leases and archived sessions fail closed; token rotation leaves zero grace window",
+  modules: ["packages/sandbox-gateway/src/sandbox-token-authority.ts"],
+  gate: "Slot 3 (Property Harness) + Slot 6 (SQL Authority)",
+  anti_vacuity: "test_neg_egress_scope_escalation",
+}
+
+obligation INV-SEC4 {
+  category: Security,
+  description: "Ring-1 pure core boundary and bidirectional spec-to-code invariant alignment",
+  formal: "`packages/session-fsm` has zero external runtime dependencies, zero ambient global types (`\"types\": []`), zero `async/await`, clocks, RNG, or I/O imports, canonical 5-file FSM layout (`state`, `input`, `effect`, `transition`, `invariants`), and bidirectional spec-to-code invariant ID alignment",
+  modules: ["scripts/check-fvdd-boundaries.mjs"],
+  gate: "Slot 1 (Static Lint) + ILVM purity and compiled ledger gate",
+  anti_vacuity: "test_neg_core_impurity_lint",
+}
+
+obligation INV-SEC5 {
+  category: Security,
+  description: "Cloudflare `executionEgress::bind` atomic networking policy commit",
+  formal: "`lastNetworking` is committed only after `runtime.setOutboundContext(...)` resolves, so a failing `attach` or `update` (throwing in `describeSandbox`, `tokenFor`, or `setOutboundContext`) never tears `lastNetworking` or leaks uncommitted networking policy into a subsequent `revoke()`",
+  modules: ["apps/agent/src/runtime/cloudflare-session-sandbox.ts"],
+  gate: "ILVM Tier 1 AST+CFG radar + Cloudflare Session egress unit suite",
+  anti_vacuity: "test_neg_uncommitted_egress_networking_tear",
+}

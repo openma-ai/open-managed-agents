@@ -204,7 +204,7 @@ export class EnvironmentCache<R, Q> {
     if (key === null || !("image" in plan.from)) return cold();
     if (lifecycle.snapshotEnvironment === undefined) {
       if (!this.#unsupportedLogged) {
-        this.#unsupportedLogged = true;
+        if (!this.#disposed) this.#unsupportedLogged = true;
         logger.warn({ op, adapter, path: "unsupported" }, "The sandbox adapter cannot snapshot an environment; the environment cache is off");
       }
       warn({ reason: "unsupported", message: "The environment cache is not available on sandbox adapter " + adapter + "; packages are installed in each Session." });
@@ -261,7 +261,9 @@ export class EnvironmentCache<R, Q> {
         const text = this.#errorText(error);
         const previous = this.#hitFailures.get(local);
         const count = (previous?.ref === snapshot.ref ? previous.count : 0) + 1;
-        this.#hitFailures.set(local, { ref: snapshot.ref, count });
+        if (!this.#disposed) {
+          this.#hitFailures.set(local, { ref: snapshot.ref, count });
+        }
         build = false;
         logger.warn({ ...fields, path: "start_failed", snapshotRef: snapshot.ref, consecutiveFailures: count, error: text, durationMs: this.#now() - startMs }, "Starting from the environment snapshot failed; starting from the image");
         warn({ reason: "snapshot_start_failed", message: "Starting from the cached environment failed (" + text + "); packages are installed in this Session." });
@@ -270,7 +272,7 @@ export class EnvironmentCache<R, Q> {
 
     const acquired = await cold();
     logger.info({ ...fields, path: "miss", build, durationMs: this.#now() - startMs }, "Sandbox started from the image");
-    if (acquired !== "gone" && build) {
+    if (acquired !== "gone" && build && !this.#disposed) {
       this.#pending.set(this.#sessionKey(scope), { atMs: this.#now(), store, storeKey, local, scope, plan, setup: input.setup, fields, warn });
     }
     return acquired;
@@ -311,20 +313,24 @@ export class EnvironmentCache<R, Q> {
     this.#disposed = true;
     this.#pending.clear();
     for (const abort of this.#build.aborts.values()) abort();
-    await this.idle();
-    if (this.#build.steps.size > 0) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        Promise.allSettled([...this.#build.steps]),
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, this.#options.disposeTimeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS); }),
-      ]);
-      if (timer !== undefined) clearTimeout(timer);
+    try {
+      await this.idle();
+      if (this.#build.steps.size > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.allSettled([...this.#build.steps]),
+          new Promise<void>((resolve) => { timer = setTimeout(resolve, this.#options.disposeTimeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS); }),
+        ]);
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    } finally {
+      this.#pending.clear();
+      this.#inflight.clear();
+      this.#waiters.clear();
+      this.#malformedLogged.clear();
+      this.#cleanupCursor.clear();
+      this.#hitFailures.clear();
     }
-    this.#inflight.clear();
-    this.#waiters.clear();
-    this.#malformedLogged.clear();
-    this.#cleanupCursor.clear();
-    this.#hitFailures.clear();
   }
 
   /** Resolves when every background build started so far has settled. */
@@ -372,7 +378,9 @@ export class EnvironmentCache<R, Q> {
     const prefix = storeKey + ":retired:";
     try {
       const { keys, cursor } = await store.retiredKeys(prefix, this.#cleanupCursor.get(local) ?? "", 20);
-      this.#cleanupCursor.set(local, cursor);
+      if (!this.#disposed) {
+        this.#cleanupCursor.set(local, cursor);
+      }
       for (const key of keys) {
         const raw = await store.get(key);
         const retired = this.#records(raw).retired;
@@ -422,7 +430,7 @@ export class EnvironmentCache<R, Q> {
       || typeof parsed.createdAtMs !== "number"
       || (parsed.lastUsedAtMs !== undefined && typeof parsed.lastUsedAtMs !== "number")) {
       if (!this.#malformedLogged.has(local)) {
-        this.#malformedLogged.add(local);
+        if (!this.#disposed) this.#malformedLogged.add(local);
         this.#options.logger.warn({ ...fields, path: "miss", reason: "malformed_entry" }, "Environment cache record is malformed; treating it as a miss");
       }
       return { entry: null, retired };

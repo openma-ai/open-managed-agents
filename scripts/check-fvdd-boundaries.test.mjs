@@ -1,23 +1,24 @@
 import assert from "node:assert/strict";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkFvddBoundaries } from "./check-fvdd-boundaries.mjs";
+import { checkFvddBoundaries, parseSpecInvariants } from "./check-fvdd-boundaries.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-function withTempFvddFixture(mutate) {
+function withTempFvddFixture(mutate, options) {
   const root = mkdtempSync(join(tmpdir(), "fvdd-boundary-test-"));
   try {
     cpSync(join(repoRoot, "spec/invariants.md"), join(root, "spec/invariants.md"));
+    cpSync(join(repoRoot, "spec/ledger.ilvm"), join(root, "spec/ledger.ilvm"));
     cpSync(join(repoRoot, "packages/session-fsm"), join(root, "packages/session-fsm"), {
       recursive: true,
       filter: (src) => !src.includes("node_modules"),
     });
     mutate(root);
-    return checkFvddBoundaries(root);
+    return checkFvddBoundaries(root, options);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -26,7 +27,54 @@ function withTempFvddFixture(mutate) {
 test("FVDD boundary check passes cleanly on repository Ring-1 packages and spec ledger", () => {
   const result = checkFvddBoundaries(repoRoot);
   assert.deepEqual(result.violations, []);
-  assert.ok(result.specInvariantsCount >= 23);
+  assert.ok(result.specInvariantsCount >= 25);
+});
+
+test("parseSpecInvariants supports both 7-column ILVM ledger tables and legacy 6-column tables", () => {
+  const ilvmTable = [
+    "| ID | Category | Plain-Language Guarantee | Formal Statement | Core Module / Formal Target | Verification Gate | Negative Anti-Vacuity Test |",
+    "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+    "| `INV-S1` | Safety | Monotonic seq | `appliedSeq` never decreases (a \\| b) | `packages/session-fsm/src/session-projection/invariants.ts` | Slot 2 (BFS) | `test_neg_seq_regression` |",
+  ].join("\n");
+  const parsedIlvm = parseSpecInvariants(ilvmTable);
+  assert.equal(parsedIlvm.length, 1);
+  assert.equal(parsedIlvm[0].id, "INV-S1");
+  assert.equal(parsedIlvm[0].category, "Safety");
+  assert.equal(parsedIlvm[0].guarantee, "Monotonic seq");
+  assert.equal(parsedIlvm[0].formal, "`appliedSeq` never decreases (a | b)");
+  assert.equal(parsedIlvm[0].owner, "`packages/session-fsm/src/session-projection/invariants.ts`");
+  assert.equal(parsedIlvm[0].gate, "Slot 2 (BFS)");
+  assert.equal(parsedIlvm[0].negativeCase, "`test_neg_seq_regression`");
+
+  const legacyTable = [
+    "| ID | Category | Statement | Core Owner | Verification Slot & Gate | Anti-Vacuity Negative Case |",
+    "| :--- | :--- | :--- | :--- | :--- | :--- |",
+    "| `INV-SEC1` | Security | Tenant isolation | `packages/sandbox-gateway/src/sandbox-token-authority.ts` | Slot 3 | `test_neg_cross_session_token` |",
+  ].join("\n");
+  const parsedLegacy = parseSpecInvariants(legacyTable);
+  assert.equal(parsedLegacy.length, 1);
+  assert.equal(parsedLegacy[0].id, "INV-SEC1");
+  assert.equal(parsedLegacy[0].statement, "Tenant isolation");
+  assert.equal(parsedLegacy[0].owner, "`packages/sandbox-gateway/src/sandbox-token-authority.ts`");
+  assert.equal(parsedLegacy[0].gate, "Slot 3");
+  assert.equal(parsedLegacy[0].negativeCase, "`test_neg_cross_session_token`");
+});
+
+test("checkFvddBoundaries requires spec/ledger.ilvm for default specPath but allows custom specPath fixtures", () => {
+  const missingLedger = withTempFvddFixture((root) => {
+    rmSync(join(root, "spec/ledger.ilvm"));
+  });
+  assert.ok(
+    missingLedger.violations.some((v) => v.includes("spec/ledger.ilvm")),
+    `expected missing spec/ledger.ilvm violation, got: ${JSON.stringify(missingLedger.violations)}`,
+  );
+
+  const customSpec = withTempFvddFixture((root) => {
+    rmSync(join(root, "spec/ledger.ilvm"));
+    mkdirSync(join(root, "custom"), { recursive: true });
+    cpSync(join(root, "spec/invariants.md"), join(root, "custom/invariants.md"));
+  }, { specPath: "custom/invariants.md" });
+  assert.deepEqual(customSpec.violations, []);
 });
 
 test("anti-vacuity: test_neg_core_impurity_lint catches Date.now, async/await, external deps, missing FSM files, and unknown INV IDs", () => {
@@ -94,7 +142,6 @@ test("anti-vacuity: test_neg_core_impurity_lint catches Date.now, async/await, e
   );
 });
 
-import { readFileSync } from "node:fs";
 function readTarget(path) {
   return readFileSync(path, "utf8");
 }
