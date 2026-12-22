@@ -635,6 +635,7 @@ export async function createManagedNodeRuntime(
     progressTimeoutMs: config.execution.progressTimeoutMs,
     maxConcurrent: config.execution.concurrency,
     eventProcessing: {
+      realtime: managedSessionRealtime,
       storeFor: () => new SqlSessionEventPersistence(sql,{dialect:foundation.dialect}),
     },
     onSessionCancelled: async ({ workspaceId, sessionId, laneId }) => {

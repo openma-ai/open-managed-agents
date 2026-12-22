@@ -72,6 +72,8 @@ JSON 分页的事件日志。查询参数：`limit`（1–1000，默认 100）�
 - `?include=chunks` —— 放入 OMA 扩展事件（token 分片、生命周期、`system.user_message_*`、`session.warning`，以及 `aux.model_call` 这类额外 span）
 - `?replay=1`（或请求头 `Last-Event-ID: <seq>`）—— 在跟随尾部之前回放已持久化的历史
 
+Node 在实时流中推送的 `user.interrupt` 与历史事件具有相同的 ID 和 `processed_at`。可据此区分用户中断和正常结束。
+
 完整事件表见 [REST API → 流式 Session 事件](/build/api/#stream-session-events-sse)。
 
 ### `GET /v1/sessions/:id/log`

@@ -24,6 +24,7 @@ import {
   withDbBoundary,
 } from "@open-managed-agents/sql-client";
 import { markSessionEventsProcessed } from "@open-managed-agents/managed-agents-application";
+import type { SessionRealtimeHub } from "@open-managed-agents/session-realtime";
 import type { SessionEventProcessingStore } from "@open-managed-agents/session-event-store";
 import { processSessionClocks, type SessionClockRegistry } from "@open-managed-agents/shared";
 import { Effect, Fiber } from "effect";
@@ -85,6 +86,7 @@ export interface NodeSessionExecutionWorkerDependencies {
   /** Invoked on user.interrupt or cancelSession so durable tool requests cancel immediately. */
   onSessionCancelled?(scope: { workspaceId: string; sessionId: string; laneId?: string }): Promise<void> | void;
   eventProcessing?: {
+    realtime: Pick<SessionRealtimeHub, "publish">;
     storeFor(workspaceId: string): SessionEventProcessingStore;
   };
 }
@@ -181,7 +183,7 @@ export class NodeSessionExecutionWorker implements SessionEventDispatchPort {
       this.dependencies.eventProcessing !== undefined
     ) {
       const processedAt = sessionClock.nowIso();
-      await markSessionEventsProcessed(
+      const processed = await markSessionEventsProcessed(
         this.dependencies.eventProcessing.storeFor(input.workspaceId),
         {
           workspaceId: input.workspaceId,
@@ -190,6 +192,15 @@ export class NodeSessionExecutionWorker implements SessionEventDispatchPort {
           processedAt,
         },
       );
+      // Cancellation can emit idle immediately. Publish only newly stamped
+      // inputs, with their persisted IDs and processing times, before it.
+      for (const event of processed) {
+        this.dependencies.eventProcessing.realtime.publish({
+          workspaceId: input.workspaceId,
+          sessionId: input.sessionId,
+          frame: { event },
+        });
+      }
     }
     for (const interrupt of interruptEvents) {
       const requestedAt = interrupt.processedAt ?? sessionClock.nowIso();

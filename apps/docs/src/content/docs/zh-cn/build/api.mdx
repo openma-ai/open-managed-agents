@@ -104,6 +104,7 @@ curl -N "$OMA_BASE_URL/v1/sessions/sess_xyz/events/stream" \
 | 事件 | 时机 |
 |---|---|
 | `user.message` | 你所提交回合的回显 |
+| `user.interrupt` | Node 处理运行中的中断请求时，在对应的 `session.status_idle` 之前推送。 |
 | `session.status_running` / `_idle` / `_rescheduled` / `_terminated` / `error` | 生命周期 |
 | `agent.thinking` | 扩展思考块（完整） |
 | `agent.message` | 助手消息（完整） |
