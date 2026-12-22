@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { cfSessionCreateAdmission } from "../src/lib/cf-session-create-admission";
+import {
+  cfSandboxCredentialSubstitutes,
+  cfSessionCreateAdmission,
+} from "../src/lib/cf-session-create-admission";
 
 const input = {
   workspaceId: "tenant_01",
@@ -57,5 +60,81 @@ describe("cfSessionCreateAdmission", () => {
     const env = { USAGE_METER: { canStartSandbox: async () => { throw new Error("rpc down"); } } };
     await expect(cfSessionCreateAdmission(env as never, kv()).admit(input)).resolves.toEqual({ type: "admitted" });
     error.mockRestore();
+  });
+
+  it("evaluates Cloudflare / E2B Vault egress substitution capability fail-closed", () => {
+    expect(cfSandboxCredentialSubstitutes({ PLATFORM_ROOT_SECRET: undefined })).toBe(false);
+    expect(cfSandboxCredentialSubstitutes({ PLATFORM_ROOT_SECRET: "secret", SANDBOX_ADAPTER: "cloudflare" })).toBe(true);
+    expect(cfSandboxCredentialSubstitutes({ PLATFORM_ROOT_SECRET: "secret" })).toBe(true);
+    expect(cfSandboxCredentialSubstitutes({
+      PLATFORM_ROOT_SECRET: "secret",
+      SANDBOX_ADAPTER: "e2b",
+      PUBLIC_BASE_URL: "https://oma.example.com",
+    })).toBe(true);
+    expect(cfSandboxCredentialSubstitutes({
+      PLATFORM_ROOT_SECRET: "secret",
+      SANDBOX_ADAPTER: "e2b",
+      PUBLIC_BASE_URL: "http://localhost:8787",
+    })).toBe(false);
+    expect(cfSandboxCredentialSubstitutes({
+      PLATFORM_ROOT_SECRET: "secret",
+      SANDBOX_ADAPTER: "e2b",
+      PUBLIC_BASE_URL: "https://oma.invalid",
+    })).toBe(false);
+  });
+
+  it("enforces Vault egress fail-closed and plain-env name conflicts on create and vault_ids update", async () => {
+    const env = { PLATFORM_ROOT_SECRET: "secret", SANDBOX_ADAPTER: "cloudflare" };
+    const admission = cfSessionCreateAdmission(env as never, kv(), {
+      credentialIds: async () => ["cred_1"],
+      envNames: async () => ["GITHUB_TOKEN", "API_KEY"],
+    });
+
+    await expect(
+      admission.admit({
+        ...input,
+        vaultIds: ["vlt_1"],
+        environmentPlainEnv: { NODE_ENV: "prod", API_KEY: "plain-leak" },
+      }),
+    ).resolves.toMatchObject({
+      type: "invalid_request",
+      message: expect.stringContaining("API_KEY"),
+    });
+
+    await expect(
+      admission.admit({
+        ...input,
+        vaultIds: ["vlt_1"],
+        environmentPlainEnv: { NODE_ENV: "prod" },
+      }),
+    ).resolves.toEqual({ type: "admitted" });
+
+    await expect(
+      admission.admitVaultUpdate!({
+        workspaceId: "tenant_01",
+        environmentId: "env_01",
+        isLocalRuntime: false,
+        vaultIds: ["vlt_1"],
+        environmentPlainEnv: { GITHUB_TOKEN: "plain-conflict" },
+      }),
+    ).resolves.toMatchObject({
+      type: "invalid_request",
+      message: expect.stringContaining("GITHUB_TOKEN"),
+    });
+
+    const unconfiguredE2b = cfSessionCreateAdmission(
+      { PLATFORM_ROOT_SECRET: "secret", SANDBOX_ADAPTER: "e2b", PUBLIC_BASE_URL: "http://localhost:8787" } as never,
+      kv(),
+      {
+        credentialIds: async () => ["cred_1"],
+        envNames: async () => ["API_KEY"],
+      },
+    );
+    await expect(
+      unconfiguredE2b.admit({ ...input, vaultIds: ["vlt_1"] }),
+    ).resolves.toMatchObject({
+      type: "invalid_request",
+      message: expect.stringContaining("cred_1"),
+    });
   });
 });

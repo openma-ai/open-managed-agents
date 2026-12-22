@@ -30,6 +30,16 @@ export type {
   OpenMaJsonValue,
   OpenMaProviderOptions,
 } from "./agents.js";
+export type {
+  OpenMaEnvironment,
+  OpenMaEnvironmentCreateParams,
+  OpenMaEnvironmentExtension,
+  OpenMaEnvironmentExtensionParams,
+  OpenMaEnvironmentRuntimeAttachment,
+  OpenMaEnvironmentRuntimeAttachmentParams,
+  OpenMaEnvironmentUpdateParams,
+  OpenMaEnvironments,
+} from "./environments.js";
 
 export {
   OmaModelsResource,

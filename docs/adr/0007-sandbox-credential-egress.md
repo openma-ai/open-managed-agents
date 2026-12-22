@@ -391,3 +391,74 @@ substitution, stricter startup failures, and provider-specific adapters below
 the Port. That complexity is intentional: a bypassable environment-variable
 proxy is useful for debugging but cannot be represented as a Vault security
 boundary.
+
+---
+
+## Product API alignment: plain `env` vs Vault `environment_variable` (#518)
+
+OpenMA aligns its user-facing environment-variable and secret surfaces with the
+**OpenAI Agents API** reference split while keeping **Claude Managed Agents**
+(`BetaCloudConfigParams`) wire-compatible:
+
+| Mechanism | Reference shape | What lands in sandbox | Where real value lives |
+|---|---|---|---|
+| **Environment plain `env`** | OpenAI `environment.env` (`type: "openai_hosted"`); CMA OpenMA extension `Environment._oma.env` | **Real string values** exported directly into the sandbox process environment (readable by agent code and shell commands) | Environment JSON document (`managed_environments.document` across D1, SQLite, PostgreSQL, MySQL) |
+| **Vault `environment_variable` credential** | OpenAI & CMA Vault `auth.type: "environment_variable"` (`secret_name`, `secret_value`, `networking`, `injection_location`) | **Opaque `oma_vault_*` placeholder only** (HMAC-SHA256 bound to `(workspaceId, sessionId, credentialId)`) | Encrypted Vault store; substituted **only** at outbound egress on `networking.allowed_hosts`, with response headers scrubbed |
+
+### Validation, reserved names, and conflict rejection
+
+Shared zero-dependency rules live in
+`packages/managed-agents-domain/src/env-vars.ts`:
+
+- **Syntax**: POSIX-portable `^[A-Za-z_][A-Za-z0-9_]*$`.
+- **Reserved names** rejected on plain `env` (`_oma.env`, `_oma.runtime.env`,
+  OpenAI `environment.env`, Runtime Host `plainEnv`) **and** Vault
+  `environment_variable` `secret_name`:
+  `PATH`, `CODEX_*`, `OPENAI_API_KEY`, `OMA_*`, `HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, `all_proxy`,
+  `no_proxy`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`,
+  `CURL_CA_BUNDLE`.
+- **Plain `env` vs Vault collision**: Session create and `vault_ids` update
+  return `400 invalid_request_error` if any Environment plain `env` key
+  collides with an attached Vault `environment_variable` `secret_name` or
+  `cap_cli` bootstrap env name (for both CMA and OpenAI sessions).
+- **Fail-closed admission (`SandboxCredentialAdmission`)**: both Node
+  (`packages/control-plane-node`) and Cloudflare (`apps/main`) reject cloud
+  Session create / `vault_ids` update with `400 invalid_request_error` when an
+  attached Vault carries `environment_variable` or `cap_cli` credentials and
+  egress substitution is unavailable (for example missing `PLATFORM_ROOT_SECRET`
+  or non-HTTPS `PUBLIC_BASE_URL` on Node / Cloudflare E2B). Secrets never fall
+  back to plaintext inside the sandbox.
+
+### CMA SDK & Runtime Host extension point
+
+Anthropic's public CMA `Environment.config` (`BetaCloudConfigParams`) carries
+only `type`, `networking`, and `packages` and stays **100% untouched**:
+
+1. **API / `@openma/sdk`**: OpenMA accepts optional plain `env` under the
+   namespaced `_oma` field (`POST /v1/environments`, `POST /v1/environments/:id`
+   with `null` to clear) and exposes typed `_oma.env` on
+   `OpenMA.beta.environments`.
+2. **Runtime Host (`@open-managed-agents/managed-runtime-host`)**: self-hosted
+   workers and provider hosts can compose `RuntimeEnvironmentExtensionPort`
+   (constructed via `createRuntimeEnvironmentExtension`) alongside
+   `CredentialEgressPort` on `createManagedRuntimeHost`,
+   `createManagedRuntimeProviderHost`, or `createManagedEnvironmentWorker` (or
+   set `ManagedRuntimeProfile.plainEnv`). Before compute is allocated,
+   `resolveRuntimeEnvironmentProfile`:
+   - validates `plainEnv` against reserved names;
+   - rejects collisions with `vaultEnvNames`;
+   - auto-escalates `credentialEgress.requirement` to `"required"` whenever
+     `vaultEnvNames` is non-empty (failing closed if no `enforced`
+     `CredentialEgressPort` is wired);
+   - merges `plainEnv` beneath driver-owned `ANTHROPIC_*` worker env vars so
+     official CMA worker credentials remain authoritative.
+
+### Provider fail-closed matrix
+
+| Provider / Runtime | Plain `_oma.env` / `environment.env` | Vault `environment_variable` egress | Behavior when enforced egress is unavailable |
+|---|---|---|---|
+| Cloudflare Sandbox (`OmaOutbound`) | Real values via `setEnvVars` | `enforced` live substitution (`MAIN_MCP.credentialEgress`, `enableInternet = false`) | Fails closed with `400` if `PLATFORM_ROOT_SECRET` is missing |
+| Cloudflare E2B (`SANDBOX_ADAPTER=e2b`) | Real values via `setEnvVars` | Loopback forwarder relay (`advisory` unless wrapped in enforced `CredentialEgressPort`) to HTTPS `/v1/oma/egress` | Fails closed with `400` at Session create if `PUBLIC_BASE_URL` is missing/non-HTTPS; `ManagedRuntimeHost` fails closed for `required` without an `enforced` port |
+| Node self-hosted (Docker / E2B / Daytona / LiteBox / BoxRun / OpenSandbox / Sprites) | Real values via `applyEnvironmentPlainEnv` | Loopback forwarder relay to HTTPS `/v1/oma/egress` (`advisory` unless provider injects an `enforced` `CredentialEgressPort`) | Fails closed with `400` at Session create when `PLATFORM_ROOT_SECRET` or HTTPS `PUBLIC_BASE_URL` is absent; `ManagedRuntimeHost` fails closed for `required` unless driver reports `enforced` |
+| Local subprocess | Real values (trusted local debug) | `advisory` loopback relay only; never claims `enforced` | Rejected by `ManagedRuntimeHost` when `credentialEgress.requirement === "required"` |

@@ -29,6 +29,11 @@ export interface EnvironmentOpenMaExtensions {
   /** Alias into the operator's SANDBOX_IMAGES catalog. Absent selects the
    * deployment default image. Never a raw provider image reference. */
   sandboxImage?: string;
+  /** Plain (non-secret) environment variables injected as real string values
+   * into the sandbox process environment, aligned with OpenAI Agents API
+   * `environment.env`. Never store secrets here; use Vault
+   * `environment_variable` credentials for placeholder + egress substitution. */
+  env?: Record<string, string>;
   /** Attach this `self_hosted` Environment to an existing OpenMA Runtime
    * (a paired machine, `/v1/oma/runtimes`) and select host or Runtime-owned sandbox execution. The Runtime stays a peer resource; this is only a reference. */
   runtime?: EnvironmentRuntimeAttachment;

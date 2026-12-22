@@ -5,6 +5,7 @@ import type {
   ManagedRuntimePlan,
   ManagedSandboxLease,
   ManagedSandboxPort,
+  RuntimeEnvironmentExtensionPort,
   SandboxHarnessDriverPort,
   EnvironmentWorkClaimPort,
   RuntimeResourceFence,
@@ -24,6 +25,7 @@ import type {
 } from "@open-managed-agents/runtime-resource-contract";
 
 import { resolveManagedRuntimePlan } from "./plan";
+import { resolveRuntimeEnvironmentProfile } from "./runtime-environment-extension";
 
 export interface RuntimeSchedulerPort {
   sleep(milliseconds: number, signal: AbortSignal): Promise<void>;
@@ -55,6 +57,9 @@ export interface ManagedRuntimeHostDependencies {
   runtimeCheckpoint?: RuntimeCheckpointPort;
   /** Optional OpenMA extension; the official Environment Work shape is unchanged. */
   credentialEgress?: CredentialEgressPort;
+  /** Optional OpenMA CMA extension hook for plain `env` + Vault `environment_variable`
+   * egress binding without altering Anthropic's public `Environment` schema. */
+  environmentExtension?: RuntimeEnvironmentExtensionPort;
   /** Optional stager for official Session resources and application metadata. */
   sessionInputs?: SessionInputMaterializerPort;
 }
@@ -234,7 +239,17 @@ export function createManagedRuntimeHost(
   }
 
   return {
-    async run({ scope, claim: claimed, profile, session, sessionInputAccess, signal }) {
+    async run({ scope, claim: claimed, profile: rawProfile, session, sessionInputAccess, signal }) {
+      const resolvedExtension = dependencies.environmentExtension === undefined
+        ? undefined
+        : await dependencies.environmentExtension.resolve({
+            scope,
+            profile: rawProfile,
+            ...(session === undefined ? {} : { session }),
+          });
+      const resolvedEnv = resolveRuntimeEnvironmentProfile(rawProfile, resolvedExtension);
+      const profile = resolvedEnv.profile;
+
       if (
         dependencies.sessionInputs === undefined
         && session !== undefined
@@ -246,7 +261,7 @@ export function createManagedRuntimeHost(
       }
       const credentialEgressRequirement = requiresRepositoryCredentialEgress(session)
         ? "required"
-        : profile.credentialEgress?.requirement ?? "disabled";
+        : resolvedEnv.credentialEgressRequirement;
       const [
         sandboxCapabilities,
         workspaceCapabilities,

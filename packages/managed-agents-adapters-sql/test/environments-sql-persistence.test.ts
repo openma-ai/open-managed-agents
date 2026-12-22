@@ -118,4 +118,53 @@ describe("SqlEnvironmentPersistence", () => {
       persistence.find({ workspaceId: "workspace_other", environmentId: first.id }),
     ).resolves.not.toBeNull();
   });
+
+  it("round-trips openma.env across insert, replace, clear, and Session environment lookup", async () => {
+    const persistence = new SqlEnvironmentPersistence(client);
+    const source = new SqlSessionEnvironmentSource(client);
+    const withEnv: Environment = {
+      ...environment("env_plain", "2026-11-10T08:00:00.000Z", "Plain env"),
+      openma: { env: { APP_ENV: "staging", LOG_LEVEL: "debug" } },
+    };
+    await persistence.insert({ workspaceId: "workspace_01", environment: withEnv });
+    await expect(
+      persistence.find({ workspaceId: "workspace_01", environmentId: withEnv.id }),
+    ).resolves.toEqual({ environment: withEnv, revision: 1 });
+    await expect(
+      source.find({ workspaceId: "workspace_01", environmentId: withEnv.id }),
+    ).resolves.toEqual(withEnv);
+
+    const updated: Environment = {
+      ...withEnv,
+      openma: { env: { APP_ENV: "production" } },
+      updatedAt: "2026-11-10T09:00:00.000Z",
+    };
+    await expect(
+      persistence.replace({
+        workspaceId: "workspace_01",
+        environmentId: withEnv.id,
+        expectedRevision: 1,
+        next: updated,
+      }),
+    ).resolves.toEqual({ type: "replaced", record: { environment: updated, revision: 2 } });
+    await expect(
+      source.find({ workspaceId: "workspace_01", environmentId: withEnv.id }),
+    ).resolves.toEqual(updated);
+
+    const cleared: Environment = {
+      ...environment("env_plain", "2026-11-10T08:00:00.000Z", "Plain env"),
+      updatedAt: "2026-11-10T10:00:00.000Z",
+    };
+    await expect(
+      persistence.replace({
+        workspaceId: "workspace_01",
+        environmentId: withEnv.id,
+        expectedRevision: 2,
+        next: cleared,
+      }),
+    ).resolves.toEqual({ type: "replaced", record: { environment: cleared, revision: 3 } });
+    const reloaded = await source.find({ workspaceId: "workspace_01", environmentId: withEnv.id });
+    expect(reloaded).toEqual(cleared);
+    expect(reloaded?.openma).toBeUndefined();
+  });
 });

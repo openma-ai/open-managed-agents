@@ -30,4 +30,59 @@ describe("SandboxCredentialAdmission (design §8.0: 400, never plaintext)", () =
     const next = { admit: vi.fn(async () => ({ type: "rate_limited" as const, message: "slow down" })) };
     expect(await new SandboxCredentialAdmission(next, { substitutes: () => true, credentialIds: async () => [] }).admit(input())).toMatchObject({ type: "rate_limited" });
   });
+
+  it("rejects Environment plain env keys colliding with Vault envNames even when egress substitution is available", async () => {
+    const envNames = vi.fn(async () => ["GITHUB_TOKEN", "API_KEY"]);
+    const admission = new SandboxCredentialAdmission(admitAllSessionCreates, {
+      substitutes: () => true,
+      credentialIds: async () => ["cred_env"],
+      envNames,
+    });
+
+    const createDecision = await admission.admit(
+      input({ environmentPlainEnv: { NODE_ENV: "prod", API_KEY: "plain-leak" } }),
+    );
+    expect(createDecision).toMatchObject({
+      type: "invalid_request",
+      message: expect.stringContaining("API_KEY"),
+    });
+    expect(envNames).toHaveBeenCalledWith({ workspaceId: "ws", vaultIds: ["vlt"] });
+
+    // Non-colliding keys pass.
+    await expect(
+      admission.admit(input({ environmentPlainEnv: { NODE_ENV: "prod" } })),
+    ).resolves.toEqual({ type: "admitted" });
+
+    // Vault update checks both conflict and egress fail-closed.
+    await expect(
+      admission.admitVaultUpdate({
+        workspaceId: "ws",
+        environmentId: "env",
+        isLocalRuntime: false,
+        vaultIds: ["vlt"],
+        environmentPlainEnv: { GITHUB_TOKEN: "plain-conflict" },
+      }),
+    ).resolves.toMatchObject({
+      type: "invalid_request",
+      message: expect.stringContaining("GITHUB_TOKEN"),
+    });
+
+    const noEgress = new SandboxCredentialAdmission(admitAllSessionCreates, {
+      substitutes: () => false,
+      credentialIds: async () => ["cred_env"],
+      envNames: async () => ["API_KEY"],
+    });
+    await expect(
+      noEgress.admitVaultUpdate({
+        workspaceId: "ws",
+        environmentId: "env",
+        isLocalRuntime: false,
+        vaultIds: ["vlt"],
+        environmentPlainEnv: { NODE_ENV: "prod" },
+      }),
+    ).resolves.toMatchObject({
+      type: "invalid_request",
+      message: expect.stringContaining("cred_env"),
+    });
+  });
 });

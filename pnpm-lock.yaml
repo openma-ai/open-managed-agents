@@ -3271,6 +3271,9 @@ importers:
       '@anthropic-ai/sdk':
         specifier: 1.17.0
         version: 1.17.0(zod@4.6.7)
+      '@open-managed-agents/domain':
+        specifier: workspace:*
+        version: link:../managed-agents-domain
       '@open-managed-agents/execution-control':
         specifier: workspace:*
         version: link:../execution-control

@@ -1054,9 +1054,19 @@ function managedSessionsCompositionFor(ctx: AppCtx): SqlManagedSessionsCompositi
     onSessionChanged: ({ workspaceId: changedWorkspaceId, sessionId }) => {
       invalidateCfWorkTokenForSession(changedWorkspaceId, sessionId);
     },
-    // Rate limit + daily cap + optional usage-meter port, evaluated by the shared
+    // Rate limit + daily cap + optional usage-meter port + Vault sandbox
+    // credential egress & env-name conflict admission, evaluated by the shared
     // Sessions application before any Session row or work is persisted.
-    admission: cfSessionCreateAdmission(ctx.env, services.kv),
+    admission: cfSessionCreateAdmission(ctx.env, services.kv, {
+      credentialIds: (scope) =>
+        ctx.env.PLATFORM_ROOT_SECRET
+          ? createManagedCredentialResolver(ctx.env, client).sandboxCredentialIds(scope)
+          : Promise.resolve([]),
+      envNames: (scope) =>
+        ctx.env.PLATFORM_ROOT_SECRET
+          ? createManagedCredentialResolver(ctx.env, client).sandboxEnvNames(scope)
+          : Promise.resolve([]),
+    }),
     // Optional generic host hook for new turns on existing Sessions.
     workAdmission: cfSessionWorkAdmission(ctx.env),
     // Event acceptance and runtime work admission must share one D1 batch.

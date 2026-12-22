@@ -55,6 +55,34 @@ const session = await client.beta.sessions.create({
 console.log(session.agent._oma?.aux_model?.id);
 ```
 
+Environment plain `env` extensions follow the same `_oma` pattern while leaving
+Anthropic's official CMA `Environment.config` (`BetaCloudConfigParams`) schema
+100% untouched:
+
+```ts
+// Plain (non-secret) env vars — real string values inside the sandbox,
+// aligned with OpenAI Agents API `environment.env`.
+const env = await client.beta.environments.create({
+  name: "analytics",
+  config: { type: "cloud", networking: { type: "unrestricted" } },
+  _oma: {
+    env: { NODE_ENV: "production", APP_REGION: "us-east-1" },
+  },
+});
+
+// Clear `_oma.env` on update with `null`:
+await client.beta.environments.update(env.id, { _oma: { env: null } });
+```
+
+Never place API keys or secrets in `_oma.env` — create Vault
+`environment_variable` credentials instead (the sandbox receives only an opaque
+`oma_vault_*` placeholder substituted at egress for allowed hosts). Reserved
+names (`PATH`, `CODEX_*`, `OPENAI_API_KEY`, `OMA_*`, proxy/CA vars) and
+collisions between `_oma.env` and attached Vault `secret_name` / `cap_cli` env
+vars are rejected with `400`. Self-hosted CMA workers can register plain `env`
+and Vault egress on `@open-managed-agents/managed-runtime-host` via
+`createRuntimeEnvironmentExtension` and `CredentialEgressPort`.
+
 ## Object model
 
 ```ts

@@ -33,6 +33,7 @@ const EMPTY_FORM = {
   description: "",
   hosting: "cloud" as Hosting,
   sandboxImage: DEFAULT_SANDBOX_IMAGE,
+  plainEnvText: "",
   runtimeId: "",
   placement: "host" as "host" | "sandbox",
   envText: "",
@@ -58,10 +59,13 @@ export function EnvironmentsList() {
   const [showCreate, setShowCreate] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
   const sandboxImages = useSandboxImages();
+  const plainEnv = parseEnvOverlay(form.plainEnvText);
   const overlay = parseEnvOverlay(form.envText);
   const canCreate =
     form.name.trim() !== "" &&
-    (form.hosting === "cloud" || (form.runtimeId !== "" && overlay.errors.length === 0));
+    (form.hosting === "cloud"
+      ? plainEnv.errors.length === 0
+      : form.runtimeId !== "" && overlay.errors.length === 0);
 
   // Server-driven filter state. Each piece flows into envsParams below
   // → useInfiniteApiQuery resets to page 1 on params change → the list
@@ -94,6 +98,10 @@ export function EnvironmentsList() {
   }, [envs, search, status]);
 
   const create = async () => {
+    const cloudOma = {
+      ...(form.sandboxImage !== DEFAULT_SANDBOX_IMAGE && { sandbox_image: form.sandboxImage }),
+      ...(Object.keys(plainEnv.env).length > 0 && { env: plainEnv.env }),
+    };
     await managedApi.environments.create(
       form.hosting === "runtime"
         ? {
@@ -107,10 +115,8 @@ export function EnvironmentsList() {
             name: form.name,
             config: { type: "cloud" },
             description: form.description || undefined,
-            // Omitted for the default image so the request stays plain CMA.
-            ...(form.sandboxImage !== DEFAULT_SANDBOX_IMAGE && {
-              _oma: { sandbox_image: form.sandboxImage },
-            }),
+            // Omitted when empty so the request stays plain CMA.
+            ...(Object.keys(cloudOma).length > 0 && { _oma: cloudOma }),
           },
     );
     setShowCreate(false);
@@ -299,6 +305,34 @@ export function EnvironmentsList() {
                 value={form.sandboxImage}
                 onValueChange={(sandboxImage) => setForm({ ...form, sandboxImage })}
               />
+            </div>
+          )}
+          {form.hosting === "cloud" && (
+            <div>
+              <Label htmlFor="env-create-plain-env" className="text-sm text-fg-muted block mb-1">
+                Plain Environment Variables <span className="text-fg-subtle">(optional)</span>
+              </Label>
+              <Textarea
+                id="env-create-plain-env"
+                value={form.plainEnvText}
+                onChange={(e) => setForm({ ...form, plainEnvText: e.target.value })}
+                rows={3}
+                aria-invalid={plainEnv.errors.length > 0}
+                className="w-full border border-border rounded-md px-3 py-2 text-sm font-mono outline-none focus:border-brand bg-bg text-fg resize-y transition-colors duration-[var(--dur-quick)] ease-[var(--ease-soft)] placeholder:text-fg-subtle"
+                placeholder={"NODE_ENV=production\nAPP_REGION=us-east-1"}
+              />
+              {plainEnv.errors.length > 0 ? (
+                <ul className="text-xs text-danger mt-1 space-y-0.5">
+                  {plainEnv.errors.map((e) => <li key={e}>{e}</li>)}
+                </ul>
+              ) : (
+                <p className="text-xs text-fg-subtle mt-1">
+                  Real string values visible inside the sandbox (OpenAI Agents API{" "}
+                  <span className="font-mono">environment.env</span> shape). Keep
+                  secrets in Vault <span className="font-mono">environment_variable</span>{" "}
+                  credentials (opaque placeholder substituted at egress only for allowed hosts).
+                </p>
+              )}
             </div>
           )}
           <div>

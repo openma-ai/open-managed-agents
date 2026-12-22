@@ -43,6 +43,11 @@ export interface ManagedRuntimeProfile {
   credentialEgress?: {
     requirement: "required" | "best_effort" | "disabled";
   };
+  /** OpenMA Runtime Host extension for plain (non-secret) environment
+   * variables injected as real string values into the runtime without altering
+   * Anthropic's public CMA `Environment` schema. Reserved names and Vault
+   * `secret_name` collisions fail closed before compute allocation. */
+  plainEnv?: Readonly<Record<string, string>>;
   driver: HarnessDriverDeclaration;
 }
 

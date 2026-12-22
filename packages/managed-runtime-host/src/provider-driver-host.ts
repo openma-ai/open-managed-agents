@@ -1,6 +1,7 @@
 import type {
   ManagedRuntimeProviderDriverPort,
   ManagedRuntimeProviderPlacement,
+  RuntimeEnvironmentExtensionPort,
 } from "@open-managed-agents/runtime-resource-contract";
 
 import {
@@ -9,6 +10,7 @@ import {
   type ManagedRuntimeHostDependencies,
 } from "./host";
 import { createManagedRuntimeProviderRegistry } from "./provider-driver-registry";
+import { resolveRuntimeEnvironmentProfile } from "./runtime-environment-extension";
 
 export interface ManagedRuntimeProviderHostOptions
   extends Pick<
@@ -26,6 +28,9 @@ export interface ManagedRuntimeProviderHostOptions
    * SDK clients and installation-level constructor options remain inside the
    * adapter factory that created `driver`. */
   providerConfig: Readonly<Record<string, unknown>>;
+  /** Optional OpenMA CMA extension hook for plain `env` + Vault `environment_variable`
+   * egress binding without altering Anthropic's public `Environment` schema. */
+  environmentExtension?: RuntimeEnvironmentExtensionPort;
 }
 
 /** Project one dynamically selected provider driver into the ordinary
@@ -42,14 +47,26 @@ export function createManagedRuntimeProviderHost(
 
   return {
     async run(input) {
+      const resolvedExtension = options.environmentExtension === undefined
+        ? undefined
+        : await options.environmentExtension.resolve({
+            scope: input.scope,
+            profile: input.profile,
+            ...(input.session === undefined ? {} : { session: input.session }),
+          });
+      const resolvedEnv = resolveRuntimeEnvironmentProfile(
+        input.profile,
+        resolvedExtension,
+      );
+      const effectiveProfile = resolvedEnv.profile;
       const admissionProfile = input.session?.resources.some(
         (resource) => resource.type === "github_repository",
       )
         ? {
-            ...input.profile,
+            ...effectiveProfile,
             credentialEgress: { requirement: "required" as const },
           }
-        : input.profile;
+        : effectiveProfile;
       const selection = await registry.prepare({
         provider,
         placement: options.placement,
@@ -79,7 +96,7 @@ export function createManagedRuntimeProviderHost(
           ? {}
           : { sessionInputs: resources.sessionInputs }),
       });
-      return host.run(input);
+      return host.run({ ...input, profile: effectiveProfile });
     },
   };
 }

@@ -4,6 +4,7 @@ import type { UserMessageContentBlock } from '@open-managed-agents/managed-agent
 import type { AgentsApplicationPort, AgentView } from '@open-managed-agents/managed-agents-application/ports/agents';
 import type { EnvironmentsApplicationPort } from '@open-managed-agents/managed-agents-application/ports/environments';
 import { OpenAIAgentsProtocolError } from '@open-managed-agents/openai-agents-api';
+import { validatePlainEnvironmentVars } from '@open-managed-agents/managed-agents-application';
 import { agentCompatibilityFields, agentResource, auditAgentRuntimeMapping, isInlineSessionAgent, nativeTemplateInputs, resolvedAgent, seconds, templateResource, toCoreAgentConfig, toCoreEnvironmentConfig, type AgentRuntimeMappingFinding } from './resource-mappers';
 import { decodeResourceMetadata, encodeResourceMetadata } from './resource-metadata';
 import type { ResourceObject, ResourceSecretSealer } from './resource-types';
@@ -134,16 +135,27 @@ export function createManagedSessionMapping(deps: ManagedSessionMappingDependenc
       const findings = auditAgentRuntimeMapping(configuration);
       if (deps.runtime?.assertAgentConfiguration) await deps.runtime.assertAgentConfiguration(configuration, findings, environment);
       else if (findings.length > 0) fail(`Selected runtime cannot enact ${findings[0]!.capability}`, `agent.${findings[0]!.path}`);
+      if (environment.type === 'openai_hosted' && environment.env != null) {
+        const envError = validatePlainEnvironmentVars(environment.env as Record<string, string>, 'environment.env');
+        if (envError !== null) throw new OpenAIAgentsProtocolError(400, envError, 'environment.env');
+      }
       if (environment.type !== 'openai_hosted' && !deps.runtime?.prepareEnvironment) fail(`The selected runtime does not support ${environment.type} sessions`, 'environment.type');
       if (environment.type === 'self_hosted' && !deps.runtime?.environmentView) fail('A compatible self-hosted executor connection is unavailable', 'environment.type');
       if (!deps.runtime?.prepareEnvironment) {
-        const extra = ['env', 'setup_commands', 'files', 'plugins', 'skills', 'capability_directories'].find(key => environment[key] != null && Object.keys(environment[key]).length > 0);
+        const extra = ['setup_commands', 'files', 'plugins', 'skills', 'capability_directories'].find(key => environment[key] != null && Object.keys(environment[key]).length > 0);
         if (extra) fail(`The selected runtime does not support environment.${extra}`, `environment.${extra}`);
       }
       let environmentId: string;
       if (deps.runtime?.prepareEnvironment) ({ environmentId } = await deps.runtime.prepareEnvironment(environment));
       else {
-        const created = await deps.environments.createEnvironment({ name: 'OpenAI session environment', config: toCoreEnvironmentConfig(environment) });
+        const plainEnv = environment.type === 'openai_hosted' && environment.env != null && Object.keys(environment.env).length > 0
+          ? { ...(environment.env as Record<string, string>) }
+          : undefined;
+        const created = await deps.environments.createEnvironment({
+          name: 'OpenAI session environment',
+          config: toCoreEnvironmentConfig(environment),
+          ...(plainEnv !== undefined && { openma: { env: plainEnv } }),
+        });
         if (created.type !== 'created') throw new OpenAIAgentsProtocolError(400, created.message, 'environment');
         environmentId = created.environment.id;
       }
@@ -165,7 +177,7 @@ export function createManagedSessionMapping(deps: ManagedSessionMappingDependenc
         if (created.type !== 'created') throw new OpenAIAgentsProtocolError(400, created.message, 'agent');
         nativeAgent = created.agent;
       }
-      const extras = Object.fromEntries(Object.entries(environment).filter(([key]) => !['packages', 'network', 'name', 'type'].includes(key)));
+      const extras = Object.fromEntries(Object.entries(environment).filter(([key]) => !['packages', 'network', 'name', 'type', 'env'].includes(key)));
       const saved: SessionMappingMetadata = {
         agent: agentFields ?? {}, environmentId,
         environment: { ...extras, type: environment.type, ...(environment.network?.access === 'disabled' ? { network_hint: { native: 'limited', access: 'disabled', domains: [] } } : {}) },

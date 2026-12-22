@@ -257,6 +257,11 @@ export interface EnvironmentConfig {
     dockerfile?: string;
   };
   metadata?: Record<string, unknown>;
+  /** OpenMA-only Environment settings carried outside official CMA `config`. */
+  _oma?: {
+    sandbox_image?: string;
+    env?: Record<string, string>;
+  };
   created_at: string;
   updated_at?: string;
   archived_at?: string;

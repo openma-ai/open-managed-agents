@@ -62,3 +62,16 @@ export {
   type CustomInvocationScope,
 } from "./custom-tool-invocations";
 export { CoreCustomToolMcp, type CoreCustomToolDefinition } from "./custom-tool-mcp";
+export {
+  ENV_VAR_NAME_PATTERN,
+  RESERVED_ENV_VAR_NAMES,
+  RESERVED_ENV_VAR_PREFIXES,
+  findEnvironmentVaultEnvConflicts,
+  isReservedEnvVarName,
+  isValidEnvVarName,
+  sanitizePlainEnvironmentVars,
+  validateEnvVarName,
+  validateEnvironmentVaultEnvConflicts,
+  validatePlainEnvironmentVars,
+  validateVaultSecretName,
+} from "@open-managed-agents/domain/env-vars";

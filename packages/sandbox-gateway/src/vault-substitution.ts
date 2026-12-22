@@ -89,6 +89,30 @@ export function vaultSandboxCredentialIds(records: readonly VaultCredentialRecor
     .map(({ credential }) => credential.id);
 }
 
+/** Env var names claimed by active `environment_variable` (`secretName`) and
+ * `cap_cli` (`bootstrap.env` keys) credentials. Used at Session create/update
+ * to reject collisions with Environment plain `env`. */
+export function vaultSandboxEnvNames(
+  records: readonly VaultCredentialRecord[],
+  specs: VaultCliSpecs,
+): string[] {
+  const names = new Set<string>();
+  for (const { credential } of records) {
+    if (credential.archivedAt !== null) continue;
+    if (credential.auth.type === "environment_variable") {
+      const auth = credential.auth as EnvironmentVariableAuth;
+      if (auth.secretName) names.add(auth.secretName);
+    } else if (credential.auth.type === "cap_cli") {
+      const auth = credential.auth as CapCliAuth;
+      const spec = specs.byCliId(auth.cliId);
+      for (const envName of Object.keys(spec?.bootstrap?.env ?? {})) {
+        names.add(envName);
+      }
+    }
+  }
+  return [...names].sort();
+}
+
 /** `environment_variable` and `cap_cli` credentials of a Session's Vaults
  * (in Vault order) → substitutions (design §0.1). The first credential to
  * claim an env name wins. `env` carries the non-secret CLI bootstrap values

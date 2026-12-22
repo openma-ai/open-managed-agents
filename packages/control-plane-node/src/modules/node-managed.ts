@@ -738,7 +738,7 @@ export async function createManagedNodeRuntime(
     // except Vault sandbox credentials without the forwarder gateway (400).
     admission: new SandboxCredentialAdmission(new SessionCreateAdmissionService({ clock: { now: () => new Date() } }), {
       substitutes: () => sessionSandboxes.credentialEgress(),
-      credentialIds: (scope) => managedCredentialResolver.sandboxCredentialIds(scope),
+      credentialIds: (scope) => managedCredentialResolver.sandboxCredentialIds(scope), envNames: (scope) => managedCredentialResolver.sandboxEnvNames(scope),
     }),
     executionOutbox: true,
     environments: nodeManagedEnvironments,

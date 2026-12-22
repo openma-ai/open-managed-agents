@@ -1,4 +1,5 @@
 import { OpenAIAgentsProtocolError, type OpenAIAgentsOperationRequest, type OpenAIAgentsOperationResponse } from "@open-managed-agents/openai-agents-api";
+import { validatePlainEnvironmentVars } from "@open-managed-agents/managed-agents-application";
 import type { AgentView } from "@open-managed-agents/managed-agents-application/ports/agents";
 import type { VaultView } from "@open-managed-agents/managed-agents-application/ports/vaults";
 import type { ResourceDependencies, ResourceObject } from "./resource-types";
@@ -75,8 +76,18 @@ export function decodeInline(data: unknown): Uint8Array {
   return Uint8Array.from(atob(data), c => c.charCodeAt(0));
 }
 
+function validateEnvironmentEnv(env: unknown, param: string): void {
+  if (env === undefined || env === null) return;
+  if (typeof env !== "object" || Array.isArray(env)) {
+    throw new OpenAIAgentsProtocolError(400, `${param} must be a map of strings`, param);
+  }
+  const error = validatePlainEnvironmentVars(env as Record<string, string>, param);
+  if (error !== null) throw new OpenAIAgentsProtocolError(400, error, param);
+}
+
 function templateInputs(input: ResourceObject): ResourceObject {
   const next = structuredClone(input);
+  validateEnvironmentEnv(next.env, "env");
   for (const file of next.files ?? []) {
     workspacePath(file.path);
     if (file.type === "inline") decodeInline(file.data);
@@ -115,7 +126,16 @@ export function createResourcesHandler(deps: ResourceDependencies) {
     const fields = decodeResourceMetadata(core.environment.metadata, "environment_template").fields ?? {};
     if (fields.session_runtime === true) throw new OpenAIAgentsProtocolError(404, "Environment template not found");
     const extra: ResourceObject = fields.sealed ? JSON.parse(await deps.secrets.open(fields.sealed)) : {};
-    return { environment: core.environment, input: { ...extra, ...nativeTemplateInputs(core.environment, fields) } };
+    const inheritedEnv = extra.env ?? core.environment.openma?.env;
+    const resolved: ResourceObject = {
+      ...extra,
+      ...(inheritedEnv !== undefined && { env: inheritedEnv }),
+      ...nativeTemplateInputs(core.environment, fields),
+    };
+    return {
+      environment: core.environment,
+      input: resolved,
+    };
   };
   const getTemplate = async (id: string): Promise<ResourceObject> => {
     const { environment, input } = await getTemplateConfiguration(id);
@@ -130,9 +150,23 @@ export function createResourcesHandler(deps: ResourceDependencies) {
     });
   };
   const resolveEnvironmentConfiguration = async (input: ResourceObject): Promise<ResourceObject> => {
-    if (input.type !== "openai_hosted" || !input.environment_template_id) return structuredClone(input);
+    if (input.type !== "openai_hosted") return structuredClone(input);
+    validateEnvironmentEnv(input.env, "environment.env");
+    if (!input.environment_template_id) return structuredClone(input);
     const { input: base } = await getTemplateConfiguration(input.environment_template_id);
-    const next = templateInputs({ ...base, ...input });
+    const mergedEnv = Object.hasOwn(input, "env")
+      ? input.env === null
+        ? null
+        : { ...(base.env ?? {}), ...(input.env ?? {}) }
+      : base.env !== undefined
+        ? { ...base.env }
+        : undefined;
+    const next = templateInputs({
+      ...base,
+      ...input,
+      ...(mergedEnv !== undefined && { env: mergedEnv }),
+    });
+    validateEnvironmentEnv(next.env, "environment.env");
     if ("network" in input && base.network?.access !== undefined && base.network.access !== "enabled") {
       const access = input.network?.access ?? "enabled";
       const allowed = base.network.allowed_domains ?? [];

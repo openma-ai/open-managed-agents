@@ -445,12 +445,17 @@ describe("Managed session runtime codec", () => {
         description: null,
         metadata: {},
         name: "Local runtime",
+        openma: { env: { APP_ENV: "staging", LOG_LEVEL: "debug" } },
         updatedAt: "2026-08-25T00:00:00.000Z",
       },
       initialEvents: [],
     };
 
     expect(encodeRuntimeSessionStart(input)).toMatchObject({
+      environment_snapshot: {
+        config: { type: "self_hosted" },
+        _oma: { env: { APP_ENV: "staging", LOG_LEVEL: "debug" } },
+      },
       agent_snapshot: {
         model: {
           id: "claude-opus-5",

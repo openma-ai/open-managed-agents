@@ -90,6 +90,9 @@ function toOpenMaInput(
     ...(extension.sandbox_image !== undefined && {
       sandboxImage: extension.sandbox_image,
     }),
+    ...(extension.env !== undefined && {
+      env: extension.env === null ? null : { ...extension.env },
+    }),
     ...(extension.runtime !== undefined && {
       runtime: extension.runtime === null
         ? null
@@ -145,6 +148,8 @@ export function toListEnvironmentsQuery(
 function fromOpenMa(openma: NonNullable<EnvironmentView["openma"]>): object {
   return {
     ...(openma.sandboxImage !== undefined && { sandbox_image: openma.sandboxImage }),
+    ...(openma.env !== undefined &&
+      Object.keys(openma.env).length > 0 && { env: { ...openma.env } }),
     ...(openma.runtime !== undefined && {
       runtime: { runtime_id: openma.runtime.runtimeId, placement: openma.runtime.placement ?? "host", env: openma.runtime.env },
     }),

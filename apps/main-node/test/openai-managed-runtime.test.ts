@@ -71,11 +71,24 @@ describe("Node OpenAI semantic runtime boundary", () => {
     await expect(f.runtime.files.listFiles("oai_env_session_a", "/workspace/../secret")).rejects.toMatchObject({ status: 400 });
     f.disconnect(); await expect(f.runtime.files.listFiles("oai_env_session_a")).rejects.toMatchObject({ status: 409 });
   });
+  it("maps openai_hosted plain environment.env into native Environment openma.env and rejects reserved names (#518)", async () => {
+    const f = await fixture();
+    const session = await f.create({ type: "openai_hosted", env: { APP_MODE: "production", FEATURE_FLAG: "1" } });
+    const env = await f.environments.retrieveEnvironment({ environmentId: session.environmentId });
+    expect(env).toMatchObject({
+      type: "found",
+      environment: {
+        openma: { env: { APP_MODE: "production", FEATURE_FLAG: "1" } },
+      },
+    });
+    await expect(
+      f.create({ type: "openai_hosted", env: { OPENAI_API_KEY: "sk-forbidden" } }),
+    ).rejects.toMatchObject({ status: 400, param: "environment.env" });
+  });
   it.each([
     [{ type: "self_hosted" }, "environment.type"],
     [{ type: "openai_hosted", network: { access: "disabled" } }, "environment.network"],
     [{ type: "openai_hosted", packages: { npm: ["left-pad"] } }, "environment.packages"],
-    [{ type: "openai_hosted", env: { KEY: "secret" } }, "environment.env"],
     [{ type: "openai_hosted", setup_commands: ["true"] }, "environment.setup_commands"],
   ])("rejects capabilities the configured Node runtime cannot enact: %j", async (configuration, param) => {
     const f = await fixture(); await expect(f.create(configuration as Record<string, unknown>)).rejects.toMatchObject({ status: 501, param, code: "unsupported_feature" });

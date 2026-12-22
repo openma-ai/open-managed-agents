@@ -95,6 +95,7 @@ import {
 import type { ModelPricing } from "@open-managed-agents/api-types";
 import type { WorkspaceBinding, WorkspacePersistencePort, RuntimeResourceScope } from "@open-managed-agents/runtime-resource-contract";
 import type { NodeManagedWorkspaceCheckpoints } from "./node-managed-workspace-checkpoints.js";
+import { applyEnvironmentPlainEnv } from "./node-environment-env.js";
 import { AttemptScopedSessionMap, ScopedSessionMap } from "./scoped-session-map.js";
 import { clampOutcomeMaxIterations, createSessionOutcomes } from "@open-managed-agents/session-outcomes";
 import {
@@ -983,12 +984,14 @@ export class DefaultNodeManagedSessionRunner
       : context;
     // Keep proxy identity stable for sandbox-local credential lifecycle state.
     const unlink = linkAbort(signal, refresh.revoke);
-    const pending = Promise.resolve().then(() => {
+    const pending = Promise.resolve().then(async () => {
       if (signal.aborted) throw abortedError(signal);
-      return this.dependencies.refreshSandboxEnvironment?.({
+      await this.dependencies.refreshSandboxEnvironment?.({
         ...effectiveContext, sandbox: refresh.sandbox,
         registerCleanup: (cleanup) => { refresh.cleanups.add(cleanup); },
       });
+      if (signal.aborted) throw abortedError(signal);
+      await applyEnvironmentPlainEnv(refresh.sandbox, effectiveContext.environment);
     });
     refresh.pending = pending;
     try {

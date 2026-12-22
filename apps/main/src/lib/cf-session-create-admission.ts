@@ -7,6 +7,7 @@ import type { Env } from "@open-managed-agents/shared";
 import { classifyExternalError, logError, logWarn } from "@open-managed-agents/shared";
 import type { KvStore } from "@open-managed-agents/kv-store";
 import {
+  SandboxCredentialAdmission,
   SessionCreateAdmissionService,
   type SessionCreateAdmissionPort,
   type SessionUsageMeterPort,
@@ -21,9 +22,37 @@ type UsageMeterRpc = {
   }>;
 };
 
+/** Whether this Cloudflare deployment can substitute Vault `environment_variable`
+ * / `cap_cli` placeholders at sandbox egress. Fails closed when placeholders
+ * cannot be derived or E2B has no real HTTPS egress relay origin. */
+export function cfSandboxCredentialSubstitutes(
+  env: Pick<Env, "PLATFORM_ROOT_SECRET" | "SANDBOX_ADAPTER" | "PUBLIC_BASE_URL">,
+): boolean {
+  if (!env.PLATFORM_ROOT_SECRET) return false;
+  const adapter = env.SANDBOX_ADAPTER ?? "cloudflare";
+  if (adapter === "cloudflare") return true;
+  if (adapter === "e2b") {
+    try {
+      const endpoint = new URL(env.PUBLIC_BASE_URL ?? "");
+      return endpoint.protocol === "https:"
+        && endpoint.hostname !== "invalid"
+        && !endpoint.hostname.endsWith(".invalid");
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export interface CfSandboxCredentialAdmissionPorts {
+  credentialIds(input: { workspaceId: string; vaultIds: readonly string[] }): Promise<readonly string[]>;
+  envNames(input: { workspaceId: string; vaultIds: readonly string[] }): Promise<readonly string[]>;
+}
+
 export function cfSessionCreateAdmission(
   env: Env,
   kv: KvStore,
+  sandboxCredentials?: CfSandboxCredentialAdmissionPorts,
 ): SessionCreateAdmissionPort {
   const meter = (env as unknown as { USAGE_METER?: UsageMeterRpc }).USAGE_METER;
   const usageMeter: SessionUsageMeterPort | undefined = meter
@@ -42,7 +71,7 @@ export function cfSessionCreateAdmission(
         },
       }
     : undefined;
-  return new SessionCreateAdmissionService({
+  const base = new SessionCreateAdmissionService({
     rateLimiter: {
       exceeded: ({ workspaceId }) =>
         exceeded(env.RL_SESSIONS_TENANT, `tenant:${workspaceId}`),
@@ -66,5 +95,11 @@ export function cfSessionCreateAdmission(
       warn: (message, fields) => logWarn(fields as never, message),
       error: (message, fields) => logError(fields as never, message),
     },
+  });
+  if (sandboxCredentials === undefined) return base;
+  return new SandboxCredentialAdmission(base, {
+    substitutes: () => cfSandboxCredentialSubstitutes(env),
+    credentialIds: sandboxCredentials.credentialIds,
+    envNames: sandboxCredentials.envNames,
   });
 }

@@ -326,6 +326,59 @@ describe("OpenMA SDK composition facade", () => {
     expect(session.agent._oma?.harness).toBe("pi");
   });
 
+  it("types and forwards Environment _oma.env without modifying official CMA config", async () => {
+    const requests: Request[] = [];
+    const client = new OpenMA({
+      apiKey: "oma_test_key",
+      baseURL: "https://openma.test",
+      maxRetries: 0,
+      fetch: async (input, init) => {
+        const request = input instanceof Request
+          ? new Request(input, init)
+          : new Request(input.toString(), init);
+        requests.push(request);
+        const body = request.method === "POST" ? (await request.clone().json()) as { _oma?: { env?: Record<string, string> | null } } : undefined;
+        return jsonResponse({
+          id: "env_plain_sdk",
+          type: "environment",
+          name: "Cloud plain env",
+          description: null,
+          archived_at: null,
+          created_at: "2026-11-10T00:00:00.000Z",
+          updated_at: "2026-11-10T00:00:00.000Z",
+          metadata: {},
+          config: {
+            type: "cloud",
+            networking: { type: "unrestricted" },
+            packages: { apt: [], cargo: [], gem: [], go: [], npm: [], pip: [] },
+          },
+          ...(body?._oma?.env && { _oma: { env: body._oma.env } }),
+        });
+      },
+    });
+
+    const created = await client.beta.environments.create({
+      name: "Cloud plain env",
+      config: { type: "cloud" },
+      _oma: { env: { APP_ENV: "staging", LOG_LEVEL: "debug" } },
+    });
+    expect(created._oma?.env).toEqual({ APP_ENV: "staging", LOG_LEVEL: "debug" });
+
+    const cleared = await client.beta.environments.update("env_plain_sdk", {
+      _oma: { env: null },
+    });
+    expect(cleared._oma).toBeUndefined();
+
+    expect(await requests[0]!.json()).toEqual({
+      name: "Cloud plain env",
+      config: { type: "cloud" },
+      _oma: { env: { APP_ENV: "staging", LOG_LEVEL: "debug" } },
+    });
+    expect(await requests[1]!.json()).toEqual({
+      _oma: { env: null },
+    });
+  });
+
   it("routes provider discovery through the OMA namespace with the shared official transport", async () => {
     const requests: Request[] = [];
     const fetcher: typeof fetch = async (input, init) => {
