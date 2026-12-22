@@ -236,10 +236,23 @@ export function committedExecutionTerminal(
   executionId: string,
 ): CommittedExecutionTerminal | null {
   let last: SessionEventView | undefined;
+  let isInterruptExecution = false;
+  let latestMessageAt: string | undefined;
   for (const row of orderedEvents ?? []) {
-    if (row.executionId === executionId || row.consumedByExecutionId === executionId) last = row.event;
+    const { event, consumedByExecutionId } = row;
+    if (event.type === "user.interrupt" && event.id === executionId) isInterruptExecution = true;
+    if (row.executionId === executionId || consumedByExecutionId === executionId) last = event;
+    if (consumedByExecutionId === executionId && event.type === "user.message" &&
+        event.processedAt && (!latestMessageAt || event.processedAt > latestMessageAt)) {
+      latestMessageAt = event.processedAt;
+    }
   }
-  return last?.type === "session.status_idle" ? last : null;
+  if (last?.type !== "session.status_idle") return null;
+  // An interrupt writes idle before draining queued messages. Their admission
+  // positions stay earlier, but the same session clock stamps consumption
+  // after idle. A later idle from the drained turn is still terminal.
+  if (isInterruptExecution && latestMessageAt && last.processedAt && latestMessageAt > last.processedAt) return null;
+  return last;
 }
 
 const ANSWER_TYPES = new Set(["user.custom_tool_result", "user.tool_result", "user.tool_confirmation"]);

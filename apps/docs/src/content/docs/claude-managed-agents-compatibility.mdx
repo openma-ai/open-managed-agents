@@ -60,7 +60,7 @@ HTTP call does not need the header.
 | Event | Direction |
 |---|---|
 | `user.message` | User turn (text or file blocks). Mid-run: **steers into the current turn** at the next model/tool boundary (not a next-turn outbox). |
-| `user.interrupt` | Interrupt a running turn, optionally scoped to `session_thread_id`. After interrupt, a following `user.message` starts a **new** turn. |
+| `user.interrupt` | Interrupt a running turn, optionally scoped to `session_thread_id`. After interrupt, a following `user.message` starts a **new** turn. On Node, ordinary messages still queued behind a running managed tool when it is interrupted are processed in the next turn. |
 | `user.tool_confirmation` | `allow`/`deny` a permission-gated tool call |
 | `user.custom_tool_result` | Result for a custom tool that paused the session |
 | `user.tool_result` | Result for a client-side tool call |

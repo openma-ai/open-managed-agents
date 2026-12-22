@@ -475,7 +475,7 @@ describe("Node durable tool worker end-to-end", () => {
     }
   }, 30_000);
 
-  it("cancels an in-flight durable tool request on user.interrupt, transitions to idle, and accepts a follow-up turn", async () => {
+  it.each([false, true])("cancels an in-flight durable tool request and answers the follow-up once (queued before interrupt: %s)", async (queued) => {
     let toolStarted = false;
     let releaseSlow!: () => void;
     const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
@@ -539,6 +539,16 @@ describe("Node durable tool worker end-to-end", () => {
       await expect.poll(() => toolStarted, { timeout: 15_000 }).toBe(true);
       expect((await rig.request(`/v1/sessions/${session.id}`)).status).toBe("running");
 
+      const followUp = () => rig.request(`/v1/sessions/${session.id}/events`, {
+        events: [{ type: "user.message", content: [{ type: "text", text: "Continue." }] }],
+      });
+      if (queued) {
+        await followUp();
+        const inputs = (await rig.history(session.id)).filter(e => e.type === "user.message");
+        expect(inputs).toHaveLength(2);
+        expect(inputs.find(e => e.processed_at === null)?.content).toMatchObject([{ text: "Continue." }]);
+      }
+
       // Interrupt while the worker owns the in-flight tool request.
       await rig.request(`/v1/sessions/${session.id}/events`, {
         events: [{ type: "user.interrupt" }],
@@ -562,16 +572,17 @@ describe("Node durable tool worker end-to-end", () => {
       expect(afterInterrupt.some((e) => e.type === "user.tool_result" && e.tool_use_id === "slow_bash_1")).toBe(false);
       expect(afterInterrupt.some((e) => e.type === "session.status_idle" && e.stop_reason?.type === "end_turn")).toBe(true);
 
-      // Follow-up turn runs cleanly after the interrupted worker call.
-      await rig.request(`/v1/sessions/${session.id}/events`, {
-        events: [{ type: "user.message", content: [{ type: "text", text: "Continue." }] }],
-      });
+      if (!queued) await followUp();
       await expect.poll(
         async () => (await rig.history(session.id)).some(
           (e) => e.type === "agent.message" && JSON.stringify(e.content).includes("Recovered cleanly on follow-up turn."),
         ),
         { timeout: 15_000 },
       ).toBe(true);
+      await expect.poll(() => rig.settled(session.id)).toBe(true);
+      const completed = await rig.history(session.id);
+      expect(completed.filter(e => e.type === "agent.message")).toHaveLength(1);
+      expect(completed.filter(e => e.type === "session.status_idle")).toHaveLength(2);
       expect(faux.state.callCount).toBe(2);
     } finally {
       releaseSlow();

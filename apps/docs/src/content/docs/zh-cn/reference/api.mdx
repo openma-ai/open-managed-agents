@@ -95,6 +95,8 @@ OpenMA 扩展（同时挂载在 `GET /v1/oma/sessions/:id/trajectory`），返�
 ### `POST /v1/sessions/:id/messages`
 聊天一次往返：在同一次 HTTP 调用里提交用户回合并流式返回响应。请求体：`{ "content": string | ContentBlock[] }`。返回 `text/event-stream`，回合结束（`session.status_idle`）时自动关闭。发后即走的变体（你已经另开了 SSE 消费者）改为 POST `/v1/sessions/:id/events`，把 user.message 包在 `{events:[...]}` 里 —— 返回 `202`。
 
+Node 上，托管工具运行时提交的普通消息如果在中断前仍未被消费，会在当前回合结束后进入下一回合。请通过后续的 `agent.message` 读取答复，`processed_at` 只表示输入已被处理。
+
 ### `POST /v1/sessions/:id/cancel`
 取消一个正在运行的 Session。
 

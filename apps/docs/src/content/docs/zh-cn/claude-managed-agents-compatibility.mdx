@@ -56,7 +56,7 @@ Anthropic SDK 会自动带上矩阵中列出的 `anthropic-beta` 标志。OpenMA
 | 事件 | 方向 |
 |---|---|
 | `user.message` | 用户回合（文本或文件块）。运行中：**在下一个模型/工具边界 steer 进当前回合**（不是下一回合 outbox）。 |
-| `user.interrupt` | 中断正在进行的回合，可选按 `session_thread_id` 限定。中断后，随后的 `user.message` 开启**新**回合。 |
+| `user.interrupt` | 中断正在进行的回合，可选按 `session_thread_id` 限定。中断后，随后的 `user.message` 开启**新**回合。在 Node 上，如果中断时托管工具仍在执行，尚未消费的普通消息会在中断结束后进入下一回合。 |
 | `user.tool_confirmation` | 对权限门控的工具调用 `allow`/`deny` |
 | `user.custom_tool_result` | 使 Session 暂停的自定义工具结果 |
 | `user.tool_result` | 客户端侧工具调用结果 |

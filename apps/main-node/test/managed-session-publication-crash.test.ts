@@ -133,6 +133,29 @@ describe("Node OpenAI publication crash recovery", () => {
     ]);
   });
 
+  it("keeps an interrupt drain runnable until its own idle commits, even when admission order differs", () => {
+    const message: SessionRuntimeHistoryEventView = {
+      event: { type: "user.message", id: "q", content: [], processedAt: "2026-08-25T00:00:00.003Z" },
+      executionId: "q", consumedByExecutionId: "stop", position: { revision: 1, index: 0 },
+    };
+    const interrupt = {
+      event: { type: "user.interrupt", id: "stop", processedAt: "2026-08-25T00:00:00.001Z" },
+      position: { revision: 2, index: 0 },
+    } as const;
+    const idle = {
+      event: { type: "session.status_idle", id: "end", stopReason: { type: "end_turn" }, processedAt: "2026-08-25T00:00:00.002Z" },
+      executionId: "stop", position: { revision: 3, index: 0 },
+    } as const;
+    const finished = {
+      ...idle, event: { ...idle.event, id: "done", processedAt: "2026-08-25T00:00:00.004Z" },
+      position: { revision: 4, index: 0 },
+    };
+    expect(committedExecutionTerminal([message, interrupt, idle], "stop")).toBeNull();
+    expect(committedExecutionTerminal([message, interrupt, idle, finished], "stop")).toEqual(finished.event);
+    expect(committedExecutionTerminal([{ ...message, consumedByExecutionId: "other" }, interrupt, idle], "stop")).toEqual(idle.event);
+    expect(committedExecutionTerminal([message, idle], "stop")).toEqual(idle.event);
+  });
+
   it("treats only an idle that is the execution's last committed fact as its terminal", () => {
     const row = (event: Record<string, unknown>, executionId?: string, consumedByExecutionId?: string) =>
       ({ event: event as unknown as SessionEventView, position: { revision: 1, index: 0 }, executionId, consumedByExecutionId });

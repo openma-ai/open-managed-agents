@@ -109,6 +109,8 @@ Unknown `format` values return `400`. Available on both Cloudflare and Node.
 ### `POST /v1/sessions/:id/messages`
 Chatbot one-shot: post a user turn AND stream the response in one HTTP call. Body: `{ "content": string | ContentBlock[] }`. Returns `text/event-stream` and auto-closes when the turn finishes (`session.status_idle`). For the fire-and-forget variant (when you already have a separate SSE consumer open), POST to `/v1/sessions/:id/events` instead with the user.message wrapped in `{events:[...]}` — returns `202`.
 
+On Node, if a managed tool is interrupted while an ordinary message is still queued, the message is processed in the next turn. Read the reply from the subsequent `agent.message`. The input’s `processed_at` records consumption only.
+
 ### `POST /v1/sessions/:id/cancel`
 Cancel a running session.
 
