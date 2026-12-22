@@ -40,8 +40,13 @@ test.after(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-test("this repo publishes cli and sdk and ignores the private harness package", () => {
-  assert.deepEqual(loadPublishedPackages(repoRoot).map((pkg) => pkg.name), ["@openma/cli", "@openma/sdk"]);
+test("this repo publishes cli, core, sdk, and server and ignores the private harness package", () => {
+  assert.deepEqual(loadPublishedPackages(repoRoot).map((pkg) => pkg.name), [
+    "@openma/cli",
+    "@openma/core",
+    "@openma/sdk",
+    "@openma/server",
+  ]);
 });
 
 test("parses release versions including prerelease", () => {
@@ -328,7 +333,7 @@ test("real repo public packages pass publish manifest visibility and OIDC proven
   }
 });
 
-test("validatePublishManifest rejects private, non-public access, bad OIDC repository metadata, missing dist, and workspace: runtime deps", () => {
+test("validatePublishManifest rejects private, non-public access, bad OIDC repository metadata, missing dist, private internal deps, and workspace: runtime deps", () => {
   const errors = validatePublishManifest(
     {
       name: "@openma/example",
@@ -336,7 +341,10 @@ test("validatePublishManifest rejects private, non-public access, bad OIDC repos
       publishConfig: { access: "restricted" },
       repository: { type: "git", url: "https://example.com/repo", directory: "packages/other" },
       files: ["README.md"],
-      dependencies: { "@open-managed-agents/internal": "workspace:*" },
+      dependencies: {
+        "@open-managed-agents/internal": "workspace:*",
+        "@open-managed-agents/leaked": "^0.1.0",
+      },
       peerDependencies: { "@open-managed-agents/peer": "workspace:^" },
     },
     "packages/example",
@@ -347,6 +355,7 @@ test("validatePublishManifest rejects private, non-public access, bad OIDC repos
   assert.match(errors.join("\n"), /repository\.directory must be "packages\/example"/);
   assert.match(errors.join("\n"), /files must include "dist"/);
   assert.match(errors.join("\n"), /dependencies\.@open-managed-agents\/internal/);
+  assert.match(errors.join("\n"), /dependencies\.@open-managed-agents\/leaked depends on private internal package/);
   assert.match(errors.join("\n"), /peerDependencies\.@open-managed-agents\/peer/);
 });
 

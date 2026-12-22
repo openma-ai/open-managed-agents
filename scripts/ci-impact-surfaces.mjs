@@ -93,6 +93,7 @@ const NODE_PACKAGES = new Set([
   "sandbox-adapter-litebox",
   "sandbox-adapter-opensandbox",
   "sdk",
+  "server",
   "vercel-sandbox-contract",
 ]);
 

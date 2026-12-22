@@ -86,3 +86,4 @@ Numbers 0001–0003 and 0012 are not used in this repository.
 | [0017](0017-harbor-benchmarks-read-only-revisions.md) | Harbor benchmarks are read-only imports with immutable revisions | Proposed |
 | [0018](0018-event-sourced-harness-projection-and-slot-runners.md) | Event Log as sole ground truth, lightweight projection indexes, slot runners, and DO-as-assembly | Accepted |
 | [0019](0019-control-plane-and-stateless-brain-decoupling.md) | Control Plane ↔ Brain decoupling, unified runtime kernel, uniform `SqlClient`, and legacy relay retirement | Accepted |
+| [0020](0020-public-core-and-server-packages.md) | Public `@openma/core` & `@openma/server` package surface and semver policy | Accepted |

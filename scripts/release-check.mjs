@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * Release gate for the Changesets packages `@openma/cli` and `@openma/sdk`.
+ * Release gate for the Changesets packages (`@openma/cli`, `@openma/core`,
+ * `@openma/sdk`, and `@openma/server`).
  *
  * Pull requests:
  * - Print a non-blocking `::notice::` for each pull request merged to the base
@@ -143,6 +144,9 @@ export function validatePublishManifest(manifest, pkgDir, { expectedRepoUrl } = 
     const deps = manifest?.[section];
     if (!deps || typeof deps !== "object") continue;
     for (const [depName, spec] of Object.entries(deps)) {
+      if (depName.startsWith("@open-managed-agents/")) {
+        errors.push(`${name}: ${section}.${depName} depends on private internal package ${depName}; bundle private internals instead of publishing a dependency on them`);
+      }
       if (typeof spec === "string" && spec.trim().startsWith("workspace:")) {
         errors.push(`${name}: ${section}.${depName} uses ${JSON.stringify(spec)}; publishable packages cannot ship workspace: specifiers`);
       }

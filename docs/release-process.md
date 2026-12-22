@@ -4,7 +4,9 @@ OMA uses [changesets](https://github.com/changesets/changesets) to manage
 versioning and publishing for the public npm packages:
 
 - `@openma/cli` (`packages/cli`)
+- `@openma/core` (`packages/core`)
 - `@openma/sdk` (`packages/sdk`)
+- `@openma/server` (`packages/server`)
 
 `@openma/sdk` is a composition facade over `@anthropic-ai/sdk`: Managed Agents
 calls use the official SDK unchanged, while product-only routes are exposed

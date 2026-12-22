@@ -765,12 +765,13 @@ When investigating platform or agent issues, follow this loop. **Do not skip ste
 
 ---
 
-## Releasing `@openma/cli` and `@openma/sdk`
+## Releasing Public `@openma/*` Packages
 
-We use [changesets](https://github.com/changesets/changesets) for the two
-public npm packages. Internal `@open-managed-agents/*` packages never publish.
+We use [changesets](https://github.com/changesets/changesets) for the four
+public npm packages (`@openma/cli`, `@openma/core`, `@openma/sdk`, and
+`@openma/server`). Internal `@open-managed-agents/*` packages never publish.
 
-**Per PR (only if you touched `packages/cli` or `packages/sdk`):**
+**Per PR (only if you touched `packages/cli`, `packages/core`, `packages/sdk`, or `packages/server`):**
 
 ```bash
 pnpm changeset
@@ -783,8 +784,9 @@ along with your code change. PRs that only touch console / workers / docs /
 internal packages don't need a changeset.
 
 CI job `release-check` runs in parallel with `verify` and does not install
-dependencies. It fails when shipped `packages/cli` or `packages/sdk` files
-(`src/`, `README.md`, runtime dependencies) change without a changeset, and
+dependencies. It fails when shipped `packages/cli`, `packages/core`,
+`packages/sdk`, or `packages/server` files (`src/`, `README.md`, runtime
+dependencies) change without a changeset, and
 when a minor or major changeset or version bump lacks the `release:minor` or
 `release:major` label. Patch bumps need no label. `pnpm changeset --empty`
 opts out. A version-bump PR must also have a CHANGELOG entry covering every

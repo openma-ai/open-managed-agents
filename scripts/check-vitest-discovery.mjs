@@ -101,6 +101,8 @@ test("root Cloudflare test discovery excludes generated and Node-only trees", ()
         "packages/platform-vercel/",
         "packages/acp-runtime/",
         "packages/cli/",
+        "packages/core/",
+        "packages/server/",
         "packages/environment-activation-",
         "packages/environment-dispatch-",
         "packages/harness-runtime-acp/",
