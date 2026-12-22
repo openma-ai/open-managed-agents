@@ -161,9 +161,9 @@
     "wrangler": "^4.173.1"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "4.0.120",
-    "@ai-sdk/openai": "^4.0.134",
-    "ai": "7.1.5",
+    "@ai-sdk/anthropic": "4.0.125",
+    "@ai-sdk/openai": "^4.0.141",
+    "ai": "7.1.15",
     "better-auth": "^1.6.3",
     "drizzle-orm": "^0.45.2",
     "zod": "4.3.6"
