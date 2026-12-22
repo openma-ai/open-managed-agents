@@ -368,8 +368,9 @@ describe("LiteBoxSandbox FullHarnessSandboxPort & createLiteBoxV2Adapter", () =>
       expect(createCalls[1]!.options.network).toEqual({ mode: "enabled" });
       expect(createCalls[1]!.options).not.toHaveProperty("security");
 
-      // Vendor primitives
+      // Vendor primitives (and verify acquire bootstrapped /workspace from cwd "/" rather than non-existent "/workspace")
       const fakeBox = boxes.get(acquired.handle.runtimeId)!;
+      expect(fakeBox.execCalls[0]![6]).toBe("/");
       expect(adapter.vendor.sandboxIdentity!(acquired.runtime)).toBe(acquired.handle.runtimeId);
       expect(adapter.vendor.asSandboxPort!(acquired.runtime)).toBe(acquired.runtime);
       await adapter.vendor.setEnv(acquired.runtime, { K: "V" });

@@ -301,7 +301,7 @@ export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOut
 
   async execRaw(
     command: string,
-    options: { stdin?: string; timeoutMs?: number } = {},
+    options: { stdin?: string; timeoutMs?: number; cwd?: string } = {},
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     const box = await this.ensureBox();
     const env = this.buildEnv(command);
@@ -310,7 +310,7 @@ export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOut
       ? command
       : `printf '%s' '${Buffer.from(options.stdin, "utf8").toString("base64")}' | base64 -d | /bin/sh -c '${command.replaceAll("'", "'\\''")}'`;
     const r = await box.exec("sh", ["-c", wireCommand], env, {
-      cwd: "/workspace",
+      cwd: options.cwd ?? "/workspace",
       timeoutSecs: Math.max(1, Math.ceil(timeoutMs / 1000)),
     });
     return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
