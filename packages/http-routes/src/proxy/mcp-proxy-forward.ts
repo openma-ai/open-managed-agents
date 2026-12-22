@@ -43,6 +43,7 @@ export async function forwardMcpProxyTarget(
       upstreamUrl: target.upstreamUrl,
       method: exchange.method,
       headers: exchange.headers,
+      ...(target.headers !== undefined && { staticHeaders: target.headers }),
       body: exchange.body,
       accessToken,
       signal: exchange.signal,

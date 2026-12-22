@@ -24,3 +24,11 @@ export {
   EGRESS_SANDBOX_CONTROL_HEADERS,
   egressRequestHeaders,
 } from "./egress";
+export {
+  MCP_PROXY_WITHHELD_HEADER_NAMES,
+  MCP_PROXY_WITHHELD_HEADER_PREFIXES,
+  sanitizeSafeMcpHeaders,
+  validateMcpHttpHeaders,
+  type McpHeaderValidationCode,
+  type McpHeaderValidationError,
+} from "@open-managed-agents/domain/mcp";

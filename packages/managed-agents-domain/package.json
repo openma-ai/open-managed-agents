@@ -13,6 +13,7 @@
     "./environments": "./src/environments/index.ts",
     "./environment-work": "./src/environment-work/index.ts",
     "./files": "./src/files/index.ts",
+    "./mcp": "./src/mcp.ts",
     "./memory-stores": "./src/memory-stores/index.ts",
     "./memories": "./src/memories/index.ts",
     "./networking": "./src/networking.ts",

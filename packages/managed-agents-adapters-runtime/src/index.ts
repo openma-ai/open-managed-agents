@@ -808,7 +808,13 @@ export function encodeRuntimeAgentSnapshot(
     ...(agent.metadata !== undefined && { metadata: { ...agent.metadata } }),
     system: agent.system ?? "",
     tools: agent.tools.map(runtimeAgentTool),
-    mcp_servers: agent.mcpServers.map((server) => ({ ...server })),
+    // Static HTTP MCP headers stay in the control-plane Session snapshot and
+    // are injected solely by the shared MCP proxy; never expose them to runtimes.
+    mcp_servers: agent.mcpServers.map((server) =>
+      server.type === "url"
+        ? { name: server.name, type: server.type, url: server.url }
+        : { ...server },
+    ),
     skills: agent.skills.map((skill) => ({
       type: skill.type,
       skill_id: skill.skillId,

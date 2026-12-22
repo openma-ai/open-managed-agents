@@ -49,11 +49,39 @@ describe("OpenAI resource compatibility using real application services", () => 
   });
 
   it("reports runtime capabilities required by configuration that native agent fields cannot express", () => {
-    expect(auditAgentRuntimeMapping({ model: "gpt-5", reasoning: { effort: "low" }, tools: [{ type: "function", name: "lookup", parameters: { type: "object" } }] })).toEqual([]);
+    expect(auditAgentRuntimeMapping({ model: "gpt-5", reasoning: { effort: "low" }, tools: [{ type: "function", name: "lookup", parameters: { type: "object" } }, { type: "mcp", server_label: "docs", transport: { type: "http", server_url: "https://docs.test/mcp", headers: { "X-Workspace-Tag": "safe" } } }] })).toEqual([]);
     expect(auditAgentRuntimeMapping({ model: "gpt-5", multi_agent: { enabled: true }, reasoning: { effort: "minimal", summary: "auto" }, service_tier: "priority", text: { format: { type: "json_schema" }, verbosity: "high" }, tools: [{ type: "function", name: "lookup", defer_loading: true }, { type: "mcp", server_label: "local", transport: { type: "stdio", command: "node", cwd: "/workspace" }, required: true }, { type: "programmatic_tool_calling" }] })).toEqual(expect.arrayContaining([
       { path: "multi_agent", capability: "dynamic_subagents" }, { path: "reasoning.effort", capability: "reasoning_effort" }, { path: "service_tier", capability: "service_tier" },
       { path: "tools.0.defer_loading", capability: "deferred_tools" }, { path: "tools.1.transport", capability: "mcp_stdio" }, { path: "tools.1.required", capability: "mcp_required_initialization" }, { path: "tools.2", capability: "programmatic_tool_calling" },
     ]));
+  });
+
+  it("rejects sensitive and malformed HTTP MCP headers on agent create and update without persisting or echoing secrets", async () => {
+    const f = fixture();
+    await expect(
+      f.run("agents.create", {
+        model: "gpt-5",
+        tools: [{ type: "mcp", server_label: "docs", transport: { type: "http", server_url: "https://docs.test/mcp", headers: { Authorization: "Bearer secret-val" } } }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "sensitive_mcp_header", param: "tools.0.transport.headers" });
+    await expect(
+      f.run("agents.create", {
+        model: "gpt-5",
+        tools: [{ type: "mcp", server_label: "docs", transport: { type: "http", server_url: "https://docs.test/mcp", headers: { "Bad Header": "v" } } }],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_mcp_header", param: "tools.0.transport.headers" });
+    expect((await f.run("agents.list")).data).toEqual([]);
+
+    const saved = await f.run("agents.create", {
+      model: "gpt-5",
+      tools: [{ type: "mcp", server_label: "docs", transport: { type: "http", server_url: "https://docs.test/mcp", headers: { "X-Workspace-Tag": "safe" } } }],
+    });
+    expect(saved.tools[0].transport.headers).toEqual({ "X-Workspace-Tag": "safe" });
+    await expect(
+      f.run("agents.update", {
+        tools: [{ type: "mcp", server_label: "docs", transport: { type: "http", server_url: "https://docs.test/mcp", headers: { "X-Api-Key": "secret-val" } } }],
+      }, { agent_id: saved.id }),
+    ).rejects.toMatchObject({ status: 400, code: "sensitive_mcp_header", param: "tools.0.transport.headers" });
   });
 
   it("keeps nullable names and replacement metadata while updating the existing versioned agent", async () => {
