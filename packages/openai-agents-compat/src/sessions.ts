@@ -23,9 +23,20 @@ export interface SessionSemanticDependencies {
 }
 const missing = (): never => { throw new OpenAIAgentsProtocolError(404, "Resource not found"); };
 const invalid = (message: string, param?: string): never => { throw new OpenAIAgentsProtocolError(400, message, param); };
-const page = <T extends {id: string | null}>(values: T[], query: OpenAIAgentsOperationRequest["query"], sort = false) => {
+const page = <T extends {id: string | null}>(
+  values: T[],
+  query: OpenAIAgentsOperationRequest["query"],
+  sort = false,
+  timestampsMs?: Map<string, number>,
+) => {
   const ordered = [...values];
-  if (sort) ordered.sort((a: any, b: any) => (a.created_at ?? a.opened_at) - (b.created_at ?? b.opened_at) || String(a.id).localeCompare(String(b.id)));
+  if (sort) {
+    const orderTimestamp = (item: any): number => {
+      const ms = item.id != null ? timestampsMs?.get(item.id) : undefined;
+      return ms !== undefined && Number.isFinite(ms) ? ms : Number(item.created_at ?? item.opened_at) * 1000;
+    };
+    ordered.sort((a: any, b: any) => orderTimestamp(a) - orderTimestamp(b) || String(a.id).localeCompare(String(b.id)));
+  }
   if (query.order !== "asc") ordered.reverse();
   const after = query.after == null ? -1 : ordered.findIndex(item => item.id === query.after);
   if (query.after != null && after < 0) invalid("Cursor does not belong to this collection", "after");
@@ -222,6 +233,7 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
     }
     if (operation === "sessions.list") {
       const data: AgentSession[] = [];
+      const createdAtMs = new Map<string, number>();
       let cursor: string | undefined;
       const seen = new Set<string>();
       do {
@@ -230,7 +242,10 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
         for (const session of result.page.sessions) {
           try {
             const projected = (await snapshot(session.id)).session;
-            if (Object.entries(query).every(([key, value]) => !key.startsWith('metadata[') || projected.metadata?.[key.slice(9, -1)] === value)) data.push(projected);
+            if (Object.entries(query).every(([key, value]) => !key.startsWith('metadata[') || projected.metadata?.[key.slice(9, -1)] === value)) {
+              data.push(projected);
+              createdAtMs.set(projected.id, Date.parse(session.createdAt));
+            }
           }
           catch (error) {
             // Legacy histories without source order cannot truthfully expose
@@ -243,7 +258,7 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
         if (cursor && seen.has(cursor)) throw new Error("Native session list repeated its cursor");
         if (cursor) seen.add(cursor);
       } while (cursor);
-      return {body:page(data,query,true)};
+      return {body:page(data,query,true,createdAtMs)};
     }
     const sessionId = params.session_id!;
     if (operation === "sessions.delete") {
@@ -273,10 +288,10 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
     const state = current.state, child = params.subagent_id;
     if (child && !Object.hasOwn(state.subagents,child)) return missing();
     if (operation === "sessions.subagents.retrieve") return {body:state.subagents[child!]};
-    if (operation === "sessions.subagents.list") return {body:page(state.subagentOrder.map(id=>state.subagents[id]!),query,true)};
+    if (operation === "sessions.subagents.list") return {body:page(state.subagentOrder.map(id=>state.subagents[id]!),query,true,new Map(Object.entries(state.indexes.subagentOpenedAtMs ?? {})))};
     if (params.turn_id && (!Object.hasOwn(state.turns,params.turn_id) || child != null && state.turns[params.turn_id]!.subagent_id !== child)) return missing();
     if (operation.endsWith(".turns.retrieve")) return {body:state.turns[params.turn_id!]};
-    if (operation.endsWith(".turns.list")) return {body:page(state.turnOrder.map(id=>state.turns[id]!).filter(turn=>!child || turn.subagent_id===child),query,true)};
+    if (operation.endsWith(".turns.list")) return {body:page(state.turnOrder.map(id=>state.turns[id]!).filter(turn=>!child || turn.subagent_id===child),query,true,new Map(Object.entries(state.indexes.turnCreatedAtMs ?? {})))};
     if (operation.endsWith(".items.list")) return {body:page(state.itemOrder.filter(id=>state.itemLanes[id]===(child??"root")).map(id=>state.items[id]!).filter(item=>!params.turn_id || item.turn_id===params.turn_id),query)};
     return missing();
   } };

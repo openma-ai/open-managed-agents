@@ -53,6 +53,8 @@ export interface ProjectionState {
     itemRequests: Record<string, string>;
     previewItems: Record<string, true>;
     reconciledItems: Record<string, true>;
+    turnCreatedAtMs: Record<string, number>;
+    subagentOpenedAtMs: Record<string, number>;
   };
   /** Replay-only indexes over common events; native event history remains authoritative. */
   workItems: Record<string, WorkItemSnapshot>;
@@ -72,6 +74,12 @@ const own = <T>(value: Record<string, T>, key: string): T | undefined => Object.
 function put<T>(value: Record<string, T>, key: string, item: T): void { Object.defineProperty(value, key, { value: item, enumerable: true, writable: true, configurable: true }); }
 const isTerminal = (turn: Turn): boolean => ['completed', 'failed', 'cancelled'].includes(turn.status);
 const terminalStatus = (turn: Turn): 'completed' | 'incomplete' => turn.status === 'cancelled' || turn.status === 'failed' ? 'incomplete' : 'completed';
+function eventTimeMs(event: ManagedProjectionEvent, context: ProjectionContext): number {
+  const raw = field(event, 'processedAt', 'processed_at');
+  if (typeof raw === 'string') { const time = Date.parse(raw); if (Number.isFinite(time)) return time; }
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw > 1e11 ? raw : raw * 1000;
+  return context.observedAt * 1000;
+}
 function eventTime(event: ManagedProjectionEvent, context: ProjectionContext): number {
   const raw = field(event, 'processedAt', 'processed_at');
   if (typeof raw === 'string') { const time = Date.parse(raw); if (Number.isFinite(time)) return Math.floor(time / 1000); }
@@ -89,7 +97,7 @@ const turnId = (state: ProjectionState, lane: string, source: string): string =>
 const clone = <T>(value: T): T => structuredClone(value);
 
 export function createProjectionState(input: { sessionId: string; agentId: string; createdAt: number }): ProjectionState {
-  return { version: 1, ...input, status: 'idle', error: null, requiredActions: [], usage: null, turns: {}, turnOrder: [], items: {}, itemOrder: [], itemLanes: {}, outputIndices: {}, completedItems: {}, subagents: {}, subagentOrder: [], lanes: { root: { currentTurnId: null, ambiguous: false } }, calls: {}, inputTurns: {}, eventLog: [], seenEventIds: {}, indexes: { executionTurns: {}, itemIdsByTurn: {}, callIdsByTurn: {}, nextOutputIndex: {}, activeTurns: 0, activeRequestsByLane: {}, requestLanes: {}, itemRequests: {}, previewItems: {}, reconciledItems: {} }, workItems: {}, workItemLanes: {}, parentToolLanes: {}, unresolved: [] };
+  return { version: 1, ...input, status: 'idle', error: null, requiredActions: [], usage: null, turns: {}, turnOrder: [], items: {}, itemOrder: [], itemLanes: {}, outputIndices: {}, completedItems: {}, subagents: {}, subagentOrder: [], lanes: { root: { currentTurnId: null, ambiguous: false } }, calls: {}, inputTurns: {}, eventLog: [], seenEventIds: {}, indexes: { executionTurns: {}, itemIdsByTurn: {}, callIdsByTurn: {}, nextOutputIndex: {}, activeTurns: 0, activeRequestsByLane: {}, requestLanes: {}, itemRequests: {}, previewItems: {}, reconciledItems: {}, turnCreatedAtMs: {}, subagentOpenedAtMs: {} }, workItems: {}, workItemLanes: {}, parentToolLanes: {}, unresolved: [] };
 }
 const assignmentKey = (lane: string, executionId: string): string => JSON.stringify([lane, executionId]);
 function indexExecutionTurn(state: ProjectionState, executionId: string | undefined, turn: Turn): void {
@@ -186,12 +194,12 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
     const current = lane(name).currentTurnId;
     return current ? own(state.turns, current) : undefined;
   }
-  function startTurn(name: string, source: string, at: number, independent = false): Turn {
+  function startTurn(name: string, source: string, at: number, independent = false, atMs: number = at * 1000): Turn {
     const current = independent ? (execution ? assignedExecutionTurn(state, name, execution) : undefined) : locateTurn(name);
     if (current && !isTerminal(current)) return current;
     const id = turnId(state, name, source);
     const next: Turn = { id, agent_id: name === 'root' ? state.agentId : name, object: 'agent.session.turn', session_id: state.sessionId, subagent_id: name === 'root' ? null : name, created_at: at, started_at: null, completed_at: null, status: 'queued', error: null, usage: null };
-    put(state.turns, id, next); state.turnOrder.push(id); state.indexes.activeTurns++; indexExecutionTurn(state, execution, next); lane(name).currentTurnId = id; lane(name).ambiguous = false;
+    put(state.turns, id, next); state.turnOrder.push(id); state.indexes.activeTurns++; put(state.indexes.turnCreatedAtMs ??= {}, id, atMs); indexExecutionTurn(state, execution, next); lane(name).currentTurnId = id; lane(name).ambiguous = false;
     emitTurn(next, source, 'created'); return next;
   }
   function itemIndex(item: AgentSessionItem, name: string): number | null {
@@ -288,12 +296,12 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
     emitTurn(turn, source, status);
   }
   function unresolved(event: ManagedProjectionEvent, id: string, reason: string): void { state.unresolved.push({ eventId: id, type: event.type, reason }); }
-  function openChild(name: string, parent: string, source: string, at: number, title: string | null, instructions: unknown): Subagent {
+  function openChild(name: string, parent: string, source: string, at: number, title: string | null, instructions: unknown, atMs: number = at * 1000): Subagent {
     const existing = own(state.subagents, name);
     if (existing) return existing;
     const parentLane = normalizeLane(parent, context);
     const child: Subagent = { id: name, object: 'agent.session.subagent', session_id: state.sessionId, parent_agent_id: parentLane === 'root' ? state.agentId : own(state.workItemLanes, parentLane) ?? parentLane, opened_at: at, closed_at: null, status: 'active', name: title, instructions: instructions === undefined ? null : texts(instructions) };
-    put(state.subagents, name, child); state.subagentOrder.push(name); lane(name);
+    put(state.subagents, name, child); state.subagentOrder.push(name); lane(name); put(state.indexes.subagentOpenedAtMs ??= {}, name, atMs);
     emit({ type: 'agent.session.subagent.created', event_id: eventId(source, 'subagent.created'), subagent: child });
     return child;
   }
@@ -348,6 +356,7 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
     if (!inPlace && state === previous) state = clone(previous);
     put(state.seenEventIds, seenKey, true);
     state.eventLog.push({ event: clone(event), executionId: admittedExecution, consumedByExecutionId: consumer });
+    const atMs = eventTimeMs(event, context);
     const at = eventTime(event, context);
     const beforeStatus = state.status;
     const beforeActions = JSON.stringify(state.requiredActions);
@@ -369,8 +378,10 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
         if (parentTool) put(state.parentToolLanes, parentTool, childLane);
         if ((event.type === 'work_item.started' || event.type === 'work_item.classified') && work.status === 'running') {
           const parent = parentTool ? own(state.calls, parentTool)?.laneId ?? name : name;
-          openChild(childLane, parent, id, work.started_at ? Math.floor(Date.parse(work.started_at) / 1000) : at, work.title ?? null, undefined);
-          const turn = startTurn(childLane, id, at);
+          const workStartedMs = work.started_at ? Date.parse(work.started_at) : NaN;
+          const childOpenedMs = Number.isFinite(workStartedMs) ? workStartedMs : atMs;
+          openChild(childLane, parent, id, Number.isFinite(workStartedMs) ? Math.floor(workStartedMs / 1000) : at, work.title ?? null, undefined, childOpenedMs);
+          const turn = startTurn(childLane, id, at, false, atMs);
           if (turn.status !== 'in_progress') { turn.status = 'in_progress'; turn.started_at ??= at; emitTurn(turn, id, 'in_progress'); }
         } else {
           const turn = locateTurn(childLane);
@@ -388,7 +399,7 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
       const continuationTurns = continuationCalls.map(callId => typeof callId === 'string' ? own(state.calls, callId)?.turnId : undefined);
       const continuation = continuationTurns.length && continuationTurns.every(turnId => turnId === continuationTurns[0]) ? own(state.turns, continuationTurns[0] ?? '') : undefined;
       if (continuation && !isTerminal(continuation)) indexExecutionTurn(state, execution, continuation);
-      const turn = startTurn(name, id, at, consumer !== undefined); put(state.inputTurns, id, turn.id);
+      const turn = startTurn(name, id, at, consumer !== undefined, atMs); put(state.inputTurns, id, turn.id);
       saveItem({ id, type: 'message', turn_id: turn.id, role: 'user', content: inputContent(event.content), phase: null, status: 'completed' }, name, id, false);
     } else if (event.type === 'user.custom_tool_result' || event.type === 'user.tool_result' || event.type === 'agent.tool_result' || event.type === 'agent.mcp_tool_result') {
       const callId = str(field(event, 'customToolUseId', 'custom_tool_use_id')) ?? str(field(event, 'toolUseId', 'tool_use_id')) ?? str(field(event, 'mcpToolUseId', 'mcp_tool_use_id'));
@@ -414,18 +425,18 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
       // has no running marker (e.g. outcome/budget continuation). Late delivery
       // from the original execution stays visible there as incomplete; it never
       // reopens the terminal turn or changes artifact completion provenance.
-      if (output && turn && isTerminal(turn) && execution && !assignedExecutionTurn(state, name, execution)) turn = startTurn(name, id, at, true);
+      if (output && turn && isTerminal(turn) && execution && !assignedExecutionTurn(state, name, execution)) turn = startTurn(name, id, at, true, atMs);
       if (event.type === 'session.thread_created') {
         if (name === 'root') { unresolved(event, id, 'Thread creation is missing its child identity'); continue; }
         const parent = str(field(event, 'parentThreadId', 'parent_thread_id')) ?? context.laneId ?? 'root';
-        openChild(name, parent, id, at, str(field(event, 'agentName', 'agent_name')), event.content);
+        openChild(name, parent, id, at, str(field(event, 'agentName', 'agent_name')), event.content, atMs);
         if (parentTool) put(state.parentToolLanes, parentTool, name);
       } else if (event.type === 'agent.thread_message_sent' || event.type === 'agent.thread_message_received') {
         const sent = event.type === 'agent.thread_message_sent';
         const peer = str(sent ? field(event, 'toSessionThreadId', 'to_session_thread_id') : field(event, 'fromSessionThreadId', 'from_session_thread_id'));
         if (!peer) { unresolved(event, id, 'Inter-agent message is missing its peer identity'); continue; }
         if (!sent && name === 'root' && turn && isTerminal(turn)) continue;
-        if (!sent && (!turn || isTerminal(turn))) turn = startTurn(name, id, at);
+        if (!sent && (!turn || isTerminal(turn))) turn = startTurn(name, id, at, false, atMs);
         if (!turn) { unresolved(event, id, 'Inter-agent message has no observed sender turn'); continue; }
         const selfId = name === 'root' ? state.agentId : name;
         const peerLane = normalizeLane(peer, context);
@@ -440,7 +451,7 @@ function reduceManagedEvents(previous: ProjectionState, managedEvents: readonly 
         const child = own(state.subagents, name);
         const resuming = child?.status === 'closed';
         if (resuming) { child.status = 'active'; child.closed_at = null; emit({ type: 'agent.session.subagent.active', event_id: eventId(id, 'subagent.active'), subagent: child }); }
-        if ((!turn || isTerminal(turn) && !(name === 'root' && execution && assignedExecutionTurn(state, name, execution))) && (child || execution) && !resuming) turn = startTurn(name, id, at);
+        if ((!turn || isTerminal(turn) && !(name === 'root' && execution && assignedExecutionTurn(state, name, execution))) && (child || execution) && !resuming) turn = startTurn(name, id, at, false, atMs);
         if (resuming && (!turn || isTerminal(turn))) continue;
         if (!turn) { unresolved(event, id, 'Running event has no observed input or subagent opening'); continue; }
         if (!isTerminal(turn)) { turn.status = 'in_progress'; turn.started_at ??= at; lane(name).ambiguous = false; emitTurn(turn, id, 'in_progress'); }

@@ -121,6 +121,119 @@ describe("OpenAI resource compatibility using real application services", () => 
     await expect(f.run("agents.list", {}, {}, { after: "someone_elses_agent" })).rejects.toMatchObject({ status: 400 });
   });
 
+  it("orders same-second resources by millisecond creation time and keeps integer created_at with ID tie-breaking", async () => {
+    const baseSec = 1_800_000_000;
+    let nowMs = baseSec * 1000 + 100;
+    const ids = {
+      agent: ["agent_zzz", "agent_aaa", "agent_tie_zzz", "agent_tie_aaa"],
+      vault: ["vault_zzz", "vault_aaa"],
+      credential: ["cred_zzz", "cred_aaa"],
+      environment: ["env_zzz", "env_aaa"],
+    };
+    const nextFrom = (queue: string[]) => {
+      const value = queue.shift();
+      if (!value) throw new Error("Unexpected extra ID request");
+      return value;
+    };
+    const shared = { workspaceId: "workspace_a", clock: { now: () => new Date(nowMs) } };
+    const vaultStore = new MemoryVaultStore();
+    const agents = new AgentsApplicationService({ ...shared, store: new MemoryAgentStore(), ids: { nextAgentId: () => nextFrom(ids.agent) } });
+    const vaults = new VaultsApplicationService({ ...shared, store: vaultStore, ids: { nextVaultId: () => nextFrom(ids.vault) } });
+    const credentials = new CredentialsApplicationService({
+      ...shared,
+      store: new MemoryCredentialStore(),
+      vaults: { find: async input => (await vaultStore.find(input))?.vault ?? null },
+      ids: { nextCredentialId: () => nextFrom(ids.credential) },
+      cliCatalog: { has: () => false },
+      validation: { validate: async () => ({ hasRefreshToken: false, mcpProbe: null, refresh: null, status: "indeterminate" }) },
+    });
+    const environments = new EnvironmentsApplicationService({ ...shared, store: new MemoryEnvironmentStore(), ids: { nextEnvironmentId: () => nextFrom(ids.environment) } });
+    const handler = createResourcesHandler({ agents, vaults, credentials, environments, secrets: fixture().secrets });
+    const run = async (
+      operation: OpenAIAgentsOperationRequest["operation"],
+      body: Record<string, unknown> = {},
+      params: Record<string, string> = {},
+      query: Record<string, string | number | boolean | string[]> = {},
+    ) => (await handler({ operation, body, params, query, headers: new Headers(), signal: new AbortController().signal })).body as Record<string, any>;
+
+    const assertSameSecondOrder = async (
+      listOp: OpenAIAgentsOperationRequest["operation"],
+      first: Record<string, any>,
+      second: Record<string, any>,
+      params: Record<string, string> = {},
+    ) => {
+      expect(first.created_at).toBe(baseSec);
+      expect(second.created_at).toBe(baseSec);
+      expect(second.id < first.id).toBe(true);
+
+      expect((await run(listOp, {}, params, { order: "asc" })).data.map((item: any) => item.id)).toEqual([first.id, second.id]);
+      expect((await run(listOp, {}, params, { order: "desc" })).data.map((item: any) => item.id)).toEqual([second.id, first.id]);
+
+      const ascFirst = await run(listOp, {}, params, { order: "asc", limit: 1 });
+      expect(ascFirst).toMatchObject({ data: [{ id: first.id, created_at: baseSec }], has_more: true });
+      const ascSecond = await run(listOp, {}, params, { order: "asc", limit: 1, after: first.id });
+      expect(ascSecond).toMatchObject({ data: [{ id: second.id, created_at: baseSec }], has_more: false });
+
+      const descFirst = await run(listOp, {}, params, { order: "desc", limit: 1 });
+      expect(descFirst).toMatchObject({ data: [{ id: second.id, created_at: baseSec }], has_more: true });
+      const descSecond = await run(listOp, {}, params, { order: "desc", limit: 1, after: second.id });
+      expect(descSecond).toMatchObject({ data: [{ id: first.id, created_at: baseSec }], has_more: false });
+    };
+
+    // Agents: .100Z ("agent_zzz") before .500Z ("agent_aaa")
+    nowMs = baseSec * 1000 + 100;
+    const firstAgent = await run("agents.create", { model: "gpt-5", name: "First" });
+    nowMs = baseSec * 1000 + 500;
+    const secondAgent = await run("agents.create", { model: "gpt-5", name: "Second" });
+    await assertSameSecondOrder("agents.list", firstAgent, secondAgent);
+
+    // Genuine equal-millisecond tie-breaking still orders deterministically by ID
+    nowMs = baseSec * 1000 + 900;
+    const tieZ = await run("agents.create", { model: "gpt-5", name: "TieZ" });
+    const tieA = await run("agents.create", { model: "gpt-5", name: "TieA" });
+    expect((await run("agents.list", {}, {}, { order: "asc" })).data.map((item: any) => item.id)).toEqual([
+      firstAgent.id,
+      secondAgent.id,
+      tieA.id,
+      tieZ.id,
+    ]);
+    expect((await run("agents.list", {}, {}, { order: "desc" })).data.map((item: any) => item.id)).toEqual([
+      tieZ.id,
+      tieA.id,
+      secondAgent.id,
+      firstAgent.id,
+    ]);
+
+    // Vaults: .100Z ("vault_zzz") before .500Z ("vault_aaa")
+    nowMs = baseSec * 1000 + 100;
+    const firstVault = await run("vaults.create", { name: "First Vault" });
+    nowMs = baseSec * 1000 + 500;
+    const secondVault = await run("vaults.create", { name: "Second Vault" });
+    await assertSameSecondOrder("vaults.list", firstVault, secondVault);
+
+    // Vault credentials: .100Z ("cred_zzz") before .500Z ("cred_aaa")
+    nowMs = baseSec * 1000 + 100;
+    const firstCred = await run(
+      "vaults.credentials.create",
+      { name: "First Cred", auth: { type: "static_bearer", token: "tok-1", mcp_server_url: "https://mcp1.example.test" } },
+      { vault_id: firstVault.id },
+    );
+    nowMs = baseSec * 1000 + 500;
+    const secondCred = await run(
+      "vaults.credentials.create",
+      { name: "Second Cred", auth: { type: "static_bearer", token: "tok-2", mcp_server_url: "https://mcp2.example.test" } },
+      { vault_id: firstVault.id },
+    );
+    await assertSameSecondOrder("vaults.credentials.list", firstCred, secondCred, { vault_id: firstVault.id });
+
+    // Environment templates: .100Z ("env_zzz") before .500Z ("env_aaa")
+    nowMs = baseSec * 1000 + 100;
+    const firstTemplate = await run("environments.templates.create", { name: "First Template" });
+    nowMs = baseSec * 1000 + 500;
+    const secondTemplate = await run("environments.templates.create", { name: "Second Template" });
+    await assertSameSecondOrder("environments.templates.list", firstTemplate, secondTemplate);
+  });
+
   it("keeps native support records for inline session agents out of reusable agent APIs", async () => {
     const f = fixture();
     const support = await f.agents.createAgent({ name: "Inline session agent", model: "gpt-5", metadata: { __openai_agents_v1: JSON.stringify({ version: 1, kind: "agent", fields: { session_inline: true } }) } });
