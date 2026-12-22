@@ -145,7 +145,7 @@ Session 已解析的清单随 workspace 快照一起走，原生检查点绑定�
 
 Harness 原生的 session 数据和用户可见的输出共享运行时宿主的排空 / 检查点 / 定稿生命周期。它们不共享命名空间或数据契约：输出是已发布的不可变制品，而原生 session 数据是 workspace 候选内部的私有恢复状态。每个 Agent 适配器声明一份独占的 session 产物允许列表。原生 session 契约不包括 Agent 的完整 profile、配置、凭据、缓存或普通家目录。一份粗粒度的 provider workspace 快照在物理上可以带上无关的 workspace 字节，但替换 Harness 不得把那些字节当作原生恢复状态。OpenMA 不运行第二个持续的状态同步 sidecar。
 
-对 ACP Harness，交互保持与 provider 无关，而原生恢复是因 Agent 而异的。`@open-managed-agents/harness-runtime-acp` 在沙箱内运行 Session 命令流和 ACP 子进程。它选择一个原生 session profile，把活的 Agent 根隔离在 `/tmp/openma-harness-state/` 下，只把已声明的恢复产物复制到 `/workspace/.openma/harness-state/`，并把 ACP 逻辑 session id 存在它们旁边。运行时宿主把那份持久副本作为 workspace 候选的一部分保存下来。如果恢复的候选缺少必需的原生状态，宿主会用一条从规范 Session 事件推导出的有界语义恢复消息启动一个新的 ACP session；它绝不回放旧的工具调用。Claude Code、Codex、Gemini、OpenCode、Pi、MCode、Copilot、Cortex、Goose、Junie、Kimi、Qwen、Vibe、DeepSeek Harness ACP 和 Hermes 的精确 session 产物见 [ACP 原生会话持久化](/self-host/sandbox-persistence/#acp-native-session-persistence)。
+对 ACP Harness，交互保持与 provider 无关，而原生恢复是因 Agent 而异的。`@open-managed-agents/harness-runtime-acp` 在沙箱内运行 Session 命令流和 ACP 子进程。它选择一个原生 session profile，把活的 Agent 根隔离在 `/oma/agent-homes/` 下，只把已声明的恢复产物复制到 `/oma/harness-state/`，并把 ACP 逻辑 session id 存在它们旁边。运行时宿主把那份持久副本作为检查点候选的一部分保存下来。如果恢复的候选缺少必需的原生状态，宿主会用一条从规范 Session 事件推导出的有界语义恢复消息启动一个新的 ACP session；它绝不回放旧的工具调用。Claude Code、Codex、Gemini、OpenCode、Pi、MCode、Copilot、Cortex、Goose、Junie、Kimi、Qwen、Vibe、DeepSeek Harness ACP 和 Hermes 的精确 session 产物见 [ACP 原生会话持久化](/self-host/sandbox-persistence/#acp-native-session-persistence)。
 
 ## Session 大脑放置与扩缩
 

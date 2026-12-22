@@ -143,10 +143,11 @@ describe("Vercel managed runtime provider", () => {
         oma_session: expect.stringMatching(/^[a-f0-9]{24}$/),
       }),
     }));
-    expect(sandbox.mkDir).toHaveBeenCalledOnce();
+    expect(sandbox.mkDir).toHaveBeenCalledTimes(2);
     expect(sandbox.mkDir.mock.calls[0]?.[0]).toBe("/workspace");
     expect(sandbox.mkDir.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
     expect(sandbox.mkDir.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+    expect(sandbox.mkDir.mock.calls[1]?.[0]).toBe("/oma");
 
     await expect(runtime.harness.run({
       scope,

@@ -61,7 +61,11 @@ function fakeSprite(name = "oma-sprite-1", overrides: Partial<SpriteSdkPort> = {
       `${SPRITES_SESSION_LABEL_PREFIX}sess_1`,
     ],
     filesystem: vi.fn(() => fs),
-    execFileHTTP: vi.fn(async () => ({ stdout: "ok", stderr: "", exitCode: 0 })),
+    execFileHTTP: vi.fn(async (_cmd: string, args: string[] = []) => ({
+      stdout: args[1] === "pwd" ? "/workspace\n" : "ok",
+      stderr: "",
+      exitCode: 0,
+    })),
     spawn: vi.fn(() => fakeCommand()),
     check: vi.fn(async () => ({ status: "running" })),
     updateNetworkPolicy: vi.fn(async () => undefined),
@@ -191,7 +195,7 @@ describe("createSpritesV2Adapter & startManagedProcess", () => {
     // Abort after platform dir setup deletes sprite
     const abortLate = new AbortController();
     (sprite.execFileHTTP as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 0 })
+      .mockResolvedValueOnce({ stdout: "/workspace\n", stderr: "", exitCode: 0 })
       .mockImplementationOnce(async () => {
         abortLate.abort(new Error("aborted-late"));
         return { stdout: "", stderr: "", exitCode: 0 };
@@ -201,11 +205,11 @@ describe("createSpritesV2Adapter & startManagedProcess", () => {
 
     // Platform dir setup failure cleans up
     (sprite.execFileHTTP as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 0 })
+      .mockResolvedValueOnce({ stdout: "/workspace\n", stderr: "", exitCode: 0 })
       .mockResolvedValueOnce({ stdout: "", stderr: "mkdir failed", exitCode: 1 });
     (client.deleteSprite as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("cleanup fail"));
     await expect(adapter.lifecycle.acquire({ scope, plan: plan(), signal: new AbortController().signal }))
-      .rejects.toThrow("platform directory setup failed: mkdir failed");
+      .rejects.toThrow("readiness probe failed: mkdir failed");
 
     // Create without createOptions callback
     const minimal = createSpritesV2Adapter({ client, leaseMs: 120_000, lifecycleRetry: { wait: async () => undefined } });

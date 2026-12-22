@@ -13,18 +13,22 @@ import type {
   RuntimeResourceScope,
   SessionInputMaterializerPort,
 } from "@open-managed-agents/runtime-resource-contract";
-import type {
-  SandboxCheckpointHandle,
-  SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
-  SandboxDuplexProcessSpec,
-  SandboxFactoryContext,
-  SandboxFactoryEnv,
-  SandboxPort,
-  SandboxRuntimePort,
-  SandboxRuntimeStatus,
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  PLATFORM_ROOT,
+  workspaceRootFromProbe,
+  type SandboxCheckpointHandle,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessPort,
+  type SandboxDuplexProcessSpec,
+  type SandboxFactoryContext,
+  type SandboxFactoryEnv,
+  type SandboxPort,
+  type SandboxRuntimePort,
+  type SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
 import { createHash } from "node:crypto";
+import { posix as posixPath } from "node:path";
 
 const providerName = "modal";
 
@@ -294,17 +298,19 @@ async function runChecked(
   return { code, stdout, stderr };
 }
 
-async function ensureReady(sandbox: ModalSandboxSdkPort, signal: AbortSignal): Promise<void> {
+async function ensureReady(sandbox: ModalSandboxSdkPort, signal: AbortSignal): Promise<string> {
   signal.throwIfAborted();
-  await sandbox.filesystem.makeDirectory("/workspace", { createParents: true });
-  const probe = await runChecked(sandbox, ["/usr/bin/true"], {
-    workdir: "/",
+  const probe = await runChecked(sandbox, ["/bin/sh", "-c", "pwd"], {
     timeoutMs: 30_000,
   });
   if (probe.code !== 0) {
     throw new Error(`Modal sandbox readiness probe failed: ${probe.stderr || probe.stdout}`);
   }
+  const workspaceRoot = workspaceRootFromProbe(probe.stdout);
+  await sandbox.filesystem.makeDirectory(workspaceRoot, { createParents: true });
+  await sandbox.filesystem.makeDirectory(PLATFORM_ROOT, { createParents: true });
   signal.throwIfAborted();
+  return workspaceRoot;
 }
 
 async function fenceNetworkBeforeReadiness(
@@ -331,11 +337,21 @@ function toByteStream(stream: ReadableStream<string>): ReadableStream<Uint8Array
 export class ModalRuntime
   implements SandboxPort, SandboxRuntimePort, SandboxDuplexProcessPort {
   readonly #sandbox: ModalSandboxSdkPort;
+  #workspaceRoot: string;
   #detached = false;
   #destroyed = false;
 
-  constructor(sandbox: ModalSandboxSdkPort) {
+  constructor(sandbox: ModalSandboxSdkPort, workspaceRoot: string = DEFAULT_WORKSPACE_ROOT) {
     this.#sandbox = sandbox;
+    this.#workspaceRoot = workspaceRoot;
+  }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    return this.#workspaceRoot;
+  }
+
+  #resolvePath(path: string): string {
+    return path.startsWith("/") ? path : posixPath.resolve(this.#workspaceRoot, path);
   }
 
   runtimeHandle() {
@@ -364,7 +380,7 @@ export class ModalRuntime
     if (input.kind !== "filesystem") {
       throw new Error("Modal managed runtime only persists the mounted workspace Volume");
     }
-    const sync = await runChecked(this.#sandbox, ["/bin/sync", "/workspace"], {
+    const sync = await runChecked(this.#sandbox, ["/bin/sync", this.#workspaceRoot], {
       workdir: "/",
       timeoutMs: 60_000,
     });
@@ -390,7 +406,7 @@ export class ModalRuntime
       throw new Error("Modal runtime can only resume its own retained workspace");
     }
     this.#detached = false;
-    await ensureReady(this.#sandbox, new AbortController().signal);
+    this.#workspaceRoot = await ensureReady(this.#sandbox, new AbortController().signal);
   }
 
   async checkpoint(): Promise<SandboxCheckpointHandle> {
@@ -401,7 +417,7 @@ export class ModalRuntime
 
   async exec(command: string, timeoutMs = 120_000): Promise<string> {
     const result = await runChecked(this.#sandbox, ["/bin/sh", "-lc", command], {
-      workdir: "/workspace",
+      workdir: this.#workspaceRoot,
       timeoutMs,
     });
     const output = `${result.stdout}${result.stderr === "" ? "" : `\n${result.stderr}`}`.replace(/\s+$/g, "");
@@ -409,21 +425,23 @@ export class ModalRuntime
   }
 
   readFile(path: string): Promise<string> {
-    return this.#sandbox.filesystem.readText(path);
+    return this.#sandbox.filesystem.readText(this.#resolvePath(path));
   }
 
   readFileBytes(path: string): Promise<Uint8Array> {
-    return this.#sandbox.filesystem.readBytes(path);
+    return this.#sandbox.filesystem.readBytes(this.#resolvePath(path));
   }
 
   async writeFile(path: string, content: string): Promise<string> {
-    await this.#sandbox.filesystem.writeText(content, path);
-    return path;
+    const resolved = this.#resolvePath(path);
+    await this.#sandbox.filesystem.writeText(content, resolved);
+    return resolved;
   }
 
   async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
-    await this.#sandbox.filesystem.writeBytes(bytes, path);
-    return path;
+    const resolved = this.#resolvePath(path);
+    await this.#sandbox.filesystem.writeBytes(bytes, resolved);
+    return resolved;
   }
 
   async updateNetworkPolicy(policy: ModalNetworkPolicy): Promise<void> {
@@ -437,7 +455,7 @@ export class ModalRuntime
         mode: "text",
         stdout: "pipe",
         stderr: "pipe",
-        workdir: spec.cwd ?? "/workspace",
+        workdir: spec.cwd ?? this.#workspaceRoot,
         ...(spec.env === undefined ? {} : {
           env: Object.fromEntries(
             Object.entries(spec.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
@@ -483,7 +501,7 @@ async function acquireSandbox(
   resolveSdk: SdkResolver,
   context: SandboxFactoryContext,
   acquisition: ProviderManagedRuntimeAcquisitionContext,
-): Promise<ModalSandboxSdkPort> {
+): Promise<{ sandbox: ModalSandboxSdkPort; workspaceRoot: string }> {
   acquisition.signal.throwIfAborted();
   const sdk = await resolveSdk();
   const name = stableName(context.sessionId);
@@ -541,8 +559,8 @@ async function acquireSandbox(
   // any readiness command or harness process can run; the fenced credential
   // binding reopens only its declared destinations afterwards.
   await fenceNetworkBeforeReadiness(sandbox, acquisition.signal);
-  await ensureReady(sandbox, acquisition.signal);
-  return sandbox;
+  const workspaceRoot = await ensureReady(sandbox, acquisition.signal);
+  return { sandbox, workspaceRoot };
 }
 
 function createProviderWithSdk(
@@ -554,7 +572,8 @@ function createProviderWithSdk(
       if (acquisition === undefined) {
         throw new Error("Modal managed allocation requires acquisition context");
       }
-      return new ModalRuntime(await acquireSandbox(options, resolveSdk, context, acquisition));
+      const acquired = await acquireSandbox(options, resolveSdk, context, acquisition);
+      return new ModalRuntime(acquired.sandbox, acquired.workspaceRoot);
     },
 
     async resume(handle, context, _environment, acquisition) {
@@ -574,15 +593,14 @@ function createProviderWithSdk(
           acquisition.scope.sessionId,
         );
         await fenceNetworkBeforeReadiness(sandbox, acquisition.signal);
-        await ensureReady(sandbox, acquisition.signal);
-        return new ModalRuntime(sandbox);
+        const workspaceRoot = await ensureReady(sandbox, acquisition.signal);
+        return new ModalRuntime(sandbox, workspaceRoot);
       } catch (error) {
         if (!isNotFound(error)) throw error;
         // A Modal Sandbox may have reached idle/max lifetime. The Volume is the
         // durable resource; recreate compute against the same Session subpath.
-        return new ModalRuntime(
-          await acquireSandbox(options, resolveSdk, context, acquisition),
-        );
+        const acquired = await acquireSandbox(options, resolveSdk, context, acquisition);
+        return new ModalRuntime(acquired.sandbox, acquired.workspaceRoot);
       }
     },
 

@@ -5,9 +5,12 @@ import {createHash,randomUUID} from 'node:crypto';
 /** Private delivery journal, not canonical history or permission to execute.
  * One serial Work publisher owns one file per exact generation/holder. Only
  * host acknowledgement clears it. Recovery retransmits bytes, never tools.
- * Persistence errors fail closed before the publication request. */
-export function nodeWorkOutputJournal(workspacePath:string) {
- const directory=join(workspacePath,'.oma','work-output');
+ * Persistence errors fail closed before the publication request.
+ *
+ * Stored under the platform root (`<platformPath>/work-output`, e.g.
+ * `/oma/work-output` inside containers) so it never pollutes the task workspace. */
+export function nodeWorkOutputJournal(platformPath:string) {
+ const directory=join(platformPath,'work-output');
  const identity=(owner:object)=>JSON.stringify(Object.fromEntries(Object.entries(owner).sort(([a],[b])=>a.localeCompare(b))));
  function path(owner:object){return join(directory,createHash('sha256').update(identity(owner)).digest('hex')+'.json');}
  async function write(owner:object,body:string|null){

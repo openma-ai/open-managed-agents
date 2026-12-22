@@ -1,6 +1,6 @@
 # ADR 0016: The workspace root comes from the image; platform files live outside it
 
-**Status**: Proposed (2026-11-06)
+**Status**: Accepted (2026-12-22)
 **Owner**: @hrhrng
 **Tracking**: [#537](https://github.com/openma-ai/open-managed-agents/issues/537)
 **Supersedes**: None
@@ -73,9 +73,11 @@ into `WORKDIR`.
 5. **The system prompt is passed through the harness's own channel**, not by
    writing `AGENTS.md` into the workspace.
 6. **Checkpoint, backup and restore cover the workspace root**, plus
-   `/oma/harness-state` (ACP native sessions must survive a host change).
-   Other platform files under `/oma/` are re-materialized on every start.
-   A checkpoint records the root it was taken at; restoring into a different
+   `/oma/harness-state` (ACP native sessions must survive a host change) and
+   `/oma/packages` (Environment language packages and venvs survive restores
+   even when the workspace root is `/app` instead of `/workspace`). Other
+   platform files under `/oma/` are re-materialized on every start. A
+   checkpoint records the root it was taken at; restoring into a different
    root fails.
 7. **Harbor evaluation rejects images without `WORKDIR`** with
    `UnsupportedHarborTaskError`: Harbor would run them in `/` and the platform
@@ -132,38 +134,63 @@ into `WORKDIR`.
 5. Remaining adapters; Harbor runner rejects images without `WORKDIR`.
    Re-run the terminal-bench baseline and compare with the pre-change run.
 
-## Implementation status (2026-11-06)
+## Implementation status (2026-12-22)
 
-Done in the #531 worktree:
+Completed:
 
-- `SandboxPort.resolveWorkspaceRoot?()` / `workspaceRootOf()` with
-  `DEFAULT_WORKSPACE_ROOT` and `PLATFORM_ROOT` (`packages/sandbox/src/ports.ts`).
-- OpenSandbox resolves the root with a cwd-less `pwd` on create and resume
-  (`/` → `/workspace`, invalid output fails), runs every command there and
-  creates the root and `/oma`.
-- Pi harness glob/grep default to the root; web_fetch cache in `/oma/web`;
-  skills in `/oma/skills/<id>/<version>`.
-- acp-sandbox: ACP `cwd` is the root, native state in `/oma/harness-state`,
-  no `AGENTS.md`: the system prompt is prefixed to the first prompt of a new
-  ACP session (and to a recovery prompt).
-- Node checkpoints archive the root and, when non-empty,
-  `/oma/harness-state` as a second blob; metadata
-  `openma.workspace.root.v1` records the root (absent = legacy
-  `/workspace`), a mismatch fails restore. Legacy backups, repository
-  resource paths and the restart notice follow the root.
-- Harbor `requireAgentWorkdir` refuses images without WORKDIR; the agent
-  runner checks the session's `pwd` equals the image WORKDIR before grading.
-
-Deferred:
-
-- Environment Work supervisor (`packages/harness-runtime-acp/src/node-supervisor.ts`):
-  it may run on the host and maps only the protocol path `/workspace`;
-  it still writes `/workspace/AGENTS.md` and `/workspace/.openma/skills`.
-  `WorkspaceBinding.mountPath` stays the protocol path `/workspace`.
-- Other adapters (daytona, e2b, modal, vercel, boxlite, litebox,
-  cloudflare-bridge) and the Cloudflare runtime do not resolve a root and keep
-  `/workspace`; the conformance suite does not assert it yet.
-- Per-harness native skill registration and claude-acp `_meta.systemPrompt`.
-- Environment packages (`.venv`, `.npm-global`, …) stay under `/workspace`;
-  under another root they are not checkpointed and are reinstalled after a
-  restore.
+- `SandboxPort.resolveWorkspaceRoot?()` / `workspaceRootOf()` /
+  `workspaceRootFromProbe()` / `ensureWritableDirsCommand()` with
+  `DEFAULT_WORKSPACE_ROOT` (`/workspace`) and `PLATFORM_ROOT` (`/oma`)
+  (`packages/sandbox/src/ports.ts`).
+- Every sandbox adapter resolves its workspace root from the container/image
+  working directory (`/` → `/workspace`, invalid probe fails explicitly), runs
+  commands and relative file I/O in that root by default, and initializes a
+  writable `/oma` platform root outside the workspace:
+  `opensandbox`, `mabox`, `boxd`, `groundbox`, `sandboxplease`, `e2b`,
+  `daytona`, `boxrun`, `litebox`, `sprites`, `cloudflare-bridge`, `vercel`,
+  `blaxel`, `modal`, `superserve`, `boxlite`, `local-subprocess`, and
+  `CloudflareSandbox` / `PortsSessionSandbox`.
+- Shared workspace-root conformance test (`verifyWorkspaceRootConformance` in
+  `@open-managed-agents/sandbox/workspace-root-conformance` and
+  `@open-managed-agents/sandbox-port-kit/workspace-root-conformance`) wired
+  across adapters asserting `WORKDIR` set (`/app`), `WORKDIR` unset/`/`
+  (`→ /workspace`), and explicit rejection on invalid probe output.
+- Pi harness glob/grep default to the resolved root; `web_fetch` cache in
+  `/oma/web`; skills in `/oma/skills/<id>/<version>`.
+- `acp-sandbox` and the Environment Work supervisor
+  (`packages/harness-runtime-acp/src/node-supervisor.ts`, `node.ts`,
+  `node-work-output-journal.ts`):
+  - No `AGENTS.md` or `.openma/` files are written into the task workspace.
+  - Skills live in `/oma/skills/<id>/<version>`, harness state in
+    `/oma/harness-state/`, harness releases in `/oma/harness-releases/`,
+    outbound delivery journal in `/oma/work-output/`, and ephemeral agent homes
+    in `/oma/agent-homes/`.
+  - `WorkspaceBinding.mountPath` stays the protocol path `/workspace`; host
+    test fixtures map `/oma` to a dedicated sibling directory outside the task
+    workspace so task directories stay clean.
+  - System prompts are delivered via ACP `_meta.systemPrompt: { append }` for
+    Claude Code (alongside bounded `<openma-platform>` first-prompt framing for
+    protocol compatibility across harnesses).
+- Per-harness native skill registration
+  (`packages/acp-runtime/src/skill-registration.ts`): registers mounted skills
+  from `/oma/skills/<id>/<version>` into each harness's native discovery
+  directory outside the task workspace (`$CLAUDE_CONFIG_DIR/skills` for Claude
+  Code, `$HOME/.agents/skills` for Codex, plus Gemini, Pi, OpenCode, Goose,
+  Copilot, Qwen Code, Kimi, Hermes) via symlink with automatic copy fallback.
+- Environment language packages (`packages/sandbox/src/environment-packages.ts`)
+  install into `/oma/packages/` (`.venv`, `.npm-global`, `.cargo`, `.go`,
+  `.oma-env`, `.oma-setup-restored`) instead of `/workspace/`.
+- Node checkpoints (`packages/control-plane-node/src/lib/node-managed-workspace-checkpoints.ts`)
+  archive the resolved workspace root plus optional auxiliary blobs for
+  `/oma/harness-state` and `/oma/packages`; metadata `openma.workspace.root.v1`
+  records the root (absent = legacy `/workspace`) and fails explicitly on root
+  mismatch.
+- Cloudflare runtime (`apps/agent/src/runtime/sandbox.ts`, `oma-sandbox.ts`,
+  `cloudflare-session-sandbox.ts`, `e2b-session-sandbox.ts`,
+  `artifact-publication.ts`, `cf-work-runner-dispatch.ts`,
+  `apps/agent/Dockerfile.sandbox`)
+  propagates `resolveWorkspaceRoot()` through `PortsSessionSandbox`, respects
+  declared image workdirs for exec/processes/file I/O/backups/artifacts, and
+  provisions a writable `/oma` platform root.
+- Harbor `requireAgentWorkdir` refuses images without `WORKDIR`; the agent
+  runner checks the session's `pwd` equals the image `WORKDIR` before grading.

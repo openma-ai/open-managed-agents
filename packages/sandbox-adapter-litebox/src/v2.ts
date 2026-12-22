@@ -136,6 +136,7 @@ export function createLiteBoxV2Adapter(
     const info = await box.info();
     if (!info.state.running) await box.start();
     const runtime = sandboxOf(client, box);
+    await runtime.probeWorkspaceRoot();
     return { runtime, handle: handleOf(box) };
   }
 
@@ -182,15 +183,8 @@ export function createLiteBoxV2Adapter(
           input.signal.throwIfAborted();
         }
         const runtime = sandboxOf(client, box);
-        // Fresh OCI images (e.g. node:22-bookworm) do not have /workspace yet;
-        // run the bootstrap mkdir from / so BoxLite does not chdir into /workspace before it exists.
-        const prep = await runtime.execRaw("mkdir -p /workspace /mnt/session/outputs /mnt/memory", {
-          timeoutMs: 30_000,
-          cwd: "/",
-        });
-        if (prep.exitCode !== 0) {
-          throw new Error(`LiteBoxSandbox could not prepare directories: ${prep.stderr || prep.stdout}`);
-        }
+        // Probe the image WORKDIR and ensure workspaceRoot + /oma + mount roots exist.
+        await runtime.prepareWorkspace();
         if (input.signal.aborted) {
           await abandon();
           input.signal.throwIfAborted();

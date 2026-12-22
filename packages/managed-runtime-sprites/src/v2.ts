@@ -150,15 +150,16 @@ export function createSpritesV2Adapter(
       if (isNotFound(error)) return "gone";
       throw mapError(error);
     }
+    let workspaceRoot: string;
     try {
       const check = await sprite.check();
       if (TERMINAL_STATUSES.has(check.status.toLowerCase())) return "gone";
-      await ensureReady(sprite, signal);
+      workspaceRoot = await ensureReady(sprite, signal);
     } catch (error) {
       if (isNotFound(error)) return "gone";
       throw mapError(error);
     }
-    return { runtime: new SpritesRuntime({ client, sprite }), handle: handleOf(sprite.name) };
+    return { runtime: new SpritesRuntime({ client, sprite, workspaceRoot }), handle: handleOf(sprite.name) };
   }
 
   const lifecycle: SandboxLifecyclePort<SpritesRuntime> = {
@@ -207,20 +208,12 @@ export function createSpritesV2Adapter(
           const rules = compileFirewall(input.plan.egress, { gateway: { hosts: [] }, channels });
           await sprite.updateNetworkPolicy(firewallToSpritesNetworkPolicy(rules));
         }
-        await ensureReady(sprite, input.signal);
-        const dirs = await sprite.execFileHTTP("/bin/mkdir", ["-p", "/mnt/session/outputs", "/mnt/memory"], {
-          cwd: "/",
-          signal: input.signal,
-          timeout: 60_000,
-        });
-        if (dirs.exitCode !== 0) {
-          throw new Error(`Sprites platform directory setup failed: ${String(dirs.stderr)}`);
-        }
+        const workspaceRoot = await ensureReady(sprite, input.signal);
         if (input.signal.aborted) {
           await abandon();
           input.signal.throwIfAborted();
         }
-        return { runtime: new SpritesRuntime({ client, sprite }), handle: handleOf(sprite.name) };
+        return { runtime: new SpritesRuntime({ client, sprite, workspaceRoot }), handle: handleOf(sprite.name) };
       } catch (error) {
         await abandon();
         if (input.signal.aborted) throw error;

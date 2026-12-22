@@ -3,15 +3,21 @@
 // Shared by the Cloudflare SessionDO warmup and the Node managed runtime.
 // Three paths, decided by two markers:
 //
-//   warm     → markers in /tmp + /workspace both match → no-op
-//   restored → /tmp marker gone but /workspace marker survived backup
-//              → only re-install apt (lang packages already in /workspace
-//              came back with the workspace)
+//   warm     → markers in /tmp (or rootfs) + /oma/packages both match → no-op
+//   restored → /tmp marker gone but /oma/packages marker survived checkpoint
+//              restore → only re-install apt (lang packages under /oma/packages
+//              came back with the checkpoint)
 //   fresh    → both markers gone → full setup
 //
-// Lang packages (pip/npm/cargo/go) go under /workspace/.<lang>/ so a
-// workspace backup carries them. Apt installs to /usr, which a backup
-// cannot carry, so a cold restart re-runs it.
+// Lang packages (pip/npm/cargo/go) go under /oma/packages/.<lang>/ (outside
+// the task workspace, ADR 0016) so they never pollute image WORKDIRs such as
+// /app and survive workspace checkpoints cleanly. Apt installs to /usr, which
+// a directory checkpoint cannot carry, so a cold restart re-runs it.
+
+import { PLATFORM_ROOT } from "./ports";
+
+/** Platform-owned root for Environment language packages (ADR 0016). */
+export const ENVIRONMENT_PACKAGES_ROOT = `${PLATFORM_ROOT}/packages`;
 
 /** The `packages` of a cloud Environment. */
 export interface EnvironmentPackages {
@@ -35,7 +41,7 @@ export interface EnvironmentPackagesOptions {
    * Unset means the deployment default image, and the setup markers are
    * exactly as before. When set, the alias is part of both markers, so a
    * workspace restored onto a different image is not trusted: the fresh path
-   * removes its `/workspace/.venv` (bound to the old image's Python) and
+   * removes its `/oma/packages/.venv` (bound to the old image's Python) and
    * reinstalls.
    */
   sandboxImage?: string;
@@ -59,10 +65,10 @@ function setupMarkers(
 
 /** Directories the installed tools live in, in PATH order. */
 export const ENVIRONMENT_PACKAGE_PATHS = [
-  "/workspace/.venv/bin",
-  "/workspace/.npm-global/bin",
-  "/workspace/.cargo/bin",
-  "/workspace/.go/bin",
+  `${ENVIRONMENT_PACKAGES_ROOT}/.venv/bin`,
+  `${ENVIRONMENT_PACKAGES_ROOT}/.npm-global/bin`,
+  `${ENVIRONMENT_PACKAGES_ROOT}/.cargo/bin`,
+  `${ENVIRONMENT_PACKAGES_ROOT}/.go/bin`,
 ] as const;
 
 /**
@@ -91,7 +97,7 @@ const WARM_MARKER = "/tmp/.oma-setup-warm";
  * /workspace backup carries neither. $HOME when /var/lib is not writable. */
 const ROOTFS_WARM_MARKER = "/var/lib/oma/setup-warm";
 const HOME_WARM_MARKER = "$HOME/.cache/oma-setup-warm";
-const RESTORED_MARKER = "/workspace/.oma-setup-restored";
+const RESTORED_MARKER = `${ENVIRONMENT_PACKAGES_ROOT}/.oma-setup-restored`;
 
 /** A sandbox that runs shell commands. */
 export interface PackageSandbox {
@@ -170,17 +176,17 @@ export function buildAptScript(apt: readonly string[] | undefined): string {
 }
 
 /**
- * The full setup script (apt + langs into /workspace), run in a subshell.
+ * The full setup script (apt + langs into /oma/packages), run in a subshell.
  * It stops at the first failing step, so a failed install is reported
  * rather than masked by the steps after it.
  *
- *   pip   → /workspace/.venv (uv; installed with pip when the image lacks it;
+ *   pip   → /oma/packages/.venv (uv; installed with pip when the image lacks it;
  *           created with --system-site-packages so image-baked packages resolve)
- *   npm   → /workspace/.npm-global
- *   cargo → /workspace/.cargo
- *   go    → /workspace/.go
+ *   npm   → /oma/packages/.npm-global
+ *   cargo → /oma/packages/.cargo
+ *   go    → /oma/packages/.go
  *
- * Also writes /workspace/.oma-env, which a shell can `source` for PATH.
+ * Also writes /oma/packages/.oma-env, which a shell can `source` for PATH.
  */
 export function buildFullSetupScript(
   packages: EnvironmentPackages | undefined,
@@ -189,22 +195,22 @@ export function buildFullSetupScript(
   return buildSetupScript(packages, options, options.sandboxImage !== undefined);
 }
 
-/** `dropVenv`: the workspace venv may belong to another image's Python, so
+/** `dropVenv`: the restored venv may belong to another image's Python, so
  * the fresh path must recreate it instead of reusing it. */
 function buildSetupScript(
   packages: EnvironmentPackages | undefined,
   options: EnvironmentPackagesOptions,
   dropVenv: boolean,
 ): string {
-  // On a catalog image, or when the workspace was last set up on one, the
+  // On a catalog image, or when the environment was last set up on one, the
   // fresh path never trusts a restored venv: it may target the Python of
   // another image. It is dropped even when no pip packages are listed now,
   // so a stale interpreter is not left first on PATH or reused later.
-  const dropStaleVenv = dropVenv ? [`rm -rf /workspace/.venv`] : [];
+  const dropStaleVenv = dropVenv ? [`rm -rf ${ENVIRONMENT_PACKAGES_ROOT}/.venv`] : [];
   if (!hasEnvironmentPackages(packages)) {
     return dropStaleVenv.length > 0 ? `(\nset -e\n${dropStaleVenv.join("\n")}\n)` : "";
   }
-  const sections: string[] = ["set -e"];
+  const sections: string[] = ["set -e", `mkdir -p ${ENVIRONMENT_PACKAGES_ROOT}`];
 
   const apt = buildAptScript(packages!.apt);
   if (apt) sections.push(apt);
@@ -217,23 +223,22 @@ function buildSetupScript(
       sections.push(`export UV_INDEX_URL=${shellQuote(index)} PIP_INDEX_URL=${shellQuote(index)}`);
     }
     sections.push(
-      `mkdir -p /workspace`,
       ...dropStaleVenv,
       // Images without uv get it from pip; PEP 668 images need the override.
       `if command -v uv >/dev/null 2>&1; then UV=uv; else python3 -m pip install -q --user --break-system-packages uv 2>/dev/null || python3 -m pip install -q --user uv; UV="python3 -m uv"; fi`,
       // --system-site-packages: packages baked into the image's system Python
       // (e.g. an operator SANDBOX_IMAGES entry) stay importable from the venv,
       // so an Environment only lists what the image lacks.
-      `[ -d /workspace/.venv ] || $UV venv -q --system-site-packages /workspace/.venv`,
-      `$UV pip install --python /workspace/.venv/bin/python -q ${pip.map(shellQuote).join(" ")}`,
+      `[ -d ${ENVIRONMENT_PACKAGES_ROOT}/.venv ] || $UV venv -q --system-site-packages ${ENVIRONMENT_PACKAGES_ROOT}/.venv`,
+      `$UV pip install --python ${ENVIRONMENT_PACKAGES_ROOT}/.venv/bin/python -q ${pip.map(shellQuote).join(" ")}`,
     );
   }
 
   const npm = packages!.npm ?? [];
   if (npm.length > 0) {
     sections.push(
-      `mkdir -p /workspace/.npm-global`,
-      `npm config set prefix /workspace/.npm-global`,
+      `mkdir -p ${ENVIRONMENT_PACKAGES_ROOT}/.npm-global`,
+      `npm config set prefix ${ENVIRONMENT_PACKAGES_ROOT}/.npm-global`,
       `npm install -g --silent ${npm.map(shellQuote).join(" ")}`,
     );
   }
@@ -241,7 +246,7 @@ function buildSetupScript(
   const cargo = packages!.cargo ?? [];
   if (cargo.length > 0) {
     sections.push(
-      `export CARGO_HOME=/workspace/.cargo`,
+      `export CARGO_HOME=${ENVIRONMENT_PACKAGES_ROOT}/.cargo`,
       `mkdir -p $CARGO_HOME`,
       `cargo install --quiet ${cargo.map(shellQuote).join(" ")}`,
     );
@@ -250,18 +255,18 @@ function buildSetupScript(
   const go = packages!.go ?? [];
   if (go.length > 0) {
     sections.push(
-      `export GOPATH=/workspace/.go GOMODCACHE=/workspace/.go/pkg/mod GOBIN=/workspace/.go/bin`,
+      `export GOPATH=${ENVIRONMENT_PACKAGES_ROOT}/.go GOMODCACHE=${ENVIRONMENT_PACKAGES_ROOT}/.go/pkg/mod GOBIN=${ENVIRONMENT_PACKAGES_ROOT}/.go/bin`,
       `mkdir -p $GOBIN`,
       ...go.map((pkg) => `go install ${shellQuote(pkg)}`),
     );
   }
 
   sections.push(
-    `cat > /workspace/.oma-env <<'EOF'`,
+    `cat > ${ENVIRONMENT_PACKAGES_ROOT}/.oma-env <<'EOF'`,
     `export PATH=${ENVIRONMENT_PACKAGE_PATHS.join(":")}:$PATH`,
-    `export CARGO_HOME=/workspace/.cargo`,
-    `export GOPATH=/workspace/.go`,
-    `export GOMODCACHE=/workspace/.go/pkg/mod`,
+    `export CARGO_HOME=${ENVIRONMENT_PACKAGES_ROOT}/.cargo`,
+    `export GOPATH=${ENVIRONMENT_PACKAGES_ROOT}/.go`,
+    `export GOMODCACHE=${ENVIRONMENT_PACKAGES_ROOT}/.go/pkg/mod`,
     `EOF`,
   );
   // A subshell keeps `set -e` and the exports out of a shared shell session.
@@ -325,7 +330,7 @@ export async function ensureEnvironmentPackages(
 ): Promise<{ path: EnvironmentPackagesPath; durationMs: number; error?: string }> {
   const startMs = Date.now();
   const { full, lang } = setupMarkers(packages, options.sandboxImage);
-  const markers = `echo "${full}" > ${WARM_MARKER}; { mkdir -p /var/lib/oma && echo "${full}" > ${ROOTFS_WARM_MARKER}; } 2>/dev/null || { mkdir -p "$HOME/.cache" && echo "${full}" > "${HOME_WARM_MARKER}"; } 2>/dev/null || true; mkdir -p /workspace; echo "${lang}" > ${RESTORED_MARKER}`;
+  const markers = `echo "${full}" > ${WARM_MARKER}; { mkdir -p /var/lib/oma && echo "${full}" > ${ROOTFS_WARM_MARKER}; } 2>/dev/null || { mkdir -p "$HOME/.cache" && echo "${full}" > "${HOME_WARM_MARKER}"; } 2>/dev/null || true; mkdir -p ${ENVIRONMENT_PACKAGES_ROOT}; echo "${lang}" > ${RESTORED_MARKER}`;
 
   const probe = await probeSetupState(sandbox, full, lang);
   let state = probe.path;
@@ -339,7 +344,7 @@ export async function ensureEnvironmentPackages(
       const name = /^(?:(@[^/]+\/[^@]+)|([^@/]+))(?:@.*)?$/.exec(spec)?.slice(1).find(Boolean);
       if (!name) { state = "fresh"; break; }
       try {
-        const result = parseExecResult(await sandbox.exec("npm ls --global --prefix /workspace/.npm-global --depth=0 --json " + shellQuote(spec), 30_000));
+        const result = parseExecResult(await sandbox.exec(`npm ls --global --prefix ${ENVIRONMENT_PACKAGES_ROOT}/.npm-global --depth=0 --json ` + shellQuote(spec), 30_000));
         const tree = JSON.parse(result.stdout) as {dependencies?: Record<string, {version?: string; missing?: boolean; invalid?: unknown}>};
         const installed = tree.dependencies?.[name];
         if (result.exitCode !== 0 || !installed?.version || installed.missing || installed.invalid) { state = "fresh"; break; }

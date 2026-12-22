@@ -53,7 +53,9 @@ class FakeSandbox implements ModalSandboxSdkPort {
     new FakeProcess(
       command.some((argument) => argument.includes("__OPENMA_RUNTIME_READY__"))
         ? "__OPENMA_RUNTIME_READY__"
-        : "worker output",
+        : command.at(-1) === "pwd"
+          ? "/workspace\n"
+          : "worker output",
     ));
   readonly getTags = vi.fn(async () => this.tags);
   readonly setTags = vi.fn(async (tags: Record<string, string>) => { this.tags = tags; });

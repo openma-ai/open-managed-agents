@@ -19,7 +19,7 @@ import type { RuntimeResourceScope } from "@open-managed-agents/runtime-resource
 import type { SessionSandboxState, SnapshotRef } from "./session-sandbox-state";
 
 /** What a Session host calls on a sandbox runtime. */
-export type SessionSandboxExecutor = Pick<SandboxExecutor, "exec" | "readFile" | "writeFile"> & {
+export type SessionSandboxExecutor = Pick<SandboxExecutor, "exec" | "readFile" | "writeFile" | "resolveWorkspaceRoot"> & {
   startProcess(command: string): Promise<ProcessHandle | null>;
   spawnDuplexProcess(spec: SandboxDuplexProcessSpec): Promise<SandboxDuplexProcess>;
   writeFileBytes(path: string, bytes: Uint8Array): Promise<string>;
@@ -105,4 +105,8 @@ export interface PortsSessionSandboxOptions<R> {
   keepAliveMs?: number | null;
   /** Omitted = every acquire starts from the plan's image. */
   environmentCache?: SessionEnvironmentCache<R>;
+  /** Optional static or pre-open workspace root resolver (ADR 0016). When
+   * omitted, `PortsSessionSandbox.resolveWorkspaceRoot()` delegates to the
+   * open executor's `resolveWorkspaceRoot()` (defaulting to `/workspace`). */
+  resolveWorkspaceRoot?(): Promise<string>;
 }

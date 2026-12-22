@@ -354,6 +354,7 @@ describe("preinstalled Node managed ACP supervisor", () => {
     const workspace = await mkdtemp(join(tmpdir(), "openma-node-supervisor-"));
     roots.push(workspace);
     const seenOptions: SessionOptions[] = [];
+    let nativeDiscoveredSkill: string | undefined;
     const loaded: ManagedAcpSessionSnapshot[] = [];
     let eventPoll = 0;
     const fetch = vi.fn(async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
@@ -435,7 +436,18 @@ describe("preinstalled Node managed ACP supervisor", () => {
         }),
       },
       workspacePath: workspace,
-      acpRuntime: fakeAcpRuntime(seenOptions),
+      acpRuntime: {
+        start: async (options) => {
+          const home = options.agent.env?.HOME;
+          if (home) {
+            nativeDiscoveredSkill = await readFile(
+              join(home, ".agents/skills/repository-guide/SKILL.md"),
+              "utf8",
+            );
+          }
+          return fakeAcpRuntime(seenOptions).start(options);
+        },
+      },
       fetch,
       control: {
         pollIntervalMs: 1,
@@ -511,15 +523,25 @@ describe("preinstalled Node managed ACP supervisor", () => {
         },
       },
     });
-    // ADR0016: platform instructions no longer mutate the user's AGENTS.md.
+    // ADR 0016: platform instructions and skills stay under /oma, never inside the task workspace.
+    const { readdir } = await import("node:fs/promises");
+    const { resolveHostPlatformPath } = await import("../src/node");
+    const platform = resolveHostPlatformPath(workspace);
+    roots.push(platform);
+    expect(await readdir(workspace)).toEqual([]);
     await expect(readFile(join(workspace, "AGENTS.md"), "utf8")).rejects.toMatchObject({code:"ENOENT"});
     await expect(readFile(
-      join(workspace, ".openma/skills/skill_1/4/repository-guide/SKILL.md"),
+      join(platform, "skills/skill_1/4/repository-guide/SKILL.md"),
       "utf8",
     )).resolves.toContain("Use rg first.");
     await expect(readFile(
-      join(workspace, ".openma/skills/skill_1/4/repository-guide/assets/logo.bin"),
+      join(platform, "skills/skill_1/4/repository-guide/assets/logo.bin"),
     )).resolves.toEqual(Buffer.from([0, 255, 1]));
+    // Native Codex skill registration under $HOME/.agents/skills outside workspace (observed while live).
+    const codexHome = seenOptions[0]?.agent.env?.HOME;
+    expect(codexHome).toBeDefined();
+    expect(codexHome!.startsWith(workspace)).toBe(false);
+    expect(nativeDiscoveredSkill).toContain("Use rg first.");
     const runtimePosts = fetch.mock.calls.map(([input, init]) => new Request(input, init))
       .filter((request) => request.url.includes("/runtime-events"));
     expect(runtimePosts.length).toBeGreaterThan(0);

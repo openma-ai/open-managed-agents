@@ -8,7 +8,8 @@
     "./firewall": "./src/firewall.ts",
     "./managed-process": "./src/managed-process.ts",
     "./object-storage": "./src/object-storage.ts",
-    "./ports": "./src/ports.ts"
+    "./ports": "./src/ports.ts",
+    "./workspace-root-conformance": "./src/workspace-root-conformance.ts"
   },
   "scripts": {
     "test": "vitest run --config vitest.config.ts",

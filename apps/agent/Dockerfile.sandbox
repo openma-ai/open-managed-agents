@@ -24,3 +24,7 @@ RUN apt-get update \
 # Keep the pi-acp harness id; use the OpenMA adapter with HTTP MCP support.
 RUN npm install --global @openma/pi-acp@0.1.8 \
     && npm cache clean --force
+
+# Platform root (/oma) lives outside the workspace tree and stays writable
+# for non-root task images (ADR 0016).
+RUN mkdir -p /oma && chmod 0777 /oma

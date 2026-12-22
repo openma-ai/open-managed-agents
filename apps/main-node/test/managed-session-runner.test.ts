@@ -17,12 +17,19 @@ async function allocatedDaytonaSandbox(state: {
   creates: number; deletes: number; commands: string[];
   beforeCommand?(command: string): Promise<void>;
 }) {
+  let allocated = false;
   const sdk = {
     create: async () => {
       state.creates++;
       return {
         id: `sandbox_${state.creates}`,
         process: { executeCommand: async (command: string) => {
+          if (command === "pwd") {
+            return { exitCode: 0, result: "", artifacts: { stdout: "/workspace\n" } };
+          }
+          if (!allocated && command.includes("mkdir -p") && command.includes("/oma")) {
+            return { exitCode: 0, result: "", artifacts: { stdout: "" } };
+          }
           state.commands.push(command);
           await state.beforeCommand?.(command);
           const stdout = command.includes("EGRESS_READY:")
@@ -43,6 +50,7 @@ async function allocatedDaytonaSandbox(state: {
     logger: { log() {}, warn() {} },
   });
   await sandbox.readFile("/dev/null");
+  allocated = true;
   return sandbox;
 }
 import { createSessionClockRegistry, type SessionEvent } from "@open-managed-agents/shared";

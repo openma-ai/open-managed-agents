@@ -126,14 +126,15 @@ describe("ACP sandbox harness", () => {
         agent: agent.acp!.agent,
         stateRoot: "/oma/harness-state",
       });
-      // LocalSubprocessSandbox translates the container's /tmp native-state
-      // root into its per-test workdir. Compare the value the child actually
-      // received with that local materialization, while keeping the binding
-      // itself in the logical container namespace.
+      // LocalSubprocessSandbox translates the container's /oma platform root
+      // into its per-test workdir (.mnt/oma). Compare the value the child
+      // actually received with that local materialization, while keeping the
+      // binding itself in the logical container namespace.
       const localNativePath = join(
         workdir,
-        ".oma-native-state",
-        stateBinding.nativePath.slice("/tmp/openma-harness-state/".length),
+        ".mnt",
+        "oma",
+        stateBinding.nativePath.slice("/oma/".length),
       );
       await expect(sandbox.readFile("state-path.txt")).resolves.toBe(localNativePath);
       const manifest = JSON.parse(await sandbox.readFile(

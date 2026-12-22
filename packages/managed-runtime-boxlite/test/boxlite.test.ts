@@ -52,7 +52,9 @@ class FakeBox implements BoxLiteBoxSdkPort {
       0,
       args?.some((argument) => argument.includes("__OPENMA_RUNTIME_READY__")) === true
         ? "__OPENMA_RUNTIME_READY__"
-        : "worker output",
+        : args?.at(-1) === "pwd"
+          ? "/workspace\n"
+          : "worker output",
     ));
   readonly copyIn = vi.fn(async () => {});
   readonly copyOut = vi.fn(async () => {});

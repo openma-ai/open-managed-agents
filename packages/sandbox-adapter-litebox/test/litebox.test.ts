@@ -23,7 +23,11 @@ import { LiteBoxSandbox } from "../src/litebox";
 
 function fakeBox() {
   return {
-    exec: vi.fn(async () => ({ exitCode: 0, stdout: "ok\n", stderr: "" })),
+    exec: vi.fn(async (cmd?: string, args?: string[]) => ({
+      exitCode: 0,
+      stdout: cmd === "sh" && args?.[1] === "pwd" ? "/workspace\n" : "ok\n",
+      stderr: "",
+    })),
     copyIn: vi.fn(async () => {}),
     copyOut: vi.fn(async (_source: string, destination: string) => { await fs.writeFile(destination, "content"); }),
     stop: vi.fn(async () => {}),
@@ -99,12 +103,19 @@ describe("LiteBoxSandbox", () => {
       volumes: [],
       network: { mode: "enabled" },
     }]);
-    expect(box.exec).toHaveBeenNthCalledWith(1, "mkdir", ["-p", "/workspace"]);
-    expect(box.exec).toHaveBeenNthCalledWith(2, "sh", ["-c", "one"], {}, {
+    expect(box.exec).toHaveBeenNthCalledWith(1, "sh", ["-c", "pwd"]);
+    expect(box.exec).toHaveBeenNthCalledWith(
+      2,
+      "sh",
+      ["-c", expect.stringContaining("'/oma'")],
+      undefined,
+      { cwd: "/" },
+    );
+    expect(box.exec).toHaveBeenNthCalledWith(3, "sh", ["-c", "one"], {}, {
       cwd: "/workspace",
       timeoutSecs: 120,
     });
-    expect(box.exec).toHaveBeenNthCalledWith(3, "sh", ["-c", "two"], {}, {
+    expect(box.exec).toHaveBeenNthCalledWith(4, "sh", ["-c", "two"], {}, {
       cwd: "/workspace",
       timeoutSecs: 120,
     });
@@ -138,6 +149,7 @@ describe("LiteBoxSandbox", () => {
   it("maps output, minimum/default timeouts, env, secrets, and failures", async () => {
     const box = queueBox();
     box.exec
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "/workspace\n", stderr: "" })
       .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" })
       .mockResolvedValueOnce({ exitCode: 4, stdout: "out\n", stderr: "err\n" })
       .mockResolvedValueOnce({ exitCode: 0, stdout: "out", stderr: "err" })
@@ -150,9 +162,9 @@ describe("LiteBoxSandbox", () => {
     await expect(sandbox.exec("git clone", 1)).resolves.toBe("out\nerr\n[exit 4]");
     await expect(sandbox.exec("echo clean")).resolves.toBe("out\nerr");
     await expect(sandbox.exec("npm install")).resolves.toBe("[error: offline]");
-    expect(box.exec.mock.calls[1]?.[2]).toEqual({ A: "1", B: "2", TOKEN: "secret" });
-    expect(box.exec.mock.calls[2]?.[2]).toEqual({ A: "1", B: "2" });
-    expect(box.exec.mock.calls[1]?.[3]).toEqual({ cwd: "/workspace", timeoutSecs: 1 });
+    expect(box.exec.mock.calls[2]?.[2]).toEqual({ A: "1", B: "2", TOKEN: "secret" });
+    expect(box.exec.mock.calls[3]?.[2]).toEqual({ A: "1", B: "2" });
+    expect(box.exec.mock.calls[2]?.[3]).toEqual({ cwd: "/workspace", timeoutSecs: 1 });
     expect(sdk.options[0]).toMatchObject({ image: "image:1", memoryMib: 512, cpus: 2, name: "named" });
     await sandbox.destroy();
   });
@@ -282,10 +294,14 @@ describe("LiteBoxSandbox", () => {
   it("stops the box and rolls back to idle on post-create mkdir failure so retries succeed", async () => {
     const warn = vi.fn();
     const failedStderr = queueBox();
-    failedStderr.exec.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "ro-fs" });
+    failedStderr.exec
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "/workspace\n", stderr: "" })
+      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "ro-fs" });
 
     const failedStdout = queueBox();
-    failedStdout.exec.mockResolvedValueOnce({ exitCode: 1, stdout: "disk-full", stderr: "" });
+    failedStdout.exec
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "/workspace\n", stderr: "" })
+      .mockResolvedValueOnce({ exitCode: 1, stdout: "disk-full", stderr: "" });
     failedStdout.stop.mockRejectedValueOnce(new Error("stop rollback failed"));
 
     const failedThrow = queueBox();
@@ -294,11 +310,11 @@ describe("LiteBoxSandbox", () => {
     const healthy = queueBox();
 
     const sandbox = new LiteBoxSandbox({ logger: { warn, log: vi.fn() } });
-    await expect(sandbox.exec("echo 1")).rejects.toThrow("could not initialize /workspace: ro-fs");
+    await expect(sandbox.exec("echo 1")).rejects.toThrow("could not initialize workspace directories: ro-fs");
     expect(failedStderr.stop).toHaveBeenCalledOnce();
 
     // Even if rollback stop() throws, the original mkdir error propagates and rollback still resets to idle.
-    await expect(sandbox.exec("echo 2")).rejects.toThrow("could not initialize /workspace: disk-full");
+    await expect(sandbox.exec("echo 2")).rejects.toThrow("could not initialize workspace directories: disk-full");
     expect(failedStdout.stop).toHaveBeenCalledOnce();
     expect(warn).toHaveBeenCalledWith("create rollback stop failed: stop rollback failed");
 
@@ -400,6 +416,7 @@ describe("LiteBoxSandbox", () => {
 
     const rejected = queueBox();
     rejected.exec
+      .mockResolvedValueOnce({ exitCode: 0, stdout: "/workspace\n", stderr: "" })
       .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" })
       .mockRejectedValueOnce(new Error("exec"));
     const createPromise = new LiteBoxSandbox({ logger: { warn, log: vi.fn() } });

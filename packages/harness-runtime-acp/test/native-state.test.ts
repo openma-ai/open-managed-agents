@@ -7,6 +7,7 @@ import { bindAcpAgentState } from "@open-managed-agents/acp-runtime/native-state
 import {
   createAcpNativeSessionState,
   createNodeAcpHarnessStateIo,
+  resolveHostPlatformPath,
 } from "../src/node";
 
 describe("OpenMA-owned ACP native session durability", () => {
@@ -18,17 +19,14 @@ describe("OpenMA-owned ACP native session durability", () => {
 
   it.each([undefined, { id: "codex-acp", version: "1.8.0" }, { id: "codex-acp", version: "1.8.0", digest: "original" }])("restores only the session allowlist with matching harness identity %j", async (harness) => {
     const workspace = await mkdtemp(join(tmpdir(), "oma-acp-native-workspace-"));
-    roots.push(workspace);
+    const platform = resolveHostPlatformPath(workspace);
+    roots.push(workspace, platform);
     const sessionId = `session_native_${Date.now()}`;
     const binding = bindAcpAgentState({
       sessionId,
       agent: { id: "codex-acp", command: "codex-acp" },
+      agentHomesRoot: join(platform, "agent-homes"),
     });
-    roots.push(join(
-      tmpdir(),
-      "openma-harness-state/acp",
-      encodeURIComponent(sessionId),
-    ));
     const makeState = () => createAcpNativeSessionState({
       harness,
       io: createNodeAcpHarnessStateIo({ workspacePath: workspace }),
@@ -54,8 +52,8 @@ describe("OpenMA-owned ACP native session durability", () => {
     await first.release({ sessionId, reason: "shutdown" });
 
     await expect(readFile(join(
-      workspace,
-      ".openma/harness-state/acp",
+      platform,
+      "harness-state/acp",
       encodeURIComponent(sessionId),
       "codex/v1/acp-session.json",
     ), "utf8")).resolves.toBe(
@@ -69,11 +67,11 @@ describe("OpenMA-owned ACP native session durability", () => {
     );
 
     await expect(readFile(
-      join(workspace, ".openma/harness-state/acp", encodeURIComponent(sessionId), "codex/v1/native/sessions/2026/09/turn.jsonl"),
+      join(platform, "harness-state/acp", encodeURIComponent(sessionId), "codex/v1/native/sessions/2026/09/turn.jsonl"),
       "utf8",
     )).resolves.toBe("native transcript\n");
     await expect(readFile(
-      join(workspace, ".openma/harness-state/acp", encodeURIComponent(sessionId), "codex/v1/native/config.toml"),
+      join(platform, "harness-state/acp", encodeURIComponent(sessionId), "codex/v1/native/config.toml"),
       "utf8",
     )).rejects.toThrow();
 
@@ -104,8 +102,8 @@ describe("OpenMA-owned ACP native session durability", () => {
     });
     await second.checkpoint({ sessionId });
     await expect(readFile(join(
-      workspace,
-      ".openma/harness-state/acp",
+      platform,
+      "harness-state/acp",
       encodeURIComponent(sessionId),
       "codex/v1/acp-session.json",
     ), "utf8")).resolves.toContain(
@@ -136,22 +134,23 @@ describe("OpenMA-owned ACP native session durability", () => {
 
     await second.release({ sessionId, reason: "destroy" });
     await expect(readFile(
-      join(workspace, ".openma/harness-state/acp", encodeURIComponent(sessionId), "codex/v1/acp-session.json"),
+      join(platform, "harness-state/acp", encodeURIComponent(sessionId), "codex/v1/acp-session.json"),
       "utf8",
     )).rejects.toThrow();
   });
 
   it("falls back to canonical recovery when a pi-acp checkpoint was written by a different Pi version", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "oma-acp-pi-ver-workspace-"));
-    roots.push(workspace);
+    const platform = resolveHostPlatformPath(workspace);
+    roots.push(workspace, platform);
     const sessionId = `session_pi_ver_${Date.now()}`;
     const launcher130 = "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.3.0/acp-launch.sh";
     const launcher152 = "/home/oma-worker/.oma/installed-agent/pi-acp/0.1.9+pi-1.5.2/acp-launch.sh";
     const binding = bindAcpAgentState({
       sessionId,
       agent: { id: "pi-acp", command: launcher130 },
+      agentHomesRoot: join(platform, "agent-homes"),
     });
-    roots.push(join(tmpdir(), "openma-harness-state/acp", encodeURIComponent(sessionId)));
     const io = createNodeAcpHarnessStateIo({ workspacePath: workspace });
 
     const first = createAcpNativeSessionState({
@@ -197,17 +196,14 @@ describe("OpenMA-owned ACP native session durability", () => {
 
   it("rejects a native checkpoint behind the canonical completed-turn watermark", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "oma-acp-stale-workspace-"));
-    roots.push(workspace);
+    const platform = resolveHostPlatformPath(workspace);
+    roots.push(workspace, platform);
     const sessionId = `session_stale_${Date.now()}`;
     const binding = bindAcpAgentState({
       sessionId,
       agent: { id: "codex-acp", command: "codex-acp" },
+      agentHomesRoot: join(platform, "agent-homes"),
     });
-    roots.push(join(
-      tmpdir(),
-      "openma-harness-state/acp",
-      encodeURIComponent(sessionId),
-    ));
     const io = createNodeAcpHarnessStateIo({ workspacePath: workspace });
     await io.writeFile(binding.checkpointPath, `${JSON.stringify({
       version: 1,
@@ -216,14 +212,14 @@ describe("OpenMA-owned ACP native session durability", () => {
       last_completed_turn_id: "turn_1",
     })}\n`);
     await mkdir(join(
-      workspace,
-      ".openma/harness-state/acp",
+      platform,
+      "harness-state/acp",
       encodeURIComponent(sessionId),
       "codex/v1/native/sessions",
     ), { recursive: true });
     await writeFile(join(
-      workspace,
-      ".openma/harness-state/acp",
+      platform,
+      "harness-state/acp",
       encodeURIComponent(sessionId),
       "codex/v1/native/sessions/old.jsonl",
     ), "stale transcript\n");
@@ -443,14 +439,15 @@ describe("OpenMA-owned ACP native session durability", () => {
 
 it("resident native validity checks live artifact paths, not only the durable checkpoint copy", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "oma-resident-native-"));
+  const platform = resolveHostPlatformPath(workspace);
   const sessionId = `resident-${crypto.randomUUID()}`;
   const agent = {id:"claude-acp", command:"claude-acp"};
-  const binding = bindAcpAgentState({sessionId,agent});
+  const binding = bindAcpAgentState({sessionId,agent,agentHomesRoot:join(platform,"agent-homes")});
   const state = createAcpNativeSessionState({io:createNodeAcpHarnessStateIo({workspacePath:workspace}),resolveSession:async()=>({agent})});
   try {
     await state.beforeStart({type:"session.start",sessionId,agentId:"agent",runtime:"cloud"});
     const artifact = binding.sessionArtifacts.find(item=>item.requiredForResume)!;
-    const durable = join(workspace, artifact.path.slice("/workspace/".length));
+    const durable = join(platform, artifact.path.slice("/oma/".length));
     await mkdir(durable,{recursive:true});
     await writeFile(join(durable,"retained.json"),"durable checkpoint exists");
     expect(await state.hasRuntimeState(sessionId)).toBe(false);
@@ -462,7 +459,7 @@ it("resident native validity checks live artifact paths, not only the durable ch
     expect(await readFile(join(durable,"retained.json"),"utf8")).toBe("durable checkpoint exists");
   } finally {
     await rm(workspace,{recursive:true,force:true});
-    await rm(join(tmpdir(),"openma-harness-state/acp",sessionId),{recursive:true,force:true});
+    await rm(platform,{recursive:true,force:true});
   }
 });
 

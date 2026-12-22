@@ -629,9 +629,9 @@ Attach skills to an agent:
 ```
 
 When a session starts, skills are:
-1. Resolved from KV storage
-2. Mounted as files in the sandbox (`/home/user/.skills/`)
-3. Injected into the system prompt as additional context
+1. Resolved from storage
+2. Mounted as files in the sandbox under `/oma/skills/<id>/<version>/` (outside the task workspace; ACP harnesses also register them into their native discovery directories such as `$CLAUDE_CONFIG_DIR/skills/` and `$HOME/.agents/skills/`)
+3. Referenced in the platform guidance / harness system prompt channel
 
 ---
 

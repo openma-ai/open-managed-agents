@@ -29,6 +29,8 @@ import { randomUUID } from "node:crypto";
 import { safeSkillArchivePath } from "@open-managed-agents/acp-runtime/skill-package";
 import { unzipSync } from "fflate";
 import {
+  SESSION_PLATFORM_ROOT,
+  SESSION_SKILLS_ROOT,
   SESSION_WORKSPACE_ROOT,
   sessionMemoryResourceFact,
   sessionResourceFacts,
@@ -46,6 +48,7 @@ import { NodeSpawner } from "@open-managed-agents/acp-runtime/node-spawner";
 import {
   managedMcpProxyFromWorkEnvironment,
   projectAcpSandboxMcpServers,
+  supportsAcpMetaSystemPrompt,
 } from "@open-managed-agents/acp-runtime/sandbox-agent";
 import { wireHostedInferenceForAcpLaunch } from "@open-managed-agents/harness-inference-adapters";
 import { bindAcpAgentState, type AcpStatefulAgentSpec } from "@open-managed-agents/acp-runtime/native-state";
@@ -72,6 +75,7 @@ import {
   createAcpNativeSessionState,
   createRecoverableNativeSession,
   createNodeAcpHarnessStateIo,
+  resolveHostPlatformPath,
   type NodeAcpHarnessStateIo,
   type RecoverableNativeHistoryResult,
 } from "./node.js";
@@ -150,6 +154,9 @@ export interface NodeManagedAcpSupervisorAppOptions {
   environment?: Readonly<Record<string, string | undefined>>;
   /** Host path corresponding to protocol `/workspace`; defaults to `/workspace`. */
   workspacePath?: string;
+  /** Host path corresponding to protocol `/oma`; defaults to `/oma` in containers
+   * or a sibling host directory outside `workspacePath` on host-backed tests. */
+  platformPath?: string;
   heartbeatIntervalMs?: number;
   fetch?: typeof globalThis.fetch;
   /** Existing control-plane authority; Work bearer never doubles as model/MCP. */
@@ -249,8 +256,9 @@ export function createNodeManagedAcpSupervisorApp(
     installedHarnesses !== null || options.agentId !== undefined || options.resolveAgent !== undefined
   )) throw new TypeError(`${sourceVariable} cannot be combined with installed harness or agent overrides`);
   const workspacePath = options.workspacePath ?? SESSION_WORKSPACE_ROOT;
+  const platformPath = resolveHostPlatformPath(workspacePath, options.platformPath, environment);
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 5_000;
-  const stateIo = options.stateIo ?? createNodeAcpHarnessStateIo({ workspacePath });
+  const stateIo = options.stateIo ?? createNodeAcpHarnessStateIo({ workspacePath, platformPath });
   const acpRuntime = options.acpRuntime ?? createAcpRuntime({
     type: "local",
     spawner: new NodeSpawner(),
@@ -459,9 +467,15 @@ export function createNodeManagedAcpSupervisorApp(
               : { OUTPUT_PATH: active.outputPath }),
           },
         };
+        const effectivePlatformPath = stateIo.platformPath;
+        const agentHomesRoot = effectivePlatformPath !== undefined && effectivePlatformPath !== SESSION_PLATFORM_ROOT
+          ? join(effectivePlatformPath, "agent-homes")
+          : `${SESSION_PLATFORM_ROOT}/agent-homes`;
         const binding = bindAcpAgentState({
           sessionId: session.id,
           agent: baseAgent,
+          stateRoot: `${SESSION_PLATFORM_ROOT}/harness-state`,
+          agentHomesRoot,
         });
         const modelHandle = typeof session.agent.model === "string"
           ? session.agent.model
@@ -531,7 +545,13 @@ export function createNodeManagedAcpSupervisorApp(
             sessionsToken: active.channels?.mcpProxy.sessionsToken,
             servers: session.agent.mcp_servers,
           }), ...(piCustomPlan ? [piCustomPlan.server] : [])],
+          ...(resourceFacts.skills.length > 0
+            ? { skills: resourceFacts.skills, workspaceRoot: resourceFacts.workspaceRoot }
+            : {}),
           sessionRequestMeta: {
+            ...(supportsAcpMetaSystemPrompt(binding.adapterId) && instructions.length > 0
+              ? { systemPrompt: { append: instructions } }
+              : {}),
             openma: {
               session_id: session.id,
               agent_id: session.agent.id,
@@ -578,7 +598,7 @@ export function createNodeManagedAcpSupervisorApp(
     }
     const finalization = options.finalization;
     turns = createWorkTurnCoordinator({
-      outputJournal: nodeWorkOutputJournal(workspacePath),
+      outputJournal: nodeWorkOutputJournal(platformPath),
       runtime,
       fallbackHarnessId: options.agentId ?? harness.id,
       fetch: options.fetch,
@@ -633,7 +653,7 @@ export function createNodeManagedAcpSupervisorApp(
           throw new Error("A valid scoped ANTHROPIC_WORK_SECRET is required");
         }
         if (source !== undefined) {
-          const releasePath = `/workspace/.openma/harness-releases/${encodeURIComponent(input.scope.sessionId)}.json`;
+          const releasePath = `${SESSION_PLATFORM_ROOT}/harness-releases/${encodeURIComponent(input.scope.sessionId)}.json`;
           let release: AcpRelease;
           let saved: string | undefined;
           try { saved = await stateIo.readFile(releasePath); }
@@ -1030,9 +1050,8 @@ async function materializeSkills(input: {
   return facts;
 }
 
-/** In-sandbox Skill root: jail-local under the protocol workspace (the host
- * cache root SESSION_SKILLS_ROOT cannot cross the sandbox boundary). */
-const WORK_SKILLS_ROOT = `${SESSION_WORKSPACE_ROOT}/.openma/skills`;
+/** In-sandbox Skill root under `/oma/skills` (ADR 0016), outside the task workspace. */
+const WORK_SKILLS_ROOT = SESSION_SKILLS_ROOT;
 
 /** Memory facts for the stores the Environment Work materializer attached.
  * It materializes each Session memory_store resource at its published

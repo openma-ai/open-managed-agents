@@ -152,6 +152,7 @@ function e2bExecutor(runtime: E2BSandboxExecutor): SessionSandboxExecutor {
     writeFile: (path, content) => runtime.writeFile(path, content),
     writeFileBytes: (path, bytes) => runtime.writeFileBytes(path, bytes),
     setEnvVars: (env) => runtime.setEnvVars(env),
+    resolveWorkspaceRoot: () => runtime.resolveWorkspaceRoot(),
   };
 }
 

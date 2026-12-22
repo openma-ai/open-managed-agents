@@ -6,7 +6,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./adapters/local-subprocess": "./src/adapters/local-subprocess.ts",
-    "./orchestrator": "./src/orchestrator.ts"
+    "./orchestrator": "./src/orchestrator.ts",
+    "./workspace-root-conformance": "./src/workspace-root-conformance.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

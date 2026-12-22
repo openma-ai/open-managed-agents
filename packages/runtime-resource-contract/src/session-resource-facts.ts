@@ -43,8 +43,11 @@ export const SESSION_MEMORY_ROOT = "/mnt/memory";
  * through the Session outputs/Files API. */
 export const SESSION_OUTPUTS_PATH = "/mnt/session/outputs";
 
+/** OpenMA-managed platform root outside the task workspace (ADR 0016). */
+export const SESSION_PLATFORM_ROOT = "/oma";
+
 /** Host-materialized canonical Skill root (`/oma/skills/<id>/<version>/…`). */
-export const SESSION_SKILLS_ROOT = "/oma/skills";
+export const SESSION_SKILLS_ROOT = `${SESSION_PLATFORM_ROOT}/skills`;
 
 /** Read-only session-scoped raw MCP receipts root (`/oma/mcp-receipts`). */
 export const SESSION_MCP_RECEIPTS_ROOT = "/oma/mcp-receipts";

@@ -59,6 +59,12 @@ function makeFakeBridgeFetch(opts: { running?: boolean } = {}) {
     if (rest === "/process/proc_1/events") return sseText('event: exit\ndata: {"exit_code":0}\n\n');
     if (rest === "/process/proc_1/signal") return Response.json({ exit_code: 143 });
     if (rest === "/exec" && method === "POST") {
+      const parsed = body ? (JSON.parse(body) as { argv?: string[] }) : {};
+      if (parsed.argv?.[0] === "pwd") {
+        return sseText(
+          `event: stdout\ndata: ${Buffer.from("/workspace\n").toString("base64")}\n\nevent: exit\ndata: {"exit_code":0}\n\n`,
+        );
+      }
       return sseText('event: stdout\ndata: b2s=\n\nevent: exit\ndata: {"exit_code":0}\n\n');
     }
     if (rest.startsWith("/file/")) {

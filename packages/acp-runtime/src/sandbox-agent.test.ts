@@ -152,7 +152,7 @@ describe("Harbor-style ACP sandbox agent preparation", () => {
         adapterId: "pi",
         resume: "native-and-acp",
         nativePath:
-          "/tmp/openma-harness-state/acp/session%2Fpi/pi/v1/native",
+          "/oma/agent-homes/acp/session%2Fpi/pi/v1/native",
       },
       launch: {
         command: "pi-acp",
@@ -161,7 +161,7 @@ describe("Harbor-style ACP sandbox agent preparation", () => {
         env: {
           KEEP: "yes",
           OPENMA_ACP_STATE_ROOT:
-            "/tmp/openma-harness-state/acp/session%2Fpi/pi/v1",
+            "/oma/agent-homes/acp/session%2Fpi/pi/v1",
         },
       },
       lifecycle: {
@@ -183,16 +183,17 @@ describe("Harbor-style ACP sandbox agent preparation", () => {
     });
 
     expect(plan.binding.nativePath).toBe(
-      "/tmp/openma-harness-state/acp/session%2Fisolated/codex/v1/native",
+      "/oma/agent-homes/acp/session%2Fisolated/codex/v1/native",
     );
     expect(plan.launch.env.CODEX_HOME).toBe(plan.binding.nativePath);
+    expect(plan.launch.env.HOME).toBe(`${plan.binding.nativePath}/home`);
     expect(plan.binding.nativePath.startsWith("/workspace/")).toBe(false);
     expect(plan.binding.sessionArtifacts).toEqual([
       {
         path:
-          "/workspace/.openma/harness-state/acp/session%2Fisolated/codex/v1/native/sessions",
+          "/oma/harness-state/acp/session%2Fisolated/codex/v1/native/sessions",
         runtimePath:
-          "/tmp/openma-harness-state/acp/session%2Fisolated/codex/v1/native/sessions",
+          "/oma/agent-homes/acp/session%2Fisolated/codex/v1/native/sessions",
         kind: "directory",
         requiredForResume: true,
       },
@@ -205,10 +206,10 @@ describe("Harbor-style ACP sandbox agent preparation", () => {
     const plan = prepareAcpSandboxAgent({
       sessionId,
       agent: { id: "codex-acp", command: "codex-acp" },
+      stateRoot: join(workdir, "oma-state"),
+      agentHomesRoot: join(workdir, "oma-homes"),
     });
-    const sandboxPath = (path: string) => path.startsWith("/workspace/")
-      ? join(workdir, path.slice("/workspace/".length))
-      : path;
+    const sandboxPath = (path: string) => path;
     const sandbox = {
       async writeFile(path: string, content: string) {
         const target = sandboxPath(path);
@@ -288,7 +289,8 @@ describe("Harbor-style ACP sandbox agent preparation", () => {
     const plan = prepareAcpSandboxAgent({
       sessionId: "legacy_pi_" + Date.now(),
       agent: { id: "pi-acp", command: "/usr/local/bin/pi-acp" },
-      stateRoot: workdir,
+      stateRoot: join(workdir, "state"),
+      agentHomesRoot: join(workdir, "homes"),
     });
     const map = '{"sessions":{"old-acp-id":"native-session"}}';
     const checkpointMap = join(plan.binding.checkpointNativePath, "home/.pi/pi-acp/session-map.json");

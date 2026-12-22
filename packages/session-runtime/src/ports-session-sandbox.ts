@@ -17,7 +17,13 @@ import { traceSessionSandbox } from "./session-sandbox-tracing";
 // outputs are attached is remembered: the next syncStorage throws
 // SandboxGoneError instead of publishing nothing (design §0.0 rule 16).
 
-import type { MemoryStoreBinding, SandboxDuplexProcess, SandboxDuplexProcessSpec, SandboxExecutor } from "@open-managed-agents/sandbox";
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  type MemoryStoreBinding,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessSpec,
+  type SandboxExecutor,
+} from "@open-managed-agents/sandbox";
 import { endExecution, failExecution } from "./session-sandbox-execution-end";
 import { disarmIdle, idlePause } from "./session-sandbox-idle-pause";
 import { lifetimeDue, refreshLifetime } from "./session-sandbox-lifetime";
@@ -62,6 +68,20 @@ export class PortsSessionSandbox<R> implements SandboxExecutor {
   readFile(path: string) { return this.call((e) => e.readFile(path), false); }
   writeFile(path: string, content: string) { return this.call((e) => e.writeFile(path, content)); }
   writeFileBytes(path: string, bytes: Uint8Array) { return this.call((e) => e.writeFileBytes(path, bytes)); }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    if (this.state.options.resolveWorkspaceRoot !== undefined) {
+      return this.state.options.resolveWorkspaceRoot();
+    }
+    const open = this.state.current;
+    if (open?.executor.resolveWorkspaceRoot !== undefined) {
+      return open.executor.resolveWorkspaceRoot();
+    }
+    return this.call(
+      async (e) => (await e.resolveWorkspaceRoot?.()) ?? DEFAULT_WORKSPACE_ROOT,
+      false,
+    );
+  }
 
   async setEnvVars(env: Record<string, string>): Promise<void> {
     const state = this.state;

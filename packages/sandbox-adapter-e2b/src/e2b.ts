@@ -31,7 +31,7 @@ import type {
   SandboxRuntimePort,
   SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
-import { SandboxGoneError, readS3MemoryBucket, type SandboxManagedProcessSpec, type SandboxManagedProcessHandle, type SandboxManagedProcessPort } from "@open-managed-agents/sandbox";
+import { DEFAULT_WORKSPACE_ROOT, PLATFORM_ROOT, SandboxGoneError, readS3MemoryBucket, workspaceRootFromProbe, type SandboxManagedProcessSpec, type SandboxManagedProcessHandle, type SandboxManagedProcessPort } from "@open-managed-agents/sandbox";
 import { startE2BManagedProcess, inspectE2BManagedSlot, restoreE2BManagedProcess, type E2BManagedIdentity, type E2BManagedLocator, type E2BManagedBootstrapOptions } from "./managed-bootstrap";
 
 // Structural types so this file compiles without `e2b` installed. The
@@ -143,6 +143,8 @@ export interface E2BSandboxOptions {
   /** Sandbox user for commands and file operations. Defaults to the SDK's
    * default user. */
   user?: string;
+  /** Resolved workspace root (ADR 0016). Probed on create/connect when omitted. */
+  workspaceRoot?: string;
   /**
    * Initial sandbox lifetime in ms (E2B's sandbox `timeoutMs`). Hosts extend
    * it through `renewLease` while a turn runs (OpenMA's sandbox heartbeat).
@@ -182,42 +184,66 @@ export async function createE2BSandbox(
     opts.templateId ?? "base",
     creationOptions(opts),
   );
+  let workspaceRoot = opts.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT;
   if (opts.readiness !== false) {
     try {
       await waitForSandboxReady(sb, opts.readiness ?? {});
-      await prepareWorkspace(sb);
+      workspaceRoot = await prepareWorkspace(sb, opts);
     } catch (error) {
       try { await sb.kill?.(); } catch { /* cleanup must not mask the launch error */ }
       throw error;
     }
   } else {
     try {
-      await prepareWorkspace(sb);
+      workspaceRoot = await prepareWorkspace(sb, opts);
     } catch (error) {
       try { await sb.kill?.(); } catch { /* cleanup must not mask the launch error */ }
       throw error;
     }
   }
-  return new E2BSandboxExecutor(sb, opts);
+  return new E2BSandboxExecutor(sb, { ...opts, workspaceRoot });
 }
 
-/** The base template runs commands as an unprivileged user and does not
- * guarantee OpenMA's portable workspace mount points. Create them once as
- * root so the executor's fixed `/workspace` cwd is valid for every template.
- */
-async function prepareWorkspace(sandbox: E2BSandboxLike): Promise<void> {
+/** Resolve the sandbox's working directory without an explicit cwd (ADR 0016). */
+export async function probeE2BWorkspaceRoot(
+  sandbox: E2BSandboxLike,
+  opts: Pick<E2BSandboxOptions, "managedBootstrap" | "user"> = {},
+): Promise<string> {
   // Minimal injected SDKs used by composition tests may intentionally omit
-  // command execution when readiness is disabled. A real E2B sandbox always
-  // exposes commands.run; preserve that provider path and remain compatible
-  // with the smaller legacy test shape.
-  if (typeof sandbox.commands?.run !== "function") return;
+  // command execution when readiness is disabled.
+  if (typeof sandbox.commands?.run !== "function") return DEFAULT_WORKSPACE_ROOT;
+  const user = opts.managedBootstrap ? { user: "oma-worker" } : opts.user === undefined ? {} : { user: opts.user };
+  const probe = await settleCommand(Promise.resolve(sandbox.commands.run("pwd", {
+    timeoutMs: 30_000,
+    ...user,
+  }) as Promise<E2BCommandResult>));
+  if (probe.exitCode !== 0) {
+    throw new Error(`E2B could not resolve the working directory (exit ${probe.exitCode}): ${(probe.stderr || probe.stdout).slice(0, 300)}`);
+  }
+  return workspaceRootFromProbe(probe.stdout);
+}
+
+/** Probe the image/template WORKDIR and initialize the resolved workspace root
+ * plus `/oma` (PLATFORM_ROOT) and standard mount points as root so even an
+ * unprivileged template user can write to them.
+ */
+async function prepareWorkspace(
+  sandbox: E2BSandboxLike,
+  opts: Pick<E2BSandboxOptions, "managedBootstrap" | "user"> = {},
+): Promise<string> {
+  if (typeof sandbox.commands?.run !== "function") return DEFAULT_WORKSPACE_ROOT;
+  const workspaceRoot = await probeE2BWorkspaceRoot(sandbox, opts);
+  const dirs = [...new Set([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"])]
+    .map(shellEscape)
+    .join(" ");
   const result = await settleCommand(Promise.resolve(sandbox.commands.run(
-    "install -d -m 0777 /workspace /mnt/session/outputs /mnt/memory",
+    `install -d -m 0777 ${dirs}`,
     { user: "root", timeoutMs: 30_000 },
   ) as Promise<E2BCommandResult>));
   if (result.exitCode !== 0) {
     throw new Error(`E2B workspace setup failed (exit ${result.exitCode}): ${(result.stderr || result.stdout).slice(0, 300)}`);
   }
+  return workspaceRoot;
 }
 
 const TRANSIENT_READINESS = /\[(unauthenticated|unavailable|deadline_exceeded)\]|invalid username|connection refused|ECONNRESET|ECONNREFUSED|socket hang up|\b50[234]\b/iu;
@@ -260,12 +286,14 @@ export class E2BSandboxExecutor
   private memoryBucketMounted = false;
   private memoryBucketConfig?: NonNullable<E2BSandboxOptions["memoryBucket"]>;
   private readonly user: { user?: string };
+  readonly workspaceRoot: string;
 
   constructor(
     private sandbox: E2BSandboxLike,
     opts: E2BSandboxOptions,
   ) {
     if (opts.managedBootstrap && opts.user !== undefined && opts.user !== "oma-worker") throw new Error("Managed E2B templates require the unprivileged oma-worker user");
+    this.workspaceRoot = opts.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT;
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 120_000;
     this.logger = opts.logger ?? {
       warn: (msg, ctx) => ctx === undefined
@@ -300,13 +328,22 @@ export class E2BSandboxExecutor
     });
   }
 
+  async resolveWorkspaceRoot(): Promise<string> {
+    return this.workspaceRoot;
+  }
+
+  /** Relative paths resolve against the resolved workspace root, like `exec`. */
+  resolvePath(path: string): string {
+    return path.startsWith("/") ? path : `${this.workspaceRoot}/${path}`;
+  }
+
   /** Binary-safe read; `null` when the file does not exist. */
   async readBytes(path: string): Promise<Uint8Array | null> {
     const files = this.sandbox.files as unknown as {
       read(path: string, opts: { format: "bytes"; user?: string }): Promise<Uint8Array>;
     };
     try {
-      return await files.read(path, { format: "bytes", ...this.user });
+      return await files.read(this.resolvePath(path), { format: "bytes", ...this.user });
     } catch (error) {
       const name = (error as { name?: unknown } | null)?.name;
       if (name === "FileNotFoundError" || name === "NotFoundError") return null;
@@ -443,7 +480,7 @@ export class E2BSandboxExecutor
   async exec(command: string, timeout?: number): Promise<string> {
     const wrapped = this.applyEnv(command);
     const result = await runCommand(this.sandbox, wrapped, {
-      cwd: "/workspace",
+      cwd: this.workspaceRoot,
       timeoutMs: timeout ?? this.defaultTimeoutMs,
       ...this.user,
     });
@@ -524,6 +561,7 @@ export class E2BSandboxExecutor
     const wrapped = this.applyEnv(command);
     const handle = (await this.sandbox.commands.run(wrapped, {
       background: true,
+      cwd: this.workspaceRoot,
       ...this.user,
     })) as E2BCommandHandle;
     if (!handle.pid) return null;
@@ -587,7 +625,7 @@ export class E2BSandboxExecutor
       // E2B otherwise closes the process event stream after 60 seconds.
       // ConnectRPC treats a non-positive timeout as no deadline.
       timeoutMs: 0,
-      cwd: spec.cwd,
+      cwd: spec.cwd ?? this.workspaceRoot,
       envs: this.buildCommandEnv(spec.command, spec.env),
       ...this.user,
       onStdout: (data) => enqueue(stdoutController, data),
@@ -783,14 +821,16 @@ export class E2BSandboxExecutor
   }
 
   async readFile(path: string): Promise<string> {
-    return this.user.user === undefined ? this.sandbox.files.read(path) : this.sandbox.files.read(path, this.user);
+    const target = this.resolvePath(path);
+    return this.user.user === undefined ? this.sandbox.files.read(target) : this.sandbox.files.read(target, this.user);
   }
 
   async readFileBytes(path: string): Promise<Uint8Array> {
     // E2B's files.read returns string (UTF-8). Use a base64 shell helper
     // for binary safety — same workaround the CF SessionDO uses.
+    const target = this.resolvePath(path);
     const out = await this.exec(
-      `base64 -w0 -- '${path.replace(/'/g, "'\\''")}'`,
+      `base64 -w0 -- '${target.replace(/'/g, "'\\''")}'`,
       30_000,
     );
     if (out.includes("[exit ")) {
@@ -802,15 +842,17 @@ export class E2BSandboxExecutor
   }
 
   async writeFile(path: string, content: string): Promise<string> {
-    if (this.user.user === undefined) await this.sandbox.files.write(path, content);
-    else await this.sandbox.files.write(path, content, this.user);
-    return path;
+    const target = this.resolvePath(path);
+    if (this.user.user === undefined) await this.sandbox.files.write(target, content);
+    else await this.sandbox.files.write(target, content, this.user);
+    return target;
   }
 
   async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
-    if (this.user.user === undefined) await this.sandbox.files.write(path, bytes);
-    else await this.sandbox.files.write(path, bytes, this.user);
-    return path;
+    const target = this.resolvePath(path);
+    if (this.user.user === undefined) await this.sandbox.files.write(target, bytes);
+    else await this.sandbox.files.write(target, bytes, this.user);
+    return target;
   }
 
   /**

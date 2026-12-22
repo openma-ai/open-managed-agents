@@ -24,7 +24,11 @@ type Result = { exitCode: number; result: string; artifacts?: { stdout?: string;
 
 function fixture() {
   const process = {
-    executeCommand: vi.fn(async (): Promise<Result> => ({ exitCode: 0, result: "", artifacts: { stdout: "ok\n" } })),
+    executeCommand: vi.fn(async (command: string): Promise<Result> => ({
+      exitCode: 0,
+      result: "",
+      artifacts: { stdout: command === "pwd" ? "/workspace\n" : "ok\n" },
+    })),
   };
   const fileSystem = {
     uploadFile: vi.fn(async () => {}),
@@ -94,17 +98,23 @@ describe("DaytonaSandbox", () => {
     expect(sdk.configs).toEqual([{ apiKey: "env-key", apiUrl: "https://env.daytona" }]);
     expect(client.create).toHaveBeenCalledOnce();
     expect(client.create).toHaveBeenCalledWith({ image: "node:22-slim", labels: { "oma-session-id": "session-1" } });
-    expect(remote).toHaveBeenNthCalledWith(1, "one", undefined, {}, 120);
-    expect(remote).toHaveBeenNthCalledWith(2, "two", undefined, {}, 120);
+    expect(remote).toHaveBeenCalledWith("one", "/workspace", {}, 120);
+    expect(remote).toHaveBeenCalledWith("two", "/workspace", {}, 120);
   });
 
   it("maps output, timeouts, env, scoped secrets, and execution errors", async () => {
     const { process: { executeCommand: remote } } = fixture();
-    remote
-      .mockResolvedValueOnce({ exitCode: 7, result: "", artifacts: { stdout: "out\n", stderr: "err\n" } })
-      .mockResolvedValueOnce({ exitCode: 0, result: "", artifacts: { stdout: "out", stderr: "err" } })
-      .mockResolvedValueOnce({ exitCode: 0, result: "" })
-      .mockRejectedValueOnce(new Error("offline"));
+    const responses: Array<() => Promise<Result>> = [
+      async () => ({ exitCode: 7, result: "", artifacts: { stdout: "out\n", stderr: "err\n" } }),
+      async () => ({ exitCode: 0, result: "", artifacts: { stdout: "out", stderr: "err" } }),
+      async () => ({ exitCode: 0, result: "" }),
+      async () => { throw new Error("offline"); },
+    ];
+    remote.mockImplementation(async (command: string) => {
+      if (command === "pwd") return { exitCode: 0, result: "", artifacts: { stdout: "/workspace\n" } };
+      if (command.includes("mkdir -p")) return { exitCode: 0, result: "", artifacts: { stdout: "" } };
+      return responses.shift()!();
+    });
     const sandbox = new DaytonaSandbox({ sessionId: "s", apiKey: "key", apiUrl: "https://explicit", image: "image:1", defaultTimeoutMs: 100 });
     await sandbox.setEnvVars({ BASE: "yes" });
     await sandbox.setEnvVars({ NEXT: "yes" });
@@ -114,9 +124,10 @@ describe("DaytonaSandbox", () => {
     await expect(sandbox.exec("echo clean")).resolves.toBe("out\nerr");
     await expect(sandbox.exec("echo empty")).resolves.toBe("");
     await expect(sandbox.exec("npm install")).resolves.toBe("[error: offline]");
-    expect(remote.mock.calls[0]?.[2]).toEqual({ BASE: "yes", NEXT: "yes", TOKEN: "secret" });
-    expect(remote.mock.calls[0]?.[3]).toBe(1);
-    expect(remote.mock.calls[1]?.[2]).toEqual({ BASE: "yes", NEXT: "yes" });
+    const userCalls = remote.mock.calls.filter(([cmd]) => cmd !== "pwd" && !String(cmd).includes("mkdir -p"));
+    expect(userCalls[0]?.[2]).toEqual({ BASE: "yes", NEXT: "yes", TOKEN: "secret" });
+    expect(userCalls[0]?.[3]).toBe(1);
+    expect(userCalls[1]?.[2]).toEqual({ BASE: "yes", NEXT: "yes" });
     expect(sdk.configs).toEqual([{ apiKey: "key", apiUrl: "https://explicit" }]);
     await expect(sandbox.startProcess("ignored")).resolves.toBeNull();
   });
@@ -166,11 +177,12 @@ describe("DaytonaSandbox", () => {
     await sandbox.mountMemoryStore({ storeName: "memory's", storeId: "id-1", readOnly: false });
     await sandbox.mountMemoryStore({ storeName: "ro", storeId: "id-2", readOnly: true });
     await sandbox.mountSessionOutputs({ tenantId: "tenant", sessionId: "session" });
-    expect(remote).toHaveBeenCalledTimes(4);
-    expect(remote.mock.calls[0]?.[0]).toContain("s3fs 'bucket'");
-    expect(remote.mock.calls[1]?.[0]).toContain("memory'\\''s");
-    expect(remote.mock.calls[2]?.[0]).toContain("chmod -R a-w");
-    expect(remote.mock.calls[3]?.[0]).toContain("/session-outputs/tenant/session");
+    const mountCalls = remote.mock.calls.filter(([cmd]) => cmd !== "pwd" && !String(cmd).includes("'/oma'"));
+    expect(mountCalls).toHaveLength(4);
+    expect(mountCalls[0]?.[0]).toContain("s3fs 'bucket'");
+    expect(mountCalls[1]?.[0]).toContain("memory'\\''s");
+    expect(mountCalls[2]?.[0]).toContain("chmod -R a-w");
+    expect(mountCalls[3]?.[0]).toContain("/session-outputs/tenant/session");
     expect(log).toHaveBeenCalledWith(expect.stringContaining("s3fs mounted bucket"));
     expect(log).toHaveBeenCalledWith(expect.stringContaining("(ro)"));
 
@@ -178,7 +190,7 @@ describe("DaytonaSandbox", () => {
     fresh.process.executeCommand.mockResolvedValue({ exitCode: 0, result: "" });
     const outputFirst = new DaytonaSandbox({ sessionId: "output", apiKey: "key", memoryBucket: bucket });
     await outputFirst.mountSessionOutputs({ tenantId: "tenant", sessionId: "session" });
-    expect(fresh.process.executeCommand).toHaveBeenCalledTimes(2);
+    expect(fresh.process.executeCommand.mock.calls.filter(([cmd]) => cmd !== "pwd" && !String(cmd).includes("'/oma'"))).toHaveLength(2);
   });
 
   it("rejects unsupported mounts and reports both s3fs failure payload shapes", async () => {
@@ -188,10 +200,18 @@ describe("DaytonaSandbox", () => {
     await expect(noBucket.mountSessionOutputs({ tenantId: "t", sessionId: "s" })).rejects.toThrow("no s3 bucket config");
 
     const { process: { executeCommand: remote } } = fixture();
-    remote.mockResolvedValueOnce({ exitCode: 1, result: "fallback", artifacts: { stderr: "stderr" } });
+    remote.mockImplementation(async (command: string) => {
+      if (command === "pwd") return { exitCode: 0, result: "/workspace\n" };
+      if (command.includes("'/oma'")) return { exitCode: 0, result: "" };
+      return { exitCode: 1, result: "fallback", artifacts: { stderr: "stderr" } };
+    });
     await expect(new DaytonaSandbox({ sessionId: "s", apiKey: "key", memoryBucket: bucket }).mountMemoryStore({ storeName: "m", storeId: "i", readOnly: false })).rejects.toThrow("stderr");
 
-    fixture().process.executeCommand.mockResolvedValueOnce({ exitCode: 2, result: "result" });
+    fixture().process.executeCommand.mockImplementation(async (command: string) => {
+      if (command === "pwd") return { exitCode: 0, result: "/workspace\n" };
+      if (command.includes("'/oma'")) return { exitCode: 0, result: "" };
+      return { exitCode: 2, result: "result" };
+    });
     await expect(new DaytonaSandbox({ sessionId: "s", apiKey: "key", memoryBucket: bucket }).mountSessionOutputs({ tenantId: "t", sessionId: "s" })).rejects.toThrow("result");
   });
 

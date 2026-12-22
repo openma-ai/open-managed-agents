@@ -17,6 +17,7 @@
     "./inference-config": "./src/inference/index.ts",
     "./skill-cache": "./src/skill-cache.ts",
     "./skill-package": "./src/skill-package.ts",
+    "./skill-registration": "./src/skill-registration.ts",
     "./environment-setup": "./src/environment-setup.ts"
   },
   "scripts": {

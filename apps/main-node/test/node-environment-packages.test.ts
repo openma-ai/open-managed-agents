@@ -43,16 +43,16 @@ describe("Environment packages on the Node runtime", () => {
     expect(setup).toContain("UV_INDEX_URL='https://mirror.example/simple/'");
     expect(logged).toEqual(["fresh"]);
     expect(box.env.PATH).toBe(
-      "/workspace/.venv/bin:/workspace/.npm-global/bin:/workspace/.cargo/bin:/workspace/.go/bin:/opt/venv/bin:/usr/bin:/usr/local/bin:/bin",
+      "/oma/packages/.venv/bin:/oma/packages/.npm-global/bin:/oma/packages/.cargo/bin:/oma/packages/.go/bin:/opt/venv/bin:/usr/bin:/usr/local/bin:/bin",
     );
   });
 
   it("scopes the setup markers to the Environment's catalog image", async () => {
     const box = sandbox();
     await installEnvironmentPackages(box, { ...environment({ pip: ["pyodps"] }), openma: { sandboxImage: "analytics" } });
-    const markers = box.commands.find((c) => c.includes("> /workspace/.oma-setup-restored"));
-    expect(markers).toMatch(/echo "[0-9a-f]{8}:analytics" > \/workspace\/\.oma-setup-restored/);
-    expect(box.commands.find((c) => c.startsWith("(\nset -e"))).toContain("rm -rf /workspace/.venv");
+    const markers = box.commands.find((c) => c.includes("> /oma/packages/.oma-setup-restored"));
+    expect(markers).toMatch(/echo "[0-9a-f]{8}:analytics" > \/oma\/packages\/\.oma-setup-restored/);
+    expect(box.commands.find((c) => c.startsWith("(\nset -e"))).toContain("rm -rf /oma/packages/.venv");
   });
 
   it("does nothing for an Environment without packages or a self-hosted one", async () => {

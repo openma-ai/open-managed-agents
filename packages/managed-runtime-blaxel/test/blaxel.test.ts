@@ -174,10 +174,10 @@ describe("Blaxel managed runtime provider", () => {
       volumes: [{ name: "session-volume", mountPath: "/workspace" }],
     }));
     expect(sandbox.fs.mkdir).toHaveBeenCalledWith("/workspace");
+    expect(sandbox.fs.mkdir).toHaveBeenCalledWith("/oma");
     expect(sandbox.process.exec).toHaveBeenCalledWith(expect.objectContaining({
-      command: "true",
+      command: "pwd",
       waitForCompletion: true,
-      workingDir: "/",
     }));
 
     await expect(runtime.harness.run({

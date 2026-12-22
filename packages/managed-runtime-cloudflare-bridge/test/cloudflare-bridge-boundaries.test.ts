@@ -412,6 +412,11 @@ data: {"exit_code":1}
       if (init?.method === "DELETE") return new Response(null, { status: 204 });
       if (url.endsWith("/claim")) return new Response(null, {status:204});
       if (url.endsWith("/running")) return Response.json({ running: true });
+      if (url.endsWith("/exec")) {
+        const body = init?.body ? JSON.parse(String(init.body)) as { argv?: string[] } : {};
+        const out = body.argv?.[0] === "pwd" ? Buffer.from("/workspace\n").toString("base64") : "";
+        return sseText(`event: stdout\ndata: ${out}\n\nevent: exit\ndata: {"exit_code":0}\n\n`);
+      }
       return new Response("unexpected", { status: 500 });
     });
     const provider = createCloudflareBridgeProvider({

@@ -192,7 +192,7 @@ control plane (`packages/acp-runtime/src/sandbox-agent.ts`).
 
 `acp-sandbox` preparation uses `AcpSandboxAgentStatePort` (`writeFile` and
 `exec` only). Native session artifacts are copied into
-`/workspace/.openma/harness-state/…` at a checkpoint boundary. That is
+`/oma/harness-state/…` at a checkpoint boundary. That is
 filesystem resume of an ACP session id, not a VM fork. Details and the
 retain/delete policy are in
 [Sandbox and persistence contracts](/self-host/sandbox-persistence/#acp-native-session-persistence).
@@ -281,7 +281,7 @@ advertisement with the live ports.
 | Browser | `browser` is an opt-in harness tool (`packages/agent-harness/src/tools.ts`) backed by the Workers `BROWSER` binding and `@open-managed-agents/browser-harness` | **Not a sandbox port.** A new VM backend does not gain a browser by implementing `ManagedSandboxPort`. Billing for an open page is `browser_active_seconds`, fired from the Cloudflare SessionDO |
 | GPU | — | **Gap.** No field on `Environment.config`, `SandboxPort`, `ManagedSandboxPort`, or the conformance catalog |
 | Multi-session | One lease per `(workspace, environment, session, work)`. Cloudflare keys the container by session id | **Gap** for sharing one box across sessions, and **gap** for forking one box into a second session. Sub-agents share the parent box |
-| ACP resume | Files under `/workspace/.openma/…` plus ACP `session/resume` | Requires `writeFile` and `exec`. Native resume is per agent profile. An opaque adapter does not promise it |
+| ACP resume | Files under `/oma/harness-state/…` plus ACP `session/resume` | Requires `writeFile` and `exec`. Native resume is per agent profile. An opaque adapter does not promise it |
 | Process-memory checkpoint | `RuntimeCheckpointPort` | **Gap in every shipped preset.** Provider snapshots are workspace or retained-runtime state until this port is wired |
 
 ### Duplex stdin is part of the ACP contract
@@ -371,9 +371,10 @@ while preparing a sandbox, and puts the installed tool directories on `PATH`.
 A failed install fails the session on both.
 
 - Warm marker `/tmp/.oma-setup-warm` matches → no-op.
-- Only `/workspace/.oma-setup-restored` matches → re-run apt. Language
-  packages live under `/workspace` so a workspace restore brings them back.
-  Apt installs into `/usr`, which the workspace backup does not include.
+- Only `/oma/packages/.oma-setup-restored` matches → re-run apt. Language
+  packages live under `/oma/packages` (outside the task workspace) and are
+  carried alongside checkpoints. Apt installs into `/usr`, which directory
+  checkpoints do not include.
 - Both markers missing → full setup.
 - `gem` is accepted in the input and skipped (the base image has no Ruby).
 - When a catalog sandbox image is selected, its alias is part of both markers.

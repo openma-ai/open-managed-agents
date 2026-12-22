@@ -94,6 +94,7 @@ export function createCloudflareBridgeV2Adapter(
     );
     try {
       if (await runtime.status() === "stopped") return "gone";
+      await runtime.probeWorkspaceRoot();
     } catch (error) {
       if (bridgeHttpStatus(error) === 404) return "gone";
       throw mapError(error);
@@ -113,8 +114,17 @@ export function createCloudflareBridgeV2Adapter(
       }
       let runtime: CloudflareBridgeRuntime;
       try {
-        runtime = await provider.create({ sessionId: input.scope.sessionId, workdir: "/workspace" }, {});
+        runtime = await (provider.create as (
+          ctx: { sessionId: string; workdir: string },
+          env: Record<string, string>,
+          acquisition?: { signal?: AbortSignal },
+        ) => Promise<CloudflareBridgeRuntime>)(
+          { sessionId: input.scope.sessionId, workdir: "/workspace" },
+          {},
+          { signal: input.signal },
+        );
       } catch (error) {
+        if (input.signal.aborted) input.signal.throwIfAborted();
         throw mapError(error);
       }
       if (input.signal.aborted) {

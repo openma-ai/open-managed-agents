@@ -47,7 +47,13 @@ function deferred<T>() {
 function remote(overrides: Record<string, unknown> = {}) {
   return {
     sandboxId: "sandbox-1",
-    commands: { run: vi.fn<CommandRun>(async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 })) },
+    commands: {
+      run: vi.fn<CommandRun>(async (command: string) => ({
+        stdout: command === "pwd" ? "/workspace\n" : "ok\n",
+        stderr: "",
+        exitCode: 0,
+      })),
+    },
     files: {
       read: vi.fn(async () => "text"),
       write: vi.fn(async () => {}),
@@ -505,7 +511,7 @@ describe("E2B sandbox readiness after create", () => {
     sdk.create.mockResolvedValueOnce(sandbox);
     const executor = await createE2BSandbox({ apiKey: "k", readiness: { attempts: 5, delayMs: 0 } });
     expect(executor).toBeDefined();
-    expect(sandbox.commands.run).toHaveBeenCalledTimes(4);
+    expect(sandbox.commands.run).toHaveBeenCalledTimes(5);
     expect(sandbox.kill).not.toHaveBeenCalled();
   });
 

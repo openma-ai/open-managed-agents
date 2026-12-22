@@ -13,18 +13,23 @@ import type {
   RuntimeResourceScope,
   SessionInputMaterializerPort,
 } from "@open-managed-agents/runtime-resource-contract";
-import type {
-  SandboxCheckpointHandle,
-  SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
-  SandboxDuplexProcessSpec,
-  SandboxFactoryContext,
-  SandboxFactoryEnv,
-  SandboxPort,
-  SandboxRuntimePort,
-  SandboxRuntimeStatus,
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  PLATFORM_ROOT,
+  ensureWritableDirsCommand,
+  workspaceRootFromProbe,
+  type SandboxCheckpointHandle,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessPort,
+  type SandboxDuplexProcessSpec,
+  type SandboxFactoryContext,
+  type SandboxFactoryEnv,
+  type SandboxPort,
+  type SandboxRuntimePort,
+  type SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
 import { createHash } from "node:crypto";
+import { posix as posixPath } from "node:path";
 
 const providerName = "superserve";
 
@@ -282,26 +287,48 @@ function processCommand(spec: SandboxDuplexProcessSpec): string {
   return [spec.command, ...(spec.args ?? [])].map(shellQuote).join(" ");
 }
 
-async function ensureReady(sandbox: SuperserveSandboxSdkPort, signal: AbortSignal): Promise<void> {
+async function ensureReady(sandbox: SuperserveSandboxSdkPort, signal: AbortSignal): Promise<string> {
   signal.throwIfAborted();
-  const result = await sandbox.commands.run("mkdir -p /workspace && /usr/bin/true", {
-    cwd: "/",
+  const probe = await sandbox.commands.run("pwd", {
     timeoutMs: 30_000,
     signal,
   });
+  if (probe.exitCode !== 0) {
+    throw new Error(`Superserve sandbox readiness probe failed: ${probe.stderr || probe.stdout}`);
+  }
+  const workspaceRoot = workspaceRootFromProbe(probe.stdout);
+  const result = await sandbox.commands.run(
+    ensureWritableDirsCommand([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"]),
+    {
+      cwd: "/",
+      timeoutMs: 30_000,
+      signal,
+    },
+  );
   if (result.exitCode !== 0) {
     throw new Error(`Superserve sandbox readiness probe failed: ${result.stderr || result.stdout}`);
   }
   signal.throwIfAborted();
+  return workspaceRoot;
 }
 
 export class SuperserveRuntime
   implements SandboxPort, SandboxRuntimePort, SandboxDuplexProcessPort {
   readonly #sandbox: SuperserveSandboxSdkPort;
+  #workspaceRoot: string;
   #destroyed = false;
 
-  constructor(sandbox: SuperserveSandboxSdkPort) {
+  constructor(sandbox: SuperserveSandboxSdkPort, workspaceRoot: string = DEFAULT_WORKSPACE_ROOT) {
     this.#sandbox = sandbox;
+    this.#workspaceRoot = workspaceRoot;
+  }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    return this.#workspaceRoot;
+  }
+
+  #resolvePath(path: string): string {
+    return path.startsWith("/") ? path : posixPath.resolve(this.#workspaceRoot, path);
   }
 
   runtimeHandle() {
@@ -361,7 +388,7 @@ export class SuperserveRuntime
       throw new Error("Superserve runtime can only resume its own retained state");
     }
     await this.#sandbox.resume();
-    await ensureReady(this.#sandbox, new AbortController().signal);
+    this.#workspaceRoot = await ensureReady(this.#sandbox, new AbortController().signal);
   }
 
   async checkpoint(): Promise<SandboxCheckpointHandle> {
@@ -372,7 +399,7 @@ export class SuperserveRuntime
 
   async exec(command: string, timeoutMs = 120_000): Promise<string> {
     const result = await this.#sandbox.commands.run(command, {
-      cwd: "/workspace",
+      cwd: this.#workspaceRoot,
       timeoutMs,
     });
     const output = `${result.stdout}${result.stderr === "" ? "" : `\n${result.stderr}`}`
@@ -381,21 +408,23 @@ export class SuperserveRuntime
   }
 
   readFile(path: string): Promise<string> {
-    return this.#sandbox.files.readText(path);
+    return this.#sandbox.files.readText(this.#resolvePath(path));
   }
 
   readFileBytes(path: string): Promise<Uint8Array> {
-    return this.#sandbox.files.read(path);
+    return this.#sandbox.files.read(this.#resolvePath(path));
   }
 
   async writeFile(path: string, content: string): Promise<string> {
-    await this.#sandbox.files.write(path, content);
-    return path;
+    const resolved = this.#resolvePath(path);
+    await this.#sandbox.files.write(resolved, content);
+    return resolved;
   }
 
   async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
-    await this.#sandbox.files.write(path, bytes);
-    return path;
+    const resolved = this.#resolvePath(path);
+    await this.#sandbox.files.write(resolved, bytes);
+    return resolved;
   }
 
   updateNetworkPolicy(network: SuperserveNetworkConfig): Promise<void> {
@@ -421,7 +450,7 @@ export class SuperserveRuntime
     });
     const encoder = new TextEncoder();
     const command = await this.#sandbox.commands.spawn(processCommand(spec), {
-      cwd: spec.cwd ?? "/workspace",
+      cwd: spec.cwd ?? this.#workspaceRoot,
       ...(spec.env === undefined ? {} : {
         env: Object.fromEntries(
           Object.entries(spec.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
@@ -488,7 +517,7 @@ async function acquireSandbox(
   resolveSdk: SdkResolver,
   context: SandboxFactoryContext,
   acquisition: ProviderManagedRuntimeAcquisitionContext,
-): Promise<SuperserveSandboxSdkPort> {
+): Promise<{ sandbox: SuperserveSandboxSdkPort; workspaceRoot: string }> {
   acquisition.signal.throwIfAborted();
   const sdk = await resolveSdk();
   const name = stableName(context.sessionId);
@@ -558,8 +587,8 @@ async function acquireSandbox(
     denyOut: ["0.0.0.0/0"],
   };
   await sandbox.update({ network, autoDeleteSeconds: null });
-  await ensureReady(sandbox, acquisition.signal);
-  return sandbox;
+  const workspaceRoot = await ensureReady(sandbox, acquisition.signal);
+  return { sandbox, workspaceRoot };
 }
 
 function createProviderWithSdk(
@@ -571,9 +600,8 @@ function createProviderWithSdk(
       if (acquisition === undefined) {
         throw new Error("Superserve managed allocation requires acquisition context");
       }
-      return new SuperserveRuntime(
-        await acquireSandbox(options, resolveSdk, context, acquisition),
-      );
+      const acquired = await acquireSandbox(options, resolveSdk, context, acquisition);
+      return new SuperserveRuntime(acquired.sandbox, acquired.workspaceRoot);
     },
 
     async resume(handle, context, _environment, acquisition) {
@@ -599,13 +627,12 @@ function createProviderWithSdk(
           denyOut: ["0.0.0.0/0"],
         };
         await sandbox.update({ network, autoDeleteSeconds: null });
-        await ensureReady(sandbox, acquisition.signal);
-        return new SuperserveRuntime(sandbox);
+        const workspaceRoot = await ensureReady(sandbox, acquisition.signal);
+        return new SuperserveRuntime(sandbox, workspaceRoot);
       } catch (error) {
         if (!isNotFound(error)) throw error;
-        return new SuperserveRuntime(
-          await acquireSandbox(options, resolveSdk, context, acquisition),
-        );
+        const acquired = await acquireSandbox(options, resolveSdk, context, acquisition);
+        return new SuperserveRuntime(acquired.sandbox, acquired.workspaceRoot);
       }
     },
 

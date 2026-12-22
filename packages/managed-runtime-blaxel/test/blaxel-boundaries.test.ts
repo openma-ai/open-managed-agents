@@ -66,7 +66,12 @@ function sandbox(input: {
     },
     process: {
       exec: vi.fn(async (request: BlaxelProcessRequest) => {
-        if (request.name === undefined) return processResult(input.probe);
+        if (request.name === undefined) {
+          if (request.command === "pwd") {
+            return processResult({ stdout: "/workspace", ...input.probe });
+          }
+          return processResult(input.probe);
+        }
         request.onStdout?.("stdout");
         request.onStderr?.("stderr");
         return processResult({ name: request.name, status: "running", stdout: "", stderr: "" });

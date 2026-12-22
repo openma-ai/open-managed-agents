@@ -90,8 +90,8 @@ function makeFakeDaytona() {
       process: {
         executeCommand: vi.fn(async (cmd: string) => ({
           exitCode: 0,
-          result: `ran:${cmd}`,
-          artifacts: { stdout: `out:${cmd}`, stderr: "" },
+          result: cmd === "pwd" ? "/workspace\n" : `ran:${cmd}`,
+          artifacts: { stdout: cmd === "pwd" ? "/workspace\n" : `out:${cmd}`, stderr: "" },
         })),
         ...(withSession
           ? {
@@ -259,7 +259,7 @@ describe("DaytonaSandbox FullHarnessSandboxPort & createDaytonaV2Adapter", () =>
     const bareSandbox = new DaytonaSandbox({ sessionId: "s-bare", client: fake.client });
     const bareProc = await bareSandbox.spawnDuplexProcess({ command: "true" });
     const bareSid = [...fake.sessions.keys()].at(-1)!;
-    expect(fake.sessions.get(bareSid)!.command).toBe("'true'");
+    expect(fake.sessions.get(bareSid)!.command).toBe("cd '/workspace' && 'true'");
     fake.sessions.get(bareSid)!.exitCode = 0;
     fake.sessions.get(bareSid)!.finishLogs?.();
     await bareProc.stdin.close(); // empty trailing string path
@@ -535,7 +535,9 @@ describe("DaytonaSandbox FullHarnessSandboxPort & createDaytonaV2Adapter", () =>
 
     vi.mocked(fake.client.create).mockImplementationOnce(async () => {
       const s = fake.makeSandbox("sb-mkdir-fail");
-      vi.mocked(s.process.executeCommand).mockResolvedValueOnce({ exitCode: 1, result: "", artifacts: { stderr: "denied" } });
+      vi.mocked(s.process.executeCommand)
+        .mockResolvedValueOnce({ exitCode: 0, result: "/workspace\n", artifacts: { stdout: "/workspace\n", stderr: "" } })
+        .mockResolvedValueOnce({ exitCode: 1, result: "", artifacts: { stderr: "denied" } });
       return s;
     });
     await expect(adapter.lifecycle.acquire({ scope, plan: plan(), signal })).rejects.toThrow("could not prepare directories");
@@ -551,10 +553,12 @@ describe("DaytonaSandbox FullHarnessSandboxPort & createDaytonaV2Adapter", () =>
     const ac2 = new AbortController();
     vi.mocked(fake.client.create).mockImplementationOnce(async () => {
       const s = fake.makeSandbox("sb-ab2");
-      vi.mocked(s.process.executeCommand).mockImplementationOnce(async () => {
-        ac2.abort(new Error("abort-2"));
-        return { exitCode: 0, result: "" };
-      });
+      vi.mocked(s.process.executeCommand)
+        .mockResolvedValueOnce({ exitCode: 0, result: "/workspace\n", artifacts: { stdout: "/workspace\n", stderr: "" } })
+        .mockImplementationOnce(async () => {
+          ac2.abort(new Error("abort-2"));
+          return { exitCode: 0, result: "" };
+        });
       return s;
     });
     await expect(adapter.lifecycle.acquire({ scope, plan: plan(), signal: ac2.signal })).rejects.toThrow("abort-2");
