@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { prepareSandboxEgress, clearSandboxEgress } from "../../../packages/sandbox-egress/src/install";
 import { sendDirectHttps } from "../../../packages/sandbox-egress/src/direct-https";
 import { createTestTlsAuthority } from "./helpers/test-tls-ca";
-import { sandboxProvider } from "../../../packages/sandbox-adapter-opensandbox/src/index";
+import { optionsFromEnvironment } from "../../../packages/sandbox-adapter-opensandbox/src/index";
+import { createOpenSandboxV2Adapter } from "../../../packages/sandbox-adapter-opensandbox/src/v2";
 import { mockSdkServer } from "../../../packages/sandbox-adapter-opensandbox/test/sdk-http";
 import { SpritesRuntime } from "../../../packages/managed-runtime-sprites/src/sprites";
 import type { SandboxPort } from "@open-managed-agents/sandbox";
@@ -70,14 +71,33 @@ describe("sandbox credential egress installation boundary", () => {
     server.override = call => {
       if (!call.url.pathname.endsWith("/command")) return;
       const command = (call.body as { command: string }).command;
-      const text = command.includes("EGRESS_DIR:") ? "EGRESS_DIR:/workspace/.oma-egress" : command.includes("echo EGRESS_DELIVERED") ? "EGRESS_DELIVERED" : command.includes("EGRESS_READY:") ? 'EGRESS_READY:{"pid":42,"port":18080,"caFile":"/workspace/.oma-egress/ca.crt","caBundleFile":"/workspace/.oma-egress/ca-bundle.crt"}' : "";
+      const text = command.includes("EGRESS_DIR:") ? "EGRESS_DIR:/workspace/.oma-egress" : command.includes("echo EGRESS_DELIVERED") ? "EGRESS_DELIVERED" : command.includes("EGRESS_READY:") ? 'EGRESS_READY:{"pid":42,"port":18081,"caFile":"/workspace/.oma-egress/ca.crt","caBundleFile":"/workspace/.oma-egress/ca-bundle.crt"}' : "";
       return new Response(`data: ${JSON.stringify({ type: "stdout", text })}\n\ndata: {"type":"execution_complete","execution_time":1}\n\n`, { headers: { "content-type": "text/event-stream" } });
     };
-    const sandbox = await sandboxProvider.create({ sessionId: "session", workdir: "/workspace" }, { OPENSANDBOX_DOMAIN: "control.test:8080", OPENSANDBOX_API_KEY: "provider-key" });
+    const adapter = createOpenSandboxV2Adapter({
+      backend: "docker",
+      deploymentId: "test",
+      connection: optionsFromEnvironment({ OPENSANDBOX_DOMAIN: "control.test:8080", OPENSANDBOX_API_KEY: "provider-key" }),
+      leaseMs: 1_800_000,
+    });
+    const acquired = await adapter.lifecycle.acquire({
+      scope: { workspaceId: "workspace", environmentId: "env", sessionId: "session", workId: "work" },
+      plan: {
+        from: { image: "node:22" },
+        egress: null,
+        stores: [],
+        outputs: { bindingId: "outputs:session", mountPath: "/mnt/session/outputs" },
+        idleMs: 300_000,
+        labels: { workspaceId: "workspace", sessionId: "session" },
+      },
+      signal: new AbortController().signal,
+    });
+    if (acquired === "gone") throw new Error("unexpected gone");
+    const sandbox = acquired.runtime;
     await prepareSandboxEgress(input(sandbox));
     await sandbox.exec("gh api user");
     const command = server.calls.filter(call => call.url.pathname === "/command").at(-1)!.body as { envs: Record<string, string> };
-    expect(command.envs).toMatchObject({ GITHUB_TOKEN: "__cap_managed__", HTTPS_PROXY: "http://127.0.0.1:18080", NODE_EXTRA_CA_CERTS: "/workspace/.oma-egress/ca.crt" });
+    expect(command.envs).toMatchObject({ GITHUB_TOKEN: "__cap_managed__", HTTPS_PROXY: "http://127.0.0.1:18081", NODE_EXTRA_CA_CERTS: "/workspace/.oma-egress/ca.crt" });
     const uploads = server.calls.filter(call => call.url.pathname.endsWith("/files/upload"));
     expect(uploads.length).toBeGreaterThanOrEqual(2);
     for (const call of uploads) expect(await ((call.body as FormData).get("file") as Blob).text()).not.toContain("real-token");

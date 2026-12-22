@@ -7,13 +7,13 @@ import {
   createSpritesManagedRuntime,
   createSpritesManagedRuntimeDriver,
   createSpritesProvider,
-  sandboxFactory,
   type SpriteCommandPort,
   type SpriteExecResult,
   type SpriteFilesystemPort,
   type SpriteSdkPort,
   type SpritesClientPort,
 } from "../src/sprites";
+import { createSpritesV2Adapter } from "../src/v2";
 import { spritesFixtureCalls } from "./fixtures/sprites-sdk";
 
 const scope = { workspaceId: "workspace", environmentId: "environment", sessionId: "session", workId: "work" };
@@ -147,11 +147,20 @@ describe("Sprites provider boundary contracts", () => {
     expect(sprites.createSprite).not.toHaveBeenCalled();
   });
 
-  it("rejects an Environment-selected catalog image at the Node sandbox factory", async () => {
-    await expect(sandboxFactory(
-      { sessionId: scope.sessionId, workdir: "/workspace", image: { alias: "analytics", reference: "img:1" } },
-      {},
-    )).rejects.toThrow('SANDBOX_PROVIDER=sprites does not support per-environment sandbox images (environment selected "analytics")');
+  it("rejects custom OCI images in the Sandbox SDK v2 adapter", async () => {
+    const adapter = createSpritesV2Adapter({ client: client(sprite()), leaseMs: 120_000 });
+    await expect(adapter.lifecycle.acquire({
+      scope,
+      plan: {
+        from: { image: "custom-image:1" },
+        egress: null,
+        stores: [],
+        outputs: { bindingId: "outputs", mountPath: "/mnt/session/outputs" },
+        idleMs: 60_000,
+        labels: { workspaceId: scope.workspaceId, sessionId: scope.sessionId },
+      },
+      signal: new AbortController().signal,
+    })).rejects.toThrow('Sprites does not support custom container image "custom-image:1"');
   });
 
   it("adapts the official SDK constructor and environment options", async () => {

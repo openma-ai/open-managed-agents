@@ -7,7 +7,6 @@ import {
   SandboxImageCatalogError,
   SandboxImageUnavailableError,
 } from "../src/sandbox-images";
-import { sandboxFactory as localSubprocessFactory } from "../src/adapters/local-subprocess";
 
 describe("SANDBOX_IMAGES catalog", () => {
   it("treats unset and blank as an empty catalog", () => {
@@ -63,14 +62,13 @@ describe("SANDBOX_IMAGES catalog", () => {
     );
   });
 
-  it("lets adapters without per-session images reject a selection", async () => {
+  it("lets adapters without per-session images reject a selection", () => {
     expect(() => rejectSandboxImageSelection("x", undefined)).not.toThrow();
     expect(() => rejectSandboxImageSelection("sprites", { alias: "a", reference: "r" })).toThrow(
       /SANDBOX_PROVIDER=sprites does not support per-environment sandbox images/,
     );
-    await expect(localSubprocessFactory(
-      { sessionId: "s", workdir: "/tmp/ei-unused", image: { alias: "a", reference: "r" } },
-      {},
-    )).rejects.toThrow(/local-subprocess does not support/);
+    expect(() => rejectSandboxImageSelection("local-subprocess", { alias: "a", reference: "r" })).toThrow(
+      /local-subprocess does not support/,
+    );
   });
 });

@@ -13,8 +13,7 @@ vi.mock("e2b", () => ({ Sandbox: { create: sdk.create, connect: sdk.connect } })
 import {
   createE2BSandbox,
   E2BSandboxExecutor,
-  sandboxFactory,
-  sandboxProvider,
+  optionsFromEnvironment,
 } from "../src/e2b";
 
 type CommandResult = { stdout: string; stderr: string; exitCode: number };
@@ -101,15 +100,13 @@ describe("E2BSandboxExecutor boundaries", () => {
   it("provides isolated cold allocations without reconnecting or killing the next SDK instance", async () => {
     const old = remote({ sandboxId: "sandbox-a" }); const fresh = remote({ sandboxId: "sandbox-b" });
     sdk.create.mockResolvedValueOnce(old).mockResolvedValueOnce(fresh);
-    expect(sandboxFactory.capabilities?.allocationIsolation).toBe(true);
-    const context = { workspaceId: "workspace", sessionId: "session", environmentId: "env", workdir: "/workspace" };
-    const a = await sandboxFactory({ ...context, allocationId: "runtime_a" }, { E2B_API_KEY: "fake-key" });
-    const b = await sandboxFactory({ ...context, allocationId: "runtime_b" }, { E2B_API_KEY: "fake-key" });
-    await a.destroy?.();
+    const a = await createE2BSandbox({ apiKey: "fake-key" });
+    const b = await createE2BSandbox({ apiKey: "fake-key" });
+    await a.destroy();
     expect(sdk.connect).not.toHaveBeenCalled();
     expect(old.kill).toHaveBeenCalledOnce(); expect(fresh.kill).not.toHaveBeenCalled();
     expect(await b.exec("still running")).toBe("ok");
-    await b.destroy?.();
+    await b.destroy();
   });
   it("covers runtime identity, status, lease, suspend, resume, and checkpoint validation", async () => {
     const sb = remote();
@@ -463,32 +460,26 @@ describe("E2BSandboxExecutor boundaries", () => {
     await new E2BSandboxExecutor(sb as never, {}).destroy();
   });
 
-  it("validates provider handles/checkpoints and maps full/default factory options", async () => {
-    await expect(sandboxProvider.resume({ provider: "other", runtimeId: "x" }, {} as never, {})).rejects.toThrow("incompatible runtime handle");
-    await expect(sandboxProvider.resume({ provider: "e2b", runtimeId: "" }, {} as never, {})).rejects.toThrow("incompatible runtime handle");
-    for (const checkpoint of [
-      { provider: "other", checkpointId: "x", scope: "portable" },
-      { provider: "e2b", checkpointId: "x", scope: "runtime" },
-      { provider: "e2b", checkpointId: "", scope: "portable" },
-    ]) await expect(sandboxProvider.restore(checkpoint as never, {} as never, {})).rejects.toThrow("incompatible portable checkpoint");
-
+  it("maps full and default environment options", async () => {
     sdk.create.mockResolvedValue(remote({ sandboxId: "created" }));
     await createE2BSandbox({ apiKey: "key" });
     expect(sdk.create).toHaveBeenCalledWith("base", expect.objectContaining({ apiKey: "key" }));
-    sdk.create.mockResolvedValue(remote({ sandboxId: "factory" }));
-    await sandboxFactory({ sessionId: "s" } as never, {
+    sdk.create.mockResolvedValue(remote({ sandboxId: "configured" }));
+    const opts = optionsFromEnvironment({
       E2B_API_KEY: "key", E2B_API_URL: "api", E2B_SANDBOX_URL: "sandbox", E2B_DOMAIN: "domain", SANDBOX_IMAGE: "template",
       MEMORY_S3_ENDPOINT: "endpoint", MEMORY_S3_ACCESS_KEY: "access", MEMORY_S3_SECRET_KEY: "secret", MEMORY_S3_BUCKET: "bucket",
     });
+    await createE2BSandbox(opts);
     expect(sdk.create).toHaveBeenLastCalledWith("template", expect.objectContaining({ apiUrl: "api", sandboxUrl: "sandbox", domain: "domain" }));
   });
 
   it("uses an Environment-selected catalog image as the template instead of SANDBOX_IMAGE", async () => {
     sdk.create.mockResolvedValue(remote({ sandboxId: "selected" }));
-    await sandboxFactory(
-      { sessionId: "s", workdir: "/w", image: { alias: "analytics", reference: "tmpl-analytics" } },
+    const opts = optionsFromEnvironment(
       { E2B_API_KEY: "key", SANDBOX_IMAGE: "template" },
+      { image: { alias: "analytics", reference: "tmpl-analytics" } },
     );
+    await createE2BSandbox(opts);
     expect(sdk.create).toHaveBeenLastCalledWith("tmpl-analytics", expect.objectContaining({ apiKey: "key" }));
   });
 

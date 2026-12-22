@@ -26,7 +26,6 @@ import {
   type SandboxCheckpointKind,
   type SandboxDuplexProcess,
   type SandboxDuplexProcessSpec,
-  type SandboxFactory,
   type SandboxFactoryEnv,
   type SandboxManagedProcessHandle,
   type SandboxManagedProcessSpec,
@@ -37,7 +36,7 @@ import {
 } from "@open-managed-agents/sandbox";
 import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit/managed-process";
 import { getLogger } from "@open-managed-agents/observability";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
 
 export const BOXRUN_PROVIDER = "boxrun";
@@ -747,18 +746,3 @@ function extractFirstRegularFile(tar: Uint8Array): Uint8Array {
   }
   throw new Error("boxrun readFile: tar archive contained no regular file");
 }
-
-// ── Factory (DIP entry point) ───────────────────────────────────────
-
-export const sandboxFactory: SandboxFactory = Object.assign(async (ctx: Parameters<SandboxFactory>[0], env: Parameters<SandboxFactory>[1]) => {
-  const opts = optionsFromEnvironment(env);
-  return new BoxRunSandbox({
-    ...opts,
-    // An Environment-selected catalog image overrides the process default.
-    image: ctx.image?.reference ?? opts.image,
-    sessionId: ctx.sessionId,
-    ...(ctx.allocationId === undefined ? {} : {
-      name: `oma-${createHash("sha256").update(JSON.stringify([ctx.workspaceId, ctx.environmentId, ctx.sessionId, ctx.allocationId])).digest("hex").slice(0, 30)}`,
-    }),
-  });
-}, { capabilities: { allocationIsolation: true } });

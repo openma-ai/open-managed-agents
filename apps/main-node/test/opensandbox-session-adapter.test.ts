@@ -107,8 +107,11 @@ describe("Node OpenSandbox Session sandbox adapter", () => {
     try {
       expect(config.processMode).toBe("standalone");
       expect(components.sessionSandboxAdapter?.adapter.name).toBe("opensandbox");
-      expect(components.sessionSandboxProvider).toBeUndefined();
-      expect(components.sandbox.capabilities).toEqual({ allocationIsolation: true });
+      expect(components).not.toHaveProperty("sandbox");
+      expect(components).not.toHaveProperty("sessionSandboxProvider");
+      const adapterModule = await import("@open-managed-agents/sandbox-adapter-opensandbox");
+      expect(adapterModule).not.toHaveProperty("sandboxFactory");
+      expect(adapterModule).not.toHaveProperty("sandboxProvider");
     } finally {
       await components.realtime.stop?.();
       await components.database.stop?.();

@@ -57,11 +57,13 @@ describe("nodeDefaults", () => {
     expect(components.realtime.replicaSync).toBeNull();
     expect(components.blobs.memory.description).toMatch(/^localfs /);
     expect(components.blobs.files.description).toMatch(/^localfs /);
-    expect(typeof components.sandbox).toBe("function");
+    expect(components.sessionSandboxAdapter?.adapter.name).toBe("local-subprocess");
+    expect(components).not.toHaveProperty("sandbox");
+    expect(components).not.toHaveProperty("sessionSandboxProvider");
     await components.database.stop?.();
   });
 
-  it("composes the Bridge factory and Sandbox SDK v2 Session adapter from one configuration", async () => {
+  it("composes the Bridge Sandbox SDK v2 Session adapter from one configuration", async () => {
     const config = testConfig({
       OPENMA_TEST_SANDBOX_PROVIDER: undefined, SANDBOX_PROVIDER: "cloudflare-bridge",
       CLOUDFLARE_SANDBOX_BRIDGE_URL: "https://bridge.example.test",
@@ -71,13 +73,10 @@ describe("nodeDefaults", () => {
     const components = await nodeDefaults(config);
     try {
       expect(components.sessionSandboxAdapter?.adapter.name).toBe("cloudflare-sandbox-bridge");
-      expect(components.sessionSandboxProvider).toBeUndefined();
       // A fixed-image Bridge must reject an incompatible Environment before
       // remote allocation. Do not silently substitute its deployment image.
-      await expect(components.sandbox({
-        sessionId: "session", workdir: "/workspace",
-        image: { alias: "other", reference: "other-image" },
-      }, {})).rejects.toThrow("fixed deployment image");
+      expect(() => components.sessionSandboxAdapter?.image({ alias: "other", reference: "other-image" }))
+        .toThrow("fixed deployment image");
       expect(components.sessionSandboxAdapter?.image(undefined)).toBe("registry.example/runtime@sha256:fixed");
       expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.attach).toBe("function");
       expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.checkpoint).toBe("function");
@@ -97,7 +96,6 @@ describe("nodeDefaults", () => {
       expect(groundbox.sessionSandboxAdapter?.adapter.name).toBe("groundbox");
       expect(groundbox.sessionSandboxAdapter?.image(undefined)).toBe("groundbox-default");
       expect(typeof groundbox.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBe("function");
-      expect(groundbox.sessionSandboxProvider).toBeUndefined();
     } finally { await groundbox.database.stop?.(); }
 
     const sprites = await nodeDefaults(testConfig({
@@ -111,7 +109,6 @@ describe("nodeDefaults", () => {
       expect(() => sprites.sessionSandboxAdapter?.image({ alias: "custom", reference: "custom:1" }))
         .toThrow(/sprites/i);
       expect(sprites.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
-      expect(sprites.sessionSandboxProvider).toBeUndefined();
     } finally { await sprites.database.stop?.(); }
 
     for (const provider of ["litebox", "boxlite"] as const) {
@@ -123,7 +120,6 @@ describe("nodeDefaults", () => {
         expect(litebox.sessionSandboxAdapter?.adapter.name).toBe("litebox");
         expect(litebox.sessionSandboxAdapter?.image(undefined)).toBe("node:22-bookworm");
         expect(litebox.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
-        expect(litebox.sessionSandboxProvider).toBeUndefined();
       } finally { await litebox.database.stop?.(); }
     }
 
@@ -136,11 +132,10 @@ describe("nodeDefaults", () => {
       expect(boxrun.sessionSandboxAdapter?.adapter.name).toBe("boxrun");
       expect(boxrun.sessionSandboxAdapter?.image(undefined)).toBe("node:22-slim");
       expect(boxrun.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBeUndefined();
-      expect(boxrun.sessionSandboxProvider).toBeUndefined();
     } finally { await boxrun.database.stop?.(); }
   });
 
-  it("composes the mabox factory and Sandbox SDK v2 Session adapter", async () => {
+  it("composes the mabox Sandbox SDK v2 Session adapter", async () => {
     const config = testConfig({
       OPENMA_TEST_SANDBOX_PROVIDER: undefined,
       SANDBOX_PROVIDER: "mabox",
@@ -148,7 +143,6 @@ describe("nodeDefaults", () => {
     });
     const components = await nodeDefaults(config);
     try {
-      expect(typeof components.sandbox).toBe("function");
       expect(components.sessionSandboxAdapter?.adapter.name).toBe("mabox");
       expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.acquire).toBe("function");
       expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.attach).toBe("function");
@@ -157,7 +151,6 @@ describe("nodeDefaults", () => {
       expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.resume).toBe("function");
       expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBe("function");
       expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.list).toBe("function");
-      expect(components.sessionSandboxProvider).toBeUndefined();
     } finally { await components.database.stop?.(); }
   });
 
@@ -169,11 +162,9 @@ describe("nodeDefaults", () => {
     });
     const components = await nodeDefaults(config);
     try {
-      expect(typeof components.sandbox).toBe("function");
       expect(components.sessionSandboxAdapter?.adapter.name).toBe("sandboxplease");
       expect(components.sessionSandboxAdapter?.image(undefined)).toBe("sandboxplease/base");
       expect(typeof components.sessionSandboxAdapter?.adapter.lifecycle.snapshotEnvironment).toBe("function");
-      expect(components.sessionSandboxProvider).toBeUndefined();
     } finally { await components.database.stop?.(); }
   });
 
@@ -185,7 +176,6 @@ describe("nodeDefaults", () => {
     });
     const components = await nodeDefaults(config);
     try {
-      expect(typeof components.sandbox).toBe("function");
       const session = components.sessionSandboxAdapter;
       expect(session?.adapter.name).toBe("boxd");
       expect(session?.adapter.lifecycle.handle).toBe("changes");
@@ -200,7 +190,6 @@ describe("nodeDefaults", () => {
       expect(session?.adapter.native).toBeUndefined();
       expect(session?.image(undefined)).toBe("boxd-default");
       expect(session?.image({ alias: "py", reference: "my-snapshot" })).toBe("my-snapshot");
-      expect(components.sessionSandboxProvider).toBeUndefined();
     } finally { await components.database.stop?.(); }
   });
 

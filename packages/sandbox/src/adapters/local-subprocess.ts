@@ -53,16 +53,12 @@ import type {
   SandboxDuplexProcessPort,
   SandboxDuplexProcessSpec,
   SandboxExecutor,
-  SandboxFactory,
-  SandboxFactoryContext,
-  SandboxProviderPort,
   SandboxRuntimeCapabilities,
   SandboxRuntimeHandle,
   SandboxRuntimePort,
   SandboxRuntimeStatus,
 } from "../ports";
 import { randomUUID } from "node:crypto";
-import { rejectSandboxImageSelection } from "../sandbox-images";
 import { getLogger } from "@open-managed-agents/observability";
 
 const moduleLogger = getLogger("local-sandbox");
@@ -886,55 +882,28 @@ class BackgroundProcess implements ProcessHandle {
   }
 }
 
-// ── Factory (DIP entry point) ───────────────────────────────────────
+// ── Snapshot helpers (used by LocalSubprocessSandbox & v2 adapter) ──
 
-const LOCAL_PROVIDER = "local-subprocess";
+export const LOCAL_SUBPROCESS_PROVIDER = "local-subprocess";
+const LOCAL_PROVIDER = LOCAL_SUBPROCESS_PROVIDER;
 
 /** Snapshots live next to the Session workdirs, never inside one. */
-function localSnapshotsRoot(workdir: string): string {
+export function localSnapshotsRoot(workdir: string): string {
   return join(dirname(resolve(workdir)), ".oma-snapshots");
 }
 
-/** A snapshot's copy, which must sit directly under the snapshots root. */
-function localSnapshotPath(checkpoint: SandboxCheckpointHandle): string {
-  const path = checkpoint.metadata?.path;
-  if (checkpoint.provider !== LOCAL_PROVIDER || checkpoint.scope !== "portable" || typeof path !== "string"
-    || !/^lsnap_[0-9a-f-]+$/u.test(checkpoint.checkpointId) || resolve(path) !== join(localSnapshotsRoot(checkpoint.sourceRuntimeId), checkpoint.checkpointId)) {
+/** Validate a local-subprocess snapshot path, which must sit directly under its snapshots root. */
+export function resolveLocalSnapshotPath(
+  sourceRuntimeId: string,
+  checkpointId: string,
+  path: unknown,
+): string {
+  if (
+    typeof path !== "string"
+    || !/^lsnap_[0-9a-f-]+$/u.test(checkpointId)
+    || resolve(path) !== join(localSnapshotsRoot(sourceRuntimeId), checkpointId)
+  ) {
     throw new Error("local-subprocess received a checkpoint it did not take");
   }
   return path;
 }
-
-function localSandbox(ctx: SandboxFactoryContext): LocalSubprocessSandbox {
-  return new LocalSubprocessSandbox({ workdir: ctx.workdir, memoryRoot: ctx.memoryRoot, outputsRoot: ctx.outputsRoot });
-}
-
-export const sandboxFactory: SandboxFactory = Object.assign(async (ctx: Parameters<SandboxFactory>[0]) => {
-  rejectSandboxImageSelection("local-subprocess", ctx.image);
-  return localSandbox(ctx);
-}, { capabilities: { allocationIsolation: true } });
-
-/** Finds a sandbox again by its handle (the workdir) and starts a new one
- * from a snapshot copy, so a restarted host keeps the Session's files. */
-export const sandboxProvider: SandboxProviderPort<LocalSubprocessSandbox> = {
-  async create(ctx) {
-    rejectSandboxImageSelection("local-subprocess", ctx.image);
-    return localSandbox(ctx);
-  },
-  async resume(handle, ctx) {
-    if (handle.provider !== LOCAL_PROVIDER || resolve(handle.runtimeId) !== resolve(ctx.workdir) || !existsSync(handle.runtimeId)) {
-      throw new Error(`local-subprocess sandbox ${handle.runtimeId} is gone`);
-    }
-    return localSandbox(ctx);
-  },
-  async restore(checkpoint, ctx) {
-    const path = localSnapshotPath(checkpoint);
-    if (!existsSync(path)) throw new Error(`local-subprocess snapshot ${checkpoint.checkpointId} is gone`);
-    rmSync(ctx.workdir, { recursive: true, force: true });
-    await fs.cp(path, ctx.workdir, { recursive: true, verbatimSymlinks: true });
-    return localSandbox(ctx);
-  },
-  async discard(checkpoint) {
-    rmSync(localSnapshotPath(checkpoint), { recursive: true, force: true });
-  },
-};

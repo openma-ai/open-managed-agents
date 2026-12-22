@@ -11,6 +11,7 @@ import { PiHarness, registerHarness, type HarnessContext } from "@open-managed-a
 import { loadNodeConfig } from "../src/config";
 import { nodeDefaults } from "../src/components";
 import { createNodeControlPlane } from "../src/control-plane";
+import { wrapSessionSandboxAdapter } from "./helpers/fake-v2-adapter";
 
 // Real host/SQL/Pi/tools plus official E2B Commands stream and production
 // executor classification. Only SDK RPC transport is a local deterministic peer.
@@ -26,7 +27,7 @@ it.each([["terminal",false,false],["transport",false,false],["transport",true,fa
   const models=createModels();models.setProvider(faux.provider);
   const harness="sdk-loss-"+crypto.randomUUID();registerHarness(harness,()=>({async run(ctx:HarnessContext){await new PiHarness().run({...ctx,pi:{models,model:faux.getModel(),thinkingLevel:"off",speed:"standard"}});}}));
   const config=loadNodeConfig({NODE_ENV:"test",AUTH_DISABLED:"1",PLATFORM_ROOT_SECRET:"local-sdk-classification-test-root-secret",OPENMA_TEST_SANDBOX_PROVIDER:"local-subprocess",MEMORY_QUEUE:"disabled",DATABASE_PATH:join(dir,"oma.db"),AUTH_DATABASE_PATH:join(dir,"auth.db"),SANDBOX_WORKDIR:join(dir,"sandboxes"),MEMORY_BLOB_DIR:join(dir,"memories"),FILES_BLOB_DIR:join(dir,"files"),SESSION_OUTPUTS_DIR:join(dir,"outputs")});
-  const components=await nodeDefaults(config);const provider=components.sessionSandboxProvider!.provider;
+  const components=await nodeDefaults(config);
   const wrap=(target:any)=>new Proxy(target,{get(target,key){
     if(key==="exec")return async(command:string,...args:any[])=>{
       if(command!==first)return target.exec(command,...args);
@@ -47,8 +48,7 @@ it.each([["terminal",false,false],["transport",false,false],["transport",true,fa
     };
     const value=Reflect.get(target,key,target);return typeof value==="function"?value.bind(target):value;
   }});
-  const factory=components.sandbox;components.sandbox=async(...args:Parameters<typeof factory>)=>wrap(await factory(...args));
-  components.sessionSandboxProvider={...components.sessionSandboxProvider!,provider:{...provider,create:async(...args:Parameters<typeof provider.create>)=>wrap(await provider.create(...args)),resume:async(...args:Parameters<typeof provider.resume>)=>wrap(await provider.resume(...args))}};
+  components.sessionSandboxAdapter=wrapSessionSandboxAdapter(components.sessionSandboxAdapter!,wrap);
   const cp=await createNodeControlPlane(components);await cp.start();const db=new Database(join(dir,"oma.db"),{readonly:true});
   const server=serve({fetch:r=>cp.fetch(r),hostname:"127.0.0.1",port:0});if(!server.listening)await new Promise<void>(r=>server.once("listening",r));
   const base=`http://127.0.0.1:${(server.address() as any).port}`;

@@ -9,8 +9,7 @@ import {
 import type { Environment, Session } from "@open-managed-agents/managed-agents-application";
 import { DefaultNodeManagedSessionRunner } from "../../../packages/control-plane-node/src/lib/node-managed-session-runner.js";
 import { createManagedSandboxBuilder } from "../../../packages/control-plane-node/src/lib/node-managed-sandbox-builder.js";
-import { sandboxFactory as e2bFactory } from "../../../packages/sandbox-adapter-e2b/src/e2b";
-import { sandboxFactory as localFactory } from "../../../packages/sandbox/src/adapters/local-subprocess";
+import { createLocalSubprocessV2Adapter } from "../src/local-subprocess-session-adapter.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 
@@ -93,8 +92,12 @@ function runnerWithFactory() {
 }
 
 describe("managed session sandbox image selection", () => {
-  it("preserves E2B allocation isolation through capability wrapping and honors an explicit opt-out", async () => {
-    const wrapped = withSandboxFactoryCapabilities(e2bFactory, { nativeMemoryStoreMount: true });
+  it("preserves allocation isolation through capability wrapping and honors an explicit opt-out", async () => {
+    const baseFactory = withSandboxFactoryCapabilities(
+      async () => ({}) as SandboxExecutor,
+      { allocationIsolation: true },
+    );
+    const wrapped = withSandboxFactoryCapabilities(baseFactory, { nativeMemoryStoreMount: true });
     let builds = 0;
     const builder = (capabilities: typeof wrapped.capabilities) => createManagedSandboxBuilder({
       capabilities, workdir: () => "/workspace", build: async () => { builds++; return {} as SandboxExecutor; },
@@ -128,22 +131,41 @@ describe("managed session sandbox image selection", () => {
     expect(contexts[0]!.workdir).not.toBe(contexts[1]!.workdir);
   });
 
-  it("isolates actual local factory files across cold allocation generations", async () => {
+  it("isolates actual local-subprocess v2 adapter files across cold allocation generations", async () => {
     const root = await mkdtemp(resolve(".allocation-test-"));
-    const build = createManagedSandboxBuilder({
-      capabilities: localFactory.capabilities, workdir: () => root,
-      build: (sessionId, workdir, scope) => localFactory({ ...scope, sessionId, workdir }, {}),
+    const adapter = createLocalSubprocessV2Adapter({ sandboxWorkdir: root });
+    const plan = {
+      from: { image: "local-subprocess" },
+      egress: null,
+      stores: [],
+      outputs: { bindingId: "outputs:session_img", mountPath: "/mnt/session/outputs" },
+      idleMs: 60_000,
+      labels: { workspaceId: "workspace", sessionId: session.id },
+    };
+    const acquire = (allocationId: string) => adapter.lifecycle.acquire({
+      scope: { workspaceId: "workspace", environmentId: "env_img", sessionId: session.id, workId: `allocation:${allocationId}` },
+      plan,
+      signal: new AbortController().signal,
     });
-    let a: SandboxExecutor | undefined; let b: SandboxExecutor | undefined;
+    let a: Awaited<ReturnType<typeof acquire>> | undefined;
+    let b: Awaited<ReturnType<typeof acquire>> | undefined;
     try {
-      const input = { workspaceId: "workspace", session, environment: environmentWith() };
-      a = await build({ ...input, allocationId: "runtime_a" });
-      await a.writeFile("/workspace/dirty.txt", "old");
-      b = await build({ ...input, allocationId: "runtime_b" });
-      await b.writeFile("/workspace/canonical.txt", "canonical");
-      await a.destroy?.();
-      expect(await b.exec("test ! -f dirty.txt && cat canonical.txt")).toBe("canonical");
-    } finally { await a?.destroy?.(); await b?.destroy?.(); await rm(root, { recursive: true, force: true }); }
+      a = await acquire("runtime_a");
+      if (a === "gone") throw new Error("unexpected gone");
+      await a.runtime.writeFile("/workspace/dirty.txt", "old");
+      b = await acquire("runtime_b");
+      if (b === "gone") throw new Error("unexpected gone");
+      await b.runtime.writeFile("/workspace/canonical.txt", "canonical");
+      await adapter.lifecycle.release({
+        scope: { workspaceId: "workspace", environmentId: "env_img", sessionId: session.id, workId: "allocation:runtime_a" },
+        handle: a.handle,
+      });
+      expect(await b.runtime.exec("test ! -f dirty.txt && cat canonical.txt")).toBe("canonical");
+    } finally {
+      if (a && a !== "gone") await a.runtime.destroy().catch(() => undefined);
+      if (b && b !== "gone") await b.runtime.destroy().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("hands the resolved catalog image, workspace, and environment to the sandbox factory", async () => {

@@ -50,8 +50,9 @@ async function probe(provider: "e2b" | "opensandbox", withSdk: boolean) {
       assertSandboxProviderSdk({ provider: ${JSON.stringify(provider)}, modulePath: adapter });
       if (${withSdk}) {
         const sdk = await import(app.resolve("e2b"));
-        const { createE2BSandboxFactory } = await import(app.resolve(adapter));
-        console.log("factory", typeof createE2BSandboxFactory(sdk));
+        const { createE2BV2Adapter } = await import(app.resolve(adapter + "/v2"));
+        const v2 = createE2BV2Adapter({ sdk, connection: {}, leaseMs: 600_000, maxLifetimeMs: 3_600_000 });
+        console.log("adapter", v2.name, typeof v2.lifecycle.acquire);
       } else console.log("checked", ${JSON.stringify(provider)});
     `;
     return spawnSync(process.execPath, ["--import", requireFromApp.resolve("tsx"), "--input-type=module", "-e", code], {
@@ -64,7 +65,7 @@ describe("native SDK resolution in an isolated pnpm layout", () => {
   it("accepts main-node's injected E2B SDK without an adapter peer install", async () => {
     const result = await probe("e2b", true);
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain("factory function");
+    expect(result.stdout).toContain("adapter e2b function");
   });
 
   it("fails fast with installation guidance when the injecting app lacks E2B", async () => {

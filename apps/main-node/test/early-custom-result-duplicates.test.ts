@@ -20,6 +20,7 @@ import { PiHarness, registerHarness, type HarnessContext } from "@open-managed-a
 import { loadNodeConfig } from "../src/config";
 import { nodeDefaults } from "../src/components";
 import { createNodeControlPlane } from "../src/control-plane";
+import { wrapSessionSandboxAdapter } from "./helpers/fake-v2-adapter";
 
 const VALID = "toolu_custom_0";
 type Step = "unknown" | "valid";
@@ -62,19 +63,7 @@ it.each<[string, Step[], "while-blocked" | "after-end"]>([
       return typeof value === "function" ? value.bind(obj) : value;
     },
   });
-  const factory = components.sandbox;
-  components.sandbox = async (...args: Parameters<typeof factory>) => wrap(await factory(...args));
-  if (components.sessionSandboxProvider) {
-    const provider = components.sessionSandboxProvider.provider;
-    components.sessionSandboxProvider = {
-      ...components.sessionSandboxProvider,
-      provider: {
-        ...provider,
-        create: async (...args: Parameters<typeof provider.create>) => wrap(await provider.create(...args)),
-        resume: async (...args: Parameters<typeof provider.resume>) => wrap(await provider.resume(...args)),
-      },
-    };
-  }
+  components.sessionSandboxAdapter = wrapSessionSandboxAdapter(components.sessionSandboxAdapter!, wrap);
   const cp = await createNodeControlPlane(components); await cp.start();
   const db = new Database(join(dir, "oma.db"), { readonly: true });
   const server = serve({ fetch: r => cp.fetch(r), hostname: "127.0.0.1", port: 0 });

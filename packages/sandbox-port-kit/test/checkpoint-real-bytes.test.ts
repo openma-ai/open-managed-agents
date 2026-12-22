@@ -4,10 +4,23 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { expect, it } from "vitest";
 import { LocalSubprocessSandbox } from "@open-managed-agents/sandbox/adapters/local-subprocess";
+import { parseExecResult } from "@open-managed-agents/sandbox";
 import { sandboxMemoryStoreSync } from "@open-managed-agents/managed-runtime-sandbox";
 import type { SessionMemoryAccessPort, SessionMemoryDocument } from "@open-managed-agents/runtime-resource-contract";
+import type { SandboxVendorPort } from "../src/ports";
 import { createSyncStorage, memoryResources } from "../src/sync-storage";
-import { v1Vendor } from "../src/v1-bridge";
+
+const localVendor: SandboxVendorPort<LocalSubprocessSandbox> = {
+  sandboxIdentity: (runtime) => `local-byte-test:${runtime.runtimeHandle().runtimeId}`,
+  async exec(runtime, cmd, opts) { return parseExecResult(await runtime.exec(cmd, opts?.timeoutMs)); },
+  async readFile(runtime, path) {
+    const probe = parseExecResult(await runtime.exec(`test -e '${path.replaceAll("'", `'\\''`)}'`, 10_000));
+    return probe.exitCode === 0 ? runtime.readFileBytes(path) : null;
+  },
+  async writeFile(runtime, path, bytes) { await runtime.writeFileBytes(path, bytes); },
+  async setEnv(runtime, env) { await runtime.setEnvVars(env); },
+  asSandboxPort: (runtime) => runtime,
+};
 
 it("checkpoint writes real Memory bytes without publishing outputs; failed upload retains bytes for retry", async () => {
   const root=await mkdtemp(join(tmpdir(),"oma-checkpoint-bytes-"));
@@ -36,7 +49,7 @@ it("checkpoint writes real Memory bytes without publishing outputs; failed uploa
   const fence={...scope,ownerId:"owner",generation:1,token:"fixture",expiresAt:"2030-01-01T00:00:00Z"};
   const stores=[{storeId:"notes",storeName:"notes",readOnly:false}];
   const signal=new AbortController().signal;
-  const storage=createSyncStorage(v1Vendor("local-byte-test"),{memories:()=>memories,authorize:async()=>true,outputs:{
+  const storage=createSyncStorage(localVendor,{memories:()=>memories,authorize:async()=>true,outputs:{
     async *read(){yield* published;},
     async publish({files}){if(failOutputs)throw new Error("Outputs backend upload refused");const next=new Map<string,Uint8Array>();for await(const [p,b] of files)next.set(p,b);published.clear();for(const [p,b] of next)published.set(p,b);},
   }});

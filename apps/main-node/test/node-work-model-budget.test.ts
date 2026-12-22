@@ -4,6 +4,7 @@ import {expect,it,vi} from "vitest";
 import {loadNodeConfig} from "../src/config";
 import {nodeDefaults} from "../src/components";
 import {createNodeControlPlane} from "../src/control-plane";
+import {createFakeNodeSessionSandboxAdapter} from "./helpers/fake-v2-adapter";
 import {seedSandboxGatewaySessionRows} from "../../../packages/sandbox-gateway/test/gateway-store-conformance";
 import {createSqlEnvironmentWorkSandboxTokenStore,environmentWorkSandboxTokenRef} from "../../../packages/sandbox-gateway-sql/src/index";
 import {issueSandboxToken} from "../../../packages/sandbox-gateway/src/index";
@@ -11,8 +12,9 @@ import {issueSandboxToken} from "../../../packages/sandbox-gateway/src/index";
 it("two real Node HTTP replicas enforce one Work budget without a local gate and revoke old claims",async()=>{
  const root=await mkdtemp(join(process.cwd(),".test-artifacts/work-budget-"));
  const config=loadNodeConfig({NODE_ENV:"test",AUTH_DISABLED:"0",API_KEY:"admin",PLATFORM_ROOT_SECRET:"test-budget-root-secret",PUBLIC_BASE_URL:"https://control.test",MEMORY_QUEUE:"disabled",LOG_LEVEL:"silent",PROCESS_MODE:"api",DATABASE_PATH:join(root,"db.sqlite"),AUTH_DATABASE_PATH:join(root,"auth.sqlite"),SANDBOX_WORKDIR:join(root,"sandboxes"),MEMORY_BLOB_DIR:join(root,"memory"),FILES_BLOB_DIR:join(root,"files"),SESSION_OUTPUTS_DIR:join(root,"outputs")});
- const first=await createNodeControlPlane(await nodeDefaults(config,{sandbox:async()=>{throw new Error("No provider launch in proxy test")}}));
- const second=await createNodeControlPlane(await nodeDefaults(config,{sandbox:async()=>{throw new Error("No provider launch in proxy test")}}));
+ const noLaunch=createFakeNodeSessionSandboxAdapter({create:async()=>{throw new Error("No provider launch in proxy test")}});
+ const first=await createNodeControlPlane(await nodeDefaults(config,{sessionSandboxAdapter:noLaunch}));
+ const second=await createNodeControlPlane(await nodeDefaults(config,{sessionSandboxAdapter:noLaunch}));
  let calls=0;
  vi.stubGlobal("fetch",async(raw:RequestInfo|URL,init?:RequestInit)=>{
    const req=new Request(raw,init);if(new URL(req.url).hostname!=="provider.test") return Response.json({});calls++;expect(req.headers.get("x-api-key")).toBe("host-only-provider-key");

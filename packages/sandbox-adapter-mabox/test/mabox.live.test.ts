@@ -6,114 +6,47 @@ import type {
   SandboxHandle,
   SandboxPlan,
 } from "@open-managed-agents/sandbox";
-import { optionsFromEnvironment, sandboxProvider, type MaboxSandbox } from "../src/index";
+import { optionsFromEnvironment } from "../src/index";
 import { createMaboxV2Adapter } from "../src/v2";
 
 const LIVE_ENABLED = process.env.MABOX_LIVE_TEST === "1";
 
-it.skipIf(!LIVE_ENABLED)(
-  "runs full SandboxPort + SandboxRuntimePort + SandboxProviderPort lifecycle against a real mabox server",
-  async () => {
-    const ctx = { sessionId: `mabox-live-${randomUUID().slice(0, 8)}`, workdir: "/workspace" };
-    const marker = `OMA_MABOX_LIVE_${randomUUID()}`;
-    const binary = Uint8Array.of(0, 255, 1, 0, 10, 13, 194, 169);
-    const owned: MaboxSandbox[] = [];
-    let portableCheckpoint: Awaited<ReturnType<MaboxSandbox["checkpoint"]>> | undefined;
+function liveScope(sessionId: string) {
+  return { workspaceId: "ws-live", environmentId: "env-live", sessionId, workId: sessionId };
+}
 
-    try {
-      const original = await sandboxProvider.create(ctx, process.env);
-      owned.push(original);
-
-      expect(await original.status()).toBe("running");
-      expect(await original.resolveWorkspaceRoot()).toBe("/workspace");
-      expect((await original.exec("uname -s")).trim()).toBe("Linux");
-      expect(await original.exec(`printf '%s' '${marker}'`)).toBe(marker);
-      expect(await original.exec("printf out; printf err >&2; exit 7")).toBe("out\nerr\n[exit 7]");
-
-      await original.setEnvVars({ OMA_TEST_VAR: marker });
-      original.registerCommandSecrets("scoped-cmd", { OMA_SCOPED_SECRET: "secret-val" });
-      expect((await original.exec('printf "%s" "$OMA_TEST_VAR"')).trim()).toBe(marker);
-
-      // Text + binary file round-trips
-      await original.writeFile("/workspace/check.txt", marker);
-      expect(await original.readFile("/workspace/check.txt")).toBe(marker);
-      await original.writeFileBytes("/workspace/check.bin", binary);
-      expect(await original.readFileBytes("/workspace/check.bin")).toEqual(binary);
-
-      // Lease renewal
-      await original.renewLease({ ttlMs: 300_000 });
-
-      // Background process + signal
-      const proc = await original.startProcess("sleep 30");
-      expect(await proc.getStatus()).toBe("running");
-      await proc.kill("SIGTERM");
-
-      // Suspend -> resume in place (memory + disk preserved)
-      const paused = await original.suspend({ kind: "memory" });
-      expect(paused).toMatchObject({ provider: "mabox", scope: "runtime", sourceRuntimeId: original.id });
-      expect(await original.status()).toBe("suspended");
-      await original.resume(paused);
-      expect(await original.status()).toBe("running");
-      expect(await original.readFile("/workspace/check.txt")).toBe(marker);
-      expect(await original.readFileBytes("/workspace/check.bin")).toEqual(binary);
-
-      // Retained runtime attach by persisted handle
-      await original.suspend({ kind: "filesystem" });
-      const attached = await sandboxProvider.resume(original.runtimeHandle(), ctx, process.env);
-      owned.push(attached);
-      expect(attached.id).toBe(original.id);
-      expect(await attached.status()).toBe("running");
-      expect(await attached.readFile("/workspace/check.txt")).toBe(marker);
-
-      // Portable checkpoint -> mutate original -> restore forks clean pre-mutation VM
-      await attached.writeFile("/workspace/snap.txt", `${marker}-before`);
-      portableCheckpoint = await attached.checkpoint({
-        kind: "filesystem",
-        name: `oma-live-${randomUUID().slice(0, 8)}`,
-      });
-      await attached.writeFile("/workspace/snap.txt", `${marker}-after`);
-
-      const restored = await sandboxProvider.restore(portableCheckpoint, ctx, process.env);
-      owned.push(restored);
-      expect(restored.id).not.toBe(original.id);
-      expect(await restored.status()).toBe("running");
-      expect(await restored.readFile("/workspace/snap.txt")).toBe(`${marker}-before`);
-      expect(await attached.readFile("/workspace/snap.txt")).toBe(`${marker}-after`);
-
-      // Cleanup child first so checkpoint is unpinned before discard
-      await restored.destroy();
-      expect(await restored.status()).toBe("stopped");
-      await attached.destroy();
-      expect(await attached.status()).toBe("stopped");
-      await sandboxProvider.discard!(portableCheckpoint, process.env);
-      portableCheckpoint = undefined;
-    } finally {
-      for (const sb of owned.reverse()) {
-        await sb.destroy().catch(() => undefined);
-      }
-      if (portableCheckpoint) {
-        await sandboxProvider.discard?.(portableCheckpoint, process.env).catch(() => undefined);
-      }
-    }
-  },
-  180_000,
-);
+function livePlan(sessionId: string, image: string): SandboxPlan {
+  return {
+    from: { image },
+    stores: [],
+    outputs: { bindingId: `out-${sessionId}`, mountPath: "/mnt/session/outputs" },
+    egress: null,
+    idleMs: 30_000,
+    labels: { workspaceId: "ws-live", sessionId },
+  };
+}
 
 it.skipIf(!LIVE_ENABLED)(
   "auto-detects guest vsock egress proxy when mabox network policy is configured",
   async () => {
-    const sb = await sandboxProvider.create(
-      { sessionId: `mabox-proxy-${randomUUID().slice(0, 8)}`, workdir: "/workspace" },
-      {
-        ...process.env,
-        MABOX_ALLOWED_HOSTS: "127.0.0.1",
-        MABOX_ALLOW_PRIVATE_IPS: "true",
-      },
-    );
+    const connection = optionsFromEnvironment({
+      ...process.env,
+      MABOX_ALLOWED_HOSTS: "127.0.0.1",
+      MABOX_ALLOW_PRIVATE_IPS: "true",
+    });
+    const adapter = createMaboxV2Adapter({ connection, leaseMs: 120_000 });
+    const sessionId = `mabox-proxy-${randomUUID().slice(0, 8)}`;
+    const scope = liveScope(sessionId);
+    const acquired = await adapter.lifecycle.acquire({
+      scope,
+      plan: livePlan(sessionId, connection.imageRef),
+      signal: new AbortController().signal,
+    });
+    if (acquired === "gone") throw new Error("unexpected gone");
     try {
-      expect(await sb.egressUpstreamProxy()).toBe("http://127.0.0.1:8118");
+      expect(await acquired.runtime.egressUpstreamProxy()).toBe("http://127.0.0.1:8118");
     } finally {
-      await sb.destroy();
+      await adapter.lifecycle.release({ scope, handle: acquired.handle });
     }
   },
   60_000,
@@ -122,10 +55,17 @@ it.skipIf(!LIVE_ENABLED)(
 it.skipIf(!LIVE_ENABLED)(
   "runs real 3-pipe spawnDuplexProcess (Virtio-VSOCK 1024) and pure-env startManagedProcess inside a real microVM",
   async () => {
-    const sb = await sandboxProvider.create(
-      { sessionId: `mabox-duplex-${randomUUID().slice(0, 8)}`, workdir: "/workspace" },
-      process.env,
-    );
+    const connection = optionsFromEnvironment(process.env);
+    const adapter = createMaboxV2Adapter({ connection, leaseMs: 120_000 });
+    const sessionId = `mabox-duplex-${randomUUID().slice(0, 8)}`;
+    const scope = liveScope(sessionId);
+    const acquired = await adapter.lifecycle.acquire({
+      scope,
+      plan: livePlan(sessionId, connection.imageRef),
+      signal: new AbortController().signal,
+    });
+    if (acquired === "gone") throw new Error("unexpected gone");
+    const sb = acquired.runtime;
     try {
       await sb.setEnvVars({
         OMA_CANARY_KEEP: "kept-ok",

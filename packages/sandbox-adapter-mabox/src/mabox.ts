@@ -1,10 +1,10 @@
-// OpenMA SandboxPort / SandboxRuntimePort / SandboxProviderPort backed by
-// mabox's HTTP control plane (local `mabox dev` or remote `mabox-control-server`).
+// OpenMA SandboxPort / SandboxRuntimePort backed by mabox's HTTP control plane
+// (local `mabox dev` or remote `mabox-control-server`).
 //
 // Driver dependency: zero — speaks mabox's JSON + binary HTTP API directly over
 // globalThis.fetch. Provider credentials stay in the control-plane connection
 // config and are never injected into the guest sandbox environment.
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
 import type {
   FullHarnessSandboxPort,
@@ -13,12 +13,10 @@ import type {
   SandboxCheckpointKind,
   SandboxDuplexProcess,
   SandboxDuplexProcessSpec,
-  SandboxFactory,
   SandboxFactoryContext,
   SandboxFactoryEnv,
   SandboxManagedProcessHandle,
   SandboxManagedProcessSpec,
-  SandboxProviderPort,
   SandboxRuntimeCapabilities,
   SandboxRuntimeHandle,
   SandboxRuntimeStatus,
@@ -351,15 +349,6 @@ export function sessionLabels(ctx: Pick<SandboxFactoryContext, "sessionId" | "al
     if (alloc.length > 0) labels["oma-allocation-id"] = alloc;
   }
   return labels;
-}
-
-function buildSandboxId(prefix: string, ctx: Pick<SandboxFactoryContext, "workspaceId" | "environmentId" | "sessionId" | "allocationId">): string {
-  const salt = randomBytes(4).toString("hex");
-  const digest = createHash("sha256")
-    .update(JSON.stringify([ctx.workspaceId ?? "", ctx.environmentId ?? "", ctx.sessionId, ctx.allocationId ?? ""]))
-    .digest("hex")
-    .slice(0, 12);
-  return `${prefix}-${digest}-${salt}`;
 }
 
 function sanitizeErrorText(text: string, token?: string): string {
@@ -1228,215 +1217,3 @@ export async function prepareMaboxWorkspace(
   }
   return { workspaceRoot, guestUpstreamProxy };
 }
-
-async function createAndAttach(
-  ctx: SandboxFactoryContext,
-  env: SandboxFactoryEnv,
-): Promise<MaboxSandbox> {
-  const options = optionsFromEnvironment(env);
-  const client = new MaboxHttpClient(options);
-  const sandboxId = buildSandboxId("oma", ctx);
-  const nodeId = options.nodeId
-    ?? (options.pool ? "auto" : await client.selectHealthyNode(options.vcpuCount, options.memoryMib));
-  const imageRef = ctx.image?.reference ?? options.imageRef;
-  const labels = sessionLabels(ctx);
-
-  const policy: Record<string, unknown> = {};
-  if (options.profile) policy.profile = options.profile;
-  if (options.pool) policy.pool = options.pool;
-  if (options.diskSizeMib !== undefined) policy.disk_size_mib = options.diskSizeMib;
-  if (options.network) policy.network = options.network;
-  if (Object.keys(labels).length > 0) policy.labels = labels;
-
-  const created = await client.command<MaboxOperationResponse>({
-    op: "create",
-    tenant: options.tenant,
-    sandbox: sandboxId,
-    ...(options.template ? { template: options.template } : {}),
-    ...(options.profile ? { profile: options.profile } : {}),
-    ...(options.pool ? { pool: options.pool } : {}),
-    ...(Object.keys(labels).length > 0 ? { labels } : {}),
-    spec: {
-      image_ref: imageRef,
-      vcpu_count: options.vcpuCount,
-      memory_mib: options.memoryMib,
-      ...(options.diskSizeMib !== undefined ? { disk_size_mib: options.diskSizeMib } : {}),
-      ...(options.hardTtlMs !== undefined ? { hard_ttl_ms: options.hardTtlMs } : {}),
-      lease_ttl_ms: options.leaseTtlMs,
-      renewal_window_ms: options.renewalWindowMs,
-    },
-    policy,
-    idempotency_key: randomId("create"),
-    now_unix_ms: Date.now(),
-  });
-
-  const assigned = await client.command<MaboxOperationResponse>({
-    op: "assign",
-    tenant: options.tenant,
-    sandbox: sandboxId,
-    node_id: nodeId,
-    expected_revision: created.sandbox.revision,
-    idempotency_key: randomId("assign"),
-  });
-  const opResult = await client.waitForOperation(assigned.operation_id, options.readyTimeoutMs);
-  if (opResult.phase === "Failed") {
-    throw new Error(opResult.error ?? `Mabox assign failed for ${sandboxId}`);
-  }
-  const running = await client.waitForObservedState(
-    options.tenant,
-    sandboxId,
-    "Running",
-    options.readyTimeoutMs,
-  );
-
-  const initial = new MaboxSandbox(client, running, options);
-  try {
-    const { workspaceRoot, guestUpstreamProxy } = await prepareMaboxWorkspace(initial);
-    return new MaboxSandbox(client, running, options, workspaceRoot, guestUpstreamProxy);
-  } catch (error) {
-    await initial.destroy().catch(() => undefined);
-    throw error;
-  }
-}
-
-export const sandboxProvider: SandboxProviderPort<MaboxSandbox> = {
-  create: (ctx, env) => createAndAttach(ctx, env),
-
-  async resume(handle, _ctx, env) {
-    if (handle.provider !== "mabox" || !handle.runtimeId) {
-      throw new Error("Incompatible Mabox runtime handle");
-    }
-    const options = optionsFromEnvironment(env);
-    const client = new MaboxHttpClient(options);
-    let record = await client.command<MaboxSandboxRecord>({
-      op: "get",
-      tenant: options.tenant,
-      sandbox: handle.runtimeId,
-    });
-    const status = mapObservedStatus(record.observed);
-    if (status === "stopped") {
-      throw new Error("Mabox runtime is stopped; cannot attach");
-    }
-    if (status === "suspended") {
-      const resumed = await client.command<MaboxOperationResponse>({
-        op: "resume",
-        tenant: options.tenant,
-        sandbox: handle.runtimeId,
-        expected_revision: record.revision,
-        idempotency_key: randomId("resume"),
-      });
-      const op = await client.waitForOperation(resumed.operation_id, options.readyTimeoutMs);
-      if (op.phase === "Failed") {
-        throw new Error(op.error ?? `Mabox resume failed for ${handle.runtimeId}`);
-      }
-      record = await client.waitForObservedState(
-        options.tenant,
-        handle.runtimeId,
-        "Running",
-        options.readyTimeoutMs,
-      );
-    }
-    const attached = new MaboxSandbox(client, record, options);
-    const { workspaceRoot, guestUpstreamProxy } = await prepareMaboxWorkspace(attached);
-    return new MaboxSandbox(client, record, options, workspaceRoot, guestUpstreamProxy);
-  },
-
-  async restore(checkpoint, ctx, env) {
-    if (
-      checkpoint.provider !== "mabox"
-      || checkpoint.scope !== "portable"
-      || !checkpoint.checkpointId
-      || !checkpoint.sourceRuntimeId
-    ) {
-      throw new Error("Mabox provider received an incompatible portable checkpoint");
-    }
-    const options = optionsFromEnvironment(env);
-    const client = new MaboxHttpClient(options);
-    const sourceTenant = typeof checkpoint.metadata?.tenant === "string" && checkpoint.metadata.tenant.length > 0
-      ? checkpoint.metadata.tenant
-      : options.tenant;
-    const childId = buildSandboxId("oma-fork", ctx);
-
-    let targetNode = options.nodeId;
-    if (!targetNode) {
-      if (options.pool) {
-        targetNode = "auto";
-      } else {
-        try {
-          const source = await client.command<MaboxSandboxRecord>({
-            op: "get",
-            tenant: sourceTenant,
-            sandbox: checkpoint.sourceRuntimeId,
-          });
-          targetNode = source.assigned_node ?? undefined;
-        } catch {
-          // Source sandbox may already be gone; fall back to node selection.
-        }
-        targetNode ??= await client.selectHealthyNode(options.vcpuCount, options.memoryMib);
-      }
-    }
-
-    const forked = await client.command<MaboxOperationResponse>({
-      op: "fork",
-      source_tenant: sourceTenant,
-      source_sandbox: checkpoint.sourceRuntimeId,
-      child_tenant: options.tenant,
-      child_sandbox: childId,
-      checkpoint_id: checkpoint.checkpointId,
-      idempotency_key: randomId("fork"),
-      now_unix_ms: Date.now(),
-      ...(checkpoint.kind === "filesystem" ? { restore_mode: "auto" } : {}),
-    });
-
-    const assigned = await client.command<MaboxOperationResponse>({
-      op: "assign",
-      tenant: options.tenant,
-      sandbox: childId,
-      node_id: targetNode,
-      expected_revision: forked.sandbox.revision,
-      idempotency_key: randomId("assign"),
-    });
-    const opResult = await client.waitForOperation(assigned.operation_id, options.readyTimeoutMs);
-    if (opResult.phase === "Failed") {
-      throw new Error(opResult.error ?? `Mabox fork assign failed for ${childId}`);
-    }
-    const running = await client.waitForObservedState(
-      options.tenant,
-      childId,
-      "Running",
-      options.readyTimeoutMs,
-    );
-
-    const initial = new MaboxSandbox(client, running, options);
-    try {
-      const { workspaceRoot, guestUpstreamProxy } = await prepareMaboxWorkspace(initial);
-      return new MaboxSandbox(client, running, options, workspaceRoot, guestUpstreamProxy);
-    } catch (error) {
-      await initial.destroy().catch(() => undefined);
-      throw error;
-    }
-  },
-
-  async discard(checkpoint, env) {
-    if (
-      checkpoint.provider !== "mabox"
-      || checkpoint.scope !== "portable"
-      || !checkpoint.checkpointId
-      || !checkpoint.sourceRuntimeId
-    ) {
-      throw new Error("Mabox provider received an incompatible portable checkpoint");
-    }
-    const options = optionsFromEnvironment(env);
-    const client = new MaboxHttpClient(options);
-    const tenant = typeof checkpoint.metadata?.tenant === "string" && checkpoint.metadata.tenant.length > 0
-      ? checkpoint.metadata.tenant
-      : options.tenant;
-    await client.deleteCheckpoint(tenant, checkpoint.sourceRuntimeId, checkpoint.checkpointId);
-  },
-};
-
-// Every create allocates a unique mabox sandbox ID; resume and destroy use captured IDs.
-export const sandboxFactory: SandboxFactory = Object.assign(
-  (ctx: SandboxFactoryContext, env: SandboxFactoryEnv) => sandboxProvider.create(ctx, env),
-  { capabilities: { allocationIsolation: true } },
-);

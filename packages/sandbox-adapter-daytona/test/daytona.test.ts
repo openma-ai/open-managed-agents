@@ -18,7 +18,7 @@ vi.mock("@daytonaio/sdk", () => ({
   },
 }));
 
-import { DaytonaSandbox, sandboxFactory } from "../src/daytona";
+import { DaytonaSandbox, optionsFromEnvironment } from "../src/daytona";
 
 type Result = { exitCode: number; result: string; artifacts?: { stdout?: string; stderr?: string } };
 
@@ -75,16 +75,14 @@ const bucket = {
 describe("DaytonaSandbox", () => {
   it("provides isolated allocations whose delayed cleanup targets only their SDK instance", async () => {
     const first = fixture();
-    expect(sandboxFactory.capabilities?.allocationIsolation).toBe(true);
-    const context = { workspaceId: "workspace", sessionId: "session", environmentId: "env", workdir: "/workspace" };
-    const a = await sandboxFactory({ ...context, allocationId: "runtime_a" }, { DAYTONA_API_KEY: "fake-key" }); await a.exec("initial");
+    const a = new DaytonaSandbox({ sessionId: "session", apiKey: "fake-key" }); await a.exec("initial");
     const second = fixture();
-    const b = await sandboxFactory({ ...context, allocationId: "runtime_b" }, { DAYTONA_API_KEY: "fake-key" }); await b.exec("initial");
-    await a.destroy?.();
+    const b = new DaytonaSandbox({ sessionId: "session", apiKey: "fake-key" }); await b.exec("initial");
+    await a.destroy();
     expect(first.client.delete).toHaveBeenCalledWith(first.sandbox);
     expect(second.client.delete).not.toHaveBeenCalled();
     expect(await b.exec("still running")).toBe("ok");
-    await b.destroy?.();
+    await b.destroy();
   });
   it("loads the SDK lazily, uses stable labels/defaults, and only creates once", async () => {
     const { client, process: { executeCommand: remote } } = fixture();
@@ -340,31 +338,23 @@ describe("DaytonaSandbox", () => {
     expect((mounting as unknown as { memoryBucketMounted: boolean }).memoryBucketMounted).toBe(false);
   });
 
-  it("factory reads credentials, image, and S3 settings", async () => {
-    const instance = await sandboxFactory(
-      { sessionId: "session-factory" } as never,
-      {
-        DAYTONA_API_KEY: "key",
-        DAYTONA_API_URL: "https://daytona",
-        SANDBOX_IMAGE: "image:2",
-        MEMORY_S3_ENDPOINT: "https://s3",
-        MEMORY_S3_ACCESS_KEY: "access",
-        MEMORY_S3_SECRET_KEY: "secret",
-        MEMORY_S3_BUCKET: "bucket",
-      },
-    );
-    expect(instance).toBeInstanceOf(DaytonaSandbox);
-  });
-
-  it("factory prefers an Environment-selected catalog image over SANDBOX_IMAGE", async () => {
-    const { client } = fixture();
-    const selected = await sandboxFactory(
-      { sessionId: "session-image", workdir: "/w", image: { alias: "analytics", reference: "registry.example/analytics:1" } },
-      { DAYTONA_API_KEY: "key", SANDBOX_IMAGE: "image:2" },
-    );
-    await selected.exec("true");
-    expect(client.create).toHaveBeenCalledWith(expect.objectContaining({ image: "registry.example/analytics:1" }));
-    await selected.destroy();
+  it("optionsFromEnvironment reads credentials, image, and S3 settings", () => {
+    const parsed = optionsFromEnvironment({
+      DAYTONA_API_KEY: "key",
+      DAYTONA_API_URL: "https://daytona",
+      SANDBOX_IMAGE: "image:2",
+      MEMORY_S3_ENDPOINT: "https://s3",
+      MEMORY_S3_ACCESS_KEY: "access",
+      MEMORY_S3_SECRET_KEY: "secret",
+      MEMORY_S3_BUCKET: "bucket",
+    });
+    expect(parsed).toMatchObject({
+      apiKey: "key",
+      apiUrl: "https://daytona",
+      image: "image:2",
+      memoryBucket: { endpoint: "https://s3", accessKey: "access", secretKey: "secret", bucketName: "bucket" },
+    });
+    expect(new DaytonaSandbox({ ...parsed, sessionId: "session-opts" })).toBeInstanceOf(DaytonaSandbox);
   });
 
   it("default logger callbacks remain usable", async () => {

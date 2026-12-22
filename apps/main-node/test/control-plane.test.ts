@@ -8,7 +8,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { SandboxFactory } from "@open-managed-agents/sandbox";
 import type { BlobStore as MemoryBlobStore } from "@open-managed-agents/memory-store";
 import { InMemoryBlobStore } from "@open-managed-agents/blob-store/adapters/in-memory";
 
@@ -16,6 +15,7 @@ import { loadNodeConfig } from "../src/config";
 import { createNodeControlPlane, type NodeControlPlane } from "../src/control-plane";
 import { nodeDefaults, type NodeComponentOverrides } from "../src/components";
 import type { EventStreamHub } from "../../../packages/control-plane-node/src/lib/event-stream-hub";
+import { createFakeNodeSessionSandboxAdapter } from "./helpers/fake-v2-adapter";
 
 const created: NodeControlPlane[] = [];
 const dirs: string[] = [];
@@ -113,16 +113,18 @@ describe("createNodeControlPlane", () => {
 });
 
 describe("createNodeControlPlane dependency injection", () => {
-  it("runs legacy session turns through an injected sandbox factory instead of SANDBOX_PROVIDER", async () => {
-    const sentinel = "injected sandbox factory was called";
+  it("runs legacy session turns through an injected Sandbox SDK v2 adapter instead of SANDBOX_PROVIDER", async () => {
+    const sentinel = "injected v2 sandbox adapter was called";
     const calls: string[] = [];
-    const sandboxFactory: SandboxFactory = async (ctx) => {
-      calls.push(ctx.sessionId);
-      throw new Error(sentinel);
-    };
+    const sessionSandboxAdapter = createFakeNodeSessionSandboxAdapter({
+      create: async ({ scope }) => {
+        calls.push(scope.sessionId);
+        throw new Error(sentinel);
+      },
+    });
     // No SANDBOX_PROVIDER / OPENMA_TEST_SANDBOX_PROVIDER at all: with injection
     // the environment must not be consulted for a provider.
-    const cp = await controlPlane({ sandbox: sandboxFactory }, { OPENMA_TEST_SANDBOX_PROVIDER: undefined });
+    const cp = await controlPlane({ sessionSandboxAdapter }, { OPENMA_TEST_SANDBOX_PROVIDER: undefined });
     const sessionId = await legacySession(cp);
 
     const sent = await cp.fetch(new Request(`http://cp/v1/oma/sessions/${sessionId}/events`, json({
@@ -185,13 +187,15 @@ describe("createNodeControlPlane dependency injection", () => {
 });
 
 describe("createNodeControlPlane dependency injection (official /v1 Sessions)", () => {
-  it("runs v1 session turns through the injected sandbox factory as well", async () => {
+  it("runs v1 session turns through the injected Sandbox SDK v2 adapter as well", async () => {
     const calls: string[] = [];
-    const sandboxFactory: SandboxFactory = async (ctx) => {
-      calls.push(ctx.sessionId);
-      throw new Error("injected sandbox factory was called");
-    };
-    const cp = await controlPlane({ sandbox: sandboxFactory }, { OPENMA_TEST_SANDBOX_PROVIDER: undefined });
+    const sessionSandboxAdapter = createFakeNodeSessionSandboxAdapter({
+      create: async ({ scope }) => {
+        calls.push(scope.sessionId);
+        throw new Error("injected v2 sandbox adapter was called");
+      },
+    });
+    const cp = await controlPlane({ sessionSandboxAdapter }, { OPENMA_TEST_SANDBOX_PROVIDER: undefined });
     const env = await (await cp.fetch(new Request("http://cp/v1/environments", json({
       name: "cp-env", config: { type: "cloud", networking: { type: "unrestricted" } },
     }, beta)))).json() as { id: string };
@@ -220,11 +224,13 @@ describe("createNodeControlPlane dependency injection (official /v1 Sessions)", 
 describe("legacy queued-input cancellation removal (steer-based sessions)", () => {
   it("returns 404 for DELETE .../pending/:eventId without mutating admitted executions and preserves user.interrupt", async () => {
     const calls: string[] = [];
-    const sandboxFactory: SandboxFactory = async (ctx) => {
-      calls.push(ctx.sessionId);
-      throw new Error("execution claimed after 404 pending delete");
-    };
-    const cp = await controlPlane({ sandbox: sandboxFactory }, { OPENMA_TEST_SANDBOX_PROVIDER: undefined });
+    const sessionSandboxAdapter = createFakeNodeSessionSandboxAdapter({
+      create: async ({ scope }) => {
+        calls.push(scope.sessionId);
+        throw new Error("execution claimed after 404 pending delete");
+      },
+    });
+    const cp = await controlPlane({ sessionSandboxAdapter }, { OPENMA_TEST_SANDBOX_PROVIDER: undefined });
     const env = await (await cp.fetch(new Request("http://cp/v1/environments", json({
       name: "cp-env", config: { type: "cloud", networking: { type: "unrestricted" } },
     }, beta)))).json() as { id: string };

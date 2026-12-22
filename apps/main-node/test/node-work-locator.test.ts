@@ -6,6 +6,7 @@ import {expect,it} from "vitest";
 import {loadNodeConfig} from "../src/config";
 import {nodeDefaults} from "../src/components";
 import {createNodeControlPlane} from "../src/control-plane";
+import {createFakeNodeSessionSandboxAdapter} from "./helpers/fake-v2-adapter";
 import {LocalSubprocessSandbox} from "../../../packages/sandbox/src/adapters/local-subprocess";
 
 it.each(["old", "current", "foreign", "claim-lost", "future", "malformed"] as const)("trusted cross-host management slot recovery: %s",async mode=>{
@@ -31,7 +32,7 @@ it.each(["old", "current", "foreign", "claim-lost", "future", "malformed"] as co
  const child="const d=JSON.parse(Buffer.from(process.env.ANTHROPIC_WORK_SECRET,'base64url'));fetch(d.api_base_url+'/v1/environments/'+process.env.ANTHROPIC_ENVIRONMENT_ID+'/work/'+process.env.ANTHROPIC_WORK_ID+'/ack',{method:'POST',headers:{authorization:'Bearer '+d.sessions_token}}).then(r=>{if(!r.ok)process.exit(2);setInterval(()=>{},1000)})";
 
  const config=loadNodeConfig({NODE_ENV:"test",AUTH_DISABLED:"0",API_KEY:"admin",PLATFORM_ROOT_SECRET:"test-root-secret-not-production",PUBLIC_BASE_URL:base,MEMORY_QUEUE:"disabled",LOG_LEVEL:"silent",DATABASE_PATH:join(root,"db.sqlite"),AUTH_DATABASE_PATH:join(root,"auth.sqlite"),SANDBOX_WORKDIR:join(root,"sandboxes"),MEMORY_BLOB_DIR:join(root,"memory"),FILES_BLOB_DIR:join(root,"files"),SESSION_OUTPUTS_DIR:join(root,"outputs"),OPENMA_WORK_RUNNER_COMMAND:process.execPath,OPENMA_WORK_RUNNER_ARGS:JSON.stringify(["-e",child]),OPENMA_ACP_HARNESSES:JSON.stringify([{id:"codex-acp",version:"1",command:process.execPath}])});
- const components=await nodeDefaults(config,{sandbox:async()=>{builds++;return sandbox;}});const cp=await createNodeControlPlane(components);server.on("request",getRequestListener(cp.fetch));
+ const components=await nodeDefaults(config,{sessionSandboxAdapter:createFakeNodeSessionSandboxAdapter({create:async()=>{builds++;return sandbox;}})});const cp=await createNodeControlPlane(components);server.on("request",getRequestListener(cp.fetch));
  try{
   const api=async(path:string,body:unknown)=>{const r=await cp.fetch(new Request(base+path,{method:"POST",headers:{"x-api-key":"admin","content-type":"application/json"},body:JSON.stringify(body)}));const data:any=await r.json();expect(r.status,JSON.stringify(data)).toBeLessThan(300);return data;};
   await api("/v1/oma/model_cards",{model_id:"test",model:"upstream",provider:"anthropic",base_url:"https://upstream.test",api_key:"fake-model-secret"});

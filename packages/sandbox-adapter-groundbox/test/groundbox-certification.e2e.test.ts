@@ -1,12 +1,25 @@
 import { randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
 import { Groundbox } from "@groundbox/sdk";
-import { sandboxProvider, type GroundboxSandbox } from "../src/index";
+import { optionsFromEnvironment, type GroundboxSandbox } from "../src/index";
+import { createGroundboxV2Adapter, GROUNDBOX_DEFAULT_IMAGE } from "../src/v2";
 
 // Opt-in: runs against the real Groundbox API with GROUNDBOX_API_KEY and
 // deletes every sandbox and snapshot it makes.
 it.skipIf(process.env.OMA_GROUNDBOX_CERTIFICATION !== "1")("runs the SDK-backed adapter against real Groundbox", async () => {
-  const ctx = { sessionId: `sdk-certification-${randomUUID()}`, workdir: "/workspace" };
+  const sessionId = `sdk-certification-${randomUUID()}`;
+  const scope = { workspaceId: "ws-cert", environmentId: "env-cert", sessionId, workId: sessionId };
+  const signal = new AbortController().signal;
+  const connection = optionsFromEnvironment(process.env);
+  const adapter = createGroundboxV2Adapter({ connection });
+  const plan = {
+    from: { image: connection.image ?? GROUNDBOX_DEFAULT_IMAGE },
+    egress: null,
+    stores: [],
+    outputs: { bindingId: `outputs:${sessionId}`, mountPath: "/mnt/session/outputs" as const },
+    idleMs: 60_000,
+    labels: { workspaceId: scope.workspaceId, sessionId },
+  };
   const marker = `OPENMA_GROUNDBOX_${randomUUID()}`;
   const binary = Uint8Array.of(0, 255, 1, 0, 10, 13, 194, 169);
   const api = new Groundbox({ apiKey: process.env.GROUNDBOX_API_KEY });
@@ -16,7 +29,10 @@ it.skipIf(process.env.OMA_GROUNDBOX_CERTIFICATION !== "1")("runs the SDK-backed 
   let attached: GroundboxSandbox | undefined;
   let restored: GroundboxSandbox | undefined;
   try {
-    original = await sandboxProvider.create(ctx, process.env);
+    const acquired = await adapter.lifecycle.acquire({ scope, plan, signal });
+    if (acquired === "gone") throw new Error("unexpected gone");
+    original = acquired.runtime;
+    const originalHandle = acquired.handle;
     made.push(original.id);
     expect(await original.status()).toBe("running");
     const root = await original.resolveWorkspaceRoot();
@@ -40,7 +56,7 @@ it.skipIf(process.env.OMA_GROUNDBOX_CERTIFICATION !== "1")("runs the SDK-backed 
     expect(await original.status()).toBe("running");
 
     // Session outputs live on the sandbox's disk for the server to collect.
-    await original.mountSessionOutputs({ tenantId: "cert", sessionId: ctx.sessionId });
+    await original.mountSessionOutputs({ tenantId: "cert", sessionId });
     await original.writeFile("/mnt/session/outputs/report.txt", marker);
     expect(await original.exec("cd /mnt/session/outputs && find . -type f")).toBe("./report.txt");
 
@@ -78,29 +94,33 @@ it.skipIf(process.env.OMA_GROUNDBOX_CERTIFICATION !== "1")("runs the SDK-backed 
     expect(await original.exec(`kill -0 ${pid} && echo alive`)).toBe("alive");
 
     // Re-attach by handle, as after a server restart.
-    await original.suspend({ kind: "memory" });
-    attached = await sandboxProvider.resume(original.runtimeHandle(), ctx, process.env);
+    await adapter.lifecycle.pause({ scope, runtime: original, handle: originalHandle, signal });
+    const reattached = await adapter.lifecycle.attach({ scope, handle: originalHandle, signal });
+    if (reattached === "gone") throw new Error("unexpected gone on attach");
+    attached = reattached.runtime;
     expect(await attached.status()).toBe("running");
     expect(await attached.readFileBytes("/tmp/check.bin")).toEqual(binary);
     expect(await attached.exec(`kill -0 ${pid} && echo alive`)).toBe("alive");
 
     // Portable snapshot: a new sandbox starts with the files and processes.
-    const portable = await attached.checkpoint({ kind: "memory", name: "openma certification" });
-    snapshot = portable.checkpointId;
-    restored = await sandboxProvider.restore(portable, ctx, process.env);
+    const portable = await adapter.lifecycle.checkpoint({ scope, runtime: attached, handle: originalHandle, signal });
+    snapshot = portable.ref;
+    const restoredAcquired = await adapter.lifecycle.resume({ scope, ref: portable, plan, signal });
+    if (restoredAcquired === "gone") throw new Error("unexpected gone on resume");
+    restored = restoredAcquired.runtime;
     made.push(restored.id);
     expect(restored.id).not.toBe(original.id);
     expect(await restored.readFile(`${root}/cert/nested/check.txt`)).toBe(marker);
     expect(await restored.exec(`kill -0 ${pid} && echo alive`)).toBe("alive");
-    await sandboxProvider.discard!(portable, process.env);
+    await adapter.lifecycle.discard({ scope, ref: portable });
     snapshot = undefined;
 
-    await restored.destroy();
+    await adapter.lifecycle.release({ scope, handle: restoredAcquired.handle });
     expect(await restored.status()).toBe("stopped");
-    await original.destroy();
+    await adapter.lifecycle.release({ scope, handle: originalHandle });
     expect(await original.status()).toBe("stopped");
     expect((await api.get_sandbox(original.id)).status).toMatch(/^(stopping|stopped)$/);
-    await expect(sandboxProvider.resume(original.runtimeHandle(), ctx, process.env)).rejects.toThrow(/stopp/);
+    await expect(adapter.lifecycle.attach({ scope, handle: originalHandle, signal })).resolves.toBe("gone");
   } finally {
     if (snapshot) await api.delete_snapshot(snapshot).catch(() => undefined);
     for (const id of made) await api.delete_sandbox(id).catch(() => undefined);

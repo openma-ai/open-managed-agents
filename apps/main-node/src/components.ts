@@ -3,7 +3,7 @@
 //
 //   const config = loadNodeConfig(process.env);
 //   const cp = await createNodeControlPlane(await nodeDefaults(config, {
-//     sandbox: mySandboxFactory,
+//     sessionSandboxAdapter: myV2SessionAdapter,
 //     realtime: { hub: new SqlPollingEventStreamHub({ sql }), description: "sql-poll" },
 //     secrets: kmsSecrets,
 //     stores: { agents: new MemoryAgentStore() },
@@ -15,14 +15,11 @@
 import { NodemailerSender } from "@open-managed-agents/email/adapters/nodemailer";
 import {
   createNodeSecrets,
-  createSandboxFactoryFromV2Adapter,
   sandboxIdlePauseMs,
   type NodeComponentOverrides,
   type NodeComponents,
   type NodeSessionSandboxAdapter,
-  type NodeSessionSandboxProvider,
 } from "@open-managed-agents/control-plane-node";
-import type { SandboxFactory, SandboxPort, SandboxProviderPort, SandboxRuntimePort } from "@open-managed-agents/sandbox";
 
 import { createBetterAuthComponent } from "./auth/node-auth.js";
 import { createFilesBlobs, createMemoryBlobs } from "./blobs.js";
@@ -35,6 +32,7 @@ import { createNodeDaytonaSessionAdapter } from "./daytona-session-adapter.js";
 import { createNodeE2BSessionAdapter } from "./e2b-session-adapter.js";
 import { createNodeGroundboxSessionAdapter } from "./groundbox-session-adapter.js";
 import { createNodeLiteBoxSessionAdapter } from "./litebox-session-adapter.js";
+import { createNodeLocalSubprocessSessionAdapter } from "./local-subprocess-session-adapter.js";
 import { createNodeMaboxSessionAdapter } from "./mabox-session-adapter.js";
 import { createNodeOpenSandboxSessionAdapter } from "./opensandbox-session-adapter.js";
 import { createNodeSandboxPleaseSessionAdapter } from "./sandboxplease-session-adapter.js";
@@ -90,7 +88,7 @@ export { PgEventStreamHub } from "./lib/pg-event-stream-hub.js";
 export async function nodeDefaults(
   config: NodeConfig,
   overrides: NodeComponentOverrides = {},
-): Promise<NodeComponents & { sandbox: SandboxFactory }> {
+): Promise<NodeComponents> {
   const database = overrides.database ?? await openNodeDatabase(config.database);
   const email = overrides.email !== undefined
     ? overrides.email
@@ -106,13 +104,7 @@ export async function nodeDefaults(
     files: createFilesBlobs(config.blobs.files),
   };
   const sessionSandboxAdapter = overrides.sessionSandboxAdapter
-    ?? (overrides.sandbox === undefined ? await loadSessionSandboxAdapter(config, blobs.files.store) : undefined);
-  const sandbox = overrides.sandbox
-    ?? (sessionSandboxAdapter !== undefined
-      ? createSandboxFactoryFromV2Adapter(sessionSandboxAdapter)
-      : await loadSandboxFactory(config, blobs.files.store));
-  const sessionSandboxProvider = overrides.sessionSandboxProvider
-    ?? (overrides.sandbox === undefined && sessionSandboxAdapter === undefined ? await loadSessionSandboxProvider(config) : undefined);
+    ?? await loadSessionSandboxAdapter(config, blobs.files.store);
   const realtime = overrides.realtime ?? await createNodeRealtime(config.realtime, database, {
     ...(config.database.kind === "postgres" && { postgresDsn: config.database.url }),
   });
@@ -122,9 +114,7 @@ export async function nodeDefaults(
     secrets,
     auth,
     email,
-    sandbox,
     ...(sessionSandboxAdapter !== undefined && { sessionSandboxAdapter }),
-    ...(sessionSandboxProvider !== undefined && { sessionSandboxProvider }),
     realtime,
     blobs,
     ...(overrides.stores !== undefined && { stores: overrides.stores }),
@@ -132,51 +122,23 @@ export async function nodeDefaults(
 }
 
 /**
- * Standalone processes run sessions themselves, so the provider is resolved
- * and its module loaded at startup (a bad SANDBOX_PROVIDER fails fast).
- * Serverless processes hand sessions to an Environment Worker and may never
- * need a sandbox; resolution is deferred to first use, as before.
+ * Resolves the deployment's Sandbox SDK v2 Session adapter. Every registered
+ * provider (plus the test-only `local-subprocess` selector) composes through
+ * Sandbox SDK v2 (`SandboxAdapterPort`).
  *
- * The adapter's vendor SDK is an optional peer, so the provider can resolve and
- * the module load while the SDK is absent — that used to surface only on the
- * first session turn. Probe it here so it fails at startup instead.
- */
-async function loadSandboxFactory(
-  config: NodeConfig,
-  checkpointStore: import("@open-managed-agents/blob-store/ports").BlobStore,
-): Promise<SandboxFactory> {
-  const load = async (): Promise<SandboxFactory> => {
-    const selection = resolveSandboxProviderForEnvironment(config.sandbox.environment);
-    assertSandboxProviderSdk(selection);
-    const v2Adapter = await createSessionSandboxAdapter(config, checkpointStore);
-    if (v2Adapter !== undefined) {
-      return createSandboxFactoryFromV2Adapter(v2Adapter);
-    }
-    const mod = (await import(selection.modulePath)) as { sandboxFactory?: SandboxFactory };
-    if (typeof mod.sandboxFactory !== "function") {
-      throw new Error(
-        `SANDBOX_PROVIDER=${selection.provider}: ${selection.modulePath} exports neither a Sandbox SDK v2 session adapter nor a legacy sandboxFactory`,
-      );
-    }
-    return mod.sandboxFactory;
-  };
-  if (config.processMode === "standalone") return load();
-  let loaded: Promise<SandboxFactory> | undefined;
-  return (ctx, env) => (loaded ??= load()).then((factory) => factory(ctx, env));
-}
-
-/**
- * Resolves a provider's native Sandbox SDK v2 adapter, where one exists.
- * Legacy providers without a v2 adapter return `undefined` and fall back to
- * their legacy v1 `sandboxFactory` through the v1 bridge.
+ * The adapter's vendor SDK is an optional peer, so probe it here to fail fast
+ * at startup rather than on the first session turn.
  */
 async function createSessionSandboxAdapter(
   config: NodeConfig,
   checkpointStore: import("@open-managed-agents/blob-store/ports").BlobStore,
-): Promise<NodeSessionSandboxAdapter | undefined> {
+): Promise<NodeSessionSandboxAdapter> {
   const selection = resolveSandboxProviderForEnvironment(config.sandbox.environment);
   const environment = config.sandbox.environment;
   const idlePauseMs = sandboxIdlePauseMs(environment.SANDBOX_IDLE_PAUSE_MS);
+  if (selection.provider === "test-local-subprocess") {
+    return createNodeLocalSubprocessSessionAdapter(config);
+  }
   if (selection.provider === "e2b") {
     assertSandboxProviderSdk(selection);
     return createNodeE2BSessionAdapter(environment, idlePauseMs);
@@ -219,7 +181,8 @@ async function createSessionSandboxAdapter(
     assertSandboxProviderSdk(selection);
     return createNodeDaytonaSessionAdapter(environment);
   }
-  return undefined;
+  const exhaustive: never = selection.provider;
+  throw new Error(`Unhandled SANDBOX_PROVIDER selection: ${String(exhaustive)}`);
 }
 
 /**
@@ -232,25 +195,4 @@ async function loadSessionSandboxAdapter(
 ): Promise<NodeSessionSandboxAdapter | undefined> {
   if (config.processMode !== "standalone") return undefined;
   return createSessionSandboxAdapter(config, checkpointStore);
-}
-
-/** The provider names whose module exports a v1 SandboxProviderPort
- * (`sandboxProvider`), as their runtimeHandle().provider. */
-const SESSION_SANDBOX_PROVIDERS: Partial<Record<string, string>> = {
-  "test-local-subprocess": "local-subprocess",
-  groundbox: "groundbox",
-  mabox: "mabox",
-};
-
-/** The provider's v1 SandboxProviderPort, when its module exports one
- * (design §0.0b A.8): Session sandboxes are then found again by their
- * persisted handle. Other providers keep the v1 factory alone. */
-async function loadSessionSandboxProvider(config: NodeConfig): Promise<NodeSessionSandboxProvider | undefined> {
-  if (config.processMode !== "standalone") return undefined;
-  const selection = resolveSandboxProviderForEnvironment(config.sandbox.environment);
-  const name = SESSION_SANDBOX_PROVIDERS[selection.provider];
-  if (name === undefined) return undefined;
-  const mod = (await import(selection.modulePath)) as { sandboxProvider?: SandboxProviderPort<SandboxPort & SandboxRuntimePort> };
-  if (mod.sandboxProvider === undefined) throw new Error(`SANDBOX_PROVIDER=${selection.provider}: ${selection.modulePath} exports no sandboxProvider`);
-  return { name, provider: mod.sandboxProvider };
 }

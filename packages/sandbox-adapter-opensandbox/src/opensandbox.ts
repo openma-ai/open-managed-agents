@@ -15,8 +15,8 @@ import type {
 import type {
   FullHarnessSandboxPort,
   SandboxCheckpointHandle, SandboxCheckpointKind, SandboxDuplexProcessSpec,
-  SandboxFactory, SandboxFactoryEnv, SandboxManagedProcessHandle, SandboxManagedProcessSpec,
-  SandboxProviderPort, SandboxRuntimeHandle, SandboxRuntimeStatus,
+  SandboxFactoryEnv, SandboxManagedProcessHandle, SandboxManagedProcessSpec,
+  SandboxRuntimeHandle, SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
 import { DEFAULT_WORKSPACE_ROOT, PLATFORM_ROOT, workspaceRootFromProbe } from "@open-managed-agents/sandbox";
 import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit/managed-process";
@@ -571,95 +571,3 @@ export async function prepareWorkspace(client: SdkSandbox): Promise<string> {
   ]);
   return workspaceRoot;
 }
-
-async function allocate(
-  ctx: Parameters<SandboxProviderPort["create"]>[0], env: SandboxFactoryEnv, snapshotId?: string,
-): Promise<OpenSandbox> {
-  const options = optionsFromEnvironment(env);
-  if (options.runtime === "fast" && snapshotId === undefined && !options.templateId) {
-    throw new Error("OPENSANDBOX_RUNTIME=fast requires OPENSANDBOX_TEMPLATE_ID for creation");
-  }
-  // A catalog image selected by the Environment overrides SANDBOX_IMAGE. Fast
-  // Sandbox creates from its template only, so it must refuse rather than
-  // silently run the template instead of the selected image.
-  if (ctx.image !== undefined && options.runtime === "fast" && snapshotId === undefined) {
-    throw new Error("OPENSANDBOX_RUNTIME=fast cannot honour a per-environment sandbox image");
-  }
-  const image = ctx.image?.reference ?? options.image;
-  const sdk = await loadSdk();
-  const operation = snapshotId === undefined ? "create" : "restore";
-  let client: SdkSandbox;
-  try {
-    const common = {
-      connectionConfig: configuration(sdk, options),
-      timeoutSeconds: options.timeoutSeconds,
-      metadata: sessionLabel(ctx.sessionId),
-      readyTimeoutSeconds: options.readyTimeoutMs / 1000,
-      signal: AbortSignal.timeout(options.readyTimeoutMs),
-    };
-    client = options.runtime === "fast" && snapshotId === undefined
-      ? await sdk.Sandbox.createFromTemplate({ ...common, templateId: options.templateId! })
-      : await sdk.Sandbox.create({
-        ...common,
-        // The server treats image and snapshotId as mutually exclusive.
-        ...(snapshotId === undefined ? { image } : { snapshotId }),
-        // An empty resource map prevents the SDK's container defaults from
-        // overriding the fixed Fast Sandbox pool profile during restore.
-        resource: options.runtime === "fast" ? {} : { cpu: options.cpu, memory: options.memory },
-        ...(options.volumes.length ? { volumes: options.volumes } : {}),
-        entrypoint: ["tail", "-f", "/dev/null"],
-      });
-  } catch (error) { throw providerError(operation, error); }
-  let sandbox = new OpenSandbox(client, options);
-  try {
-    sandbox = new OpenSandbox(client, options, await prepareWorkspace(client));
-    return sandbox;
-  } catch (error) {
-    await sandbox.destroy().catch(() => undefined);
-    throw error instanceof Error && error.message.startsWith("Sandbox reported") ? error : providerError("request", error);
-  }
-}
-
-export const sandboxProvider: SandboxProviderPort<OpenSandbox> = {
-  create: (ctx, env) => allocate(ctx, env),
-  async resume(handle, _ctx, env) {
-    if (handle.provider !== "opensandbox" || !handle.runtimeId) throw new Error("Incompatible OpenSandbox runtime handle");
-    const options = optionsFromEnvironment(env);
-    const sdk = await loadSdk();
-    const manager = sdk.SandboxManager.create({ connectionConfig: configuration(sdk, options) });
-    let state: string;
-    try {
-      state = (await manager.getSandboxInfo(handle.runtimeId)).status.state.toLowerCase();
-      if (state === "paused" && options.runtime === "fast") await manager.renewSandbox(handle.runtimeId, options.timeoutSeconds);
-    }
-    catch (error) { throw providerError("resume", error); }
-    finally { await manager.close(); }
-    if (["terminated", "failed", "deleted", "error"].includes(state)) throw new Error("OpenSandbox runtime is stopped; cannot attach");
-    let client: SdkSandbox | undefined;
-    try {
-      const connect = {
-        sandboxId: handle.runtimeId, connectionConfig: configuration(sdk, options),
-        readyTimeoutSeconds: options.readyTimeoutMs / 1000, signal: AbortSignal.timeout(options.readyTimeoutMs),
-      };
-      // A retained runtime suspended by this adapter is resumed in place.
-      client = state === "paused" ? await sdk.Sandbox.resume(connect) : await sdk.Sandbox.connect(connect);
-      if (state === "paused" && options.runtime !== "fast") await client.renew(options.timeoutSeconds);
-      const workspaceRoot = await prepareWorkspace(client);
-      return new OpenSandbox(client, options, workspaceRoot);
-    } catch (error) {
-      await client?.close();
-      throw error instanceof Error && error.message.startsWith("Sandbox reported") ? error : providerError("resume", error);
-    }
-  },
-  async restore(checkpoint, ctx, env) {
-    if (checkpoint.provider !== "opensandbox" || checkpoint.scope !== "portable"
-      || checkpoint.kind !== "filesystem" || !checkpoint.checkpointId) {
-      throw new Error("OpenSandbox provider received an incompatible portable checkpoint");
-    }
-    return allocate(ctx, env, checkpoint.checkpointId);
-  },
-};
-// Every create owns a fresh provider ID; resume and destroy use captured IDs.
-export const sandboxFactory: SandboxFactory = Object.assign((
-  ctx: Parameters<SandboxFactory>[0], env: Parameters<SandboxFactory>[1],
-) => sandboxProvider.create(ctx, env), { capabilities: { allocationIsolation: true } });

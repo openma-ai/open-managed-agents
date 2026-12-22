@@ -28,9 +28,8 @@ vi.mock("e2b", () => ({
   Sandbox: { create: sdk.create, connect: sdk.connect },
 }));
 
-import * as e2bAdapter from "../src/e2b";
-import { sandboxFactory } from "../src/e2b";
-import { E2BSandboxExecutor } from "../src/e2b";
+import { createE2BSandbox, E2BSandboxExecutor, optionsFromEnvironment } from "../src/e2b";
+import { createE2BV2Adapter } from "../src/v2";
 
 async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
   const reader = stream.getReader();
@@ -50,16 +49,13 @@ describe("E2B SDK v2 adapter", () => {
   });
 
   it("passes the template and self-hosted endpoints using the official v2 shape", async () => {
-    await sandboxFactory(
-      { sessionId: "session_e2b", workdir: "/tmp/unused" },
-      {
-        E2B_API_KEY: "local",
-        E2B_API_URL: "http://127.0.0.1:3000",
-        E2B_SANDBOX_URL: "http://127.0.0.1:3002",
-        E2B_DOMAIN: "localhost",
-        SANDBOX_IMAGE: "code-interpreter",
-      },
-    );
+    await createE2BSandbox(optionsFromEnvironment({
+      E2B_API_KEY: "local",
+      E2B_API_URL: "http://127.0.0.1:3000",
+      E2B_SANDBOX_URL: "http://127.0.0.1:3002",
+      E2B_DOMAIN: "localhost",
+      SANDBOX_IMAGE: "code-interpreter",
+    }));
 
     expect(sdk.create).toHaveBeenCalledWith("code-interpreter", {
       apiKey: "local",
@@ -75,41 +71,35 @@ describe("E2B SDK v2 adapter", () => {
   });
 
   it("gives the sandbox the configured lifetime and leaves renewal to the host lease", async () => {
-    const executor = await sandboxFactory(
-      { sessionId: "session_lifetime", workdir: "/tmp/unused" },
-      { E2B_API_KEY: "local", E2B_SANDBOX_TIMEOUT_MS: "3600000" },
-    );
+    const executor = await createE2BSandbox(optionsFromEnvironment({
+      E2B_API_KEY: "local",
+      E2B_SANDBOX_TIMEOUT_MS: "3600000",
+    }));
     expect(sdk.create).toHaveBeenCalledWith("base", expect.objectContaining({ timeoutMs: 3_600_000 }));
     const sandbox = await sdk.create.mock.results.at(-1)!.value as ReturnType<typeof makeSdkSandbox>;
     sandbox.commands.run.mockResolvedValue({ stdout: "ok", stderr: "", exitCode: 0 });
     await executor.exec("true");
     expect(sandbox.setTimeout).not.toHaveBeenCalled();
-    await (executor as unknown as E2BSandboxExecutor).renewLease({ ttlMs: 600_000 });
+    await executor.renewLease({ ttlMs: 600_000 });
     expect(sandbox.setTimeout).toHaveBeenCalledWith(600_000);
   });
 
-  it("rejects a malformed sandbox lifetime", async () => {
-    await expect(
-      sandboxFactory(
-        { sessionId: "session_bad_lifetime", workdir: "/tmp/unused" },
-        { E2B_API_KEY: "local", E2B_SANDBOX_TIMEOUT_MS: "soon" },
-      ),
-    ).rejects.toThrow(/E2B_SANDBOX_TIMEOUT_MS/);
+  it("rejects a malformed sandbox lifetime", () => {
+    expect(() =>
+      optionsFromEnvironment({ E2B_API_KEY: "local", E2B_SANDBOX_TIMEOUT_MS: "soon" }),
+    ).toThrow(/E2B_SANDBOX_TIMEOUT_MS/);
     expect(sdk.create).not.toHaveBeenCalled();
   });
 
   it("passes creation metadata from JSON to E2B-compatible providers", async () => {
-    await sandboxFactory(
-      { sessionId: "session_dynamic", workdir: "/tmp/unused" },
-      {
-        E2B_API_KEY: "local",
-        SANDBOX_IMAGE: "design-worker-dynamic",
-        E2B_CREATE_METADATA: JSON.stringify({
-          "e2b.agents.kruise.io/image": "txharbor.example/openma-sandbox:v1",
-          "e2b.agents.kruise.io/create-on-no-stock": "true",
-        }),
-      },
-    );
+    await createE2BSandbox(optionsFromEnvironment({
+      E2B_API_KEY: "local",
+      SANDBOX_IMAGE: "design-worker-dynamic",
+      E2B_CREATE_METADATA: JSON.stringify({
+        "e2b.agents.kruise.io/image": "txharbor.example/openma-sandbox:v1",
+        "e2b.agents.kruise.io/create-on-no-stock": "true",
+      }),
+    }));
 
     expect(sdk.create).toHaveBeenCalledWith(
       "design-worker-dynamic",
@@ -122,23 +112,17 @@ describe("E2B SDK v2 adapter", () => {
     );
   });
 
-  it("rejects malformed creation metadata before calling the provider", async () => {
-    await expect(
-      sandboxFactory(
-        { sessionId: "session_bad_metadata", workdir: "/tmp/unused" },
-        { E2B_API_KEY: "local", E2B_CREATE_METADATA: "not-json" },
-      ),
-    ).rejects.toThrow(/E2B_CREATE_METADATA.*JSON/);
+  it("rejects malformed creation metadata before calling the provider", () => {
+    expect(() =>
+      optionsFromEnvironment({ E2B_API_KEY: "local", E2B_CREATE_METADATA: "not-json" }),
+    ).toThrow(/E2B_CREATE_METADATA.*JSON/);
     expect(sdk.create).not.toHaveBeenCalled();
   });
 
-  it("rejects non-string creation metadata values", async () => {
-    await expect(
-      sandboxFactory(
-        { sessionId: "session_bad_metadata_value", workdir: "/tmp/unused" },
-        { E2B_API_KEY: "local", E2B_CREATE_METADATA: '{"image":42}' },
-      ),
-    ).rejects.toThrow(/E2B_CREATE_METADATA.*string values/);
+  it("rejects non-string creation metadata values", () => {
+    expect(() =>
+      optionsFromEnvironment({ E2B_API_KEY: "local", E2B_CREATE_METADATA: '{"image":42}' }),
+    ).toThrow(/E2B_CREATE_METADATA.*string values/);
     expect(sdk.create).not.toHaveBeenCalled();
   });
 
@@ -370,70 +354,9 @@ describe("E2B SDK v2 adapter", () => {
     ]);
   });
 
-  it("restores portable snapshots and resumes suspended runtimes through the provider port", async () => {
-    const provider = (e2bAdapter as unknown as {
-      sandboxProvider?: {
-        resume(
-          handle: unknown,
-          context: { sessionId: string; workdir: string },
-          env: Record<string, string>,
-        ): Promise<unknown>;
-        restore(
-          checkpoint: unknown,
-          context: { sessionId: string; workdir: string },
-          env: Record<string, string>,
-        ): Promise<unknown>;
-      };
-    }).sandboxProvider;
-    expect(provider).toBeDefined();
-
-    const context = { sessionId: "session_e2b_restore", workdir: "/tmp/unused" };
-    const env = { E2B_API_KEY: "test-key", E2B_DOMAIN: "sandbox.test" };
-    const resumed = await provider!.resume({
-      provider: "e2b",
-      runtimeId: "sb_paused_01",
-    }, context, env) as { runtimeHandle(): unknown };
-    const restored = await provider!.restore({
-      provider: "e2b",
-      checkpointId: "snap_portable_01",
-      sourceRuntimeId: "sb_source_01",
-      kind: "memory",
-      scope: "portable",
-    }, context, env) as { runtimeHandle(): unknown };
-
-    expect(sdk.connect).toHaveBeenCalledWith("sb_paused_01", {
-      apiKey: "test-key",
-      apiUrl: undefined,
-      sandboxUrl: undefined,
-      domain: "sandbox.test",
-    });
-    expect(sdk.create).toHaveBeenCalledWith("snap_portable_01", {
-      apiKey: "test-key",
-      apiUrl: undefined,
-      sandboxUrl: undefined,
-      domain: "sandbox.test",
-      timeoutMs: 30 * 60_000,
-      lifecycle: {
-        onTimeout: { action: "pause", keepMemory: true },
-        autoResume: true,
-      },
-    });
-    expect(resumed.runtimeHandle()).toEqual({
-      provider: "e2b",
-      runtimeId: "connected:sb_paused_01",
-    });
-    expect(restored.runtimeHandle()).toEqual({
-      provider: "e2b",
-      runtimeId: "created:snap_portable_01",
-    });
-  });
-
   describe("environment snapshot", () => {
     it("takes a filesystem-only named snapshot and returns its id", async () => {
-      const executor = await sandboxFactory(
-        { sessionId: "builder", workdir: "/tmp/unused" },
-        { E2B_API_KEY: "local" },
-      ) as E2BSandboxExecutor;
+      const executor = await createE2BSandbox({ apiKey: "local" });
       const raw = await sdk.create.mock.results.at(-1)!.value as ReturnType<typeof makeSdkSandbox>;
       raw.createSnapshot.mockResolvedValueOnce({ snapshotId: "snap_env_01", names: ["oma-env-abc"] });
 
@@ -475,19 +398,39 @@ describe("E2B SDK v2 adapter", () => {
 });
 
 describe("an injected e2b SDK (a composition root's own install)", () => {
-  it("creates and resumes through the injected module, never the lazily imported one", async () => {
+  it("creates and attaches through the injected module in v2, never the lazily imported one", async () => {
     sdk.create.mockClear();
     sdk.connect.mockClear();
     const injected = {
       Sandbox: {
         create: vi.fn(async (template: string) => makeSdkSandbox(`injected:${template}`)),
         connect: vi.fn(async (sandboxId: string) => makeSdkSandbox(`injected:${sandboxId}`)),
+        kill: vi.fn(async () => true),
+        deleteSnapshot: vi.fn(async () => true),
+        list: vi.fn(() => ({ hasNext: false, nextItems: async () => [] })),
       },
     };
-    const factory = e2bAdapter.createE2BSandboxFactory(injected as never);
-    expect(factory.capabilities).toEqual({ allocationIsolation: true });
-    await factory({ sessionId: "session_e2b", workdir: "/tmp/unused" }, { SANDBOX_IMAGE: "tpl" });
-    await e2bAdapter.createE2BSandboxProvider(injected as never).resume({ provider: "e2b", runtimeId: "sbx_1" } as never, {} as never, {});
+    const adapter = createE2BV2Adapter({
+      sdk: injected as never,
+      connection: { apiKey: "test-key", domain: "sandbox.test" },
+      leaseMs: 600_000,
+      maxLifetimeMs: 3_600_000,
+    });
+    const scope = { workspaceId: "ws", environmentId: "env", sessionId: "session_e2b", workId: "work" };
+    const signal = new AbortController().signal;
+    await adapter.lifecycle.acquire({
+      scope,
+      plan: {
+        from: { image: "tpl" },
+        egress: null,
+        stores: [],
+        outputs: { bindingId: "outputs", mountPath: "/mnt/session/outputs" },
+        idleMs: 60_000,
+        labels: { workspaceId: "ws", sessionId: "session_e2b" },
+      },
+      signal,
+    });
+    await adapter.lifecycle.attach({ scope, handle: { provider: "e2b", runtimeId: "sbx_1" }, signal });
     expect(injected.Sandbox.create).toHaveBeenCalledWith("tpl", expect.anything());
     expect(injected.Sandbox.connect).toHaveBeenCalledWith("sbx_1", expect.anything());
     expect(sdk.create).not.toHaveBeenCalled();

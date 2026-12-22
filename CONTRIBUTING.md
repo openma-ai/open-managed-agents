@@ -204,9 +204,9 @@ After release, open separate downstream bump PRs that use the released version a
 
 A sandbox provider registered in `apps/main-node/src/sandbox-provider.ts` (`SANDBOX_PROVIDER_PATHS`) or packaged under `packages/sandbox-adapter-*` must **not** be merged half-wired. Do not declare a provider "integrated" when it only passes `DefaultHarness` shell/file tools while silently dropping ACP harnesses, managed workers, or Sandbox SDK v2 lifecycle composition.
 
-**Sandbox SDK v2 (`./v2` `SandboxAdapterPort`) is the sole required provider interface for new adapters.** Do **not** implement legacy v1 `sandboxFactory` or `sandboxProvider` (`SandboxProviderPort`) on new providers — Node composes pure-v2 providers directly through `sessionSandboxAdapter` and derives any remaining compatibility `SandboxFactory` view automatically via `createSandboxFactoryFromV2Adapter`.
+**Sandbox SDK v2 (`./v2` `SandboxAdapterPort`) is the sole provider interface.** Legacy v1 `sandboxFactory` and `sandboxProvider` (`SandboxProviderPort`) exports are retired and rejected by the gate — Node composes every provider directly through `sessionSandboxAdapter`.
 
-Every **new** sandbox provider adapter must implement and wire the pure-v2 harness primitive surface before merge, using explicit v2 degradation wherever the vendor platform lacks an optional capability:
+Every sandbox provider adapter must implement and wire the pure-v2 harness primitive surface before merge, using explicit v2 degradation wherever the vendor platform lacks an optional capability:
 
 | Primitive | Contract | Best-effort degradation / reusable helper |
 |---|---|---|
@@ -218,10 +218,9 @@ Every **new** sandbox provider adapter must implement and wire the pure-v2 harne
 
 **Enforcement (`scripts/check-sandbox-provider-primitives.mjs`, run by `pnpm run test:architecture`):**
 
-- Every provider registered in `SANDBOX_PROVIDER_PATHS` is checked automatically against the pure-v2 surface above (`v2Adapter`, `duplexProcess`, `managedProcess`, `conformance`, `liveTest`).
-- **No new exceptions**: pre-existing legacy v1 providers with known gaps are recorded in `LEGACY_PRIMITIVE_GAPS` inside `scripts/check-sandbox-provider-primitives.mjs` solely as a shrinking ratchet. New providers must pass with **zero** entries in `LEGACY_PRIMITIVE_GAPS`.
-- **Ratchet only shrinks**: once a legacy provider closes a gap, the gate fails until its stale exception entry is deleted.
-- **Explicit degradation over omission**: if a vendor genuinely cannot support pause, checkpoint, environment snapshots, native egress, or native storage mounts, satisfy the v2 contract's explicit degradation semantics (`{ kind: "self" }`, omitting optional `snapshotEnvironment`, port-kit fallbacks) rather than omitting the `./v2` adapter or silently failing at runtime. Omitting `spawnDuplexProcess` or `startManagedProcess` on a new provider is not permitted unless explicitly approved in an ADR.
+- Every provider registered in `SANDBOX_PROVIDER_PATHS` is checked unconditionally against the pure-v2 surface above (`v2Adapter`, `duplexProcess`, `managedProcess`, `conformance`, `liveTest`) with **zero exceptions**.
+- **No legacy v1 exports**: exporting `sandboxFactory` or `sandboxProvider` fails the gate.
+- **Explicit degradation over omission**: if a vendor genuinely cannot support pause, checkpoint, environment snapshots, native egress, or native storage mounts, satisfy the v2 contract's explicit degradation semantics (`{ kind: "self" }`, omitting optional `snapshotEnvironment`, port-kit fallbacks) rather than omitting the `./v2` adapter or silently failing at runtime. Omitting `spawnDuplexProcess` or `startManagedProcess` on a provider is not permitted unless explicitly approved in an ADR.
 
 ## Release
 

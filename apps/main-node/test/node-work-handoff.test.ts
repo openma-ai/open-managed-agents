@@ -6,6 +6,7 @@ import {expect,it} from "vitest";
 import {loadNodeConfig} from "../src/config";
 import {nodeDefaults} from "../src/components";
 import {createNodeControlPlane} from "../src/control-plane";
+import {createFakeNodeSessionSandboxAdapter} from "./helpers/fake-v2-adapter";
 import {LocalSubprocessSandbox} from "../../../packages/sandbox/src/adapters/local-subprocess";
 
 const pause=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
@@ -24,7 +25,7 @@ it.each(["kill", "status", "running", "late-kill", "late-status"] as const)("iso
  const nativeHandles:Array<{getStatus():Promise<string>}>=[];
  const child="const d=JSON.parse(Buffer.from(process.env.ANTHROPIC_WORK_SECRET,'base64url'));fetch(d.api_base_url+'/v1/environments/'+process.env.ANTHROPIC_ENVIRONMENT_ID+'/work/'+process.env.ANTHROPIC_WORK_ID+'/ack',{method:'POST',headers:{authorization:'Bearer '+d.sessions_token}}).then(r=>{if(!r.ok)process.exit(2);setInterval(()=>{},1000)})";
  const config=loadNodeConfig({NODE_ENV:"test",AUTH_DISABLED:"0",API_KEY:"admin",PLATFORM_ROOT_SECRET:"test-root-secret-not-production",PUBLIC_BASE_URL:base,MEMORY_QUEUE:"disabled",LOG_LEVEL:"silent",DATABASE_PATH:join(root,"db.sqlite"),AUTH_DATABASE_PATH:join(root,"auth.sqlite"),SANDBOX_WORKDIR:join(root,"sandboxes"),MEMORY_BLOB_DIR:join(root,"memory"),FILES_BLOB_DIR:join(root,"files"),SESSION_OUTPUTS_DIR:join(root,"outputs"),OPENMA_WORK_RUNNER_COMMAND:process.execPath,OPENMA_WORK_RUNNER_ARGS:JSON.stringify(["-e",child]),OPENMA_ACP_HARNESSES:JSON.stringify([{id:"codex-acp",version:"1",command:process.execPath}])});
- const components=await nodeDefaults(config,{sandbox:async()=>{
+ const components=await nodeDefaults(config,{sessionSandboxAdapter:createFakeNodeSessionSandboxAdapter({create:async()=>{
   const sandbox=new LocalSubprocessSandbox({workdir:join(root,"sandbox-"+sandboxes.length),outputsRoot:join(root,"outputs")});sandboxes.push(sandbox);
   const native=sandbox.startManagedProcess.bind(sandbox);
   sandbox.startManagedProcess=async spec=>{
@@ -32,7 +33,7 @@ it.each(["kill", "status", "running", "late-kill", "late-status"] as const)("iso
    const handle=await native(spec);nativeHandles.push(handle);if(!first)return handle;
    return {...handle,async kill(signal:string){killCalls++;if(kind==="kill"&&fault){entered=true;await gate;lateSettled=true;}await handle.kill(signal);},async getStatus(){statusCalls++;if(kind==="status"&&fault){entered=true;await gate;lateSettled=true;}if(kind==="running"&&fault){entered=true;return "running";}return handle.getStatus();}};
   };return sandbox;
- }});
+ }})});
  const cp=await createNodeControlPlane(components);server.on("request",getRequestListener(cp.fetch));
  let stopping:Promise<void>|undefined;
  try{
