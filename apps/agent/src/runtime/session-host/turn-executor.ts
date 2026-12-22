@@ -32,7 +32,7 @@ import {
 } from "@open-managed-agents/agent-harness";
 import type { RuntimeAgentConfig as AgentConfig } from "@open-managed-agents/api-types";
 import type { BrowserHarness } from "@open-managed-agents/browser-harness";
-import type { SessionBudgetGate } from "@open-managed-agents/domain/sessions";
+import { completeModelEgress, type SessionBudgetGate } from "@open-managed-agents/domain/sessions";
 import {
   budgetReachedStopEvents,
   reportModelSpanUsage,
@@ -45,8 +45,8 @@ import {
 import { encodeRuntimeHistoryEvent } from "@open-managed-agents/managed-agents-adapters-runtime";
 import { cfWorkersAiToMarkdown } from "@open-managed-agents/markdown";
 import type { SessionMemoryResourceFact } from "@open-managed-agents/runtime-resource-contract";
-import { workspaceRootOf } from "@open-managed-agents/sandbox";
-import { clampOutcomeMaxIterations } from "@open-managed-agents/session-outcomes";
+import { isNoEnvironmentSandbox, workspaceRootOf } from "@open-managed-agents/sandbox";
+import { clampOutcomeMaxIterations, OutcomeAuthorityLostError } from "@open-managed-agents/session-outcomes";
 import {
   classifyTerminalReason,
   classifyTurnFailure,
@@ -112,7 +112,12 @@ import {
   type UserToolResultEvent,
 } from "@open-managed-agents/shared";
 import type { LanguageModel } from "ai";
-import { buildCfOutcomeJudgeFn, buildCfOutcomeVerifierContext, runOutcomeSupervisor } from "../outcome-supervisor";
+import {
+  buildCfOutcomeJudgeFn,
+  buildCfOutcomeModelStep,
+  buildCfOutcomeVerifierContext,
+  runOutcomeSupervisor,
+} from "../outcome-supervisor";
 import { acpSandboxExecutionEnv } from "../session-sandbox-token";
 import type { TransientDeltaStreamSink } from "../session-do-control-plane";
 import {
@@ -713,8 +718,10 @@ export async function processSessionDoUserMessage(
   let managedMemoryFailed = false;
   let internalWorkerTurn = false;
   let completedIdleEvent: SessionEvent | undefined;
+  const rawSandbox = await port.getOrCreateSandbox();
+  const isNoEnvSandbox = isNoEnvironmentSandbox(rawSandbox);
   let sandbox = port.bindSandboxToExecution(
-    await port.getOrCreateSandbox(),
+    rawSandbox,
     parentSignal,
     activeFence,
     turnThreadId,
@@ -1143,7 +1150,15 @@ export async function processSessionDoUserMessage(
             },
             readEvaluations: () => port.getOutcomeEvaluations(turnThreadId),
             makeVerifierContext: buildCfOutcomeVerifierContext(port.state.session_id, sandbox),
+            makeModelStep: buildCfOutcomeModelStep(ctx.model),
             makeJudgeFn: buildCfOutcomeJudgeFn(ctx.model),
+            sandbox: isNoEnvSandbox ? null : sandbox,
+            ...(activeFence !== undefined
+              ? { isParentAuthorityCurrent: () => port.isExecutionFenceCurrent(activeFence) }
+              : {}),
+            ...(ctx.budget
+              ? { onStepUsage: (usage) => { completeModelEgress(ctx.budget!, usage); } }
+              : {}),
             runHarnessTurn: async (msg) => {
               try { await runHarness(msg); } catch (err) {
                 revisionFailure = err;
@@ -1162,6 +1177,9 @@ export async function processSessionDoUserMessage(
           return { result: "satisfied" };
         } catch (err) {
           const captured = revisionFailure ?? err;
+          if (captured instanceof OutcomeAuthorityLostError || err instanceof OutcomeAuthorityLostError) {
+            throw new SessionExecutionLostError("process_exited");
+          }
           if (isDoLeaseLost(captured) || isDoLeaseLost(err)) throw isDoLeaseLost(captured) ? captured : err;
           throw isAttemptsFailure(captured) ? captured.error : captured;
         }

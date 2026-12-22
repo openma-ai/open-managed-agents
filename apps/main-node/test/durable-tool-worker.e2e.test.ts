@@ -886,19 +886,59 @@ describe("Node durable tool worker end-to-end", () => {
             });
           }
           judgeCall += 1;
-          const verdictText = JSON.stringify(
+          const sse =
             judgeCall === 1
-              ? { result: "needs_revision", explanation: "Read /workspace/final.txt and include final-v2" }
-              : { result: "satisfied", explanation: "Includes final-v2" },
-          );
-          const sse = [
-            { type: "message_start", message: { ...msg, id: `msg_judge_${judgeCall}`, content: [], stop_reason: null } },
-            { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-            { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: verdictText } },
-            { type: "content_block_stop", index: 0 },
-            { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
-            { type: "message_stop" },
-          ];
+              ? [
+                  { type: "message_start", message: { ...msg, id: `msg_judge_${judgeCall}`, content: [], stop_reason: null } },
+                  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+                  {
+                    type: "content_block_delta",
+                    index: 0,
+                    delta: {
+                      type: "text_delta",
+                      text: JSON.stringify({
+                        result: "needs_revision",
+                        explanation: "Read /workspace/final.txt and include final-v2",
+                      }),
+                    },
+                  },
+                  { type: "content_block_stop", index: 0 },
+                  { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
+                  { type: "message_stop" },
+                ]
+              : judgeCall === 2
+                ? [
+                    { type: "message_start", message: { ...msg, id: `msg_judge_${judgeCall}`, content: [], stop_reason: null } },
+                    { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "eval_read_final", name: "read_file", input: {} } },
+                    {
+                      type: "content_block_delta",
+                      index: 0,
+                      delta: { type: "input_json_delta", partial_json: JSON.stringify({ file_path: "/workspace/final.txt" }) },
+                    },
+                    { type: "content_block_stop", index: 0 },
+                    { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 5 } },
+                    { type: "message_stop" },
+                  ]
+                : [
+                    { type: "message_start", message: { ...msg, id: `msg_judge_${judgeCall}`, content: [], stop_reason: null } },
+                    { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "eval_submit_ok", name: "submit_verdict", input: {} } },
+                    {
+                      type: "content_block_delta",
+                      index: 0,
+                      delta: {
+                        type: "input_json_delta",
+                        partial_json: JSON.stringify({
+                          result: "satisfied",
+                          completeness: "complete",
+                          explanation: "Includes final-v2",
+                          evidence: [{ kind: "file", target: "/workspace/final.txt", summary: "verified final-v2" }],
+                        }),
+                      },
+                    },
+                    { type: "content_block_stop", index: 0 },
+                    { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 5 } },
+                    { type: "message_stop" },
+                  ];
           return new Response(
             sse.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
             { status: 200, headers: { "content-type": "text/event-stream" } },

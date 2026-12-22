@@ -87,7 +87,7 @@ import type { SessionExecutionFence } from "@open-managed-agents/session-runtime
 import { ManagedNodeHarnessRuntime } from "./node-managed-harness-runtime.js";
 import { encodeRuntimeHistoryEvent, encodeRuntimeSessionEvent } from "@open-managed-agents/managed-agents-adapters-runtime";
 import type { SessionEvent } from "@open-managed-agents/api-types";
-import type { SessionBudgetGate } from "@open-managed-agents/domain/sessions";
+import { completeModelEgress, type SessionBudgetGate } from "@open-managed-agents/domain/sessions";
 import {
   clearNodeSessionBudgetGate,
   registerNodeSessionBudgetGate,
@@ -97,7 +97,13 @@ import type { WorkspaceBinding, WorkspacePersistencePort, RuntimeResourceScope }
 import type { NodeManagedWorkspaceCheckpoints } from "./node-managed-workspace-checkpoints.js";
 import { applyEnvironmentPlainEnv } from "./node-environment-env.js";
 import { AttemptScopedSessionMap, ScopedSessionMap } from "./scoped-session-map.js";
-import { clampOutcomeMaxIterations, createSessionOutcomes } from "@open-managed-agents/session-outcomes";
+import {
+  clampOutcomeMaxIterations,
+  createSessionOutcomes,
+  OutcomeAuthorityLostError,
+  type OutcomeEvidenceCompleteness,
+  type OutcomeEvidenceEntry,
+} from "@open-managed-agents/session-outcomes";
 import {
   ManagedNodeSubagents,
   managedEventThread,
@@ -188,12 +194,20 @@ export interface EvaluateManagedNodeOutcome {
   historyEvents: SessionEventView[];
   iteration: number;
   abortSignal: AbortSignal;
+  /** Parent Session's original sandbox when attached; `null` when `environment: none`. */
+  sandbox?: SandboxExecutor | null;
+  /** Optional parent execution fence check so stale attempts never commit verdicts. */
+  isParentAuthorityCurrent?: () => Promise<boolean>;
+  /** Optional per-step grader usage hook for parent session budget metering without double counting. */
+  onStepUsage?: (usage: SpanModelUsageView) => void;
 }
 
 export interface ManagedNodeOutcomeEvaluationResult {
   result: "satisfied" | "needs_revision" | "failed";
   explanation: string;
   usage: SpanModelUsageView;
+  evidence?: OutcomeEvidenceEntry[];
+  completeness?: OutcomeEvidenceCompleteness;
 }
 
 export interface ManagedNodeOutcomeEvaluationPort {
@@ -2019,11 +2033,17 @@ export class DefaultNodeManagedSessionRunner
               event: activeOutcome.event,
               initialIteration: activeOutcome.initialIteration,
               runtime,
+              sandbox,
+              budgetGate: () => budgetGate,
               runHarness,
               isParkedOnWorker: hasParkedWorkerCalls,
               abortSignal: abortController.signal,
             });
           } catch (error) {
+            if (error instanceof OutcomeAuthorityLostError) {
+              executionLostError = new SessionExecutionLostError("process_exited");
+              throw executionLostError;
+            }
             if (error instanceof SessionExecutionLostError) {
               executionLostError = error;
             }
@@ -2330,12 +2350,37 @@ export class DefaultNodeManagedSessionRunner
     event: ManagedNodeDefinedOutcome;
     initialIteration?: number;
     runtime: ManagedNodeHarnessRuntime;
+    sandbox: SandboxExecutor;
+    budgetGate(): SessionBudgetGate | null;
     runHarness(): Promise<void>;
     isParkedOnWorker(): boolean;
     abortSignal: AbortSignal;
   }): Promise<void> {
     const { input, event, runtime } = turn;
     let lastStartId: string | null = null;
+    const isParentAuthorityCurrent =
+      input.executionFence !== undefined && this.dependencies.isExecutionFenceActive !== undefined
+        ? () => this.dependencies.isExecutionFenceActive!(input.executionFence!)
+        : undefined;
+    const resolveEvaluatorSandbox = async (): Promise<SandboxExecutor | null | undefined> => {
+      if (this.dependencies.sandboxMode !== undefined) {
+        const mode = await this.dependencies.sandboxMode({
+          workspaceId: input.workspaceId,
+          session: input.session,
+          environment: input.environment,
+        });
+        if (mode === "none") return null;
+      }
+      const live = this.sandboxes.get(input);
+      if (live !== undefined) {
+        if (isNoEnvironmentSandbox(live)) return null;
+        if (typeof live.exec === "function" && typeof live.readFile === "function") {
+          return turn.sandbox;
+        }
+        return undefined;
+      }
+      return turn.sandbox;
+    };
     const outcomes = createSessionOutcomes<SessionEventView[]>({
       snapshot: () => runtime.getApplicationHistoryEvents(),
       evaluator: {
@@ -2344,6 +2389,15 @@ export class DefaultNodeManagedSessionRunner
           outcome,
           evaluator: {
             evaluate: async ({ iteration, abortSignal, snapshot }) => {
+              const resolvedSandbox = await resolveEvaluatorSandbox();
+              const activeBudgetGate = turn.budgetGate();
+              let meteredViaSteps = false;
+              const onStepUsage = activeBudgetGate !== null
+                ? (stepUsage: SpanModelUsageView) => {
+                    meteredViaSteps = true;
+                    completeModelEgress(activeBudgetGate, spanUsageToTokenUsage(stepUsage));
+                  }
+                : undefined;
               const evaluation = await this.dependencies.outcomes.evaluate({
                 workspaceId: input.workspaceId,
                 session: input.session,
@@ -2352,10 +2406,18 @@ export class DefaultNodeManagedSessionRunner
                 historyEvents: snapshot ?? [],
                 iteration,
                 abortSignal,
+                ...(resolvedSandbox !== undefined ? { sandbox: resolvedSandbox } : {}),
+                ...(isParentAuthorityCurrent !== undefined ? { isParentAuthorityCurrent } : {}),
+                ...(onStepUsage !== undefined ? { onStepUsage } : {}),
               });
+              if (activeBudgetGate !== null && !meteredViaSteps && hasSpanTokens(evaluation.usage)) {
+                completeModelEgress(activeBudgetGate, spanUsageToTokenUsage(evaluation.usage));
+              }
               return {
                 result: evaluation.result,
                 explanation: evaluation.explanation,
+                ...(evaluation.evidence !== undefined ? { evidence: evaluation.evidence } : {}),
+                ...(evaluation.completeness !== undefined ? { completeness: evaluation.completeness } : {}),
                 usage: {
                   input_tokens: evaluation.usage.inputTokens,
                   output_tokens: evaluation.usage.outputTokens,
@@ -2474,6 +2536,29 @@ export class DefaultNodeManagedSessionRunner
       await subagents.archiveThread(input.threadId);
     }
   }
+}
+
+function spanUsageToTokenUsage(usage: SpanModelUsageView): {
+  input_tokens: number;
+  output_tokens: number;
+  cache_creation_input_tokens?: number;
+  cache_read_input_tokens?: number;
+} {
+  return {
+    input_tokens: usage.inputTokens,
+    output_tokens: usage.outputTokens,
+    ...(usage.cacheCreationInputTokens > 0 ? { cache_creation_input_tokens: usage.cacheCreationInputTokens } : {}),
+    ...(usage.cacheReadInputTokens > 0 ? { cache_read_input_tokens: usage.cacheReadInputTokens } : {}),
+  };
+}
+
+function hasSpanTokens(usage: SpanModelUsageView): boolean {
+  return (
+    usage.inputTokens > 0
+    || usage.outputTokens > 0
+    || usage.cacheCreationInputTokens > 0
+    || usage.cacheReadInputTokens > 0
+  );
 }
 
 function isLeaseLostAbortSignal(signal: AbortSignal): boolean {

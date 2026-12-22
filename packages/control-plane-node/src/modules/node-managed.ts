@@ -37,7 +37,6 @@ import {
 } from "@open-managed-agents/agent-harness";
 import { createNodeCodemodeRuntime } from "@open-managed-agents/agent-harness/codemode-node";
 
-import { generateText } from "ai";
 
 import { createBuiltinCapDeviceFlow } from "@open-managed-agents/oma-cap-adapter";
 import { buildMcpOAuthCliRoutes, buildMcpOAuthCliCallback, buildCapCliDeviceFlowRoutes, buildMcpOAuthRoutes, buildCredentialRoutes as buildManagedCredentialRoutes, buildDeploymentRoutes as buildManagedDeploymentRoutes, buildDeploymentRunRoutes as buildManagedDeploymentRunRoutes, buildDreamRoutes as buildManagedDreamRoutes, buildEnvironmentRoutes as buildManagedEnvironmentRoutes, buildEnvironmentWorkRoutes as buildManagedEnvironmentWorkRoutes, buildFileRoutes as buildManagedFileRoutes, buildMemoryStoreRoutes as buildManagedMemoryStoreRoutes, buildMemoryRoutes as buildManagedMemoryRoutes, buildMemoryVersionRoutes as buildManagedMemoryVersionRoutes, buildModelRoutes as buildManagedModelRoutes, buildSkillRoutes as buildManagedSkillRoutes, buildSkillVersionRoutes as buildManagedSkillVersionRoutes, buildTunnelCertificateRoutes as buildManagedTunnelCertificateRoutes, buildTunnelRoutes as buildManagedTunnelRoutes, buildVaultRoutes as buildManagedVaultRoutes, buildUserProfileRoutes as buildManagedUserProfileRoutes } from "@open-managed-agents/managed-agents-api";
@@ -85,7 +84,7 @@ import { nanoid } from "nanoid";
 
 import { toLegacyHarnessAgentConfig, toLegacyHarnessEnvironmentConfig, resolveNodeManagedAuxiliaryToolModel } from "../lib/node-managed-agent-codec.js";
 import { NodeManagedConfirmedToolExecutor } from "../lib/node-managed-confirmed-tool-executor.js";
-import { NodeManagedOutcomeEvaluator } from "../lib/node-managed-outcome-evaluator.js";
+import { NodeManagedOutcomeEvaluator, runNodeOutcomeModelStep } from "../lib/node-managed-outcome-evaluator.js";
 import { ManagedCredentialResolver, createCredentialEgressRelay, createEgressSignRateLimiter } from "@open-managed-agents/managed-credential-resolver";
 import { authenticateSandboxEgress, createVaultPlaceholders, EGRESS_CA_CIPHER_PURPOSE } from "@open-managed-agents/sandbox-gateway";
 import { isSessionExecutionFenceActive, sessionExecutionLeasesFrom, type SessionExecutionAttemptRef } from "@open-managed-agents/session-runtime/execution-lease";
@@ -354,21 +353,7 @@ export async function createManagedNodeRuntime(
     outcomes: new NodeManagedOutcomeEvaluator({
       buildModel: ({ workspaceId, session }) =>
         buildNodeLanguageModel(workspaceId, session.agent.model),
-      judge: async ({ model, system, prompt, abortSignal }) => {
-        const result = await generateText({
-          model,
-          system,
-          prompt,
-          abortSignal,
-        });
-        return {
-          text: result.text,
-          usage: {
-            inputTokens: result.usage.inputTokens ?? 0,
-            outputTokens: result.usage.outputTokens ?? 0,
-          },
-        };
-      },
+      modelStep: runNodeOutcomeModelStep,
       rubricFiles: (workspaceId) => ({
         read: async ({ fileId }) => {
           const download = await managedPlatform
