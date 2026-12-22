@@ -141,7 +141,11 @@ describe("createIndependentSandboxOutcomeEvaluator", () => {
       snapshot: () => [...history],
       evaluator: createIndependentSandboxOutcomeEvaluator({
         modelStep: () => async (input) => {
-          seenInputs.push(structuredClone(input));
+          seenInputs.push({
+            ...input,
+            messages: structuredClone(input.messages),
+            tools: structuredClone(input.tools),
+          });
           const next = scriptedSteps[stepIndex++];
           if (!next) throw new Error(`unexpected step ${stepIndex}`);
           return next;
@@ -409,7 +413,11 @@ describe("createIndependentSandboxOutcomeEvaluator", () => {
     let step = 0;
     const evaluator = createIndependentSandboxOutcomeEvaluator<unknown[]>({
       modelStep: () => async (input) => {
-        recordedSteps.push(structuredClone(input));
+        recordedSteps.push({
+          ...input,
+          messages: structuredClone(input.messages),
+          tools: structuredClone(input.tools),
+        });
         step += 1;
         if (step === 1) {
           return {
