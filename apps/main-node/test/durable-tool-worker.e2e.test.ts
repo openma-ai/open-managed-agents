@@ -475,7 +475,7 @@ describe("Node durable tool worker end-to-end", () => {
     }
   }, 30_000);
 
-  it.each([false, true])("cancels an in-flight durable tool request and answers the follow-up once (queued before interrupt: %s)", async (queued) => {
+  it.each([0, 1, 3])("cancels an in-flight durable tool request and answers once (%i messages queued before stop)", async (queued) => {
     let toolStarted = false;
     let releaseSlow!: () => void;
     const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
@@ -498,12 +498,16 @@ describe("Node durable tool worker end-to-end", () => {
     });
 
     try {
+      let followUpInput = "";
       const faux = fauxProvider({ tokensPerSecond: 100_000 });
       faux.setResponses([
         fauxAssistantMessage([
           fauxToolCall("bash", { command: "sleep-forever" }, { id: "slow_bash_1" }),
         ], { stopReason: "toolUse" }),
-        fauxAssistantMessage("Recovered cleanly on follow-up turn."),
+        (context) => {
+          followUpInput = JSON.stringify(context.messages);
+          return fauxAssistantMessage("Recovered cleanly on follow-up turn.");
+        },
       ]);
       const models = createModels();
       models.setProvider(faux.provider);
@@ -539,14 +543,14 @@ describe("Node durable tool worker end-to-end", () => {
       await expect.poll(() => toolStarted, { timeout: 15_000 }).toBe(true);
       expect((await rig.request(`/v1/sessions/${session.id}`)).status).toBe("running");
 
-      const followUp = () => rig.request(`/v1/sessions/${session.id}/events`, {
-        events: [{ type: "user.message", content: [{ type: "text", text: "Continue." }] }],
+      const messages = Array.from({ length: queued || 1 }, (_, i) => `follow-up-${i}`);
+      const followUp = (text: string) => rig.request(`/v1/sessions/${session.id}/events`, {
+        events: [{ type: "user.message", content: [{ type: "text", text }] }],
       });
       if (queued) {
-        await followUp();
-        const inputs = (await rig.history(session.id)).filter(e => e.type === "user.message");
-        expect(inputs).toHaveLength(2);
-        expect(inputs.find(e => e.processed_at === null)?.content).toMatchObject([{ text: "Continue." }]);
+        for (const text of messages) await followUp(text);
+        const pending = (await rig.history(session.id)).filter(e => e.type === "user.message" && e.processed_at === null);
+        expect(pending).toHaveLength(queued);
       }
 
       // Interrupt while the worker owns the in-flight tool request.
@@ -572,7 +576,7 @@ describe("Node durable tool worker end-to-end", () => {
       expect(afterInterrupt.some((e) => e.type === "user.tool_result" && e.tool_use_id === "slow_bash_1")).toBe(false);
       expect(afterInterrupt.some((e) => e.type === "session.status_idle" && e.stop_reason?.type === "end_turn")).toBe(true);
 
-      if (!queued) await followUp();
+      if (!queued) await followUp(messages[0]!);
       await expect.poll(
         async () => (await rig.history(session.id)).some(
           (e) => e.type === "agent.message" && JSON.stringify(e.content).includes("Recovered cleanly on follow-up turn."),
@@ -583,6 +587,7 @@ describe("Node durable tool worker end-to-end", () => {
       const completed = await rig.history(session.id);
       expect(completed.filter(e => e.type === "agent.message")).toHaveLength(1);
       expect(completed.filter(e => e.type === "session.status_idle")).toHaveLength(2);
+      expect(followUpInput.match(/follow-up-\d+/g)).toEqual(messages);
       expect(faux.state.callCount).toBe(2);
     } finally {
       releaseSlow();

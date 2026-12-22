@@ -317,7 +317,14 @@ export class ApplicationBackedNodeManagedSessionRuntimeEngine
       .historyFor(input.workspaceId)
       .loadSessionRuntimeHistory({ sessionId: input.sessionId });
     if (history.type === "not_found") return { defer: [], release: [] };
-    return planRequiresActionQueue(history.events, input.events);
+    const plan = planRequiresActionQueue(history.events, input.events);
+    if (plan.release.length < 2 || !history.orderedEvents || !input.events.some(e => e.type === "user.interrupt")) {
+      return plan;
+    }
+    // Unprocessed rows tie on processed_at. Use their original admission
+    // positions, not random event IDs, for the post-interrupt turn.
+    const pending = new Map(plan.release.map(event => [event.id, event]));
+    return { ...plan, release: history.orderedEvents.flatMap(({ event }) => pending.get(event.id) ?? []) };
   }
 
   async accept(input: ExecuteNodeManagedSessionEvents): Promise<void> {
@@ -811,7 +818,10 @@ export class DefaultNodeManagedSessionRuntimeDriver
     await this.drainOutputChain(input, fence?.attemptId ?? UNSCOPED_ATTEMPT_KEY);
     if (interrupting && plan.release.length > 0 && !signal.aborted) {
       const drain = { ...accepted, events: plan.release };
-      await this.markQueuedInputsProcessed({ ...drain, executionFence: fence });
+      // Distinct stamps preserve that order when the runner reloads history.
+      for (const event of plan.release) {
+        await this.markQueuedInputsProcessed({ ...drain, events: [event], executionFence: fence });
+      }
       await this.dependencies.engine.accept({
         ...drain,
         ...(fence !== undefined && { executionFence: fence }),
