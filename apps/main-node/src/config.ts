@@ -18,13 +18,18 @@ import { EMPTY_SANDBOX_IMAGE_CATALOG, parseSandboxImageCatalog } from "@open-man
 import {
   parseAllowHosts,
   parseNodeRole,
+  parseVirtualUnitPricingCatalog,
+  parseWorkspaceQuotaPolicy,
   type BlobBackendConfig,
   type DatabaseConfig,
   type NodeConfig,
   type NodeEnvironment,
   type NodeProcessMode,
   type NodeRole,
+  type NodeUsageConfig,
   type RealtimeFanoutConfig,
+  type VirtualUnitPricingCatalog,
+  type WorkspaceQuotaPolicy,
 } from "@open-managed-agents/control-plane-node";
 
 import { resolveNodeProcessMode, validateNodeProcessEnvironment } from "./process-mode.js";
@@ -38,6 +43,9 @@ export {
   type DatabaseConfig,
   type NodeConfig,
   type NodeEnvironment,
+  type NodeUsageConfig,
+  type VirtualUnitPricingCatalog,
+  type WorkspaceQuotaPolicy,
 } from "@open-managed-agents/control-plane-node";
 
 export class NodeConfigError extends TypeError {
@@ -184,6 +192,35 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
 
   const skillSourceAllowHosts = attempt<string[]>([], () => parseAllowHosts(env.SKILL_SOURCES_ALLOW_HOSTS));
   const sandboxImages = attempt(EMPTY_SANDBOX_IMAGE_CATALOG, () => parseSandboxImageCatalog(env.SANDBOX_IMAGES));
+  const virtualUnitPricing = env.OMA_VIRTUAL_UNIT_PRICES?.trim()
+    ? attempt<VirtualUnitPricingCatalog | undefined>(undefined, () =>
+        parseVirtualUnitPricingCatalog(env.OMA_VIRTUAL_UNIT_PRICES, "OMA_VIRTUAL_UNIT_PRICES"),
+      )
+    : undefined;
+  const workspaceQuota = env.OMA_WORKSPACE_QUOTA?.trim()
+    ? attempt<WorkspaceQuotaPolicy | undefined>(undefined, () =>
+        parseWorkspaceQuotaPolicy(env.OMA_WORKSPACE_QUOTA, "OMA_WORKSPACE_QUOTA"),
+      )
+    : undefined;
+  const rawQuotaOnError = env.OMA_WORKSPACE_QUOTA_ON_ERROR?.trim();
+  let quotaOnError: NodeUsageConfig["quotaOnError"];
+  if (rawQuotaOnError !== undefined && rawQuotaOnError !== "") {
+    if (rawQuotaOnError === "fail_open" || rawQuotaOnError === "fail_closed") {
+      quotaOnError = rawQuotaOnError;
+    } else {
+      problems.push(
+        `OMA_WORKSPACE_QUOTA_ON_ERROR must be "fail_open" or "fail_closed"; received ${JSON.stringify(rawQuotaOnError)}`,
+      );
+    }
+  }
+  const usage: NodeUsageConfig | undefined =
+    virtualUnitPricing !== undefined || workspaceQuota !== undefined || quotaOnError !== undefined
+      ? {
+          ...(virtualUnitPricing !== undefined && { virtualUnitPricing }),
+          ...(workspaceQuota !== undefined && { workspaceQuota }),
+          ...(quotaOnError !== undefined && { quotaOnError }),
+        }
+      : undefined;
   const executionLeaseTtlMs = integer("OMA_SESSION_EXECUTION_LEASE_TTL_MS", DEFAULT_SESSION_EXECUTION_LEASE_TTL_MS, { min: 3 });
   const executionProgressTimeoutMs = integer("OMA_SESSION_EXECUTION_PROGRESS_TIMEOUT_MS", executionLeaseTtlMs, { min: 1 });
   const executionReconcileIntervalMs = env.OMA_SESSION_EXECUTION_RECONCILE_INTERVAL_MS?.trim()
@@ -259,6 +296,7 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
       environment: env,
       images: sandboxImages,
     },
+    ...(usage !== undefined && { usage }),
   };
 
   if (problems.length > 0) throw new NodeConfigError(problems);

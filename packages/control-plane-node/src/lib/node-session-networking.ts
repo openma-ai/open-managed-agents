@@ -13,17 +13,23 @@ import {
 } from "@open-managed-agents/domain/networking";
 import {
   SandboxCredentialAdmission,
-  SessionCreateAdmissionService,
   type Environment,
   type Session,
   type SessionCreateAdmissionDecision,
   type SessionCreateAdmissionInput,
+  type SessionCreateAdmissionLogger,
   type SessionCreateAdmissionPort,
   type SessionEnvironmentSourcePort,
   type SessionVaultAdmissionInput,
+  type WorkspaceUsageSourcePort,
 } from "@open-managed-agents/managed-agents-application";
 import type { CredentialEgressScope } from "@open-managed-agents/managed-credential-resolver";
+import type { Logger } from "@open-managed-agents/observability";
 import type { SandboxNetworkEnforcement } from "@open-managed-agents/sandbox-port-kit";
+import type { SqlClient } from "@open-managed-agents/sql-client";
+
+import type { NodeUsageConfig } from "../config.js";
+import { createNodeWhiteBoxAdmission } from "./node-whitebox-quota.js";
 
 export interface NodeEgressNetworkingContext {
   session: Pick<Session, "agent" | "resources">;
@@ -108,7 +114,7 @@ export class LimitedNetworkingAdmission implements SessionCreateAdmissionPort {
   }
 }
 
-/** Composes Node Session-create admission: credential substitution + limited networking capability check. */
+/** Composes Node Session-create admission: limited networking + credential substitution + white-box quota + optional custom hook. */
 export function createNodeSessionAdmission(deps: {
   substitutes(): boolean;
   credentialIds(scope: { workspaceId: string; vaultIds: readonly string[] }): Promise<readonly string[]>;
@@ -117,8 +123,21 @@ export function createNodeSessionAdmission(deps: {
   providerName(): string;
   environments: SessionEnvironmentSourcePort;
   allowAdvisoryLimitedNetworking?: boolean;
+  sql?: SqlClient;
+  usage?: NodeUsageConfig;
+  workspaceUsageSource?: WorkspaceUsageSourcePort;
+  customAdmission?: SessionCreateAdmissionPort;
+  clock?: { now(): Date };
+  logger?: Logger | SessionCreateAdmissionLogger;
 }): SessionCreateAdmissionPort {
-  const base = new SessionCreateAdmissionService({ clock: { now: () => new Date() } });
+  const base = createNodeWhiteBoxAdmission({
+    sql: deps.sql,
+    usage: deps.usage,
+    workspaceUsageSource: deps.workspaceUsageSource,
+    customAdmission: deps.customAdmission,
+    clock: deps.clock,
+    logger: deps.logger,
+  });
   const credentials = new SandboxCredentialAdmission(base, {
     substitutes: deps.substitutes,
     credentialIds: deps.credentialIds,

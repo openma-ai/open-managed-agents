@@ -118,6 +118,12 @@ export async function nodeDefaults(
     realtime,
     blobs,
     ...(overrides.stores !== undefined && { stores: overrides.stores }),
+    ...(overrides.sessionCreateAdmission !== undefined && {
+      sessionCreateAdmission: overrides.sessionCreateAdmission,
+    }),
+    ...(overrides.workspaceUsageSource !== undefined && {
+      workspaceUsageSource: overrides.workspaceUsageSource,
+    }),
   };
 }
 

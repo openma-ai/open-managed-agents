@@ -876,6 +876,133 @@ binding, same shared INTEGRATIONS_DB.
 want to reconcile their own metering. Self-host deployments leave the
 guard secret unset and the endpoint returns 503.
 
+## White-box usage pricing, workspace quotas, and custom admission hooks
+
+Open Managed Agents keeps real model list pricing (`list_cost_pico`,
+`budget.max_list_cost`, `stop_reason: { type: "budget_reached" }`, and cost
+attribution) in OSS and exposes a white-box, configurable usage → spend →
+admission path with **no wallet or customer charging** baked into OSS.
+
+### Default behavior
+
+When `OMA_WORKSPACE_QUOTA` is unset, Session creation defaults to **admit-all**
+with zero extra database reads.
+
+### 1. Virtual-unit pricing (`OMA_VIRTUAL_UNIT_PRICES`)
+
+Alongside per-model token prices configured on Model Cards, operators can
+configure deterministic integer-picodollar (`1e-12` USD, zero float drift)
+unit prices for runtime resources or arbitrary custom virtual units via
+`OMA_VIRTUAL_UNIT_PRICES` (both Node and Cloudflare):
+
+```bash
+OMA_VIRTUAL_UNIT_PRICES='{
+  "version": 1,
+  "currency": "USD",
+  "units": {
+    "sandbox_active_seconds": { "usd_per_units": "0.003", "unit_quantity": 60 },
+    "browser_active_seconds": { "usd_per_units": "0.01", "unit_quantity": 60 },
+    "tool_invocations": { "usd_per_units": "0.005", "unit_quantity": 100 }
+  }
+}'
+```
+
+Each rule accepts:
+
+- `usd_per_units`: non-negative decimal USD string (up to 12 fractional digits).
+- `unit_quantity` (optional, default `1`): positive integer denominator.
+- `rounding` (optional, default `"half_up"`): `"floor"`, `"half_up"`, or `"ceil"`.
+
+### 2. Optional workspace budget / quota (`OMA_WORKSPACE_QUOTA`)
+
+To enforce per-workspace spend caps (combined model list cost + virtual-unit
+cost in picodollars) and/or raw virtual-unit count caps before persisting new
+Sessions, set `OMA_WORKSPACE_QUOTA` (supported identically on SQLite,
+PostgreSQL, MySQL, and Cloudflare D1):
+
+```bash
+OMA_WORKSPACE_QUOTA='{
+  "window": { "type": "calendar_month_utc" },
+  "apply_to_local_runtime": false,
+  "default_limits": {
+    "max_total_spend_usd": "25.00",
+    "max_virtual_units": {
+      "sandbox_active_seconds": 36000,
+      "sessions_created": 500
+    }
+  },
+  "workspaces": {
+    "ws_vip": { "max_total_spend_usd": "200.00" },
+    "ws_exempt": null
+  },
+  "deny_response": {
+    "status": 429,
+    "error_type": "workspace_quota_exceeded",
+    "code": "monthly_budget_cap",
+    "message": "Workspace monthly usage quota exceeded",
+    "extra": { "docs_url": "https://example.com/quotas" }
+  }
+}'
+```
+
+- **Windows**: `"total"`, `"calendar_day_utc"`, `"calendar_month_utc"`, or
+  `{ "type": "rolling_seconds", "seconds": 3600 }`.
+- **Caps**: `max_total_spend_usd` / `max_total_spend_pico`,
+  `max_model_list_cost_usd` / `max_model_list_cost_pico`,
+  `max_virtual_units_spend_usd` / `max_virtual_units_spend_pico`, and
+  `max_virtual_units` (independent unit-count limits).
+- **Custom deny response**: configure `status` (`400`–`599`, default `429`),
+  `error_type`, `code`, `message`, `extra` top-level JSON fields, or a full
+  `body` JSON object override.
+- **Usage source error mode**: set `OMA_WORKSPACE_QUOTA_ON_ERROR=fail_closed`
+  to return `503` if usage reads fail (default: `fail_open`).
+- By default, `SqlWorkspaceUsageSource` aggregates exact `list_cost_pico` and
+  session counters from `managed_sessions` plus resource counters from
+  `usage_events`.
+
+### 3. Programmatic admission hooks (hosted billing / external policy)
+
+Customer charging, wallets, and bespoke org policies stay outside OSS and plug
+in via the generic `SessionCreateAdmissionPort` and `WorkspaceUsageSourcePort`
+hooks without modifying core packages:
+
+```ts
+import {
+  createNodeControlPlane,
+  loadNodeConfig,
+  nodeDefaults,
+} from "@open-managed-agents/main-node";
+
+const config = loadNodeConfig(process.env);
+const controlPlane = await createNodeControlPlane(
+  await nodeDefaults(config, {
+    // Optional: supply custom virtual-unit counters (e.g. Redis / ClickHouse)
+    workspaceUsageSource: myUsageSource,
+    // Optional: plug in hosted policy/charging via the generic admission hook
+    sessionCreateAdmission: {
+      async admit(input) {
+        const verdict = await myPolicyService.checkCreate(input);
+        if (!verdict.allowed) {
+          return {
+            type: "admission_denied",
+            status: verdict.httpStatus,
+            code: verdict.code,
+            message: verdict.message,
+            body: verdict.jsonBody,
+          };
+        }
+        return { type: "admitted" };
+      },
+    },
+  }),
+);
+```
+
+On Cloudflare, `cfSessionCreateAdmission(env, kv, sandboxCredentials, options)`
+accepts `{ sql, workspaceUsageSource, workspaceQuota, virtualUnitPricing, customAdmission }`
+while preserving existing `RL_SESSIONS_TENANT`, `SESSION_DAILY_CAP_PER_TENANT`,
+`USAGE_METER`, and `SandboxCredentialAdmission` (`admit` and `admitVaultUpdate`).
+
 ## Local provider chaos lab
 
 The repository includes an opt-in local cluster runner for exercising a real

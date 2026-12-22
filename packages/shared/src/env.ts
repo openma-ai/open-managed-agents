@@ -81,6 +81,15 @@ export interface Env {
    *  apps/main/src/quotas.ts. The number is the cap; absent or "0" =
    *  feature off (OSS-friendly). Counter key auto-expires next day. */
   SESSION_DAILY_CAP_PER_TENANT?: number;
+  /** Optional JSON virtual-unit pricing catalog (`VirtualUnitPricingCatalog`)
+   *  for white-box spend calculation alongside model list prices. */
+  OMA_VIRTUAL_UNIT_PRICES?: string;
+  /** Optional JSON workspace budget/quota policy (`WorkspaceQuotaPolicy`).
+   *  Unset → admit-all with zero overhead. */
+  OMA_WORKSPACE_QUOTA?: string;
+  /** Error mode if reading workspace usage fails during quota admission:
+   *  "fail_open" (default) or "fail_closed" (503). */
+  OMA_WORKSPACE_QUOTA_ON_ERROR?: string;
   /** Single-upload body size cap in bytes for POST /v1/files and
    *  POST /v1/skills/:id/versions. Default 25MB if unset. */
   UPLOAD_MAX_BYTES?: number;

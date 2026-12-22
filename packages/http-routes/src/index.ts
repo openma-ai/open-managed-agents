@@ -30,10 +30,14 @@ export type {
 
 export { buildHarnessCatalogRoutes } from "./harnesses";
 
-export { buildSessionRoutes } from "./sessions";
+export {
+  buildSessionRoutes,
+  sessionCreateDecisionToHttpRejection,
+} from "./sessions";
 export type {
   SessionRoutesDeps,
   SessionLifecycleHooks,
+  SessionCreateAdmissionDecisionLike,
   OutputsAdapter,
 } from "./sessions";
 export {

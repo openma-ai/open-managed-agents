@@ -187,6 +187,56 @@ describe("loadNodeConfig", () => {
     expect(() => loadNodeConfig({ ...minimal, OPENMA_PROCESS_MODE: "serverless", DATABASE_URL: "mysql://u:p@h/db" }))
       .toThrow(/DATABASE_URL must be PostgreSQL in serverless mode/);
   });
+
+  it("parses OMA_VIRTUAL_UNIT_PRICES, OMA_WORKSPACE_QUOTA, and OMA_WORKSPACE_QUOTA_ON_ERROR with strict validation", () => {
+    expect(loadNodeConfig(minimal).usage).toBeUndefined();
+
+    const config = loadNodeConfig({
+      ...minimal,
+      OMA_VIRTUAL_UNIT_PRICES: JSON.stringify({
+        version: 1,
+        currency: "USD",
+        units: {
+          sandbox_active_seconds: { usd_per_units: "0.003", unit_quantity: 60 },
+        },
+      }),
+      OMA_WORKSPACE_QUOTA: JSON.stringify({
+        window: { type: "calendar_month_utc" },
+        default_limits: {
+          max_total_spend_usd: "10.00",
+          max_virtual_units: { sandbox_active_seconds: 3600 },
+        },
+        deny_response: {
+          status: 429,
+          error_type: "workspace_quota_exceeded",
+          code: "monthly_cap",
+          message: "Monthly workspace quota exceeded",
+        },
+      }),
+      OMA_WORKSPACE_QUOTA_ON_ERROR: "fail_closed",
+    });
+
+    expect(config.usage?.virtualUnitPricing?.units.sandbox_active_seconds).toEqual({
+      usd_per_units: "0.003",
+      unit_quantity: 60,
+    });
+    expect(config.usage?.workspaceQuota?.defaultLimits?.maxTotalSpendUsd).toBe("10.00");
+    expect(config.usage?.workspaceQuota?.defaultLimits?.maxVirtualUnits).toEqual({
+      sandbox_active_seconds: 3600n,
+    });
+    expect(config.usage?.quotaOnError).toBe("fail_closed");
+
+    // Redaction serializes BigInt limits cleanly without throwing.
+    const redactedJson = JSON.stringify(redactNodeConfig(config));
+    expect(redactedJson).toContain("\"sandbox_active_seconds\":\"3600\"");
+
+    expect(() => loadNodeConfig({ ...minimal, OMA_VIRTUAL_UNIT_PRICES: "{bad" }))
+      .toThrow(/OMA_VIRTUAL_UNIT_PRICES must be valid JSON/);
+    expect(() => loadNodeConfig({ ...minimal, OMA_WORKSPACE_QUOTA: JSON.stringify({ deny_response: { status: 200 } }) }))
+      .toThrow(/between 400 and 599/);
+    expect(() => loadNodeConfig({ ...minimal, OMA_WORKSPACE_QUOTA_ON_ERROR: "ignore" }))
+      .toThrow(/OMA_WORKSPACE_QUOTA_ON_ERROR must be "fail_open" or "fail_closed"/);
+  });
 });
 
 describe("redactNodeConfig", () => {

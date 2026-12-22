@@ -60,6 +60,7 @@ describe("Managed Agents SQL adapter boundary", () => {
       "../src/work-inputs.ts",
       "../src/work-model-egress.ts",
       "../src/work-outcome-interrupt.ts",
+      "../src/workspace-usage-sql-source.ts",
     ]);
 
     for (const source of Object.values(adapterSources)) {

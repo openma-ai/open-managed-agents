@@ -7,6 +7,10 @@
 // Nothing here opens a connection or picks a driver.
 
 import type { EmailSender } from "@open-managed-agents/email";
+import type {
+  SessionCreateAdmissionPort,
+  WorkspaceUsageSourcePort,
+} from "@open-managed-agents/managed-agents-application";
 import type { NodeDatabase } from "@open-managed-agents/node-database";
 import type { NodePlatformStores } from "@open-managed-agents/platform-node";
 
@@ -48,6 +52,17 @@ export interface NodeComponents {
   blobs: NodeBlobs;
   /** Replace individual managed-platform stores; anything omitted is SQL-backed. */
   stores?: Partial<NodePlatformStores>;
+  /**
+   * Optional custom Session-create admission hook (e.g. hosted policy or
+   * external quota/entitlement check). Composed after OSS request validation
+   * and optional white-box workspace quota checks; omitted = admit-all.
+   */
+  sessionCreateAdmission?: SessionCreateAdmissionPort;
+  /**
+   * Optional custom workspace usage source for white-box quota admission.
+   * Omitted = SQL-backed source over `managed_sessions` and `usage_events`.
+   */
+  workspaceUsageSource?: WorkspaceUsageSourcePort;
 }
 
 export type NodeComponentOverrides = Partial<Omit<NodeComponents, "config">>;

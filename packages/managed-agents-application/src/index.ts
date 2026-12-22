@@ -19,6 +19,7 @@ export * from "./memories/application";
 export * from "./memories/versions-application";
 export * from "./models/application";
 export * from "./sessions/admission";
+export * from "./sessions/workspace-quota-admission";
 export * from "./sessions/application";
 export * from "./sessions/resource-resolver-service";
 export * from "./session-events/application";

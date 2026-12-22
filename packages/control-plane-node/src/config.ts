@@ -6,12 +6,25 @@
 // reads the environment itself.
 
 import type { McpOAuthPresetClient, McpOAuthPresetKey } from "@open-managed-agents/managed-agents-adapters-http";
+import {
+  parseVirtualUnitPricingCatalog,
+  parseWorkspaceQuotaPolicy,
+  serializeWorkspaceQuotaPolicyForDiagnostics,
+  type VirtualUnitPricingCatalog,
+  type WorkspaceQuotaPolicy,
+} from "@open-managed-agents/domain/usage-pricing";
 import type { SandboxImageCatalog } from "@open-managed-agents/sandbox";
 
 import type { NodeRole } from "./lib/node-role-layers.js";
 
 export type { NodeRole, NodeRoleCapabilities } from "./lib/node-role-layers.js";
 export { NODE_ROLES, parseNodeRole, resolveNodeRoleCapabilities } from "./lib/node-role-layers.js";
+export {
+  parseVirtualUnitPricingCatalog,
+  parseWorkspaceQuotaPolicy,
+  type VirtualUnitPricingCatalog,
+  type WorkspaceQuotaPolicy,
+};
 
 export type NodeEnvironment = Readonly<Record<string, string | undefined>>;
 
@@ -52,6 +65,23 @@ export type BlobBackendConfig =
       requestChecksumCalculation?: "WHEN_REQUIRED" | "WHEN_SUPPORTED";
       conditionalCreate?: "if-none-match" | "oss-forbid-overwrite";
     };
+
+export interface NodeUsageConfig {
+  /**
+   * OMA_VIRTUAL_UNIT_PRICES: optional operator virtual-unit pricing catalog
+   * (deterministic integer picodollars).
+   */
+  virtualUnitPricing?: VirtualUnitPricingCatalog;
+  /**
+   * OMA_WORKSPACE_QUOTA: optional per-workspace budget/quota policy.
+   * Absent: admit-all with zero storage reads.
+   */
+  workspaceQuota?: WorkspaceQuotaPolicy;
+  /**
+   * OMA_WORKSPACE_QUOTA_ON_ERROR: `"fail_open"` (default) or `"fail_closed"`.
+   */
+  quotaOnError?: "fail_open" | "fail_closed";
+}
 
 export interface NodeConfig {
   processMode: NodeProcessMode;
@@ -163,6 +193,8 @@ export interface NodeConfig {
      */
     images?: SandboxImageCatalog;
   };
+  /** Optional white-box virtual-unit pricing and workspace quota admission settings. */
+  usage?: NodeUsageConfig;
 }
 
 /**
@@ -212,5 +244,18 @@ export function redactNodeConfig(config: NodeConfig): Record<string, unknown> {
       Object.entries(config.mcpOAuthPresets).map(([key, preset]) => [key, { clientId: preset!.clientId, clientSecret: "***" }]),
     ),
     email: config.email === null ? null : { ...config.email, pass: mask(config.email.pass) },
+    ...(config.usage !== undefined && {
+      usage: {
+        ...(config.usage.virtualUnitPricing !== undefined && {
+          virtualUnitPricing: config.usage.virtualUnitPricing,
+        }),
+        ...(config.usage.workspaceQuota !== undefined && {
+          workspaceQuota: serializeWorkspaceQuotaPolicyForDiagnostics(config.usage.workspaceQuota),
+        }),
+        ...(config.usage.quotaOnError !== undefined && {
+          quotaOnError: config.usage.quotaOnError,
+        }),
+      },
+    }),
   };
 }
