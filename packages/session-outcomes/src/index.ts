@@ -21,6 +21,10 @@ export {
   createSessionOutcomes,
   clampOutcomeMaxIterations,
   outcomeFeedbackText,
+  OutcomeAuthorityLostError,
+  type OutcomeEvidenceKind,
+  type OutcomeEvidenceEntry,
+  type OutcomeEvidenceCompleteness,
   type SessionOutcome,
   type SessionOutcomeRubric,
   type SessionOutcomeResult,
@@ -49,3 +53,20 @@ export {
   type SessionOutcomeRubricFile,
   type VerifierOutcomeEvaluatorDependencies,
 } from "./verifier-evaluator.js";
+
+export {
+  createIndependentSandboxOutcomeEvaluator,
+  parseSandboxExecOutput,
+  INDEPENDENT_EVALUATOR_SANDBOX_TOOLS,
+  INDEPENDENT_EVALUATOR_TRAJECTORY_TOOLS,
+  type OutcomeEvaluatorSandboxPort,
+  type OutcomeEvaluatorToolDefinition,
+  type OutcomeEvaluatorToolCall,
+  type OutcomeEvaluatorToolResultItem,
+  type OutcomeEvaluatorMessage,
+  type OutcomeEvaluatorModelStepInput,
+  type OutcomeEvaluatorModelStepResult,
+  type OutcomeEvaluatorModelStepFn,
+  type IndependentEvaluatorLimits,
+  type IndependentSandboxOutcomeEvaluatorDependencies,
+} from "./independent-evaluator.js";

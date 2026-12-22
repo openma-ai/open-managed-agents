@@ -32,7 +32,7 @@ import {
 } from "@open-managed-agents/agent-harness";
 import { makeCoalescedHarnessStreamBridge } from "@open-managed-agents/agent-harness/brain-step";
 import { createCfBrowserHarness } from "@open-managed-agents/browser-harness/cf";
-import type { SessionBudgetGate } from "@open-managed-agents/domain/sessions";
+import { completeModelEgress, type SessionBudgetGate } from "@open-managed-agents/domain/sessions";
 import {
   activeModelCardPricing,
   openSessionBudgetGate,
@@ -55,7 +55,7 @@ import {
   type SessionExecutionRunResult,
   type TurnFailureEventsPort,
 } from "@open-managed-agents/session-runtime";
-import { clampOutcomeMaxIterations } from "@open-managed-agents/session-outcomes";
+import { clampOutcomeMaxIterations, OutcomeAuthorityLostError } from "@open-managed-agents/session-outcomes";
 import {
   linkAbort,
   ToolRequestDispatcher,
@@ -89,6 +89,7 @@ import { Effect, Exit, Layer, Scope } from "effect";
 import { nanoid } from "nanoid";
 import {
   buildCfOutcomeJudgeFn,
+  buildCfOutcomeModelStep,
   buildCfOutcomeVerifierContext,
   runOutcomeSupervisor,
 } from "./outcome-supervisor";
@@ -723,6 +724,7 @@ export async function drainBrainForSession(
 
           const isBrainLeaseLost = (err?: unknown): boolean =>
             err instanceof SessionExecutionLostError
+            || err instanceof OutcomeAuthorityLostError
             || effectiveSignal.reason === "fence_lost"
             || effectiveSignal.reason === "session_execution_lost";
 
@@ -832,7 +834,13 @@ export async function drainBrainForSession(
                       },
                       readEvaluations: () => outcomeEvaluations,
                       makeVerifierContext: buildCfOutcomeVerifierContext(prep.sessionId, verifierSandbox),
+                      makeModelStep: buildCfOutcomeModelStep(model),
                       makeJudgeFn: buildCfOutcomeJudgeFn(model),
+                      sandbox: isNoEnv ? null : verifierSandbox,
+                      isParentAuthorityCurrent: () => !isBrainLeaseLost(),
+                      ...(budgetGate !== null
+                        ? { onStepUsage: (usage) => { completeModelEgress(budgetGate!, usage); } }
+                        : {}),
                       runHarnessTurn: async (revMsg) => {
                         try {
                           await runHarness(revMsg);

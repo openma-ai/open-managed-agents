@@ -46,10 +46,37 @@ export interface SessionOutcomeStarted {
   parentEventId?: string;
 }
 
+export type OutcomeEvidenceKind = "command" | "file" | "trajectory";
+
+export interface OutcomeEvidenceEntry {
+  kind: OutcomeEvidenceKind;
+  target: string;
+  exit_code?: number;
+  summary: string;
+}
+
+export type OutcomeEvidenceCompleteness = "complete" | "partial";
+
+/**
+ * Thrown when the parent session's execution authority (fence/lease) is no
+ * longer current during outcome evaluation. `createSessionOutcomes` lets
+ * this propagate without committing a stale verdict or persisting state.
+ */
+export class OutcomeAuthorityLostError extends Error {
+  override readonly name = "OutcomeAuthorityLostError";
+  readonly code = "OUTCOME_AUTHORITY_LOST";
+
+  constructor(message = "parent execution authority is no longer current") {
+    super(message);
+  }
+}
+
 export interface SessionOutcomeIterationEvaluation {
   result: "satisfied" | "needs_revision" | "failed";
   explanation: string;
   usage?: SessionOutcomeUsage;
+  evidence?: OutcomeEvidenceEntry[];
+  completeness?: OutcomeEvidenceCompleteness;
 }
 
 export interface SessionOutcomeIterationEvaluator<Snapshot = unknown> {
@@ -227,6 +254,9 @@ export function createSessionOutcomes<Snapshot = unknown>(
             ? "max_iterations_reached"
             : evaluation.result;
         } catch (error) {
+          if (error instanceof OutcomeAuthorityLostError) {
+            throw error;
+          }
           const interrupted = isAbort(error, abortSignal);
           result = interrupted ? "interrupted" : "failed";
           explanation = interrupted

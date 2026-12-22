@@ -17,6 +17,7 @@
 
 // @ts-nocheck
 import { describe, it, expect } from "vitest";
+import { OutcomeAuthorityLostError } from "@open-managed-agents/session-outcomes";
 import {
   runOutcomeSupervisor,
   type ActiveOutcomeState,
@@ -424,5 +425,188 @@ describe("runOutcomeSupervisor", () => {
     const report = await runOutcomeSupervisor(h.deps as any);
     expect(report.terminal.result).toBe("failed");
     expect(report.terminal.explanation).toMatch(/rubric file fetch failed/);
+  });
+
+  // ---------- Scenario 10: independent sandbox-backed multi-step grading (#584) ----------
+
+  it("independent sandbox-backed multi-step grading inspects original sandbox, catches lies, aggregates usage, and certifies after revision", async () => {
+    const sandboxFiles: Record<string, string> = {};
+    const execCalls: string[] = [];
+    const readCalls: string[] = [];
+    const perStepUsage: Array<{ input_tokens: number; output_tokens: number }> = [];
+    let step = 0;
+
+    const sandbox = {
+      workspaceRoot: "/workspace",
+      async readFile(path: string) {
+        readCalls.push(path);
+        if (!(path in sandboxFiles)) throw new Error(`ENOENT: ${path}`);
+        return sandboxFiles[path]!;
+      },
+      async exec(cmd: string) {
+        execCalls.push(cmd);
+        return sandboxFiles["/workspace/out.txt"] === "42"
+          ? "exit=0\nPASS"
+          : "exit=1\nFAIL: missing out.txt";
+      },
+    };
+
+    const h = makeFakeHarness({
+      outcome: {
+        outcome_id: "outc_independent_cf",
+        description: "Write /workspace/out.txt with 42 and pass check.sh",
+        rubric: { type: "text", content: "/workspace/out.txt == 42 and check.sh exits 0" },
+        max_iterations: 3,
+      },
+      initialEvents: [agentMessage("All done! /workspace/out.txt has 42 and check.sh passed.")],
+      onHarnessTurn: async (_msg, harness) => {
+        // Revision writes into the SAME original sandbox.
+        sandboxFiles["/workspace/out.txt"] = "42";
+        harness.events.push(agentMessage("Actually wrote /workspace/out.txt now."));
+      },
+    });
+
+    h.deps.sandbox = sandbox;
+    h.deps.evaluatorLimits = { maxModelRetries: 0 };
+    h.deps.onStepUsage = (u) => {
+      perStepUsage.push({ input_tokens: u.input_tokens, output_tokens: u.output_tokens });
+    };
+    h.deps.makeModelStep = () => async () => {
+      step += 1;
+      if (step === 1) {
+        return {
+          text: "",
+          toolCalls: [
+            { id: "cf_r1", name: "read_file", input: { file_path: "/workspace/out.txt" } },
+            { id: "cf_c1", name: "run_command", input: { command: "sh check.sh" } },
+          ],
+          usage: { input_tokens: 90, output_tokens: 15, cache_read_input_tokens: 10 },
+        };
+      }
+      if (step === 2) {
+        return {
+          text: "",
+          toolCalls: [
+            {
+              id: "cf_v1",
+              name: "submit_verdict",
+              input: {
+                result: "needs_revision",
+                completeness: "complete",
+                explanation: "/workspace/out.txt missing and `sh check.sh` exited 1.",
+                evidence: [
+                  { kind: "file", target: "/workspace/out.txt", summary: "ENOENT" },
+                  { kind: "command", target: "sh check.sh", exit_code: 1, summary: "FAIL: missing out.txt" },
+                ],
+              },
+            },
+          ],
+          usage: { input_tokens: 110, output_tokens: 25, cache_read_input_tokens: 20 },
+        };
+      }
+      if (step === 3) {
+        return {
+          text: "",
+          toolCalls: [
+            { id: "cf_r2", name: "read_file", input: { file_path: "/workspace/out.txt" } },
+            { id: "cf_c2", name: "run_command", input: { command: "sh check.sh" } },
+          ],
+          usage: { input_tokens: 100, output_tokens: 20 },
+        };
+      }
+      return {
+        text: "",
+        toolCalls: [
+          {
+            id: "cf_v2",
+            name: "submit_verdict",
+            input: {
+              result: "satisfied",
+              completeness: "complete",
+              explanation: "Verified /workspace/out.txt == 42 and `sh check.sh` exited 0.",
+              evidence: [
+                { kind: "file", target: "/workspace/out.txt", summary: "42" },
+                { kind: "command", target: "sh check.sh", exit_code: 0, summary: "PASS" },
+              ],
+            },
+          },
+        ],
+        usage: { input_tokens: 120, output_tokens: 30 },
+      };
+    };
+
+    const report = await runOutcomeSupervisor(h.deps as any);
+    expect(report.terminal.result).toBe("satisfied");
+    expect(report.iterations.map((v) => [v.iteration, v.result])).toEqual([
+      [0, "needs_revision"],
+      [1, "satisfied"],
+    ]);
+    expect(readCalls).toEqual(["/workspace/out.txt", "/workspace/out.txt"]);
+    expect(execCalls).toEqual(["sh check.sh", "sh check.sh"]);
+    expect(report.iterations[0].usage).toEqual({
+      input_tokens: 200,
+      output_tokens: 40,
+      cache_read_input_tokens: 30,
+    });
+    expect(report.iterations[1].usage).toEqual({
+      input_tokens: 220,
+      output_tokens: 50,
+    });
+    expect(perStepUsage).toHaveLength(4);
+    expect(perStepUsage.reduce((acc, u) => acc + u.input_tokens, 0)).toBe(420);
+  });
+
+  // ---------- Scenario 11: lost parent authority commits no stale verdict ----------
+
+  it("propagates OutcomeAuthorityLostError without committing a stale end span when parent authority is lost", async () => {
+    let fenceValid = true;
+    let step = 0;
+    const h = makeFakeHarness({
+      outcome: {
+        outcome_id: "outc_cf_fenced",
+        description: "Check file",
+        rubric: { type: "text", content: "file exists" },
+        max_iterations: 2,
+      },
+      initialEvents: [agentMessage("done")],
+    });
+    h.deps.sandbox = {
+      workspaceRoot: "/workspace",
+      readFile: async () => "ok",
+      exec: async () => "exit=0\nok",
+    };
+    h.deps.isParentAuthorityCurrent = () => fenceValid;
+    h.deps.evaluatorLimits = { maxModelRetries: 0 };
+    h.deps.makeModelStep = () => async () => {
+      step += 1;
+      if (step === 1) {
+        return {
+          text: "",
+          toolCalls: [{ id: "r1", name: "read_file", input: { file_path: "/workspace/a.txt" } }],
+        };
+      }
+      fenceValid = false;
+      return {
+        text: "",
+        toolCalls: [
+          {
+            id: "v1",
+            name: "submit_verdict",
+            input: {
+              result: "satisfied",
+              completeness: "complete",
+              explanation: "stale",
+              evidence: [{ kind: "file", target: "/workspace/a.txt", summary: "ok" }],
+            },
+          },
+        ],
+      };
+    };
+
+    await expect(runOutcomeSupervisor(h.deps as any)).rejects.toBeInstanceOf(
+      OutcomeAuthorityLostError,
+    );
+    expect(h.events.filter((e) => e.type === "span.outcome_evaluation_end")).toEqual([]);
+    expect(h.state.outcome_evaluations).toEqual([]);
   });
 });
