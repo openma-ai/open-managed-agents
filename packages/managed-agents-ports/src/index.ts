@@ -9,7 +9,7 @@ export type * from "./domain/environment";
 export type * from "./domain/environment-work";
 export type * from "./domain/file";
 export type * from "./domain/json";
-export * from "./domain/mcp";
+export type * from "./domain/mcp";
 export type * from "./domain/memory-store";
 export type * from "./domain/memory";
 export type * from "./domain/model";

@@ -1,1 +1,1 @@
-export * from "@open-managed-agents/domain/mcp";
+export type * from "@open-managed-agents/domain/mcp";
