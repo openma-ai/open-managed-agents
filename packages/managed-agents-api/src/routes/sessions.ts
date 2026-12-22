@@ -249,6 +249,13 @@ export function buildSessionRoutes(
         402,
       );
     }
+    if (result.type === "admission_denied") {
+      const status =
+        Number.isInteger(result.status) && result.status >= 400 && result.status <= 599
+          ? result.status
+          : 429;
+      return c.json(result.body, status as 429);
+    }
 
     const session = serializeSession(result.session);
     if (session === null) {

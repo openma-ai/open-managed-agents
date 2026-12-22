@@ -72,6 +72,10 @@ export { SqlTunnelPersistence } from "./tunnels-sql-persistence";
 export { SqlUserProfilePersistence } from "./user-profiles-sql-persistence";
 export { SqlVaultPersistence } from "./vaults-sql-persistence";
 export { SqlWorkFinalization } from "./work-finalization";
+export {
+  SqlWorkspaceUsageSource,
+  type SqlWorkspaceUsageSourceOptions,
+} from "./workspace-usage-sql-source";
 
 export * from "./work-bootstrap";
 export { SqlCustomToolInvocations, customInvocationSchema, customInvocationMysqlSchema, ensureMysqlCustomInvocationSchema } from './custom-tool-invocations';

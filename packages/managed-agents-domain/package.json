@@ -19,6 +19,7 @@
     "./sessions": "./src/sessions/index.ts",
     "./skills": "./src/skills/index.ts",
     "./tunnels": "./src/tunnels/index.ts",
+    "./usage-pricing": "./src/usage-pricing.ts",
     "./user-profiles": "./src/user-profiles/index.ts",
     "./vaults": "./src/vaults/index.ts"
   },

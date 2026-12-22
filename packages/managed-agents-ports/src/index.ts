@@ -53,6 +53,7 @@ export type * from "./memories/persistence";
 export type * from "./models/catalog-source";
 export * from "./sessions/admission";
 export * from "./sessions/work-admission";
+export type * from "./sessions/workspace-quota";
 export type * from "./sessions/agent-source";
 export type * from "./sessions/environment-source";
 export type * from "./sessions/memory-store-source";

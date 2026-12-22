@@ -28,6 +28,8 @@ export type {
 export {
   NODE_ROLES,
   parseNodeRole,
+  parseVirtualUnitPricingCatalog,
+  parseWorkspaceQuotaPolicy,
   redactNodeConfig,
   resolveNodeRoleCapabilities,
   type BlobBackendConfig,
@@ -37,9 +39,16 @@ export {
   type NodeProcessMode,
   type NodeRole,
   type NodeRoleCapabilities,
+  type NodeUsageConfig,
   type RealtimeFanoutConfig,
   type RealtimeFanoutMode,
+  type VirtualUnitPricingCatalog,
+  type WorkspaceQuotaPolicy,
 } from "./config.js";
+export {
+  createNodeWhiteBoxAdmission,
+  type NodeWhiteBoxAdmissionDeps,
+} from "./lib/node-whitebox-quota.js";
 export {
   buildNodeRoleLayer,
   createNodeRoleSupervisor,

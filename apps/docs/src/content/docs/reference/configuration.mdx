@@ -383,6 +383,9 @@ Required for self-host. Set as Worker secrets via `npx wrangler secret put NAME`
 | `PER_TENANT_DB_ENABLED` | main | Set `"true"` to enable per-tenant D1 isolation |
 | `STORE_BACKENDS` | main | JSON config for storage backends (advanced) |
 | `DATABASE_URL` | main | External Postgres URL (advanced) |
+| `OMA_VIRTUAL_UNIT_PRICES` | main, main-node | Optional JSON virtual-unit pricing catalog (`version: 1`, `currency: "USD"`, `units`) in exact integer picodollars alongside model list prices |
+| `OMA_WORKSPACE_QUOTA` | main, main-node | Optional JSON per-workspace spend and virtual-unit quota policy with configurable UTC window and HTTP deny status/body. Unset defaults to admit-all with zero overhead |
+| `OMA_WORKSPACE_QUOTA_ON_ERROR` | main, main-node | Behavior when workspace usage reads fail: `fail_open` (default) or `fail_closed` (`503`) |
 
 ## Cloudflare bindings
 

@@ -2,11 +2,18 @@
  * Session-create admission contracts and default admit-all hook.
  */
 
-/** Typed rejection mapped by the HTTP layer to 429 / 402 / 400. */
+/** Typed rejection mapped by the HTTP layer to 429 / 402 / 400 or a custom hook status/body. */
 export type SessionCreateAdmissionRejection =
   | { type: "rate_limited"; message: string; reason?: "daily_quota" }
   | { type: "payment_required"; message: string; balanceCents: number }
-  | { type: "invalid_request"; message: string };
+  | { type: "invalid_request"; message: string }
+  | {
+      type: "admission_denied";
+      status: number;
+      message: string;
+      body: Record<string, unknown>;
+      code?: string;
+    };
 
 export type SessionCreateAdmissionDecision =
   | { type: "admitted" }

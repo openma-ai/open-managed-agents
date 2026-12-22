@@ -103,7 +103,14 @@ export type CreateSessionResult =
   | { type: "invalid_request"; message: string }
   | { type: "dependency_not_found"; message: string }
   | { type: "rate_limited"; message: string; reason?: "daily_quota" }
-  | { type: "payment_required"; message: string; balanceCents: number };
+  | { type: "payment_required"; message: string; balanceCents: number }
+  | {
+      type: "admission_denied";
+      status: number;
+      message: string;
+      body: Record<string, unknown>;
+      code?: string;
+    };
 
 export type RetrieveSessionResult =
   | { type: "found"; session: SessionView }

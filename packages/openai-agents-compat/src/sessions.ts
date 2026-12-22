@@ -215,6 +215,7 @@ export function createSessionsHandler(deps: SessionSemanticDependencies): OpenAI
       const created = await deps.sessions.createSession(command);
       if (created.type === "rate_limited") throw new OpenAIAgentsProtocolError(429, created.message, undefined, created.reason === "daily_quota" ? "organization_usage_limit_exceeded" : "rate_limit_exceeded");
       if (created.type === "payment_required") throw new OpenAIAgentsProtocolError(429, created.message, undefined, "credit_balance_exhausted");
+      if (created.type === "admission_denied") throw new OpenAIAgentsProtocolError(created.status, created.message, undefined, created.code ?? (created.status === 429 ? "organization_usage_limit_exceeded" : "admission_denied"));
       if (created.type !== "created") return invalid(created.message);
       const current = await snapshot(created.session.id);
       return body.stream === true ? {stream:stream(created.session.id,request.signal,true,current)} : {body:current.session};

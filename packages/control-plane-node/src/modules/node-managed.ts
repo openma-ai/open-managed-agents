@@ -724,7 +724,7 @@ export async function createManagedNodeRuntime(
     client: sql,
     workInputs: { sourcePositionsValidated: true, dialect: foundation.dialect },
     onSessionChanged: ({ workspaceId, sessionId }) => managedEnvironmentWorkTokenCache.invalidateSession(workspaceId, sessionId),
-    admission: createNodeSessionAdmission({ substitutes: () => sessionSandboxes.credentialEgress(), credentialIds: (scope) => managedCredentialResolver.sandboxCredentialIds(scope), envNames: (scope) => managedCredentialResolver.sandboxEnvNames(scope), networkEnforcement: () => sessionSandboxes.networkEnforcement(), providerName: () => sessionSandboxes.providerName(), environments: nodeManagedEnvironments }),
+    admission: createNodeSessionAdmission({ substitutes: () => sessionSandboxes.credentialEgress(), credentialIds: (scope) => managedCredentialResolver.sandboxCredentialIds(scope), envNames: (scope) => managedCredentialResolver.sandboxEnvNames(scope), networkEnforcement: () => sessionSandboxes.networkEnforcement(), providerName: () => sessionSandboxes.providerName(), environments: nodeManagedEnvironments, sql, usage: config.usage, workspaceUsageSource: components.workspaceUsageSource, customAdmission: components.sessionCreateAdmission, logger }),
     executionOutbox: true,
     environments: nodeManagedEnvironments,
     lifecycle: managedSessionLifecycle,

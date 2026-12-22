@@ -268,7 +268,10 @@ export function createManagedEvalRuntime(deps: ManagedEvalRuntimeDependencies): 
       });
       if (created.type === "created") return created.session.id;
       // Quota / rate limits clear on their own; retry on a later tick.
-      throw new EvalRuntimeError(`Creating the Session failed (${created.type}): ${created.message}`, created.type === "rate_limited");
+      const retryable =
+        created.type === "rate_limited"
+        || (created.type === "admission_denied" && created.status === 429);
+      throw new EvalRuntimeError(`Creating the Session failed (${created.type}): ${created.message}`, retryable);
     },
     async sendUserMessage(sessionId, text, idempotencyKey) {
       // An application response can be lost after canonical append + dispatch.

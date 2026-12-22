@@ -84,6 +84,69 @@ export interface OutputsAdapter {
   deleteAll(tenantId: string, sessionId: string): Promise<void>;
 }
 
+export interface SessionCreateAdmissionDecisionLike {
+  type: "admitted" | "invalid_request" | "rate_limited" | "payment_required" | "admission_denied";
+  message?: string;
+  balanceCents?: number;
+  status?: number;
+  body?: Record<string, unknown>;
+}
+
+/**
+ * Convert a `SessionCreateAdmissionDecision` into an HTTP `{ status, body }`
+ * rejection suitable for `SessionLifecycleHooks.preCreateGate` (or `null` when
+ * admitted). Preserves custom status and JSON body for `admission_denied`.
+ */
+export function sessionCreateDecisionToHttpRejection(
+  decision: SessionCreateAdmissionDecisionLike,
+): { status: number; body: Record<string, unknown> } | null {
+  if (decision.type === "admitted") return null;
+  if (decision.type === "invalid_request") {
+    return {
+      status: 400,
+      body: {
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          message: decision.message ?? "Invalid session create request",
+        },
+      },
+    };
+  }
+  if (decision.type === "rate_limited") {
+    return {
+      status: 429,
+      body: { error: decision.message ?? "Rate limit exceeded" },
+    };
+  }
+  if (decision.type === "payment_required") {
+    return {
+      status: 402,
+      body: {
+        error: decision.message ?? "Session creation refused",
+        balance_cents: decision.balanceCents ?? 0,
+      },
+    };
+  }
+  const status =
+    typeof decision.status === "number"
+    && Number.isInteger(decision.status)
+    && decision.status >= 400
+    && decision.status <= 599
+      ? decision.status
+      : 429;
+  return {
+    status,
+    body: decision.body ?? {
+      type: "error",
+      error: {
+        type: "admission_denied",
+        message: decision.message ?? "Session creation denied",
+      },
+    },
+  };
+}
+
 export interface SessionLifecycleHooks {
   /** Optional pre-create admission gate. Returns null to proceed;
    *  { status, body } to short-circuit. Hosted charging does not live
@@ -391,7 +454,13 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
         environmentId: envId ?? "",
         isLocalRuntime: agentIsLocalRuntime,
       });
-      if (gate) return c.json(gate.body as object, gate.status as 402);
+      if (gate) {
+        const status =
+          Number.isInteger(gate.status) && gate.status >= 400 && gate.status <= 599
+            ? gate.status
+            : 429;
+        return c.json(gate.body as object, status as 429);
+      }
     }
 
     if (!envId) {
