@@ -8,6 +8,7 @@ import type {
   HarnessSupervisorCommand,
   HarnessSupervisorEvent,
   HarnessSupervisorTransportPort,
+  ManagedRuntimeNetworkingPolicy,
   ManagedSandboxLease,
   ManagedSandboxPort,
   SandboxHarnessDriverPort,
@@ -113,6 +114,15 @@ export class DockerCliPort implements DockerCommandPort {
 export interface DockerManagedRuntimeOptions {
   image: string;
   network?: string;
+  /** Environment networking policy enforced at container creation (#295).
+   * - `unrestricted` (or omitted): behaves identically to default Docker networking.
+   * - `limited` with zero allowed hosts/registries/MCP/channels (air-gapped):
+   *   automatically attaches `--network none` when no isolated network/enforced
+   *   egress is supplied.
+   * - `limited` with allowlisted hosts: requires an isolated operator `network`
+   *   (not `bridge` / `host`) or an enforced `CredentialEgressPort`, failing
+   *   closed otherwise rather than silently allowing unrestricted bridge traffic. */
+  networking?: ManagedRuntimeNetworkingPolicy;
   docker?: DockerCommandPort;
   /** Operator-owned mounts shared by every runtime container (for example a
    * preinstalled worker SDK). Session workspace/output bindings remain owned
@@ -124,6 +134,54 @@ export interface DockerManagedRuntimeOptions {
   }[];
   /** Explicit host aliases used by local/self-hosted control planes. */
   extraHosts?: readonly { hostname: string; address: string }[];
+}
+
+export function resolveDockerNetworkArgument(input: {
+  configuredNetwork?: string;
+  networking?: ManagedRuntimeNetworkingPolicy;
+  credentialEgressEnforcement?: "enforced" | "advisory" | "unsupported";
+}): string | undefined {
+  const { configuredNetwork, networking, credentialEgressEnforcement } = input;
+  if (!networking || networking.type === "unrestricted") {
+    return configuredNetwork;
+  }
+  const normalizedConfigured = configuredNetwork?.trim();
+  if (normalizedConfigured === "host") {
+    throw new Error(
+      'Docker "host" network cannot be used with limited environment networking',
+    );
+  }
+  const hasAllowedTargets =
+    (networking.allowedHosts?.length ?? 0) > 0
+    || networking.allowPackageManagers === true
+    || (networking.allowMcpServers === true && (networking.mcpHosts?.length ?? 0) > 0)
+    || (networking.channelHosts?.length ?? 0) > 0;
+  const hasEnforcedEgress = credentialEgressEnforcement === "enforced";
+  if (!hasAllowedTargets) {
+    if (normalizedConfigured === undefined || normalizedConfigured.length === 0) {
+      return hasEnforcedEgress ? undefined : "none";
+    }
+    if (normalizedConfigured === "bridge" && !hasEnforcedEgress) {
+      throw new Error(
+        'Docker default "bridge" network cannot enforce air-gapped limited networking; omit network to use "--network none" or supply an isolated egress network',
+      );
+    }
+    return normalizedConfigured;
+  }
+  if (hasEnforcedEgress) {
+    return normalizedConfigured;
+  }
+  if (
+    normalizedConfigured === undefined
+    || normalizedConfigured.length === 0
+    || normalizedConfigured === "bridge"
+    || normalizedConfigured === "default"
+  ) {
+    throw new Error(
+      'Docker adapter cannot enforce limited allowlist networking without an isolated egress network ("network") or an enforced CredentialEgressPort; air-gapped limited networking (no allowed hosts) uses "--network none" automatically',
+    );
+  }
+  return normalizedConfigured;
 }
 
 /**
@@ -197,8 +255,13 @@ export class DockerManagedRuntimeAdapter
       }
       args.push("--add-host", `${host.hostname}:${host.address}`);
     }
-    if (this.#options.network !== undefined) {
-      args.push("--network", this.#options.network);
+    const resolvedNetwork = resolveDockerNetworkArgument({
+      configuredNetwork: this.#options.network,
+      networking: input.plan.networking ?? this.#options.networking,
+      credentialEgressEnforcement: input.credentialEgress?.enforcement,
+    });
+    if (resolvedNetwork !== undefined) {
+      args.push("--network", resolvedNetwork);
     }
     const process = input.plan.driver.type === "ama_worker"
       ? input.plan.driver.process

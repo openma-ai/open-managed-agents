@@ -243,7 +243,7 @@ import { createBuiltinCapDeviceFlow } from "@open-managed-agents/oma-cap-adapter
 import { resolveManagedGithubCredentials } from "./lib/github-creds";
 import { buildCfScheduler } from "./lib/cf-scheduler-jobs";
 import { buildCfMemoryQueue, dispatchCfMemoryQueueBatch } from "./lib/cf-queue-handlers";
-import { logError, logWarn, recordEvent, errFields } from "@open-managed-agents/shared";
+import { log, logError, logWarn, recordEvent, errFields } from "@open-managed-agents/shared";
 import { globalErrorHandler, requestMetricsMiddleware } from "./lib/observability";
 import { errorEnvelopeMiddleware } from "./lib/error-envelope";
 import type { R2EventMessage } from "@open-managed-agents/shared";
@@ -331,19 +331,21 @@ app.route("/v1/oma/egress", buildCredentialEgressRoutes(async context => {
   const env = (context as AppCtx).env;
   if (!env.PLATFORM_ROOT_SECRET) throw new Error("Credential relay is not configured");
   const { createCredentialEgressRelay, createEgressSignRateLimiter } = await import("@open-managed-agents/managed-credential-resolver");
+  const { resolveCloudflareEgressNetworkingPolicy } = await import("./lib/egress-networking-policy");
   cfEgressSignRateLimit ??= createEgressSignRateLimiter();
   const store = cfSandboxTokenStore(env);
   return createCredentialEgressRelay({
     authenticate: authorization => authenticateSandboxEgress(store, authorization),
     egressCaCipher: new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, EGRESS_CA_CIPHER_PURPOSE),
     signRateLimit: cfEgressSignRateLimit,
+    networkingPolicy: async (scope) => resolveCloudflareEgressNetworkingPolicy(await buildCfTenantDbProvider(env).resolve(scope.workspaceId), scope),
     credentials: {
       outboundTarget: async (scope, hostname) => createManagedCredentialResolver(env, await buildCfTenantDbProvider(env).resolve(scope.workspaceId)).outboundTarget(scope, hostname),
       forward: async (workspaceId, target, send) => createManagedCredentialResolver(env, await buildCfTenantDbProvider(env).resolve(workspaceId)).forward(workspaceId, target, send),
       sandboxEgress: async (scope, hostname) => createManagedCredentialResolver(env, await buildCfTenantDbProvider(env).resolve(scope.workspaceId)).sandboxEgress(scope, hostname),
     },
     send: request => fetch(request),
-    log: { warn: (fields, message) => logWarn(fields, message) },
+    log: { info: (fields, message) => log(fields, message), warn: (fields, message) => logWarn(fields, message) },
   });
 }));
 
@@ -2405,7 +2407,13 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
     // Re-check after buffering, immediately before injecting.
     const decision = await authorize();
     if (decision.type !== "accepted") return denied(decision);
-    const core = createCredentialEgressCore({ credentials: createManagedCredentialResolver(this.env, db), send: req => fetch(req), log: { warn: (fields, message) => logWarn(fields, message) } });
+    const { resolveCloudflareEgressNetworkingPolicy } = await import("./lib/egress-networking-policy");
+    const core = createCredentialEgressCore({
+      credentials: createManagedCredentialResolver(this.env, db),
+      networkingPolicy: (s) => resolveCloudflareEgressNetworkingPolicy(db, s),
+      send: req => fetch(req),
+      log: { info: (fields, message) => log(fields, message), warn: (fields, message) => logWarn(fields, message) },
+    });
     const egressScope = { workspaceId: scope.tenantId, sessionId: scope.sessionId, vaultIds: decision.scope.vaultIds };
     return action === "resolve"
       ? core.resolve(egressScope, request.url)

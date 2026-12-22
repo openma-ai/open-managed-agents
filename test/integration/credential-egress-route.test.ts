@@ -443,4 +443,67 @@ describe("Cloudflare native credential egress RPC", () => {
       await env.MAIN_DB.prepare("DELETE FROM managed_sessions WHERE workspace_id='default' AND id=?").bind(sessionId).run();
     }
   });
+
+  it("enforces limited Environment networking on /v1/oma/egress and MAIN_MCP.credentialEgress with 403 naming the blocked host (#295)", async () => {
+    const api = async (path: string, body: unknown) => {
+      const response = await exports.default.fetch(new Request(`https://localhost${path}`, {
+        method: "POST",
+        headers: {
+          "x-api-key": "test-key",
+          "content-type": "application/json",
+          "anthropic-beta": "managed-agents-2026-04-01",
+        },
+        body: JSON.stringify(body),
+      }));
+      expect(response.status, await response.clone().text()).toBeLessThan(300);
+      return response.json();
+    };
+    await exports.default.fetch(new Request("http://localhost/health"));
+    const limitedEnv = await api("/v1/environments", {
+      name: `limited-egress-${crypto.randomUUID()}`,
+      config: {
+        type: "cloud",
+        networking: {
+          type: "limited",
+          allowed_hosts: ["allowed.example"],
+          allow_package_managers: false,
+          allow_mcp_servers: false,
+        },
+      },
+    });
+    const sessionId = `relay-net-${crypto.randomUUID()}`;
+    await env.MAIN_DB.prepare(`INSERT INTO managed_sessions
+      (workspace_id,id,document,revision,agent_id,agent_version,environment_id,status,created_at,updated_at,archived_at)
+      VALUES ('default',?,?,1,'agent',1,?,'idle',?,?,NULL)`)
+      .bind(sessionId, JSON.stringify({ vaultIds: [], resources: [] }), limitedEnv.id, Date.now(), Date.now()).run();
+    const attempt = await runningAttempt(sessionId);
+    const token = await attempt.token();
+    const authorization = sandboxBasicCredential(sessionId, token);
+    const tokenSha256 = (await sandboxTokenSha256(token))!;
+    try {
+      const allowedRes = await exports.default.fetch(new Request("https://localhost/v1/oma/egress/resolve", {
+        method: "POST",
+        headers: { authorization, "x-oma-egress-target": "https://allowed.example/data" },
+      }));
+      expect(allowedRes.status, await allowedRes.clone().text()).toBe(200);
+      expect(await allowedRes.json()).toEqual({ inject: false });
+
+      const blockedRes = await exports.default.fetch(new Request("https://localhost/v1/oma/egress/resolve", {
+        method: "POST",
+        headers: { authorization, "x-oma-egress-target": "https://blocked.example/secret" },
+      }));
+      expect(blockedRes.status).toBe(403);
+      expect(await blockedRes.text()).toContain("blocked.example");
+
+      const rpcBlocked = await env.MAIN_MCP.credentialEgress(
+        { tenantId: "default", sessionId, tokenSha256 },
+        "resolve",
+        new Request("https://blocked.example/secret"),
+      );
+      expect(rpcBlocked.status).toBe(403);
+      expect(await rpcBlocked.text()).toContain("blocked.example");
+    } finally {
+      await env.MAIN_DB.prepare("DELETE FROM managed_sessions WHERE workspace_id='default' AND id=?").bind(sessionId).run();
+    }
+  });
 });

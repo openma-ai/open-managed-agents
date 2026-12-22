@@ -25,7 +25,7 @@ let activeRelay: { resetCa(): void } | null = null;
  * rotates its gateway-held CA certificate (#590). Runs before `ready.json` echoes
  * `bindingId`, so commands started after installation always see the new CA. */
 const syncCaTrustFiles = (egressCaCert: string) => {
-  if (writtenCaCert === egressCaCert) return;
+  if (!egressCaCert || writtenCaCert === egressCaCert) return;
   writeFileSync(`${caFile}.next`, egressCaCert);
   renameSync(`${caFile}.next`, caFile);
   writeFileSync(`${caBundleFile}.next`, [...rootCertificates, egressCaCert].join("\n"));
@@ -42,7 +42,7 @@ const publish = (fields: Record<string, unknown>) => {
 
 const holder = createRelayBindingHolder(directory, (state) => {
   const current = holder.peek();
-  if (current !== null) syncCaTrustFiles(current.egressCaCert);
+  if (current !== null && current.egressCaCert) syncCaTrustFiles(current.egressCaCert);
   if (published !== null) publish({ bindingId: state.deliveryId, bindingError: state.error });
 });
 holder.consume();
@@ -53,12 +53,14 @@ if (holder.peek() === null) {
   process.exit(1);
 }
 void (async () => {
-  syncCaTrustFiles(holder.peek()!.egressCaCert);
+  if (holder.peek()!.egressCaCert) syncCaTrustFiles(holder.peek()!.egressCaCert);
   const relay = await startLocalRelay(() => holder.current(), { exiting: () => exiting });
   activeRelay = relay;
   // Re-sync in case a newer binding landed while the listener was starting.
-  syncCaTrustFiles(holder.current().egressCaCert);
-  publish({ pid: process.pid, port: relay.port, protocol: RELAY_PROTOCOL, caFile, caBundleFile, bindingId: holder.state().deliveryId, bindingError: holder.state().error });
+  const latest = holder.current();
+  if (latest.egressCaCert) syncCaTrustFiles(latest.egressCaCert);
+  const hasCa = Boolean(latest.egressCaCert);
+  publish({ pid: process.pid, port: relay.port, protocol: RELAY_PROTOCOL, caFile: hasCa ? caFile : null, caBundleFile: hasCa ? caBundleFile : null, bindingId: holder.state().deliveryId, bindingError: holder.state().error });
   const close = async () => {
     exiting = true; holder.freeze(); // /health answers 503; a pending delivery stays for the next relay
     try { if (JSON.parse(readFileSync(readyFile, "utf8")).pid === process.pid) unlinkSync(readyFile); } catch {}
@@ -69,8 +71,9 @@ void (async () => {
   // filesystem; the relay also consumes before every gateway call).
   setInterval(() => holder.consume(), 200).unref();
   // An orphan whose controller disappeared exits once its execution ends:
-  // the gateway then answers 401 for its token.
+  // the gateway then answers 401 for its token. Skip in policy-only mode.
   setInterval(() => {
+    if (holder.peek()?.policyOnly === true) return;
     void checkRelayCredential({
       read: () => holder.current(),
       probe: (binding) => probeRelayToken(binding, (request) => sendDirectHttps(request, binding.ca, binding.upstreamProxy), relayAuthorization(binding)),

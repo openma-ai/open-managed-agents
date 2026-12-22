@@ -10,16 +10,22 @@
 // `deliveryId` is published (ready.json) so the installer can confirm it.
 import { existsSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { validateRelayNetworkingPolicy, type RelayNetworkingPolicy } from "./networking-policy.js";
+
+export type { RelayNetworkingPolicy };
 
 export interface RelayBinding {
   /** Fixed for this sandbox; isolated networks use the default 18080. */
   port?: number;
+  /** Control-plane HTTPS relay origin; optional only when `policyOnly` is true. */
   endpoint: string;
   /** Sent as the Basic username (the token carries no Session data). */
   sessionId: string;
+  /** Sandbox attempt token; optional only when `policyOnly` is true. */
   token: string;
   /** Per-attempt public CA certificate PEM issued by the gateway (#590).
-   * Never contains a private key; written to ca.crt and ca-bundle.crt in place. */
+   * Never contains a private key; written to ca.crt and ca-bundle.crt in place.
+   * Empty/omitted only when `policyOnly` is true (no TLS MITM occurs). */
   egressCaCert: string;
   ca?: string;
   directory: string;
@@ -28,9 +34,17 @@ export interface RelayBinding {
   upstreamCa?: string;
   /** Optional guest-local HTTP CONNECT proxy for air-gapped sandboxes without a NIC. */
   upstreamProxy?: string;
+  /** Compiled Environment networking policy enforced on HTTP and HTTPS (#295). */
+  networking?: RelayNetworkingPolicy;
+  /** Policy-only mode (no Vault substitutions, no TLS MITM, no gateway calls):
+   * enforces `networking.type === "limited"` on HTTP and HTTPS CONNECT locally. */
+  policyOnly?: boolean;
 }
 
-export interface RelayBindingDelivery extends Omit<RelayBinding, "directory"> {
+export interface RelayBindingDelivery extends Omit<RelayBinding, "directory" | "endpoint" | "token" | "egressCaCert"> {
+  endpoint?: string;
+  token?: string;
+  egressCaCert?: string;
   /** Random, non-secret: echoed in ready.json once consumed. */
   deliveryId: string;
 }
@@ -38,24 +52,39 @@ export interface RelayBindingDelivery extends Omit<RelayBinding, "directory"> {
 export function parseRelayBindingDelivery(text: string, directory: string): { binding: RelayBinding; deliveryId: string } {
   const parsed = JSON.parse(text) as Partial<RelayBindingDelivery>;
   const nonEmpty = (value: unknown): value is string => typeof value === "string" && value !== "";
-  if (!nonEmpty(parsed.endpoint) || new URL(parsed.endpoint).protocol !== "https:") throw new Error("endpoint must be an https URL");
   if (!nonEmpty(parsed.sessionId) || parsed.sessionId.includes(":")) throw new Error("sessionId is invalid");
-  if (!nonEmpty(parsed.token)) throw new Error("token is missing");
-  if (
-    !nonEmpty(parsed.egressCaCert)
-    || !parsed.egressCaCert.includes("-----BEGIN CERTIFICATE-----")
-    || !parsed.egressCaCert.includes("-----END CERTIFICATE-----")
-    || parsed.egressCaCert.includes("PRIVATE KEY")
-  ) {
-    throw new Error("egressCaCert must be a valid CA certificate PEM");
-  }
   if (!nonEmpty(parsed.deliveryId)) throw new Error("deliveryId is missing");
+  const networking = parsed.networking === undefined ? undefined : validateRelayNetworkingPolicy(parsed.networking);
+  const policyOnly = parsed.policyOnly === true;
+  if (policyOnly) {
+    if (networking?.type !== "limited") throw new Error("policyOnly relay requires limited networking policy");
+  } else {
+    if (!nonEmpty(parsed.endpoint) || new URL(parsed.endpoint).protocol !== "https:") throw new Error("endpoint must be an https URL");
+    if (!nonEmpty(parsed.token)) throw new Error("token is missing");
+    if (
+      !nonEmpty(parsed.egressCaCert)
+      || !parsed.egressCaCert.includes("-----BEGIN CERTIFICATE-----")
+      || !parsed.egressCaCert.includes("-----END CERTIFICATE-----")
+      || parsed.egressCaCert.includes("PRIVATE KEY")
+    ) {
+      throw new Error("egressCaCert must be a valid CA certificate PEM");
+    }
+  }
   if (parsed.port !== undefined && (!Number.isSafeInteger(parsed.port) || parsed.port < 1 || parsed.port > 65535)) throw new Error("relay port is invalid");
   if (parsed.upstreamProxy !== undefined) {
     if (!nonEmpty(parsed.upstreamProxy) || new URL(parsed.upstreamProxy).protocol !== "http:") throw new Error("upstreamProxy must be an http URL");
   }
-  const { deliveryId, ...binding } = parsed as RelayBindingDelivery;
-  return { binding: { ...binding, directory }, deliveryId };
+  const { deliveryId, ...rest } = parsed as RelayBindingDelivery;
+  const binding: RelayBinding = {
+    ...rest,
+    endpoint: rest.endpoint ?? "",
+    token: rest.token ?? "",
+    egressCaCert: rest.egressCaCert ?? "",
+    ...(networking === undefined ? {} : { networking }),
+    ...(policyOnly ? { policyOnly: true } : {}),
+    directory,
+  };
+  return { binding, deliveryId };
 }
 
 export interface RelayBindingState { deliveryId: string | null; error: string | null }

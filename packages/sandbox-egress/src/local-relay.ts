@@ -5,10 +5,17 @@ import { Readable } from "node:stream";
 import type { Duplex } from "node:stream";
 import { createGatewayLeafAuthority } from "./ca.js";
 import { openProxyConnectTunnel, sendDirectHttps } from "./direct-https.js";
+import {
+  emitRelayAuditLog,
+  evaluateRelayNetworking,
+  formatRelayBlockedMessage,
+  type RelayEgressAuditEvent,
+} from "./networking-policy.js";
 import { SANDBOX_RELAY_PORT } from "./relay-port.js";
 import { relayAuthorization, type RelayBinding } from "./relay-binding.js";
 
 export type LocalRelayConfig = RelayBinding;
+export type { RelayEgressAuditEvent };
 const VAULT_PLACEHOLDER = /oma_vault_[A-Za-z0-9_-]{43}/u;
 const carriesPlaceholder = (headers: Headers, body: Buffer) => {
   let found = false;
@@ -30,6 +37,11 @@ function headersOf(request: IncomingMessage) {
 }
 async function bytes(request: IncomingMessage) { const parts: Buffer[] = []; for await (const part of request) parts.push(part); return Buffer.concat(parts); }
 function reject(socket: Duplex, status: number) { socket.end(`HTTP/1.1 ${status} Denied\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`); }
+function rejectWithBody(socket: Duplex, status: number, body: string) {
+  const payload = Buffer.from(body, "utf8");
+  const reason = status === 403 ? "Forbidden" : "Denied";
+  socket.end(`HTTP/1.1 ${status} ${reason}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: ${payload.byteLength}\r\nconnection: close\r\n\r\n${body}`);
+}
 async function respond(response: Response, output: ServerResponse) {
   const headers: Record<string, string | string[]> = {};
   response.headers.forEach((value, name) => { if (!HOP.includes(name) && !name.startsWith("x-oma-egress-")) headers[name] = name === "set-cookie" ? response.headers.getSetCookie() : value; });
@@ -44,7 +56,11 @@ async function respond(response: Response, output: ServerResponse) {
 }
 
 /** Runs inside one sandbox. It never receives a Vault token, root secret, or CA private key. */
-export async function startLocalRelay(config: () => LocalRelayConfig, state: { exiting(): boolean } = { exiting: () => false }) {
+export async function startLocalRelay(
+  config: () => LocalRelayConfig,
+  state: { exiting(): boolean } = { exiting: () => false },
+  audit: (event: RelayEgressAuditEvent) => void = emitRelayAuditLog,
+) {
   const initial = config();
   const relayPort = initial.port ?? SANDBOX_RELAY_PORT;
   const authority = createGatewayLeafAuthority();
@@ -92,8 +108,25 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
     // Plain HTTP is never credential-injected, and never carries a placeholder out.
     try {
       const url = new URL(request.url ?? ""); if (url.protocol !== "http:") throw new Error("Invalid HTTP URL");
-      if (config().inspect === true && carriesPlaceholder(headersOf(request), Buffer.alloc(0))) { response.writeHead(403).end("Credential relay request denied: plaintext_http"); request.resume(); return; }
-      const upstreamProxy = config().upstreamProxy;
+      const current = config();
+      const decision = evaluateRelayNetworking(current.networking, url.hostname);
+      audit({
+        op: "sandbox.egress.decision",
+        sessionId: current.sessionId,
+        host: decision.host,
+        decision: decision.decision,
+        rule: decision.rule,
+        protocol: "http",
+        method: request.method ?? "GET",
+      });
+      if (decision.decision === "deny") {
+        response.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+        response.end(formatRelayBlockedMessage(decision.host));
+        request.resume();
+        return;
+      }
+      if (current.inspect === true && carriesPlaceholder(headersOf(request), Buffer.alloc(0))) { response.writeHead(403).end("Credential relay request denied: plaintext_http"); request.resume(); return; }
+      const upstreamProxy = current.upstreamProxy;
       const upstream = upstreamProxy !== undefined
         ? (() => {
             const proxy = new URL(upstreamProxy);
@@ -110,6 +143,19 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
     } catch { response.writeHead(400).end(); }
   });
 
+  const openDirectTunnel = async (current: LocalRelayConfig, client: Duplex, head: Buffer, hostname: string, port: number) => {
+    const upstreamProxy = current.upstreamProxy;
+    if (upstreamProxy !== undefined) {
+      const upstream = await openProxyConnectTunnel(upstreamProxy, hostname, port); track(upstream);
+      client.write("HTTP/1.1 200 Connection Established\r\n\r\n"); if (head.length) upstream.write(head);
+      upstream.pipe(client); client.pipe(upstream);
+      upstream.once("error", () => client.destroy()); client.once("close", () => upstream.destroy()); return;
+    }
+    const upstream = connect({ host: hostname, port }); track(upstream);
+    upstream.once("connect", () => { client.write("HTTP/1.1 200 Connection Established\r\n\r\n"); if (head.length) upstream.write(head); upstream.pipe(client); client.pipe(upstream); });
+    upstream.once("error", () => reject(client, 502)); client.once("close", () => upstream.destroy());
+  };
+
   front.on("connection", track);
   front.on("connect", async (request, client, head) => {
     track(client); client.once("error", () => client.destroy());
@@ -117,8 +163,62 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
       const match = /^(?:\[([0-9a-fA-F:.]+)\]|([A-Za-z0-9.-]+)):(\d{1,5})$/u.exec(request.url ?? "");
       if (!match || Number(match[3]) < 1 || Number(match[3]) > 65535) { reject(client, 400); return; }
       const hostname = (match[1] ?? match[2])!; const port = Number(match[3]);
+      const preCheckConfig = config();
+      const decision = evaluateRelayNetworking(preCheckConfig.networking, hostname);
+      if (decision.decision === "deny") {
+        audit({
+          op: "sandbox.egress.decision",
+          sessionId: preCheckConfig.sessionId,
+          host: decision.host,
+          decision: "deny",
+          rule: decision.rule,
+          protocol: "https",
+          method: "CONNECT",
+        });
+        rejectWithBody(client, 403, formatRelayBlockedMessage(decision.host));
+        return;
+      }
+      if (preCheckConfig.policyOnly === true) {
+        audit({
+          op: "sandbox.egress.decision",
+          sessionId: preCheckConfig.sessionId,
+          host: decision.host,
+          decision: "allow",
+          rule: decision.rule,
+          protocol: "https",
+          method: "CONNECT",
+        });
+        await openDirectTunnel(preCheckConfig, client, head, hostname, port);
+        return;
+      }
       const resolved = await relay("resolve", `https://${hostname.includes(":") ? `[${hostname}]` : hostname}:${port}/`);
-      if (!resolved.ok) { reject(client, resolved.status); return; }
+      if (!resolved.ok) {
+        const bodyText = await resolved.text().catch(() => "");
+        if (resolved.status === 403 && bodyText.length > 0) {
+          audit({
+            op: "sandbox.egress.decision",
+            sessionId: preCheckConfig.sessionId,
+            host: decision.host,
+            decision: "deny",
+            rule: "networking_limited",
+            protocol: "https",
+            method: "CONNECT",
+          });
+          rejectWithBody(client, 403, bodyText);
+        } else {
+          reject(client, resolved.status);
+        }
+        return;
+      }
+      audit({
+        op: "sandbox.egress.decision",
+        sessionId: preCheckConfig.sessionId,
+        host: decision.host,
+        decision: "allow",
+        rule: decision.rule,
+        protocol: "https",
+        method: "CONNECT",
+      });
       const { inject } = await resolved.json() as { inject: boolean };
       const current = config();
       syncAttemptCa(current);
@@ -128,16 +228,8 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
       // within this attempt so Vault removal fails closed). Non-inject HTTPS hosts
       // are tunneled directly without MITM (#590, §8.4b).
       if (!inject && !interceptedHosts.has(normalizedHost)) {
-        const upstreamProxy = current.upstreamProxy;
-        if (upstreamProxy !== undefined) {
-          const upstream = await openProxyConnectTunnel(upstreamProxy, hostname, port); track(upstream);
-          client.write("HTTP/1.1 200 Connection Established\r\n\r\n"); if (head.length) upstream.write(head);
-          upstream.pipe(client); client.pipe(upstream);
-          upstream.once("error", () => client.destroy()); client.once("close", () => upstream.destroy()); return;
-        }
-        const upstream = connect({ host: hostname, port }); track(upstream);
-        upstream.once("connect", () => { client.write("HTTP/1.1 200 Connection Established\r\n\r\n"); if (head.length) upstream.write(head); upstream.pipe(client); client.pipe(upstream); });
-        upstream.once("error", () => reject(client, 502)); client.once("close", () => upstream.destroy()); return;
+        await openDirectTunnel(current, client, head, hostname, port);
+        return;
       }
       // Request a gateway-signed leaf cert; fail closed (502) on any /sign failure.
       let leaf: { cert: string; key: string };

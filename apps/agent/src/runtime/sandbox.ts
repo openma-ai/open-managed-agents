@@ -17,6 +17,7 @@ import { isEnvironmentWorkTokenShaped } from "@open-managed-agents/domain/enviro
 import { r2FilesCredentials } from "./r2-files-credentials";
 import { log, logError, sessionOutputsPrefix } from "@open-managed-agents/shared";
 import { cloudflareWorkspaceMountPrefix } from "@open-managed-agents/managed-runtime-cloudflare";
+import type { OutboundNetworkingPolicy } from "./cf-outbound-networking";
 import type {
   OmaMountBucketRequest,
   OmaProvisionResult,
@@ -96,6 +97,7 @@ export class CloudflareSandbox
     workId?: string;
     tokenSha256?: string;
     required?: boolean;
+    networking?: OutboundNetworkingPolicy;
   } | null = null;
   private readonly image: CloudflareSandboxImage | null;
   private readonly namespace: unknown;
@@ -1064,6 +1066,8 @@ export class CloudflareSandbox
     tokenSha256?: string;
     required?: boolean;
     controlPlaneBaseUrl?: string;
+    /** Compiled Environment networking policy enforced by OmaOutbound (#295). */
+    networking?: OutboundNetworkingPolicy;
   }): Promise<void> {
     if (!opts.tenantId || !opts.sessionId) {
       throw new Error("Cloudflare outbound context requires tenantId and sessionId");
@@ -1089,6 +1093,7 @@ export class CloudflareSandbox
       workId: opts.workId,
       tokenSha256: opts.tokenSha256,
       required: nextRequired,
+      ...(opts.networking === undefined ? {} : { networking: opts.networking }),
     };
     let bound = false;
     try {
@@ -1109,6 +1114,7 @@ export class CloudflareSandbox
           workId: opts.workId,
           tokenSha256: opts.tokenSha256,
           required: nextRequired,
+          ...(opts.networking === undefined ? {} : { networking: opts.networking }),
         });
         if (typeof sandbox.setOutboundByHost === "function") {
           const context = {
@@ -1119,6 +1125,7 @@ export class CloudflareSandbox
             tokenSha256: opts.tokenSha256,
             required: nextRequired,
             controlPlaneOrigin: controlPlane?.origin,
+            ...(opts.networking === undefined ? {} : { networking: opts.networking }),
           };
           const bindings = [
             sandbox.setOutboundByHost("api.github.com", "github_auth", context),

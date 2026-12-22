@@ -33,8 +33,17 @@ import {
   EGRESS_SANDBOX_CONTROL_HEADERS,
   egressRequestHeaders,
 } from "@open-managed-agents/managed-credential-resolver";
-import { matchesAllowedHost } from "@open-managed-agents/domain/networking";
+import {
+  createSandboxEgressAuditEvent,
+  evaluateSandboxEgressHost,
+  matchesAllowedHost,
+} from "@open-managed-agents/domain/networking";
 import { carriesVaultPlaceholder } from "@open-managed-agents/sandbox-gateway/vault-substitution";
+import {
+  emitCloudflareEgressAudit,
+  evaluateCloudflareOutboundNetworking,
+  type OutboundNetworkingPolicy,
+} from "./runtime/cf-outbound-networking";
 import {
   DirectoryBackup,
   type DirectoryBackupRecord,
@@ -98,6 +107,8 @@ export interface OutboundContextParams {
   required?: boolean;
   /** Exact trusted API origin for the Work capability (scheme + host + port). */
   controlPlaneOrigin?: string;
+  /** Compiled Environment networking policy enforced before Vault/passthrough (#295). */
+  networking?: OutboundNetworkingPolicy;
 }
 
 /** What main checks the binding by; null with no token bound (between turns). */
@@ -135,6 +146,12 @@ export const handleCredentialEgressRequest = async (
   const bound = boundToken(params, e);
   if (required && bound === null) {
     return new Response("credential egress denied: no sandbox token bound", { status: 403 });
+  }
+  // Enforce Environment networking policy BEFORE any Vault lookup, placeholder
+  // inspection, or passthrough fetch (policy first, Vault second — #295).
+  const { blockedResponse } = evaluateCloudflareOutboundNetworking(params, request);
+  if (blockedResponse !== null) {
+    return blockedResponse;
   }
   // Materialize body — Workers needs a known-length body to set
   // Content-Length on the outbound request.
@@ -439,6 +456,19 @@ export const githubAuthHandler = async (
   // Vault credentials never cross to the native handler. Repository-resource
   // credentials retain their existing adapter; Vault traffic uses the relay.
   if (!cred) return handleCredentialEgressRequest(request, env, ctx);
+
+  // An attached github_repository credential matched: allow as platform_channel
+  // under limited networking (or the already-matching policy rule) and audit.
+  const baseDecision = evaluateSandboxEgressHost(params.networking, url.hostname);
+  const githubDecision = baseDecision.decision === "allow"
+    ? baseDecision
+    : { decision: "allow" as const, host: baseDecision.host, rule: "platform_channel" as const };
+  emitCloudflareEgressAudit(createSandboxEgressAuditEvent(githubDecision, {
+    sessionId: params.sessionId ?? "unknown",
+    ...(params.tenantId !== undefined ? { workspaceId: params.tenantId } : {}),
+    protocol: url.protocol.replace(/:$/u, ""),
+    method: request.method,
+  }));
 
   const outHeaders = new Headers(request.headers);
   for (const h of HOP_BY_HOP_OR_CF_HEADERS) outHeaders.delete(h);

@@ -51,11 +51,30 @@ export interface SandboxVendorPort<R> {
    * creation do it in acquire from the Plan. Absent = no provider firewall:
    * the policy is enforced only on traffic that reaches the gateway (§0.3). */
   applyFirewall?(runtime: R, rules: FirewallRules): Promise<void>;
+  /** Honest declaration of whether this adapter enforces `limited` networking
+   * at a non-bypassable sandbox/network boundary (e.g. creation-time policy
+   * such as Mabox even when runtime `applyFirewall` is omitted). When omitted,
+   * presence of `applyFirewall` implies `"enforced"` and absence implies
+   * `"unsupported"`. */
+  readonly networkEnforcement?: SandboxNetworkEnforcement;
   /** The runtime itself when it is a v1 SandboxPort (the v1 bridges): the
    * shared relay installer then uses its own path mapping (a local adapter
    * maps /workspace to a host directory). Absent = a view over the
    * primitives above. */
   asSandboxPort?(runtime: R): SandboxPort;
+}
+
+export type SandboxNetworkEnforcement = "enforced" | "advisory" | "unsupported";
+
+/** Honest sandbox-layer networking enforcement capability of a v2 adapter. */
+export function adapterNetworkEnforcement<R>(
+  adapter: Pick<SandboxAdapterPort<R>, "vendor" | "native"> | undefined,
+): SandboxNetworkEnforcement {
+  if (adapter === undefined) return "unsupported";
+  if (adapter.vendor.networkEnforcement !== undefined) return adapter.vendor.networkEnforcement;
+  if (adapter.native?.egress !== undefined) return "enforced";
+  if (adapter.vendor.applyFirewall !== undefined) return "enforced";
+  return "unsupported";
 }
 
 /** Injected by the core / composition layer. */
@@ -104,6 +123,27 @@ export interface SandboxEgressDepsPort {
    * the platform itself needs under `limited` networking, e.g. an attached
    * repository's host (repositoryChannels). Omitted = none. */
   channels?(scope: RuntimeResourceScope): readonly string[] | Promise<readonly string[]>;
+  /** Invoked when `limited` networking is requested on a provider lacking
+   * non-bypassable sandbox-layer network enforcement (`applyFirewall` or
+   * creation-time network isolation). Callers may emit a durable warning or
+   * throw to fail closed. */
+  onUnsupportedLimitedNetworking?(input: {
+    scope: RuntimeResourceScope;
+    enforcement: Exclude<SandboxNetworkEnforcement, "enforced">;
+    message: string;
+  }): void | Promise<void>;
+  /** When true (and `onUnsupportedLimitedNetworking` is not provided), fail
+   * closed with `LimitedNetworkingUnsupportedError` if `limited` networking
+   * is requested on a provider without non-bypassable network enforcement. */
+  failOnUnsupportedLimitedNetworking?: boolean;
+  /** When true, install the in-sandbox HTTP(S) relay in policy-only mode for
+   * `limited` networking even when `substitutions.length === 0`, returning
+   * HTTP 403 naming blocked hosts and emitting session-scoped audit logs. */
+  relayForLimitedNetworking?: boolean;
+  /** Optional non-fatal warning sink (e.g. when optional policy-only relay
+   * installation is unavailable on a minimal image already protected by an
+   * enforced provider firewall). */
+  warn?(message: string, scope: RuntimeResourceScope): void | Promise<void>;
 }
 
 export interface EgressScope { workspaceId: string; sessionId: string; workId: string; generation: number; vaultIds: readonly string[] }

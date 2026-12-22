@@ -51,9 +51,22 @@ export interface ManagedRuntimeProfile {
   driver: HarnessDriverDeclaration;
 }
 
+export type ManagedRuntimeNetworkingPolicy =
+  | { readonly type: "unrestricted" }
+  | {
+      readonly type: "limited";
+      readonly allowedHosts?: readonly string[];
+      readonly allowPackageManagers?: boolean;
+      readonly allowMcpServers?: boolean;
+      readonly mcpHosts?: readonly string[];
+      readonly channelHosts?: readonly string[];
+    };
+
 export interface ManagedRuntimePlan {
   workspaceStrategy: WorkspaceStrategy;
   outputStrategy: OutputStrategy | null;
   runtimeCheckpoint: RuntimeCheckpointKind | null;
   driver: HarnessDriverDeclaration;
+  /** Optional Environment networking policy enforced by the sandbox adapter (#295). */
+  networking?: ManagedRuntimeNetworkingPolicy;
 }

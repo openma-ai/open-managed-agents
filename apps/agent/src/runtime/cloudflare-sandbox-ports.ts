@@ -17,6 +17,7 @@ import { SandboxGoneError, type ResumeRef, type SandboxHandle, type SandboxLifec
 import { parseExecResult } from "@open-managed-agents/sandbox";
 import type { RuntimeResourceScope } from "@open-managed-agents/runtime-resource-contract";
 import type { SandboxAdapterPort } from "@open-managed-agents/sandbox-port-kit/ports";
+import { outboundNetworkingFromEgressPolicy } from "./cf-outbound-networking";
 import type { CloudflareSandbox } from "./sandbox";
 
 /** The CloudflareSandbox surface this adapter uses. */
@@ -223,10 +224,12 @@ export function createCloudflareSandboxAdapter(input: {
         async sync() {},
         async detach() {},
       }),
-      egress: () => ({
+      egress: (deps) => ({
         port: {
           async attach(egress) {
             egress.signal.throwIfAborted();
+            const channels = [...(await deps?.channels?.(egress.scope) ?? [])];
+            const networking = outboundNetworkingFromEgressPolicy(egress.policy, channels);
             await egress.runtime.setOutboundContext({
               tenantId: egress.scope.workspaceId,
               environmentId: egress.scope.environmentId,
@@ -236,9 +239,12 @@ export function createCloudflareSandboxAdapter(input: {
               // nothing out (SessionDO binds the token: cloudflare-session-sandbox).
               required: true,
               ...(input.controlPlaneBaseUrl === undefined ? {} : { controlPlaneBaseUrl: input.controlPlaneBaseUrl }),
+              ...(networking === undefined ? {} : { networking }),
             });
           },
           async update(egress) {
+            const channels = [...(await deps?.channels?.(egress.scope) ?? [])];
+            const networking = outboundNetworkingFromEgressPolicy(egress.policy, channels);
             await egress.runtime.setOutboundContext({
               tenantId: egress.scope.workspaceId,
               environmentId: egress.scope.environmentId,
@@ -248,6 +254,7 @@ export function createCloudflareSandboxAdapter(input: {
               // nothing out (SessionDO binds the token: cloudflare-session-sandbox).
               required: true,
               ...(input.controlPlaneBaseUrl === undefined ? {} : { controlPlaneBaseUrl: input.controlPlaneBaseUrl }),
+              ...(networking === undefined ? {} : { networking }),
             });
           },
           async revoke(egress) {

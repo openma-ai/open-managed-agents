@@ -197,6 +197,10 @@ export function createE2BSessionSandbox(input: {
   storage: SessionSandboxStateStorage;
   scope(): RuntimeResourceScope;
   networking(): Promise<SessionNetworking | undefined>;
+  /** Normalized hostnames of MCP servers configured on the Session's agent. */
+  mcpHosts?(): readonly string[];
+  /** Attached repository hosts (platform channels under `limited` networking). */
+  repositoryChannels?(): Promise<readonly string[]> | readonly string[];
   fence(): SandboxExecutionFence | undefined;
   toolWorkerFence?(): SandboxExecutionFence | undefined;
   isToolWorkerFenceCurrent?(fence: SandboxExecutionFence): boolean;
@@ -283,7 +287,16 @@ export function createE2BSessionSandbox(input: {
           authorize: async () => true,
         },
         egress: {
-          ...(input.workAuthority === undefined ? {} : { channels: async () => [new URL(env.PUBLIC_BASE_URL!).hostname] }),
+          channels: async () => {
+            const hosts = new Set<string>();
+            if (input.workAuthority !== undefined && env.PUBLIC_BASE_URL) {
+              hosts.add(new URL(env.PUBLIC_BASE_URL).hostname);
+            }
+            for (const host of await input.repositoryChannels?.() ?? []) {
+              hosts.add(host);
+            }
+            return [...hosts].sort();
+          },
           gateway: {
             // The relay calls <endpoint>/v1/oma/egress/{resolve,forward}: the
             // control plane's existing ingress (apps/main), which verifies the
@@ -323,7 +336,7 @@ export function createE2BSessionSandbox(input: {
       if (substitutions.length > 0) relayEndpoint();
       return {
         from: { image: template },
-        egress: sessionEgressPolicy(scope, await input.networking(), substitutions),
+        egress: sessionEgressPolicy(scope, await input.networking(), substitutions, { mcpHosts: input.mcpHosts?.() }),
         stores,
         outputs: outputsBinding(scope),
         idleMs,

@@ -1,4 +1,10 @@
 import {
+  createSandboxEgressAuditEvent,
+  evaluateSandboxEgressHost,
+  formatBlockedEgressMessage,
+  type SandboxEgressNetworkingPolicy,
+} from "@open-managed-agents/domain/networking";
+import {
   DEFAULT_EGRESS_LEAF_MAX_LIFETIME_MS,
   importValidatedLeafPublicKey,
   openEgressCa,
@@ -36,8 +42,15 @@ export interface CredentialEgressCorePorts {
   credentials: Pick<ManagedCredentialResolver, "outboundTarget" | "forward"> & Partial<Pick<ManagedCredentialResolver, "sandboxEgress">>;
   /** Direct HTTPS transport. Never use the sandbox's local proxy. */
   send(request: Request): Promise<Response>;
-  /** Refused placeholders (design §8.4 rule 2): host, rule, Session; never the request. */
-  log?: { warn(fields: Record<string, unknown>, message: string): void };
+  /** Optional Environment networking policy resolver for this Session (#295).
+   * Evaluated before Vault lookup, leaf signing, or forwarding; disallowed
+   * hosts return HTTP 403 naming the blocked host and emit an audit log. */
+  networkingPolicy?(scope: CredentialEgressScope): Promise<SandboxEgressNetworkingPolicy | null>;
+  /** Refused placeholders and egress policy audit logs (design §8.4 rule 2, #295). */
+  log?: {
+    info?(fields: Record<string, unknown>, message: string): void;
+    warn(fields: Record<string, unknown>, message: string): void;
+  };
 }
 /** Injection for an already authorized Session scope, independent of how the caller authenticated. */
 export interface CredentialEgressCore {
@@ -48,20 +61,72 @@ export interface CredentialEgressCore {
 export const credentialEgressDenied = (status: number) => new Response("Credential relay request denied", { status });
 /** 403 naming the rule (design §8.4b "body 写明被哪条规则拒"). */
 export const vaultPlaceholderDenied = (rule: VaultSubstitutionDenyRule) => new Response(`Credential relay request denied: ${rule}`, { status: 403 });
+/** 403 naming the blocked host (CMA networking policy, #295). */
+export const environmentNetworkingDenied = (host: string) => new Response(formatBlockedEgressMessage(host), {
+  status: 403,
+  headers: { "content-type": "text/plain; charset=utf-8" },
+});
 
-/** Order is part of the contract: target, Vault match, method, headers, then body. */
+/** Order is part of the contract: target, Environment networking policy, Vault match, method, headers, then body. */
 function egressCore(ports: CredentialEgressCorePorts) {
-  const authorize = async (scope: CredentialEgressScope, target: string) => {
+  const checkNetworking = async (
+    scope: CredentialEgressScope,
+    hostname: string,
+    method: string,
+  ): Promise<{ ok: true } | { ok: false; response: Response }> => {
+    if (ports.networkingPolicy === undefined) return { ok: true };
+    let policy: SandboxEgressNetworkingPolicy | null;
+    try {
+      policy = await ports.networkingPolicy(scope);
+    } catch (error) {
+      ports.log?.warn({
+        op: "sandbox.egress.policy_unavailable",
+        sessionId: scope.sessionId,
+        session_id: scope.sessionId,
+        workspaceId: scope.workspaceId,
+        workspace_id: scope.workspaceId,
+        host: hostname,
+        error: error instanceof Error ? error.message : String(error),
+      }, "Environment networking policy could not be evaluated; failing closed");
+      return { ok: false, response: new Response("Environment networking policy unavailable", { status: 503 }) };
+    }
+    const decision = evaluateSandboxEgressHost(policy, hostname);
+    const audit = createSandboxEgressAuditEvent(decision, {
+      sessionId: scope.sessionId,
+      workspaceId: scope.workspaceId,
+      protocol: "https",
+      method,
+    });
+    const fields: Record<string, unknown> = {
+      ...audit,
+      session_id: audit.sessionId,
+      workspace_id: audit.workspaceId,
+    };
+    if (decision.decision === "deny") {
+      ports.log?.warn(fields, "Outbound request blocked by environment networking policy");
+      return { ok: false, response: environmentNetworkingDenied(decision.host) };
+    }
+    ports.log?.info?.(fields, "Outbound request allowed by environment networking policy");
+    return { ok: true };
+  };
+  const authorize = async (scope: CredentialEgressScope, target: string, method = "CONNECT") => {
     let url: URL;
     try {
       url = new URL(target);
       if (url.protocol !== "https:" || url.username || url.password || url.hash
-        || url.pathname.startsWith(`${EGRESS_RELAY_PATH}/`)) return null;
-    } catch { return null; }
+        || url.pathname.startsWith(`${EGRESS_RELAY_PATH}/`)) return { kind: "invalid" as const };
+    } catch { return { kind: "invalid" as const }; }
+    const netCheck = await checkNetworking(scope, url.hostname, method);
+    if (!netCheck.ok) return { kind: "blocked" as const, response: netCheck.response };
     const plan = ports.credentials.sandboxEgress !== undefined
       ? await ports.credentials.sandboxEgress(scope, url.hostname)
       : { target: await ports.credentials.outboundTarget(scope, url.hostname), substitutions: [] as VaultSubstitutionSecret[] };
-    return { url, ...plan, substitutes: plan.substitutions.some((secret) => substitutesOnHost(secret, url.hostname)) };
+    return {
+      kind: "ok" as const,
+      url,
+      ...plan,
+      substitutes: plan.substitutions.some((secret) => substitutesOnHost(secret, url.hostname)),
+    };
   };
   const refuse = (scope: CredentialEgressScope, host: string, rule: VaultSubstitutionDenyRule, credentialId: string | null) => {
     ports.log?.warn({ op: "credential_egress.placeholder_refused", rule, host, credential_id: credentialId,
@@ -70,8 +135,9 @@ function egressCore(ports: CredentialEgressCorePorts) {
   };
   const forward = async (scope: CredentialEgressScope, target: string, method: string,
     input: { headers(): Headers; body(): Promise<ArrayBuffer | null> }) => {
-    const authorized = await authorize(scope, target);
-    if (authorized === null) return credentialEgressDenied(400);
+    const authorized = await authorize(scope, target, method || "POST");
+    if (authorized.kind === "invalid") return credentialEgressDenied(400);
+    if (authorized.kind === "blocked") return authorized.response;
     // A stale local interception may outlive a Vault removal. Never fall back
     // to sending the placeholder, or turn this endpoint into an open proxy.
     if (authorized.target === null && !authorized.substitutes) {
@@ -111,8 +177,10 @@ function egressCore(ports: CredentialEgressCorePorts) {
   return {
     authorize,
     async resolve(scope: CredentialEgressScope, target: string) {
-      const authorized = await authorize(scope, target);
-      return authorized === null ? credentialEgressDenied(400) : Response.json({ inject: authorized.target !== null || authorized.substitutes });
+      const authorized = await authorize(scope, target, "CONNECT");
+      if (authorized.kind === "invalid") return credentialEgressDenied(400);
+      if (authorized.kind === "blocked") return authorized.response;
+      return Response.json({ inject: authorized.target !== null || authorized.substitutes });
     },
     forward,
   };
@@ -277,9 +345,10 @@ export function createCredentialEgressRelay(ports: CredentialEgressRelayPorts): 
       } catch {
         return credentialEgressDenied(400);
       }
-      // Resolve first: ONLY sign hosts where Vault credential injection applies.
-      const authorized = await core.authorize(scope, `https://${hostname}/`);
-      if (authorized === null) return credentialEgressDenied(400);
+      // Resolve first: ONLY sign hosts allowed by networking policy and where Vault credential injection applies.
+      const authorized = await core.authorize(scope, `https://${hostname}/`, "SIGN");
+      if (authorized.kind === "invalid") return credentialEgressDenied(400);
+      if (authorized.kind === "blocked") return authorized.response;
       if (authorized.target === null && !authorized.substitutes) {
         return credentialEgressDenied(403);
       }
