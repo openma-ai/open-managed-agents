@@ -76,6 +76,7 @@
     "test:certification:runner": "node --experimental-test-coverage --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 --test scripts/live-certification.test.mjs scripts/offline-certification.test.mjs scripts/cost-attribution-certification.test.mjs",
     "test:certification:orchestrators": "node --test scripts/local-release-certification.test.mjs scripts/deepseek-live-certification.test.mjs scripts/harness-in-sandbox-live-certification.test.mjs scripts/backchat-live-config.test.mjs",
     "test:certification:offline": "node scripts/offline-certification.mjs",
+    "test:traffic-replay": "pnpm --filter @open-managed-agents/main-node test:traffic-replay",
     "test:certification:live": "node scripts/live-certification.mjs",
     "test:certification:cost": "node scripts/cost-attribution-certification.mjs",
     "test:certification:harness-in-sandbox": "node scripts/harness-in-sandbox-live-certification.mjs",
