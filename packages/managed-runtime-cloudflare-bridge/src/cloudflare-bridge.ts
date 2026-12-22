@@ -5,17 +5,18 @@ import type {
   SessionInputMaterializerPort,
 } from "@open-managed-agents/runtime-resource-contract";
 import type {
+  FullHarnessSandboxPort,
   SandboxCheckpointHandle,
   SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
   SandboxDuplexProcessSpec,
   SandboxFactoryContext,
   SandboxFactoryEnv,
-  SandboxPort,
+  SandboxManagedProcessHandle,
+  SandboxManagedProcessSpec,
   SandboxProviderPort,
-  SandboxRuntimePort,
   SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
+import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit/managed-process";
 
 import {
   createPreinstalledRuntimeEnvironment,
@@ -30,7 +31,8 @@ function randomHex(bytes: number): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-const providerName = "cloudflare-sandbox-bridge";
+export const CLOUDFLARE_BRIDGE_PROVIDER = "cloudflare-sandbox-bridge";
+const providerName = CLOUDFLARE_BRIDGE_PROVIDER;
 const defaultMaxHydrateBytes = 32 * 1024 * 1024;
 
 type BridgeFetch = (
@@ -220,8 +222,7 @@ function checkpointMetadata(checkpoint: SandboxCheckpointHandle): BridgeCheckpoi
   return { blobKey, contentHash, size };
 }
 
-export class CloudflareBridgeRuntime
-  implements SandboxPort, SandboxRuntimePort, SandboxDuplexProcessPort {
+export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
   readonly #baseUrl: string;
   readonly #apiKey: string;
   readonly #runtimeId: string;
@@ -230,6 +231,7 @@ export class CloudflareBridgeRuntime
   readonly #excludes: readonly string[];
   readonly #maxHydrateBytes: number;
   readonly #fetch: BridgeFetch;
+  #env: Record<string, string> = {};
   #destroyed = false;
   #destroyPromise: Promise<void> | null = null;
 
@@ -426,9 +428,12 @@ export class CloudflareBridgeRuntime
     const stderr = new TransformStream<Uint8Array, Uint8Array>();
     const stdoutWriter = stdout.writable.getWriter();
     const stderrWriter = stderr.writable.getWriter();
-    const env = Object.entries(spec.env ?? {})
-      .filter((entry): entry is [string, string] => entry[1] !== undefined)
-      .sort(([left], [right]) => left.localeCompare(right));
+    const mergedEnv: Record<string, string> = { ...this.#env };
+    for (const [key, value] of Object.entries(spec.env ?? {})) {
+      if (value === undefined) delete mergedEnv[key];
+      else mergedEnv[key] = value;
+    }
+    const env = Object.entries(mergedEnv).sort(([left], [right]) => left.localeCompare(right));
     const cwd = safeWorkspaceDirectory(spec.cwd);
     // Env values (which can include registered secrets) must never be put in
     // argv: the Bridge joins argv into the container command line. Instead
@@ -606,6 +611,36 @@ export class CloudflareBridgeRuntime
         if (!Number.isSafeInteger(result.exit_code)) throw new Error("Cloudflare Bridge signal did not confirm a real process exit");
       },
       exited,
+    };
+  }
+
+  async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
+    return startManagedProcessViaDuplex(this, spec, { idPrefix: providerName, defaultCwd: "/workspace" });
+  }
+
+  async setEnvVars(envVars: Record<string, string>): Promise<void> {
+    this.#env = { ...this.#env, ...envVars };
+  }
+
+  async execRaw(
+    command: string,
+    opts: { stdin?: string; timeoutMs?: number } = {},
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const envArgs = Object.entries(this.#env).map(([k, v]) => `${k}=${v}`);
+    const baseCommand = opts.stdin === undefined
+      ? command
+      : `printf '%s' '${Buffer.from(opts.stdin, "utf8").toString("base64")}' | base64 -d | sh -c '${command.replaceAll("'", "'\\''")}'`;
+    const argv = envArgs.length === 0
+      ? ["sh", "-lc", baseCommand]
+      : ["env", ...envArgs, "sh", "-lc", baseCommand];
+    const result = await this.#execute(argv, {
+      cwd: "/workspace",
+      ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+    });
+    return {
+      exitCode: result.exitCode,
+      stdout: new TextDecoder().decode(result.stdout),
+      stderr: new TextDecoder().decode(result.stderr),
     };
   }
 

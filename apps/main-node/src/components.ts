@@ -27,12 +27,18 @@ import type { SandboxFactory, SandboxPort, SandboxProviderPort, SandboxRuntimePo
 import { createBetterAuthComponent } from "./auth/node-auth.js";
 import { createFilesBlobs, createMemoryBlobs } from "./blobs.js";
 import { createNodeBoxdSessionAdapter } from "./boxd-session-adapter.js";
+import { createNodeBoxRunSessionAdapter } from "./boxrun-session-adapter.js";
+import { createNodeCloudflareBridgeSessionAdapter } from "./cloudflare-bridge-session-adapter.js";
 import type { NodeConfig } from "./config.js";
 import { openNodeDatabase } from "./database.js";
+import { createNodeDaytonaSessionAdapter } from "./daytona-session-adapter.js";
 import { createNodeE2BSessionAdapter } from "./e2b-session-adapter.js";
+import { createNodeGroundboxSessionAdapter } from "./groundbox-session-adapter.js";
+import { createNodeLiteBoxSessionAdapter } from "./litebox-session-adapter.js";
 import { createNodeMaboxSessionAdapter } from "./mabox-session-adapter.js";
 import { createNodeOpenSandboxSessionAdapter } from "./opensandbox-session-adapter.js";
 import { createNodeSandboxPleaseSessionAdapter } from "./sandboxplease-session-adapter.js";
+import { createNodeSpritesSessionAdapter } from "./sprites-session-adapter.js";
 import { createNodeRealtime } from "./realtime.js";
 import { resolveSandboxProviderForEnvironment } from "./sandbox-provider.js";
 import { assertSandboxProviderSdk } from "./sandbox-provider-sdk.js";
@@ -99,19 +105,13 @@ export async function nodeDefaults(
     memory: await createMemoryBlobs(config.blobs.memory),
     files: createFilesBlobs(config.blobs.files),
   };
-  const bridge = overrides.sandbox === undefined && overrides.sessionSandboxAdapter === undefined
-    && config.processMode === "standalone"
-    && resolveSandboxProviderForEnvironment(config.sandbox.environment).provider === "cloudflare-bridge"
-    ? await createBridgeComposition(config, blobs.files.store) : undefined;
   const sessionSandboxAdapter = overrides.sessionSandboxAdapter
-    ?? (overrides.sandbox === undefined ? await loadSessionSandboxAdapter(config) : undefined);
+    ?? (overrides.sandbox === undefined ? await loadSessionSandboxAdapter(config, blobs.files.store) : undefined);
   const sandbox = overrides.sandbox
-    ?? bridge?.factory
     ?? (sessionSandboxAdapter !== undefined
       ? createSandboxFactoryFromV2Adapter(sessionSandboxAdapter)
-      : await loadSandboxFactory(config));
+      : await loadSandboxFactory(config, blobs.files.store));
   const sessionSandboxProvider = overrides.sessionSandboxProvider
-    ?? bridge?.sessionProvider
     ?? (overrides.sandbox === undefined && sessionSandboxAdapter === undefined ? await loadSessionSandboxProvider(config) : undefined);
   const realtime = overrides.realtime ?? await createNodeRealtime(config.realtime, database, {
     ...(config.database.kind === "postgres" && { postgresDsn: config.database.url }),
@@ -131,26 +131,6 @@ export async function nodeDefaults(
   };
 }
 
-/** Fixed deployment image and shared checkpoint storage are composition,
- * not Session business rules or a second transport implementation. */
-async function createBridgeComposition(config: NodeConfig, checkpointStore: import("@open-managed-agents/blob-store/ports").BlobStore) {
-  const env = config.sandbox.environment;
-  const baseUrl = env.CLOUDFLARE_SANDBOX_BRIDGE_URL;
-  const apiKey = env.CLOUDFLARE_SANDBOX_BRIDGE_KEY;
-  const image = env.CLOUDFLARE_SANDBOX_BRIDGE_IMAGE;
-  if (!baseUrl || !apiKey || !image) throw new TypeError("Cloudflare Bridge requires CLOUDFLARE_SANDBOX_BRIDGE_URL, CLOUDFLARE_SANDBOX_BRIDGE_KEY and CLOUDFLARE_SANDBOX_BRIDGE_IMAGE");
-  const url = new URL(baseUrl);
-  if (url.protocol !== "https:" || url.username || url.password) throw new TypeError("Cloudflare Bridge URL requires HTTPS without credentials");
-  const { createCloudflareBridgeProvider } = await import("@open-managed-agents/managed-runtime-cloudflare-bridge");
-  const provider = createCloudflareBridgeProvider({ baseUrl, apiKey, checkpointStore });
-  const factory: SandboxFactory = async (context, environment) => {
-    const requested = context.image?.reference ?? environment.SANDBOX_IMAGE;
-    if (requested !== undefined && requested !== image) throw new TypeError("Cloudflare Bridge cannot override its fixed deployment image");
-    return provider.create(context, environment);
-  };
-  return { factory, sessionProvider: { name: "cloudflare-sandbox-bridge", provider } };
-}
-
 /**
  * Standalone processes run sessions themselves, so the provider is resolved
  * and its module loaded at startup (a bad SANDBOX_PROVIDER fails fast).
@@ -161,11 +141,14 @@ async function createBridgeComposition(config: NodeConfig, checkpointStore: impo
  * the module load while the SDK is absent — that used to surface only on the
  * first session turn. Probe it here so it fails at startup instead.
  */
-async function loadSandboxFactory(config: NodeConfig): Promise<SandboxFactory> {
+async function loadSandboxFactory(
+  config: NodeConfig,
+  checkpointStore: import("@open-managed-agents/blob-store/ports").BlobStore,
+): Promise<SandboxFactory> {
   const load = async (): Promise<SandboxFactory> => {
     const selection = resolveSandboxProviderForEnvironment(config.sandbox.environment);
     assertSandboxProviderSdk(selection);
-    const v2Adapter = await createSessionSandboxAdapter(config);
+    const v2Adapter = await createSessionSandboxAdapter(config, checkpointStore);
     if (v2Adapter !== undefined) {
       return createSandboxFactoryFromV2Adapter(v2Adapter);
     }
@@ -183,12 +166,14 @@ async function loadSandboxFactory(config: NodeConfig): Promise<SandboxFactory> {
 }
 
 /**
- * Resolves a provider's native Sandbox SDK v2 adapter, where one exists
- * (`SANDBOX_PROVIDER=e2b | mabox | opensandbox | sandboxplease | boxd`, and every new provider going forward).
+ * Resolves a provider's native Sandbox SDK v2 adapter, where one exists.
  * Legacy providers without a v2 adapter return `undefined` and fall back to
  * their legacy v1 `sandboxFactory` through the v1 bridge.
  */
-async function createSessionSandboxAdapter(config: NodeConfig): Promise<NodeSessionSandboxAdapter | undefined> {
+async function createSessionSandboxAdapter(
+  config: NodeConfig,
+  checkpointStore: import("@open-managed-agents/blob-store/ports").BlobStore,
+): Promise<NodeSessionSandboxAdapter | undefined> {
   const selection = resolveSandboxProviderForEnvironment(config.sandbox.environment);
   const environment = config.sandbox.environment;
   const idlePauseMs = sandboxIdlePauseMs(environment.SANDBOX_IDLE_PAUSE_MS);
@@ -212,6 +197,28 @@ async function createSessionSandboxAdapter(config: NodeConfig): Promise<NodeSess
     assertSandboxProviderSdk(selection);
     return createNodeBoxdSessionAdapter(environment);
   }
+  if (selection.provider === "groundbox") {
+    assertSandboxProviderSdk(selection);
+    return createNodeGroundboxSessionAdapter(environment, idlePauseMs);
+  }
+  if (selection.provider === "sprites") {
+    assertSandboxProviderSdk(selection);
+    return createNodeSpritesSessionAdapter(environment, idlePauseMs);
+  }
+  if (selection.provider === "cloudflare-bridge") {
+    return createNodeCloudflareBridgeSessionAdapter(environment, checkpointStore);
+  }
+  if (selection.provider === "litebox" || selection.provider === "boxlite") {
+    assertSandboxProviderSdk(selection);
+    return createNodeLiteBoxSessionAdapter(environment, config.paths.sandboxWorkdir);
+  }
+  if (selection.provider === "boxrun") {
+    return createNodeBoxRunSessionAdapter(environment);
+  }
+  if (selection.provider === "daytona") {
+    assertSandboxProviderSdk(selection);
+    return createNodeDaytonaSessionAdapter(environment);
+  }
   return undefined;
 }
 
@@ -219,9 +226,12 @@ async function createSessionSandboxAdapter(config: NodeConfig): Promise<NodeSess
  * The provider's Sandbox SDK v2 adapter for Session sandboxes. Standalone
  * only: a serverless process hands its sessions to an Environment Worker.
  */
-async function loadSessionSandboxAdapter(config: NodeConfig): Promise<NodeSessionSandboxAdapter | undefined> {
+async function loadSessionSandboxAdapter(
+  config: NodeConfig,
+  checkpointStore: import("@open-managed-agents/blob-store/ports").BlobStore,
+): Promise<NodeSessionSandboxAdapter | undefined> {
   if (config.processMode !== "standalone") return undefined;
-  return createSessionSandboxAdapter(config);
+  return createSessionSandboxAdapter(config, checkpointStore);
 }
 
 /** The provider names whose module exports a v1 SandboxProviderPort

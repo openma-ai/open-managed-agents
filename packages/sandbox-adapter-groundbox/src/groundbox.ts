@@ -14,26 +14,28 @@
 
 import { randomUUID } from "node:crypto";
 import type {
+  FullHarnessSandboxPort,
   ProcessHandle,
   SandboxCheckpointHandle,
   SandboxCheckpointKind,
   SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
   SandboxDuplexProcessSpec,
   SandboxFactory,
   SandboxFactoryContext,
   SandboxFactoryEnv,
-  SandboxPort,
+  SandboxManagedProcessHandle,
+  SandboxManagedProcessSpec,
   SandboxProviderPort,
   SandboxRuntimeCapabilities,
   SandboxRuntimeHandle,
-  SandboxRuntimePort,
   SandboxRuntimeStatus,
   SandboxSessionOutputMountPort,
 } from "@open-managed-agents/sandbox";
 import { PLATFORM_ROOT, SandboxGoneError, workspaceRootFromProbe } from "@open-managed-agents/sandbox";
+import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit/managed-process";
 
-const PROVIDER = "groundbox";
+export const GROUNDBOX_PROVIDER = "groundbox";
+const PROVIDER = GROUNDBOX_PROVIDER;
 /** The longest a command that is not resumable may run (the API's cap). */
 const MAX_EXEC_SECONDS = 3_600;
 /** A live stdio process (an ACP harness) may outlive the hour exec cap. */
@@ -49,10 +51,12 @@ type SandboxStatus =
   | "queued" | "starting" | "running" | "pausing" | "paused" | "resuming"
   | "shutting_down" | "shut_down" | "stopping" | "stopped" | "failed";
 
-interface SdkSandbox {
+export interface SdkSandbox {
   id: string;
   status: SandboxStatus;
   error?: string | null;
+  metadata?: Record<string, string>;
+  created_at?: string;
 }
 
 interface CallOptions { idempotencyKey?: string; signal?: AbortSignal }
@@ -91,7 +95,14 @@ export interface GroundboxClient {
   create_sandbox(spec: Record<string, unknown>, options?: CallOptions): Promise<SdkSandbox>;
   wait_for_sandbox(id: string, wait?: { timeout_s?: number }, options?: CallOptions): Promise<SdkSandbox>;
   get_sandbox(id: string, options?: CallOptions): Promise<SdkSandbox>;
+  list_sandboxes(query?: {
+    limit?: number;
+    cursor?: string;
+    live?: boolean;
+    metadata?: Record<string, string>;
+  }, options?: CallOptions): Promise<{ data: SdkSandbox[]; next_cursor: string | null }>;
   update_sandbox(id: string, change: { timeout_minutes?: number }, options?: CallOptions): Promise<SdkSandbox>;
+  set_egress(id: string, rules: { allow_hosts?: string[] | null; deny_hosts?: string[] | null }, options?: CallOptions): Promise<SdkSandbox>;
   delete_sandbox(id: string, options?: CallOptions): Promise<SdkSandbox>;
   pause_sandbox(id: string, options?: CallOptions & { wake_on_request?: boolean }): Promise<SdkSandbox>;
   resume_sandbox(id: string, options?: CallOptions): Promise<SdkSandbox>;
@@ -127,7 +138,7 @@ interface GroundboxApiError {
   details?: Record<string, unknown>;
 }
 
-function apiError(error: unknown): GroundboxApiError | undefined {
+export function apiError(error: unknown): GroundboxApiError | undefined {
   if (!(error instanceof Error)) return undefined;
   const candidate = error as Partial<GroundboxApiError>;
   return typeof candidate.code === "string" && typeof candidate.status === "number"
@@ -203,7 +214,7 @@ export function optionsFromEnvironment(env: SandboxFactoryEnv, ctx?: Pick<Sandbo
   };
 }
 
-async function clientFor(options: GroundboxSandboxOptions): Promise<GroundboxClient> {
+export async function clientFor(options: GroundboxSandboxOptions): Promise<GroundboxClient> {
   const sdk = await loadSdk();
   return new sdk.Groundbox({
     apiKey: options.apiKey,
@@ -218,7 +229,7 @@ const PAUSE_POLL_MS = 1000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** How long to wait before retrying, for a refusal that asks to be retried. */
-function retryAfterMs(error: unknown): number | undefined {
+export function retryAfterMs(error: unknown): number | undefined {
   const api = apiError(error);
   if (!api || (api.code !== "rate_limited" && api.status !== 429 && api.status !== 503)) return undefined;
   const seconds = Number(api.details?.retry_after_s);
@@ -226,7 +237,7 @@ function retryAfterMs(error: unknown): number | undefined {
 }
 
 /** Retry rate limits and brief unavailability, honouring the API's Retry-After. */
-async function withRetry<T>(operation: () => Promise<T>): Promise<T> {
+export async function withRetry<T>(operation: () => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await operation();
@@ -238,7 +249,7 @@ async function withRetry<T>(operation: () => Promise<T>): Promise<T> {
   }
 }
 
-function trialMinutes(api: GroundboxApiError): number | undefined {
+export function trialMinutes(api: GroundboxApiError): number | undefined {
   const minutes = Number(api.details?.max_sandbox_minutes);
   return Number.isSafeInteger(minutes) && minutes > 0 ? minutes : undefined;
 }
@@ -301,7 +312,7 @@ function combineOutput(stdout: string, stderr: string, exitCode: number): string
 const SESSION_OUTPUTS_DIR = "/mnt/session/outputs";
 
 export class GroundboxSandbox
-  implements SandboxPort, SandboxRuntimePort, SandboxDuplexProcessPort, SandboxSessionOutputMountPort
+  implements FullHarnessSandboxPort, SandboxSessionOutputMountPort
 {
   private env: Record<string, string> = {};
   private secrets: Array<{ prefix: string; values: Record<string, string> }> = [];
@@ -407,6 +418,24 @@ export class GroundboxSandbox
     for (const item of this.secrets) if (command.startsWith(item.prefix)) Object.assign(result, item.values);
     for (const [key, value] of Object.entries(extra ?? {})) if (value !== undefined) result[key] = value;
     return result;
+  }
+
+  async execRaw(
+    command: string,
+    options: { stdin?: string; timeoutMs?: number } = {},
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const timeoutMs = options.timeoutMs ?? this.options.defaultTimeoutMs;
+    const seconds = Math.min(MAX_EXEC_SECONDS, Math.max(1, Math.ceil(timeoutMs / 1_000)));
+    const wireCommand = options.stdin === undefined
+      ? command
+      : `printf '%s' '${Buffer.from(options.stdin, "utf8").toString("base64")}' | base64 -d | /bin/sh -c '${command.replaceAll("'", "'\\''")}'`;
+    const result = await this.call("exec", () => this.client.run_command(this.id, wireCommand, {
+      cwd: this.workspaceRoot,
+      env: this.commandEnv(command),
+      timeout_s: seconds,
+      signal: AbortSignal.timeout(seconds * 1_000 + 30_000),
+    }));
+    return { exitCode: result.exit_code, stdout: result.stdout, stderr: result.stderr };
   }
 
   async exec(command: string, timeout?: number): Promise<string> {
@@ -537,6 +566,11 @@ export class GroundboxSandbox
     };
   }
 
+  async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
+    if (this.destroyed) throw new Error("Groundbox sandbox has been destroyed");
+    return startManagedProcessViaDuplex(this, spec, { idPrefix: PROVIDER, defaultCwd: this.workspaceRoot });
+  }
+
   // Session outputs ----------------------------------------------------------
 
   sessionOutputMountCapabilities(): { durability: "best_effort" } {
@@ -566,7 +600,7 @@ export class GroundboxSandbox
 // ── Allocation ─────────────────────────────────────────────────────────────
 
 /** Bring a paused, pausing or shut-down sandbox back to running. */
-async function wake(client: GroundboxClient, sandbox: SdkSandbox, options: GroundboxSandboxOptions): Promise<void> {
+export async function wake(client: GroundboxClient, sandbox: SdkSandbox, options: GroundboxSandboxOptions): Promise<void> {
   let current = sandbox;
   if (current.status === "stopped" || current.status === "failed" || current.status === "stopping") {
     throw new SandboxGoneError(`Groundbox sandbox ${sandbox.id} is ${current.status}; cannot attach`);
@@ -588,7 +622,7 @@ async function wake(client: GroundboxClient, sandbox: SdkSandbox, options: Groun
 }
 
 /** The working directory of a command run without one: the image's WORKDIR (ADR 0016). */
-async function prepareWorkspace(client: GroundboxClient, id: string): Promise<string> {
+export async function prepareWorkspace(client: GroundboxClient, id: string): Promise<string> {
   const probe = await withRetry(() => client.run_command(id, "pwd", { timeout_s: 30 }));
   if (probe.exit_code !== 0) throw new Error("Groundbox could not resolve the sandbox working directory");
   const workspaceRoot = workspaceRootFromProbe(probe.stdout);
@@ -597,7 +631,7 @@ async function prepareWorkspace(client: GroundboxClient, id: string): Promise<st
   return workspaceRoot;
 }
 
-async function createSandbox(client: GroundboxClient, spec: Record<string, unknown>): Promise<SdkSandbox> {
+export async function createSandbox(client: GroundboxClient, spec: Record<string, unknown>): Promise<SdkSandbox> {
   // One idempotency key per spec: a retried create never starts a second sandbox.
   const idempotencyKey = randomUUID();
   return withRetry(() => client.create_sandbox(spec, { idempotencyKey }));
