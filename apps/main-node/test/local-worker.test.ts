@@ -32,7 +32,8 @@ CREATE TABLE managed_tool_requests (
   result_json TEXT,
   cancelled_at_ms INTEGER,
   published_at_ms INTEGER,
-  sandbox_token_hashes TEXT
+  sandbox_token_hashes TEXT,
+  sealed_egress_ca TEXT
 );
 `;
 

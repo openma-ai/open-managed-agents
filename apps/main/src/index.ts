@@ -146,7 +146,15 @@ import {
 import { BlobFileContentStore } from "@open-managed-agents/managed-agents-adapters-blob";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import { CfD1SqlClient, sqlClientFromD1 } from "@open-managed-agents/sql-client/adapters/cf-d1";
-import { authenticateSandboxEgress, authenticateSandboxEgressSha256, issueSandboxToken, sandboxHarnessPlacement, sandboxTokenScopeFor, type SessionExecutionAttemptRef } from "@open-managed-agents/sandbox-gateway";
+import {
+  authenticateSandboxEgress,
+  authenticateSandboxEgressSha256,
+  EGRESS_CA_CIPHER_PURPOSE,
+  issueSandboxToken,
+  sandboxHarnessPlacement,
+  sandboxTokenScopeFor,
+  type SessionExecutionAttemptRef,
+} from "@open-managed-agents/sandbox-gateway";
 import { cfAcpExecutionChannels, cfAcpExecutionChannelsResult } from "./lib/cf-acp-execution-capability";
 import type { ManagedAcpExecutionChannels, ManagedAcpExecutionChannelsRequest, ManagedAcpExecutionChannelsResult } from "@open-managed-agents/shared";
 import { cfSandboxTokenStore } from "./lib/cf-sandbox-token-store";
@@ -318,13 +326,17 @@ app.use("/v1/oma/oauth/callback", buildMcpOAuthCliCallback((context) => managedM
 
 // Session-scoped credential relay authenticates the sandbox token
 // (Basic <sessionId>:<token>, scope all or egress), never ambient API credentials.
+let cfEgressSignRateLimit: import("@open-managed-agents/managed-credential-resolver").EgressSignRateLimiter | undefined;
 app.route("/v1/oma/egress", buildCredentialEgressRoutes(async context => {
   const env = (context as AppCtx).env;
   if (!env.PLATFORM_ROOT_SECRET) throw new Error("Credential relay is not configured");
-  const { createCredentialEgressRelay } = await import("@open-managed-agents/managed-credential-resolver");
+  const { createCredentialEgressRelay, createEgressSignRateLimiter } = await import("@open-managed-agents/managed-credential-resolver");
+  cfEgressSignRateLimit ??= createEgressSignRateLimiter();
   const store = cfSandboxTokenStore(env);
   return createCredentialEgressRelay({
     authenticate: authorization => authenticateSandboxEgress(store, authorization),
+    egressCaCipher: new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, EGRESS_CA_CIPHER_PURPOSE),
+    signRateLimit: cfEgressSignRateLimit,
     credentials: {
       outboundTarget: async (scope, hostname) => createManagedCredentialResolver(env, await buildCfTenantDbProvider(env).resolve(scope.workspaceId)).outboundTarget(scope, hostname),
       forward: async (workspaceId, target, send) => createManagedCredentialResolver(env, await buildCfTenantDbProvider(env).resolve(workspaceId)).forward(workspaceId, target, send),
@@ -2145,9 +2157,13 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
   async issueSandboxToken(opts: SandboxTokenIssueRequest & { resultFormat: "typed" }): Promise<SandboxTokenIssueResult>;
   async issueSandboxToken(opts: SandboxTokenIssueRequest): Promise<string>;
   async issueSandboxToken(opts: SandboxTokenIssueRequest & { resultFormat?: "typed" }): Promise<string | SandboxTokenIssueResult> {
+    const egressCaCipher = this.env.PLATFORM_ROOT_SECRET
+      ? new WebCryptoAesGcm(this.env.PLATFORM_ROOT_SECRET, EGRESS_CA_CIPHER_PURPOSE)
+      : undefined;
     if (opts.resultFormat === "typed") {
       return await issueCfSandboxTokenResult({
         store: cfSandboxTokenStore(this.env),
+        ...(egressCaCipher === undefined ? {} : { egressCaCipher }),
         legacySession: async (input) => {
           const services = await getCfServicesForTenant(this.env, input.tenantId);
           const session = await services.sessions.get({ tenantId: input.tenantId, sessionId: input.sessionId });
@@ -2167,6 +2183,7 @@ export class McpProxyRpc extends WorkerEntrypoint<Env> {
     }
     return issueSandboxToken(cfSandboxTokenStore(this.env), opts.attempt, {
       scope: sandboxTokenScopeFor(sandboxHarnessPlacement(opts.harness)),
+      ...(egressCaCipher === undefined ? {} : { egressCaCipher }),
     });
   }
 

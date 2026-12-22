@@ -9,7 +9,8 @@ import {
   type CloudflareManagedRuntimeOptions as CoreRuntimeOptions,
 } from "@open-managed-agents/managed-runtime-cloudflare";
 import { SqlEnvironmentWorkClaimPort } from "@open-managed-agents/environment-work-store-sql";
-import { issueSandboxToken, sandboxTokenSha256 } from "@open-managed-agents/sandbox-gateway";
+import { EGRESS_CA_CIPHER_PURPOSE, issueSandboxToken, sandboxTokenSha256 } from "@open-managed-agents/sandbox-gateway";
+import { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-cf";
 import { createSqlEnvironmentWorkSandboxTokenStore, environmentWorkSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import { buildCfTenantDbProvider } from "@open-managed-agents/services";
 import type { Env } from "@open-managed-agents/shared";
@@ -61,10 +62,13 @@ function withWorkClaimSandboxTokens<Options extends Pick<CoreRuntimeOptions, "sa
     ...options,
     sandboxTokenSha256: options.sandboxTokenSha256 ?? (async ({ scope, generation }) => {
       const tenant = new CfD1SqlClient(await buildCfTenantDbProvider(env).resolve(scope.workspaceId));
+      const egressCaCipher = env.PLATFORM_ROOT_SECRET
+        ? new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, EGRESS_CA_CIPHER_PURPOSE)
+        : undefined;
       const token = await issueSandboxToken(
         createSqlEnvironmentWorkSandboxTokenStore(tenant),
         environmentWorkSandboxTokenRef({ ...scope, generation }),
-        { scope: "egress" },
+        { scope: "egress", ...(egressCaCipher === undefined ? {} : { egressCaCipher }) },
       );
       return (await sandboxTokenSha256(token))!;
     }),

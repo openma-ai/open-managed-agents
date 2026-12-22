@@ -31,6 +31,8 @@ export const managed_session_executions = sqliteTable(
     held_after_exhausted_ms: integer("held_after_exhausted_ms"),
     /** JSON array of the attempt's sandbox token SHA-256s (#561); reset with the attempt. */
     sandbox_token_hashes: text("sandbox_token_hashes"),
+    /** Sealed per-attempt egress CA keypair + public cert PEM (#590); cleared with sandbox_token_hashes. */
+    sealed_egress_ca: text("sealed_egress_ca"),
     revision: integer("revision").notNull().default(1),
   },
   (table) => [
@@ -81,6 +83,8 @@ export const managed_tool_requests = sqliteTable(
     published_at_ms: integer("published_at_ms"),
     /** JSON array of the active tool-request claim's sandbox token SHA-256s; reset with the claim. */
     sandbox_token_hashes: text("sandbox_token_hashes"),
+    /** Sealed per-attempt egress CA keypair + public cert PEM (#590); cleared with sandbox_token_hashes. */
+    sealed_egress_ca: text("sealed_egress_ca"),
     cancelled_at_ms: integer("cancelled_at_ms"),
   },
   (table) => [

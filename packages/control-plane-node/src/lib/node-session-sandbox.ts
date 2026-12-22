@@ -100,6 +100,8 @@ export interface NodeSandboxWorkAuthority {
   attempt: SessionExecutionAttemptRef;
   isCurrent(): Promise<boolean>;
   token(sandbox: object | string): Promise<string>;
+  /** Companion returning both token and per-attempt public egress CA cert PEM (#590). */
+  credential?(sandbox: object | string): Promise<{ token: string; egressCaCertPem: string | null }>;
   /** Existing issued holder hash, resolved after bootstrap; never issues a token. */
   holderHash?(): string | undefined;
 }
@@ -181,6 +183,8 @@ export interface NodeSessionSandboxOptions {
   substitutions(context: NodeSessionSandboxContext): Promise<Substitution[]>;
   /** Shared token authority, independent of Vault/relay configuration. */
   token(attempt: SessionExecutionAttemptRef, harness: string | null | undefined, sandbox?: object | string): Promise<string>;
+  /** Companion returning both token and per-attempt public egress CA cert PEM (#590). */
+  credential?(attempt: SessionExecutionAttemptRef, harness: string | null | undefined, sandbox?: object | string): Promise<{ token: string; egressCaCertPem: string | null }>;
   /** Sandbox token issuer (#561) for an attempt — `harness` is the Session
    * agent's harness name, which fixes the scope — and the control plane's
    * public HTTPS origin; null = not configured. */
@@ -597,6 +601,19 @@ export class NodeSessionSandbox implements SandboxPort {
                   ? this.workAuthority.token(sandbox ?? this)
                   : options.token(attempt, this.context.session.agent.openma?.harness, sandbox);
               },
+              ...(this.workAuthority?.credential !== undefined || options.credential !== undefined
+                ? {
+                    issueEgressCredential: async ({ attempt, sandbox }) => {
+                      if (attempt === null) return { token: UNFENCED_SANDBOX_TOKEN, egressCaCert: null };
+                      const issued = this.workAuthority !== undefined
+                        ? (this.workAuthority.credential !== undefined
+                            ? await this.workAuthority.credential(sandbox ?? this)
+                            : { token: await this.workAuthority.token(sandbox ?? this), egressCaCertPem: null })
+                        : await options.credential!(attempt, this.context.session.agent.openma?.harness, sandbox);
+                      return { token: issued.token, egressCaCert: issued.egressCaCertPem };
+                    },
+                  }
+                : {}),
               authenticate: async () => null,
               handle: async () => new Response(`Credential egress is served by the control plane at ${EGRESS_RELAY_PATH}`, { status: 404 }),
             },

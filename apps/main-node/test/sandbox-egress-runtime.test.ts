@@ -5,6 +5,7 @@ import { join } from "node:path";
 import * as installer from "../../../packages/sandbox-egress/src/install";
 import { LocalSubprocessSandbox } from "../../../packages/sandbox/src/adapters/local-subprocess";
 import type { ProviderManagedRuntimeOptions } from "../../../packages/managed-runtime-sandbox/src/provider-runtime";
+import { createTestTlsAuthority } from "./helpers/test-tls-ca";
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -19,10 +20,11 @@ describe("shared provider credential egress adapter", () => {
     cleanup.push(() => rm(dir, { recursive: true, force: true }));
     const runtime = new LocalSubprocessSandbox({ workdir: dir }); cleanup.push(() => runtime.destroy());
     let revoked = false;
+    const testCa = await createTestTlsAuthority();
     const adapter: NonNullable<ProviderManagedRuntimeOptions<typeof runtime>["credentialEgress"]> = installer.createSandboxCredentialEgress({
       resolve: async input => {
         expect(input.scope).toEqual(scope); expect(input.fence).toEqual(fence);
-        return { vaultIds: ["vault"], relay: { endpoint: "https://control.example" }, issueToken: async () => "session-token", placeholders: async () => ({ GITHUB_TOKEN: "__cap_managed__" }) };
+        return { vaultIds: ["vault"], relay: { endpoint: "https://control.example", egressCaCert: testCa.certificatePem }, issueToken: async () => "session-token", placeholders: async () => ({ GITHUB_TOKEN: "__cap_managed__" }) };
       },
       revoke: async () => { expect(await runtime.exec('printf "%s" "$GITHUB_TOKEN"')).toContain("__cap_managed__"); revoked = true; },
     });

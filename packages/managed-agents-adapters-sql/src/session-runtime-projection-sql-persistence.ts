@@ -615,7 +615,7 @@ export class SqlSessionRuntimeProjectionPersistence
         WHERE workspace_id = ? AND id = ? AND revision = ? ${fenceSql.replace('AND EXISTS (SELECT 1 FROM managed_sessions WHERE workspace_id = ? AND id = ? AND environment_id = ? AND archived_at IS NULL)', 'AND (workspace_id = ? AND id = ? AND environment_id = ? AND archived_at IS NULL)')}${this.#dialect==='mysql'?' FOR UPDATE':''}`,
     ).bind(input.workspaceId, input.sessionId, input.expectedRevision, ...fenceBindings);
     const stop = startup === undefined || environmentWorkFence === undefined ? [] : [this.client.prepare(
-      `UPDATE managed_environment_work SET document = ?, state = 'stopped', claim_worker_id = NULL, revision = revision + 1
+      `UPDATE managed_environment_work SET document = ?, state = 'stopped', claim_worker_id = NULL, sandbox_token_hashes = NULL, sealed_egress_ca = NULL, revision = revision + 1
        WHERE workspace_id = ? AND environment_id = ? AND id = ? AND revision = ?
          AND EXISTS (SELECT 1 FROM managed_sessions WHERE workspace_id = ? AND id = ? AND revision = ?) ${fenceSql}`,
     ).bind(JSON.stringify({ ...JSON.parse(startup.workDocument), state: "stopped",

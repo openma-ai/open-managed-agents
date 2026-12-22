@@ -269,7 +269,7 @@ class NodeBlobWorkspacePort implements WorkspacePersistencePort {
     let archived = false;
     const temp = `/var/tmp/openma-workspace-${randomUUID()}.tar`;
     try {
-      const result = await this.sandbox.exec(`tar -C '${directory}' -cf '${temp}' .`, 120_000);
+      const result = await this.sandbox.exec(`tar -C '${directory}' -cf '${temp}' --exclude='./.oma-egress' .`, 120_000);
       if (failed(result)) throw new Error(`Workspace checkpoint archive failed: ${result.slice(0, 200)}`);
       const sizeOutput = await this.sandbox.exec(
         `printf '${SIZE_BEGIN}'; wc -c < '${temp}'; printf '${SIZE_END}'`, 5_000,

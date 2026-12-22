@@ -1535,7 +1535,7 @@ timeout 10 sh -c 'until [ -s ${CA} ]; do sleep 0.1; done' && cat ${SYSTEM_CA} ${
         dir: "/workspace",
         name: `session-${ctx.sessionId}`,
         ttl: BACKUP_TTL_SEC,
-        excludes: ["node_modules", ".cache", "__pycache__", ".next", "target"],
+        excludes: ["node_modules", ".cache", "__pycache__", ".next", "target", ".oma-egress"],
         gitignore: true,
       });
       const elapsedMs = Date.now() - startMs;

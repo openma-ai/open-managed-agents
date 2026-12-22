@@ -26,6 +26,8 @@ export const managed_session_executions = pgTable(
     held_after_exhausted_ms: bigint("held_after_exhausted_ms", { mode: "number" }),
     /** JSON array of the attempt's sandbox token SHA-256s (#561); reset with the attempt. */
     sandbox_token_hashes: text("sandbox_token_hashes"),
+    /** Sealed per-attempt egress CA keypair + public cert PEM (#590); cleared with sandbox_token_hashes. */
+    sealed_egress_ca: text("sealed_egress_ca"),
     revision: bigint("revision", { mode: "number" }).notNull().default(1),
   },
   (table) => [
@@ -74,6 +76,8 @@ export const managed_tool_requests = pgTable(
     published_at_ms: bigint("published_at_ms", { mode: "number" }),
     /** JSON array of the active tool-request claim's sandbox token SHA-256s; reset with the claim. */
     sandbox_token_hashes: text("sandbox_token_hashes"),
+    /** Sealed per-attempt egress CA keypair + public cert PEM (#590); cleared with sandbox_token_hashes. */
+    sealed_egress_ca: text("sealed_egress_ca"),
     cancelled_at_ms: bigint("cancelled_at_ms", { mode: "number" }),
   },
   (table) => [

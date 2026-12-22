@@ -18,6 +18,9 @@ export interface RelayBinding {
   /** Sent as the Basic username (the token carries no Session data). */
   sessionId: string;
   token: string;
+  /** Per-attempt public CA certificate PEM issued by the gateway (#590).
+   * Never contains a private key; written to ca.crt and ca-bundle.crt in place. */
+  egressCaCert: string;
   ca?: string;
   directory: string;
   inspect?: boolean;
@@ -38,6 +41,14 @@ export function parseRelayBindingDelivery(text: string, directory: string): { bi
   if (!nonEmpty(parsed.endpoint) || new URL(parsed.endpoint).protocol !== "https:") throw new Error("endpoint must be an https URL");
   if (!nonEmpty(parsed.sessionId) || parsed.sessionId.includes(":")) throw new Error("sessionId is invalid");
   if (!nonEmpty(parsed.token)) throw new Error("token is missing");
+  if (
+    !nonEmpty(parsed.egressCaCert)
+    || !parsed.egressCaCert.includes("-----BEGIN CERTIFICATE-----")
+    || !parsed.egressCaCert.includes("-----END CERTIFICATE-----")
+    || parsed.egressCaCert.includes("PRIVATE KEY")
+  ) {
+    throw new Error("egressCaCert must be a valid CA certificate PEM");
+  }
   if (!nonEmpty(parsed.deliveryId)) throw new Error("deliveryId is missing");
   if (parsed.port !== undefined && (!Number.isSafeInteger(parsed.port) || parsed.port < 1 || parsed.port > 65535)) throw new Error("relay port is invalid");
   if (parsed.upstreamProxy !== undefined) {

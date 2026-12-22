@@ -2,7 +2,7 @@
 import { env, exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 afterEach(() => vi.restoreAllMocks());
-import { issueSandboxToken, sandboxBasicCredential, sandboxTokenSha256 } from "../../packages/sandbox-gateway/src/index";
+import { encodePem, issueSandboxToken, sandboxBasicCredential, sandboxTokenSha256 } from "../../packages/sandbox-gateway/src/index";
 import { createSqlEnvironmentWorkSandboxTokenStore, environmentWorkSandboxTokenRef } from "../../packages/sandbox-gateway-sql/src/index";
 import { SqlEnvironmentWorkStore } from "../../packages/environment-work-store-sql/src/index";
 import { sqlClientFromD1 } from "../../packages/sql-client/src/adapters/cf-d1";
@@ -201,6 +201,81 @@ describe("Cloudflare production Session relay route", () => {
       }
     } finally {
       for (const id of [outside.id, inside.id]) await env.MAIN_DB.prepare("DELETE FROM managed_sessions WHERE workspace_id='default' AND id=?").bind(id).run();
+    }
+  });
+
+  it("POST /v1/oma/egress/sign (#590): signs leaf for inject=true hosts with per-attempt D1 CA, rejects inject=false/invalid host/stale fence, and isolates CAs across attempts", async () => {
+    const api = async (path: string, body: unknown) => {
+      const response = await exports.default.fetch(new Request(`https://localhost${path}`, {
+        method: "POST",
+        headers: { "x-api-key": "test-key", "content-type": "application/json", "anthropic-beta": "managed-agents-2026-04-01" },
+        body: JSON.stringify(body),
+      }));
+      expect(response.status, await response.clone().text()).toBeLessThan(300);
+      return response.json();
+    };
+    await exports.default.fetch(new Request("http://localhost/health"));
+    const vault = await api("/v1/vaults", { display_name: "cf sign vault" });
+    await api(`/v1/vaults/${vault.id}/credentials`, { auth: { type: "static_bearer", mcp_server_url: "https://signed-target.example/mcp", token: "cf-sign-secret" } });
+    const id = `relay-sign-${crypto.randomUUID()}`;
+    await env.MAIN_DB.prepare(`INSERT INTO managed_sessions
+      (workspace_id,id,document,revision,agent_id,agent_version,environment_id,status,created_at,updated_at,archived_at)
+      VALUES ('default',?,?,1,'agent',1,'environment','idle',?,?,NULL)`)
+      .bind(id, JSON.stringify({ vaultIds: [vault.id] }), Date.now(), Date.now()).run();
+
+    const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]) as CryptoKeyPair;
+    const publicKey = encodePem(new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey) as ArrayBuffer), "PUBLIC KEY");
+    const signCall = (authorization: string, body: Record<string, unknown>) =>
+      exports.default.fetch(new Request("https://localhost/v1/oma/egress/sign", {
+        method: "POST",
+        headers: { authorization, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }));
+
+    try {
+      const att1 = await runningAttempt(id);
+      const issued1 = await env.MAIN_MCP.issueSandboxToken({
+        tenantId: "default", sessionId: id, attempt: { workspaceId: "default", sessionId: id, ...att1.fence }, harness: null, resultFormat: "typed",
+      });
+      expect(issued1.type).toBe("issued");
+      if (issued1.type !== "issued") return;
+      expect(issued1.egressCaCertPem).toContain("-----BEGIN CERTIFICATE-----");
+      const auth1 = sandboxBasicCredential(id, issued1.token);
+
+      // Encrypted CA column stored on D1 row without any plaintext private key.
+      const row1 = await env.MAIN_DB.prepare("SELECT sealed_egress_ca FROM managed_session_executions WHERE workspace_id='default' AND id=?")
+        .bind(att1.fence.executionId).first<{ sealed_egress_ca: string | null }>();
+      expect(row1?.sealed_egress_ca).not.toBeNull();
+      expect(row1!.sealed_egress_ca).not.toContain("PRIVATE KEY");
+
+      // Valid inject=true host -> 200 signed leaf cert.
+      const ok = await signCall(auth1, { hostname: "signed-target.example", publicKey });
+      expect(ok.status, await ok.clone().text()).toBe(200);
+      const leaf1 = await ok.json() as { cert: string; expires_at: string };
+      expect(leaf1.cert).toContain("-----BEGIN CERTIFICATE-----");
+      expect(leaf1.cert).not.toContain("PRIVATE KEY");
+
+      // inject=false host -> 403; invalid hostnames -> 400; invalid token -> 401.
+      expect((await signCall(auth1, { hostname: "public.example", publicKey })).status).toBe(403);
+      expect((await signCall(auth1, { hostname: "*.signed-target.example", publicKey })).status).toBe(400);
+      expect((await signCall(auth1, { hostname: "127.0.0.1", publicKey })).status).toBe(400);
+      expect((await signCall("Bearer invalid", { hostname: "signed-target.example", publicKey })).status).toBe(401);
+
+      // Settling attempt 1 refuses old token on /sign; attempt 2 gets an independent CA cert.
+      await env.MAIN_DB.prepare("UPDATE managed_session_executions SET state='completed', sandbox_token_hashes=NULL, sealed_egress_ca=NULL WHERE workspace_id='default' AND id=?")
+        .bind(att1.fence.executionId).run();
+      expect((await signCall(auth1, { hostname: "signed-target.example", publicKey })).status).toBe(401);
+
+      const att2 = await runningAttempt(id);
+      const issued2 = await env.MAIN_MCP.issueSandboxToken({
+        tenantId: "default", sessionId: id, attempt: { workspaceId: "default", sessionId: id, ...att2.fence }, harness: null, resultFormat: "typed",
+      });
+      expect(issued2.type).toBe("issued");
+      if (issued2.type !== "issued") return;
+      expect(issued2.egressCaCertPem).toContain("-----BEGIN CERTIFICATE-----");
+      expect(issued2.egressCaCertPem).not.toBe(issued1.egressCaCertPem);
+    } finally {
+      await env.MAIN_DB.prepare("DELETE FROM managed_sessions WHERE workspace_id='default' AND id=?").bind(id).run();
     }
   });
 });

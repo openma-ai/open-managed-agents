@@ -164,7 +164,7 @@ export class NodeWorkspaceBackupService implements WorkspaceBackupService {
     const tmpInside = `/tmp/oma-ws-${Buffer.from(randomBytes(6)).toString("hex")}.tar`;
     const root = await workspaceRootOf(sandbox);
     const out = await sandbox.exec(
-      `cd '${root}' 2>/dev/null && tar -cf '${tmpInside}' --exclude='./node_modules' --exclude='./.cache' --exclude='./__pycache__' --exclude='./.next' . 2>&1 || echo '[exit 1]'`,
+      `cd '${root}' 2>/dev/null && tar -cf '${tmpInside}' --exclude='./node_modules' --exclude='./.cache' --exclude='./__pycache__' --exclude='./.next' --exclude='./.oma-egress' . 2>&1 || echo '[exit 1]'`,
       120_000,
     );
     if (out.includes("[exit ")) {

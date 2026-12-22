@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
@@ -7,7 +7,7 @@ import { getRequestListener } from "@hono/node-server";
 import { describe, expect, it } from "vitest";
 import { LocalSubprocessSandbox } from "@open-managed-agents/sandbox/adapters/local-subprocess";
 import { sandboxProvider } from "@open-managed-agents/sandbox/adapters/local-subprocess";
-import { createEgressCertificateAuthority, loadOrCreateEgressCa } from "../../../packages/sandbox-egress/src/ca";
+import { createTestTlsAuthority } from "./helpers/test-tls-ca";
 import { loadNodeConfig } from "../src/config";
 import { nodeDefaults } from "../src/components";
 import { createWiringControl } from "./node-managed-acp-wiring.fixture";
@@ -56,7 +56,9 @@ async function close(server: ReturnType<typeof createServer>) {
 describe("Node managed ACP wiring (fake ACP/model, real spawner)", () => {
   it.each(["root", "v1", "missing-card", "unsupported-protocol", "queued-inputs", "recovered-queued-inputs"] as const)("enforces scoped model/MCP wiring and native resume: %s", async variant => {
     const root = await mkdtemp(join(tmpdir(), "oma-managed-acp-"));
-    const controlCA = await createEgressCertificateAuthority(await loadOrCreateEgressCa(join(root, "control-ca")));
+    const controlCA = await createTestTlsAuthority();
+    const controlCaFile = join(root, "control-ca.crt");
+    await writeFile(controlCaFile, controlCA.certificatePem);
     const upstreamRequests: Array<{ path: string; headers: Record<string, unknown>; body: string }> = [];
     let releaseFirstModel!: () => void;
     const firstModelGate = new Promise<void>(resolve => { releaseFirstModel = resolve; });
@@ -117,7 +119,7 @@ describe("Node managed ACP wiring (fake ACP/model, real spawner)", () => {
       await request(`/v1/vaults/${vault.id}/credentials`, { display_name: "MaxCompute", auth: { type: "static_bearer", mcp_server_url: upstreamUrl + "/mcp", token: "maxcompute-server-secret" } });
       await request(`/v1/vaults/${vault.id}/credentials`, { display_name: "Forbidden raw env", auth: { type: "environment_variable", secret_name: "MAXCOMPUTE_TOKEN", secret_value: "raw-vault-test-secret", networking: { type: "unrestricted" } } });
       const env = await request("/v1/environments", { name: "sandbox", config: { type: "cloud", networking: { type: "unrestricted" } } });
-      const agentSpec = { id: "claude-acp", command: process.execPath, env: { NODE_EXTRA_CA_CERTS: join(root, "control-ca", "ca.crt") }, args: ["-e", variant === "recovered-queued-inputs" ? fakeAgent.replace("fs.mkdirSync(require('node:path').dirname(native), { recursive: true });", "").replace("fs.writeFileSync(native, 'prior-turn');", "// Deliberately lose native state but retain the ACP checkpoint.") : fakeAgent], cwd: "/workspace" };
+      const agentSpec = { id: "claude-acp", command: process.execPath, env: { NODE_EXTRA_CA_CERTS: controlCaFile }, args: ["-e", variant === "recovered-queued-inputs" ? fakeAgent.replace("fs.mkdirSync(require('node:path').dirname(native), { recursive: true });", "").replace("fs.writeFileSync(native, 'prior-turn');", "// Deliberately lose native state but retain the ACP checkpoint.") : fakeAgent], cwd: "/workspace" };
       const agent = await request("/v1/agents", { name: "Claude sandbox", model: "workspace-model", system: "Pinned instructions", tools: [{ type: "mcp_toolset", mcp_server_name: "maxcompute" }], mcp_servers: [{ name: "maxcompute", type: "url", url: upstreamUrl + "/mcp" }], _oma: { harness: "acp-sandbox", acp: { agent: agentSpec } } });
       const session = await request("/v1/sessions", { agent: { type: "agent", id: agent.id, version: agent.version }, environment_id: env.id, vault_ids: [vault.id] });
       // Each execution gets a fresh launch spec, matching the persisted agent

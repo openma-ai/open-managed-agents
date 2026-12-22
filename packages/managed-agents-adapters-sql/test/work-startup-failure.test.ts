@@ -6,12 +6,12 @@ import { SqlSessionRuntimeProjectionPersistence } from "../src/session-runtime-p
 async function fixture() {
   const sql = await createBetterSqlite3SqlClient(":memory:");
   await sql.exec(`CREATE TABLE managed_sessions(workspace_id TEXT,id TEXT,document TEXT,revision INTEGER,created_at INTEGER,updated_at INTEGER,archived_at INTEGER,environment_id TEXT,agent_id TEXT,agent_version INTEGER,deployment_id TEXT,status TEXT,PRIMARY KEY(workspace_id,id));
-CREATE TABLE managed_environment_work(workspace_id TEXT,environment_id TEXT,id TEXT,session_id TEXT,state TEXT,claim_generation INTEGER,claim_at INTEGER,heartbeat_ttl_seconds INTEGER,revision INTEGER,document TEXT,claim_worker_id TEXT,created_at INTEGER,PRIMARY KEY(workspace_id,id));
+CREATE TABLE managed_environment_work(workspace_id TEXT,environment_id TEXT,id TEXT,session_id TEXT,state TEXT,claim_generation INTEGER,claim_at INTEGER,heartbeat_ttl_seconds INTEGER,revision INTEGER,document TEXT,claim_worker_id TEXT,created_at INTEGER,sandbox_token_hashes TEXT,sealed_egress_ca TEXT,PRIMARY KEY(workspace_id,id));
 CREATE TABLE managed_session_events(workspace_id TEXT,session_id TEXT,thread_id TEXT,id TEXT,type TEXT,document TEXT,processed_at INTEGER,PRIMARY KEY(workspace_id,session_id,id));`);
   const now = new Date().toISOString();
   const session = { id:"session", agent:{id:"agent",version:1}, environmentId:"env", deploymentId:null, status:"running", updatedAt:now, archivedAt:null };
   await sql.prepare("INSERT INTO managed_sessions VALUES ('ws','session',?,3,0,0,NULL,'env','agent',1,NULL,'running')").bind(JSON.stringify(session)).run();
-  await sql.prepare("INSERT INTO managed_environment_work VALUES ('ws','env','work','session','active',1,?,90,4,'{}',NULL,0)").bind(Date.now()).run();
+  await sql.prepare("INSERT INTO managed_environment_work VALUES ('ws','env','work','session','active',1,?,90,4,'{}',NULL,0,'[{\"h\":\"aa\",\"s\":\"egress\"}]','{\"v\":1}')").bind(Date.now()).run();
   const persistence = new SqlSessionRuntimeProjectionPersistence(sql);
   const input = { claim:{workspaceId:"ws",environmentId:"env",sessionId:"session",workId:"work",generation:1}, revision:3, processedAt:now };
   return { sql, persistence, input };
@@ -21,7 +21,7 @@ it("commits startup error, idle and Work stop together under the captured revisi
   const { sql, persistence, input } = await fixture();
   expect(await persistence.settleStartupFailure(input)).toBe("committed");
   expect(await sql.prepare("SELECT status,revision FROM managed_sessions").first()).toEqual({status:"idle",revision:4});
-  expect(await sql.prepare("SELECT state FROM managed_environment_work").first()).toEqual({state:"stopped"});
+  expect(await sql.prepare("SELECT state,sandbox_token_hashes,sealed_egress_ca FROM managed_environment_work").first()).toEqual({state:"stopped",sandbox_token_hashes:null,sealed_egress_ca:null});
   expect((await sql.prepare("SELECT type FROM managed_session_events ORDER BY id").all()).results).toEqual([{type:"session.error"},{type:"session.status_idle"}]);
   expect(await persistence.settleStartupFailure(input)).toBe("committed");
   expect((await sql.prepare("SELECT count(*) AS n FROM managed_session_events").first<{ n: number }>())!.n).toBe(2);
@@ -31,7 +31,7 @@ for (const [name, mutation] of [
   ["later input", "UPDATE managed_sessions SET revision = 4"],
   ["reclaimed owner", "UPDATE managed_environment_work SET claim_generation = 2, revision = 5"],
   ["expired lease", "UPDATE managed_environment_work SET claim_at = 0"],
-  ["new Work", "INSERT INTO managed_environment_work SELECT workspace_id,environment_id,'new-work',session_id,'queued',0,NULL,90,1,'{}',NULL,1 FROM managed_environment_work"],
+  ["new Work", "INSERT INTO managed_environment_work SELECT workspace_id,environment_id,'new-work',session_id,'queued',0,NULL,90,1,'{}',NULL,1,NULL,NULL FROM managed_environment_work"],
   ["already idle", "UPDATE managed_sessions SET status = 'idle', document = json_set(document, '$.status', 'idle')"],
 ] as const) {
   it("rejects startup settlement after " + name + " without writing terminal facts", async () => {
@@ -215,7 +215,7 @@ for (const mutation of ["reclaim", "expired", "new_work", "work_cas", "session_c
     const statement = {
       reclaim:"UPDATE managed_environment_work SET claim_generation = 2,revision = 5",
       expired:"UPDATE managed_environment_work SET claim_at = 0",
-      new_work:"INSERT INTO managed_environment_work SELECT workspace_id,environment_id,'new',session_id,'queued',0,NULL,90,1,'{}',NULL,1 FROM managed_environment_work",
+      new_work:"INSERT INTO managed_environment_work SELECT workspace_id,environment_id,'new',session_id,'queued',0,NULL,90,1,'{}',NULL,1,NULL,NULL FROM managed_environment_work",
       work_cas:"CREATE TRIGGER refuse_stop BEFORE UPDATE ON managed_environment_work WHEN NEW.state = 'stopped' BEGIN SELECT RAISE(IGNORE); END",
       session_cas:"CREATE TRIGGER refuse_idle BEFORE UPDATE ON managed_sessions WHEN NEW.status = 'idle' BEGIN SELECT RAISE(IGNORE); END",
     }[mutation];

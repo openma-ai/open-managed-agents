@@ -3,8 +3,8 @@ import { createServer as createHttpsServer } from "node:https";
 import { connect as tcpConnect, type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { prepareSandboxEgress, clearSandboxEgress } from "../../../packages/sandbox-egress/src/install";
-import { createEgressCertificateAuthority, loadOrCreateEgressCa } from "../../../packages/sandbox-egress/src/ca";
 import { sendDirectHttps } from "../../../packages/sandbox-egress/src/direct-https";
+import { createTestTlsAuthority } from "./helpers/test-tls-ca";
 import { sandboxProvider } from "../../../packages/sandbox-adapter-opensandbox/src/index";
 import { mockSdkServer } from "../../../packages/sandbox-adapter-opensandbox/test/sdk-http";
 import { SpritesRuntime } from "../../../packages/managed-runtime-sprites/src/sprites";
@@ -15,18 +15,19 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 const scope = { workspaceId: "workspace", sessionId: "session", vaultIds: ["vault"] };
-const input = (sandbox: SandboxPort) => ({ sandbox, scope, relay: { endpoint: "https://control.example" }, issueToken: async () => "session-token", placeholders: async () => ({ GITHUB_TOKEN: "__cap_managed__" }) });
+const TEST_CA_CERT_PEM = "-----BEGIN CERTIFICATE-----\nMIIBtestcert\n-----END CERTIFICATE-----\n";
+const input = (sandbox: SandboxPort) => ({ sandbox, scope, relay: { endpoint: "https://control.example", egressCaCert: TEST_CA_CERT_PEM }, issueToken: async () => "session-token", placeholders: async () => ({ GITHUB_TOKEN: "__cap_managed__" }) });
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("sandbox credential egress installation boundary", () => {
   it.each(["stop", "refresh failure", "cold refresh failure"])("terminates a real local health relay on %s after refresh revocation", async (reason) => {
     const root = await mkdtemp(join(tmpdir(), "oma-egress-lifecycle-"));
     const raw = new LocalSubprocessSandbox({ workdir: root });
+    const relayPort = await raw.egressRelayPort();
     const write = raw.writeFile.bind(raw);
     raw.writeFile = (path, content) => write(path, path.endsWith("/relay.cjs")
-      ? `const fs=require('fs'),http=require('http'),path=require('path');const dir=process.argv[2];const b=path.join(dir,'binding.json');let id=null;const take=()=>{try{id=JSON.parse(fs.readFileSync(b,'utf8')).deliveryId;fs.unlinkSync(b)}catch{}};take();const s=http.createServer((q,r)=>r.end('ok'));const pub=()=>fs.writeFileSync(path.join(dir,'ready.json'),JSON.stringify({pid:process.pid,port:s.address().port,protocol:4,bindingId:id,bindingError:null,caFile:path.join(dir,'ca.crt'),caBundleFile:path.join(dir,'ca-bundle.crt')}));s.listen(18080,'127.0.0.1',()=>{pub();setInterval(()=>{if(fs.existsSync(b)){take();pub()}},50)});process.on('SIGTERM',()=>s.close(()=>process.exit(0)));`
+      ? `const fs=require('fs'),http=require('http'),path=require('path');const dir=process.argv[2];const b=path.join(dir,'binding.json');let id=null;const take=()=>{try{id=JSON.parse(fs.readFileSync(b,'utf8')).deliveryId;fs.unlinkSync(b)}catch{}};take();const s=http.createServer((q,r)=>r.end('ok'));const pub=()=>fs.writeFileSync(path.join(dir,'ready.json'),JSON.stringify({pid:process.pid,port:s.address().port,protocol:5,bindingId:id,bindingError:null,caFile:path.join(dir,'ca.crt'),caBundleFile:path.join(dir,'ca-bundle.crt')}));s.listen(${relayPort},'127.0.0.1',()=>{pub();setInterval(()=>{if(fs.existsSync(b)){take();pub()}},50)});process.on('SIGTERM',()=>s.close(()=>process.exit(0)));`
       : content);
-    raw.egressRelayPort = async () => 18080;
     let pid = 0; let fail = false;
     const runner = new DefaultNodeManagedSessionRunner({
       buildSandbox: async () => raw, probeSandbox: async () => "alive",
@@ -161,9 +162,7 @@ describe("sandbox credential egress installation boundary", () => {
   });
 
   it("tunnels sendDirectHttps end-to-end TLS through an explicit upstream HTTP CONNECT proxy", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "oma-relay-proxy-"));
-    const ca = await loadOrCreateEgressCa(directory);
-    const authority = await createEgressCertificateAuthority(ca);
+    const authority = await createTestTlsAuthority();
     const leaf = await authority.leafFor("127.0.0.1");
     const connectAuthorities: string[] = [];
 
@@ -198,7 +197,7 @@ describe("sandbox credential egress installation boundary", () => {
     try {
       const response = await sendDirectHttps(
         new Request(`https://127.0.0.1:${httpsPort}/v1/oma/egress/resolve`, { method: "POST", body: "{}" }),
-        ca.cert,
+        authority.certificatePem,
         `http://127.0.0.1:${proxyPort}`,
       );
       expect(response.status).toBe(200);
@@ -210,7 +209,6 @@ describe("sandbox credential egress installation boundary", () => {
       proxyServer.closeAllConnections();
       await new Promise<void>((resolve) => httpsServer.close(() => resolve()));
       await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
-      await rm(directory, { recursive: true, force: true });
     }
   });
 });

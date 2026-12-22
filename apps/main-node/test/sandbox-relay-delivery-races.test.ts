@@ -32,7 +32,8 @@ const deliveryId = (n: number | string) => String(n).padStart(24, "0");
 /** The installer's hand-over without its wait: stage (0600) and a real `mv`. */
 async function deliver(f: LocalRelayFixture, token: string, id: string) {
   const staging = join(f.egressDir, `binding.${id}.next.json`);
-  await writeFile(staging, JSON.stringify({ ...f.relayConfig, port: await f.sandbox.egressRelayPort(), sessionId: "session", token, deliveryId: id }), { mode: 0o600 });
+  const egressCaCert = await readFile(join(f.egressDir, "ca.crt"), "utf8");
+  await writeFile(staging, JSON.stringify({ ...f.relayConfig, port: await f.sandbox.egressRelayPort(), sessionId: "session", token, egressCaCert, deliveryId: id }), { mode: 0o600 });
   await run("mv", [staging, join(f.egressDir, "binding.json")]);
 }
 const consumed = async (f: LocalRelayFixture, id: string) => {

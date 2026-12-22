@@ -440,6 +440,8 @@ export class SqlSessionEventStore
                 SET state = 'cancelled', settled_at_ms = ?,
                     interrupt_requested_at_ms = COALESCE(interrupt_requested_at_ms, ?),
                     failure = 'interrupted after owner lease expired',
+                    sandbox_token_hashes = NULL,
+                    sealed_egress_ca = NULL,
                     revision = revision + 1
               WHERE workspace_id = ? AND session_id = ? AND state = 'running'
                 AND lease_expires_at_ms <= ?

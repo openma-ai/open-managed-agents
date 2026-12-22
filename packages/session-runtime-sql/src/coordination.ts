@@ -73,6 +73,7 @@ const schemaStatements = [
     failure TEXT,
     held_after_exhausted_ms BIGINT,
     sandbox_token_hashes TEXT,
+    sealed_egress_ca TEXT,
     revision BIGINT NOT NULL DEFAULT 1,
     PRIMARY KEY (workspace_id, id)
   )`,
@@ -221,6 +222,7 @@ export async function ensureSessionExecutionCoordinatorSchema(
       ["failure", "TEXT"],
       ["held_after_exhausted_ms", "BIGINT"],
       ["sandbox_token_hashes", "TEXT"],
+      ["sealed_egress_ca", "TEXT"],
       ["revision", "BIGINT NOT NULL DEFAULT 1"],
     ];
     for (const [name, definition] of additions) {
@@ -1084,7 +1086,7 @@ export class SqlSessionExecutionStore
              claimed_at_ms = ?,
              lease_expires_at_ms = CASE
                WHEN ? < deadline_at_ms THEN ? ELSE deadline_at_ms END,
-             settled_at_ms = NULL, failure = NULL, sandbox_token_hashes = NULL,
+             settled_at_ms = NULL, failure = NULL, sandbox_token_hashes = NULL, sealed_egress_ca = NULL,
              revision = revision + 1
        WHERE workspace_id = ? AND id = ? AND revision = ?
          AND (state = 'queued' OR (${this.options.recoveryScope ? '0 = 1' : '1 = 1'} AND state = 'running'
@@ -1216,6 +1218,7 @@ export class SqlSessionExecutionStore
           UPDATE managed_session_executions
              SET lease_expires_at_ms = ?,
                  sandbox_token_hashes = NULL,
+                 sealed_egress_ca = NULL,
                  revision = revision + 1
            WHERE workspace_id = ? AND id = ? AND session_id = ?
              AND state = 'running' AND attempt_id = ? AND owner_id = ?
@@ -1264,6 +1267,7 @@ export class SqlSessionExecutionStore
                  ELSE ?
                END,
                sandbox_token_hashes = NULL,
+               sealed_egress_ca = NULL,
                revision = revision + 1
          WHERE workspace_id = ? AND id = ? AND session_id = ?
            AND state = 'running' AND attempt_id = ? AND owner_id = ?
@@ -1481,6 +1485,8 @@ export class SqlSessionExecutionStore
          SET state = 'cancelled', settled_at_ms = ?,
              interrupt_requested_at_ms = COALESCE(interrupt_requested_at_ms, ?),
              failure = 'interrupted after owner lease expired',
+             sandbox_token_hashes = NULL,
+             sealed_egress_ca = NULL,
              revision = revision + 1
        WHERE workspace_id = ? AND session_id = ?
          AND ((state = 'running' AND lease_expires_at_ms <= ?) OR (state = 'queued' AND attempt_count > 0))
@@ -1525,6 +1531,8 @@ export class SqlSessionExecutionStore
     const queued = this.sql.prepare(`
       UPDATE managed_session_executions
          SET state = 'cancelled', settled_at_ms = ?, failure = ?,
+             sandbox_token_hashes = NULL,
+             sealed_egress_ca = NULL,
              revision = revision + 1
        WHERE workspace_id = ? AND session_id = ? AND state = 'queued'
     `).bind(
@@ -1538,6 +1546,8 @@ export class SqlSessionExecutionStore
          SET state = 'cancelled', settled_at_ms = ?,
              interrupt_requested_at_ms = COALESCE(interrupt_requested_at_ms, ?),
              failure = ?,
+             sandbox_token_hashes = NULL,
+             sealed_egress_ca = NULL,
              revision = revision + 1
        WHERE workspace_id = ? AND session_id = ? AND state = 'running'
     `).bind(
@@ -1734,7 +1744,7 @@ export class SqlSessionExecutionStore
     const revision = safeInteger(row.revision, "execution revision");
     if (decision.type === "finalize-interrupted" && decision.reason === "user_cancelled") {
       const result = await this.sql.prepare(
-        "UPDATE managed_session_executions SET state = 'cancelled', settled_at_ms = ?, failure = 'user_cancelled', sandbox_token_hashes = NULL, revision = revision + 1 WHERE workspace_id = ? AND id = ? AND revision = ? AND state IN ('queued', 'running') AND interrupt_requested_at_ms IS NOT NULL",
+        "UPDATE managed_session_executions SET state = 'cancelled', settled_at_ms = ?, failure = 'user_cancelled', sandbox_token_hashes = NULL, sealed_egress_ca = NULL, revision = revision + 1 WHERE workspace_id = ? AND id = ? AND revision = ? AND state IN ('queued', 'running') AND interrupt_requested_at_ms IS NOT NULL",
       ).bind(now, row.workspace_id, row.id, revision).run();
       return result.meta.changes === 1;
     }
@@ -1746,6 +1756,7 @@ export class SqlSessionExecutionStore
                settled_at_ms = NULL,
                failure = 'requeued after owner lease expired',
                sandbox_token_hashes = NULL,
+               sealed_egress_ca = NULL,
                revision = revision + 1
          WHERE workspace_id = ? AND id = ? AND revision = ?
            AND state = 'running'
@@ -1779,6 +1790,7 @@ export class SqlSessionExecutionStore
         UPDATE managed_session_executions
            SET state = 'failed', settled_at_ms = ?, failure = ?,
                sandbox_token_hashes = NULL,
+               sealed_egress_ca = NULL,
                revision = revision + 1
          WHERE workspace_id = ? AND id = ? AND revision = ?
            AND ${condition}

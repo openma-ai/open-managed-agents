@@ -75,6 +75,8 @@ export async function directoryManifest(root: string): Promise<DirectoryManifest
     for (const child of children) {
       const absolute = join(directory, child.name);
       const logical = relative(root, absolute).split(sep).join("/");
+      // Runtime-owned egress relay directory is incarnation state, never workspace content (#590).
+      if (logical === ".oma-egress" || logical.startsWith(".oma-egress/")) continue;
       const stat = await lstat(absolute);
       if (stat.isDirectory()) {
         entries.push({ path: logical, type: "directory" });

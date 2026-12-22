@@ -156,6 +156,9 @@ describe("workspace root follows the image WORKDIR (ADR 0016)", () => {
     const { checkpoints, fence } = await fixture();
     const source = await sandbox("/app");
     await source.writeFile("/app/report.txt", "in workdir");
+    expect(await source.exec("mkdir -p /app/.oma-egress")).toBe("");
+    await source.writeFile("/app/.oma-egress/ca.crt", "ephemeral-ca-cert");
+    await source.writeFile("/app/.oma-egress/ready.json", "{\"pid\":1}");
     await source.writeFile("/workspace/stray.txt", "outside the root");
     expect(await source.exec("mkdir -p /oma/harness-state/acp/s && echo native > /oma/harness-state/acp/s/state")).toBe("");
     const candidate = await createCandidate(checkpoints, source, fence);
@@ -164,6 +167,8 @@ describe("workspace root follows the image WORKDIR (ADR 0016)", () => {
     await restoreInto(checkpoints, fresh, fence, candidate);
     expect(await fresh.readFile("/app/report.txt")).toBe("in workdir");
     expect(await fresh.readFile("/oma/harness-state/acp/s/state")).toBe("native\n");
+    await expect(fresh.readFile("/app/.oma-egress/ca.crt")).rejects.toThrow(/ENOENT/);
+    await expect(fresh.readFile("/app/.oma-egress/ready.json")).rejects.toThrow(/ENOENT/);
     await expect(fresh.readFile("/workspace/stray.txt")).rejects.toThrow(/ENOENT/);
   });
 

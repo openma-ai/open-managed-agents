@@ -59,6 +59,7 @@ interface ToolRequestRow {
   result_json: string | null;
   published_at_ms?: number | string | null;
   sandbox_token_hashes?: string | null;
+  sealed_egress_ca?: string | null;
   cancelled_at_ms: number | string | null;
 }
 
@@ -394,7 +395,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
           UPDATE managed_tool_requests
           SET state='completed', revision=revision+1, owner_id=NULL, attempt_id=NULL,
               generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
-              sandbox_token_hashes=NULL, result_json=?, published_at_ms=NULL
+              sandbox_token_hashes=NULL, sealed_egress_ca=NULL, result_json=?, published_at_ms=NULL
           WHERE ${this.exactEq("id")} AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
         `).bind(JSON.stringify(result), candidate.id, candidate.revision, now).run();
         if (updated.meta.changes === 1) {
@@ -415,7 +416,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
           UPDATE managed_tool_requests
           SET state='completed', revision=revision+1, owner_id=NULL, attempt_id=NULL,
               generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
-              sandbox_token_hashes=NULL, result_json=?, published_at_ms=NULL
+              sandbox_token_hashes=NULL, sealed_egress_ca=NULL, result_json=?, published_at_ms=NULL
           WHERE ${this.exactEq("id")} AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
         `).bind(JSON.stringify(result), candidate.id, candidate.revision, now).run();
         if (updated.meta.changes === 1) {
@@ -427,7 +428,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
           UPDATE managed_tool_requests
           SET state='queued', revision=revision+1, owner_id=NULL, attempt_id=NULL,
               generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
-              sandbox_token_hashes=NULL, available_at_ms=?
+              sandbox_token_hashes=NULL, sealed_egress_ca=NULL, available_at_ms=?
           WHERE ${this.exactEq("id")} AND state='claimed' AND revision=? AND lease_expires_at_ms<=?
         `).bind(now, candidate.id, candidate.revision, now).run();
         if (updated.meta.changes === 1) {
@@ -525,7 +526,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
       UPDATE managed_tool_requests
       SET state='completed', revision=revision+1, owner_id=NULL, attempt_id=NULL,
           generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL,
-          sandbox_token_hashes=NULL, result_json=?, published_at_ms=NULL
+          sandbox_token_hashes=NULL, sealed_egress_ca=NULL, result_json=?, published_at_ms=NULL
       WHERE ${this.exactEq("id")} AND state='claimed' AND ${this.exactEq("workspace_id")} AND ${this.exactEq("session_id")}
         AND ${this.exactEq("owner_id")} AND ${this.exactEq("attempt_id")} AND generation=? AND lease_expires_at_ms=?
         AND lease_expires_at_ms>?
@@ -568,7 +569,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
     const result = await this.sql.prepare(`
       UPDATE managed_tool_requests
       SET state='cancelled', cancelled_at_ms=?, revision=revision+1, owner_id=NULL, attempt_id=NULL,
-          generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, sandbox_token_hashes=NULL
+          generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, sandbox_token_hashes=NULL, sealed_egress_ca=NULL
       WHERE ${where}
     `).bind(...bindings).run();
     if (result.meta.changes !== 1) return { type: "lost" };
@@ -597,7 +598,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
       const updated = await this.sql.prepare(`
         UPDATE managed_tool_requests
         SET state='cancelled', cancelled_at_ms=?, revision=revision+1, owner_id=NULL, attempt_id=NULL,
-            generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, sandbox_token_hashes=NULL
+            generation=NULL, claimed_at_ms=NULL, lease_expires_at_ms=NULL, sandbox_token_hashes=NULL, sealed_egress_ca=NULL
         WHERE ${this.exactEq("id")} AND revision=? AND state IN ('queued','claimed')
       `).bind(cancelledAt, target.id, target.revision).run();
       if (updated.meta.changes === 1) {
@@ -753,7 +754,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
           UPDATE managed_tool_requests
           SET state='claimed', attempt_count=attempt_count+1, revision=revision+1,
               owner_id=?, attempt_id=?, generation=?, claimed_at_ms=?, lease_expires_at_ms=?,
-              sandbox_token_hashes=NULL
+              sandbox_token_hashes=NULL, sealed_egress_ca=NULL
           WHERE id=? AND state='queued' AND revision=? AND available_at_ms<=?
             ${concurrencyCapSql}
             AND NOT EXISTS (
@@ -874,7 +875,7 @@ export class SqlToolRequestStore implements ToolRequestStorePort {
         UPDATE managed_tool_requests
         SET state='claimed', attempt_count=attempt_count+1, revision=revision+1,
             owner_id=?, attempt_id=?, generation=?, claimed_at_ms=?, lease_expires_at_ms=?,
-            sandbox_token_hashes=NULL
+            sandbox_token_hashes=NULL, sealed_egress_ca=NULL
         WHERE ${this.exactEq("id")} AND state='queued' AND revision=?
       `).bind(
         input.workerId,
@@ -927,6 +928,7 @@ CREATE TABLE IF NOT EXISTS managed_tool_requests (
   result_json TEXT,
   published_at_ms INTEGER,
   sandbox_token_hashes TEXT,
+  sealed_egress_ca TEXT,
   cancelled_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS managed_tool_requests_poll_idx ON managed_tool_requests(state, available_at_ms, created_at_ms, id);

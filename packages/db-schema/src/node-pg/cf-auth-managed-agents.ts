@@ -305,6 +305,8 @@ export const managed_environment_work = pgTable(
     runtime_publication_json: text("runtime_publication_json"),
     /** Sandbox token hashes of the current claim; reset by every claim. */
     sandbox_token_hashes: text("sandbox_token_hashes"),
+    /** Sealed per-attempt egress CA keypair + public cert PEM (#590); cleared with sandbox_token_hashes. */
+    sealed_egress_ca: text("sealed_egress_ca"),
     /** SHA-256 hex digest of the current opaque Work sessions_token (#561); reset on claim/stop. */
     work_token_hash: text("work_token_hash"),
     /** Epoch-ms expiration of the current opaque Work sessions_token (#561). */

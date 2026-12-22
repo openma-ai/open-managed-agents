@@ -137,6 +137,13 @@ const workTokenHashMigration = {
   tokenHashIndexColumns: ["work_token_hash"],
 } as const;
 
+/** 0041 adds `sealed_egress_ca` on `managed_environment_work`,
+ * `managed_session_executions`, and `managed_tool_requests` (#590). */
+const sealedEgressCaMigration = {
+  fromSnapshot: workTokenHashMigration.toSnapshot,
+  toSnapshot: "b854384f-001f-4d5e-b840-584a73d60fbf",
+} as const;
+
 /**
  * Install the main-node schema in a fresh MySQL database from the canonical
  * SQLite snapshot.  The snapshot is structural input, not SQL to be
@@ -212,6 +219,7 @@ export async function migrateNodeMysqlSchema(
       sessionProjectionMigration.toSnapshot,
       ephemeralDeltaAndWakeupMigration.toSnapshot,
       workTokenHashMigration.toSnapshot,
+      sealedEgressCaMigration.toSnapshot,
     ];
     // Walk the known additive chain toward the journal tip. Each step is
     // idempotent so an interrupted upgrade can resume on the next boot.
@@ -280,6 +288,22 @@ export async function migrateNodeMysqlSchema(
             );
           }
           installed = { snapshot_id: workTokenHashMigration.toSnapshot };
+          continue;
+        }
+        if (installed.snapshot_id === sealedEgressCaMigration.fromSnapshot) {
+          for (const tableName of [
+            "managed_environment_work",
+            "managed_session_executions",
+            "managed_tool_requests",
+          ]) {
+            const exists = await sql.prepare(
+              "SELECT 1 AS present FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
+            ).bind(tableName).first();
+            if (exists !== null) {
+              await ensureMysqlNullableColumn(sql, tableName, "sealed_egress_ca", "TEXT");
+            }
+          }
+          installed = { snapshot_id: sealedEgressCaMigration.toSnapshot };
           continue;
         }
         if (installed.snapshot_id === usageAttributionMigration.fromSnapshot) {

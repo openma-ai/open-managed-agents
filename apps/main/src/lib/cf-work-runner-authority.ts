@@ -68,6 +68,7 @@ export async function createCfSqlWorkRunnerDispatch(input: Parameters<typeof cre
   command: string;
   installedHarnesses?: string;
   tokens: import("@open-managed-agents/sandbox-gateway").AttemptSandboxTokens;
+  egressCaCipher?: import("@open-managed-agents/sandbox-gateway").EgressCaCipher;
   sandbox: import("../../../agent/src/runtime/cf-work-runner-dispatch").CfWorkRunnerDispatchDependencies["sandbox"];
 }) {
   const { createCfWorkRunnerDispatch } = await import("../../../agent/src/runtime/cf-work-runner-dispatch");
@@ -75,6 +76,10 @@ export async function createCfSqlWorkRunnerDispatch(input: Parameters<typeof cre
   const { issueSandboxToken } = await import("@open-managed-agents/sandbox-gateway");
   return createCfWorkRunnerDispatch({ command: input.command, installedHarnesses: input.installedHarnesses, tokens: input.tokens, sandbox: input.sandbox,
     authorize: createCfWorkRunnerAuthority(input),
-    issueToken: (delivery, scope) => issueSandboxToken(createSqlEnvironmentWorkSandboxTokenStore(input.sql), environmentWorkSandboxTokenRef(delivery), { scope }),
+    issueToken: (delivery, scope) => issueSandboxToken(
+      createSqlEnvironmentWorkSandboxTokenStore(input.sql),
+      environmentWorkSandboxTokenRef(delivery),
+      { scope, ...(input.egressCaCipher === undefined ? {} : { egressCaCipher: input.egressCaCipher }) },
+    ),
   });
 }

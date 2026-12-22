@@ -3,14 +3,11 @@ import { connect, type Socket } from "node:net";
 import { TLSSocket, createSecureContext } from "node:tls";
 import { Readable } from "node:stream";
 import type { Duplex } from "node:stream";
-import { createEgressCertificateAuthority, loadOrCreateEgressCa } from "./ca.js";
+import { createGatewayLeafAuthority } from "./ca.js";
 import { openProxyConnectTunnel, sendDirectHttps } from "./direct-https.js";
 import { SANDBOX_RELAY_PORT } from "./relay-port.js";
 import { relayAuthorization, type RelayBinding } from "./relay-binding.js";
-/** `inspect`: the sandbox env holds Vault placeholders (oma_vault_…), so every
- * HTTPS host is terminated here: a request carrying one goes to the gateway
- * (which substitutes on the credential's allowed hosts and refuses with 403
- * elsewhere, design §8.4 rule 2); any other request goes upstream directly. */
+
 export type LocalRelayConfig = RelayBinding;
 const VAULT_PLACEHOLDER = /oma_vault_[A-Za-z0-9_-]{43}/u;
 const carriesPlaceholder = (headers: Headers, body: Buffer) => {
@@ -45,18 +42,31 @@ async function respond(response: Response, output: ServerResponse) {
   const stream = Readable.fromWeb(response.body as unknown as import("node:stream/web").ReadableStream<Uint8Array>);
   stream.once("error", () => output.destroy()); stream.pipe(output);
 }
-/** Runs inside one sandbox. It never receives a Vault token or root secret. */
+
+/** Runs inside one sandbox. It never receives a Vault token, root secret, or CA private key. */
 export async function startLocalRelay(config: () => LocalRelayConfig, state: { exiting(): boolean } = { exiting: () => false }) {
-  const relayPort = config().port ?? SANDBOX_RELAY_PORT;
-  const authority = await createEgressCertificateAuthority(await loadOrCreateEgressCa(config().directory));
+  const initial = config();
+  const relayPort = initial.port ?? SANDBOX_RELAY_PORT;
+  const authority = createGatewayLeafAuthority();
   const sockets = new Set<Duplex>();
   const track = (socket: Duplex) => { sockets.add(socket); socket.once("close", () => sockets.delete(socket)); };
-  const tunnels = new WeakMap<object, { hostname: string; port: number; inject: boolean }>();
+  const tunnels = new WeakMap<object, { hostname: string; port: number }>();
   // Never downgrade a previously credential-bearing host to direct traffic
-  // after its Vault is removed. The relay returns an explicit denial instead.
+  // within the same attempt after its Vault is removed.
   const interceptedHosts = new Set<string>();
+  let activeCaCert = initial.egressCaCert;
+
+  const syncAttemptCa = (current: LocalRelayConfig) => {
+    if (current.egressCaCert !== activeCaCert) {
+      activeCaCert = current.egressCaCert;
+      authority.clear();
+      interceptedHosts.clear();
+    }
+  };
+
   const relay = async (action: "resolve" | "forward", target: string, method = "GET", headers = new Headers(), body: Buffer | null = null) => {
     const current = config();
+    syncAttemptCa(current);
     const endpoint = new URL(`/v1/oma/egress/${action}`, current.endpoint);
     if (endpoint.protocol !== "https:") throw new Error("Credential relay requires HTTPS");
     return sendDirectHttps(new Request(endpoint, { method: "POST", headers: {
@@ -64,6 +74,7 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
       "x-oma-egress-method": method, "x-oma-egress-headers": JSON.stringify(Object.fromEntries(headers)),
     }, body }), current.ca, current.upstreamProxy);
   };
+
   const intercepted = createServer(async (request, response) => {
     const target = tunnels.get(request.socket);
     if (!target) { response.writeHead(502).end(); return; }
@@ -72,15 +83,10 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
       const hostname = target.hostname.includes(":") ? `[${target.hostname}]` : target.hostname;
       const url = `https://${hostname}:${target.port}${request.url}`;
       const headers = headersOf(request); const body = await bytes(request);
-      // Inspected (not a credential host): only placeholder-bearing requests reach the gateway.
-      if (!target.inject && !carriesPlaceholder(headers, body)) {
-        const current = config();
-        await respond(await sendDirectHttps(new Request(url, { method: request.method, headers, ...(["GET", "HEAD"].includes(request.method ?? "GET") ? {} : { body }) }), current.upstreamCa, current.upstreamProxy), response);
-        return;
-      }
       await respond(await relay("forward", url, request.method, headers, body), response);
     } catch { if (!response.headersSent) response.writeHead(502).end("Credential relay unavailable"); else response.destroy(); }
   });
+
   const front = createServer(async (request, response) => {
     if (request.url === "/health") { if (state.exiting()) response.writeHead(503).end("exiting"); else response.writeHead(200).end("ready"); return; }
     // Plain HTTP is never credential-injected, and never carries a placeholder out.
@@ -103,6 +109,7 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
       upstream.once("error", () => response.writeHead(502).end()); request.pipe(upstream);
     } catch { response.writeHead(400).end(); }
   });
+
   front.on("connection", track);
   front.on("connect", async (request, client, head) => {
     track(client); client.once("error", () => client.destroy());
@@ -113,9 +120,15 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
       const resolved = await relay("resolve", `https://${hostname.includes(":") ? `[${hostname}]` : hostname}:${port}/`);
       if (!resolved.ok) { reject(client, resolved.status); return; }
       const { inject } = await resolved.json() as { inject: boolean };
-      if (inject) interceptedHosts.add(hostname);
-      if (!inject && !interceptedHosts.has(hostname) && config().inspect !== true) {
-        const upstreamProxy = config().upstreamProxy;
+      const current = config();
+      syncAttemptCa(current);
+      const normalizedHost = hostname.toLowerCase();
+      if (inject) interceptedHosts.add(normalizedHost);
+      // Only MITM hosts with `inject === true` (and previously intercepted hosts
+      // within this attempt so Vault removal fails closed). Non-inject HTTPS hosts
+      // are tunneled directly without MITM (#590, §8.4b).
+      if (!inject && !interceptedHosts.has(normalizedHost)) {
+        const upstreamProxy = current.upstreamProxy;
         if (upstreamProxy !== undefined) {
           const upstream = await openProxyConnectTunnel(upstreamProxy, hostname, port); track(upstream);
           client.write("HTTP/1.1 200 Connection Established\r\n\r\n"); if (head.length) upstream.write(head);
@@ -126,19 +139,41 @@ export async function startLocalRelay(config: () => LocalRelayConfig, state: { e
         upstream.once("connect", () => { client.write("HTTP/1.1 200 Connection Established\r\n\r\n"); if (head.length) upstream.write(head); upstream.pipe(client); client.pipe(upstream); });
         upstream.once("error", () => reject(client, 502)); client.once("close", () => upstream.destroy()); return;
       }
-      const secureContext = createSecureContext(await authority.leafFor(hostname));
+      // Request a gateway-signed leaf cert; fail closed (502) on any /sign failure.
+      let leaf: { cert: string; key: string };
+      if (!inject) {
+        const cached = authority.cachedLeafFor(normalizedHost, current.egressCaCert);
+        if (cached === null) { reject(client, 403); return; }
+        leaf = cached;
+      } else {
+        leaf = await authority.leafFor(normalizedHost, current);
+      }
+      const secureContext = createSecureContext(leaf);
       client.write("HTTP/1.1 200 Connection Established\r\n\r\n"); if (head.length) client.unshift(head);
       const tls = new TLSSocket(client as Socket, { isServer: true, secureContext, ALPNProtocols: ["http/1.1"] });
-      track(tls); tls.once("error", () => tls.destroy()); tunnels.set(tls, { hostname, port, inject: inject || interceptedHosts.has(hostname) }); intercepted.emit("connection", tls);
+      track(tls); tls.once("error", () => tls.destroy()); tunnels.set(tls, { hostname, port }); intercepted.emit("connection", tls);
     } catch { reject(client, 502); }
   });
+
   await new Promise<void>((resolve, reject) => {
     front.once("error", (error: NodeJS.ErrnoException) => reject(new Error(
       `Sandbox relay port ${relayPort} ${error.code === "EADDRINUSE" ? "is in use" : "could not be bound"}`, { cause: error },
     )));
     front.listen(relayPort, "127.0.0.1", resolve);
   });
-  return { port: (front.address() as { port: number }).port, certificatePem: authority.certificatePem,
-    async close() { for (const socket of sockets) socket.destroy(); await new Promise<void>(resolve => front.close(() => resolve())); intercepted.close(); },
+  return {
+    port: (front.address() as { port: number }).port,
+    certificatePem: initial.egressCaCert,
+    resetCa() {
+      authority.clear();
+      interceptedHosts.clear();
+      const latest = config();
+      activeCaCert = latest.egressCaCert;
+    },
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>(resolve => front.close(() => resolve()));
+      intercepted.close();
+    },
   };
 }
