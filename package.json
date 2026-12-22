@@ -142,8 +142,8 @@
     "@aws-sdk/client-s3": "^3.1096.0",
     "@changesets/changelog-git": "^1.0.0",
     "@changesets/cli": "^3.0.2",
-    "@cloudflare/vitest-plugin": "^1.11.3",
-    "@cloudflare/workers-types": "^5.20261210.1",
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "@cloudflare/workers-types": "^5.20261217.1",
     "@playwright/test": "^1.59.1",
     "@testcontainers/minio": "^12.1.0",
     "@testcontainers/postgresql": "^12.2.1",
@@ -157,7 +157,7 @@
     "typescript": "^7.0.2",
     "vite": "^7.3.8",
     "vitest": "^5.0.5",
-    "wrangler": "^4.173.1"
+    "wrangler": "^4.176.0"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "4.0.120",
