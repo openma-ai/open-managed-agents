@@ -32,7 +32,7 @@ describe("findProxySession", () => {
     expect(await findProxySession(s as never, scope)).toEqual({
       kind: "managed",
       vaultIds: ["vlt_1"],
-      root: { toolSelection: { tools: [] }, id: "agent", version: 2, model: "card", mcpServers: [{ name: "docs", url: "https://docs.test/mcp", authorizationToken: "inline" }] },
+      root: { toolSelection: { tools: [] }, id: "agent", version: 2, model: "card", mcpServers: [{ name: "docs", url: "https://docs.test/mcp", headers: {}, authorizationToken: "inline" }] },
       members: [],
     });
     expect(s.managed.find).toHaveBeenCalledWith(scope);
@@ -48,8 +48,8 @@ describe("findProxySession", () => {
         toolSelection: { tools: [] },
         id: "agent", version: 1, model: "card",
         mcpServers: [
-          { name: "docs", url: "https://docs.test/mcp", authorizationToken: "legacy-inline" },
-          { name: "local", url: null, authorizationToken: null },
+          { name: "docs", url: "https://docs.test/mcp", headers: {}, authorizationToken: "legacy-inline" },
+          { name: "local", url: null, headers: {}, authorizationToken: null },
         ],
       },
       members: [],
@@ -103,7 +103,7 @@ describe("selectProxyAgent", () => {
     });
     const session = (await findProxySession(sources(async () => null, async () => row) as never, scope))!;
     expect(selectProxyAgent(session, { id: "child", version: 3 })?.mcpServers).toEqual([
-      { name: "docs", url: "https://child.test/mcp", authorizationToken: "child-token" },
+      { name: "docs", url: "https://child.test/mcp", headers: {}, authorizationToken: "child-token" },
     ]);
   });
 });
