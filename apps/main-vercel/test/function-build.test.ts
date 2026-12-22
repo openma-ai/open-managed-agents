@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -38,6 +38,50 @@ describe("Vercel Function build", () => {
     expect(source).toContain("@vercel/sandbox");
   });
 
+  it("excludes the disabled Feishu WebSocket runner and @larksuiteoapi/node-sdk", async () => {
+    const source = await readFile(firstOutput, "utf8");
+    expect(source).not.toContain("@larksuiteoapi/node-sdk");
+    expect(source).not.toContain("larksuiteoapi");
+    expect(source).not.toContain("WSClient");
+    expect(source).not.toContain("EventDispatcher");
+    expect(source).toContain("Feishu WebSocket runner is disabled in serverless Vercel deployments");
+
+    const fixtureDirectory = await mkdtemp(join(import.meta.dirname, "../.test-build-feishu-"));
+    try {
+      const runnerPath = resolve(
+        import.meta.dirname,
+        "../../../packages/control-plane-node/src/lib/ws-feishu-runner.ts",
+      );
+      const stubEntry = join(fixtureDirectory, "stub-entry.ts");
+      const stubOutput = join(fixtureDirectory, "stub.mjs");
+      await writeFile(
+        stubEntry,
+        `export { startFeishuWsRunner } from ${JSON.stringify(runnerPath)};\n`,
+        "utf8",
+      );
+      await buildVercelFunction({ entryPoint: stubEntry, outputFile: stubOutput });
+      const stubModule = await import(`${pathToFileURL(stubOutput).href}?test=${Date.now()}`) as {
+        startFeishuWsRunner(): Promise<unknown>;
+      };
+      await expect(stubModule.startFeishuWsRunner()).rejects.toThrow(
+        "Feishu WebSocket runner is disabled in serverless Vercel deployments",
+      );
+
+      const directSdkEntry = join(fixtureDirectory, "direct-sdk-entry.ts");
+      const directSdkOutput = join(fixtureDirectory, "direct-sdk.mjs");
+      await writeFile(
+        directSdkEntry,
+        'export const loadLark = () => import("@larksuiteoapi/node-sdk");\n',
+        "utf8",
+      );
+      await expect(
+        buildVercelFunction({ entryPoint: directSdkEntry, outputFile: directSdkOutput }),
+      ).rejects.toThrow(/@larksuiteoapi\/node-sdk is excluded from the serverless Vercel bundle/);
+    } finally {
+      await rm(fixtureDirectory, { recursive: true, force: true });
+    }
+  });
+
   it("is byte-for-byte reproducible and reports the artifact checksum", async () => {
     const [firstBytes, secondBytes] = await Promise.all([
       readFile(firstOutput),
@@ -49,17 +93,12 @@ describe("Vercel Function build", () => {
     expect(secondBuild.sha256).toBe(firstBuild.sha256);
     expect(firstBuild.bytes).toBe(firstBytes.byteLength);
     expect(secondBuild.bytes).toBe(secondBytes.byteLength);
-    // Soft budget: SDK 1.3.0 grew the vercel function artifact ~130KB over 16MiB.
-    // Shared MCP tool authorization (#568) adds ~2.5KB, ATIF v1.6 trajectory
-    // projection (#452) adds ~26KB, the mabox sandbox adapter (#682) adds ~49KB,
-    // stateless execution consumers (#525) plus selectable pi-acp Pi versions
-    // (#570) add ~30KB, session-scoped MCP receipt files (#567) add ~65KB,
-    // the boxd sandbox adapter adds ~15KB, the generalized sandbox readiness
-    // barrier (#447) adds ~12KB, the window_reset context policy + history/
-    // notes tools (#282) add ~35KB, the OpenSandbox v2 adapter (#582) adds ~58KB,
-    // and the six Wave 1 v2 sandbox adapters (#687) add ~63KB; retain a narrow
-    // soft margin.
-    expect(firstBuild.bytes).toBeLessThan(17_430_000);
+    // Soft budget: replacing the unreachable Feishu WebSocket runner
+    // (`FEISHU_WS_RUNNER=0` in `src/production.ts`) with a fail-closed ESM stub
+    // removes `@larksuiteoapi/node-sdk` and its transitive graph (~1.98 MB),
+    // bringing the bundle from ~17.40 MB down to ~15.42 MB. Keep ~1 MB of
+    // headroom while catching future accidental bloat or SDK re-inclusion.
+    expect(firstBuild.bytes).toBeLessThan(16_500_000);
   });
 
   it("loads as a Node ESM handler and fails closed without deployment config", async () => {
