@@ -121,4 +121,25 @@ describe("resolveMcpProxyTarget", () => {
     expect(await resolveMcpProxyTarget(p as never, { ...request, serverName: "undeclared" })).toBeNull();
     expect(await resolveMcpProxyTarget(ports({}) as never, request)).toBeNull();
   });
+
+  it("carries validated safe non-secret static headers and strips any sensitive/reserved ones defense-in-depth", async () => {
+    const p = ports({
+      managed: managed([], [
+        docs({
+          headers: {
+            "X-Workspace-Tag": "keep-this",
+            Authorization: "Bearer must-strip",
+            Cookie: "sid=must-strip",
+            "X-OMA-Tenant": "must-strip",
+          },
+        }),
+      ]),
+    });
+    expect(await resolveMcpProxyTarget(p as never, request)).toEqual({
+      toolSelection: { tools: [] },
+      upstreamUrl: SERVER,
+      upstreamToken: null,
+      headers: { "X-Workspace-Tag": "keep-this" },
+    });
+  });
 });

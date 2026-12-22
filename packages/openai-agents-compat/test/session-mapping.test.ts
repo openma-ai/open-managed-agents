@@ -53,13 +53,17 @@ describe('Managed Session semantic mapping', () => {
     expect(await f.mapping.sessionView(changedNative)).toMatchObject({ agent: { model: 'native-current-model', instructions: 'Native Session edit' } });
   });
 
-  it('translates input text/images and keeps secret unmatched configuration out of native metadata plaintext', async () => {
+  it('translates input text/images, preserves safe HTTP MCP headers in executable config, omits them from session view, and keeps unmatched config sealed', async () => {
     const f = await fixture();
-    const command = await f.mapping.prepareCreate({ agent: { model: 'model', tools: [{ type: 'mcp', server_label: 'private', transport: { type: 'http', server_url: 'https://private.test', headers: { Authorization: 'secret-token' } } }] }, environment: { type: 'self_hosted', workspace_directory: '/actual', capability_directories: ['/capabilities'] }, input: [{ role: 'user', content: [{ type: 'input_text', text: 'Inspect' }, { type: 'input_image', image_url: 'https://img.test/a.png' }] }], vault_ids: ['vault'] });
+    const command = await f.mapping.prepareCreate({ agent: { model: 'model', tools: [{ type: 'mcp', server_label: 'private', transport: { type: 'http', server_url: 'https://private.test', headers: { 'X-Workspace-Tag': 'safe-tag' } }, request_metadata: { trace_note: 'opaque-meta' } }] }, environment: { type: 'self_hosted', workspace_directory: '/actual', capability_directories: ['/capabilities'] }, input: [{ role: 'user', content: [{ type: 'input_text', text: 'Inspect' }, { type: 'input_image', image_url: 'https://img.test/a.png' }] }], vault_ids: ['vault'] });
     expect(command.initialEvents).toEqual([{ type: 'user.message', content: [{ type: 'text', text: 'Inspect' }, { type: 'image', source: { type: 'url', url: 'https://img.test/a.png' } }] }]);
-    expect(JSON.stringify(command.metadata)).not.toContain('secret-token');
+    expect(command.agent).toMatchObject({
+      type: 'overrides',
+      mcpServers: [{ name: 'private', type: 'url', url: 'https://private.test', headers: { 'X-Workspace-Tag': 'safe-tag' } }],
+    });
+    expect(JSON.stringify(command.metadata)).not.toContain('opaque-meta');
     const native = await f.agents.retrieveAgent({ agentId: command.agent.agentId });
-    expect(JSON.stringify(native)).not.toContain('secret-token');
+    expect(JSON.stringify(native)).not.toContain('opaque-meta');
     const session = await f.snapshot(command);
     const wire = await f.mapping.sessionView(session);
     expect(wire).toMatchObject({ vault_ids: ['vault'], environment: { type: 'self_hosted', workspace_directory: '/actual', remote_url: 'wss://actual-executor.test/remote' } });
@@ -68,8 +72,32 @@ describe('Managed Session semantic mapping', () => {
     })]);
     expect(validateOpenAIAgentsSchema(wire, 'agents.AgentSession')).toEqual({ success: true });
     const saved = await readSessionMappingMetadata(session.metadata, f.secrets);
-    expect(saved?.agent.tool_extras['mcp:private'].headers).toEqual({ Authorization: 'secret-token' });
+    expect(saved?.agent.tool_extras['mcp:private'].request_metadata).toEqual({ trace_note: 'opaque-meta' });
     expect(await f.run('agents.list')).toMatchObject({ data: [] });
+  });
+
+  it('rejects sensitive and malformed HTTP MCP headers before creating support resources', async () => {
+    const f = await fixture();
+    for (const headers of [
+      { Authorization: 'Bearer inline-secret' },
+      { Cookie: 'sid=inline-secret' },
+      { 'X-Api-Key': 'inline-secret' },
+    ]) {
+      const rejected = await f.mapping.prepareCreate({
+        agent: { model: 'model', tools: [{ type: 'mcp', server_label: 'private', transport: { type: 'http', server_url: 'https://private.test', headers } }] },
+        environment: { type: 'none' },
+        input: 'Start',
+      }).then(() => { throw new Error('Expected rejection'); }, (err) => err);
+      expect(rejected).toMatchObject({ status: 400, code: 'sensitive_mcp_header', param: 'agent.tools.0.transport.headers' });
+      expect(String(rejected.message)).not.toContain('inline-secret');
+    }
+    await expect(f.mapping.prepareCreate({
+      agent: { model: 'model', tools: [{ type: 'mcp', server_label: 'private', transport: { type: 'http', server_url: 'https://private.test', headers: { 'Bad Header': 'v' } } }] },
+      environment: { type: 'none' },
+      input: 'Start',
+    })).rejects.toMatchObject({ status: 400, code: 'invalid_mcp_header', param: 'agent.tools.0.transport.headers' });
+    expect(await f.agents.listAgents({})).toMatchObject({ page: { agents: [] } });
+    expect(await f.environments.listEnvironments({})).toMatchObject({ page: { environments: [] } });
   });
 
   it('replaces public metadata, preserves internal fields, and round-trips a user key collision', async () => {

@@ -3,7 +3,7 @@ import { validatePlainEnvironmentVars } from "@open-managed-agents/managed-agent
 import type { AgentView } from "@open-managed-agents/managed-agents-application/ports/agents";
 import type { VaultView } from "@open-managed-agents/managed-agents-application/ports/vaults";
 import type { ResourceDependencies, ResourceObject } from "./resource-types";
-import { agentCompatibility, agentResource, coreName, credentialResource, isInlineSessionAgent, nativeTemplateInputs, resolvedAgent, seconds, templateResource, toCoreAgentConfig, toCoreEnvironmentConfig, toCredentialAuth, toCredentialRotation } from "./resource-mappers";
+import { agentCompatibility, agentResource, coreName, credentialResource, isInlineSessionAgent, nativeTemplateInputs, resolvedAgent, seconds, templateResource, toCoreAgentConfig, toCoreEnvironmentConfig, toCredentialAuth, toCredentialRotation, validateOpenAiMcpConfiguration } from "./resource-mappers";
 import { decodeResourceMetadata, encodeResourceMetadata, hintedName, nameHint } from "./resource-metadata";
 
 export { toCoreAgentConfig, toCoreEnvironmentConfig, resolvedAgent, templateResource } from "./resource-mappers";
@@ -187,6 +187,7 @@ export function createResourcesHandler(deps: ResourceDependencies) {
     switch (operation) {
       case "agents.create": {
         const config = resolvedAgent(input);
+        validateOpenAiMcpConfiguration(config);
         const command = toCoreAgentConfig(config);
         const created = result(await deps.agents.createAgent({
           ...command,
@@ -200,6 +201,7 @@ export function createResourcesHandler(deps: ResourceDependencies) {
         const core = await retrieveAgent(agentId);
         const current = agentResource(core);
         const config = resolvedAgent({ ...current, ...input });
+        validateOpenAiMcpConfiguration(config);
         const command = toCoreAgentConfig(config);
         const metadata = Object.fromEntries([
           ...Object.keys(core.metadata)

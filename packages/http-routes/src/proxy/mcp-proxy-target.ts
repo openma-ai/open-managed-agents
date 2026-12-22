@@ -5,7 +5,11 @@ import type { McpProxyPorts } from "./mcp-proxy-ports";
 import { findProxySession, selectProxyAgent, type ProxyAgentIdentity } from "./proxy-session";
 
 /** Where one MCP request goes and which credential rides with it. */
-export type McpProxyTarget = (AnonymousMcpTarget | BearerMcpTarget | ManagedMcpTarget) & { toolSelection?: McpToolSelectionConfig };
+export type McpProxyTarget = (AnonymousMcpTarget | BearerMcpTarget | ManagedMcpTarget) & {
+  /** Validated safe non-secret static HTTP headers configured on the server. */
+  headers?: Readonly<Record<string, string>>;
+  toolSelection?: McpToolSelectionConfig;
+};
 
 /** No Vaults attached and no inline token: sent without a bearer (#527). */
 export interface AnonymousMcpTarget {
@@ -73,7 +77,12 @@ export async function resolveMcpProxyTarget(
     return legacyVaultTarget(grouped, upstreamUrl);
   };
   const target = await credentialsForServer();
-  return target === null ? null : { ...target, toolSelection: agent.toolSelection };
+  if (target === null) return null;
+  return {
+    ...target,
+    ...(Object.keys(server.headers).length > 0 && { headers: server.headers }),
+    toolSelection: agent.toolSelection,
+  };
 }
 
 interface LegacyAuthFields {

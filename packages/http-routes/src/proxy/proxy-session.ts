@@ -1,4 +1,5 @@
 import type { McpToolSelectionConfig } from "@open-managed-agents/mcp";
+import { sanitizeSafeMcpHeaders } from "@open-managed-agents/managed-credential-resolver";
 
 // The Session a sandbox proxy request names (design §0.7, MCP and model
 // gateway routes). A v1 managed Session is looked up first, then the legacy
@@ -9,6 +10,7 @@ export interface ProxyMcpServerRecord {
   name: string;
   type?: string;
   url?: string;
+  headers?: Readonly<Record<string, string>>;
   authorizationToken?: string;
   authorization_token?: string;
 }
@@ -90,6 +92,8 @@ export interface ProxyMcpServer {
   name: string;
   /** Null for a stdio server: nothing to proxy. */
   url: string | null;
+  /** Validated safe non-secret static HTTP headers configured on the server. */
+  headers: Readonly<Record<string, string>>;
   /** Literal bearer configured on the server, injected as is. */
   authorizationToken: string | null;
 }
@@ -186,6 +190,7 @@ function proxyAgent(
     mcpServers: (servers ?? []).map((server) => ({
       name: server.name,
       url: typeof server.url === "string" && server.url.length > 0 ? server.url : null,
+      headers: sanitizeSafeMcpHeaders(server.headers),
       authorizationToken: server.authorization_token || server.authorizationToken || null,
     })),
   };

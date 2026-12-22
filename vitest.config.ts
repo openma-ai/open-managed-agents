@@ -175,6 +175,7 @@ export default defineConfig({
       { find: "@open-managed-agents/domain/env-vars", replacement: "./packages/managed-agents-domain/src/env-vars.ts" },
       { find: "@open-managed-agents/domain/environment-work", replacement: "./packages/managed-agents-domain/src/environment-work/index.ts" },
       { find: "@open-managed-agents/domain/files", replacement: "./packages/managed-agents-domain/src/files/index.ts" },
+      { find: "@open-managed-agents/domain/mcp", replacement: "./packages/managed-agents-domain/src/mcp.ts" },
       { find: "@open-managed-agents/domain/memory-stores", replacement: "./packages/managed-agents-domain/src/memory-stores/index.ts" },
       { find: "@open-managed-agents/domain/memories", replacement: "./packages/managed-agents-domain/src/memories/index.ts" },
       { find: "@open-managed-agents/domain/networking", replacement: "./packages/managed-agents-domain/src/networking.ts" },

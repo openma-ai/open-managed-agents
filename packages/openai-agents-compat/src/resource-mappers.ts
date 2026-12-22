@@ -1,6 +1,12 @@
 import type { AgentView, CreateAgentCommand, AgentToolInput } from "@open-managed-agents/managed-agents-application/ports/agents";
 import type { CredentialAuthInput, CredentialAuthUpdate, CredentialView } from "@open-managed-agents/managed-agents-application/ports/credentials";
 import type { EnvironmentConfigInput, EnvironmentView } from "@open-managed-agents/managed-agents-application/ports/environments";
+import {
+  auditMcpToolOptions,
+  projectPublicHttpMcpTransport,
+  validateMcpHttpHeaders,
+} from "@open-managed-agents/managed-agents-application";
+import { OpenAIAgentsProtocolError } from "@open-managed-agents/openai-agents-api";
 import type { ResourceObject } from "./resource-types";
 import { decodeResourceMetadata, encodeResourceMetadata, hintedName, nameHint } from "./resource-metadata";
 
@@ -37,6 +43,24 @@ export function resolvedAgent(input: ResourceObject): ResourceObject {
   };
 }
 
+/**
+ * Validate HTTP MCP transport headers against the single authoritative domain
+ * contract before persistence or Session admission. Throws the same typed 400
+ * OpenAIAgentsProtocolError on both Node and Cloudflare, never echoing values.
+ */
+export function validateOpenAiMcpConfiguration(input: ResourceObject, paramPrefix = ""): void {
+  const tools = input.tools ?? [];
+  for (let index = 0; index < tools.length; index += 1) {
+    const tool = tools[index];
+    if (tool?.type !== "mcp" || tool.transport?.type !== "http") continue;
+    const param = `${paramPrefix}tools.${index}.transport.headers`;
+    const issue = validateMcpHttpHeaders(tool.transport.headers, param);
+    if (issue !== null) {
+      throw new OpenAIAgentsProtocolError(400, issue.message, param, issue.code);
+    }
+  }
+}
+
 /** Only translates concepts already present in the application. Runtime-specific
  * remaining options are surfaced by auditAgentRuntimeMapping below. */
 export function toCoreAgentConfig(input: ResourceObject): CreateAgentCommand {
@@ -51,7 +75,15 @@ export function toCoreAgentConfig(input: ResourceObject): CreateAgentCommand {
       }],
     });
     if (tool.type === "mcp" && tool.transport.type === "http") {
-      mcpServers.push({ name: tool.server_label, type: "url", url: tool.transport.server_url });
+      const headers = tool.transport.headers && Object.keys(tool.transport.headers).length > 0
+        ? { ...(tool.transport.headers as Record<string, string>) }
+        : undefined;
+      mcpServers.push({
+        name: tool.server_label,
+        type: "url",
+        url: tool.transport.server_url,
+        ...(headers !== undefined && { headers }),
+      });
       tools.push({ type: "mcp_toolset", mcpServerName: tool.server_label, defaultConfig: { enabled: tool.allowed_tools == null }, configs: (tool.allowed_tools ?? []).map((name: string) => ({ name, enabled: true })) });
     }
   }
@@ -77,7 +109,7 @@ export function agentCompatibilityFields(input: ResourceObject, core: CreateAgen
     if (tool.type === "web_search") fields.tool_extras[key] = { mode: tool.mode ?? "live", context_size: tool.context_size ?? "medium" };
     if (tool.type === "mcp") fields.tool_extras[key] = {
       connection_origin: tool.connection_origin ?? "service", credential_id: tool.credential_id ?? null,
-      request_metadata: tool.request_metadata ?? {}, required: tool.required ?? false, headers: tool.transport.headers ?? {},
+      request_metadata: tool.request_metadata ?? {}, required: tool.required ?? false,
     };
   }
   return fields;
@@ -140,7 +172,18 @@ export function agentResource(agent: AgentView): ResourceObject {
     if (server.type !== "url") continue;
     const extra = extras[`mcp:${server.name}`] ?? {};
     const toolset = agent.tools.find(tool => tool.type === "mcp_toolset" && tool.mcpServerName === server.name);
-    tools.set(`mcp:${server.name}`, resolvedTool({ type: "mcp", server_label: server.name, ...extra, transport: { type: "http", server_url: server.url, headers: extra.headers ?? {} }, allowed_tools: toolset?.type === "mcp_toolset" && !toolset.defaultConfig.enabled ? toolset.configs.filter(config => config.enabled).map(config => config.name) : null }));
+    const headers = server.headers !== undefined
+      ? { ...server.headers }
+      : extra.headers != null && typeof extra.headers === "object"
+        ? { ...(extra.headers as Record<string, string>) }
+        : {};
+    tools.set(`mcp:${server.name}`, resolvedTool({
+      type: "mcp",
+      server_label: server.name,
+      ...extra,
+      transport: projectPublicHttpMcpTransport({ type: "http", server_url: server.url, headers }, "standalone_agent"),
+      allowed_tools: toolset?.type === "mcp_toolset" && !toolset.defaultConfig.enabled ? toolset.configs.filter(config => config.enabled).map(config => config.name) : null,
+    }));
     delete tools.get(`mcp:${server.name}`)!.headers;
   }
   const ordered: ResourceObject[] = [];
@@ -177,12 +220,7 @@ export function auditAgentRuntimeMapping(input: ResourceObject): AgentRuntimeMap
       if (tool.context_size && tool.context_size !== "medium") add(".context_size", "web_search_context_size");
     }
     if (tool.type === "mcp") {
-      if (tool.transport.type === "stdio") add(".transport", "mcp_stdio");
-      if (Object.keys(tool.transport.headers ?? {}).length) add(".transport.headers", "mcp_headers");
-      if (tool.connection_origin === "environment") add(".connection_origin", "mcp_environment_origin");
-      if (tool.credential_id != null) add(".credential_id", "mcp_credential_selection");
-      if (tool.required) add(".required", "mcp_required_initialization");
-      if (Object.keys(tool.request_metadata ?? {}).length) add(".request_metadata", "mcp_request_metadata");
+      findings.push(...auditMcpToolOptions(tool, index));
     }
   });
   return findings;

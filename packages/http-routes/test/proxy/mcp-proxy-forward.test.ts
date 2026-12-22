@@ -197,10 +197,17 @@ describe("forwardMcpProxyTarget — managed (v1) credential", () => {
   it("refreshes through the shared resolver and writes the rotation with a revision check", async () => {
     const t = transport([unauthorized, json({ access_token: "fresh-managed-token", refresh_token: "managed-refresh-v2", expires_in: 3600 }), ok]);
     const m = managedResolver(t.fetch, "managed-refresh-v1");
-    const response = await forwardMcpProxyTarget(ports(t.fetch, mustNotRead(), m.resolver), exchange(m.target));
+    const targetWithHeaders: McpProxyTarget = {
+      ...m.target,
+      headers: { "X-Workspace-Tag": "keep-across-refresh", Authorization: "Bearer never-override" },
+    };
+    const response = await forwardMcpProxyTarget(ports(t.fetch, mustNotRead(), m.resolver), exchange(targetWithHeaders));
     expect(response.status).toBe(200);
     expect(t.calls.map((call) => call.url)).toEqual([SERVER, TOKEN_EP, SERVER]);
+    expect(t.calls[0]!.headers.get("authorization")).toBe("Bearer expired-managed-token");
+    expect(t.calls[0]!.headers.get("x-workspace-tag")).toBe("keep-across-refresh");
     expect(t.calls[2]!.headers.get("authorization")).toBe("Bearer fresh-managed-token");
+    expect(t.calls[2]!.headers.get("x-workspace-tag")).toBe("keep-across-refresh");
     expect(m.replaced).toEqual([7]);
     expect(m.record().credential.auth).toMatchObject({ accessToken: "fresh-managed-token", refresh: { refreshToken: "managed-refresh-v2" } });
   });

@@ -9,6 +9,7 @@ import {
   resolveAgentSkills,
   resolveAgentTools,
 } from "../agents/definition-resolution";
+import { validateAgentMcpServerHeaders } from "@open-managed-agents/domain/mcp";
 import {
   validateAgentWebToolDomainConfigs,
   validateSessionAgentNetworking,
@@ -321,6 +322,10 @@ export class SessionsApplicationService
         message: `A multiagent roster member for Agent ${agent.id} was not found`,
       };
     }
+    const invalidMcpHeaders = validateAgentMcpServerHeaders(sessionAgent.mcpServers);
+    if (invalidMcpHeaders !== null) {
+      return { type: "invalid_request", message: invalidMcpHeaders.message };
+    }
     // Same rule as agent create/update: a stored ACP agent with per-tool
     // permissions is rejected here rather than run with them ignored.
     const invalidAcpPermissions =
@@ -547,6 +552,14 @@ export class SessionsApplicationService
         );
     if (invalidAcpPermissions !== null) {
       return { type: "invalid_request", message: invalidAcpPermissions };
+    }
+    if (command.agent?.mcpServers !== undefined) {
+      const invalidMcpHeaders = validateAgentMcpServerHeaders(
+        command.agent.mcpServers,
+      );
+      if (invalidMcpHeaders !== null) {
+        return { type: "invalid_request", message: invalidMcpHeaders.message };
+      }
     }
     if (command.agent?.tools !== undefined) {
       const invalidWebToolDomains = validateAgentWebToolDomainConfigs(

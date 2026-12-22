@@ -249,7 +249,13 @@ export function toLegacyHarnessAgentConfig(
     },
     system: agent.system ?? "",
     tools: agent.tools.map(legacyTool),
-    mcp_servers: agent.mcpServers.map((server) => ({ ...server })),
+    // Static HTTP MCP headers stay in the control-plane Session snapshot and
+    // are injected solely by the shared MCP proxy; never expose them to harnesses.
+    mcp_servers: agent.mcpServers.map((server) =>
+      server.type === "url"
+        ? { name: server.name, type: server.type, url: server.url }
+        : { ...server },
+    ),
     skills: agent.skills.map((skill) => ({
       type: skill.type,
       skill_id: skill.skillId,

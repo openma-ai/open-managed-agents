@@ -30,6 +30,8 @@ export interface AgentUrlMcpServerInput {
   name: string;
   type: "url";
   url: string;
+  /** Validated safe non-secret static HTTP headers forwarded by the shared MCP proxy. */
+  headers?: Record<string, string>;
 }
 
 /** OpenMA extension: a standard MCP stdio process launched by the sandbox Agent. */
@@ -162,6 +164,8 @@ export interface AgentUrlMcpServer {
   name: string;
   type: "url";
   url: string;
+  /** Validated safe non-secret static HTTP headers forwarded by the shared MCP proxy. */
+  headers?: Record<string, string>;
 }
 
 export interface AgentStdioMcpServer {

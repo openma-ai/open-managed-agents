@@ -4,8 +4,8 @@ import type { UserMessageContentBlock } from '@open-managed-agents/managed-agent
 import type { AgentsApplicationPort, AgentView } from '@open-managed-agents/managed-agents-application/ports/agents';
 import type { EnvironmentsApplicationPort } from '@open-managed-agents/managed-agents-application/ports/environments';
 import { OpenAIAgentsProtocolError } from '@open-managed-agents/openai-agents-api';
-import { validatePlainEnvironmentVars } from '@open-managed-agents/managed-agents-application';
-import { agentCompatibilityFields, agentResource, auditAgentRuntimeMapping, isInlineSessionAgent, nativeTemplateInputs, resolvedAgent, seconds, templateResource, toCoreAgentConfig, toCoreEnvironmentConfig, type AgentRuntimeMappingFinding } from './resource-mappers';
+import { projectPublicHttpMcpTransport, validatePlainEnvironmentVars } from '@open-managed-agents/managed-agents-application';
+import { agentCompatibilityFields, agentResource, auditAgentRuntimeMapping, isInlineSessionAgent, nativeTemplateInputs, resolvedAgent, seconds, templateResource, toCoreAgentConfig, toCoreEnvironmentConfig, validateOpenAiMcpConfiguration, type AgentRuntimeMappingFinding } from './resource-mappers';
 import { decodeResourceMetadata, encodeResourceMetadata } from './resource-metadata';
 import type { ResourceObject, ResourceSecretSealer } from './resource-types';
 
@@ -132,6 +132,7 @@ export function createManagedSessionMapping(deps: ManagedSessionMappingDependenc
       // read, so a concurrent saved-agent update cannot mix two versions.
       const configuration = mergeConfiguration(nativeAgent ? agentResource(nativeAgent) : {}, body.agent ?? {});
       if (typeof configuration.model !== 'string' || configuration.model.length === 0) throw new OpenAIAgentsProtocolError(400, 'A model or saved agent is required', 'agent.model');
+      validateOpenAiMcpConfiguration(configuration, 'agent.');
       const findings = auditAgentRuntimeMapping(configuration);
       if (deps.runtime?.assertAgentConfiguration) await deps.runtime.assertAgentConfiguration(configuration, findings, environment);
       else if (findings.length > 0) fail(`Selected runtime cannot enact ${findings[0]!.capability}`, `agent.${findings[0]!.path}`);
@@ -221,10 +222,10 @@ export function createManagedSessionMapping(deps: ManagedSessionMappingDependenc
         },
       });
       const { id, instructions, model, multi_agent, name, reasoning, service_tier, text, tools } = projected;
-      // Only standalone Agent responses include headers in HTTP MCP transports.
+      // Only standalone Agent responses include safe non-secret headers in HTTP MCP transports.
       const sessionTools = tools.map((tool: ResourceObject) => {
         if (tool.type !== 'mcp' || tool.transport.type !== 'http') return tool;
-        return { ...tool, transport: { type: 'http', server_url: tool.transport.server_url } };
+        return { ...tool, transport: projectPublicHttpMcpTransport(tool.transport, 'session_agent') };
       });
       return {
         id: session.id, object: 'agent.session', agent: { id, instructions, model, multi_agent, name, reasoning, service_tier, text, tools: sessionTools },
