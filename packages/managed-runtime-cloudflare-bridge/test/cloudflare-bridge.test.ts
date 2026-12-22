@@ -70,12 +70,16 @@ function bridgeFetch() {
           argument.includes("__OPENMA_RUNTIME_READY__")
         )
         ? "__OPENMA_RUNTIME_READY__"
-        : argv[0] === "base64" && argv[3] !== undefined
-        ? Buffer.from(files.get(argv[3]) ?? new Uint8Array()).toString("base64")
-        : argv[0] === "find"
-          ? `${[...files.keys()].filter((path) => path.startsWith("/mnt/session/outputs/"))
-            .join("\0")}\0`
-          : "hello bridge";
+        : argv[0] === "pwd"
+          ? "/workspace\n"
+          : argv[0] === "sh" && argv[1] === "-c" && argv[2]?.includes("'/oma'")
+            ? ""
+            : argv[0] === "base64" && argv[3] !== undefined
+              ? Buffer.from(files.get(argv[3]) ?? new Uint8Array()).toString("base64")
+              : argv[0] === "find"
+                ? `${[...files.keys()].filter((path) => path.startsWith("/mnt/session/outputs/"))
+                  .join("\0")}\0`
+                : "hello bridge";
       return sse(
         { event: "stdout", data: Buffer.from(commandOutput).toString("base64") },
         { event: "stderr", data: Buffer.from("warning").toString("base64") },
@@ -318,7 +322,12 @@ describe("Cloudflare Sandbox Bridge managed runtime provider package", () => {
     await restored.destroy?.();
     expect(fake.calls.filter((call) => call.method === "DELETE" && !call.path.includes("/session/"))).toHaveLength(1);
     expect(fake.calls.every((call) => call.auth === "Bearer bridge-secret")).toBe(true);
-    const execCalls = fake.calls.filter((call) => call.path.endsWith("/exec"));
+    const execCalls = fake.calls.filter(
+      (call) =>
+        call.path.endsWith("/exec")
+        && !(call.body as { argv?: string[] } | undefined)?.argv?.includes("pwd")
+        && !(call.body as { argv?: string[] } | undefined)?.argv?.[2]?.includes("'/oma'"),
+    );
     expect(execCalls[0]?.body).toEqual({
       argv: ["sh", "-lc", "printf '%s' hello"],
       timeout_ms: 2_000,

@@ -358,6 +358,7 @@ export default defineConfig({
 
       // ─── sandbox (subpaths) + blob-store ──────────────────────────────
       { find: "@open-managed-agents/sandbox/orchestrator", replacement: "./packages/sandbox/src/orchestrator.ts" },
+      { find: "@open-managed-agents/sandbox/workspace-root-conformance", replacement: "./packages/sandbox/src/workspace-root-conformance.ts" },
       { find: "@open-managed-agents/sandbox/adapters/local-subprocess", replacement: "./packages/sandbox/src/adapters/local-subprocess.ts" },
       { find: "@open-managed-agents/sandbox-adapter-litebox", replacement: "./packages/sandbox-adapter-litebox/src/index.ts" },
       { find: "@open-managed-agents/sandbox-adapter-daytona", replacement: "./packages/sandbox-adapter-daytona/src/index.ts" },
@@ -373,6 +374,7 @@ export default defineConfig({
       { find: "@open-managed-agents/sandbox-port-kit/firewall", replacement: "./packages/sandbox-port-kit/src/firewall.ts" },
       { find: "@open-managed-agents/sandbox-port-kit/object-storage", replacement: "./packages/sandbox-port-kit/src/object-storage.ts" },
       { find: "@open-managed-agents/sandbox-port-kit/ports", replacement: "./packages/sandbox-port-kit/src/ports.ts" },
+      { find: "@open-managed-agents/sandbox-port-kit/workspace-root-conformance", replacement: "./packages/sandbox-port-kit/src/workspace-root-conformance.ts" },
       { find: "@open-managed-agents/sandbox-port-kit", replacement: "./packages/sandbox-port-kit/src/index.ts" },
       { find: "@open-managed-agents/sandbox-adapter-boxrun", replacement: "./packages/sandbox-adapter-boxrun/src/index.ts" },
       { find: "@open-managed-agents/sandbox-adapter-boxd/v2", replacement: "./packages/sandbox-adapter-boxd/src/v2.ts" },
@@ -439,6 +441,7 @@ export default defineConfig({
       { find: "@open-managed-agents/acp-runtime/installed-harnesses", replacement: "./packages/acp-runtime/src/installed-harnesses.ts" },
       { find: "@open-managed-agents/acp-runtime/environment-setup", replacement: "./packages/acp-runtime/src/environment-setup.ts" },
       { find: "@open-managed-agents/acp-runtime/sandbox-agent", replacement: "./packages/acp-runtime/src/sandbox-agent.ts" },
+      { find: "@open-managed-agents/acp-runtime/skill-registration", replacement: "./packages/acp-runtime/src/skill-registration.ts" },
       { find: "@open-managed-agents/acp-runtime/registry-pins", replacement: "./packages/acp-runtime/src/acp-registry-pins.ts" },
       { find: "@open-managed-agents/acp-runtime/sandbox-spawner", replacement: "./packages/acp-runtime/src/spawners/sandbox.ts" },
       { find: "@open-managed-agents/acp-runtime/node-spawner", replacement: "./packages/acp-runtime/src/node-spawner.ts" },

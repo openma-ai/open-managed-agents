@@ -2,7 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import { Parser } from "tar";
 import type { BlobStore } from "@open-managed-agents/blob-store";
-import { DEFAULT_WORKSPACE_ROOT, PLATFORM_ROOT, workspaceRootOf, type SandboxExecutor } from "@open-managed-agents/sandbox";
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  ENVIRONMENT_PACKAGES_ROOT,
+  PLATFORM_ROOT,
+  workspaceRootOf,
+  type SandboxExecutor,
+} from "@open-managed-agents/sandbox";
 import type { SessionExecutionFence } from "@open-managed-agents/session-runtime-contract/coordination";
 import { parseToolRequestSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import type { SqlClient } from "@open-managed-agents/sql-client";
@@ -23,6 +29,13 @@ const ROOT_KEY = "openma.workspace.root.v1";
 const STATE_KEY = "openma.workspace.harness-state-key.v1";
 const STATE_HASH = "openma.workspace.harness-state-hash.v1";
 const HARNESS_STATE_ROOT = `${PLATFORM_ROOT}/harness-state`;
+/** Optional third archive with platform-managed Environment language packages
+ * kept under {@link PACKAGES_ROOT} (`/oma/packages`), outside the workspace so
+ * non-`/workspace` image WORKDIRs (e.g. `/app`) keep installed venvs/tools
+ * across restores without polluting the task tree (ADR 0016). */
+const PACKAGES_KEY = "openma.workspace.packages-key.v1";
+const PACKAGES_HASH = "openma.workspace.packages-hash.v1";
+const PACKAGES_ROOT = ENVIRONMENT_PACKAGES_ROOT;
 const PREFIX = "managed-session-workspace-checkpoints";
 const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
 const SIZE_BEGIN = "__OPENMA_WS_SIZE_BEGIN__";
@@ -169,6 +182,16 @@ function stateArchive(candidate: { id: string; metadata?: CandidateMetadata }, s
   return { key, hash };
 }
 
+function packagesArchive(candidate: { id: string; metadata?: CandidateMetadata }, scope: RuntimeResourceScope): { key: string; hash: string } | null {
+  const key = candidate.metadata?.[PACKAGES_KEY];
+  const hash = candidate.metadata?.[PACKAGES_HASH];
+  if (key === undefined && hash === undefined) return null;
+  if (key !== `${prefix(scope)}${candidate.id}.packages.tar` || typeof hash !== "string" || !/^sha256:[a-f0-9]{64}$/u.test(hash)) {
+    throw new Error("Workspace checkpoint has an invalid environment packages archive");
+  }
+  return { key, hash };
+}
+
 function failed(command: string): boolean {
   // SandboxExecutor adapters append an exit marker only on nonzero exit.
   // LocalSubprocess uses `[exit exit=2]` (or `[exit signal=SIGTERM]`),
@@ -199,6 +222,7 @@ class NodeBlobWorkspacePort implements WorkspacePersistencePort {
     if (input.activeCheckpoint !== null) {
       archiveKey(input.activeCheckpoint, input.scope);
       stateArchive(input.activeCheckpoint, input.scope);
+      packagesArchive(input.activeCheckpoint, input.scope);
       assertSameRoot(input.activeCheckpoint.metadata, root);
       this.active.set(bindingId, input.activeCheckpoint);
     }
@@ -216,10 +240,13 @@ class NodeBlobWorkspacePort implements WorkspacePersistencePort {
     assertSameRoot(candidate.metadata, root);
     const key = archiveKey(candidate, input.scope);
     const state = stateArchive(candidate, input.scope);
+    const packages = packagesArchive(candidate, input.scope);
     const bytes = await this.download(key, candidate.contentHash, candidate.id, input.signal);
     const stateBytes = state === null ? null : await this.download(state.key, state.hash, candidate.id, input.signal);
+    const packagesBytes = packages === null ? null : await this.download(packages.key, packages.hash, candidate.id, input.signal);
     await this.extract(bytes, root, input.signal);
     if (stateBytes !== null) await this.extract(stateBytes, HARNESS_STATE_ROOT, input.signal);
+    if (packagesBytes !== null) await this.extract(packagesBytes, PACKAGES_ROOT, input.signal);
   }
 
   private async download(key: string, contentHash: string, id: string, signal: AbortSignal): Promise<Uint8Array> {
@@ -303,18 +330,21 @@ class NodeBlobWorkspacePort implements WorkspacePersistencePort {
     const root = await this.root();
     checkpointRoot({ [ROOT_KEY]: root });
     // Probe first so the workspace archive stays the last sandbox call when
-    // there is no harness state (the common case).
+    // there is no harness state or platform packages (the common case).
     const hasState = await this.present(HARNESS_STATE_ROOT);
-    const bytes = await this.archive(root, hasState);
-    const stateBytes = hasState ? await this.archive(HARNESS_STATE_ROOT, false) : null;
+    const hasPackages = await this.present(PACKAGES_ROOT);
+    const bytes = await this.archive(root, hasState || hasPackages);
+    const stateBytes = hasState ? await this.archive(HARNESS_STATE_ROOT, hasPackages) : null;
+    const packagesBytes = hasPackages ? await this.archive(PACKAGES_ROOT, false) : null;
     input.signal.throwIfAborted();
     await validateWorkspaceArchive(bytes);
     if (stateBytes !== null) await validateWorkspaceArchive(stateBytes);
+    if (packagesBytes !== null) await validateWorkspaceArchive(packagesBytes);
     const id = `wsc_${randomUUID()}`;
     const key = `${prefix(input.scope)}${id}.tar`;
     const metadata: Record<string, string> = { [KEY]: key, [ROOT_KEY]: root };
     if (stateBytes !== null) {
-      // Upload state first: the candidate only references blobs that exist.
+      // Upload auxiliary platform archives first: the candidate only references blobs that exist.
       const stateKey = `${prefix(input.scope)}${id}.state.tar`;
       const storedState = await this.blobs.put(stateKey, stateBytes, {
         precondition: { type: "ifNoneMatch", value: "*" },
@@ -323,6 +353,16 @@ class NodeBlobWorkspacePort implements WorkspacePersistencePort {
       if (storedState === null) throw new Error("Workspace checkpoint archive key already exists");
       metadata[STATE_KEY] = stateKey;
       metadata[STATE_HASH] = digest(stateBytes);
+    }
+    if (packagesBytes !== null) {
+      const packagesKey = `${prefix(input.scope)}${id}.packages.tar`;
+      const storedPackages = await this.blobs.put(packagesKey, packagesBytes, {
+        precondition: { type: "ifNoneMatch", value: "*" },
+        httpMetadata: { contentType: "application/x-tar" },
+      });
+      if (storedPackages === null) throw new Error("Workspace checkpoint archive key already exists");
+      metadata[PACKAGES_KEY] = packagesKey;
+      metadata[PACKAGES_HASH] = digest(packagesBytes);
     }
     const stored = await this.blobs.put(key, bytes, {
       precondition: { type: "ifNoneMatch", value: "*" },

@@ -19,8 +19,12 @@
 //   destroy          → DELETE /boxes/{id}
 
 import {
+  DEFAULT_WORKSPACE_ROOT,
   LazySandboxLifecycle,
+  PLATFORM_ROOT,
   SandboxGoneError,
+  ensureWritableDirsCommand,
+  workspaceRootFromProbe,
   type FullHarnessSandboxPort,
   type SandboxCheckpointHandle,
   type SandboxCheckpointKind,
@@ -72,6 +76,8 @@ export interface BoxRunSandboxOptions {
   name?: string;
   /** Pre-created BoxRun box ID (used by the Sandbox SDK v2 adapter). */
   existingBoxId?: string;
+  /** Resolved workspace root (ADR 0016). Probed on create/attach when omitted. */
+  workspaceRoot?: string;
   /** Logger. */
   logger?: { warn: (msg: string, ctx?: unknown) => void; log: (msg: string) => void };
 }
@@ -102,6 +108,8 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
   private readonly lifecycle: LazySandboxLifecycle<string>;
   private readonly fallbackId: string;
   private currentBoxId: string | undefined;
+  private workspaceRoot: string;
+  private workspaceRootResolved: boolean;
   private envVars: Record<string, string> = {};
   private commandSecrets: Array<{ prefix: string; secrets: Record<string, string> }> = [];
   private logger: NonNullable<BoxRunSandboxOptions["logger"]>;
@@ -109,6 +117,8 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
   constructor(private opts: BoxRunSandboxOptions) {
     if (!opts.baseUrl) throw new Error("BoxRunSandbox: baseUrl required");
     this.currentBoxId = opts.existingBoxId;
+    this.workspaceRoot = opts.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT;
+    this.workspaceRootResolved = opts.workspaceRoot !== undefined;
     this.fallbackId = opts.existingBoxId ?? opts.name ?? randomUUID();
     this.logger = opts.logger ?? {
       warn: (msg) => moduleLogger.warn({}, msg),
@@ -119,6 +129,41 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
       create: () => (opts.existingBoxId ? Promise.resolve(opts.existingBoxId) : this.createBox()),
       destroy: (boxId) => this.deleteBox(boxId),
     });
+  }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    if (!this.workspaceRootResolved && !this.currentBoxId) {
+      await this.ensureBox();
+    }
+    return this.workspaceRoot;
+  }
+
+  /** Relative paths resolve against the workspace root, like `exec`. */
+  resolvePath(path: string): string {
+    return path.startsWith("/") ? path : `${this.workspaceRoot}/${path}`;
+  }
+
+  /** Probe WORKDIR without an explicit working_dir (ADR 0016). */
+  async probeWorkspaceRoot(): Promise<string> {
+    const probe = await this.execRaw("pwd", { cwd: null, timeoutMs: 30_000 });
+    if (probe.exitCode !== 0) {
+      throw new Error(`BoxRun could not resolve the working directory (exit ${probe.exitCode}): ${probe.stderr}`);
+    }
+    const resolved = workspaceRootFromProbe(probe.stdout);
+    this.workspaceRoot = resolved;
+    this.workspaceRootResolved = true;
+    return resolved;
+  }
+
+  /** Probe WORKDIR and ensure workspace root, `/oma`, outputs, and memory dirs are writable. */
+  async prepareWorkspace(): Promise<string> {
+    const workspaceRoot = await this.probeWorkspaceRoot();
+    const dirs = [...new Set([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"])];
+    const prep = await this.execRaw(ensureWritableDirsCommand(dirs), { cwd: null, timeoutMs: 30_000 });
+    if (prep.exitCode !== 0) {
+      throw new Error(`BoxRun could not prepare directories (exit ${prep.exitCode}): ${prep.stderr}`);
+    }
+    return workspaceRoot;
   }
 
   // ── Runtime Port ───────────────────────────────────────────────────────
@@ -187,7 +232,7 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
 
   async execRaw(
     command: string,
-    options: { stdin?: string; timeoutMs?: number } = {},
+    options: { stdin?: string; timeoutMs?: number; cwd?: string | null } = {},
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     const boxId = await this.ensureBox();
     const wireCommand = options.stdin === undefined
@@ -196,6 +241,7 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
     const timeoutSecs = options.timeoutMs === undefined
       ? (this.opts.defaultTimeoutSecs ?? 600)
       : Math.max(1, Math.ceil(options.timeoutMs / 1_000));
+    const workingDir = options.cwd === null ? undefined : (options.cwd ?? this.workspaceRoot);
     const startRes = await this.fetch(`/boxes/${boxId}/exec`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -203,6 +249,7 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
         command: "/bin/sh",
         args: ["-c", wireCommand],
         env: this.buildEnv(command),
+        ...(workingDir === undefined ? {} : { working_dir: workingDir }),
         timeout_seconds: timeoutSecs,
       }),
     });
@@ -232,6 +279,7 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
         command: "/bin/sh",
         args: ["-c", command],
         env: this.buildEnv(command),
+        working_dir: this.workspaceRoot,
         timeout_seconds: (timeout ?? this.opts.defaultTimeoutSecs ?? 600),
       }),
     });
@@ -373,7 +421,7 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
         command,
         args,
         env: mergedEnv,
-        working_dir: spec.cwd ?? "/workspace",
+        working_dir: spec.cwd ?? this.workspaceRoot,
         tty: false,
       }),
     });
@@ -517,17 +565,18 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
 
   async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
     this.lifecycle.assertNotDestroyed();
-    return startManagedProcessViaDuplex(this, spec, { idPrefix: BOXRUN_PROVIDER, defaultCwd: "/workspace" });
+    return startManagedProcessViaDuplex(this, spec, { idPrefix: BOXRUN_PROVIDER, defaultCwd: await this.resolveWorkspaceRoot() });
   }
 
   async readFile(path: string): Promise<string> {
     const boxId = await this.ensureBox();
+    const target = this.resolvePath(path);
     const res = await this.fetch(
-      `/boxes/${boxId}/files?path=${encodeURIComponent(path)}`,
+      `/boxes/${boxId}/files?path=${encodeURIComponent(target)}`,
       { headers: { Accept: "application/x-tar" } },
     );
     if (!res.ok) {
-      throw new Error(`boxrun readFile ${path} failed: ${res.status}`);
+      throw new Error(`boxrun readFile ${target} failed: ${res.status}`);
     }
     const tarBytes = new Uint8Array(await res.arrayBuffer());
     const fileBytes = extractFirstRegularFile(tarBytes);
@@ -540,7 +589,8 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
 
   async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
     const boxId = await this.ensureBox();
-    const { dir, name } = tarUploadTarget(path);
+    const target = this.resolvePath(path);
+    const { dir, name } = tarUploadTarget(target);
     const tar = packSingleFileTar(name, bytes);
     const res = await this.fetch(
       `/boxes/${boxId}/files?path=${encodeURIComponent(dir)}&overwrite=true`,
@@ -551,9 +601,9 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
       },
     );
     if (!res.ok) {
-      throw new Error(`boxrun writeFile ${path} failed: ${res.status} ${await res.text()}`);
+      throw new Error(`boxrun writeFile ${target} failed: ${res.status} ${await res.text()}`);
     }
-    return path;
+    return target;
   }
 
   async setEnvVars(envVars: Record<string, string>): Promise<void> {
@@ -589,12 +639,13 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
 
   async readFileBytes(path: string): Promise<Uint8Array> {
     const boxId = await this.ensureBox();
+    const target = this.resolvePath(path);
     const res = await this.fetch(
-      `/boxes/${boxId}/files?path=${encodeURIComponent(path)}`,
+      `/boxes/${boxId}/files?path=${encodeURIComponent(target)}`,
       { headers: { Accept: "application/x-tar" } },
     );
     if (!res.ok) {
-      throw new Error(`boxrun readFileBytes ${path} failed: ${res.status}`);
+      throw new Error(`boxrun readFileBytes ${target} failed: ${res.status}`);
     }
     const tarBytes = new Uint8Array(await res.arrayBuffer());
     return extractFirstRegularFile(tarBytes);
@@ -648,8 +699,59 @@ export class BoxRunSandbox implements FullHarnessSandboxPort, SandboxSessionOutp
     }
     const box = (await res.json()) as { box_id: string };
     this.currentBoxId = box.box_id;
+    if (this.lifecycle.phase === "destroying" || this.lifecycle.phase === "destroyed") {
+      return box.box_id;
+    }
+    try {
+      await this.prepareBoxWorkspace(box.box_id);
+    } catch (error) {
+      this.currentBoxId = undefined;
+      await this.deleteBox(box.box_id);
+      throw error;
+    }
     this.logger.log(`box created ${box.box_id} (${body.image})`);
     return box.box_id;
+  }
+
+  private async execOnBox(
+    boxId: string,
+    command: string,
+    timeoutSecs = 30,
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const startRes = await this.fetch(`/boxes/${boxId}/exec`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        command: "/bin/sh",
+        args: ["-c", command],
+        env: {},
+        timeout_seconds: timeoutSecs,
+      }),
+    });
+    if (!startRes.ok) {
+      throw new Error(`boxrun exec start failed: ${startRes.status} ${await startRes.text()}`);
+    }
+    const { execution_id: execId } = (await startRes.json()) as { execution_id: string };
+    const collected = this.opts.executionTransport === "websocket"
+      ? await this.collectViaWebSocket(boxId, execId, timeoutSecs)
+      : await this.collectViaSse(boxId, execId);
+    return { exitCode: collected.exitCode ?? 1, stdout: collected.stdout, stderr: collected.stderr };
+  }
+
+  private async prepareBoxWorkspace(boxId: string): Promise<void> {
+    if (this.workspaceRootResolved) return;
+    const probe = await this.execOnBox(boxId, "pwd", 30);
+    if (probe.exitCode !== 0) {
+      throw new Error(`BoxRun could not resolve the working directory (exit ${probe.exitCode}): ${probe.stderr}`);
+    }
+    const workspaceRoot = workspaceRootFromProbe(probe.stdout);
+    const dirs = [...new Set([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"])];
+    const prep = await this.execOnBox(boxId, ensureWritableDirsCommand(dirs), 30);
+    if (prep.exitCode !== 0) {
+      throw new Error(`BoxRun could not prepare directories (exit ${prep.exitCode}): ${prep.stderr}`);
+    }
+    this.workspaceRoot = workspaceRoot;
+    this.workspaceRootResolved = true;
   }
 
   private fetch(path: string, init: RequestInit = {}): Promise<Response> {

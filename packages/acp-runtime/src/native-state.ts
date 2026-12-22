@@ -1,3 +1,5 @@
+import { PLATFORM_ROOT } from "@open-managed-agents/sandbox";
+
 /**
  * Native session profiles for ACP agents.
  *
@@ -127,7 +129,10 @@ export const ACP_NATIVE_STATE_PROFILES: readonly AcpNativeStateProfile[] = [
       "codex-cli",
       "codex-acp-bridge",
     ]),
-    bindEnvironment: (nativePath) => ({ CODEX_HOME: nativePath }),
+    bindEnvironment: (nativePath) => ({
+      CODEX_HOME: nativePath,
+      HOME: `${nativePath}/home`,
+    }),
     sessionArtifacts: (nativePath) => [directory(`${nativePath}/sessions`)],
   },
   {
@@ -147,6 +152,7 @@ export const ACP_NATIVE_STATE_PROFILES: readonly AcpNativeStateProfile[] = [
     resume: "native-and-acp",
     matches: (agent) => matchesIdentity(agent, ["opencode"]),
     bindEnvironment: (nativePath) => ({
+      XDG_CONFIG_HOME: `${nativePath}/xdg-config`,
       XDG_DATA_HOME: `${nativePath}/xdg-data`,
       XDG_STATE_HOME: `${nativePath}/xdg-state`,
     }),
@@ -239,6 +245,7 @@ export const ACP_NATIVE_STATE_PROFILES: readonly AcpNativeStateProfile[] = [
     resume: "native-and-acp",
     matches: (agent) => matchesIdentity(agent, ["goose"]),
     bindEnvironment: (nativePath) => ({
+      XDG_CONFIG_HOME: `${nativePath}/xdg-config`,
       XDG_DATA_HOME: `${nativePath}/xdg-data`,
       XDG_STATE_HOME: `${nativePath}/xdg-state`,
     }),
@@ -373,20 +380,21 @@ export const HARBOR_NATIVE_STATE_COVERAGE: readonly HarborNativeStateCoverage[] 
 export function bindAcpAgentState(input: {
   sessionId: string;
   agent: AcpStatefulAgentSpec;
-  /** Durable root for checkpointed native state. Defaults to the protocol
-   * workspace path the Environment Work supervisor maps onto its host. */
+  /** Durable root for checkpointed native state. Defaults to `/oma/harness-state` (ADR 0016). */
   stateRoot?: string;
+  /** Ephemeral root for per-session agent homes (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `HOME`, etc.).
+   * Defaults to `/oma/agent-homes` (ADR 0016). */
+  agentHomesRoot?: string;
 }): AcpAgentStateBinding {
   const profile = ACP_NATIVE_STATE_PROFILES.find((candidate) =>
     candidate.matches(input.agent)
   );
   const adapterId = profile?.id ?? "opaque";
-  const rootPath =
-    `${input.stateRoot ?? "/workspace/.openma/harness-state"}/acp/${encodeURIComponent(input.sessionId)}`
-    + `/${adapterId}/v1`;
-  const runtimeRootPath =
-    `/tmp/openma-harness-state/acp/${encodeURIComponent(input.sessionId)}`
-    + `/${adapterId}/v1`;
+  const encodedSession = encodeURIComponent(input.sessionId);
+  const stateBase = (input.stateRoot ?? `${PLATFORM_ROOT}/harness-state`).replace(/\/+$/u, "");
+  const homesBase = (input.agentHomesRoot ?? `${PLATFORM_ROOT}/agent-homes`).replace(/\/+$/u, "");
+  const rootPath = `${stateBase}/acp/${encodedSession}/${adapterId}/v1`;
+  const runtimeRootPath = `${homesBase}/acp/${encodedSession}/${adapterId}/v1`;
   const nativePath = `${runtimeRootPath}/native`;
   const checkpointNativePath = `${rootPath}/native`;
   const sessionArtifacts = (profile?.sessionArtifacts(nativePath) ?? []).map(

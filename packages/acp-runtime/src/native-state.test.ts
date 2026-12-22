@@ -51,8 +51,8 @@ describe("Harbor-compatible ACP native session profiles", () => {
     expect(pi).not.toHaveProperty("resumeProbes");
     expect(pi).toHaveProperty("sessionArtifacts", [
       {
-        path: "/workspace/.openma/harness-state/acp/session_pi/pi/v1/native/home/.pi/agent/sessions",
-        runtimePath: "/tmp/openma-harness-state/acp/session_pi/pi/v1/native/home/.pi/agent/sessions",
+        path: "/oma/harness-state/acp/session_pi/pi/v1/native/home/.pi/agent/sessions",
+        runtimePath: "/oma/agent-homes/acp/session_pi/pi/v1/native/home/.pi/agent/sessions",
         kind: "directory",
         requiredForResume: true,
       },

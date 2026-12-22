@@ -75,6 +75,8 @@ interface BackupContext {
   tenantId: string;
   environmentId: string;
   sessionId: string;
+  /** Resolved workspace root for directory backup (defaults to `/workspace`). */
+  workdir?: string;
 }
 
 interface BillingContext {
@@ -1562,7 +1564,7 @@ timeout 10 sh -c 'until [ -s ${CA} ]; do sleep 0.1; done' && cat ${SYSTEM_CA} ${
       if (!ctx || !env.MAIN_DB) return;
       const startMs = Date.now();
       const backup = await this.createBackup({
-        dir: "/workspace",
+        dir: ctx.workdir ?? "/workspace",
         name: `session-${ctx.sessionId}`,
         ttl: BACKUP_TTL_SEC,
         excludes: ["node_modules", ".cache", "__pycache__", ".next", "target", ".oma-egress"],

@@ -259,7 +259,7 @@ describe("Daytona managed runtime provider package", () => {
       "openma.session_id": "session_1",
       "openma.mode": "managed",
     });
-    expect(sandbox.commands).toContain("python3 /runner.py");
+    expect(sandbox.commands).toContain("cd /workspace && python3 /runner.py");
     expect(sandbox.deletedSessions).toHaveLength(2);
     // Acquire renews the provider lease before readiness; the explicit heartbeat
     // renews it once more.

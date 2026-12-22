@@ -1,15 +1,16 @@
 import type { NativeWorkProcess, NativeWorkCheckpoint, NativeWorkIO } from "./cf-native-work-process";
-import type {
-  SandboxCheckpointHandle,
-  SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
-  SandboxDuplexProcessSpec,
-  SandboxExecutor,
-  SandboxRuntimeCapabilities,
-  SandboxRuntimeHandle,
-  SandboxRuntimePort,
-  SandboxRuntimeStatus,
-  ProcessHandle,
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  type SandboxCheckpointHandle,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessPort,
+  type SandboxDuplexProcessSpec,
+  type SandboxExecutor,
+  type SandboxRuntimeCapabilities,
+  type SandboxRuntimeHandle,
+  type SandboxRuntimePort,
+  type SandboxRuntimeStatus,
+  type ProcessHandle,
 } from "@open-managed-agents/sandbox";
 import type { Env } from "@open-managed-agents/shared";
 import { managedMcpProxyFromWorkEnvironment } from "@open-managed-agents/acp-runtime/sandbox-agent";
@@ -42,7 +43,6 @@ export interface CloudflareSandboxImage {
   workdir?: string;
 }
 
-const CLOUDFLARE_DEFAULT_WORKSPACE_ROOT = "/workspace";
 const BINDING_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 
 /** Validate an /init `sandbox_image` and look up its container namespace.
@@ -138,7 +138,16 @@ export class CloudflareSandbox
   /** ADR 0016: the catalog entry's declared workdir, else /workspace. The
    * CF SDK cannot report the image WORKDIR, so the operator declares it. */
   async resolveWorkspaceRoot(): Promise<string> {
-    return this.workdir ?? CLOUDFLARE_DEFAULT_WORKSPACE_ROOT;
+    return this.effectiveWorkspaceRoot();
+  }
+
+  private effectiveWorkspaceRoot(): string {
+    return this.workdir ?? DEFAULT_WORKSPACE_ROOT;
+  }
+
+  private resolvePath(path: string): string {
+    if (path.startsWith("/") || this.workdir === null) return path;
+    return `${this.workdir}/${path}`;
   }
 
   private async getSandbox() {
@@ -292,7 +301,7 @@ export class CloudflareSandbox
     // container never receives bucket credentials.
     return {
       bucket: bucketName,
-      mountPath: "/workspace",
+      mountPath: this.effectiveWorkspaceRoot(),
       options: {
         endpoint: fuse.endpoint,
         provider: "r2",
@@ -409,7 +418,7 @@ export class CloudflareSandbox
     // Earlier swallowed errors made silent backup failures look identical
     // to "no backup needed" from the perspective of the next session.
     const backup = await sandbox.createBackup({
-      dir: "/workspace",
+      dir: this.effectiveWorkspaceRoot(),
       name: opts.name,
       ttl: opts.ttlSec,
       // Skip the obvious bloat. node_modules can be 100s of MB and is
@@ -677,7 +686,7 @@ export class CloudflareSandbox
     if (input.resources && typeof sandbox.startNativeWorkProcess !== "function") throw new Error("Native Work resource launch capability unavailable");
     const process = typeof sandbox.startNativeWorkProcess === "function"
       ? await sandbox.startNativeWorkProcess("exec " + shellQuote(command), environment, input.resources)
-      : await sandbox.startProcess("exec " + shellQuote(command), { env: environment, cwd: "/workspace", environmentMode: "replace" });
+      : await sandbox.startProcess("exec " + shellQuote(command), { env: environment, cwd: this.effectiveWorkspaceRoot(), environmentMode: "replace" });
     if (!process?.id || typeof process.kill !== "function" || typeof process.getStatus !== "function") throw new Error("Work runner dispatch is unconfirmed");
     return { id: process.id, pid: process.pid, kill: (signal: string) => process.kill(signal), getStatus: () => process.getStatus() };
   }
@@ -766,7 +775,7 @@ export class CloudflareSandbox
     const sandbox = await this.getSandbox();
     if (typeof sandbox.startProcess !== "function") return null;
     try {
-      const workspacePath = input.workspacePath ?? this.workdir ?? CLOUDFLARE_DEFAULT_WORKSPACE_ROOT;
+      const workspacePath = input.workspacePath ?? this.effectiveWorkspaceRoot();
       const proc = await sandbox.startProcess("exec " + shellQuote(command), {
         env: {
           OPENMA_WORK_MODE: "tool-worker",
@@ -877,7 +886,7 @@ export class CloudflareSandbox
       process = await sandbox.startProcess(
         `exec 3<>${shellQuote(stdinPath)}; exec ${command} <&3 3>&-`,
         {
-          cwd: spec.cwd,
+          cwd: spec.cwd ?? (this.workdir ?? undefined),
           env: {
             ...this.processEnv,
             ...this.getSecretsForCommand(spec.command),
@@ -949,10 +958,11 @@ export class CloudflareSandbox
     })) {
       if (value !== undefined) env[key] = value;
     }
+    const cwd = spec.cwd ?? (this.workdir ?? undefined);
     const command = `exec ${duplexCommand(spec)}`;
     const process = await sandbox.spawnDuplex({
       command,
-      ...(spec.cwd !== undefined ? { cwd: spec.cwd } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
       env,
     });
     const [stdin, stdout, stderr] = await Promise.all([
@@ -982,8 +992,9 @@ export class CloudflareSandbox
 
   async readFile(path: string): Promise<string> {
     const sandbox = await this.getSandbox();
+    const resolved = this.resolvePath(path);
     try {
-      const result = await sandbox.readFile(path, { encoding: "utf-8" });
+      const result = await sandbox.readFile(resolved, { encoding: "utf-8" });
       // Handle both string and {success, content} shapes
       if (typeof result === "string") return result;
       if ((result as { success?: boolean }).success === false) {
@@ -991,27 +1002,29 @@ export class CloudflareSandbox
       }
       return (result as { content: string }).content;
     } catch (err: any) {
-      console.warn(`[sandbox.readFile] FAILED path=${path} err=${err?.message || err}`);
+      console.warn(`[sandbox.readFile] FAILED path=${resolved} err=${err?.message || err}`);
       throw new Error(`readFile(${path}) failed: ${err?.message || err}`);
     }
   }
 
   async writeFile(path: string, content: string): Promise<string> {
     const sandbox = await this.getSandbox();
+    const resolved = this.resolvePath(path);
     try {
-      const result = await sandbox.writeFile(path, content);
+      const result = await sandbox.writeFile(resolved, content);
       if (result && (result as { success?: boolean }).success === false) {
         throw new Error(`SDK returned success=false: ${JSON.stringify(result)}`);
       }
       return "ok";
     } catch (err: any) {
-      console.warn(`[sandbox.writeFile] FAILED path=${path} err=${err?.message || err}`);
+      console.warn(`[sandbox.writeFile] FAILED path=${resolved} err=${err?.message || err}`);
       throw new Error(`writeFile(${path}) failed: ${err?.message || err}`);
     }
   }
 
   async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
     const sandbox = await this.getSandbox();
+    const resolved = this.resolvePath(path);
     // Encode to base64 client-side and ask the sandbox to decode. Avoids any
     // UTF-8 reinterpretation of the bytes in flight. The SDK's encoding hint
     // tells the sandbox how to interpret the string we send.
@@ -1025,13 +1038,13 @@ export class CloudflareSandbox
     }
     const b64 = btoa(bin);
     try {
-      const result = await sandbox.writeFile(path, b64, { encoding: "base64" });
+      const result = await sandbox.writeFile(resolved, b64, { encoding: "base64" });
       if (result && (result as { success?: boolean }).success === false) {
         throw new Error(`SDK returned success=false: ${JSON.stringify(result)}`);
       }
       return "ok";
     } catch (err: any) {
-      console.warn(`[sandbox.writeFileBytes] FAILED path=${path} err=${err?.message || err}`);
+      console.warn(`[sandbox.writeFileBytes] FAILED path=${resolved} err=${err?.message || err}`);
       throw new Error(`writeFileBytes(${path}) failed: ${err?.message || err}`);
     }
   }
@@ -1225,13 +1238,14 @@ export class CloudflareSandbox
     if (!opts.tenantId || !opts.environmentId || !opts.sessionId) return;
     try {
       const sandbox = (await this.getSandbox()) as unknown as {
-        setBackupContext?: (ctx: { tenantId: string; environmentId: string; sessionId: string }) => Promise<void>;
+        setBackupContext?: (ctx: { tenantId: string; environmentId: string; sessionId: string; workdir?: string }) => Promise<void>;
       };
       if (typeof sandbox.setBackupContext !== "function") return;
       await sandbox.setBackupContext({
         tenantId: opts.tenantId,
         environmentId: opts.environmentId,
         sessionId: opts.sessionId,
+        ...(this.workdir !== null ? { workdir: this.workdir } : {}),
       });
     } catch (err) {
       console.error(

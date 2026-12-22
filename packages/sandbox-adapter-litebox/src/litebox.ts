@@ -16,8 +16,12 @@
 // called, all operations fail closed.
 
 import {
+  DEFAULT_WORKSPACE_ROOT,
   LazySandboxLifecycle,
+  PLATFORM_ROOT,
   SandboxGoneError,
+  ensureWritableDirsCommand,
+  workspaceRootFromProbe,
   type FullHarnessSandboxPort,
   type ProcessHandle,
   type SandboxCheckpointHandle,
@@ -122,6 +126,8 @@ export interface LiteBoxSandboxOptions {
     box: LiteBoxNativeBox;
     client: LiteBoxRuntimeClient;
   };
+  /** Resolved workspace root (ADR 0016). Probed on create/attach when omitted. */
+  workspaceRoot?: string;
 }
 
 interface LiteBoxExecResult {
@@ -203,12 +209,16 @@ export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOut
   private volumes: Array<{ hostPath: string; guestPath: string; readOnly?: boolean }> = [];
   private readonly lifecycle: LazySandboxLifecycle<LiteBoxInstance>;
   private readonly fallbackId: string;
+  private workspaceRoot: string;
+  private workspaceRootResolved: boolean;
   private outputsMount: { tenantId: string; sessionId: string } | null = null;
   private logger: NonNullable<LiteBoxSandboxOptions["logger"]>;
   private tmpRoot: string;
 
   constructor(private opts: LiteBoxSandboxOptions = {}) {
     this.fallbackId = opts.native?.box.id ?? opts.name ?? randomUUID();
+    this.workspaceRoot = opts.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT;
+    this.workspaceRootResolved = opts.workspaceRoot !== undefined;
     this.logger = opts.logger ?? {
       warn: (msg) => moduleLogger.warn({}, msg),
       log: (msg) => moduleLogger.info(msg),
@@ -298,9 +308,39 @@ export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOut
 
   // ── Sandbox Port ─────────────────────────────────────────────────────────
 
+  async resolveWorkspaceRoot(): Promise<string> {
+    if (!this.workspaceRootResolved && !this.opts.native) {
+      await this.ensureBox();
+    }
+    return this.workspaceRoot;
+  }
+
+  /** Probe WORKDIR without an explicit cwd (ADR 0016). */
+  async probeWorkspaceRoot(): Promise<string> {
+    const probe = await this.execRaw("pwd", { cwd: null, timeoutMs: 30_000 });
+    if (probe.exitCode !== 0) {
+      throw new Error(`LiteBoxSandbox could not resolve the working directory: ${probe.stderr || probe.stdout}`);
+    }
+    const resolved = workspaceRootFromProbe(probe.stdout);
+    this.workspaceRoot = resolved;
+    this.workspaceRootResolved = true;
+    return resolved;
+  }
+
+  /** Probe WORKDIR and ensure workspace root, `/oma`, outputs, and memory dirs exist and are writable. */
+  async prepareWorkspace(): Promise<string> {
+    const workspaceRoot = await this.probeWorkspaceRoot();
+    const dirs = [...new Set([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"])];
+    const prep = await this.execRaw(ensureWritableDirsCommand(dirs), { cwd: "/", timeoutMs: 30_000 });
+    if (prep.exitCode !== 0) {
+      throw new Error(`LiteBoxSandbox could not prepare directories: ${prep.stderr || prep.stdout}`);
+    }
+    return workspaceRoot;
+  }
+
   async execRaw(
     command: string,
-    options: { stdin?: string; timeoutMs?: number; cwd?: string } = {},
+    options: { stdin?: string; timeoutMs?: number; cwd?: string | null } = {},
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     const box = await this.ensureBox();
     const env = this.buildEnv(command);
@@ -308,8 +348,9 @@ export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOut
     const wireCommand = options.stdin === undefined
       ? command
       : `printf '%s' '${Buffer.from(options.stdin, "utf8").toString("base64")}' | base64 -d | /bin/sh -c '${command.replaceAll("'", "'\\''")}'`;
+    const cwd = options.cwd === null ? undefined : (options.cwd ?? this.workspaceRoot);
     const r = await box.exec("sh", ["-c", wireCommand], env, {
-      cwd: options.cwd ?? "/workspace",
+      ...(cwd === undefined ? {} : { cwd }),
       timeoutSecs: Math.max(1, Math.ceil(timeoutMs / 1000)),
     });
     return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
@@ -321,7 +362,7 @@ export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOut
     const timeoutMs = timeout ?? this.opts.defaultTimeoutMs ?? 120_000;
     try {
       const r = await box.exec("sh", ["-c", command], env, {
-        cwd: "/workspace",
+        cwd: this.workspaceRoot,
         timeoutSecs: Math.max(1, Math.ceil(timeoutMs / 1000)),
       });
       const separator = r.stdout.length > 0 && !r.stdout.endsWith("\n") ? "\n" : "";
@@ -371,7 +412,7 @@ export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOut
       false,
       null,
       null,
-      spec.cwd ?? "/workspace",
+      spec.cwd ?? this.workspaceRoot,
     );
     const stdinHandle = execution.stdin();
     let requestedSignal: "SIGTERM" | "SIGKILL" | null = null;
@@ -410,7 +451,7 @@ export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOut
 
   async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
     this.lifecycle.assertNotDestroyed();
-    return startManagedProcessViaDuplex(this, spec, { idPrefix: LITEBOX_PROVIDER, defaultCwd: "/workspace" });
+    return startManagedProcessViaDuplex(this, spec, { idPrefix: LITEBOX_PROVIDER, defaultCwd: await this.resolveWorkspaceRoot() });
   }
 
   async setEnvVars(envVars: Record<string, string>): Promise<void> {
@@ -606,12 +647,22 @@ export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOut
       ...(jailerEnabled ? {} : { security: { jailerEnabled: false } }),
     });
     try {
-      const workspace = await box.exec("mkdir", ["-p", "/workspace"]);
-      if (workspace.exitCode !== 0) {
+      const probe = await box.exec("sh", ["-c", "pwd"]);
+      if (probe.exitCode !== 0) {
         throw new Error(
-          `LiteBoxSandbox could not initialize /workspace: ${workspace.stderr || workspace.stdout}`,
+          `LiteBoxSandbox could not resolve the working directory: ${probe.stderr || probe.stdout}`,
         );
       }
+      const workspaceRoot = workspaceRootFromProbe(probe.stdout);
+      const dirs = [...new Set([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"])];
+      const workspace = await box.exec("sh", ["-c", ensureWritableDirsCommand(dirs)], undefined, { cwd: "/" });
+      if (workspace.exitCode !== 0) {
+        throw new Error(
+          `LiteBoxSandbox could not initialize workspace directories: ${workspace.stderr || workspace.stdout}`,
+        );
+      }
+      this.workspaceRoot = workspaceRoot;
+      this.workspaceRootResolved = true;
       return box;
     } catch (err) {
       try {
@@ -631,7 +682,7 @@ export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOut
    */
   private normalise(p: string): string {
     if (p.startsWith("/")) return p;
-    return `/workspace/${p}`;
+    return `${this.workspaceRoot}/${p}`;
   }
 
   private buildEnv(command: string): Record<string, string> {

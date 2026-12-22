@@ -136,6 +136,16 @@ describe("BoxRunSandbox FullHarnessSandboxPort & createBoxRunV2Adapter", () => {
           return json({ execution_id: `exec-${execBodies.length}` });
         }
         if (path.endsWith("/output")) {
+          const lastArgs = (execBodies.at(-1)?.args as string[] | undefined) ?? [];
+          if (lastArgs[1] === "pwd") {
+            return sse(
+              `event: stdout\ndata: {"data":"${Buffer.from("/workspace\n").toString("base64")}"}\n\n`,
+              'event: exit\ndata: {"exit_code":0}\n\n',
+            );
+          }
+          if (lastArgs[1]?.includes("'/oma'")) {
+            return sse('event: exit\ndata: {"exit_code":0}\n\n');
+          }
           return boxStatus === "no-exit"
             ? sse('event: stdout\ndata: {"data":"b2s="}\n\n')
             : sse('event: stdout\ndata: {"data":"b2s="}\n\n', 'event: exit\ndata: {"exit_code":0}\n\n');
@@ -173,7 +183,7 @@ describe("BoxRunSandbox FullHarnessSandboxPort & createBoxRunV2Adapter", () => {
         { isBinary: true, data: "ping" },
         { isBinary: false, data: '{"type":"stdin_eof"}' },
       ]);
-      expect(execBodies[0]).toMatchObject({
+      expect(execBodies.find((b) => b.command === "/usr/bin/env")).toMatchObject({
         command: "/usr/bin/env",
         args: ["-u", "REMOVE_ME", "--", "git", "status"],
         env: { BASE: "1", GIT_TOKEN: "secret", EXTRA: "2" },
@@ -308,9 +318,10 @@ describe("BoxRunSandbox FullHarnessSandboxPort & createBoxRunV2Adapter", () => {
     }
 
     // Socket connection error before open
-    installFetch((url) => {
+    installFetch((url, init) => {
       if (url.endsWith("/boxes")) return json({ box_id: "box-closed" });
       if (url.endsWith("/exec")) return json({ execution_id: "exec-closed" });
+      if (init.method === "DELETE") return new Response(null, { status: 204 });
       throw new Error(`unexpected ${url}`);
     });
     const closed = new BoxRunSandbox({ baseUrl });
@@ -333,6 +344,7 @@ describe("BoxRunSandbox FullHarnessSandboxPort & createBoxRunV2Adapter", () => {
     let createPayload: Record<string, unknown> | undefined;
     let nextCreateStatus = 200;
     let nextExecExit = 0;
+    let lastExecCmd = "";
     let uploaded: Uint8Array | undefined;
 
     installFetch((url, init) => {
@@ -374,8 +386,18 @@ describe("BoxRunSandbox FullHarnessSandboxPort & createBoxRunV2Adapter", () => {
         b.status = "running";
         return json({ box_id: id, status: "running" });
       }
-      if (rest === "/exec" && init.method === "POST") return json({ execution_id: "e1" });
+      if (rest === "/exec" && init.method === "POST") {
+        const parsed = JSON.parse(String(init.body)) as { args?: string[] };
+        lastExecCmd = parsed.args?.[1] ?? "";
+        return json({ execution_id: "e1" });
+      }
       if (rest.endsWith("/output")) {
+        if (lastExecCmd === "pwd") {
+          return sse(
+            `event: stdout\ndata: {"data":"${Buffer.from("/workspace\n").toString("base64")}"}\n\n`,
+            'event: exit\ndata: {"exit_code":0}\n\n',
+          );
+        }
         const code = nextExecExit;
         nextExecExit = 0;
         return sse(`event: stderr\ndata: ${JSON.stringify({ data: Buffer.from("err").toString("base64") })}\n\n`, `event: exit\ndata: {"exit_code":${code}}\n\n`);

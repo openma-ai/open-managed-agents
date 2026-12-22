@@ -130,7 +130,7 @@ interface ManagedSandboxLease {
 宿主有一个感知 provider 的 `RuntimeCheckpointPort`，用于真正能够捕获并恢复进程状态的运行时。它故意与 workspace 持久化分开：provider 快照或温热的 `suspend` 句柄不得被广告为进程检查点，除非它的适配器实现了这个 Port。存在时，该引用与 workspace 和 output 候选在同一次有栅栏的 CAS 里发布。后来的所有者在尝试恢复之前，会校验 provider、session、代次、检查点种类和 Harness 身份。失败或过期的恢复会回退到规范的 `checkpoint_restore` workspace 路径；检查点是优化，绝不是事实来源。配置为 `runtimeCheckpoint: "required"` 的 profile，在组合没有暴露该 Port、或无法创建所请求的检查点时，会失败即拒绝。
 
 <Aside type="caution">
-  文件系统持久化不是进程内存持久化。打开的文件句柄、套接字、子进程 PID 和内存中的模型上下文都会重建。ACP 可以把它的原生逻辑 session ID 持久化在 `/workspace/.openma/` 下；那是恢复令牌，不是内存镜像。
+  文件系统持久化不是进程内存持久化。打开的文件句柄、套接字、子进程 PID 和内存中的模型上下文都会重建。ACP 可以把它的原生逻辑 session ID 持久化在 `/oma/harness-state/` 下；那是恢复令牌，不是内存镜像。
 </Aside>
 
 <span id="acp-native-session-persistence"></span>
@@ -144,14 +144,14 @@ OpenMA 不复制 Harbor 的按 Agent 交互适配器。每个外部编码 Agent 
 ACP 进程启动之前，`@open-managed-agents/acp-runtime/native-state` 给 Agent 一个临时、隔离的原生根目录。Agent 绝不把凭据或可变配置直接写进持久的 workspace 命名空间：
 
 ```text
-/tmp/openma-harness-state/acp/<session-id>/<profile>/v1/native/
+/oma/agent-homes/acp/<session-id>/<profile>/v1/native/
 └── Agent 拥有的运行时文件（临时；可能包含配置和凭据）
 ```
 
-在检查点边界，OpenMA 只把已声明的 session 产物复制进持久的 workspace 候选：
+在检查点边界，OpenMA 只把已声明的 session 产物复制进持久的平台状态目录：
 
 ```text
-/workspace/.openma/harness-state/acp/<session-id>/<profile>/v1/
+/oma/harness-state/acp/<session-id>/<profile>/v1/
 ├── acp-session.json       # ACP id、适配器身份、已完成回合水位
 ├── session-binding.json   # 独占的原生 session 产物清单
 └── native/                # 仅已声明 session 产物的持久副本

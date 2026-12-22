@@ -63,10 +63,10 @@ and wheel-packaged executables are supported.
 
 The supervisor validates Work scope and credentials before preparation. It
 persists the resolved manifest under
-`/workspace/.openma/harness-releases/<session-id>.json`, so workspace snapshots
-carry it to replacement sandboxes. Restores use that manifest without resolving
-registry metadata again; native checkpoints also bind its digest. Changing a
-Session's source, version or artifact is rejected: create a new Session.
+`/oma/harness-releases/<session-id>.json`, outside the task workspace tree.
+Restores use that manifest without resolving registry metadata again; native
+checkpoints also bind its digest. Changing a Session's source, version or
+artifact is rejected: create a new Session.
 Artifact cache defaults to `/tmp/openma-acp-artifacts`; set
 `OPENMA_ACP_ARTIFACT_ROOT` to use another sandbox-local cache. It is partitioned
 by platform and language runtime, and fully prepared artifacts work offline.
@@ -125,11 +125,11 @@ retry, retention and deletion semantics.
 
 ## Recovery
 
-The live native Agent root is isolated under `/tmp/openma-harness-state/`.
+The live native Agent root is isolated under `/oma/agent-homes/`.
 Checkpoint hooks copy only declared Session artifacts into
-`/workspace/.openma/harness-state/`; credentials, config, caches and unrelated
+`/oma/harness-state/`; credentials, config, caches and unrelated
 home-directory files are excluded. A replacement sandbox restores the
-workspace before ACP `session/resume`.
+workspace and `/oma/harness-state` before ACP `session/resume`.
 
 After each completed turn the supervisor first captures the native allowlist
 and writes `last_completed_turn_id` into `acp-session.json`, then publishes the
@@ -277,7 +277,7 @@ continuation after rollback of a pre-commit publication transaction.
 
 `Core MCP crash-precommit-recovery` exercises host SIGKILL inside the SQLite
 publication transaction, before commit. The production Node supervisor now
-journals an outbound batch durably in `.oma/work-output/` before sending it.
+journals an outbound batch durably in `/oma/work-output/` before sending it.
 After process restart it retransmits the exact batch before admitting more
 model input. This private delivery journal is not a second canonical event log:
 only the authenticated host transaction publishes events and binds receipts.

@@ -17,10 +17,10 @@ it.each([
   let warm="MISSING",rest="MISSING",setups=0;
   const sandbox:PackageSandbox={async exec(command){
    if(command.startsWith("WARM="))return "WARM="+warm+"\nREST="+rest;
-   if(command.startsWith("npm ls ")){const r=spawnSync("/bin/sh",["-c",command.replaceAll("/workspace/.npm-global",root)],{encoding:"utf8"});return "exit="+r.status+"\n"+r.stdout+"\nstderr: "+r.stderr;}
+   if(command.startsWith("npm ls ")){const r=spawnSync("/bin/sh",["-c",command.replaceAll("/oma/packages/.npm-global",root)],{encoding:"utf8"});return "exit="+r.status+"\n"+r.stdout+"\nstderr: "+r.stderr;}
    if(command.startsWith("(\nset -e")){setups++;return "exit=0\n";}
    warm=command.match(/echo "([^"]+)" > \/tmp\/\.oma-setup-warm/)?.[1]??warm;
-   rest=command.match(/echo "([^"]+)" > \/workspace\/\.oma-setup-restored/)?.[1]??rest;
+   rest=command.match(/echo "([^"]+)" > \/oma\/packages\/\.oma-setup-restored/)?.[1]??rest;
    return "exit=0\n";
   }};
   await ensureEnvironmentPackages(sandbox,{npm:requested});

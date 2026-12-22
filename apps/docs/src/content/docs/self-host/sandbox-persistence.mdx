@@ -178,7 +178,7 @@ expose the Port or cannot create the requested checkpoint.
 <Aside type="caution">
   Filesystem persistence is not process-memory persistence. Open file handles,
   sockets, child PIDs and in-memory model context are rebuilt. ACP may persist
-  its native logical session ID under `/workspace/.openma/`; that is a resume
+  its native logical session ID under `/oma/harness-state/`; that is a resume
   token, not a memory image.
 </Aside>
 
@@ -202,15 +202,15 @@ isolated native root. The agent never writes credentials or mutable config
 directly into the durable workspace namespace:
 
 ```text
-/tmp/openma-harness-state/acp/<session-id>/<profile>/v1/native/
+/oma/agent-homes/acp/<session-id>/<profile>/v1/native/
 └── agent-owned runtime files (ephemeral; may include config and credentials)
 ```
 
 At a checkpoint boundary, OpenMA copies only the declared session artifacts
-into the durable workspace candidate:
+into the durable platform state namespace:
 
 ```text
-/workspace/.openma/harness-state/acp/<session-id>/<profile>/v1/
+/oma/harness-state/acp/<session-id>/<profile>/v1/
 ├── acp-session.json       # ACP id, adapter identity, completed-turn watermark
 ├── session-binding.json   # exclusive native-session artifact manifest
 └── native/                # durable copies of declared session artifacts only

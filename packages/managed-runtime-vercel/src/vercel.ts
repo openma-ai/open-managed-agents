@@ -13,17 +13,21 @@ import type {
   RuntimeResourceScope,
   SessionInputMaterializerPort,
 } from "@open-managed-agents/runtime-resource-contract";
-import type {
-  SandboxCheckpointHandle,
-  SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
-  SandboxDuplexProcessSpec,
-  SandboxFactoryContext,
-  SandboxFactoryEnv,
-  SandboxPort,
-  SandboxRuntimePort,
-  SandboxRuntimeStatus,
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  PLATFORM_ROOT,
+  workspaceRootFromProbe,
+  type SandboxCheckpointHandle,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessPort,
+  type SandboxDuplexProcessSpec,
+  type SandboxFactoryContext,
+  type SandboxFactoryEnv,
+  type SandboxPort,
+  type SandboxRuntimePort,
+  type SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
+import { posix as posixPath } from "node:path";
 import {
   renewVercelSandboxLease,
   type VercelCreateOptions,
@@ -140,30 +144,47 @@ function isStopped(status: string): boolean {
   return ["stopped", "failed", "aborted"].includes(status.toLowerCase());
 }
 
-async function ensureReady(sandbox: VercelSandboxSdkPort, signal: AbortSignal): Promise<void> {
+async function ensureReady(sandbox: VercelSandboxSdkPort, signal: AbortSignal): Promise<string> {
   signal.throwIfAborted();
-  await sandbox.mkDir("/workspace", { signal });
   const probe = await sandbox.runCommand({
-    cmd: "/usr/bin/true",
-    cwd: "/",
+    cmd: "/bin/sh",
+    args: ["-c", "pwd"],
     signal,
     timeoutMs: 30_000,
   });
   if (probe.exitCode !== 0) {
     throw new Error(`Vercel sandbox readiness probe exited with ${String(probe.exitCode)}`);
   }
+  const workspaceRoot = workspaceRootFromProbe(await probe.stdout());
+  await sandbox.mkDir(workspaceRoot, { signal });
+  await sandbox.mkDir(PLATFORM_ROOT, { signal });
   signal.throwIfAborted();
+  return workspaceRoot;
 }
 
 export class VercelRuntime
   implements SandboxPort, SandboxRuntimePort, SandboxDuplexProcessPort {
   readonly #sandbox: VercelSandboxSdkPort;
   readonly #now: () => number;
+  #workspaceRoot: string;
   #destroyed = false;
 
-  constructor(sandbox: VercelSandboxSdkPort, now: () => number = Date.now) {
+  constructor(
+    sandbox: VercelSandboxSdkPort,
+    now: () => number = Date.now,
+    workspaceRoot: string = DEFAULT_WORKSPACE_ROOT,
+  ) {
     this.#sandbox = sandbox;
     this.#now = now;
+    this.#workspaceRoot = workspaceRoot;
+  }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    return this.#workspaceRoot;
+  }
+
+  #resolvePath(path: string): string {
+    return path.startsWith("/") ? path : posixPath.resolve(this.#workspaceRoot, path);
   }
 
   runtimeHandle() {
@@ -223,7 +244,7 @@ export class VercelRuntime
     ) {
       throw new Error("Vercel runtime can only resume its own retained filesystem");
     }
-    await ensureReady(this.#sandbox, new AbortController().signal);
+    this.#workspaceRoot = await ensureReady(this.#sandbox, new AbortController().signal);
   }
 
   async checkpoint(): Promise<SandboxCheckpointHandle> {
@@ -236,7 +257,7 @@ export class VercelRuntime
     const result = await this.#sandbox.runCommand({
       cmd: "/bin/sh",
       args: ["-lc", command],
-      cwd: "/workspace",
+      cwd: this.#workspaceRoot,
       timeoutMs,
     });
     const [stdout, stderr] = await Promise.all([result.stdout(), result.stderr()]);
@@ -245,25 +266,29 @@ export class VercelRuntime
   }
 
   async readFile(path: string): Promise<string> {
-    const bytes = await this.#sandbox.readFileToBuffer({ path });
-    if (bytes === null) throw new Error(`Vercel sandbox file not found: ${path}`);
+    const resolved = this.#resolvePath(path);
+    const bytes = await this.#sandbox.readFileToBuffer({ path: resolved });
+    if (bytes === null) throw new Error(`Vercel sandbox file not found: ${resolved}`);
     return new TextDecoder().decode(bytes);
   }
 
   async readFileBytes(path: string): Promise<Uint8Array> {
-    const bytes = await this.#sandbox.readFileToBuffer({ path });
-    if (bytes === null) throw new Error(`Vercel sandbox file not found: ${path}`);
+    const resolved = this.#resolvePath(path);
+    const bytes = await this.#sandbox.readFileToBuffer({ path: resolved });
+    if (bytes === null) throw new Error(`Vercel sandbox file not found: ${resolved}`);
     return new Uint8Array(bytes);
   }
 
   async writeFile(path: string, content: string): Promise<string> {
-    await this.#sandbox.writeFiles([{ path, content }]);
-    return path;
+    const resolved = this.#resolvePath(path);
+    await this.#sandbox.writeFiles([{ path: resolved, content }]);
+    return resolved;
   }
 
   async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
-    await this.#sandbox.writeFiles([{ path, content: bytes }]);
-    return path;
+    const resolved = this.#resolvePath(path);
+    await this.#sandbox.writeFiles([{ path: resolved, content: bytes }]);
+    return resolved;
   }
 
   async updateNetworkPolicy(
@@ -279,7 +304,7 @@ export class VercelRuntime
     const command = await this.#sandbox.runCommand({
       cmd: spec.command,
       ...(spec.args === undefined ? {} : { args: [...spec.args] }),
-      cwd: spec.cwd ?? "/workspace",
+      cwd: spec.cwd ?? this.#workspaceRoot,
       ...(spec.env === undefined ? {} : {
         env: Object.fromEntries(
           Object.entries(spec.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
@@ -369,8 +394,8 @@ function createProviderWithSdk(
       // getOrCreate may return an existing sandbox. Reapply policy before any
       // untrusted process starts so a prior generation cannot retain access.
       await sandbox.updateNetworkPolicy(policy, { signal: acquisition.signal });
-      await ensureReady(sandbox, acquisition.signal);
-      return new VercelRuntime(sandbox);
+      const workspaceRoot = await ensureReady(sandbox, acquisition.signal);
+      return new VercelRuntime(sandbox, Date.now, workspaceRoot);
     },
 
     async resume(handle, context, _environment, acquisition) {
@@ -398,8 +423,8 @@ function createProviderWithSdk(
         name: handle.runtimeId,
       }) ?? "deny-all";
       await sandbox.updateNetworkPolicy(policy, { signal: acquisition.signal });
-      await ensureReady(sandbox, acquisition.signal);
-      return new VercelRuntime(sandbox);
+      const workspaceRoot = await ensureReady(sandbox, acquisition.signal);
+      return new VercelRuntime(sandbox, Date.now, workspaceRoot);
     },
 
     async restore() {

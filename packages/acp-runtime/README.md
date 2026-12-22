@@ -109,10 +109,9 @@ artifacts.
 The lifecycle helpers consume only `AcpSandboxAgentStatePort` (`writeFile` and
 `exec`). Cloudflare Sandbox, Docker, E2B-compatible providers, and test fakes
 all implement this narrow Port structurally; the ACP package never imports a
-provider SDK. The live native root is ephemeral under `/tmp`; capture copies
-only the declared Session artifacts into
-`/workspace/.openma/harness-state/`. Harbor supplies useful path knowledge,
-not OpenMA's durability semantics.
+provider SDK. The live native root is isolated under `/oma/agent-homes/`; capture copies
+only the declared Session artifacts into `/oma/harness-state/`. Harbor supplies
+useful path knowledge, not OpenMA's durability semantics.
 
 For a complete whole-brain in-sandbox loop, compose this package with
 `@open-managed-agents/harness-runtime-acp`. That package owns command dispatch,

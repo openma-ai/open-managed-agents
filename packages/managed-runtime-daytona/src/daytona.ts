@@ -5,15 +5,20 @@ import type {
   RuntimeResourceScope,
   SessionInputMaterializerPort,
 } from "@open-managed-agents/runtime-resource-contract";
-import type {
-  SandboxCheckpointHandle,
-  SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
-  SandboxDuplexProcessSpec,
-  SandboxPort,
-  SandboxRuntimePort,
-  SandboxRuntimeStatus,
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  PLATFORM_ROOT,
+  ensureWritableDirsCommand,
+  workspaceRootFromProbe,
+  type SandboxCheckpointHandle,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessPort,
+  type SandboxDuplexProcessSpec,
+  type SandboxPort,
+  type SandboxRuntimePort,
+  type SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
+import { posix as posixPath } from "node:path";
 
 import {
   createPreinstalledRuntimeEnvironment,
@@ -219,6 +224,26 @@ async function ensureStarted(sandbox: DaytonaSandboxSdkPort): Promise<void> {
   }
 }
 
+async function ensureWorkspace(sandbox: DaytonaSandboxSdkPort): Promise<string> {
+  const probe = await sandbox.process.executeCommand("pwd");
+  const probeCode = probe.exitCode ?? 0;
+  const probeStdout = probe.artifacts?.stdout ?? probe.result ?? "";
+  const probeStderr = probe.artifacts?.stderr ?? "";
+  if (probeCode !== 0) {
+    throw new Error(`Daytona sandbox workspace probe failed: ${probeStderr || probeStdout}`);
+  }
+  const workspaceRoot = workspaceRootFromProbe(probeStdout);
+  const prep = await sandbox.process.executeCommand(
+    ensureWritableDirsCommand([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"]),
+    "/",
+  );
+  if ((prep.exitCode ?? 0) !== 0) {
+    const err = prep.artifacts?.stderr || prep.artifacts?.stdout || prep.result || "";
+    throw new Error(`Daytona sandbox workspace setup failed: ${err}`);
+  }
+  return workspaceRoot;
+}
+
 function creationParameters(
   options: DaytonaManagedRuntimeOptions,
   name: string,
@@ -280,16 +305,15 @@ function shellToken(value: string): string {
     : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function commandLine(spec: SandboxDuplexProcessSpec): string {
+function commandLine(spec: SandboxDuplexProcessSpec, defaultCwd: string): string {
   const executable = [spec.command, ...(spec.args ?? [])].map(shellToken).join(" ");
   const environment = Object.entries(spec.env ?? {})
     .filter((entry): entry is [string, string] => entry[1] !== undefined)
     .map(([name, value]) => `${name}=${shellToken(value)}`)
     .join(" ");
   const invocation = environment === "" ? executable : `env ${environment} ${executable}`;
-  return spec.cwd === undefined
-    ? invocation
-    : `cd ${shellToken(spec.cwd)} && ${invocation}`;
+  const cwd = spec.cwd ?? defaultCwd;
+  return `cd ${shellToken(cwd)} && ${invocation}`;
 }
 
 export class DaytonaRuntime
@@ -297,16 +321,27 @@ export class DaytonaRuntime
   readonly #sandbox: DaytonaSandboxSdkPort;
   readonly #environmentId: string;
   readonly #sessionId: string;
+  #workspaceRoot: string;
   #destroyed = false;
 
   constructor(input: {
     sandbox: DaytonaSandboxSdkPort;
     environmentId: string;
     sessionId: string;
+    workspaceRoot?: string;
   }) {
     this.#sandbox = input.sandbox;
     this.#environmentId = input.environmentId;
     this.#sessionId = input.sessionId;
+    this.#workspaceRoot = input.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT;
+  }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    return this.#workspaceRoot;
+  }
+
+  #resolvePath(path: string): string {
+    return path.startsWith("/") ? path : posixPath.resolve(this.#workspaceRoot, path);
   }
 
   runtimeHandle() {
@@ -360,6 +395,7 @@ export class DaytonaRuntime
       || checkpoint.sourceRuntimeId !== this.#sandbox.id
     ) throw new Error("Incompatible Daytona retained-runtime checkpoint");
     await ensureStarted(this.#sandbox);
+    this.#workspaceRoot = await ensureWorkspace(this.#sandbox);
   }
 
   async checkpoint(input: {
@@ -391,7 +427,7 @@ export class DaytonaRuntime
   async exec(command: string, timeout?: number): Promise<string> {
     const result = await this.#sandbox.process.executeCommand(
       command,
-      undefined,
+      this.#workspaceRoot,
       undefined,
       timeout === undefined ? undefined : Math.max(1, Math.ceil(timeout / 1_000)),
     );
@@ -409,7 +445,7 @@ export class DaytonaRuntime
   }
 
   async readFileBytes(path: string): Promise<Uint8Array> {
-    return new Uint8Array(await this.#sandbox.fs.downloadFile(path));
+    return new Uint8Array(await this.#sandbox.fs.downloadFile(this.#resolvePath(path)));
   }
 
   async writeFile(path: string, content: string): Promise<string> {
@@ -417,14 +453,15 @@ export class DaytonaRuntime
   }
 
   async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
-    const slash = path.lastIndexOf("/");
+    const resolved = this.#resolvePath(path);
+    const slash = resolved.lastIndexOf("/");
     if (slash > 0) {
       await Promise.allSettled([
-        this.#sandbox.fs.createFolder(path.slice(0, slash), "0755"),
+        this.#sandbox.fs.createFolder(resolved.slice(0, slash), "0755"),
       ]);
     }
-    await this.#sandbox.fs.uploadFile(Buffer.from(bytes), path);
-    return path;
+    await this.#sandbox.fs.uploadFile(Buffer.from(bytes), resolved);
+    return resolved;
   }
 
   async spawnDuplexProcess(spec: SandboxDuplexProcessSpec): Promise<SandboxDuplexProcess> {
@@ -432,7 +469,7 @@ export class DaytonaRuntime
     const sessionId = safeName(`openma-${crypto.randomUUID()}`);
     await process.createSession(sessionId);
     const started = await process.executeSessionCommand(sessionId, {
-      command: commandLine(spec),
+      command: commandLine(spec, this.#workspaceRoot),
       runAsync: true,
       suppressInputEcho: true,
     });
@@ -546,7 +583,8 @@ async function managedSandbox(
     }
   }
   await ensureStarted(sandbox);
-  return new DaytonaRuntime({ sandbox, environmentId, sessionId });
+  const workspaceRoot = await ensureWorkspace(sandbox);
+  return new DaytonaRuntime({ sandbox, environmentId, sessionId, workspaceRoot });
 }
 
 export function createDaytonaProvider(
@@ -570,10 +608,12 @@ export function createDaytonaProvider(
       const sandbox = await client.get(handle.runtimeId);
       await validateManagedSandbox(sandbox, environmentId, context.sessionId);
       await ensureStarted(sandbox);
+      const workspaceRoot = await ensureWorkspace(sandbox);
       return new DaytonaRuntime({
         sandbox,
         environmentId,
         sessionId: context.sessionId,
+        workspaceRoot,
       });
     },
     restore: async (checkpoint, context) => {
@@ -596,10 +636,12 @@ export function createDaytonaProvider(
         await validateManagedSandbox(sandbox, environmentId, context.sessionId);
       }
       await ensureStarted(sandbox);
+      const workspaceRoot = await ensureWorkspace(sandbox);
       return new DaytonaRuntime({
         sandbox,
         environmentId,
         sessionId: context.sessionId,
+        workspaceRoot,
       });
     },
   };

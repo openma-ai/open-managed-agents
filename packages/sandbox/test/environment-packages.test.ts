@@ -23,7 +23,7 @@ function fakeSandbox(failSetup = false) {
       }
       if (command.startsWith("(\nset -e")) return failSetup ? "No module named uv\n[exit 1]" : "";
       const warm = command.match(/echo "([^"]+)" > \/tmp\/\.oma-setup-warm/);
-      const rest = command.match(/echo "([^"]+)" > \/workspace\/\.oma-setup-restored/);
+      const rest = command.match(/echo "([^"]+)" > \/oma\/packages\/\.oma-setup-restored/);
       if (warm) files.set("warm", warm[1]!);
       if (rest) files.set("rest", rest[1]!);
       return "";
@@ -72,7 +72,7 @@ describe("environment packages", () => {
     const tools = ENVIRONMENT_PACKAGE_PATHS.join(":");
     // PID 1's PATH (the image's) has /opt/venv/bin; the login shell's does not.
     const probed = (stdout: string): PackageSandbox => ({ exec: async () => stdout });
-    expect(await environmentCommandPath(probed("/opt/venv/bin:/usr/bin\n/usr/local/bin:/usr/bin:/workspace/.venv/bin")))
+    expect(await environmentCommandPath(probed("/opt/venv/bin:/usr/bin\n/usr/local/bin:/usr/bin:/oma/packages/.venv/bin")))
       .toBe(`${tools}:/opt/venv/bin:/usr/bin:/usr/local/bin`);
     // No /proc (or no PID 1 PATH): the shell's PATH.
     expect(await environmentCommandPath(probed("\n/usr/bin:/bin"))).toBe(`${tools}:/usr/bin:/bin`);
@@ -98,19 +98,20 @@ describe("environment packages", () => {
     expect(buildFullSetupScript({ pip: [] })).toBe("");
   });
 
-  it("installs pip packages into /workspace/.venv, with uv from pip when the image lacks it", () => {
+  it("installs pip packages into /oma/packages/.venv, with uv from pip when the image lacks it", () => {
     const script = buildFullSetupScript({ pip: ["pyodps", "pandas>=2"] }, { pipIndexUrl: "https://mirror.example/simple/" });
     expect(script.startsWith("(\nset -e\n")).toBe(true);
     expect(script.endsWith("\n)")).toBe(true);
     expect(script).toContain("export UV_INDEX_URL='https://mirror.example/simple/' PIP_INDEX_URL='https://mirror.example/simple/'");
     expect(script).toContain("command -v uv");
-    expect(script).toContain("$UV pip install --python /workspace/.venv/bin/python -q 'pyodps' 'pandas>=2'");
-    expect(script).toContain("export PATH=/workspace/.venv/bin:");
+    expect(script).toContain("$UV pip install --python /oma/packages/.venv/bin/python -q 'pyodps' 'pandas>=2'");
+    expect(script).toContain("export PATH=/oma/packages/.venv/bin:");
+    expect(script).not.toContain("/workspace");
   });
 
   it("creates the venv with system site packages so image-baked packages stay importable", () => {
     const script = buildFullSetupScript({ pip: ["pyodps"] });
-    expect(script).toContain("[ -d /workspace/.venv ] || $UV venv -q --system-site-packages /workspace/.venv");
+    expect(script).toContain("[ -d /oma/packages/.venv ] || $UV venv -q --system-site-packages /oma/packages/.venv");
     // An existing (e.g. restored) venv is reused as-is, never recreated.
     expect(script).not.toMatch(/\$UV venv(?! -q --system-site-packages)/);
   });
@@ -132,7 +133,7 @@ describe("environment packages", () => {
       await ensureEnvironmentPackages(sandbox, { pip: ["pyodps"] }, undefined, {});
       expect(files.get("warm")).toBe("a0bbafd0");
       expect(files.get("rest")).toBe("5cb03e2c");
-      expect(setups(commands)[0]).not.toContain("rm -rf /workspace/.venv");
+      expect(setups(commands)[0]).not.toContain("rm -rf /oma/packages/.venv");
     });
 
     it("scopes markers to the alias and stays restored on the same image", async () => {
@@ -156,8 +157,8 @@ describe("environment packages", () => {
         const switched = await ensureEnvironmentPackages(sandbox, { pip: ["pyodps"] }, undefined, { sandboxImage: "web" });
         expect(switched.path).toBe("fresh");
         const script = setups(commands)[1]!;
-        expect(script.indexOf("rm -rf /workspace/.venv")).toBeGreaterThan(-1);
-        expect(script.indexOf("rm -rf /workspace/.venv")).toBeLessThan(script.indexOf("$UV venv"));
+        expect(script.indexOf("rm -rf /oma/packages/.venv")).toBeGreaterThan(-1);
+        expect(script.indexOf("rm -rf /oma/packages/.venv")).toBeLessThan(script.indexOf("$UV venv"));
         expect(files.get("rest")).toBe("5cb03e2c:web");
       }
     });
@@ -169,8 +170,8 @@ describe("environment packages", () => {
       const back = await ensureEnvironmentPackages(sandbox, { pip: ["pyodps"] }, undefined, {});
       expect(back.path).toBe("fresh");
       const script = setups(commands)[1]!;
-      expect(script.indexOf("rm -rf /workspace/.venv")).toBeGreaterThan(-1);
-      expect(script.indexOf("rm -rf /workspace/.venv")).toBeLessThan(script.indexOf("$UV venv"));
+      expect(script.indexOf("rm -rf /oma/packages/.venv")).toBeGreaterThan(-1);
+      expect(script.indexOf("rm -rf /oma/packages/.venv")).toBeLessThan(script.indexOf("$UV venv"));
       // Back on the plain default markers, so later restores stay byte-identical.
       expect(files.get("rest")).toBe("5cb03e2c");
       files.delete("warm");
@@ -186,7 +187,7 @@ describe("environment packages", () => {
       await ensureEnvironmentPackages(sandbox, { pip: ["pyodps", "pandas"] }, undefined, {});
       expect(setups(commands)).toHaveLength(2);
       expect(setups(commands)[1]).toBe(buildFullSetupScript({ pip: ["pyodps", "pandas"] }));
-      for (const script of setups(commands)) expect(script).not.toContain("rm -rf /workspace/.venv");
+      for (const script of setups(commands)) expect(script).not.toContain("rm -rf /oma/packages/.venv");
     });
 
     it("drops a catalog image's venv on switch-back even when no pip packages remain", async () => {
@@ -196,7 +197,7 @@ describe("environment packages", () => {
         files.delete("warm");
         const back = await ensureEnvironmentPackages(sandbox, next, undefined, {});
         expect(back.path).toBe("fresh");
-        expect(setups(commands)[1]).toContain("rm -rf /workspace/.venv");
+        expect(setups(commands)[1]).toContain("rm -rf /oma/packages/.venv");
       }
       // Default-only workspaces without packages still run no setup at all.
       const { sandbox, commands } = fakeSandbox();

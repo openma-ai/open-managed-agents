@@ -13,21 +13,25 @@ import type {
   RuntimeResourceScope,
   SessionInputMaterializerPort,
 } from "@open-managed-agents/runtime-resource-contract";
-import type {
-  SandboxCheckpointHandle,
-  SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
-  SandboxDuplexProcessSpec,
-  SandboxFactoryContext,
-  SandboxFactoryEnv,
-  SandboxPort,
-  SandboxRuntimePort,
-  SandboxRuntimeStatus,
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  PLATFORM_ROOT,
+  ensureWritableDirsCommand,
+  workspaceRootFromProbe,
+  type SandboxCheckpointHandle,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessPort,
+  type SandboxDuplexProcessSpec,
+  type SandboxFactoryContext,
+  type SandboxFactoryEnv,
+  type SandboxPort,
+  type SandboxRuntimePort,
+  type SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, posix as posixPath } from "node:path";
 import { tmpdir } from "node:os";
 
 export type BoxLiteManagedProviderId = "litebox" | "boxrun";
@@ -583,6 +587,7 @@ export class BoxLiteManagedRuntime
   readonly #checkpointTimeoutMs: number;
   readonly #checkpointPollIntervalMs: number;
   readonly #sandboxEnv: Record<string, string>;
+  readonly #workspaceRoot: string;
   #destroyed = false;
 
   constructor(input: {
@@ -590,6 +595,7 @@ export class BoxLiteManagedRuntime
     client: BoxLiteClientPort;
     box: BoxLiteBoxSdkPort;
     expectedName: string;
+    workspaceRoot?: string;
     sandboxEnv?: Readonly<Record<string, string>>;
     checkpoints?: BoxLiteCheckpointPort;
     checkpointTimeoutMs?: number;
@@ -599,10 +605,19 @@ export class BoxLiteManagedRuntime
     this.#client = input.client;
     this.#box = input.box;
     this.#expectedName = input.expectedName;
+    this.#workspaceRoot = input.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT;
     this.#sandboxEnv = { ...(input.sandboxEnv ?? {}) };
     this.#checkpoints = input.checkpoints;
     this.#checkpointTimeoutMs = input.checkpointTimeoutMs ?? 120_000;
     this.#checkpointPollIntervalMs = input.checkpointPollIntervalMs ?? 250;
+  }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    return this.#workspaceRoot;
+  }
+
+  #resolvePath(path: string): string {
+    return path.startsWith("/") ? path : posixPath.resolve(this.#workspaceRoot, path);
   }
 
   runtimeHandle() {
@@ -717,10 +732,13 @@ export class BoxLiteManagedRuntime
   }
 
   async exec(command: string, timeoutMs = 120_000): Promise<string> {
+    const dir = /^[A-Za-z0-9_./-]+$/u.test(this.#workspaceRoot)
+      ? this.#workspaceRoot
+      : shellQuote(this.#workspaceRoot);
     const result = await executeAndCollect(
       this.#box,
       "/bin/sh",
-      ["-lc", `cd /workspace && ${command}`],
+      ["-lc", `cd ${dir} && ${command}`],
       this.commandEnv(),
       Math.max(1, Math.ceil(timeoutMs / 1_000)),
     );
@@ -734,10 +752,11 @@ export class BoxLiteManagedRuntime
   }
 
   async readFileBytes(path: string): Promise<Uint8Array> {
+    const resolved = this.#resolvePath(path);
     const directory = await mkdtemp(join(tmpdir(), "openma-boxlite-read-"));
     const target = join(directory, "content");
     try {
-      await this.#box.copyOut(path, target);
+      await this.#box.copyOut(resolved, target);
       return new Uint8Array(await readFile(target));
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -749,11 +768,12 @@ export class BoxLiteManagedRuntime
   }
 
   async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
+    const resolved = this.#resolvePath(path);
     const directory = await mkdtemp(join(tmpdir(), "openma-boxlite-write-"));
     const source = join(directory, "content");
     try {
       await writeFile(source, bytes);
-      const parent = dirname(path);
+      const parent = dirname(resolved);
       const mkdirResult = await executeAndCollect(
         this.#box,
         "mkdir",
@@ -764,8 +784,8 @@ export class BoxLiteManagedRuntime
       if (mkdirResult.exitCode !== 0) {
         throw new Error(`BoxLite failed to create ${parent}: ${mkdirResult.stderr}`);
       }
-      await this.#box.copyIn(source, path);
-      return path;
+      await this.#box.copyIn(source, resolved);
+      return resolved;
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -773,7 +793,7 @@ export class BoxLiteManagedRuntime
 
   async spawnDuplexProcess(spec: SandboxDuplexProcessSpec): Promise<SandboxDuplexProcess> {
     const processEnv = this.commandEnv(spec.env);
-    const cwd = spec.cwd ?? "/workspace";
+    const cwd = spec.cwd ?? this.#workspaceRoot;
     const command = "/bin/sh";
     const args = [
       "-lc",
@@ -842,19 +862,41 @@ async function ensureRunning(box: BoxLiteBoxSdkPort): Promise<void> {
   if (!(await boxInfo(box)).state.running) await box.start();
 }
 
-async function ensureWorkspace(box: BoxLiteBoxSdkPort): Promise<void> {
+async function ensureWorkspace(box: BoxLiteBoxSdkPort): Promise<string> {
+  const probe = await executeAndCollect(
+    box,
+    "/bin/sh",
+    ["-c", "pwd"],
+    [],
+    30,
+  );
+  if (probe.exitCode !== 0) {
+    throw new Error(
+      `BoxLite failed to probe workspace root: ${probe.stderr || probe.stdout}`,
+    );
+  }
+  const workspaceRoot = workspaceRootFromProbe(probe.stdout);
   const result = await executeAndCollect(
     box,
-    "mkdir",
-    ["-p", "/workspace"],
+    "/bin/sh",
+    [
+      "-c",
+      ensureWritableDirsCommand([
+        workspaceRoot,
+        PLATFORM_ROOT,
+        "/mnt/session/outputs",
+        "/mnt/memory",
+      ]),
+    ],
     [],
     30,
   );
   if (result.exitCode !== 0) {
     throw new Error(
-      `BoxLite failed to prepare /workspace: ${result.stderr || result.stdout}`,
+      `BoxLite failed to prepare ${workspaceRoot}: ${result.stderr || result.stdout}`,
     );
   }
+  return workspaceRoot;
 }
 
 function createBoxLiteProviderWithClient(
@@ -865,11 +907,13 @@ function createBoxLiteProviderWithClient(
     sdk: BoxLiteClientPort,
     box: BoxLiteBoxSdkPort,
     expectedName: string,
+    workspaceRoot: string,
   ) => new BoxLiteManagedRuntime({
     providerId: options.providerId,
     client: sdk,
     box,
     expectedName,
+    workspaceRoot,
     ...(options.sandboxEnv === undefined ? {} : { sandboxEnv: options.sandboxEnv }),
     ...(options.connection?.type === "rest" && sdk.checkpoints !== undefined
       ? { checkpoints: sdk.checkpoints }
@@ -910,15 +954,16 @@ function createBoxLiteProviderWithClient(
         autoRemove: false,
         detach: true,
       }, name);
+      let workspaceRoot: string;
       try {
         validateBox(result.box, name);
         await ensureRunning(result.box);
-        await ensureWorkspace(result.box);
+        workspaceRoot = await ensureWorkspace(result.box);
       } catch (error) {
         if (result.created) await Promise.allSettled([sdk.remove(result.box.id, true)]);
         throw error;
       }
-      return runtime(sdk, result.box, name);
+      return runtime(sdk, result.box, name, workspaceRoot);
     },
 
     async resume(handle, context, _environment, acquisition) {
@@ -932,9 +977,9 @@ function createBoxLiteProviderWithClient(
       const name = stableName(options.providerId, context.sessionId);
       validateBox(box, name);
       await ensureRunning(box);
-      await ensureWorkspace(box);
+      const workspaceRoot = await ensureWorkspace(box);
       acquisition?.signal.throwIfAborted();
-      return runtime(sdk, box, name);
+      return runtime(sdk, box, name, workspaceRoot);
     },
 
     async restore(checkpoint, context, _environment, acquisition) {
@@ -963,9 +1008,9 @@ function createBoxLiteProviderWithClient(
       try {
         validateBox(result.box, name);
         await ensureRunning(result.box);
-        await ensureWorkspace(result.box);
+        const workspaceRoot = await ensureWorkspace(result.box);
         acquisition?.signal.throwIfAborted();
-        return runtime(sdk, result.box, name);
+        return runtime(sdk, result.box, name, workspaceRoot);
       } catch (error) {
         if (result.created) await Promise.allSettled([sdk.remove(result.box.id, true)]);
         throw error;

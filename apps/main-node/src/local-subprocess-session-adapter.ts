@@ -32,6 +32,8 @@ export interface LocalSubprocessV2AdapterOptions {
   sandboxWorkdir: string;
   /** Optional custom workdir resolver (used by tests pinning a fixed workspace dir). */
   workdir?: (scope: LocalSubprocessScope) => string;
+  /** Logical workspace root exposed by the sandbox (defaults to `/workspace`). */
+  workspaceRoot?: string;
   memoryRoot?: string;
   outputsRoot?: string;
   defaultTimeoutMs?: number;
@@ -62,6 +64,7 @@ export function createLocalSubprocessV2Adapter(
     const resolved = resolve(workdir);
     const runtime = new LocalSubprocessSandbox({
       workdir: resolved,
+      ...(options.workspaceRoot === undefined ? {} : { workspaceRoot: options.workspaceRoot }),
       ...(options.memoryRoot === undefined ? {} : { memoryRoot: options.memoryRoot }),
       ...(options.outputsRoot === undefined ? {} : { outputsRoot: options.outputsRoot }),
       ...(options.defaultTimeoutMs === undefined ? {} : { defaultTimeoutMs: options.defaultTimeoutMs }),
@@ -198,7 +201,7 @@ export function createLocalSubprocessV2Adapter(
     async exec(runtime, cmd, opts) {
       let command = cmd;
       if (opts?.stdin !== undefined) {
-        const stdinPath = `/workspace/.oma-stdin-${randomUUID()}`;
+        const stdinPath = `${await runtime.resolveWorkspaceRoot()}/.oma-stdin-${randomUUID()}`;
         await runtime.writeFile(stdinPath, opts.stdin);
         command = `(${cmd}) < ${stdinPath}; s=$?; rm -f ${stdinPath}; exit $s`;
       }

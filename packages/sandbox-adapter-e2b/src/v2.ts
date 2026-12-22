@@ -27,6 +27,7 @@ import { e2bMountControlDirectory, e2bNativeDrainCommand } from "./native-drain"
 // not found → "gone" / SandboxGoneError; 429 / 503 → RetryableSandboxError
 
 import {
+  PLATFORM_ROOT,
   RetryableSandboxError,
   SandboxGoneError,
   type Acquired,
@@ -43,6 +44,7 @@ import { SandboxAssemblyError, type SandboxAdapterPort, type SandboxVendorPort }
 import {
   E2BSandboxExecutor,
   createE2BSandbox,
+  probeE2BWorkspaceRoot,
   type E2BConnectionOptions,
   type E2BCreateOptions,
   type E2BModule,
@@ -126,9 +128,9 @@ export interface E2BObjectStorageOptions {
 const DEFAULT_RETRY_AFTER_MS = 1_000;
 
 /** `setup` creating the platform mount points. A base template's default
- * user cannot create directories under /mnt, so the setup runs as root
+ * user cannot create directories under /mnt or /oma, so the setup runs as root
  * (with `user: "root"` for every later call). */
-export const E2B_SANDBOX_DIRECTORIES = "mkdir -p /workspace /mnt/session/outputs /mnt/memory";
+export const E2B_SANDBOX_DIRECTORIES = `mkdir -p /workspace ${PLATFORM_ROOT} /mnt/session/outputs /mnt/memory`;
 /** Copy-sync needs only directories. Managed data-root ownership is established
  * centrally during allocation/restore, shared by Node and CF compositions. */
 export const E2B_MANAGED_SYNC_SETUP = E2B_SANDBOX_DIRECTORIES;
@@ -170,7 +172,9 @@ export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapter
   async function prepare(runtime: E2BSandboxExecutor): Promise<void> {
     // Only new allocations and filesystem restores enter here. Attaching or
     // resuming a live handle must not chmod active mounts/readonly resources.
-    const roots = "/workspace /mnt/session /mnt/session/outputs /mnt/memory";
+    const roots = [...new Set([runtime.workspaceRoot, PLATFORM_ROOT, "/mnt/session", "/mnt/session/outputs", "/mnt/memory"])]
+      .map(quote)
+      .join(" ");
     const identity = options.managedBootstrap ? await executionIdentity(runtime) : undefined;
     const guard = identity ? `for p in /mnt ${roots}; do test ! -L "$p" || exit 90; done\n` : "";
     const ownership = identity ? `\ninstall -d -m 755 -o ${identity.uid} -g ${identity.gid} ${roots}` : "";
@@ -215,7 +219,8 @@ export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapter
   async function connect(runtimeId: string): Promise<Acquired<E2BSandboxExecutor> | "gone"> {
     try {
       const sandbox = await sdk.Sandbox.connect(runtimeId, { ...connection, timeoutMs: options.leaseMs });
-      const runtime = new E2BSandboxExecutor(sandbox, executorOptions);
+      const workspaceRoot = await probeE2BWorkspaceRoot(sandbox, executorOptions);
+      const runtime = new E2BSandboxExecutor(sandbox, { ...executorOptions, workspaceRoot });
       return { runtime, handle: handleOf(runtime) };
     } catch (error) {
       if (isGone(error)) return "gone";
@@ -339,8 +344,8 @@ export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapter
 
   const vendor: SandboxVendorPort<E2BSandboxExecutor> = {
     sandboxIdentity: (runtime) => runtime.runtimeHandle().runtimeId,
-    /** Runs in /workspace, the logical root the generic implementations
-     * address relative paths from (the relay installer's .oma-egress). */
+    /** Runs in the resolved workspace root, the logical root generic
+     * implementations address relative paths from (the relay installer's .oma-egress). */
     async exec(runtime, cmd, opts) {
       let command = cmd;
       if (opts?.stdin !== undefined) {
@@ -348,7 +353,10 @@ export function createE2BV2Adapter(options: E2BV2AdapterOptions): SandboxAdapter
         await runtimeCall(() => runtime.writeFile(path, opts.stdin!));
         command = `(${cmd}) < ${path}; s=$?; rm -f ${path}; exit $s`;
       }
-      return runtimeCall(() => runtime.run(`cd /workspace 2>/dev/null; ${command}`, opts?.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }));
+      const targetDir = /^[A-Za-z0-9_./-]+$/u.test(runtime.workspaceRoot)
+        ? runtime.workspaceRoot
+        : quote(runtime.workspaceRoot);
+      return runtimeCall(() => runtime.run(`cd ${targetDir} 2>/dev/null; ${command}`, opts?.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }));
     },
     readFile: (runtime, path) => runtimeCall(() => runtime.readBytes(path)),
     async writeFile(runtime, path, bytes) {

@@ -155,9 +155,10 @@ input.on("line", (line) => {
       if (process.env.ANTHROPIC_WORK_SECRET || process.env.ANTHROPIC_ENVIRONMENT_KEY) {
         throw new Error("control-plane credential reached ACP child");
       }
-      const instructions = fs.readFileSync("/workspace/AGENTS.md", "utf8");
+      if (fs.existsSync("/workspace/AGENTS.md")) {
+        throw new Error("ADR 0016 violation: AGENTS.md must not be written into /workspace");
+      }
       fs.writeFileSync("/workspace/production-observation.json", JSON.stringify({
-        instructions,
         mcpServers: request.params.mcpServers,
         meta: request.params._meta,
       }));
@@ -173,6 +174,11 @@ input.on("line", (line) => {
     }
     case "session/prompt": {
       const text = request.params.prompt.map((block) => block.text || "").join("");
+      if (mode === "new") {
+        const obs = JSON.parse(fs.readFileSync("/workspace/production-observation.json", "utf8"));
+        obs.firstPrompt = text;
+        fs.writeFileSync("/workspace/production-observation.json", JSON.stringify(obs));
+      }
       fs.mkdirSync(path.join(process.env.CODEX_HOME, "sessions"), { recursive: true });
       fs.writeFileSync(path.join(process.env.CODEX_HOME, "sessions", "turn.jsonl"), text + "\n");
       fs.mkdirSync(process.env.OUTPUT_PATH, { recursive: true });
@@ -289,7 +295,7 @@ input.on("line", (line) => {
       join(String(restored.metadata?.hostPath), "production-observation.json"),
       "utf8",
     ));
-    expect(observation.instructions).toBe("Production supervisor system prompt.\n");
+    expect(observation.firstPrompt).toContain("Production supervisor system prompt.");
     expect(observation.mcpServers).toEqual([{
       type: "http",
       name: "github",

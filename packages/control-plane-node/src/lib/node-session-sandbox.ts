@@ -1007,6 +1007,7 @@ export class NodeSessionSandbox implements SandboxPort {
         return runtime.spawnDuplexProcess(spec);
       },
       setEnvVars: async (env) => { await runtime.setEnvVars?.(env); },
+      ...(runtime.resolveWorkspaceRoot === undefined ? {} : { resolveWorkspaceRoot: () => runtime.resolveWorkspaceRoot!() }),
     };
   }
 

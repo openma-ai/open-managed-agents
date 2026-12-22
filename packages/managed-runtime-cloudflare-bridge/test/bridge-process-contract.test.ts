@@ -90,6 +90,11 @@ it("persists the runtime handle before acknowledging allocation ownership", asyn
       expect(JSON.parse(await row!.text())).toMatchObject({provider:"cloudflare-sandbox-bridge",runtimeId:"allocated"});
       return new Response(null,{status:204});
     }
+    if(path.endsWith("/exec")) {
+      const body = init?.body ? JSON.parse(String(init.body)) as { argv?: string[] } : {};
+      const out = body.argv?.[0] === "pwd" ? Buffer.from("/workspace\n").toString("base64") : "";
+      return new Response(`event: stdout\ndata: ${out}\n\nevent: exit\ndata: {"exit_code":0}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    }
     return new Response(null,{status:204});
   }});
   await provider.create({sessionId:"session",workdir:"/workspace"},{});
@@ -103,11 +108,16 @@ it("accepts the official Bridge allocation when the optional claim extension is 
     baseUrl: "https://bridge.test",
     apiKey: "key",
     checkpointStore: store,
-    fetch: async (input) => {
+    fetch: async (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === "/v1/sandbox") return Response.json({ id: "official-allocation" });
       if (path.endsWith("/claim")) return new Response("Not Found", { status: 404 });
       if (path.endsWith("/running")) return Response.json({ running: true });
+      if (path.endsWith("/exec")) {
+        const body = init?.body ? JSON.parse(String(init.body)) as { argv?: string[] } : {};
+        const out = body.argv?.[0] === "pwd" ? Buffer.from("/workspace\n").toString("base64") : "";
+        return new Response(`event: stdout\ndata: ${out}\n\nevent: exit\ndata: {"exit_code":0}\n\n`, { headers: { "content-type": "text/event-stream" } });
+      }
       return new Response(null, { status: 204 });
     },
   });

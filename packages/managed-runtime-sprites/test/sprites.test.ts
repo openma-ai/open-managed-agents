@@ -310,9 +310,14 @@ describe("Sprites managed runtime provider", () => {
       }),
     );
     expect(sprite.execFileHTTP).toHaveBeenCalledWith(
-      "/bin/mkdir",
-      ["-p", "/workspace"],
+      "/bin/sh",
+      ["-c", "pwd"],
       expect.objectContaining({ timeout: 60_000 }),
+    );
+    expect(sprite.execFileHTTP).toHaveBeenCalledWith(
+      "/bin/sh",
+      ["-c", expect.stringContaining("'/oma'")],
+      expect.objectContaining({ cwd: "/", timeout: 60_000 }),
     );
 
     await expect(runtime.harness.run({

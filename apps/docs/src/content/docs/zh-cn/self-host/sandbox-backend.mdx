@@ -135,7 +135,7 @@ loadManagedRuntimeProviderDriver({
 
 声明在 agent 上的 stdio MCP 服务器会被投影进 ACP session。URL MCP 服务器被改写成 `/v1/oma/mcp-proxy/{session}/{server}`，并带上 Work 的 `sessions_token`。上游 URL 和 vault 密钥留在控制面（`packages/acp-runtime/src/sandbox-agent.ts`）。
 
-`acp-sandbox` 的准备步骤使用 `AcpSandboxAgentStatePort`（只有 `writeFile` 和 `exec`）。原生 session 产物在检查点边界被复制到 `/workspace/.openma/harness-state/…`。这是 ACP session id 的文件系统恢复，不是虚拟机 fork。细节以及保留/删除策略见
+`acp-sandbox` 的准备步骤使用 `AcpSandboxAgentStatePort`（只有 `writeFile` 和 `exec`）。原生 session 产物在检查点边界被复制到 `/oma/harness-state/…`。这是 ACP session id 的文件系统恢复，不是虚拟机 fork。细节以及保留/删除策略见
 [Sandbox and persistence contracts](/self-host/sandbox-persistence/#acp-native-session-persistence)。
 
 Issue [#262](https://github.com/openma-ai/open-managed-agents/issues/262) 跟踪真实 ACP agent 与 `acp-sandbox` 的覆盖度。它是测试矩阵，不是本契约。
@@ -204,7 +204,7 @@ Scope 是 `{ workspaceId, environmentId, sessionId, workId }`。一份租约对�
 | 浏览器 | `browser` 是可选的 harness 工具（`packages/agent-harness/src/tools.ts`），背后是 Workers 的 `BROWSER` 绑定和 `@open-managed-agents/browser-harness` | **不是沙箱 port。** 新的 VM 后端不会因为实现了 `ManagedSandboxPort` 就获得浏览器。打开页面的计费是 `browser_active_seconds`，由 Cloudflare SessionDO 发出 |
 | GPU | — | **缺口。** `Environment.config`、`SandboxPort`、`ManagedSandboxPort` 和符合性目录上都没有该字段 |
 | 多 session | 每个 `(workspace, environment, session, work)` 一份租约。Cloudflare 用 session id 作为容器键 | 跨 session 共享一个沙箱是**缺口**，把一个沙箱 fork 成第二个 session 也是**缺口**。子 agent 共享父沙箱 |
-| ACP 恢复 | `/workspace/.openma/…` 下的文件，加上 ACP `session/resume` | 需要 `writeFile` 和 `exec`。原生恢复按 agent profile 而定。opaque 适配器不承诺它 |
+| ACP 恢复 | `/oma/harness-state/…` 下的文件，加上 ACP `session/resume` | 需要 `writeFile` 和 `exec`。原生恢复按 agent profile 而定。opaque 适配器不承诺它 |
 | 进程内存检查点 | `RuntimeCheckpointPort` | **每个已发布预设都是缺口。** 在这个 port 接线之前，provider 快照只是 workspace 或 retained-runtime 状态 |
 
 ### 双向 stdin 是 ACP 契约的一部分
@@ -258,7 +258,7 @@ Scope 是 `{ workspaceId, environmentId, sessionId, workId }`。一份租约对�
 两个控制面共用同一个包安装器：`packages/sandbox/src/environment-packages.ts` 中的 `ensureEnvironmentPackages`。Cloudflare 在 SessionDO 预热时调用；Node 控制面在准备 sandbox 时经 `installEnvironmentPackages`（`packages/control-plane-node/src/lib/environment-packages.ts`）调用，并把安装出的工具目录加入 `PATH`。两边安装失败都会让 session 失败。
 
 - 暖标记 `/tmp/.oma-setup-warm` 匹配 → 无操作。
-- 只有 `/workspace/.oma-setup-restored` 匹配 → 重新跑 apt。语言包放在 `/workspace` 下，所以 workspace 恢复会把它们带回来。Apt 装到 `/usr`，workspace 备份不包含它。
+- 只有 `/oma/packages/.oma-setup-restored` 匹配 → 重新跑 apt。语言包放在 `/oma/packages`（工作区外）并随检查点恢复。Apt 装到 `/usr`，目录检查点不包含它。
 - 两个标记都没有 → 完整安装。
 - 输入里的 `gem` 会被接受然后跳过（基础镜像没有 Ruby）。
 - 选择了目录中的 sandbox 镜像时，其别名会写进两个标记。

@@ -33,9 +33,11 @@ import {
   prepareAcpSandboxAgent,
   prepareAcpSandboxMcpReceipts,
   projectAcpSandboxMcpServers,
+  registerAcpHarnessSkills,
   releaseAcpSandboxAgentState,
   restoreAcpSandboxAgentState,
   stopAcpSandboxMcpReceiptMirror,
+  supportsAcpMetaSystemPrompt,
   type AcpSandboxAgentPreparation,
   type PreparedAcpSandboxMcpReceipts,
 } from "@open-managed-agents/acp-runtime/sandbox-agent";
@@ -289,6 +291,25 @@ export class AcpSandboxHarness implements HarnessInterface {
           }),
           servers: ctx.agent.mcp_servers ?? [],
         });
+        if (ctx.resourceFacts?.skills.length) {
+          await registerAcpHarnessSkills(runtime.sandbox, {
+            binding: preparation.binding,
+            skills: ctx.resourceFacts.skills,
+            workspaceRoot: preparation.launch.cwd,
+          });
+        }
+        let initialPlatformPrompt = ctx.systemPrompt.trimEnd();
+        if (
+          preparedReceipts?.mode === "message_only"
+          && ctx.resourceFacts?.mcpReceipts?.mode === "files"
+        ) {
+          const notice = `<source name="session_mcp_receipts_override">\nMCP receipt file exposure is unavailable for this execution (mode: message_only${preparedReceipts.reason ? ` — ${preparedReceipts.reason}` : ""}). Treat MCP tool results as inline messages only.\n</source>`;
+          initialPlatformPrompt = initialPlatformPrompt ? `${initialPlatformPrompt}\n\n${notice}` : notice;
+        }
+        const sessionRequestMeta = supportsAcpMetaSystemPrompt(preparation.binding.adapterId)
+          && initialPlatformPrompt.length > 0
+          ? { systemPrompt: { append: initialPlatformPrompt } }
+          : undefined;
         const started = await acpRuntime.start({
           agent: {
             ...preparation.launch,
@@ -307,6 +328,7 @@ export class AcpSandboxHarness implements HarnessInterface {
             ? { resumeAcpSessionId: this.#resumeAcpSessionId }
             : {}),
           ...(mcpServers.length === 0 ? {} : { mcpServers }),
+          ...(sessionRequestMeta === undefined ? {} : { sessionRequestMeta }),
           // Without this callback ACP cancels every permission request, so
           // the agent could not run any tool that asks (e.g. Claude's Bash).
           clientCallbacks: {

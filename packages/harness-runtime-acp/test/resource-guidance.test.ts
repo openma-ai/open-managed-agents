@@ -46,19 +46,22 @@ function json(value: unknown): Response {
   return new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
 }
 
-interface Sandbox { workspace: string; mnt: string; host(path: string): string }
+interface Sandbox { workspace: string; oma: string; mnt: string; host(path: string): string }
 
 async function sandboxRoots(roots: string[]): Promise<Sandbox> {
   const base = await mkdtemp(join(tmpdir(), "openma-resource-guidance-"));
   roots.push(base);
   const workspace = join(base, "workspace");
+  const oma = join(base, "oma");
   const mnt = join(base, "mnt");
   await mkdir(workspace, { recursive: true });
+  await mkdir(oma, { recursive: true });
   await mkdir(mnt, { recursive: true });
   return {
-    workspace, mnt,
+    workspace, oma, mnt,
     host(path) {
       if (path === "/workspace" || path.startsWith("/workspace/")) return workspace + path.slice("/workspace".length);
+      if (path === "/oma" || path.startsWith("/oma/")) return oma + path.slice("/oma".length);
       if (path.startsWith("/mnt/")) return mnt + path.slice("/mnt".length);
       throw new Error(`fixture agent touched a path outside the sandbox roots: ${path}`);
     },
@@ -68,6 +71,7 @@ async function sandboxRoots(roots: string[]): Promise<Sandbox> {
 interface AgentObservation {
   platform: string;
   skillManifest?: string;
+  nativeSkillManifest?: string;
   report?: string;
   memoryRead?: Record<string, string>;
   memoryModes?: Record<string, string>;
@@ -75,9 +79,12 @@ interface AgentObservation {
 
 /** Deterministic ACP agent: acts only on the guidance in its prompt. */
 function guidanceDrivenAgent(sandbox: Sandbox, seen: SessionOptions[], prompts: string[], observed: AgentObservation[]): AcpRuntime {
-  async function act(prompt: string): Promise<AgentObservation> {
+  async function act(prompt: string, nativeSkillManifest?: string): Promise<AgentObservation> {
     const platform = /<openma-platform>\n([\s\S]*?)\n<\/openma-platform>/u.exec(prompt)?.[1] ?? "";
-    const observation: AgentObservation = { platform };
+    const observation: AgentObservation = {
+      platform,
+      ...(nativeSkillManifest === undefined ? {} : { nativeSkillManifest }),
+    };
     const skill = /Skill "report-builder" files are installed at (\/\S+?)\/ \(manifest: (\/\S+?)\)/u.exec(platform);
     if (skill) {
       const [, directory, manifest] = skill;
@@ -101,6 +108,14 @@ function guidanceDrivenAgent(sandbox: Sandbox, seen: SessionOptions[], prompts: 
   return {
     async start(options) {
       seen.push(options);
+      const nativeSkillPath = options.agent.env?.CLAUDE_CONFIG_DIR
+        ? join(options.agent.env.CLAUDE_CONFIG_DIR, "skills/report-builder/SKILL.md")
+        : options.agent.env?.HOME
+          ? join(options.agent.env.HOME, ".agents/skills/report-builder/SKILL.md")
+          : undefined;
+      const nativeSkillManifest = nativeSkillPath
+        ? await readFile(nativeSkillPath, "utf8").catch(() => undefined)
+        : undefined;
       const configOptions = [{ id: "mode", name: "Mode", type: "select" as const, currentValue: "agent-full-access", options: [{ value: "agent-full-access", name: "Full" }] }];
       return {
         id: "internal_rg", acpSessionId: "native_rg", options, authMethods: [], protocolVersion: null,
@@ -112,7 +127,7 @@ function guidanceDrivenAgent(sandbox: Sandbox, seen: SessionOptions[], prompts: 
         async *prompt(text: string | readonly unknown[], dispatch?: { onDispatched?(): Promise<void> }) {
           await dispatch?.onDispatched?.();
           prompts.push(String(text));
-          observed.push(await act(String(text)));
+          observed.push(await act(String(text), nativeSkillManifest));
           yield { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } };
           yield { type: "promptComplete", response: {} };
         },
@@ -224,7 +239,7 @@ describe("Work supervisor resource guidance (deterministic agent fixture, real l
     const prompts: string[] = [];
     const observed: AgentObservation[] = [];
     const app = supervisor({
-      environment, workspacePath: sandbox.workspace,
+      environment, workspacePath: sandbox.workspace, platformPath: sandbox.oma,
       acpRuntime: guidanceDrivenAgent(sandbox, seen, prompts, observed),
       fetch: sessionFetch({ resources: MEMORY_RESOURCES, skills: [{ type: "custom", skill_id: "skill_report", version: "3", name: "report-builder" }] }),
       control: { pollIntervalMs: 1, scheduler: { sleep: async () => {} } },
@@ -254,8 +269,38 @@ describe("Work supervisor resource guidance (deterministic agent fixture, real l
     expect(seen[0]!.agent.env?.OUTPUT_PATH).toBe("/mnt/session/outputs");
     expect(seen[0]!.agent.env?.OMA_OUTPUTS_DIR).toBe("/mnt/session/outputs");
     expect(seen[0]!.agent.env?.OMA_MEMORY_PROJECT_KNOWLEDGE).toBe("/mnt/memory/project-knowledge");
-    // Materialization is where the guidance points.
-    expect(await readFile(join(sandbox.workspace, ".openma/skills/skill_report/3/report-builder/scripts/emit.sh"), "utf8")).toBe(EMIT_SH);
+    // Materialization lives under /oma/skills (outside the workspace), and Codex discovers it via $HOME/.agents/skills.
+    expect(await readFile(join(sandbox.oma, "skills/skill_report/3/report-builder/scripts/emit.sh"), "utf8")).toBe(EMIT_SH);
+    expect(seen[0]!.agent.env!.HOME!.startsWith(sandbox.oma)).toBe(true);
+    expect(agent!.nativeSkillManifest).toBe(SKILL_MD);
+    const { readdir } = await import("node:fs/promises");
+    expect(await readdir(sandbox.workspace)).toEqual([]);
+  });
+
+  it("delivers system prompt via _meta.systemPrompt and registers skills into $CLAUDE_CONFIG_DIR/skills for Claude Code", async () => {
+    const sandbox = await sandboxRoots(roots);
+    const seen: SessionOptions[] = [];
+    const prompts: string[] = [];
+    const observed: AgentObservation[] = [];
+    const app = supervisor({
+      environment, workspacePath: sandbox.workspace, platformPath: sandbox.oma,
+      acpRuntime: guidanceDrivenAgent(sandbox, seen, prompts, observed),
+      fetch: sessionFetch({ skills: [{ type: "custom", skill_id: "skill_report", version: "3", name: "report-builder" }] }),
+      control: { pollIntervalMs: 1, scheduler: { sleep: async () => {} } },
+      resolveAgent: async () => ({ id: "claude-acp", command: "claude-agent-acp" }),
+    });
+
+    await runOnce(app, "/mnt/session/outputs");
+
+    const meta = seen[0]!.sessionRequestMeta as { systemPrompt?: { append?: string } } | undefined;
+    expect(meta?.systemPrompt?.append).toContain("Agent system prompt.");
+    expect(meta?.systemPrompt?.append).toContain('<source name="skill_files:skill_report">');
+    const claudeConfigDir = seen[0]!.agent.env?.CLAUDE_CONFIG_DIR;
+    expect(claudeConfigDir).toBeDefined();
+    expect(claudeConfigDir!.startsWith(sandbox.oma)).toBe(true);
+    expect(observed[0]!.nativeSkillManifest).toBe(SKILL_MD);
+    const { readdir } = await import("node:fs/promises");
+    expect(await readdir(sandbox.workspace)).toEqual([]);
   });
 
   it("negative control: no outputs dir collected -> no outputs guidance, so the agent writes no artifact", async () => {
@@ -264,7 +309,7 @@ describe("Work supervisor resource guidance (deterministic agent fixture, real l
     const prompts: string[] = [];
     const observed: AgentObservation[] = [];
     const app = supervisor({
-      environment, workspacePath: sandbox.workspace,
+      environment, workspacePath: sandbox.workspace, platformPath: sandbox.oma,
       acpRuntime: guidanceDrivenAgent(sandbox, seen, prompts, observed),
       fetch: sessionFetch({ skills: [{ type: "custom", skill_id: "skill_report", version: "3" }] }),
       control: { pollIntervalMs: 1, scheduler: { sleep: async () => {} } },

@@ -23,6 +23,15 @@ export {
   type PrepareAcpSandboxMcpReceiptsInput,
   type PreparedAcpSandboxMcpReceipts,
 } from "./mcp-receipt-mirror.js";
+export {
+  nativeSkillsDirectoryForAdapter,
+  registerAcpHarnessSkills,
+  supportsAcpMetaSystemPrompt,
+  type AcpMountedSkill,
+  type AcpSkillExecPort,
+  type RegisterAcpHarnessSkillsInput,
+  type RegisteredAcpSkill,
+} from "./skill-registration.js";
 
 /**
  * The small amount of per-agent knowledge needed before an ACP child starts.
@@ -322,11 +331,14 @@ export function prepareAcpSandboxAgent(input: {
   workspaceRoot?: string;
   /** Durable native-state root; see {@link bindAcpAgentState}. */
   stateRoot?: string;
+  /** Ephemeral per-session agent-homes root; see {@link bindAcpAgentState}. */
+  agentHomesRoot?: string;
 }): AcpSandboxAgentPreparation {
   const { agent, install } = resolveAcpSandboxAgentSpec(input.agent);
   const binding = bindAcpAgentState({
     sessionId: input.sessionId, agent,
     ...(input.stateRoot === undefined ? {} : { stateRoot: input.stateRoot }),
+    ...(input.agentHomesRoot === undefined ? {} : { agentHomesRoot: input.agentHomesRoot }),
   });
   const adapter = resolveAcpSandboxAgentAdapter(agent);
   return {

@@ -14,7 +14,7 @@ it('reopens exact pending bytes, separates generations and clears only after ack
   expect(await reopened.read({sessionId:'s',holder:'a',generation:2,workId:'w'})).toBe(body);
   expect(await reopened.read({...owner,generation:3})).toBeNull();
   expect(await reopened.read({...owner,holder:'b'})).toBeNull();
-  const directory=join(root,'.oma','work-output');
+  const directory=join(root,'work-output');
   for(const path of await readdir(directory))expect((await stat(join(directory,path))).mode&0o777).toBe(0o600);
   await reopened.write(owner,null);expect(await first.read(owner)).toBeNull();
  }finally{await rm(root,{recursive:true,force:true});}

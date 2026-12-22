@@ -5,6 +5,7 @@ import {
   creationOptions,
   loadE2BModule,
   optionsFromEnvironment,
+  probeE2BWorkspaceRoot,
 } from "@open-managed-agents/sandbox-adapter-e2b";
 import type {
   SandboxFactoryContext,
@@ -74,7 +75,8 @@ const defaultE2BProvider: ProviderManagedRuntimeProviderPort<E2BSandboxExecutor>
     const options = optionsFromEnvironment(env);
     const mod = await loadE2BModule();
     const sandbox = await mod.Sandbox.connect(handle.runtimeId, connectionOptions(options));
-    return new E2BSandboxExecutor(sandbox, options);
+    const workspaceRoot = await probeE2BWorkspaceRoot(sandbox);
+    return new E2BSandboxExecutor(sandbox, { ...options, workspaceRoot });
   },
   restore: async (checkpoint, _ctx, env) => {
     if (
@@ -87,7 +89,8 @@ const defaultE2BProvider: ProviderManagedRuntimeProviderPort<E2BSandboxExecutor>
     const options = optionsFromEnvironment(env);
     const mod = await loadE2BModule();
     const sandbox = await mod.Sandbox.create(checkpoint.checkpointId, creationOptions(options));
-    return new E2BSandboxExecutor(sandbox, options);
+    const workspaceRoot = await probeE2BWorkspaceRoot(sandbox);
+    return new E2BSandboxExecutor(sandbox, { ...options, workspaceRoot });
   },
 };
 

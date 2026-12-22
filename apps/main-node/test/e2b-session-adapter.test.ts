@@ -31,10 +31,11 @@ describe("Node E2B Session sandbox adapter", () => {
     const attached = await composition.adapter.lifecycle.attach({handle: {provider: "e2b", runtimeId: "sb"}, signal: new AbortController().signal} as Parameters<typeof composition.adapter.lifecycle.attach>[0]);
     if (attached === "gone") throw Error("unexpected gone");
     await attached.runtime.readFile("/workspace/file");
-    expect(users).toEqual(["oma-worker"]);
+    // Both the attach-time WORKDIR probe (`pwd`) and ordinary file reads run as `oma-worker`.
+    expect(users).toEqual(["oma-worker", "oma-worker"]);
     await expect(attached.runtime.startManagedProcess({command: "/usr/local/bin/node", env: {}})).rejects.toThrow(/not ready/);
     expect(reads).toEqual(["/workspace/file", "/run/oma-managed/ready"]);
-    expect(users).toEqual(["oma-worker", "root"]);
+    expect(users).toEqual(["oma-worker", "oma-worker", "root"]);
   });
   it.each([
     ["Work runner configured", { OPENMA_WORK_RUNNER_COMMAND: "/usr/local/bin/node" }, false],

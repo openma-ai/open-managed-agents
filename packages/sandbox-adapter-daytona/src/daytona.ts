@@ -38,9 +38,13 @@ import type {
   SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
 import {
+  DEFAULT_WORKSPACE_ROOT,
   LazySandboxLifecycle,
+  PLATFORM_ROOT,
   SandboxGoneError,
+  ensureWritableDirsCommand,
   readS3MemoryBucket,
+  workspaceRootFromProbe,
 } from "@open-managed-agents/sandbox";
 import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit";
 import { getLogger } from "@open-managed-agents/observability";
@@ -84,6 +88,8 @@ export interface DaytonaSandboxOptions extends DaytonaConnectionOptions {
   client?: DaytonaClient;
   /** Pre-acquired client + sandbox handle (used by the v2 adapter). */
   existingHandle?: DaytonaSandboxHandle;
+  /** Resolved workspace root (ADR 0016). Probed on create/attach when omitted. */
+  workspaceRoot?: string;
 }
 
 // Minimal structural types so this file compiles without `@daytonaio/sdk`
@@ -234,11 +240,34 @@ export async function loadDaytonaClient(options: {
   });
 }
 
+/** Probe the image/container working directory without an explicit cwd (ADR 0016). */
+export async function probeDaytonaWorkspaceRoot(sandbox: DaytonaSandboxInstance): Promise<string> {
+  const probe = await sandbox.process.executeCommand("pwd", undefined, undefined, 30);
+  if (probe.exitCode !== 0) {
+    throw new Error(`Daytona could not resolve the working directory (exit ${probe.exitCode}): ${probe.artifacts?.stderr ?? probe.result}`);
+  }
+  const observed = probe.artifacts?.stdout ?? probe.result ?? "";
+  return workspaceRootFromProbe(observed);
+}
+
+/** Probe WORKDIR and ensure workspace root, `/oma`, outputs, and memory roots are writable. */
+export async function prepareDaytonaWorkspace(sandbox: DaytonaSandboxInstance): Promise<string> {
+  const workspaceRoot = await probeDaytonaWorkspaceRoot(sandbox);
+  const dirs = [...new Set([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"])];
+  const prep = await sandbox.process.executeCommand(ensureWritableDirsCommand(dirs), undefined, undefined, 30);
+  if (prep.exitCode !== 0) {
+    throw new Error(`Daytona could not prepare directories (exit ${prep.exitCode}): ${prep.artifacts?.stderr ?? prep.result}`);
+  }
+  return workspaceRoot;
+}
+
 export class DaytonaSandbox implements SandboxExecutor, FullHarnessSandboxPort {
   private envVars: Record<string, string> = {};
   private commandSecrets: Array<{ prefix: string; secrets: Record<string, string> }> = [];
   private readonly lifecycle: LazySandboxLifecycle<DaytonaSandboxHandle>;
   private currentHandle: DaytonaSandboxHandle | undefined;
+  private workspaceRoot: string;
+  private workspaceRootResolved: boolean;
   private logger: NonNullable<DaytonaSandboxOptions["logger"]>;
 
   constructor(private opts: DaytonaSandboxOptions) {
@@ -247,6 +276,8 @@ export class DaytonaSandbox implements SandboxExecutor, FullHarnessSandboxPort {
       log: (msg) => console.log(`[daytona-sandbox] ${msg}`),
     };
     this.currentHandle = opts.existingHandle;
+    this.workspaceRoot = opts.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT;
+    this.workspaceRootResolved = opts.workspaceRoot !== undefined;
     this.lifecycle = new LazySandboxLifecycle<DaytonaSandboxHandle>({
       name: "DaytonaSandbox",
       create: () => (this.currentHandle ? Promise.resolve(this.currentHandle) : this.createSandbox()),
@@ -256,6 +287,13 @@ export class DaytonaSandbox implements SandboxExecutor, FullHarnessSandboxPort {
         this.currentHandle = undefined;
       },
     });
+  }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    if (!this.workspaceRootResolved && !this.currentHandle) {
+      await this.ensureSandbox();
+    }
+    return this.workspaceRoot;
   }
 
   get id(): string {
@@ -378,7 +416,7 @@ export class DaytonaSandbox implements SandboxExecutor, FullHarnessSandboxPort {
       : `printf '%s' '${Buffer.from(options.stdin, "utf8").toString("base64")}' | base64 -d | /bin/sh -c ${shellEscape(command)}`;
     const r = await sb.process.executeCommand(
       wireCommand,
-      undefined,
+      this.workspaceRoot,
       env,
       Math.max(1, Math.ceil(timeoutMs / 1000)),
     );
@@ -398,7 +436,7 @@ export class DaytonaSandbox implements SandboxExecutor, FullHarnessSandboxPort {
       // nearest second so a 100ms timeout doesn't degenerate to 0.
       const r = await sb.process.executeCommand(
         command,
-        undefined,
+        this.workspaceRoot,
         env,
         Math.max(1, Math.ceil(timeoutMs / 1000)),
       );
@@ -558,7 +596,7 @@ export class DaytonaSandbox implements SandboxExecutor, FullHarnessSandboxPort {
 
   async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
     this.lifecycle.assertNotDestroyed();
-    return startManagedProcessViaDuplex(this, spec, { idPrefix: DAYTONA_PROVIDER, defaultCwd: "/workspace" });
+    return startManagedProcessViaDuplex(this, spec, { idPrefix: DAYTONA_PROVIDER, defaultCwd: await this.resolveWorkspaceRoot() });
   }
 
   async setEnvVars(envVars: Record<string, string>): Promise<void> {
@@ -677,6 +715,13 @@ export class DaytonaSandbox implements SandboxExecutor, FullHarnessSandboxPort {
       image: this.opts.image ?? DAYTONA_DEFAULT_IMAGE,
       labels: { "oma-session-id": this.opts.sessionId },
     });
+    try {
+      this.workspaceRoot = await prepareDaytonaWorkspace(sandbox);
+      this.workspaceRootResolved = true;
+    } catch (error) {
+      await this.deleteSandbox(client, sandbox);
+      throw error;
+    }
     this.logger.log(`sandbox ${sandbox.id} ready`);
     return { client, sandbox };
   }
@@ -729,7 +774,7 @@ export class DaytonaSandbox implements SandboxExecutor, FullHarnessSandboxPort {
 
   private normalise(p: string): string {
     if (p.startsWith("/")) return p;
-    return `/workspace/${p}`;
+    return `${this.workspaceRoot}/${p}`;
   }
 
   private async ensureParentDir(sb: DaytonaSandboxInstance, filePath: string): Promise<void> {
@@ -777,9 +822,8 @@ export class DaytonaSandbox implements SandboxExecutor, FullHarnessSandboxPort {
       ? ["/usr/bin/env", ...envArgs, "--", spec.command, ...(spec.args ?? [])]
       : [spec.command, ...(spec.args ?? [])];
     const invocation = argv.map(shellEscape).join(" ");
-    return spec.cwd === undefined
-      ? invocation
-      : `cd ${shellEscape(spec.cwd)} && ${invocation}`;
+    const effectiveCwd = spec.cwd ?? this.workspaceRoot;
+    return `cd ${shellEscape(effectiveCwd)} && ${invocation}`;
   }
 }
 

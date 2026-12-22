@@ -76,7 +76,12 @@ function makeFakeNativeBox(id = "box_1", name: string | null = "oma-box-1") {
     exec: vi.fn(async (...args: unknown[]) => {
       execCalls.push(args);
       const next = executions.shift();
-      return next ?? makeStreamExecution();
+      if (next) return next;
+      const argv = Array.isArray(args[1]) ? (args[1] as string[]) : [];
+      if (args[0] === "sh" && argv[1] === "pwd") {
+        return makeStreamExecution({ stdout: ["/workspace\n"] });
+      }
+      return makeStreamExecution();
     }),
     start: vi.fn(async () => { running = true; status = "running"; }),
     stop: vi.fn(async () => { running = false; status = "stopped"; }),
@@ -267,7 +272,11 @@ describe("LiteBoxSandbox FullHarnessSandboxPort & createLiteBoxV2Adapter", () =>
     const fake = makeFakeNativeBox("box_s", "oma-s");
     vi.doMock("@boxlite-ai/boxlite", () => ({
       SimpleBox: class {
-        exec = vi.fn(async () => ({ exitCode: 0, stdout: "ok", stderr: "" }));
+        exec = vi.fn(async (cmd?: string, args?: string[]) => ({
+          exitCode: 0,
+          stdout: cmd === "sh" && args?.[1] === "pwd" ? "/workspace\n" : "ok",
+          stderr: "",
+        }));
         copyIn = vi.fn(async () => {});
         copyOut = vi.fn(async () => {});
         stop = vi.fn(async () => {});
@@ -284,7 +293,11 @@ describe("LiteBoxSandbox FullHarnessSandboxPort & createLiteBoxV2Adapter", () =>
     // With _ensureBox present on SimpleBox
     vi.doMock("@boxlite-ai/boxlite", () => ({
       SimpleBox: class {
-        exec = vi.fn(async () => ({ exitCode: 0, stdout: "ok", stderr: "" }));
+        exec = vi.fn(async (cmd?: string, args?: string[]) => ({
+          exitCode: 0,
+          stdout: cmd === "sh" && args?.[1] === "pwd" ? "/workspace\n" : "ok",
+          stderr: "",
+        }));
         copyIn = vi.fn(async () => {});
         copyOut = vi.fn(async () => {});
         stop = vi.fn(async () => {});
@@ -368,9 +381,10 @@ describe("LiteBoxSandbox FullHarnessSandboxPort & createLiteBoxV2Adapter", () =>
       expect(createCalls[1]!.options.network).toEqual({ mode: "enabled" });
       expect(createCalls[1]!.options).not.toHaveProperty("security");
 
-      // Vendor primitives (and verify acquire bootstrapped /workspace from cwd "/" rather than non-existent "/workspace")
+      // Vendor primitives (and verify acquire probed pwd without cwd, then bootstrapped dirs from cwd "/")
       const fakeBox = boxes.get(acquired.handle.runtimeId)!;
-      expect(fakeBox.execCalls[0]![6]).toBe("/");
+      expect(fakeBox.execCalls[0]![6]).toBeNull();
+      expect(fakeBox.execCalls[1]![6]).toBe("/");
       expect(adapter.vendor.sandboxIdentity!(acquired.runtime)).toBe(acquired.handle.runtimeId);
       expect(adapter.vendor.asSandboxPort!(acquired.runtime)).toBe(acquired.runtime);
       await adapter.vendor.setEnv(acquired.runtime, { K: "V" });
@@ -433,10 +447,12 @@ describe("LiteBoxSandbox FullHarnessSandboxPort & createLiteBoxV2Adapter", () =>
       const abort2 = new AbortController();
       (client.create as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
         const b = makeFakeNativeBox("box_ab2", null);
-        (b.box.exec as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
-          abort2.abort(new Error("abort-2"));
-          return makeStreamExecution({ exitCode: 0 });
-        });
+        (b.box.exec as ReturnType<typeof vi.fn>)
+          .mockResolvedValueOnce(makeStreamExecution({ stdout: ["/workspace\n"], exitCode: 0 }))
+          .mockImplementationOnce(async () => {
+            abort2.abort(new Error("abort-2"));
+            return makeStreamExecution({ exitCode: 0 });
+          });
         boxes.set(b.box.id, b);
         return b.box;
       });
@@ -444,6 +460,7 @@ describe("LiteBoxSandbox FullHarnessSandboxPort & createLiteBoxV2Adapter", () =>
 
       (client.create as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
         const b = makeFakeNativeBox("box_mkdir_fail", null);
+        b.executions.push(makeStreamExecution({ stdout: ["/workspace\n"], exitCode: 0 }));
         b.executions.push(makeStreamExecution({ exitCode: 1, stderr: ["ro-fs"] }));
         boxes.set(b.box.id, b);
         return b.box;
@@ -453,6 +470,7 @@ describe("LiteBoxSandbox FullHarnessSandboxPort & createLiteBoxV2Adapter", () =>
 
       (client.create as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
         const b = makeFakeNativeBox("box_mkdir_fail2", null);
+        b.executions.push(makeStreamExecution({ stdout: ["/workspace\n"], exitCode: 0 }));
         b.executions.push(makeStreamExecution({ exitCode: 1, stdout: ["out-err"] }));
         boxes.set(b.box.id, b);
         return b.box;

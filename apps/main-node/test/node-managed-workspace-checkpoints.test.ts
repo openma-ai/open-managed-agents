@@ -152,7 +152,7 @@ async function restoreInto(
 }
 
 describe("workspace root follows the image WORKDIR (ADR 0016)", () => {
-  it("checkpoints the image WORKDIR and platform harness state, not /workspace", async () => {
+  it("checkpoints the image WORKDIR, platform harness state, and /oma/packages, not /workspace", async () => {
     const { checkpoints, fence } = await fixture();
     const source = await sandbox("/app");
     await source.writeFile("/app/report.txt", "in workdir");
@@ -161,15 +161,36 @@ describe("workspace root follows the image WORKDIR (ADR 0016)", () => {
     await source.writeFile("/app/.oma-egress/ready.json", "{\"pid\":1}");
     await source.writeFile("/workspace/stray.txt", "outside the root");
     expect(await source.exec("mkdir -p /oma/harness-state/acp/s && echo native > /oma/harness-state/acp/s/state")).toBe("");
+    expect(await source.exec("mkdir -p /oma/packages/.venv/bin && ln -s /usr/bin/python3 /oma/packages/.venv/bin/python3 && echo 5cb03e2c > /oma/packages/.oma-setup-restored")).toBe("");
     const candidate = await createCandidate(checkpoints, source, fence);
     expect(candidate.metadata?.["openma.workspace.root.v1"]).toBe("/app");
+    expect(candidate.metadata?.["openma.workspace.packages-key.v1"]).toMatch(/\.packages\.tar$/);
+    expect(candidate.metadata?.["openma.workspace.packages-hash.v1"]).toMatch(/^sha256:[a-f0-9]{64}$/);
     const fresh = await sandbox("/app");
     await restoreInto(checkpoints, fresh, fence, candidate);
     expect(await fresh.readFile("/app/report.txt")).toBe("in workdir");
     expect(await fresh.readFile("/oma/harness-state/acp/s/state")).toBe("native\n");
+    expect(await fresh.readFile("/oma/packages/.oma-setup-restored")).toBe("5cb03e2c\n");
+    expect((await fresh.exec("readlink /oma/packages/.venv/bin/python3")).trim()).toBe("/usr/bin/python3");
     await expect(fresh.readFile("/app/.oma-egress/ca.crt")).rejects.toThrow(/ENOENT/);
     await expect(fresh.readFile("/app/.oma-egress/ready.json")).rejects.toThrow(/ENOENT/);
     await expect(fresh.readFile("/workspace/stray.txt")).rejects.toThrow(/ENOENT/);
+  });
+
+  it("rejects tampered environment packages archive metadata on materialize", async () => {
+    const { checkpoints, fence } = await fixture();
+    const source = await sandbox("/app");
+    await source.writeFile("/app/report.txt", "in workdir");
+    expect(await source.exec("mkdir -p /oma/packages && echo ok > /oma/packages/.oma-setup-restored")).toBe("");
+    const candidate = await createCandidate(checkpoints, source, fence);
+    const fresh = await sandbox("/app");
+    await expect(restoreInto(checkpoints, fresh, fence, {
+      ...candidate,
+      metadata: {
+        ...candidate.metadata,
+        "openma.workspace.packages-key.v1": "managed-session-workspace-checkpoints/other/evil.packages.tar",
+      },
+    })).rejects.toThrow("Workspace checkpoint has an invalid environment packages archive");
   });
 
   it("refuses to restore a checkpoint into a sandbox with a different workspace root", async () => {
@@ -434,7 +455,7 @@ describe("official Node Managed Session workspace checkpoints", () => {
   it("checkpoints ordinary absolute symlinks such as a Python venv interpreter link", async () => {
     const { checkpoints, fence } = await fixture();
     const source = await sandbox();
-    expect(await source.exec("mkdir -p /workspace/.venv/bin && ln -s /usr/bin/python3 /workspace/.venv/bin/python3")).toBe("");
+    expect(await source.exec("mkdir -p /oma/packages/.venv/bin && ln -s /usr/bin/python3 /oma/packages/.venv/bin/python3")).toBe("");
     const candidate = await createCandidate(checkpoints, source, fence);
     expect(await checkpoints.publish({ fence, candidate, expectedId: null })).toBe(true);
   });

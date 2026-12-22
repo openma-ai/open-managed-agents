@@ -4,17 +4,21 @@ import type {
   ManagedRuntimeProviderDriverPort,
   SessionInputMaterializerPort,
 } from "@open-managed-agents/runtime-resource-contract";
-import type {
-  FullHarnessSandboxPort,
-  SandboxCheckpointHandle,
-  SandboxDuplexProcess,
-  SandboxDuplexProcessSpec,
-  SandboxFactoryContext,
-  SandboxFactoryEnv,
-  SandboxManagedProcessHandle,
-  SandboxManagedProcessSpec,
-  SandboxProviderPort,
-  SandboxRuntimeStatus,
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  PLATFORM_ROOT,
+  ensureWritableDirsCommand,
+  workspaceRootFromProbe,
+  type FullHarnessSandboxPort,
+  type SandboxCheckpointHandle,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessSpec,
+  type SandboxFactoryContext,
+  type SandboxFactoryEnv,
+  type SandboxManagedProcessHandle,
+  type SandboxManagedProcessSpec,
+  type SandboxProviderPort,
+  type SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
 import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit/managed-process";
 
@@ -84,12 +88,14 @@ function platformStateRoute(path: string): string | null {
   return "/platform-state/file?path=" + encodeURIComponent(path);
 }
 
-function safeWorkspacePath(path: string): string {
-  const normalized = path.replace(/\/{2,}/g, "/");
-  if (!normalized.startsWith("/workspace/")) {
-    throw new Error("Cloudflare Bridge file paths must resolve within /workspace");
+function safeWorkspacePath(path: string, workspaceRoot: string): string {
+  const absolute = path.startsWith("/") ? path : `${workspaceRoot}/${path}`;
+  const normalized = absolute.replace(/\/{2,}/g, "/");
+  const prefix = `${workspaceRoot}/`;
+  if (!normalized.startsWith(prefix)) {
+    throw new Error(`Cloudflare Bridge file paths must resolve within ${workspaceRoot}`);
   }
-  const relative = normalized.slice("/workspace/".length);
+  const relative = normalized.slice(prefix.length);
   if (
     relative === ""
     || relative.split("/").some((part) => part === "" || part === "." || part === "..")
@@ -99,13 +105,13 @@ function safeWorkspacePath(path: string): string {
   return relative;
 }
 
-function safeWorkspaceDirectory(path: string | undefined): string {
-  const normalized = (path ?? "/workspace").replace(/\/{2,}/g, "/").replace(/\/+$/g, "");
+function safeWorkspaceDirectory(path: string | undefined, workspaceRoot: string): string {
+  const normalized = (path ?? workspaceRoot).replace(/\/{2,}/g, "/").replace(/\/+$/g, "");
   if (
-    normalized !== "/workspace"
-    && !normalized.startsWith("/workspace/")
+    normalized !== workspaceRoot
+    && !normalized.startsWith(`${workspaceRoot}/`)
   ) {
-    throw new Error("Cloudflare Bridge cwd must resolve within /workspace");
+    throw new Error(`Cloudflare Bridge cwd must resolve within ${workspaceRoot}`);
   }
   if (normalized.split("/").some((part) => part === "." || part === "..")) {
     throw new Error("Cloudflare Bridge cwd is unsafe");
@@ -128,10 +134,11 @@ function safeOutputPath(path: string): string {
   return path;
 }
 
-function encodeWorkspacePath(path: string): string {
+function encodeWorkspacePath(path: string, workspaceRoot: string): string {
   // The Bridge resolves `/file/<rest>` as the absolute path `/<rest>`, so the
-  // `workspace/` segment must be kept (a bare relative path is rejected 403).
-  return `workspace/${safeWorkspacePath(path).split("/").map(encodeURIComponent).join("/")}`;
+  // workspace root segments must be kept (a bare relative path is rejected 403).
+  const rootPrefix = workspaceRoot.replace(/^\/+/u, "").split("/").map(encodeURIComponent).join("/");
+  return `${rootPrefix}/${safeWorkspacePath(path, workspaceRoot).split("/").map(encodeURIComponent).join("/")}`;
 }
 
 function decodeBase64(value: string): Uint8Array {
@@ -231,11 +238,12 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
   readonly #excludes: readonly string[];
   readonly #maxHydrateBytes: number;
   readonly #fetch: BridgeFetch;
+  #workspaceRoot: string;
   #env: Record<string, string> = {};
   #destroyed = false;
   #destroyPromise: Promise<void> | null = null;
 
-  constructor(input: CloudflareBridgeProviderOptions & { runtimeId: string }) {
+  constructor(input: CloudflareBridgeProviderOptions & { runtimeId: string; workspaceRoot?: string }) {
     this.#baseUrl = input.baseUrl.replace(/\/+$/g, "");
     this.#apiKey = input.apiKey;
     this.#runtimeId = input.runtimeId;
@@ -244,6 +252,9 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
     this.#excludes = [...new Set([...(input.checkpointExcludes ?? []), ".oma-egress"])];
     this.#maxHydrateBytes = input.maxHydrateBytes ?? defaultMaxHydrateBytes;
     this.#fetch = input.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#workspaceRoot = input.workspaceRoot === undefined
+      ? DEFAULT_WORKSPACE_ROOT
+      : workspaceRootFromProbe(input.workspaceRoot);
     if (this.#baseUrl === "" || this.#apiKey === "" || this.#runtimeId === "") {
       throw new Error("Cloudflare Bridge baseUrl, apiKey, and runtimeId are required");
     }
@@ -254,6 +265,39 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
 
   runtimeHandle() {
     return { provider: providerName, runtimeId: this.#runtimeId };
+  }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    return this.#workspaceRoot;
+  }
+
+  /** Probe WORKDIR without an explicit cwd (ADR 0016). */
+  async probeWorkspaceRoot(): Promise<string> {
+    const result = await this.#execute(["pwd"], { cwd: null, timeoutMs: 30_000 });
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Cloudflare Bridge could not resolve the working directory (exit ${result.exitCode}): ${new TextDecoder().decode(result.stderr)}`,
+      );
+    }
+    const resolved = workspaceRootFromProbe(new TextDecoder().decode(result.stdout));
+    this.#workspaceRoot = resolved;
+    return resolved;
+  }
+
+  /** Probe WORKDIR and ensure workspace root, `/oma`, outputs, and memory dirs exist and are writable. */
+  async prepareWorkspace(): Promise<string> {
+    const workspaceRoot = await this.probeWorkspaceRoot();
+    const dirs = [...new Set([workspaceRoot, PLATFORM_ROOT, "/mnt/session/outputs", "/mnt/memory"])];
+    const prep = await this.#execute(["sh", "-c", ensureWritableDirsCommand(dirs)], {
+      cwd: null,
+      timeoutMs: 30_000,
+    });
+    if (prep.exitCode !== 0) {
+      throw new Error(
+        `Cloudflare Bridge could not prepare workspace directories (exit ${prep.exitCode}): ${new TextDecoder().decode(prep.stderr)}`,
+      );
+    }
+    return workspaceRoot;
   }
 
   runtimeCapabilities() {
@@ -434,7 +478,7 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
       else mergedEnv[key] = value;
     }
     const env = Object.entries(mergedEnv).sort(([left], [right]) => left.localeCompare(right));
-    const cwd = safeWorkspaceDirectory(spec.cwd);
+    const cwd = safeWorkspaceDirectory(spec.cwd, this.#workspaceRoot);
     // Env values (which can include registered secrets) must never be put in
     // argv: the Bridge joins argv into the container command line. Instead
     // they go in the body of a per-process Bridge session (`POST /session`,
@@ -615,7 +659,7 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
   }
 
   async startManagedProcess(spec: SandboxManagedProcessSpec): Promise<SandboxManagedProcessHandle> {
-    return startManagedProcessViaDuplex(this, spec, { idPrefix: providerName, defaultCwd: "/workspace" });
+    return startManagedProcessViaDuplex(this, spec, { idPrefix: providerName, defaultCwd: this.#workspaceRoot });
   }
 
   async setEnvVars(envVars: Record<string, string>): Promise<void> {
@@ -634,7 +678,7 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
       ? ["sh", "-lc", baseCommand]
       : ["env", ...envArgs, "sh", "-lc", baseCommand];
     const result = await this.#execute(argv, {
-      cwd: "/workspace",
+      cwd: this.#workspaceRoot,
       ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
     });
     return {
@@ -646,9 +690,9 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
 
   async #execute(
     argv: readonly string[],
-    input: { cwd: string; timeoutMs?: number },
+    input: { cwd: string | null; timeoutMs?: number },
   ): Promise<{ stdout: Uint8Array; stderr: Uint8Array; exitCode: number }> {
-    const cwd = safeWorkspaceDirectory(input.cwd);
+    const cwd = input.cwd === null ? undefined : safeWorkspaceDirectory(input.cwd, this.#workspaceRoot);
     try {
       const response = await this.#request("/exec", {
         method: "POST",
@@ -656,7 +700,7 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
         body: JSON.stringify({
           argv,
           ...(input.timeoutMs === undefined ? {} : { timeout_ms: input.timeoutMs }),
-          cwd,
+          ...(cwd === undefined ? {} : { cwd }),
         }),
       });
       if (!response.ok || response.body === null) throw await responseError(response);
@@ -694,7 +738,7 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
 
   async exec(command: string, timeout = 10_000): Promise<string> {
     const result = await this.#execute(["sh", "-lc", command], {
-      cwd: "/workspace",
+      cwd: this.#workspaceRoot,
       timeoutMs: timeout,
     });
     if (result.exitCode !== 0) {
@@ -717,7 +761,7 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
     if (path.startsWith("/mnt/")) {
       const result = await this.#execute(
         ["base64", "-w", "0", safeOutputPath(path)],
-        { cwd: "/workspace" },
+        { cwd: this.#workspaceRoot },
       );
       if (result.exitCode !== 0) {
         throw new Error(
@@ -726,7 +770,7 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
       }
       return decodeBase64(new TextDecoder().decode(result.stdout).replace(/\s+/g, ""));
     }
-    const response = await this.#request(`/file/${encodeWorkspacePath(path)}`);
+    const response = await this.#request(`/file/${encodeWorkspacePath(path, this.#workspaceRoot)}`);
     if (!response.ok) throw await responseError(response);
     return new Uint8Array(await response.arrayBuffer());
   }
@@ -754,7 +798,7 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
       const result = await this.#execute([
         "sh", "-c", 'mkdir -p -- "$(dirname -- "$2")" && printf %s "$1" | base64 -d > "$2"',
         "oma-output-write", btoa(binary), path,
-      ], { cwd: "/workspace" });
+      ], { cwd: this.#workspaceRoot });
       if (result.exitCode !== 0) {
         throw new Error(
           `Cloudflare Bridge output write exited with ${result.exitCode}: ${new TextDecoder().decode(result.stderr)}`,
@@ -762,13 +806,13 @@ export class CloudflareBridgeRuntime implements FullHarnessSandboxPort {
       }
       return path;
     }
-    const response = await this.#request(`/file/${encodeWorkspacePath(path)}`, {
+    const response = await this.#request(`/file/${encodeWorkspacePath(path, this.#workspaceRoot)}`, {
       method: "PUT",
       headers: { "content-type": "application/octet-stream" },
       body: bytes,
     });
     if (!response.ok) throw await responseError(response);
-    return path;
+    return path.startsWith("/") ? path : `${this.#workspaceRoot}/${path}`;
   }
 
   async writeFile(path: string, content: string): Promise<string> {
@@ -822,7 +866,12 @@ export function createCloudflareBridgeProvider(
     fetch,
     runtimeId,
   });
-  const create = async () => {
+  const create = async (
+    _context?: unknown,
+    _env?: unknown,
+    acquisition?: { signal?: AbortSignal },
+  ) => {
+    acquisition?.signal?.throwIfAborted();
     const response = await requestRoot({ method: "POST" });
     if (!response.ok) throw await responseError(response);
     const body = await response.json() as { id?: unknown };
@@ -845,6 +894,8 @@ export function createCloudflareBridgeProvider(
       // deliberate 404 so the provider can talk to the official API. Any
       // other response is still a real allocation failure.
       if (!claimed.ok && claimed.status !== 404) throw await responseError(claimed);
+      acquisition?.signal?.throwIfAborted();
+      await runtime.prepareWorkspace();
       return runtime;
     } catch (error) {
       await runtime.destroy().catch(() => undefined);

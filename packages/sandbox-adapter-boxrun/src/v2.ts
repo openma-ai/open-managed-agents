@@ -105,6 +105,7 @@ export function createBoxRunV2Adapter(
       if (!started.ok) throw new Error(`boxrun start failed: ${started.status} ${await started.text()}`);
     }
     const runtime = sandboxOf(handle.runtimeId, body.name);
+    await runtime.probeWorkspaceRoot();
     return { runtime, handle: handleOf(handle.runtimeId, body.name) };
   }
 
@@ -152,10 +153,7 @@ export function createBoxRunV2Adapter(
           input.signal.throwIfAborted();
         }
         const runtime = sandboxOf(boxId, name);
-        const prep = await runtime.execRaw("mkdir -p /workspace /mnt/session/outputs /mnt/memory", { timeoutMs: 30_000 });
-        if (prep.exitCode !== 0) {
-          throw new Error(`BoxRun could not prepare directories (exit ${prep.exitCode}): ${prep.stderr}`);
-        }
+        await runtime.prepareWorkspace();
         if (input.signal.aborted) {
           await abandon();
           input.signal.throwIfAborted();

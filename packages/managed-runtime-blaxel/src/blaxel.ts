@@ -13,18 +13,22 @@ import type {
   RuntimeResourceScope,
   SessionInputMaterializerPort,
 } from "@open-managed-agents/runtime-resource-contract";
-import type {
-  SandboxCheckpointHandle,
-  SandboxDuplexProcess,
-  SandboxDuplexProcessPort,
-  SandboxDuplexProcessSpec,
-  SandboxFactoryContext,
-  SandboxFactoryEnv,
-  SandboxPort,
-  SandboxRuntimePort,
-  SandboxRuntimeStatus,
+import {
+  DEFAULT_WORKSPACE_ROOT,
+  PLATFORM_ROOT,
+  workspaceRootFromProbe,
+  type SandboxCheckpointHandle,
+  type SandboxDuplexProcess,
+  type SandboxDuplexProcessPort,
+  type SandboxDuplexProcessSpec,
+  type SandboxFactoryContext,
+  type SandboxFactoryEnv,
+  type SandboxPort,
+  type SandboxRuntimePort,
+  type SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
 import { createHash, randomUUID } from "node:crypto";
+import { posix as posixPath } from "node:path";
 
 const providerName = "blaxel";
 const environmentLabel = "openma.environment_id";
@@ -254,20 +258,22 @@ function processSucceeded(response: BlaxelProcessResponse): boolean {
     && !["failed", "killed", "stopped"].includes(response.status.toLowerCase());
 }
 
-async function ensureReady(sandbox: BlaxelSandboxSdkPort): Promise<void> {
+async function ensureReady(sandbox: BlaxelSandboxSdkPort): Promise<string> {
   await sandbox.wait({ maxWait: 120_000, interval: 1_000 });
-  await sandbox.fs.mkdir("/workspace");
   const probe = await sandbox.process.exec({
-    command: "true",
+    command: "pwd",
     waitForCompletion: true,
     timeout: 30,
-    workingDir: "/",
   });
   if (!processSucceeded(probe)) {
     throw new Error(
       `Blaxel sandbox readiness probe failed: ${probe.stderr || probe.stdout}`,
     );
   }
+  const workspaceRoot = workspaceRootFromProbe(probe.stdout);
+  await sandbox.fs.mkdir(workspaceRoot);
+  await sandbox.fs.mkdir(PLATFORM_ROOT);
+  return workspaceRoot;
 }
 
 function shellQuote(value: string): string {
@@ -292,16 +298,27 @@ export class BlaxelRuntime
   readonly #sdk: BlaxelSdkPort;
   readonly #sandbox: BlaxelSandboxSdkPort;
   readonly #name: string;
+  #workspaceRoot: string;
   #destroyed = false;
 
   constructor(input: {
     sdk: BlaxelSdkPort;
     sandbox: BlaxelSandboxSdkPort;
     name: string;
+    workspaceRoot?: string;
   }) {
     this.#sdk = input.sdk;
     this.#sandbox = input.sandbox;
     this.#name = input.name;
+    this.#workspaceRoot = input.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT;
+  }
+
+  async resolveWorkspaceRoot(): Promise<string> {
+    return this.#workspaceRoot;
+  }
+
+  #resolvePath(path: string): string {
+    return path.startsWith("/") ? path : posixPath.resolve(this.#workspaceRoot, path);
   }
 
   runtimeHandle() {
@@ -351,7 +368,7 @@ export class BlaxelRuntime
       throw new Error("Blaxel runtime can only resume its own retained archive");
     }
     await this.#sandbox.unarchive({ wait: true, maxWait: 30 * 60_000, interval: 2_000 });
-    await ensureReady(this.#sandbox);
+    this.#workspaceRoot = await ensureReady(this.#sandbox);
   }
 
   async checkpoint(): Promise<SandboxCheckpointHandle> {
@@ -365,7 +382,7 @@ export class BlaxelRuntime
       command,
       waitForCompletion: true,
       timeout: Math.max(1, Math.ceil(timeoutMs / 1_000)),
-      workingDir: "/workspace",
+      workingDir: this.#workspaceRoot,
     });
     const output = `${response.stdout}${response.stderr === "" ? "" : `\n${response.stderr}`}`
       .replace(/\s+$/g, "");
@@ -373,22 +390,24 @@ export class BlaxelRuntime
   }
 
   async readFile(path: string): Promise<string> {
-    return this.#sandbox.fs.read(path);
+    return this.#sandbox.fs.read(this.#resolvePath(path));
   }
 
   async readFileBytes(path: string): Promise<Uint8Array> {
-    const blob = await this.#sandbox.fs.readBinary(path);
+    const blob = await this.#sandbox.fs.readBinary(this.#resolvePath(path));
     return new Uint8Array(await blob.arrayBuffer());
   }
 
   async writeFile(path: string, content: string): Promise<string> {
-    await this.#sandbox.fs.write(path, content);
-    return path;
+    const resolved = this.#resolvePath(path);
+    await this.#sandbox.fs.write(resolved, content);
+    return resolved;
   }
 
   async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
-    await this.#sandbox.fs.writeBinary(path, bytes);
-    return path;
+    const resolved = this.#resolvePath(path);
+    await this.#sandbox.fs.writeBinary(resolved, bytes);
+    return resolved;
   }
 
   async updateNetwork(network: BlaxelNetwork): Promise<void> {
@@ -424,7 +443,7 @@ export class BlaxelRuntime
         keepAlive: true,
         timeout: 0,
         waitForCompletion: false,
-        workingDir: spec.cwd ?? "/workspace",
+        workingDir: spec.cwd ?? this.#workspaceRoot,
         onStdout: (chunk) => { void stdoutWriter.write(encoder.encode(chunk)); },
         onStderr: (chunk) => { void stderrWriter.write(encoder.encode(chunk)); },
       });
@@ -487,7 +506,8 @@ function createBlaxelProviderWithSdk(
     sdk: BlaxelSdkPort,
     sandbox: BlaxelSandboxSdkPort,
     name: string,
-  ) => new BlaxelRuntime({ sdk, sandbox, name });
+    workspaceRoot: string,
+  ) => new BlaxelRuntime({ sdk, sandbox, name, workspaceRoot });
 
   return {
     async create(context, _environment, acquisition) {
@@ -527,9 +547,9 @@ function createBlaxelProviderWithSdk(
         acquisition.scope.environmentId,
         acquisition.scope.sessionId,
       );
-      await ensureReady(sandbox);
+      const workspaceRoot = await ensureReady(sandbox);
       acquisition.signal.throwIfAborted();
-      return runtime(sdk, sandbox, name);
+      return runtime(sdk, sandbox, name, workspaceRoot);
     },
 
     async resume(handle, context, _environment, acquisition) {
@@ -552,9 +572,9 @@ function createBlaxelProviderWithSdk(
       if ((sandbox.status ?? "").toUpperCase() === "ARCHIVED") {
         await sandbox.unarchive({ wait: true, maxWait: 30 * 60_000, interval: 2_000 });
       }
-      await ensureReady(sandbox);
+      const workspaceRoot = await ensureReady(sandbox);
       acquisition.signal.throwIfAborted();
-      return runtime(sdk, sandbox, name);
+      return runtime(sdk, sandbox, name, workspaceRoot);
     },
 
     async restore() {

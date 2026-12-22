@@ -257,9 +257,9 @@ sidecar.
 For an ACP harness, interaction stays provider-neutral while native recovery
 is agent-specific. `@open-managed-agents/harness-runtime-acp` runs the Session
 command stream and ACP child inside the sandbox. It selects a native-session
-profile, isolates the live agent root under `/tmp/openma-harness-state/`,
+profile, isolates the live agent root under `/oma/agent-homes/`,
 copies only the declared resume artifacts into
-`/workspace/.openma/harness-state/`, and stores the ACP logical session id
+`/oma/harness-state/`, and stores the ACP logical session id
 beside them. The Runtime Host persists that durable copy as part of the
 workspace candidate.
 If a restored candidate lacks required native

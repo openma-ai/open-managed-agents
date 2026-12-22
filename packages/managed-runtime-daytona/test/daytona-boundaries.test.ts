@@ -222,7 +222,7 @@ describe("Daytona provider boundary contracts", () => {
     const instance = runtime(value);
     await expect(instance.writeFile("/workspace/a.txt", "hello")).resolves.toBe("/workspace/a.txt");
     await expect(instance.readFile("/workspace/a.txt")).resolves.toBe("hello");
-    await expect(instance.writeFileBytes("relative", new Uint8Array([4]))).resolves.toBe("relative");
+    await expect(instance.writeFileBytes("relative", new Uint8Array([4]))).resolves.toBe("/workspace/relative");
     value.fs.createFolder = vi.fn(async () => { throw new Error("already exists"); });
     await instance.writeFileBytes("/workspace/b.bin", new Uint8Array([5]));
     expect(files.get("/workspace/b.bin")).toEqual(new Uint8Array([5]));

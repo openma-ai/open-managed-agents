@@ -6,11 +6,12 @@ import type { EnvironmentWorkRuntimeDelivery } from "@open-managed-agents/runtim
 import { assertPreparedEnvironmentAcp, type PreparedEnvironmentAcp } from "@open-managed-agents/acp-runtime/environment-setup";
 import { outboundNetworkingFromEnvironment } from "./cf-outbound-networking";
 import type { CloudflareSandbox } from "./sandbox";
-import type { SandboxManagedProcessPort } from "@open-managed-agents/sandbox";
+import { workspaceRootOf, type SandboxManagedProcessPort } from "@open-managed-agents/sandbox";
 
 export type CfWorkRunnerSandbox = { preparedAcp?: PreparedEnvironmentAcp | null } & (Pick<CloudflareSandbox, "runtimeHandle" | "setOutboundContext" | "startWorkRunner"> | {
   provider: "e2b";
   runtimeHandle(): { provider: string; runtimeId: string };
+  resolveWorkspaceRoot?(): Promise<string>;
   startManagedProcess: (spec: Parameters<SandboxManagedProcessPort["startManagedProcess"]>[0], identity: { workspaceId: string; sessionId: string; workId: string; attemptId: string }) => Promise<Awaited<ReturnType<SandboxManagedProcessPort["startManagedProcess"]>> & { created: boolean }>;
 });
 
@@ -95,7 +96,8 @@ export function createCfWorkRunnerDispatch(deps: CfWorkRunnerDispatchDependencie
         ...(installedHarnesses ? { OPENMA_ACP_HARNESSES: installedHarnesses } : {}),
       };
       if ("provider" in runtime) {
-        const handle = await runtime.startManagedProcess({ command: "/usr/local/bin/node", args: ["/opt/oma-managed/worker/node-e2b-work-item-cli.js"], cwd: "/workspace", env: environment }, { workspaceId: delivery.workspaceId, sessionId: delivery.sessionId, workId: delivery.workId, attemptId: fence.attemptId });
+        const cwd = await workspaceRootOf(runtime);
+        const handle = await runtime.startManagedProcess({ command: "/usr/local/bin/node", args: ["/opt/oma-managed/worker/node-e2b-work-item-cli.js"], cwd, env: environment }, { workspaceId: delivery.workspaceId, sessionId: delivery.sessionId, workId: delivery.workId, attemptId: fence.attemptId });
         let transferred = false;
         try { await assertCurrent(); transferred = true; }
         finally {

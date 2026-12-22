@@ -164,6 +164,7 @@ export function createCloudflareSessionSandbox(deps: CloudflareSessionSandboxDep
       return { ports };
     },
     executor: () => sandbox,
+    resolveWorkspaceRoot: () => sandbox.resolveWorkspaceRoot(),
     state: (() => {
       const stored = durableObjectSandboxState(deps.storage, STATE_KEY);
       // Probe only when no durable record exists. A live legacy container is

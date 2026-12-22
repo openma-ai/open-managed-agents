@@ -31,6 +31,8 @@ import {
   daytonaErrorStatus,
   isDaytonaNotFound,
   loadDaytonaClient,
+  prepareDaytonaWorkspace,
+  probeDaytonaWorkspaceRoot,
   type DaytonaClient,
   type DaytonaConnectionOptions,
   type DaytonaSandboxInstance,
@@ -43,7 +45,6 @@ export const DAYTONA_SESSION_LABEL = "oma-session-id";
 const RETRY_AFTER_MS = 1_000;
 const GONE_STATES = new Set(["destroyed", "destroying"]);
 const STOPPED_STATES = new Set(["stopped", "paused", "archived"]);
-const SANDBOX_DIRECTORIES = ["/workspace", "/mnt/session/outputs", "/mnt/memory"] as const;
 
 export interface DaytonaV2AdapterOptions {
   connection: DaytonaConnectionOptions;
@@ -105,11 +106,13 @@ export function createDaytonaV2Adapter(
     client: DaytonaClient,
     sandbox: DaytonaSandboxInstance,
     sessionId: string,
+    workspaceRoot: string,
   ): DaytonaSandbox => new DaytonaSandbox({
     ...connection,
     sessionId,
     client,
     existingHandle: { client, sandbox },
+    workspaceRoot,
   });
 
   const selfRef = (handle: SandboxHandle): ResumeRef => ({
@@ -154,8 +157,15 @@ export function createDaytonaV2Adapter(
         throw mapError(error);
       }
     }
+    let workspaceRoot: string;
+    try {
+      workspaceRoot = await probeDaytonaWorkspaceRoot(sandbox);
+    } catch (error) {
+      if (isDaytonaNotFound(error)) return "gone";
+      throw mapError(error);
+    }
     return {
-      runtime: sandboxOf(client, sandbox, sessionId),
+      runtime: sandboxOf(client, sandbox, sessionId, workspaceRoot),
       handle: handleOf(sandbox),
     };
   }
@@ -185,7 +195,6 @@ export function createDaytonaV2Adapter(
         throw mapError(error, "error");
       }
 
-      const runtime = sandboxOf(client, sandbox, input.scope.sessionId);
       const cleanupOnFailure = async () => {
         await client.delete(sandbox).catch(() => undefined);
       };
@@ -195,19 +204,19 @@ export function createDaytonaV2Adapter(
         input.signal.throwIfAborted();
       }
 
-      const mkdir = await runtime.execRaw(
-        `mkdir -p ${SANDBOX_DIRECTORIES.map((dir) => `'${dir.replace(/'/g, "'\\''")}'`).join(" ")}`,
-      );
-      if (mkdir.exitCode !== 0) {
+      let workspaceRoot: string;
+      try {
+        workspaceRoot = await prepareDaytonaWorkspace(sandbox);
+      } catch (error) {
         await cleanupOnFailure();
-        throw new Error(`daytona acquire could not prepare directories (exit ${mkdir.exitCode}): ${mkdir.stderr}`);
+        throw error;
       }
       if (input.signal.aborted) {
         await cleanupOnFailure();
         input.signal.throwIfAborted();
       }
 
-      return { runtime, handle: handleOf(sandbox) };
+      return { runtime: sandboxOf(client, sandbox, input.scope.sessionId, workspaceRoot), handle: handleOf(sandbox) };
     },
 
     attach(input) {
