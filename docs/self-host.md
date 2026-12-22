@@ -964,36 +964,44 @@ OMA_WORKSPACE_QUOTA='{
 
 Customer charging, wallets, and bespoke org policies stay outside OSS and plug
 in via the generic `SessionCreateAdmissionPort` and `WorkspaceUsageSourcePort`
-hooks without modifying core packages:
+hooks without modifying core packages. External projects can install
+`@openma/core` + `@openma/server` directly (see
+[Assemble your own control plane](./assemble-control-plane.md)):
 
 ```ts
+import type {
+  SessionCreateAdmissionPort,
+  WorkspaceUsageSourcePort,
+} from "@openma/core";
 import {
   createNodeControlPlane,
   loadNodeConfig,
   nodeDefaults,
-} from "@open-managed-agents/main-node";
+} from "@openma/server";
+
+const customAdmission: SessionCreateAdmissionPort = {
+  async admit(input) {
+    const verdict = await myPolicyService.checkCreate(input);
+    if (!verdict.allowed) {
+      return {
+        type: "admission_denied",
+        status: verdict.httpStatus,
+        code: verdict.code,
+        message: verdict.message,
+        body: verdict.jsonBody,
+      };
+    }
+    return { type: "admitted" };
+  },
+};
 
 const config = loadNodeConfig(process.env);
 const controlPlane = await createNodeControlPlane(
   await nodeDefaults(config, {
     // Optional: supply custom virtual-unit counters (e.g. Redis / ClickHouse)
-    workspaceUsageSource: myUsageSource,
+    workspaceUsageSource: myUsageSource as WorkspaceUsageSourcePort,
     // Optional: plug in hosted policy/charging via the generic admission hook
-    sessionCreateAdmission: {
-      async admit(input) {
-        const verdict = await myPolicyService.checkCreate(input);
-        if (!verdict.allowed) {
-          return {
-            type: "admission_denied",
-            status: verdict.httpStatus,
-            code: verdict.code,
-            message: verdict.message,
-            body: verdict.jsonBody,
-          };
-        }
-        return { type: "admitted" };
-      },
-    },
+    sessionCreateAdmission: customAdmission,
   }),
 );
 ```

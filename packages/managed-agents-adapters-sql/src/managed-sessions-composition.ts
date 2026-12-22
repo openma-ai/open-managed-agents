@@ -16,6 +16,7 @@ import {
   type SessionThreadEventsApplicationPort,
   type SessionThreadLifecycleCommandPort,
   type SessionThreadsApplicationPort,
+  type SessionAgentSourcePort,
   type SessionEnvironmentSourcePort,
   type SessionCreateAdmissionPort,
   admitAllSessionWork,
@@ -123,6 +124,8 @@ export interface SqlManagedSessionsIds {
 
 export interface SqlManagedSessionsCompositionDependencies {
   client: SqlClient;
+  /** Optional agent lookup source (defaults to `SqlAgentPersistence(client)`). */
+  agents?: SessionAgentSourcePort;
   environments: SessionEnvironmentSourcePort;
   lifecycle: SessionLifecycleCommandPort;
   /**
@@ -207,7 +210,7 @@ class ComposedSessionExecutionContextSource
  * only application-owned inbound Ports and is safe to hand to the HTTP bundle.
  */
 export class SqlManagedSessionsComposition {
-  private readonly agents: SqlAgentPersistence;
+  private readonly agents: SessionAgentSourcePort;
   private readonly files: SqlFileMetadataPersistence;
   private readonly sessions: SqlSessionPersistence;
   private readonly sessionSource: SqlSessionSource;
@@ -227,7 +230,7 @@ export class SqlManagedSessionsComposition {
     private readonly dependencies: SqlManagedSessionsCompositionDependencies,
   ) {
     const { client, sealer, environments } = dependencies;
-    this.agents = new SqlAgentPersistence(client);
+    this.agents = dependencies.agents ?? new SqlAgentPersistence(client);
     this.files = new SqlFileMetadataPersistence(client);
     // Self-hosted workers consume the canonical log under Environment Work.
     // Only cloud placement may also enqueue the Node execution outbox.

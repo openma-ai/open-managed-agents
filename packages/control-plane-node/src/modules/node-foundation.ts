@@ -119,7 +119,7 @@ export async function createNodeFoundation(
   const { database } = components;
   const { sql, dialect, drizzle: drizzleDb, description: backendDescription } = database;
   if (database.stop) disposables.add("database", () => database.stop!());
-  const managedAgentsPersistence = new SqlAgentPersistence(sql);
+  const managedAgentsPersistence = components.stores?.agents ?? new SqlAgentPersistence(sql);
 
   // Integrations subsystem boot is gated on PLATFORM_ROOT_SECRET (used to
   // encrypt OAuth tokens etc.). Tables are part of the consolidated baseline

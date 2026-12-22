@@ -560,7 +560,9 @@ jobs:
               pnpm --filter @open-managed-agents/http-routes test:node
               pnpm --filter @open-managed-agents/managed-credential-resolver test:node
               pnpm --filter @openma/cli test
+              pnpm --filter @openma/core test
               pnpm --filter @openma/sdk test
+              pnpm --filter @openma/server test
               pnpm --filter @open-managed-agents/main-node test
               pnpm --filter @open-managed-agents/main-fly test
               pnpm --filter @open-managed-agents/platform-vercel test

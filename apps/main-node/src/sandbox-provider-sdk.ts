@@ -52,7 +52,13 @@ const resolveFromAdapter: SandboxSdkResolver = (adapterModulePath, packageName) 
   // pnpm nests dependencies per package, so resolving from this file would miss
   // an SDK that lives in the adapter's own node_modules (or is a devDependency
   // of it, as `@boxlite-ai/boxlite` and `@alibaba-group/opensandbox` are).
-  return createRequire(fromMainNode.resolve(adapterModulePath)).resolve(packageName);
+  // In bundled distributions (`@openma/server`), internal adapter packages are
+  // bundled in, so fall back to resolving the vendor SDK from this module.
+  try {
+    return createRequire(fromMainNode.resolve(adapterModulePath)).resolve(packageName);
+  } catch {
+    return fromMainNode.resolve(packageName);
+  }
 };
 
 /**
