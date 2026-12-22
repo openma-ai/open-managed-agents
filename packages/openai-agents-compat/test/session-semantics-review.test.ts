@@ -82,6 +82,48 @@ describe("Session semantic review regressions", () => {
     expect((await first.getNextPage()).data.map(agent => agent.id)).toEqual(["a-second"]);
   });
 
+  it("orders same-second sessions, turns, and subagents by millisecond timestamps while preserving integer wire seconds", async () => {
+    const f = fixture();
+    f.records.delete("session");
+    f.records.set("session_zzz", { ...f.native, id: "session_zzz", createdAt: new Date(100_100).toISOString() });
+    f.records.set("session_aaa", { ...f.native, id: "session_aaa", createdAt: new Date(100_500).toISOString() });
+
+    const ascSessions = await f.client.beta.agents.sessions.list({ order: "asc", limit: 1 });
+    expect(ascSessions.data.map(session => [session.id, session.created_at])).toEqual([["session_zzz", 100]]);
+    expect(ascSessions.has_more).toBe(true);
+    expect((await ascSessions.getNextPage()).data.map(session => [session.id, session.created_at])).toEqual([["session_aaa", 100]]);
+    expect((await f.client.beta.agents.sessions.list({ order: "desc" })).data.map(session => session.id)).toEqual(["session_aaa", "session_zzz"]);
+
+    f.facts.push(
+      { id: "end-bootstrap", type: "session.status_idle", stopReason: { type: "end_turn" }, processedAt: new Date(100_150).toISOString() },
+      { id: "evt_zzz", type: "user.message", content: [{ type: "text", text: "first" }], processedAt: new Date(100_200).toISOString() },
+      { id: "end-first", type: "session.status_idle", stopReason: { type: "end_turn" }, processedAt: new Date(100_300).toISOString() },
+      { id: "evt_aaa", type: "user.message", content: [{ type: "text", text: "second" }], processedAt: new Date(100_600).toISOString() },
+      { id: "end-second", type: "session.status_idle", stopReason: { type: "end_turn" }, processedAt: new Date(100_700).toISOString() },
+      { id: "opened-first", type: "session.thread_created", sessionThreadId: "z-same-sec", processedAt: new Date(100_250).toISOString() },
+      { id: "opened-second", type: "session.thread_created", sessionThreadId: "a-same-sec", processedAt: new Date(100_650).toISOString() },
+    );
+
+    const ascTurns = await f.client.beta.agents.sessions.turns.list("session_zzz", { order: "asc" });
+    expect(ascTurns.data.map(turn => turn.created_at)).toEqual([100, 100, 100]);
+    expect(ascTurns.data.map(turn => turn.id)).toEqual([
+      "turn_session_zzz:root:bootstrap_session_zzz%3A0",
+      "turn_session_zzz:root:evt_zzz",
+      "turn_session_zzz:root:evt_aaa",
+    ]);
+    expect((await f.client.beta.agents.sessions.turns.list("session_zzz", { order: "desc" })).data.map(turn => turn.id)).toEqual([
+      "turn_session_zzz:root:evt_aaa",
+      "turn_session_zzz:root:evt_zzz",
+      "turn_session_zzz:root:bootstrap_session_zzz%3A0",
+    ]);
+
+    const firstSubagent = await f.client.beta.agents.sessions.subagents.list("session_zzz", { order: "asc", limit: 1 });
+    expect(firstSubagent.data.map(agent => [agent.id, agent.opened_at])).toEqual([["z-same-sec", 100]]);
+    expect(firstSubagent.has_more).toBe(true);
+    expect((await firstSubagent.getNextPage()).data.map(agent => [agent.id, agent.opened_at])).toEqual([["a-same-sec", 100]]);
+    expect((await f.client.beta.agents.sessions.subagents.list("session_zzz", { order: "desc" })).data.map(agent => agent.id)).toEqual(["a-same-sec", "z-same-sec"]);
+  });
+
   it("excludes ambiguous legacy history from the collection while direct inspection explains the limitation", async () => {
     const f = fixture();
     f.records.set("legacy", { ...f.native, id: "legacy" });

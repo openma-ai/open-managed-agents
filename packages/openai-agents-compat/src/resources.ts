@@ -44,9 +44,18 @@ async function allPages<T>(fetch: (cursor?: string) => Promise<{ values: T[]; cu
   return items;
 }
 
-function page(items: ResourceObject[], query: OpenAIAgentsOperationRequest["query"], statuses?: Map<string, string>): ResourceObject {
+function page(
+  items: ResourceObject[],
+  query: OpenAIAgentsOperationRequest["query"],
+  statuses?: Map<string, string>,
+  createdAtMs?: Map<string, number>,
+): ResourceObject {
   const direction = query.order === "asc" ? 1 : -1;
-  const sorted = [...items].sort((a, b) => direction * (a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)));
+  const createdOrder = (item: ResourceObject): number => {
+    const ms = createdAtMs?.get(item.id);
+    return ms !== undefined && Number.isFinite(ms) ? ms : Number(item.created_at) * 1000;
+  };
+  const sorted = [...items].sort((a, b) => direction * (createdOrder(a) - createdOrder(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)));
   const anchor = query.after == null ? -1 : sorted.findIndex(item => item.id === query.after);
   if (query.after != null && anchor < 0) throw new OpenAIAgentsProtocolError(400, "The after cursor does not belong to this resource collection", "after");
   const filters = query.status == null ? null : Array.isArray(query.status) ? query.status : [query.status];
@@ -225,7 +234,15 @@ export function createResourcesHandler(deps: ResourceDependencies) {
           if (listed.type !== "page") throw new Error("Invalid agent page");
           return { values: listed.page.agents, cursor: listed.page.nextCursor };
         });
-        return { body: page(agents.filter(agent => !isInlineSessionAgent(agent)).map(agentResource), query) };
+        const visible = agents.filter(agent => !isInlineSessionAgent(agent));
+        return {
+          body: page(
+            visible.map(agentResource),
+            query,
+            undefined,
+            new Map(visible.map(agent => [agent.id, Date.parse(agent.createdAt)])),
+          ),
+        };
       }
       case "agents.delete": {
         await retrieveAgent(agentId);
@@ -250,7 +267,14 @@ export function createResourcesHandler(deps: ResourceDependencies) {
           if (listed.type !== "page") throw new Error("Invalid vault page");
           return { values: listed.page.vaults, cursor: listed.page.nextCursor };
         });
-        return { body: page(await Promise.all(vaults.map(vaultWire)), query, new Map(vaults.map(vault => [vault.id, vault.archivedAt === null ? "active" : "archived"]))) };
+        return {
+          body: page(
+            await Promise.all(vaults.map(vaultWire)),
+            query,
+            new Map(vaults.map(vault => [vault.id, vault.archivedAt === null ? "active" : "archived"])),
+            new Map(vaults.map(vault => [vault.id, Date.parse(vault.createdAt)])),
+          ),
+        };
       }
       case "vaults.delete": {
         result(await deps.vaults.retrieveVault({ vaultId }));
@@ -278,7 +302,14 @@ export function createResourcesHandler(deps: ResourceDependencies) {
       }
       case "vaults.credentials.list": {
         const credentials = (await credentialRows(vaultId)).filter(isMcpCredential);
-        return { body: page(await Promise.all(credentials.map(credentialWire)), query, new Map(credentials.map(credential => [credential.id, credential.archivedAt === null ? "active" : "archived"]))) };
+        return {
+          body: page(
+            await Promise.all(credentials.map(credentialWire)),
+            query,
+            new Map(credentials.map(credential => [credential.id, credential.archivedAt === null ? "active" : "archived"])),
+            new Map(credentials.map(credential => [credential.id, Date.parse(credential.createdAt)])),
+          ),
+        };
       }
       case "vaults.credentials.delete": {
         result(await deps.credentials.deleteCredential({ vaultId, credentialId }));
@@ -308,10 +339,14 @@ export function createResourcesHandler(deps: ResourceDependencies) {
           return { values: listed.page.environments, cursor: listed.page.nextCursor };
         });
         const live: ResourceObject[] = [];
+        const createdAtMs = new Map<string, number>();
         for (const environment of stored) {
-          if (environment.config.type === "cloud" && decodeResourceMetadata(environment.metadata, "environment_template").fields?.session_runtime !== true) live.push(await getTemplate(environment.id));
+          if (environment.config.type === "cloud" && decodeResourceMetadata(environment.metadata, "environment_template").fields?.session_runtime !== true) {
+            live.push(await getTemplate(environment.id));
+            createdAtMs.set(environment.id, Date.parse(environment.createdAt));
+          }
         }
-        return { body: page(live, query) };
+        return { body: page(live, query, undefined, createdAtMs) };
       }
       case "environments.templates.delete": {
         await getTemplate(templateId);
