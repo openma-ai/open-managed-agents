@@ -20,6 +20,7 @@ import {
   type SessionCreateAdmissionInput,
   type SessionCreateAdmissionPort,
   type SessionEnvironmentSourcePort,
+  type SessionVaultAdmissionInput,
 } from "@open-managed-agents/managed-agents-application";
 import type { CredentialEgressScope } from "@open-managed-agents/managed-credential-resolver";
 import type { SandboxNetworkEnforcement } from "@open-managed-agents/sandbox-port-kit";
@@ -97,6 +98,13 @@ export class LimitedNetworkingAdmission implements SessionCreateAdmissionPort {
       }
     }
     return this.next.admit(input);
+  }
+
+  async admitVaultUpdate(input: SessionVaultAdmissionInput): Promise<SessionCreateAdmissionDecision> {
+    if (this.next.admitVaultUpdate !== undefined) {
+      return this.next.admitVaultUpdate(input);
+    }
+    return { type: "admitted" };
   }
 }
 
