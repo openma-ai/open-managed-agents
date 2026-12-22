@@ -53,7 +53,7 @@ export async function clearEnvironmentWorkToken(
   holderHash: string,
 ): Promise<void> {
   await sql.prepare(
-    `UPDATE managed_environment_work SET sandbox_token_hashes = NULL
+    `UPDATE managed_environment_work SET sandbox_token_hashes = NULL, sealed_egress_ca = NULL
        WHERE workspace_id = ? AND environment_id = ? AND id = ? AND session_id = ?
          AND claim_generation = ? AND state IN ('queued', 'starting', 'active')
          AND sandbox_token_hashes LIKE ?`,
@@ -80,7 +80,8 @@ function claimOf(fence: SessionExecutionAttemptRef): EnvironmentWorkTokenClaim |
 
 interface FoundRow extends SessionRow {
   work_id: string | null; work_environment_id: string | null; claim_generation: number | string | null;
-  claim_at: number | string | null; heartbeat_ttl_seconds: number | string | null; sandbox_token_hashes: string | null;
+  claim_at: number | string | null; heartbeat_ttl_seconds: number | string | null;
+  sandbox_token_hashes: string | null; sealed_egress_ca: string | null;
 }
 
 export function createSqlEnvironmentWorkSandboxTokenStore(sql: SqlClient): SandboxTokenStore & {
@@ -99,7 +100,7 @@ export function createSqlEnvironmentWorkSandboxTokenStore(sql: SqlClient): Sandb
       const row = await sql.prepare(
         `SELECT s.id, s.workspace_id, s.document, s.archived_at, s.environment_id, s.agent_id, s.agent_version,
                 w.id AS work_id, w.environment_id AS work_environment_id, w.claim_generation,
-                w.claim_at, w.heartbeat_ttl_seconds, w.sandbox_token_hashes
+                w.claim_at, w.heartbeat_ttl_seconds, w.sandbox_token_hashes, w.sealed_egress_ca
            FROM managed_sessions s
            LEFT JOIN managed_environment_work w
              ON w.workspace_id = s.workspace_id AND w.session_id = s.id
@@ -121,6 +122,7 @@ export function createSqlEnvironmentWorkSandboxTokenStore(sql: SqlClient): Sandb
             claimedAtMs: Number(row.claim_at),
             leaseExpiresAtMs: Number(row.claim_at) + Number(row.heartbeat_ttl_seconds) * 1_000,
             tokenScope: entry.scope,
+            sealedEgressCa: row.sealed_egress_ca ?? null,
           }
         : null;
       return { session, attempt };
@@ -134,23 +136,41 @@ export function createSqlEnvironmentWorkSandboxTokenStore(sql: SqlClient): Sandb
     // Compare-and-set on the column while the claim is current. A queued
     // (claimed, not yet acknowledged) Work may be issued its token at poll;
     // it verifies only once the Work is starting.
-    async replaceTokenHash({ fence, tokenSha256, scope, nowMs }) {
+    async replaceTokenHash({ fence, tokenSha256, scope, nowMs, egressCa }) {
       const claim = claimOf(fence);
       if (claim === null) return "stale";
       const held = HELD_CLAIM;
       const heldParameters = [claim.workspaceId, claim.environmentId, claim.workId, claim.sessionId, claim.generation, nowMs];
+      let pendingSealedCa: string | null = null;
       for (let attempt = 0; attempt < REPLACE_RETRIES; attempt++) {
-        const current = await sql.prepare(`SELECT sandbox_token_hashes FROM managed_environment_work WHERE ${held}`)
-          .bind(...heldParameters).first<{ sandbox_token_hashes: string | null }>();
+        const current = await sql.prepare(`SELECT sandbox_token_hashes, sealed_egress_ca FROM managed_environment_work WHERE ${held}`)
+          .bind(...heldParameters).first<{ sandbox_token_hashes: string | null; sealed_egress_ca: string | null }>();
         if (current === null) return "stale";
         const set = entries(current.sandbox_token_hashes);
         if (set.some((entry) => entry.scope !== scope)) return "scope_mismatch";
-        if (set.some((entry) => entry.hash === tokenSha256)) return "replaced";
+        let nextSealedCa = current.sealed_egress_ca ?? null;
+        if (nextSealedCa === null && egressCa !== undefined) {
+          pendingSealedCa ??= await egressCa.create();
+          nextSealedCa = pendingSealedCa;
+        }
+        if (set.some((entry) => entry.hash === tokenSha256) && (current.sealed_egress_ca != null || nextSealedCa === null)) {
+          egressCa?.observe(current.sealed_egress_ca ?? null);
+          return "replaced";
+        }
         const result = await sql.prepare(
-          `UPDATE managed_environment_work SET sandbox_token_hashes = ?
-            WHERE ${held} AND COALESCE(sandbox_token_hashes, '') = ?`,
-        ).bind(replacementTokenHashes(tokenSha256, scope), ...heldParameters, current.sandbox_token_hashes ?? "").run();
-        if (result.meta.changes === 1) return "replaced";
+          `UPDATE managed_environment_work SET sandbox_token_hashes = ?, sealed_egress_ca = COALESCE(sealed_egress_ca, ?)
+            WHERE ${held} AND COALESCE(sandbox_token_hashes, '') = ? AND COALESCE(sealed_egress_ca, '') = ?`,
+        ).bind(
+          replacementTokenHashes(tokenSha256, scope),
+          nextSealedCa,
+          ...heldParameters,
+          current.sandbox_token_hashes ?? "",
+          current.sealed_egress_ca ?? "",
+        ).run();
+        if (result.meta.changes === 1) {
+          egressCa?.observe(nextSealedCa);
+          return "replaced";
+        }
       }
       throw new Error("Sandbox token replacement kept conflicting");
     },

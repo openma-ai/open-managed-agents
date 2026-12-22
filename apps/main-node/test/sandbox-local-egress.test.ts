@@ -126,6 +126,16 @@ describe("sandbox-owned local credential relay", () => {
     const trust = await f.sandbox.writeFile("direct-trust.crt", f.upstreamPem);
     expect(await f.sandbox.exec(`curl -sS --noproxy '' --cacert '${trust}' -H 'Authorization: Bearer direct-only' -o /dev/null -w '%{http_code}' '${f.target}/direct'`)).toContain("200");
     expect(f.seen).toHaveLength(1); expect(f.seen[0]!.token).toBe("Bearer direct-only"); expect(f.refreshes).toBe(0);
+    expect(f.signRequests).toBe(0);
+  });
+
+  it("fails closed with 502 when /v1/oma/egress/sign is unavailable — never tunnels directly or creates a local CA", async () => {
+    const f = await fixture(); await f.prepare();
+    f.setFailSign(503);
+    const out = await f.sandbox.exec(`curl -sS --noproxy '' '${f.target}/sign-down' 2>&1 || true`);
+    expect(out).toMatch(/502/);
+    expect(f.seen).toHaveLength(0);
+    expect(await f.sandbox.exec("test -e .oma-egress/ca.key && echo HAS_KEY || echo NO_KEY")).toBe("NO_KEY");
   });
 
   it("denies a token whose execution attempt ended (401) without dialing the upstream", async () => {
@@ -147,10 +157,13 @@ describe("sandbox-owned local credential relay", () => {
     expect(await f.sandbox.exec(`curl -sS --noproxy '' -o /dev/null -w '%{http_code}' '${f.target}/'`)).toContain("200");
     const listing = await f.sandbox.exec("ls -A .oma-egress");
     expect(listing).not.toMatch(/binding\./u);
+    expect(listing).not.toContain("ca.key");
     expect(f.issued).toHaveLength(1);
     for (const token of f.issued) expect(await f.sandbox.exec(`grep -rlF '${token}' .oma-egress || echo NONE`)).toContain("NONE");
+    expect(await f.sandbox.exec("grep -rl --exclude=relay.cjs 'PRIVATE KEY' .oma-egress || echo NONE")).toContain("NONE");
+    expect(await f.sandbox.exec("test ! -e .oma-egress/ca.key && echo NO_CA_KEY")).toContain("NO_CA_KEY");
     const ready = JSON.parse(await f.sandbox.exec("cat .oma-egress/ready.json")) as Record<string, unknown>;
-    expect(ready).toMatchObject({ protocol: 4, bindingError: null });
+    expect(ready).toMatchObject({ protocol: 5, bindingError: null });
     expect(Object.keys(ready).sort()).toEqual(["bindingError", "bindingId", "caBundleFile", "caFile", "pid", "port", "protocol"]);
   });
 
@@ -184,17 +197,44 @@ describe("sandbox-owned local credential relay", () => {
     await expect(run("curl", ["--noproxy", "*", "--retry", "0", "--max-time", "2", `http://127.0.0.1:${ready.port}/health`])).rejects.toThrow();
   });
 
-  it("uses independent sandbox CAs and repairs a killed warm relay before commands run", async () => {
+  it("keeps the same CA on physical sandbox replacement within one attempt, rotates CA across attempts, isolates leaf trust across attempts, and repairs a killed warm relay", async () => {
     const f = await fixture(); const a = await f.prepare();
+    const caAttempt1 = await readFile(a.caFile!, "utf8");
+    const bundleAttempt1 = await readFile(join(f.egressDir, "ca-bundle.crt"), "utf8");
+    expect(bundleAttempt1).toContain(caAttempt1);
+    expect(await f.sandbox.exec("test -e .oma-egress/ca.key && echo HAS_KEY || echo NO_KEY")).toBe("NO_KEY");
+
+    // Physical sandbox replacement within the SAME attempt rotates the token but keeps the attempt's CA.
     const b = new LocalSubprocessSandbox({ workdir: join(f.dir, "sandbox-b") }); cleanup.push(() => b.destroy());
     await clearSandboxEgress(f.sandbox);
-    const other = await f.prepare(b);
-    expect(await readFile(a.caFile!, "utf8")).not.toBe(await readFile(other.caFile!, "utf8"));
+    const sameAttemptOtherBox = await f.prepare(b);
+    expect(await readFile(sameAttemptOtherBox.caFile!, "utf8")).toBe(caAttempt1);
+    expect(f.issued).toHaveLength(2);
     expect(await b.exec(`curl -sS --noproxy '' -o /dev/null -w '%{http_code}' '${f.target}/'`)).toContain("200");
     await clearSandboxEgress(b);
-    const restarted = await f.prepare();
-    await run("kill", ["-KILL", String(restarted.pid)]);
-    const repaired = await f.prepare(); expect(repaired.pid).not.toBe(restarted.pid);
+
+    // Start warm relay on sandbox-a again (attempt 1), then rotate to attempt 2:
+    // ca.crt & ca-bundle.crt update in place on the SAME relay process and attempt 1's CA no longer trusts attempt 2's leaf!
+    const warmAttempt1 = await f.prepare();
+    expect(await f.sandbox.exec(`curl -sS --noproxy '' -o /dev/null -w '%{http_code}' '${f.target}/att1'`)).toContain("200");
+    const attempt1CaCopy = await f.sandbox.writeFile("attempt1-ca.crt", caAttempt1);
+
+    f.claimNext();
+    const warmAttempt2 = await f.prepare();
+    expect(warmAttempt2.pid).toBe(warmAttempt1.pid);
+    const caAttempt2 = await readFile(warmAttempt2.caFile!, "utf8");
+    expect(caAttempt2).not.toBe(caAttempt1);
+    const bundleAttempt2 = await readFile(join(f.egressDir, "ca-bundle.crt"), "utf8");
+    expect(bundleAttempt2).toContain(caAttempt2);
+    expect(bundleAttempt2).not.toContain(caAttempt1);
+    // Attempt 2's leaf succeeds under attempt 2's CA, and FAILS TLS verification under attempt 1's CA!
+    expect(await f.sandbox.exec(`curl -sS --noproxy '' -o /dev/null -w '%{http_code}' '${f.target}/att2'`)).toContain("200");
+    const crossVerify = await f.sandbox.exec(`curl -sS --noproxy '' --cacert '${attempt1CaCopy}' '${f.target}/cross' 2>&1 || echo TLS_FAILED`);
+    expect(crossVerify).toContain("TLS_FAILED");
+
+    // Repair a SIGKILLed warm relay before commands run.
+    await run("kill", ["-KILL", String(warmAttempt2.pid)]);
+    const repaired = await f.prepare(); expect(repaired.pid).not.toBe(warmAttempt2.pid);
     expect(await f.sandbox.exec(`curl -sS --noproxy '' -o /dev/null -w '%{http_code}' '${f.target}/warm'`)).toContain("200");
   });
 });

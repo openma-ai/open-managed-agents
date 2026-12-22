@@ -7,11 +7,13 @@
 import { describe, expect, it } from "vitest";
 import type { SessionExecutionFence, SessionExecutionStorePort } from "@open-managed-agents/session-runtime-contract";
 import {
-  authenticateSandboxEgress, authenticateSandboxToken, authenticateSandboxTokenRequest, generateSandboxToken,
+  authenticateSandboxEgress, authenticateSandboxToken, authenticateSandboxTokenRequest,
+  extractEgressCaCertPem, generateSandboxToken, issueSandboxCredential,
   issueSandboxToken, sandboxBasicCredential, sandboxTokenRandomPart, sha256Hex,
   type SandboxTokenChannel, type SandboxTokenStore,
 } from "../src/index";
 import { seedSandboxGatewaySessionRows, type SandboxGatewaySessionSeed } from "./gateway-store-conformance";
+import { memoryEgressCaCipher } from "./memory-sandbox-token-store";
 
 /** Wraps a SqlClient: counts executed statements and can hold or fail the next one matching a pattern. */
 export interface StatementGate {
@@ -310,6 +312,67 @@ export function sandboxTokenStoreConformance(adapterName: string, harness: Sandb
         f.gate.failNext(/FROM managed_sessions s/u);
         expect(await api(f.store, { path: `/v1/oma/mcp-proxy/${id}/server`, authorization: `Bearer ${token}` })).toBe("unavailable");
         expect(await egress(f.store, sandboxBasicCredential(id, token))).toBe("accepted");
+      }));
+
+    it("egress CA (#590): written on issue, preserved on same-attempt rotation, distinct per attempt, and cleared atomically on claim/requeue/settle/interrupt", () =>
+      harness.withStore("egress-ca-lifecycle", async (f) => {
+        const cipher = memoryEgressCaCipher(f.workspaceId);
+        const readCa = async (executionId: string) =>
+          (await f.raw.prepare("SELECT sealed_egress_ca, sandbox_token_hashes FROM managed_session_executions WHERE workspace_id = ? AND id = ?")
+            .bind(f.workspaceId, executionId).first()) as { sealed_egress_ca: string | null; sandbox_token_hashes: string | null } | null;
+
+        const id = sessionIdOf(f, "ca");
+        await f.seedSession(seed(id));
+        const first = await claim(f, id, "a1", 1, 5_000);
+        expect((await readCa(first.executionId))?.sealed_egress_ca).toBeNull();
+
+        // First issuance creates sealed_egress_ca (no plaintext private key in column).
+        const issued1 = await issueSandboxCredential(f.store, first, { scope: "egress", now: clock(1), egressCaCipher: cipher });
+        expect(issued1.egressCaCertPem).toContain("-----BEGIN CERTIFICATE-----");
+        const row1 = await readCa(first.executionId);
+        expect(row1?.sealed_egress_ca).not.toBeNull();
+        expect(row1!.sealed_egress_ca).not.toContain("PRIVATE KEY");
+        expect(extractEgressCaCertPem(row1!.sealed_egress_ca)).toBe(issued1.egressCaCertPem);
+
+        // Authenticated egress decision receives the same sealed_egress_ca from the single SELECT.
+        const auth1 = await authenticateSandboxEgress(f.store, sandboxBasicCredential(id, issued1.token), { now: clock(2) });
+        expect(auth1.type).toBe("accepted");
+        if (auth1.type === "accepted") expect(auth1.attempt.sealedEgressCa).toBe(row1!.sealed_egress_ca);
+
+        // Rotating token within the SAME attempt replaces the token hash but KEEPS the attempt's CA.
+        const rotated = await issueSandboxCredential(f.store, first, { scope: "egress", now: clock(2), egressCaCipher: cipher });
+        expect(rotated.token).not.toBe(issued1.token);
+        expect(rotated.egressCaCertPem).toBe(issued1.egressCaCertPem);
+        expect((await readCa(first.executionId))?.sealed_egress_ca).toBe(row1!.sealed_egress_ca);
+
+        // Reclaim / take-over clears BOTH sandbox_token_hashes and sealed_egress_ca in the same UPDATE.
+        const second = await f.executions.claim({
+          workspaceId: f.workspaceId, sessionId: id, ownerId: "owner_a2", attemptId: "a2",
+          excludeAttemptIds: [], claimedAt: at(8), leaseTtlMs: 30_000,
+        });
+        if (second.type !== "claimed") throw new Error("expected take-over claim");
+        expect(await readCa(first.executionId)).toEqual({ sealed_egress_ca: null, sandbox_token_hashes: null });
+
+        // Next attempt gets a distinct CA cert; settle clears it atomically.
+        const issued2 = await issueSandboxCredential(f.store, second.fence, { scope: "egress", now: clock(9), egressCaCipher: cipher });
+        expect(issued2.egressCaCertPem).toContain("-----BEGIN CERTIFICATE-----");
+        expect(issued2.egressCaCertPem).not.toBe(issued1.egressCaCertPem);
+        await f.executions.settle({ fence: second.fence, settledAt: at(10), outcome: "completed" });
+        expect(await readCa(second.fence.executionId)).toEqual({ sealed_egress_ca: null, sandbox_token_hashes: null });
+
+        // Requeue after lease expiry clears sealed_egress_ca atomically.
+        const third = await claim(f, id, "a3", 11, 5_000);
+        await issueSandboxCredential(f.store, third, { scope: "egress", now: clock(11), egressCaCipher: cipher });
+        expect((await readCa(third.executionId))?.sealed_egress_ca).not.toBeNull();
+        await f.executions.sweepExpired(Date.parse(at(20)));
+        expect(await readCa(third.executionId)).toEqual({ sealed_egress_ca: null, sandbox_token_hashes: null });
+
+        // Interrupt cancel clears sealed_egress_ca atomically.
+        const fourth = await claim(f, id, "a4", 21, 5_000);
+        await issueSandboxCredential(f.store, fourth, { scope: "egress", now: clock(21), egressCaCipher: cipher });
+        expect((await readCa(fourth.executionId))?.sealed_egress_ca).not.toBeNull();
+        await f.executions.requestInterrupt({ workspaceId: f.workspaceId, sessionId: id, requestedAt: at(30) });
+        expect(await readCa(fourth.executionId)).toEqual({ sealed_egress_ca: null, sandbox_token_hashes: null });
       }));
   });
 }

@@ -1,5 +1,17 @@
+import { X509Certificate } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { createCredentialEgressCore, createCredentialEgressRelay, type CredentialEgressCorePorts } from "../src/relay";
+import {
+  encodePem,
+  generateEgressCa,
+  sealEgressCa,
+  type EgressCaCipher,
+} from "@open-managed-agents/sandbox-gateway";
+import {
+  createCredentialEgressCore,
+  createCredentialEgressRelay,
+  createEgressSignRateLimiter,
+  type CredentialEgressCorePorts,
+} from "../src/relay";
 
 const scope = { workspaceId: "ws", sessionId: "session", vaultIds: ["vault"] };
 const DENIED = "Credential relay request denied";
@@ -160,5 +172,192 @@ describe("credential egress relay envelope over the core", () => {
     expect(f.sent).toHaveLength(0);
     expect((await f.relay.handle("forward", f.request({ "x-oma-egress-target": "https://upstream.example/" }))).status).toBe(200);
     expect(new Uint8Array(await f.sent[0]!.arrayBuffer())).toEqual(new Uint8Array([7, 8]));
+  });
+});
+
+function testAesGcmCipher(secret = "resolver-test-egress-ca-secret"): EgressCaCipher {
+  const keyPromise = crypto.subtle
+    .digest("SHA-256", new TextEncoder().encode(`test:${secret}`))
+    .then((raw) => crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]));
+  return {
+    async encrypt(plaintext: string) {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await keyPromise, new TextEncoder().encode(plaintext)));
+      const combined = new Uint8Array(12 + ct.byteLength);
+      combined.set(iv, 0); combined.set(ct, 12);
+      return Buffer.from(combined).toString("base64");
+    },
+    async decrypt(ciphertext: string) {
+      const combined = Buffer.from(ciphertext, "base64");
+      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: combined.subarray(0, 12) }, await keyPromise, combined.subarray(12));
+      return new TextDecoder().decode(plain);
+    },
+  };
+}
+
+async function generateLeafPublicKeyPem(): Promise<{ publicKeyPem: string; privateKeyPem: string }> {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]) as CryptoKeyPair;
+  return {
+    publicKeyPem: encodePem(new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey) as ArrayBuffer), "PUBLIC KEY"),
+    privateKeyPem: encodePem(new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey) as ArrayBuffer), "PRIVATE KEY"),
+  };
+}
+
+describe("POST /v1/oma/egress/sign gateway leaf certificate signing (#590)", () => {
+  async function signFixture(opts: {
+    nowMs?: number;
+    leaseExpiresAtMs?: number;
+    decision?: "accepted" | "rejected" | "unavailable";
+    omitCipher?: boolean;
+    omitSealedCa?: boolean;
+    maxPerAttempt?: number;
+    maxPerSession?: number;
+  } = {}) {
+    const f = fixture();
+    const nowMs = opts.nowMs ?? Date.UTC(2026, 11, 21, 12, 0, 0);
+    const cipher = testAesGcmCipher();
+    const ca = await generateEgressCa({ nowMs });
+    const sealedEgressCa = opts.omitSealedCa ? null : await sealEgressCa(ca, cipher);
+    const logs: Array<{ fields: Record<string, unknown>; message: string }> = [];
+    const relay = createCredentialEgressRelay({
+      ...f.ports,
+      ...(opts.omitCipher ? {} : { egressCaCipher: cipher }),
+      signRateLimit: createEgressSignRateLimiter({
+        maxPerAttempt: opts.maxPerAttempt ?? 60,
+        maxPerSession: opts.maxPerSession ?? 120,
+      }),
+      now: () => nowMs,
+      log: { warn: (fields, message) => { logs.push({ fields, message }); } },
+      authenticate: async (authorization) => {
+        if (authorization !== "Basic valid-token") return { type: "rejected" };
+        if (opts.decision === "rejected") return { type: "rejected" };
+        if (opts.decision === "unavailable") return { type: "unavailable", error: new Error("db down") };
+        return {
+          type: "accepted",
+          scope,
+          attempt: {
+            executionId: "exe_1",
+            attemptId: "att_1",
+            generation: 1,
+            leaseExpiresAtMs: opts.leaseExpiresAtMs ?? nowMs + 30 * 60 * 1_000,
+            sealedEgressCa,
+          },
+        };
+      },
+    });
+    const sign = (body: unknown, authorization = "Basic valid-token") =>
+      relay.handle("sign", new Request("https://control.example/v1/oma/egress/sign", {
+        method: "POST",
+        headers: { authorization, "content-type": "application/json" },
+        body: typeof body === "string" ? body : JSON.stringify(body),
+      }));
+    return { ...f, relay, ca, cipher, logs, sign, nowMs };
+  }
+
+  it("signs an X.509 leaf for an inject=true host: 1 DNS SAN, serverAuth EKU, CA=false, verified by attempt CA, bounded by lease", async () => {
+    const nowMs = Date.UTC(2026, 11, 21, 12, 0, 0);
+    const leaseExpiresAtMs = nowMs + 20 * 60 * 1_000;
+    const f = await signFixture({ nowMs, leaseExpiresAtMs });
+    const leafKeys = await generateLeafPublicKeyPem();
+
+    const response = await f.sign({ hostname: "UPSTREAM.EXAMPLE", publicKey: leafKeys.publicKeyPem });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const payload = await response.json() as { cert: string; expires_at: string };
+    expect(payload.expires_at).toBe(new Date(leaseExpiresAtMs).toISOString());
+
+    const x509Leaf = new X509Certificate(payload.cert);
+    const x509Ca = new X509Certificate(f.ca.certPem);
+    expect(x509Ca.ca).toBe(true);
+    // BasicConstraints pathLenConstraint=0 (SEQUENCE { BOOLEAN TRUE, INTEGER 0 } -> 30 06 01 01 ff 02 01 00)
+    expect(Buffer.from(x509Ca.raw).includes(Buffer.from("30060101ff020100", "hex"))).toBe(true);
+    expect(x509Leaf.verify(x509Ca.publicKey)).toBe(true);
+    expect(x509Leaf.ca).toBe(false);
+    expect(x509Leaf.subjectAltName).toBe("DNS:upstream.example");
+    expect(x509Leaf.checkHost("upstream.example")).toBe("upstream.example");
+    expect(x509Leaf.checkHost("evil.example")).toBeUndefined();
+    expect(x509Leaf.keyUsage).toEqual(["1.3.6.1.5.5.7.3.1"]);
+    expect(Date.parse(x509Leaf.validTo)).toBe(leaseExpiresAtMs);
+    expect(f.sent).toHaveLength(0);
+    // Ensure zero secrets appear in logs or response.
+    const serialized = JSON.stringify({ logs: f.logs, payload });
+    expect(serialized).not.toContain(f.ca.keyPem);
+    expect(serialized).not.toContain(leafKeys.privateKeyPem);
+    expect(serialized).not.toContain("valid-token");
+  });
+
+  it("caps leaf certificate validity at 1 hour even when the lease is much longer", async () => {
+    const nowMs = Date.UTC(2026, 11, 21, 12, 0, 0);
+    const f = await signFixture({ nowMs, leaseExpiresAtMs: nowMs + 48 * 60 * 60 * 1_000 });
+    const { publicKeyPem } = await generateLeafPublicKeyPem();
+    const response = await f.sign({ hostname: "upstream.example", publicKey: publicKeyPem });
+    expect(response.status).toBe(200);
+    const { cert, expires_at } = await response.json() as { cert: string; expires_at: string };
+    expect(expires_at).toBe(new Date(nowMs + 60 * 60 * 1_000).toISOString());
+    expect(Date.parse(new X509Certificate(cert).validTo)).toBe(nowMs + 60 * 60 * 1_000);
+  });
+
+  it("rejects auth failures (401), unavailable store (503), expired lease (401), and missing CA/cipher", async () => {
+    const { publicKeyPem } = await generateLeafPublicKeyPem();
+    const okBody = { hostname: "upstream.example", publicKey: publicKeyPem };
+
+    const authBad = await signFixture();
+    await expectDenied(await authBad.sign(okBody, "Basic wrong"), 401);
+    await expectDenied(await authBad.sign(okBody, ""), 401);
+
+    const fenceLost = await signFixture({ decision: "rejected" });
+    await expectDenied(await fenceLost.sign(okBody), 401);
+
+    const storeDown = await signFixture({ decision: "unavailable" });
+    expect((await storeDown.sign(okBody)).status).toBe(503);
+
+    const nowMs = Date.UTC(2026, 11, 21, 12, 0, 0);
+    const expired = await signFixture({ nowMs, leaseExpiresAtMs: nowMs });
+    await expectDenied(await expired.sign(okBody), 401);
+
+    const noCipher = await signFixture({ omitCipher: true });
+    expect((await noCipher.sign(okBody)).status).toBe(503);
+
+    const noCa = await signFixture({ omitSealedCa: true });
+    await expectDenied(await noCa.sign(okBody), 403);
+  });
+
+  it("rejects inject=false hosts with 403 and invalid hostnames / public keys / bodies with 400", async () => {
+    const f = await signFixture();
+    const { publicKeyPem } = await generateLeafPublicKeyPem();
+
+    // Non-credential host -> 403 (calls resolve first)
+    await expectDenied(await f.sign({ hostname: "public.example", publicKey: publicKeyPem }), 403);
+    expect(f.lookups).toEqual([{ scope, hostname: "public.example" }]);
+
+    // Invalid hostnames -> 400 (before any Vault lookup)
+    f.lookups.length = 0;
+    for (const hostname of ["", "*.upstream.example", "127.0.0.1", "[::1]", "::1", "upstream.example:443", "https://upstream.example", "upstream.example\nCN=evil", "upstream.example,DNS:evil"]) {
+      await expectDenied(await f.sign({ hostname, publicKey: publicKeyPem }), 400);
+    }
+    expect(f.lookups).toHaveLength(0);
+
+    // Invalid public keys & malformed bodies -> 400
+    await expectDenied(await f.sign({ hostname: "upstream.example", publicKey: "not-a-key" }), 400);
+    await expectDenied(await f.sign("not json"), 400);
+    await expectDenied(await f.sign(["upstream.example"]), 400);
+    await expectDenied(await f.sign("x".repeat(9_000)), 400);
+  });
+
+  it("enforces per-attempt and per-session rate limits and returns 429 with retry-after", async () => {
+    const f = await signFixture({ maxPerAttempt: 2, maxPerSession: 5 });
+    const { publicKeyPem } = await generateLeafPublicKeyPem();
+    const body = { hostname: "upstream.example", publicKey: publicKeyPem };
+
+    expect((await f.sign(body)).status).toBe(200);
+    expect((await f.sign(body)).status).toBe(200);
+    const limited = await f.sign(body);
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    expect(f.logs).toContainEqual(expect.objectContaining({
+      fields: expect.objectContaining({ op: "credential_egress.sign_rate_limited", session_id: "session" }),
+    }));
+    expect(JSON.stringify(f.logs)).not.toContain(f.ca.keyPem);
+    expect(JSON.stringify(f.logs)).not.toContain("valid-token");
   });
 });

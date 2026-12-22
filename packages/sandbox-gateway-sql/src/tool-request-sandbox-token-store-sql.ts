@@ -117,6 +117,7 @@ interface FoundRow extends SessionRow {
   claimed_at_ms: number | string | null;
   lease_expires_at_ms: number | string | null;
   sandbox_token_hashes: string | null;
+  sealed_egress_ca: string | null;
 }
 
 export function createSqlToolRequestSandboxTokenStore(
@@ -129,7 +130,7 @@ export function createSqlToolRequestSandboxTokenStore(
         .prepare(
           `SELECT s.id, s.workspace_id, s.document, s.archived_at, s.environment_id, s.agent_id, s.agent_version,
                   t.id AS request_id, t.attempt_id, t.owner_id, t.generation,
-                  t.claimed_at_ms, t.lease_expires_at_ms, t.sandbox_token_hashes
+                  t.claimed_at_ms, t.lease_expires_at_ms, t.sandbox_token_hashes, t.sealed_egress_ca
              FROM managed_sessions s
              LEFT JOIN managed_tool_requests t
                ON t.workspace_id = s.workspace_id AND t.session_id = s.id
@@ -159,6 +160,7 @@ export function createSqlToolRequestSandboxTokenStore(
               claimedAtMs: Number(row.claimed_at_ms),
               leaseExpiresAtMs: Number(row.lease_expires_at_ms),
               tokenScope: entry.scope,
+              sealedEgressCa: row.sealed_egress_ca ?? null,
             }
           : null;
       return { session, attempt };
@@ -173,7 +175,7 @@ export function createSqlToolRequestSandboxTokenStore(
       return row === null ? null : sessionOf(row);
     },
     // Compare-and-set on the tool request row while its lease holds.
-    async replaceTokenHash({ fence, tokenSha256, scope, nowMs }) {
+    async replaceTokenHash({ fence, tokenSha256, scope, nowMs, egressCa }) {
       const claim = parseToolRequestSandboxTokenRef(fence);
       if (claim === null) return "stale";
       // Durable tool-worker tokens are strictly egress-only; never admit `all`.
@@ -187,27 +189,41 @@ export function createSqlToolRequestSandboxTokenStore(
         claim.generation,
         nowMs,
       ];
+      let pendingSealedCa: string | null = null;
       for (let attempt = 0; attempt < REPLACE_RETRIES; attempt++) {
         const current = await sql
-          .prepare(`SELECT sandbox_token_hashes FROM managed_tool_requests WHERE ${HELD_CLAIM}`)
+          .prepare(`SELECT sandbox_token_hashes, sealed_egress_ca FROM managed_tool_requests WHERE ${HELD_CLAIM}`)
           .bind(...heldParameters)
-          .first<{ sandbox_token_hashes: string | null }>();
+          .first<{ sandbox_token_hashes: string | null; sealed_egress_ca: string | null }>();
         if (current === null) return "stale";
         const set = entries(current.sandbox_token_hashes);
         if (set.some((entry) => entry.scope !== scope)) return "scope_mismatch";
-        if (set.some((entry) => entry.hash === tokenSha256)) return "replaced";
+        let nextSealedCa = current.sealed_egress_ca ?? null;
+        if (nextSealedCa === null && egressCa !== undefined) {
+          pendingSealedCa ??= await egressCa.create();
+          nextSealedCa = pendingSealedCa;
+        }
+        if (set.some((entry) => entry.hash === tokenSha256) && (current.sealed_egress_ca != null || nextSealedCa === null)) {
+          egressCa?.observe(current.sealed_egress_ca ?? null);
+          return "replaced";
+        }
         const result = await sql
           .prepare(
-            `UPDATE managed_tool_requests SET sandbox_token_hashes = ?
-              WHERE ${HELD_CLAIM} AND COALESCE(sandbox_token_hashes, '') = ?`,
+            `UPDATE managed_tool_requests SET sandbox_token_hashes = ?, sealed_egress_ca = COALESCE(sealed_egress_ca, ?)
+              WHERE ${HELD_CLAIM} AND COALESCE(sandbox_token_hashes, '') = ? AND COALESCE(sealed_egress_ca, '') = ?`,
           )
           .bind(
             replacementTokenHashes(tokenSha256, scope),
+            nextSealedCa,
             ...heldParameters,
             current.sandbox_token_hashes ?? "",
+            current.sealed_egress_ca ?? "",
           )
           .run();
-        if (result.meta.changes === 1) return "replaced";
+        if (result.meta.changes === 1) {
+          egressCa?.observe(nextSealedCa);
+          return "replaced";
+        }
       }
       throw new Error("Tool-request sandbox token replacement kept conflicting");
     },

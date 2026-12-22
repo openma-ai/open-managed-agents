@@ -57,6 +57,7 @@ export async function createWiringControl(components: Awaited<ReturnType<typeof 
       const sandbox = runtime.sessionSandboxes.build({ workspaceId: "default", session, environment, workAuthority: {
         attempt: environmentWorkSandboxTokenRef(claim), isCurrent: current, holderHash: () => holderHash,
         token: physical => runtime.managedAcpCapabilities.issueWork(claim, session.agent.openma?.harness, physical),
+        credential: physical => runtime.managedAcpCapabilities.issueWorkCredential(claim, session.agent.openma?.harness, physical),
       } });
       await sandbox.open();
       const workspacePath = join(components.config.paths.sandboxWorkdir, sessionId);

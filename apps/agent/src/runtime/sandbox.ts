@@ -412,7 +412,7 @@ export class CloudflareSandbox
       ttl: opts.ttlSec,
       // Skip the obvious bloat. node_modules can be 100s of MB and is
       // re-installable. Same for build caches.
-      excludes: ["node_modules", ".cache", "__pycache__", ".next", "target"],
+      excludes: ["node_modules", ".cache", "__pycache__", ".next", "target", ".oma-egress"],
       // If /workspace is a git repo, respect .gitignore — it covers
       // build artifacts the project itself declared as expendable.
       gitignore: true,

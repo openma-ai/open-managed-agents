@@ -116,9 +116,11 @@ export class NodeFilesystemWorkspacePort implements WorkspacePersistencePort {
       );
       await rm(stageRoot, { recursive: true, force: true });
       await mkdir(stageRoot, { recursive: true });
+      const egressDir = rooted(source, ".oma-egress");
       await cp(source, rooted(stageRoot, "content"), {
         recursive: true,
         dereference: false,
+        filter: (candidate) => candidate !== egressDir && !candidate.startsWith(`${egressDir}/`) && !candidate.startsWith(`${egressDir}\\`),
       });
       await writeFile(rooted(stageRoot, "manifest.json"), manifestJson);
       try {

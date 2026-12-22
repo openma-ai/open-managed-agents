@@ -8,7 +8,7 @@ import type { CloudflareSandboxImage } from "./sandbox";
 import { createCloudflareSessionSandbox, type SandboxExecutionFence } from "./cloudflare-session-sandbox";
 import { createE2BSessionSandbox } from "./e2b-session-sandbox";
 import type { SessionNetworking } from "@open-managed-agents/sandbox-port-kit";
-import { relaySandboxToken } from "./session-sandbox-token";
+import { relaySandboxCredential, relaySandboxToken } from "./session-sandbox-token";
 import type { PortsSessionSandbox, SessionSandboxIdleTimer } from "@open-managed-agents/session-runtime";
 import type { EnvironmentPackages } from "@open-managed-agents/sandbox";
 import type { SessionSandboxStateStorage } from "./session-sandbox-do-state";
@@ -48,7 +48,7 @@ export function createSessionSandbox(adapter: string | undefined, deps: SessionS
     return createCloudflareSessionSandbox({ ...deps, relayToken: (attempt, sandbox) => relaySandboxToken(deps.env, attempt, deps.harness(), sandbox) }) as PortsSessionSandbox<unknown>;
   }
   if (name === "e2b") {
-    return createE2BSessionSandbox({ env: deps.env, storage: deps.storage, scope: () => scopeOf(deps.session()), networking: deps.networking, fence: deps.fence, toolWorkerFence: deps.toolWorkerFence, isToolWorkerFenceCurrent: deps.isToolWorkerFenceCurrent, relayToken: (attempt, sandbox) => relaySandboxToken(deps.env, attempt, deps.harness(), sandbox), warn: deps.warn, idleTimer: deps.idleTimer }) as PortsSessionSandbox<unknown>;
+    return createE2BSessionSandbox({ env: deps.env, storage: deps.storage, scope: () => scopeOf(deps.session()), networking: deps.networking, fence: deps.fence, toolWorkerFence: deps.toolWorkerFence, isToolWorkerFenceCurrent: deps.isToolWorkerFenceCurrent, relayToken: (attempt, sandbox) => relaySandboxToken(deps.env, attempt, deps.harness(), sandbox), relayCredential: (attempt, sandbox) => relaySandboxCredential(deps.env, attempt, deps.harness(), sandbox), warn: deps.warn, idleTimer: deps.idleTimer }) as PortsSessionSandbox<unknown>;
   }
   throw new Error(`Unknown SANDBOX_ADAPTER: ${name}`);
 }

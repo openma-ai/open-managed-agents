@@ -12,7 +12,8 @@ import { createNodeManagedAcpCapabilities } from "../../../packages/control-plan
 import { isCurrentEnvironmentWorkClaim } from "../../../packages/environment-work-store/src/index";
 import { SqlEnvironmentWorkStore } from "../../../packages/environment-work-store-sql/src/index";
 import { EnvironmentWorkApplicationService } from "../../../packages/managed-agents-application/src/environment-work/application";
-import { authenticateSandboxEgress, issueSandboxToken } from "../../../packages/sandbox-gateway/src/index";
+import { authenticateSandboxEgress, issueSandboxCredential, issueSandboxToken } from "../../../packages/sandbox-gateway/src/index";
+import { memoryEgressCaCipher } from "../../../packages/sandbox-gateway/test/memory-sandbox-token-store";
 import {
   createSqlEnvironmentWorkSandboxTokenStore,
   createSqlGatewaySandboxTokenStore,
@@ -45,7 +46,7 @@ async function database(): Promise<SqlClient> {
       document text NOT NULL, sealed_secret text NOT NULL, claim_at integer, claim_worker_id text,
       claim_generation integer NOT NULL DEFAULT 0, heartbeat_ttl_seconds integer NOT NULL,
       revision integer NOT NULL, state text NOT NULL, created_at integer NOT NULL,
-      runtime_publication_json text, sandbox_token_hashes text, work_token_hash text, work_token_expires_at integer, PRIMARY KEY (workspace_id, id));
+      runtime_publication_json text, sandbox_token_hashes text, sealed_egress_ca text, work_token_hash text, work_token_expires_at integer, PRIMARY KEY (workspace_id, id));
     CREATE TABLE managed_environment_work_workers (
       workspace_id text NOT NULL, environment_id text NOT NULL, worker_id text NOT NULL,
       last_polled_at integer NOT NULL, PRIMARY KEY (workspace_id, environment_id, worker_id));`);
@@ -88,8 +89,9 @@ async function fixture() {
     },
   });
   const tokens = createSqlEnvironmentWorkSandboxTokenStore(sql);
+  const egressCaCipher = memoryEgressCaCipher(workspaceId);
   // Verification exactly as Node wires it: the default store over `sql`.
-  const capabilities = createNodeManagedAcpCapabilities({ gatewayBaseUrl: "https://service.test", now: () => new Date(clock.now), sql });
+  const capabilities = createNodeManagedAcpCapabilities({ gatewayBaseUrl: "https://service.test", now: () => new Date(clock.now), sql, egressCaCipher });
   const hono = new Hono();
   hono.use("*", createAuthMiddleware({
     disabled: false,
@@ -124,21 +126,33 @@ describe("self-hosted sandbox token follows the Environment Work claim", () => {
     const f = await fixture();
     const first = await f.claim();
     const claim = { workspaceId, environmentId, sessionId, workId, generation: first };
-    const token = await f.capabilities.issueWork(claim, "acp-sandbox", "box-a");
+    const firstCred = await f.capabilities.issueWorkCredential(claim, "acp-sandbox", "box-a");
+    const token = firstCred.token;
+    expect(firstCred.egressCaCertPem).toContain("-----BEGIN CERTIFICATE-----");
     expect(await f.capabilities.issueWork(claim, "acp-sandbox", "box-a")).toBe(token);
     await f.ack();
     expect(await f.status(token)).toBe(200);
     await expect(f.capabilities.issueWork(claim, null, "box-a")).rejects.toThrow(/scope/);
-    const replacement = await f.capabilities.issueWork(claim, "acp-sandbox", "box-b");
+    const replacementCred = await f.capabilities.issueWorkCredential(claim, "acp-sandbox", "box-b");
+    const replacement = replacementCred.token;
     expect(replacement).not.toBe(token);
+    // Rotating token within the SAME Work claim preserves the attempt's egress CA!
+    expect(replacementCred.egressCaCertPem).toBe(firstCred.egressCaCertPem);
     expect(await f.status(token)).toBe(401);
     expect(await f.status(replacement)).toBe(200);
-    const row = await f.sql.prepare("SELECT sandbox_token_hashes FROM managed_environment_work WHERE id = ?").bind(workId).first<{sandbox_token_hashes:string}>();
+    const row = await f.sql.prepare("SELECT sandbox_token_hashes, sealed_egress_ca FROM managed_environment_work WHERE id = ?").bind(workId).first<{sandbox_token_hashes:string; sealed_egress_ca:string | null}>();
     expect(JSON.parse(row!.sandbox_token_hashes)).toHaveLength(1);
+    expect(row!.sealed_egress_ca).not.toBeNull();
+    expect(row!.sealed_egress_ca).not.toContain("PRIVATE KEY");
     f.clock.now += 90_001;
     const next = await f.claim();
+    // Claiming a new generation clears both sandbox_token_hashes and sealed_egress_ca atomically!
+    const clearedOnClaim = await f.sql.prepare("SELECT sandbox_token_hashes, sealed_egress_ca FROM managed_environment_work WHERE id = ?").bind(workId).first<{sandbox_token_hashes:string | null; sealed_egress_ca:string | null}>();
+    expect(clearedOnClaim).toEqual({ sandbox_token_hashes: null, sealed_egress_ca: null });
     await expect(f.capabilities.issueWork(claim, "acp-sandbox", "box-b")).rejects.toThrow(/stale/);
-    const current = await f.capabilities.issueWork({ ...claim, generation: next }, "acp-sandbox", "box-b");
+    const currentCred = await f.capabilities.issueWorkCredential({ ...claim, generation: next }, "acp-sandbox", "box-b");
+    const current = currentCred.token;
+    expect(currentCred.egressCaCertPem).not.toBe(firstCred.egressCaCertPem);
     await f.ack();
     expect(await f.status(current)).toBe(200);
     expect(await f.status(replacement)).toBe(401);
@@ -291,17 +305,23 @@ describe("Node verifies a Session's sandbox token on either lane through one sto
       .rejects.toThrow(/scope/u);
 
     const token = await f.capabilities.issueEgress(ref, "default");
+    const toolRow = await f.sql.prepare("SELECT sealed_egress_ca FROM managed_tool_requests WHERE id = ?").bind("treq_egress_1").first<{ sealed_egress_ca: string | null }>();
+    expect(toolRow?.sealed_egress_ca).not.toBeNull();
+    expect(toolRow?.sealed_egress_ca).not.toContain("PRIVATE KEY");
     const basicAuth = `Basic ${Buffer.from(`${sessionId}:${token}`).toString("base64")}`;
     // Accepted on the egress channel, rejected on MCP/model ("all") channels.
     const egressDecision = await authenticateSandboxEgress(gatewayTokens, basicAuth, { now: () => f.clock.now });
     expect(egressDecision.type).toBe("accepted");
+    if (egressDecision.type === "accepted") expect(egressDecision.attempt.sealedEgressCa).toBe(toolRow!.sealed_egress_ca);
     expect(await f.status(token)).toBe(401);
 
-    // Completing the tool request clears sandbox_token_hashes and immediately revokes egress.
+    // Completing the tool request clears both sandbox_token_hashes and sealed_egress_ca and immediately revokes egress.
     await store.complete({
       fence: polled.leases[0]!.fence,
       result: { status: "succeeded", isError: false, content: "ok", completedAt: new Date(f.clock.now + 1_000).toISOString() },
     });
+    const completedToolRow = await f.sql.prepare("SELECT sandbox_token_hashes, sealed_egress_ca FROM managed_tool_requests WHERE id = ?").bind("treq_egress_1").first<{ sandbox_token_hashes: string | null; sealed_egress_ca: string | null }>();
+    expect(completedToolRow).toEqual({ sandbox_token_hashes: null, sealed_egress_ca: null });
     expect(await isToolRequestSandboxFenceActive(f.sql, ref, f.clock.now + 1_000)).toBe(false);
     const afterComplete = await authenticateSandboxEgress(gatewayTokens, basicAuth, { now: () => f.clock.now + 1_000 });
     expect(afterComplete.type).toBe("rejected");

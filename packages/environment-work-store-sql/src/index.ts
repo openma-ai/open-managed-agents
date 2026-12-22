@@ -468,7 +468,9 @@ export class SqlEnvironmentWorkStore
                 claim_at = CASE WHEN ? = 'stopped' THEN COALESCE(?, claim_at) ELSE ? END,
                 claim_worker_id = ?, claim_generation = COALESCE(?, claim_generation), heartbeat_ttl_seconds = ?,
                 revision = revision + 1, state = ?,
-                work_token_hash = ?, work_token_expires_at = ?
+                work_token_hash = ?, work_token_expires_at = ?,
+                sandbox_token_hashes = CASE WHEN ? = 'stopped' THEN NULL ELSE sandbox_token_hashes END,
+                sealed_egress_ca = CASE WHEN ? = 'stopped' THEN NULL ELSE sealed_egress_ca END
           WHERE workspace_id = ? AND environment_id = ? AND id = ?
             AND revision = ?`,
       )
@@ -489,6 +491,8 @@ export class SqlEnvironmentWorkStore
         input.next.work.state,
         prepared.workTokenHash,
         prepared.workTokenExpiresAt,
+        input.next.work.state,
+        input.next.work.state,
         input.workspaceId,
         input.environmentId,
         input.workId,
@@ -553,8 +557,9 @@ export class SqlEnvironmentWorkStore
         `UPDATE managed_environment_work
             SET claim_at = ?, claim_worker_id = ?,
                 claim_generation = claim_generation + 1,
-                -- A claim's sandbox and work tokens never outlive it (ADR 0005, #561).
+                -- A claim's sandbox and work tokens and egress CA never outlive it (ADR 0005, #561, #590).
                 sandbox_token_hashes = NULL,
+                sealed_egress_ca = NULL,
                 work_token_hash = NULL,
                 work_token_expires_at = NULL,
                 heartbeat_ttl_seconds = ?,

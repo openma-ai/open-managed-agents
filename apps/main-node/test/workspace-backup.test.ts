@@ -146,6 +146,23 @@ describe("NodeWorkspaceBackupService", () => {
     await fresh.destroy();
   });
 
+  it("excludes .oma-egress/ from workspace backups as defense-in-depth (#590)", async () => {
+    await sandbox.writeFile("/workspace/keep.txt", "kept");
+    await sandbox.writeFile("/workspace/.oma-egress/ca.crt", "ca-cert");
+    await sandbox.writeFile("/workspace/.oma-egress/ready.json", "{}");
+
+    const handle = await svc.snapshot({ sessionId: "sess_egress_excl", tenantId: "tn_1", sandbox });
+    expect(handle).not.toBeNull();
+
+    const fresh = new FakeSandbox();
+    const restored = await svc.restore({ sessionId: "sess_egress_excl", tenantId: "tn_1", sandbox: fresh, handle: handle! });
+    expect(restored.ok).toBe(true);
+    expect(await fresh.readFile("/workspace/keep.txt")).toBe("kept");
+    await expect(fresh.readFile("/workspace/.oma-egress/ca.crt")).rejects.toThrow();
+    await expect(fresh.readFile("/workspace/.oma-egress/ready.json")).rejects.toThrow();
+    await fresh.destroy();
+  });
+
   it("latest() returns null when no backups exist", async () => {
     const r = await svc.latest({ sessionId: "sess_none", tenantId: "tn_1" });
     expect(r).toBeNull();

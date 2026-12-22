@@ -288,6 +288,13 @@
       "when": 1796696726299,
       "tag": "0040_work_token_hash",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "6",
+      "when": 1797908582926,
+      "tag": "0041_sealed_egress_ca",
+      "breakpoints": true
     }
   ]
 }

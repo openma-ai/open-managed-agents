@@ -12,7 +12,7 @@ export type SandboxTokenIssueFailureCode =
   | "invalid_request" | "session_not_found" | "archived"
   | "stale_fence" | "scope_mismatch" | "unavailable";
 export type SandboxTokenIssueResult =
-  | { type: "issued"; token: string }
+  | { type: "issued"; token: string; egressCaCertPem?: string | null }
   /** Only after the server positively identifies an existing legacy Session.
    * Missing managed records, lookup failures and stale fences are NOT legacy.
    * The native caller may bind no token, warning and denying Vault placeholders. */

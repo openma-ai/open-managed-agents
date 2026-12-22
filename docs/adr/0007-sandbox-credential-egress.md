@@ -247,6 +247,67 @@ accepted. A sealed `sk-ant-req-v1.` bearer is accepted only as the official
 self-hosted Work `sessions_token` above, checked against the current Work
 claim.
 
+#### Per-attempt gateway-held egress CA and leaf signing (#590)
+
+The in-sandbox loopback relay (`packages/sandbox-egress`) must never generate,
+hold, or persist an egress MITM CA private key (`ca.key` never exists in the
+sandbox). Under guest root / explicit `sudo`, an in-sandbox CA private key
+would let compromised code mint arbitrary TLS certificates trusted by every
+process inside the sandbox (including across attempts on a reused warm
+sandbox).
+
+Instead, OpenMA keeps the egress CA private key exclusively on the control
+plane:
+
+- **Per-attempt ECDSA P-256 CA (`pathlen:0`)**: generated on the gateway at
+  first sandbox-token issuance for an attempt (pure WebCrypto ASN.1/DER, zero
+  extra crypto dependency), encrypted at rest with the dedicated cipher
+  purpose `"managed.egress.ca"` (Node `secrets.cipherFor("managed.egress.ca")`,
+  compatible with pluggable KMS; Cloudflare
+  `new WebCryptoAesGcm(env.PLATFORM_ROOT_SECRET, "managed.egress.ca")`), and
+  stored in `sealed_egress_ca` alongside `sandbox_token_hashes` on
+  `managed_session_executions`, `managed_environment_work`, and
+  `managed_tool_requests` across D1, PostgreSQL, MySQL, and SQLite.
+- **Atomic lifecycle fencing**: every SQL `UPDATE` that clears
+  `sandbox_token_hashes` on claim, requeue, settle, interrupt, cancel, or stop
+  clears `sealed_egress_ca = NULL` in the exact same statement. Rotating the
+  sandbox token within the same attempt (physical sandbox replacement) preserves
+  the attempt's CA; a new attempt mints a fresh CA so leaves from attempt A
+  fail TLS verification against attempt B's CA.
+- **Public CA delivery only**: `binding.json` carries only the public CA
+  certificate (`egressCaCert`), never a private key. The relay atomically
+  updates `.oma-egress/ca.crt` and `.oma-egress/ca-bundle.crt` in place before
+  publishing `ready.json`. As defense-in-depth, `.oma-egress/` is excluded from
+  workspace sync, backups, checkpoints, and snapshots.
+- **Gateway leaf signing (`POST /v1/oma/egress/sign`)**: mounted alongside
+  `resolve` and `forward` with identical `Basic base64(sessionId:token)` auth
+  (`all` or `egress` scope), per-attempt/per-session rate limiting (`429`),
+  strict DNS hostname validation (rejecting wildcards, IP literals, ports,
+  schemes, and injection characters with `400`), and live Vault resolution:
+  only hosts where `resolve` returns `inject === true` are signed (`inject ===
+  false` is rejected with `403`). The gateway itself builds the X.509 v3 leaf
+  (exactly one DNS SAN matching `hostname`, critical `BasicConstraints:
+  CA=false`, critical `KeyUsage: digitalSignature`, `ExtendedKeyUsage:
+  serverAuth`, and short validity bounded by the execution lease) and signs it
+  with the attempt's CA.
+- **Relay behavior and §8.4b resolution**: for `inject === true` hosts, the
+  relay generates an ephemeral P-256 leaf keypair in memory, calls
+  `POST /v1/oma/egress/sign`, caches the signed leaf per `(hostname, ca)`, and
+  fails closed with `502` on signing error — never falling back to direct
+  passthrough or local CA generation. For `inject === false` HTTPS hosts, the
+  relay tunnels the TLS stream directly without MITM. This resolves the §8.4b
+  conflict: `/v1/oma/egress/sign` cannot be abused as an unrestricted signing
+  oracle for arbitrary non-credential domains, while real Vault secrets still
+  never enter the sandbox (cross-credential placeholder misuse on intercepted
+  hosts and plaintext HTTP placeholders remain refused with `403`).
+- **Long-lived process truststore caveat**: updating `ca.crt` and
+  `ca-bundle.crt` atomically in place covers newly spawned clients (`curl`,
+  `gh`, Node, Python, Go) across attempts on a reused warm sandbox, but
+  long-lived processes that cache system or custom truststores once at startup
+  (such as JVMs reading `cacerts` / `javax.net.ssl.trustStore` or resident
+  daemons reading `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` only on boot) will
+  not pick up a rotated attempt CA until restarted or explicitly reloaded.
+
 ## Provider mapping
 
 Adapters report one of three enforcement levels:

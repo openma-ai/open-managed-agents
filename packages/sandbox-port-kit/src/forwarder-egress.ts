@@ -63,7 +63,19 @@ export function createForwarderEgress<R extends object>(
         vaultIds: [...new Set(substitutions.map((item) => item.credentialId))],
       },
       relay: { endpoint: deps.gateway.endpoint.url },
-      issueToken: async () => deps.gateway.issueToken({ scope: input.scope, attempt: attemptOfFence(input.fence), sandbox: await vendor.sandboxIdentity?.(input.runtime) ?? input.runtime }),
+      issueToken: async () => {
+        const target = {
+          scope: input.scope,
+          attempt: attemptOfFence(input.fence),
+          sandbox: await vendor.sandboxIdentity?.(input.runtime) ?? input.runtime,
+        };
+        if (deps.gateway.issueEgressCredential !== undefined) {
+          const issued = await deps.gateway.issueEgressCredential(target);
+          if (!issued.egressCaCert) throw new Error("Sandbox credential relay requires a per-attempt egress CA certificate");
+          return { token: issued.token, egressCaCert: issued.egressCaCert };
+        }
+        return deps.gateway.issueToken(target);
+      },
       placeholders: async () => placeholders,
     });
     input.signal.throwIfAborted();

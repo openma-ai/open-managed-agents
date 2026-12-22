@@ -5,9 +5,15 @@
 // `unavailable` (gateways answer 503), never a rejection.
 
 import type { SessionExecutionAttemptRef } from "@open-managed-agents/session-runtime/execution-lease";
+import {
+  extractEgressCaCertPem,
+  generateEgressCa,
+  sealEgressCa,
+  type EgressCaCipher,
+} from "./egress-ca";
 import { generateSandboxToken, sandboxTokenSha256 } from "./sandbox-token";
 import { isSandboxTokenScope, sandboxTokenScopeAdmits, type SandboxTokenChannel, type SandboxTokenScope } from "./sandbox-token-scope";
-import type { SandboxTokenAttempt, SandboxTokenSession, SandboxTokenStore } from "./sandbox-token-store";
+import type { SandboxTokenAttempt, SandboxTokenEgressCaBinding, SandboxTokenSession, SandboxTokenStore } from "./sandbox-token-store";
 
 export interface SandboxTokenResolution {
   workspaceId: string;
@@ -66,14 +72,29 @@ export interface ExpectedSandboxSession {
   agent: { id: string; version: number };
 }
 
-/** Atomically replace the running attempt's sole token hash: every prior
- * token is immediately invalid, with no grace period. `expected` is the
- * ACP pin (Session environment and agent). */
-export async function issueSandboxToken(
+export interface IssueSandboxTokenOptions {
+  scope: SandboxTokenScope;
+  expected?: ExpectedSandboxSession;
+  now?: () => number;
+  /** When supplied, ensures a per-attempt egress CA is generated and sealed onto
+   * the attempt row on first token issuance, and preserved on same-attempt rotations (#590). */
+  egressCaCipher?: EgressCaCipher;
+}
+
+export interface IssuedSandboxCredential {
+  token: string;
+  /** Public PEM of the per-attempt egress CA certificate (never the private key). */
+  egressCaCertPem: string | null;
+}
+
+/** Atomically replace the running attempt's sole token hash and ensure its
+ * per-attempt egress CA exists (when `egressCaCipher` is provided). Returns
+ * both the opaque token and the public CA certificate PEM for `binding.json`. */
+export async function issueSandboxCredential(
   store: SandboxTokenStore,
   fence: SessionExecutionAttemptRef | null | undefined,
-  options: { scope: SandboxTokenScope; expected?: ExpectedSandboxSession; now?: () => number },
-): Promise<string> {
+  options: IssueSandboxTokenOptions,
+): Promise<IssuedSandboxCredential> {
   if (!fence) throw new Error("Sandbox token requires a current Session Execution fence");
   // No default: the issuing host states the harness placement (sandboxTokenScopeFor).
   if (!isSandboxTokenScope(options.scope)) throw new Error("Sandbox token requires a scope (\"all\" or \"egress\")");
@@ -88,8 +109,37 @@ export async function issueSandboxToken(
     throw new Error("Sandbox token requires the pinned Session agent (child ACP capabilities are not supported)");
   }
   const token = generateSandboxToken();
-  const replaced = await store.replaceTokenHash({ fence, tokenSha256: (await sandboxTokenSha256(token))!, scope: options.scope, nowMs: (options.now ?? Date.now)() });
+  const nowMs = (options.now ?? Date.now)();
+  let observedSealedCa: string | null = null;
+  const cipher = options.egressCaCipher;
+  const egressCa: SandboxTokenEgressCaBinding | undefined = cipher === undefined
+    ? undefined
+    : {
+        create: async () => sealEgressCa(await generateEgressCa({ nowMs }), cipher),
+        observe: (sealed) => { observedSealedCa = sealed; },
+      };
+  const replaced = await store.replaceTokenHash({
+    fence,
+    tokenSha256: (await sandboxTokenSha256(token))!,
+    scope: options.scope,
+    nowMs,
+    ...(egressCa === undefined ? {} : { egressCa }),
+  });
   if (replaced === "stale") throw new Error("Sandbox token Session Execution fence is stale");
   if (replaced === "scope_mismatch") throw new Error(`Sandbox token scope ${options.scope} differs from this execution attempt's`);
-  return token;
+  return {
+    token,
+    egressCaCertPem: extractEgressCaCertPem(observedSealedCa),
+  };
+}
+
+/** Atomically replace the running attempt's sole token hash: every prior
+ * token is immediately invalid, with no grace period. `expected` is the
+ * ACP pin (Session environment and agent). */
+export async function issueSandboxToken(
+  store: SandboxTokenStore,
+  fence: SessionExecutionAttemptRef | null | undefined,
+  options: IssueSandboxTokenOptions,
+): Promise<string> {
+  return (await issueSandboxCredential(store, fence, options)).token;
 }

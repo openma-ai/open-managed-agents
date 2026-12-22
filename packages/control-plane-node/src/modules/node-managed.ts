@@ -87,8 +87,8 @@ import { nanoid } from "nanoid";
 import { toLegacyHarnessAgentConfig, toLegacyHarnessEnvironmentConfig, resolveNodeManagedAuxiliaryToolModel } from "../lib/node-managed-agent-codec.js";
 import { NodeManagedConfirmedToolExecutor } from "../lib/node-managed-confirmed-tool-executor.js";
 import { NodeManagedOutcomeEvaluator } from "../lib/node-managed-outcome-evaluator.js";
-import { ManagedCredentialResolver, createCredentialEgressRelay } from "@open-managed-agents/managed-credential-resolver";
-import { authenticateSandboxEgress, createVaultPlaceholders } from "@open-managed-agents/sandbox-gateway";
+import { ManagedCredentialResolver, createCredentialEgressRelay, createEgressSignRateLimiter } from "@open-managed-agents/managed-credential-resolver";
+import { authenticateSandboxEgress, createVaultPlaceholders, EGRESS_CA_CIPHER_PURPOSE } from "@open-managed-agents/sandbox-gateway";
 import { isSessionExecutionFenceActive, sessionExecutionLeasesFrom, type SessionExecutionAttemptRef } from "@open-managed-agents/session-runtime/execution-lease";
 import { acpSessionMcpReceiptsFact, sessionTurnResourceGuidance } from "@open-managed-agents/session-runtime";
 import { HttpMcpOAuth, webCryptoMcpOAuthPkce, webCryptoMcpOAuthCliSecrets } from "@open-managed-agents/managed-agents-adapters-http";
@@ -254,10 +254,11 @@ export async function createManagedNodeRuntime(
       : isSessionExecutionFenceActive(managedSessionExecutionLeases, fence);
   }
 
+  const managedEgressCaCrypto = secrets?.cipherFor(EGRESS_CA_CIPHER_PURPOSE) ?? null;
+  const egressSignRateLimit = createEgressSignRateLimiter();
   const managedAcpCapabilities = createNodeManagedAcpCapabilities({
-    gatewayBaseUrl: config.http.publicBaseUrl,
-    now: () => new Date(),
-    sql,
+    gatewayBaseUrl: config.http.publicBaseUrl, now: () => new Date(), sql,
+    ...(managedEgressCaCrypto ? { egressCaCipher: managedEgressCaCrypto } : {}),
   });
 
   const managedSessionOutputCollector = new NodeManagedSessionOutputCollector({
@@ -327,6 +328,7 @@ export async function createManagedNodeRuntime(
     }),
     substitutions: (context) => repositoryEgress.substitutions(context, () => managedCredentialResolver),
     token: (attempt, harness, sandbox) => managedAcpCapabilities.issueEgress(attempt, harness, sandbox),
+    credential: (attempt, harness, sandbox) => managedAcpCapabilities.issueEgressCredential(attempt, harness, sandbox),
     relay: () => !platformRootSecret || !config.http.publicBaseUrl ? null
       : { issue: (attempt, harness, sandbox) => managedAcpCapabilities.issueEgress(attempt, harness, sandbox), endpoint: config.http.publicBaseUrl },
     isFenceActive: isManagedSessionExecutionFenceActive,
@@ -1045,11 +1047,11 @@ export async function createManagedNodeRuntime(
     ...(platformRootSecret ? { placeholders: createVaultPlaceholders(platformRootSecret) } : {}),
   }, capSpecs);
   const managedCredentialEgressRoutes = buildCredentialEgressRoutes(() => {
-    if (!platformRootSecret) throw new Error("Credential relay is not configured");
+    if (!platformRootSecret || managedEgressCaCrypto === null) throw new Error("Credential relay is not configured");
     return createCredentialEgressRelay({
       credentials: repositoryEgress.relayCredentials(managedCredentialResolver),
       authenticate: authorization => authenticateSandboxEgress(managedAcpCapabilities.tokens, authorization),
-      send: sendDirectHttps,
+      egressCaCipher: managedEgressCaCrypto, signRateLimit: egressSignRateLimit, send: sendDirectHttps,
       log: { warn: (fields, message) => logger.warn(fields, message) },
     });
   });

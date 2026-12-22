@@ -91,6 +91,9 @@ export interface SandboxEgressDepsPort {
     /** Short-lived token bound to one Session execution attempt (#561);
      * `attempt` is null when no execution is running. */
     issueToken(input: { scope: RuntimeResourceScope; attempt: SessionExecutionAttemptRef | null; sandbox?: object | string }): Promise<string>;
+    /** Companion returning both the attempt token and the public per-attempt
+     * egress CA certificate PEM (#590, never the private key). */
+    issueEgressCredential?(input: { scope: RuntimeResourceScope; attempt: SessionExecutionAttemptRef | null; sandbox?: object | string }): Promise<{ token: string; egressCaCert: string | null }>;
     authenticate(id: { via: "token"; token: string } | { via: "source"; claim: SourceClaim }): Promise<EgressScope | null>;
     /** = createCredentialEgressCore: policy decision first, then credential substitution. */
     handle(scope: EgressScope, req: PlainRequest): Promise<Response>;

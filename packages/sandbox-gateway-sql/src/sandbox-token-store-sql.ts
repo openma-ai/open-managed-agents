@@ -18,7 +18,8 @@ export interface SessionRow {
 }
 interface FoundRow extends SessionRow {
   execution_id: string | null; attempt_id: string | null; owner_id: string | null; generation: number | string | null;
-  claimed_at_ms: number | string | null; lease_expires_at_ms: number | string | null; sandbox_token_hashes: string | null;
+  claimed_at_ms: number | string | null; lease_expires_at_ms: number | string | null;
+  sandbox_token_hashes: string | null; sealed_egress_ca: string | null;
 }
 
 export function sessionOf(row: SessionRow): SandboxTokenSession {
@@ -76,7 +77,7 @@ export function createSqlSandboxTokenStore(sql: SqlClient): SandboxTokenStore {
       const row = await sql.prepare(
         `SELECT s.id, s.workspace_id, s.document, s.archived_at, s.environment_id, s.agent_id, s.agent_version,
                 e.id AS execution_id, e.attempt_id, e.owner_id, e.generation,
-                e.claimed_at_ms, e.lease_expires_at_ms, e.sandbox_token_hashes
+                e.claimed_at_ms, e.lease_expires_at_ms, e.sandbox_token_hashes, e.sealed_egress_ca
            FROM managed_sessions s
            LEFT JOIN managed_session_executions e
              ON e.workspace_id = s.workspace_id AND e.session_id = s.id
@@ -91,6 +92,7 @@ export function createSqlSandboxTokenStore(sql: SqlClient): SandboxTokenStore {
         ? {
             executionId: row.execution_id, attemptId: row.attempt_id, ownerId: row.owner_id, generation: Number(row.generation),
             claimedAtMs: Number(row.claimed_at_ms), leaseExpiresAtMs: Number(row.lease_expires_at_ms), tokenScope: entry.scope,
+            sealedEgressCa: row.sealed_egress_ca ?? null,
           }
         : null;
       return { session, attempt };
@@ -104,27 +106,46 @@ export function createSqlSandboxTokenStore(sql: SqlClient): SandboxTokenStore {
     // Compare-and-set replaces the complete column with one hash. A concurrent
     // rotation makes this write retry; old hashes never survive a commit. The fence and lease are in the
     // WHERE clause, so a settle / take-over committed first makes it stale.
-    async replaceTokenHash({ fence, tokenSha256, scope, nowMs }) {
+    async replaceTokenHash({ fence, tokenSha256, scope, nowMs, egressCa }) {
+      let pendingSealedCa: string | null = null;
       for (let attempt = 0; attempt < REPLACE_RETRIES; attempt++) {
         const current = await sql.prepare(
-          `SELECT sandbox_token_hashes FROM managed_session_executions
+          `SELECT sandbox_token_hashes, sealed_egress_ca FROM managed_session_executions
             WHERE workspace_id = ? AND id = ? AND session_id = ? AND state = 'running'
               AND attempt_id = ? AND owner_id = ? AND generation = ? AND lease_expires_at_ms > ?`,
         ).bind(fence.workspaceId, fence.executionId, fence.sessionId, fence.attemptId, fence.ownerId, fence.generation, nowMs)
-          .first<{ sandbox_token_hashes: string | null }>();
+          .first<{ sandbox_token_hashes: string | null; sealed_egress_ca: string | null }>();
         if (current === null) return "stale";
         const set = entries(current.sandbox_token_hashes);
         // One attempt, one harness placement: a re-sign keeps the scope.
         if (set.some((entry) => entry.scope !== scope)) return "scope_mismatch";
-        if (set.some((entry) => entry.hash === tokenSha256)) return "replaced";
+        let nextSealedCa = current.sealed_egress_ca ?? null;
+        if (nextSealedCa === null && egressCa !== undefined) {
+          pendingSealedCa ??= await egressCa.create();
+          nextSealedCa = pendingSealedCa;
+        }
+        if (set.some((entry) => entry.hash === tokenSha256) && (current.sealed_egress_ca != null || nextSealedCa === null)) {
+          egressCa?.observe(current.sealed_egress_ca ?? null);
+          return "replaced";
+        }
         const result = await sql.prepare(
-          `UPDATE managed_session_executions SET sandbox_token_hashes = ?
+          `UPDATE managed_session_executions SET sandbox_token_hashes = ?, sealed_egress_ca = COALESCE(sealed_egress_ca, ?)
             WHERE workspace_id = ? AND id = ? AND session_id = ? AND state = 'running'
               AND attempt_id = ? AND owner_id = ? AND generation = ? AND lease_expires_at_ms > ?
-              AND COALESCE(sandbox_token_hashes, '') = ?`,
-        ).bind(replacementTokenHashes(tokenSha256, scope), fence.workspaceId, fence.executionId, fence.sessionId,
-          fence.attemptId, fence.ownerId, fence.generation, nowMs, current.sandbox_token_hashes ?? "").run();
-        if (result.meta.changes === 1) return "replaced";
+              AND COALESCE(sandbox_token_hashes, '') = ?
+              AND COALESCE(sealed_egress_ca, '') = ?`,
+        ).bind(
+          replacementTokenHashes(tokenSha256, scope),
+          nextSealedCa,
+          fence.workspaceId, fence.executionId, fence.sessionId,
+          fence.attemptId, fence.ownerId, fence.generation, nowMs,
+          current.sandbox_token_hashes ?? "",
+          current.sealed_egress_ca ?? "",
+        ).run();
+        if (result.meta.changes === 1) {
+          egressCa?.observe(nextSealedCa);
+          return "replaced";
+        }
       }
       throw new Error("Sandbox token replacement kept conflicting");
     },

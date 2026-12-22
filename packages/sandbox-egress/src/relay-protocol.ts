@@ -1,4 +1,5 @@
-/** The relay's wire / delivery protocol. 4 = fixed loopback port; Basic sandbox token, binding held
- * in memory and confirmed by deliveryId. The installer replaces any relay
- * that reports another protocol (older relays read the token from disk). */
-export const RELAY_PROTOCOL = 4;
+/** The relay's wire / delivery protocol. 5 = gateway-held per-attempt CA cert
+ * delivered in binding.json + remote `/v1/oma/egress/sign` leaf signing (no local
+ * `ca.key`), fixed loopback port, Basic sandbox token held in memory and confirmed
+ * by deliveryId. The installer replaces any relay reporting an older protocol. */
+export const RELAY_PROTOCOL = 5;

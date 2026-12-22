@@ -96,11 +96,11 @@ export async function clearSandboxEgress(sandbox: SandboxPort): Promise<void> {
 export async function prepareSandboxEgress(input: {
   sandbox: SandboxPort;
   scope: { workspaceId: string; sessionId: string; vaultIds: readonly string[] };
-  relay: { endpoint: string; ca?: string; upstreamCa?: string };
+  relay: { endpoint: string; ca?: string; upstreamCa?: string; egressCaCert?: string };
   /** Managed hosts own cleanup separately from the revoked execution view. */
   registerCleanup?(cleanup: (sandbox: SandboxPort) => Promise<void>): void;
-  /** The shared issuer supplies the token for this physical sandbox. */
-  issueToken(): Promise<string>;
+  /** The shared issuer supplies the token (and per-attempt public egress CA cert PEM) for this physical sandbox. */
+  issueToken(): Promise<string | { token: string; egressCaCert: string }>;
   placeholders(scope: { workspaceId: string; sessionId: string; vaultIds: readonly string[] }): Promise<Record<string, string>>;
 }): Promise<PreparedSandboxEgress> {
   const { sandbox, scope } = input;
@@ -116,12 +116,24 @@ export async function prepareSandboxEgress(input: {
   const inspect = Object.values(placeholders).some(value => value.startsWith("oma_vault_"));
   const port = await sandbox.egressRelayPort?.() ?? SANDBOX_RELAY_PORT;
   const upstreamProxy = await sandbox.egressUpstreamProxy?.();
+  const issued = await input.issueToken();
+  const token = typeof issued === "string" ? issued : issued.token;
+  const egressCaCert = typeof issued === "string" ? input.relay.egressCaCert : issued.egressCaCert;
+  if (
+    typeof egressCaCert !== "string"
+    || !egressCaCert.includes("-----BEGIN CERTIFICATE-----")
+    || !egressCaCert.includes("-----END CERTIFICATE-----")
+    || egressCaCert.includes("PRIVATE KEY")
+  ) {
+    throw new Error("Sandbox credential relay requires a per-attempt egress CA certificate");
+  }
   const binding = {
     ...input.relay,
     ...(port === SANDBOX_RELAY_PORT ? {} : { port }),
     ...(upstreamProxy === undefined ? {} : { upstreamProxy }),
     sessionId: scope.sessionId,
-    token: await input.issueToken(),
+    token,
+    egressCaCert,
     ...(inspect ? { inspect } : {}),
   };
   if (new URL(binding.endpoint).protocol !== "https:") throw new Error("Credential relay endpoint must use HTTPS");

@@ -13,5 +13,6 @@ export * from "./attempt-sandbox-token";
 export * from "./sandbox-token-scope";
 export * from "./sandbox-token-routes";
 export * from "./sandbox-token-request";
+export * from "./egress-ca";
 export * from "./sandbox-egress-credential";
 export * from "./sandbox-bearer";

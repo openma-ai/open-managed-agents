@@ -1,4 +1,13 @@
 import {
+  DEFAULT_EGRESS_LEAF_MAX_LIFETIME_MS,
+  importValidatedLeafPublicKey,
+  openEgressCa,
+  signEgressLeafCertificate,
+  validateEgressSignHostname,
+  type EgressCaCipher,
+  type SandboxEgressAttempt,
+} from "@open-managed-agents/sandbox-gateway";
+import {
   carriesVaultPlaceholder, scrubVaultValues, substituteVaultPlaceholders, substitutesOnHost,
   type VaultSubstitutionDenyRule, type VaultSubstitutionSecret,
 } from "@open-managed-agents/sandbox-gateway/vault-substitution";
@@ -6,6 +15,11 @@ import { egressRequestHeaders } from "./egress";
 import type { ManagedCredentialResolver } from "./resolver";
 
 export const EGRESS_RELAY_PATH = "/v1/oma/egress";
+const MAX_SIGN_BODY_BYTES = 8_192;
+const DEFAULT_SIGN_WINDOW_MS = 60_000;
+const DEFAULT_SIGN_MAX_PER_ATTEMPT = 60;
+const DEFAULT_SIGN_MAX_PER_SESSION = 120;
+const MAX_RATE_LIMIT_BUCKETS = 10_000;
 const HOP = ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"];
 export function relayHeaders(inbound: Headers): Headers {
   const headers = new Headers(inbound);
@@ -95,6 +109,7 @@ function egressCore(ports: CredentialEgressCorePorts) {
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers: scrubVaultValues(relayHeaders(response.headers), substitutions, injectedTokens) });
   };
   return {
+    authorize,
     async resolve(scope: CredentialEgressScope, target: string) {
       const authorized = await authorize(scope, target);
       return authorized === null ? credentialEgressDenied(400) : Response.json({ inject: authorized.target !== null || authorized.substitutes });
@@ -108,21 +123,108 @@ export function createCredentialEgressCore(ports: CredentialEgressCorePorts): Cr
   return { resolve: core.resolve, forward: (scope, input) => core.forward(scope, input.target, input.method, { headers: () => input.headers, body: async () => input.body }) };
 }
 
+export interface EgressSignRateLimitDecision {
+  allowed: boolean;
+  retryAfterSeconds?: number;
+}
+
+export interface EgressSignRateLimiter {
+  consume(input: { workspaceId: string; sessionId: string; attemptKey: string; nowMs?: number }): EgressSignRateLimitDecision;
+}
+
+export interface EgressSignRateLimiterOptions {
+  windowMs?: number;
+  maxPerAttempt?: number;
+  maxPerSession?: number;
+}
+
+/** Fixed-window per-attempt and per-session rate limiter for `POST /v1/oma/egress/sign`. */
+export function createEgressSignRateLimiter(options: EgressSignRateLimiterOptions = {}): EgressSignRateLimiter {
+  const windowMs = options.windowMs ?? DEFAULT_SIGN_WINDOW_MS;
+  const maxPerAttempt = options.maxPerAttempt ?? DEFAULT_SIGN_MAX_PER_ATTEMPT;
+  const maxPerSession = options.maxPerSession ?? DEFAULT_SIGN_MAX_PER_SESSION;
+  const attemptBuckets = new Map<string, { count: number; resetAtMs: number }>();
+  const sessionBuckets = new Map<string, { count: number; resetAtMs: number }>();
+
+  const prune = (buckets: Map<string, { count: number; resetAtMs: number }>, nowMs: number) => {
+    if (buckets.size <= MAX_RATE_LIMIT_BUCKETS) return;
+    for (const [key, entry] of buckets) {
+      if (entry.resetAtMs <= nowMs) buckets.delete(key);
+    }
+    if (buckets.size > MAX_RATE_LIMIT_BUCKETS) buckets.clear();
+  };
+
+  const peek = (buckets: Map<string, { count: number; resetAtMs: number }>, key: string, nowMs: number) => {
+    const existing = buckets.get(key);
+    if (existing !== undefined && existing.resetAtMs > nowMs) return existing;
+    return { count: 0, resetAtMs: nowMs + windowMs };
+  };
+
+  return {
+    consume({ workspaceId, sessionId, attemptKey, nowMs = Date.now() }) {
+      prune(attemptBuckets, nowMs);
+      prune(sessionBuckets, nowMs);
+      const aKey = `${workspaceId}\0${sessionId}\0${attemptKey}`;
+      const sKey = `${workspaceId}\0${sessionId}`;
+      const attempt = peek(attemptBuckets, aKey, nowMs);
+      const session = peek(sessionBuckets, sKey, nowMs);
+      if (attempt.count >= maxPerAttempt || session.count >= maxPerSession) {
+        const waitMs = Math.max(
+          attempt.count >= maxPerAttempt ? attempt.resetAtMs - nowMs : 0,
+          session.count >= maxPerSession ? session.resetAtMs - nowMs : 0,
+        );
+        return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil(waitMs / 1_000)) };
+      }
+      attempt.count += 1;
+      session.count += 1;
+      attemptBuckets.set(aKey, attempt);
+      sessionBuckets.set(sKey, session);
+      return { allowed: true };
+    },
+  };
+}
+
 /** The sandbox credential's decision (@open-managed-agents/sandbox-gateway
  * authenticateSandboxEgress): 401 only for a definite rejection, 503 when it
  * could not be checked — the forwarder exits on 401 and stays up on 5xx. */
 export type CredentialEgressAuthentication =
-  | { type: "accepted"; scope: CredentialEgressScope }
+  | { type: "accepted"; scope: CredentialEgressScope; attempt?: SandboxEgressAttempt }
   | { type: "rejected" }
   | { type: "unavailable"; error: unknown };
 export interface CredentialEgressRelayPorts extends CredentialEgressCorePorts {
   authenticate(authorization: string | null): Promise<CredentialEgressAuthentication>;
+  /** Cipher for purpose "managed.egress.ca" (Node `secrets.cipherFor`, CF `WebCryptoAesGcm`).
+   * Required to handle `POST /v1/oma/egress/sign`; omitted fails closed with 503. */
+  egressCaCipher?: EgressCaCipher;
+  /** Shared per-attempt / per-session rate limiter for `POST /v1/oma/egress/sign`. */
+  signRateLimit?: EgressSignRateLimiter;
+  /** Clock for leaf certificate validity & rate limiting (defaults to Date.now). */
+  now?: () => number;
+  /** Optional cap on leaf certificate lifetime in ms (default 1 hour, always bounded by execution lease). */
+  maxLeafLifetimeMs?: number;
 }
-export interface CredentialEgressRelay { handle(action: "resolve" | "forward", request: Request): Promise<Response> }
+export interface CredentialEgressRelay { handle(action: "resolve" | "forward" | "sign", request: Request): Promise<Response> }
+
+async function readBoundedText(request: Request, maxBytes: number): Promise<string | null> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null) {
+    const length = Number(declared);
+    if (!Number.isSafeInteger(length) || length < 0 || length > maxBytes) return null;
+  }
+  const buffer = await request.arrayBuffer();
+  if (buffer.byteLength > maxBytes) return null;
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(buffer);
+  } catch {
+    return null;
+  }
+}
 
 /** Public metadata is in outer headers; original upstream headers are a separate JSON envelope. */
 export function createCredentialEgressRelay(ports: CredentialEgressRelayPorts): CredentialEgressRelay {
   const core = egressCore(ports);
+  const signRateLimit = ports.signRateLimit ?? createEgressSignRateLimiter();
+  const now = ports.now ?? Date.now;
   return { async handle(action, request) {
     const decision = await ports.authenticate(request.headers.get("authorization"));
     if (decision.type === "rejected") return credentialEgressDenied(401);
@@ -131,6 +233,86 @@ export function createCredentialEgressRelay(ports: CredentialEgressRelayPorts): 
       return new Response("Credential relay temporarily unavailable", { status: 503 });
     }
     const scope = decision.scope;
+    if (action === "sign") {
+      if (ports.egressCaCipher === undefined) {
+        return new Response("Credential relay signing is not configured", { status: 503 });
+      }
+      const attempt = decision.attempt;
+      const nowMs = now();
+      if (!attempt || attempt.leaseExpiresAtMs <= nowMs) return credentialEgressDenied(401);
+      if (!attempt.sealedEgressCa) return credentialEgressDenied(403);
+      const attemptKey = `${attempt.executionId}:${attempt.attemptId}:${attempt.generation}`;
+      const limit = signRateLimit.consume({
+        workspaceId: scope.workspaceId,
+        sessionId: scope.sessionId,
+        attemptKey,
+        nowMs,
+      });
+      if (!limit.allowed) {
+        ports.log?.warn({
+          op: "credential_egress.sign_rate_limited",
+          workspace_id: scope.workspaceId,
+          session_id: scope.sessionId,
+          execution_id: attempt.executionId,
+          attempt_id: attempt.attemptId,
+        }, "Credential relay leaf signing rate limit exceeded");
+        return new Response("Credential relay signing rate limit exceeded", {
+          status: 429,
+          headers: { "retry-after": String(limit.retryAfterSeconds ?? 60) },
+        });
+      }
+      const rawBody = await readBoundedText(request, MAX_SIGN_BODY_BYTES);
+      if (rawBody === null) return credentialEgressDenied(400);
+      let parsed: unknown;
+      try { parsed = JSON.parse(rawBody); } catch { return credentialEgressDenied(400); }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        return credentialEgressDenied(400);
+      }
+      const record = parsed as Record<string, unknown>;
+      const hostname = validateEgressSignHostname(record.hostname);
+      if (hostname === null) return credentialEgressDenied(400);
+      if (typeof record.publicKey !== "string") return credentialEgressDenied(400);
+      try {
+        await importValidatedLeafPublicKey(record.publicKey);
+      } catch {
+        return credentialEgressDenied(400);
+      }
+      // Resolve first: ONLY sign hosts where Vault credential injection applies.
+      const authorized = await core.authorize(scope, `https://${hostname}/`);
+      if (authorized === null) return credentialEgressDenied(400);
+      if (authorized.target === null && !authorized.substitutes) {
+        return credentialEgressDenied(403);
+      }
+      let ca;
+      try {
+        ca = await openEgressCa(attempt.sealedEgressCa, ports.egressCaCipher);
+      } catch {
+        // Never log CA ciphertext, private key, or raw decryption details.
+        ports.log?.warn({
+          op: "credential_egress.ca_open_failed",
+          workspace_id: scope.workspaceId,
+          session_id: scope.sessionId,
+          execution_id: attempt.executionId,
+        }, "Failed to open attempt egress CA");
+        return new Response("Credential relay signing unavailable", { status: 503 });
+      }
+      try {
+        const signed = await signEgressLeafCertificate({
+          ca,
+          hostname,
+          publicKeyPem: record.publicKey,
+          nowMs,
+          leaseExpiresAtMs: attempt.leaseExpiresAtMs,
+          maxLifetimeMs: ports.maxLeafLifetimeMs ?? DEFAULT_EGRESS_LEAF_MAX_LIFETIME_MS,
+        });
+        return Response.json(
+          { cert: signed.certPem, expires_at: new Date(signed.notAfterMs).toISOString() },
+          { status: 200, headers: { "cache-control": "no-store" } },
+        );
+      } catch {
+        return new Response("Credential relay signing unavailable", { status: 503 });
+      }
+    }
     const target = request.headers.get("x-oma-egress-target") ?? "";
     if (action === "resolve") return core.resolve(scope, target);
     // Decoded lazily so a denied request is never parsed or buffered.

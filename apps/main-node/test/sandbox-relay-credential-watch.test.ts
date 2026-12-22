@@ -16,11 +16,13 @@ const run = promisify(execFile);
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
 
+const TEST_EGRESS_CA_CERT = "-----BEGIN CERTIFICATE-----\nMIIBtestcert\n-----END CERTIFICATE-----\n";
+
 async function relayDir() {
   const dir = await mkdtemp(join(tmpdir(), "oma-relay-watch-")); dirs.push(dir);
   const deliver = async (token: string, id: string) => {
     const staging = join(dir, `binding.${id}.next.json`);
-    await writeFile(staging, JSON.stringify({ endpoint: "https://control.example", sessionId: "session", token, deliveryId: id }), { mode: 0o600 });
+    await writeFile(staging, JSON.stringify({ endpoint: "https://control.example", sessionId: "session", token, egressCaCert: TEST_EGRESS_CA_CERT, deliveryId: id }), { mode: 0o600 });
     await run("mv", [staging, join(dir, "binding.json")]);
   };
   return { dir, deliver, holder: createRelayBindingHolder(dir) };

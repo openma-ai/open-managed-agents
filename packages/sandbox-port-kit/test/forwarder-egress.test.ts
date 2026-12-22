@@ -26,10 +26,13 @@ function vendor(applied: FirewallRules[]): SandboxVendorPort<object> {
   };
 }
 
+const TEST_CA_CERT = "-----BEGIN CERTIFICATE-----\nMIIBtestcert\n-----END CERTIFICATE-----\n";
+
 const deps: SandboxEgressDepsPort = {
   gateway: {
     endpoint: { url: "https://gw.example.com" },
     issueToken: async () => "token",
+    issueEgressCredential: async () => ({ token: "token", egressCaCert: TEST_CA_CERT }),
     authenticate: async () => null,
     handle: async () => new Response(null, { status: 403 }),
   },
@@ -62,10 +65,17 @@ describe("relay pass binding (design §0.0 rule 10)", () => {
     };
     let issued = 0;
     const holder = attemptSandboxTokens();
-    const issue = async () => "token-" + ++issued;
-    const harnessEnv = async () => ({ ANTHROPIC_AUTH_TOKEN: await holder.token(attemptOfFence(fence)!, issue) });
+    const issue = async () => ({ token: "token-" + ++issued, egressCaCertPem: TEST_CA_CERT });
+    const harnessEnv = async () => ({ ANTHROPIC_AUTH_TOKEN: (await holder.credential(attemptOfFence(fence)!, issue)).token });
     const { ports: { egress } } = createSandboxPorts({ name: "consumer-test", lifecycle: {} as never, vendor: { ...vendor([]), asSandboxPort: () => runtime } }, { storage: {} as never, egress: {
-      gateway: { ...deps.gateway, issueToken: async ({ attempt, sandbox }) => holder.relayDelivery(attempt!, issue, sandbox) },
+      gateway: {
+        ...deps.gateway,
+        issueToken: async ({ attempt, sandbox }) => (await holder.relayCredential(attempt!, issue, sandbox)).token,
+        issueEgressCredential: async ({ attempt, sandbox }) => {
+          const cred = await holder.relayCredential(attempt!, issue, sandbox);
+          return { token: cred.token, egressCaCert: cred.egressCaCertPem };
+        },
+      },
     } });
     const policy = { ...limited, substitutions: [{ credentialId: "vault:TOKEN", envName: "TOKEN", placeholder: "oma_ph_1", hosts: [], inject: { header: true, body: false } }] };
     const input = { runtime, scope, fence, policy, signal };
@@ -89,7 +99,11 @@ describe("relay pass binding (design §0.0 rule 10)", () => {
   const attachWith = async (attachFence: typeof fence) => {
     const issued: unknown[] = [];
     const egress = createForwarderEgress(vendor([]), {
-      gateway: { ...deps.gateway, issueToken: async (input) => { issued.push(input.attempt); return "pass"; } },
+      gateway: {
+        ...deps.gateway,
+        issueToken: async (input) => { issued.push(input.attempt); return "pass"; },
+        issueEgressCredential: async (input) => { issued.push(input.attempt); return { token: "pass", egressCaCert: TEST_CA_CERT }; },
+      },
     });
     await egress.attach({ runtime: {}, scope, fence: attachFence, policy: withVault, signal }).catch(() => undefined);
     return issued;

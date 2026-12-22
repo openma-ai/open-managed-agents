@@ -239,7 +239,7 @@ export class CloudflareBridgeRuntime
     this.#runtimeId = input.runtimeId;
     this.#store = input.checkpointStore;
     this.#prefix = safePrefix(input.checkpointKeyPrefix);
-    this.#excludes = input.checkpointExcludes ?? [];
+    this.#excludes = [...new Set([...(input.checkpointExcludes ?? []), ".oma-egress"])];
     this.#maxHydrateBytes = input.maxHydrateBytes ?? defaultMaxHydrateBytes;
     this.#fetch = input.fetch ?? globalThis.fetch.bind(globalThis);
     if (this.#baseUrl === "" || this.#apiKey === "" || this.#runtimeId === "") {

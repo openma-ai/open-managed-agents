@@ -27,6 +27,16 @@ export interface SandboxTokenAttempt {
   /** The scope stored with the presented hash, as read (validated by the
    * caller: anything but "all" / "egress" is rejected). */
   tokenScope: unknown;
+  /** Sealed per-attempt egress CA column stored beside `sandbox_token_hashes` (#590). */
+  sealedEgressCa?: string | null;
+}
+
+/** Lazy per-attempt CA creation/observation hook for `replaceTokenHash` (#590).
+ * The store calls `create()` ONLY when the attempt row does not yet hold a
+ * `sealed_egress_ca`; same-attempt token rotations keep the existing CA. */
+export interface SandboxTokenEgressCaBinding {
+  create(): Promise<string>;
+  observe(sealedEgressCa: string | null): void;
 }
 
 export interface SandboxTokenStore {
@@ -39,5 +49,11 @@ export interface SandboxTokenStore {
   /** Atomically replaces all previous hashes with one scoped hash, only
    * while `fence` is the running attempt with a live lease. `scope_mismatch`: the attempt already holds tokens of the
    * other scope (an attempt has one harness placement). */
-  replaceTokenHash(input: { fence: SessionExecutionAttemptRef; tokenSha256: string; scope: SandboxTokenScope; nowMs: number }): Promise<"replaced" | "stale" | "scope_mismatch">;
+  replaceTokenHash(input: {
+    fence: SessionExecutionAttemptRef;
+    tokenSha256: string;
+    scope: SandboxTokenScope;
+    nowMs: number;
+    egressCa?: SandboxTokenEgressCaBinding;
+  }): Promise<"replaced" | "stale" | "scope_mismatch">;
 }

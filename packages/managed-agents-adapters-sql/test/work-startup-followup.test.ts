@@ -7,12 +7,12 @@ const claim={workspaceId:"ws",environmentId:"env",sessionId:"s",workId:"w",gener
 async function fixture(client?:SqlClient){
  const sql=client??await createBetterSqlite3SqlClient(":memory:");
  await sql.exec(`CREATE TABLE managed_sessions(workspace_id TEXT,id TEXT,document TEXT,revision INTEGER,created_at INTEGER,updated_at INTEGER,archived_at INTEGER,environment_id TEXT,agent_id TEXT,agent_version INTEGER,deployment_id TEXT,status TEXT,PRIMARY KEY(workspace_id,id));
- CREATE TABLE managed_environment_work(workspace_id TEXT,environment_id TEXT,id TEXT,session_id TEXT,state TEXT,claim_generation INTEGER,claim_at INTEGER,heartbeat_ttl_seconds INTEGER,revision INTEGER,document TEXT,claim_worker_id TEXT,created_at INTEGER,PRIMARY KEY(workspace_id,id));
+ CREATE TABLE managed_environment_work(workspace_id TEXT,environment_id TEXT,id TEXT,session_id TEXT,state TEXT,claim_generation INTEGER,claim_at INTEGER,heartbeat_ttl_seconds INTEGER,revision INTEGER,document TEXT,claim_worker_id TEXT,created_at INTEGER,sandbox_token_hashes TEXT,sealed_egress_ca TEXT,PRIMARY KEY(workspace_id,id));
  CREATE TABLE managed_session_events(workspace_id TEXT,session_id TEXT,thread_id TEXT,id TEXT,type TEXT,document TEXT,processed_at INTEGER,PRIMARY KEY(workspace_id,session_id,id));
  CREATE TABLE managed_session_initial_events(workspace_id TEXT,session_id TEXT,sequence INTEGER,document TEXT,PRIMARY KEY(workspace_id,session_id,sequence));`);
  const now=new Date().toISOString();const session={id:"s",agent:{id:"a",version:1},status:"idle",environmentId:"env",archivedAt:null,updatedAt:now,budget:null,usage:{},outcomeEvaluations:[]};
  await sql.prepare("INSERT INTO managed_sessions VALUES ('ws','s',?,4,0,0,NULL,'env','a',1,NULL,'idle')").bind(JSON.stringify(session)).run();
- await sql.prepare("INSERT INTO managed_environment_work VALUES ('ws','env','w','s','active',2,?,90,3,'{}','new-holder',0)").bind(Date.now()).run();
+ await sql.prepare("INSERT INTO managed_environment_work VALUES ('ws','env','w','s','active',2,?,90,3,'{}','new-holder',0,'[{\"h\":\"aa\",\"s\":\"egress\"}]','{\"v\":1}')").bind(Date.now()).run();
  const add=async(id:string,event:object,revision:number,source:object={})=>sql.prepare("INSERT INTO managed_session_events VALUES ('ws','s',NULL,?,?,?,0)").bind(id,(event as {type:string}).type,JSON.stringify({id,processedAt:now,...event,source_position:{revision,index:0,...source}})).run();
  await add("old",{type:"user.message",content:[]},1,{consumed_by_execution_id:"old",consumption_claim:{workId:"w",generation:1,holder:"old-holder"}});
  await add("done",{type:"session.status_idle",stopReason:{type:"end_turn"}},2,{execution_id:"old",environment_work:{workId:"w",generation:1}});

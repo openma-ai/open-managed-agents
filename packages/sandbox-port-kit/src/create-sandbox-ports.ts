@@ -19,9 +19,18 @@ export function createSandboxPorts<R extends object>(
   const bind = async (input: Parameters<SandboxEgressPort<R>["attach"]>[0]) => {
     input.signal.throwIfAborted();
     const attempt = attemptOfFence(input.fence);
-    if (attempt !== null && native?.tokenBinding !== "native") await deps.egress.gateway.issueToken({
-      scope: input.scope, attempt, sandbox: await adapter.vendor.sandboxIdentity?.(input.runtime) ?? input.runtime,
-    });
+    if (attempt !== null && native?.tokenBinding !== "native") {
+      const target = {
+        scope: input.scope,
+        attempt,
+        sandbox: await adapter.vendor.sandboxIdentity?.(input.runtime) ?? input.runtime,
+      };
+      if (deps.egress.gateway.issueEgressCredential !== undefined) {
+        await deps.egress.gateway.issueEgressCredential(target);
+      } else {
+        await deps.egress.gateway.issueToken(target);
+      }
+    }
     input.signal.throwIfAborted();
   };
   const egress: SandboxEgressPort<R> = {

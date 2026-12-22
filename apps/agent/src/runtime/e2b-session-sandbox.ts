@@ -80,6 +80,7 @@ export interface E2BWorkAuthority {
   attempt: SessionExecutionAttemptRef;
   isCurrent(): Promise<boolean>;
   token(sandbox: object | string): Promise<string>;
+  credential?(sandbox: object | string): Promise<{ token: string; egressCaCertPem: string | null }>;
 }
 
 export interface E2BSessionSandboxOptions {
@@ -202,6 +203,8 @@ export function createE2BSessionSandbox(input: {
   /** The sandbox token for one relay delivery of `attempt` (SessionDO's
    * attemptSandboxTokens over the main worker's issueSandboxToken). */
   relayToken(attempt: SessionExecutionAttemptRef, sandbox?: object | string): Promise<string>;
+  /** Companion returning both token and per-attempt public egress CA cert PEM (#590). */
+  relayCredential?(attempt: SessionExecutionAttemptRef, sandbox?: object | string): Promise<{ token: string; egressCaCertPem: string | null }>;
   /** Schedules the idle pause (design §0.0 rule 11) `pauseMs` = IDLE_MS. */
   idleTimer?: Omit<SessionSandboxIdleTimer, "pauseMs">;
 }): E2BSessionSandbox {
@@ -291,6 +294,19 @@ export function createE2BSessionSandbox(input: {
               if (attempt === null) return UNFENCED_SANDBOX_TOKEN;
               return input.workAuthority !== undefined ? input.workAuthority.token(sandbox ?? {}) : input.relayToken(attempt, sandbox);
             },
+            ...(input.workAuthority?.credential !== undefined || input.relayCredential !== undefined
+              ? {
+                  issueEgressCredential: async ({ attempt, sandbox }) => {
+                    if (attempt === null) return { token: UNFENCED_SANDBOX_TOKEN, egressCaCert: null };
+                    const issued = input.workAuthority !== undefined
+                      ? (input.workAuthority.credential !== undefined
+                          ? await input.workAuthority.credential(sandbox ?? {})
+                          : { token: await input.workAuthority.token(sandbox ?? {}), egressCaCertPem: null })
+                      : await input.relayCredential!(attempt, sandbox);
+                    return { token: issued.token, egressCaCert: issued.egressCaCertPem };
+                  },
+                }
+              : {}),
             authenticate: async () => null,
             handle: async () => new Response(`Credential egress is served by the control plane at ${EGRESS_RELAY_PATH}`, { status: 404 }),
           },

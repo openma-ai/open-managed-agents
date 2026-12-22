@@ -11,8 +11,16 @@ import type { SandboxTokenStore } from "./sandbox-token-store";
 
 export interface SandboxEgressScope { workspaceId: string; sessionId: string; vaultIds: readonly string[] }
 
+export interface SandboxEgressAttempt {
+  executionId: string;
+  attemptId: string;
+  generation: number;
+  leaseExpiresAtMs: number;
+  sealedEgressCa: string | null;
+}
+
 export type SandboxEgressDecision =
-  | { type: "accepted"; scope: SandboxEgressScope }
+  | { type: "accepted"; scope: SandboxEgressScope; attempt: SandboxEgressAttempt }
   | { type: "rejected" }
   | { type: "unavailable"; error: unknown };
 
@@ -41,6 +49,16 @@ export async function authenticateSandboxEgressSha256(
 
 function egressDecision(decision: SandboxTokenDecision): SandboxEgressDecision {
   if (decision.type !== "accepted") return decision;
-  const { session } = decision;
-  return { type: "accepted", scope: { workspaceId: session.workspaceId, sessionId: session.sessionId, vaultIds: session.vaultIds } };
+  const { session, attempt } = decision;
+  return {
+    type: "accepted",
+    scope: { workspaceId: session.workspaceId, sessionId: session.sessionId, vaultIds: session.vaultIds },
+    attempt: {
+      executionId: attempt.executionId,
+      attemptId: attempt.attemptId,
+      generation: attempt.generation,
+      leaseExpiresAtMs: attempt.leaseExpiresAtMs,
+      sealedEgressCa: attempt.sealedEgressCa ?? null,
+    },
+  };
 }

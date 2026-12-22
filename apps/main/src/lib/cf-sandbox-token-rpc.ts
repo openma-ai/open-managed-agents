@@ -1,9 +1,16 @@
 import type { SandboxTokenIssueRequest, SandboxTokenIssueResult } from "@open-managed-agents/shared";
-import { issueSandboxToken, sandboxHarnessPlacement, sandboxTokenScopeFor, type SandboxTokenStore } from "@open-managed-agents/sandbox-gateway";
+import {
+  issueSandboxCredential,
+  sandboxHarnessPlacement,
+  sandboxTokenScopeFor,
+  type EgressCaCipher,
+  type SandboxTokenStore,
+} from "@open-managed-agents/sandbox-gateway";
 
 type Failure = Extract<SandboxTokenIssueResult, { type: "failed" }>;
 interface Dependencies {
   store: SandboxTokenStore;
+  egressCaCipher?: EgressCaCipher;
   legacySession(input: SandboxTokenIssueRequest): Promise<{ archivedAt: string | null } | null>;
   legacyFenceActive(input: SandboxTokenIssueRequest): Promise<boolean>;
   report(error: unknown): void;
@@ -30,8 +37,19 @@ export async function issueCfSandboxTokenResult(deps: Dependencies, input: Sandb
     phase = "token_replace";
     let replacement: "replaced" | "stale" | "scope_mismatch" | undefined;
     try {
-      const token = await issueSandboxToken({ ...deps.store, findSession: async () => session, replaceTokenHash: async value => (replacement = await deps.store.replaceTokenHash(value)) }, attempt, { scope: sandboxTokenScopeFor(sandboxHarnessPlacement(input.harness)) });
-      return { type: "issued", token };
+      const issued = await issueSandboxCredential(
+        { ...deps.store, findSession: async () => session, replaceTokenHash: async value => (replacement = await deps.store.replaceTokenHash(value)) },
+        attempt,
+        {
+          scope: sandboxTokenScopeFor(sandboxHarnessPlacement(input.harness)),
+          ...(deps.egressCaCipher === undefined ? {} : { egressCaCipher: deps.egressCaCipher }),
+        },
+      );
+      return {
+        type: "issued",
+        token: issued.token,
+        ...(issued.egressCaCertPem === null ? {} : { egressCaCertPem: issued.egressCaCertPem }),
+      };
     } catch (error) {
       if (replacement === "stale") return failed(phase, "stale_fence", "Sandbox token Session Execution fence is stale");
       if (replacement === "scope_mismatch") return failed(phase, "scope_mismatch", "Sandbox token scope differs from this execution attempt");

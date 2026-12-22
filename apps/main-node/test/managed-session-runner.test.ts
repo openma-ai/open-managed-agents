@@ -294,7 +294,7 @@ describe("DefaultNodeManagedSessionRunner", () => {
           placeholders: async (scope) => scope.vaultIds.includes("vlt_a")
             ? { GITHUB_TOKEN: "__cap_managed__" } : { GITLAB_TOKEN: "__cap_managed__" },
           relay: { endpoint: "https://control.example" },
-          issueToken: async () => generateSandboxToken(),
+          issueToken: async () => ({ token: generateSandboxToken(), egressCaCert: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n" }),
         });
       },
       outcomes: { evaluate: async () => { throw new Error("unused"); } },
@@ -643,7 +643,8 @@ describe("DefaultNodeManagedSessionRunner", () => {
       try {
         await prepareSandboxEgress({
           sandbox, scope: { workspaceId: "workspace_01", sessionId: session.id, vaultIds: ["vault_test"] },
-          relay: { endpoint: "https://example.test" }, issueToken: async () => "fake-token",
+          relay: { endpoint: "https://example.test" },
+          issueToken: async () => ({ token: "fake-token", egressCaCert: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n" }),
           placeholders: async () => { resolving.resolve(); return lookup.promise; },
         });
       } catch (error) { refreshError = error; throw error; }
@@ -726,7 +727,8 @@ describe("DefaultNodeManagedSessionRunner", () => {
       if (failRefresh) throw new Error("refresh failure");
       await prepareSandboxEgress({
         sandbox, registerCleanup, scope: { workspaceId: "workspace_01", sessionId: session.id, vaultIds: ["vault_test"] },
-        relay: { endpoint: "https://example.test" }, issueToken: async () => "fake-token",
+        relay: { endpoint: "https://example.test" },
+        issueToken: async () => ({ token: "fake-token", egressCaCert: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n" }),
         placeholders: async () => ({ TOKEN: "placeholder" }),
       });
     });

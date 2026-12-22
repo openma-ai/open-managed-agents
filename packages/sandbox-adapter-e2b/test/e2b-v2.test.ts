@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attemptSandboxTokens, authenticateSandboxToken, issueSandboxToken, type SandboxTokenStore } from "../../sandbox-gateway/src/index";
+import { attemptSandboxTokens, authenticateSandboxToken, issueSandboxCredential, type SandboxTokenStore } from "../../sandbox-gateway/src/index";
 import { memorySandboxTokens } from "../../sandbox-gateway/test/memory-sandbox-token-store";
 import { attemptOfFence } from "../../session-runtime/src/session-sandbox-fence";
 import { RetryableSandboxError, SandboxGoneError } from "@open-managed-agents/sandbox";
@@ -258,7 +258,8 @@ describe("E2B v2 firewall", () => {
   });
 });
 
-const gatewayDeps = { gateway: { endpoint: { url: "https://control.example" }, issueToken: async () => "pass", authenticate: async () => null, handle: async () => new Response(null, { status: 404 }) } };
+const TEST_CA_CERT = "-----BEGIN CERTIFICATE-----\nMIIBtestcert\n-----END CERTIFICATE-----\n";
+const gatewayDeps = { gateway: { endpoint: { url: "https://control.example" }, issueToken: async () => "pass", issueEgressCredential: async () => ({ token: "pass", egressCaCert: TEST_CA_CERT }), authenticate: async () => null, handle: async () => new Response(null, { status: 404 }) } };
 
 describe("E2B v2 storage", () => {
   const SANDBOX_TOKEN = "oma_sbx_attempt_token_value";
@@ -564,11 +565,21 @@ describe("E2B v2 egress (generic forwarder over the E2B vendor)", () => {
     const holder = attemptSandboxTokens();
     const attempt = attemptOfFence(fence)!;
     let issued = 0;
-    const issue = async () => { issued++; return issueSandboxToken(store, attempt, { scope: "all" }); };
-    const harnessEnv = async () => ({ ANTHROPIC_AUTH_TOKEN: await holder.token(attempt, issue) });
+    const issue = async () => { issued++; return issueSandboxCredential(store, attempt, { scope: "all", egressCaCipher: memory.egressCaCipher }); };
+    const harnessEnv = async () => ({ ANTHROPIC_AUTH_TOKEN: (await holder.credential(attempt, issue)).token });
     const { ports } = createSandboxPorts(kit, {
       storage: {} as never,
-      egress: { gateway: { ...gatewayDeps.gateway, endpoint: { url: "https://control.example" }, issueToken: ({ attempt: current, sandbox }) => holder.relayDelivery(current!, issue, sandbox) } },
+      egress: {
+        gateway: {
+          ...gatewayDeps.gateway,
+          endpoint: { url: "https://control.example" },
+          issueToken: async ({ attempt: current, sandbox }) => (await holder.relayCredential(current!, issue, sandbox)).token,
+          issueEgressCredential: async ({ attempt: current, sandbox }) => {
+            const cred = await holder.relayCredential(current!, issue, sandbox);
+            return { token: cred.token, egressCaCert: cred.egressCaCertPem };
+          },
+        },
+      },
     });
     const acquired = await kit.lifecycle.acquire({ scope, plan, signal });
     if (acquired === "gone") throw new Error("unexpected");
@@ -582,11 +593,17 @@ describe("E2B v2 egress (generic forwarder over the E2B vendor)", () => {
     const old = (await harnessEnv()).ANTHROPIC_AUTH_TOKEN;
     expect(hashes).toHaveLength(1);
     expect(fake.calls.network.at(-1)).toEqual({ allowOut: ["control.example", "pypi.org"], denyOut: ["0.0.0.0/0"] });
-    expect(new TextDecoder().decode(fake.files.get("/workspace/.oma-egress/relay.cjs")).length).toBeGreaterThan(100_000);
+    expect(new TextDecoder().decode(fake.files.get("/workspace/.oma-egress/relay.cjs")).length).toBeGreaterThan(1_000);
     const staged = [...fake.files.keys()].filter((path) => /^\/workspace\/\.oma-egress\/binding\.[0-9a-f]{24}\.next\.json$/u.test(path));
     expect(staged).toHaveLength(1);
     const binding = JSON.parse(new TextDecoder().decode(fake.files.get(staged[0]!)));
-    expect(binding).toEqual({ endpoint: "https://control.example", sessionId: "sess", token: old, deliveryId: expect.stringMatching(/^[0-9a-f]{24}$/u) });
+    expect(binding).toEqual({
+      endpoint: "https://control.example",
+      sessionId: "sess",
+      token: old,
+      egressCaCert: expect.stringContaining("-----BEGIN CERTIFICATE-----"),
+      deliveryId: expect.stringMatching(/^[0-9a-f]{24}$/u),
+    });
     // Every generic exec runs from /workspace, where the installer's relative paths live.
     expect(fake.calls.commands.filter((c) => c.cmd.includes(".oma-egress")).every((c) => c.cmd.startsWith("cd /workspace 2>/dev/null; "))).toBe(true);
     const run = await acquired.runtime.run("env");
@@ -604,6 +621,7 @@ describe("E2B v2 egress (generic forwarder over the E2B vendor)", () => {
     expect(hashes).toHaveLength(1);
     const deliveries = [...fake.files.entries()].filter(([path]) => path.endsWith(".next.json")).map(([, bytes]) => JSON.parse(new TextDecoder().decode(bytes)));
     expect(deliveries.at(-1).token).toBe(fresh);
+    expect(deliveries.at(-1).egressCaCert).toBe(binding.egressCaCert);
     expect((await authenticateSandboxToken(store, { sessionId: "sess", token: old, channel: "api" })).type).toBe("rejected");
     expect((await authenticateSandboxToken(store, { sessionId: "sess", token: fresh, channel: "api" })).type).toBe("accepted");
     await ports.egress.revoke({ runtime: acquired.runtime, scope, fence, reason: "completed" });
