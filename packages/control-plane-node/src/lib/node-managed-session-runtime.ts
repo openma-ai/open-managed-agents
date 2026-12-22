@@ -236,10 +236,23 @@ export function committedExecutionTerminal(
   executionId: string,
 ): CommittedExecutionTerminal | null {
   let last: SessionEventView | undefined;
+  let isInterruptExecution = false;
+  let latestMessageAt: string | undefined;
   for (const row of orderedEvents ?? []) {
-    if (row.executionId === executionId || row.consumedByExecutionId === executionId) last = row.event;
+    const { event, consumedByExecutionId } = row;
+    if (event.type === "user.interrupt" && event.id === executionId) isInterruptExecution = true;
+    if (row.executionId === executionId || consumedByExecutionId === executionId) last = event;
+    if (consumedByExecutionId === executionId && event.type === "user.message" &&
+        event.processedAt && (!latestMessageAt || event.processedAt > latestMessageAt)) {
+      latestMessageAt = event.processedAt;
+    }
   }
-  return last?.type === "session.status_idle" ? last : null;
+  if (last?.type !== "session.status_idle") return null;
+  // An interrupt writes idle before draining queued messages. Their admission
+  // positions stay earlier, but the same session clock stamps consumption
+  // after idle. A later idle from the drained turn is still terminal.
+  if (isInterruptExecution && latestMessageAt && last.processedAt && latestMessageAt > last.processedAt) return null;
+  return last;
 }
 
 const ANSWER_TYPES = new Set(["user.custom_tool_result", "user.tool_result", "user.tool_confirmation"]);
@@ -304,7 +317,14 @@ export class ApplicationBackedNodeManagedSessionRuntimeEngine
       .historyFor(input.workspaceId)
       .loadSessionRuntimeHistory({ sessionId: input.sessionId });
     if (history.type === "not_found") return { defer: [], release: [] };
-    return planRequiresActionQueue(history.events, input.events);
+    const plan = planRequiresActionQueue(history.events, input.events);
+    if (plan.release.length < 2 || !history.orderedEvents || !input.events.some(e => e.type === "user.interrupt")) {
+      return plan;
+    }
+    // Unprocessed rows tie on processed_at. Use their original admission
+    // positions, not random event IDs, for the post-interrupt turn.
+    const pending = new Map(plan.release.map(event => [event.id, event]));
+    return { ...plan, release: history.orderedEvents.flatMap(({ event }) => pending.get(event.id) ?? []) };
   }
 
   async accept(input: ExecuteNodeManagedSessionEvents): Promise<void> {
@@ -798,7 +818,10 @@ export class DefaultNodeManagedSessionRuntimeDriver
     await this.drainOutputChain(input, fence?.attemptId ?? UNSCOPED_ATTEMPT_KEY);
     if (interrupting && plan.release.length > 0 && !signal.aborted) {
       const drain = { ...accepted, events: plan.release };
-      await this.markQueuedInputsProcessed({ ...drain, executionFence: fence });
+      // Distinct stamps preserve that order when the runner reloads history.
+      for (const event of plan.release) {
+        await this.markQueuedInputsProcessed({ ...drain, events: [event], executionFence: fence });
+      }
       await this.dependencies.engine.accept({
         ...drain,
         ...(fence !== undefined && { executionFence: fence }),
