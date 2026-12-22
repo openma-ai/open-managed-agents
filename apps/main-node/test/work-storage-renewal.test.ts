@@ -4,7 +4,7 @@ import { NodeSessionSandboxes, type NodeSessionSandboxOptions, type NodeSandboxW
 import { createNodeSessionStorage } from "../../../packages/control-plane-node/src/lib/node-session-storage.js";
 import { ManagedMemorySnapshotMaterializer } from "@open-managed-agents/managed-agents-adapters-runtime";
 import type { MemoriesApplicationPort, MemoryView } from "@open-managed-agents/managed-agents-application";
-import { fromV1SandboxFactory } from "../../../packages/sandbox-port-kit/src/v1-bridge.js";
+import { createFakeNodeSessionSandboxAdapter, createFakeV2Adapter } from "./helpers/fake-v2-adapter.js";
 
 afterEach(() => vi.useRealTimers());
 const context = workStorageContext();
@@ -15,13 +15,13 @@ function fixture(storage?: NodeSessionSandboxOptions["storage"]) {
     if (command.startsWith("echo ") && command.endsWith(" > /tmp/.oma-warm")) marker = command.split(" ")[1]!;
     return command.startsWith("cat /tmp/.oma-warm") ? (marker ? "exit=0\n" + marker : "exit=1\n") : "exit=0\n";
   }, readFile: async () => marker, writeFile: async () => "ok", setEnvVars: async () => {}, destroy: vi.fn(async () => {}), startManagedProcess: async () => { throw new Error("unused"); } };
-  const adapter = fromV1SandboxFactory({ name: "test", create: async () => runtime });
+  const adapter = createFakeV2Adapter({ name: "test", create: async () => runtime });
   const keepAlive = vi.fn(async () => "alive" as const);
   adapter.lifecycle.keepAlive = keepAlive;
   const authority: NodeSandboxWorkAuthority = { attempt: { workspaceId: "ws", sessionId: "sess", executionId: "work", attemptId: "claim:1", ownerId: "env", generation: 1 }, isCurrent: async () => current, token: async () => "work-token" };
   const synchronizeWork = vi.fn(async (_input: import("../../../packages/control-plane-node/src/lib/node-session-sandbox.js").NodeWorkStorageInput) => {});
   const maSync = vi.fn(async () => {});
-  const sandboxes = new NodeSessionSandboxes({ createV1: async () => runtime, adapter: { adapter, image: () => "test", keepAliveMs: 60_000 }, storage: storage ?? { attach: async () => {}, synchronize: maSync, synchronizeWork }, substitutions: async () => [], token: async () => "ma-token", relay: () => null, isFenceActive: async () => true, idlePauseMs: 60_000, warn: () => {} });
+  const sandboxes = new NodeSessionSandboxes({ adapter: { adapter, image: () => "test", keepAliveMs: 60_000 }, storage: storage ?? { attach: async () => {}, synchronize: maSync, synchronizeWork }, substitutions: async () => [], token: async () => "ma-token", relay: () => null, isFenceActive: async () => true, idlePauseMs: 60_000, warn: () => {} });
   return { sandboxes, authority, runtime, adapter, keepAlive, synchronizeWork, maSync, lose: () => { current = false; } };
 }
 
@@ -118,7 +118,13 @@ it.each(["lease", "holder"] as const)("worker renews provider through stopping, 
   const gate = new Promise<void>(resolve => { release = resolve; });
   runtime.renewLease = async () => { calls++; if (block) await gate; };
   const config = loadNodeConfig({ NODE_ENV: "test", AUTH_DISABLED: "0", API_KEY: "admin", PLATFORM_ROOT_SECRET: "test-only-root", PUBLIC_BASE_URL: "http://127.0.0.1:1", MEMORY_QUEUE: "disabled", LOG_LEVEL: "silent", DATABASE_PATH: join(root, "db.sqlite"), AUTH_DATABASE_PATH: join(root, "auth.sqlite"), SANDBOX_WORKDIR: join(root, "sandboxes"), MEMORY_BLOB_DIR: join(root, "memory"), FILES_BLOB_DIR: join(root, "files"), SESSION_OUTPUTS_DIR: join(root, "outputs"), OMA_SANDBOX_LEASE_TTL_SEC: "300", OPENMA_WORK_RUNNER_COMMAND: process.execPath, OPENMA_WORK_RUNNER_ARGS: JSON.stringify(["-e", "setInterval(()=>{},1000)"]), OPENMA_ACP_HARNESSES: JSON.stringify([{ id: "codex-acp", version: "1", command: process.execPath }]) });
-  const components = await nodeDefaults(config, { sandbox: async () => runtime });
+  const components = await nodeDefaults(config, {
+    sessionSandboxAdapter: createFakeNodeSessionSandboxAdapter({
+      name: "test",
+      create: async () => runtime,
+      keepAlive: async () => { await runtime.renewLease(); return "alive"; },
+    }),
+  });
   const cp = await createNodeControlPlane(components);
   try {
     const api = async (path: string, body: unknown) => {

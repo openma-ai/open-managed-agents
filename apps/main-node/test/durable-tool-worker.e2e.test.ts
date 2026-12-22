@@ -18,6 +18,7 @@ import {
 import { loadNodeConfig } from "../src/config";
 import { nodeDefaults } from "../src/components";
 import { createNodeControlPlane, type NodeControlPlane } from "../src/control-plane";
+import { wrapSessionSandboxAdapter } from "./helpers/fake-v2-adapter";
 
 interface TestRig {
   dir: string;
@@ -53,21 +54,11 @@ async function createRig(options: {
     SESSION_OUTPUTS_DIR: join(dir, "outputs"),
   });
   const components = await nodeDefaults(config);
-  if (options.wrapSandbox) {
-    const wrap = options.wrapSandbox;
-    const factory = components.sandbox;
-    components.sandbox = async (...args: Parameters<typeof factory>) => wrap(await factory(...args));
-    if (components.sessionSandboxProvider) {
-      const provider = components.sessionSandboxProvider.provider;
-      components.sessionSandboxProvider = {
-        ...components.sessionSandboxProvider,
-        provider: {
-          ...provider,
-          create: async (...args: Parameters<typeof provider.create>) => wrap(await provider.create(...args)),
-          resume: async (...args: Parameters<typeof provider.resume>) => wrap(await provider.resume(...args)),
-        },
-      };
-    }
+  if (options.wrapSandbox && components.sessionSandboxAdapter) {
+    components.sessionSandboxAdapter = wrapSessionSandboxAdapter(
+      components.sessionSandboxAdapter,
+      options.wrapSandbox,
+    );
   }
   const cp = await createNodeControlPlane(components);
   await cp.start();

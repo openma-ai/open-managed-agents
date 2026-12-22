@@ -55,7 +55,8 @@ it.each([["gone",false],["transport",false],["gone",true],["transport",true],["l
     OPENMA_TEST_SANDBOX_PROVIDER: "local-subprocess", MEMORY_QUEUE: "disabled", DATABASE_PATH: join(dir, "oma.db"), AUTH_DATABASE_PATH: join(dir, "auth.db"),
     SANDBOX_WORKDIR: join(dir, "sandboxes"), MEMORY_BLOB_DIR: join(dir, "memories"), FILES_BLOB_DIR: join(dir, "files"), SESSION_OUTPUTS_DIR: join(dir, "outputs") });
   const components = await nodeDefaults(config);
-  const provider = components.sessionSandboxProvider!.provider;
+  const sessionAdapter = components.sessionSandboxAdapter!;
+  const origLifecycle = sessionAdapter.adapter.lifecycle;
   const wrap = (target: any) => new Proxy(target, { get(target, key) {
     const value = Reflect.get(target, key, target);
     if (typeof value !== "function") return value;
@@ -77,25 +78,43 @@ it.each([["gone",false],["transport",false],["gone",true],["transport",true],["l
     };
     return value.bind(target);
   }});
-  components.sessionSandboxProvider = {...components.sessionSandboxProvider!, provider: {
-    ...provider,
-    create: async (...args: Parameters<typeof provider.create>) => {
-      if(failure==="lease" && leaseLost){replacementFailed=true;throw new Error("isolated provider replacement refused");}
-      const runtime = wrap(await provider.create(...args));
-      if(failure==="lease") stopLeaseProbe=startSandboxHeartbeat(()=>runtime,{ttlMs:60_000,intervalMs:10,
-        onRenewFailed:()=>{console.log(JSON.stringify({op:"provider.lease.loss",while_tool_pending:reading}));void stopLeaseProbe?.();}});
-      return runtime;
+  const wrapResult = <T extends { runtime: any }>(result: T | "gone", path: string): T | "gone" => {
+    if (result === "gone") return "gone";
+    const runtime = wrap(result.runtime);
+    if (failure === "lease" && !stopLeaseProbe) {
+      console.log(JSON.stringify({ op: "provider.lease.probe.start", path, capabilities: runtime.runtimeCapabilities() }));
+      stopLeaseProbe = startSandboxHeartbeat(() => runtime, {
+        ttlMs: 60_000,
+        intervalMs: 10,
+        onRenewFailed: () => {
+          console.log(JSON.stringify({ op: "provider.lease.loss", while_tool_pending: reading }));
+          void stopLeaseProbe?.();
+        },
+      });
+    }
+    return { ...result, runtime };
+  };
+  components.sessionSandboxAdapter = {
+    ...sessionAdapter,
+    adapter: {
+      ...sessionAdapter.adapter,
+      lifecycle: {
+        ...origLifecycle,
+        acquire: async (input) => {
+          if (failure === "lease" && leaseLost) { replacementFailed = true; throw new Error("isolated provider replacement refused"); }
+          return wrapResult(await origLifecycle.acquire(input), "acquire");
+        },
+        attach: async (input) => {
+          if (failure === "lease" && leaseLost) { replacementFailed = true; throw new Error("isolated provider replacement refused"); }
+          return wrapResult(await origLifecycle.attach(input), "attach");
+        },
+        resume: async (input) => {
+          if (failure === "lease" && leaseLost) { replacementFailed = true; throw new Error("isolated provider replacement refused"); }
+          return wrapResult(await origLifecycle.resume(input), "resume");
+        },
+      },
     },
-    resume: async (...args: Parameters<typeof provider.resume>) => {
-      if(failure==="lease" && leaseLost){replacementFailed=true;throw new Error("isolated provider replacement refused");}
-      const runtime=wrap(await provider.resume(...args));
-      if(failure==="lease" && !stopLeaseProbe){
-        console.log(JSON.stringify({op:"provider.lease.probe.start",path:"resume",capabilities:runtime.runtimeCapabilities()}));
-        stopLeaseProbe=startSandboxHeartbeat(()=>runtime,{ttlMs:60_000,intervalMs:10,onRenewFailed:()=>{console.log(JSON.stringify({op:"provider.lease.loss",while_tool_pending:reading}));void stopLeaseProbe?.();}});
-      }
-      return runtime;
-    },
-  }};
+  };
   const cp = await createNodeControlPlane(components); await cp.start();
   const db = new Database(join(dir, "oma.db"), { readonly: true });
   const server = serve({ fetch: r => cp.fetch(r), hostname: "127.0.0.1", port: 0 });

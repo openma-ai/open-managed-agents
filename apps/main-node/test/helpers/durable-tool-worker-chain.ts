@@ -18,6 +18,7 @@ import type { SqlClient } from "@open-managed-agents/sql-client";
 import { loadNodeConfig } from "../../src/config";
 import { nodeDefaults } from "../../src/components";
 import { createNodeControlPlane } from "../../src/control-plane";
+import { wrapSessionSandboxAdapter } from "./fake-v2-adapter";
 
 /**
  * Representative official Pi-harness full call chain exercising the durable
@@ -82,19 +83,7 @@ export function registerDurableToolWorkerBackendChain(
           return typeof value === "function" ? value.bind(obj) : value;
         },
       });
-      const factory = components.sandbox;
-      components.sandbox = async (...args: Parameters<typeof factory>) => wrap(await factory(...args));
-      if (components.sessionSandboxProvider) {
-        const provider = components.sessionSandboxProvider.provider;
-        components.sessionSandboxProvider = {
-          ...components.sessionSandboxProvider,
-          provider: {
-            ...provider,
-            create: async (...args: Parameters<typeof provider.create>) => wrap(await provider.create(...args)),
-            resume: async (...args: Parameters<typeof provider.resume>) => wrap(await provider.resume(...args)),
-          },
-        };
-      }
+      components.sessionSandboxAdapter = wrapSessionSandboxAdapter(components.sessionSandboxAdapter!, wrap);
 
       const cp = await createNodeControlPlane(components);
       await cp.start();

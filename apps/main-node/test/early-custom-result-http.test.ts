@@ -10,6 +10,7 @@ import { PiHarness, registerHarness, type HarnessContext } from "@open-managed-a
 import { loadNodeConfig } from "../src/config";
 import { nodeDefaults } from "../src/components";
 import { createNodeControlPlane, type NodeControlPlane } from "../src/control-plane";
+import { wrapSessionSandboxAdapter } from "./helpers/fake-v2-adapter";
 
 it.each([{ ordinary: "bash", earlyAll: false, steering: false }, { ordinary: "mcp", earlyAll: false, steering: false }, { ordinary: "bash", earlyAll: true, steering: false }, { ordinary: "bash", earlyAll: false, steering: true }])("$ordinary earlyAll=$earlyAll steering=$steering: accepts an early custom answer over HTTP/SSE while bash is blocked, reconnects and resumes a durable park after restart without replay", async ({ ordinary, earlyAll, steering }) => {
   const dir = mkdtempSync(join(tmpdir(), "oma-early-custom-"));
@@ -61,19 +62,7 @@ it.each([{ ordinary: "bash", earlyAll: false, steering: false }, { ordinary: "mc
         return typeof value === "function" ? value.bind(obj) : value;
       },
     });
-    const factory = components.sandbox;
-    components.sandbox = async (...args: Parameters<typeof factory>) => wrap(await factory(...args));
-    if (components.sessionSandboxProvider) {
-      const provider = components.sessionSandboxProvider.provider;
-      components.sessionSandboxProvider = {
-        ...components.sessionSandboxProvider,
-        provider: {
-          ...provider,
-          create: async (...args: Parameters<typeof provider.create>) => wrap(await provider.create(...args)),
-          resume: async (...args: Parameters<typeof provider.resume>) => wrap(await provider.resume(...args)),
-        },
-      };
-    }
+    components.sessionSandboxAdapter = wrapSessionSandboxAdapter(components.sessionSandboxAdapter!, wrap);
     return components;
   };
   let cp: NodeControlPlane = await createNodeControlPlane(await buildComponents());

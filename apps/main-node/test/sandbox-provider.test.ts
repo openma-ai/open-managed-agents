@@ -56,50 +56,25 @@ describe("main-node sandbox provider selection", () => {
     },
   );
 
-  it("loads the OpenSandbox factory and provider port from the selected package", async () => {
-    const selection = resolveSandboxProviderModule("opensandbox");
-    const adapter = await import(selection.modulePath);
-    expect(adapter.sandboxFactory).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.create).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.resume).toBeTypeOf("function");
-  });
-
-  it("loads the Groundbox factory and provider port from the selected package", async () => {
-    const selection = resolveSandboxProviderModule("groundbox");
-    const adapter = await import(selection.modulePath);
-    expect(adapter.sandboxFactory).toBeTypeOf("function");
-    expect(adapter.sandboxFactory.capabilities).toEqual({ allocationIsolation: true });
-    expect(adapter.sandboxProvider.create).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.resume).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.restore).toBeTypeOf("function");
-  });
-
-  it("loads the Mabox factory and provider port from the selected package", async () => {
-    const selection = resolveSandboxProviderModule("mabox");
-    const adapter = await import(selection.modulePath);
-    expect(adapter.sandboxFactory).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.create).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.resume).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.restore).toBeTypeOf("function");
-    expect(adapter.sandboxProvider.discard).toBeTypeOf("function");
-  });
-
-  it("loads the SandboxPlease Sandbox SDK v2 adapter from the selected package", async () => {
-    const selection = resolveSandboxProviderModule("sandboxplease");
-    const v2 = await import(`${selection.modulePath}/v2`);
-    expect(v2.createSandboxPleaseV2Adapter).toBeTypeOf("function");
+  it.each([
+    ["opensandbox", "createOpenSandboxV2Adapter"],
+    ["groundbox", "createGroundboxV2Adapter"],
+    ["mabox", "createMaboxV2Adapter"],
+    ["sandboxplease", "createSandboxPleaseV2Adapter"],
+    ["boxd", "createBoxdV2Adapter"],
+    ["e2b", "createE2BV2Adapter"],
+    ["sprites", "createSpritesV2Adapter"],
+    ["cloudflare-bridge", "createCloudflareBridgeV2Adapter"],
+    ["litebox", "createLiteBoxV2Adapter"],
+    ["boxrun", "createBoxRunV2Adapter"],
+    ["daytona", "createDaytonaV2Adapter"],
+  ] as const)("loads %s as a pure Sandbox SDK v2 provider without legacy v1 exports", async (provider, v2Export) => {
+    const selection = resolveSandboxProviderModule(provider);
     const adapter = await import(selection.modulePath);
     expect(adapter).not.toHaveProperty("sandboxFactory");
     expect(adapter).not.toHaveProperty("sandboxProvider");
-  });
-
-  it("loads boxd as a pure Sandbox SDK v2 provider", async () => {
-    const selection = resolveSandboxProviderModule("boxd");
-    const adapter = await import(selection.modulePath);
-    expect(adapter.sandboxFactory).toBeUndefined();
-    expect(adapter.optionsFromEnvironment).toBeTypeOf("function");
     const v2 = await import(`${selection.modulePath}/v2`);
-    expect(v2.createBoxdV2Adapter).toBeTypeOf("function");
+    expect(v2[v2Export]).toBeTypeOf("function");
   });
 
   it("does not expose subprocess as a production provider", () => {

@@ -5,7 +5,8 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 
-import { BoxRunSandbox, sandboxFactory } from "../src/boxrun";
+import { BoxRunSandbox, optionsFromEnvironment } from "../src/boxrun";
+import { createBoxRunV2Adapter } from "../src/v2";
 
 const originalFetch = globalThis.fetch;
 
@@ -36,7 +37,7 @@ function installFetch(handler: (url: string, init: RequestInit) => Response | Pr
 }
 
 describe("BoxRunSandbox", () => {
-  it("isolates factory allocation names and targets delayed deletion by captured box ID", async () => {
+  it("isolates v2 allocations and targets delayed deletion by captured box ID", async () => {
     const boxes = new Map<string, string>(); const names: string[] = []; const deleted: string[] = [];
     let finishDelete!: () => void; let markDeleting!: () => void;
     const deletingStarted = new Promise<void>(resolve => { markDeleting = resolve; });
@@ -61,51 +62,46 @@ describe("BoxRunSandbox", () => {
       if (path.endsWith("/output")) return sse('event: stdout\ndata: {"data":"b2s="}\n\n', 'event: exit\ndata: {"exit_code":0}\n\n');
       throw new Error(`unexpected ${url}`);
     });
-    const context = { sessionId: "same-logical-session", workspaceId: "workspace", environmentId: "env", workdir: "/workspace" };
-    const env = { BOXRUN_URL: "http://provider.test" };
-    const a = await sandboxFactory({ ...context, allocationId: "runtime_shared_prefix_a" }, env);
-    const b = await sandboxFactory({ ...context, allocationId: "runtime_shared_prefix_b" }, env);
-    const legacy = await sandboxFactory(context, env);
-    await a.exec("initial"); await b.exec("initial"); await legacy.exec("initial");
-    expect(names).toHaveLength(3);
+    const adapter = createBoxRunV2Adapter({ connection: optionsFromEnvironment({ BOXRUN_URL: "http://provider.test" }) });
+    const scope = { workspaceId: "workspace", environmentId: "env", sessionId: "same-logical-session", workId: "w" };
+    const plan = {
+      from: { image: "node:22-slim" }, egress: null, stores: [],
+      outputs: { bindingId: "outputs", mountPath: "/mnt/session/outputs" as const },
+      idleMs: 60_000, labels: { workspaceId: "workspace", sessionId: "same-logical-session" },
+    };
+    const signal = new AbortController().signal;
+    const a = await adapter.lifecycle.acquire({ scope, plan, signal });
+    const b = await adapter.lifecycle.acquire({ scope, plan, signal });
+    if (a === "gone" || b === "gone") throw new Error("unexpected gone");
+    expect(names).toHaveLength(2);
     expect(names[0]).not.toBe(names[1]);
-    expect(names[0]).toMatch(/^oma-[a-f0-9]{30,32}$/);
-    expect(names[2]).toBe("oma-same-logical-session");
-    expect(sandboxFactory.capabilities?.allocationIsolation).toBe(true);
-    const deleting = a.destroy!(); await deletingStarted;
-    expect(await b.exec("while old delete is pending")).toContain("ok");
+    expect(names[0]).toMatch(/^oma-[a-f0-9]{16}-[a-f0-9]{8}$/);
+    const deleting = adapter.lifecycle.release({ scope, handle: a.handle }); await deletingStarted;
+    expect(await b.runtime.exec("while old delete is pending")).toContain("ok");
     finishDelete(); await deleting;
     expect(deleted).toEqual(["box-1"]);
     expect(boxes.has("box-2")).toBe(true);
-    expect(await b.exec("after old delete")).toContain("ok");
+    expect(await b.runtime.exec("after old delete")).toContain("ok");
   });
-  it("validates configuration and the factory maps provider settings", async () => {
+  it("validates configuration and optionsFromEnvironment maps provider settings", () => {
     expect(() => new BoxRunSandbox({ baseUrl: "" })).toThrow("baseUrl required");
-    await expect(sandboxFactory({ sessionId: "session-abcdefghijklmnopqrstuvwxyz12345" } as never, {})).rejects.toThrow("BOXRUN_URL");
+    expect(() => optionsFromEnvironment({})).toThrow("BOXRUN_URL");
 
-    const instance = await sandboxFactory(
-      { sessionId: "session-abcdefghijklmnopqrstuvwxyz12345" } as never,
-      {
-        BOXRUN_URL: "http://boxrun/v1/default/",
-        SANDBOX_IMAGE: "custom:1",
-        BOXRUN_CPUS: "4",
-        BOXRUN_MEMORY_MIB: "1024",
-        BOXRUN_TOKEN: "token",
-      },
-    );
-    expect(instance).toBeInstanceOf(BoxRunSandbox);
-    await expect(sandboxFactory({ sessionId: "short" } as never, { BOXRUN_URL: "http://boxrun" })).resolves.toBeInstanceOf(BoxRunSandbox);
-  });
-
-  it("factory prefers an Environment-selected catalog image over SANDBOX_IMAGE", async () => {
-    const env = { BOXRUN_URL: "http://boxrun", SANDBOX_IMAGE: "custom:1" };
-    const selected = await sandboxFactory(
-      { sessionId: "session", workdir: "/w", image: { alias: "analytics", reference: "registry.example/analytics:1" } },
-      env,
-    );
-    expect((selected as unknown as { opts: { image?: string } }).opts.image).toBe("registry.example/analytics:1");
-    const fallback = await sandboxFactory({ sessionId: "session", workdir: "/w" }, env);
-    expect((fallback as unknown as { opts: { image?: string } }).opts.image).toBe("custom:1");
+    const parsed = optionsFromEnvironment({
+      BOXRUN_URL: "http://boxrun/v1/default/",
+      SANDBOX_IMAGE: "custom:1",
+      BOXRUN_CPUS: "4",
+      BOXRUN_MEMORY_MIB: "1024",
+      BOXRUN_TOKEN: "token",
+    });
+    expect(parsed).toMatchObject({
+      baseUrl: "http://boxrun/v1/default/",
+      image: "custom:1",
+      cpus: 4,
+      memoryMib: 1024,
+      bearerToken: "token",
+    });
+    expect(new BoxRunSandbox(parsed)).toBeInstanceOf(BoxRunSandbox);
   });
 
   it("creates once, forwards auth/env/resources, and decodes streamed output", async () => {
@@ -380,25 +376,16 @@ describe("BoxRunSandbox", () => {
     await expect(sandbox.exec("echo after")).rejects.toThrow("BoxRunSandbox has been destroyed");
   });
 
-  it("selects executionTransport from BOXRUN_EXEC_TRANSPORT and NODE_ENV", async () => {
-    const sseExplicit = await sandboxFactory(
-      { sessionId: "s", workdir: "/w" },
-      { BOXRUN_URL: "http://boxrun", BOXRUN_EXEC_TRANSPORT: "sse" },
-    );
-    expect((sseExplicit as unknown as { opts: { executionTransport?: string } }).opts.executionTransport).toBe("sse");
+  it("selects executionTransport from BOXRUN_EXEC_TRANSPORT and NODE_ENV", () => {
+    const sseExplicit = optionsFromEnvironment({ BOXRUN_URL: "http://boxrun", BOXRUN_EXEC_TRANSPORT: "sse" });
+    expect(sseExplicit.executionTransport).toBe("sse");
 
-    const wsExplicit = await sandboxFactory(
-      { sessionId: "s", workdir: "/w" },
-      { BOXRUN_URL: "http://boxrun", BOXRUN_EXEC_TRANSPORT: "websocket" },
-    );
-    expect((wsExplicit as unknown as { opts: { executionTransport?: string } }).opts.executionTransport).toBe("websocket");
+    const wsExplicit = optionsFromEnvironment({ BOXRUN_URL: "http://boxrun", BOXRUN_EXEC_TRANSPORT: "websocket" });
+    expect(wsExplicit.executionTransport).toBe("websocket");
 
     vi.stubEnv("NODE_ENV", "production");
-    const prodDefault = await sandboxFactory(
-      { sessionId: "s", workdir: "/w" },
-      { BOXRUN_URL: "http://boxrun" },
-    );
-    expect((prodDefault as unknown as { opts: { executionTransport?: string } }).opts.executionTransport).toBe("websocket");
+    const prodDefault = optionsFromEnvironment({ BOXRUN_URL: "http://boxrun" });
+    expect(prodDefault.executionTransport).toBe("websocket");
   });
 
   it("executes commands over WebSocket attach and handles frames, errors, and timeouts", async () => {

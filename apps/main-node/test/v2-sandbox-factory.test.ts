@@ -3,12 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import {
-  createSandboxFactoryFromV2Adapter,
-  type NodeSessionSandboxAdapter,
+import type {
+  NodeSessionSandboxAdapter,
+  SandboxAdapterPort,
 } from "@open-managed-agents/control-plane-node";
 import type {
-  SandboxAdapterPort,
   SandboxHandle,
   SandboxPort,
   SandboxRuntimePort,
@@ -27,7 +26,7 @@ afterEach(async () => {
 });
 
 function testConfig(overrides: Record<string, string | undefined> = {}): NodeConfig {
-  const dir = mkdtempSync(join(tmpdir(), "oma-v2-factory-"));
+  const dir = mkdtempSync(join(tmpdir(), "oma-v2-composition-"));
   dirs.push(dir);
   return loadNodeConfig({
     NODE_ENV: "test",
@@ -55,45 +54,48 @@ class PrivateFieldRuntime implements SandboxPort, SandboxRuntimePort {
   }
 
   async exec(command: string) {
-    return { stdout: `${this.#label}:${command}`, stderr: "", exitCode: 0 };
+    return `${this.#label}:${command}`;
   }
   async readFile() { return ""; }
   async readFileBytes() { return new Uint8Array(); }
-  async writeFile() {}
-  async writeFileBytes() {}
+  async writeFile() { return ""; }
+  async writeFileBytes() { return ""; }
   async setEnvVars() {}
-  async registerCommandSecrets() {}
-  async startProcess() { return { pid: 1 }; }
-  resolveWorkspaceRoot() { return "/workspace"; }
+  async startProcess() { return null; }
+  async resolveWorkspaceRoot() { return "/workspace"; }
   async destroy() { this.destroyedCount += 1; }
   runtimeHandle() { return { provider: "acme-v2", runtimeId: "rt_1" }; }
+  runtimeCapabilities() { return { lease: false, suspend: [], checkpoint: [] }; }
+  async status() { return "running" as const; }
   async renewLease() {}
-  async suspend() { return { status: "unsupported" as const, reason: "n/a" }; }
-  async checkpoint() { return { status: "unsupported" as const, reason: "n/a" }; }
-  async discard() {}
+  async suspend(): Promise<never> { throw new Error("unsupported"); }
+  async resume(): Promise<never> { throw new Error("unsupported"); }
+  async checkpoint(): Promise<never> { throw new Error("unsupported"); }
 }
 
 function makeFakeV2SessionAdapter(opts: { gone?: boolean } = {}) {
   const acquireCalls: Array<{ scope: unknown; image: string }> = [];
   const releaseCalls: Array<{ scope: unknown; handle: SandboxHandle }> = [];
   const runtime = new PrivateFieldRuntime("acme");
-  const handle: SandboxHandle = { provider: "acme-v2", id: "rt_1", epoch: 1 };
+  const handle: SandboxHandle = { provider: "acme-v2", runtimeId: "rt_1" };
 
-  const adapter: SandboxAdapterPort = {
+  const adapter: SandboxAdapterPort<SandboxPort> = {
     name: "acme-v2",
     lifecycle: {
+      handle: "changes",
+      maxLifetimeMs: null,
       acquire: async (input) => {
         acquireCalls.push({
           scope: input.scope,
-          image: "image" in input.plan.from ? input.plan.from.image : input.plan.from.snapshot.id,
+          image: "image" in input.plan.from ? input.plan.from.image : input.plan.from.snapshot.ref,
         });
         if (opts.gone) return "gone";
-        return { runtime, handle, ports: {} as never, leaseMs: 60_000, maxLifetimeMs: null };
+        return { runtime, handle };
       },
       attach: async () => "gone",
       keepAlive: async () => "gone",
-      checkpoint: async () => ({ kind: "self" }),
-      pause: async () => ({ kind: "self" }),
+      checkpoint: async ({ handle: h }) => ({ provider: h.provider, ref: h.runtimeId, kind: "self" }),
+      pause: async ({ handle: h }) => ({ provider: h.provider, ref: h.runtimeId, kind: "self" }),
       resume: async () => "gone",
       release: async (input) => {
         releaseCalls.push({ scope: input.scope, handle: input.handle });
@@ -102,7 +104,12 @@ function makeFakeV2SessionAdapter(opts: { gone?: boolean } = {}) {
       list: async () => [],
     },
     vendor: {
-      classifyError: () => "transient",
+      sandboxIdentity: () => "acme-v2:rt_1",
+      exec: async (r, cmd) => ({ stdout: await r.exec(cmd), stderr: "", exitCode: 0 }),
+      readFile: async () => null,
+      writeFile: async () => {},
+      setEnv: async () => {},
+      asSandboxPort: (r) => r,
     },
   };
 
@@ -115,64 +122,15 @@ function makeFakeV2SessionAdapter(opts: { gone?: boolean } = {}) {
   return { sessionAdapter, runtime, handle, acquireCalls, releaseCalls };
 }
 
-describe("createSandboxFactoryFromV2Adapter & pure-v2 Node composition", () => {
-  it("creates an allocation-isolated SandboxFactory backed by v2 lifecycle.acquire/release", async () => {
-    const { sessionAdapter, runtime, handle, acquireCalls, releaseCalls } = makeFakeV2SessionAdapter();
-    const factory = createSandboxFactoryFromV2Adapter(sessionAdapter);
-    expect(factory.capabilities).toEqual({ allocationIsolation: true });
-
-    const sandbox = await factory(
-      {
-        sessionId: "sess_1",
-        workspaceId: "ws_1",
-        environmentId: "env_1",
-        allocationId: "alloc_1",
-        workdir: "/workspace",
-        image: { alias: "custom", reference: "acme/custom:v2" },
-      },
-      {},
-    );
-
-    expect(acquireCalls).toEqual([
-      {
-        scope: {
-          workspaceId: "ws_1",
-          environmentId: "env_1",
-          sessionId: "sess_1",
-          workId: "alloc_1",
-        },
-        image: "acme/custom:v2",
-      },
-    ]);
-
-    // Proxy binds methods to the underlying instance so ES #private fields work.
-    expect(await sandbox.exec("echo hi")).toEqual({ stdout: "acme:echo hi", stderr: "", exitCode: 0 });
-    expect("runtimeHandle" in sandbox).toBe(true);
-
-    // destroy() releases via v2 lifecycle idempotently without touching raw runtime.destroy().
-    await sandbox.destroy();
-    await sandbox.destroy();
-    expect(releaseCalls).toHaveLength(1);
-    expect(releaseCalls[0]?.handle).toEqual(handle);
-    expect(runtime.destroyedCount).toBe(0);
-  });
-
-  it("throws when v2 lifecycle.acquire returns gone", async () => {
-    const { sessionAdapter } = makeFakeV2SessionAdapter({ gone: true });
-    const factory = createSandboxFactoryFromV2Adapter(sessionAdapter);
-    await expect(factory({ sessionId: "sess_gone", workdir: "/workspace" }, {})).rejects.toThrow(/returned "gone" on acquire/);
-  });
-
-  it("boots createNodeControlPlane with ONLY sessionSandboxAdapter and no legacy v1 sandbox factory", async () => {
+describe("pure-v2 Node control-plane composition", () => {
+  it("boots createNodeControlPlane with ONLY sessionSandboxAdapter and no legacy v1 sandbox properties", async () => {
     const { sessionAdapter } = makeFakeV2SessionAdapter();
     const defaults = await nodeDefaults(testConfig(), { sessionSandboxAdapter: sessionAdapter });
     expect(defaults.sessionSandboxAdapter).toBe(sessionAdapter);
-    expect(defaults.sessionSandboxProvider).toBeUndefined();
-    expect(defaults.sandbox.capabilities).toEqual({ allocationIsolation: true });
+    expect(defaults).not.toHaveProperty("sandbox");
+    expect(defaults).not.toHaveProperty("sessionSandboxProvider");
 
-    // Also verify createNodeControlPlane accepts pure-v2 components with `sandbox` omitted completely.
-    const { sandbox: _omitted, ...pureV2Components } = defaults;
-    const cp = await createNodeControlPlane(pureV2Components);
+    const cp = await createNodeControlPlane(defaults);
     created.push(cp);
 
     const health = await cp.fetch(new Request("http://localhost/health"));
@@ -180,16 +138,31 @@ describe("createSandboxFactoryFromV2Adapter & pure-v2 Node composition", () => {
     expect(await health.json()).toMatchObject({ status: "ok" });
   });
 
-  it("fails closed if both sandbox and sessionSandboxAdapter are omitted", async () => {
+  it("fails closed in standalone mode when sessionSandboxAdapter is omitted", async () => {
     const defaults = await nodeDefaults(testConfig());
     try {
-      const { sandbox: _s, sessionSandboxAdapter: _a, ...missingBoth } = defaults;
-      await expect(createNodeControlPlane(missingBoth)).rejects.toThrow(
-        /requires components\.sessionSandboxAdapter \(Sandbox SDK v2\) or components\.sandbox \(legacy v1\)/,
+      const { sessionSandboxAdapter: _omitted, ...missingAdapter } = defaults;
+      await expect(createNodeControlPlane(missingAdapter)).rejects.toThrow(
+        /requires components\.sessionSandboxAdapter \(Sandbox SDK v2\)/,
       );
     } finally {
       await defaults.realtime.stop?.();
       await defaults.database.stop?.();
     }
+  });
+
+  it("allows serverless mode to boot without sessionSandboxAdapter", async () => {
+    const defaults = await nodeDefaults(testConfig());
+    const serverlessComponents = {
+      ...defaults,
+      config: { ...defaults.config, processMode: "serverless" as const },
+      sessionSandboxAdapter: undefined,
+    };
+    const cp = await createNodeControlPlane(serverlessComponents);
+    created.push(cp);
+
+    const health = await cp.fetch(new Request("http://localhost/health"));
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ status: "ok" });
   });
 });

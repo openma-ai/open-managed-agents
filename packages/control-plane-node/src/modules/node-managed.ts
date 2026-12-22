@@ -21,7 +21,6 @@ import { loadNodeManagedAcpRecoveryHistory } from "../lib/node-managed-acp-recov
 import { resolveProtocolEndpointsFromModelCard } from "@open-managed-agents/inference-proxy";
 import { resolveManagedSubagentSession } from "../lib/node-managed-subagents.js";
 import { installEnvironmentPackages } from "../lib/environment-packages";
-import { createManagedSandboxBuilder } from "../lib/node-managed-sandbox-builder";
 import { createNodeEnvironmentCache } from "../lib/environment-cache";
 import { SqlKvStore } from "@open-managed-agents/kv-store/adapters/sql";
 import { nodeSessionSandboxWarning } from "../lib/node-session-sandbox-warning";
@@ -153,7 +152,6 @@ export async function createManagedNodeRuntime(
     sessionOutputs,
     sharedSessionOutputs,
     filesBlob,
-    buildSandbox,
     resolveNodeModelCreds,
     resolveDreamModelCredentials,
     buildNodeLanguageModel,
@@ -280,8 +278,8 @@ export async function createManagedNodeRuntime(
   if (environmentCache !== undefined) disposables.add("environment_cache", () => environmentCache.dispose());
 
   // One decision for the deployment: native mounts only when the composed
-  // factory declares them; every other sandbox file-syncs Memory Stores.
-  const memoryStoreMode = nodeManagedMemoryStoreModeName(components.sandbox);
+  // adapter declares them; every other sandbox file-syncs Memory Stores.
+  const memoryStoreMode = nodeManagedMemoryStoreModeName(components.sessionSandboxAdapter);
   const managedMemoriesFor = (workspaceId: string) =>
     managedMemoriesApplicationForWorkspace(workspaceId).port(managedAgentsPortTokens.memories);
   const managedSessionInputs = (workspaceId: string) => new NodeManagedSessionInputPreparer({
@@ -302,19 +300,11 @@ export async function createManagedNodeRuntime(
   const sessionSandboxes = new NodeSessionSandboxes({
     tracer: foundation.tracer,
     ...(components.sessionSandboxAdapter === undefined ? {} : { adapter: components.sessionSandboxAdapter }),
-    ...(foundation.sessionSandboxProvider === undefined ? {} : { provider: foundation.sessionSandboxProvider }),
     sql, snapshotIntervalMs: sandboxSnapshotIntervalMs(config.sandbox.environment.SANDBOX_SNAPSHOT_INTERVAL_MS),
     info: (message, { workspaceId, session }) => logger.info({ op: "main-node.session_sandbox", workspaceId, sessionId: session.id }, message),
     images: config.sandbox.images,
-    createV1: createManagedSandboxBuilder({
-      capabilities: components.sandbox?.capabilities,
-      images: config.sandbox.images,
-      workdir: (sessionId) => join(config.paths.sandboxWorkdir, sessionId),
-      build: buildSandbox,
-    }),
     ...(environmentCache === undefined ? {} : { environmentCache }),
     sessionWarning: ({ workspaceId, session }, source, message) => managedRuntimeDriver.publishSessionWarning({ workspaceId, sessionId: session.id, source, message }),
-    ...(config.workspace.sandboxLeaseTtlMs === undefined ? {} : { v1LeaseTtlMs: config.workspace.sandboxLeaseTtlMs }),
     storage: createNodeSessionStorage({
       memoryStoreMode,
       memories: managedMemoriesFor,
@@ -333,7 +323,7 @@ export async function createManagedNodeRuntime(
       : { issue: (attempt, harness, sandbox) => managedAcpCapabilities.issueEgress(attempt, harness, sandbox), endpoint: config.http.publicBaseUrl },
     isFenceActive: isManagedSessionExecutionFenceActive,
     idlePauseMs: sandboxIdlePauseMs(config.sandbox.environment.SANDBOX_IDLE_PAUSE_MS),
-    warmAtCreate: config.workspace.strategy !== "checkpoint_restore", mountOutputsAtCreate: sharedSessionOutputs === undefined && components.sandbox?.capabilities?.mountsFixedAtCreate === true,
+    warmAtCreate: config.workspace.strategy !== "checkpoint_restore",
     warn: nodeSessionSandboxWarning(sql, logger, foundation.dialect),
   });
   const managedToolRequestStore = new SqlToolRequestStore(sql, { dialect: foundation.dialect });

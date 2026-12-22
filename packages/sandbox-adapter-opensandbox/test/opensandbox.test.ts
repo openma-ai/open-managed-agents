@@ -1,16 +1,80 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Sandbox as SdkSandbox } from "@alibaba-group/opensandbox";
-import { OpenSandbox, openSandboxDurableMount, openSandboxVolumeIdentity, optionsFromEnvironment, sandboxProvider, sandboxFactory } from "../src/index";
+import type { SandboxHandle } from "@open-managed-agents/sandbox";
+import { OpenSandbox, openSandboxDurableMount, openSandboxVolumeIdentity, optionsFromEnvironment } from "../src/index";
+import {
+  createOpenSandboxV2Adapter,
+  deploymentLabel,
+  encodeMetadataLabel,
+  OPENSANDBOX_BACKEND_LABEL,
+  OPENSANDBOX_DEPLOYMENT_LABEL,
+  OPENSANDBOX_MANAGED_LABEL,
+  OPENSANDBOX_SESSION_LABEL,
+  OPENSANDBOX_WORKSPACE_LABEL,
+  type OpenSandboxBackend,
+} from "../src/v2";
 import { completed, mockSdkServer, sandboxInfo } from "./sdk-http";
 import { sessionLabel } from "../src/opensandbox";
 
-const ctx = { sessionId: "session-test", workdir: "/workspace" };
+const DEPLOYMENT_ID = "test-deploy";
+const scope = { workspaceId: "ws-test", environmentId: "env-test", sessionId: "session-test", workId: "work-test" };
+const signal = new AbortController().signal;
 const env = { OPENSANDBOX_DOMAIN: "control.test:8080", OPENSANDBOX_API_KEY: "provider-secret" };
 const allocations: OpenSandbox[] = [];
-async function create(extra = {}) {
-  const sandbox = await sandboxProvider.create(ctx, { ...env, ...extra });
-  allocations.push(sandbox);
-  return sandbox;
+
+function ownershipMetadata(backend: OpenSandboxBackend = "docker", s = scope) {
+  return {
+    [OPENSANDBOX_MANAGED_LABEL]: "true",
+    [OPENSANDBOX_DEPLOYMENT_LABEL]: deploymentLabel(DEPLOYMENT_ID),
+    [OPENSANDBOX_BACKEND_LABEL]: backend,
+    [OPENSANDBOX_WORKSPACE_LABEL]: encodeMetadataLabel(s.workspaceId),
+    [OPENSANDBOX_SESSION_LABEL]: encodeMetadataLabel(s.sessionId),
+  };
+}
+
+function ownedHandle(runtimeId: string, backend: OpenSandboxBackend = "docker", s = scope): SandboxHandle {
+  return {
+    provider: "opensandbox",
+    runtimeId,
+    metadata: { deploymentId: DEPLOYMENT_ID, backend, workspaceId: s.workspaceId, sessionId: s.sessionId },
+  };
+}
+
+function v2Adapter(extra: Record<string, string | undefined> = {}) {
+  const connection = optionsFromEnvironment({ ...env, ...extra });
+  const backend: OpenSandboxBackend = connection.runtime ?? "docker";
+  const leaseMs = Math.max(connection.timeoutSeconds * 1000, 60_000);
+  return {
+    connection,
+    backend,
+    adapter: createOpenSandboxV2Adapter({
+      connection,
+      backend,
+      deploymentId: DEPLOYMENT_ID,
+      leaseMs,
+      networkEnforcement: false,
+    }),
+  };
+}
+
+function v2Plan(image: string, s = scope) {
+  return {
+    from: { image },
+    egress: null,
+    stores: [],
+    outputs: { bindingId: `outputs:${s.sessionId}`, mountPath: "/mnt/session/outputs" as const },
+    idleMs: 30_000,
+    labels: { workspaceId: s.workspaceId, sessionId: s.sessionId },
+  };
+}
+
+async function create(extra: Record<string, string | undefined> = {}, imageOverride?: string) {
+  const { adapter, connection, backend } = v2Adapter(extra);
+  const image = imageOverride ?? (backend === "fast" ? (connection.templateId ?? "") : connection.image);
+  const acquired = await adapter.lifecycle.acquire({ scope, plan: v2Plan(image), signal });
+  if (acquired === "gone") throw new Error("unexpected gone");
+  allocations.push(acquired.runtime);
+  return acquired.runtime;
 }
 afterEach(async () => {
   vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 204 })));
@@ -20,36 +84,37 @@ afterEach(async () => {
 });
 
 describe("OpenSandbox official SDK adapter", () => {
-  it("keeps factory cold allocations independent and resumes each captured provider handle", async () => {
+  it("keeps v2 allocations independent and reattaches each captured provider handle", async () => {
     const server = mockSdkServer(); const physical = new Set<string>(); let creates = 0;
+    const meta = ownershipMetadata("docker");
     server.override = call => {
       if (call.method === "POST" && call.url.pathname.endsWith("/sandboxes")) {
         const id = `sb-${++creates}`; physical.add(id);
-        return Response.json({ ...sandboxInfo(), id }, { status: 202 });
+        return Response.json({ ...sandboxInfo(), id, metadata: meta }, { status: 202 });
       }
       const id = /\/sandboxes\/([^/]+)$/.exec(call.url.pathname)?.[1];
       if (id && call.method === "GET") return physical.has(id)
-        ? Response.json({ ...sandboxInfo(), id }) : Response.json({ message: "not found" }, { status: 404 });
+        ? Response.json({ ...sandboxInfo(), id, metadata: meta }) : Response.json({ message: "not found" }, { status: 404 });
       if (id && call.method === "DELETE") { physical.delete(id); return new Response(null, { status: 204 }); }
     };
-    const first = { ...ctx, allocationId: "runtime_a" }; const second = { ...ctx, allocationId: "runtime_b" };
-    const a = await sandboxFactory(first, env) as OpenSandbox;
-    const b = await sandboxFactory(second, env) as OpenSandbox;
-    allocations.push(a, b);
-    expect(a.runtimeHandle().runtimeId).toBe("sb-1");
-    expect(b.runtimeHandle().runtimeId).toBe("sb-2");
-    const resumedA = await sandboxProvider.resume(a.runtimeHandle(), first, env);
-    const resumedB = await sandboxProvider.resume(b.runtimeHandle(), second, env);
-    allocations.push(resumedA, resumedB);
-    expect(resumedA.runtimeHandle()).toEqual(a.runtimeHandle());
-    expect(resumedB.runtimeHandle()).toEqual(b.runtimeHandle());
-    await a.destroy();
+    const { adapter, connection } = v2Adapter();
+    const a = await adapter.lifecycle.acquire({ scope, plan: v2Plan(connection.image), signal });
+    const b = await adapter.lifecycle.acquire({ scope, plan: v2Plan(connection.image), signal });
+    if (a === "gone" || b === "gone") throw new Error("unexpected gone");
+    allocations.push(a.runtime, b.runtime);
+    expect(a.handle.runtimeId).toBe("sb-1");
+    expect(b.handle.runtimeId).toBe("sb-2");
+    const resumedA = await adapter.lifecycle.attach({ scope, handle: a.handle, signal });
+    const resumedB = await adapter.lifecycle.attach({ scope, handle: b.handle, signal });
+    if (resumedA === "gone" || resumedB === "gone") throw new Error("unexpected gone");
+    allocations.push(resumedA.runtime, resumedB.runtime);
+    expect(resumedA.handle).toEqual(a.handle);
+    expect(resumedB.handle).toEqual(b.handle);
+    await adapter.lifecycle.release({ scope, handle: a.handle });
     expect(physical).toEqual(new Set(["sb-2"]));
-    expect(await resumedB.status()).toBe("running");
-    expect(await b.exec("still running")).toBe("");
+    expect(await resumedB.runtime.status()).toBe("running");
+    expect(await b.runtime.exec("still running")).toBe("");
     expect(server.calls.filter(call => call.method === "DELETE").map(call => call.url.pathname)).toEqual(["/v1/sandboxes/sb-1"]);
-    expect(server.calls.filter(call => call.method === "POST" && call.url.pathname.endsWith("/sandboxes")).map(call => (call.body as { metadata: Record<string, string> }).metadata["oma-session-id"])).toEqual(["session-test", "session-test"]);
-    expect(sandboxFactory.capabilities?.allocationIsolation).toBe(true);
   });
   it("creates, executes and transfers binary files through the real SDK", async () => {
     const server = mockSdkServer();
@@ -69,7 +134,8 @@ describe("OpenSandbox official SDK adapter", () => {
     expect(creation.body).toMatchObject({
       image: { uri: "node:22-slim" }, timeout: 1800,
       resourceLimits: { cpu: "1", memory: "1Gi" },
-      entrypoint: ["tail", "-f", "/dev/null"], metadata: { "oma-session-id": "session-test" },
+      entrypoint: ["tail", "-f", "/dev/null"],
+      metadata: ownershipMetadata("docker"),
       env: {},
     });
     expect(creation.headers.get("OPEN-SANDBOX-API-KEY")).toBe("provider-secret");
@@ -139,21 +205,17 @@ describe("OpenSandbox official SDK adapter", () => {
 
   it("creates from the Environment's catalog image instead of SANDBOX_IMAGE", async () => {
     const server = mockSdkServer();
-    const sandbox = await sandboxProvider.create(
-      { ...ctx, image: { alias: "fix-git", reference: "alexgshaw/fix-git:20251031" } },
-      { ...env, SANDBOX_IMAGE: "node:22-slim" },
-    );
-    allocations.push(sandbox);
+    await create({ SANDBOX_IMAGE: "node:22-slim" }, "alexgshaw/fix-git:20251031");
     const creation = server.calls.find(call => call.url.pathname.endsWith("/sandboxes") && call.method === "POST")!;
     expect(creation.body).toMatchObject({ image: { uri: "alexgshaw/fix-git:20251031" } });
   });
 
   it("refuses a catalog image on Fast Sandbox templates", async () => {
     mockSdkServer();
-    await expect(sandboxProvider.create(
-      { ...ctx, image: { alias: "fix-git", reference: "alexgshaw/fix-git:20251031" } },
-      { ...env, OPENSANDBOX_RUNTIME: "fast", OPENSANDBOX_TEMPLATE_ID: "tpl-node" },
-    )).rejects.toThrow(/cannot honour a per-environment sandbox image/);
+    await expect(create(
+      { OPENSANDBOX_RUNTIME: "fast", OPENSANDBOX_TEMPLATE_ID: "tpl-node" },
+      "alexgshaw/fix-git:20251031",
+    )).rejects.toThrow(/cannot honour a different container image/);
   });
 
   it("preserves nonzero exits, command startup errors and scoped command environment", async () => {
@@ -173,7 +235,14 @@ describe("OpenSandbox official SDK adapter", () => {
 
   it("reattaches an existing runtime with the SDK and validates lifecycle handles", async () => {
     const server = mockSdkServer();
-    const sandbox = await sandboxProvider.resume({ provider: "opensandbox", runtimeId: "sb-1" }, ctx, env);
+    server.override = call =>
+      call.method === "GET" && call.url.pathname.endsWith("/sb-1")
+        ? Response.json({ ...sandboxInfo(server.state), metadata: ownershipMetadata("docker") })
+        : undefined;
+    const { adapter } = v2Adapter();
+    const attached = await adapter.lifecycle.attach({ scope, handle: ownedHandle("sb-1"), signal });
+    if (attached === "gone") throw new Error("unexpected gone");
+    const sandbox = attached.runtime;
     allocations.push(sandbox);
     expect(await sandbox.status()).toBe("running");
     expect(server.calls.some(call => call.method === "POST" && call.url.pathname.endsWith("/sandboxes"))).toBe(false);
@@ -185,10 +254,7 @@ describe("OpenSandbox official SDK adapter", () => {
     expect(server.calls.some(call => call.url.pathname.endsWith("/resume"))).toBe(false);
     server.state = "Failed";
     await expect(sandbox.resume(own)).rejects.toThrow("cannot be resumed from state stopped");
-    await expect(sandboxProvider.resume({ provider: "e2b", runtimeId: "x" }, ctx, env)).rejects.toThrow("Incompatible");
-    for (const bad of [{ provider: "e2b" }, { scope: "runtime" }, { kind: "memory" }, { checkpointId: "" }] as const) {
-      await expect(sandboxProvider.restore({ provider: "opensandbox", checkpointId: "x", sourceRuntimeId: "x", scope: "portable", kind: "filesystem", ...bad }, ctx, env)).rejects.toThrow("incompatible portable checkpoint");
-    }
+    await expect(adapter.lifecycle.attach({ scope, handle: { provider: "e2b", runtimeId: "x" }, signal })).rejects.toThrow(/incompatible handle/i);
   });
 
   it("pauses and resumes the same runtime through the SDK lifecycle API", async () => {
@@ -220,10 +286,16 @@ describe("OpenSandbox official SDK adapter", () => {
     const server = mockSdkServer();
     server.state = "Paused";
     server.override = call => {
+      if (call.method === "GET" && call.url.pathname.endsWith("/sb-1")) {
+        return Response.json({ ...sandboxInfo(server.state), metadata: ownershipMetadata("docker") });
+      }
       if (call.method === "POST" && call.url.pathname === "/v1/sandboxes/sb-1/resume") { server.state = "Running"; return new Response(null, { status: 204 }); }
       return undefined;
     };
-    const sandbox = await sandboxProvider.resume({ provider: "opensandbox", runtimeId: "sb-1" }, ctx, env);
+    const { adapter } = v2Adapter();
+    const attached = await adapter.lifecycle.attach({ scope, handle: ownedHandle("sb-1"), signal });
+    if (attached === "gone") throw new Error("unexpected gone");
+    const sandbox = attached.runtime;
     allocations.push(sandbox);
     expect(server.calls.some(call => call.url.pathname === "/v1/sandboxes/sb-1/resume")).toBe(true);
     expect(await sandbox.status()).toBe("running");
@@ -234,18 +306,26 @@ describe("OpenSandbox official SDK adapter", () => {
     const sandbox = await create({ OPENSANDBOX_RUNTIME: "fast", OPENSANDBOX_TEMPLATE_ID: "tpl-node", SANDBOX_IMAGE: "ignored", OPENSANDBOX_MEMORY: "99Gi" });
     expect(sandbox.runtimeCapabilities().suspend).toEqual(["filesystem", "memory"]);
     const creation = server.calls.find(call => call.method === "POST" && call.url.pathname === "/v1/sandboxes")!;
-    expect(creation.body).toMatchObject({ templateId: "tpl-node", timeout: 1800, metadata: { "oma-session-id": ctx.sessionId } });
+    expect(creation.body).toMatchObject({ templateId: "tpl-node", timeout: 1800, metadata: ownershipMetadata("fast") });
     for (const field of ["image", "snapshotId", "entrypoint", "resourceLimits", "volumes", "env"]) expect(creation.body).not.toHaveProperty(field);
   });
 
   it.each(["same-object", "handle"])("renews fast runtimes before %s resume and readiness", async mode => {
     const server = mockSdkServer();
-    const fastEnv = { ...env, OPENSANDBOX_RUNTIME: "fast", OPENSANDBOX_TEMPLATE_ID: "tpl-node" };
+    const fastEnv = { OPENSANDBOX_RUNTIME: "fast", OPENSANDBOX_TEMPLATE_ID: "tpl-node" };
     const sandbox = await create(fastEnv);
     const checkpoint = await sandbox.suspend({ kind: "memory" });
     server.calls.length = 0;
+    server.override = call =>
+      call.method === "GET" && call.url.pathname.endsWith("/sb-1")
+        ? Response.json({ ...sandboxInfo(server.state), metadata: ownershipMetadata("fast") })
+        : undefined;
     if (mode === "same-object") await sandbox.resume(checkpoint);
-    else allocations.push(await sandboxProvider.resume(sandbox.runtimeHandle(), ctx, fastEnv));
+    else {
+      const attached = await v2Adapter(fastEnv).adapter.lifecycle.attach({ scope, handle: ownedHandle("sb-1", "fast"), signal });
+      if (attached === "gone") throw new Error("unexpected gone");
+      allocations.push(attached.runtime);
+    }
     const renewAt = server.calls.findIndex(call => call.url.pathname.endsWith("/renew-expiration"));
     const resumeAt = server.calls.findIndex(call => call.url.pathname.endsWith("/resume"));
     const readyAt = server.calls.findIndex(call => call.url.pathname.endsWith("/ping"));
@@ -257,12 +337,22 @@ describe("OpenSandbox official SDK adapter", () => {
 
   it.each(["same-object", "handle"])("does not %s resume a fast runtime when renewal fails", async mode => {
     const server = mockSdkServer();
-    const fastEnv = { ...env, OPENSANDBOX_RUNTIME: "fast", OPENSANDBOX_TEMPLATE_ID: "tpl-node" };
+    const fastEnv = { OPENSANDBOX_RUNTIME: "fast", OPENSANDBOX_TEMPLATE_ID: "tpl-node" };
     const sandbox = await create(fastEnv);
     const checkpoint = await sandbox.suspend({ kind: "memory" });
     server.calls.length = 0;
-    server.override = call => call.url.pathname.endsWith("/renew-expiration") ? new Response("provider-secret", { status: 409 }) : undefined;
-    await expect(mode === "same-object" ? sandbox.resume(checkpoint) : sandboxProvider.resume(sandbox.runtimeHandle(), ctx, fastEnv)).rejects.toThrow("HTTP 409");
+    server.override = call => {
+      if (call.method === "GET" && call.url.pathname.endsWith("/sb-1")) {
+        return Response.json({ ...sandboxInfo(server.state), metadata: ownershipMetadata("fast") });
+      }
+      if (call.url.pathname.endsWith("/renew-expiration")) return new Response("provider-secret", { status: 409 });
+      return undefined;
+    };
+    await expect(
+      mode === "same-object"
+        ? sandbox.resume(checkpoint)
+        : v2Adapter(fastEnv).adapter.lifecycle.attach({ scope, handle: ownedHandle("sb-1", "fast"), signal }),
+    ).rejects.toThrow("HTTP 409");
     expect(server.calls.some(call => call.url.pathname.endsWith("/resume"))).toBe(false);
     expect(server.state).toBe("Paused");
   });
@@ -278,8 +368,24 @@ describe("OpenSandbox official SDK adapter", () => {
 
   it("restores fast snapshots without requiring a template or overriding the pool resources", async () => {
     const server = mockSdkServer();
-    const restored = await sandboxProvider.restore({ provider: "opensandbox", checkpointId: "snap-fast", sourceRuntimeId: "fsb-old", kind: "filesystem", scope: "portable" }, ctx, { ...env, OPENSANDBOX_RUNTIME: "fast" });
-    allocations.push(restored);
+    server.override = call =>
+      call.method === "GET" && call.url.pathname === "/v1/snapshots/snap-fast"
+        ? Response.json({ id: "snap-fast", sandboxId: "fsb-old", status: { state: "Ready" }, createdAt: "2026-10-26T08:00:00Z" })
+        : undefined;
+    const { adapter } = v2Adapter({ OPENSANDBOX_RUNTIME: "fast" });
+    const resumed = await adapter.lifecycle.resume({
+      scope,
+      ref: {
+        provider: "opensandbox",
+        ref: "snap-fast",
+        kind: "snapshot",
+        metadata: { deploymentId: DEPLOYMENT_ID, backend: "fast", workspaceId: scope.workspaceId, sessionId: scope.sessionId, sourceRuntimeId: "fsb-old" },
+      },
+      plan: v2Plan("unused"),
+      signal,
+    });
+    if (resumed === "gone") throw new Error("unexpected gone");
+    allocations.push(resumed.runtime);
     const creation = server.calls.find(call => call.method === "POST" && call.url.pathname === "/v1/sandboxes")!;
     expect(creation.body).toMatchObject({ snapshotId: "snap-fast", resourceLimits: {} });
     expect(creation.body).not.toHaveProperty("templateId");
@@ -328,8 +434,28 @@ describe("OpenSandbox official SDK adapter", () => {
     expect(server.calls.find(call => call.url.pathname === "/v1/sandboxes/sb-1/snapshots")!.body).toEqual({ name: "ckpt" });
     expect(polls).toBe(2);
     server.calls.length = 0;
-    const restored = await sandboxProvider.restore(checkpoint, ctx, env);
-    allocations.push(restored);
+    const prevOverride = server.override;
+    server.override = call =>
+      call.method === "POST" && call.url.pathname === "/v1/sandboxes"
+        ? Response.json({ ...sandboxInfo("Running"), id: "sb-2", metadata: ownershipMetadata("docker") }, { status: 202 })
+        : call.method === "GET" && call.url.pathname === "/v1/sandboxes/sb-2"
+          ? Response.json({ ...sandboxInfo("Running"), id: "sb-2", metadata: ownershipMetadata("docker") })
+          : prevOverride?.(call);
+    const { adapter, connection } = v2Adapter();
+    const resumed = await adapter.lifecycle.resume({
+      scope,
+      ref: {
+        provider: "opensandbox",
+        ref: checkpoint.checkpointId,
+        kind: "snapshot",
+        metadata: { deploymentId: DEPLOYMENT_ID, backend: "docker", workspaceId: scope.workspaceId, sessionId: scope.sessionId, sourceRuntimeId: "sb-1" },
+      },
+      plan: v2Plan(connection.image),
+      signal,
+    });
+    if (resumed === "gone") throw new Error("unexpected gone");
+    allocations.push(resumed.runtime);
+    expect(resumed.handle.runtimeId).toBe("sb-2");
     const creation = server.calls.find(call => call.method === "POST" && call.url.pathname === "/v1/sandboxes");
     expect(creation!.body).toMatchObject({ snapshotId: "snap-1" });
     expect(creation!.body).not.toHaveProperty("image");
@@ -468,7 +594,7 @@ describe("OpenSandbox official SDK adapter", () => {
     server.override = call => call.url.pathname.endsWith("/files/download") ? new Response("provider-secret", { status: 403 }) : undefined;
     await expect(sandbox.readFile("private")).rejects.toThrow(/^OpenSandbox request failed \(HTTP 403\)$/);
     server.override = () => new Response("provider-secret", { status: 401 });
-    await expect(sandboxProvider.resume({ provider: "opensandbox", runtimeId: "sb-1" }, ctx, env)).rejects.toThrow(/^OpenSandbox resume failed \(HTTP 401\)$/);
+    await expect(v2Adapter().adapter.lifecycle.attach({ scope, handle: ownedHandle("sb-1"), signal })).rejects.toThrow(/^OpenSandbox attach failed \(HTTP 401\)$/);
   });
 
   it("maps missing and paused runtimes without exposing SDK errors", async () => {
@@ -481,7 +607,7 @@ describe("OpenSandbox official SDK adapter", () => {
     expect(await sandbox.status()).toBe("suspended");
     server.state = "Failed";
     expect(await sandbox.status()).toBe("stopped");
-    await expect(sandboxProvider.resume({ provider: "opensandbox", runtimeId: "sb-1" }, ctx, env)).rejects.toThrow("stopped");
+    await expect(v2Adapter().adapter.lifecycle.attach({ scope, handle: ownedHandle("sb-1"), signal })).resolves.toBe("gone");
   });
 
   it("cleans up a newly created allocation when SDK readiness fails", async () => {

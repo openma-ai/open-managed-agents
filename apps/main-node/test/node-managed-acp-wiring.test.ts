@@ -6,7 +6,7 @@ import { createServer as createHttpsServer } from "node:https";
 import { getRequestListener } from "@hono/node-server";
 import { describe, expect, it } from "vitest";
 import { LocalSubprocessSandbox } from "@open-managed-agents/sandbox/adapters/local-subprocess";
-import { sandboxProvider } from "@open-managed-agents/sandbox/adapters/local-subprocess";
+import { createLocalSubprocessV2Adapter } from "../src/local-subprocess-session-adapter";
 import { createTestTlsAuthority } from "./helpers/test-tls-ca";
 import { loadNodeConfig } from "../src/config";
 import { nodeDefaults } from "../src/components";
@@ -77,11 +77,16 @@ describe("Node managed ACP wiring (fake ACP/model, real spawner)", () => {
     let cp: Awaited<ReturnType<typeof createWiringControl>> | undefined;
     const gateway = createHttpsServer(await controlCA.leafFor("127.0.0.1"));
     const base = await listen(gateway, "https");
-    const sandbox = new LocalSubprocessSandbox({ workdir: join(root, "workspace"), outputsRoot: join(root, "outputs") });
-    await sandbox.setEnvVars({ ANTHROPIC_API_KEY: "inherited-test-provider-key" });
+    const acquiredRuntimes: LocalSubprocessSandbox[] = [];
     let releaseSandbox!: () => void;
     const sandboxReady = new Promise<void>(resolve => { releaseSandbox = resolve; });
     if (variant !== "queued-inputs") releaseSandbox();
+    const baseLocalAdapter = createLocalSubprocessV2Adapter({
+      sandboxWorkdir: join(root, "sandboxes"),
+      workdir: () => join(root, "workspace"),
+      memoryRoot: join(root, "memories"),
+      outputsRoot: join(root, "outputs"),
+    });
     try {
       cp = await createWiringControl(await nodeDefaults(loadNodeConfig({
         NODE_ENV: "test", AUTH_DISABLED: "0", API_KEY: "test-admin", PLATFORM_ROOT_SECRET: "test-root-secret-not-production",
@@ -90,22 +95,35 @@ describe("Node managed ACP wiring (fake ACP/model, real spawner)", () => {
         SANDBOX_WORKDIR: join(root, "sandboxes"), MEMORY_BLOB_DIR: join(root, "memories"), FILES_BLOB_DIR: join(root, "files"), SESSION_OUTPUTS_DIR: join(root, "outputs"),
         ANTHROPIC_API_KEY: "platform-key-must-not-be-used",
       }), {
-        sandbox: async () => { await sandboxReady; return sandbox; },
-        // The test sandbox is deliberately local, but it still exercises the
-        // provider-native filesystem snapshot contract. This keeps the wiring
-        // test representative after the Node tar fallback was removed.
-        sessionSandboxProvider: {
-          name: "local-subprocess",
-          provider: sandboxProvider,
-          context: context => ({
-            sessionId: context.session.id,
-            workdir: join(root, "workspace"),
-            memoryRoot: join(root, "memories"),
-            outputsRoot: join(root, "outputs"),
-            environmentId: context.environment.id,
-            workspaceId: context.workspaceId,
-          }),
-          env: {},
+        // The test sandbox is deliberately local, exercising the pure Sandbox
+        // SDK v2 filesystem snapshot contract with an inherited env var that
+        // must not leak into managed ACP launches.
+        sessionSandboxAdapter: {
+          adapter: {
+            ...baseLocalAdapter,
+            lifecycle: {
+              ...baseLocalAdapter.lifecycle,
+              acquire: async (input) => {
+                await sandboxReady;
+                const acquired = await baseLocalAdapter.lifecycle.acquire(input);
+                if (acquired !== "gone") {
+                  await acquired.runtime.setEnvVars({ ANTHROPIC_API_KEY: "inherited-test-provider-key" });
+                  acquiredRuntimes.push(acquired.runtime);
+                }
+                return acquired;
+              },
+              resume: async (input) => {
+                const resumed = await baseLocalAdapter.lifecycle.resume(input);
+                if (resumed !== "gone") {
+                  await resumed.runtime.setEnvVars({ ANTHROPIC_API_KEY: "inherited-test-provider-key" });
+                  acquiredRuntimes.push(resumed.runtime);
+                }
+                return resumed;
+              },
+            },
+          },
+          image: () => "local-subprocess",
+          keepAliveMs: 5 * 60_000,
         },
       }));
       gateway.on("request", getRequestListener(cp.fetch));
@@ -250,7 +268,7 @@ describe("Node managed ACP wiring (fake ACP/model, real spawner)", () => {
       releaseSandbox();
       try { await cp?.stop("test"); }
       finally {
-        try { await sandbox.destroy(); }
+        try { await Promise.all(acquiredRuntimes.map((runtime) => runtime.destroy().catch(() => undefined))); }
         finally { await close(gateway); await close(upstream); await rm(root, { recursive: true, force: true }); }
       }
     }

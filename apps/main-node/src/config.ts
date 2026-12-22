@@ -7,9 +7,9 @@ import { DEFAULT_SESSION_EXECUTION_LEASE_TTL_MS } from "@open-managed-agents/ses
 // at the first line that happens to need a value. createNodeControlPlane()
 // receives the result and never sees the environment again.
 //
-// Two namespaces stay env-shaped on purpose, because their public contracts
-// are: the sandbox provider's own keys (SandboxFactory takes a
-// SandboxFactoryEnv), and nothing else.
+// One namespace stays env-shaped on purpose, because provider adapters read
+// their own provider-specific keys (`E2B_*`, `MABOX_*`, `OPENSANDBOX_*`, …)
+// from `config.sandbox.environment`.
 
 import { mcpOAuthPresetsFromEnvironment, parseConsoleOrigins } from "@open-managed-agents/managed-agents-adapters-http";
 import { nanoid } from "nanoid";

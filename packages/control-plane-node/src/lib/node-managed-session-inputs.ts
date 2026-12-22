@@ -142,12 +142,12 @@ export type NodeManagedMemoryStoreMode =
    * Memory Store file sync. */
   | { mode: "file_sync"; memories: MemoriesApplicationPort };
 
-/** The Memory Store mode for a composed sandbox factory. Native mounts are
- * opt-in at factory level; there is no runtime switch and no fallback. */
+/** The Memory Store mode for a composed sandbox adapter. Native mounts are
+ * opt-in at adapter level; there is no runtime switch and no fallback. */
 export function nodeManagedMemoryStoreModeName(
-  factory?: { capabilities?: { nativeMemoryStoreMount?: boolean } },
+  adapter?: { nativeMemoryStoreMount?: boolean; capabilities?: { nativeMemoryStoreMount?: boolean } },
 ): NodeManagedMemoryStoreMode["mode"] {
-  return factory?.capabilities?.nativeMemoryStoreMount === true ? "native" : "file_sync";
+  return (adapter?.nativeMemoryStoreMount ?? adapter?.capabilities?.nativeMemoryStoreMount) === true ? "native" : "file_sync";
 }
 
 /** Host-materialized root of one custom Skill version; {@link

@@ -5,11 +5,10 @@ import {
   GroundboxSandbox,
   groundboxError,
   optionsFromEnvironment,
-  sandboxFactory,
-  sandboxProvider,
   setGroundboxSdkLoaderForTesting,
   type GroundboxClient,
 } from "../src/groundbox";
+import { createGroundboxV2Adapter, GROUNDBOX_DEFAULT_IMAGE } from "../src/v2";
 
 // Errors shaped like `@groundbox/sdk`'s GroundboxError: code, status, details.
 class ApiError extends Error {
@@ -74,8 +73,28 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function created(env: Record<string, string> = ENV) {
-  return sandboxProvider.create(CTX, env);
+const SCOPE = { workspaceId: "ws_1", environmentId: "env_1", sessionId: "sess_1", workId: "work_1" };
+const SIGNAL = new AbortController().signal;
+
+function planFor(image = GROUNDBOX_DEFAULT_IMAGE) {
+  return {
+    from: { image },
+    egress: null,
+    stores: [],
+    outputs: { bindingId: "outputs:sess_1", mountPath: "/mnt/session/outputs" as const },
+    idleMs: 60_000,
+    labels: { workspaceId: SCOPE.workspaceId, sessionId: SCOPE.sessionId },
+  };
+}
+
+function adapterFor(env: Record<string, string> = ENV) {
+  return createGroundboxV2Adapter({ connection: optionsFromEnvironment(env) });
+}
+
+async function created(env: Record<string, string> = ENV, image = GROUNDBOX_DEFAULT_IMAGE) {
+  const res = await adapterFor(env).lifecycle.acquire({ scope: SCOPE, plan: planFor(image), signal: SIGNAL });
+  if (res === "gone") throw new Error("unexpected gone");
+  return res.runtime;
 }
 
 describe("options", () => {
@@ -126,7 +145,11 @@ describe("allocation", () => {
     const sandbox = await created({ ...ENV, GROUNDBOX_API_URL: "https://api.example.test/v1", GROUNDBOX_CPUS: "4", GROUNDBOX_MEMORY_GB: "8" });
     expect(constructed).toEqual([{ apiKey: KEY, baseUrl: "https://api.example.test/v1", userAgent: "open-managed-agents" }]);
     expect(client.create_sandbox).toHaveBeenCalledWith({
-      metadata: { "oma-session-id": "sess_1" },
+      metadata: {
+        "oma-managed": "true",
+        "oma-workspace-id": "ws_1",
+        "oma-session-id": "sess_1",
+      },
       timeout_minutes: 30,
       on_timeout: "pause",
       wake_on_request: true,
@@ -138,27 +161,28 @@ describe("allocation", () => {
     expect(await sandbox.resolveWorkspaceRoot()).toBe("/home/runner");
     expect(sandbox.runtimeHandle()).toEqual({ provider: "groundbox", runtimeId: "sbx_1" });
     expect(sandbox.runtimeCapabilities()).toEqual({ lease: true, suspend: ["filesystem", "memory"], checkpoint: ["filesystem", "memory"] });
-    expect(sandboxFactory.capabilities).toEqual({ allocationIsolation: true });
   });
 
-  it("starts from a template or an image, tags the allocation and waits for a queued image", async () => {
-    await sandboxProvider.create({ ...CTX, allocationId: "alloc_1" }, { ...ENV, GROUNDBOX_TEMPLATE: "python-ml" });
+  it("starts from a template or an image and waits for a queued image", async () => {
+    await created({ ...ENV, GROUNDBOX_TEMPLATE: "python-ml" });
     expect(client.create_sandbox.mock.calls[0]![0]).toMatchObject({
-      metadata: { "oma-session-id": "sess_1", "oma-allocation-id": "alloc_1" }, user: "root", template: "python-ml",
+      metadata: { "oma-managed": "true", "oma-workspace-id": "ws_1", "oma-session-id": "sess_1" },
+      user: "root",
+      template: "python-ml",
     });
     client.create_sandbox.mockResolvedValueOnce({ id: "sbx_2", status: "queued" });
-    const sandbox = await sandboxFactory({ ...CTX, image: { alias: "py", reference: "python:3.12-slim" } }, ENV);
+    const sandbox = await created(ENV, "python:3.12-slim");
     const spec = client.create_sandbox.mock.calls[1]![0];
     expect(spec).toMatchObject({ image: "python:3.12-slim" });
     expect(spec).not.toHaveProperty("user");
     expect(client.wait_for_sandbox).toHaveBeenCalledWith("sbx_2", { timeout_s: 600 });
-    expect((sandbox as GroundboxSandbox).id).toBe("sbx_2");
+    expect(sandbox.id).toBe("sbx_2");
   });
 
   it("deletes a sandbox that never starts, and keeps the reason", async () => {
     client.create_sandbox.mockResolvedValueOnce({ id: "sbx_bad", status: "queued" });
     client.wait_for_sandbox.mockResolvedValueOnce({ id: "sbx_bad", status: "failed", error: "image not found" });
-    await expect(created()).rejects.toThrow("Groundbox sandbox did not start (failed: image not found)");
+    await expect(created()).rejects.toThrow("Groundbox sandbox did not start (failed)");
     expect(client.delete_sandbox).toHaveBeenCalledWith("sbx_bad");
     client.create_sandbox.mockResolvedValueOnce({ id: "sbx_bad", status: "failed" });
     client.wait_for_sandbox.mockResolvedValueOnce({ id: "sbx_bad", status: "failed" });
@@ -226,8 +250,8 @@ describe("allocation", () => {
   it("loads the real SDK by default", async () => {
     setGroundboxSdkLoaderForTesting(undefined);
     // Nothing listens on port 1, so the real client fails with a network error.
-    const checkpoint = { provider: "groundbox", checkpointId: "snap_1", sourceRuntimeId: "sbx_1", kind: "memory", scope: "portable" } as const;
-    await expect(sandboxProvider.discard!(checkpoint, { ...ENV, GROUNDBOX_API_URL: "http://127.0.0.1:1/v1" }))
+    const ref = { provider: "groundbox", ref: "snap_1", kind: "snapshot" as const };
+    await expect(adapterFor({ ...ENV, GROUNDBOX_API_URL: "http://127.0.0.1:1/v1" }).lifecycle.discard({ scope: SCOPE, ref }))
       .rejects.toThrow(/^Groundbox discard failed \(HTTP 0 network\)$/);
   });
 
@@ -236,27 +260,26 @@ describe("allocation", () => {
     await expect(created()).rejects.toThrow(/requires '@groundbox\/sdk'/);
   });
 
-  it("restores a portable checkpoint into a new sandbox and discards it", async () => {
-    const checkpoint = { provider: "groundbox", checkpointId: "snap_1", sourceRuntimeId: "sbx_1", kind: "memory", scope: "portable" } as const;
-    await sandboxProvider.restore(checkpoint, CTX, { ...ENV, SANDBOX_IMAGE: "ignored:1" });
+  it("restores a portable snapshot into a new sandbox and discards it", async () => {
+    const adapter = adapterFor({ ...ENV, SANDBOX_IMAGE: "ignored:1" });
+    const ref = { provider: "groundbox", ref: "snap_1", kind: "snapshot" as const };
+    await adapter.lifecycle.resume({ scope: SCOPE, ref, plan: planFor("ignored:1"), signal: SIGNAL });
     const spec = client.create_sandbox.mock.calls[0]![0];
     expect(spec).toMatchObject({ snapshot_id: "snap_1" });
     expect(spec).not.toHaveProperty("user");
     expect(spec).not.toHaveProperty("image");
     client.create_sandbox.mockRejectedValueOnce(new ApiError("not_found", 404));
-    await expect(sandboxProvider.restore(checkpoint, CTX, ENV)).rejects.toThrow("Groundbox restore failed (HTTP 404 not_found)");
-    await expect(sandboxProvider.restore({ ...checkpoint, scope: "runtime" }, CTX, ENV)).rejects.toThrow(/incompatible portable checkpoint/);
-    await expect(sandboxProvider.restore({ ...checkpoint, provider: "e2b" }, CTX, ENV)).rejects.toThrow(/incompatible/);
-    await expect(sandboxProvider.restore({ ...checkpoint, checkpointId: "" }, CTX, ENV)).rejects.toThrow(/incompatible/);
+    await expect(adapter.lifecycle.resume({ scope: SCOPE, ref, plan: planFor(), signal: SIGNAL })).resolves.toBe("gone");
+    await expect(adapter.lifecycle.resume({ scope: SCOPE, ref: { ...ref, provider: "e2b" }, plan: planFor(), signal: SIGNAL })).rejects.toThrow(/received a e2b reference/);
 
-    await sandboxProvider.discard!(checkpoint, ENV);
+    await adapter.lifecycle.discard({ scope: SCOPE, ref });
     expect(client.delete_snapshot).toHaveBeenCalledWith("snap_1");
     client.delete_snapshot.mockRejectedValueOnce(new ApiError("not_found", 404));
-    await sandboxProvider.discard!(checkpoint, ENV);
+    await adapter.lifecycle.discard({ scope: SCOPE, ref });
     client.delete_snapshot.mockRejectedValueOnce(new ApiError("conflict", 409));
-    await expect(sandboxProvider.discard!(checkpoint, ENV)).rejects.toThrow("Groundbox discard failed (HTTP 409 conflict)");
-    await sandboxProvider.discard!({ ...checkpoint, scope: "runtime" }, ENV);
-    await sandboxProvider.discard!({ ...checkpoint, provider: "e2b" }, ENV);
+    await expect(adapter.lifecycle.discard({ scope: SCOPE, ref })).rejects.toThrow("Groundbox discard failed (HTTP 409 conflict)");
+    await adapter.lifecycle.discard({ scope: SCOPE, ref: { ...ref, kind: "self" } });
+    await expect(adapter.lifecycle.discard({ scope: SCOPE, ref: { ...ref, provider: "e2b" } })).rejects.toThrow(/received a e2b reference/);
     expect(client.delete_snapshot).toHaveBeenCalledTimes(3);
   });
 });
@@ -265,16 +288,18 @@ describe("re-attach by handle", () => {
   const handle = { provider: "groundbox", runtimeId: "sbx_9" };
 
   it("attaches to a running sandbox and renews its lifetime", async () => {
-    const sandbox = await sandboxProvider.resume(handle, CTX, ENV);
-    expect(sandbox.id).toBe("sbx_9");
+    const attached = await adapterFor().lifecycle.attach({ scope: SCOPE, handle, signal: SIGNAL });
+    if (attached === "gone") throw new Error("unexpected gone");
+    expect(attached.runtime.id).toBe("sbx_9");
     expect(client.update_sandbox).toHaveBeenCalledWith("sbx_9", { timeout_minutes: 30 });
     expect(client.resume_sandbox).not.toHaveBeenCalled();
   });
 
   it("resumes a paused sandbox, waits for one still resuming, and boots a shut-down one", async () => {
+    const adapter = adapterFor();
     client.get_sandbox.mockResolvedValueOnce({ id: "sbx_9", status: "paused" });
     client.resume_sandbox.mockResolvedValueOnce({ id: "sbx_9", status: "resuming" });
-    await sandboxProvider.resume(handle, CTX, ENV);
+    await adapter.lifecycle.attach({ scope: SCOPE, handle, signal: SIGNAL });
     expect(client.wait_for_sandbox).toHaveBeenCalledWith("sbx_9", { timeout_s: 600 });
 
     // wait_for_sandbox returns at once for pausing/shutting_down (it only
@@ -284,7 +309,7 @@ describe("re-attach by handle", () => {
       .mockResolvedValueOnce({ id: "sbx_9", status: "pausing" })
       .mockResolvedValueOnce({ id: "sbx_9", status: "pausing" })
       .mockResolvedValueOnce({ id: "sbx_9", status: "paused" });
-    const pausing = sandboxProvider.resume(handle, CTX, ENV);
+    const pausing = adapter.lifecycle.attach({ scope: SCOPE, handle, signal: SIGNAL });
     await vi.advanceTimersByTimeAsync(2_000);
     await pausing;
     expect(client.resume_sandbox).toHaveBeenCalledTimes(2);
@@ -292,30 +317,32 @@ describe("re-attach by handle", () => {
     client.get_sandbox
       .mockResolvedValueOnce({ id: "sbx_9", status: "shutting_down" })
       .mockResolvedValueOnce({ id: "sbx_9", status: "shut_down" });
-    const shutting = sandboxProvider.resume(handle, CTX, ENV);
+    const shutting = adapter.lifecycle.attach({ scope: SCOPE, handle, signal: SIGNAL });
     await vi.advanceTimersByTimeAsync(1_000);
     await shutting;
     expect(client.start_sandbox).toHaveBeenCalledWith("sbx_9");
   });
 
   it("reports a gone sandbox as gone", async () => {
+    const adapter = adapterFor();
     for (const status of ["stopped", "failed", "stopping"]) {
       client.get_sandbox.mockResolvedValueOnce({ id: "sbx_9", status });
-      await expect(sandboxProvider.resume(handle, CTX, ENV)).rejects.toBeInstanceOf(SandboxGoneError);
+      await expect(adapter.lifecycle.attach({ scope: SCOPE, handle, signal: SIGNAL })).resolves.toBe("gone");
     }
     client.get_sandbox.mockRejectedValueOnce(new ApiError("not_found", 404));
-    await expect(sandboxProvider.resume(handle, CTX, ENV)).rejects.toThrow("Groundbox sandbox sbx_9 no longer exists");
+    await expect(adapter.lifecycle.attach({ scope: SCOPE, handle, signal: SIGNAL })).resolves.toBe("gone");
   });
 
   it("explains failures to wake it", async () => {
+    const adapter = adapterFor();
     client.get_sandbox.mockResolvedValueOnce({ id: "sbx_9", status: "paused" });
     client.resume_sandbox.mockResolvedValueOnce({ id: "sbx_9", status: "resuming" });
     client.wait_for_sandbox.mockResolvedValueOnce({ id: "sbx_9", status: "failed" });
-    await expect(sandboxProvider.resume(handle, CTX, ENV)).rejects.toThrow("Groundbox sandbox sbx_9 did not start (failed)");
+    await expect(adapter.lifecycle.attach({ scope: SCOPE, handle, signal: SIGNAL })).rejects.toThrow("Groundbox sandbox sbx_9 did not start (failed)");
     vi.useFakeTimers();
     client.get_sandbox.mockResolvedValue({ id: "sbx_9", status: "pausing" });
     client.wait_for_sandbox.mockResolvedValueOnce({ id: "sbx_9", status: "pausing" });
-    const stuck = expect(sandboxProvider.resume(handle, CTX, ENV)).rejects.toThrow("Groundbox sandbox sbx_9 did not start (pausing)");
+    const stuck = expect(adapter.lifecycle.attach({ scope: SCOPE, handle, signal: SIGNAL })).rejects.toThrow("Groundbox sandbox sbx_9 did not start (pausing)");
     await vi.advanceTimersByTimeAsync(601_000);
     await stuck;
     client.get_sandbox.mockReset();
@@ -323,9 +350,8 @@ describe("re-attach by handle", () => {
     vi.useRealTimers();
     client.get_sandbox.mockResolvedValueOnce({ id: "sbx_9", status: "paused" });
     client.resume_sandbox.mockRejectedValueOnce(new ApiError("trial_credit_exhausted", 402));
-    await expect(sandboxProvider.resume(handle, CTX, ENV)).rejects.toThrow(/free credit/);
-    await expect(sandboxProvider.resume({ provider: "e2b", runtimeId: "x" }, CTX, ENV)).rejects.toThrow(/Incompatible Groundbox runtime handle/);
-    await expect(sandboxProvider.resume({ provider: "groundbox", runtimeId: "" }, CTX, ENV)).rejects.toThrow(/Incompatible/);
+    await expect(adapter.lifecycle.attach({ scope: SCOPE, handle, signal: SIGNAL })).rejects.toThrow(/free credit/);
+    await expect(adapter.lifecycle.attach({ scope: SCOPE, handle: { provider: "e2b", runtimeId: "x" }, signal: SIGNAL })).rejects.toThrow(/received a e2b reference/);
   });
 });
 

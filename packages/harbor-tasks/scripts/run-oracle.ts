@@ -13,7 +13,9 @@
  */
 import { appendFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import type { SandboxFactory, SandboxFactoryEnv } from "@open-managed-agents/sandbox";
+import type { SandboxFactoryEnv } from "@open-managed-agents/sandbox";
+import { optionsFromEnvironment as openSandboxOptions } from "@open-managed-agents/sandbox-adapter-opensandbox";
+import { createOpenSandboxV2Adapter, type OpenSandboxBackend } from "@open-managed-agents/sandbox-adapter-opensandbox/v2";
 import {
   fetchImageRuntimeConfig,
   prepareHarborDirectories,
@@ -47,9 +49,7 @@ function parseArgs(argv: string[]): Args {
   return args;
 }
 
-const PROVIDERS: Record<string, string> = {
-  opensandbox: "@open-managed-agents/sandbox-adapter-opensandbox",
-};
+const SUPPORTED_PROVIDERS = new Set(["opensandbox"]);
 
 /** Map task resources onto the provider's own configuration namespace. */
 function resourceEnvironment(provider: string, task: HarborTask): Record<string, string> {
@@ -75,10 +75,10 @@ interface TrialRecord {
   testOutputTail?: string;
 }
 
-async function runTask(dir: string, name: string, provider: string, factory: SandboxFactory): Promise<TrialRecord> {
+async function runTask(dir: string, name: string, provider: string): Promise<TrialRecord> {
   const started = Date.now();
   let task: HarborTask | undefined;
-  let sandbox: (HarborTrialSandbox & { destroy?(): Promise<void> }) | undefined;
+  let release: (() => Promise<void>) | undefined;
   const record: TrialRecord = {
     task: name, image: "", ok: false, reward: null, rewards: null,
     oracleExitCode: null, testExitCode: null, workdir: null, durationMs: 0,
@@ -91,12 +91,39 @@ async function runTask(dir: string, name: string, provider: string, factory: San
     const workdir = runtime.workingDir;
     record.workdir = workdir;
     const env: SandboxFactoryEnv = { ...process.env, ...resourceEnvironment(provider, loaded) };
-    sandbox = await factory({ sessionId: `harbor-${name}-${started}`, workdir: "/tmp", image: { alias: name, reference: loaded.image } }, env) as typeof sandbox;
+    const connection = openSandboxOptions(env);
+    const backend: OpenSandboxBackend = connection.runtime ?? "docker";
+    const leaseMs = Math.max(connection.timeoutSeconds * 1000, 1_800_000);
+    const adapter = createOpenSandboxV2Adapter({
+      connection,
+      backend,
+      deploymentId: "harbor-oracle",
+      leaseMs,
+      networkEnforcement: false,
+      environmentSnapshots: false,
+    });
+    const sessionId = `harbor-${name}-${started}`;
+    const scope = { workspaceId: "harbor", environmentId: "oracle", sessionId, workId: sessionId };
+    const acquired = await adapter.lifecycle.acquire({
+      scope,
+      plan: {
+        from: { image: loaded.image },
+        egress: null,
+        stores: [],
+        outputs: { bindingId: `outputs:${sessionId}`, mountPath: "/mnt/session/outputs" },
+        idleMs: Math.min(300_000, leaseMs - 60_000),
+        labels: { workspaceId: "harbor", sessionId },
+      },
+      signal: new AbortController().signal,
+    });
+    if (acquired === "gone") throw new Error(`OpenSandbox acquire returned gone for ${name}`);
+    release = () => adapter.lifecycle.release({ scope, handle: acquired.handle });
+    const sandbox = acquired.runtime as unknown as HarborTrialSandbox;
     const taskRuntime = { workdir, env: runtime.env };
-    await prepareHarborDirectories(sandbox!, taskRuntime);
-    const oracle = await runOracle(loaded, sandbox!, taskRuntime);
+    await prepareHarborDirectories(sandbox, taskRuntime);
+    const oracle = await runOracle(loaded, sandbox, taskRuntime);
     record.oracleExitCode = oracle.exitCode;
-    const verification = await verifyHarborTask(loaded, sandbox!, taskRuntime);
+    const verification = await verifyHarborTask(loaded, sandbox, taskRuntime);
     record.rewards = verification.rewards;
     record.reward = verification.rewards.reward ?? null;
     record.testExitCode = verification.testExitCode;
@@ -107,7 +134,7 @@ async function runTask(dir: string, name: string, provider: string, factory: San
     const tail = (error as { testOutputTail?: string }).testOutputTail;
     if (tail) record.testOutputTail = tail;
   } finally {
-    await sandbox?.destroy?.().catch(() => undefined);
+    await release?.().catch(() => undefined);
     record.durationMs = Date.now() - started;
   }
   return record;
@@ -115,9 +142,9 @@ async function runTask(dir: string, name: string, provider: string, factory: San
 
 const args = parseArgs(process.argv.slice(2));
 const provider = (process.env.SANDBOX_PROVIDER ?? "").trim().toLowerCase();
-const modulePath = PROVIDERS[provider];
-if (!modulePath) throw new Error(`SANDBOX_PROVIDER must be one of: ${Object.keys(PROVIDERS).join(", ")}`);
-const { sandboxFactory } = await import(modulePath) as { sandboxFactory: SandboxFactory };
+if (!SUPPORTED_PROVIDERS.has(provider)) {
+  throw new Error(`SANDBOX_PROVIDER must be one of: ${[...SUPPORTED_PROVIDERS].join(", ")}`);
+}
 
 let names = args.tasks.length > 0 ? args.tasks : (await readdir(args.tasksDir, { withFileTypes: true }))
   .filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
@@ -127,7 +154,7 @@ const queue = [...names];
 const records: TrialRecord[] = [];
 await Promise.all(Array.from({ length: Math.min(args.concurrency, queue.length) }, async () => {
   for (let name = queue.shift(); name !== undefined; name = queue.shift()) {
-    const record = await runTask(join(args.tasksDir, name), name, provider, sandboxFactory);
+    const record = await runTask(join(args.tasksDir, name), name, provider);
     records.push(record);
     console.log(JSON.stringify({ task: record.task, ok: record.ok, reward: record.reward, error: record.error, seconds: Math.round(record.durationMs / 1000) }));
     if (args.out) await appendFile(args.out, JSON.stringify(record) + "\n");

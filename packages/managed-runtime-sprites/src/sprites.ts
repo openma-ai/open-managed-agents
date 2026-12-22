@@ -20,12 +20,10 @@ import type {
   SandboxDuplexProcessSpec,
   SandboxFactoryContext,
   SandboxFactoryEnv,
-  SandboxFactory,
   SandboxManagedProcessHandle,
   SandboxManagedProcessSpec,
   SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
-import { rejectSandboxImageSelection } from "@open-managed-agents/sandbox";
 import { startManagedProcessViaDuplex } from "@open-managed-agents/sandbox-port-kit/managed-process";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
@@ -775,12 +773,6 @@ export async function createSpritesSandbox(
     signal: controller.signal,
   });
 }
-
-export const sandboxFactory: SandboxFactory = Object.assign(async (context: SandboxFactoryContext, environment: SandboxFactoryEnv) => {
-  // Sprites boot a fixed preinstalled runtime; there is no per-session image.
-  rejectSandboxImageSelection("sprites", context.image);
-  return createSpritesSandbox(context, environment);
-}, { capabilities: { allocationIsolation: true } });
 
 export function createSpritesManagedRuntime(options: SpritesManagedRuntimeOptions) {
   const resolveClient = createClientResolver(options);

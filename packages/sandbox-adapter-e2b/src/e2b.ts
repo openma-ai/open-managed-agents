@@ -23,11 +23,9 @@ import type {
   SandboxDuplexProcessPort,
   SandboxDuplexProcessSpec,
   SandboxCheckpointHandle,
-  SandboxFactory,
   SandboxFactoryContext,
   SandboxFactoryEnv,
   SandboxPort,
-  SandboxProviderPort,
   SandboxRuntimeCapabilities,
   SandboxRuntimeHandle,
   SandboxRuntimePort,
@@ -1116,7 +1114,7 @@ export interface E2BModule {
   };
 }
 
-async function loadE2BModule(): Promise<E2BModule> {
+export async function loadE2BModule(): Promise<E2BModule> {
   return (await import(/* @vite-ignore */ "e2b" as string).catch((err) => {
     throw new Error(
       `E2B sandbox provider failed to load 'e2b' SDK — ` +
@@ -1125,7 +1123,7 @@ async function loadE2BModule(): Promise<E2BModule> {
   })) as E2BModule;
 }
 
-function connectionOptions(opts: E2BConnectionOptions): E2BConnectionOptions {
+export function connectionOptions(opts: E2BConnectionOptions): E2BConnectionOptions {
   return {
     apiKey: opts.apiKey,
     apiUrl: opts.apiUrl,
@@ -1150,7 +1148,7 @@ function parseLifetime(value: string | undefined): number | undefined {
   return ms;
 }
 
-function creationOptions(opts: E2BSandboxOptions): E2BCreateOptions {
+export function creationOptions(opts: E2BSandboxOptions): E2BCreateOptions {
   return {
     ...connectionOptions(opts),
     ...(opts.createMetadata === undefined ? {} : { metadata: opts.createMetadata }),
@@ -1185,7 +1183,7 @@ function parseCreateMetadata(value: string | undefined): Record<string, string> 
   return parsed as Record<string, string>;
 }
 
-function optionsFromFactory(
+export function optionsFromEnvironment(
   env: SandboxFactoryEnv,
   ctx?: Pick<SandboxFactoryContext, "image">,
 ): E2BSandboxOptions {
@@ -1201,57 +1199,3 @@ function optionsFromFactory(
     memoryBucket: readS3MemoryBucket(env),
   };
 }
-
-/** The v1 provider. `module`: the SDK a composition root that depends on
- * `e2b` itself loaded (the adapter only declares it as an optional peer, so
- * an application's own install is the one that resolves); omitted = loaded
- * lazily from this package. */
-export function createE2BSandboxProvider(module?: E2BModule): SandboxProviderPort<E2BSandboxExecutor> {
-  const load = () => module === undefined ? loadE2BModule() : Promise.resolve(module);
-  return {
-    create: async (ctx, env) => createE2BSandbox(optionsFromFactory(env, ctx), await load()),
-    resume: async (handle, _ctx, env) => {
-      if (handle.provider !== "e2b" || !handle.runtimeId) {
-        throw new Error("E2B provider received an incompatible runtime handle");
-      }
-      const options = optionsFromFactory(env);
-      const mod = await load();
-      const sandbox = await mod.Sandbox.connect(
-        handle.runtimeId,
-        connectionOptions(options),
-      );
-      return new E2BSandboxExecutor(sandbox, options);
-    },
-    restore: async (checkpoint, _ctx, env) => {
-      if (
-        checkpoint.provider !== "e2b"
-        || checkpoint.scope !== "portable"
-        || !checkpoint.checkpointId
-      ) {
-        throw new Error("E2B provider received an incompatible portable checkpoint");
-      }
-      const options = optionsFromFactory(env);
-      const mod = await load();
-      const sandbox = await mod.Sandbox.create(
-        checkpoint.checkpointId,
-        creationOptions(options),
-      );
-      return new E2BSandboxExecutor(sandbox, options);
-    },
-  };
-}
-
-export const sandboxProvider: SandboxProviderPort<E2BSandboxExecutor> = createE2BSandboxProvider();
-
-/** Each create receives a new provider-assigned id; no Session-name attach.
- * Snapshot support remains opt-in for E2B-compatible services. `module`:
- * as for createE2BSandboxProvider. */
-export function createE2BSandboxFactory(module?: E2BModule): SandboxFactory {
-  const provider = module === undefined ? sandboxProvider : createE2BSandboxProvider(module);
-  return Object.assign((
-    ctx: SandboxFactoryContext,
-    env: SandboxFactoryEnv,
-  ) => provider.create(ctx, env), { capabilities: { allocationIsolation: true } });
-}
-
-export const sandboxFactory: SandboxFactory = createE2BSandboxFactory();

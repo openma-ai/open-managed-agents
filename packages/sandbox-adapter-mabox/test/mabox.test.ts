@@ -6,18 +6,46 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SandboxPlan } from "@open-managed-agents/sandbox";
-import { createProviderManagedRuntime } from "@open-managed-agents/managed-runtime-sandbox";
 import { createSandboxPorts } from "@open-managed-agents/sandbox-port-kit";
 import {
   DEFAULT_MABOX_EGRESS_RELAY_PORT,
   MaboxApiError,
   optionsFromEnvironment,
-  sandboxFactory,
-  sandboxProvider,
   type MaboxSandboxRecord,
 } from "../src/index";
 import { resolveLocalVsockSocket } from "../src/stdio";
 import { createMaboxV2Adapter } from "../src/v2";
+
+function maboxScope(sessionId: string) {
+  return { workspaceId: "ws-test", environmentId: "env-test", sessionId, workId: sessionId };
+}
+
+function maboxPlan(sessionId: string, image: string): SandboxPlan {
+  return {
+    from: { image },
+    egress: null,
+    stores: [],
+    outputs: { bindingId: `outputs:${sessionId}`, mountPath: "/mnt/session/outputs" },
+    idleMs: 60_000,
+    labels: { workspaceId: "ws-test", sessionId },
+  };
+}
+
+async function acquireMabox(
+  env: Record<string, string | undefined>,
+  sessionId: string,
+  imageOverride?: string,
+) {
+  const connection = optionsFromEnvironment(env);
+  const adapter = createMaboxV2Adapter({ connection });
+  const acquired = await adapter.lifecycle.acquire({
+    scope: maboxScope(sessionId),
+    plan: maboxPlan(sessionId, imageOverride ?? connection.imageRef),
+    signal: new AbortController().signal,
+  });
+  if (acquired === "gone") throw new Error("unexpected gone on acquire");
+  return { adapter, ...acquired };
+}
 
 interface RecordedRequest {
   method: string;
@@ -565,23 +593,11 @@ describe("MaboxSandbox adapter", () => {
 
     // Wrong token never leaks the configured bearer token in the error message.
     await expect(
-      sandboxProvider.create(
-        { sessionId: "s-bad", workdir: "/workspace" },
-        { ...env, MABOX_CONTROL_API_TOKEN: "wrong_tok" },
-      ),
+      acquireMabox({ ...env, MABOX_CONTROL_API_TOKEN: "wrong_tok" }, "s-bad"),
     ).rejects.toThrow(MaboxApiError);
 
-    const sandbox = await sandboxProvider.create(
-      {
-        sessionId: "sess_123!",
-        allocationId: "alloc-1",
-        workdir: "/host/ignored",
-        image: { alias: "custom", reference: "ghcr.io/oma/dev:latest" },
-      },
-      env,
-    );
+    const { runtime: sandbox } = await acquireMabox(env, "sess_123!", "ghcr.io/oma/dev:latest");
 
-    expect(sandboxFactory.capabilities).toEqual({ allocationIsolation: true });
     expect(await sandbox.resolveWorkspaceRoot()).toBe("/workspace");
     expect(await sandbox.egressRelayPort()).toBe(18080);
     expect(await sandbox.egressUpstreamProxy()).toBe("http://127.0.0.1:8118");
@@ -594,7 +610,7 @@ describe("MaboxSandbox adapter", () => {
     expect(createCall?.body).toMatchObject({
       tenant: "acme",
       spec: { image_ref: "ghcr.io/oma/dev:latest" },
-      labels: { "oma-session-id": "sess_123", "oma-allocation-id": "alloc-1" },
+      labels: { workspaceId: "ws-test", sessionId: "sess_123!" },
       policy: {
         network: {
           default_egress: "Deny",
@@ -630,10 +646,7 @@ describe("MaboxSandbox adapter", () => {
       workdir: "/app",
       failNextExecWithConflict: true,
     });
-    const sandbox = await sandboxProvider.create(
-      { sessionId: "s-fallback", workdir: "/workspace" },
-      { MABOX_ENDPOINT: srv.endpoint },
-    );
+    const { runtime: sandbox } = await acquireMabox({ MABOX_ENDPOINT: srv.endpoint }, "s-fallback");
     expect(await sandbox.resolveWorkspaceRoot()).toBe("/app");
     expect(await sandbox.egressUpstreamProxy()).toBeUndefined();
     const assignCall = srv.calls.find(
@@ -648,10 +661,7 @@ describe("MaboxSandbox adapter", () => {
     const binary = Uint8Array.of(0, 1, 2, 127, 128, 255, 10, 13);
 
     const nativeSrv = await spawnMock();
-    const nativeSb = await sandboxProvider.create(
-      { sessionId: "s-fs-native", workdir: "/workspace" },
-      { MABOX_ENDPOINT: nativeSrv.endpoint },
-    );
+    const { runtime: nativeSb } = await acquireMabox({ MABOX_ENDPOINT: nativeSrv.endpoint }, "s-fs-native");
     expect(await nativeSb.writeFile("notes.txt", "hello mabox")).toBe("/workspace/notes.txt");
     expect(await nativeSb.readFile("notes.txt")).toBe("hello mabox");
     expect(await nativeSb.writeFileBytes("/tmp/data.bin", binary)).toBe("/tmp/data.bin");
@@ -659,10 +669,7 @@ describe("MaboxSandbox adapter", () => {
     await nativeSb.destroy();
 
     const fallbackSrv = await spawnMock({ disableDirectFs: true });
-    const fallbackSb = await sandboxProvider.create(
-      { sessionId: "s-fs-fallback", workdir: "/workspace" },
-      { MABOX_ENDPOINT: fallbackSrv.endpoint },
-    );
+    const { runtime: fallbackSb } = await acquireMabox({ MABOX_ENDPOINT: fallbackSrv.endpoint }, "s-fs-fallback");
     expect(await fallbackSb.writeFileBytes("bin/file.bin", binary)).toBe("/workspace/bin/file.bin");
     expect(await fallbackSb.readFileBytes("bin/file.bin")).toEqual(binary);
     await fallbackSb.destroy();
@@ -670,10 +677,7 @@ describe("MaboxSandbox adapter", () => {
 
   it("supports background startProcess status, logs, and POSIX signals", async () => {
     const srv = await spawnMock();
-    const sandbox = await sandboxProvider.create(
-      { sessionId: "s-proc", workdir: "/workspace" },
-      { MABOX_ENDPOINT: srv.endpoint },
-    );
+    const { runtime: sandbox } = await acquireMabox({ MABOX_ENDPOINT: srv.endpoint }, "s-proc");
     const proc = await sandbox.startProcess("sleep 10");
     expect(await proc.getStatus()).toBe("running");
     await proc.kill("SIGTERM");
@@ -686,9 +690,12 @@ describe("MaboxSandbox adapter", () => {
   it("supports lease renewal, suspend/resume, portable checkpoint, CoW fork restore, and discard", async () => {
     const srv = await spawnMock();
     const env = { MABOX_ENDPOINT: srv.endpoint, MABOX_TENANT: "team-a" };
-    const ctx = { sessionId: "s-life", workdir: "/workspace" };
+    const scope = maboxScope("s-life");
+    const signal = new AbortController().signal;
+    const connection = optionsFromEnvironment(env);
+    const plan = maboxPlan("s-life", connection.imageRef);
+    const { adapter, runtime: original, handle: originalHandle } = await acquireMabox(env, "s-life");
 
-    const original = await sandboxProvider.create(ctx, env);
     await original.renewLease({ ttlMs: 120_000 });
     await expect(original.renewLease({ ttlMs: 0 })).rejects.toThrow(/positive integer/);
 
@@ -706,96 +713,42 @@ describe("MaboxSandbox adapter", () => {
     await original.resume(paused);
     expect(await original.status()).toBe("running");
 
-    // Re-attach paused sandbox via sandboxProvider.resume(handle)
+    // Re-attach paused sandbox via v2 attach(handle)
     await original.suspend({ kind: "filesystem" });
-    const reattached = await sandboxProvider.resume(original.runtimeHandle(), ctx, env);
+    const attached = await adapter.lifecycle.attach({ scope, handle: originalHandle, signal });
+    if (attached === "gone") throw new Error("unexpected gone on attach");
+    const reattached = attached.runtime;
     expect(reattached.id).toBe(original.id);
     expect(await reattached.status()).toBe("running");
 
-    // Portable checkpoint -> mutate original -> restore creates an isolated fork with v1 state
-    const checkpoint = await reattached.checkpoint({ kind: "filesystem", name: "Before Risky Edit!" });
-    expect(checkpoint).toMatchObject({
-      provider: "mabox",
-      scope: "portable",
-      kind: "filesystem",
-      checkpointId: "before-risky-edit",
-      sourceRuntimeId: original.id,
-      metadata: { tenant: "team-a" },
-    });
+    // Portable checkpoint -> mutate original -> resume creates an isolated fork with v1 state
+    const checkpointRef = await adapter.lifecycle.checkpoint({ scope, runtime: reattached, handle: originalHandle, signal });
+    expect(checkpointRef.kind).toBe("snapshot");
     await reattached.writeFile("/workspace/state.txt", "v2-dirty");
 
-    const restored = await sandboxProvider.restore(checkpoint, ctx, env);
+    const resumed = await adapter.lifecycle.resume({ scope, ref: checkpointRef, plan, signal });
+    if (resumed === "gone") throw new Error("unexpected gone on resume");
+    const restored = resumed.runtime;
     expect(restored.id).not.toBe(original.id);
     expect(await restored.status()).toBe("running");
     expect(await restored.readFile("/workspace/state.txt")).toBe("v1");
     expect(await reattached.readFile("/workspace/state.txt")).toBe("v2-dirty");
 
-    await sandboxProvider.discard!(checkpoint, env);
+    await adapter.lifecycle.discard({ scope, ref: checkpointRef });
     expect(srv.deletedCheckpoints).toEqual([
-      { sandbox: original.id, checkpointId: "before-risky-edit", tenant: "team-a" },
+      { sandbox: original.id, checkpointId: checkpointRef.metadata!.checkpointId, tenant: "team-a" },
     ]);
     // Second discard is idempotent on 404.
-    await sandboxProvider.discard!(checkpoint, env);
+    await adapter.lifecycle.discard({ scope, ref: checkpointRef });
 
-    await restored.destroy();
-    await reattached.destroy();
-    await expect(sandboxProvider.resume(original.runtimeHandle(), ctx, env)).rejects.toThrow(/stopped/);
-  });
-
-  it("composes cleanly with createProviderManagedRuntime", async () => {
-    const srv = await spawnMock();
-    const scope = { workspaceId: "ws", environmentId: "env", sessionId: "sess-mr", workId: "work-1" };
-    const fence = { ...scope, ownerId: "owner", generation: 1, token: "fence", expiresAt: "2099-01-01T00:00:00Z" };
-    const signal = new AbortController().signal;
-
-    const runtime = createProviderManagedRuntime({
-      providerName: "mabox",
-      provider: sandboxProvider,
-      context: () => ({ sessionId: scope.sessionId, workdir: "/workspace" }),
-      environment: () => ({ MABOX_ENDPOINT: srv.endpoint }),
-      leaseTtlMs: 90_000,
-      sandboxCapabilities: {
-        suspendResume: "supported",
-        hardTerminate: "supported",
-        runtimeCheckpoints: ["filesystem", "process"],
-      },
-      workspace: { strategies: ["ephemeral"] },
-      drivers: ["ama_worker"],
-    });
-
-    const workspace = await runtime.workspace.materialize({
-      scope,
-      fence,
-      strategy: "ephemeral",
-      activeCheckpoint: null,
-      idempotencyKey: "mat-1",
-      signal,
-    });
-    const binding = await runtime.sandbox.acquire({
-      scope,
-      fence,
-      workspace,
-      outputs: null,
-      signal,
-      plan: {
-        workspaceStrategy: "ephemeral",
-        outputStrategy: null,
-        runtimeCheckpoint: null,
-        driver: { type: "ama_worker", process: { command: "worker" } },
-      },
-    });
-    expect(binding).toMatchObject({ provider: "mabox" });
-    expect(
-      srv.calls.some((c) => c.url === "/v1/command" && (c.body as { op?: string })?.op === "renew_lease"),
-    ).toBe(true);
+    await adapter.lifecycle.release({ scope, handle: resumed.handle });
+    await adapter.lifecycle.release({ scope, handle: originalHandle });
+    await expect(adapter.lifecycle.attach({ scope, handle: originalHandle, signal })).resolves.toBe("gone");
   });
 
   it("supports startManagedProcess with /usr/bin/env -i replacement environment and input validation", async () => {
     const srv = await spawnMock();
-    const sandbox = await sandboxProvider.create(
-      { sessionId: "s-managed", workdir: "/workspace" },
-      { MABOX_ENDPOINT: srv.endpoint },
-    );
+    const { runtime: sandbox } = await acquireMabox({ MABOX_ENDPOINT: srv.endpoint }, "s-managed");
     await sandbox.setEnvVars({ LEAKY_SESSION_VAR: "must-not-leak" });
 
     await expect(
@@ -917,9 +870,9 @@ describe("MaboxSandbox adapter", () => {
       },
     });
 
-    const sandbox = await sandboxProvider.create(
-      { sessionId: "s-vsock", workdir: "/workspace" },
+    const { runtime: sandbox } = await acquireMabox(
       { MABOX_ENDPOINT: srv.endpoint, MABOX_STATE_DIR: tempDir },
+      "s-vsock",
     );
     // Register AppleVZ-style vm-config.json pointing at our mock vsock UDS.
     const vzDir = join(tempDir, "vz", "sandboxes", sandbox.id);
@@ -1069,12 +1022,12 @@ describe("MaboxSandbox adapter", () => {
     const edgePort = (edgeServer.address() as AddressInfo).port;
     servers.push({ close: () => new Promise<void>((resolve) => edgeServer.close(() => resolve())) });
 
-    const sandbox = await sandboxProvider.create(
-      { sessionId: "s-edge", workdir: "/workspace" },
+    const { runtime: sandbox } = await acquireMabox(
       {
         MABOX_ENDPOINT: srv.endpoint,
         MABOX_EDGE_ENDPOINT: `http://127.0.0.1:${edgePort}`,
       },
+      "s-edge",
     );
 
     const proc = await sandbox.spawnDuplexProcess({

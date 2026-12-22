@@ -5,8 +5,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SandboxPort } from "@open-managed-agents/sandbox";
-import { fromV1SandboxFactory } from "../../../packages/sandbox-port-kit/src/v1-bridge";
 import { LocalSubprocessSandbox } from "../../../packages/sandbox/src/adapters/local-subprocess";
+import { createFakeNodeSessionSandboxAdapter, createFakeV2Adapter } from "./helpers/fake-v2-adapter";
 import { ChildProcess } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -124,8 +124,8 @@ it.each(["inspect", "restore"] as const)("separates fixed-handle physical incarn
  const handle={id:"old",pid:123,kill:async()=>{},getStatus:async()=>"running" as const};
  Object.assign(old.sandbox,{startManagedProcess:async()=>handle,inspectManagedProcessSlot:async()=>{oldInspects++;if(phase==="inspect")await oldGate;return locator;},restoreManagedProcess:async()=>{oldRestores++;if(phase==="restore")await oldGate;return handle;}});
  Object.assign(fresh.sandbox,{startManagedProcess:async()=>handle,inspectManagedProcessSlot:async()=>{newInspects++;await newGate;return locator;},restoreManagedProcess:async()=>{newRestores++;return handle;}});
- const adapter=fromV1SandboxFactory({name:"fixed-test",create:async()=>runtime});const fixed={provider:"fixed-test",runtimeId:"logical-session"};
- Object.assign(adapter.lifecycle,{handle:"fixed",acquire:async()=>({runtime,handle:fixed}),attach:async()=>({runtime,handle:fixed}),release:async()=>{}});
+ const fixed={provider:"fixed-test",runtimeId:"logical-session"};
+ const adapter=createFakeV2Adapter({name:"fixed-test",create:async()=>runtime,fixedHandle:fixed,release:async()=>{}});
  const t=setup({records,adapter:{adapter,image:()=>"image",keepAliveMs:60_000},storage:{attach:async()=>{},synchronize:async()=>{}}});
  const authority=(current:()=>boolean)=>({attempt:{workspaceId:"ws_1",sessionId:"sess_1",executionId:"work",attemptId:"claim:2",ownerId:"owner",generation:2},isCurrent:async()=>current(),token:async()=>"token"});
  const first=t.sandboxes.build({...context,workAuthority:authority(()=>oldCurrent)});await first.open();
@@ -162,7 +162,7 @@ function fence(attemptId: string): SessionExecutionFence {
   };
 }
 
-/** A v1 sandbox that keeps its warm marker, like a real one. */
+/** A sandbox double that keeps its warm marker, like a real one. */
 function fakeSandbox() {
   const files = new Map<string, string>();
   const commands: string[] = [];
@@ -186,15 +186,20 @@ function fakeSandbox() {
   return { sandbox, commands, destroyed: () => destroyed, markerReads: () => commands.filter((c) => c.startsWith("cat /tmp/.oma-warm")).length };
 }
 
-function setup(overrides: Partial<NodeSessionSandboxOptions> = {}) {
+function setup(overrides: Partial<NodeSessionSandboxOptions> & { create?: () => Promise<SandboxPort> } = {}) {
+  const { create: createOverride, ...rest } = overrides;
   const box = fakeSandbox();
   const created: string[] = [];
   const attached: Array<{ runtimeGeneration: string; attemptId: string | undefined }> = [];
   const synchronized: Array<{ attemptId: string; runtimeGeneration: string }> = [];
   const warnings: string[] = [];
   let fenceActive = true;
+  const adapter = rest.adapter ?? createFakeNodeSessionSandboxAdapter({
+    name: "test",
+    create: createOverride ?? (async () => { created.push("v2"); return box.sandbox; }),
+  });
   const options: NodeSessionSandboxOptions = {
-    createV1: async () => { created.push("v1"); return box.sandbox; },
+    adapter,
     storage: {
       async attach(input) {
         expect(input.sandbox).toBe(box.sandbox);
@@ -211,7 +216,7 @@ function setup(overrides: Partial<NodeSessionSandboxOptions> = {}) {
     isFenceActive: async () => fenceActive,
     idlePauseMs: IDLE_MS,
     warn: (message) => { warnings.push(message); },
-    ...overrides,
+    ...rest,
   };
   const sandboxes = new NodeSessionSandboxes(options);
   return { box, created, attached, synchronized, warnings, sandboxes, loseFence: () => { fenceActive = false; } };
@@ -227,7 +232,7 @@ describe("Node Session sandbox", () => {
     expect(t.sandboxes.get(context)).toBe(sandbox);
 
     await sandbox.open();
-    expect(t.created).toEqual(["v1"]);
+    expect(t.created).toEqual(["v2"]);
     expect(t.attached).toEqual([{ runtimeGeneration: "rt_1", attemptId: "a1" }]);
 
     await expect(sandbox.exec("echo hi")).resolves.toContain("ok");
@@ -254,10 +259,10 @@ describe("Node Session sandbox", () => {
     await sandbox.exec("true");
     // Paused, then attached (its warm marker read back), never created again.
     expect(t.box.markerReads()).toBe(readsBefore + 1);
-    expect(t.created).toEqual(["v1"]);
+    expect(t.created).toEqual(["v2"]);
     expect(t.attached.map((a) => a.attemptId)).toEqual(["a1", "a3"]);
-    // The bare v1 factory has no snapshots: every snapshot attempt says so.
-    expect(new Set(t.warnings)).toEqual(new Set(["sandbox_snapshot_unsupported provider=node: the adapter's checkpoint returned the sandbox itself"]));
+    // An adapter without portable snapshots returns kind: "self" and warns.
+    expect(new Set(t.warnings)).toEqual(new Set(["sandbox_snapshot_unsupported provider=test: the adapter's checkpoint returned the sandbox itself"]));
   });
 
   it("an execution running when the idle timer fires is not paused", async () => {
@@ -309,11 +314,11 @@ describe("Node Session sandbox warm-up at Session creation", () => {
   it("acquires before the first execution, which then attaches the same sandbox", async () => {
     const t = setup();
     await t.sandboxes.warm(context);
-    expect(t.created).toEqual(["v1"]);
+    expect(t.created).toEqual(["v2"]);
     expect(t.attached).toEqual([]);
     const sandbox = t.sandboxes.build({ ...context, runtimeGeneration: "rt_1", executionFence: fence("a1") });
     await sandbox.open();
-    expect(t.created).toEqual(["v1"]);
+    expect(t.created).toEqual(["v2"]);
     expect(t.attached).toEqual([{ runtimeGeneration: "rt_1", attemptId: "a1" }]);
   });
 
@@ -328,7 +333,7 @@ describe("Node Session sandbox warm-up at Session creation", () => {
     await vi.waitFor(() => expect(started).toEqual(["start"]));
     expect(on.created).toEqual([]);
     await lifecycle.sessionStarted({ ...context, sessionId: "sess_1", initialEvents: [] } as never);
-    await vi.waitFor(() => expect(on.created).toEqual(["v1"]));
+    await vi.waitFor(() => expect(on.created).toEqual(["v2"]));
     await lifecycle.sessionStopped({ workspaceId: "ws_1", sessionId: "sess_1", session: { ...context.session, environmentId: "env_1" }, reason: "deleted" } as never);
     expect(started).toEqual(["start", "start", "stop"]);
     expect(on.box.destroyed()).toBe(1);
@@ -339,7 +344,7 @@ describe("Node Session sandbox warm-up at Session creation", () => {
     const warming = t.sandboxes.warm(context);
     const sandbox = t.sandboxes.build({ ...context, runtimeGeneration: "rt_1", executionFence: fence("a1") });
     await Promise.all([warming, sandbox.open()]);
-    expect(t.created).toEqual(["v1"]);
+    expect(t.created).toEqual(["v2"]);
     expect(t.box.destroyed()).toBe(0);
     expect(t.attached).toEqual([{ runtimeGeneration: "rt_1", attemptId: "a1" }]);
   });
@@ -351,52 +356,6 @@ describe("Node Session sandbox warm-up at Session creation", () => {
     expect(t.box.destroyed()).toBe(1);
     await t.sandboxes.releaseSession(context);
     expect(t.box.destroyed()).toBe(1);
-  });
-});
-
-describe("Node Session sandbox whose mounts are fixed when its box is created (LiteBox)", () => {
-  /** LiteBox: the first exec creates the box; a new mount after that throws. */
-  function fixedMountSandbox() {
-    const box = fakeSandbox();
-    const mounts = new Set<string>();
-    let created = false;
-    const exec = box.sandbox.exec.bind(box.sandbox);
-    const sandbox: SandboxPort = {
-      ...box.sandbox,
-      async exec(command, timeout) { created = true; return exec(command, timeout); },
-      sessionOutputMountCapabilities: () => ({ durability: "durable" }),
-      async mountSessionOutputs({ tenantId, sessionId }) {
-        const key = `${tenantId}/${sessionId}`;
-        if (mounts.has(key)) return;
-        if (created) throw new Error("LiteBoxSandbox.mountSessionOutputs: box already created");
-        mounts.add(key);
-      },
-    };
-    return { sandbox, mounts };
-  }
-  const storage: NodeSessionSandboxOptions["storage"] = {
-    async attach(input) { await input.sandbox.mountSessionOutputs({ tenantId: input.workspaceId, sessionId: input.session.id }); },
-    async synchronize() {},
-  };
-
-  it.each([
-    { name: "a first execution", warm: false },
-    { name: "a first execution after the warm-up at Session creation", warm: true },
-  ])("mounts the outputs before the sandbox's first exec on $name", async ({ warm }) => {
-    const box = fixedMountSandbox();
-    const t = setup({ createV1: async () => box.sandbox, storage, mountOutputsAtCreate: true });
-    if (warm) await t.sandboxes.warm(context);
-    const sandbox = t.sandboxes.build({ ...context, runtimeGeneration: "rt_1", executionFence: fence("a1") });
-    await sandbox.open();
-    expect([...box.mounts]).toEqual(["ws_1/sess_1"]);
-    await expect(sandbox.exec("echo hi")).resolves.toContain("ok");
-  });
-
-  it("without mountOutputsAtCreate the egress step's exec creates the box before storage attaches", async () => {
-    const box = fixedMountSandbox();
-    const t = setup({ createV1: async () => box.sandbox, storage });
-    const sandbox = t.sandboxes.build({ ...context, runtimeGeneration: "rt_1", executionFence: fence("a1") });
-    await expect(sandbox.open()).rejects.toThrow(/box already created/u);
   });
 });
 
@@ -519,7 +478,7 @@ describe("NodeSessionSandboxes warm/release cleanup", () => {
   it("evicts failed warm() entries from warmed map so a subsequent warm() retries", async () => {
     let attempts = 0;
     const t = setup({
-      createV1: async () => {
+      create: async () => {
         attempts += 1;
         if (attempts === 1) throw new Error("transient warm failure");
         return t.box.sandbox;

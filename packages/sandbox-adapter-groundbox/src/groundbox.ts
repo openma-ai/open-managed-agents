@@ -20,12 +20,10 @@ import type {
   SandboxCheckpointKind,
   SandboxDuplexProcess,
   SandboxDuplexProcessSpec,
-  SandboxFactory,
   SandboxFactoryContext,
   SandboxFactoryEnv,
   SandboxManagedProcessHandle,
   SandboxManagedProcessSpec,
-  SandboxProviderPort,
   SandboxRuntimeCapabilities,
   SandboxRuntimeHandle,
   SandboxRuntimeStatus,
@@ -639,94 +637,3 @@ export async function createSandbox(client: GroundboxClient, spec: Record<string
   const idempotencyKey = randomUUID();
   return withRetry(() => client.create_sandbox(spec, { idempotencyKey }));
 }
-
-async function allocate(ctx: SandboxFactoryContext, env: SandboxFactoryEnv, snapshotId?: string): Promise<GroundboxSandbox> {
-  const options = optionsFromEnvironment(env, ctx);
-  const client = await clientFor(options);
-  const spec: Record<string, unknown> = {
-    metadata: {
-      "oma-session-id": ctx.sessionId,
-      ...(ctx.allocationId ? { "oma-allocation-id": ctx.allocationId } : {}),
-    },
-    timeout_minutes: options.timeoutMinutes,
-    // On timeout it pauses with memory kept, and the next call wakes it.
-    on_timeout: "pause",
-    wake_on_request: true,
-    ...(options.cpus === undefined ? {} : { cpus: options.cpus }),
-    ...(options.memoryGb === undefined ? {} : { memory_gb: options.memoryGb }),
-  };
-  // A snapshot keeps its source's user and an image always runs as root;
-  // a template sandbox runs every command as root like the other providers.
-  if (snapshotId !== undefined) spec.snapshot_id = snapshotId;
-  else if (options.image !== undefined) spec.image = options.image;
-  else spec.user = "root";
-  if (snapshotId === undefined && options.template !== undefined) spec.template = options.template;
-
-  let sandbox: SdkSandbox;
-  try {
-    sandbox = await createSandbox(client, spec).catch(async (error: unknown) => {
-      // Free-trial sandboxes live a limited time: start one for as long as allowed.
-      const api = apiError(error);
-      const minutes = api?.code === "trial_limit" && api.details?.limit === "sandbox_lifetime" ? trialMinutes(api) : undefined;
-      if (minutes === undefined) throw error;
-      return createSandbox(client, { ...spec, timeout_minutes: Math.min(minutes, options.timeoutMinutes) });
-    });
-  } catch (error) {
-    throw groundboxError(snapshotId === undefined ? "create" : "restore", error);
-  }
-  try {
-    // The first sandbox from a new image is queued while the image becomes a disk.
-    if (sandbox.status !== "running") {
-      sandbox = await withRetry(() => client.wait_for_sandbox(sandbox.id, { timeout_s: options.readyTimeoutSeconds }));
-    }
-    if (sandbox.status !== "running") {
-      throw new Error(`Groundbox sandbox did not start (${sandbox.status}${sandbox.error ? `: ${sandbox.error.slice(0, 200)}` : ""})`);
-    }
-    return new GroundboxSandbox(client, sandbox.id, options, await prepareWorkspace(client, sandbox.id));
-  } catch (error) {
-    // Nothing references the new sandbox yet, so nothing else would delete it.
-    await client.delete_sandbox(sandbox.id).catch(() => undefined);
-    throw error instanceof Error && /^(Groundbox|Sandbox reported)/.test(error.message) ? error : groundboxError("create", error);
-  }
-}
-
-async function attach(handle: SandboxRuntimeHandle, ctx: SandboxFactoryContext, env: SandboxFactoryEnv): Promise<GroundboxSandbox> {
-  if (handle.provider !== PROVIDER || !handle.runtimeId) throw new Error("Incompatible Groundbox runtime handle");
-  const options = optionsFromEnvironment(env, ctx);
-  const client = await clientFor(options);
-  try {
-    const sandbox = await withRetry(() => client.get_sandbox(handle.runtimeId));
-    await wake(client, sandbox, options);
-    return new GroundboxSandbox(client, handle.runtimeId, options, await prepareWorkspace(client, handle.runtimeId));
-  } catch (error) {
-    if (error instanceof SandboxGoneError) throw error;
-    if (apiError(error)?.status === 404) throw new SandboxGoneError(`Groundbox sandbox ${handle.runtimeId} no longer exists`);
-    throw error instanceof Error && /^(Groundbox|Sandbox reported)/.test(error.message) ? error : groundboxError("resume", error);
-  }
-}
-
-export const sandboxProvider: SandboxProviderPort<GroundboxSandbox> = {
-  create: (ctx, env) => allocate(ctx, env),
-  resume: (handle, ctx, env) => attach(handle, ctx, env),
-  async restore(checkpoint, ctx, env) {
-    if (checkpoint.provider !== PROVIDER || checkpoint.scope !== "portable" || !checkpoint.checkpointId) {
-      throw new Error("Groundbox provider received an incompatible portable checkpoint");
-    }
-    return allocate(ctx, env, checkpoint.checkpointId);
-  },
-  async discard(checkpoint, env) {
-    if (checkpoint.provider !== PROVIDER || checkpoint.scope !== "portable") return;
-    const client = await clientFor(optionsFromEnvironment(env));
-    try {
-      await withRetry(() => client.delete_snapshot(checkpoint.checkpointId));
-    } catch (error) {
-      if (apiError(error)?.status !== 404) throw groundboxError("discard", error);
-    }
-  },
-};
-
-// Every create owns a fresh Groundbox sandbox; resume and destroy use its id.
-export const sandboxFactory: SandboxFactory = Object.assign(
-  (ctx: SandboxFactoryContext, env: SandboxFactoryEnv) => sandboxProvider.create(ctx, env),
-  { capabilities: { allocationIsolation: true } },
-);

@@ -124,10 +124,12 @@ function preparer(memories: MemoriesApplicationPort): NodeManagedSessionInputPre
 }
 
 describe("Node control plane Memory Store mode", () => {
-  it("follows the composed sandbox factory capability, file sync by default", () => {
+  it("follows the composed sandbox adapter capability, file sync by default", () => {
+    expect(nodeManagedMemoryStoreModeName()).toBe("file_sync");
     expect(nodeManagedMemoryStoreModeName({})).toBe("file_sync");
+    expect(nodeManagedMemoryStoreModeName({ nativeMemoryStoreMount: false })).toBe("file_sync");
+    expect(nodeManagedMemoryStoreModeName({ nativeMemoryStoreMount: true })).toBe("native");
     expect(nodeManagedMemoryStoreModeName({ capabilities: {} })).toBe("file_sync");
-    expect(nodeManagedMemoryStoreModeName({ capabilities: { allocationIsolation: true } })).toBe("file_sync");
     expect(nodeManagedMemoryStoreModeName({ capabilities: { nativeMemoryStoreMount: true } })).toBe("native");
   });
 

@@ -991,26 +991,22 @@ describe("Node control-plane end-to-end tool-wall barrier (node-managed.ts)", ()
       SESSION_OUTPUTS_DIR: join(dir, "outputs"),
     });
     const components = await nodeDefaults(config);
-    const origFactory = components.sandbox;
-    components.sandbox = async (...args) => {
-      sandboxBuildStarts += 1;
-      await sandboxGate.promise;
-      return origFactory(...args);
-    };
-    if (components.sessionSandboxProvider) {
-      const origProvider = components.sessionSandboxProvider.provider;
-      components.sessionSandboxProvider = {
-        ...components.sessionSandboxProvider,
-        provider: {
-          ...origProvider,
-          create: async (...args) => {
+    const sessionAdapter = components.sessionSandboxAdapter!;
+    const origLifecycle = sessionAdapter.adapter.lifecycle;
+    components.sessionSandboxAdapter = {
+      ...sessionAdapter,
+      adapter: {
+        ...sessionAdapter.adapter,
+        lifecycle: {
+          ...origLifecycle,
+          acquire: async (input) => {
             sandboxBuildStarts += 1;
             await sandboxGate.promise;
-            return origProvider.create(...args);
+            return origLifecycle.acquire(input);
           },
         },
-      };
-    }
+      },
+    };
 
     const cp = await createNodeControlPlane(components);
     controlPlanes.push(cp);

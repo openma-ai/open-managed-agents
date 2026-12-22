@@ -176,7 +176,7 @@ it.each(["local", "shared"] as const)("composes %s Memory/output barrier before 
   const { ManagedMemorySnapshotMaterializer } = await import("@open-managed-agents/managed-agents-adapters-runtime");
   const { createNodeSessionStorage } = await import("../../../packages/control-plane-node/src/lib/node-session-storage.js");
   const { NodeSessionSandboxes } = await import("../../../packages/control-plane-node/src/lib/node-session-sandbox.js");
-  const { fromV1SandboxFactory } = await import("../../../packages/sandbox-port-kit/src/v1-bridge.js");
+  const { createFakeV2Adapter } = await import("./helpers/fake-v2-adapter.js");
   const f = await fixture();
   const order: string[] = [];
   const memoryStore = new InMemoryMemoryDocumentStore();
@@ -207,14 +207,14 @@ it.each(["local", "shared"] as const)("composes %s Memory/output barrier before 
       await collector.synchronizeWork(input);order.push("outputs-published");
     }},isFenceActive:async()=>{throw Error("MA fence used");},warn:()=>{},
   });
-  const adapter=fromV1SandboxFactory({name:"test",create:async()=>f.sandbox});
+  const adapter=createFakeV2Adapter({name:"test",create:async()=>f.sandbox});
   adapter.lifecycle.keepAlive=async()=>{order.push("provider-renewed");return "alive";};
   let checkpointEntered!: () => void, checkpointRelease!: () => void;
   const checkpointStarted = new Promise<void>(resolve => { checkpointEntered = resolve; });
   const checkpointGate = new Promise<void>(resolve => { checkpointRelease = resolve; });
   adapter.lifecycle.checkpoint=async()=>{order.push("checkpoint");checkpointEntered();await checkpointGate;return {provider:"test",kind:"snapshot",ref:"checkpoint-1"};};
   const authority={...f.input.workAuthority,isCurrent,holderHash:()=>holderHash,token:async()=>"unused"};
-  const sandboxes=new NodeSessionSandboxes({adapter:{adapter,image:()=>"test",keepAliveMs:60_000},createV1:async()=>f.sandbox,storage,substitutions:async()=>[],token:async()=>"unused",relay:()=>null,isFenceActive:async()=>false,idlePauseMs:60_000,warn:()=>{}});
+  const sandboxes=new NodeSessionSandboxes({adapter:{adapter,image:()=>"test",keepAliveMs:60_000},storage,substitutions:async()=>[],token:async()=>"unused",relay:()=>null,isFenceActive:async()=>false,idlePauseMs:60_000,warn:()=>{}});
   const sandbox=sandboxes.build({...context,workAuthority:authority});
   await sandbox.open();
   memoryBytes.set(mountId+"/note.txt","combined Memory");

@@ -19,7 +19,7 @@ vi.mock("@boxlite-ai/boxlite", () => ({
   },
 }));
 
-import { LiteBoxSandbox, sandboxFactory } from "../src/litebox";
+import { LiteBoxSandbox } from "../src/litebox";
 
 function fakeBox() {
   return {
@@ -63,31 +63,26 @@ afterEach(() => {
 });
 
 describe("LiteBoxSandbox", () => {
-  it("isolates factory allocation names and late stop while preserving legacy Session naming", async () => {
+  it("isolates distinct allocation instances and late stop", async () => {
     const root = await fs.mkdtemp(join(tmpdir(), "oma-litebox-allocation-"));
     let finishStop!: () => void;
-    const oldBox = queueBox(); const freshBox = queueBox(); const legacyBox = queueBox();
+    const oldBox = queueBox(); const freshBox = queueBox();
     oldBox.stop.mockImplementation(() => new Promise<void>(resolve => { finishStop = resolve; }));
-    const context = { sessionId: "same-logical-session", workspaceId: "workspace", environmentId: "env", workdir: root };
-    const a = await sandboxFactory({ ...context, allocationId: "runtime_shared_prefix_a" }, {});
-    const b = await sandboxFactory({ ...context, allocationId: "runtime_shared_prefix_b" }, {});
-    const legacy = await sandboxFactory(context, {});
+    const a = new LiteBoxSandbox({ name: "oma-alloc-a", scratchRoot: root });
+    const b = new LiteBoxSandbox({ name: "oma-alloc-b", scratchRoot: root });
     try {
-      await a.exec("initial"); await b.exec("initial"); await legacy.exec("initial");
-      expect(sdk.options[0]!.name).not.toBe(sdk.options[1]!.name);
-      expect(sdk.options[0]!.name).toMatch(/^oma-[a-f0-9]{30,32}$/);
-      expect(sdk.options[2]!.name).toBe("oma-same-logical-session");
-      expect(sandboxFactory.capabilities?.allocationIsolation).toBe(true);
-      const deleting = a.destroy!();
+      await a.exec("initial"); await b.exec("initial");
+      expect(sdk.options[0]!.name).toBe("oma-alloc-a");
+      expect(sdk.options[1]!.name).toBe("oma-alloc-b");
+      const deleting = a.destroy();
       await vi.waitFor(() => expect(oldBox.stop).toHaveBeenCalledOnce());
       expect(await b.exec("while old stop is pending")).toBe("ok");
       finishStop(); await deleting;
       expect(freshBox.stop).not.toHaveBeenCalled();
-      expect(legacyBox.stop).not.toHaveBeenCalled();
       expect(await b.exec("after old stop")).toBe("ok");
     } finally {
       finishStop?.();
-      await b.destroy?.(); await legacy.destroy?.();
+      await b.destroy();
       await fs.rm(root, { recursive: true, force: true });
     }
   });
@@ -229,7 +224,6 @@ describe("LiteBoxSandbox", () => {
     // The same outputs again (mounted at create, then attached on open) is already in place.
     await expect(sandbox.mountSessionOutputs({ tenantId: "t", sessionId: "s" })).resolves.toBeUndefined();
     expect(sdk.options[0]?.volumes).toHaveLength(2);
-    expect(sandboxFactory.capabilities).toEqual({ allocationIsolation: true, mountsFixedAtCreate: true });
     await sandbox.destroy();
 
     delete process.env.MEMORY_BLOB_DIR;
@@ -420,33 +414,9 @@ describe("LiteBoxSandbox", () => {
     await fs.rm(scratchRoot, { recursive: true, force: true });
   });
 
-  it("factory maps optional provider construction settings", async () => {
-    const configured = await sandboxFactory(
-      { sessionId: "session", memoryRoot: "/memory", outputsRoot: "/outputs" } as never,
-      { SANDBOX_IMAGE: "image", LITEBOX_MEMORY_MIB: "1024", LITEBOX_CPUS: "4" },
-    );
-    const defaults = await sandboxFactory({ sessionId: "session" } as never, {});
-    expect(configured).toBeInstanceOf(LiteBoxSandbox);
-    expect(defaults).toBeInstanceOf(LiteBoxSandbox);
-    await configured.destroy();
-    await defaults.destroy();
-  });
-
-  it("factory prefers an Environment-selected catalog image over SANDBOX_IMAGE", async () => {
-    const selected = await sandboxFactory(
-      { sessionId: "session", image: { alias: "analytics", reference: "registry.example/analytics:1" } } as never,
-      { SANDBOX_IMAGE: "image" },
-    );
-    expect((selected as unknown as { opts: { image?: string } }).opts.image).toBe("registry.example/analytics:1");
-    const fallback = await sandboxFactory({ sessionId: "session" } as never, { SANDBOX_IMAGE: "image" });
-    expect((fallback as unknown as { opts: { image?: string } }).opts.image).toBe("image");
-    await selected.destroy();
-    await fallback.destroy();
-  });
-
-  it("factory scopes copy staging to the session workdir lifecycle", async () => {
+  it("scopes copy staging to the scratchRoot lifecycle", async () => {
     const workdir = await fs.mkdtemp(join(tmpdir(), "openma-litebox-session-"));
-    const sandbox = await sandboxFactory({ sessionId: "session", workdir }, {});
+    const sandbox = new LiteBoxSandbox({ scratchRoot: workdir });
 
     const scratchEntries = await fs.readdir(join(workdir, ".openma"));
     expect(scratchEntries).toHaveLength(1);

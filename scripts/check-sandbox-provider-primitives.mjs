@@ -5,7 +5,7 @@
  *
  * Every provider registered in `apps/main-node/src/sandbox-provider.ts`
  * (`SANDBOX_PROVIDER_PATHS`) must implement the pure Sandbox SDK v2 harness
- * primitive surface:
+ * primitive surface with zero exceptions:
  *   - v2Adapter        (Sandbox SDK v2 `./v2` SandboxAdapterPort wired in main-node)
  *   - duplexProcess    (SandboxDuplexProcessPort: spawnDuplexProcess for ACP)
  *   - managedProcess   (SandboxManagedProcessPort: startManagedProcess for Work;
@@ -14,18 +14,12 @@
  *   - conformance      (registered in packages/managed-runtime-host/src/provider-conformance.ts)
  *   - liveTest         (opt-in live/certification test against the real service)
  *
- * New providers do NOT need legacy v1 `sandboxFactory` or `sandboxProvider`
- * exports — Node composes pure-v2 providers directly via `sessionSandboxAdapter`.
+ * Legacy v1 `sandboxFactory` and `sandboxProvider` exports are retired and
+ * forbidden: Node composes every provider directly via `sessionSandboxAdapter`.
  * Platform capabilities a vendor genuinely lacks (pause, checkpoint,
  * environment snapshots, native egress/storage) degrade explicitly inside the
  * v2 contract (`{ kind: "self" }`, omitting optional `snapshotEnvironment`,
  * port-kit fallbacks).
- *
- * Pre-existing legacy providers with known gaps are recorded in
- * `LEGACY_PRIMITIVE_GAPS` as a strictly shrinking ratchet:
- *   - New providers get ZERO exceptions.
- *   - Stale entries (a gap that has since been closed) fail the gate so the
- *     allowlist only shrinks.
  */
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { extname, join } from "node:path";
@@ -38,16 +32,6 @@ export const REQUIRED_PRIMITIVES = [
   "conformance",
   "liveTest",
 ];
-
-/**
- * Known gaps on legacy providers that predate this gate.
- * Key: canonical provider name in `SANDBOX_PROVIDER_PATHS`.
- * Value: map of missing primitive -> reason.
- *
- * Do NOT add entries here for new providers. Delete an entry as soon as the
- * legacy provider closes that gap (stale entries fail CI).
- */
-export const LEGACY_PRIMITIVE_GAPS = {};
 
 /** Parses `export const SANDBOX_PROVIDER_PATHS = { ... } as const;` into
  *  `Array<{ provider, modulePath }>`. */
@@ -111,7 +95,8 @@ function packageDirByName(root) {
 }
 
 /**
- * Inspects one provider package and returns which required primitives it satisfies.
+ * Inspects one provider package and returns which required primitives (and
+ * forbidden legacy v1 exports) it exposes.
  */
 export function inspectProviderPrimitives({
   provider,
@@ -127,6 +112,10 @@ export function inspectProviderPrimitives({
   const hasSandboxFactory =
     /\bexport\s+(?:const|function|async\s+function)\s+sandboxFactory\b/u.test(combinedSrc)
     || /\bexport\s*\{[^}]*\bsandboxFactory\b/u.test(combinedSrc);
+
+  const hasSandboxProvider =
+    /\bexport\s+(?:const|function|async\s+function)\s+sandboxProvider\b/u.test(combinedSrc)
+    || /\bexport\s*\{[^}]*\bsandboxProvider\b/u.test(combinedSrc);
 
   const hasDuplexProcess = /\bspawnDuplexProcess\s*(?:\(|:)/u.test(combinedSrc);
 
@@ -151,9 +140,8 @@ export function inspectProviderPrimitives({
     managedProcess: hasManagedProcess,
     conformance: hasConformance,
     liveTest: hasLiveTest,
-    // Informational for legacy fallback guard: providers still lacking v2Adapter
-    // rely on v1 sandboxFactory until migrated to Sandbox SDK v2.
     sandboxFactory: hasSandboxFactory,
+    sandboxProvider: hasSandboxProvider,
   };
 }
 
@@ -161,45 +149,26 @@ export function inspectProviderPrimitives({
 export function evaluateProviderPrimitives({
   providers,
   observedByProvider,
-  legacyGaps = LEGACY_PRIMITIVE_GAPS,
 }) {
   const violations = [];
-  const providerSet = new Set(providers);
 
   for (const provider of providers) {
     const observed = observedByProvider[provider];
-    const allowed = legacyGaps[provider] ?? {};
     for (const primitive of REQUIRED_PRIMITIVES) {
-      const satisfied = Boolean(observed?.[primitive]);
-      const isAllowlisted = Object.prototype.hasOwnProperty.call(allowed, primitive);
-      if (!satisfied && !isAllowlisted) {
+      if (!observed?.[primitive]) {
         violations.push(
-          `${provider}: missing required harness primitive "${primitive}" (see CONTRIBUTING.md "Harness primitive completeness"; new providers cannot skip primitives)`,
-        );
-      } else if (satisfied && isAllowlisted) {
-        violations.push(
-          `${provider}: stale LEGACY_PRIMITIVE_GAPS entry for "${primitive}" — delete it now that the primitive is implemented`,
+          `${provider}: missing required harness primitive "${primitive}" (see CONTRIBUTING.md "Harness primitive completeness")`,
         );
       }
     }
-    if (!observed?.v2Adapter && provider !== "cloudflare-bridge" && observed?.sandboxFactory === false) {
+    if (observed?.sandboxFactory) {
       violations.push(
-        `${provider}: legacy provider without v2Adapter must keep exporting sandboxFactory until migrated to Sandbox SDK v2`,
+        `${provider}: exports retired legacy v1 "sandboxFactory" — remove it and use Sandbox SDK v2 (./v2 SandboxAdapterPort) only`,
       );
     }
-    for (const key of Object.keys(allowed)) {
-      if (!REQUIRED_PRIMITIVES.includes(key)) {
-        violations.push(`${provider}: unknown primitive "${key}" in LEGACY_PRIMITIVE_GAPS`);
-      } else if (typeof allowed[key] !== "string" || allowed[key].trim().length === 0) {
-        violations.push(`${provider}: LEGACY_PRIMITIVE_GAPS.${key} must explain why it is missing`);
-      }
-    }
-  }
-
-  for (const provider of Object.keys(legacyGaps)) {
-    if (!providerSet.has(provider)) {
+    if (observed?.sandboxProvider) {
       violations.push(
-        `LEGACY_PRIMITIVE_GAPS references unknown/removed provider "${provider}" — delete stale entry`,
+        `${provider}: exports retired legacy v1 "sandboxProvider" — remove it and use Sandbox SDK v2 (./v2 SandboxAdapterPort) only`,
       );
     }
   }
@@ -207,7 +176,7 @@ export function evaluateProviderPrimitives({
   return violations.sort();
 }
 
-export function sandboxProviderPrimitiveViolations(root = process.cwd(), legacyGaps = LEGACY_PRIMITIVE_GAPS) {
+export function sandboxProviderPrimitiveViolations(root = process.cwd()) {
   const providerFile = join(root, "apps", "main-node", "src", "sandbox-provider.ts");
   const componentsFile = join(root, "apps", "main-node", "src", "components.ts");
   const conformanceFile = join(root, "packages", "managed-runtime-host", "src", "provider-conformance.ts");
@@ -244,7 +213,6 @@ export function sandboxProviderPrimitiveViolations(root = process.cwd(), legacyG
     ...evaluateProviderPrimitives({
       providers: canonicalProviders,
       observedByProvider,
-      legacyGaps,
     }),
   );
 
@@ -252,17 +220,14 @@ export function sandboxProviderPrimitiveViolations(root = process.cwd(), legacyG
 }
 
 function main() {
-  const { canonicalProviders, observedByProvider, violations } = sandboxProviderPrimitiveViolations(process.cwd());
+  const { canonicalProviders, violations } = sandboxProviderPrimitiveViolations(process.cwd());
   if (violations.length > 0) {
     throw new Error(
       `Sandbox provider harness primitive gate failed:\n${violations.map((v) => `  - ${v}`).join("\n")}`,
     );
   }
-  const fullProviders = canonicalProviders.filter((p) =>
-    REQUIRED_PRIMITIVES.every((prim) => observedByProvider[p]?.[prim]),
-  );
   console.log(
-    `Sandbox provider primitive gate passed: ${canonicalProviders.length} providers checked (${fullProviders.length} full-surface with zero gaps: ${fullProviders.join(", ")}).`,
+    `Sandbox provider primitive gate passed: ${canonicalProviders.length} pure-v2 providers checked (${canonicalProviders.join(", ")}).`,
   );
 }
 

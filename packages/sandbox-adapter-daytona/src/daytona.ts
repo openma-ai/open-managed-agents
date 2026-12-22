@@ -31,7 +31,6 @@ import type {
   SandboxDuplexProcess,
   SandboxDuplexProcessSpec,
   SandboxExecutor,
-  SandboxFactory,
   SandboxManagedProcessHandle,
   SandboxManagedProcessSpec,
   SandboxRuntimeCapabilities,
@@ -788,15 +787,3 @@ export class DaytonaSandbox implements SandboxExecutor, FullHarnessSandboxPort {
 function shellEscape(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
-
-// ── Factory (DIP entry point) ───────────────────────────────────────
-
-export const sandboxFactory: SandboxFactory = Object.assign(async (ctx: Parameters<SandboxFactory>[0], env: Parameters<SandboxFactory>[1]) => {
-  return new DaytonaSandbox({
-    sessionId: ctx.sessionId,
-    apiKey: env.DAYTONA_API_KEY,
-    apiUrl: env.DAYTONA_API_URL,
-    image: ctx.image?.reference ?? env.SANDBOX_IMAGE,
-    memoryBucket: readS3MemoryBucket(env),
-  });
-}, { capabilities: { allocationIsolation: true } });
