@@ -9,7 +9,8 @@
     "./sql": "./src/adapters/pg.ts",
     "./pg": "./src/adapters/pg.ts",
     "./in-memory": "./src/adapters/in-memory.ts",
-    "./handlers/memory-events": "./src/handlers/memory-events.ts"
+    "./handlers/memory-events": "./src/handlers/memory-events.ts",
+    "./handlers/session-wakeup": "./src/handlers/session-wakeup.ts"
   },
   "dependencies": {
     "@open-managed-agents/shared": "workspace:*",

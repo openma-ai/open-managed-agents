@@ -110,6 +110,7 @@ import { NodeSessionSandboxes, sandboxIdlePauseMs, sandboxSnapshotIntervalMs } f
 import { createNodeEgressNetworkingPolicyResolver, createNodeSessionAdmission } from "../lib/node-session-networking.js";
 import { createNodeSessionStorage } from "../lib/node-session-storage.js";
 import { NodeSessionExecutionWorker } from "../lib/node-session-execution-worker.js";
+import { resolveNodeSessionWakeupRuntime } from "../lib/node-session-wakeup-queue.js";
 import { createNodeExecutionRedeliveryDecider } from "../lib/node-execution-redelivery-decider.js";
 import { createNodeExecutionReconciler } from "../lib/node-execution-reconciler.js";
 import { createManagedNodeToolWorker, shouldAttachWorkerMcp } from "../lib/node-managed-tool-worker.js";
@@ -610,6 +611,15 @@ export async function createManagedNodeRuntime(
       storeFor: () => new SqlSessionEventPersistence(sql,{dialect:foundation.dialect}),
     },
   });
+  let managedSessionExecutionWorkerRef: NodeSessionExecutionWorker | undefined;
+  const sessionWakeupRuntime = await resolveNodeSessionWakeupRuntime({
+    config: config.sessionWakeupQueue, database: config.database, realtime: config.realtime,
+    dialect: foundation.dialect, sql, ownerId: config.execution.ownerId, concurrency: config.execution.concurrency,
+    coordinator: managedSessionExecutionCoordinator,
+    excludeAttemptIds: () => [...(managedSessionExecutionWorkerRef?.activeAttemptIds() ?? [])],
+    injected: components.sessionWakeupQueue, metrics: foundation.metrics, logger,
+  });
+  disposables.add("session_wakeup_runtime", () => sessionWakeupRuntime.stop());
   const managedSessionExecutionWorker = new NodeSessionExecutionWorker({
     coordinator: managedSessionExecutionCoordinator,
     context: managedRuntimeReaders.executionContext,
@@ -620,6 +630,9 @@ export async function createManagedNodeRuntime(
     leaseTtlMs: config.execution.leaseTtlMs,
     progressTimeoutMs: config.execution.progressTimeoutMs,
     maxConcurrent: config.execution.concurrency,
+    ...(sessionWakeupRuntime.wakeupQueue !== undefined ? { wakeupQueue: sessionWakeupRuntime.wakeupQueue } : {}),
+    ...(sessionWakeupRuntime.outboxStore !== undefined ? { wakeupOutbox: sessionWakeupRuntime.outboxStore } : {}),
+    wakeupMetrics: sessionWakeupRuntime.wakeupMetrics,
     eventProcessing: {
       storeFor: () => new SqlSessionEventPersistence(sql,{dialect:foundation.dialect}),
     },
@@ -631,6 +644,7 @@ export async function createManagedNodeRuntime(
       "managed Session execution background operation failed",
     ),
   });
+  managedSessionExecutionWorkerRef = managedSessionExecutionWorker;
   const managedSessionExecutionReconciler = createNodeExecutionReconciler({
     ownerId: config.execution.ownerId, sql, coordinator: managedSessionExecutionCoordinator,
     driver: managedRuntimeDriver, runner: managedRuntimeRunner,
@@ -1244,6 +1258,8 @@ export async function createManagedNodeRuntime(
     managedRuntimeRunner,
     managedRuntimeReaders,
     managedSessionExecutionWorker,
+    managedSessionWakeupOutboxPublisher: sessionWakeupRuntime.outboxPublisher,
+    sessionWakeupQueueDescription: sessionWakeupRuntime.description,
     managedSessionExecutionReconciler,
     managedToolWorker,
     managedSessionExecutionCoordinator,

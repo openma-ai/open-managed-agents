@@ -8,36 +8,37 @@
 // which iterates and ack/retries per-message. Same contract for the
 // DLQ binding.
 
-import type {
-  DeadLetterQueue,
-  EnqueueOptions,
-  Queue,
-  QueueHandler,
-  QueueMessage,
-  QueueStats,
+import {
+  queueRetryDelaySec,
+  type DeadLetterQueue,
+  type EnqueueOptions,
+  type Queue,
+  type QueueHandler,
+  type QueueMessage,
+  type QueueStats,
 } from "../ports";
 
 export interface CfQueueDeps<T> {
   /** CF Queue binding for the producer side. Pass null when the worker
    *  only consumes (rare). */
   binding: {
-    send(body: T, opts?: { delaySeconds?: number }): Promise<void>;
+    send(body: T, opts?: { delaySeconds?: number }): Promise<unknown>;
     sendBatch?(
       messages: Array<{ body: T; delaySeconds?: number }>,
-    ): Promise<void>;
+    ): Promise<unknown>;
   } | null;
 }
 
-interface CfBatchMessage<T> {
+export interface CfBatchMessage<T> {
   id: string;
   timestamp: Date;
   attempts: number;
   body: T;
   ack(): void;
-  retry(): void;
+  retry(options?: { delaySeconds?: number }): void;
 }
 
-interface CfBatch<T> {
+export interface CfBatch<T> {
   queue: string;
   messages: ReadonlyArray<CfBatchMessage<T>>;
 }
@@ -51,20 +52,30 @@ export function createCfQueue<T>(deps: CfQueueDeps<T>): Queue<T> & {
     get __handler() { return handler; },
     async enqueue(message, opts) {
       if (!deps.binding) throw new Error("CF queue binding missing");
-      await deps.binding.send(message, opts?.delaySec ? { delaySeconds: opts.delaySec } : undefined);
+      const delaySeconds =
+        opts?.delaySec !== undefined && Number.isFinite(opts.delaySec) && opts.delaySec > 0
+          ? Math.ceil(opts.delaySec)
+          : undefined;
+      await deps.binding.send(message, delaySeconds !== undefined ? { delaySeconds } : undefined);
     },
     async enqueueBatch(messages, opts) {
       if (!deps.binding) throw new Error("CF queue binding missing");
+      const delaySeconds =
+        opts?.delaySec !== undefined && Number.isFinite(opts.delaySec) && opts.delaySec > 0
+          ? Math.ceil(opts.delaySec)
+          : undefined;
       if (deps.binding.sendBatch) {
         await deps.binding.sendBatch(
           messages.map((body) =>
-            opts?.delaySec ? { body, delaySeconds: opts.delaySec } : { body },
+            delaySeconds !== undefined ? { body, delaySeconds } : { body },
           ),
         );
         return;
       }
       // Fallback: serial sends if the binding doesn't expose sendBatch.
-      for (const m of messages) await deps.binding.send(m);
+      for (const m of messages) {
+        await deps.binding.send(m, delaySeconds !== undefined ? { delaySeconds } : undefined);
+      }
     },
     subscribe(h) {
       handler = h;
@@ -99,8 +110,13 @@ export async function dispatchCfBatch<T>(
     try {
       await handler(msg);
       m.ack();
-    } catch {
-      m.retry();
+    } catch (err) {
+      const delaySec = queueRetryDelaySec(err);
+      if (delaySec !== undefined) {
+        m.retry({ delaySeconds: Math.ceil(delaySec) });
+      } else {
+        m.retry();
+      }
     }
   }
 }

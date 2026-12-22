@@ -229,7 +229,17 @@ describe("createNodeControlPlane(components)", () => {
     const cp = await boot(await nodeDefaults(testConfig()));
     const health = await cp.fetch(new Request("http://localhost/health"));
     expect(health.status).toBe(200);
-    expect(await health.json()).toMatchObject({ status: "ok", backends: { hub: "in-process" } });
+    expect(await health.json()).toMatchObject({
+      status: "ok",
+      backends: { hub: "in-process", session_wakeup_queue: "in-memory" },
+    });
+  });
+
+  it("fails closed when SESSION_WAKEUP_QUEUE=external has no injected sessionWakeupQueue component", async () => {
+    const components = await nodeDefaults(testConfig({ SESSION_WAKEUP_QUEUE: "external" }));
+    await expect(createNodeControlPlane(components)).rejects.toThrow(
+      /SESSION_WAKEUP_QUEUE=external requires components\.sessionWakeupQueue/,
+    );
   });
 
   it("uses a caller-supplied store for a resource instead of the SQL one", async () => {

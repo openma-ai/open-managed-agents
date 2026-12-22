@@ -17,8 +17,39 @@ export interface QueueMessage<T> {
 
 export interface EnqueueOptions {
   /** Delay in seconds before the message becomes visible to consumers.
-   *  CF supports it natively; the SQL adapter uses next_visible_at. */
+   *  CF supports it natively; the SQL and in-memory adapters delay delivery. */
   delaySec?: number;
+}
+
+/**
+ * Retryable delivery error that lets a consumer communicate a bounded retry
+ * delay (in seconds) back to the queue adapter without ACK'ing the delivery.
+ */
+export class QueueRetryError extends Error {
+  readonly retryDelaySec?: number;
+
+  constructor(
+    message: string,
+    opts?: { retryDelaySec?: number; cause?: unknown },
+  ) {
+    super(message, opts?.cause !== undefined ? { cause: opts.cause } : undefined);
+    this.name = "QueueRetryError";
+    if (
+      opts?.retryDelaySec !== undefined
+      && Number.isFinite(opts.retryDelaySec)
+      && opts.retryDelaySec > 0
+    ) {
+      this.retryDelaySec = opts.retryDelaySec;
+    }
+  }
+}
+
+export function queueRetryDelaySec(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const delay = (error as { retryDelaySec?: unknown }).retryDelaySec;
+  return typeof delay === "number" && Number.isFinite(delay) && delay > 0
+    ? delay
+    : undefined;
 }
 
 export type QueueHandler<T> = (

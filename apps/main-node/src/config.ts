@@ -16,6 +16,7 @@ import { nanoid } from "nanoid";
 import { EMPTY_SANDBOX_IMAGE_CATALOG, parseSandboxImageCatalog } from "@open-managed-agents/sandbox";
 
 import {
+  defaultSessionWakeupQueueConfig,
   parseAllowHosts,
   parseNodeRole,
   parseVirtualUnitPricingCatalog,
@@ -28,12 +29,14 @@ import {
   type NodeRole,
   type NodeUsageConfig,
   type RealtimeFanoutConfig,
+  type SessionWakeupQueueConfig,
   type VirtualUnitPricingCatalog,
   type WorkspaceQuotaPolicy,
 } from "@open-managed-agents/control-plane-node";
 
 import { resolveNodeProcessMode, validateNodeProcessEnvironment } from "./process-mode.js";
 import { resolveRealtimeFanout } from "./realtime-fanout.js";
+import { resolveSessionWakeupQueueConfig } from "./session-wakeup-queue.js";
 
 // The typed settings contract lives with the control plane; this module only
 // fills it in from the environment.
@@ -44,6 +47,8 @@ export {
   type NodeConfig,
   type NodeEnvironment,
   type NodeUsageConfig,
+  type SessionWakeupQueueConfig,
+  type SessionWakeupQueueMode,
   type VirtualUnitPricingCatalog,
   type WorkspaceQuotaPolicy,
 } from "@open-managed-agents/control-plane-node";
@@ -170,6 +175,10 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
 
   const memoryQueueRaw = env.MEMORY_QUEUE ?? "auto";
   const memoryQueue: NodeConfig["memoryQueue"] = memoryQueueRaw === "disabled" ? "disabled" : "auto";
+  const sessionWakeupQueue = attempt<SessionWakeupQueueConfig>(
+    defaultSessionWakeupQueueConfig(),
+    () => resolveSessionWakeupQueueConfig(env),
+  );
 
   const email: NodeConfig["email"] = env.SMTP_HOST
     ? (() => {
@@ -243,6 +252,7 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
     platformRootSecret: env.PLATFORM_ROOT_SECRET,
     blobs: { memory, files },
     memoryQueue,
+    sessionWakeupQueue,
     realtime,
     dreamCurator: env.DREAM_CURATOR_MODE === "dedup" ? "dedup" : "model",
     execution: {

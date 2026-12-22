@@ -8,13 +8,14 @@
 // (also via setImmediate). After `maxRetries` failures it lands in the
 // DLQ. No persistence: a process restart loses pending messages.
 
-import type {
-  DeadLetterQueue,
-  EnqueueOptions,
-  Queue,
-  QueueHandler,
-  QueueMessage,
-  QueueStats,
+import {
+  queueRetryDelaySec,
+  type DeadLetterQueue,
+  type EnqueueOptions,
+  type Queue,
+  type QueueHandler,
+  type QueueMessage,
+  type QueueStats,
 } from "../ports";
 
 interface InMemoryEntry<T> {
@@ -22,6 +23,7 @@ interface InMemoryEntry<T> {
   body: T;
   attempts: number;
   enqueuedAt: number;
+  visibleAt: number;
 }
 
 export interface InMemoryQueueOptions<T> {
@@ -40,8 +42,30 @@ export function createInMemoryQueue<T>(opts: InMemoryQueueOptions<T> = {}): Queu
   let handler: QueueHandler<T> | null = null;
   const inflight = new Set<string>();
   const pending: InMemoryEntry<T>[] = [];
+  const delayedTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  function scheduleDelayed(entry: InMemoryEntry<T>, delayMs: number): void {
+    const existing = delayedTimers.get(entry.id);
+    if (existing !== undefined) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      delayedTimers.delete(entry.id);
+      if (handler) {
+        dispatch(entry);
+      } else {
+        entry.visibleAt = Date.now();
+        pending.push(entry);
+      }
+    }, Math.max(0, Math.round(delayMs)));
+    timer.unref?.();
+    delayedTimers.set(entry.id, timer);
+  }
 
   function dispatch(entry: InMemoryEntry<T>): void {
+    const remainingMs = entry.visibleAt - Date.now();
+    if (remainingMs > 0) {
+      scheduleDelayed(entry, remainingMs);
+      return;
+    }
     setImmediate(async () => {
       if (!handler) {
         // Re-queue so the next subscribe picks it up.
@@ -70,8 +94,12 @@ export function createInMemoryQueue<T>(opts: InMemoryQueueOptions<T> = {}): Queu
           }
         } else {
           entry.attempts += 1;
-          // Backoff: 100ms * attempts. Bounded since maxRetries is small.
-          setTimeout(() => dispatch(entry), 100 * entry.attempts);
+          const retryDelay = queueRetryDelaySec(err);
+          const backoffMs = retryDelay !== undefined
+            ? Math.max(1, Math.round(retryDelay * 1000))
+            : 100 * entry.attempts;
+          entry.visibleAt = Date.now() + backoffMs;
+          scheduleDelayed(entry, backoffMs);
         }
       } finally {
         inflight.delete(entry.id);
@@ -80,15 +108,27 @@ export function createInMemoryQueue<T>(opts: InMemoryQueueOptions<T> = {}): Queu
   }
 
   return {
-    async enqueue(body, _opts) {
+    async enqueue(body, eOpts) {
+      const now = Date.now();
+      const delayMs =
+        eOpts?.delaySec !== undefined && Number.isFinite(eOpts.delaySec) && eOpts.delaySec > 0
+          ? Math.round(eOpts.delaySec * 1000)
+          : 0;
       const entry: InMemoryEntry<T> = {
         id: nanoLikeId(),
         body,
         attempts: 1,
-        enqueuedAt: Date.now(),
+        enqueuedAt: now,
+        visibleAt: now + delayMs,
       };
-      // Drop opts.delaySec on the floor for the in-memory adapter — single
-      // instance, retention sweeps run via the scheduler, not through here.
+      if (delayMs > 0) {
+        if (handler) {
+          scheduleDelayed(entry, delayMs);
+        } else {
+          pending.push(entry);
+        }
+        return;
+      }
       pending.push(entry);
       // Drain immediately if there's a handler attached.
       if (handler) {
@@ -96,8 +136,8 @@ export function createInMemoryQueue<T>(opts: InMemoryQueueOptions<T> = {}): Queu
         if (e) dispatch(e);
       }
     },
-    async enqueueBatch(messages, opts) {
-      for (const m of messages) await this.enqueue(m, opts);
+    async enqueueBatch(messages, eOpts) {
+      for (const m of messages) await this.enqueue(m, eOpts);
     },
     subscribe(h) {
       handler = h;
@@ -111,7 +151,7 @@ export function createInMemoryQueue<T>(opts: InMemoryQueueOptions<T> = {}): Queu
       };
     },
     async getStats(): Promise<QueueStats> {
-      return { inflight: inflight.size, pending: pending.length };
+      return { inflight: inflight.size, pending: pending.length + delayedTimers.size };
     },
   };
 }

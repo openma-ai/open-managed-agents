@@ -59,6 +59,8 @@ export type {
   NodeComponentOverrides,
   NodeComponents,
   NodeRealtime,
+  NodeSessionWakeupQueueComponent,
+  NodeSessionWakeupQueueOverride,
 } from "@open-managed-agents/control-plane-node";
 export {
   migrateNodeDatabase,
@@ -116,6 +118,9 @@ export async function nodeDefaults(
     email,
     ...(sessionSandboxAdapter !== undefined && { sessionSandboxAdapter }),
     realtime,
+    ...(overrides.sessionWakeupQueue !== undefined && {
+      sessionWakeupQueue: overrides.sessionWakeupQueue,
+    }),
     blobs,
     ...(overrides.stores !== undefined && { stores: overrides.stores }),
     ...(overrides.sessionCreateAdmission !== undefined && {

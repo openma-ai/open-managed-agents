@@ -24,10 +24,22 @@ import {
   RuntimeEventStreamDecoder,
 } from "@open-managed-agents/managed-agents-adapters-runtime";
 import {
+  createSessionExecutionWakeupMessage,
+  type Queue,
+  type SessionExecutionWakeupMessage,
+  type SessionExecutionWakeupReason,
+} from "@open-managed-agents/queue";
+import {
   EMPTY_CF_SANDBOX_IMAGE_CATALOG,
   resolveCfSandboxImage,
   type CfSandboxImageCatalog,
 } from "./cf-sandbox-images";
+
+export interface CfManagedSessionRuntimeAdapterOptions {
+  /** Optional queue fallback when direct SessionDO notification fails (#589). */
+  wakeupQueue?: Queue<SessionExecutionWakeupMessage>;
+  onWakeupPublishError?: (error: unknown, message: SessionExecutionWakeupMessage) => void;
+}
 
 interface RuntimeFetcher {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -102,6 +114,7 @@ export class CfManagedSessionRuntimeAdapter
     /** Operator SANDBOX_IMAGES catalog; empty when unset. Read lazily so a
      * malformed catalog fails only the session starts that need it. */
     private readonly sandboxImages: () => CfSandboxImageCatalog = () => EMPTY_CF_SANDBOX_IMAGE_CATALOG,
+    private readonly options: CfManagedSessionRuntimeAdapterOptions = {},
   ) {}
 
   async sessionStarted(input: StartSessionExecution): Promise<void> {
@@ -114,17 +127,34 @@ export class CfManagedSessionRuntimeAdapter
       alias,
       input.environment.id,
     );
-    await this.send({
-      workspaceId: input.workspaceId,
-      path: `/sessions/${encodeURIComponent(input.sessionId)}/init`,
-      init: {
-        method: "PUT",
-        body: JSON.stringify({
-          ...encodeRuntimeSessionStart(input),
-          ...(sandboxImage !== undefined && { sandbox_image: sandboxImage }),
-        }),
-      },
-    });
+    try {
+      await this.send({
+        workspaceId: input.workspaceId,
+        path: `/sessions/${encodeURIComponent(input.sessionId)}/init`,
+        init: {
+          method: "PUT",
+          body: JSON.stringify({
+            ...encodeRuntimeSessionStart(input),
+            ...(sandboxImage !== undefined && { sandbox_image: sandboxImage }),
+          }),
+        },
+      });
+    } catch (error) {
+      if (this.options.wakeupQueue !== undefined && input.initialEvents.length > 0) {
+        const message = createSessionExecutionWakeupMessage({
+          workspaceId: input.workspaceId,
+          sessionId: input.sessionId,
+          reason: "bootstrap",
+        });
+        try {
+          await this.options.wakeupQueue.enqueue(message);
+          return;
+        } catch (enqueueError) {
+          this.options.onWakeupPublishError?.(enqueueError, message);
+        }
+      }
+      throw error;
+    }
   }
 
   async sessionStopped(input: StopSessionExecution): Promise<void> {
@@ -137,14 +167,45 @@ export class CfManagedSessionRuntimeAdapter
 
   async sessionEventsAccepted(input: AcceptedSessionEvents): Promise<void> {
     for (const event of input.events) {
-      await this.send({
-        workspaceId: input.workspaceId,
-        path: `/sessions/${encodeURIComponent(input.sessionId)}/event`,
-        init: {
-          method: "POST",
-          body: JSON.stringify(encodeRuntimeSessionEvent(event)),
-        },
-      });
+      try {
+        await this.send({
+          workspaceId: input.workspaceId,
+          path: `/sessions/${encodeURIComponent(input.sessionId)}/event`,
+          init: {
+            method: "POST",
+            body: JSON.stringify(encodeRuntimeSessionEvent(event)),
+          },
+        });
+      } catch (error) {
+        if (this.options.wakeupQueue !== undefined && event.type !== "system.message") {
+          const reason: SessionExecutionWakeupReason =
+            event.type === "user.custom_tool_result"
+              ? "custom_tool_result"
+              : event.type === "user.tool_confirmation"
+                ? "tool_confirmation"
+                : event.type === "user.interrupt"
+                  ? "interrupt"
+                  : "event_admitted";
+          const laneId =
+            "sessionThreadId" in event && typeof event.sessionThreadId === "string"
+              ? event.sessionThreadId
+              : undefined;
+          const message = createSessionExecutionWakeupMessage({
+            workspaceId: input.workspaceId,
+            sessionId: input.sessionId,
+            executionId: event.id,
+            ...(laneId !== undefined ? { laneId } : {}),
+            reason,
+          });
+          try {
+            await this.options.wakeupQueue.enqueue(message);
+            continue;
+          } catch (enqueueError) {
+            this.options.onWakeupPublishError?.(enqueueError, message);
+          }
+        }
+        throw error;
+      }
     }
   }
 

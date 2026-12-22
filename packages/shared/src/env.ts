@@ -48,6 +48,8 @@ export interface Env {
   HOST_TOOL_QUEUE?: Queue<HostToolQueueMessage>;
   /** Optional Cloudflare Queue for stateless LLM Brain execution outside `SessionDO`. */
   HOST_BRAIN_QUEUE?: Queue<HostBrainQueueMessage>;
+  /** Optional Cloudflare Queue for session-execution wakeup delivery & recovery (#589). */
+  SESSION_WAKEUP_QUEUE?: Queue<SessionExecutionWakeupQueueMessage>;
   /** Optional Cloudflare session backend selector: `"do"` (default) or `"stateless"`. */
   OMA_CF_SESSION_BACKEND?: string;
   /** Optional Cloudflare Hyperdrive binding for PostgreSQL stateless runtime state. */
@@ -505,6 +507,25 @@ export interface HostBrainQueueMessage {
   doNameKind: "scoped" | "legacy";
   sandboxId?: string;
   continuationsOnly?: boolean;
+}
+
+export interface SessionExecutionWakeupQueueMessage {
+  readonly kind?: "session_execution_wakeup";
+  readonly workspaceId: string;
+  readonly sessionId: string;
+  readonly executionId?: string;
+  readonly laneId?: string;
+  readonly reason:
+    | "event_admitted"
+    | "custom_tool_result"
+    | "tool_confirmation"
+    | "bootstrap"
+    | "reconcile"
+    | "redelivery"
+    | "lease_retry"
+    | "handoff"
+    | "interrupt";
+  readonly enqueuedAt: string;
 }
 
 export interface R2EventMessage {
