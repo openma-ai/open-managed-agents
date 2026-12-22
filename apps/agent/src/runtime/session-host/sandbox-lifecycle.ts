@@ -8,6 +8,7 @@
  */
 
 import type { HistoryStore, SandboxExecutor } from "@open-managed-agents/agent-harness";
+import { extractMcpServerHosts, extractRepositoryChannelHosts } from "@open-managed-agents/domain/networking";
 import type { BrowserBillingHook, BrowserHarness, BrowserSession } from "@open-managed-agents/browser-harness";
 import { createCfBrowserHarness } from "@open-managed-agents/browser-harness/cf";
 import {
@@ -177,6 +178,8 @@ export function ensureSessionDoSandboxCreated(port: SessionDoSandboxPort): void 
           networking?: { type?: string; allowed_hosts?: string[]; allow_mcp_servers?: boolean; allow_package_managers?: boolean };
         } | undefined)?.networking;
       },
+      mcpHosts: () => extractMcpServerHosts(port.state.agent_snapshot),
+      repositoryChannels: () => extractRepositoryChannelHosts(port.mountedSessionResources),
       fence: () => port.executionFences.values().next().value,
       toolWorkerFence: () => port.activeSandboxFence(),
       isToolWorkerFenceCurrent: (fence) => port.isToolWorkerSandboxFenceCurrent?.(fence) ?? false,

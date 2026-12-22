@@ -601,6 +601,7 @@ export function createMaboxV2Adapter(options: MaboxV2AdapterOptions): SandboxAda
   };
 
   const vendor: SandboxVendorPort<MaboxSandbox> = {
+    networkEnforcement: "enforced",
     sandboxIdentity: (runtime) => runtime.id,
     async exec(runtime, cmd, opts) {
       if (opts?.stdin !== undefined) {

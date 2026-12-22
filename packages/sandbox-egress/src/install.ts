@@ -1,9 +1,11 @@
 import type { SandboxPort } from "@open-managed-agents/sandbox";
 import type { CredentialEgressRevokeReason, RuntimeResourceScope, RuntimeResourceFence } from "@open-managed-agents/runtime-resource-contract";
+import type { RelayNetworkingPolicy } from "./networking-policy";
 import { RELAY_BUNDLE_GZIP_BASE64 } from "./relay-bundle.generated";
 import { RELAY_PROTOCOL } from "./relay-protocol";
 import { SANDBOX_RELAY_PORT } from "./relay-port";
 export { SANDBOX_RELAY_PORT } from "./relay-port";
+export type { RelayNetworkingPolicy } from "./networking-policy";
 const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
 const installed = new WeakMap<object, string[]>();
 const lifecycles = new WeakSet<object>();
@@ -81,7 +83,7 @@ if(Date.now()-t>8000)fail(consumed?'relay did not report this delivery':'binding
 await sleep(50)}})().catch(e=>fail(e&&e.message||'error'))`;
 
 /** `restarts`: relays replaced while waiting for this delivery (non-secret, for diagnosis). */
-export interface PreparedSandboxEgress { pid?: number; port?: number; caFile?: string; restarts?: number }
+export interface PreparedSandboxEgress { pid?: number; port?: number; caFile?: string | null; restarts?: number }
 export async function clearSandboxEgress(sandbox: SandboxPort): Promise<void> {
   const previous = installed.get(sandbox) ?? [];
   if (previous.length) {
@@ -97,6 +99,8 @@ export async function prepareSandboxEgress(input: {
   sandbox: SandboxPort;
   scope: { workspaceId: string; sessionId: string; vaultIds: readonly string[] };
   relay: { endpoint: string; ca?: string; upstreamCa?: string; egressCaCert?: string };
+  /** Compiled Environment networking policy enforced on HTTP and HTTPS (#295). */
+  networking?: RelayNetworkingPolicy;
   /** Managed hosts own cleanup separately from the revoked execution view. */
   registerCleanup?(cleanup: (sandbox: SandboxPort) => Promise<void>): void;
   /** The shared issuer supplies the token (and per-attempt public egress CA cert PEM) for this physical sandbox. */
@@ -110,33 +114,47 @@ export async function prepareSandboxEgress(input: {
     await sandbox.setEnvVars({ ...Object.fromEntries(previous.filter(name => !(name in env)).map(name => [name, ""])), ...env });
     installed.set(sandbox, Object.keys(env));
   };
-  if (scope.vaultIds.length === 0) { await clearSandboxEgress(sandbox); return {}; }
-  const placeholders = await input.placeholders(scope);
+  const enforceLimited = input.networking?.type === "limited";
+  const policyOnly = scope.vaultIds.length === 0 && enforceLimited;
+  if (scope.vaultIds.length === 0 && !enforceLimited) { await clearSandboxEgress(sandbox); return {}; }
+  const placeholders = policyOnly ? {} : await input.placeholders(scope);
   // Vault placeholders in the env → the relay inspects every HTTPS host (local-relay.ts).
   const inspect = Object.values(placeholders).some(value => value.startsWith("oma_vault_"));
   const port = await sandbox.egressRelayPort?.() ?? SANDBOX_RELAY_PORT;
   const upstreamProxy = await sandbox.egressUpstreamProxy?.();
-  const issued = await input.issueToken();
-  const token = typeof issued === "string" ? issued : issued.token;
-  const egressCaCert = typeof issued === "string" ? input.relay.egressCaCert : issued.egressCaCert;
-  if (
-    typeof egressCaCert !== "string"
-    || !egressCaCert.includes("-----BEGIN CERTIFICATE-----")
-    || !egressCaCert.includes("-----END CERTIFICATE-----")
-    || egressCaCert.includes("PRIVATE KEY")
-  ) {
-    throw new Error("Sandbox credential relay requires a per-attempt egress CA certificate");
+  let binding: Record<string, unknown>;
+  if (policyOnly) {
+    binding = {
+      ...(port === SANDBOX_RELAY_PORT ? {} : { port }),
+      ...(upstreamProxy === undefined ? {} : { upstreamProxy }),
+      sessionId: scope.sessionId,
+      networking: input.networking,
+      policyOnly: true,
+    };
+  } else {
+    const issued = await input.issueToken();
+    const token = typeof issued === "string" ? issued : issued.token;
+    const egressCaCert = typeof issued === "string" ? input.relay.egressCaCert : issued.egressCaCert;
+    if (
+      typeof egressCaCert !== "string"
+      || !egressCaCert.includes("-----BEGIN CERTIFICATE-----")
+      || !egressCaCert.includes("-----END CERTIFICATE-----")
+      || egressCaCert.includes("PRIVATE KEY")
+    ) {
+      throw new Error("Sandbox credential relay requires a per-attempt egress CA certificate");
+    }
+    binding = {
+      ...input.relay,
+      ...(port === SANDBOX_RELAY_PORT ? {} : { port }),
+      ...(upstreamProxy === undefined ? {} : { upstreamProxy }),
+      sessionId: scope.sessionId,
+      token,
+      egressCaCert,
+      ...(inspect ? { inspect } : {}),
+      ...(input.networking !== undefined ? { networking: input.networking } : {}),
+    };
+    if (new URL(String(binding.endpoint)).protocol !== "https:") throw new Error("Credential relay endpoint must use HTTPS");
   }
-  const binding = {
-    ...input.relay,
-    ...(port === SANDBOX_RELAY_PORT ? {} : { port }),
-    ...(upstreamProxy === undefined ? {} : { upstreamProxy }),
-    sessionId: scope.sessionId,
-    token,
-    egressCaCert,
-    ...(inspect ? { inspect } : {}),
-  };
-  if (new URL(binding.endpoint).protocol !== "https:") throw new Error("Credential relay endpoint must use HTTPS");
   // No provider daemon API is assumed: exec + files work even on adapters
   // without startProcess. A bounded probe distinguishes failure from success.
   const source = await relayBundle();
@@ -182,15 +200,21 @@ export async function prepareSandboxEgress(input: {
   if (failed) throw new Error(`Sandbox credential relay did not take its binding: ${failed[1]}`);
   const matched = /EGRESS_READY:(\{[^\n]+\})/u.exec(output);
   if (!matched) throw new Error("Sandbox credential relay installation/readiness failed");
-  const state = JSON.parse(matched[1]!) as { pid: number; port: number; caFile: string; caBundleFile: string; restarts?: number };
+  const state = JSON.parse(matched[1]!) as { pid: number; port: number; caFile: string | null; caBundleFile: string | null; restarts?: number };
   if (!Number.isSafeInteger(state.pid) || !Number.isSafeInteger(state.port)) throw new Error("Invalid sandbox relay readiness");
   if (state.port !== port) throw new Error(`Sandbox relay must listen on port ${port}, got ${state.port}`);
   const proxy = `http://127.0.0.1:${port}`;
-  await replace({ ...placeholders, HTTPS_PROXY: proxy, https_proxy: proxy, HTTP_PROXY: proxy, http_proxy: proxy,
+  await replace({
+    ...placeholders,
+    HTTPS_PROXY: proxy, https_proxy: proxy, HTTP_PROXY: proxy, http_proxy: proxy,
     NO_PROXY: "localhost,127.0.0.1,::1", no_proxy: "localhost,127.0.0.1,::1", NODE_USE_ENV_PROXY: "1",
-    NODE_EXTRA_CA_CERTS: state.caFile, SSL_CERT_FILE: state.caBundleFile, REQUESTS_CA_BUNDLE: state.caBundleFile,
-    CURL_CA_BUNDLE: state.caBundleFile, GIT_SSL_CAINFO: state.caBundleFile, AWS_CA_BUNDLE: state.caBundleFile, DENO_CERT: state.caFile,
-    LARKSUITE_CLI_PROXY_ENABLE: "1", LARKSUITE_CLI_PROXY_ADDRESS: proxy, LARKSUITE_CLI_CA_PATH: state.caFile,
+    ...(state.caFile && state.caBundleFile
+      ? {
+          NODE_EXTRA_CA_CERTS: state.caFile, SSL_CERT_FILE: state.caBundleFile, REQUESTS_CA_BUNDLE: state.caBundleFile,
+          CURL_CA_BUNDLE: state.caBundleFile, GIT_SSL_CAINFO: state.caBundleFile, AWS_CA_BUNDLE: state.caBundleFile, DENO_CERT: state.caFile,
+          LARKSUITE_CLI_PROXY_ENABLE: "1", LARKSUITE_CLI_PROXY_ADDRESS: proxy, LARKSUITE_CLI_CA_PATH: state.caFile,
+        }
+      : {}),
     ...(npmGlobalConfig !== undefined ? { NPM_CONFIG_GLOBALCONFIG: npmGlobalConfig } : {}),
   });
   return state;

@@ -25,6 +25,10 @@ export interface SessionSandboxDeps {
   /** The Session agent's harness name (sandbox token scope, #561; both adapters' egress). */
   harness(): string | null;
   networking(): Promise<SessionNetworking | undefined>;
+  /** Normalized hostnames of MCP servers configured on the Session's agent. */
+  mcpHosts?(): readonly string[];
+  /** Attached repository hosts (platform channels under `limited` networking). */
+  repositoryChannels?(): Promise<readonly string[]> | readonly string[];
   /** The Session's current execution attempt (design §0.0 rule 10). */
   fence(): SandboxExecutionFence | undefined;
   /** Stable sandbox fence held by the durable tool worker while parked tools execute. */
@@ -48,7 +52,7 @@ export function createSessionSandbox(adapter: string | undefined, deps: SessionS
     return createCloudflareSessionSandbox({ ...deps, relayToken: (attempt, sandbox) => relaySandboxToken(deps.env, attempt, deps.harness(), sandbox) }) as PortsSessionSandbox<unknown>;
   }
   if (name === "e2b") {
-    return createE2BSessionSandbox({ env: deps.env, storage: deps.storage, scope: () => scopeOf(deps.session()), networking: deps.networking, fence: deps.fence, toolWorkerFence: deps.toolWorkerFence, isToolWorkerFenceCurrent: deps.isToolWorkerFenceCurrent, relayToken: (attempt, sandbox) => relaySandboxToken(deps.env, attempt, deps.harness(), sandbox), relayCredential: (attempt, sandbox) => relaySandboxCredential(deps.env, attempt, deps.harness(), sandbox), warn: deps.warn, idleTimer: deps.idleTimer }) as PortsSessionSandbox<unknown>;
+    return createE2BSessionSandbox({ env: deps.env, storage: deps.storage, scope: () => scopeOf(deps.session()), networking: deps.networking, ...(deps.mcpHosts === undefined ? {} : { mcpHosts: deps.mcpHosts }), ...(deps.repositoryChannels === undefined ? {} : { repositoryChannels: deps.repositoryChannels }), fence: deps.fence, toolWorkerFence: deps.toolWorkerFence, isToolWorkerFenceCurrent: deps.isToolWorkerFenceCurrent, relayToken: (attempt, sandbox) => relaySandboxToken(deps.env, attempt, deps.harness(), sandbox), relayCredential: (attempt, sandbox) => relaySandboxCredential(deps.env, attempt, deps.harness(), sandbox), warn: deps.warn, idleTimer: deps.idleTimer }) as PortsSessionSandbox<unknown>;
   }
   throw new Error(`Unknown SANDBOX_ADAPTER: ${name}`);
 }

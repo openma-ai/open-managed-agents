@@ -1,8 +1,10 @@
 import { sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
+import { extractMcpServerHosts, extractRepositoryChannelHosts, type EnvironmentNetworkingLike } from "@open-managed-agents/domain/networking";
 import { environmentWorkSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import { sandboxTokenSha256, type AttemptSandboxTokens } from "@open-managed-agents/sandbox-gateway";
 import type { EnvironmentWorkRuntimeDelivery } from "@open-managed-agents/runtime-resource-contract";
 import { assertPreparedEnvironmentAcp, type PreparedEnvironmentAcp } from "@open-managed-agents/acp-runtime/environment-setup";
+import { outboundNetworkingFromEnvironment } from "./cf-outbound-networking";
 import type { CloudflareSandbox } from "./sandbox";
 import type { SandboxManagedProcessPort } from "@open-managed-agents/sandbox";
 
@@ -14,8 +16,17 @@ export type CfWorkRunnerSandbox = { preparedAcp?: PreparedEnvironmentAcp | null 
 
 type Authorized = {
   generation: number;
-  environment: { config: { type: string }; openma?: { env?: Record<string, string> } };
-  session: { id: string; environmentId: string; agent: { openma?: { harness?: string | null; acp?: { agent?: Parameters<typeof import("@open-managed-agents/acp-runtime/environment-setup").prepareEnvironmentAcp>[0]["agent"] } } | null } };
+  environment: { config: { type: string; networking?: EnvironmentNetworkingLike }; openma?: { env?: Record<string, string> } };
+  session: {
+    id: string;
+    environmentId: string;
+    resources?: readonly { type: string; url?: unknown; repo_url?: unknown }[];
+    agent: {
+      mcpServers?: readonly { type?: string; url?: string }[];
+      mcp_servers?: readonly { type?: string; url?: string }[];
+      openma?: { harness?: string | null; acp?: { agent?: Parameters<typeof import("@open-managed-agents/acp-runtime/environment-setup").prepareEnvironmentAcp>[0]["agent"] } } | null;
+    };
+  };
   harness: { id: string; version: string };
 };
 type Delivery = EnvironmentWorkRuntimeDelivery & { signal: AbortSignal };
@@ -67,7 +78,12 @@ export function createCfWorkRunnerDispatch(deps: CfWorkRunnerDispatchDependencie
       const tokenSha256 = await sandboxTokenSha256(token);
       if (!tokenSha256) throw new Error("Work runner requires the existing sandbox token holder");
       await assertCurrent();
-      if (!("provider" in runtime)) await runtime.setOutboundContext({ tenantId: delivery.workspaceId, environmentId: delivery.environmentId, sessionId: delivery.sessionId, workId: delivery.workId, tokenSha256, required: true, controlPlaneBaseUrl: delivery.apiBaseUrl });
+      const networking = outboundNetworkingFromEnvironment({
+        networking: authorized.environment.config.networking,
+        mcpHosts: extractMcpServerHosts(authorized.session.agent),
+        channelHosts: extractRepositoryChannelHosts(authorized.session.resources ?? []),
+      });
+      if (!("provider" in runtime)) await runtime.setOutboundContext({ tenantId: delivery.workspaceId, environmentId: delivery.environmentId, sessionId: delivery.sessionId, workId: delivery.workId, tokenSha256, required: true, controlPlaneBaseUrl: delivery.apiBaseUrl, ...(networking === undefined ? {} : { networking }) });
       signal.throwIfAborted();
       await assertCurrent();
       const environment = {

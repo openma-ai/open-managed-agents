@@ -1265,3 +1265,345 @@ export function narrowSubagentRuntimeTools<T extends Record<string, unknown>>(
     return copy as T;
   });
 }
+
+// ─── Sandbox-layer networking enforcement (#295) ───────────────────────
+
+/**
+ * Curated public package registries opened by `allow_package_managers: true`
+ * (and used by isolated environment-snapshot build sandboxes).
+ * Every entry is a valid CMA host pattern (bare hostname or leading `*.`).
+ */
+export const PACKAGE_REGISTRY_HOSTS: readonly string[] = Object.freeze([
+  // Python (PyPI / pip / uv)
+  "pypi.org",
+  "files.pythonhosted.org",
+  "pypi.python.org",
+  "bootstrap.pypa.io",
+  // Node.js (npm / yarn / pnpm)
+  "registry.npmjs.org",
+  "*.npmjs.org",
+  "registry.yarnpkg.com",
+  // Rust (crates.io / rustup)
+  "crates.io",
+  "static.crates.io",
+  "index.crates.io",
+  "static.rust-lang.org",
+  "sh.rustup.rs",
+  // Go
+  "proxy.golang.org",
+  "sum.golang.org",
+  "storage.googleapis.com",
+  "go.dev",
+  "dl.google.com",
+  // Ruby (RubyGems)
+  "rubygems.org",
+  "index.rubygems.org",
+  // Java / JVM (Maven / Gradle)
+  "repo.maven.apache.org",
+  "repo1.maven.org",
+  "plugins.gradle.org",
+  "services.gradle.org",
+  // PHP (Packagist / Composer)
+  "packagist.org",
+  "repo.packagist.org",
+  "getcomposer.org",
+  // OS packages (Debian / Ubuntu / Alpine)
+  "deb.debian.org",
+  "security.debian.org",
+  "ftp.debian.org",
+  "archive.ubuntu.com",
+  "security.ubuntu.com",
+  "ports.ubuntu.com",
+  "dl-cdn.alpinelinux.org",
+  // Container / OCI registries (Docker Hub / GHCR / GCR / Quay)
+  "registry-1.docker.io",
+  "auth.docker.io",
+  "production.cloudflare.docker.com",
+  "index.docker.io",
+  "ghcr.io",
+  "gcr.io",
+  "quay.io",
+]);
+
+/**
+ * Public code-hosting and runtime-distribution hosts opened alongside
+ * `PACKAGE_REGISTRY_HOSTS` when `allow_package_managers: true`, aligned with
+ * Claude Managed Agents' documented `allow_package_managers` host set.
+ */
+export const PACKAGE_CODE_HOSTS: readonly string[] = Object.freeze([
+  "github.com",
+  "api.github.com",
+  "raw.githubusercontent.com",
+  "codeload.github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "*.githubusercontent.com",
+  "gitlab.com",
+  "registry.gitlab.com",
+  "bitbucket.org",
+  "nodejs.org",
+]);
+
+/**
+ * Complete curated CMA host list opened when
+ * `Environment.config.networking.allow_package_managers === true`.
+ */
+export const CMA_PACKAGE_MANAGER_HOSTS: readonly string[] = Object.freeze([
+  ...PACKAGE_REGISTRY_HOSTS,
+  ...PACKAGE_CODE_HOSTS,
+]);
+
+export interface McpServerHostSource {
+  readonly type?: string;
+  readonly url?: string;
+}
+
+export interface AgentMcpHostSource {
+  readonly mcpServers?: readonly McpServerHostSource[];
+  readonly mcp_servers?: readonly McpServerHostSource[];
+  readonly multiagent?: {
+    readonly subagents?: {
+      readonly type?: string;
+      readonly predefinedAgents?: readonly (AgentMcpHostSource | { readonly type: string })[];
+      readonly predefined_agents?: readonly (AgentMcpHostSource | { readonly type: string })[];
+    } | null;
+  } | null;
+}
+
+/**
+ * Extract unique, normalized, non-IP HTTP(S) hostnames from an Agent's MCP
+ * servers (including predefined subagents). Supports both camelCase domain
+ * snapshots and snake_case runtime snapshots.
+ */
+export function extractMcpServerHosts(
+  agent: AgentMcpHostSource | null | undefined,
+): string[] {
+  if (!agent) return [];
+  const hosts = new Set<string>();
+  const collect = (source: AgentMcpHostSource | { readonly type: string } | null | undefined) => {
+    if (!source || typeof source !== "object") return;
+    const candidate = source as AgentMcpHostSource;
+    const servers = candidate.mcpServers ?? candidate.mcp_servers ?? [];
+    for (const server of servers) {
+      if (server.type !== undefined && server.type !== "url") continue;
+      if (typeof server.url !== "string" || server.url.length === 0) continue;
+      let parsed: URL;
+      try {
+        parsed = new URL(server.url);
+      } catch {
+        continue;
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      const host = normalizeHostname(parsed.hostname);
+      if (host !== null && !isIpLiteral(host)) {
+        hosts.add(host);
+      }
+    }
+    const subagents = candidate.multiagent?.subagents;
+    if (subagents?.type === "enabled") {
+      const members = subagents.predefinedAgents ?? subagents.predefined_agents ?? [];
+      for (const member of members) {
+        collect(member);
+      }
+    }
+  };
+  collect(agent);
+  return [...hosts].sort();
+}
+
+/**
+ * Extract unique, normalized HTTP(S) hostnames from attached
+ * `github_repository` / `github_repo` Session resources so they remain
+ * reachable as platform channels under `limited` networking.
+ */
+export function extractRepositoryChannelHosts(
+  resources: readonly { type: string; url?: unknown; repo_url?: unknown }[],
+): string[] {
+  const hosts = new Set<string>();
+  for (const resource of resources) {
+    if (resource.type !== "github_repository" && resource.type !== "github_repo") continue;
+    const raw = typeof resource.url === "string"
+      ? resource.url
+      : typeof resource.repo_url === "string"
+        ? resource.repo_url
+        : null;
+    if (raw === null) continue;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        const host = normalizeHostname(parsed.hostname);
+        if (host !== null) hosts.add(host);
+      }
+    } catch {
+      // Ignore malformed repository URLs
+    }
+  }
+  return [...hosts].sort();
+}
+
+export interface SandboxEgressNetworkingPolicy {
+  readonly type: "unrestricted" | "limited";
+  readonly allowedHosts: readonly string[];
+  readonly packageHosts: readonly string[];
+  readonly mcpHosts: readonly string[];
+  readonly channelHosts: readonly string[];
+  readonly gatewayHosts?: readonly string[];
+}
+
+export type SandboxEgressDecisionRule =
+  | "unrestricted"
+  | "allowed_host"
+  | "package_manager"
+  | "mcp_server"
+  | "platform_channel"
+  | "egress_gateway"
+  | "networking_limited";
+
+export interface SandboxEgressDecision {
+  readonly decision: "allow" | "deny";
+  readonly host: string;
+  readonly rule: SandboxEgressDecisionRule;
+}
+
+export interface SandboxEgressAuditEvent {
+  readonly op: "sandbox.egress.decision";
+  readonly sessionId: string;
+  readonly workspaceId?: string;
+  readonly host: string;
+  readonly decision: "allow" | "deny";
+  readonly rule: SandboxEgressDecisionRule;
+  readonly protocol?: string;
+  readonly method?: string;
+}
+
+/**
+ * CMA-aligned 403 response body for a blocked outbound request, explicitly
+ * naming the blocked host.
+ */
+export function formatBlockedEgressMessage(host: string): string {
+  return `Outbound request to host "${host}" blocked by environment networking policy`;
+}
+
+function normalizeEgressTargetHost(hostname: string): string {
+  const bare = hostname.trim().replace(/^\[|\]$/gu, "").replace(/\.+$/u, "");
+  return normalizeHostname(bare) ?? bare.toLowerCase();
+}
+
+function normalizeHostList(hosts: readonly string[] | undefined): string[] {
+  if (!hosts || hosts.length === 0) return [];
+  const out = new Set<string>();
+  for (const entry of hosts) {
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    const parsed = parseHostPattern(trimmed);
+    if (parsed !== null) {
+      out.add(parsed.wildcard ? `*.${parsed.host}` : parsed.host);
+    } else {
+      out.add(trimmed.toLowerCase());
+    }
+  }
+  return [...out].sort();
+}
+
+/**
+ * Compile an Environment's `networking` configuration plus Session MCP hosts,
+ * attached platform channels (e.g. `github_repository`), and optional gateway
+ * hosts into a deterministic sandbox egress policy.
+ */
+export function compileSandboxEgressNetworkingPolicy(input: {
+  networking?: EnvironmentNetworkingLike | null;
+  mcpHosts?: readonly string[];
+  channelHosts?: readonly string[];
+  gatewayHosts?: readonly string[];
+}): SandboxEgressNetworkingPolicy {
+  const gatewayHosts = normalizeHostList(input.gatewayHosts);
+  const net = input.networking;
+  if (!net || net.type !== "limited") {
+    return {
+      type: "unrestricted",
+      allowedHosts: [],
+      packageHosts: [],
+      mcpHosts: [],
+      channelHosts: [],
+      ...(gatewayHosts.length > 0 ? { gatewayHosts } : {}),
+    };
+  }
+  const allowPackageManagers =
+    net.allowPackageManagers === true || net.allow_package_managers === true;
+  const allowMcpServers =
+    net.allowMcpServers === true || net.allow_mcp_servers === true;
+  return {
+    type: "limited",
+    allowedHosts: [...readAllowedHosts(net)],
+    packageHosts: allowPackageManagers ? [...CMA_PACKAGE_MANAGER_HOSTS] : [],
+    mcpHosts: allowMcpServers ? normalizeHostList(input.mcpHosts) : [],
+    channelHosts: normalizeHostList(input.channelHosts),
+    ...(gatewayHosts.length > 0 ? { gatewayHosts } : {}),
+  };
+}
+
+/**
+ * Evaluate a single outbound request hostname against a compiled sandbox
+ * networking policy. Deterministic across Cloudflare, Node, and in-sandbox
+ * relays. Invalid/malformed stored patterns fail closed (`deny`).
+ */
+export function evaluateSandboxEgressHost(
+  policy: SandboxEgressNetworkingPolicy | null | undefined,
+  hostname: string,
+): SandboxEgressDecision {
+  const host = normalizeEgressTargetHost(hostname);
+  if (!policy || policy.type !== "limited") {
+    return { decision: "allow", host, rule: "unrestricted" };
+  }
+  if (policy.allowedHosts.some((pattern) => matchesAllowedHost(host, pattern))) {
+    return { decision: "allow", host, rule: "allowed_host" };
+  }
+  if (policy.packageHosts.some((pattern) => matchesAllowedHost(host, pattern))) {
+    return { decision: "allow", host, rule: "package_manager" };
+  }
+  if (policy.mcpHosts.some((pattern) => matchesAllowedHost(host, pattern))) {
+    return { decision: "allow", host, rule: "mcp_server" };
+  }
+  if (policy.channelHosts.some((pattern) => matchesAllowedHost(host, pattern))) {
+    return { decision: "allow", host, rule: "platform_channel" };
+  }
+  if (policy.gatewayHosts?.some((pattern) => matchesAllowedHost(host, pattern))) {
+    return { decision: "allow", host, rule: "egress_gateway" };
+  }
+  return { decision: "deny", host, rule: "networking_limited" };
+}
+
+/** True when `limited` allows zero external hosts (air-gapped / no-net). */
+export function isAirGappedLimitedPolicy(
+  policy: SandboxEgressNetworkingPolicy | null | undefined,
+): boolean {
+  if (!policy || policy.type !== "limited") return false;
+  return (
+    policy.allowedHosts.length === 0 &&
+    policy.packageHosts.length === 0 &&
+    policy.mcpHosts.length === 0 &&
+    policy.channelHosts.length === 0 &&
+    (policy.gatewayHosts?.length ?? 0) === 0
+  );
+}
+
+export function createSandboxEgressAuditEvent(
+  decision: SandboxEgressDecision,
+  meta: {
+    sessionId: string;
+    workspaceId?: string;
+    protocol?: string;
+    method?: string;
+  },
+): SandboxEgressAuditEvent {
+  return {
+    op: "sandbox.egress.decision",
+    sessionId: meta.sessionId,
+    ...(meta.workspaceId !== undefined ? { workspaceId: meta.workspaceId } : {}),
+    host: decision.host,
+    decision: decision.decision,
+    rule: decision.rule,
+    ...(meta.protocol !== undefined ? { protocol: meta.protocol } : {}),
+    ...(meta.method !== undefined ? { method: meta.method } : {}),
+  };
+}

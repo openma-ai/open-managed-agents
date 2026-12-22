@@ -15,6 +15,7 @@ import type {
   CredentialEgressCapabilities,
   CredentialEgressPort,
   EnvironmentWorkClaimPort,
+  ManagedRuntimeNetworkingPolicy,
   ManagedRuntimeProviderDriverPort,
   RuntimeCheckpointPort,
   SessionInputMaterializerPort,
@@ -44,6 +45,7 @@ export interface CreateNodeManagedRuntimeOptions {
   checkpointIntervalMs?: number;
   image: string;
   network?: string;
+  networking?: ManagedRuntimeNetworkingPolicy;
   docker?: DockerCommandPort;
   additionalMounts?: readonly {
     source: string;
@@ -85,6 +87,7 @@ export async function createNodeManagedRuntime(
   const sandbox = new DockerManagedRuntimeAdapter({
     image: options.image,
     ...(options.network === undefined ? {} : { network: options.network }),
+    ...(options.networking === undefined ? {} : { networking: options.networking }),
     ...(options.docker === undefined ? {} : { docker: options.docker }),
     ...(options.additionalMounts === undefined
       ? {}

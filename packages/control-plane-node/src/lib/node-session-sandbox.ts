@@ -42,10 +42,14 @@ import {
 } from "@open-managed-agents/sandbox";
 import type { RuntimeResourceFence, RuntimeResourceScope } from "@open-managed-agents/runtime-resource-contract";
 import {
+  adapterNetworkEnforcement,
   createSandboxPorts,
+  extractMcpServerHosts,
+  LimitedNetworkingUnsupportedError,
   repositoryChannels,
   sessionEgressPolicy,
   type SandboxAdapterPort,
+  type SandboxNetworkEnforcement,
 } from "@open-managed-agents/sandbox-port-kit";
 import {
   PortsSessionSandbox,
@@ -171,6 +175,14 @@ export interface NodeSessionSandboxOptions {
   environmentCache?: NodeEnvironmentCache;
   /** Writes a session.warning to the Session's event stream now. */
   sessionWarning?(context: NodeSessionSandboxContext, source: string, message: string): Promise<void>;
+  /** How to handle `limited` environment networking on providers without
+   * non-bypassable sandbox-layer network enforcement. Default: `"fail_closed"`
+   * (throws `LimitedNetworkingUnsupportedError`). `"warn_advisory"` emits a
+   * durable `session.warning` + log warning and runs the advisory local relay. */
+  unsupportedLimitedNetworking?: "fail_closed" | "warn_advisory";
+  /** Install the policy-only local HTTP(S) relay for `limited` networking even
+   * when there are no Vault substitutions (default: true). */
+  relayForLimitedNetworking?: boolean;
 }
 
 /** Node's only egress path for Vault sandbox credentials: the in-sandbox
@@ -210,6 +222,16 @@ export class NodeSessionSandboxes {
   /** Session create admission (SandboxCredentialAdmission.substitutes). */
   credentialEgress(): boolean {
     return nodeCredentialEgress(this.options.relay());
+  }
+
+  /** Honest sandbox-layer networking enforcement capability of the composed provider (#295). */
+  networkEnforcement(): SandboxNetworkEnforcement {
+    return adapterNetworkEnforcement(this.options.adapter?.adapter);
+  }
+
+  /** Human-readable provider identifier for capability diagnostics and admission errors. */
+  providerName(): string {
+    return this.options.adapter?.adapter.name ?? "unconfigured";
   }
 
   build(input: NodeSessionSandboxContext & {
@@ -557,6 +579,20 @@ export class NodeSessionSandbox implements SandboxPort {
               handle: async () => new Response(`Credential egress is served by the control plane at ${EGRESS_RELAY_PATH}`, { status: 404 }),
             },
             channels: () => repositoryChannels(this.context.session.resources),
+            relayForLimitedNetworking: options.relayForLimitedNetworking ?? true,
+            warn: (message) => options.warn(message, this.context),
+            onUnsupportedLimitedNetworking: async ({ message }) => {
+              const provider = options.adapter?.adapter.name ?? "unconfigured";
+              const detailed = `Sandbox provider "${provider}": ${message}`;
+              if (options.unsupportedLimitedNetworking === "warn_advisory") {
+                await options.warn(`sandbox_networking_advisory ${detailed}`, this.context);
+                await options.sessionWarning?.(this.context, "sandbox_networking", detailed).catch((error: unknown) => {
+                  options.warn(`session_warning_failed error=${error instanceof Error ? error.message : String(error)}`, this.context);
+                });
+                return;
+              }
+              throw new LimitedNetworkingUnsupportedError(detailed);
+            },
           },
         });
         return { ports };
@@ -591,7 +627,12 @@ export class NodeSessionSandbox implements SandboxPort {
         if (substitutions.length > 0 && !nodeCredentialEgress(options.relay())) throw new Error(NO_CREDENTIAL_EGRESS);
         return {
           from: { image: this.image() },
-          egress: sessionEgressPolicy(s, toLegacyHarnessEnvironmentConfig(this.context.environment).networking, substitutions),
+          egress: sessionEgressPolicy(
+            s,
+            toLegacyHarnessEnvironmentConfig(this.context.environment).networking,
+            substitutions,
+            { mcpHosts: extractMcpServerHosts(this.context.session.agent) },
+          ),
           stores,
           outputs: { bindingId: `outputs:${s.sessionId}`, mountPath: "/mnt/session/outputs" },
           idleMs: options.idlePauseMs,

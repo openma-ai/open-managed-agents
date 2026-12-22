@@ -602,6 +602,13 @@ describe("E2B v2 egress (generic forwarder over the E2B vendor)", () => {
       sessionId: "sess",
       token: old,
       egressCaCert: expect.stringContaining("-----BEGIN CERTIFICATE-----"),
+      networking: {
+        type: "limited",
+        allowedHosts: ["pypi.org"],
+        packageHosts: [],
+        mcpHosts: [],
+        channelHosts: [],
+      },
       deliveryId: expect.stringMatching(/^[0-9a-f]{24}$/u),
     });
     // Every generic exec runs from /workspace, where the installer's relative paths live.

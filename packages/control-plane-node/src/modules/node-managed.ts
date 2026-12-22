@@ -41,7 +41,7 @@ import { generateText } from "ai";
 
 import { createBuiltinCapDeviceFlow } from "@open-managed-agents/oma-cap-adapter";
 import { buildMcpOAuthCliRoutes, buildMcpOAuthCliCallback, buildCapCliDeviceFlowRoutes, buildMcpOAuthRoutes, buildCredentialRoutes as buildManagedCredentialRoutes, buildDeploymentRoutes as buildManagedDeploymentRoutes, buildDeploymentRunRoutes as buildManagedDeploymentRunRoutes, buildDreamRoutes as buildManagedDreamRoutes, buildEnvironmentRoutes as buildManagedEnvironmentRoutes, buildEnvironmentWorkRoutes as buildManagedEnvironmentWorkRoutes, buildFileRoutes as buildManagedFileRoutes, buildMemoryStoreRoutes as buildManagedMemoryStoreRoutes, buildMemoryRoutes as buildManagedMemoryRoutes, buildMemoryVersionRoutes as buildManagedMemoryVersionRoutes, buildModelRoutes as buildManagedModelRoutes, buildSkillRoutes as buildManagedSkillRoutes, buildSkillVersionRoutes as buildManagedSkillVersionRoutes, buildTunnelCertificateRoutes as buildManagedTunnelCertificateRoutes, buildTunnelRoutes as buildManagedTunnelRoutes, buildVaultRoutes as buildManagedVaultRoutes, buildUserProfileRoutes as buildManagedUserProfileRoutes } from "@open-managed-agents/managed-agents-api";
-import { activeModelCardPricing, McpOAuthCliService, CapCliDeviceFlowApplicationService, McpOAuthApplicationService, SandboxCredentialAdmission, SessionCreateAdmissionService, SessionRuntimeHistoryApplicationService, SessionRuntimeProjectionApplicationService, type SessionEnvironmentSourcePort } from "@open-managed-agents/managed-agents-application";
+import { activeModelCardPricing, McpOAuthCliService, CapCliDeviceFlowApplicationService, McpOAuthApplicationService, SessionRuntimeHistoryApplicationService, SessionRuntimeProjectionApplicationService, type SessionEnvironmentSourcePort } from "@open-managed-agents/managed-agents-application";
 import { bindPort, defineAppModule, providePort } from "@open-managed-agents/app";
 import { managedAgentsPortTokens } from "@open-managed-agents/app/managed-agents";
 import { deploymentAgentSourcePort, deploymentEnvironmentSourcePort, deploymentFileSourcePort, deploymentMemoryStoreSourcePort, deploymentSchedulePlannerPort, deploymentSessionLauncherPort, deploymentVaultSourcePort } from "@open-managed-agents/app/modules/deployments";
@@ -108,6 +108,7 @@ import {
 } from "../lib/node-managed-session-inputs.js";
 import { NodeManagedMemorySnapshotMaterializer } from "../lib/node-managed-memory-snapshots.js";
 import { NodeSessionSandboxes, sandboxIdlePauseMs, sandboxSnapshotIntervalMs } from "../lib/node-session-sandbox.js";
+import { createNodeEgressNetworkingPolicyResolver, createNodeSessionAdmission } from "../lib/node-session-networking.js";
 import { createNodeSessionStorage } from "../lib/node-session-storage.js";
 import { NodeSessionExecutionWorker } from "../lib/node-session-execution-worker.js";
 import { createNodeExecutionRedeliveryDecider } from "../lib/node-execution-redelivery-decider.js";
@@ -723,13 +724,7 @@ export async function createManagedNodeRuntime(
     client: sql,
     workInputs: { sourcePositionsValidated: true, dialect: foundation.dialect },
     onSessionChanged: ({ workspaceId, sessionId }) => managedEnvironmentWorkTokenCache.invalidateSession(workspaceId, sessionId),
-    // Same shared admission policy as Cloudflare. Self-hosted Node has no
-    // rate-limit, quota or billing adapters, so every create is admitted,
-    // except Vault sandbox credentials without the forwarder gateway (400).
-    admission: new SandboxCredentialAdmission(new SessionCreateAdmissionService({ clock: { now: () => new Date() } }), {
-      substitutes: () => sessionSandboxes.credentialEgress(),
-      credentialIds: (scope) => managedCredentialResolver.sandboxCredentialIds(scope), envNames: (scope) => managedCredentialResolver.sandboxEnvNames(scope),
-    }),
+    admission: createNodeSessionAdmission({ substitutes: () => sessionSandboxes.credentialEgress(), credentialIds: (scope) => managedCredentialResolver.sandboxCredentialIds(scope), envNames: (scope) => managedCredentialResolver.sandboxEnvNames(scope), networkEnforcement: () => sessionSandboxes.networkEnforcement(), providerName: () => sessionSandboxes.providerName(), environments: nodeManagedEnvironments }),
     executionOutbox: true,
     environments: nodeManagedEnvironments,
     lifecycle: managedSessionLifecycle,
@@ -1036,13 +1031,15 @@ export async function createManagedNodeRuntime(
     log: { warn: (fields, message) => logger.warn(fields, message) },
     ...(platformRootSecret ? { placeholders: createVaultPlaceholders(platformRootSecret) } : {}),
   }, capSpecs);
+  const nodeEgressNetworkingPolicy = createNodeEgressNetworkingPolicyResolver({ findExecutionContext: (scope) => managedRuntimeReaders.executionContext.find(scope) });
   const managedCredentialEgressRoutes = buildCredentialEgressRoutes(() => {
     if (!platformRootSecret || managedEgressCaCrypto === null) throw new Error("Credential relay is not configured");
     return createCredentialEgressRelay({
       credentials: repositoryEgress.relayCredentials(managedCredentialResolver),
+      networkingPolicy: nodeEgressNetworkingPolicy,
       authenticate: authorization => authenticateSandboxEgress(managedAcpCapabilities.tokens, authorization),
       egressCaCipher: managedEgressCaCrypto, signRateLimit: egressSignRateLimit, send: sendDirectHttps,
-      log: { warn: (fields, message) => logger.warn(fields, message) },
+      log: { info: (fields, message) => logger.info(fields, message), warn: (fields, message) => logger.warn(fields, message) },
     });
   });
   // One managed platform graph per process. Every official application

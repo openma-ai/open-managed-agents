@@ -23,7 +23,7 @@ import {
   type SandboxLifecyclePort,
   type SandboxPort,
 } from "@open-managed-agents/sandbox";
-import { PACKAGE_HOSTS } from "@open-managed-agents/sandbox-port-kit";
+import { PACKAGE_REGISTRY_HOSTS } from "@open-managed-agents/sandbox-port-kit";
 import { compileFirewall, type FirewallRules } from "@open-managed-agents/sandbox-port-kit/firewall";
 import { installEnvironmentPackages, type PackagedEnvironment } from "./environment-packages";
 
@@ -203,7 +203,7 @@ export function environmentBuildFirewall(setup: EnvironmentCacheSetup, pipIndexU
     networking: {
       type: "limited",
       hosts: [],
-      packageSources: [...PACKAGE_HOSTS, ...pipIndexHost(pipIndexUrl), ...(acp ? ACP_INSTALL_HOSTS : [])],
+      packageSources: [...PACKAGE_REGISTRY_HOSTS, ...pipIndexHost(pipIndexUrl), ...(acp ? ACP_INSTALL_HOSTS : [])],
       mcpHosts: [],
     },
     substitutions: [],
