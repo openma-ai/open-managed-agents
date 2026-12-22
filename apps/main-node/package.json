@@ -16,6 +16,7 @@
     "start": "tsx src/index.ts",
     "test:prepare": "pnpm --filter @open-managed-agents/sandbox-egress build",
     "test": "pnpm run test:prepare && vitest run --config vitest.config.ts",
+    "test:traffic-replay": "pnpm run test:prepare && vitest run --config vitest.config.ts test/traffic-replay",
     "test:live:openai": "tsx test/live/openai-real-model.live.ts",
     "test:live:unknown-retry": "tsx test/live/unknown-tool-retry.live.ts",
     "typecheck:live": "tsc -p tsconfig.live.json",
@@ -27,7 +28,7 @@
     "test:e2e:codex-acp-docker": "pnpm run test:prepare && tsx scripts/harness-in-sandbox/live.e2e.ts codex-acp",
     "test:e2e:mcode-acp-docker": "pnpm run test:prepare && tsx scripts/harness-in-sandbox/live.e2e.ts mcode",
     "test:e2e:pi-acp-sprites": "pnpm run test:prepare && tsx scripts/pi-acp-deepseek-sprites.e2e.ts",
-    "typecheck": "tsc --noEmit && tsc --project tsconfig.openai-mcp-auth.json"
+    "typecheck": "tsc --noEmit && tsc --project tsconfig.openai-mcp-auth.json && tsc --project tsconfig.traffic-replay.json"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1096.0",

@@ -1,0 +1,42 @@
+name: LLM Traffic Replay Matrix
+
+on:
+  schedule:
+    # Run daily at 04:23 UTC against the latest committed release-round cassettes.
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  traffic-replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck traffic-replay harness and matrix
+        run: pnpm --filter @open-managed-agents/main-node exec tsc --project tsconfig.traffic-replay.json
+
+      - name: Run LLM traffic-replay case matrix (offline, no live LLMs)
+        env:
+          OMA_RECORD_LLM_TRAFFIC: "0"
+          OMA_LIVE_LLM: "0"
+          ANTHROPIC_API_KEY: ""
+          OPENAI_API_KEY: ""
+        run: pnpm run test:traffic-replay
