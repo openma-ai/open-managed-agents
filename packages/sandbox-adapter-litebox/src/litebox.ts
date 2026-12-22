@@ -580,8 +580,11 @@ export class LiteBoxSandbox implements FullHarnessSandboxPort, SandboxSessionOut
         network?: { mode: "enabled" | "disabled"; allowNet?: string[] };
       }) => LiteBoxInstance;
     };
+    // Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+    // resolve it and pull the optional SDK into their output.
+    const boxliteSdkPackage = ["@boxlite-ai", "boxlite"].join("/");
     const mod = (await import(
-      /* @vite-ignore */ "@boxlite-ai/boxlite" as string,
+      /* @vite-ignore */ boxliteSdkPackage,
     ).catch((err) => {
       throw new Error(
         `LiteBoxSandbox: failed to load '@boxlite-ai/boxlite' — ` +

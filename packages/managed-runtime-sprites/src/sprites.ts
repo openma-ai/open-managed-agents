@@ -218,9 +218,12 @@ export async function loadClient(options: SpritesProviderOptions): Promise<Sprit
   if (token === undefined || token === "") {
     throw new Error("Sprites managed runtime requires token or SPRITES_TOKEN");
   }
+  // Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+  // resolve it and pull the optional SDK into their output.
+  const spritesSdkPackage = ["@fly", "sprites"].join("/");
   let module: SpritesModulePort;
   try {
-    module = await import(/* @vite-ignore */ "@fly/sprites" as string) as unknown as SpritesModulePort;
+    module = await import(/* @vite-ignore */ spritesSdkPackage) as unknown as SpritesModulePort;
   } catch (error) {
     throw new Error(`Sprites managed runtime requires '@fly/sprites': ${String(error)}`);
   }

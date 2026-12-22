@@ -218,8 +218,11 @@ export async function loadDaytonaClient(options: {
   type DaytonaModule = {
     Daytona: new (config: { apiKey: string; apiUrl?: string }) => DaytonaClient;
   };
+  // Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+  // resolve it and pull the optional SDK into their output.
+  const daytonaSdkPackage = ["@daytonaio", "sdk"].join("/");
   const mod = (await import(
-    /* @vite-ignore */ "@daytonaio/sdk" as string,
+    /* @vite-ignore */ daytonaSdkPackage,
   ).catch((err) => {
     throw new Error(
       `DaytonaSandbox: failed to load '@daytonaio/sdk' — ` +

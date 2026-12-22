@@ -74,8 +74,12 @@ function boxName(workspaceId: string, sessionId: string): string {
   return `oma-${digest}-${randomBytes(4).toString("hex")}`;
 }
 
+// Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+// resolve it and pull the optional SDK into their output.
+const BOXLITE_SDK_PACKAGE = ["@boxlite-ai", "boxlite"].join("/");
+
 async function defaultLoad(): Promise<LiteBoxNativeModule> {
-  return (await import(/* @vite-ignore */ "@boxlite-ai/boxlite" as string).catch((err) => {
+  return (await import(/* @vite-ignore */ BOXLITE_SDK_PACKAGE).catch((err) => {
     throw new Error(
       `LiteBoxSandbox: failed to load '@boxlite-ai/boxlite' — pnpm add @boxlite-ai/boxlite (cause: ${String(err)})`,
     );

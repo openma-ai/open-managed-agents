@@ -146,7 +146,10 @@ export function apiError(error: unknown): GroundboxApiError | undefined {
     : undefined;
 }
 
-const importSdk = () => import(/* @vite-ignore */ "@groundbox/sdk" as string) as Promise<GroundboxModule>;
+// Computed at runtime so bundlers (esbuild for the Vercel Function) cannot
+// resolve it and pull the optional SDK (and its transitive deps) into output.
+const GROUNDBOX_SDK_PACKAGE = ["@groundbox", "sdk"].join("/");
+const importSdk = () => import(/* @vite-ignore */ GROUNDBOX_SDK_PACKAGE) as Promise<GroundboxModule>;
 let sdkLoader: () => Promise<GroundboxModule> = importSdk;
 
 /** Test seam: replace how the SDK module is loaded. */
