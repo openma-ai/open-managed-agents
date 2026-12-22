@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 
 export const PURE_FSM_PACKAGES = ["packages/session-fsm"];
 export const SPEC_INVARIANTS_PATH = "spec/invariants.md";
+export const SPEC_LEDGER_PATH = "spec/ledger.ilvm";
 export const REQUIRED_FSM_FILES = [
   "state.ts",
   "input.ts",
@@ -68,29 +69,75 @@ export function extractInvariantIds(source) {
 }
 
 /**
+ * Split a Markdown table row (`| a | b | ... |`) into trimmed cells while
+ * preserving escaped pipes (`\|`) and pipes inside inline backtick spans.
+ */
+function splitMarkdownRow(line) {
+  const inner = line.endsWith("|") ? line.slice(1, -1) : line.slice(1);
+  const cells = [];
+  let current = "";
+  let inCode = false;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "\\" && i + 1 < inner.length && inner[i + 1] === "|" && !inCode) {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      current += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+/**
  * Parse markdown table rows from `spec/invariants.md`.
- * Expects rows starting with `| INV-... | ... | owner | ... |`.
+ * Supports both:
+ * - 7-column ILVM-generated ledger table:
+ *   `ID | Category | Plain-Language Guarantee | Formal Statement | Core Module / Formal Target | Verification Gate | Negative Anti-Vacuity Test`
+ * - Legacy 6-column table:
+ *   `ID | Category | Statement | Core Owner | Verification Slot & Gate | Anti-Vacuity Negative Case`
  */
 export function parseSpecInvariants(markdown) {
   const entries = [];
   for (const rawLine of markdown.split(/\r?\n/u)) {
     const line = rawLine.trim();
     if (!line.startsWith("|")) continue;
-    const cells = line
-      .slice(1, -1)
-      .split("|")
-      .map((cell) => cell.trim());
+    const cells = splitMarkdownRow(line);
     if (cells.length < 4) continue;
     const idMatch = /^(?:`|)(INV-(?:SEC|S|L)[0-9]+)(?:`|)$/u.exec(cells[0]);
     if (!idMatch) continue;
-    entries.push({
-      id: idMatch[1],
-      category: cells[1],
-      statement: cells[2],
-      owner: cells[3],
-      gate: cells[4] ?? "",
-      negativeCase: cells[5] ?? "",
-    });
+    if (cells.length >= 7) {
+      entries.push({
+        id: idMatch[1],
+        category: cells[1],
+        guarantee: cells[2],
+        formal: cells[3],
+        statement: cells[3] || cells[2],
+        owner: cells[4],
+        gate: cells[5] ?? "",
+        negativeCase: cells[6] ?? "",
+      });
+    } else {
+      entries.push({
+        id: idMatch[1],
+        category: cells[1],
+        statement: cells[2],
+        owner: cells[3],
+        gate: cells[4] ?? "",
+        negativeCase: cells[5] ?? "",
+      });
+    }
   }
   return entries;
 }
@@ -112,7 +159,17 @@ function collectTsFiles(dir) {
 export function checkFvddBoundaries(root = process.cwd(), options = {}) {
   const purePackages = options.purePackages ?? PURE_FSM_PACKAGES;
   const specPath = options.specPath ?? SPEC_INVARIANTS_PATH;
+  const ledgerPath = options.ledgerPath !== undefined
+    ? options.ledgerPath
+    : (options.specPath === undefined ? SPEC_LEDGER_PATH : null);
   const violations = [];
+
+  if (ledgerPath !== null) {
+    const fullLedgerPath = join(root, ledgerPath);
+    if (!existsSync(fullLedgerPath)) {
+      violations.push(`${ledgerPath}: missing Ring-0 compiled ILVM ledger`);
+    }
+  }
 
   const fullSpecPath = join(root, specPath);
   let specEntries = [];

@@ -582,6 +582,7 @@ export default defineConfig({
       "scripts/check-session-ratchets.test.mjs",
       // FVDD Ring-1 purity & spec alignment gate (node:test); run by test:architecture.
       "scripts/check-fvdd-boundaries.test.mjs",
+      "scripts/check-ilvm.test.mjs",
       // Node git subprocess test; executed by test:architecture in both CI jobs.
       "scripts/record-worker-source.test.mjs",
       // Needs full git history and tags. The release-check CI job runs it;

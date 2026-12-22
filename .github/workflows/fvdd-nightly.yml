@@ -29,10 +29,39 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Install ILVM v1.1.0 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ILVM_VERSION="v1.1.0"
+          ASSET="ilvm-x86_64-unknown-linux-gnu.tar.gz"
+          BASE_URL="https://github.com/hrhrng/ilvm/releases/download/${ILVM_VERSION}"
+          INSTALL_DIR="${RUNNER_TEMP}/ilvm-bin"
+          mkdir -p "$INSTALL_DIR"
+          curl -fsSL "${BASE_URL}/${ASSET}" -o "${INSTALL_DIR}/${ASSET}"
+          curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${INSTALL_DIR}/SHA256SUMS.txt"
+          (
+            cd "$INSTALL_DIR"
+            EXPECTED="$(grep " ${ASSET}$" SHA256SUMS.txt | awk '{print $1}')"
+            if [ -z "$EXPECTED" ]; then
+              echo "Missing SHA-256 entry for ${ASSET}" >&2
+              exit 1
+            fi
+            echo "${EXPECTED}  ${ASSET}" | sha256sum -c -
+            tar -xzf "$ASSET"
+          )
+          chmod +x "${INSTALL_DIR}/ilvm"
+          echo "${INSTALL_DIR}" >> "$GITHUB_PATH"
+          echo "ILVM_BIN=${INSTALL_DIR}/ilvm" >> "$GITHUB_ENV"
+          "${INSTALL_DIR}/ilvm" --version
+
       - name: Structural & invariant ledger lint
         run: |
           pnpm run lint
           pnpm run test:architecture
+
+      - name: ILVM compiled ledger and purity gate
+        run: node scripts/check-ilvm.mjs --require
 
       - name: Deep FVDD DST Swarm & Differential Oracles
         env:

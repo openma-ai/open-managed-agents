@@ -102,4 +102,86 @@ describe("Cloudflare Session egress binding: the attempt's sandbox token (#561, 
     expect(h.bound).toEqual([{ tenantId: "ws", sessionId: "sess" }]);
     expect(h.issued).toEqual([]);
   });
+
+  it("INV-SEC5 anti-vacuity (test_neg_uncommitted_egress_networking_tear): failed attach/update never tears lastNetworking into a subsequent revoke", async () => {
+    const limitedPolicy = (hosts: string[]) => ({
+      scope: { workspaceId: "ws", sessionId: "sess", generation: 1 },
+      networking: { type: "limited" as const, hosts, packageSources: [], mcpHosts: [] },
+      substitutions: [],
+    });
+    const unrestrictedPolicy = {
+      scope: { workspaceId: "ws", sessionId: "sess", generation: 1 },
+      networking: { type: "unrestricted" as const },
+      substitutions: [],
+    };
+
+    const bound: Array<Record<string, unknown>> = [];
+    let incarnation = "box-1";
+    let failToken: Error | null = null;
+    let failSetOutbound: Error | null = null;
+    const runtime = {
+      describeSandbox: async () => ({ running: true, incarnation, mounts: [] }),
+      setOutboundContext: async (input: Record<string, unknown>) => {
+        if (failSetOutbound !== null) throw failSetOutbound;
+        bound.push(input);
+      },
+    } as never;
+
+    const port = executionEgress({
+      session,
+      fence: () => fence("a1"),
+      relayToken: async () => {
+        if (failToken !== null) throw failToken;
+        return generateSandboxToken();
+      },
+      warn: () => {},
+    });
+
+    // 1. Initial failed attach must not commit uncommitted networking policy into revoke().
+    failSetOutbound = new Error("initial outbound rpc failed");
+    await expect(
+      port.attach({ runtime, policy: limitedPolicy(["never-committed.example.com"]) } as never),
+    ).rejects.toThrow("initial outbound rpc failed");
+    failSetOutbound = null;
+    await port.revoke({ runtime } as never);
+    expect(bound.at(-1)).toEqual({ tenantId: "ws", sessionId: "sess" });
+
+    // 2. Commit policyA via attach.
+    await port.attach({ runtime, policy: limitedPolicy(["api.github.com"]) } as never);
+    const committedNetworking = {
+      type: "limited",
+      allowedHosts: ["api.github.com"],
+      packageHosts: [],
+      mcpHosts: [],
+      channelHosts: [],
+    };
+    expect(bound.at(-1)?.networking).toEqual(committedNetworking);
+
+    // 3a. Failing update during tokenFor (e.g., stale fence) must not leak unrestricted/new policy into revoke().
+    failToken = new Error("Sandbox token Session Execution fence is stale");
+    await expect(
+      port.update({ runtime, policy: unrestrictedPolicy } as never),
+    ).rejects.toThrow("stale");
+    failToken = null;
+    await port.revoke({ runtime } as never);
+    expect(bound.at(-1)?.networking).toEqual(committedNetworking);
+
+    // 3b. Failing update on missing container incarnation must not tear lastNetworking.
+    incarnation = "";
+    await expect(
+      port.update({ runtime, policy: limitedPolicy(["leaked.example.com"]) } as never),
+    ).rejects.toThrow("incarnation");
+    incarnation = "box-1";
+    await port.revoke({ runtime } as never);
+    expect(bound.at(-1)?.networking).toEqual(committedNetworking);
+
+    // 3c. Failing update during runtime.setOutboundContext must not tear lastNetworking.
+    failSetOutbound = new Error("outbound context rpc rejected");
+    await expect(
+      port.update({ runtime, policy: limitedPolicy(["uncommitted-rpc.example.com"]) } as never),
+    ).rejects.toThrow("outbound context rpc rejected");
+    failSetOutbound = null;
+    await port.revoke({ runtime } as never);
+    expect(bound.at(-1)?.networking).toEqual(committedNetworking);
+  });
 });
