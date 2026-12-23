@@ -879,7 +879,7 @@ macro_rules! impl_sqlx_storage {
                     p3 = p(d, 3),
                     p4 = p(d, 4),
                 );
-                let mut out = Vec::new();
+                let mut tagged: Vec<(i64, SessionEventRecord)> = Vec::new();
                 for (thread_id, wm) in changed_threads {
                     let rows = sqlx::query(&delta_sql)
                         .bind(workspace_id)
@@ -889,30 +889,38 @@ macro_rules! impl_sqlx_storage {
                         .fetch_all(&self.pool)
                         .await
                         .map_err(map_db_err)?;
+                    let mut eff_ts = i64::MIN;
                     for row in rows {
                         let raw: String = row.get("payload_json");
                         let payload = serde_json::from_str(&raw)
                             .map_err(|e| StorageError::Backend(e.to_string()))?;
-                        out.push(SessionEventRecord {
-                            workspace_id: row.get("workspace_id"),
-                            session_id: row.get("session_id"),
-                            thread_id: row.get("thread_id"),
-                            thread_seq: row.get::<i64, _>("thread_seq") as u64,
-                            event_id: row.get("event_id"),
-                            event_type: row.get("event_type"),
-                            dedupe_key: row.get("dedupe_key"),
-                            payload,
-                            created_at_ms: row.get("created_at_ms"),
-                        });
+                        let created_at_ms: i64 = row.get("created_at_ms");
+                        eff_ts = eff_ts.max(created_at_ms);
+                        tagged.push((
+                            eff_ts,
+                            SessionEventRecord {
+                                workspace_id: row.get("workspace_id"),
+                                session_id: row.get("session_id"),
+                                thread_id: row.get("thread_id"),
+                                thread_seq: row.get::<i64, _>("thread_seq") as u64,
+                                event_id: row.get("event_id"),
+                                event_type: row.get("event_type"),
+                                dedupe_key: row.get("dedupe_key"),
+                                payload,
+                                created_at_ms,
+                            },
+                        ));
                     }
                 }
-                // Deterministic cross-thread display ordering by (created_at_ms, event_id) — NEVER physical pk.
-                out.sort_by(|a, b| {
-                    a.created_at_ms
-                        .cmp(&b.created_at_ms)
+                // Deterministic cross-thread causal ordering by monotonic per-thread effective timestamp
+                // (eff_ts, thread_id, thread_seq, event_id) — immune to same-ms commits & NTP skew, NEVER physical pk.
+                tagged.sort_by(|(ta, a), (tb, b)| {
+                    ta.cmp(tb)
+                        .then_with(|| a.thread_id.cmp(&b.thread_id))
+                        .then_with(|| a.thread_seq.cmp(&b.thread_seq))
                         .then_with(|| a.event_id.cmp(&b.event_id))
                 });
-                Ok(out)
+                Ok(tagged.into_iter().map(|(_, ev)| ev).collect())
             }
 
             async fn read_head(&self, key: &ThreadKey) -> Result<SessionThreadHead, StorageError> {

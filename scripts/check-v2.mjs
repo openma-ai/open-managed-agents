@@ -258,6 +258,8 @@ if (!process.argv.includes("--boundaries-only")) {
   run("cargo", ["check", "-p", "openma-core", "--target", "wasm32-unknown-unknown"]);
   run("cargo", ["build", "-p", "openma-wasm", "--target", "wasm32-unknown-unknown"]);
   run("cargo", ["check", "-p", "openma-worker-cf", "--target", "wasm32-unknown-unknown"]);
+  run("node", ["--test", "bonds/env-bond-ts/test/env-bond-ts.test.mjs"]);
+  run("node", ["conformance/run-conformance.mjs"]);
   run("pnpm", ["--dir", "console", "test"]);
   run("pnpm", ["--dir", "console", "typecheck"]);
   run("pnpm", ["--dir", "console", "build"]);

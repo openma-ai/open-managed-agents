@@ -1,20 +1,45 @@
-//! `pi`-style `(provider, model)` ModelPort for OpenMA v2 Host.
+//! `pi`-style `(provider, model)` Streaming ModelPort for OpenMA v2 Host.
 //!
 //! Supports:
 //! - `local-demo` (zero API keys): deterministic multi-step POMDP ReAct policy exercising real
-//!   `list_dir`, `write_file`, `bash`, and `read_file` inside the Local Environment Bond.
-//! - `anthropic`: live Anthropic Messages API (`ANTHROPIC_API_KEY`, optional `ANTHROPIC_BASE_URL`).
-//! - `openai`: live OpenAI-compatible Chat Completions API (`OPENAI_API_KEY`, optional `OPENAI_BASE_URL`).
+//!   `list_dir`, `write_file`, `bash`, `read_file`, and MCP `tool_search`/`mcp_call`.
+//! - `anthropic`: live Anthropic Messages API with SSE streaming (`stream: true`) + Prompt Cache
+//!   `cache_control: {"type": "ephemeral"}` breakpoints on static system prompt and final tool declaration.
+//! - `openai` / `openai-compat`: live OpenAI Chat Completions API with SSE streaming + `include_usage`.
+//! - `gemini` / `google`: live Gemini `streamGenerateContent?alt=sse` API with `functionDeclarations`.
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use openma_core::bonds::ModelDescriptor;
 use openma_core::pomdp::{Action, ActionEffectClass, Belief, Proposal};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelDelta {
+    TextDelta(String),
+    ToolInputDelta {
+        call_id: String,
+        name: String,
+        delta: String,
+    },
+}
 
 #[derive(Debug, Clone)]
 pub struct ModelTurnOutput {
     pub proposal: Proposal,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProviderOverrides {
+    pub anthropic_api_key: Option<String>,
+    pub anthropic_base_url: Option<String>,
+    pub openai_api_key: Option<String>,
+    pub openai_base_url: Option<String>,
+    pub gemini_api_key: Option<String>,
+    pub gemini_base_url: Option<String>,
 }
 
 #[async_trait]
@@ -25,10 +50,23 @@ pub trait ModelPort: Send + Sync {
         belief: &Belief,
         step_index: usize,
     ) -> Result<ModelTurnOutput, String>;
+
+    /// Streaming variant emitting volatile token/tool-input deltas in real time.
+    /// Defaults to non-streaming `select_next` for compatibility with simple mock ports.
+    async fn select_next_streaming(
+        &self,
+        descriptor: &ModelDescriptor,
+        belief: &Belief,
+        step_index: usize,
+        _on_delta: &mut (dyn FnMut(ModelDelta) + Send),
+    ) -> Result<ModelTurnOutput, String> {
+        self.select_next(descriptor, belief, step_index).await
+    }
 }
 
 pub struct DefaultModelPort {
     http: reqwest::Client,
+    overrides: ProviderOverrides,
 }
 
 impl Default for DefaultModelPort {
@@ -41,6 +79,14 @@ impl DefaultModelPort {
     pub fn new() -> Self {
         Self {
             http: reqwest::Client::new(),
+            overrides: ProviderOverrides::default(),
+        }
+    }
+
+    pub fn with_overrides(overrides: ProviderOverrides) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            overrides,
         }
     }
 
@@ -99,6 +145,8 @@ impl DefaultModelPort {
         ])
     }
 
+    /// Anthropic tool declarations with Prompt Cache `cache_control: {"type": "ephemeral"}`
+    /// pinned to the final tool declaration to preserve prefix cache hits across turns.
     fn tool_definitions_anthropic() -> serde_json::Value {
         serde_json::json!([
             {
@@ -137,9 +185,55 @@ impl DefaultModelPort {
                     "type": "object",
                     "properties": { "command": { "type": "string" } },
                     "required": ["command"]
-                }
+                },
+                "cache_control": { "type": "ephemeral" }
             }
         ])
+    }
+
+    fn tool_definitions_gemini() -> serde_json::Value {
+        serde_json::json!([{
+            "function_declarations": [
+                {
+                    "name": "list_dir",
+                    "description": "List files inside a sandbox directory",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": { "path": { "type": "STRING" } }
+                    }
+                },
+                {
+                    "name": "read_file",
+                    "description": "Read a UTF-8 file inside the sandbox",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": { "path": { "type": "STRING" } },
+                        "required": ["path"]
+                    }
+                },
+                {
+                    "name": "write_file",
+                    "description": "Write a UTF-8 file inside the sandbox",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "path": { "type": "STRING" },
+                            "content": { "type": "STRING" }
+                        },
+                        "required": ["path", "content"]
+                    }
+                },
+                {
+                    "name": "bash",
+                    "description": "Run a shell command inside the sandbox",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": { "command": { "type": "STRING" } },
+                        "required": ["command"]
+                    }
+                }
+            ]
+        }])
     }
 
     fn classify_tool(name: &str) -> ActionEffectClass {
@@ -222,6 +316,8 @@ impl DefaultModelPort {
                 proposal,
                 input_tokens: 110,
                 output_tokens: 44,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
             };
         }
 
@@ -280,7 +376,37 @@ impl DefaultModelPort {
             proposal,
             input_tokens: 120,
             output_tokens: 48,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
         }
+    }
+
+    async fn collect_sse_data_events(resp: reqwest::Response) -> Result<Vec<String>, String> {
+        let mut events = Vec::new();
+        let mut buffer = String::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| format!("SSE stream read error: {e}"))?;
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buffer.find('\n') {
+                let line = buffer[..pos].trim_end_matches('\r').to_string();
+                buffer.drain(..=pos);
+                if let Some(data) = line.strip_prefix("data:") {
+                    let trimmed = data.trim();
+                    if !trimmed.is_empty() {
+                        events.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        let tail = buffer.trim();
+        if let Some(data) = tail.strip_prefix("data:") {
+            let trimmed = data.trim();
+            if !trimmed.is_empty() {
+                events.push(trimmed.to_string());
+            }
+        }
+        Ok(events)
     }
 
     async fn run_openai(
@@ -288,17 +414,28 @@ impl DefaultModelPort {
         model: &str,
         belief: &Belief,
         step_index: usize,
+        on_delta: &mut (dyn FnMut(ModelDelta) + Send),
     ) -> Result<ModelTurnOutput, String> {
-        let api_key = std::env::var("OPENAI_API_KEY")
-            .map_err(|_| "OPENAI_API_KEY environment variable is required for provider=openai".to_string())?;
-        let base_url = std::env::var("OPENAI_BASE_URL")
-            .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+        let api_key = match &self.overrides.openai_api_key {
+            Some(k) => k.clone(),
+            None => std::env::var("OPENAI_API_KEY").map_err(|_| {
+                "OPENAI_API_KEY environment variable is required for provider=openai".to_string()
+            })?,
+        };
+        let base_url = self
+            .overrides
+            .openai_base_url
+            .clone()
+            .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
+            .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
         let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
 
         let history_json = serde_json::to_string_pretty(&belief.projected_context)
             .unwrap_or_else(|_| "{}".to_string());
         let body = serde_json::json!({
             "model": model,
+            "stream": true,
+            "stream_options": { "include_usage": true },
             "messages": [
                 {
                     "role": "system",
@@ -326,13 +463,119 @@ impl DefaultModelPort {
             let text = resp.text().await.unwrap_or_default();
             return Err(format!("openai HTTP {status}: {text}"));
         }
-        let json: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("openai invalid JSON: {e}"))?;
+
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/event-stream"));
+
+        if !is_sse {
+            let json: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("openai invalid JSON: {e}"))?;
+            return Self::parse_openai_complete_json(&json, step_index, on_delta);
+        }
+
+        let chunks = Self::collect_sse_data_events(resp).await?;
+        let mut text_acc = String::new();
+        let mut tool_id = String::new();
+        let mut tool_name = String::new();
+        let mut tool_args = String::new();
+        let mut input_tokens = 0u64;
+        let mut output_tokens = 0u64;
+        let mut cache_read_input_tokens = 0u64;
+
+        for raw in chunks {
+            if raw == "[DONE]" {
+                break;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
+                input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(input_tokens);
+                output_tokens = usage["completion_tokens"].as_u64().unwrap_or(output_tokens);
+                cache_read_input_tokens = usage["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(cache_read_input_tokens);
+            }
+            let delta = &v["choices"][0]["delta"];
+            if let Some(s) = delta["content"].as_str()
+                && !s.is_empty()
+            {
+                text_acc.push_str(s);
+                on_delta(ModelDelta::TextDelta(s.to_string()));
+            }
+            if let Some(tc) = delta["tool_calls"].as_array().and_then(|arr| arr.first()) {
+                if let Some(id) = tc["id"].as_str() {
+                    tool_id = id.to_string();
+                }
+                if let Some(name) = tc["function"]["name"].as_str() {
+                    tool_name = name.to_string();
+                }
+                if let Some(args_delta) = tc["function"]["arguments"].as_str()
+                    && !args_delta.is_empty()
+                {
+                    tool_args.push_str(args_delta);
+                    on_delta(ModelDelta::ToolInputDelta {
+                        call_id: if tool_id.is_empty() {
+                            format!("call_oai_{}", step_index + 1)
+                        } else {
+                            tool_id.clone()
+                        },
+                        name: tool_name.clone(),
+                        delta: args_delta.to_string(),
+                    });
+                }
+            }
+        }
+
+        if !tool_name.is_empty() {
+            let id = if tool_id.is_empty() {
+                format!("call_oai_{}", step_index + 1)
+            } else {
+                tool_id
+            };
+            let params = serde_json::from_str(&tool_args).unwrap_or(serde_json::json!({}));
+            return Ok(ModelTurnOutput {
+                proposal: Proposal::InvokeAction(Action {
+                    id,
+                    effect_class: Self::classify_tool(&tool_name),
+                    kind: tool_name,
+                    estimated_cost_picodollars: 500,
+                    params,
+                }),
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens: 0,
+            });
+        }
+
+        Ok(ModelTurnOutput {
+            proposal: Proposal::Terminate {
+                output: serde_json::json!({ "text": text_acc }),
+            },
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens: 0,
+        })
+    }
+
+    fn parse_openai_complete_json(
+        json: &serde_json::Value,
+        step_index: usize,
+        on_delta: &mut (dyn FnMut(ModelDelta) + Send),
+    ) -> Result<ModelTurnOutput, String> {
         let msg = &json["choices"][0]["message"];
         let input_tokens = json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
         let output_tokens = json["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+        let cache_read_input_tokens = json["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0);
 
         if let Some(tc) = msg["tool_calls"].as_array().and_then(|arr| arr.first()) {
             let id = tc["id"]
@@ -355,16 +598,23 @@ impl DefaultModelPort {
                 }),
                 input_tokens,
                 output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens: 0,
             });
         }
 
         let text = msg["content"].as_str().unwrap_or("").to_string();
+        if !text.is_empty() {
+            on_delta(ModelDelta::TextDelta(text.clone()));
+        }
         Ok(ModelTurnOutput {
             proposal: Proposal::Terminate {
                 output: serde_json::json!({ "text": text }),
             },
             input_tokens,
             output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens: 0,
         })
     }
 
@@ -373,12 +623,21 @@ impl DefaultModelPort {
         model: &str,
         belief: &Belief,
         step_index: usize,
+        on_delta: &mut (dyn FnMut(ModelDelta) + Send),
     ) -> Result<ModelTurnOutput, String> {
-        let api_key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| {
-            "ANTHROPIC_API_KEY environment variable is required for provider=anthropic".to_string()
-        })?;
-        let base_url = std::env::var("ANTHROPIC_BASE_URL")
-            .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
+        let api_key = match &self.overrides.anthropic_api_key {
+            Some(k) => k.clone(),
+            None => std::env::var("ANTHROPIC_API_KEY").map_err(|_| {
+                "ANTHROPIC_API_KEY environment variable is required for provider=anthropic"
+                    .to_string()
+            })?,
+        };
+        let base_url = self
+            .overrides
+            .anthropic_base_url
+            .clone()
+            .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
+            .unwrap_or_else(|| "https://api.anthropic.com".to_string());
         let endpoint = format!("{}/v1/messages", base_url.trim_end_matches('/'));
 
         let history_json = serde_json::to_string_pretty(&belief.projected_context)
@@ -386,7 +645,14 @@ impl DefaultModelPort {
         let body = serde_json::json!({
             "model": model,
             "max_tokens": 1024,
-            "system": "You are running inside the OpenMA v2 Shielded POMDP Harness. Use the provided sandbox tools to accomplish the user request, then reply concisely.",
+            "stream": true,
+            "system": [
+                {
+                    "type": "text",
+                    "text": "You are running inside the OpenMA v2 Shielded POMDP Harness. Use the provided sandbox tools to accomplish the user request, then reply concisely.",
+                    "cache_control": { "type": "ephemeral" }
+                }
+            ],
             "messages": [
                 {
                     "role": "user",
@@ -410,12 +676,136 @@ impl DefaultModelPort {
             let text = resp.text().await.unwrap_or_default();
             return Err(format!("anthropic HTTP {status}: {text}"));
         }
-        let json: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("anthropic invalid JSON: {e}"))?;
+
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/event-stream"));
+
+        if !is_sse {
+            let json: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("anthropic invalid JSON: {e}"))?;
+            return Self::parse_anthropic_complete_json(&json, step_index, on_delta);
+        }
+
+        let chunks = Self::collect_sse_data_events(resp).await?;
+        let mut text_acc = String::new();
+        let mut tool_id = String::new();
+        let mut tool_name = String::new();
+        let mut tool_args = String::new();
+        let mut input_tokens = 0u64;
+        let mut output_tokens = 0u64;
+        let mut cache_read_input_tokens = 0u64;
+        let mut cache_creation_input_tokens = 0u64;
+
+        for raw in chunks {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            match v["type"].as_str().unwrap_or("") {
+                "message_start" => {
+                    let u = &v["message"]["usage"];
+                    input_tokens = u["input_tokens"].as_u64().unwrap_or(input_tokens);
+                    cache_read_input_tokens = u["cache_read_input_tokens"]
+                        .as_u64()
+                        .unwrap_or(cache_read_input_tokens);
+                    cache_creation_input_tokens = u["cache_creation_input_tokens"]
+                        .as_u64()
+                        .unwrap_or(cache_creation_input_tokens);
+                }
+                "content_block_start" => {
+                    let cb = &v["content_block"];
+                    if cb["type"].as_str() == Some("tool_use") && tool_name.is_empty() {
+                        tool_id = cb["id"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("call_ant_{}", step_index + 1));
+                        tool_name = cb["name"].as_str().unwrap_or("list_dir").to_string();
+                    }
+                }
+                "content_block_delta" => {
+                    let d = &v["delta"];
+                    match d["type"].as_str().unwrap_or("") {
+                        "text_delta" => {
+                            if let Some(s) = d["text"].as_str()
+                                && !s.is_empty()
+                            {
+                                text_acc.push_str(s);
+                                on_delta(ModelDelta::TextDelta(s.to_string()));
+                            }
+                        }
+                        "input_json_delta" => {
+                            if let Some(partial) = d["partial_json"].as_str()
+                                && !partial.is_empty()
+                            {
+                                tool_args.push_str(partial);
+                                on_delta(ModelDelta::ToolInputDelta {
+                                    call_id: tool_id.clone(),
+                                    name: tool_name.clone(),
+                                    delta: partial.to_string(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "message_delta" => {
+                    output_tokens = v["usage"]["output_tokens"]
+                        .as_u64()
+                        .unwrap_or(output_tokens);
+                }
+                _ => {}
+            }
+        }
+
+        if !tool_name.is_empty() {
+            let params = serde_json::from_str(&tool_args).unwrap_or(serde_json::json!({}));
+            return Ok(ModelTurnOutput {
+                proposal: Proposal::InvokeAction(Action {
+                    id: if tool_id.is_empty() {
+                        format!("call_ant_{}", step_index + 1)
+                    } else {
+                        tool_id
+                    },
+                    effect_class: Self::classify_tool(&tool_name),
+                    kind: tool_name,
+                    estimated_cost_picodollars: 500,
+                    params,
+                }),
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            });
+        }
+
+        Ok(ModelTurnOutput {
+            proposal: Proposal::Terminate {
+                output: serde_json::json!({ "text": text_acc }),
+            },
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+        })
+    }
+
+    fn parse_anthropic_complete_json(
+        json: &serde_json::Value,
+        step_index: usize,
+        on_delta: &mut (dyn FnMut(ModelDelta) + Send),
+    ) -> Result<ModelTurnOutput, String> {
         let input_tokens = json["usage"]["input_tokens"].as_u64().unwrap_or(0);
         let output_tokens = json["usage"]["output_tokens"].as_u64().unwrap_or(0);
+        let cache_read_input_tokens = json["usage"]["cache_read_input_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        let cache_creation_input_tokens = json["usage"]["cache_creation_input_tokens"]
+            .as_u64()
+            .unwrap_or(0);
 
         if let Some(blocks) = json["content"].as_array() {
             for b in blocks {
@@ -436,6 +826,8 @@ impl DefaultModelPort {
                         }),
                         input_tokens,
                         output_tokens,
+                        cache_read_input_tokens,
+                        cache_creation_input_tokens,
                     });
                 }
             }
@@ -444,12 +836,17 @@ impl DefaultModelPort {
                 .filter_map(|b| b["text"].as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
+            if !text.is_empty() {
+                on_delta(ModelDelta::TextDelta(text.clone()));
+            }
             return Ok(ModelTurnOutput {
                 proposal: Proposal::Terminate {
                     output: serde_json::json!({ "text": text }),
                 },
                 input_tokens,
                 output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
             });
         }
 
@@ -459,6 +856,130 @@ impl DefaultModelPort {
             },
             input_tokens,
             output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+        })
+    }
+
+    async fn run_gemini(
+        &self,
+        model: &str,
+        belief: &Belief,
+        step_index: usize,
+        on_delta: &mut (dyn FnMut(ModelDelta) + Send),
+    ) -> Result<ModelTurnOutput, String> {
+        let api_key = match &self.overrides.gemini_api_key {
+            Some(k) => k.clone(),
+            None => std::env::var("GEMINI_API_KEY").map_err(|_| {
+                "GEMINI_API_KEY environment variable is required for provider=gemini".to_string()
+            })?,
+        };
+        let base_url = self
+            .overrides
+            .gemini_base_url
+            .clone()
+            .or_else(|| std::env::var("GEMINI_BASE_URL").ok())
+            .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_string());
+        let endpoint = format!(
+            "{}/v1beta/models/{model}:streamGenerateContent?alt=sse&key={api_key}",
+            base_url.trim_end_matches('/')
+        );
+
+        let history_json = serde_json::to_string_pretty(&belief.projected_context)
+            .unwrap_or_else(|_| "{}".to_string());
+        let body = serde_json::json!({
+            "system_instruction": {
+                "parts": [{
+                    "text": "You are running inside the OpenMA v2 Shielded POMDP Harness. Use the provided sandbox tools to accomplish the user request, then reply concisely."
+                }]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{ "text": format!("Current belief projection:\n{history_json}") }]
+            }],
+            "tools": Self::tool_definitions_gemini()
+        });
+
+        let resp = self
+            .http
+            .post(&endpoint)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("gemini request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("gemini HTTP {status}: {text}"));
+        }
+
+        let chunks = Self::collect_sse_data_events(resp).await?;
+        let mut text_acc = String::new();
+        let mut chosen_call: Option<(String, serde_json::Value)> = None;
+        let mut input_tokens = 0u64;
+        let mut output_tokens = 0u64;
+        let mut cache_read_input_tokens = 0u64;
+
+        for raw in chunks {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if let Some(u) = v.get("usageMetadata") {
+                input_tokens = u["promptTokenCount"].as_u64().unwrap_or(input_tokens);
+                output_tokens = u["candidatesTokenCount"].as_u64().unwrap_or(output_tokens);
+                cache_read_input_tokens = u["cachedContentTokenCount"]
+                    .as_u64()
+                    .unwrap_or(cache_read_input_tokens);
+            }
+            if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
+                for p in parts {
+                    if let Some(txt) = p["text"].as_str()
+                        && !txt.is_empty()
+                    {
+                        text_acc.push_str(txt);
+                        on_delta(ModelDelta::TextDelta(txt.to_string()));
+                    }
+                    if let Some(fc) = p.get("functionCall")
+                        && chosen_call.is_none()
+                    {
+                        let name = fc["name"].as_str().unwrap_or("list_dir").to_string();
+                        let args = fc.get("args").cloned().unwrap_or(serde_json::json!({}));
+                        let args_str = args.to_string();
+                        on_delta(ModelDelta::ToolInputDelta {
+                            call_id: format!("call_gem_{}", step_index + 1),
+                            name: name.clone(),
+                            delta: args_str,
+                        });
+                        chosen_call = Some((name, args));
+                    }
+                }
+            }
+        }
+
+        if let Some((name, params)) = chosen_call {
+            return Ok(ModelTurnOutput {
+                proposal: Proposal::InvokeAction(Action {
+                    id: format!("call_gem_{}", step_index + 1),
+                    effect_class: Self::classify_tool(&name),
+                    kind: name,
+                    estimated_cost_picodollars: 500,
+                    params,
+                }),
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens: 0,
+            });
+        }
+
+        Ok(ModelTurnOutput {
+            proposal: Proposal::Terminate {
+                output: serde_json::json!({ "text": text_acc }),
+            },
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens: 0,
         })
     }
 }
@@ -471,12 +992,34 @@ impl ModelPort for DefaultModelPort {
         belief: &Belief,
         step_index: usize,
     ) -> Result<ModelTurnOutput, String> {
+        let mut noop = |_d: ModelDelta| {};
+        self.select_next_streaming(descriptor, belief, step_index, &mut noop)
+            .await
+    }
+
+    async fn select_next_streaming(
+        &self,
+        descriptor: &ModelDescriptor,
+        belief: &Belief,
+        step_index: usize,
+        on_delta: &mut (dyn FnMut(ModelDelta) + Send),
+    ) -> Result<ModelTurnOutput, String> {
         match descriptor.provider.as_str() {
             "local-demo" | "local-scripted" => Ok(self.run_local_demo(belief, step_index)),
-            "openai" | "openai-compat" => self.run_openai(&descriptor.model, belief, step_index).await,
-            "anthropic" => self.run_anthropic(&descriptor.model, belief, step_index).await,
+            "openai" | "openai-compat" => {
+                self.run_openai(&descriptor.model, belief, step_index, on_delta)
+                    .await
+            }
+            "anthropic" => {
+                self.run_anthropic(&descriptor.model, belief, step_index, on_delta)
+                    .await
+            }
+            "gemini" | "google" => {
+                self.run_gemini(&descriptor.model, belief, step_index, on_delta)
+                    .await
+            }
             other => Err(format!(
-                "unsupported provider `{other}`; expected local-demo, anthropic, or openai"
+                "unsupported provider `{other}`; expected local-demo, anthropic, openai, or gemini"
             )),
         }
     }
