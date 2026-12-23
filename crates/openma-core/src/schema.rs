@@ -91,11 +91,11 @@ pub fn render_v2_kernel_ddl(dialect: SqlDialect) -> Vec<String> {
     // 2. session_events (100% append-only; per-thread contiguous thread_seq)
     if dialect == SqlDialect::Mysql {
         stmts.push(format!(
-            "CREATE TABLE IF NOT EXISTS session_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  thread_seq BIGINT NOT NULL,\n  event_id {k} NOT NULL,\n  event_type {k} NOT NULL,\n  dedupe_key {k},\n  payload_json {t} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, session_id, thread_id, thread_seq),\n  UNIQUE (workspace_id, session_id, event_id),\n  UNIQUE (workspace_id, session_id, dedupe_key),\n  INDEX idx_se_session_time (workspace_id, session_id, created_at_ms, event_id)\n){s}"
+            "CREATE TABLE IF NOT EXISTS session_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  thread_seq BIGINT NOT NULL,\n  event_id {k} NOT NULL,\n  event_type {k} NOT NULL,\n  dedupe_key {k},\n  payload_json {t} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  CONSTRAINT uk_se_thread_seq UNIQUE (workspace_id, session_id, thread_id, thread_seq),\n  CONSTRAINT uk_se_event_id UNIQUE (workspace_id, session_id, event_id),\n  CONSTRAINT uk_se_dedupe_key UNIQUE (workspace_id, session_id, dedupe_key),\n  INDEX idx_se_session_time (workspace_id, session_id, created_at_ms, event_id)\n){s}"
         ));
     } else {
         stmts.push(format!(
-            "CREATE TABLE IF NOT EXISTS session_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  thread_seq BIGINT NOT NULL,\n  event_id {k} NOT NULL,\n  event_type {k} NOT NULL,\n  dedupe_key {k},\n  payload_json {t} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, session_id, thread_id, thread_seq),\n  UNIQUE (workspace_id, session_id, event_id),\n  UNIQUE (workspace_id, session_id, dedupe_key)\n){s}"
+            "CREATE TABLE IF NOT EXISTS session_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  thread_seq BIGINT NOT NULL,\n  event_id {k} NOT NULL,\n  event_type {k} NOT NULL,\n  dedupe_key {k},\n  payload_json {t} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  CONSTRAINT uk_se_thread_seq UNIQUE (workspace_id, session_id, thread_id, thread_seq),\n  CONSTRAINT uk_se_event_id UNIQUE (workspace_id, session_id, event_id),\n  CONSTRAINT uk_se_dedupe_key UNIQUE (workspace_id, session_id, dedupe_key)\n){s}"
         ));
         stmts.push("CREATE INDEX IF NOT EXISTS idx_se_session_time ON session_events (workspace_id, session_id, created_at_ms, event_id);".to_string());
     }

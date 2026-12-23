@@ -467,8 +467,9 @@ macro_rules! impl_sqlx_storage {
                         let _ = tx.rollback().await;
                         let mapped = map_db_err(err);
                         // Distinguish thread_seq CAS conflict vs duplicate event_id/dedupe_key
+                        // across SQLite, PostgreSQL, and MySQL (`uk_se_thread_seq`).
                         if let StorageError::Duplicate(ref msg) = mapped
-                            && msg.contains("thread_seq")
+                            && (msg.contains("thread_seq") || msg.contains("uk_se_thread_seq"))
                         {
                             return Err(StorageError::CasConflict {
                                 entity: "session_events",
