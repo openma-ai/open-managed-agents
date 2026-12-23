@@ -22,21 +22,37 @@ const ROOT = resolve(import.meta.dirname, "..");
 const PROTOCOLS = [
   {
     spec: "spec/protocols/thread_event_log.ilvm",
-    emit: "rust",
-    committed: "crates/openma-core/src/ilvm/thread_event_log_v1.rs",
-    generatedFile: "thread_event_log_v1.rs",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/thread_event_log_v1.rs",
+        generatedFile: "thread_event_log_v1.rs",
+      },
+    ],
   },
   {
     spec: "spec/protocols/environment_bond_lease.ilvm",
-    emit: "rust",
-    committed: "crates/openma-core/src/ilvm/environment_bond_lease_v1.rs",
-    generatedFile: "environment_bond_lease_v1.rs",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/environment_bond_lease_v1.rs",
+        generatedFile: "environment_bond_lease_v1.rs",
+      },
+    ],
   },
   {
     spec: "spec/protocols/console_session_stream.ilvm",
-    emit: "ts",
-    committed: "console/engine/src/ilvm/console_session_stream_v1.ts",
-    generatedFile: "console_session_stream_v1.ts",
+    emitArgs: ["--emit", "ts", "--adapter", "effect"],
+    files: [
+      {
+        committed: "console/engine/src/generated/console_session_stream_v1.ts",
+        generatedFile: "console_session_stream_v1.ts",
+      },
+      {
+        committed: "console/engine/src/generated/console_session_stream_v1_effect.ts",
+        generatedFile: "console_session_stream_v1_effect.ts",
+      },
+    ],
   },
 ];
 
@@ -102,15 +118,17 @@ function checkIlvmZeroDrift() {
     for (const proto of PROTOCOLS) {
       run("ilvm", ["check", proto.spec, "--fairness", "weak"]);
       run("ilvm", ["check", proto.spec, "--fairness", "weak", "--mutate"]);
-      run("ilvm", ["build", proto.spec, "--emit", proto.emit, "--out", scratch]);
-      const expected = readFileSync(join(scratch, proto.generatedFile), "utf8");
-      const actual = readFileSync(join(ROOT, proto.committed), "utf8");
-      if (expected !== actual) {
-        throw new Error(
-          `Zero-drift mismatch for ${proto.committed}; regenerate with: ilvm build ${proto.spec} --emit ${proto.emit} --out <dir>`,
-        );
+      run("ilvm", ["build", proto.spec, ...proto.emitArgs, "--out", scratch]);
+      for (const f of proto.files) {
+        const expected = readFileSync(join(scratch, f.generatedFile), "utf8");
+        const actual = readFileSync(join(ROOT, f.committed), "utf8");
+        if (expected !== actual) {
+          throw new Error(
+            `Zero-drift mismatch for ${f.committed}; regenerate with: ilvm build ${proto.spec} ${proto.emitArgs.join(" ")} --out <dir>`,
+          );
+        }
+        console.log(`OK zero-drift: ${f.committed}`);
       }
-      console.log(`OK zero-drift: ${proto.committed}`);
     }
     run("ilvm", [
       "check",

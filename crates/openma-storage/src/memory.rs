@@ -1,14 +1,17 @@
-//! Deterministic In-Memory Reference Oracle implementing `ThreadStoragePort`.
+//! Deterministic In-Memory Reference Oracle implementing `StoragePort`.
 //!
 //! Serves as the Slot 5 Differential Oracle against PostgreSQL, MySQL, SQLite, and Cloudflare D1.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use async_trait::async_trait;
 use openma_core::protocol::{
-    SessionEventRecord, SessionThreadHead, SessionThreadLease, SessionWatermarkVector,
+    AgentRecord, BondRecord, SessionEventRecord, SessionRecord, SessionThreadHead,
+    SessionThreadLease, SessionWatermarkVector,
 };
+use tokio::sync::RwLock;
 
-use crate::{NewEventInput, StorageError, ThreadHeadPatch, ThreadKey, ThreadStoragePort};
+use crate::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
 
 type ScopeKey = (String, String, String);
 
@@ -21,19 +24,18 @@ fn scope(key: &ThreadKey) -> ScopeKey {
 }
 
 #[derive(Debug, Default)]
-pub struct InMemoryStorage {
+struct InnerState {
     heads: BTreeMap<ScopeKey, SessionThreadHead>,
     leases: BTreeMap<ScopeKey, SessionThreadLease>,
     events: BTreeMap<ScopeKey, Vec<SessionEventRecord>>,
     event_ids: BTreeSet<(String, String, String)>,
     dedupe_keys: BTreeSet<(String, String, String)>,
+    agents: BTreeMap<(String, String), AgentRecord>,
+    sessions: BTreeMap<(String, String), SessionRecord>,
+    bonds: BTreeMap<(String, String), BondRecord>,
 }
 
-impl InMemoryStorage {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+impl InnerState {
     fn verify_lease(&self, key: &ThreadKey, owner_id: &str, epoch: u64) -> Result<(), StorageError> {
         let lease = self
             .leases
@@ -103,21 +105,34 @@ impl InMemoryStorage {
     }
 }
 
-impl ThreadStoragePort for InMemoryStorage {
-    fn ensure_thread(
-        &mut self,
+#[derive(Debug, Default)]
+pub struct InMemoryStorage {
+    inner: RwLock<InnerState>,
+}
+
+impl InMemoryStorage {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl StoragePort for InMemoryStorage {
+    async fn ensure_thread(
+        &self,
         key: &ThreadKey,
         now_ms: i64,
     ) -> Result<SessionThreadHead, StorageError> {
+        let mut guard = self.inner.write().await;
         let k = scope(key);
-        let head = self
+        let head = guard
             .heads
             .entry(k.clone())
             .or_insert_with(|| {
                 SessionThreadHead::initial(&key.workspace_id, &key.session_id, &key.thread_id, now_ms)
             })
             .clone();
-        self.leases.entry(k).or_insert_with(|| SessionThreadLease {
+        guard.leases.entry(k).or_insert_with(|| SessionThreadLease {
             workspace_id: key.workspace_id.clone(),
             session_id: key.session_id.clone(),
             thread_id: key.thread_id.clone(),
@@ -129,15 +144,16 @@ impl ThreadStoragePort for InMemoryStorage {
         Ok(head)
     }
 
-    fn acquire_lease(
-        &mut self,
+    async fn acquire_lease(
+        &self,
         key: &ThreadKey,
         expected_epoch: u64,
         owner_id: &str,
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<SessionThreadLease, StorageError> {
-        let lease = self
+        let mut guard = self.inner.write().await;
+        let lease = guard
             .leases
             .get_mut(&scope(key))
             .ok_or_else(|| StorageError::NotFound(format!("lease {}", key.thread_id)))?;
@@ -157,15 +173,16 @@ impl ThreadStoragePort for InMemoryStorage {
         Ok(lease.clone())
     }
 
-    fn renew_lease(
-        &mut self,
+    async fn renew_lease(
+        &self,
         key: &ThreadKey,
         epoch: u64,
         owner_id: &str,
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<SessionThreadLease, StorageError> {
-        let lease = self
+        let mut guard = self.inner.write().await;
+        let lease = guard
             .leases
             .get_mut(&scope(key))
             .ok_or_else(|| StorageError::NotFound(format!("lease {}", key.thread_id)))?;
@@ -179,17 +196,19 @@ impl ThreadStoragePort for InMemoryStorage {
         Ok(lease.clone())
     }
 
-    fn append_user_events(
-        &mut self,
+    async fn append_user_events(
+        &self,
         key: &ThreadKey,
         expected_applied_seq: u64,
         events: &[NewEventInput],
         now_ms: i64,
     ) -> Result<(SessionThreadHead, Vec<SessionEventRecord>), StorageError> {
-        let head = self
+        let mut guard = self.inner.write().await;
+        let head = guard
             .heads
             .get(&scope(key))
-            .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))?;
+            .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))?
+            .clone();
         if head.applied_seq != expected_applied_seq {
             return Err(StorageError::CasConflict {
                 entity: "session_threads",
@@ -199,11 +218,17 @@ impl ThreadStoragePort for InMemoryStorage {
                 ),
             });
         }
-        let staged = self.stage_events(key, expected_applied_seq, events)?;
-        let mut next_head = head.clone();
+        let staged = guard.stage_events(key, expected_applied_seq, events)?;
+        let mut next_head = head;
         next_head.applied_seq = expected_applied_seq + (staged.len() as u64);
-        if events.iter().any(|e| e.is_user_input) {
-            next_head.last_input_seq = next_head.applied_seq;
+        if let Some(last_user) = staged
+            .iter()
+            .zip(events.iter())
+            .filter(|(_, inp)| inp.is_user_input)
+            .map(|(ev, _)| ev.thread_seq)
+            .next_back()
+        {
+            next_head.last_input_seq = next_head.last_input_seq.max(last_user);
         }
         if next_head.phase == "idle" && next_head.has_unconsumed_input() {
             next_head.ready_kind = "immediate".to_string();
@@ -211,25 +236,26 @@ impl ThreadStoragePort for InMemoryStorage {
         }
         next_head.updated_at_ms = now_ms;
 
-        // Atomic commit: both events and head update together.
-        self.commit_staged(key, &staged);
-        self.heads.insert(scope(key), next_head.clone());
+        guard.commit_staged(key, &staged);
+        guard.heads.insert(scope(key), next_head.clone());
         Ok((next_head, staged))
     }
 
-    fn commit_runner_events(
-        &mut self,
+    async fn commit_runner_events(
+        &self,
         key: &ThreadKey,
         owner_id: &str,
         epoch: u64,
         events: &[NewEventInput],
         patch: &ThreadHeadPatch,
     ) -> Result<(SessionThreadHead, Vec<SessionEventRecord>), StorageError> {
-        self.verify_lease(key, owner_id, epoch)?;
-        let head = self
+        let mut guard = self.inner.write().await;
+        guard.verify_lease(key, owner_id, epoch)?;
+        let head = guard
             .heads
             .get(&scope(key))
-            .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))?;
+            .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))?
+            .clone();
         if head.applied_seq != patch.expected_applied_seq {
             return Err(StorageError::CasConflict {
                 entity: "session_threads",
@@ -239,8 +265,8 @@ impl ThreadStoragePort for InMemoryStorage {
                 ),
             });
         }
-        let staged = self.stage_events(key, patch.expected_applied_seq, events)?;
-        let mut next_head = head.clone();
+        let staged = guard.stage_events(key, patch.expected_applied_seq, events)?;
+        let mut next_head = head;
         next_head.applied_seq = patch.expected_applied_seq + (staged.len() as u64);
         if let Some(s) = patch.next_settled_seq {
             next_head.settled_seq = s;
@@ -258,13 +284,13 @@ impl ThreadStoragePort for InMemoryStorage {
         next_head.active_turn_id = patch.next_active_turn_id.clone();
         next_head.updated_at_ms = patch.now_ms;
 
-        self.commit_staged(key, &staged);
-        self.heads.insert(scope(key), next_head.clone());
+        guard.commit_staged(key, &staged);
+        guard.heads.insert(scope(key), next_head.clone());
         Ok((next_head, staged))
     }
 
-    fn settle_thread(
-        &mut self,
+    async fn settle_thread(
+        &self,
         key: &ThreadKey,
         owner_id: &str,
         epoch: u64,
@@ -272,8 +298,9 @@ impl ThreadStoragePort for InMemoryStorage {
         consumed_input_seq: u64,
         now_ms: i64,
     ) -> Result<SessionThreadHead, StorageError> {
-        self.verify_lease(key, owner_id, epoch)?;
-        let head = self
+        let mut guard = self.inner.write().await;
+        guard.verify_lease(key, owner_id, epoch)?;
+        let head = guard
             .heads
             .get_mut(&scope(key))
             .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))?;
@@ -301,19 +328,21 @@ impl ThreadStoragePort for InMemoryStorage {
         }
         head.updated_at_ms = now_ms;
         let out = head.clone();
-        if let Some(lease) = self.leases.get_mut(&scope(key)) {
+        if let Some(lease) = guard.leases.get_mut(&scope(key)) {
             lease.owner_id = None;
             lease.lease_expires_at_ms = now_ms;
+            lease.last_heartbeat_ms = now_ms;
         }
         Ok(out)
     }
 
-    fn list_thread_events(
+    async fn list_thread_events(
         &self,
         key: &ThreadKey,
         after_seq: u64,
     ) -> Result<Vec<SessionEventRecord>, StorageError> {
-        let list = self
+        let guard = self.inner.read().await;
+        let list = guard
             .events
             .get(&scope(key))
             .map(|v| {
@@ -326,14 +355,15 @@ impl ThreadStoragePort for InMemoryStorage {
         Ok(list)
     }
 
-    fn list_session_delta(
+    async fn list_session_delta(
         &self,
         workspace_id: &str,
         session_id: &str,
         watermarks: &SessionWatermarkVector,
     ) -> Result<Vec<SessionEventRecord>, StorageError> {
+        let guard = self.inner.read().await;
         let mut out = Vec::new();
-        for ((ws, sess, tid), bucket) in &self.events {
+        for ((ws, sess, tid), bucket) in &guard.events {
             if ws == workspace_id && sess == session_id {
                 let after = watermarks.seq_for(tid);
                 for ev in bucket {
@@ -343,7 +373,6 @@ impl ThreadStoragePort for InMemoryStorage {
                 }
             }
         }
-        // Deterministic ordering by (created_at_ms, event_id), NEVER physical pk.
         out.sort_by(|a, b| {
             a.created_at_ms
                 .cmp(&b.created_at_ms)
@@ -352,10 +381,115 @@ impl ThreadStoragePort for InMemoryStorage {
         Ok(out)
     }
 
-    fn read_head(&self, key: &ThreadKey) -> Result<SessionThreadHead, StorageError> {
-        self.heads
+    async fn read_head(&self, key: &ThreadKey) -> Result<SessionThreadHead, StorageError> {
+        let guard = self.inner.read().await;
+        guard
+            .heads
             .get(&scope(key))
             .cloned()
             .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))
+    }
+
+    async fn create_agent(&self, agent: AgentRecord) -> Result<AgentRecord, StorageError> {
+        let mut guard = self.inner.write().await;
+        let key = (agent.workspace_id.clone(), agent.agent_id.clone());
+        if guard.agents.contains_key(&key) {
+            return Err(StorageError::Duplicate(format!("agent {}", agent.agent_id)));
+        }
+        guard.agents.insert(key, agent.clone());
+        Ok(agent)
+    }
+
+    async fn get_agent(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<AgentRecord>, StorageError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .agents
+            .get(&(workspace_id.to_string(), agent_id.to_string()))
+            .cloned())
+    }
+
+    async fn list_agents(&self, workspace_id: &str) -> Result<Vec<AgentRecord>, StorageError> {
+        let guard = self.inner.read().await;
+        let mut items: Vec<AgentRecord> = guard
+            .agents
+            .values()
+            .filter(|a| a.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.agent_id.cmp(&b.agent_id))
+        });
+        Ok(items)
+    }
+
+    async fn create_session(&self, session: SessionRecord) -> Result<SessionRecord, StorageError> {
+        let mut guard = self.inner.write().await;
+        let key = (session.workspace_id.clone(), session.session_id.clone());
+        if guard.sessions.contains_key(&key) {
+            return Err(StorageError::Duplicate(format!(
+                "session {}",
+                session.session_id
+            )));
+        }
+        guard.sessions.insert(key, session.clone());
+        Ok(session)
+    }
+
+    async fn get_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Option<SessionRecord>, StorageError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .sessions
+            .get(&(workspace_id.to_string(), session_id.to_string()))
+            .cloned())
+    }
+
+    async fn list_sessions(&self, workspace_id: &str) -> Result<Vec<SessionRecord>, StorageError> {
+        let guard = self.inner.read().await;
+        let mut items: Vec<SessionRecord> = guard
+            .sessions
+            .values()
+            .filter(|s| s.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        Ok(items)
+    }
+
+    async fn upsert_bond(&self, bond: BondRecord) -> Result<BondRecord, StorageError> {
+        let mut guard = self.inner.write().await;
+        guard
+            .bonds
+            .insert((bond.workspace_id.clone(), bond.bond_id.clone()), bond.clone());
+        Ok(bond)
+    }
+
+    async fn list_bonds(&self, workspace_id: &str) -> Result<Vec<BondRecord>, StorageError> {
+        let guard = self.inner.read().await;
+        let mut items: Vec<BondRecord> = guard
+            .bonds
+            .values()
+            .filter(|b| b.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.bond_id.cmp(&b.bond_id))
+        });
+        Ok(items)
     }
 }

@@ -1,12 +1,15 @@
 [package]
 name = "openma-storage"
-description = "v2 StoragePort contract, 6 standard SQL CAS primitives across PG/MySQL/SQLite/D1, and InMemory differential oracle."
+description = "v2 StoragePort contract, 6 standard SQL CAS primitives across PG/MySQL/SQLite/D1, InMemory differential oracle, and shared TCK."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 openma-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
 thiserror.workspace = true
+tokio.workspace = true

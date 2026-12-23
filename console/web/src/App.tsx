@@ -1,7 +1,9 @@
 import {
   type ConsoleEngineSnapshot,
+  type LiveEventRecord,
   type SessionStreamEngineHandle,
   makeBondPluginRegistryLayer,
+  makeHttpSessionTransportLayer,
   makeScriptedTransportLayer,
   makeSessionStreamEngine,
 } from "@openma/console-engine";
@@ -12,11 +14,13 @@ import type { AuthPluginUi, BondPluginUi } from "./plugins/types.ts";
 interface AppProps {
   readonly authPlugin: AuthPluginUi;
   readonly bondPlugins: ReadonlyArray<BondPluginUi>;
+  readonly apiBaseUrl?: string;
 }
 
 interface EngineBridge {
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => ConsoleEngineSnapshot;
+  readonly getEvents: () => ReadonlyArray<LiveEventRecord>;
   readonly run: (action: (h: SessionStreamEngineHandle) => Effect.Effect<ConsoleEngineSnapshot, unknown>) => void;
 }
 
@@ -24,15 +28,40 @@ function createEngineBridge(
   sessionId: string,
   authPlugin: AuthPluginUi,
   bondPlugins: ReadonlyArray<BondPluginUi>,
+  apiBaseUrl?: string,
 ): EngineBridge {
+  let events: ReadonlyArray<LiveEventRecord> = [];
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const l of listeners) l();
+  };
+
+  const transportLayer = apiBaseUrl
+    ? makeHttpSessionTransportLayer({
+        baseUrl: apiBaseUrl,
+        sessionId,
+        onEventsReceived: (incoming) => {
+          const seen = new Set(events.map((e) => e.event_id));
+          const merged = [...events];
+          for (const ev of incoming) {
+            if (!seen.has(ev.event_id)) {
+              seen.add(ev.event_id);
+              merged.push(ev);
+            }
+          }
+          events = merged;
+          notify();
+        },
+      })
+    : makeScriptedTransportLayer();
+
   const layer = Layer.mergeAll(
     authPlugin.layer,
-    makeScriptedTransportLayer(),
+    transportLayer,
     makeBondPluginRegistryLayer(bondPlugins.map((p) => p.descriptor)),
   );
   const handle = Effect.runSync(makeSessionStreamEngine(sessionId).pipe(Effect.provide(layer)));
   let current = Effect.runSync(SubscriptionRef.get(handle.snapshotRef));
-  const listeners = new Set<() => void>();
 
   return {
     subscribe: (listener) => {
@@ -42,28 +71,30 @@ function createEngineBridge(
       };
     },
     getSnapshot: () => current,
+    getEvents: () => events,
     run: (action) => {
       void Effect.runPromise(action(handle).pipe(Effect.provide(layer))).then(
         (next) => {
           current = next;
-          for (const l of listeners) l();
+          notify();
         },
         () => {
           current = Effect.runSync(SubscriptionRef.get(handle.snapshotRef));
-          for (const l of listeners) l();
+          notify();
         },
       );
     },
   };
 }
 
-export function App({ authPlugin, bondPlugins }: AppProps) {
+export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const [activeRoute, setActiveRoute] = useState<string>("/sessions");
   const bridge = useMemo(
-    () => createEngineBridge("sess_v2_demo", authPlugin, bondPlugins),
-    [authPlugin, bondPlugins],
+    () => createEngineBridge("sess_v2_demo", authPlugin, bondPlugins, apiBaseUrl),
+    [authPlugin, bondPlugins, apiBaseUrl],
   );
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
+  const events = useSyncExternalStore(bridge.subscribe, bridge.getEvents);
   const state = snapshot.machine.state;
   const activeBond = bondPlugins.find((p) => p.descriptor.navItems.some((n) => n.route === activeRoute));
 
@@ -138,7 +169,7 @@ export function App({ authPlugin, bondPlugins }: AppProps) {
                     Session Stream ({snapshot.sessionId})
                   </h1>
                   <p className="mt-1 font-mono text-xs text-zinc-400">
-                    stream={state.stream} · epoch={state.reconnect_epoch} · watermark={state.watermark_seq} · submit={state.submit}
+                    stream={state.stream} · epoch={state.reconnect_epoch} · watermark={state.watermark_seq} · submit={state.submit} · events={events.length}
                   </p>
                 </div>
                 <div className="flex gap-2">

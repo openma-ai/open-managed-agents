@@ -12,7 +12,9 @@ pub enum CasStatementKind {
     InsertSessionEvent,
     AdvanceHeadOnUserAppend,
     EpochGuardCheck,
+    AdvanceHeadOnRunnerCommit,
     SettleThreadHead,
+    ReleaseLeaseOnSettle,
 }
 
 fn p(dialect: SqlDialect, index: usize) -> String {
@@ -68,12 +70,13 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
         ),
         CasStatementKind::AdvanceHeadOnUserAppend => format!(
             "UPDATE session_threads \
-             SET applied_seq = {p1}, last_input_seq = {p2}, \
-                 ready_kind = CASE WHEN phase = 'idle' THEN 'immediate' ELSE ready_kind END, \
-                 wake_at_ms = CASE WHEN phase = 'idle' THEN {p3} ELSE wake_at_ms END, \
-                 updated_at_ms = {p4} \
-             WHERE workspace_id = {p5} AND session_id = {p6} AND thread_id = {p7} \
-               AND applied_seq = {p8}",
+             SET applied_seq = {p1}, \
+                 last_input_seq = CASE WHEN {p2} > last_input_seq THEN {p3} ELSE last_input_seq END, \
+                 ready_kind = CASE WHEN phase = 'idle' AND (CASE WHEN {p4} > last_input_seq THEN {p5} ELSE last_input_seq END) > consumed_input_seq THEN 'immediate' ELSE ready_kind END, \
+                 wake_at_ms = CASE WHEN phase = 'idle' AND (CASE WHEN {p6} > last_input_seq THEN {p7} ELSE last_input_seq END) > consumed_input_seq THEN {p8} ELSE wake_at_ms END, \
+                 updated_at_ms = {p9} \
+             WHERE workspace_id = {p10} AND session_id = {p11} AND thread_id = {p12} \
+               AND applied_seq = {p13}",
             p1 = p(dialect, 1),
             p2 = p(dialect, 2),
             p3 = p(dialect, 3),
@@ -82,8 +85,13 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
             p6 = p(dialect, 6),
             p7 = p(dialect, 7),
             p8 = p(dialect, 8),
+            p9 = p(dialect, 9),
+            p10 = p(dialect, 10),
+            p11 = p(dialect, 11),
+            p12 = p(dialect, 12),
+            p13 = p(dialect, 13),
         ),
-        // Atomic epoch-fence subquery guard: evaluates to NULL and trips NOT NULL rollback if epoch changed.
+        // Atomic epoch-fence subquery guard: evaluates to NULL and trips NOT NULL rollback if epoch/owner changed.
         CasStatementKind::EpochGuardCheck => format!(
             "UPDATE session_thread_leases \
              SET last_heartbeat_ms = (SELECT CASE WHEN epoch = {p1} AND owner_id = {p2} THEN {p3} ELSE NULL END) \
@@ -95,15 +103,20 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
             p5 = p(dialect, 5),
             p6 = p(dialect, 6),
         ),
-        CasStatementKind::SettleThreadHead => format!(
+        CasStatementKind::AdvanceHeadOnRunnerCommit => format!(
             "UPDATE session_threads \
-             SET settled_seq = applied_seq, calls_settled_seq = applied_seq, \
-                 consumed_input_seq = {p1}, active_turn_id = NULL, phase = 'idle', \
-                 ready_kind = CASE WHEN last_input_seq > {p2} THEN 'immediate' ELSE 'none' END, \
-                 wake_at_ms = CASE WHEN last_input_seq > {p3} THEN {p4} ELSE NULL END, \
-                 updated_at_ms = {p5} \
-             WHERE workspace_id = {p6} AND session_id = {p7} AND thread_id = {p8} \
-               AND applied_seq = {p9}",
+             SET applied_seq = {p1}, \
+                 settled_seq = COALESCE({p2}, settled_seq), \
+                 calls_settled_seq = COALESCE({p3}, calls_settled_seq), \
+                 consumed_input_seq = COALESCE({p4}, consumed_input_seq), \
+                 phase = {p5}, \
+                 ready_kind = {p6}, \
+                 wake_at_ms = {p7}, \
+                 open_calls_count = {p8}, \
+                 active_turn_id = {p9}, \
+                 updated_at_ms = {p10} \
+             WHERE workspace_id = {p11} AND session_id = {p12} AND thread_id = {p13} \
+               AND applied_seq = {p14}",
             p1 = p(dialect, 1),
             p2 = p(dialect, 2),
             p3 = p(dialect, 3),
@@ -113,6 +126,47 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
             p7 = p(dialect, 7),
             p8 = p(dialect, 8),
             p9 = p(dialect, 9),
+            p10 = p(dialect, 10),
+            p11 = p(dialect, 11),
+            p12 = p(dialect, 12),
+            p13 = p(dialect, 13),
+            p14 = p(dialect, 14),
+        ),
+        CasStatementKind::SettleThreadHead => format!(
+            "UPDATE session_threads \
+             SET settled_seq = applied_seq, calls_settled_seq = applied_seq, \
+                 consumed_input_seq = CASE WHEN {p1} > consumed_input_seq THEN {p2} ELSE consumed_input_seq END, \
+                 active_turn_id = NULL, phase = 'idle', open_calls_count = 0, \
+                 ready_kind = CASE WHEN last_input_seq > (CASE WHEN {p3} > consumed_input_seq THEN {p4} ELSE consumed_input_seq END) THEN 'immediate' ELSE 'none' END, \
+                 wake_at_ms = CASE WHEN last_input_seq > (CASE WHEN {p5} > consumed_input_seq THEN {p6} ELSE consumed_input_seq END) THEN {p7} ELSE NULL END, \
+                 updated_at_ms = {p8} \
+             WHERE workspace_id = {p9} AND session_id = {p10} AND thread_id = {p11} \
+               AND applied_seq = {p12}",
+            p1 = p(dialect, 1),
+            p2 = p(dialect, 2),
+            p3 = p(dialect, 3),
+            p4 = p(dialect, 4),
+            p5 = p(dialect, 5),
+            p6 = p(dialect, 6),
+            p7 = p(dialect, 7),
+            p8 = p(dialect, 8),
+            p9 = p(dialect, 9),
+            p10 = p(dialect, 10),
+            p11 = p(dialect, 11),
+            p12 = p(dialect, 12),
+        ),
+        CasStatementKind::ReleaseLeaseOnSettle => format!(
+            "UPDATE session_thread_leases \
+             SET owner_id = NULL, lease_expires_at_ms = {p1}, last_heartbeat_ms = {p2} \
+             WHERE workspace_id = {p3} AND session_id = {p4} AND thread_id = {p5} \
+               AND epoch = {p6} AND owner_id = {p7}",
+            p1 = p(dialect, 1),
+            p2 = p(dialect, 2),
+            p3 = p(dialect, 3),
+            p4 = p(dialect, 4),
+            p5 = p(dialect, 5),
+            p6 = p(dialect, 6),
+            p7 = p(dialect, 7),
         ),
     }
 }

@@ -1,13 +1,16 @@
 import { Data, Effect, Stream, SubscriptionRef } from "effect";
 import {
   initialMachine,
-  observe,
   type ConsoleSessionStream,
   type Input,
   type Machine,
-} from "./ilvm/console_session_stream_v1.ts";
+} from "./generated/console_session_stream_v1.ts";
+import {
+  IlvmStepError,
+  driveEffect,
+} from "./generated/console_session_stream_v1_effect.ts";
 import { AuthPlugin, type AuthPluginError } from "./plugins/auth.ts";
-import { SessionTransport } from "./transport.ts";
+import { SessionTransport, makeIlvmPortLayer } from "./transport.ts";
 
 export class EngineTransitionError extends Data.TaggedError("EngineTransitionError")<{
   readonly code: string;
@@ -29,37 +32,40 @@ export interface SessionStreamEngineHandle {
   readonly changes: Stream.Stream<ConsoleEngineSnapshot>;
   readonly authenticateFromPlugin: Effect.Effect<
     ConsoleEngineSnapshot,
-    AuthPluginError | EngineTransitionError
+    AuthPluginError | EngineTransitionError | IlvmStepError
   >;
-  readonly expireAuth: Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError>;
+  readonly expireAuth: Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError | IlvmStepError>;
   readonly connect: Effect.Effect<
     ConsoleEngineSnapshot,
-    AuthPluginError | EngineTransitionError
+    AuthPluginError | EngineTransitionError | IlvmStepError
   >;
   readonly receiveThreadEvent: (
     threadId: string,
     threadSeq: number,
-  ) => Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError>;
-  readonly dropStream: Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError>;
+  ) => Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError | IlvmStepError>;
+  readonly dropStream: Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError | IlvmStepError>;
   readonly submitMessage: Effect.Effect<
     ConsoleEngineSnapshot,
-    AuthPluginError | EngineTransitionError
+    AuthPluginError | EngineTransitionError | IlvmStepError
   >;
   readonly reconcileAmbiguousSubmit: Effect.Effect<
     ConsoleEngineSnapshot,
-    AuthPluginError | EngineTransitionError
+    AuthPluginError | EngineTransitionError | IlvmStepError
   >;
-  readonly requestApproval: Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError>;
+  readonly requestApproval: Effect.Effect<
+    ConsoleEngineSnapshot,
+    EngineTransitionError | IlvmStepError
+  >;
   readonly submitApproval: Effect.Effect<
     ConsoleEngineSnapshot,
-    AuthPluginError | EngineTransitionError
+    AuthPluginError | EngineTransitionError | IlvmStepError
   >;
-  readonly close: Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError>;
+  readonly close: Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError | IlvmStepError>;
 }
 
 /**
- * Creates a headless Effect-TS + ILVM session stream engine.
- * Every transition is checked online via ILVM `observe(..., "FailFast")`.
+ * Creates a headless Effect-TS + ILVM session stream engine backed directly by
+ * ILVM's native `--adapter effect` (`driveEffect` + `ConsoleSessionStreamPortTag`).
  */
 export const makeSessionStreamEngine = (
   sessionId: string,
@@ -74,59 +80,34 @@ export const makeSessionStreamEngine = (
       watermarks: {},
     });
 
-    const stepAndDrive = (
+    const stepViaGeneratedEffect = (
       input: Input,
       headers: Readonly<Record<string, string>>,
-    ): Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError> =>
+    ): Effect.Effect<ConsoleEngineSnapshot, IlvmStepError> =>
       Effect.gen(function* () {
-        let snap = yield* SubscriptionRef.get(snapshotRef);
-        const first = observe(snap.machine, input, "FailFast");
-        if (!first.ok) {
-          return yield* Effect.fail(
-            new EngineTransitionError({ code: first.code, message: first.message }),
-          );
-        }
-        snap = { ...snap, machine: first.machine };
-        yield* SubscriptionRef.set(snapshotRef, snap);
-
-        let effects = first.effects;
-        let guard = 0;
-        while (effects.length > 0 && snap.machine.activeFrame !== null) {
-          if (++guard > 16) {
-            return yield* Effect.fail(
-              new EngineTransitionError({
-                code: "MAX_STEPS",
-                message: "effect loop exceeded safety bound",
-              }),
-            );
-          }
-          const outcome = yield* transport.execute(effects[0]!, snap.machine.state, headers);
-          const resumed = observe(snap.machine, { kind: "Resume", outcome }, "FailFast");
-          if (!resumed.ok) {
-            return yield* Effect.fail(
-              new EngineTransitionError({ code: resumed.code, message: resumed.message }),
-            );
-          }
-          snap = { ...snap, machine: resumed.machine };
-          yield* SubscriptionRef.set(snapshotRef, snap);
-          effects = resumed.effects;
-        }
-        return snap;
+        const snap = yield* SubscriptionRef.get(snapshotRef);
+        const portLayer = makeIlvmPortLayer(transport, headers);
+        const res = yield* driveEffect(snap.machine, input, 16, "FailFast").pipe(
+          Effect.provide(portLayer),
+        );
+        const next: ConsoleEngineSnapshot = { ...snap, machine: res.machine };
+        yield* SubscriptionRef.set(snapshotRef, next);
+        return next;
       });
 
     const withAuthHeaders = (
       input: Input,
-    ): Effect.Effect<ConsoleEngineSnapshot, AuthPluginError | EngineTransitionError> =>
+    ): Effect.Effect<ConsoleEngineSnapshot, AuthPluginError | IlvmStepError> =>
       Effect.gen(function* () {
         const headers = yield* auth.getHeaders;
-        return yield* stepAndDrive(input, headers);
+        return yield* stepViaGeneratedEffect(input, headers);
       });
 
     return {
       snapshotRef,
       changes: snapshotRef.changes,
       authenticateFromPlugin: withAuthHeaders({ kind: "StartAuthenticate" }),
-      expireAuth: stepAndDrive({ kind: "StartExpireAuth" }, {}),
+      expireAuth: stepViaGeneratedEffect({ kind: "StartExpireAuth" }, {}),
       connect: withAuthHeaders({ kind: "StartConnect" }),
       receiveThreadEvent: (threadId, threadSeq) =>
         Effect.gen(function* () {
@@ -140,7 +121,7 @@ export const makeSessionStreamEngine = (
               }),
             );
           }
-          const next = yield* stepAndDrive({ kind: "StartReceiveEvent" }, {});
+          const next = yield* stepViaGeneratedEffect({ kind: "StartReceiveEvent" }, {});
           const updated: ConsoleEngineSnapshot = {
             ...next,
             watermarks: { ...next.watermarks, [threadId]: threadSeq },
@@ -148,12 +129,12 @@ export const makeSessionStreamEngine = (
           yield* SubscriptionRef.set(snapshotRef, updated);
           return updated;
         }),
-      dropStream: stepAndDrive({ kind: "StartDropStream" }, {}),
+      dropStream: stepViaGeneratedEffect({ kind: "StartDropStream" }, {}),
       submitMessage: withAuthHeaders({ kind: "StartSubmitMessage" }),
       reconcileAmbiguousSubmit: withAuthHeaders({ kind: "StartReconcileAmbiguousSubmit" }),
-      requestApproval: stepAndDrive({ kind: "StartRequestApproval" }, {}),
+      requestApproval: stepViaGeneratedEffect({ kind: "StartRequestApproval" }, {}),
       submitApproval: withAuthHeaders({ kind: "StartSubmitApproval" }),
-      close: stepAndDrive({ kind: "StartClose" }, {}),
+      close: stepViaGeneratedEffect({ kind: "StartClose" }, {}),
     };
   });
 

@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bonds;
-pub mod ilvm;
+pub mod generated;
 pub mod pomdp;
 pub mod protocol;
 pub mod schema;

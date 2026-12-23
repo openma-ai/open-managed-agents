@@ -20,7 +20,7 @@ bonds/* & console/* (Outer Ring: Environment/ServerTool/Channel/Auth plugins)
 
 ### Non-Negotiable Core Rules
 1. **`crates/openma-core` MUST stay 100% pure Sans-I/O**: never import `tokio`, `sqlx`, `reqwest`, `std::fs`, `std::net`, `std::time::SystemTime`, or random sources. It MUST compile cleanly for `wasm32-unknown-unknown`.
-2. **Zero-drift ILVM codegen**: every `.ilvm` protocol in `spec/protocols/` MUST pass `ilvm check --fairness weak` (untruncated, 0 violations) and anti-vacuity `ilvm check --fairness weak --mutate`. Generated Rust (`crates/openma-core/src/ilvm/*_v1.rs`) and TypeScript (`console/engine/src/ilvm/*_v1.ts`) MUST match `ilvm build` byte-for-byte.
+2. **Zero-drift ILVM codegen**: every `.ilvm` protocol in `spec/protocols/` MUST pass `ilvm check --fairness weak` (untruncated, 0 violations) and anti-vacuity `ilvm check --fairness weak --mutate`. Generated Rust (`crates/openma-core/src/generated/*_v1.rs`) and TypeScript (`console/engine/src/generated/*_v1*.ts`, emitted with `--adapter effect`) MUST match `ilvm build` byte-for-byte.
 3. **Compiled Ledger SSoT**: `spec/ledger.ilvm` is the single source of truth for `INV-S*`, `INV-L*`, and `INV-SEC*`. `spec/invariants.md` is strictly auto-generated (`ilvm build spec/ledger.ilvm --emit markdown --out spec/invariants.md`).
 
 ---

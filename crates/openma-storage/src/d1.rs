@@ -1,0 +1,227 @@
+//! Cloudflare D1 `db.batch()` & SessionDO SQLite atomic batch statement builders.
+//!
+//! Emits exact `(sql, params)` statement arrays that execute atomically in a single
+//! `env.d1("DB")?.batch(stmts).await?` round-trip. Any `UNIQUE` or `NOT NULL` epoch-guard
+//! failure automatically rolls back the entire D1 batch — zero `changes()` overflow hacks.
+
+use openma_core::schema::SqlDialect;
+
+use crate::cas_sql::{CasStatementKind, render_cas_sql};
+use crate::{NewEventInput, ThreadHeadPatch, ThreadKey};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum D1Param {
+    Null,
+    Int(i64),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct D1Statement {
+    pub sql: String,
+    pub params: Vec<D1Param>,
+}
+
+pub fn build_acquire_lease_batch(
+    key: &ThreadKey,
+    expected_epoch: u64,
+    owner_id: &str,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> Vec<D1Statement> {
+    vec![D1Statement {
+        sql: render_cas_sql(SqlDialect::D1, CasStatementKind::AcquireLease),
+        params: vec![
+            D1Param::Text(owner_id.to_string()),
+            D1Param::Int(now_ms + ttl_ms),
+            D1Param::Int(now_ms),
+            D1Param::Text(key.workspace_id.clone()),
+            D1Param::Text(key.session_id.clone()),
+            D1Param::Text(key.thread_id.clone()),
+            D1Param::Int(expected_epoch as i64),
+            D1Param::Int(now_ms),
+        ],
+    }]
+}
+
+pub fn build_append_user_events_batch(
+    key: &ThreadKey,
+    expected_applied_seq: u64,
+    events: &[NewEventInput],
+    now_ms: i64,
+) -> Vec<D1Statement> {
+    let mut stmts = Vec::with_capacity(events.len() + 1);
+    let insert_sql = render_cas_sql(SqlDialect::D1, CasStatementKind::InsertSessionEvent);
+    let mut next_input_seq: i64 = 0;
+
+    for (idx, ev) in events.iter().enumerate() {
+        let seq = (expected_applied_seq + (idx as u64) + 1) as i64;
+        if ev.is_user_input {
+            next_input_seq = seq;
+        }
+        stmts.push(D1Statement {
+            sql: insert_sql.clone(),
+            params: vec![
+                D1Param::Text(key.workspace_id.clone()),
+                D1Param::Text(key.session_id.clone()),
+                D1Param::Text(key.thread_id.clone()),
+                D1Param::Int(seq),
+                D1Param::Text(ev.event_id.clone()),
+                D1Param::Text(ev.event_type.clone()),
+                ev.dedupe_key
+                    .as_ref()
+                    .map_or(D1Param::Null, |k| D1Param::Text(k.clone())),
+                D1Param::Text(ev.payload.to_string()),
+                D1Param::Int(ev.created_at_ms),
+            ],
+        });
+    }
+
+    let next_applied = (expected_applied_seq + (events.len() as u64)) as i64;
+    stmts.push(D1Statement {
+        sql: render_cas_sql(SqlDialect::D1, CasStatementKind::AdvanceHeadOnUserAppend),
+        params: vec![
+            D1Param::Int(next_applied),
+            D1Param::Int(next_input_seq),
+            D1Param::Int(next_input_seq),
+            D1Param::Int(next_input_seq),
+            D1Param::Int(next_input_seq),
+            D1Param::Int(next_input_seq),
+            D1Param::Int(next_input_seq),
+            D1Param::Int(now_ms),
+            D1Param::Int(now_ms),
+            D1Param::Text(key.workspace_id.clone()),
+            D1Param::Text(key.session_id.clone()),
+            D1Param::Text(key.thread_id.clone()),
+            D1Param::Int(expected_applied_seq as i64),
+        ],
+    });
+    stmts
+}
+
+pub fn build_commit_runner_events_batch(
+    key: &ThreadKey,
+    owner_id: &str,
+    epoch: u64,
+    events: &[NewEventInput],
+    patch: &ThreadHeadPatch,
+) -> Vec<D1Statement> {
+    let mut stmts = Vec::with_capacity(events.len() + 2);
+    // Statement 0: NOT NULL subquery epoch fence (rolls back whole batch on stale epoch!)
+    stmts.push(D1Statement {
+        sql: render_cas_sql(SqlDialect::D1, CasStatementKind::EpochGuardCheck),
+        params: vec![
+            D1Param::Int(epoch as i64),
+            D1Param::Text(owner_id.to_string()),
+            D1Param::Int(patch.now_ms),
+            D1Param::Text(key.workspace_id.clone()),
+            D1Param::Text(key.session_id.clone()),
+            D1Param::Text(key.thread_id.clone()),
+        ],
+    });
+
+    let insert_sql = render_cas_sql(SqlDialect::D1, CasStatementKind::InsertSessionEvent);
+    for (idx, ev) in events.iter().enumerate() {
+        let seq = (patch.expected_applied_seq + (idx as u64) + 1) as i64;
+        stmts.push(D1Statement {
+            sql: insert_sql.clone(),
+            params: vec![
+                D1Param::Text(key.workspace_id.clone()),
+                D1Param::Text(key.session_id.clone()),
+                D1Param::Text(key.thread_id.clone()),
+                D1Param::Int(seq),
+                D1Param::Text(ev.event_id.clone()),
+                D1Param::Text(ev.event_type.clone()),
+                ev.dedupe_key
+                    .as_ref()
+                    .map_or(D1Param::Null, |k| D1Param::Text(k.clone())),
+                D1Param::Text(ev.payload.to_string()),
+                D1Param::Int(ev.created_at_ms),
+            ],
+        });
+    }
+
+    let next_applied = (patch.expected_applied_seq + (events.len() as u64)) as i64;
+    stmts.push(D1Statement {
+        sql: render_cas_sql(SqlDialect::D1, CasStatementKind::AdvanceHeadOnRunnerCommit),
+        params: vec![
+            D1Param::Int(next_applied),
+            patch
+                .next_settled_seq
+                .map_or(D1Param::Null, |v| D1Param::Int(v as i64)),
+            patch
+                .next_calls_settled_seq
+                .map_or(D1Param::Null, |v| D1Param::Int(v as i64)),
+            patch
+                .next_consumed_input_seq
+                .map_or(D1Param::Null, |v| D1Param::Int(v as i64)),
+            D1Param::Text(patch.next_phase.clone()),
+            D1Param::Text(patch.next_ready_kind.clone()),
+            patch.next_wake_at_ms.map_or(D1Param::Null, D1Param::Int),
+            D1Param::Int(patch.next_open_calls_count as i64),
+            patch
+                .next_active_turn_id
+                .as_ref()
+                .map_or(D1Param::Null, |t| D1Param::Text(t.clone())),
+            D1Param::Int(patch.now_ms),
+            D1Param::Text(key.workspace_id.clone()),
+            D1Param::Text(key.session_id.clone()),
+            D1Param::Text(key.thread_id.clone()),
+            D1Param::Int(patch.expected_applied_seq as i64),
+        ],
+    });
+    stmts
+}
+
+pub fn build_settle_thread_batch(
+    key: &ThreadKey,
+    owner_id: &str,
+    epoch: u64,
+    expected_applied_seq: u64,
+    consumed_input_seq: u64,
+    now_ms: i64,
+) -> Vec<D1Statement> {
+    let ci = consumed_input_seq as i64;
+    vec![
+        D1Statement {
+            sql: render_cas_sql(SqlDialect::D1, CasStatementKind::EpochGuardCheck),
+            params: vec![
+                D1Param::Int(epoch as i64),
+                D1Param::Text(owner_id.to_string()),
+                D1Param::Int(now_ms),
+                D1Param::Text(key.workspace_id.clone()),
+                D1Param::Text(key.session_id.clone()),
+                D1Param::Text(key.thread_id.clone()),
+            ],
+        },
+        D1Statement {
+            sql: render_cas_sql(SqlDialect::D1, CasStatementKind::SettleThreadHead),
+            params: vec![
+                D1Param::Int(ci),
+                D1Param::Int(ci),
+                D1Param::Int(ci),
+                D1Param::Int(ci),
+                D1Param::Int(ci),
+                D1Param::Int(ci),
+                D1Param::Int(now_ms),
+                D1Param::Int(now_ms),
+                D1Param::Text(key.workspace_id.clone()),
+                D1Param::Text(key.session_id.clone()),
+                D1Param::Text(key.thread_id.clone()),
+                D1Param::Int(expected_applied_seq as i64),
+            ],
+        },
+        D1Statement {
+            sql: render_cas_sql(SqlDialect::D1, CasStatementKind::ReleaseLeaseOnSettle),
+            params: vec![
+                D1Param::Int(now_ms),
+                D1Param::Int(now_ms),
+                D1Param::Text(key.workspace_id.clone()),
+                D1Param::Text(key.session_id.clone()),
+                D1Param::Text(key.thread_id.clone()),
+                D1Param::Int(epoch as i64),
+                D1Param::Text(owner_id.to_string()),
+            ],
+        },
+    ]
+}

@@ -10,9 +10,10 @@ import {
 
 const authPlugin = createApiKeyAuthPluginUi();
 const bondPlugins = [OpenMatterBondPluginUi, EnvironmentBondPluginUi];
+const apiBaseUrl = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_OPENMA_API_URL;
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App authPlugin={authPlugin} bondPlugins={bondPlugins} />
+    <App authPlugin={authPlugin} bondPlugins={bondPlugins} apiBaseUrl={apiBaseUrl} />
   </StrictMode>,
 );

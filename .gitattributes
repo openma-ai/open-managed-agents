@@ -1,0 +1,3 @@
+crates/openma-core/src/generated/** linguist-generated=true
+console/engine/src/generated/** linguist-generated=true
+spec/invariants.md linguist-generated=true

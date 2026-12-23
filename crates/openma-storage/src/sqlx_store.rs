@@ -1,0 +1,1082 @@
+//! Real `sqlx` SQLite, PostgreSQL, and MySQL implementations of `StoragePort`.
+//!
+//! All three relational engines execute the exact same 6 lock-free CAS primitives from
+//! `cas_sql.rs` and the exact same 16+2 zero-FK DDL from `openma_core::schema`.
+
+use async_trait::async_trait;
+use openma_core::protocol::{
+    AgentRecord, BondRecord, SessionEventRecord, SessionRecord, SessionThreadHead,
+    SessionThreadLease, SessionWatermarkVector,
+};
+use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
+use sqlx::Row;
+use sqlx::mysql::MySqlPool;
+use sqlx::postgres::PgPool;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use std::str::FromStr;
+
+use crate::cas_sql::{CasStatementKind, render_cas_sql};
+use crate::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
+
+fn map_db_err(err: sqlx::Error) -> StorageError {
+    if let sqlx::Error::Database(db_err) = &err {
+        if db_err.is_unique_violation() {
+            return StorageError::Duplicate(db_err.message().to_string());
+        }
+        let msg = db_err.message();
+        let upper = msg.to_uppercase();
+        if upper.contains("NOT NULL")
+            || upper.contains("NULL VALUE")
+            || upper.contains("CANNOT BE NULL")
+        {
+            return StorageError::LeaseFenceRejected { expected_epoch: 0 };
+        }
+    }
+    StorageError::Backend(err.to_string())
+}
+
+fn p(dialect: SqlDialect, idx: usize) -> String {
+    match dialect {
+        SqlDialect::Postgres => format!("${idx}"),
+        SqlDialect::Mysql | SqlDialect::Sqlite | SqlDialect::D1 => "?".to_string(),
+    }
+}
+
+fn ensure_thread_sql(dialect: SqlDialect) -> (String, String) {
+    let thread_sql = match dialect {
+        SqlDialect::Mysql => format!(
+            "INSERT IGNORE INTO session_threads \
+             (workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, \
+              last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, \
+              active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, updated_at_ms) \
+             VALUES ({p1}, {p2}, {p3}, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 'idle', 'none', NULL, 0, {p4})",
+            p1 = p(dialect, 1),
+            p2 = p(dialect, 2),
+            p3 = p(dialect, 3),
+            p4 = p(dialect, 4),
+        ),
+        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::D1 => format!(
+            "INSERT INTO session_threads \
+             (workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, \
+              last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, \
+              active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, updated_at_ms) \
+             VALUES ({p1}, {p2}, {p3}, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 'idle', 'none', NULL, 0, {p4}) \
+             ON CONFLICT (workspace_id, session_id, thread_id) DO NOTHING",
+            p1 = p(dialect, 1),
+            p2 = p(dialect, 2),
+            p3 = p(dialect, 3),
+            p4 = p(dialect, 4),
+        ),
+    };
+    let lease_sql = match dialect {
+        SqlDialect::Mysql => format!(
+            "INSERT IGNORE INTO session_thread_leases \
+             (workspace_id, session_id, thread_id, epoch, owner_id, lease_expires_at_ms, last_heartbeat_ms) \
+             VALUES ({p1}, {p2}, {p3}, 0, NULL, 0, 0)",
+            p1 = p(dialect, 1),
+            p2 = p(dialect, 2),
+            p3 = p(dialect, 3),
+        ),
+        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::D1 => format!(
+            "INSERT INTO session_thread_leases \
+             (workspace_id, session_id, thread_id, epoch, owner_id, lease_expires_at_ms, last_heartbeat_ms) \
+             VALUES ({p1}, {p2}, {p3}, 0, NULL, 0, 0) \
+             ON CONFLICT (workspace_id, session_id, thread_id) DO NOTHING",
+            p1 = p(dialect, 1),
+            p2 = p(dialect, 2),
+            p3 = p(dialect, 3),
+        ),
+    };
+    (thread_sql, lease_sql)
+}
+
+fn upsert_bond_sql(dialect: SqlDialect) -> String {
+    match dialect {
+        SqlDialect::Mysql => format!(
+            "INSERT INTO bonds (workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE kind = VALUES(kind), endpoint = VALUES(endpoint), \
+               config_json = VALUES(config_json), status = VALUES(status), updated_at_ms = VALUES(updated_at_ms)"
+        ),
+        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::D1 => format!(
+            "INSERT INTO bonds (workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms) \
+             VALUES ({p1}, {p2}, {p3}, {p4}, {p5}, {p6}, {p7}, {p8}) \
+             ON CONFLICT (workspace_id, bond_id) DO UPDATE SET \
+               kind = EXCLUDED.kind, endpoint = EXCLUDED.endpoint, \
+               config_json = EXCLUDED.config_json, status = EXCLUDED.status, \
+               updated_at_ms = EXCLUDED.updated_at_ms",
+            p1 = p(dialect, 1),
+            p2 = p(dialect, 2),
+            p3 = p(dialect, 3),
+            p4 = p(dialect, 4),
+            p5 = p(dialect, 5),
+            p6 = p(dialect, 6),
+            p7 = p(dialect, 7),
+            p8 = p(dialect, 8),
+        ),
+    }
+}
+
+pub struct SqlxSqliteStorage {
+    pool: SqlitePool,
+}
+
+impl SqlxSqliteStorage {
+    pub async fn connect(url: &str) -> Result<Self, StorageError> {
+        let is_memory = url == "sqlite::memory:" || url.contains(":memory:");
+        let opts = SqliteConnectOptions::from_str(url)
+            .map_err(|e| StorageError::Backend(e.to_string()))?
+            .create_if_missing(true);
+        let max_conns = if is_memory { 1 } else { 8 };
+        let pool = SqlitePoolOptions::new()
+            .max_connections(max_conns)
+            .connect_with(opts)
+            .await
+            .map_err(map_db_err)?;
+        let store = Self { pool };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    pub async fn migrate(&self) -> Result<(), StorageError> {
+        for stmt in render_v2_kernel_ddl(SqlDialect::Sqlite) {
+            sqlx::query(&stmt)
+                .execute(&self.pool)
+                .await
+                .map_err(map_db_err)?;
+        }
+        Ok(())
+    }
+}
+
+pub struct SqlxPostgresStorage {
+    pool: PgPool,
+}
+
+impl SqlxPostgresStorage {
+    pub async fn connect(url: &str) -> Result<Self, StorageError> {
+        let pool = PgPool::connect(url).await.map_err(map_db_err)?;
+        let store = Self { pool };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    pub async fn migrate(&self) -> Result<(), StorageError> {
+        for stmt in render_v2_kernel_ddl(SqlDialect::Postgres) {
+            sqlx::query(&stmt)
+                .execute(&self.pool)
+                .await
+                .map_err(map_db_err)?;
+        }
+        Ok(())
+    }
+}
+
+pub struct SqlxMysqlStorage {
+    pool: MySqlPool,
+}
+
+impl SqlxMysqlStorage {
+    pub async fn connect(url: &str) -> Result<Self, StorageError> {
+        let pool = MySqlPool::connect(url).await.map_err(map_db_err)?;
+        let store = Self { pool };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    pub async fn migrate(&self) -> Result<(), StorageError> {
+        for stmt in render_v2_kernel_ddl(SqlDialect::Mysql) {
+            sqlx::query(&stmt)
+                .execute(&self.pool)
+                .await
+                .map_err(map_db_err)?;
+        }
+        Ok(())
+    }
+}
+
+macro_rules! impl_sqlx_storage {
+    ($struct_name:ident, $dialect:expr) => {
+        impl $struct_name {
+            async fn select_head_with<'e, E>(
+                exec: E,
+                key: &ThreadKey,
+            ) -> Result<SessionThreadHead, StorageError>
+            where
+                E: sqlx::Executor<'e, Database = <Self as SqlxDbMarker>::Db>,
+            {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, \
+                            calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, \
+                            outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, \
+                            wake_at_ms, open_calls_count, updated_at_ms \
+                     FROM session_threads \
+                     WHERE workspace_id = {p1} AND session_id = {p2} AND thread_id = {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let row = sqlx::query(&sql)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .fetch_optional(exec)
+                    .await
+                    .map_err(map_db_err)?
+                    .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))?;
+                Ok(SessionThreadHead {
+                    workspace_id: row.get::<String, _>("workspace_id"),
+                    session_id: row.get::<String, _>("session_id"),
+                    thread_id: row.get::<String, _>("thread_id"),
+                    applied_seq: row.get::<i64, _>("applied_seq") as u64,
+                    base_seq: row.get::<i64, _>("base_seq") as u64,
+                    settled_seq: row.get::<i64, _>("settled_seq") as u64,
+                    calls_settled_seq: row.get::<i64, _>("calls_settled_seq") as u64,
+                    last_input_seq: row.get::<i64, _>("last_input_seq") as u64,
+                    consumed_input_seq: row.get::<i64, _>("consumed_input_seq") as u64,
+                    outcome_seq: row.get::<i64, _>("outcome_seq") as u64,
+                    outcome_iteration: row.get::<i64, _>("outcome_iteration") as u64,
+                    interrupt_seq: row.get::<i64, _>("interrupt_seq") as u64,
+                    active_turn_id: row.get::<Option<String>, _>("active_turn_id"),
+                    phase: row.get::<String, _>("phase"),
+                    ready_kind: row.get::<String, _>("ready_kind"),
+                    wake_at_ms: row.get::<Option<i64>, _>("wake_at_ms"),
+                    open_calls_count: row.get::<i64, _>("open_calls_count") as u64,
+                    updated_at_ms: row.get::<i64, _>("updated_at_ms"),
+                })
+            }
+
+            async fn select_lease_with<'e, E>(
+                exec: E,
+                key: &ThreadKey,
+            ) -> Result<SessionThreadLease, StorageError>
+            where
+                E: sqlx::Executor<'e, Database = <Self as SqlxDbMarker>::Db>,
+            {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, session_id, thread_id, epoch, owner_id, \
+                            lease_expires_at_ms, last_heartbeat_ms \
+                     FROM session_thread_leases \
+                     WHERE workspace_id = {p1} AND session_id = {p2} AND thread_id = {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let row = sqlx::query(&sql)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .fetch_optional(exec)
+                    .await
+                    .map_err(map_db_err)?
+                    .ok_or_else(|| StorageError::NotFound(format!("lease {}", key.thread_id)))?;
+                Ok(SessionThreadLease {
+                    workspace_id: row.get::<String, _>("workspace_id"),
+                    session_id: row.get::<String, _>("session_id"),
+                    thread_id: row.get::<String, _>("thread_id"),
+                    epoch: row.get::<i64, _>("epoch") as u64,
+                    owner_id: row.get::<Option<String>, _>("owner_id"),
+                    lease_expires_at_ms: row.get::<i64, _>("lease_expires_at_ms"),
+                    last_heartbeat_ms: row.get::<i64, _>("last_heartbeat_ms"),
+                })
+            }
+        }
+
+        #[async_trait]
+        impl StoragePort for $struct_name {
+            async fn ensure_thread(
+                &self,
+                key: &ThreadKey,
+                now_ms: i64,
+            ) -> Result<SessionThreadHead, StorageError> {
+                let (thread_sql, lease_sql) = ensure_thread_sql($dialect);
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+                sqlx::query(&thread_sql)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                sqlx::query(&lease_sql)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                let head = Self::select_head_with(&mut *tx, key).await?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(head)
+            }
+
+            async fn acquire_lease(
+                &self,
+                key: &ThreadKey,
+                expected_epoch: u64,
+                owner_id: &str,
+                now_ms: i64,
+                ttl_ms: i64,
+            ) -> Result<SessionThreadLease, StorageError> {
+                let sql = render_cas_sql($dialect, CasStatementKind::AcquireLease);
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+                let res = sqlx::query(&sql)
+                    .bind(owner_id)
+                    .bind(now_ms + ttl_ms)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(expected_epoch as i64)
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                if res.rows_affected() != 1 {
+                    tx.rollback().await.map_err(map_db_err)?;
+                    return Err(StorageError::CasConflict {
+                        entity: "session_thread_leases",
+                        detail: format!("acquire_lease CAS failed for epoch={expected_epoch}"),
+                    });
+                }
+                let lease = Self::select_lease_with(&mut *tx, key).await?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(lease)
+            }
+
+            async fn renew_lease(
+                &self,
+                key: &ThreadKey,
+                epoch: u64,
+                owner_id: &str,
+                now_ms: i64,
+                ttl_ms: i64,
+            ) -> Result<SessionThreadLease, StorageError> {
+                let sql = render_cas_sql($dialect, CasStatementKind::RenewLease);
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+                let res = sqlx::query(&sql)
+                    .bind(now_ms + ttl_ms)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(epoch as i64)
+                    .bind(owner_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                if res.rows_affected() != 1 {
+                    tx.rollback().await.map_err(map_db_err)?;
+                    return Err(StorageError::LeaseFenceRejected {
+                        expected_epoch: epoch,
+                    });
+                }
+                let lease = Self::select_lease_with(&mut *tx, key).await?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(lease)
+            }
+
+            async fn append_user_events(
+                &self,
+                key: &ThreadKey,
+                expected_applied_seq: u64,
+                events: &[NewEventInput],
+                now_ms: i64,
+            ) -> Result<(SessionThreadHead, Vec<SessionEventRecord>), StorageError> {
+                let insert_sql = render_cas_sql($dialect, CasStatementKind::InsertSessionEvent);
+                let head_sql = render_cas_sql($dialect, CasStatementKind::AdvanceHeadOnUserAppend);
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+
+                let mut out_events = Vec::with_capacity(events.len());
+                let mut next_input_seq: i64 = 0;
+
+                for (idx, ev) in events.iter().enumerate() {
+                    let seq = expected_applied_seq + (idx as u64) + 1;
+                    if ev.is_user_input {
+                        next_input_seq = seq as i64;
+                    }
+                    let payload_str = ev.payload.to_string();
+                    if let Err(err) = sqlx::query(&insert_sql)
+                        .bind(&key.workspace_id)
+                        .bind(&key.session_id)
+                        .bind(&key.thread_id)
+                        .bind(seq as i64)
+                        .bind(&ev.event_id)
+                        .bind(&ev.event_type)
+                        .bind(&ev.dedupe_key)
+                        .bind(&payload_str)
+                        .bind(ev.created_at_ms)
+                        .execute(&mut *tx)
+                        .await
+                    {
+                        let _ = tx.rollback().await;
+                        let mapped = map_db_err(err);
+                        // Distinguish thread_seq CAS conflict vs duplicate event_id/dedupe_key
+                        if let StorageError::Duplicate(ref msg) = mapped
+                            && msg.contains("thread_seq")
+                        {
+                            return Err(StorageError::CasConflict {
+                                entity: "session_events",
+                                detail: msg.clone(),
+                            });
+                        }
+                        return Err(mapped);
+                    }
+                    out_events.push(SessionEventRecord {
+                        workspace_id: key.workspace_id.clone(),
+                        session_id: key.session_id.clone(),
+                        thread_id: key.thread_id.clone(),
+                        thread_seq: seq,
+                        event_id: ev.event_id.clone(),
+                        event_type: ev.event_type.clone(),
+                        dedupe_key: ev.dedupe_key.clone(),
+                        payload: ev.payload.clone(),
+                        created_at_ms: ev.created_at_ms,
+                    });
+                }
+
+                let next_applied = (expected_applied_seq + (events.len() as u64)) as i64;
+                let res = sqlx::query(&head_sql)
+                    .bind(next_applied)
+                    .bind(next_input_seq)
+                    .bind(next_input_seq)
+                    .bind(next_input_seq)
+                    .bind(next_input_seq)
+                    .bind(next_input_seq)
+                    .bind(next_input_seq)
+                    .bind(now_ms)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(expected_applied_seq as i64)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+
+                if res.rows_affected() != 1 {
+                    tx.rollback().await.map_err(map_db_err)?;
+                    return Err(StorageError::CasConflict {
+                        entity: "session_threads",
+                        detail: format!(
+                            "append_user_events CAS failed for applied_seq={expected_applied_seq}"
+                        ),
+                    });
+                }
+
+                let head = Self::select_head_with(&mut *tx, key).await?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok((head, out_events))
+            }
+
+            async fn commit_runner_events(
+                &self,
+                key: &ThreadKey,
+                owner_id: &str,
+                epoch: u64,
+                events: &[NewEventInput],
+                patch: &ThreadHeadPatch,
+            ) -> Result<(SessionThreadHead, Vec<SessionEventRecord>), StorageError> {
+                let guard_sql = render_cas_sql($dialect, CasStatementKind::EpochGuardCheck);
+                let insert_sql = render_cas_sql($dialect, CasStatementKind::InsertSessionEvent);
+                let head_sql = render_cas_sql($dialect, CasStatementKind::AdvanceHeadOnRunnerCommit);
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+
+                // Statement 0: NOT NULL subquery epoch fence
+                let guard_res = sqlx::query(&guard_sql)
+                    .bind(epoch as i64)
+                    .bind(owner_id)
+                    .bind(patch.now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .execute(&mut *tx)
+                    .await;
+                match guard_res {
+                    Ok(r) if r.rows_affected() == 1 => {}
+                    Ok(_) => {
+                        tx.rollback().await.map_err(map_db_err)?;
+                        return Err(StorageError::LeaseFenceRejected {
+                            expected_epoch: epoch,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return match map_db_err(e) {
+                            StorageError::LeaseFenceRejected { .. } => {
+                                Err(StorageError::LeaseFenceRejected {
+                                    expected_epoch: epoch,
+                                })
+                            }
+                            other => Err(other),
+                        };
+                    }
+                }
+
+                let mut out_events = Vec::with_capacity(events.len());
+                for (idx, ev) in events.iter().enumerate() {
+                    let seq = patch.expected_applied_seq + (idx as u64) + 1;
+                    let payload_str = ev.payload.to_string();
+                    if let Err(err) = sqlx::query(&insert_sql)
+                        .bind(&key.workspace_id)
+                        .bind(&key.session_id)
+                        .bind(&key.thread_id)
+                        .bind(seq as i64)
+                        .bind(&ev.event_id)
+                        .bind(&ev.event_type)
+                        .bind(&ev.dedupe_key)
+                        .bind(&payload_str)
+                        .bind(ev.created_at_ms)
+                        .execute(&mut *tx)
+                        .await
+                    {
+                        let _ = tx.rollback().await;
+                        return Err(map_db_err(err));
+                    }
+                    out_events.push(SessionEventRecord {
+                        workspace_id: key.workspace_id.clone(),
+                        session_id: key.session_id.clone(),
+                        thread_id: key.thread_id.clone(),
+                        thread_seq: seq,
+                        event_id: ev.event_id.clone(),
+                        event_type: ev.event_type.clone(),
+                        dedupe_key: ev.dedupe_key.clone(),
+                        payload: ev.payload.clone(),
+                        created_at_ms: ev.created_at_ms,
+                    });
+                }
+
+                let next_applied = (patch.expected_applied_seq + (events.len() as u64)) as i64;
+                let res = sqlx::query(&head_sql)
+                    .bind(next_applied)
+                    .bind(patch.next_settled_seq.map(|v| v as i64))
+                    .bind(patch.next_calls_settled_seq.map(|v| v as i64))
+                    .bind(patch.next_consumed_input_seq.map(|v| v as i64))
+                    .bind(&patch.next_phase)
+                    .bind(&patch.next_ready_kind)
+                    .bind(patch.next_wake_at_ms)
+                    .bind(patch.next_open_calls_count as i64)
+                    .bind(&patch.next_active_turn_id)
+                    .bind(patch.now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(patch.expected_applied_seq as i64)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+
+                if res.rows_affected() != 1 {
+                    tx.rollback().await.map_err(map_db_err)?;
+                    return Err(StorageError::CasConflict {
+                        entity: "session_threads",
+                        detail: format!(
+                            "commit_runner_events CAS failed for applied_seq={}",
+                            patch.expected_applied_seq
+                        ),
+                    });
+                }
+
+                let head = Self::select_head_with(&mut *tx, key).await?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok((head, out_events))
+            }
+
+            async fn settle_thread(
+                &self,
+                key: &ThreadKey,
+                owner_id: &str,
+                epoch: u64,
+                expected_applied_seq: u64,
+                consumed_input_seq: u64,
+                now_ms: i64,
+            ) -> Result<SessionThreadHead, StorageError> {
+                let guard_sql = render_cas_sql($dialect, CasStatementKind::EpochGuardCheck);
+                let settle_sql = render_cas_sql($dialect, CasStatementKind::SettleThreadHead);
+                let release_sql = render_cas_sql($dialect, CasStatementKind::ReleaseLeaseOnSettle);
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+
+                match sqlx::query(&guard_sql)
+                    .bind(epoch as i64)
+                    .bind(owner_id)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .execute(&mut *tx)
+                    .await
+                {
+                    Ok(r) if r.rows_affected() == 1 => {}
+                    Ok(_) => {
+                        tx.rollback().await.map_err(map_db_err)?;
+                        return Err(StorageError::LeaseFenceRejected {
+                            expected_epoch: epoch,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return match map_db_err(e) {
+                            StorageError::LeaseFenceRejected { .. } => {
+                                Err(StorageError::LeaseFenceRejected {
+                                    expected_epoch: epoch,
+                                })
+                            }
+                            other => Err(other),
+                        };
+                    }
+                }
+
+                let ci = consumed_input_seq as i64;
+                let res = sqlx::query(&settle_sql)
+                    .bind(ci)
+                    .bind(ci)
+                    .bind(ci)
+                    .bind(ci)
+                    .bind(ci)
+                    .bind(ci)
+                    .bind(now_ms)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(expected_applied_seq as i64)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+
+                if res.rows_affected() != 1 {
+                    tx.rollback().await.map_err(map_db_err)?;
+                    return Err(StorageError::CasConflict {
+                        entity: "session_threads",
+                        detail: format!(
+                            "settle_thread CAS failed for applied_seq={expected_applied_seq}"
+                        ),
+                    });
+                }
+
+                sqlx::query(&release_sql)
+                    .bind(now_ms)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(epoch as i64)
+                    .bind(owner_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+
+                let head = Self::select_head_with(&mut *tx, key).await?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(head)
+            }
+
+            async fn list_thread_events(
+                &self,
+                key: &ThreadKey,
+                after_seq: u64,
+            ) -> Result<Vec<SessionEventRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, \
+                            dedupe_key, payload_json, created_at_ms \
+                     FROM session_events \
+                     WHERE workspace_id = {p1} AND session_id = {p2} AND thread_id = {p3} AND thread_seq > {p4} \
+                     ORDER BY thread_seq ASC",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(after_seq as i64)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                rows.into_iter()
+                    .map(|row| {
+                        let raw: String = row.get("payload_json");
+                        let payload = serde_json::from_str(&raw)
+                            .map_err(|e| StorageError::Backend(e.to_string()))?;
+                        Ok(SessionEventRecord {
+                            workspace_id: row.get("workspace_id"),
+                            session_id: row.get("session_id"),
+                            thread_id: row.get("thread_id"),
+                            thread_seq: row.get::<i64, _>("thread_seq") as u64,
+                            event_id: row.get("event_id"),
+                            event_type: row.get("event_type"),
+                            dedupe_key: row.get("dedupe_key"),
+                            payload,
+                            created_at_ms: row.get("created_at_ms"),
+                        })
+                    })
+                    .collect()
+            }
+
+            async fn list_session_delta(
+                &self,
+                workspace_id: &str,
+                session_id: &str,
+                watermarks: &SessionWatermarkVector,
+            ) -> Result<Vec<SessionEventRecord>, StorageError> {
+                let d = $dialect;
+                // Fetch threads via session_threads, then apply per-thread watermark filter
+                // and deterministic (created_at_ms, event_id) ordering — NEVER physical pk.
+                let sql = format!(
+                    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, \
+                            dedupe_key, payload_json, created_at_ms \
+                     FROM session_events \
+                     WHERE workspace_id = {p1} AND session_id = {p2} \
+                     ORDER BY created_at_ms ASC, event_id ASC",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(session_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let thread_id: String = row.get("thread_id");
+                    let seq = row.get::<i64, _>("thread_seq") as u64;
+                    if seq <= watermarks.seq_for(&thread_id) {
+                        continue;
+                    }
+                    let raw: String = row.get("payload_json");
+                    let payload = serde_json::from_str(&raw)
+                        .map_err(|e| StorageError::Backend(e.to_string()))?;
+                    out.push(SessionEventRecord {
+                        workspace_id: row.get("workspace_id"),
+                        session_id: row.get("session_id"),
+                        thread_id,
+                        thread_seq: seq,
+                        event_id: row.get("event_id"),
+                        event_type: row.get("event_type"),
+                        dedupe_key: row.get("dedupe_key"),
+                        payload,
+                        created_at_ms: row.get("created_at_ms"),
+                    });
+                }
+                Ok(out)
+            }
+
+            async fn read_head(&self, key: &ThreadKey) -> Result<SessionThreadHead, StorageError> {
+                Self::select_head_with(&self.pool, key).await
+            }
+
+            async fn create_agent(&self, agent: AgentRecord) -> Result<AgentRecord, StorageError> {
+                let d = $dialect;
+                let a_sql = format!(
+                    "INSERT INTO agents (workspace_id, agent_id, name, latest_version, archived_at_ms, created_at_ms, updated_at_ms) \
+                     VALUES ({p1}, {p2}, {p3}, {p4}, NULL, {p5}, {p6})",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                    p5 = p(d, 5),
+                    p6 = p(d, 6),
+                );
+                let v_sql = format!(
+                    "INSERT INTO agent_versions (workspace_id, agent_id, version, provider, model, harness, spec_json, created_at_ms) \
+                     VALUES ({p1}, {p2}, {p3}, {p4}, {p5}, {p6}, {p7}, {p8})",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                    p5 = p(d, 5),
+                    p6 = p(d, 6),
+                    p7 = p(d, 7),
+                    p8 = p(d, 8),
+                );
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+                sqlx::query(&a_sql)
+                    .bind(&agent.workspace_id)
+                    .bind(&agent.agent_id)
+                    .bind(&agent.name)
+                    .bind(agent.version as i64)
+                    .bind(agent.created_at_ms)
+                    .bind(agent.updated_at_ms)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                sqlx::query(&v_sql)
+                    .bind(&agent.workspace_id)
+                    .bind(&agent.agent_id)
+                    .bind(agent.version as i64)
+                    .bind(&agent.provider)
+                    .bind(&agent.model)
+                    .bind(&agent.harness)
+                    .bind(agent.spec.to_string())
+                    .bind(agent.created_at_ms)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(agent)
+            }
+
+            async fn get_agent(
+                &self,
+                workspace_id: &str,
+                agent_id: &str,
+            ) -> Result<Option<AgentRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version, \
+                            v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms \
+                     FROM agents a \
+                     JOIN agent_versions v ON v.workspace_id = a.workspace_id AND v.agent_id = a.agent_id AND v.version = a.latest_version \
+                     WHERE a.workspace_id = {p1} AND a.agent_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let opt = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(agent_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                opt.map(|row| {
+                    let raw: String = row.get("spec_json");
+                    let spec = serde_json::from_str(&raw)
+                        .map_err(|e| StorageError::Backend(e.to_string()))?;
+                    Ok(AgentRecord {
+                        workspace_id: row.get("workspace_id"),
+                        agent_id: row.get("agent_id"),
+                        name: row.get("name"),
+                        version: row.get::<i64, _>("latest_version") as u64,
+                        provider: row.get("provider"),
+                        model: row.get("model"),
+                        harness: row.get("harness"),
+                        spec,
+                        created_at_ms: row.get("created_at_ms"),
+                        updated_at_ms: row.get("updated_at_ms"),
+                    })
+                })
+                .transpose()
+            }
+
+            async fn list_agents(
+                &self,
+                workspace_id: &str,
+            ) -> Result<Vec<AgentRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version, \
+                            v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms \
+                     FROM agents a \
+                     JOIN agent_versions v ON v.workspace_id = a.workspace_id AND v.agent_id = a.agent_id AND v.version = a.latest_version \
+                     WHERE a.workspace_id = {p1} \
+                     ORDER BY a.created_at_ms ASC, a.agent_id ASC",
+                    p1 = p(d, 1),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                rows.into_iter()
+                    .map(|row| {
+                        let raw: String = row.get("spec_json");
+                        let spec = serde_json::from_str(&raw)
+                            .map_err(|e| StorageError::Backend(e.to_string()))?;
+                        Ok(AgentRecord {
+                            workspace_id: row.get("workspace_id"),
+                            agent_id: row.get("agent_id"),
+                            name: row.get("name"),
+                            version: row.get::<i64, _>("latest_version") as u64,
+                            provider: row.get("provider"),
+                            model: row.get("model"),
+                            harness: row.get("harness"),
+                            spec,
+                            created_at_ms: row.get("created_at_ms"),
+                            updated_at_ms: row.get("updated_at_ms"),
+                        })
+                    })
+                    .collect()
+            }
+
+            async fn create_session(
+                &self,
+                session: SessionRecord,
+            ) -> Result<SessionRecord, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "INSERT INTO sessions (workspace_id, session_id, agent_id, agent_version, config_json, status, created_at_ms, updated_at_ms) \
+                     VALUES ({p1}, {p2}, {p3}, {p4}, {p5}, {p6}, {p7}, {p8})",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                    p5 = p(d, 5),
+                    p6 = p(d, 6),
+                    p7 = p(d, 7),
+                    p8 = p(d, 8),
+                );
+                sqlx::query(&sql)
+                    .bind(&session.workspace_id)
+                    .bind(&session.session_id)
+                    .bind(&session.agent_id)
+                    .bind(session.agent_version as i64)
+                    .bind(session.config.to_string())
+                    .bind(&session.status)
+                    .bind(session.created_at_ms)
+                    .bind(session.updated_at_ms)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(session)
+            }
+
+            async fn get_session(
+                &self,
+                workspace_id: &str,
+                session_id: &str,
+            ) -> Result<Option<SessionRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, session_id, agent_id, agent_version, config_json, status, created_at_ms, updated_at_ms \
+                     FROM sessions WHERE workspace_id = {p1} AND session_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let opt = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(session_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                opt.map(|row| {
+                    let raw: String = row.get("config_json");
+                    let config = serde_json::from_str(&raw)
+                        .map_err(|e| StorageError::Backend(e.to_string()))?;
+                    Ok(SessionRecord {
+                        workspace_id: row.get("workspace_id"),
+                        session_id: row.get("session_id"),
+                        agent_id: row.get("agent_id"),
+                        agent_version: row.get::<i64, _>("agent_version") as u64,
+                        config,
+                        status: row.get("status"),
+                        created_at_ms: row.get("created_at_ms"),
+                        updated_at_ms: row.get("updated_at_ms"),
+                    })
+                })
+                .transpose()
+            }
+
+            async fn list_sessions(
+                &self,
+                workspace_id: &str,
+            ) -> Result<Vec<SessionRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, session_id, agent_id, agent_version, config_json, status, created_at_ms, updated_at_ms \
+                     FROM sessions WHERE workspace_id = {p1} \
+                     ORDER BY created_at_ms ASC, session_id ASC",
+                    p1 = p(d, 1),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                rows.into_iter()
+                    .map(|row| {
+                        let raw: String = row.get("config_json");
+                        let config = serde_json::from_str(&raw)
+                            .map_err(|e| StorageError::Backend(e.to_string()))?;
+                        Ok(SessionRecord {
+                            workspace_id: row.get("workspace_id"),
+                            session_id: row.get("session_id"),
+                            agent_id: row.get("agent_id"),
+                            agent_version: row.get::<i64, _>("agent_version") as u64,
+                            config,
+                            status: row.get("status"),
+                            created_at_ms: row.get("created_at_ms"),
+                            updated_at_ms: row.get("updated_at_ms"),
+                        })
+                    })
+                    .collect()
+            }
+
+            async fn upsert_bond(&self, bond: BondRecord) -> Result<BondRecord, StorageError> {
+                let sql = upsert_bond_sql($dialect);
+                sqlx::query(&sql)
+                    .bind(&bond.workspace_id)
+                    .bind(&bond.bond_id)
+                    .bind(&bond.kind)
+                    .bind(&bond.endpoint)
+                    .bind(bond.config.to_string())
+                    .bind(&bond.status)
+                    .bind(bond.created_at_ms)
+                    .bind(bond.updated_at_ms)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(bond)
+            }
+
+            async fn list_bonds(&self, workspace_id: &str) -> Result<Vec<BondRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms \
+                     FROM bonds WHERE workspace_id = {p1} \
+                     ORDER BY created_at_ms ASC, bond_id ASC",
+                    p1 = p(d, 1),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                rows.into_iter()
+                    .map(|row| {
+                        let raw: String = row.get("config_json");
+                        let config = serde_json::from_str(&raw)
+                            .map_err(|e| StorageError::Backend(e.to_string()))?;
+                        Ok(BondRecord {
+                            workspace_id: row.get("workspace_id"),
+                            bond_id: row.get("bond_id"),
+                            kind: row.get("kind"),
+                            endpoint: row.get("endpoint"),
+                            config,
+                            status: row.get("status"),
+                            created_at_ms: row.get("created_at_ms"),
+                            updated_at_ms: row.get("updated_at_ms"),
+                        })
+                    })
+                    .collect()
+            }
+        }
+    };
+}
+
+trait SqlxDbMarker {
+    type Db: sqlx::Database;
+}
+
+impl SqlxDbMarker for SqlxSqliteStorage {
+    type Db = sqlx::Sqlite;
+}
+impl SqlxDbMarker for SqlxPostgresStorage {
+    type Db = sqlx::Postgres;
+}
+impl SqlxDbMarker for SqlxMysqlStorage {
+    type Db = sqlx::MySql;
+}
+
+impl_sqlx_storage!(SqlxSqliteStorage, SqlDialect::Sqlite);
+impl_sqlx_storage!(SqlxPostgresStorage, SqlDialect::Postgres);
+impl_sqlx_storage!(SqlxMysqlStorage, SqlDialect::Mysql);
