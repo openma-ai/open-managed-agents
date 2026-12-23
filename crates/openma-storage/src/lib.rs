@@ -7,6 +7,7 @@
 pub mod cas_sql;
 pub mod d1;
 pub mod memory;
+#[cfg(feature = "sqlx-backend")]
 pub mod sqlx_store;
 pub mod tck;
 

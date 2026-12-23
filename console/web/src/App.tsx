@@ -24,6 +24,56 @@ interface EngineBridge {
   readonly run: (action: (h: SessionStreamEngineHandle) => Effect.Effect<ConsoleEngineSnapshot, unknown>) => void;
 }
 
+interface KernelSectionDescriptor {
+  readonly route: string;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly invariants: ReadonlyArray<string>;
+}
+
+const CORE_KERNEL_SECTIONS: ReadonlyArray<KernelSectionDescriptor> = [
+  {
+    route: "/agents",
+    title: "Agents & Versioned Specs",
+    subtitle: "Immutable agent revisions ordered by (created_at_ms, id) with ShieldLevel & Budget policies.",
+    invariants: [
+      "Zero physical pk in API cursors or sort orders (INV-S5)",
+      "ShieldLevel lattice monotonicity: child <= parent (INV-S4)",
+      "Pure Sans-I/O POMDP kernel compiles to wasm32-unknown-unknown",
+    ],
+  },
+  {
+    route: "/memory",
+    title: "Memory Stores & FUSE Mounts",
+    subtitle: "Versioned workspace memory stores exposed as read/write Priors or sandbox FUSE mounts.",
+    invariants: [
+      "Strictly inside 16+2 Pure Kernel tables (memory_stores / memories / memory_versions)",
+      "Zero FOREIGN KEY clauses across PostgreSQL, MySQL, SQLite, and Cloudflare D1",
+      "Content-versioned updates preserve deterministic belief reconstruction",
+    ],
+  },
+  {
+    route: "/vaults",
+    title: "Vaults & Credential Isolation",
+    subtitle: "Short-lived per-route credential resolution with zero secret injection into LLM prompts.",
+    invariants: [
+      "Credentials resolve inside outer Bonds only at execution time",
+      "401/403 auth errors bypass network cooldown for instant recovery (INV-S7)",
+      "Zero secret material persisted in session_events EventLog",
+    ],
+  },
+  {
+    route: "/skills",
+    title: "Skills (POMDP Options)",
+    subtitle: "Versioned hierarchical Options <I, pi, beta> with progressive disclosure into Belief.",
+    invariants: [
+      "Child Option budget cannot exceed parent remaining budget (INV-S4)",
+      "Deferred tool schemas load monotonically to preserve Prompt Cache prefix",
+      "External tools execute via isomorphic RequiresAction Cold Hibernation",
+    ],
+  },
+];
+
 function createEngineBridge(
   sessionId: string,
   authPlugin: AuthPluginUi,
@@ -101,6 +151,8 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const events = useSyncExternalStore(bridge.subscribe, bridge.getEvents);
   const state = snapshot.machine.state;
   const activeBond = bondPlugins.find((p) => p.descriptor.navItems.some((n) => n.route === activeRoute));
+  const activeKernelSection = CORE_KERNEL_SECTIONS.find((s) => s.route === activeRoute);
+  const watermarkEntries = Object.entries(snapshot.watermarks);
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -112,6 +164,9 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
           <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
             ILVM + Effect-TS
           </span>
+          <span className="rounded bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-400">
+            {apiBaseUrl ? `Live: ${apiBaseUrl}` : "Local Scripted Mode"}
+          </span>
         </div>
         {authPlugin.renderBadge(
           () => bridge.run((h) => h.authenticateFromPlugin),
@@ -120,7 +175,7 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
       </header>
 
       <div className="flex flex-1">
-        <aside className="w-56 border-r border-zinc-800 p-3">
+        <aside className="w-60 border-r border-zinc-800 p-3">
           <div className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
             Core Kernel
           </div>
@@ -140,7 +195,7 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
           {bondPlugins.length > 0 && (
             <>
               <div className="mb-2 mt-4 px-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                Bond Plugins
+                Bond Plugins ({bondPlugins.length})
               </div>
               {bondPlugins.flatMap((plugin) =>
                 plugin.descriptor.navItems.map((nav) => (
@@ -165,6 +220,20 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
         <main className="flex-1 p-6">
           {activeBond ? (
             activeBond.renderPage()
+          ) : activeKernelSection ? (
+            <section className="space-y-4 rounded-lg border border-zinc-800 bg-zinc-900/60 p-5">
+              <div>
+                <h1 className="text-sm font-semibold text-white">{activeKernelSection.title}</h1>
+                <p className="mt-1 text-xs text-zinc-400">{activeKernelSection.subtitle}</p>
+              </div>
+              <ul className="space-y-1.5 text-xs text-zinc-300">
+                {activeKernelSection.invariants.map((item) => (
+                  <li key={item} className="rounded border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 font-mono">
+                    {item}
+                  </li>
+                ))}
+              </ul>
+            </section>
           ) : (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
@@ -173,10 +242,22 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                     Session Stream ({snapshot.sessionId})
                   </h1>
                   <p className="mt-1 font-mono text-xs text-zinc-400">
-                    stream={state.stream} · epoch={state.reconnect_epoch} · watermark={state.watermark_seq} · submit={state.submit} · events={events.length}
+                    stream={state.stream} · epoch={state.reconnect_epoch} · watermark={state.watermark_seq} · submit={state.submit} · approval={state.approval} · events={events.length}
                   </p>
+                  {watermarkEntries.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {watermarkEntries.map(([tid, seq]) => (
+                        <span
+                          key={tid}
+                          className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-zinc-300"
+                        >
+                          {tid}:{seq}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
                     onClick={() => bridge.run((h) => h.connect)}
@@ -191,8 +272,62 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                   >
                     Send Event
                   </button>
+                  {state.submit === "UnknownOutcome" && (
+                    <button
+                      type="button"
+                      onClick={() => bridge.run((h) => h.reconcileAmbiguousSubmit)}
+                      className="rounded bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500"
+                    >
+                      Reconcile Snapshot
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => bridge.run((h) => h.dropStream)}
+                    className="rounded bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-700"
+                  >
+                    Drop Stream
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => bridge.run((h) => h.close)}
+                    className="rounded bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-400 hover:bg-zinc-800"
+                  >
+                    Close
+                  </button>
                 </div>
               </div>
+
+              <section className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    Append-Only EventLog Timeline
+                  </h2>
+                  <span className="font-mono text-[11px] text-zinc-500">
+                    cursor = (thread_id, thread_seq)
+                  </span>
+                </div>
+                {events.length === 0 ? (
+                  <p className="mt-3 text-xs text-zinc-500">
+                    No events streamed yet. Authenticate and click Connect SSE or Send Event.
+                  </p>
+                ) : (
+                  <div className="mt-3 max-h-64 space-y-1.5 overflow-y-auto font-mono text-xs">
+                    {events.map((ev) => (
+                      <div
+                        key={ev.event_id}
+                        className="flex items-center justify-between gap-3 rounded border border-zinc-800/80 bg-zinc-950/60 px-3 py-1.5"
+                      >
+                        <span className="text-indigo-400">
+                          {ev.thread_id}#{ev.thread_seq}
+                        </span>
+                        <span className="text-zinc-200">{ev.event_type}</span>
+                        <span className="truncate text-zinc-500">{JSON.stringify(ev.payload)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
 
               <div className="grid gap-3 md:grid-cols-2">
                 {bondPlugins.map((plugin) => (

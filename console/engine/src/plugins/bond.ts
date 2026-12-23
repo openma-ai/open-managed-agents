@@ -1,6 +1,6 @@
 import { Context, Effect, Layer } from "effect";
 
-export type BondPluginKind = "channel" | "environment" | "server_tool";
+export type BondPluginKind = "channel" | "environment" | "mcp" | "code_mode" | "server_tool";
 
 export interface BondNavContribution {
   readonly id: string;
@@ -69,4 +69,20 @@ export const EnvironmentBondPluginDescriptor: BondPluginDescriptor = {
   displayName: "Environment Bonds",
   navItems: [{ id: "env-instances", label: "Environments", route: "/bonds/environments" }],
   sessionPanels: [{ id: "env-lease-status", title: "Environment Lease & FUSE" }],
+};
+
+export const McpBondPluginDescriptor: BondPluginDescriptor = {
+  id: "bond-mcp",
+  kind: "mcp",
+  displayName: "MCP Bonds",
+  navItems: [{ id: "mcp-servers", label: "MCP Discovery", route: "/bonds/mcp" }],
+  sessionPanels: [{ id: "mcp-prefix-freeze", title: "MCP Discovery & Prefix Freeze" }],
+};
+
+export const CodeModeBondPluginDescriptor: BondPluginDescriptor = {
+  id: "bond-code-mode",
+  kind: "code_mode",
+  displayName: "Durable Code Mode",
+  navItems: [{ id: "code-mode-runs", label: "Code Mode (Durable)", route: "/bonds/code-mode" }],
+  sessionPanels: [{ id: "code-mode-replay", title: "Durable Code-Mode Replay" }],
 };

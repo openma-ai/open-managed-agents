@@ -1,0 +1,13 @@
+[package]
+name = "openma-worker-cf"
+description = "Cloudflare Workers Ring 3 Runtime Shell for Open Managed Agents v2 — wasm32-clean Pareto optimum (millisecond-burst SessionDO + CF Queue CPU offload + atomic D1 batching)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openma-core.workspace = true
+openma-storage = { path = "../openma-storage", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

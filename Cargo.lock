@@ -951,11 +951,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "openma-bond-code-mode"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "openma-core",
+ "openma-storage",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "openma-bond-env-local"
 version = "2.0.0-alpha.0"
 dependencies = [
  "openma-core",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "openma-bond-matter"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "async-trait",
+ "openma-core",
+ "openma-storage",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
  "tokio",
 ]
 
@@ -1019,12 +1045,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "openma-vercel"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "axum",
+ "openma-core",
+ "openma-storage",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "openma-wasm"
 version = "2.0.0-alpha.0"
 dependencies = [
  "openma-core",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "openma-worker-cf"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "openma-core",
+ "openma-storage",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

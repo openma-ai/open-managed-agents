@@ -1,0 +1,16 @@
+[package]
+name = "openma-bond-matter"
+description = "Lightweight Channel Bond (OpenMatter v2) for Open Managed Agents v2 — direct EventLog ingress/egress retiring v1's 5-hop MCP bridge."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+openma-core.workspace = true
+openma-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

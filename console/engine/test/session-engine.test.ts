@@ -2,7 +2,9 @@ import { Effect, Layer } from "effect";
 import { describe, expect, it } from "vitest";
 import {
   BondPluginRegistry,
+  CodeModeBondPluginDescriptor,
   EnvironmentBondPluginDescriptor,
+  McpBondPluginDescriptor,
   OpenMatterBondPluginDescriptor,
   checkInvariants,
   initialState,
@@ -89,10 +91,12 @@ describe("Console v2 Engine (ILVM + Effect-TS + Auth/Bond Plugins)", () => {
     expect(violation?.id).toBe("INV_CSS_STREAM_REQUIRES_AUTH");
   });
 
-  it("hot-plugs AuthPlugin and BondPlugin (OpenMatter + Environment) via Effect Layers", async () => {
+  it("hot-plugs AuthPlugin and BondPlugin (OpenMatter + Environment + MCP + CodeMode) via Effect Layers", async () => {
     const registryLayer = makeBondPluginRegistryLayer([
       OpenMatterBondPluginDescriptor,
       EnvironmentBondPluginDescriptor,
+      McpBondPluginDescriptor,
+      CodeModeBondPluginDescriptor,
     ]);
 
     const result = await Effect.runPromise(
@@ -100,12 +104,21 @@ describe("Console v2 Engine (ILVM + Effect-TS + Auth/Bond Plugins)", () => {
         const reg = yield* BondPluginRegistry;
         const all = yield* reg.list;
         const channels = yield* reg.listByKind("channel");
-        return { all, channels };
+        const mcp = yield* reg.listByKind("mcp");
+        const codeMode = yield* reg.listByKind("code_mode");
+        return { all, channels, mcp, codeMode };
       }).pipe(Effect.provide(registryLayer)),
     );
 
-    expect(result.all.map((p) => p.id)).toEqual(["bond-openmatter", "bond-environment"]);
+    expect(result.all.map((p) => p.id)).toEqual([
+      "bond-openmatter",
+      "bond-environment",
+      "bond-mcp",
+      "bond-code-mode",
+    ]);
     expect(result.channels).toHaveLength(1);
     expect(result.channels[0]?.navItems[0]?.route).toBe("/bonds/matter");
+    expect(result.mcp[0]?.navItems[0]?.route).toBe("/bonds/mcp");
+    expect(result.codeMode[0]?.navItems[0]?.route).toBe("/bonds/code-mode");
   });
 });
