@@ -1,21 +1,30 @@
 //! Composition-root adapters bridging concrete Outer Ring Bond crates (`bonds/env-local`,
-//! `bonds/mcp`) to Ring 3 runtime ports (`crate::ports`).
+//! `bonds/mcp`, `bonds/code-mode`, `bonds/matter`, and remote language-agnostic HTTP
+//! Environment Bonds such as `bonds/env-bond-ts`) to Ring 3 runtime ports (`crate::ports`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use openma_bond_code_mode::{DurableCodeExecutor, parse_code_mode_script};
 use openma_bond_env_local::LocalEnvironmentBond;
+use openma_bond_matter::{
+    InboundMatterMessage, MatterChannelBridge, MatterChannelStore, MatterPlatformClient,
+};
 use openma_bond_mcp::{
     McpBondStore, McpDiscoveryState, McpToolDefinition, build_compact_catalog_index,
     search_mcp_tools,
 };
+use openma_core::bonds::{EnvironmentBondRequest, EnvironmentBondResponse};
 use openma_core::pomdp::{Action, Observation};
-use openma_storage::ThreadKey;
+use openma_storage::{StoragePort, ThreadKey};
 use tokio::sync::Notify;
 
-use crate::ports::{EnvironmentBondFactory, EnvironmentSession, McpBondPort, McpCatalogSnapshot};
+use crate::ports::{
+    CodeModeBondPort, EnvironmentBondFactory, EnvironmentSession, MatterBondPort, McpBondPort,
+    McpCatalogSnapshot,
+};
 
 struct LocalEnvSessionAdapter(LocalEnvironmentBond);
 
@@ -253,5 +262,452 @@ impl McpBondPort for McpBondPortAdapter {
             }));
         }
         unlocked
+    }
+}
+
+/// Zero-dep RFC 4648 base64 encoder for language-agnostic Environment Bond `write_file`.
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Remote HTTP/CRI Environment Bond session speaking OpenMA v2's language-agnostic
+/// `POST /v1/env-bond` protocol (drives `bonds/env-bond-ts`, Docker/Kata/Firecracker workers,
+/// or Cloudflare Service Binding adapters transparently).
+pub struct RemoteEnvironmentSession {
+    http: reqwest::Client,
+    endpoint_url: String,
+    template_id: String,
+    workspace_id: String,
+    session_id: String,
+    owner_id: String,
+    instance_id: Option<String>,
+    epoch: u64,
+    tombstoned: bool,
+}
+
+impl RemoteEnvironmentSession {
+    async fn post_op(
+        &self,
+        req: &EnvironmentBondRequest,
+    ) -> Result<EnvironmentBondResponse, String> {
+        let resp = self
+            .http
+            .post(&self.endpoint_url)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| format!("remote env-bond HTTP error: {e}"))?;
+        resp.json::<EnvironmentBondResponse>()
+            .await
+            .map_err(|e| format!("remote env-bond JSON decode error: {e}"))
+    }
+
+    async fn ensure_leased(&mut self) -> Result<(String, u64), String> {
+        if self.tombstoned {
+            return Err("remote environment instance already tombstoned".to_string());
+        }
+        if let Some(ref id) = self.instance_id
+            && self.epoch >= 1
+        {
+            return Ok((id.clone(), self.epoch));
+        }
+
+        let prov = self
+            .post_op(&EnvironmentBondRequest::Provision {
+                template_id: self.template_id.clone(),
+                workspace_id: self.workspace_id.clone(),
+                session_id: self.session_id.clone(),
+                mount_memory_stores: Vec::new(),
+            })
+            .await?;
+        let instance_id = match prov {
+            EnvironmentBondResponse::Ok { instance_id, .. } => instance_id,
+            EnvironmentBondResponse::Rejected { code, message } => {
+                return Err(format!("provision rejected ({code}): {message}"));
+            }
+            EnvironmentBondResponse::Ambiguous { reason } => {
+                return Err(format!("provision ambiguous: {reason}"));
+            }
+        };
+
+        let claim = self
+            .post_op(&EnvironmentBondRequest::ClaimLease {
+                instance_id: instance_id.clone(),
+                expected_epoch: 0,
+                owner_id: self.owner_id.clone(),
+                ttl_ms: 60_000,
+            })
+            .await?;
+        match claim {
+            EnvironmentBondResponse::Ok { epoch, .. } => {
+                self.instance_id = Some(instance_id.clone());
+                self.epoch = epoch;
+                Ok((instance_id, epoch))
+            }
+            EnvironmentBondResponse::Rejected { code, message } => {
+                Err(format!("claim_lease rejected ({code}): {message}"))
+            }
+            EnvironmentBondResponse::Ambiguous { reason } => {
+                Err(format!("claim_lease ambiguous: {reason}"))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl EnvironmentSession for RemoteEnvironmentSession {
+    fn root_display(&self) -> String {
+        match &self.instance_id {
+            Some(id) => format!("{}#{id}", self.endpoint_url),
+            None => self.endpoint_url.clone(),
+        }
+    }
+
+    fn lease_epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn lease_state_label(&self) -> String {
+        if self.tombstoned {
+            "Tombstoned".to_string()
+        } else if self.epoch >= 1 {
+            "Active".to_string()
+        } else {
+            "Uninitialized".to_string()
+        }
+    }
+
+    async fn step_async(&mut self, action: &Action, default_timeout: Duration) -> Observation {
+        let (instance_id, lease_epoch) = match self.ensure_leased().await {
+            Ok(v) => v,
+            Err(reason) => {
+                return Observation::Ambiguous {
+                    action_id: action.id.clone(),
+                    reason,
+                };
+            }
+        };
+
+        let req = match action.kind.as_str() {
+            "list_dir" => {
+                let rel = action
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(".");
+                EnvironmentBondRequest::ExecCommand {
+                    instance_id,
+                    lease_epoch,
+                    command: if rel == "." {
+                        "ls".to_string()
+                    } else {
+                        format!("ls {rel}")
+                    },
+                    timeout_ms: default_timeout.as_millis() as u64,
+                }
+            }
+            "read_file" => EnvironmentBondRequest::ReadFile {
+                instance_id,
+                lease_epoch,
+                path: action
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            },
+            "write_file" => {
+                let content = action
+                    .params
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                EnvironmentBondRequest::WriteFile {
+                    instance_id,
+                    lease_epoch,
+                    path: action
+                        .params
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    content_base64: encode_base64(content.as_bytes()),
+                }
+            }
+            "bash" => {
+                let timeout_ms = action
+                    .params
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .map(|ms| ms.max(1).min(default_timeout.as_millis() as u64))
+                    .unwrap_or(default_timeout.as_millis() as u64);
+                EnvironmentBondRequest::ExecCommand {
+                    instance_id,
+                    lease_epoch,
+                    command: action
+                        .params
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    timeout_ms,
+                }
+            }
+            other => {
+                return Observation::Deterministic {
+                    action_id: action.id.clone(),
+                    payload: serde_json::json!({ "error": format!("unknown remote tool `{other}`") }),
+                    cost_picodollars: 0,
+                };
+            }
+        };
+
+        match self.post_op(&req).await {
+            Ok(EnvironmentBondResponse::Ok { payload, .. }) => Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload,
+                cost_picodollars: 0,
+            },
+            Ok(EnvironmentBondResponse::Rejected { code, message }) => Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({ "error": message, "code": code }),
+                cost_picodollars: 0,
+            },
+            Ok(EnvironmentBondResponse::Ambiguous { reason }) => Observation::Ambiguous {
+                action_id: action.id.clone(),
+                reason,
+            },
+            Err(reason) => Observation::Ambiguous {
+                action_id: action.id.clone(),
+                reason,
+            },
+        }
+    }
+
+    fn release_and_tombstone(&mut self) -> Result<(), String> {
+        self.tombstoned = true;
+        if let Some(instance_id) = self.instance_id.take() {
+            let http = self.http.clone();
+            let url = self.endpoint_url.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = http
+                        .post(&url)
+                        .json(&EnvironmentBondRequest::Tombstone { instance_id })
+                        .send()
+                        .await;
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Factory wiring a remote HTTP Environment Bond (e.g., `bonds/env-bond-ts`) into `BrainRunner`.
+#[derive(Debug, Clone)]
+pub struct RemoteEnvironmentBondFactory {
+    endpoint_url: String,
+    template_id: String,
+    workspace_id: String,
+}
+
+impl RemoteEnvironmentBondFactory {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        let raw = base_url.into();
+        let endpoint_url = if raw.ends_with("/v1/env-bond") {
+            raw
+        } else {
+            format!("{}/v1/env-bond", raw.trim_end_matches('/'))
+        };
+        Self {
+            endpoint_url,
+            template_id: "default".to_string(),
+            workspace_id: "default".to_string(),
+        }
+    }
+}
+
+impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
+    fn provision_and_claim(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+    ) -> Result<Box<dyn EnvironmentSession>, String> {
+        Ok(Box::new(RemoteEnvironmentSession {
+            http: reqwest::Client::new(),
+            endpoint_url: self.endpoint_url.clone(),
+            template_id: self.template_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            session_id: session_id.to_string(),
+            owner_id: format!("host_{session_id}_{thread_id}"),
+            instance_id: None,
+            epoch: 0,
+            tombstoned: false,
+        }))
+    }
+}
+
+/// Composition-root adapter bridging `bonds/code-mode` (`DurableCodeExecutor`) to `CodeModeBondPort`.
+pub struct CodeModeBondPortAdapter {
+    storage: Arc<dyn StoragePort>,
+    executor: DurableCodeExecutor,
+}
+
+impl CodeModeBondPortAdapter {
+    pub fn new(storage: Arc<dyn StoragePort>) -> Self {
+        Self {
+            storage,
+            executor: DurableCodeExecutor::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl CodeModeBondPort for CodeModeBondPortAdapter {
+    async fn run_script_step(
+        &self,
+        key: &ThreadKey,
+        run_id: &str,
+        script_source: &str,
+        owner_id: &str,
+        expected_epoch: u64,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, String> {
+        let script = parse_code_mode_script(script_source).map_err(|e| e.to_string())?;
+        let outcome = self
+            .executor
+            .run_step(
+                self.storage.as_ref(),
+                key,
+                run_id,
+                &script,
+                owner_id,
+                expected_epoch,
+                now_ms,
+                30_000,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(outcome).map_err(|e| e.to_string())
+    }
+}
+
+/// Default local stdout/no-op Matter platform client for single-binary trial deployments.
+#[derive(Debug, Default)]
+pub struct LocalLogMatterClient;
+
+#[async_trait]
+impl MatterPlatformClient for LocalLogMatterClient {
+    async fn post_reply(
+        &self,
+        platform: &str,
+        external_thread_id: &str,
+        _text: &str,
+    ) -> Result<String, String> {
+        Ok(format!("local_matter_{platform}_{external_thread_id}"))
+    }
+
+    async fn add_reaction(
+        &self,
+        platform: &str,
+        external_thread_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<String, String> {
+        Ok(format!(
+            "local_react_{platform}_{external_thread_id}_{message_id}_{emoji}"
+        ))
+    }
+}
+
+/// Composition-root adapter bridging `bonds/matter` (`MatterChannelBridge`) to `MatterBondPort`.
+pub struct MatterBondPortAdapter {
+    bridge: MatterChannelBridge<dyn StoragePort, dyn MatterChannelStore, dyn MatterPlatformClient>,
+}
+
+impl MatterBondPortAdapter {
+    pub fn new(
+        storage: Arc<dyn StoragePort>,
+        matter_store: Arc<dyn MatterChannelStore>,
+        client: Arc<dyn MatterPlatformClient>,
+    ) -> Self {
+        Self {
+            bridge: MatterChannelBridge::new(storage, matter_store, client),
+        }
+    }
+}
+
+#[async_trait]
+impl MatterBondPort for MatterBondPortAdapter {
+    async fn ingest_inbound(
+        &self,
+        workspace_id: &str,
+        payload: serde_json::Value,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, String> {
+        let msg = InboundMatterMessage {
+            workspace_id: workspace_id.to_string(),
+            platform: payload["platform"]
+                .as_str()
+                .ok_or_else(|| "missing field `platform`".to_string())?
+                .to_string(),
+            external_thread_id: payload["external_thread_id"]
+                .as_str()
+                .ok_or_else(|| "missing field `external_thread_id`".to_string())?
+                .to_string(),
+            external_msg_id: payload["external_msg_id"]
+                .as_str()
+                .ok_or_else(|| "missing field `external_msg_id`".to_string())?
+                .to_string(),
+            sender_id: payload["sender_id"]
+                .as_str()
+                .unwrap_or("external_user")
+                .to_string(),
+            text: payload["text"].as_str().unwrap_or("").to_string(),
+            default_agent_id: payload["agent_id"]
+                .as_str()
+                .unwrap_or("agt_default")
+                .to_string(),
+            received_at_ms: now_ms,
+        };
+        let outcome = self
+            .bridge
+            .ingest_inbound_message(&msg)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(outcome).map_err(|e| e.to_string())
+    }
+
+    async fn dispatch_outbound(
+        &self,
+        key: &ThreadKey,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, String> {
+        let delivered = self
+            .bridge
+            .dispatch_outbound_custom_tools(key, now_ms)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(delivered).map_err(|e| e.to_string())
     }
 }

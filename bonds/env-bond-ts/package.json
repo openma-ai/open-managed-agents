@@ -1,0 +1,13 @@
+{
+  "name": "@openma/env-bond-ts",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "description": "Language-agnostic TypeScript Environment Bond bridge (CRI/CSI wire protocol) wrapping v1 cloud sandbox adapters (E2B / Modal / Daytona / CF Sandbox / OpenSandbox) for sidecar, microservice, or Cloudflare Service Binding deployment.",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "scripts": {
+    "test": "node --test test/env-bond-ts.test.mjs",
+    "start": "node src/cli.mjs"
+  }
+}

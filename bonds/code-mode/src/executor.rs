@@ -161,7 +161,7 @@ impl DurableCodeExecutor {
     /// 5. Once all steps have results in EventLog, resolves `return_template`, emits
     ///    `agent.code_run_completed`, and settles the thread (`StoragePort::settle_thread`).
     #[allow(clippy::too_many_arguments)]
-    pub async fn run_step<S: StoragePort>(
+    pub async fn run_step<S: StoragePort + ?Sized>(
         &self,
         store: &S,
         key: &ThreadKey,
@@ -450,7 +450,7 @@ impl DurableCodeExecutor {
     /// which atomically wakes a Cold-Hibernated `RequiresAction` thread via
     /// `StoragePort::append_user_events` (`closes_open_call() == true`).
     #[allow(clippy::too_many_arguments)]
-    pub async fn submit_step_result<S: StoragePort>(
+    pub async fn submit_step_result<S: StoragePort + ?Sized>(
         &self,
         store: &S,
         key: &ThreadKey,

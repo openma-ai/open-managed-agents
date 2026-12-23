@@ -27,7 +27,7 @@ use tower_http::cors::CorsLayer;
 use crate::auth::{AuthError, AuthShell};
 use crate::doorbell::SessionDoorbell;
 use crate::idempotency::{HttpIdempotencyStore, IdemLookup};
-use crate::ports::McpBondPort;
+use crate::ports::{CodeModeBondPort, MatterBondPort, McpBondPort};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -37,6 +37,8 @@ pub struct AppState {
     pub doorbell: Arc<SessionDoorbell>,
     pub brain_wake: Arc<Notify>,
     pub mcp_port: Option<Arc<dyn McpBondPort>>,
+    pub code_mode_port: Option<Arc<dyn CodeModeBondPort>>,
+    pub matter_port: Option<Arc<dyn MatterBondPort>>,
     pub mcp_wake: Arc<Notify>,
     pub mcp_ready_notify: Arc<Notify>,
     id_seq: Arc<AtomicU64>,
@@ -51,6 +53,8 @@ impl AppState {
             doorbell: Arc::new(SessionDoorbell::new()),
             brain_wake: Arc::new(Notify::new()),
             mcp_port: None,
+            code_mode_port: None,
+            matter_port: None,
             mcp_wake: Arc::new(Notify::new()),
             mcp_ready_notify: Arc::new(Notify::new()),
             id_seq: Arc::new(AtomicU64::new(1)),
@@ -59,6 +63,16 @@ impl AppState {
 
     pub fn with_mcp_port(mut self, mcp_port: Arc<dyn McpBondPort>) -> Self {
         self.mcp_port = Some(mcp_port);
+        self
+    }
+
+    pub fn with_code_mode_port(mut self, code_mode_port: Arc<dyn CodeModeBondPort>) -> Self {
+        self.code_mode_port = Some(code_mode_port);
+        self
+    }
+
+    pub fn with_matter_port(mut self, matter_port: Arc<dyn MatterBondPort>) -> Self {
+        self.matter_port = Some(matter_port);
         self
     }
 
@@ -92,6 +106,8 @@ pub fn build_router(state: AppState) -> Router {
             get(get_thread_head),
         )
         .route("/v1/bonds", post(upsert_bond).get(list_bonds))
+        .route("/v1/bonds/code-mode/runs", post(run_code_mode_step))
+        .route("/v1/bonds/matter/inbound", post(ingest_matter_inbound))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -621,5 +637,89 @@ async fn list_bonds(State(state): State<AppState>, headers: HeaderMap) -> Respon
     match state.storage.list_bonds(&principal.workspace_id).await {
         Ok(items) => Json(serde_json::json!({ "data": items })).into_response(),
         Err(e) => map_storage_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CodeModeRunRequest {
+    session_id: String,
+    #[serde(default = "default_thread_id")]
+    thread_id: String,
+    run_id: String,
+    script: String,
+    #[serde(default = "default_code_owner")]
+    owner_id: String,
+    #[serde(default)]
+    expected_epoch: u64,
+}
+
+fn default_thread_id() -> String {
+    "main".to_string()
+}
+
+fn default_code_owner() -> String {
+    "openma-host-code-mode".to_string()
+}
+
+async fn run_code_mode_step(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CodeModeRunRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.code_mode_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "code_mode_bond_unavailable",
+            "CodeModeBondPort is not mounted on this host",
+        );
+    };
+    let key = ThreadKey::new(&principal.workspace_id, &req.session_id, &req.thread_id);
+    match port
+        .run_script_step(
+            &key,
+            &req.run_id,
+            &req.script,
+            &req.owner_id,
+            req.expected_epoch,
+            state.now_ms(),
+        )
+        .await
+    {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(msg) => json_error(StatusCode::CONFLICT, "code_mode_error", msg),
+    }
+}
+
+async fn ingest_matter_inbound(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    match port
+        .ingest_inbound(&principal.workspace_id, payload, state.now_ms())
+        .await
+    {
+        Ok(outcome) => {
+            if outcome.get("Appended").is_some() {
+                state.brain_wake.notify_one();
+            }
+            (StatusCode::OK, Json(outcome)).into_response()
+        }
+        Err(msg) => json_error(StatusCode::BAD_REQUEST, "matter_inbound_error", msg),
     }
 }

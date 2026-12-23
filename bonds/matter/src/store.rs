@@ -56,6 +56,12 @@ pub struct SqlxSqliteMatterStore {
 }
 
 impl SqlxSqliteMatterStore {
+    pub async fn from_pool(pool: SqlitePool) -> Result<Self, MatterStoreError> {
+        let store = Self { pool };
+        store.migrate().await?;
+        Ok(store)
+    }
+
     pub async fn connect_in_memory() -> Result<Self, MatterStoreError> {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)

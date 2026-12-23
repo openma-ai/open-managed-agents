@@ -416,23 +416,26 @@ impl StoragePort for InMemoryStorage {
         watermarks: &SessionWatermarkVector,
     ) -> Result<Vec<SessionEventRecord>, StorageError> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
+        let mut tagged: Vec<(i64, SessionEventRecord)> = Vec::new();
         for ((ws, sess, tid), bucket) in &guard.events {
             if ws == workspace_id && sess == session_id {
                 let after = watermarks.seq_for(tid);
+                let mut eff_ts = i64::MIN;
                 for ev in bucket {
                     if ev.thread_seq > after {
-                        out.push(ev.clone());
+                        eff_ts = eff_ts.max(ev.created_at_ms);
+                        tagged.push((eff_ts, ev.clone()));
                     }
                 }
             }
         }
-        out.sort_by(|a, b| {
-            a.created_at_ms
-                .cmp(&b.created_at_ms)
+        tagged.sort_by(|(ta, a), (tb, b)| {
+            ta.cmp(tb)
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+                .then_with(|| a.thread_seq.cmp(&b.thread_seq))
                 .then_with(|| a.event_id.cmp(&b.event_id))
         });
-        Ok(out)
+        Ok(tagged.into_iter().map(|(_, ev)| ev).collect())
     }
 
     async fn read_head(&self, key: &ThreadKey) -> Result<SessionThreadHead, StorageError> {

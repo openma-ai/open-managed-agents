@@ -28,6 +28,10 @@ jobs:
         run: cargo build -p openma-wasm --target wasm32-unknown-unknown
       - name: Check Cloudflare Workers Ring 3 shell for wasm32-unknown-unknown
         run: cargo check -p openma-worker-cf --target wasm32-unknown-unknown
+      - name: Run TS Environment Bond bridge & black-box Conformance Suite
+        run: |
+          node --test bonds/env-bond-ts/test/env-bond-ts.test.mjs
+          node conformance/run-conformance.mjs
       - name: Run v2 architecture boundary checks
         run: node scripts/check-v2.mjs --no-ilvm --boundaries-only
 

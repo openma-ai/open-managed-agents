@@ -59,13 +59,15 @@ pub trait MatterPlatformClient: Send + Sync {
     ) -> Result<String, String>;
 }
 
-pub struct MatterChannelBridge<S: StoragePort, M: MatterChannelStore, C: MatterPlatformClient> {
+pub struct MatterChannelBridge<S: StoragePort + ?Sized, M: MatterChannelStore + ?Sized, C: MatterPlatformClient + ?Sized> {
     kernel_store: Arc<S>,
     matter_store: Arc<M>,
     client: Arc<C>,
 }
 
-impl<S: StoragePort, M: MatterChannelStore, C: MatterPlatformClient> MatterChannelBridge<S, M, C> {
+impl<S: StoragePort + ?Sized, M: MatterChannelStore + ?Sized, C: MatterPlatformClient + ?Sized>
+    MatterChannelBridge<S, M, C>
+{
     pub fn new(kernel_store: Arc<S>, matter_store: Arc<M>, client: Arc<C>) -> Self {
         Self {
             kernel_store,

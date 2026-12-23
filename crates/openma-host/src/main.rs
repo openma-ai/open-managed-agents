@@ -8,15 +8,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use openma_bond_matter::{MatterChannelStore, SqlxSqliteMatterStore};
 use openma_bond_mcp::{
     DemoMcpTransport, McpBondStore, McpBondWorker, McpWorkerConfig, SqlxSqliteMcpBondStore,
 };
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::ApiKeyAuthShell;
-use openma_host::bond_adapters::{LocalEnvironmentBondFactory, McpBondPortAdapter};
+use openma_host::bond_adapters::{
+    CodeModeBondPortAdapter, LocalEnvironmentBondFactory, LocalLogMatterClient,
+    MatterBondPortAdapter, McpBondPortAdapter, RemoteEnvironmentBondFactory,
+};
 use openma_host::brain::{BrainConfig, BrainRunner};
 use openma_host::model_port::DefaultModelPort;
+use openma_host::ports::EnvironmentBondFactory;
 use openma_storage::StoragePort;
 use openma_storage::sqlx_store::{SqlxMysqlStorage, SqlxPostgresStorage, SqlxSqliteStorage};
 
@@ -58,17 +63,24 @@ fn parse_dialect(raw: &str) -> Result<SqlDialect, String> {
 
 async fn connect_storage(
     db_url: &str,
-) -> Result<(Arc<dyn StoragePort>, Option<Arc<dyn McpBondStore>>), String> {
+) -> Result<
+    (
+        Arc<dyn StoragePort>,
+        Option<Arc<dyn McpBondStore>>,
+        Option<Arc<dyn MatterChannelStore>>,
+    ),
+    String,
+> {
     if db_url.starts_with("postgres://") || db_url.starts_with("postgresql://") {
         let s = SqlxPostgresStorage::connect(db_url)
             .await
             .map_err(|e| e.to_string())?;
-        Ok((Arc::new(s), None))
+        Ok((Arc::new(s), None, None))
     } else if db_url.starts_with("mysql://") {
         let s = SqlxMysqlStorage::connect(db_url)
             .await
             .map_err(|e| e.to_string())?;
-        Ok((Arc::new(s), None))
+        Ok((Arc::new(s), None, None))
     } else {
         let s = SqlxSqliteStorage::connect(db_url)
             .await
@@ -76,7 +88,10 @@ async fn connect_storage(
         let mcp = SqlxSqliteMcpBondStore::from_pool(s.pool().clone())
             .await
             .map_err(|e| e.to_string())?;
-        Ok((Arc::new(s), Some(Arc::new(mcp))))
+        let matter = SqlxSqliteMatterStore::from_pool(s.pool().clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((Arc::new(s), Some(Arc::new(mcp)), Some(Arc::new(matter))))
     }
 }
 
@@ -301,6 +316,7 @@ async fn main() {
     let mut api_key =
         std::env::var("OPENMA_API_KEY").unwrap_or_else(|_| "oma_dev_local".into());
     let mut workdir = std::env::temp_dir().join("openma-v2-sandboxes");
+    let mut env_bond_url = std::env::var("OPENMA_ENV_BOND_URL").ok();
     let mut trial_prompt: Option<String> = None;
     let mut mcp_servers: Vec<String> = Vec::new();
     let mut provider = "local-demo".to_string();
@@ -333,6 +349,10 @@ async fn main() {
                 workdir = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
+            "--env-bond-url" if i + 1 < args.len() => {
+                env_bond_url = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--provider" if i + 1 < args.len() => {
                 provider = args[i + 1].clone();
                 i += 2;
@@ -362,7 +382,7 @@ async fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "openma-host v2\n  --role <all|api|brain|mcp-bond|env-bond>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --workdir <sandbox_root_dir>\n  --trial <prompt> [--mcp-server openma-docs] [--provider local-demo|anthropic|openai] [--model <id>]\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
+                    "openma-host v2\n  --role <all|api|brain|mcp-bond|env-bond>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --workdir <sandbox_root_dir>\n  --env-bond-url <http://127.0.0.1:8790>\n  --trial <prompt> [--mcp-server openma-docs] [--provider local-demo|anthropic|openai|gemini] [--model <id>]\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
                 );
                 return;
             }
@@ -380,7 +400,7 @@ async fn main() {
         return;
     }
 
-    let (storage, mcp_store) = connect_storage(&db_url).await.unwrap_or_else(|e| {
+    let (storage, mcp_store, matter_store) = connect_storage(&db_url).await.unwrap_or_else(|e| {
         eprintln!("failed to connect storage: {e}");
         std::process::exit(1);
     });
@@ -405,16 +425,27 @@ async fn main() {
     }
 
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(&api_key, "default", "operator"));
-    let mut state = AppState::new(storage.clone(), auth);
+    let mut state = AppState::new(storage.clone(), auth)
+        .with_code_mode_port(Arc::new(CodeModeBondPortAdapter::new(storage.clone())));
     let mcp_port = mcp_store
         .as_ref()
         .map(|ms| Arc::new(McpBondPortAdapter::new(ms.clone())) as Arc<dyn openma_host::ports::McpBondPort>);
     if let Some(ref mp) = mcp_port {
         state = state.with_mcp_port(mp.clone());
     }
+    if let Some(ms) = matter_store {
+        state = state.with_matter_port(Arc::new(MatterBondPortAdapter::new(
+            storage.clone(),
+            ms,
+            Arc::new(LocalLogMatterClient),
+        )));
+    }
 
     if matches!(role, HostRole::All | HostRole::Brain) {
-        let env_factory = Arc::new(LocalEnvironmentBondFactory::new(workdir));
+        let env_factory: Arc<dyn EnvironmentBondFactory> = match env_bond_url {
+            Some(url) => Arc::new(RemoteEnvironmentBondFactory::new(url)),
+            None => Arc::new(LocalEnvironmentBondFactory::new(workdir)),
+        };
         let mut brain = BrainRunner::new(
             storage.clone(),
             state.doorbell.clone(),

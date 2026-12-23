@@ -93,3 +93,37 @@ pub trait McpBondPort: Send + Sync {
         limit: usize,
     ) -> Vec<serde_json::Value>;
 }
+
+/// Narrow Ring 3 port for invoking a Durable `code_mode` script turn without coupling
+/// `api.rs` or `brain.rs` to concrete `openma-bond-code-mode` internals.
+#[async_trait]
+pub trait CodeModeBondPort: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    async fn run_script_step(
+        &self,
+        key: &ThreadKey,
+        run_id: &str,
+        script_source: &str,
+        owner_id: &str,
+        expected_epoch: u64,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, String>;
+}
+
+/// Narrow Ring 3 port for ingesting inbound OpenMatter channel messages and dispatching
+/// outbound `matter_reply` / `matter_react` custom tools without coupling `api.rs` to `bonds/matter`.
+#[async_trait]
+pub trait MatterBondPort: Send + Sync {
+    async fn ingest_inbound(
+        &self,
+        workspace_id: &str,
+        payload: serde_json::Value,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, String>;
+
+    async fn dispatch_outbound(
+        &self,
+        key: &ThreadKey,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, String>;
+}

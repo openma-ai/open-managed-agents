@@ -36,3 +36,5 @@ openma-core = { path = "crates/openma-core" }
 openma-storage = { path = "crates/openma-storage" }
 openma-bond-env-local = { path = "bonds/env-local" }
 openma-bond-mcp = { path = "bonds/mcp" }
+openma-bond-code-mode = { path = "bonds/code-mode" }
+openma-bond-matter = { path = "bonds/matter" }

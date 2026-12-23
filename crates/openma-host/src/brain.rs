@@ -630,7 +630,7 @@ impl BrainRunner {
                                     "observation": obs_json
                                 }),
                                 is_user_input: false,
-                                created_at_ms: t_now + 1,
+                                created_at_ms: t_now,
                             },
                         ];
                         if self
@@ -917,7 +917,7 @@ impl BrainRunner {
                                     "observation": obs_json
                                 }),
                                 is_user_input: false,
-                                created_at_ms: t_now + 1,
+                                created_at_ms: t_now,
                             },
                         ];
 
