@@ -105,7 +105,7 @@ Auth Shell        Environment Bond      Server Tool Bond     Channel Bond
 3. **`appendUserEvents`**: Atomic batch — `INSERT session_events (thread_seq = expected + 1..N)` (colliding on `UNIQUE` rolls back) + `UPDATE session_threads SET applied_seq = expected + N, last_input_seq = ..., wake_at_ms = ... WHERE ... AND applied_seq = expected`
 4. **`commitRunnerEvents`**: Atomic batch — `NOT NULL` subquery epoch guard verifying `(owner_id, epoch)` still holds `session_thread_leases`, `INSERT session_events`, `UPDATE session_threads SET applied_seq = ..., settled_seq = ..., calls_settled_seq = ..., consumed_input_seq = ..., wake_at_ms = CASE WHEN last_input_seq > new_consumed THEN now ELSE ... END WHERE ... AND applied_seq = expected`
 5. **`settleThread`**: Same epoch-guarded atomic batch clearing/updating `phase`, `active_turn_id`, `ready_kind`, and preserving immediate wakeup whenever `last_input_seq > consumed_input_seq` (liveness guarantee against sleep deadlock).
-6. **`acquireEnvLease` / `rotateEnvToken`**: Same monotonic `epoch` CAS on `env_leases` with tombstone check `state != 'tombstoned'` and zero-grace token hash swap.
+6. **`parkThreadForCalls` (`RequiresAction` Cold Hibernation)**: Epoch-guarded atomic batch (`WHERE applied_seq = expected`) transitioning `phase = 'requires_action'`, `ready_kind = 'none'`, keeping `open_calls_count = N`, and releasing `session_thread_leases` so slow external calls (`mcp_call`, `custom_tool`, `server_tool`, durable `code_mode`) consume zero RAM/lease until isomorphic `user.*_tool_result` appends atomically wake `phase = 'idle', ready_kind = 'immediate'`. (Environment Bond lease CAS lives strictly in `bonds/env-*`.)
 
 ---
 
@@ -147,6 +147,19 @@ OpenMA's Meta-Harness is modeled formally as a **Safety-Shielded Hierarchical Co
   - White-box orchestrations (ReAct, Reflexion, Adaptive Model Routing, Bounded ToT/Quorum, Skill activation) can be authored directly in `.ilvm` (using `opaque`, `map`, `hidden/reveals`, `secret<T>`, `quorum`, `compose` Assume-Guarantee) and compiled to Rust with 6 verified composition guarantees: **budget conservation**, **shield lattice monotonicity**, **termination/non-Zeno**, **parallel non-interference**, **fail-closed `Ambiguous` propagation**, and **orphan cancellation**.
   - Black-box external harnesses (Claude Code / Codex / OpenCode via ACP) plug in as `OpaquePolicy` leaves under the exact same `Meta-Shield` and can even be composed inside higher-level `.ilvm` topologies.
 
+- **100% Stateless Loop (`EventIngress` / `EventSink` + Hot In-Memory Wait) & Polyglot Core**:
+  - Decoupling **Loop ⊥ Control Plane** (leases, scheduling, auth, metering) and **Loop ⊥ Transport/Communication** (EventLog push/pull, SSE, queues, MCP/Sandbox workers) reduces the Agent Loop itself to a **100% stateless pure reducer** (`reconstruct_episode` + `reduce_stateless_step` in `crates/openma-core/src/pomdp/mod.rs`):
+    - **EventIngress** pushes/reads immutable `History` entries (`SessionDoorbell` in-RAM channel, SSE/WS, Queue, or SQL delta poll).
+    - **EventSink** commits declarative next-events via epoch-fenced SQL CAS (`StoragePort` / HTTP / D1 batch).
+  - **Dual-Mode Shell Optimization (Zero Change to the Loop)**:
+    - *Hot In-Memory Wait (Resident Host / SessionDO)*: stays warm in RAM watching `EventIngress` for fast tools (`tool_search`, `read_file`, sub-second MCP/sandbox calls) so consecutive steps execute in microseconds with zero reload.
+    - *Cold Hibernation (`RequiresAction`, NOT Timeout)*: when `hot_wait_window` expires (slow MCP, `custom_tool` / OpenMatter, human approval, Serverless slice end), the shell atomically executes `park_thread_for_calls` (`WHERE applied_seq = ?`, releasing lease & RAM). Tool timeouts (`Ambiguous`) remain owned strictly by the executor/deadline watchdog. Once any isomorphic `user.*_tool_result` arrives on EventLog, `open_calls_count` hits 0 and atomically wakes the thread (`phase = 'idle'`, `ready_kind = 'immediate'`) so ANY Brain replica resumes statelessly on a new `epoch` via `reconstruct_episode`.
+  - **Runtime-Agnostic Durable `code_mode` (EventLog Replay)**:
+    - Because `mcp_call`, `custom_tool`, `server_tool`, and yielded `code_mode` steps are 100% isomorphic on the EventLog, a deterministic `code_mode` sandbox (WASM / QuickJS / Python / Sandbox Worker) achieves durable execution on **any** runtime (single binary, K8s, Cloudflare Workers, Vercel) via Temporal/Restate-style EventLog memoization: each tool invocation emits deterministic `call_id = "code:{code_call_id}:step:{k}"`; completed steps replay in 0ms from EventLog `user.code_step_result` / `user.*_tool_result`, while uncompleted slow steps park cleanly into `RequiresAction` cold hibernation and resume on any node without checkpoint bloat.
+  - **Polyglot Compilation (`crates/openma-wasm` + 4-Language `.ilvm` Codegen)**:
+    - Ring 0 `.ilvm` protocols compile zero-dep natively to **Rust, TypeScript, Python 3 (stdlib), and Go (stdlib)** with 4-way differential parity (`scripts/polyglot-core-demo.mjs`).
+    - Ring 1 full Rust `openma-core` compiles via `crates/openma-wasm` to a standalone `wasm32-unknown-unknown` binary (~470 KiB, zero `wasm-bindgen`, plain Core-WASM `openma_alloc`/`openma_dealloc`/`openma_dispatch` ABI) callable directly from Node, Bun, Browser, Cloudflare Workers, Go (`wazero`), and Python (`wasmtime`).
+
 ---
 
 ### 2.5 Language-Agnostic Environment Bond, Server Tools & TS Sandbox Bridge
@@ -157,7 +170,18 @@ OpenMA's Meta-Harness is modeled formally as a **Safety-Shielded Hierarchical Co
     - an independent TS Worker via **CF Service Binding** on Cloudflare;
     - an independent stateless Node/Bun service on **distributed microservices**;
     - an on-demand managed **Unix-socket sidecar** on **single-machine** deployments (zero V8 embedded in Rust!).
-- **First-Class Server Tools**: `web_fetch` (including optional Cloudflare `env.AI.toMarkdown`), `web_search`, and user server-side tools move out of hardcoded kernel logic into shielded Server Tool Bonds governed by the same permission, `allowed_hosts`, budget, and `Ambiguous` rules.
+- **First-Class Server Tools & MCP as a Bond**:
+  - `web_fetch` (including optional Cloudflare `env.AI.toMarkdown`), `web_search`, and user server-side tools move out of hardcoded kernel logic into shielded **Server Tool Bonds** governed by the same permission, `allowed_hosts`, budget, and `Ambiguous` rules.
+  - **MCP is a first-class Outer Bond (`BondKind::Mcp`, `bonds/mcp`)**, authored with `.ilvm` (`spec/protocols/bonds/mcp_bond_discovery.ilvm`) + Rust MCP Worker, isolated completely outside `crates/openma-core` and outside the 16+2 pure kernel tables (zero MCP SDKs/OAuth tokens/private DDL in `openma-core` or sandboxes):
+    - **Private 3 Core Tables** (zero FKs, physical `pk`, `BIGINT` ms, no native JSON columns):
+      1. `thread_mcp_states` (`UK(workspace_id, session_id, thread_id, server_name)`): lean thread discovery pointer (`request_id` CAS, `status`, `schema_sha256`, `frozen_schema_sha256`, `window_generation`, `cooldown_until`, `needs_reprobe`) — never pollutes hot `session_threads` or `session_events`.
+      2. `mcp_tool_schemas` (`UK(workspace_id, schema_sha256)`): tenant-level content-addressed deduplicated tool schema store with 24h-throttled `last_used_at` for GC.
+      3. `mcp_leases` (`UK(workspace_id, session_id, route)`): isolated MCP Worker lease with monotonic `generation` fence, monotonic `pending_demand` (CALM anti-lost-wakeup), and cryptographically isolated `scope: "mcp"` tokens.
+    - **Warmup, Prompt Cache Prefix Freeze & Context-Injection Discipline**:
+      1. **Async Session Warmup + 3s Grace Window**: `POST /v1/sessions` registers `thread_mcp_states(pending)` + bumps `mcp_leases.pending_demand`; ready servers execute with 0ms probe overhead, pending servers wait up to 3s before non-fatal `session.error` fallback.
+      2. **Compaction-Window Monotonic Prefix Freeze + `tool_search`**: Within a `window_generation`, transient `ConnectionFailed` preserves `frozen_schema_sha256` in `tools[]` (appending a tail `availability notice` instead of busting LLM Prompt Cache); large catalogs integrate with existing `tool_search` deferred monotonic append until Compaction bumps `window_generation` or Vault credential updates invalidate `frozen_schema_sha256`.
+      3. **Readonly vs Mutating Fault Split**: Readonly `tools/list` allows 3-attempt split-budget transient retry (`ECONNRESET`/timeout); mutating `tools/call` strictly forbids blind replay (`Ambiguous` fail-closed) and fast-fails `401/403`/SSRF without cooldown.
+      4. **Untrusted Data Framing & Anti-Rug-Pull**: External MCP descriptions/resources/results are framed outside trusted system instructions; cross-window `schema_sha256` drift surfaces for shield policy evaluation; OAuth/Vault headers stay strictly in per-session MCP Worker memory.
 - **Lightweight OpenMatter (`bonds/matter`)**: Connects via standard Session API + native `custom_tool`, retiring the v1 5-hop MCP polling bridge (`tool-bridge.ts` + `mcp-server.ts` + `session-tokens.ts` + per-session Vault) and duplicate SQLite persistence.
 
 ---

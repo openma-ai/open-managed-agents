@@ -12,8 +12,11 @@ use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use sqlx::Row;
 use sqlx::mysql::MySqlPool;
 use sqlx::postgres::PgPool;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 use std::str::FromStr;
+use std::time::Duration;
 
 use crate::cas_sql::{CasStatementKind, render_cas_sql};
 use crate::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
@@ -124,9 +127,15 @@ pub struct SqlxSqliteStorage {
 impl SqlxSqliteStorage {
     pub async fn connect(url: &str) -> Result<Self, StorageError> {
         let is_memory = url == "sqlite::memory:" || url.contains(":memory:");
-        let opts = SqliteConnectOptions::from_str(url)
+        let mut opts = SqliteConnectOptions::from_str(url)
             .map_err(|e| StorageError::Backend(e.to_string()))?
-            .create_if_missing(true);
+            .create_if_missing(true)
+            .busy_timeout(Duration::from_secs(5));
+        if !is_memory {
+            opts = opts
+                .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Normal);
+        }
         let max_conns = if is_memory { 1 } else { 8 };
         let pool = SqlitePoolOptions::new()
             .max_connections(max_conns)
@@ -396,11 +405,15 @@ macro_rules! impl_sqlx_storage {
 
                 let mut out_events = Vec::with_capacity(events.len());
                 let mut next_input_seq: i64 = 0;
+                let mut closed_calls: i64 = 0;
 
                 for (idx, ev) in events.iter().enumerate() {
                     let seq = expected_applied_seq + (idx as u64) + 1;
                     if ev.is_user_input {
                         next_input_seq = seq as i64;
+                    }
+                    if ev.closes_open_call() {
+                        closed_calls += 1;
                     }
                     let payload_str = ev.payload.to_string();
                     if let Err(err) = sqlx::query(&insert_sql)
@@ -445,13 +458,23 @@ macro_rules! impl_sqlx_storage {
                 let next_applied = (expected_applied_seq + (events.len() as u64)) as i64;
                 let res = sqlx::query(&head_sql)
                     .bind(next_applied)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
                     .bind(next_input_seq)
                     .bind(next_input_seq)
-                    .bind(next_input_seq)
-                    .bind(next_input_seq)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
                     .bind(next_input_seq)
                     .bind(next_input_seq)
                     .bind(now_ms)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
+                    .bind(next_input_seq)
+                    .bind(next_input_seq)
                     .bind(now_ms)
                     .bind(&key.workspace_id)
                     .bind(&key.session_id)
@@ -678,6 +701,92 @@ macro_rules! impl_sqlx_storage {
                 Ok(head)
             }
 
+            async fn park_thread_for_calls(
+                &self,
+                key: &ThreadKey,
+                owner_id: &str,
+                epoch: u64,
+                expected_applied_seq: u64,
+                consumed_input_seq: u64,
+                open_calls_count: u64,
+                now_ms: i64,
+            ) -> Result<SessionThreadHead, StorageError> {
+                let guard_sql = render_cas_sql($dialect, CasStatementKind::EpochGuardCheck);
+                let park_sql = render_cas_sql($dialect, CasStatementKind::ParkThreadForCalls);
+                let release_sql = render_cas_sql($dialect, CasStatementKind::ReleaseLeaseOnSettle);
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+
+                match sqlx::query(&guard_sql)
+                    .bind(epoch as i64)
+                    .bind(owner_id)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .execute(&mut *tx)
+                    .await
+                {
+                    Ok(r) if r.rows_affected() == 1 => {}
+                    Ok(_) => {
+                        tx.rollback().await.map_err(map_db_err)?;
+                        return Err(StorageError::LeaseFenceRejected {
+                            expected_epoch: epoch,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return match map_db_err(e) {
+                            StorageError::LeaseFenceRejected { .. } => {
+                                Err(StorageError::LeaseFenceRejected {
+                                    expected_epoch: epoch,
+                                })
+                            }
+                            other => Err(other),
+                        };
+                    }
+                }
+
+                let ci = consumed_input_seq as i64;
+                let res = sqlx::query(&park_sql)
+                    .bind(ci)
+                    .bind(ci)
+                    .bind(open_calls_count.max(1) as i64)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(expected_applied_seq as i64)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+
+                if res.rows_affected() != 1 {
+                    tx.rollback().await.map_err(map_db_err)?;
+                    return Err(StorageError::CasConflict {
+                        entity: "session_threads",
+                        detail: format!(
+                            "park_thread_for_calls CAS failed for applied_seq={expected_applied_seq}"
+                        ),
+                    });
+                }
+
+                sqlx::query(&release_sql)
+                    .bind(now_ms)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(epoch as i64)
+                    .bind(owner_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+
+                let head = Self::select_head_with(&mut *tx, key).await?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(head)
+            }
+
             async fn list_thread_events(
                 &self,
                 key: &ThreadKey,
@@ -730,50 +839,143 @@ macro_rules! impl_sqlx_storage {
                 watermarks: &SessionWatermarkVector,
             ) -> Result<Vec<SessionEventRecord>, StorageError> {
                 let d = $dialect;
-                // Fetch threads via session_threads, then apply per-thread watermark filter
-                // and deterministic (created_at_ms, event_id) ordering — NEVER physical pk.
-                let sql = format!(
-                    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, \
-                            dedupe_key, payload_json, created_at_ms \
-                     FROM session_events \
-                     WHERE workspace_id = {p1} AND session_id = {p2} \
-                     ORDER BY created_at_ms ASC, event_id ASC",
+                // Step 1: Query lean `session_threads` watermarks (O(T)) to avoid scanning unchanged threads.
+                let threads_sql = format!(
+                    "SELECT thread_id, applied_seq \
+                     FROM session_threads \
+                     WHERE workspace_id = {p1} AND session_id = {p2}",
                     p1 = p(d, 1),
                     p2 = p(d, 2),
                 );
-                let rows = sqlx::query(&sql)
+                let thread_rows = sqlx::query(&threads_sql)
                     .bind(workspace_id)
                     .bind(session_id)
                     .fetch_all(&self.pool)
                     .await
                     .map_err(map_db_err)?;
-                let mut out = Vec::new();
-                for row in rows {
+
+                let mut changed_threads: Vec<(String, u64)> = Vec::new();
+                for row in thread_rows {
                     let thread_id: String = row.get("thread_id");
-                    let seq = row.get::<i64, _>("thread_seq") as u64;
-                    if seq <= watermarks.seq_for(&thread_id) {
-                        continue;
+                    let applied_seq = row.get::<i64, _>("applied_seq") as u64;
+                    let wm = watermarks.seq_for(&thread_id);
+                    if applied_seq > wm {
+                        changed_threads.push((thread_id, wm));
                     }
-                    let raw: String = row.get("payload_json");
-                    let payload = serde_json::from_str(&raw)
-                        .map_err(|e| StorageError::Backend(e.to_string()))?;
-                    out.push(SessionEventRecord {
-                        workspace_id: row.get("workspace_id"),
-                        session_id: row.get("session_id"),
-                        thread_id,
-                        thread_seq: seq,
-                        event_id: row.get("event_id"),
-                        event_type: row.get("event_type"),
-                        dedupe_key: row.get("dedupe_key"),
-                        payload,
-                        created_at_ms: row.get("created_at_ms"),
-                    });
                 }
+                if changed_threads.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                // Step 2: Range-scan ONLY changed threads via UNIQUE(workspace_id, session_id, thread_id, thread_seq).
+                let delta_sql = format!(
+                    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, \
+                            dedupe_key, payload_json, created_at_ms \
+                     FROM session_events \
+                     WHERE workspace_id = {p1} AND session_id = {p2} AND thread_id = {p3} AND thread_seq > {p4} \
+                     ORDER BY thread_seq ASC",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                );
+                let mut out = Vec::new();
+                for (thread_id, wm) in changed_threads {
+                    let rows = sqlx::query(&delta_sql)
+                        .bind(workspace_id)
+                        .bind(session_id)
+                        .bind(&thread_id)
+                        .bind(wm as i64)
+                        .fetch_all(&self.pool)
+                        .await
+                        .map_err(map_db_err)?;
+                    for row in rows {
+                        let raw: String = row.get("payload_json");
+                        let payload = serde_json::from_str(&raw)
+                            .map_err(|e| StorageError::Backend(e.to_string()))?;
+                        out.push(SessionEventRecord {
+                            workspace_id: row.get("workspace_id"),
+                            session_id: row.get("session_id"),
+                            thread_id: row.get("thread_id"),
+                            thread_seq: row.get::<i64, _>("thread_seq") as u64,
+                            event_id: row.get("event_id"),
+                            event_type: row.get("event_type"),
+                            dedupe_key: row.get("dedupe_key"),
+                            payload,
+                            created_at_ms: row.get("created_at_ms"),
+                        });
+                    }
+                }
+                // Deterministic cross-thread display ordering by (created_at_ms, event_id) — NEVER physical pk.
+                out.sort_by(|a, b| {
+                    a.created_at_ms
+                        .cmp(&b.created_at_ms)
+                        .then_with(|| a.event_id.cmp(&b.event_id))
+                });
                 Ok(out)
             }
 
             async fn read_head(&self, key: &ThreadKey) -> Result<SessionThreadHead, StorageError> {
                 Self::select_head_with(&self.pool, key).await
+            }
+
+            async fn list_ready_threads(
+                &self,
+                now_ms: i64,
+                limit: usize,
+            ) -> Result<Vec<(ThreadKey, SessionThreadHead, u64)>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT t.workspace_id, t.session_id, t.thread_id, t.applied_seq, t.base_seq, \
+                            t.settled_seq, t.calls_settled_seq, t.last_input_seq, t.consumed_input_seq, \
+                            t.outcome_seq, t.outcome_iteration, t.interrupt_seq, t.active_turn_id, \
+                            t.phase, t.ready_kind, t.wake_at_ms, t.open_calls_count, t.updated_at_ms, \
+                            l.epoch AS lease_epoch \
+                     FROM session_threads t \
+                     JOIN session_thread_leases l \
+                       ON l.workspace_id = t.workspace_id AND l.session_id = t.session_id AND l.thread_id = t.thread_id \
+                     WHERE t.ready_kind IN ('immediate', 'delayed') AND t.wake_at_ms <= {p1} AND l.lease_expires_at_ms <= {p2} \
+                     ORDER BY t.wake_at_ms ASC, t.thread_id ASC \
+                     LIMIT {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(now_ms)
+                    .bind(now_ms)
+                    .bind(limit as i64)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| {
+                        let head = SessionThreadHead {
+                            workspace_id: row.get("workspace_id"),
+                            session_id: row.get("session_id"),
+                            thread_id: row.get("thread_id"),
+                            applied_seq: row.get::<i64, _>("applied_seq") as u64,
+                            base_seq: row.get::<i64, _>("base_seq") as u64,
+                            settled_seq: row.get::<i64, _>("settled_seq") as u64,
+                            calls_settled_seq: row.get::<i64, _>("calls_settled_seq") as u64,
+                            last_input_seq: row.get::<i64, _>("last_input_seq") as u64,
+                            consumed_input_seq: row.get::<i64, _>("consumed_input_seq") as u64,
+                            outcome_seq: row.get::<i64, _>("outcome_seq") as u64,
+                            outcome_iteration: row.get::<i64, _>("outcome_iteration") as u64,
+                            interrupt_seq: row.get::<i64, _>("interrupt_seq") as u64,
+                            active_turn_id: row.get("active_turn_id"),
+                            phase: row.get("phase"),
+                            ready_kind: row.get("ready_kind"),
+                            wake_at_ms: row.get("wake_at_ms"),
+                            open_calls_count: row.get::<i64, _>("open_calls_count") as u64,
+                            updated_at_ms: row.get("updated_at_ms"),
+                        };
+                        let key = ThreadKey::new(&head.workspace_id, &head.session_id, &head.thread_id);
+                        let epoch = row.get::<i64, _>("lease_epoch") as u64;
+                        (key, head, epoch)
+                    })
+                    .collect())
             }
 
             async fn create_agent(&self, agent: AgentRecord) -> Result<AgentRecord, StorageError> {

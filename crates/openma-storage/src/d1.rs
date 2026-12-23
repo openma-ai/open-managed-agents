@@ -53,11 +53,15 @@ pub fn build_append_user_events_batch(
     let mut stmts = Vec::with_capacity(events.len() + 1);
     let insert_sql = render_cas_sql(SqlDialect::D1, CasStatementKind::InsertSessionEvent);
     let mut next_input_seq: i64 = 0;
+    let mut closed_calls: i64 = 0;
 
     for (idx, ev) in events.iter().enumerate() {
         let seq = (expected_applied_seq + (idx as u64) + 1) as i64;
         if ev.is_user_input {
             next_input_seq = seq;
+        }
+        if ev.closes_open_call() {
+            closed_calls += 1;
         }
         stmts.push(D1Statement {
             sql: insert_sql.clone(),
@@ -82,13 +86,23 @@ pub fn build_append_user_events_batch(
         sql: render_cas_sql(SqlDialect::D1, CasStatementKind::AdvanceHeadOnUserAppend),
         params: vec![
             D1Param::Int(next_applied),
+            D1Param::Int(closed_calls),
+            D1Param::Int(closed_calls),
             D1Param::Int(next_input_seq),
             D1Param::Int(next_input_seq),
-            D1Param::Int(next_input_seq),
-            D1Param::Int(next_input_seq),
+            D1Param::Int(closed_calls),
+            D1Param::Int(closed_calls),
             D1Param::Int(next_input_seq),
             D1Param::Int(next_input_seq),
             D1Param::Int(now_ms),
+            D1Param::Int(closed_calls),
+            D1Param::Int(closed_calls),
+            D1Param::Int(closed_calls),
+            D1Param::Int(closed_calls),
+            D1Param::Int(closed_calls),
+            D1Param::Int(closed_calls),
+            D1Param::Int(next_input_seq),
+            D1Param::Int(next_input_seq),
             D1Param::Int(now_ms),
             D1Param::Text(key.workspace_id.clone()),
             D1Param::Text(key.session_id.clone()),

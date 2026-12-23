@@ -1,9 +1,9 @@
-use openma_core::generated::environment_bond_lease_v1 as ebl;
 use openma_core::generated::thread_event_log_v1 as tel;
 use openma_core::pomdp::{
     Action, ActionEffectClass, Belief, BeliefEstimator, Budget, DeterministicShield, Environment,
     Episode, EpisodeOutcome, GoalCriterion, GoalVerdict, History, Observation, Policy, Priors,
-    Proposal, ShieldLevel, ShieldViolation, SuspendReason, run_episode,
+    Proposal, ShieldLevel, ShieldViolation, StatelessTransition, SuspendReason,
+    reconstruct_episode, reduce_stateless_step, run_episode,
 };
 use openma_core::protocol::SessionWatermarkVector;
 use openma_core::schema::{
@@ -92,59 +92,6 @@ fn thread_event_log_anti_vacuity_detects_sleep_deadlock_state() {
 
     let err = tel::check_state_invariants(&broken).expect_err("must reject sleep deadlock");
     assert_eq!(err.0, "INV_TEL_NO_SLEEP_DEADLOCK");
-}
-
-#[test]
-fn environment_bond_lease_ilvm_zero_grace_token_and_absorbing_tombstone() {
-    let mut m = ebl::Machine::new();
-    let mut port = ebl::InMemoryPort::new();
-
-    ebl::drive_with_port(&mut m, ebl::Input::StartBeginProvision, &mut port, 8)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    ebl::drive_with_port(&mut m, ebl::Input::StartClaimLease, &mut port, 8)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(m.state.instance_state, ebl::InstanceState::Active);
-    assert_eq!(m.state.token_state, ebl::TokenState::Bound);
-    assert_eq!(m.state.token_epoch, 1);
-
-    // TrueTime drift/expiry immediately revokes token with zero grace period
-    m.observe(
-        ebl::Input::StartDriftOrExpireLease,
-        ebl::OnViolation::FailFast,
-        |_| {},
-        |_| panic!("unexpected invariant violation"),
-    )
-    .expect("drift ok");
-    assert_eq!(m.state.token_state, ebl::TokenState::Revoked);
-    assert_eq!(m.state.instance_state, ebl::InstanceState::Ready);
-
-    // Tombstone is irreversible
-    ebl::drive_with_port(&mut m, ebl::Input::StartTombstone, &mut port, 8)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(m.state.instance_state, ebl::InstanceState::Tombstoned);
-    assert_eq!(m.state.tombstoned_rank, 1);
-    assert!(m.step(ebl::Input::StartClaimLease).is_err());
-    assert!(m.step(ebl::Input::StartBeginProvision).is_err());
-}
-
-#[test]
-fn environment_bond_lease_anti_vacuity_catches_stale_token() {
-    let mut broken = ebl::EnvironmentBondLease::initial();
-    broken.instance_state = ebl::InstanceState::Active;
-    broken.provisioned_rank = 1;
-    broken.epoch = 2;
-    broken.token_epoch = 1; // Stale token epoch!
-    broken.token_state = ebl::TokenState::Bound;
-    broken.lease_clock = ebl::LeaseClock::Valid;
-
-    let err = ebl::check_state_invariants(&broken).expect_err("must reject stale token epoch");
-    assert_eq!(err.0, "INV_EBL_TOKEN_BOUND_ONLY_WHEN_ACTIVE");
 }
 
 struct IdentityEstimator;
@@ -353,4 +300,75 @@ fn session_watermark_vector_is_monotonic_per_thread() {
     assert_eq!(vec.seq_for("sub_1"), 4);
     assert_eq!(vec.seq_for("unknown"), 0);
     assert!(vec.advance("main", 2).is_err());
+}
+
+#[test]
+fn stateless_loop_reducer_reconstructs_ambiguous_fence_and_budget_from_history_alone() {
+    let mut history = History::new("main");
+    let act1 = Action {
+        id: "act_mut_1".to_string(),
+        kind: "mcp_call".to_string(),
+        effect_class: ActionEffectClass::ExternalMutating,
+        estimated_cost_picodollars: 100,
+        params: serde_json::json!({}),
+    };
+    history.push(
+        Some(act1),
+        Observation::Ambiguous {
+            action_id: "act_mut_1".to_string(),
+            reason: "tcp reset".to_string(),
+        },
+    );
+
+    let budget = Budget::new(4, 1_000);
+    let priors = Priors::default();
+
+    let ep = reconstruct_episode("ep_stateless", 1, ShieldLevel::Standard, budget, &history);
+    assert_eq!(ep.budget.spent_steps, 1);
+    assert_eq!(ep.ambiguous_action_id.as_deref(), Some("act_mut_1"));
+
+    let retry = Proposal::InvokeAction(Action {
+        id: "act_mut_2".to_string(),
+        kind: "mcp_call".to_string(),
+        effect_class: ActionEffectClass::ExternalMutating,
+        estimated_cost_picodollars: 50,
+        params: serde_json::json!({}),
+    });
+    match reduce_stateless_step(
+        "ep_stateless",
+        1,
+        ShieldLevel::Standard,
+        budget,
+        &history,
+        &priors,
+        retry,
+    ) {
+        StatelessTransition::Halt { violation, .. } => assert_eq!(
+            violation,
+            ShieldViolation::BlindRetryAfterAmbiguous {
+                action_id: "act_mut_2".to_string()
+            }
+        ),
+        other => panic!("expected blind retry halt, got {other:?}"),
+    }
+
+    let probe = Action {
+        id: "act_read_1".to_string(),
+        kind: "read_file".to_string(),
+        effect_class: ActionEffectClass::Epistemic,
+        estimated_cost_picodollars: 10,
+        params: serde_json::json!({}),
+    };
+    history.push(
+        Some(probe),
+        Observation::Deterministic {
+            action_id: "act_read_1".to_string(),
+            payload: serde_json::json!({ "verified": true }),
+            cost_picodollars: 10,
+        },
+    );
+    let ep2 = reconstruct_episode("ep_stateless", 1, ShieldLevel::Standard, budget, &history);
+    assert_eq!(ep2.budget.spent_steps, 2);
+    assert_eq!(ep2.budget.spent_cost_picodollars, 10);
+    assert_eq!(ep2.ambiguous_action_id, None);
 }

@@ -1,9 +1,15 @@
-//! Open Managed Agents v2 Host library (`axum` HTTP/SSE control plane, pluggable Rust Auth Shell,
-//! outer HTTP Idempotency, and volatile in-process Pub/Sub doorbell).
+//! Open Managed Agents v2 Host library (Ring 3 runtime shell):
+//! `axum` HTTP/SSE control plane, pluggable Rust Auth Shell, outer HTTP Idempotency,
+//! volatile Pub/Sub doorbell, narrow Bond ports (`ports`), composition-root Bond adapters
+//! (`bond_adapters`), `pi`-style ModelPort, and stateless-loop-driven Brain runner.
 
 #![forbid(unsafe_code)]
 
 pub mod api;
 pub mod auth;
+pub mod bond_adapters;
+pub mod brain;
 pub mod doorbell;
 pub mod idempotency;
+pub mod model_port;
+pub mod ports;

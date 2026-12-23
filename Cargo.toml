@@ -2,8 +2,11 @@
 resolver = "2"
 members = [
     "crates/openma-core",
+    "crates/openma-wasm",
     "crates/openma-storage",
     "crates/openma-host",
+    "bonds/env-local",
+    "bonds/mcp",
 ]
 
 [workspace.package]
@@ -16,7 +19,7 @@ async-trait = "0.1"
 axum = "0.8"
 futures-util = "0.3"
 hex = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -27,3 +30,5 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 openma-core = { path = "crates/openma-core" }
 openma-storage = { path = "crates/openma-storage" }
+openma-bond-env-local = { path = "bonds/env-local" }
+openma-bond-mcp = { path = "bonds/mcp" }

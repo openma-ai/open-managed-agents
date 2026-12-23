@@ -1,0 +1,232 @@
+// Open Managed Agents v2 — MCP Bond Discovery, Warmup, Lease & Prompt-Cache Prefix Protocol
+//
+// Models MCP Bond private state (`thread_mcp_states`, `mcp_tool_schemas`, `mcp_leases`)
+// unifying ADR 0075 (isolated async MCP Worker execution plane) and ADR 0091 (thread-level
+// discovery state, 3s warmup grace window, Compaction-window Prompt Cache prefix freeze):
+//   - CALM monotonic `lease_generation` (epoch fence) and `pending_demand` (never loses wakeup)
+//   - CALM monotonic `window_generation` (Compaction prefix window) & `request_seq` (CAS guard
+//     preventing stale in-flight warmup results from overwriting Vault/credential invalidations)
+//   - Compaction-window prefix freeze: transient `ConnectionFailed` preserves `prefix_frozen`
+//     (emitting tail availability notice instead of busting LLM Prompt Cache)
+//   - Strict `tools/call` non-replay on `Ambiguous` (only readonly `tools/list` retries transiently)
+
+module mcp_bond_discovery version 1
+
+type DiscoveryStatus = enum { Uninitialized, Pending, Ready, AuthFailed, ConnectionFailed }
+type LeaseState      = enum { Stopped, Active }
+type CallState       = enum { Idle, InFlight, AmbiguousOutcome }
+
+state McpBondDiscovery {
+  discovery: DiscoveryStatus = Uninitialized,
+  lease: LeaseState = Stopped,
+  call_state: CallState = Idle,
+  prefix_frozen: bool = false,
+  needs_reprobe: bool = false,
+  cooldown_active: bool = false,
+  monotonic initialized_rank: u64 = 0,
+  monotonic lease_generation: u64 = 0,
+  monotonic lease_releases: u64 = 0,
+  monotonic pending_demand: u64 = 0,
+  monotonic handled_demand: u64 = 0,
+  monotonic window_generation: u64 = 1,
+  monotonic request_seq: u64 = 0,
+  monotonic active_request_seq: u64 = 0,
+  monotonic retry_budget_used: u64 = 0,
+  monotonic reconciled_calls: u64 = 0,
+}
+
+effects {
+  mutating cas_acquire_mcp_lease() -> bool;
+  readonly mcp_tools_list() -> bool;
+  mutating mcp_tools_call() -> bool;
+  readonly reconcile_mcp_call() -> bool;
+}
+
+invariant INV_MCP_INIT_MONOTONIC "Uninitialized matches initialized_rank == 0, warmup runs at most once, and uninitialized holds zero lease/demand/window bump" {
+  initialized_rank <= 1 && ((discovery == Uninitialized) => (
+    initialized_rank == 0
+      && lease == Stopped
+      && lease_generation == 0
+      && lease_releases == 0
+      && pending_demand == 0
+      && request_seq == 0
+      && window_generation == 1
+      && !prefix_frozen
+      && !cooldown_active
+      && call_state == Idle
+      && reconciled_calls == 0
+  )) && ((initialized_rank == 0) => (discovery == Uninitialized))
+}
+
+invariant INV_MCP_DEMAND_BOUNDED "Handled demand never exceeds monotonic pending_demand; Pending always carries armed demand" {
+  handled_demand <= pending_demand
+    && ((discovery == Pending) => (pending_demand > handled_demand && active_request_seq >= 1))
+}
+
+invariant INV_MCP_REQUEST_SEQ_BOUNDED "Active request_seq never exceeds monotonic request_seq" {
+  active_request_seq <= request_seq
+}
+
+invariant INV_MCP_READY_HAS_FROZEN_PREFIX "Ready discovery always freezes a Prompt Cache schema prefix and clears cooldown" {
+  (discovery == Ready) => (prefix_frozen && !cooldown_active && active_request_seq >= 1)
+}
+
+invariant INV_MCP_AUTH_FAILED_NO_COOLDOWN "AuthFailed never sets network cooldown (fast-fails and retries immediately after credential update)" {
+  (discovery == AuthFailed) => (!cooldown_active)
+}
+
+invariant INV_MCP_CALL_REQUIRES_LEASE_AND_READY "In-flight tools/call requires active MCP lease and Ready discovery" {
+  (call_state == InFlight) => (lease == Active && lease_generation >= 1 && discovery == Ready)
+}
+
+invariant INV_MCP_LEASE_REQUIRES_INIT_AND_DEMAND "MCP lease acquisition and release obey strict 1:1 conservation and require initialization + demand" {
+  ((lease == Active) => (lease_generation >= 1 && lease_releases + 1 == lease_generation && initialized_rank == 1 && pending_demand >= 1))
+    && ((lease == Stopped) => (lease_releases == lease_generation))
+}
+
+invariant INV_MCP_RECONCILED_CALLS_REQUIRE_LEASE "Call reconciliation only ever occurs after an active leased call" {
+  (reconciled_calls > 0) => (lease_generation >= 1 && initialized_rank == 1)
+}
+
+eventually weak_fair INV_MCP_L_AMBIGUOUS_CALL_SETTLES "Ambiguous tools/call eventually reconciles instead of blindly replaying" {
+  call_state == AmbiguousOutcome ~> call_state == Idle
+}
+
+eventually strong_fair INV_MCP_L_PENDING_DISCOVERY_RESOLVES "Pending warmup/reprobe eventually leaves Pending" {
+  discovery == Pending ~> discovery != Pending
+}
+
+flow enqueue_warmup() requires discovery == Uninitialized && initialized_rank == 0 && call_state == Idle {
+  initialized_rank = initialized_rank + 1;
+  pending_demand = pending_demand + 1;
+  request_seq = request_seq + 1;
+  active_request_seq = request_seq;
+  discovery = Pending;
+  needs_reprobe = false;
+  cooldown_active = false;
+  return Ok();
+}
+
+flow acquire_mcp_lease() requires initialized_rank == 1 && lease == Stopped && pending_demand > handled_demand && lease_generation < 3 {
+  @acquire_mcp_lease let _ok = perform cas_acquire_mcp_lease() on {
+    Rejected => { return Err("mcp_lease_contended"); }
+    Ambiguous => { return Err("mcp_lease_ambiguous"); }
+  };
+  lease_generation = lease_generation + 1;
+  lease = Active;
+  return Ok();
+}
+
+flow run_tools_list() requires lease == Active && discovery == Pending && call_state == Idle {
+  @tools_list let ok = perform mcp_tools_list() on {
+    Rejected => {
+      // Auth 401/403 fast-fail: no network cooldown; preserves existing frozen_schema_sha256 if any
+      discovery = AuthFailed;
+      cooldown_active = false;
+      needs_reprobe = true;
+      handled_demand = pending_demand;
+      return Err("mcp_auth_failed");
+    }
+    Ambiguous => {
+      // Transient connection/timeout failure: 30s cooldown, KEEP prefix_frozen intact for Prompt Cache!
+      if retry_budget_used < 2 {
+        retry_budget_used = retry_budget_used + 1;
+        return Err("mcp_list_transient_retry");
+      } else {
+        discovery = ConnectionFailed;
+        cooldown_active = true;
+        needs_reprobe = true;
+        handled_demand = pending_demand;
+        return Err("mcp_connection_failed");
+      }
+    }
+  };
+  if ok {
+    discovery = Ready;
+    prefix_frozen = true;
+    cooldown_active = false;
+    needs_reprobe = false;
+    handled_demand = pending_demand;
+  } else {
+    discovery = ConnectionFailed;
+    cooldown_active = true;
+    needs_reprobe = true;
+    handled_demand = pending_demand;
+  }
+  return Ok();
+}
+
+flow execute_tools_call() requires lease == Active && discovery == Ready && call_state == Idle {
+  call_state = InFlight;
+  @tools_call let _ok = perform mcp_tools_call() on {
+    Rejected => {
+      // Connection or auth error during call: mark needs_reprobe while preserving frozen prefix!
+      call_state = Idle;
+      needs_reprobe = true;
+      return Err("mcp_call_rejected");
+    }
+    Ambiguous => {
+      // STRICT NON-REPLAY: mutating tools/call timeout parks in AmbiguousOutcome until reconciled
+      call_state = AmbiguousOutcome;
+      needs_reprobe = true;
+      return Err("mcp_call_ambiguous_no_replay");
+    }
+  };
+  call_state = Idle;
+  return Ok();
+}
+
+flow reconcile_ambiguous_call() requires call_state == AmbiguousOutcome {
+  @reconcile_call let _ok = perform reconcile_mcp_call() on {
+    Rejected => {
+      call_state = Idle;
+      if reconciled_calls < 1 {
+        reconciled_calls = 1;
+      }
+      return Err("mcp_call_reconciled_unknown");
+    }
+    Ambiguous => {
+      call_state = Idle;
+      if reconciled_calls < 1 {
+        reconciled_calls = 1;
+      }
+      return Err("mcp_call_reconciled_ambiguous");
+    }
+  };
+  call_state = Idle;
+  if reconciled_calls < 1 {
+    reconciled_calls = 1;
+  }
+  return Ok();
+}
+
+flow advance_compaction_window() requires initialized_rank == 1 && call_state == Idle && window_generation < 3 && pending_demand < 3 && request_seq < 3 {
+  // Compaction advances base_seq -> bump window_generation, unfreeze prefix, force fresh tools/list
+  window_generation = window_generation + 1;
+  prefix_frozen = false;
+  cooldown_active = false;
+  needs_reprobe = false;
+  pending_demand = pending_demand + 1;
+  request_seq = request_seq + 1;
+  active_request_seq = request_seq;
+  discovery = Pending;
+  return Ok();
+}
+
+flow invalidate_credentials() requires initialized_rank == 1 && call_state == Idle && pending_demand < 3 && request_seq < 3 {
+  // Vault credential/binding update invalidates frozen hash and supersedes any in-flight warmup
+  prefix_frozen = false;
+  cooldown_active = false;
+  needs_reprobe = false;
+  pending_demand = pending_demand + 1;
+  request_seq = request_seq + 1;
+  active_request_seq = request_seq;
+  discovery = Pending;
+  return Ok();
+}
+
+flow release_idle_lease() requires lease == Active && call_state == Idle && discovery != Pending {
+  lease_releases = lease_releases + 1;
+  lease = Stopped;
+  return Ok();
+}

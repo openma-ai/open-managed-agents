@@ -45,6 +45,15 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
     assert_eq!(h1.ready_kind, "immediate");
     assert_eq!(ev1[0].thread_seq, 1);
 
+    // Ready thread poller MUST see our thread with epoch=0 before lease acquisition
+    let ready = store.list_ready_threads(1015, 8).await.unwrap();
+    assert!(
+        ready
+            .iter()
+            .any(|(k, _, ep)| k == &main_key && *ep == 0),
+        "ready thread poll missed armed thread"
+    );
+
     // Stale expected_applied_seq=0 MUST conflict and leave applied_seq=1 unchanged
     let stale_append = store
         .append_user_events(
@@ -313,4 +322,69 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
         .await
         .unwrap();
     assert_eq!(store.list_bonds(&ws).await.unwrap().len(), 1);
+
+    // 10. Cold Hibernation (`RequiresAction`) + atomic wakeup on isomorphic `user.*_tool_result`
+    let park_key = ThreadKey::new(&ws, &sess, "park_thread");
+    store.ensure_thread(&park_key, 8000).await.unwrap();
+    let p_lease = store
+        .acquire_lease(&park_key, 0, "brain_park", 8001, 5000)
+        .await
+        .unwrap();
+    let (p_use, _) = store
+        .commit_runner_events(
+            &park_key,
+            "brain_park",
+            p_lease.epoch,
+            &[NewEventInput {
+                event_id: format!("sevt_{ns}_park_use"),
+                event_type: "agent.mcp_tool_use".to_string(),
+                dedupe_key: None,
+                payload: serde_json::json!({ "call_id": "call_p1" }),
+                is_user_input: false,
+                created_at_ms: 8002,
+            }],
+            &ThreadHeadPatch {
+                expected_applied_seq: 0,
+                next_settled_seq: None,
+                next_calls_settled_seq: None,
+                next_consumed_input_seq: Some(0),
+                next_phase: "waiting_tools".to_string(),
+                next_ready_kind: "none".to_string(),
+                next_wake_at_ms: None,
+                next_open_calls_count: 1,
+                next_active_turn_id: Some("turn_park".to_string()),
+                now_ms: 8002,
+            },
+        )
+        .await
+        .unwrap();
+    let parked = store
+        .park_thread_for_calls(&park_key, "brain_park", p_lease.epoch, p_use.applied_seq, 0, 1, 8010)
+        .await
+        .unwrap();
+    assert_eq!(parked.phase, "requires_action");
+    assert_eq!(parked.ready_kind, "none");
+    assert_eq!(parked.open_calls_count, 1);
+
+    // Arriving `user.mcp_tool_result` decrements `open_calls_count` to 0 & atomically wakes thread!
+    let (woke, _) = store
+        .append_user_events(
+            &park_key,
+            parked.applied_seq,
+            &[NewEventInput {
+                event_id: format!("sevt_{ns}_park_res"),
+                event_type: "user.mcp_tool_result".to_string(),
+                dedupe_key: Some(format!("mcp_result:{ns}:call_p1")),
+                payload: serde_json::json!({ "call_id": "call_p1", "status": "ok" }),
+                is_user_input: true,
+                created_at_ms: 8500,
+            }],
+            8500,
+        )
+        .await
+        .unwrap();
+    assert_eq!(woke.phase, "idle");
+    assert_eq!(woke.open_calls_count, 0);
+    assert_eq!(woke.ready_kind, "immediate");
+    assert_eq!(woke.wake_at_ms, Some(8500));
 }

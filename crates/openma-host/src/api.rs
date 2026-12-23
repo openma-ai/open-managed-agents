@@ -1,5 +1,6 @@
 //! Axum CMA v2 HTTP + SSE Control Plane Router.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,20 +12,22 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::stream::{self, Stream, StreamExt};
+use futures_util::stream::{self, Stream};
 use openma_core::bonds::AuthPrincipal;
 use openma_core::protocol::{
     AgentRecord, AppendEventsRequest, AppendEventsResponse, BondRecord, CreateAgentRequest,
-    CreateBondRequest, CreateSessionRequest, SessionRecord, SessionWatermarkVector,
+    CreateBondRequest, CreateSessionRequest, SessionEventRecord, SessionRecord,
+    SessionWatermarkVector,
 };
 use openma_storage::{NewEventInput, StorageError, StoragePort, ThreadKey};
 use serde::Deserialize;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::{Notify, broadcast};
 use tower_http::cors::CorsLayer;
 
 use crate::auth::{AuthError, AuthShell};
 use crate::doorbell::SessionDoorbell;
 use crate::idempotency::{HttpIdempotencyStore, IdemLookup};
+use crate::ports::McpBondPort;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -32,6 +35,10 @@ pub struct AppState {
     pub auth: Arc<dyn AuthShell>,
     pub idempotency: Arc<HttpIdempotencyStore>,
     pub doorbell: Arc<SessionDoorbell>,
+    pub brain_wake: Arc<Notify>,
+    pub mcp_port: Option<Arc<dyn McpBondPort>>,
+    pub mcp_wake: Arc<Notify>,
+    pub mcp_ready_notify: Arc<Notify>,
     id_seq: Arc<AtomicU64>,
 }
 
@@ -42,8 +49,17 @@ impl AppState {
             auth,
             idempotency: Arc::new(HttpIdempotencyStore::new()),
             doorbell: Arc::new(SessionDoorbell::new()),
+            brain_wake: Arc::new(Notify::new()),
+            mcp_port: None,
+            mcp_wake: Arc::new(Notify::new()),
+            mcp_ready_notify: Arc::new(Notify::new()),
             id_seq: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn with_mcp_port(mut self, mcp_port: Arc<dyn McpBondPort>) -> Self {
+        self.mcp_port = Some(mcp_port);
+        self
     }
 
     fn now_ms(&self) -> i64 {
@@ -223,6 +239,17 @@ async fn create_session(
     if let Err(e) = state.storage.ensure_thread(&main_key, now).await {
         return map_storage_err(e);
     }
+
+    // Non-blocking MCP Bond warmup registration via narrow `McpBondPort` (returns 201 immediately).
+    if let Some(mcp_port) = &state.mcp_port
+        && let Some(servers) = created.config.get("mcp_servers").and_then(|v| v.as_array())
+        && mcp_port
+            .register_session_servers_pending(&main_key, servers, now)
+            .await
+    {
+        state.mcp_wake.notify_one();
+    }
+
     (StatusCode::CREATED, Json(created)).into_response()
 }
 
@@ -354,6 +381,7 @@ async fn append_events(
         {
             Ok((next_head, committed)) => {
                 state.doorbell.publish(&committed).await;
+                state.brain_wake.notify_one();
                 let resp = AppendEventsResponse {
                     head: next_head,
                     events: committed,
@@ -464,6 +492,15 @@ struct StreamQuery {
     watermarks: Option<String>,
 }
 
+struct SseResyncState {
+    storage: Arc<dyn StoragePort>,
+    workspace_id: String,
+    session_id: String,
+    wm: SessionWatermarkVector,
+    rx: broadcast::Receiver<SessionEventRecord>,
+    pending: VecDeque<SessionEventRecord>,
+}
+
 async fn stream_session(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -484,41 +521,70 @@ async fn stream_session(
         .await
         .map_err(map_storage_err)?;
 
-    let mut replay_events = Vec::with_capacity(replay.len());
+    let mut pending = VecDeque::with_capacity(replay.len());
     for ev in replay {
         let _ = wm.advance(&ev.thread_id, ev.thread_seq);
-        if let Ok(sse_ev) = Event::default()
-            .id(ev.event_id.clone())
-            .event(ev.event_type.clone())
-            .json_data(&ev)
-        {
-            replay_events.push(Ok(sse_ev));
-        }
+        pending.push_back(ev);
     }
 
-    let initial_stream = stream::iter(replay_events);
-    let live_stream = BroadcastStream::new(rx).filter_map(move |item| {
-        let out = match item {
-            Ok(ev) => {
-                if ev.thread_seq <= wm.seq_for(&ev.thread_id) {
-                    None
-                } else {
-                    let _ = wm.advance(&ev.thread_id, ev.thread_seq);
-                    Event::default()
+    let unfold_state = SseResyncState {
+        storage: state.storage.clone(),
+        workspace_id: principal.workspace_id,
+        session_id,
+        wm,
+        rx,
+        pending,
+    };
+
+    // Gap-free SSE stream: drains replay queue, streams live doorbell events, and on
+    // `RecvError::Lagged` automatically resyncs missed deltas from authoritative storage.
+    let event_stream = stream::unfold(unfold_state, |mut st| async move {
+        loop {
+            if let Some(ev) = st.pending.pop_front() {
+                if let Ok(sse_ev) = Event::default()
+                    .id(ev.event_id.clone())
+                    .event(ev.event_type.clone())
+                    .json_data(&ev)
+                {
+                    return Some((Ok(sse_ev), st));
+                }
+                continue;
+            }
+
+            match st.rx.recv().await {
+                Ok(ev) => {
+                    if ev.thread_seq <= st.wm.seq_for(&ev.thread_id) {
+                        continue;
+                    }
+                    let _ = st.wm.advance(&ev.thread_id, ev.thread_seq);
+                    if let Ok(sse_ev) = Event::default()
                         .id(ev.event_id.clone())
                         .event(ev.event_type.clone())
                         .json_data(&ev)
-                        .ok()
-                        .map(Ok)
+                    {
+                        return Some((Ok(sse_ev), st));
+                    }
                 }
+                Err(broadcast::error::RecvError::Lagged(_skipped)) => {
+                    if let Ok(missed) = st
+                        .storage
+                        .list_session_delta(&st.workspace_id, &st.session_id, &st.wm)
+                        .await
+                    {
+                        for ev in missed {
+                            if ev.thread_seq > st.wm.seq_for(&ev.thread_id) {
+                                let _ = st.wm.advance(&ev.thread_id, ev.thread_seq);
+                                st.pending.push_back(ev);
+                            }
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
             }
-            Err(_) => None,
-        };
-        std::future::ready(out)
+        }
     });
 
-    Ok(Sse::new(initial_stream.chain(live_stream))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+    Ok(Sse::new(event_stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
 async fn upsert_bond(

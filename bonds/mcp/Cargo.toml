@@ -1,0 +1,18 @@
+[package]
+name = "openma-bond-mcp"
+description = "Independent Outer MCP Bond component for Open Managed Agents v2 — EventLog-decoupled async MCP Worker, ILVM discovery FSM, and 3-table private schema store."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+hex.workspace = true
+openma-core.workspace = true
+openma-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

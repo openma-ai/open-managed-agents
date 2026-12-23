@@ -1,0 +1,95 @@
+//! Narrow Ring 3 Runtime Ports decoupling `api.rs` and `brain.rs` from concrete Outer Bonds.
+//!
+//! `api.rs` and `brain.rs` depend ONLY on these traits — never on concrete `openma-bond-*` crates.
+//! Concrete Bond adapters are wired exclusively in `bond_adapters.rs` and the composition root `main.rs`.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use openma_core::pomdp::{Action, Observation};
+use openma_storage::ThreadKey;
+use tokio::sync::Notify;
+
+/// Active leased sandbox session abstraction used by `BrainRunner`.
+#[async_trait]
+pub trait EnvironmentSession: Send {
+    fn root_display(&self) -> String;
+    fn lease_epoch(&self) -> u64;
+    fn lease_state_label(&self) -> String;
+    async fn step_async(&mut self, action: &Action, default_timeout: Duration) -> Observation;
+    fn release_and_tombstone(&mut self) -> Result<(), String>;
+}
+
+/// Factory port for provisioning & claiming an Environment Bond session.
+pub trait EnvironmentBondFactory: Send + Sync {
+    fn provision_and_claim(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+    ) -> Result<Box<dyn EnvironmentSession>, String>;
+}
+
+/// Compact, Prompt-Cache-frozen MCP catalog view exposed to `BrainRunner` without leaking
+/// private MCP Bond storage tables or concrete MCP SDK types into Ring 3.
+#[derive(Debug, Clone, Default)]
+pub struct McpCatalogSnapshot {
+    pub index: Vec<serde_json::Value>,
+    pub frozen_hashes: BTreeMap<String, String>,
+    pub availability_notices: Vec<String>,
+    pub activated_tools: Vec<String>,
+    /// Opaque serialized tool definitions owned by the MCP Bond adapter for `tool_search`.
+    pub opaque_catalog_json: serde_json::Value,
+}
+
+impl McpCatalogSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+            && self.frozen_hashes.is_empty()
+            && self.availability_notices.is_empty()
+    }
+
+    pub fn to_context_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "index": self.index,
+            "frozen_hashes": self.frozen_hashes,
+            "availability_notices": self.availability_notices,
+            "activated_tools": self.activated_tools,
+        })
+    }
+}
+
+/// Narrow EventLog-decoupled MCP Bond port used by `api.rs` and `brain.rs`.
+#[async_trait]
+pub trait McpBondPort: Send + Sync {
+    async fn register_session_servers_pending(
+        &self,
+        key: &ThreadKey,
+        servers: &[serde_json::Value],
+        now_ms: i64,
+    ) -> bool;
+
+    async fn load_thread_catalog(
+        &self,
+        key: &ThreadKey,
+        now_ms: i64,
+        grace_window: Duration,
+        mcp_wake: &Notify,
+        mcp_ready_notify: &Notify,
+    ) -> McpCatalogSnapshot;
+
+    async fn bump_call_demand(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        route: &str,
+        now_ms: i64,
+    );
+
+    fn search_tools(
+        &self,
+        catalog: &mut McpCatalogSnapshot,
+        query: &str,
+        limit: usize,
+    ) -> Vec<serde_json::Value>;
+}

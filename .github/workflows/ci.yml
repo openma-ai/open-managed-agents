@@ -24,6 +24,8 @@ jobs:
         run: cargo test --workspace
       - name: Check pure openma-core for wasm32-unknown-unknown
         run: cargo check -p openma-core --target wasm32-unknown-unknown
+      - name: Build universal openma-wasm binary for wasm32-unknown-unknown
+        run: cargo build -p openma-wasm --target wasm32-unknown-unknown
       - name: Run v2 architecture boundary checks
         run: node scripts/check-v2.mjs --no-ilvm --boundaries-only
 

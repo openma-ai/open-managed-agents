@@ -31,6 +31,7 @@ function createEngineBridge(
   apiBaseUrl?: string,
 ): EngineBridge {
   let events: ReadonlyArray<LiveEventRecord> = [];
+  const seenEventIds = new Set<string>();
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const l of listeners) l();
@@ -41,16 +42,19 @@ function createEngineBridge(
         baseUrl: apiBaseUrl,
         sessionId,
         onEventsReceived: (incoming) => {
-          const seen = new Set(events.map((e) => e.event_id));
-          const merged = [...events];
+          let added = false;
+          const next = [...events];
           for (const ev of incoming) {
-            if (!seen.has(ev.event_id)) {
-              seen.add(ev.event_id);
-              merged.push(ev);
+            if (!seenEventIds.has(ev.event_id)) {
+              seenEventIds.add(ev.event_id);
+              next.push(ev);
+              added = true;
             }
           }
-          events = merged;
-          notify();
+          if (added) {
+            events = next;
+            notify();
+          }
         },
       })
     : makeScriptedTransportLayer();

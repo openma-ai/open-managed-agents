@@ -4,24 +4,27 @@
  *
  * Checks:
  *  1. Formal model checking (--fairness weak) + anti-vacuity mutation testing (--mutate) on all .ilvm specs
- *  2. Compiled ledger (spec/ledger.ilvm) path & zero-drift Markdown verification (spec/invariants.md)
- *  3. Byte-for-byte zero-drift check of generated Rust and TypeScript ILVM cores
- *  4. Ring 1 Pure Sans-I/O boundary check on crates/openma-core (no I/O, no async runtime, wasm32 clean)
- *  5. Plugin-first Console boundary check (console/web/src/App.tsx has zero hardcoded Auth/Matter coupling)
- *  6. Cargo workspace tests + wasm32-unknown-unknown compile check
- *  7. Console Engine (Effect-TS + ILVM) tests, typecheck, and Vite production build
+ *  2. Cross-ring ILVM product compose verification (untruncated) + strict-AG negative decoupling proof
+ *  3. AST-level pure core check (`ilvm check crates/openma-core/src --purity-check`)
+ *  4. Compiled ledger (spec/ledger.ilvm) path & zero-drift Markdown verification (spec/invariants.md)
+ *  5. Byte-for-byte zero-drift check of generated Rust (kernel + outer bonds) and TypeScript ILVM cores
+ *  6. Formal transitive dependency graph verification (`scripts/verify-deps.mjs`, AX-0..AX-7 + 6/6 anti-vacuity)
+ *  7. Ring 1 Pure Sans-I/O source guard on crates/openma-core
+ *  8. Cargo workspace tests + wasm32 checks for openma-core & openma-wasm
+ *  9. Console Engine (Effect-TS + ILVM) tests, typecheck, and Vite production build
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { verifyAllDependencyAxioms } from "./verify-deps.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
 const PROTOCOLS = [
   {
-    spec: "spec/protocols/thread_event_log.ilvm",
+    spec: "spec/protocols/kernel/thread_event_log.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
       {
@@ -31,17 +34,27 @@ const PROTOCOLS = [
     ],
   },
   {
-    spec: "spec/protocols/environment_bond_lease.ilvm",
+    spec: "spec/protocols/bonds/environment_bond_lease.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
       {
-        committed: "crates/openma-core/src/generated/environment_bond_lease_v1.rs",
+        committed: "bonds/env-local/src/generated/environment_bond_lease_v1.rs",
         generatedFile: "environment_bond_lease_v1.rs",
       },
     ],
   },
   {
-    spec: "spec/protocols/console_session_stream.ilvm",
+    spec: "spec/protocols/bonds/mcp_bond_discovery.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "bonds/mcp/src/generated/mcp_bond_discovery_v1.rs",
+        generatedFile: "mcp_bond_discovery_v1.rs",
+      },
+    ],
+  },
+  {
+    spec: "spec/protocols/console/console_session_stream.ilvm",
     emitArgs: ["--emit", "ts", "--adapter", "effect"],
     files: [
       {
@@ -75,8 +88,8 @@ function walkFiles(dir, ext) {
   return results;
 }
 
-function checkPureCoreBoundary() {
-  console.log("\n==> Checking crates/openma-core pure Sans-I/O boundary");
+function checkPureCoreSourceBoundary() {
+  console.log("\n==> Checking crates/openma-core pure Sans-I/O source guard");
   const forbiddenPatterns = [
     /\btokio\b/,
     /\bsqlx\b/,
@@ -87,29 +100,77 @@ function checkPureCoreBoundary() {
     /\bstd::process\b/,
     /\bHashMap\b/,
     /\bHashSet\b/,
+    /\bopenma_bond_/,
+    /\bthread_mcp_states\b/,
+    /\bmcp_tool_schemas\b/,
+    /\bmcp_leases\b/,
+    /\benv_leases\b/,
   ];
   const files = walkFiles(join(ROOT, "crates/openma-core/src"), ".rs");
   for (const file of files) {
     const content = readFileSync(file, "utf8");
     for (const pattern of forbiddenPatterns) {
       if (pattern.test(content)) {
-        throw new Error(`Pure Sans-I/O violation in ${file}: matched forbidden ${pattern}`);
+        throw new Error(`Pure Sans-I/O / Ring 1 boundary violation in ${file}: matched forbidden ${pattern}`);
       }
     }
   }
-  console.log(`OK: ${files.length} openma-core source files verified pure Sans-I/O.`);
+  console.log(`OK: ${files.length} openma-core source files verified pure Sans-I/O and free of outer Bond symbols.`);
 }
 
-function checkConsolePluginBoundary() {
-  console.log("\n==> Checking console/web/src/App.tsx plugin isolation boundary");
-  const appSource = readFileSync(join(ROOT, "console/web/src/App.tsx"), "utf8");
-  const forbidden = [/better-auth/, /OpenMatterBondPlugin/, /EnvironmentBondPlugin/, /createApiKeyAuthPlugin/];
-  for (const pattern of forbidden) {
-    if (pattern.test(appSource)) {
-      throw new Error(`Console plugin boundary violation in App.tsx: matched forbidden ${pattern}`);
-    }
+function runComposeProof(label, specA, specB, maxStates, jointInvariant) {
+  console.log(`\n==> ilvm compose [${label}] (untruncated product check)`);
+  const out = execFileSync(
+    "ilvm",
+    [
+      "compose",
+      specA,
+      specB,
+      "--max-states",
+      String(maxStates),
+      "--joint-invariant",
+      jointInvariant,
+      "--format",
+      "json",
+    ],
+    { cwd: ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+  );
+  const report = JSON.parse(out);
+  if (report.status !== "OK" || report.truncated !== false) {
+    throw new Error(
+      `Cross-ring compose proof '${label}' failed or truncated: status=${report.status} truncated=${report.truncated} states=${report.states_explored}`,
+    );
   }
-  console.log("OK: console/web/src/App.tsx has zero hardcoded Auth or Bond implementations.");
+  console.log(
+    `OK compose [${label}]: ${report.states_explored} product states, ${report.edges_explored} edges, truncated=false.`,
+  );
+}
+
+function runStrictAgNegativeProof() {
+  console.log("\n==> ilvm compose [strict-AG negative proof: sync Kernel->MCP RPC must violate AG]");
+  const res = spawnSync(
+    "ilvm",
+    [
+      "compose",
+      "spec/protocols/kernel/thread_event_log.ilvm",
+      "spec/protocols/bonds/mcp_bond_discovery.ilvm",
+      "--link",
+      "a:cas_commit_step=execute_tools_call",
+      "--strict-ag",
+      "--format",
+      "json",
+    ],
+    { cwd: ROOT, encoding: "utf8" },
+  );
+  const report = JSON.parse(res.stdout || "{}");
+  if (report.status !== "FAIL" || report.violation?.invariant_id !== "AG_ASSUMPTION_VIOLATED") {
+    throw new Error(
+      `Expected strict-AG negative proof to reject sync Kernel->MCP coupling with AG_ASSUMPTION_VIOLATED, got: ${res.stdout}`,
+    );
+  }
+  console.log(
+    `OK strict-AG negative proof: synchronous Kernel->MCP link rejected (${report.violation.invariant_id} in ${report.states_explored} states), formally proving EventLog decoupling.`,
+  );
 }
 
 function checkIlvmZeroDrift() {
@@ -130,6 +191,27 @@ function checkIlvmZeroDrift() {
         console.log(`OK zero-drift: ${f.committed}`);
       }
     }
+
+    // AST-level purity verification of Ring 1 openma-core
+    run("ilvm", ["check", "crates/openma-core/src", "--purity-check"]);
+
+    // Untruncated cross-ring ILVM product compose verification
+    runComposeProof(
+      "OuterBond Isolation: EnvironmentBond x McpBond",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      "spec/protocols/bonds/mcp_bond_discovery.ilvm",
+      100000,
+      "((a.instance_state == Tombstoned) => (a.token_state == Revoked)) && ((b.call_state == InFlight) => (b.lease == Active && b.discovery == Ready)) && ((b.discovery == AuthFailed) => !b.cooldown_active)",
+    );
+    runComposeProof(
+      "Cross-Ring: Kernel ThreadEventLog x EnvironmentBond",
+      "spec/protocols/kernel/thread_event_log.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      300000,
+      "((a.phase == Terminated) => (a.lease == Free && a.open_calls == 0)) && ((b.token_state == Bound) => (b.instance_state == Active && b.lease_clock == Valid)) && !(a.ambiguous_pending && a.lease == Held)",
+    );
+    runStrictAgNegativeProof();
+
     run("ilvm", [
       "check",
       "spec/ledger.ilvm",
@@ -151,11 +233,12 @@ if (!skipIlvm) {
 } else {
   console.log("\n==> Skipping ILVM CLI checks (--no-ilvm)");
 }
-checkPureCoreBoundary();
-checkConsolePluginBoundary();
+verifyAllDependencyAxioms();
+checkPureCoreSourceBoundary();
 if (!process.argv.includes("--boundaries-only")) {
   run("cargo", ["test", "--workspace"]);
   run("cargo", ["check", "-p", "openma-core", "--target", "wasm32-unknown-unknown"]);
+  run("cargo", ["build", "-p", "openma-wasm", "--target", "wasm32-unknown-unknown"]);
   run("pnpm", ["--dir", "console", "test"]);
   run("pnpm", ["--dir", "console", "typecheck"]);
   run("pnpm", ["--dir", "console", "build"]);

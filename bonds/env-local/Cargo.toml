@@ -1,0 +1,11 @@
+[package]
+name = "openma-bond-env-local"
+description = "Outer Rust Native Local Environment Bond for Open Managed Agents v2 — ILVM-verified lease FSM, strict sandbox confinement, and async kill-on-drop execution."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openma-core.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
