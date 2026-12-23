@@ -191,16 +191,53 @@ export interface CheckpointableDuplexProcess extends SandboxDuplexProcess {
   suspendForCheckpoint(): Promise<() => Promise<void>>;
 }
 
-class ReconnectableOutput {
+interface ResumeGate {
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (error: unknown) => void;
+}
+
+type OutputState =
+  | {
+      readonly kind: "active";
+      reader?: ReadableStreamDefaultReader<Uint8Array>;
+      connecting?: Promise<void>;
+    }
+  | {
+      readonly kind: "suspended";
+      readonly gate: ResumeGate;
+    }
+  | {
+      readonly kind: "resuming";
+      readonly gate: ResumeGate;
+      reader?: ReadableStreamDefaultReader<Uint8Array>;
+      connecting?: Promise<void>;
+    }
+  | {
+      readonly kind: "closed";
+      readonly failureReported: boolean;
+    };
+
+function createResumeGate(): ResumeGate {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  void promise.catch(() => undefined);
+  return { promise, resolve, reject };
+}
+
+export interface ReconnectableOutputOptions {
+  readonly resumeTimeoutMs?: number;
+  readonly initialRetryDelayMs?: number;
+}
+
+export class ReconnectableOutput {
   readonly stream: ReadableStream<Uint8Array>;
-  private reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  private connecting: Promise<void> | undefined;
-  private resumeGate: Promise<void> | undefined;
-  private resolveResume: (() => void) | undefined;
-  private rejectResume: ((error: unknown) => void) | undefined;
-  private phase: "active" | "suspended" | "resuming" = "active";
-  private closed = false;
-  private failureReported = false;
+  private readonly controller: ReadableStreamDefaultController<Uint8Array>;
+  private state: OutputState = { kind: "active" };
   /** Cumulative bytes already handed to ACP; reconnects resume at this offset. */
   private deliveredBytes = 0;
 
@@ -208,93 +245,150 @@ class ReconnectableOutput {
     private readonly open: (offset: number) => Promise<ReadableStream<Uint8Array>>,
     private readonly onFailure: (error: unknown) => void,
     private readonly isTerminal: () => boolean,
+    private readonly options: ReconnectableOutputOptions = {},
   ) {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
     this.stream = new ReadableStream<Uint8Array>({
-      pull: (controller) => this.pull(controller),
+      start: (c) => { controller = c; },
+      pull: () => this.pull(),
       cancel: (reason) => this.cancel(reason),
     }, { highWaterMark: 0 });
+    this.controller = controller;
+  }
+
+  private currentState(): OutputState {
+    return this.state;
   }
 
   async ready(): Promise<void> {
     try {
       await this.connect();
-      if (this.reader === undefined) throw new Error("OpenSandbox stdio stream did not connect");
+      const state = this.currentState();
+      if (state.kind === "active" && state.reader !== undefined) return;
+      throw new Error("OpenSandbox stdio stream did not connect");
     } catch (error) {
+      if (this.currentState().kind !== "active") throw error;
       // The first service connection can be lost independently of a
       // checkpoint. Give a transient route/socket failure the same bounded
       // reconnect treatment as a later read failure.
       await this.reconnectAfterFailure(error);
+      const state = this.currentState();
+      if (state.kind !== "active" || state.reader === undefined) {
+        throw error instanceof Error ? error : new Error("OpenSandbox stdio stream did not reconnect");
+      }
     }
   }
 
   async suspendForCheckpoint(): Promise<() => Promise<void>> {
-    if (this.closed) return async () => {};
-    if (this.phase !== "active") {
-      await this.resumeGate;
-      if (this.closed) return async () => {};
-    }
-    this.phase = "suspended";
-    this.resumeGate = new Promise<void>((resolve, reject) => {
-      this.resolveResume = resolve;
-      this.rejectResume = reject;
-    });
-    void this.resumeGate.catch(() => undefined);
-    const reader = this.reader;
-    this.reader = undefined;
-    await reader?.cancel(new Error("OpenSandbox checkpoint handoff")).catch(() => undefined);
-    let resumed = false;
-    return async () => {
-      if (resumed || this.closed) return;
-      resumed = true;
-      this.phase = "resuming";
-      try {
-        await this.connectWithRetry();
-        this.phase = "active";
-        this.resolveResume?.();
-      } catch (error) {
-        this.phase = "active";
-        this.rejectResume?.(error);
-        this.fail(error);
-        throw error;
-      } finally {
-        this.resumeGate = undefined;
-        this.resolveResume = undefined;
-        this.rejectResume = undefined;
+    for (;;) {
+      const current = this.currentState();
+      if (current.kind === "suspended" || current.kind === "resuming") {
+        await current.gate.promise.catch(() => undefined);
+        continue;
       }
-    };
-  }
+      if (current.kind === "closed") return async () => {};
 
-  private async pull(controller: ReadableStreamDefaultController<Uint8Array>): Promise<void> {
-    while (!this.closed) {
-      try {
-        if (this.phase !== "active") await this.resumeGate;
-        if (this.closed) return;
-        await this.connect();
-        const reader = this.reader;
-        if (reader === undefined) continue;
-        const item = await reader.read();
-        this.reader = undefined;
-        if (item.done) {
-          if (this.phase !== "active") continue;
-          if (this.isTerminal()) {
-            this.closed = true;
-            controller.close();
+      const previousReader = current.reader;
+      current.reader = undefined;
+      current.connecting = undefined;
+
+      const gate = createResumeGate();
+      const suspendedState: Extract<OutputState, { kind: "suspended" }> = {
+        kind: "suspended",
+        gate,
+      };
+      this.state = suspendedState;
+
+      await previousReader?.cancel(new Error("OpenSandbox checkpoint handoff")).catch(() => undefined);
+      if (this.currentState() !== suspendedState) return async () => {};
+
+      let resumed = false;
+      return async () => {
+        if (resumed || this.currentState() !== suspendedState) return;
+        resumed = true;
+        const resumingState: Extract<OutputState, { kind: "resuming" }> = {
+          kind: "resuming",
+          gate,
+        };
+        this.state = resumingState;
+        try {
+          await this.connectWithRetry(resumingState);
+          if (this.currentState() !== resumingState) {
+            const staleReader = resumingState.reader;
+            resumingState.reader = undefined;
+            resumingState.connecting = undefined;
+            await staleReader?.cancel().catch(() => undefined);
             return;
           }
-          await this.reconnectAfterFailure(new Error("OpenSandbox stdio stream ended before child exit"));
+          const reader = resumingState.reader;
+          resumingState.reader = undefined;
+          resumingState.connecting = undefined;
+          this.state = reader === undefined ? { kind: "active" } : { kind: "active", reader };
+          gate.resolve();
+        } catch (error) {
+          if (this.currentState() === resumingState) {
+            this.fail(error);
+          }
+          throw error;
+        }
+      };
+    }
+  }
+
+  private async pull(): Promise<void> {
+    for (;;) {
+      const current = this.currentState();
+      if (current.kind === "closed") return;
+      let activeState: Extract<OutputState, { kind: "active" }> | undefined;
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      try {
+        if (current.kind === "suspended" || current.kind === "resuming") {
+          await current.gate.promise;
           continue;
         }
-        this.reader = reader;
+        activeState = current;
+        await this.connect();
+        const afterConnect = this.currentState();
+        if (afterConnect.kind === "closed") return;
+        if (afterConnect !== activeState) continue;
+        reader = activeState.reader;
+        if (reader === undefined) continue;
+        const item = await reader.read();
+        const afterRead = this.currentState();
+        if (afterRead.kind === "closed") return;
+        if (item.done) {
+          if (afterRead === activeState && activeState.reader === reader) {
+            activeState.reader = undefined;
+          }
+          if (afterRead !== activeState) continue;
+          if (this.isTerminal()) {
+            this.state = { kind: "closed", failureReported: false };
+            try { this.controller.close(); } catch { /* consumer already cancelled */ }
+            return;
+          }
+          try {
+            await this.reconnectAfterFailure(new Error("OpenSandbox stdio stream ended before child exit"));
+          } catch (reconnectError) {
+            this.fail(reconnectError);
+            return;
+          }
+          continue;
+        }
         this.deliveredBytes += item.value.byteLength;
-        controller.enqueue(item.value);
+        this.controller.enqueue(item.value);
         return;
       } catch (error) {
-        this.reader = undefined;
-        if (this.phase !== "active") continue;
+        const afterError = this.currentState();
+        if (activeState !== undefined && reader !== undefined && afterError === activeState && activeState.reader === reader) {
+          activeState.reader = undefined;
+        }
+        if (afterError.kind === "closed") return;
+        if (activeState !== undefined && afterError !== activeState) continue;
+        if (afterError.kind !== "active") continue;
         try {
           await this.reconnectAfterFailure(error);
         } catch (reconnectError) {
-          this.fail(reconnectError, controller);
+          this.fail(reconnectError);
           return;
         }
       }
@@ -302,71 +396,117 @@ class ReconnectableOutput {
   }
 
   private async connect(): Promise<void> {
-    if (this.closed || this.phase === "suspended" || this.reader !== undefined) return;
-    if (this.connecting !== undefined) return this.connecting;
-    this.connecting = (async () => {
+    const state = this.currentState();
+    if (state.kind !== "active" && state.kind !== "resuming") return;
+    if (state.reader !== undefined) return;
+    if (state.connecting !== undefined) return state.connecting;
+    let attempt: Promise<void> | undefined;
+    attempt = (async () => {
       const source = await this.open(this.deliveredBytes);
-      if (this.closed || this.phase === "suspended") {
+      if (this.currentState() !== state || state.connecting !== attempt || state.reader !== undefined) {
         await source.cancel().catch(() => undefined);
         return;
       }
-      this.reader = source.getReader();
+      state.reader = source.getReader();
     })();
-    try { await this.connecting; }
-    finally { this.connecting = undefined; }
+    state.connecting = attempt;
+    try {
+      await attempt;
+    } finally {
+      if (this.currentState() === state && state.connecting === attempt) {
+        state.connecting = undefined;
+      }
+    }
   }
 
-  private async connectWithRetry(): Promise<void> {
-    const deadline = Date.now() + 60_000;
-    let waitMs = 100;
+  private async connectWithRetry(resumingState: Extract<OutputState, { kind: "resuming" }>): Promise<void> {
+    const deadline = Date.now() + (this.options.resumeTimeoutMs ?? 60_000);
+    let waitMs = this.options.initialRetryDelayMs ?? 100;
     let lastError: unknown;
-    while (Date.now() < deadline && !this.closed) {
+    while (Date.now() < deadline && this.currentState() === resumingState) {
       try {
         await this.connect();
-        if (this.reader !== undefined) return;
-      } catch (error) { lastError = error; }
+        if (this.currentState() !== resumingState) return;
+        if (resumingState.reader !== undefined) return;
+      } catch (error) {
+        lastError = error;
+        if (this.currentState() !== resumingState) return;
+      }
       await delay(waitMs);
       waitMs = Math.min(2_000, waitMs * 2);
     }
+    if (this.currentState() !== resumingState) return;
     throw lastError instanceof Error ? lastError : new Error("OpenSandbox stdio stream did not reconnect after checkpoint");
   }
 
   private async reconnectAfterFailure(cause: unknown): Promise<void> {
     let lastError: unknown = cause;
-    let waitMs = 100;
-    for (let attempt = 0; attempt < 3 && !this.closed; attempt++) {
+    let waitMs = this.options.initialRetryDelayMs ?? 100;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = this.currentState();
+      if (before.kind !== "active") return;
       try {
         await this.connect();
-        if (this.reader !== undefined) return;
-      } catch (error) { lastError = error; }
+        const after = this.currentState();
+        if (after.kind !== "active") return;
+        if (after.reader !== undefined) return;
+      } catch (error) {
+        lastError = error;
+        if (this.currentState().kind !== "active") return;
+      }
       if (attempt < 2) {
         await delay(waitMs);
         waitMs = Math.min(1_000, waitMs * 2);
       }
     }
+    if (this.currentState().kind !== "active") return;
     throw lastError instanceof Error ? lastError : new Error("OpenSandbox stdio stream did not reconnect");
   }
 
+  private closeState(
+    failureReported: boolean,
+    reason: unknown,
+  ): { readonly alreadyClosed: boolean; readonly reader?: ReadableStreamDefaultReader<Uint8Array> } {
+    const prev = this.currentState();
+    switch (prev.kind) {
+      case "closed":
+        return { alreadyClosed: true };
+      case "suspended":
+        this.state = { kind: "closed", failureReported };
+        prev.gate.reject(reason);
+        return { alreadyClosed: false };
+      case "resuming": {
+        const reader = prev.reader;
+        prev.reader = undefined;
+        prev.connecting = undefined;
+        this.state = { kind: "closed", failureReported };
+        prev.gate.reject(reason);
+        return { alreadyClosed: false, reader };
+      }
+      case "active": {
+        const reader = prev.reader;
+        prev.reader = undefined;
+        prev.connecting = undefined;
+        this.state = { kind: "closed", failureReported };
+        return { alreadyClosed: false, reader };
+      }
+    }
+  }
+
   private async cancel(reason: unknown): Promise<void> {
-    this.closed = true;
-    this.phase = "active";
-    this.rejectResume?.(reason);
-    const reader = this.reader;
-    this.reader = undefined;
+    const { reader } = this.closeState(false, reason);
     await reader?.cancel(reason).catch(() => undefined);
   }
 
-  private fail(error: unknown, controller?: ReadableStreamDefaultController<Uint8Array>): void {
-    this.closed = true;
-    this.phase = "active";
-    this.rejectResume?.(error);
-    void this.reader?.cancel(error).catch(() => undefined);
-    this.reader = undefined;
-    if (!this.failureReported) {
-      this.failureReported = true;
+  fail(error: unknown): void {
+    const { alreadyClosed, reader } = this.closeState(true, error);
+    if (alreadyClosed) return;
+    void reader?.cancel(error).catch(() => undefined);
+    try {
       this.onFailure(error);
+    } finally {
+      try { this.controller.error(error); } catch { /* consumer already cancelled */ }
     }
-    try { controller?.error(error); } catch { /* consumer already cancelled */ }
   }
 }
 
