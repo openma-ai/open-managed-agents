@@ -144,7 +144,7 @@ impl DefaultModelPort {
 
     fn classify_tool(name: &str) -> ActionEffectClass {
         match name {
-            "list_dir" | "read_file" => ActionEffectClass::Epistemic,
+            "list_dir" | "read_file" | "tool_search" => ActionEffectClass::Epistemic,
             _ => ActionEffectClass::Pragmatic,
         }
     }
@@ -155,6 +155,75 @@ impl DefaultModelPort {
             .get("last_user_prompt")
             .and_then(|v| v.as_str())
             .unwrap_or("Inspect workspace and verify OpenMA v2 local harness");
+
+        // When MCP servers are discovered in the session's compact catalog, exercise progressive
+        // `tool_search` -> EventLog-decoupled `mcp_call` -> verified `Terminate`.
+        let mcp_entries = belief
+            .projected_context
+            .get("mcp_catalog")
+            .and_then(|c| c.get("index"))
+            .and_then(|v| v.as_array())
+            .filter(|arr| !arr.is_empty());
+
+        if let Some(entries) = mcp_entries {
+            let first = &entries[0];
+            let server_name = first["server_name"]
+                .as_str()
+                .unwrap_or("openma-docs")
+                .to_string();
+            let tool_name = entries
+                .iter()
+                .find(|e| e["tool_name"].as_str() == Some("search_architecture_docs"))
+                .and_then(|e| e["tool_name"].as_str())
+                .or_else(|| first["tool_name"].as_str())
+                .unwrap_or("search_architecture_docs")
+                .to_string();
+
+            let proposal = match step_index {
+                0 => Proposal::InvokeAction(Action {
+                    id: format!("call_mcp_search_{}", step_index + 1),
+                    kind: "tool_search".to_string(),
+                    effect_class: ActionEffectClass::Epistemic,
+                    estimated_cost_picodollars: 50,
+                    params: serde_json::json!({
+                        "query": tool_name,
+                        "limit": 2
+                    }),
+                }),
+                1 => Proposal::InvokeAction(Action {
+                    id: format!("call_mcp_exec_{}", step_index + 1),
+                    kind: "mcp_call".to_string(),
+                    effect_class: ActionEffectClass::Epistemic,
+                    estimated_cost_picodollars: 150,
+                    params: serde_json::json!({
+                        "server_name": server_name,
+                        "tool_name": tool_name,
+                        "route": "cloud",
+                        "arguments": { "query": user_prompt }
+                    }),
+                }),
+                _ => {
+                    let last_obs = belief
+                        .projected_context
+                        .get("last_observation")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    Proposal::Terminate {
+                        output: serde_json::json!({
+                            "text": format!(
+                                "Local v2 Shielded POMDP Harness completed MCP tool_search + EventLog mcp_call (`{server_name}::{tool_name}`) for prompt: `{user_prompt}`."
+                            ),
+                            "verified_observation": last_obs
+                        }),
+                    }
+                }
+            };
+            return ModelTurnOutput {
+                proposal,
+                input_tokens: 110,
+                output_tokens: 44,
+            };
+        }
 
         let proposal = match step_index {
             0 => Proposal::InvokeAction(Action {

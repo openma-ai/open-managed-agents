@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/openma-core",
     "crates/openma-storage",
+    "crates/openma-bond-mcp",
     "crates/openma-host",
 ]
 
@@ -27,3 +28,4 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 openma-core = { path = "crates/openma-core" }
 openma-storage = { path = "crates/openma-storage" }
+openma-bond-mcp = { path = "crates/openma-bond-mcp" }

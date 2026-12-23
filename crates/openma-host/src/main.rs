@@ -1,4 +1,4 @@
-//! Open Managed Agents v2 Host Binary (`--role=all|api|brain|env-bond`, `--trial "<prompt>"`).
+//! Open Managed Agents v2 Host Binary (`--role=all|api|brain|mcp-bond|env-bond`, `--trial "<prompt>"`).
 
 #![forbid(unsafe_code)]
 
@@ -8,6 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use openma_bond_mcp::{
+    DemoMcpTransport, McpBondStore, McpBondWorker, McpWorkerConfig, SqlxSqliteMcpBondStore,
+};
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::ApiKeyAuthShell;
@@ -21,6 +24,7 @@ pub enum HostRole {
     All,
     Api,
     Brain,
+    McpBond,
     EnvBond,
 }
 
@@ -30,9 +34,10 @@ impl HostRole {
             "all" => Ok(Self::All),
             "api" => Ok(Self::Api),
             "brain" => Ok(Self::Brain),
+            "mcp-bond" => Ok(Self::McpBond),
             "env-bond" => Ok(Self::EnvBond),
             other => Err(format!(
-                "invalid --role '{other}'; expected one of: all, api, brain, env-bond"
+                "invalid --role '{other}'; expected one of: all, api, brain, mcp-bond, env-bond"
             )),
         }
     }
@@ -50,38 +55,48 @@ fn parse_dialect(raw: &str) -> Result<SqlDialect, String> {
     }
 }
 
-async fn connect_storage(db_url: &str) -> Result<Arc<dyn StoragePort>, String> {
+async fn connect_storage(
+    db_url: &str,
+) -> Result<(Arc<dyn StoragePort>, Option<Arc<dyn McpBondStore>>), String> {
     if db_url.starts_with("postgres://") || db_url.starts_with("postgresql://") {
         let s = SqlxPostgresStorage::connect(db_url)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(Arc::new(s))
+        Ok((Arc::new(s), None))
     } else if db_url.starts_with("mysql://") {
         let s = SqlxMysqlStorage::connect(db_url)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(Arc::new(s))
+        Ok((Arc::new(s), None))
     } else {
         let s = SqlxSqliteStorage::connect(db_url)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(Arc::new(s))
+        let mcp = SqlxSqliteMcpBondStore::from_pool(s.pool().clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((Arc::new(s), Some(Arc::new(mcp))))
     }
 }
 
 async fn run_local_trial(
     storage: Arc<dyn StoragePort>,
+    mcp_store: Option<Arc<dyn McpBondStore>>,
     workdir: PathBuf,
     provider: &str,
     model: &str,
+    mcp_servers: &[String],
     prompt: &str,
 ) {
     let api_key = "oma_trial_local";
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_trial", "local_operator"));
-    let state = AppState::new(storage.clone(), auth);
+    let mut state = AppState::new(storage.clone(), auth);
+    if let Some(ref ms) = mcp_store {
+        state = state.with_mcp_store(ms.clone());
+    }
 
-    let brain = Arc::new(BrainRunner::new(
-        storage,
+    let mut brain_runner = BrainRunner::new(
+        storage.clone(),
         state.doorbell.clone(),
         state.brain_wake.clone(),
         Arc::new(DefaultModelPort::new()),
@@ -90,12 +105,41 @@ async fn run_local_trial(
             workdir_root: workdir.clone(),
             ..BrainConfig::default()
         },
-    ));
+    );
+    if let Some(ref ms) = mcp_store {
+        brain_runner = brain_runner.with_mcp_bond(
+            ms.clone(),
+            state.mcp_wake.clone(),
+            state.mcp_ready_notify.clone(),
+        );
+    }
+    let brain = Arc::new(brain_runner);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let brain_task = tokio::spawn(brain.run_until(async move {
         let _ = shutdown_rx.await;
     }));
+
+    // Co-locate independent EventLog-driven McpBondWorker in the same process when MCP store is active
+    let mut mcp_shutdown_tx = None;
+    let mut mcp_task = None;
+    if let Some(ms) = mcp_store {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let worker = Arc::new(McpBondWorker::new(
+            storage,
+            ms,
+            Arc::new(DemoMcpTransport::new()),
+            state.mcp_wake.clone(),
+            state.brain_wake.clone(),
+            state.mcp_ready_notify.clone(),
+            Some(state.doorbell.clone()),
+            McpWorkerConfig::default(),
+        ));
+        mcp_task = Some(tokio::spawn(worker.run_until(async move {
+            let _ = rx.await;
+        })));
+        mcp_shutdown_tx = Some(tx);
+    }
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -113,6 +157,9 @@ async fn run_local_trial(
     println!("  endpoint : {base}");
     println!("  provider : {provider} / {model}");
     println!("  sandbox  : {}", workdir.display());
+    if !mcp_servers.is_empty() {
+        println!("  mcp      : {}", mcp_servers.join(", "));
+    }
     println!("  prompt   : {prompt}");
     println!("-------------------------------------");
 
@@ -133,10 +180,18 @@ async fn run_local_trial(
         .expect("agent json");
     let agent_id = agent["agent_id"].as_str().unwrap().to_string();
 
+    let session_config = if mcp_servers.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({ "mcp_servers": mcp_servers })
+    };
     let session: serde_json::Value = client
         .post(format!("{base}/v1/sessions"))
         .header("x-api-key", api_key)
-        .json(&serde_json::json!({ "agent_id": agent_id }))
+        .json(&serde_json::json!({
+            "agent_id": agent_id,
+            "config": session_config
+        }))
         .send()
         .await
         .expect("create session")
@@ -197,6 +252,7 @@ async fn run_local_trial(
         }
     }
 
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let head: serde_json::Value = client
         .get(format!("{base}/v1/sessions/{session_id}/threads/main"))
         .header("x-api-key", api_key)
@@ -220,6 +276,12 @@ async fn run_local_trial(
 
     let _ = shutdown_tx.send(());
     let _ = brain_task.await;
+    if let Some(tx) = mcp_shutdown_tx {
+        let _ = tx.send(());
+    }
+    if let Some(t) = mcp_task {
+        let _ = t.await;
+    }
     server_task.abort();
 }
 
@@ -235,6 +297,7 @@ async fn main() {
         std::env::var("OPENMA_API_KEY").unwrap_or_else(|_| "oma_dev_local".into());
     let mut workdir = std::env::temp_dir().join("openma-v2-sandboxes");
     let mut trial_prompt: Option<String> = None;
+    let mut mcp_servers: Vec<String> = Vec::new();
     let mut provider = "local-demo".to_string();
     let mut model = "local-demo-v2".to_string();
     let mut smoke_only = false;
@@ -273,6 +336,10 @@ async fn main() {
                 model = args[i + 1].clone();
                 i += 2;
             }
+            "--mcp-server" if i + 1 < args.len() => {
+                mcp_servers.push(args[i + 1].clone());
+                i += 2;
+            }
             "--trial" if i + 1 < args.len() => {
                 trial_prompt = Some(args[i + 1].clone());
                 i += 2;
@@ -290,7 +357,7 @@ async fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "openma-host v2\n  --role <all|api|brain|env-bond>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --workdir <sandbox_root_dir>\n  --trial <prompt> [--provider local-demo|anthropic|openai] [--model <id>]\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
+                    "openma-host v2\n  --role <all|api|brain|mcp-bond|env-bond>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --workdir <sandbox_root_dir>\n  --trial <prompt> [--mcp-server openma-docs] [--provider local-demo|anthropic|openai] [--model <id>]\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
                 );
                 return;
             }
@@ -308,13 +375,22 @@ async fn main() {
         return;
     }
 
-    let storage = connect_storage(&db_url).await.unwrap_or_else(|e| {
+    let (storage, mcp_store) = connect_storage(&db_url).await.unwrap_or_else(|e| {
         eprintln!("failed to connect storage: {e}");
         std::process::exit(1);
     });
 
     if let Some(prompt) = trial_prompt {
-        run_local_trial(storage, workdir, &provider, &model, &prompt).await;
+        run_local_trial(
+            storage,
+            mcp_store,
+            workdir,
+            &provider,
+            &model,
+            &mcp_servers,
+            &prompt,
+        )
+        .await;
         return;
     }
 
@@ -324,11 +400,14 @@ async fn main() {
     }
 
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(&api_key, "default", "operator"));
-    let state = AppState::new(storage.clone(), auth);
+    let mut state = AppState::new(storage.clone(), auth);
+    if let Some(ref ms) = mcp_store {
+        state = state.with_mcp_store(ms.clone());
+    }
 
     if matches!(role, HostRole::All | HostRole::Brain) {
-        let brain = Arc::new(BrainRunner::new(
-            storage,
+        let mut brain = BrainRunner::new(
+            storage.clone(),
             state.doorbell.clone(),
             state.brain_wake.clone(),
             Arc::new(DefaultModelPort::new()),
@@ -336,8 +415,40 @@ async fn main() {
                 workdir_root: workdir,
                 ..BrainConfig::default()
             },
-        ));
-        tokio::spawn(brain.run_until(std::future::pending()));
+        );
+        if let Some(ref ms) = mcp_store {
+            brain = brain.with_mcp_bond(
+                ms.clone(),
+                state.mcp_wake.clone(),
+                state.mcp_ready_notify.clone(),
+            );
+        }
+        tokio::spawn(Arc::new(brain).run_until(std::future::pending()));
+    }
+
+    if matches!(role, HostRole::All | HostRole::McpBond) {
+        if let Some(ms) = mcp_store {
+            let worker = Arc::new(McpBondWorker::new(
+                storage,
+                ms,
+                Arc::new(DemoMcpTransport::new()),
+                state.mcp_wake.clone(),
+                state.brain_wake.clone(),
+                state.mcp_ready_notify.clone(),
+                Some(state.doorbell.clone()),
+                McpWorkerConfig::default(),
+            ));
+            if role == HostRole::McpBond {
+                println!("openma-host v2 MCP Bond worker running (role=McpBond)");
+                worker
+                    .run_until(async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    })
+                    .await;
+                return;
+            }
+            tokio::spawn(worker.run_until(std::future::pending()));
+        }
     }
 
     let app = build_router(state);
@@ -369,6 +480,7 @@ mod tests {
         assert_eq!(HostRole::parse("all").unwrap(), HostRole::All);
         assert_eq!(HostRole::parse("api").unwrap(), HostRole::Api);
         assert_eq!(HostRole::parse("brain").unwrap(), HostRole::Brain);
+        assert_eq!(HostRole::parse("mcp-bond").unwrap(), HostRole::McpBond);
         assert_eq!(HostRole::parse("env-bond").unwrap(), HostRole::EnvBond);
         assert!(HostRole::parse("invalid").is_err());
     }

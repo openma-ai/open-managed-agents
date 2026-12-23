@@ -282,6 +282,186 @@ pub enum McpWorkerResponse {
     },
 }
 
+/// Full tool definition stored inside content-addressed `mcp_tool_schemas.tools_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Compact directory index entry injected into `Belief` (Progressive Disclosure: zero full JSON schema).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpCatalogSummaryEntry {
+    pub server_name: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub read_only: bool,
+}
+
+/// Persisted row model for `thread_mcp_states`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadMcpStateRecord {
+    pub workspace_id: String,
+    pub session_id: String,
+    pub thread_id: String,
+    pub server_name: String,
+    pub request_id: String,
+    pub request_seq: u64,
+    pub status: McpDiscoveryState,
+    pub schema_sha256: Option<String>,
+    pub frozen_schema_sha256: Option<String>,
+    pub window_generation: u64,
+    pub cooldown_until_ms: Option<i64>,
+    pub needs_reprobe: bool,
+    pub transport_json: serde_json::Value,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+impl ThreadMcpStateRecord {
+    pub fn effective_schema_sha256(&self) -> Option<&str> {
+        self.frozen_schema_sha256
+            .as_deref()
+            .or(self.schema_sha256.as_deref())
+    }
+
+    pub fn should_skip_probe(&self, now_ms: i64) -> bool {
+        match self.status {
+            McpDiscoveryState::Ready => !self.needs_reprobe,
+            McpDiscoveryState::ConnectionFailed => self
+                .cooldown_until_ms
+                .map(|until| now_ms < until)
+                .unwrap_or(false),
+            McpDiscoveryState::AuthFailed
+            | McpDiscoveryState::Pending
+            | McpDiscoveryState::Uninitialized => false,
+        }
+    }
+}
+
+/// Persisted row model for `mcp_tool_schemas`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolSchemaRecord {
+    pub workspace_id: String,
+    pub schema_sha256: String,
+    pub tools_json: String,
+    pub tool_count: u64,
+    pub created_at_ms: i64,
+    pub last_used_at_ms: i64,
+}
+
+/// Persisted row model for `mcp_leases`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLeaseRecord {
+    pub workspace_id: String,
+    pub session_id: String,
+    pub route: String,
+    pub generation: u64,
+    pub state: String,
+    pub owner_id: Option<String>,
+    pub expires_at_ms: i64,
+    pub idle_expires_at_ms: i64,
+    pub pending_at_ms: Option<i64>,
+    pub pending_demand: u64,
+    pub updated_at_ms: i64,
+}
+
+/// Builds a compact untrusted-data-safe directory index from frozen MCP schemas
+/// without leaking full JSON schemas into the initial LLM prompt.
+pub fn build_compact_catalog_index(
+    servers: &[(String, Vec<McpToolDefinition>)],
+) -> Vec<McpCatalogSummaryEntry> {
+    let mut out = Vec::new();
+    for (server_name, tools) in servers {
+        for tool in tools {
+            let summary: String = tool
+                .description
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(120)
+                .collect();
+            out.push(McpCatalogSummaryEntry {
+                server_name: server_name.clone(),
+                tool_name: tool.name.clone(),
+                summary,
+                read_only: tool.read_only,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.server_name
+            .cmp(&b.server_name)
+            .then_with(|| a.tool_name.cmp(&b.tool_name))
+    });
+    out
+}
+
+/// Deterministic `tool_search` matcher over frozen thread MCP tool definitions.
+/// Scores exact/prefix/substring matches on server name, tool name, and description,
+/// returning at most `limit` full definitions sorted deterministically.
+pub fn search_mcp_tools(
+    servers: &[(String, Vec<McpToolDefinition>)],
+    query: &str,
+    limit: usize,
+) -> Vec<(String, McpToolDefinition)> {
+    let limit = limit.max(1);
+    let q_lower = query.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = q_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut scored: Vec<(u64, String, McpToolDefinition)> = Vec::new();
+    for (server_name, tools) in servers {
+        let server_l = server_name.to_ascii_lowercase();
+        for tool in tools {
+            let name_l = tool.name.to_ascii_lowercase();
+            let desc_l = tool.description.to_ascii_lowercase();
+            let mut score = 0u64;
+            if tokens.is_empty() {
+                score = 1;
+            } else {
+                if name_l == q_lower || format!("{server_l}::{name_l}") == q_lower {
+                    score += 100;
+                }
+                for tok in &tokens {
+                    if name_l == *tok {
+                        score += 50;
+                    } else if name_l.contains(tok) {
+                        score += 20;
+                    }
+                    if server_l.contains(tok) {
+                        score += 10;
+                    }
+                    if desc_l.contains(tok) {
+                        score += 5;
+                    }
+                }
+            }
+            if score > 0 {
+                scored.push((score, server_name.clone(), tool.clone()));
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.name.cmp(&b.2.name))
+    });
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, srv, def)| (srv, def))
+        .collect()
+}
+
 /// Renders the 3 core private MCP Bond DDL tables (`thread_mcp_states`, `mcp_tool_schemas`,
 /// `mcp_leases`) across PostgreSQL, MySQL, SQLite, and Cloudflare D1.
 /// Strictly kept outside `render_v2_kernel_ddl` (16+2 Pure Kernel).

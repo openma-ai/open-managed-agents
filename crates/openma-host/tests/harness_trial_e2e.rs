@@ -3,6 +3,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
 use futures_util::StreamExt;
+use openma_bond_mcp::{
+    DemoMcpTransport, McpBondWorker, McpWorkerConfig, SqlxSqliteMcpBondStore,
+};
 use openma_core::pomdp::{Action, ActionEffectClass, Observation};
 use openma_core::protocol::SessionEventRecord;
 use openma_host::api::{AppState, build_router};
@@ -518,4 +521,194 @@ async fn doorbell_prunes_idle_channels_and_idempotency_enforces_capacity_bound()
             .await,
         IdemLookup::Replay(_)
     ));
+}
+
+#[tokio::test]
+async fn colocated_brain_and_mcp_bond_worker_complete_full_eventlog_mcp_loop() {
+    let storage = Arc::new(SqlxSqliteStorage::connect("sqlite::memory:").await.unwrap());
+    let mcp_store = Arc::new(
+        SqlxSqliteMcpBondStore::from_pool(storage.pool().clone())
+            .await
+            .unwrap(),
+    );
+
+    let api_key = "oma_mcp_colocated_key";
+    let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_mcp", "op_mcp"));
+    let state = AppState::new(storage.clone(), auth).with_mcp_store(mcp_store.clone());
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let workdir = std::env::temp_dir().join(format!("openma-v2-mcp-e2e-{stamp}"));
+
+    // 1. Spawn BrainRunner (ZERO direct MCP transport / worker references!)
+    let brain = Arc::new(
+        BrainRunner::new(
+            storage.clone(),
+            state.doorbell.clone(),
+            state.brain_wake.clone(),
+            Arc::new(DefaultModelPort::new()),
+            BrainConfig {
+                owner_id: "brain_mcp_1".to_string(),
+                workdir_root: workdir.clone(),
+                ..BrainConfig::default()
+            },
+        )
+        .with_mcp_bond(
+            mcp_store.clone(),
+            state.mcp_wake.clone(),
+            state.mcp_ready_notify.clone(),
+        ),
+    );
+    let (brain_stop_tx, brain_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let brain_task = tokio::spawn(brain.run_until(async move {
+        let _ = brain_stop_rx.await;
+    }));
+
+    // 2. Spawn independent McpBondWorker co-located in the same process, communicating ONLY via EventLog + MCP store
+    let mcp_worker = Arc::new(McpBondWorker::new(
+        storage,
+        mcp_store,
+        Arc::new(DemoMcpTransport::new()),
+        state.mcp_wake.clone(),
+        state.brain_wake.clone(),
+        state.mcp_ready_notify.clone(),
+        Some(state.doorbell.clone()),
+        McpWorkerConfig::default(),
+    ));
+    let (mcp_stop_tx, mcp_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let mcp_task = tokio::spawn(mcp_worker.run_until(async move {
+        let _ = mcp_stop_rx.await;
+    }));
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let agent: serde_json::Value = client
+        .post(format!("{base}/v1/agents"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "name": "MCP Trial Agent",
+            "provider": "local-demo",
+            "model": "local-demo-v2",
+            "harness": "default"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Create session with MCP server configured -> triggers non-blocking warmup in background!
+    let session: serde_json::Value = client
+        .post(format!("{base}/v1/sessions"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "agent_id": agent["agent_id"],
+            "config": { "mcp_servers": ["openma-docs"] }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = session["session_id"].as_str().unwrap().to_string();
+
+    let sse_resp = client
+        .get(format!("{base}/v1/sessions/{sid}/stream"))
+        .header("x-api-key", api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    let mut stream = sse_resp.bytes_stream();
+
+    let post = client
+        .post(format!("{base}/v1/sessions/{sid}/events"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "thread_id": "main",
+            "events": [{ "type": "user.message", "payload": { "text": "find v2 onion architecture ADR" } }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status(), 201);
+
+    // Collect full live SSE sequence until `session.status_idle`
+    let mut seen_types = Vec::new();
+    let mut buf = String::new();
+    let mut finished = false;
+    while !finished {
+        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("MCP SSE timeout")
+            .expect("chunk")
+            .expect("bytes");
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf.find("\n\n") {
+            let block = buf[..pos].to_string();
+            buf = buf[pos + 2..].to_string();
+            for line in block.lines() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    let ev: serde_json::Value = serde_json::from_str(data.trim()).unwrap();
+                    let et = ev["event_type"].as_str().unwrap().to_string();
+                    if et == "session.status_idle" {
+                        finished = true;
+                    }
+                    seen_types.push(et);
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        seen_types,
+        vec![
+            "user.message",
+            "session.status_running",
+            "agent.tool_use",        // Epistemic tool_search progressive disclosure
+            "agent.tool_result",     // Full schema returned for matched tool
+            "agent.mcp_tool_use",    // Brain emits EventLog MCP call
+            "session.mcp_delivered", // Independent McpBondWorker marks delivery
+            "user.mcp_tool_result",  // Independent McpBondWorker writes result to EventLog
+            "agent.mcp_tool_result", // Brain consumes EventLog result
+            "agent.message",         // Final answer with verified MCP observation
+            "session.status_idle",
+        ]
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let head: serde_json::Value = client
+        .get(format!("{base}/v1/sessions/{sid}/threads/main"))
+        .header("x-api-key", api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(head["phase"], "idle");
+    assert_eq!(head["ready_kind"], "none");
+    assert_eq!(head["open_calls_count"], 0);
+    assert_eq!(head["settled_seq"], head["applied_seq"]);
+    assert_eq!(head["calls_settled_seq"], head["applied_seq"]);
+    assert_eq!(head["consumed_input_seq"], head["last_input_seq"]);
+
+    let _ = brain_stop_tx.send(());
+    let _ = mcp_stop_tx.send(());
+    let _ = brain_task.await;
+    let _ = mcp_task.await;
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&workdir);
 }

@@ -10,6 +10,7 @@ async-trait.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+openma-bond-mcp.workspace = true
 openma-core.workspace = true
 openma-storage.workspace = true
 reqwest.workspace = true

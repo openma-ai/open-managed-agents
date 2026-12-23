@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 
+use async_trait::async_trait;
+use openma_bond_mcp::McpEventSink;
 use openma_core::protocol::SessionEventRecord;
 use tokio::sync::{RwLock, broadcast};
 
@@ -99,5 +101,12 @@ impl SessionDoorbell {
 
     pub async fn active_channel_count(&self) -> usize {
         self.channels.read().await.len()
+    }
+}
+
+#[async_trait]
+impl McpEventSink for SessionDoorbell {
+    async fn on_events_committed(&self, events: &[SessionEventRecord]) {
+        self.publish(events).await;
     }
 }

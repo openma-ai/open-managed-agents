@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
+use openma_bond_mcp::McpBondStore;
 use openma_core::bonds::AuthPrincipal;
 use openma_core::protocol::{
     AgentRecord, AppendEventsRequest, AppendEventsResponse, BondRecord, CreateAgentRequest,
@@ -35,6 +36,9 @@ pub struct AppState {
     pub idempotency: Arc<HttpIdempotencyStore>,
     pub doorbell: Arc<SessionDoorbell>,
     pub brain_wake: Arc<Notify>,
+    pub mcp_store: Option<Arc<dyn McpBondStore>>,
+    pub mcp_wake: Arc<Notify>,
+    pub mcp_ready_notify: Arc<Notify>,
     id_seq: Arc<AtomicU64>,
 }
 
@@ -46,8 +50,16 @@ impl AppState {
             idempotency: Arc::new(HttpIdempotencyStore::new()),
             doorbell: Arc::new(SessionDoorbell::new()),
             brain_wake: Arc::new(Notify::new()),
+            mcp_store: None,
+            mcp_wake: Arc::new(Notify::new()),
+            mcp_ready_notify: Arc::new(Notify::new()),
             id_seq: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn with_mcp_store(mut self, mcp_store: Arc<dyn McpBondStore>) -> Self {
+        self.mcp_store = Some(mcp_store);
+        self
     }
 
     fn now_ms(&self) -> i64 {
@@ -227,6 +239,43 @@ async fn create_session(
     if let Err(e) = state.storage.ensure_thread(&main_key, now).await {
         return map_storage_err(e);
     }
+
+    // Non-blocking MCP Bond warmup registration (ADR 0091): registers `thread_mcp_states(pending)`
+    // + arms `mcp_leases.pending_demand` and returns 201 immediately without waiting for `tools/list`.
+    if let Some(mcp_store) = &state.mcp_store
+        && let Some(servers) = created.config.get("mcp_servers").and_then(|v| v.as_array())
+    {
+        let mut armed = false;
+        for entry in servers {
+            let (name, route, transport) = if let Some(s) = entry.as_str() {
+                (s.to_string(), "cloud".to_string(), serde_json::json!({}))
+            } else if let Some(name) = entry.get("name").and_then(|v| v.as_str()) {
+                let route = entry
+                    .get("route")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("cloud")
+                    .to_string();
+                let transport = entry
+                    .get("transport")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                (name.to_string(), route, transport)
+            } else {
+                continue;
+            };
+            if mcp_store
+                .register_server_pending(&main_key, &route, &name, &transport, now)
+                .await
+                .is_ok()
+            {
+                armed = true;
+            }
+        }
+        if armed {
+            state.mcp_wake.notify_one();
+        }
+    }
+
     (StatusCode::CREATED, Json(created)).into_response()
 }
 

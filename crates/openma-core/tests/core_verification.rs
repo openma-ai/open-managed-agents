@@ -3,7 +3,7 @@ use openma_core::generated::mcp_bond_discovery_v1 as mcp_fsm;
 use openma_core::generated::thread_event_log_v1 as tel;
 use openma_core::mcp_bond::{
     DEFAULT_CONNECTION_COOLDOWN_MS, MCP_BOND_CORE_TABLES, McpDiscoveryState, McpPrefixWindow,
-    render_mcp_bond_ddl,
+    McpToolDefinition, build_compact_catalog_index, render_mcp_bond_ddl, search_mcp_tools,
 };
 use openma_core::pomdp::{
     Action, ActionEffectClass, Belief, BeliefEstimator, Budget, DeterministicShield, Environment,
@@ -512,4 +512,35 @@ fn mcp_bond_ddl_is_outside_pure_kernel_zero_fk_zero_json_zero_pk_index_across_4_
             assert!(mcp_sql.contains("VARCHAR(191) COLLATE utf8mb4_bin"));
         }
     }
+}
+
+#[test]
+fn mcp_compact_catalog_and_tool_search_are_deterministic_and_bounded() {
+    let servers = vec![(
+        "docs".to_string(),
+        vec![
+            McpToolDefinition {
+                name: "search_docs".to_string(),
+                description: "Search internal architecture documentation".to_string(),
+                input_schema: serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+                read_only: true,
+            },
+            McpToolDefinition {
+                name: "create_ticket".to_string(),
+                description: "Create an incident ticket".to_string(),
+                input_schema: serde_json::json!({"type": "object", "properties": {"title": {"type": "string"}}}),
+                read_only: false,
+            },
+        ],
+    )];
+
+    let index = build_compact_catalog_index(&servers);
+    assert_eq!(index.len(), 2);
+    assert_eq!(index[0].tool_name, "create_ticket");
+    assert_eq!(index[1].tool_name, "search_docs");
+
+    let hits = search_mcp_tools(&servers, "search architecture", 1);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, "docs");
+    assert_eq!(hits[0].1.name, "search_docs");
 }
