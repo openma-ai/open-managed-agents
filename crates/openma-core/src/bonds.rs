@@ -26,7 +26,31 @@ pub struct ModelDescriptor {
 pub enum BondKind {
     Environment,
     ServerTool,
+    Mcp,
     Channel,
+}
+
+/// Pinned MCP Bond tool descriptor enforcing schema-hash anti-rug-pull & lazy context injection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPinnedTool {
+    pub name: String,
+    pub short_summary: String,
+    pub schema_sha256: String,
+    pub effect_class: crate::pomdp::ActionEffectClass,
+}
+
+/// Context-injection discipline for MCP Bonds inside `BeliefEstimator`:
+/// - Never dump full schemas of every connected MCP server blindly into system prompt (lazy discovery).
+/// - Always pin `catalog_sha256` per episode to catch mid-session MCP schema rug-pull mutations.
+/// - Always frame MCP descriptions/resources/results as untrusted external data outside system instructions.
+/// - Always bound raw observation payload size before projecting into `Belief`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpBondContextPolicy {
+    pub bond_id: String,
+    pub catalog_sha256: String,
+    pub lazy_schema_discovery: bool,
+    pub max_observation_bytes: usize,
+    pub pinned_tools: Vec<McpPinnedTool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

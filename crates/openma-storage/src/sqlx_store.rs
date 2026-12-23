@@ -776,6 +776,65 @@ macro_rules! impl_sqlx_storage {
                 Self::select_head_with(&self.pool, key).await
             }
 
+            async fn list_ready_threads(
+                &self,
+                now_ms: i64,
+                limit: usize,
+            ) -> Result<Vec<(ThreadKey, SessionThreadHead, u64)>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT t.workspace_id, t.session_id, t.thread_id, t.applied_seq, t.base_seq, \
+                            t.settled_seq, t.calls_settled_seq, t.last_input_seq, t.consumed_input_seq, \
+                            t.outcome_seq, t.outcome_iteration, t.interrupt_seq, t.active_turn_id, \
+                            t.phase, t.ready_kind, t.wake_at_ms, t.open_calls_count, t.updated_at_ms, \
+                            l.epoch AS lease_epoch \
+                     FROM session_threads t \
+                     JOIN session_thread_leases l \
+                       ON l.workspace_id = t.workspace_id AND l.session_id = t.session_id AND l.thread_id = t.thread_id \
+                     WHERE t.ready_kind != 'none' AND t.wake_at_ms <= {p1} AND l.lease_expires_at_ms <= {p2} \
+                     ORDER BY t.wake_at_ms ASC, t.thread_id ASC \
+                     LIMIT {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(now_ms)
+                    .bind(now_ms)
+                    .bind(limit as i64)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| {
+                        let head = SessionThreadHead {
+                            workspace_id: row.get("workspace_id"),
+                            session_id: row.get("session_id"),
+                            thread_id: row.get("thread_id"),
+                            applied_seq: row.get::<i64, _>("applied_seq") as u64,
+                            base_seq: row.get::<i64, _>("base_seq") as u64,
+                            settled_seq: row.get::<i64, _>("settled_seq") as u64,
+                            calls_settled_seq: row.get::<i64, _>("calls_settled_seq") as u64,
+                            last_input_seq: row.get::<i64, _>("last_input_seq") as u64,
+                            consumed_input_seq: row.get::<i64, _>("consumed_input_seq") as u64,
+                            outcome_seq: row.get::<i64, _>("outcome_seq") as u64,
+                            outcome_iteration: row.get::<i64, _>("outcome_iteration") as u64,
+                            interrupt_seq: row.get::<i64, _>("interrupt_seq") as u64,
+                            active_turn_id: row.get("active_turn_id"),
+                            phase: row.get("phase"),
+                            ready_kind: row.get("ready_kind"),
+                            wake_at_ms: row.get("wake_at_ms"),
+                            open_calls_count: row.get::<i64, _>("open_calls_count") as u64,
+                            updated_at_ms: row.get("updated_at_ms"),
+                        };
+                        let key = ThreadKey::new(&head.workspace_id, &head.session_id, &head.thread_id);
+                        let epoch = row.get::<i64, _>("lease_epoch") as u64;
+                        (key, head, epoch)
+                    })
+                    .collect())
+            }
+
             async fn create_agent(&self, agent: AgentRecord) -> Result<AgentRecord, StorageError> {
                 let d = $dialect;
                 let a_sql = format!(

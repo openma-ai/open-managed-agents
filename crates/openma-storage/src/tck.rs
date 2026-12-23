@@ -45,6 +45,15 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
     assert_eq!(h1.ready_kind, "immediate");
     assert_eq!(ev1[0].thread_seq, 1);
 
+    // Ready thread poller MUST see our thread with epoch=0 before lease acquisition
+    let ready = store.list_ready_threads(1015, 8).await.unwrap();
+    assert!(
+        ready
+            .iter()
+            .any(|(k, _, ep)| k == &main_key && *ep == 0),
+        "ready thread poll missed armed thread"
+    );
+
     // Stale expected_applied_seq=0 MUST conflict and leave applied_seq=1 unchanged
     let stale_append = store
         .append_user_events(

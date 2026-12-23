@@ -19,6 +19,7 @@ use openma_core::protocol::{
 };
 use openma_storage::{NewEventInput, StorageError, StoragePort, ThreadKey};
 use serde::Deserialize;
+use tokio::sync::Notify;
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::CorsLayer;
 
@@ -32,6 +33,7 @@ pub struct AppState {
     pub auth: Arc<dyn AuthShell>,
     pub idempotency: Arc<HttpIdempotencyStore>,
     pub doorbell: Arc<SessionDoorbell>,
+    pub brain_wake: Arc<Notify>,
     id_seq: Arc<AtomicU64>,
 }
 
@@ -42,6 +44,7 @@ impl AppState {
             auth,
             idempotency: Arc::new(HttpIdempotencyStore::new()),
             doorbell: Arc::new(SessionDoorbell::new()),
+            brain_wake: Arc::new(Notify::new()),
             id_seq: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -354,6 +357,7 @@ async fn append_events(
         {
             Ok((next_head, committed)) => {
                 state.doorbell.publish(&committed).await;
+                state.brain_wake.notify_one();
                 let resp = AppendEventsResponse {
                     head: next_head,
                     events: committed,

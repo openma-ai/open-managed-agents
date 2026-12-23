@@ -1,13 +1,18 @@
-//! Open Managed Agents v2 Host Binary (`--role=all|api|brain|env-bond`).
+//! Open Managed Agents v2 Host Binary (`--role=all|api|brain|env-bond`, `--trial "<prompt>"`).
 
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures_util::StreamExt;
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::ApiKeyAuthShell;
+use openma_host::brain::{BrainConfig, BrainRunner};
+use openma_host::model_port::DefaultModelPort;
 use openma_storage::StoragePort;
 use openma_storage::sqlx_store::{SqlxMysqlStorage, SqlxPostgresStorage, SqlxSqliteStorage};
 
@@ -64,6 +69,160 @@ async fn connect_storage(db_url: &str) -> Result<Arc<dyn StoragePort>, String> {
     }
 }
 
+async fn run_local_trial(
+    storage: Arc<dyn StoragePort>,
+    workdir: PathBuf,
+    provider: &str,
+    model: &str,
+    prompt: &str,
+) {
+    let api_key = "oma_trial_local";
+    let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_trial", "local_operator"));
+    let state = AppState::new(storage.clone(), auth);
+
+    let brain = Arc::new(BrainRunner::new(
+        storage,
+        state.doorbell.clone(),
+        state.brain_wake.clone(),
+        Arc::new(DefaultModelPort::new()),
+        BrainConfig {
+            owner_id: "brain_trial_1".to_string(),
+            workdir_root: workdir.clone(),
+            ..BrainConfig::default()
+        },
+    ));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let brain_task = tokio::spawn(brain.run_until(async move {
+        let _ = shutdown_rx.await;
+    }));
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind trial listener");
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    println!("=== OpenMA v2 Local Harness Trial ===");
+    println!("  endpoint : {base}");
+    println!("  provider : {provider} / {model}");
+    println!("  sandbox  : {}", workdir.display());
+    println!("  prompt   : {prompt}");
+    println!("-------------------------------------");
+
+    let agent: serde_json::Value = client
+        .post(format!("{base}/v1/agents"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "name": "Local Trial Agent",
+            "provider": provider,
+            "model": model,
+            "harness": "default"
+        }))
+        .send()
+        .await
+        .expect("create agent")
+        .json()
+        .await
+        .expect("agent json");
+    let agent_id = agent["agent_id"].as_str().unwrap().to_string();
+
+    let session: serde_json::Value = client
+        .post(format!("{base}/v1/sessions"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({ "agent_id": agent_id }))
+        .send()
+        .await
+        .expect("create session")
+        .json()
+        .await
+        .expect("session json");
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+    println!("[created] agent={agent_id} session={session_id}");
+
+    // Open live SSE stream BEFORE sending the user message
+    let sse_resp = client
+        .get(format!("{base}/v1/sessions/{session_id}/stream"))
+        .header("x-api-key", api_key)
+        .send()
+        .await
+        .expect("open sse");
+    assert_eq!(sse_resp.status(), 200);
+    let mut stream = sse_resp.bytes_stream();
+
+    // Send user input via standard HTTP API
+    let post_resp = client
+        .post(format!("{base}/v1/sessions/{session_id}/events"))
+        .header("x-api-key", api_key)
+        .header("idempotency-key", "trial-input-1")
+        .json(&serde_json::json!({
+            "thread_id": "main",
+            "events": [{ "type": "user.message", "payload": { "text": prompt } }]
+        }))
+        .send()
+        .await
+        .expect("post user event");
+    assert_eq!(post_resp.status(), 201);
+
+    // Stream live SSE frames until session.status_idle or session.error
+    let mut buf = String::new();
+    let mut done = false;
+    while !done {
+        let next = tokio::time::timeout(Duration::from_secs(60), stream.next())
+            .await
+            .expect("SSE trial timed out");
+        let Some(Ok(chunk)) = next else { break };
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf.find("\n\n") {
+            let block = buf[..pos].to_string();
+            buf = buf[pos + 2..].to_string();
+            for line in block.lines() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    if let Ok(ev) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                        let seq = ev["thread_seq"].as_u64().unwrap_or(0);
+                        let etype = ev["event_type"].as_str().unwrap_or("unknown");
+                        println!("  [seq={seq:02}] {etype:22} => {}", ev["payload"]);
+                        if etype == "session.status_idle" || etype == "session.error" {
+                            done = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let head: serde_json::Value = client
+        .get(format!("{base}/v1/sessions/{session_id}/threads/main"))
+        .header("x-api-key", api_key)
+        .send()
+        .await
+        .expect("read head")
+        .json()
+        .await
+        .expect("head json");
+    println!("-------------------------------------");
+    println!(
+        "[settled] phase={} applied_seq={} settled_seq={} calls_settled_seq={} last_input={} consumed_input={} ready_kind={}",
+        head["phase"],
+        head["applied_seq"],
+        head["settled_seq"],
+        head["calls_settled_seq"],
+        head["last_input_seq"],
+        head["consumed_input_seq"],
+        head["ready_kind"],
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = brain_task.await;
+    server_task.abort();
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -74,6 +233,10 @@ async fn main() {
         std::env::var("OPENMA_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
     let mut api_key =
         std::env::var("OPENMA_API_KEY").unwrap_or_else(|_| "oma_dev_local".into());
+    let mut workdir = std::env::temp_dir().join("openma-v2-sandboxes");
+    let mut trial_prompt: Option<String> = None;
+    let mut provider = "local-demo".to_string();
+    let mut model = "local-demo-v2".to_string();
     let mut smoke_only = false;
 
     let mut i = 0;
@@ -98,6 +261,22 @@ async fn main() {
                 api_key = args[i + 1].clone();
                 i += 2;
             }
+            "--workdir" if i + 1 < args.len() => {
+                workdir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--provider" if i + 1 < args.len() => {
+                provider = args[i + 1].clone();
+                i += 2;
+            }
+            "--model" if i + 1 < args.len() => {
+                model = args[i + 1].clone();
+                i += 2;
+            }
+            "--trial" if i + 1 < args.len() => {
+                trial_prompt = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--emit-ddl" if i + 1 < args.len() => {
                 emit_ddl = Some(parse_dialect(&args[i + 1]).unwrap_or_else(|e| {
                     eprintln!("error: {e}");
@@ -111,7 +290,7 @@ async fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "openma-host v2\n  --role <all|api|brain|env-bond>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
+                    "openma-host v2\n  --role <all|api|brain|env-bond>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --workdir <sandbox_root_dir>\n  --trial <prompt> [--provider local-demo|anthropic|openai] [--model <id>]\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
                 );
                 return;
             }
@@ -134,14 +313,34 @@ async fn main() {
         std::process::exit(1);
     });
 
+    if let Some(prompt) = trial_prompt {
+        run_local_trial(storage, workdir, &provider, &model, &prompt).await;
+        return;
+    }
+
     if smoke_only {
         println!("openma-host v2 smoke ok (role={role:?}, db={db_url})");
         return;
     }
 
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(&api_key, "default", "operator"));
-    let app = build_router(AppState::new(storage, auth));
+    let state = AppState::new(storage.clone(), auth);
 
+    if matches!(role, HostRole::All | HostRole::Brain) {
+        let brain = Arc::new(BrainRunner::new(
+            storage,
+            state.doorbell.clone(),
+            state.brain_wake.clone(),
+            Arc::new(DefaultModelPort::new()),
+            BrainConfig {
+                workdir_root: workdir,
+                ..BrainConfig::default()
+            },
+        ));
+        tokio::spawn(brain.run_until(std::future::pending()));
+    }
+
+    let app = build_router(state);
     let addr: SocketAddr = bind_addr.parse().unwrap_or_else(|e| {
         eprintln!("invalid --bind '{bind_addr}': {e}");
         std::process::exit(2);

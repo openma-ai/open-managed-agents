@@ -157,7 +157,13 @@ OpenMA's Meta-Harness is modeled formally as a **Safety-Shielded Hierarchical Co
     - an independent TS Worker via **CF Service Binding** on Cloudflare;
     - an independent stateless Node/Bun service on **distributed microservices**;
     - an on-demand managed **Unix-socket sidecar** on **single-machine** deployments (zero V8 embedded in Rust!).
-- **First-Class Server Tools**: `web_fetch` (including optional Cloudflare `env.AI.toMarkdown`), `web_search`, and user server-side tools move out of hardcoded kernel logic into shielded Server Tool Bonds governed by the same permission, `allowed_hosts`, budget, and `Ambiguous` rules.
+- **First-Class Server Tools & MCP as a Bond**:
+  - `web_fetch` (including optional Cloudflare `env.AI.toMarkdown`), `web_search`, and user server-side tools move out of hardcoded kernel logic into shielded **Server Tool Bonds** governed by the same permission, `allowed_hosts`, budget, and `Ambiguous` rules.
+  - **MCP is a first-class Outer Bond (`BondKind::Mcp`)**, isolated outside the pure kernel (zero MCP SDKs/OAuth tokens in `openma-core` or sandboxes), with four strict **MCP Context-Injection Discipline** rules enforced in `BeliefEstimator` + `Shield`:
+    1. **Progressive / Lazy Schema Discovery**: Inject only compact MCP Bond index summaries into initial `Priors` (never dump 100+ raw tool JSON schemas into system prompt); full schemas load on demand as an `Epistemic` action and fold out when unused.
+    2. **Untrusted Data Framing**: MCP tool descriptions, resources, and tool outputs are strictly framed as untrusted external data — never concatenated into trusted system instructions — and remain subject to deterministic post-policy `Shield` checks.
+    3. **Catalog SHA-256 Pinning (Anti-Rug-Pull & Replay Determinism)**: Pin discovered MCP tool catalogs (`catalog_sha256` / per-tool `schema_sha256`) on bind; unexpected mid-session schema drift halts execution for re-authorization instead of silently injecting modified instructions.
+    4. **Bounded Observation Projection & Zero-Secret Scrubbing**: Oversized MCP payloads compress/offload to `Observation::Noisy { truncated: true }`; OAuth/Vault headers stay strictly inside the MCP Bond boundary and never enter `session_events` or `Belief`.
 - **Lightweight OpenMatter (`bonds/matter`)**: Connects via standard Session API + native `custom_tool`, retiring the v1 5-hop MCP polling bridge (`tool-bridge.ts` + `mcp-server.ts` + `session-tokens.ts` + per-session Vault) and duplicate SQLite persistence.
 
 ---

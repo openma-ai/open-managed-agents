@@ -390,6 +390,40 @@ impl StoragePort for InMemoryStorage {
             .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))
     }
 
+    async fn list_ready_threads(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<(ThreadKey, SessionThreadHead, u64)>, StorageError> {
+        let guard = self.inner.read().await;
+        let mut items: Vec<(i64, ThreadKey, SessionThreadHead, u64)> = guard
+            .heads
+            .iter()
+            .filter_map(|(k, head)| {
+                let wake = head.wake_at_ms?;
+                if head.ready_kind == "none" || wake > now_ms {
+                    return None;
+                }
+                let lease = guard.leases.get(k)?;
+                if lease.lease_expires_at_ms > now_ms {
+                    return None;
+                }
+                Some((
+                    wake,
+                    ThreadKey::new(&head.workspace_id, &head.session_id, &head.thread_id),
+                    head.clone(),
+                    lease.epoch,
+                ))
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.thread_id.cmp(&b.1.thread_id)));
+        items.truncate(limit);
+        Ok(items
+            .into_iter()
+            .map(|(_, key, head, epoch)| (key, head, epoch))
+            .collect())
+    }
+
     async fn create_agent(&self, agent: AgentRecord) -> Result<AgentRecord, StorageError> {
         let mut guard = self.inner.write().await;
         let key = (agent.workspace_id.clone(), agent.agent_id.clone());

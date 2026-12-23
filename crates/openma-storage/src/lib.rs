@@ -155,6 +155,14 @@ pub trait StoragePort: Send + Sync {
     /// Read scalar watermark head for `session_threads`.
     async fn read_head(&self, key: &ThreadKey) -> Result<SessionThreadHead, StorageError>;
 
+    /// Poll candidate ready threads (`ready_kind != 'none' AND wake_at_ms <= now_ms`)
+    /// paired with their current lease `epoch` for lock-free CAS #1 acquisition.
+    async fn list_ready_threads(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<(ThreadKey, SessionThreadHead, u64)>, StorageError>;
+
     // --- Pure Kernel Core Resource CRUD (ordered by `(created_at_ms, id)`, NEVER `pk`) ---
 
     async fn create_agent(&self, agent: AgentRecord) -> Result<AgentRecord, StorageError>;
