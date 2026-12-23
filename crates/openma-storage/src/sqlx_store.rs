@@ -38,6 +38,41 @@ fn map_db_err(err: sqlx::Error) -> StorageError {
     StorageError::Backend(err.to_string())
 }
 
+/// Decodes a UTF-8 text column across SQLite, PostgreSQL, and MySQL `COLLATE utf8mb4_bin`.
+/// MySQL sets `ColumnFlags::BINARY` on `utf8mb4_bin` columns, which `sqlx-mysql` classifies as
+/// `VARBINARY`/`LONGBLOB` rather than `VARCHAR`, so we transparently fall back to `Vec<u8>`.
+fn get_text<R: sqlx::Row>(row: &R, col: &str) -> Result<String, StorageError>
+where
+    for<'a> &'a str: sqlx::ColumnIndex<R>,
+    for<'a> String: sqlx::Decode<'a, R::Database> + sqlx::Type<R::Database>,
+    for<'a> Vec<u8>: sqlx::Decode<'a, R::Database> + sqlx::Type<R::Database>,
+{
+    match row.try_get::<String, _>(col) {
+        Ok(s) => Ok(s),
+        Err(_) => {
+            let bytes = row.try_get::<Vec<u8>, _>(col).map_err(map_db_err)?;
+            String::from_utf8(bytes).map_err(|e| StorageError::Backend(e.to_string()))
+        }
+    }
+}
+
+fn get_opt_text<R: sqlx::Row>(row: &R, col: &str) -> Result<Option<String>, StorageError>
+where
+    for<'a> &'a str: sqlx::ColumnIndex<R>,
+    for<'a> Option<String>: sqlx::Decode<'a, R::Database> + sqlx::Type<R::Database>,
+    for<'a> Option<Vec<u8>>: sqlx::Decode<'a, R::Database> + sqlx::Type<R::Database>,
+{
+    match row.try_get::<Option<String>, _>(col) {
+        Ok(s) => Ok(s),
+        Err(_) => match row.try_get::<Option<Vec<u8>>, _>(col).map_err(map_db_err)? {
+            Some(bytes) => String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|e| StorageError::Backend(e.to_string())),
+            None => Ok(None),
+        },
+    }
+}
+
 fn p(dialect: SqlDialect, idx: usize) -> String {
     match dialect {
         SqlDialect::Postgres => format!("${idx}"),
@@ -239,9 +274,9 @@ macro_rules! impl_sqlx_storage {
                     .map_err(map_db_err)?
                     .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))?;
                 Ok(SessionThreadHead {
-                    workspace_id: row.get::<String, _>("workspace_id"),
-                    session_id: row.get::<String, _>("session_id"),
-                    thread_id: row.get::<String, _>("thread_id"),
+                    workspace_id: get_text(&row, "workspace_id")?,
+                    session_id: get_text(&row, "session_id")?,
+                    thread_id: get_text(&row, "thread_id")?,
                     applied_seq: row.get::<i64, _>("applied_seq") as u64,
                     base_seq: row.get::<i64, _>("base_seq") as u64,
                     settled_seq: row.get::<i64, _>("settled_seq") as u64,
@@ -251,9 +286,9 @@ macro_rules! impl_sqlx_storage {
                     outcome_seq: row.get::<i64, _>("outcome_seq") as u64,
                     outcome_iteration: row.get::<i64, _>("outcome_iteration") as u64,
                     interrupt_seq: row.get::<i64, _>("interrupt_seq") as u64,
-                    active_turn_id: row.get::<Option<String>, _>("active_turn_id"),
-                    phase: row.get::<String, _>("phase"),
-                    ready_kind: row.get::<String, _>("ready_kind"),
+                    active_turn_id: get_opt_text(&row, "active_turn_id")?,
+                    phase: get_text(&row, "phase")?,
+                    ready_kind: get_text(&row, "ready_kind")?,
                     wake_at_ms: row.get::<Option<i64>, _>("wake_at_ms"),
                     open_calls_count: row.get::<i64, _>("open_calls_count") as u64,
                     updated_at_ms: row.get::<i64, _>("updated_at_ms"),
@@ -286,11 +321,11 @@ macro_rules! impl_sqlx_storage {
                     .map_err(map_db_err)?
                     .ok_or_else(|| StorageError::NotFound(format!("lease {}", key.thread_id)))?;
                 Ok(SessionThreadLease {
-                    workspace_id: row.get::<String, _>("workspace_id"),
-                    session_id: row.get::<String, _>("session_id"),
-                    thread_id: row.get::<String, _>("thread_id"),
+                    workspace_id: get_text(&row, "workspace_id")?,
+                    session_id: get_text(&row, "session_id")?,
+                    thread_id: get_text(&row, "thread_id")?,
                     epoch: row.get::<i64, _>("epoch") as u64,
-                    owner_id: row.get::<Option<String>, _>("owner_id"),
+                    owner_id: get_opt_text(&row, "owner_id")?,
                     lease_expires_at_ms: row.get::<i64, _>("lease_expires_at_ms"),
                     last_heartbeat_ms: row.get::<i64, _>("last_heartbeat_ms"),
                 })
@@ -814,17 +849,17 @@ macro_rules! impl_sqlx_storage {
                     .map_err(map_db_err)?;
                 rows.into_iter()
                     .map(|row| {
-                        let raw: String = row.get("payload_json");
+                        let raw = get_text(&row, "payload_json")?;
                         let payload = serde_json::from_str(&raw)
                             .map_err(|e| StorageError::Backend(e.to_string()))?;
                         Ok(SessionEventRecord {
-                            workspace_id: row.get("workspace_id"),
-                            session_id: row.get("session_id"),
-                            thread_id: row.get("thread_id"),
+                            workspace_id: get_text(&row, "workspace_id")?,
+                            session_id: get_text(&row, "session_id")?,
+                            thread_id: get_text(&row, "thread_id")?,
                             thread_seq: row.get::<i64, _>("thread_seq") as u64,
-                            event_id: row.get("event_id"),
-                            event_type: row.get("event_type"),
-                            dedupe_key: row.get("dedupe_key"),
+                            event_id: get_text(&row, "event_id")?,
+                            event_type: get_text(&row, "event_type")?,
+                            dedupe_key: get_opt_text(&row, "dedupe_key")?,
                             payload,
                             created_at_ms: row.get("created_at_ms"),
                         })
@@ -856,7 +891,7 @@ macro_rules! impl_sqlx_storage {
 
                 let mut changed_threads: Vec<(String, u64)> = Vec::new();
                 for row in thread_rows {
-                    let thread_id: String = row.get("thread_id");
+                    let thread_id = get_text(&row, "thread_id")?;
                     let applied_seq = row.get::<i64, _>("applied_seq") as u64;
                     let wm = watermarks.seq_for(&thread_id);
                     if applied_seq > wm {
@@ -891,7 +926,7 @@ macro_rules! impl_sqlx_storage {
                         .map_err(map_db_err)?;
                     let mut eff_ts = i64::MIN;
                     for row in rows {
-                        let raw: String = row.get("payload_json");
+                        let raw = get_text(&row, "payload_json")?;
                         let payload = serde_json::from_str(&raw)
                             .map_err(|e| StorageError::Backend(e.to_string()))?;
                         let created_at_ms: i64 = row.get("created_at_ms");
@@ -899,13 +934,13 @@ macro_rules! impl_sqlx_storage {
                         tagged.push((
                             eff_ts,
                             SessionEventRecord {
-                                workspace_id: row.get("workspace_id"),
-                                session_id: row.get("session_id"),
-                                thread_id: row.get("thread_id"),
+                                workspace_id: get_text(&row, "workspace_id")?,
+                                session_id: get_text(&row, "session_id")?,
+                                thread_id: get_text(&row, "thread_id")?,
                                 thread_seq: row.get::<i64, _>("thread_seq") as u64,
-                                event_id: row.get("event_id"),
-                                event_type: row.get("event_type"),
-                                dedupe_key: row.get("dedupe_key"),
+                                event_id: get_text(&row, "event_id")?,
+                                event_type: get_text(&row, "event_type")?,
+                                dedupe_key: get_opt_text(&row, "dedupe_key")?,
                                 payload,
                                 created_at_ms,
                             },
@@ -956,13 +991,12 @@ macro_rules! impl_sqlx_storage {
                     .fetch_all(&self.pool)
                     .await
                     .map_err(map_db_err)?;
-                Ok(rows
-                    .into_iter()
+                rows.into_iter()
                     .map(|row| {
                         let head = SessionThreadHead {
-                            workspace_id: row.get("workspace_id"),
-                            session_id: row.get("session_id"),
-                            thread_id: row.get("thread_id"),
+                            workspace_id: get_text(&row, "workspace_id")?,
+                            session_id: get_text(&row, "session_id")?,
+                            thread_id: get_text(&row, "thread_id")?,
                             applied_seq: row.get::<i64, _>("applied_seq") as u64,
                             base_seq: row.get::<i64, _>("base_seq") as u64,
                             settled_seq: row.get::<i64, _>("settled_seq") as u64,
@@ -972,18 +1006,18 @@ macro_rules! impl_sqlx_storage {
                             outcome_seq: row.get::<i64, _>("outcome_seq") as u64,
                             outcome_iteration: row.get::<i64, _>("outcome_iteration") as u64,
                             interrupt_seq: row.get::<i64, _>("interrupt_seq") as u64,
-                            active_turn_id: row.get("active_turn_id"),
-                            phase: row.get("phase"),
-                            ready_kind: row.get("ready_kind"),
+                            active_turn_id: get_opt_text(&row, "active_turn_id")?,
+                            phase: get_text(&row, "phase")?,
+                            ready_kind: get_text(&row, "ready_kind")?,
                             wake_at_ms: row.get("wake_at_ms"),
                             open_calls_count: row.get::<i64, _>("open_calls_count") as u64,
                             updated_at_ms: row.get("updated_at_ms"),
                         };
                         let key = ThreadKey::new(&head.workspace_id, &head.session_id, &head.thread_id);
                         let epoch = row.get::<i64, _>("lease_epoch") as u64;
-                        (key, head, epoch)
+                        Ok((key, head, epoch))
                     })
-                    .collect())
+                    .collect()
             }
 
             async fn create_agent(&self, agent: AgentRecord) -> Result<AgentRecord, StorageError> {
@@ -1059,17 +1093,17 @@ macro_rules! impl_sqlx_storage {
                     .await
                     .map_err(map_db_err)?;
                 opt.map(|row| {
-                    let raw: String = row.get("spec_json");
+                    let raw = get_text(&row, "spec_json")?;
                     let spec = serde_json::from_str(&raw)
                         .map_err(|e| StorageError::Backend(e.to_string()))?;
                     Ok(AgentRecord {
-                        workspace_id: row.get("workspace_id"),
-                        agent_id: row.get("agent_id"),
-                        name: row.get("name"),
+                        workspace_id: get_text(&row, "workspace_id")?,
+                        agent_id: get_text(&row, "agent_id")?,
+                        name: get_text(&row, "name")?,
                         version: row.get::<i64, _>("latest_version") as u64,
-                        provider: row.get("provider"),
-                        model: row.get("model"),
-                        harness: row.get("harness"),
+                        provider: get_text(&row, "provider")?,
+                        model: get_text(&row, "model")?,
+                        harness: get_text(&row, "harness")?,
                         spec,
                         created_at_ms: row.get("created_at_ms"),
                         updated_at_ms: row.get("updated_at_ms"),
@@ -1099,17 +1133,17 @@ macro_rules! impl_sqlx_storage {
                     .map_err(map_db_err)?;
                 rows.into_iter()
                     .map(|row| {
-                        let raw: String = row.get("spec_json");
+                        let raw = get_text(&row, "spec_json")?;
                         let spec = serde_json::from_str(&raw)
                             .map_err(|e| StorageError::Backend(e.to_string()))?;
                         Ok(AgentRecord {
-                            workspace_id: row.get("workspace_id"),
-                            agent_id: row.get("agent_id"),
-                            name: row.get("name"),
+                            workspace_id: get_text(&row, "workspace_id")?,
+                            agent_id: get_text(&row, "agent_id")?,
+                            name: get_text(&row, "name")?,
                             version: row.get::<i64, _>("latest_version") as u64,
-                            provider: row.get("provider"),
-                            model: row.get("model"),
-                            harness: row.get("harness"),
+                            provider: get_text(&row, "provider")?,
+                            model: get_text(&row, "model")?,
+                            harness: get_text(&row, "harness")?,
                             spec,
                             created_at_ms: row.get("created_at_ms"),
                             updated_at_ms: row.get("updated_at_ms"),
@@ -1169,16 +1203,16 @@ macro_rules! impl_sqlx_storage {
                     .await
                     .map_err(map_db_err)?;
                 opt.map(|row| {
-                    let raw: String = row.get("config_json");
+                    let raw = get_text(&row, "config_json")?;
                     let config = serde_json::from_str(&raw)
                         .map_err(|e| StorageError::Backend(e.to_string()))?;
                     Ok(SessionRecord {
-                        workspace_id: row.get("workspace_id"),
-                        session_id: row.get("session_id"),
-                        agent_id: row.get("agent_id"),
+                        workspace_id: get_text(&row, "workspace_id")?,
+                        session_id: get_text(&row, "session_id")?,
+                        agent_id: get_text(&row, "agent_id")?,
                         agent_version: row.get::<i64, _>("agent_version") as u64,
                         config,
-                        status: row.get("status"),
+                        status: get_text(&row, "status")?,
                         created_at_ms: row.get("created_at_ms"),
                         updated_at_ms: row.get("updated_at_ms"),
                     })
@@ -1204,16 +1238,16 @@ macro_rules! impl_sqlx_storage {
                     .map_err(map_db_err)?;
                 rows.into_iter()
                     .map(|row| {
-                        let raw: String = row.get("config_json");
+                        let raw = get_text(&row, "config_json")?;
                         let config = serde_json::from_str(&raw)
                             .map_err(|e| StorageError::Backend(e.to_string()))?;
                         Ok(SessionRecord {
-                            workspace_id: row.get("workspace_id"),
-                            session_id: row.get("session_id"),
-                            agent_id: row.get("agent_id"),
+                            workspace_id: get_text(&row, "workspace_id")?,
+                            session_id: get_text(&row, "session_id")?,
+                            agent_id: get_text(&row, "agent_id")?,
                             agent_version: row.get::<i64, _>("agent_version") as u64,
                             config,
-                            status: row.get("status"),
+                            status: get_text(&row, "status")?,
                             created_at_ms: row.get("created_at_ms"),
                             updated_at_ms: row.get("updated_at_ms"),
                         })
@@ -1253,16 +1287,16 @@ macro_rules! impl_sqlx_storage {
                     .map_err(map_db_err)?;
                 rows.into_iter()
                     .map(|row| {
-                        let raw: String = row.get("config_json");
+                        let raw = get_text(&row, "config_json")?;
                         let config = serde_json::from_str(&raw)
                             .map_err(|e| StorageError::Backend(e.to_string()))?;
                         Ok(BondRecord {
-                            workspace_id: row.get("workspace_id"),
-                            bond_id: row.get("bond_id"),
-                            kind: row.get("kind"),
-                            endpoint: row.get("endpoint"),
+                            workspace_id: get_text(&row, "workspace_id")?,
+                            bond_id: get_text(&row, "bond_id")?,
+                            kind: get_text(&row, "kind")?,
+                            endpoint: get_text(&row, "endpoint")?,
                             config,
-                            status: row.get("status"),
+                            status: get_text(&row, "status")?,
                             created_at_ms: row.get("created_at_ms"),
                             updated_at_ms: row.get("updated_at_ms"),
                         })
