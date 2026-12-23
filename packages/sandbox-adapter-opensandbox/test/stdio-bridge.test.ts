@@ -1,10 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import type { Sandbox as SdkSandbox } from "@alibaba-group/opensandbox";
 import { OpenSandbox, optionsFromEnvironment } from "../src/index";
+import { ReconnectableOutput } from "../src/stdio-bridge";
 
 let relay: ChildProcess | undefined;
 afterEach(() => {
@@ -396,4 +397,311 @@ it("rejects non-absolute managed executables and supports killing a running mana
   await vi.waitFor(async () => {
     expect(await handle.getStatus()).toBe("failed");
   }, { timeout: 5_000 });
+});
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function trackedStream(options: {
+  chunks?: string[];
+  closeAfterChunks?: boolean;
+  onCancel?: (reason: unknown) => void | Promise<void>;
+} = {}) {
+  let cancelled = false;
+  let cancelReason: unknown;
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const encoder = new TextEncoder();
+  const pending = [...(options.chunks ?? [])];
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) { controller = c; },
+    pull(c) {
+      const next = pending.shift();
+      if (next !== undefined) {
+        c.enqueue(encoder.encode(next));
+        if (options.closeAfterChunks && pending.length === 0) c.close();
+      } else if (options.closeAfterChunks) {
+        c.close();
+      }
+    },
+    async cancel(reason) {
+      cancelled = true;
+      cancelReason = reason;
+      await options.onCancel?.(reason);
+    },
+  });
+  return {
+    stream,
+    push: (text: string) => controller.enqueue(encoder.encode(text)),
+    close: () => controller.close(),
+    isCancelled: () => cancelled,
+    cancelReason: () => cancelReason,
+  };
+}
+
+describe("ReconnectableOutput lifecycle", () => {
+  it("cancel() while suspended unblocks suspended waiters, clears the gate, and keeps post-cancel resume/suspend as no-ops", async () => {
+    const source1 = trackedStream({ chunks: ["hello"] });
+    const open = vi.fn(async () => source1.stream);
+    const onFailure = vi.fn();
+    const output = new ReconnectableOutput(open, onFailure, () => false);
+
+    await output.ready();
+    const consumer = output.stream.getReader();
+    const first = await consumer.read();
+    expect(new TextDecoder().decode(first.value)).toBe("hello");
+
+    // Start a pull that awaits the underlying reader, then suspend for checkpoint.
+    const pendingRead = consumer.read();
+    const resume = await output.suspendForCheckpoint();
+    expect(source1.isCancelled()).toBe(true);
+
+    // A second concurrent suspend queues behind the same resume gate.
+    let secondSuspendResolved = false;
+    const secondSuspend = output.suspendForCheckpoint().then((fn) => {
+      secondSuspendResolved = true;
+      return fn;
+    });
+    await Promise.resolve();
+    expect(secondSuspendResolved).toBe(false);
+
+    // Cancelling the consumer stream while suspended must reject/unblock waiters and clear the gate.
+    await consumer.cancel("consumer-stop");
+    await expect(pendingRead).resolves.toEqual({ value: undefined, done: true });
+    const secondResume = await secondSuspend;
+    expect(secondSuspendResolved).toBe(true);
+    expect(onFailure).not.toHaveBeenCalled();
+
+    // Invoking the returned resume callbacks or suspendForCheckpoint() afterward is a safe no-op.
+    await expect(resume()).resolves.toBeUndefined();
+    await expect(secondResume()).resolves.toBeUndefined();
+    const postCancelResume = await output.suspendForCheckpoint();
+    await expect(postCancelResume()).resolves.toBeUndefined();
+    await expect(output.ready()).rejects.toThrow(/did not connect/i);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(onFailure).not.toHaveBeenCalled();
+  });
+
+  it("fail() while suspended reports failure at most once across concurrent failures/cancels and blocks post-close resurrection", async () => {
+    const source1 = trackedStream();
+    const open = vi.fn(async () => source1.stream);
+    const onFailure = vi.fn();
+    const output = new ReconnectableOutput(open, onFailure, () => false);
+
+    await output.ready();
+    const consumer = output.stream.getReader();
+    const pendingRead = consumer.read();
+    const resume = await output.suspendForCheckpoint();
+    const secondSuspend = output.suspendForCheckpoint();
+
+    const primaryError = new Error("checkpoint-failure");
+    const secondaryError = new Error("duplicate-failure");
+    output.fail(primaryError);
+    output.fail(secondaryError);
+    await consumer.cancel("late-cancel").catch(() => undefined);
+
+    await expect(pendingRead).rejects.toThrow("checkpoint-failure");
+    const secondResume = await secondSuspend;
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(onFailure).toHaveBeenCalledWith(primaryError);
+
+    // Resume, suspend, and ready after fail() must neither reconnect nor resurrect state.
+    await expect(resume()).resolves.toBeUndefined();
+    await expect(secondResume()).resolves.toBeUndefined();
+    const postFailResume = await output.suspendForCheckpoint();
+    await expect(postFailResume()).resolves.toBeUndefined();
+    await expect(output.ready()).rejects.toThrow(/did not connect/i);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(onFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it("fail() when resume reconnect exhausts retries reports failure once and unblocks waiters", async () => {
+    const source1 = trackedStream();
+    let calls = 0;
+    const open = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return source1.stream;
+      throw new Error("route unavailable");
+    });
+    const onFailure = vi.fn();
+    const output = new ReconnectableOutput(open, onFailure, () => false, {
+      resumeTimeoutMs: 30,
+      initialRetryDelayMs: 5,
+    });
+
+    await output.ready();
+    const consumer = output.stream.getReader();
+    const pendingRead = consumer.read();
+    const resume = await output.suspendForCheckpoint();
+    const secondSuspend = output.suspendForCheckpoint();
+
+    await expect(resume()).rejects.toThrow("route unavailable");
+    await expect(pendingRead).rejects.toThrow("route unavailable");
+    const secondResume = await secondSuspend;
+    await expect(secondResume()).resolves.toBeUndefined();
+
+    const callsAfterFailure = open.mock.calls.length;
+    output.fail(new Error("redundant"));
+    await expect(resume()).resolves.toBeUndefined();
+    const postFailResume = await output.suspendForCheckpoint();
+    await expect(postFailResume()).resolves.toBeUndefined();
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledTimes(callsAfterFailure);
+  });
+
+  it("fail() while active cancels the active reader and reports failure once even with subsequent cancel/fail", async () => {
+    const source1 = trackedStream();
+    const open = vi.fn(async () => source1.stream);
+    const onFailure = vi.fn();
+    const output = new ReconnectableOutput(open, onFailure, () => false);
+
+    await output.ready();
+    const boom = new Error("active-stream-boom");
+    output.fail(boom);
+    output.fail(new Error("second-boom"));
+
+    await vi.waitFor(() => {
+      expect(source1.isCancelled()).toBe(true);
+    });
+    expect(source1.cancelReason()).toBe(boom);
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(onFailure).toHaveBeenCalledWith(boom);
+    await expect(output.stream.getReader().read()).rejects.toThrow("active-stream-boom");
+    const noopResume = await output.suspendForCheckpoint();
+    await expect(noopResume()).resolves.toBeUndefined();
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles concurrent cancel() during an async reader.cancel() inside suspendForCheckpoint() without reconnecting", async () => {
+    const cancelStarted = deferred<void>();
+    const finishCancel = deferred<void>();
+    const source1 = trackedStream({
+      onCancel: async () => {
+        cancelStarted.resolve();
+        await finishCancel.promise;
+      },
+    });
+    const open = vi.fn(async () => source1.stream);
+    const onFailure = vi.fn();
+    const output = new ReconnectableOutput(open, onFailure, () => false);
+
+    await output.ready();
+    const suspendPromise = output.suspendForCheckpoint();
+    await cancelStarted.promise;
+
+    // Consumer cancels while suspendForCheckpoint() is still awaiting previousReader.cancel().
+    await output.stream.cancel("cancel-during-reader-cancel");
+    finishCancel.resolve();
+
+    const resume = await suspendPromise;
+    await expect(resume()).resolves.toBeUndefined();
+    expect(source1.isCancelled()).toBe(true);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(onFailure).not.toHaveBeenCalled();
+  });
+
+  it("cancels a late-arriving stream if cancel() completes while connect() is in flight", async () => {
+    const openStarted = deferred<void>();
+    const openDeferred = deferred<ReadableStream<Uint8Array>>();
+    const open = vi.fn(async () => {
+      openStarted.resolve();
+      return openDeferred.promise;
+    });
+    const onFailure = vi.fn();
+    const output = new ReconnectableOutput(open, onFailure, () => false);
+
+    const readyPromise = output.ready();
+    await openStarted.promise;
+
+    await output.stream.cancel("cancel-during-connect");
+
+    const lateSource = trackedStream({ chunks: ["leaked"] });
+    openDeferred.resolve(lateSource.stream);
+
+    await expect(readyPromise).rejects.toThrow(/did not connect/i);
+    await vi.waitFor(() => {
+      expect(lateSource.isCancelled()).toBe(true);
+    });
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(onFailure).not.toHaveBeenCalled();
+  });
+
+  it("cancels a late-arriving pre-checkpoint stream without clobbering a newer post-checkpoint connection", async () => {
+    const open1Started = deferred<void>();
+    const open1Deferred = deferred<ReadableStream<Uint8Array>>();
+    const freshSource = trackedStream({ chunks: ["fresh-bytes"], closeAfterChunks: true });
+    let terminal = false;
+    let callCount = 0;
+    const open = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        open1Started.resolve();
+        return open1Deferred.promise;
+      }
+      return freshSource.stream;
+    });
+    const onFailure = vi.fn();
+    const output = new ReconnectableOutput(open, onFailure, () => terminal);
+
+    const consumer = output.stream.getReader();
+    const readPromise = consumer.read();
+    await open1Started.promise;
+
+    // Suspend and resume cleanly to a fresh active connection while open #1 is still in flight.
+    const resume = await output.suspendForCheckpoint();
+    await resume();
+
+    // Now the stale pre-checkpoint open #1 resolves; it must be cancelled and must not replace freshSource.
+    const staleSource = trackedStream({ chunks: ["stale-bytes"] });
+    open1Deferred.resolve(staleSource.stream);
+
+    await vi.waitFor(() => {
+      expect(staleSource.isCancelled()).toBe(true);
+    });
+    const first = await readPromise;
+    expect(new TextDecoder().decode(first.value)).toBe("fresh-bytes");
+    terminal = true;
+    await expect(consumer.read()).resolves.toEqual({ value: undefined, done: true });
+    expect(onFailure).not.toHaveBeenCalled();
+  });
+
+  it("cancels a late-arriving stream if fail() runs while resume() connect() is in flight", async () => {
+    const source1 = trackedStream();
+    const open2Started = deferred<void>();
+    const open2Deferred = deferred<ReadableStream<Uint8Array>>();
+    let callCount = 0;
+    const open = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) return source1.stream;
+      open2Started.resolve();
+      return open2Deferred.promise;
+    });
+    const onFailure = vi.fn();
+    const output = new ReconnectableOutput(open, onFailure, () => false);
+
+    await output.ready();
+    const resume = await output.suspendForCheckpoint();
+    const resumePromise = resume();
+    await open2Started.promise;
+
+    const failure = new Error("failed-while-resuming");
+    output.fail(failure);
+
+    const lateResumeSource = trackedStream({ chunks: ["should-cancel"] });
+    open2Deferred.resolve(lateResumeSource.stream);
+
+    await expect(resumePromise).resolves.toBeUndefined();
+    await vi.waitFor(() => {
+      expect(lateResumeSource.isCancelled()).toBe(true);
+    });
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(onFailure).toHaveBeenCalledWith(failure);
+    expect(open).toHaveBeenCalledTimes(2);
+  });
 });
