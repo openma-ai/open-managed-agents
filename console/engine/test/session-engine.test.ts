@@ -1,0 +1,111 @@
+import { Effect, Layer } from "effect";
+import { describe, expect, it } from "vitest";
+import {
+  BondPluginRegistry,
+  EnvironmentBondPluginDescriptor,
+  OpenMatterBondPluginDescriptor,
+  checkInvariants,
+  initialState,
+  makeApiKeyAuthPluginLayer,
+  makeBondPluginRegistryLayer,
+  makeScriptedTransportLayer,
+  makeSessionStreamEngine,
+} from "../src/index.ts";
+
+describe("Console v2 Engine (ILVM + Effect-TS + Auth/Bond Plugins)", () => {
+  it("gates stream & mutations behind AuthPlugin and tracks monotonic per-thread watermarks", async () => {
+    const layer = Layer.mergeAll(
+      makeApiKeyAuthPluginLayer({ apiKey: "oma_test_key", workspaceId: "ws_demo" }),
+      makeScriptedTransportLayer(),
+    );
+
+    const finalSnap = await Effect.runPromise(
+      Effect.gen(function* () {
+        const engine = yield* makeSessionStreamEngine("sess_1");
+
+        // Must authenticate before connecting (ILVM precondition enforcement)
+        const unauthConnect = yield* Effect.either(engine.connect);
+        expect(unauthConnect._tag).toBe("Left");
+
+        yield* engine.authenticateFromPlugin;
+        const live = yield* engine.connect;
+        expect(live.machine.state.stream).toBe("Live");
+        expect(live.machine.state.reconnect_epoch).toBe(1);
+
+        yield* engine.receiveThreadEvent("main", 1);
+        const afterSub = yield* engine.receiveThreadEvent("sub_1", 4);
+        expect(afterSub.watermarks).toEqual({ main: 1, sub_1: 4 });
+
+        // Regression on per-thread watermark MUST fail
+        const regressed = yield* Effect.either(engine.receiveThreadEvent("sub_1", 2));
+        expect(regressed._tag).toBe("Left");
+
+        return yield* engine.close;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(finalSnap.machine.state.stream).toBe("Closed");
+    expect(finalSnap.machine.state.closed_rank).toBe(1);
+  });
+
+  it("enforces fail-closed UnknownOutcome on Ambiguous submit until server snapshot reconciles", async () => {
+    const layer = Layer.mergeAll(
+      makeApiKeyAuthPluginLayer({ apiKey: "oma_test_key" }),
+      makeScriptedTransportLayer([
+        { kind: "OpenSseStreamOk", value: true },
+        { kind: "Ambiguous" },
+        { kind: "SyncWatermarkSnapshotOk", value: true },
+      ]),
+    );
+
+    const reconciled = await Effect.runPromise(
+      Effect.gen(function* () {
+        const engine = yield* makeSessionStreamEngine("sess_2");
+        yield* engine.authenticateFromPlugin;
+        yield* engine.connect;
+        yield* engine.requestApproval;
+
+        const amb = yield* engine.submitMessage;
+        expect(amb.machine.state.submit).toBe("UnknownOutcome");
+
+        // Blind resubmit and approval submission are both blocked while UnknownOutcome is unreconciled
+        const blindResubmit = yield* Effect.either(engine.submitMessage);
+        expect(blindResubmit._tag).toBe("Left");
+        const blockedApproval = yield* Effect.either(engine.submitApproval);
+        expect(blockedApproval._tag).toBe("Left");
+
+        // Reconciling against server watermark snapshot unlocks state cleanly
+        return yield* engine.reconcileAmbiguousSubmit;
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(reconciled.machine.state.submit).toBe("Idle");
+    expect(reconciled.machine.state.watermark_seq).toBe(1);
+  });
+
+  it("anti-vacuity: rejects unauthenticated Live stream invariant violation", () => {
+    const broken = { ...initialState(), auth: "Unauthenticated" as const, stream: "Live" as const, reconnect_epoch: 1 };
+    const violation = checkInvariants(broken);
+    expect(violation?.id).toBe("INV_CSS_STREAM_REQUIRES_AUTH");
+  });
+
+  it("hot-plugs AuthPlugin and BondPlugin (OpenMatter + Environment) via Effect Layers", async () => {
+    const registryLayer = makeBondPluginRegistryLayer([
+      OpenMatterBondPluginDescriptor,
+      EnvironmentBondPluginDescriptor,
+    ]);
+
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const reg = yield* BondPluginRegistry;
+        const all = yield* reg.list;
+        const channels = yield* reg.listByKind("channel");
+        return { all, channels };
+      }).pipe(Effect.provide(registryLayer)),
+    );
+
+    expect(result.all.map((p) => p.id)).toEqual(["bond-openmatter", "bond-environment"]);
+    expect(result.channels).toHaveLength(1);
+    expect(result.channels[0]?.navItems[0]?.route).toBe("/bonds/matter");
+  });
+});

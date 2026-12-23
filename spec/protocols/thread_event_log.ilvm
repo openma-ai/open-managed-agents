@@ -1,0 +1,295 @@
+// Open Managed Agents v2 — Lock-Free Single-Thread EventLog & Lease Protocol
+//
+// Models the v2 4-table session core (`session_events`, `session_threads`,
+// `session_thread_leases`) under standard SQL CAS with:
+//   - Per-thread strictly monotonic `applied_seq`, `settled_seq`, `calls_settled_seq`
+//   - Separate `last_input_seq` and `consumed_input_seq` eliminating sleep deadlock
+//     on concurrent steering or post-interrupt user messages
+//   - Monotonic `epoch` lease fence and CALM `terminated_rank` irreversibility
+//   - Bounded fail-closed `Ambiguous` reconciliation (prevents infinite livelock)
+
+module thread_event_log version 1
+
+type ThreadPhase = enum { Idle, Running, WaitingTools, RequiresAction, Terminated }
+type ReadyKind   = enum { NotReady, Immediate, Delayed }
+type LeaseState  = enum { Free, Held }
+type CallKind    = enum { InternalTool, ClientAction }
+
+state ThreadEventLog {
+  phase: ThreadPhase = Idle,
+  ready_kind: ReadyKind = NotReady,
+  lease: LeaseState = Free,
+  monotonic epoch: u64 = 0,
+  monotonic applied_seq: u64 = 0,
+  monotonic settled_seq: u64 = 0,
+  monotonic calls_settled_seq: u64 = 0,
+  monotonic last_input_seq: u64 = 0,
+  monotonic consumed_input_seq: u64 = 0,
+  monotonic terminated_rank: u64 = 0,
+  monotonic reconcile_count: u64 = 0,
+  monotonic claim_rejects: u64 = 0,
+  open_calls: u64 = 0,
+  ambiguous_pending: bool = false,
+}
+
+effects {
+  mutating cas_append_input() -> bool;
+  mutating cas_acquire_lease() -> bool;
+  mutating cas_commit_step() -> bool;
+  mutating cas_settle_thread() -> bool;
+  readonly reconcile_ambiguous() -> bool;
+}
+
+invariant INV_TEL_WATERMARK_ORDER "Watermarks stay monotonic and bounded by applied_seq" {
+  settled_seq <= applied_seq
+    && calls_settled_seq <= applied_seq
+    && last_input_seq <= applied_seq
+    && consumed_input_seq <= last_input_seq
+}
+
+invariant INV_TEL_RUNNING_NEEDS_LEASE "Running phase always holds an active fenced lease with zero open calls" {
+  (phase == Running) => (lease == Held && epoch >= 1 && open_calls == 0 && !ambiguous_pending)
+}
+
+invariant INV_TEL_WAITING_NEEDS_LEASE "WaitingTools always holds an active fenced lease and positive open calls" {
+  (phase == WaitingTools) => (lease == Held && epoch >= 1 && open_calls > 0 && !ambiguous_pending)
+}
+
+invariant INV_TEL_REQUIRES_ACTION_SHAPE "RequiresAction never holds a lease and always has positive open client calls" {
+  (phase == RequiresAction) => (lease == Free && open_calls > 0 && !ambiguous_pending)
+}
+
+invariant INV_TEL_IDLE_NO_LEASE_OR_CALLS "Idle phase never holds an active lease or open tool calls" {
+  (phase == Idle) => (lease == Free && open_calls == 0)
+}
+
+invariant INV_TEL_TERMINATED_ABSORBING "Terminated matches CALM terminated_rank == 1 and holds no lease, wakeup, calls, or ambiguity" {
+  ((phase == Terminated) => (
+    terminated_rank == 1
+      && lease == Free
+      && ready_kind == NotReady
+      && open_calls == 0
+      && !ambiguous_pending
+      && consumed_input_seq == last_input_seq
+  )) && ((terminated_rank == 1) => (phase == Terminated))
+}
+
+invariant INV_TEL_NO_SLEEP_DEADLOCK "Idle unleased thread with unconsumed input always keeps wakeup armed" {
+  (phase == Idle && lease == Free && last_input_seq > consumed_input_seq) => (ready_kind != NotReady)
+}
+
+invariant INV_TEL_AMBIGUOUS_FENCES_LEASE "Pending Ambiguous outcome drops active lease and forces Idle Immediate reconciliation" {
+  ambiguous_pending => (lease == Free && phase == Idle && open_calls == 0 && ready_kind == Immediate)
+}
+
+invariant INV_TEL_IDLE_CALLS_SETTLED "Settled Idle threads have calls_settled_seq caught up to applied_seq" {
+  (phase == Idle && settled_seq == applied_seq) => (calls_settled_seq == applied_seq)
+}
+
+eventually weak_fair INV_TEL_L_AMBIGUOUS_RECONCILES "Ambiguous commit outcomes eventually clear via reconciliation or fail-closed termination" {
+  ambiguous_pending ~> !ambiguous_pending
+}
+
+eventually strong_fair INV_TEL_L_INPUT_CONSUMED "Unconsumed input on an idle thread is eventually consumed or thread terminates under fair brain scheduling" {
+  (phase == Idle && lease == Free && last_input_seq > consumed_input_seq)
+    ~> (consumed_input_seq == last_input_seq || phase == Terminated)
+}
+
+flow append_user_input() requires phase != Terminated && !ambiguous_pending && applied_seq < 3 {
+  @append_input let _ok = perform cas_append_input() on {
+    Rejected  => { return Err("cas_conflict"); }
+    Ambiguous => {
+      ambiguous_pending = true;
+      lease = Free;
+      open_calls = 0;
+      phase = Idle;
+      ready_kind = Immediate;
+      return Err("ambiguous_append");
+    }
+  };
+  applied_seq = applied_seq + 1;
+  last_input_seq = applied_seq;
+  if phase == Idle {
+    ready_kind = Immediate;
+  }
+  return Ok();
+}
+
+flow acquire_lease() requires phase == Idle && lease == Free && ready_kind != NotReady && !ambiguous_pending && open_calls == 0 && epoch < 3 {
+  @acquire_lease let _ok = perform cas_acquire_lease() on {
+    Rejected  => {
+      if claim_rejects < 2 {
+        claim_rejects = claim_rejects + 1;
+        ready_kind = Delayed;
+        return Err("lease_contended_backoff");
+      } else {
+        phase = Terminated;
+        terminated_rank = 1;
+        ready_kind = NotReady;
+        settled_seq = applied_seq;
+        calls_settled_seq = applied_seq;
+        consumed_input_seq = last_input_seq;
+        return Err("lease_exhausted_terminated");
+      }
+    }
+    Ambiguous => {
+      ambiguous_pending = true;
+      lease = Free;
+      open_calls = 0;
+      phase = Idle;
+      ready_kind = Immediate;
+      return Err("ambiguous_lease");
+    }
+  };
+  epoch = epoch + 1;
+  lease = Held;
+  phase = Running;
+  ready_kind = NotReady;
+  consumed_input_seq = last_input_seq;
+  return Ok();
+}
+
+flow open_call(kind: CallKind) requires phase == Running && lease == Held && !ambiguous_pending && open_calls == 0 && applied_seq < 3 {
+  @open_call let _ok = perform cas_commit_step() on {
+    Rejected  => {
+      lease = Free;
+      phase = Idle;
+      ready_kind = Immediate;
+      return Err("fence_lost");
+    }
+    Ambiguous => {
+      ambiguous_pending = true;
+      lease = Free;
+      open_calls = 0;
+      phase = Idle;
+      ready_kind = Immediate;
+      return Err("ambiguous_open_call");
+    }
+  };
+  applied_seq = applied_seq + 1;
+  open_calls = open_calls + 1;
+  if kind == ClientAction {
+    lease = Free;
+    phase = RequiresAction;
+    ready_kind = NotReady;
+  } else {
+    phase = WaitingTools;
+  }
+  return Ok();
+}
+
+flow close_call() requires (phase == WaitingTools || phase == RequiresAction) && open_calls > 0 && !ambiguous_pending && applied_seq < 3 {
+  @close_call let _ok = perform cas_commit_step() on {
+    Rejected  => { return Err("cas_conflict"); }
+    Ambiguous => {
+      ambiguous_pending = true;
+      lease = Free;
+      open_calls = 0;
+      phase = Idle;
+      ready_kind = Immediate;
+      return Err("ambiguous_close_call");
+    }
+  };
+  applied_seq = applied_seq + 1;
+  open_calls = open_calls - 1;
+  calls_settled_seq = applied_seq;
+  if lease == Held {
+    phase = Running;
+  } else {
+    phase = Idle;
+    ready_kind = Immediate;
+  }
+  return Ok();
+}
+
+flow settle_turn() requires phase == Running && lease == Held && open_calls == 0 && !ambiguous_pending {
+  @settle_turn let _ok = perform cas_settle_thread() on {
+    Rejected  => {
+      lease = Free;
+      phase = Idle;
+      ready_kind = Immediate;
+      return Err("fence_lost");
+    }
+    Ambiguous => {
+      ambiguous_pending = true;
+      lease = Free;
+      open_calls = 0;
+      phase = Idle;
+      ready_kind = Immediate;
+      return Err("ambiguous_settle");
+    }
+  };
+  settled_seq = applied_seq;
+  calls_settled_seq = applied_seq;
+  lease = Free;
+  phase = Idle;
+  if last_input_seq > consumed_input_seq {
+    ready_kind = Immediate;
+  } else {
+    ready_kind = NotReady;
+  }
+  return Ok();
+}
+
+flow expire_lease() requires lease == Held && (phase == Running || phase == WaitingTools) {
+  lease = Free;
+  open_calls = 0;
+  phase = Idle;
+  ready_kind = Immediate;
+  return Ok();
+}
+
+flow reconcile() requires ambiguous_pending && phase == Idle {
+  @reconcile_state let ok = perform reconcile_ambiguous() on {
+    Rejected => {
+      // Fail-closed: unable to verify commit state terminates thread cleanly instead of livelocking
+      ambiguous_pending = false;
+      open_calls = 0;
+      phase = Terminated;
+      terminated_rank = 1;
+      ready_kind = NotReady;
+      settled_seq = applied_seq;
+      calls_settled_seq = applied_seq;
+      consumed_input_seq = last_input_seq;
+      return Err("reconcile_failed_terminated");
+    }
+    Ambiguous => {
+      ambiguous_pending = false;
+      open_calls = 0;
+      phase = Terminated;
+      terminated_rank = 1;
+      ready_kind = NotReady;
+      settled_seq = applied_seq;
+      calls_settled_seq = applied_seq;
+      consumed_input_seq = last_input_seq;
+      return Err("reconcile_ambiguous_terminated");
+    }
+  };
+  ambiguous_pending = false;
+  if ok && reconcile_count < 2 {
+    reconcile_count = reconcile_count + 1;
+    if last_input_seq > consumed_input_seq {
+      ready_kind = Immediate;
+    } else {
+      ready_kind = NotReady;
+    }
+  } else {
+    phase = Terminated;
+    terminated_rank = 1;
+    ready_kind = NotReady;
+    settled_seq = applied_seq;
+    calls_settled_seq = applied_seq;
+    consumed_input_seq = last_input_seq;
+  }
+  return Ok();
+}
+
+flow terminate() requires phase == Idle && lease == Free && open_calls == 0 && !ambiguous_pending {
+  phase = Terminated;
+  terminated_rank = 1;
+  ready_kind = NotReady;
+  settled_seq = applied_seq;
+  calls_settled_seq = applied_seq;
+  consumed_input_seq = last_input_seq;
+  return Ok();
+}

@@ -1,0 +1,10 @@
+{
+  "name": "@openma/console-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "pnpm --filter @openma/console-engine test",
+    "typecheck": "pnpm -r typecheck",
+    "build": "pnpm --filter @openma/console-web build"
+  }
+}

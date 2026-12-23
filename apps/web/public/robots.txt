@@ -1,7 +1,0 @@
-User-agent: *
-Allow: /
-
-# Don't index drafts that slip in via direct URL.
-Disallow: /drafts/
-
-Sitemap: https://openma.ai/sitemap-index.xml

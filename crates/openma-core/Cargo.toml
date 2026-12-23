@@ -1,0 +1,11 @@
+[package]
+name = "openma-core"
+description = "Pure Sans-I/O Rust kernel for Open Managed Agents v2 (ILVM shields, Shielded POMDP Meta-Harness, v2 DDL contracts, and language-agnostic Bond wire protocols)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

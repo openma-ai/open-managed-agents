@@ -1,0 +1,72 @@
+import { Context, Effect, Layer } from "effect";
+
+export type BondPluginKind = "channel" | "environment" | "server_tool";
+
+export interface BondNavContribution {
+  readonly id: string;
+  readonly label: string;
+  readonly route: string;
+}
+
+export interface BondSessionPanelContribution {
+  readonly id: string;
+  readonly title: string;
+}
+
+export interface BondPluginDescriptor {
+  readonly id: string;
+  readonly kind: BondPluginKind;
+  readonly displayName: string;
+  readonly navItems: ReadonlyArray<BondNavContribution>;
+  readonly sessionPanels: ReadonlyArray<BondSessionPanelContribution>;
+}
+
+export interface BondPluginRegistryApi {
+  readonly list: Effect.Effect<ReadonlyArray<BondPluginDescriptor>>;
+  readonly listByKind: (kind: BondPluginKind) => Effect.Effect<ReadonlyArray<BondPluginDescriptor>>;
+  readonly findById: (id: string) => Effect.Effect<BondPluginDescriptor | undefined>;
+}
+
+/**
+ * First-class BondPlugin extension registry for Console v2.
+ * OpenMatter (channels), Environment Bonds (sandboxes/workers), and Server Tools
+ * plug in cleanly without polluting core console views or bundles.
+ */
+export class BondPluginRegistry extends Context.Tag("@openma/console-engine/BondPluginRegistry")<
+  BondPluginRegistry,
+  BondPluginRegistryApi
+>() {}
+
+export const makeBondPluginRegistryLayer = (
+  plugins: ReadonlyArray<BondPluginDescriptor>,
+): Layer.Layer<BondPluginRegistry> => {
+  const seen = new Set<string>();
+  const unique: BondPluginDescriptor[] = [];
+  for (const p of plugins) {
+    if (!seen.has(p.id)) {
+      seen.add(p.id);
+      unique.push(p);
+    }
+  }
+  return Layer.succeed(BondPluginRegistry, {
+    list: Effect.succeed(unique),
+    listByKind: (kind) => Effect.succeed(unique.filter((p) => p.kind === kind)),
+    findById: (id) => Effect.succeed(unique.find((p) => p.id === id)),
+  });
+};
+
+export const OpenMatterBondPluginDescriptor: BondPluginDescriptor = {
+  id: "bond-openmatter",
+  kind: "channel",
+  displayName: "OpenMatter Channels",
+  navItems: [{ id: "matter-channels", label: "Channels (Matter)", route: "/bonds/matter" }],
+  sessionPanels: [{ id: "matter-thread-link", title: "Channel Thread Binding" }],
+};
+
+export const EnvironmentBondPluginDescriptor: BondPluginDescriptor = {
+  id: "bond-environment",
+  kind: "environment",
+  displayName: "Environment Bonds",
+  navItems: [{ id: "env-instances", label: "Environments", route: "/bonds/environments" }],
+  sessionPanels: [{ id: "env-lease-status", title: "Environment Lease & FUSE" }],
+};

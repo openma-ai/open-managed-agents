@@ -1,9 +1,0 @@
-{
-  "extends": "../../tsconfig.json",
-  "compilerOptions": {
-    "composite": false,
-    "noEmit": true,
-    "types": ["node", "@cloudflare/workers-types"]
-  },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
-}

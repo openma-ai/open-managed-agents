@@ -1,0 +1,210 @@
+// Open Managed Agents v2 — Console Headless Session Stream Protocol
+//
+// Compiled to TypeScript for `console/engine` and driven by Effect-TS (`Stream`,
+// `SubscriptionRef`, `Schedule`, `Layer`). Enforces:
+//   - Strictly monotonic client watermark cursor (`watermark_seq`)
+//   - Auth boundary fencing (Unauthenticated / Expired halts streams & mutations)
+//   - Fail-closed `UnknownOutcome` submission (no blind auto-retry before server sync;
+//     sync failure degrades cleanly to Reconnecting/Closed rather than livelocking)
+//   - CALM `closed_rank` absorbing terminal close
+
+module console_session_stream version 1
+
+type AuthStatus    = enum { Unauthenticated, Authenticated, Expired }
+type StreamState   = enum { Disconnected, Connecting, Live, Reconnecting, Closed }
+type SubmitState   = enum { Idle, InFlight, UnknownOutcome }
+type ApprovalState = enum { NoApproval, Pending, Submitting }
+
+state ConsoleSessionStream {
+  auth: AuthStatus = Unauthenticated,
+  stream: StreamState = Disconnected,
+  submit: SubmitState = Idle,
+  approval: ApprovalState = NoApproval,
+  monotonic watermark_seq: u64 = 0,
+  monotonic reconnect_epoch: u64 = 0,
+  monotonic closed_rank: u64 = 0,
+  ever_live: bool = false,
+}
+
+effects {
+  readonly open_sse_stream() -> bool;
+  mutating post_user_event() -> bool;
+  mutating post_tool_confirmation() -> bool;
+  readonly sync_watermark_snapshot() -> bool;
+}
+
+invariant INV_CSS_STREAM_REQUIRES_AUTH "Connecting, Live, or Reconnecting stream requires Authenticated session" {
+  (stream == Connecting || stream == Live || stream == Reconnecting) => (auth == Authenticated)
+}
+
+invariant INV_CSS_MUTATIONS_REQUIRE_AUTH "In-flight submissions and approvals require Authenticated session" {
+  (submit == InFlight || approval == Submitting) => (auth == Authenticated)
+}
+
+invariant INV_CSS_LIVE_HAS_EPOCH "Live SSE stream always has a positive reconnect_epoch" {
+  (stream == Live) => (reconnect_epoch >= 1)
+}
+
+invariant INV_CSS_WATERMARK_REQUIRES_CONNECT "Watermark only advances after at least one Live connection" {
+  (watermark_seq > 0) => ever_live
+}
+
+invariant INV_CSS_APPROVAL_REQUIRES_CONNECT "Tool approval prompts only appear after at least one Live connection" {
+  (approval != NoApproval) => ever_live
+}
+
+invariant INV_CSS_CLOSED_ABSORBING "Closed matches CALM closed_rank == 1 and never holds in-flight mutations" {
+  ((stream == Closed) => (
+    closed_rank == 1
+      && submit != InFlight
+      && approval != Submitting
+  )) && ((closed_rank == 1) => (stream == Closed))
+}
+
+invariant INV_CSS_AMBIGUOUS_BLOCKS_APPROVAL "Pending UnknownOutcome event submission pauses approval submission until reconciled" {
+  (submit == UnknownOutcome) => (approval != Submitting)
+}
+
+eventually weak_fair INV_CSS_L_AMBIGUOUS_RECONCILES "UnknownOutcome user submission eventually reconciles, loses auth, or closes" {
+  (submit == UnknownOutcome && auth == Authenticated && stream != Closed)
+    ~> (submit == Idle || stream == Closed || auth != Authenticated)
+}
+
+eventually weak_fair INV_CSS_L_RECONNECT_SETTLES "Reconnecting stream eventually returns to Live, Disconnected, or Closed" {
+  stream == Reconnecting ~> (stream == Live || stream == Disconnected || stream == Closed)
+}
+
+flow authenticate() requires auth != Authenticated && closed_rank == 0 {
+  auth = Authenticated;
+  return Ok();
+}
+
+flow expire_auth() requires auth == Authenticated && closed_rank == 0 {
+  auth = Expired;
+  stream = Disconnected;
+  if submit == InFlight {
+    submit = UnknownOutcome;
+  }
+  if approval == Submitting {
+    approval = Pending;
+  }
+  return Ok();
+}
+
+flow connect() requires auth == Authenticated && (stream == Disconnected || stream == Reconnecting) && closed_rank == 0 && reconnect_epoch < 3 {
+  reconnect_epoch = reconnect_epoch + 1;
+  stream = Connecting;
+  @open_stream let _ok = perform open_sse_stream() on {
+    Rejected => {
+      if reconnect_epoch < 3 {
+        stream = Reconnecting;
+      } else {
+        stream = Disconnected;
+      }
+      return Err("stream_connect_failed");
+    }
+    Ambiguous => {
+      if reconnect_epoch < 3 {
+        stream = Reconnecting;
+      } else {
+        stream = Disconnected;
+      }
+      return Err("stream_connect_ambiguous");
+    }
+  };
+  ever_live = true;
+  stream = Live;
+  return Ok();
+}
+
+flow receive_event() requires auth == Authenticated && stream == Live && watermark_seq < 3 {
+  watermark_seq = watermark_seq + 1;
+  return Ok();
+}
+
+flow drop_stream() requires auth == Authenticated && stream == Live {
+  stream = Reconnecting;
+  return Ok();
+}
+
+flow submit_message() requires auth == Authenticated && stream == Live && submit == Idle && approval != Submitting {
+  submit = InFlight;
+  @submit_msg let _ok = perform post_user_event() on {
+    Rejected => {
+      submit = Idle;
+      return Err("submit_rejected");
+    }
+    Ambiguous => {
+      submit = UnknownOutcome;
+      return Err("submit_ambiguous");
+    }
+  };
+  submit = Idle;
+  return Ok();
+}
+
+flow reconcile_ambiguous_submit() requires auth == Authenticated && submit == UnknownOutcome && closed_rank == 0 {
+  @reconcile_submit let synced = perform sync_watermark_snapshot() on {
+    Rejected => {
+      // Fail-closed: snapshot sync failed; close session view cleanly for manual refresh
+      stream = Closed;
+      closed_rank = 1;
+      if approval == Submitting {
+        approval = Pending;
+      }
+      return Err("sync_failed_closed");
+    }
+    Ambiguous => {
+      stream = Closed;
+      closed_rank = 1;
+      if approval == Submitting {
+        approval = Pending;
+      }
+      return Err("sync_ambiguous_closed");
+    }
+  };
+  if synced {
+    if watermark_seq < 3 {
+      watermark_seq = watermark_seq + 1;
+    }
+    submit = Idle;
+  } else {
+    stream = Closed;
+    closed_rank = 1;
+  }
+  return Ok();
+}
+
+flow request_approval() requires auth == Authenticated && stream == Live && approval == NoApproval {
+  approval = Pending;
+  return Ok();
+}
+
+flow submit_approval() requires auth == Authenticated && stream == Live && approval == Pending && submit != UnknownOutcome {
+  approval = Submitting;
+  @submit_approval let _ok = perform post_tool_confirmation() on {
+    Rejected => {
+      approval = Pending;
+      return Err("approval_rejected");
+    }
+    Ambiguous => {
+      approval = Pending;
+      submit = UnknownOutcome;
+      return Err("approval_ambiguous");
+    }
+  };
+  approval = NoApproval;
+  return Ok();
+}
+
+flow close() requires closed_rank == 0 {
+  stream = Closed;
+  closed_rank = 1;
+  if submit == InFlight {
+    submit = UnknownOutcome;
+  }
+  if approval == Submitting {
+    approval = Pending;
+  }
+  return Ok();
+}

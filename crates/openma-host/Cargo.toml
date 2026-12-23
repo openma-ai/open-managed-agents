@@ -1,0 +1,12 @@
+[package]
+name = "openma-host"
+description = "Single-binary and distributed microservice host for Open Managed Agents v2 (--role=all|api|brain|env-bond)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openma-core.workspace = true
+openma-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true

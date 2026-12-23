@@ -1,1 +1,0 @@
-CREATE INDEX `idx_usage_events_attribution` ON `usage_events` (`tenant_id`,`created_at`,`id`);
