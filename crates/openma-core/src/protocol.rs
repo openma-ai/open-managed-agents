@@ -115,3 +115,105 @@ pub struct SessionThreadLease {
     pub lease_expires_at_ms: i64,
     pub last_heartbeat_ms: i64,
 }
+
+/// Pure CMA v2 Agent record (`agents` + latest `agent_versions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRecord {
+    pub workspace_id: String,
+    pub agent_id: String,
+    pub name: String,
+    pub version: u64,
+    pub provider: String,
+    pub model: String,
+    pub harness: String,
+    pub spec: serde_json::Value,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Pure CMA v2 Session record (`sessions`, read-only snapshot at runtime; NO `last_seq`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub workspace_id: String,
+    pub session_id: String,
+    pub agent_id: String,
+    pub agent_version: u64,
+    pub config: serde_json::Value,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Generic outer Bond registration row (`bonds`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BondRecord {
+    pub workspace_id: String,
+    pub bond_id: String,
+    pub kind: String,
+    pub endpoint: String,
+    pub config: serde_json::Value,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAgentRequest {
+    pub agent_id: Option<String>,
+    pub name: String,
+    pub provider: String,
+    pub model: String,
+    #[serde(default = "default_harness")]
+    pub harness: String,
+    #[serde(default)]
+    pub spec: serde_json::Value,
+}
+
+fn default_harness() -> String {
+    "default".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSessionRequest {
+    pub session_id: Option<String>,
+    pub agent_id: String,
+    pub agent_version: Option<u64>,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateBondRequest {
+    pub bond_id: Option<String>,
+    pub kind: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncomingEventDto {
+    pub event_id: Option<String>,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub dedupe_key: Option<String>,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppendEventsRequest {
+    #[serde(default = "default_thread_id")]
+    pub thread_id: String,
+    pub events: Vec<IncomingEventDto>,
+}
+
+fn default_thread_id() -> String {
+    "main".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppendEventsResponse {
+    pub head: SessionThreadHead,
+    pub events: Vec<SessionEventRecord>,
+}

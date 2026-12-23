@@ -1,5 +1,5 @@
-use openma_core::ilvm::environment_bond_lease_v1 as ebl;
-use openma_core::ilvm::thread_event_log_v1 as tel;
+use openma_core::generated::environment_bond_lease_v1 as ebl;
+use openma_core::generated::thread_event_log_v1 as tel;
 use openma_core::pomdp::{
     Action, ActionEffectClass, Belief, BeliefEstimator, Budget, DeterministicShield, Environment,
     Episode, EpisodeOutcome, GoalCriterion, GoalVerdict, History, Observation, Policy, Priors,

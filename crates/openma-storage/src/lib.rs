@@ -1,13 +1,19 @@
 //! Storage Port, 6 Standard SQL CAS Primitives (PG / MySQL / SQLite / D1),
-//! and deterministic In-Memory Differential Oracle TCK.
+//! real `sqlx` SQLite/PostgreSQL/MySQL backends, D1 `db.batch()` statement builder,
+//! deterministic In-Memory Differential Oracle, and unified Storage Conformance TCK.
 
 #![forbid(unsafe_code)]
 
 pub mod cas_sql;
+pub mod d1;
 pub mod memory;
+pub mod sqlx_store;
+pub mod tck;
 
+use async_trait::async_trait;
 use openma_core::protocol::{
-    SessionEventRecord, SessionThreadHead, SessionThreadLease, SessionWatermarkVector,
+    AgentRecord, BondRecord, SessionEventRecord, SessionRecord, SessionThreadHead,
+    SessionThreadLease, SessionWatermarkVector,
 };
 use thiserror::Error;
 
@@ -21,6 +27,8 @@ pub enum StorageError {
     NotFound(String),
     #[error("duplicate key: {0}")]
     Duplicate(String),
+    #[error("storage backend error: {0}")]
+    Backend(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,14 +76,20 @@ pub struct ThreadHeadPatch {
     pub now_ms: i64,
 }
 
-/// Unified Storage Port — ZERO optional `?` methods; every backend (PG, MySQL, SQLite, D1,
-/// SessionDO SQLite, and InMemory oracle) implements the exact same 6 CAS semantics.
-pub trait ThreadStoragePort {
-    fn ensure_thread(&mut self, key: &ThreadKey, now_ms: i64) -> Result<SessionThreadHead, StorageError>;
+/// Unified Storage Port — ZERO optional `?` methods; every backend (PostgreSQL, MySQL,
+/// SQLite, Cloudflare D1 / SessionDO SQLite, and InMemory oracle) implements identical
+/// 6-CAS lock-free semantics and `(created_at_ms, id)` resource ordering (never physical `pk`).
+#[async_trait]
+pub trait StoragePort: Send + Sync {
+    async fn ensure_thread(
+        &self,
+        key: &ThreadKey,
+        now_ms: i64,
+    ) -> Result<SessionThreadHead, StorageError>;
 
     /// CAS #1: Atomic lease acquisition bumping monotonic `epoch`.
-    fn acquire_lease(
-        &mut self,
+    async fn acquire_lease(
+        &self,
         key: &ThreadKey,
         expected_epoch: u64,
         owner_id: &str,
@@ -84,8 +98,8 @@ pub trait ThreadStoragePort {
     ) -> Result<SessionThreadLease, StorageError>;
 
     /// CAS #2: Atomic lease heartbeat renewal gated on `(owner_id, epoch)`.
-    fn renew_lease(
-        &mut self,
+    async fn renew_lease(
+        &self,
         key: &ThreadKey,
         epoch: u64,
         owner_id: &str,
@@ -94,8 +108,8 @@ pub trait ThreadStoragePort {
     ) -> Result<SessionThreadLease, StorageError>;
 
     /// CAS #3: User event append + atomic `applied_seq` / `last_input_seq` / wakeup update.
-    fn append_user_events(
-        &mut self,
+    async fn append_user_events(
+        &self,
         key: &ThreadKey,
         expected_applied_seq: u64,
         events: &[NewEventInput],
@@ -103,8 +117,8 @@ pub trait ThreadStoragePort {
     ) -> Result<(SessionThreadHead, Vec<SessionEventRecord>), StorageError>;
 
     /// CAS #4: Epoch-fenced runner event commit + atomic thread head advance.
-    fn commit_runner_events(
-        &mut self,
+    async fn commit_runner_events(
+        &self,
         key: &ThreadKey,
         owner_id: &str,
         epoch: u64,
@@ -113,8 +127,8 @@ pub trait ThreadStoragePort {
     ) -> Result<(SessionThreadHead, Vec<SessionEventRecord>), StorageError>;
 
     /// CAS #5: Epoch-fenced turn settle preserving immediate wakeup if `last_input_seq > consumed_input_seq`.
-    fn settle_thread(
-        &mut self,
+    async fn settle_thread(
+        &self,
         key: &ThreadKey,
         owner_id: &str,
         epoch: u64,
@@ -124,20 +138,41 @@ pub trait ThreadStoragePort {
     ) -> Result<SessionThreadHead, StorageError>;
 
     /// Gap-free single-thread event read (`thread_seq > after_seq`).
-    fn list_thread_events(
+    async fn list_thread_events(
         &self,
         key: &ThreadKey,
         after_seq: u64,
     ) -> Result<Vec<SessionEventRecord>, StorageError>;
 
     /// Cross-thread delta read using per-thread watermark vector (never physical `pk`).
-    fn list_session_delta(
+    async fn list_session_delta(
         &self,
         workspace_id: &str,
         session_id: &str,
         watermarks: &SessionWatermarkVector,
     ) -> Result<Vec<SessionEventRecord>, StorageError>;
 
-    /// Rebuild `SessionThreadHead` deterministically from `session_events` alone.
-    fn read_head(&self, key: &ThreadKey) -> Result<SessionThreadHead, StorageError>;
+    /// Read scalar watermark head for `session_threads`.
+    async fn read_head(&self, key: &ThreadKey) -> Result<SessionThreadHead, StorageError>;
+
+    // --- Pure Kernel Core Resource CRUD (ordered by `(created_at_ms, id)`, NEVER `pk`) ---
+
+    async fn create_agent(&self, agent: AgentRecord) -> Result<AgentRecord, StorageError>;
+    async fn get_agent(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<AgentRecord>, StorageError>;
+    async fn list_agents(&self, workspace_id: &str) -> Result<Vec<AgentRecord>, StorageError>;
+
+    async fn create_session(&self, session: SessionRecord) -> Result<SessionRecord, StorageError>;
+    async fn get_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Option<SessionRecord>, StorageError>;
+    async fn list_sessions(&self, workspace_id: &str) -> Result<Vec<SessionRecord>, StorageError>;
+
+    async fn upsert_bond(&self, bond: BondRecord) -> Result<BondRecord, StorageError>;
+    async fn list_bonds(&self, workspace_id: &str) -> Result<Vec<BondRecord>, StorageError>;
 }

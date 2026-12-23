@@ -11,7 +11,7 @@ obligation INV-S1 {
   category: Safety,
   description: "Thread EventLog watermark monotonicity and boundedness",
   formal: "`settled_seq <= applied_seq`, `calls_settled_seq <= applied_seq`, `last_input_seq <= applied_seq`, `consumed_input_seq <= last_input_seq`; `session_events` is strictly append-only with contiguous per-thread `thread_seq`",
-  modules: ["crates/openma-core/src/ilvm/thread_event_log_v1.rs", "crates/openma-storage/src/memory.rs"],
+  modules: ["crates/openma-core/src/generated/thread_event_log_v1.rs", "crates/openma-storage/src/memory.rs"],
   gate: "Slot 2 (ILVM BFS + Mutate) + Slot 5 (InMemory Differential Oracle)",
   anti_vacuity: "thread_event_log_anti_vacuity_detects_sleep_deadlock_state",
 }
@@ -20,7 +20,7 @@ obligation INV-S2 {
   category: Safety,
   description: "Single-thread lease epoch fencing and zero sleep deadlock on unconsumed input",
   formal: "`phase == Running => lease == Held && epoch >= 1 && open_calls == 0`; `phase == Idle && lease == Free && last_input_seq > consumed_input_seq => ready_kind != NotReady`; stale epoch runner writes are rejected atomically",
-  modules: ["crates/openma-core/src/ilvm/thread_event_log_v1.rs", "crates/openma-storage/src/cas_sql.rs"],
+  modules: ["crates/openma-core/src/generated/thread_event_log_v1.rs", "crates/openma-storage/src/cas_sql.rs"],
   gate: "Slot 2 (ILVM BFS + Mutate) + Slot 5 (Storage Oracle) + Slot 6 (SQL CAS Templates)",
   anti_vacuity: "in_memory_oracle_enforces_epoch_fence_and_concurrent_steering_liveness",
 }
@@ -29,7 +29,7 @@ obligation INV-S3 {
   category: Safety,
   description: "Environment Bond absorbing tombstone and zero-grace token epoch fencing",
   formal: "`token_state == Bound <=> instance_state == Active && lease_clock == Valid && epoch >= 1 && token_epoch == epoch && tombstoned_rank == 0`; `tombstoned_rank == 1 <=> instance_state == Tombstoned`",
-  modules: ["crates/openma-core/src/ilvm/environment_bond_lease_v1.rs"],
+  modules: ["crates/openma-core/src/generated/environment_bond_lease_v1.rs"],
   gate: "Slot 2 (ILVM BFS + Mutate 7/7) + Core Rust RV Verification",
   anti_vacuity: "environment_bond_lease_anti_vacuity_catches_stale_token",
 }
@@ -56,7 +56,7 @@ obligation INV-S6 {
   category: Safety,
   description: "Console headless stream auth fencing, monotonic watermarks, and fail-closed Ambiguous submit",
   formal: "Live/Connecting/Reconnecting stream and in-flight mutations require `auth == Authenticated`; `submit == UnknownOutcome` blocks blind resubmission and tool approval submission until server watermark snapshot reconciliation succeeds or stream closes",
-  modules: ["console/engine/src/ilvm/console_session_stream_v1.ts", "console/engine/src/session-engine.ts"],
+  modules: ["console/engine/src/generated/console_session_stream_v1.ts", "console/engine/src/session-engine.ts"],
   gate: "Slot 2 (ILVM BFS + Mutate) + Effect-TS Engine Vitest Suite",
   anti_vacuity: "anti-vacuity: rejects unauthenticated Live stream invariant violation",
 }
@@ -65,7 +65,7 @@ obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
   formal: "Weak fairness: `ambiguous_pending ~> !ambiguous_pending`; strong fairness over independent brain scheduler: `(phase == Idle && lease == Free && last_input_seq > consumed_input_seq) ~> (consumed_input_seq == last_input_seq || phase == Terminated)`",
-  modules: ["crates/openma-core/src/ilvm/thread_event_log_v1.rs"],
+  modules: ["crates/openma-core/src/generated/thread_event_log_v1.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 5493 states, 15239 edges, untruncated)",
   anti_vacuity: "thread_event_log_ilvm_ambiguous_commit_fences_lease_and_reconciles",
 }
@@ -74,7 +74,7 @@ obligation INV-L2 {
   category: Liveness,
   description: "Environment Bond transitional and ambiguous states always settle or tombstone",
   formal: "Weak fairness: `ambiguous_op ~> (!ambiguous_op || instance_state == Tombstoned)` and `(Provisioning | Snapshotting | Destroying) ~> (Ready | Active | Tombstoned)`",
-  modules: ["crates/openma-core/src/ilvm/environment_bond_lease_v1.rs"],
+  modules: ["crates/openma-core/src/generated/environment_bond_lease_v1.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 49 states, 151 edges, untruncated)",
   anti_vacuity: "environment_bond_lease_ilvm_zero_grace_token_and_absorbing_tombstone",
 }
@@ -83,7 +83,7 @@ obligation INV-L3 {
   category: Liveness,
   description: "Console stream reconnects and UnknownOutcome submissions always settle cleanly",
   formal: "Weak fairness: `stream == Reconnecting ~> (Live | Disconnected | Closed)` and `(submit == UnknownOutcome && auth == Authenticated && stream != Closed) ~> (submit == Idle || stream == Closed || auth != Authenticated)`",
-  modules: ["console/engine/src/ilvm/console_session_stream_v1.ts"],
+  modules: ["console/engine/src/generated/console_session_stream_v1.ts"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 451 states, 1263 edges, untruncated)",
   anti_vacuity: "enforces fail-closed UnknownOutcome on Ambiguous submit until server snapshot reconciles",
 }

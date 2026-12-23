@@ -1,0 +1,559 @@
+//! Axum CMA v2 HTTP + SSE Control Plane Router.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream::{self, Stream, StreamExt};
+use openma_core::bonds::AuthPrincipal;
+use openma_core::protocol::{
+    AgentRecord, AppendEventsRequest, AppendEventsResponse, BondRecord, CreateAgentRequest,
+    CreateBondRequest, CreateSessionRequest, SessionRecord, SessionWatermarkVector,
+};
+use openma_storage::{NewEventInput, StorageError, StoragePort, ThreadKey};
+use serde::Deserialize;
+use tokio_stream::wrappers::BroadcastStream;
+use tower_http::cors::CorsLayer;
+
+use crate::auth::{AuthError, AuthShell};
+use crate::doorbell::SessionDoorbell;
+use crate::idempotency::{HttpIdempotencyStore, IdemLookup};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub storage: Arc<dyn StoragePort>,
+    pub auth: Arc<dyn AuthShell>,
+    pub idempotency: Arc<HttpIdempotencyStore>,
+    pub doorbell: Arc<SessionDoorbell>,
+    id_seq: Arc<AtomicU64>,
+}
+
+impl AppState {
+    pub fn new(storage: Arc<dyn StoragePort>, auth: Arc<dyn AuthShell>) -> Self {
+        Self {
+            storage,
+            auth,
+            idempotency: Arc::new(HttpIdempotencyStore::new()),
+            doorbell: Arc::new(SessionDoorbell::new()),
+            id_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    fn now_ms(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    fn next_id(&self, prefix: &str) -> String {
+        let n = self.id_seq.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}_{}_{n}", self.now_ms())
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/agents", post(create_agent).get(list_agents))
+        .route("/v1/agents/{agent_id}", get(get_agent))
+        .route("/v1/sessions", post(create_session).get(list_sessions))
+        .route("/v1/sessions/{session_id}", get(get_session))
+        .route(
+            "/v1/sessions/{session_id}/events",
+            post(append_events).get(list_events),
+        )
+        .route("/v1/sessions/{session_id}/stream", get(stream_session))
+        .route(
+            "/v1/sessions/{session_id}/threads/{thread_id}",
+            get(get_thread_head),
+        )
+        .route("/v1/bonds", post(upsert_bond).get(list_bonds))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(serde_json::json!({
+            "error": { "code": code, "message": message.into() }
+        })),
+    )
+        .into_response()
+}
+
+fn map_auth_err(err: AuthError) -> Response {
+    json_error(StatusCode::UNAUTHORIZED, err.code, err.message)
+}
+
+fn map_storage_err(err: StorageError) -> Response {
+    match err {
+        StorageError::NotFound(m) => json_error(StatusCode::NOT_FOUND, "not_found", m),
+        StorageError::Duplicate(m) => json_error(StatusCode::CONFLICT, "duplicate", m),
+        StorageError::CasConflict { entity, detail } => json_error(
+            StatusCode::CONFLICT,
+            "cas_conflict",
+            format!("{entity}: {detail}"),
+        ),
+        StorageError::LeaseFenceRejected { expected_epoch } => json_error(
+            StatusCode::CONFLICT,
+            "lease_fence_rejected",
+            format!("stale lease epoch {expected_epoch}"),
+        ),
+        StorageError::Backend(m) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", m),
+    }
+}
+
+fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthPrincipal, Response> {
+    state.auth.authenticate(headers).map_err(map_auth_err)
+}
+
+async fn healthz() -> impl IntoResponse {
+    Json(serde_json::json!({ "status": "ok", "version": "2.0.0-alpha.0" }))
+}
+
+async fn create_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateAgentRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let now = state.now_ms();
+    let agent = AgentRecord {
+        workspace_id: principal.workspace_id,
+        agent_id: req.agent_id.unwrap_or_else(|| state.next_id("agt")),
+        name: req.name,
+        version: 1,
+        provider: req.provider,
+        model: req.model,
+        harness: req.harness,
+        spec: req.spec,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    match state.storage.create_agent(agent).await {
+        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn list_agents(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.storage.list_agents(&principal.workspace_id).await {
+        Ok(items) => Json(serde_json::json!({ "data": items })).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn get_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .get_agent(&principal.workspace_id, &agent_id)
+        .await
+    {
+        Ok(Some(a)) => Json(a).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "agent not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateSessionRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let agent = match state
+        .storage
+        .get_agent(&principal.workspace_id, &req.agent_id)
+        .await
+    {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "agent_not_found",
+                format!("agent `{}` not found", req.agent_id),
+            );
+        }
+        Err(e) => return map_storage_err(e),
+    };
+    let now = state.now_ms();
+    let session_id = req.session_id.unwrap_or_else(|| state.next_id("sess"));
+    let session = SessionRecord {
+        workspace_id: principal.workspace_id.clone(),
+        session_id: session_id.clone(),
+        agent_id: agent.agent_id,
+        agent_version: req.agent_version.unwrap_or(agent.version),
+        config: req.config,
+        status: "idle".to_string(),
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let created = match state.storage.create_session(session).await {
+        Ok(s) => s,
+        Err(e) => return map_storage_err(e),
+    };
+    let main_key = ThreadKey::new(&principal.workspace_id, &session_id, "main");
+    if let Err(e) = state.storage.ensure_thread(&main_key, now).await {
+        return map_storage_err(e);
+    }
+    (StatusCode::CREATED, Json(created)).into_response()
+}
+
+async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.storage.list_sessions(&principal.workspace_id).await {
+        Ok(items) => Json(serde_json::json!({ "data": items })).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn get_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .get_session(&principal.workspace_id, &session_id)
+        .await
+    {
+        Ok(Some(s)) => Json(s).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "session not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn append_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(req): Json<AppendEventsRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if req.events.is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "events array cannot be empty",
+        );
+    }
+
+    let path = format!("/v1/sessions/{session_id}/events");
+    let idem_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let req_json = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
+    let req_hash = HttpIdempotencyStore::fingerprint(&req_json);
+
+    if let Some(ref key) = idem_key {
+        match state
+            .idempotency
+            .lookup(&principal.workspace_id, "POST", &path, key, &req_hash)
+            .await
+        {
+            IdemLookup::Replay(cached) => {
+                let mut res = (cached.status, Json(cached.body)).into_response();
+                res.headers_mut()
+                    .insert("idempotency-replayed", HeaderValue::from_static("true"));
+                return res;
+            }
+            IdemLookup::Conflict => {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "idempotency_key_conflict",
+                    "Idempotency-Key was previously used with a different request payload",
+                );
+            }
+            IdemLookup::Miss => {}
+        }
+    }
+
+    if state
+        .storage
+        .get_session(&principal.workspace_id, &session_id)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "session not found");
+    }
+
+    let key = ThreadKey::new(&principal.workspace_id, &session_id, &req.thread_id);
+    let now = state.now_ms();
+    if let Err(e) = state.storage.ensure_thread(&key, now).await {
+        return map_storage_err(e);
+    }
+
+    let inputs: Vec<NewEventInput> = req
+        .events
+        .into_iter()
+        .map(|ev| {
+            let is_user_input = ev.event_type.starts_with("user.");
+            NewEventInput {
+                event_id: ev.event_id.unwrap_or_else(|| state.next_id("sevt")),
+                event_type: ev.event_type,
+                dedupe_key: ev.dedupe_key,
+                payload: ev.payload,
+                is_user_input,
+                created_at_ms: now,
+            }
+        })
+        .collect();
+
+    // CAS retry loop (up to 4 attempts on concurrent thread_seq race)
+    for _ in 0..4 {
+        let head = match state.storage.read_head(&key).await {
+            Ok(h) => h,
+            Err(e) => return map_storage_err(e),
+        };
+        match state
+            .storage
+            .append_user_events(&key, head.applied_seq, &inputs, now)
+            .await
+        {
+            Ok((next_head, committed)) => {
+                state.doorbell.publish(&committed).await;
+                let resp = AppendEventsResponse {
+                    head: next_head,
+                    events: committed,
+                };
+                let resp_json = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+                if let Some(ref ik) = idem_key {
+                    state
+                        .idempotency
+                        .store(
+                            &principal.workspace_id,
+                            "POST",
+                            &path,
+                            ik,
+                            req_hash,
+                            StatusCode::CREATED,
+                            resp_json.clone(),
+                        )
+                        .await;
+                }
+                return (StatusCode::CREATED, Json(resp_json)).into_response();
+            }
+            Err(StorageError::CasConflict { .. }) => continue,
+            Err(e) => return map_storage_err(e),
+        }
+    }
+
+    json_error(
+        StatusCode::CONFLICT,
+        "cas_conflict",
+        "concurrent writes exhausted CAS retries",
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct ListEventsQuery {
+    thread_id: Option<String>,
+    after_seq: Option<u64>,
+    watermarks: Option<String>,
+}
+
+fn parse_watermarks(raw: Option<&str>) -> Result<SessionWatermarkVector, Response> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(SessionWatermarkVector::default());
+    };
+    let map: std::collections::BTreeMap<String, u64> = serde_json::from_str(s).map_err(|e| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_watermarks",
+            format!("invalid watermarks JSON: {e}"),
+        )
+    })?;
+    Ok(SessionWatermarkVector { threads: map })
+}
+
+async fn list_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(query): Query<ListEventsQuery>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Some(thread_id) = query.thread_id {
+        let key = ThreadKey::new(&principal.workspace_id, &session_id, thread_id);
+        match state
+            .storage
+            .list_thread_events(&key, query.after_seq.unwrap_or(0))
+            .await
+        {
+            Ok(events) => return Json(serde_json::json!({ "data": events })).into_response(),
+            Err(e) => return map_storage_err(e),
+        }
+    }
+    let wm = match parse_watermarks(query.watermarks.as_deref()) {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .list_session_delta(&principal.workspace_id, &session_id, &wm)
+        .await
+    {
+        Ok(events) => Json(serde_json::json!({ "data": events })).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn get_thread_head(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, thread_id)): Path<(String, String)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let key = ThreadKey::new(&principal.workspace_id, &session_id, thread_id);
+    match state.storage.read_head(&key).await {
+        Ok(head) => Json(head).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamQuery {
+    watermarks: Option<String>,
+}
+
+async fn stream_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(query): Query<StreamQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let principal = require_auth(&state, &headers)?;
+    let mut wm = parse_watermarks(query.watermarks.as_deref())?;
+
+    // Subscribe to volatile broadcast doorbell BEFORE replaying storage so zero events are lost.
+    let rx = state
+        .doorbell
+        .subscribe(&principal.workspace_id, &session_id)
+        .await;
+    let replay = state
+        .storage
+        .list_session_delta(&principal.workspace_id, &session_id, &wm)
+        .await
+        .map_err(map_storage_err)?;
+
+    let mut replay_events = Vec::with_capacity(replay.len());
+    for ev in replay {
+        let _ = wm.advance(&ev.thread_id, ev.thread_seq);
+        if let Ok(sse_ev) = Event::default()
+            .id(ev.event_id.clone())
+            .event(ev.event_type.clone())
+            .json_data(&ev)
+        {
+            replay_events.push(Ok(sse_ev));
+        }
+    }
+
+    let initial_stream = stream::iter(replay_events);
+    let live_stream = BroadcastStream::new(rx).filter_map(move |item| {
+        let out = match item {
+            Ok(ev) => {
+                if ev.thread_seq <= wm.seq_for(&ev.thread_id) {
+                    None
+                } else {
+                    let _ = wm.advance(&ev.thread_id, ev.thread_seq);
+                    Event::default()
+                        .id(ev.event_id.clone())
+                        .event(ev.event_type.clone())
+                        .json_data(&ev)
+                        .ok()
+                        .map(Ok)
+                }
+            }
+            Err(_) => None,
+        };
+        std::future::ready(out)
+    });
+
+    Ok(Sse::new(initial_stream.chain(live_stream))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+async fn upsert_bond(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateBondRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let now = state.now_ms();
+    let bond = BondRecord {
+        workspace_id: principal.workspace_id,
+        bond_id: req.bond_id.unwrap_or_else(|| state.next_id("bond")),
+        kind: req.kind,
+        endpoint: req.endpoint,
+        config: req.config,
+        status: "active".to_string(),
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    match state.storage.upsert_bond(bond).await {
+        Ok(saved) => (StatusCode::CREATED, Json(saved)).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn list_bonds(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.storage.list_bonds(&principal.workspace_id).await {
+        Ok(items) => Json(serde_json::json!({ "data": items })).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
