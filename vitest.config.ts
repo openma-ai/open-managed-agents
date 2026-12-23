@@ -277,6 +277,7 @@ export default defineConfig({
       { find: "@open-managed-agents/session-runtime-contract/serverless-runtime-host", replacement: "./packages/session-runtime-contract/src/serverless-runtime-host.ts" },
       { find: "@open-managed-agents/session-runtime-contract/stateless-session-runtime", replacement: "./packages/session-runtime-contract/src/stateless-session-runtime.ts" },
       { find: "@open-managed-agents/session-runtime-contract/ilvm/node-turn-lifecycle", replacement: "./packages/session-runtime-contract/src/ilvm/node_turn_lifecycle_v1.ts" },
+      { find: "@open-managed-agents/session-runtime-contract/ilvm/cf-turn-settlement", replacement: "./packages/session-runtime-contract/src/ilvm/cf_turn_settlement_v1.ts" },
       { find: "@open-managed-agents/session-runtime-contract", replacement: "./packages/session-runtime-contract/src/index.ts" },
       { find: "@open-managed-agents/session-runtime-sql/context", replacement: "./packages/session-runtime-sql/src/context.ts" },
       { find: "@open-managed-agents/session-runtime-sql/coordination", replacement: "./packages/session-runtime-sql/src/coordination.ts" },

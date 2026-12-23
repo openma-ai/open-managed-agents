@@ -57,6 +57,7 @@ export const GENERATED_ILVM_TS_DIR = "packages/session-runtime-contract/src/ilvm
  */
 export const REQUIRED_PROTOCOL_TS_TARGETS = Object.freeze({
   "spec/protocols/node_turn_lifecycle.ilvm": `${GENERATED_ILVM_TS_DIR}/node_turn_lifecycle_v1.ts`,
+  "spec/protocols/cf_turn_settlement.ilvm": `${GENERATED_ILVM_TS_DIR}/cf_turn_settlement_v1.ts`,
 });
 
 export function isCiEnv(env = process.env) {

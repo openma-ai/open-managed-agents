@@ -292,33 +292,43 @@ test("runIlvmChecks executes all checks sequentially, verifies zero-drift TS cod
 });
 
 test("runIlvmChecks fails closed when a required protocol TS target file is missing", () => {
-  const root = makeTempDir();
-  try {
-    mkdirSync(join(root, "spec", "protocols"), { recursive: true });
-    writeFileSync(
-      join(root, "spec", "protocols", "node_turn_lifecycle.ilvm"),
+  for (const [specName, header, expectedTarget] of [
+    [
+      "node_turn_lifecycle.ilvm",
       "module node_turn_lifecycle version 1\n",
-    );
-    const fakeBin = createFakeBinary(join(root, "ilvm"));
-    const errors = [];
-    const result = runIlvmChecks({
-      root,
-      argv: ["--require"],
-      env: { ILVM_BIN: fakeBin },
-      log: () => {},
-      errorLog: (m) => errors.push(m),
-      spawn: () => ({ status: 0 }),
-    });
-    assert.equal(result.ok, false);
-    assert.equal(result.exitCode, 1);
-    assert.ok(
-      errors.some((m) =>
-        m.includes("missing committed file") &&
-        m.includes("packages/session-runtime-contract/src/ilvm/node_turn_lifecycle_v1.ts"),
-      ),
-      `expected missing file error, got: ${JSON.stringify(errors)}`,
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
+      "packages/session-runtime-contract/src/ilvm/node_turn_lifecycle_v1.ts",
+    ],
+    [
+      "cf_turn_settlement.ilvm",
+      "module cf_turn_settlement version 1\n",
+      "packages/session-runtime-contract/src/ilvm/cf_turn_settlement_v1.ts",
+    ],
+  ]) {
+    const root = makeTempDir();
+    try {
+      mkdirSync(join(root, "spec", "protocols"), { recursive: true });
+      writeFileSync(join(root, "spec", "protocols", specName), header);
+      const fakeBin = createFakeBinary(join(root, "ilvm"));
+      const errors = [];
+      const result = runIlvmChecks({
+        root,
+        argv: ["--require"],
+        env: { ILVM_BIN: fakeBin },
+        log: () => {},
+        errorLog: (m) => errors.push(m),
+        spawn: () => ({ status: 0 }),
+      });
+      assert.equal(result.ok, false);
+      assert.equal(result.exitCode, 1);
+      assert.ok(
+        errors.some((m) =>
+          m.includes("missing committed file") &&
+          m.includes(expectedTarget),
+        ),
+        `expected missing file error for ${specName}, got: ${JSON.stringify(errors)}`,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });

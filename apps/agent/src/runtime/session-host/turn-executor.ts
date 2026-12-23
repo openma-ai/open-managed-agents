@@ -71,6 +71,16 @@ import {
   type SessionExecutionFence,
 } from "@open-managed-agents/session-runtime-contract/coordination";
 import {
+  checkInvariants as checkCfTurnSettlementInvariants,
+  initialMachine as initialCfTurnSettlementMachine,
+  observe as observeCfTurnSettlement,
+  type CfTurnSettlement as CfTurnSettlementState,
+  type EffectOutcome as CfTurnSettlementEffectOutcome,
+  type Input as CfTurnSettlementInput,
+  type Machine as CfTurnSettlementMachine,
+  type StepResult as CfTurnSettlementStepResult,
+} from "@open-managed-agents/session-runtime-contract/ilvm/cf-turn-settlement";
+import {
   asWireEvents,
   awaitsCustomToolResult,
   knownToolCallIds,
@@ -677,6 +687,235 @@ export async function prepareSessionDoAcceptedTurnBatch(
   return { kind: "process_user_message", message, runningAnnounced };
 }
 
+/**
+ * Runtime controller backed by the ILVM-verified `cf_turn_settlement_v1` core.
+ * Every transition runs online fail-fast invariant and CALM monotonicity checks
+ * via `observe(..., "FailFast")`.
+ */
+class CfTurnSettlementController {
+  private machine: CfTurnSettlementMachine;
+  private holdQueued = false;
+  private _terminalError: Error | undefined;
+  private _completedIdleEvent: SessionEvent | undefined;
+
+  constructor() {
+    this.machine = initialCfTurnSettlementMachine();
+    const initialViolation = checkCfTurnSettlementInvariants(this.machine.state);
+    if (initialViolation !== null) {
+      throw new Error(`${initialViolation.id}: ${initialViolation.description}`);
+    }
+  }
+
+  private transition(input: CfTurnSettlementInput): CfTurnSettlementStepResult {
+    const res = observeCfTurnSettlement(this.machine, input, "FailFast");
+    if (!res.ok) {
+      throw new Error(`CfTurnSettlement invalid transition ${input.kind}: ${res.code} (${res.message})`);
+    }
+    this.machine = res.machine;
+    return res;
+  }
+
+  get phase(): CfTurnSettlementState["phase"] {
+    return this.machine.state.phase;
+  }
+
+  get disposition(): CfTurnSettlementState["disposition"] {
+    return this.machine.state.disposition;
+  }
+
+  get isLeaseLost(): boolean {
+    return this.machine.state.disposition === "LeaseLost";
+  }
+
+  get isParkedWorker(): boolean {
+    return this.machine.state.disposition === "ParkedWorker";
+  }
+
+  get isTerminalReported(): boolean {
+    return this.machine.state.terminal_reported;
+  }
+
+  get holdQueuedOnLane(): boolean {
+    return this.holdQueued;
+  }
+
+  get terminalError(): Error | undefined {
+    return this._terminalError;
+  }
+
+  get completedIdleEvent(): SessionEvent | undefined {
+    return this._completedIdleEvent;
+  }
+
+  recordTerminalError(error: Error, options?: { overwrite?: boolean }): Error {
+    if (options?.overwrite || this._terminalError === undefined) {
+      this._terminalError = error;
+    }
+    return this._terminalError;
+  }
+
+  recordCompletedIdleEvent(event: SessionEvent): void {
+    this._completedIdleEvent = event;
+  }
+
+  markHoldQueuedOnLane(): void {
+    this.holdQueued = true;
+  }
+
+  canSyncMemory(): boolean {
+    const s = this.machine.state;
+    if (s.memory_sync !== "Untouched") return false;
+    return (
+      s.phase === "Active"
+      || (s.phase === "Settling" && (s.disposition === "Completed" || s.disposition === "Failed"))
+    );
+  }
+
+  recordMemorySynchronized(): void {
+    if (this.canSyncMemory()) {
+      this.transition({ kind: "StartRecordMemorySynchronized" });
+    }
+  }
+
+  recordMemoryFailed(): void {
+    if (this.canSyncMemory()) {
+      this.transition({ kind: "StartRecordMemoryFailed" });
+    }
+  }
+
+  canReportTerminalFailure(): boolean {
+    const s = this.machine.state;
+    if (s.terminal_reported) return false;
+    return (
+      s.phase === "Active"
+      || (s.phase === "Settling" && s.disposition !== "Completed" && s.disposition !== "LeaseLost")
+    );
+  }
+
+  recordTerminalReported(): void {
+    if (this.canReportTerminalFailure()) {
+      this.transition({ kind: "StartReportTerminalFailure" });
+    }
+  }
+
+  beginCompleted(): void {
+    if (this.machine.state.phase === "Active") {
+      this.transition({ kind: "StartBeginCompleted" });
+    }
+  }
+
+  parkWorker(): void {
+    if (this.machine.state.phase === "Active") {
+      this.transition({ kind: "StartParkWorker" });
+    }
+  }
+
+  beginCancelled(): void {
+    if (this.machine.state.phase === "Active") {
+      this.transition({ kind: "StartBeginCancelled" });
+    }
+  }
+
+  beginTerminated(): void {
+    if (this.machine.state.phase === "Active") {
+      this.transition({ kind: "StartBeginTerminated" });
+    }
+  }
+
+  beginFailed(): void {
+    if (this.machine.state.phase === "Active") {
+      this.transition({ kind: "StartBeginFailed" });
+    } else if (
+      this.machine.state.phase === "Settling"
+      && this.machine.state.disposition === "Completed"
+      && !this.machine.state.idle_emitted
+    ) {
+      this.transition({ kind: "StartEscalateToFailed" });
+    }
+  }
+
+  loseLease(): void {
+    const s = this.machine.state;
+    if (s.phase === "Active" || (s.phase === "Settling" && s.disposition !== "LeaseLost" && !s.idle_emitted)) {
+      this.transition({ kind: "StartLoseLease" });
+    }
+  }
+
+  ensureSettling(aborted: boolean, leaseLostError: boolean): void {
+    if (this.machine.state.phase !== "Active") return;
+    if (leaseLostError) {
+      this.loseLease();
+    } else if (aborted) {
+      this.beginCancelled();
+    } else {
+      this.beginFailed();
+    }
+  }
+
+  async disposeTools(
+    dispose: () => Promise<void>,
+  ): Promise<{ disposedNow: boolean; error?: unknown }> {
+    if (this.machine.state.tools === "Disposed") {
+      return { disposedNow: false };
+    }
+    const start = this.transition({ kind: "StartDisposeTools" });
+    if (start.effects.length === 0) {
+      return { disposedNow: false };
+    }
+    let outcome: CfTurnSettlementEffectOutcome = { kind: "DisposeToolsOk" };
+    let caughtError: unknown;
+    let failed = false;
+    try {
+      await dispose();
+    } catch (error) {
+      failed = true;
+      caughtError = error;
+      outcome = { kind: "Rejected" };
+    }
+    this.transition({ kind: "Resume", outcome });
+    return failed ? { disposedNow: true, error: caughtError } : { disposedNow: true };
+  }
+
+  canEmitIdle(): boolean {
+    const s = this.machine.state;
+    return (
+      s.phase === "Settling"
+      && (s.disposition === "Completed" || s.disposition === "Failed")
+      && s.tools === "Disposed"
+      && !s.idle_emitted
+    );
+  }
+
+  recordIdleEmitted(): void {
+    this.transition({ kind: "StartEmitIdle" });
+  }
+
+  shouldRunRescueMemorySync(aborted: boolean, isCancellationError: boolean): boolean {
+    return this.canSyncMemory() && !aborted && !isCancellationError;
+  }
+
+  shouldEmitCatchAllIdle(aborted: boolean, interruptOwnsIdle: boolean): boolean {
+    return this.canEmitIdle() && !aborted && !interruptOwnsIdle;
+  }
+
+  shouldFinalizeSandbox(aborted: boolean, hasTerminalError: boolean, hasPortsSandbox: boolean): boolean {
+    const s = this.machine.state;
+    return (
+      s.disposition === "Completed"
+      && s.memory_sync !== "Failed"
+      && !hasTerminalError
+      && !aborted
+      && hasPortsSandbox
+    );
+  }
+
+  finishSettlement(): void {
+    if (this.machine.state.phase === "Settling" && this.machine.state.tools === "Disposed") {
+      this.transition({ kind: "StartFinishSettlement" });
+    }
+  }
+}
+
 export async function processSessionDoUserMessage(
   port: SessionDoTurnExecutorPort,
   userMessage: UserMessageEvent,
@@ -691,7 +930,6 @@ export async function processSessionDoUserMessage(
   const agentId = port.state.agent_id;
   if (!agentId) return;
   const activeFence = executionFence ?? port.executionFences.get(turnThreadId);
-  let holdQueuedOnLane = false;
 
   const agent = await port.getThreadAgentConfig(turnThreadId);
   if (!agent) {
@@ -710,14 +948,7 @@ export async function processSessionDoUserMessage(
     activeFence,
   );
 
-  let terminalError: Error | undefined;
-  let terminalReported = false;
-  let leaseLost = false;
-  let idleEmitted = false;
-  let managedMemorySynchronized = false;
-  let managedMemoryFailed = false;
-  let internalWorkerTurn = false;
-  let completedIdleEvent: SessionEvent | undefined;
+  const settlement = new CfTurnSettlementController();
   const rawSandbox = await port.getOrCreateSandbox();
   const isNoEnvSandbox = isNoEnvironmentSandbox(rawSandbox);
   let sandbox = port.bindSandboxToExecution(
@@ -856,58 +1087,109 @@ export async function processSessionDoUserMessage(
     mainMcp: port.env.MAIN_MCP,
   });
 
+  const isDoLeaseLost = (err?: unknown): boolean =>
+    err instanceof SessionExecutionLostError || (err instanceof Error && err.name === "ExecutionFenceLostError");
+
   const failureEvents: TurnFailureEventsPort = {
     sessionError: (message, retry_status) => {
-      if (retry_status !== "retrying" && terminalReported) return;
-      if (retry_status !== "retrying") terminalReported = true;
+      if (settlement.isLeaseLost) return;
+      if (retry_status !== "retrying" && settlement.isTerminalReported) return;
       const event = {
         type: "session.error",
         error: { type: "unknown_error", message, retry_status },
       } as SessionEvent;
-      history.append(event);
+      try {
+        history.append(event);
+      } catch (err) {
+        if (isDoLeaseLost(err)) settlement.loseLease();
+        throw err;
+      }
+      if (retry_status !== "retrying") settlement.recordTerminalReported();
       port.broadcastEvent(event, activeFence);
     },
     rescheduled: (reason) => {
+      if (settlement.isLeaseLost) return;
       const event: SessionEvent = { type: "session.status_rescheduled", reason };
-      history.append(event);
+      try {
+        history.append(event);
+      } catch (err) {
+        if (isDoLeaseLost(err)) settlement.loseLease();
+        throw err;
+      }
       port.broadcastEvent(event, activeFence);
     },
   };
   let ctx!: HarnessContext;
-  let toolsDisposed = false;
-  const isDoLeaseLost = (err?: unknown): boolean =>
-    err instanceof SessionExecutionLostError || (err instanceof Error && err.name === "ExecutionFenceLostError");
 
-  const disposeToolsForSettlement = async (fallbackIdle: SessionEvent | null): Promise<SessionEvent | null> => {
+  const disposeToolsForSettlement = async (
+    fallbackIdle: SessionEvent | null,
+    options?: { rethrowLeaseLoss?: boolean },
+  ): Promise<SessionEvent | null> => {
     let nextIdle = fallbackIdle;
-    if (!toolsDisposed) {
-      toolsDisposed = true;
-      try { await disposeTools(allTools); } catch (error) {
-        terminalError ??= error instanceof Error ? error : new Error(String(error));
-        reportTurnFailure({ type: "exhausted" }, port.describeError(error), failureEvents);
-        if (fallbackIdle !== null) nextIdle = { type: "session.status_idle", stop_reason: { type: "retries_exhausted" } };
+    if (settlement.phase === "Active") {
+      settlement.ensureSettling(abortController.signal.aborted, isDoLeaseLost(settlement.terminalError));
+    }
+    const disposal = await settlement.disposeTools(() => disposeTools(allTools));
+    if (disposal.disposedNow && disposal.error !== undefined) {
+      const error = disposal.error;
+      if (isDoLeaseLost(error)) {
+        settlement.loseLease();
+        if (options?.rethrowLeaseLoss) throw error;
+        return null;
+      }
+      if (!settlement.isLeaseLost) {
+        const disposalError = error instanceof Error ? error : new Error(String(error));
+        if (settlement.disposition === "Completed") {
+          settlement.beginFailed();
+        }
+        try {
+          reportTurnFailure({ type: "exhausted" }, port.describeError(error), failureEvents);
+        } catch (reportErr) {
+          if (isDoLeaseLost(reportErr)) {
+            settlement.loseLease();
+            if (options?.rethrowLeaseLoss) throw reportErr;
+            return null;
+          }
+          if (options?.rethrowLeaseLoss) throw reportErr;
+          console.warn("[processUserMessage] tool disposal failure report failed:", reportErr);
+        }
+        settlement.recordTerminalError(disposalError);
+        if (fallbackIdle !== null) {
+          nextIdle = { type: "session.status_idle", stop_reason: { type: "retries_exhausted" } };
+        }
       }
     }
-    if (nextIdle !== null) completedIdleEvent = nextIdle;
+    if (nextIdle !== null) settlement.recordCompletedIdleEvent(nextIdle);
     return nextIdle;
   };
 
   const syncMemoryBeforeIdle = async (): Promise<void> => {
-    if (internalWorkerTurn || managedMemorySynchronized || managedMemoryFailed) return;
+    if (!settlement.canSyncMemory()) return;
     try {
       await port.synchronizeManagedMemoryStores(activeFence);
-      managedMemorySynchronized = true;
     } catch (error) {
-      if (isDoLeaseLost(error)) throw error;
-      managedMemoryFailed = true;
+      if (isDoLeaseLost(error)) {
+        settlement.loseLease();
+        throw error;
+      }
+      settlement.recordMemoryFailed();
       const warning: SessionEvent = {
         type: "session.warning",
         source: "sandbox.persistence",
         message: `Managed Memory publication failed; source runtime retained: ${port.describeError(error)}`,
       };
-      history.append(warning);
-      port.broadcastEvent(warning, activeFence);
+      try {
+        history.append(warning);
+        port.broadcastEvent(warning, activeFence);
+      } catch (appendErr) {
+        if (isDoLeaseLost(appendErr)) {
+          settlement.loseLease();
+        }
+        throw appendErr;
+      }
+      return;
     }
+    settlement.recordMemorySynchronized();
   };
 
   const syncPendingCalls = (): void => {
@@ -947,7 +1229,12 @@ export async function processSessionDoUserMessage(
         });
         for (const applicationEvent of [threadIdle, usageEvent]) {
           const event = encodeRuntimeHistoryEvent(applicationEvent as never) as unknown as SessionEvent;
-          history.append(event);
+          try {
+            history.append(event);
+          } catch (err) {
+            if (isDoLeaseLost(err)) settlement.loseLease();
+            throw err;
+          }
           port.broadcastEvent(event, activeFence);
         }
         stopReason = { type: "budget_reached" } as unknown as typeof stopReason;
@@ -958,11 +1245,18 @@ export async function processSessionDoUserMessage(
   };
 
   const emitSettledIdle = async (defaultIdle: SessionEvent | null): Promise<void> => {
-    const finalIdle = await disposeToolsForSettlement(defaultIdle);
-    if (finalIdle && !idleEmitted && !internalWorkerTurn && !abortController.signal.aborted) {
-      history.append(finalIdle);
+    const finalIdle = await disposeToolsForSettlement(defaultIdle, { rethrowLeaseLoss: true });
+    if (finalIdle && settlement.canEmitIdle() && !abortController.signal.aborted) {
+      try {
+        history.append(finalIdle);
+      } catch (err) {
+        if (isDoLeaseLost(err)) {
+          settlement.loseLease();
+        }
+        throw err;
+      }
+      settlement.recordIdleEmitted();
       port.broadcastEvent(finalIdle, activeFence);
-      idleEmitted = true;
       if (port.threadAbortControllers.get(turnThreadId) === abortController) {
         port.threadAbortControllers.delete(turnThreadId);
       }
@@ -1114,13 +1408,13 @@ export async function processSessionDoUserMessage(
           }
           const errObj = err instanceof Error ? err : new Error(String(err));
           if (isTurnCancellationError(err) || abortController.signal.aborted) return { outcome: "cancelled", error: errObj };
-          return { outcome: "fatal_error", error: errObj, alreadyReported: terminalReported };
+          return { outcome: "fatal_error", error: errObj, alreadyReported: settlement.isTerminalReported };
         }
         syncPendingCalls();
         const { clientPendingConfirmations, parkedOnClient } = computeParkedCalls();
         const workerCount = ctx.runtime.pendingDispatches?.length ?? 0;
         if (workerCount > 0) {
-          internalWorkerTurn = true;
+          settlement.parkWorker();
           return { outcome: "tool_calls", workerCallCount: workerCount, clientCallCount: clientPendingConfirmations.length };
         }
         if (parkedOnClient) return { outcome: "client_action", clientCallCount: Math.max(1, clientPendingConfirmations.length) };
@@ -1129,7 +1423,7 @@ export async function processSessionDoUserMessage(
       },
       evaluateOutcome: async () => {
         const resolvedOutcome = port.getActiveOutcome(turnThreadId);
-        if (!resolvedOutcome || internalWorkerTurn) return { result: "satisfied" };
+        if (!resolvedOutcome || settlement.isParkedWorker) return { result: "satisfied" };
         let revisionFailure: unknown;
         try {
           const outcomeReport = await runOutcomeSupervisor({
@@ -1168,7 +1462,7 @@ export async function processSessionDoUserMessage(
             },
           });
           if (outcomeReport.parked) {
-            internalWorkerTurn = true;
+            settlement.parkWorker();
             syncPendingCalls();
             return { result: "parked_worker", parkedWorkerCount: Math.max(1, ctx.runtime.pendingDispatches?.length ?? 1), clientActionCount: 0 };
           }
@@ -1191,31 +1485,37 @@ export async function processSessionDoUserMessage(
           abortController.signal.throwIfAborted();
         }
       },
-      onAwaitingTools: async () => { internalWorkerTurn = true; },
+      onAwaitingTools: async () => { settlement.parkWorker(); },
       onAwaitingClient: async () => {
+        settlement.beginCompleted();
         syncPendingCalls();
         const { clientPendingConfirmations } = computeParkedCalls();
         await emitSettledIdle(buildStopIdleEvent({ parkedOnClient: true, budgetReached: false, clientPendingConfirmations }));
       },
-      onTerminated: async (tCtx) => { port.terminate(tCtx.terminalReason); idleEmitted = true; },
+      onTerminated: async (tCtx) => {
+        settlement.beginTerminated();
+        port.terminate(tCtx.terminalReason);
+      },
       settleClaim: async (_effect, sCtx) => {
         if (sCtx.disposition === "cancelled") {
-          if (sCtx.error) terminalError = sCtx.error;
-          idleEmitted = true;
+          if (sCtx.error) settlement.recordTerminalError(sCtx.error, { overwrite: true });
+          settlement.beginCancelled();
           return;
         }
         if (sCtx.disposition === "retries_exhausted") {
-          terminalError ??= sCtx.error ?? new Error("Turn execution failed");
-          if (!sCtx.errorAlreadyReported && !terminalReported) {
-            reportTurnFailure({ type: "exhausted" }, sessionErrorMessage(terminalError, "turn.execution"), failureEvents);
+          settlement.beginFailed();
+          const failedError = settlement.recordTerminalError(sCtx.error ?? new Error("Turn execution failed"));
+          if (!sCtx.errorAlreadyReported && !settlement.isTerminalReported) {
+            reportTurnFailure({ type: "exhausted" }, sessionErrorMessage(failedError, "turn.execution"), failureEvents);
           }
-          if (!internalWorkerTurn && !abortController.signal.aborted && !isTurnCancellationError(terminalError)) {
+          if (!settlement.isParkedWorker && !abortController.signal.aborted && !isTurnCancellationError(failedError)) {
             await syncMemoryBeforeIdle();
           }
-          holdQueuedOnLane = true;
+          settlement.markHoldQueuedOnLane();
           await emitSettledIdle({ type: "session.status_idle", stop_reason: { type: "retries_exhausted" } });
           return;
         }
+        settlement.beginCompleted();
         syncPendingCalls();
         const { clientPendingConfirmations, parkedOnClient } = computeParkedCalls();
         await emitSettledIdle(buildStopIdleEvent({
@@ -1227,33 +1527,46 @@ export async function processSessionDoUserMessage(
     });
 
     if (turnResult.disposition === "lease_lost") {
-      leaseLost = true; idleEmitted = true; managedMemorySynchronized = true;
+      settlement.loseLease();
       throw turnResult.error ?? new SessionExecutionLostError("process_exited");
     }
     if (turnResult.disposition === "cancelled") {
-      idleEmitted = true;
-      if (turnResult.error) { terminalError = turnResult.error; throw turnResult.error; }
+      settlement.beginCancelled();
+      if (turnResult.error) { settlement.recordTerminalError(turnResult.error, { overwrite: true }); throw turnResult.error; }
       return;
     }
-    if (turnResult.disposition === "terminated") { idleEmitted = true; return; }
+    if (turnResult.disposition === "terminated") {
+      settlement.beginTerminated();
+      return;
+    }
+    if (turnResult.disposition === "retries_exhausted") {
+      settlement.beginFailed();
+    }
   } finally {
-    await disposeToolsForSettlement(completedIdleEvent ?? { type: "session.status_idle", stop_reason: { type: "end_turn" } });
-    if (!leaseLost && !internalWorkerTurn && !managedMemorySynchronized && !managedMemoryFailed && !abortController.signal.aborted && !isTurnCancellationError(terminalError)) {
+    settlement.ensureSettling(abortController.signal.aborted, isDoLeaseLost(settlement.terminalError));
+    await disposeToolsForSettlement(settlement.completedIdleEvent ?? { type: "session.status_idle", stop_reason: { type: "end_turn" } });
+    if (settlement.shouldRunRescueMemorySync(abortController.signal.aborted, isTurnCancellationError(settlement.terminalError))) {
       try {
         await port.synchronizeManagedMemoryStores(activeFence);
-        managedMemorySynchronized = true;
+        settlement.recordMemorySynchronized();
       } catch (error) {
         if (isDoLeaseLost(error)) {
-          leaseLost = true;
+          settlement.loseLease();
         } else {
-          managedMemoryFailed = true;
+          settlement.recordMemoryFailed();
           const warning: SessionEvent = {
             type: "session.warning",
             source: "sandbox.persistence",
             message: `Managed Memory publication failed; source runtime retained: ${port.describeError(error)}`,
           };
-          history.append(warning);
-          port.broadcastEvent(warning, activeFence);
+          try {
+            history.append(warning);
+            port.broadcastEvent(warning, activeFence);
+          } catch (appendErr) {
+            if (isDoLeaseLost(appendErr)) {
+              settlement.loseLease();
+            }
+          }
           logWarn({
             op: "session_do.memory_sync.rescue",
             session_id: port.state.session_id,
@@ -1262,38 +1575,52 @@ export async function processSessionDoUserMessage(
         }
       }
     }
-    if (terminalError && terminalReported) port.reportedTurnErrors.add(terminalError);
+    if (settlement.terminalError && settlement.isTerminalReported) port.reportedTurnErrors.add(settlement.terminalError);
     const interruptOwnsIdle = abortController.signal.aborted && port.interruptIdleOwned.delete(turnThreadId);
     if (interruptOwnsIdle) closeSessionDoToolUsesAfterInterrupt(port, history, activeFence, turnThreadId);
-    if (!leaseLost && !idleEmitted && !internalWorkerTurn && !interruptOwnsIdle && !abortController.signal.aborted) {
+    if (settlement.shouldEmitCatchAllIdle(abortController.signal.aborted, interruptOwnsIdle)) {
       try {
-        const idleEvent: SessionEvent = completedIdleEvent ?? { type: "session.status_idle", stop_reason: { type: "end_turn" } };
+        const idleEvent: SessionEvent = settlement.completedIdleEvent ?? { type: "session.status_idle", stop_reason: { type: "end_turn" } };
         history.append(idleEvent);
+        settlement.recordIdleEmitted();
         port.broadcastEvent(idleEvent, activeFence);
-      } catch (err) { console.warn(`[processUserMessage] catch-all idle emit failed:`, err); }
-    }
-    if (!leaseLost && !internalWorkerTurn && !terminalError && !managedMemoryFailed && !abortController.signal.aborted && port.portsSandbox !== null) {
-      await port.managedProjectionChain;
-      try { await port.portsSandbox.endExecution(); } catch (error) {
-        const warning: SessionEvent = {
-          type: "session.warning",
-          source: "sandbox.persistence",
-          message: `Sandbox persistence failed; source runtime retained: ${port.describeError(error)}`,
-        };
-        history.append(warning);
-        port.broadcastEvent(warning, activeFence);
-        logWarn({
-          op: "session_do.sandbox_finalization_failed",
-          session_id: port.state.session_id,
-          error: port.describeError(error),
-        }, "Post-idle sandbox finalization failed; source runtime retained");
+      } catch (err) {
+        if (isDoLeaseLost(err)) {
+          settlement.loseLease();
+        } else {
+          console.warn(`[processUserMessage] catch-all idle emit failed:`, err);
+        }
       }
     }
+    if (settlement.shouldFinalizeSandbox(abortController.signal.aborted, settlement.terminalError !== undefined, port.portsSandbox !== null)) {
+      await port.managedProjectionChain;
+      try { await port.portsSandbox!.endExecution(); } catch (error) {
+        if (!isDoLeaseLost(error)) {
+          const warning: SessionEvent = {
+            type: "session.warning",
+            source: "sandbox.persistence",
+            message: `Sandbox persistence failed; source runtime retained: ${port.describeError(error)}`,
+          };
+          try {
+            history.append(warning);
+            port.broadcastEvent(warning, activeFence);
+          } catch {
+            // Fence lost while emitting post-idle warning; ignore.
+          }
+          logWarn({
+            op: "session_do.sandbox_finalization_failed",
+            session_id: port.state.session_id,
+            error: port.describeError(error),
+          }, "Post-idle sandbox finalization failed; source runtime retained");
+        }
+      }
+    }
+    settlement.finishSettlement();
     if (port.threadAbortControllers.get(turnThreadId) === abortController) port.threadAbortControllers.delete(turnThreadId);
     port.turnSettled.delete(abortController);
     resolveTurnSettled();
     unlinkParentAbort();
   }
-  if (terminalError) throw Object.assign(terminalError, { holdQueuedOnLane: true });
-  return holdQueuedOnLane ? { holdQueuedOnLane: true } : undefined;
+  if (settlement.terminalError) throw Object.assign(settlement.terminalError, { holdQueuedOnLane: true });
+  return settlement.holdQueuedOnLane ? { holdQueuedOnLane: true } : undefined;
 }

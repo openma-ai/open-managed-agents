@@ -23,7 +23,8 @@
     "./ephemeral-delta": "./src/ephemeral-delta.ts",
     "./serverless-runtime-host": "./src/serverless-runtime-host.ts",
     "./stateless-session-runtime": "./src/stateless-session-runtime.ts",
-    "./ilvm/node-turn-lifecycle": "./src/ilvm/node_turn_lifecycle_v1.ts"
+    "./ilvm/node-turn-lifecycle": "./src/ilvm/node_turn_lifecycle_v1.ts",
+    "./ilvm/cf-turn-settlement": "./src/ilvm/cf_turn_settlement_v1.ts"
   },
   "scripts": {
     "test": "vitest run --config vitest.config.ts",

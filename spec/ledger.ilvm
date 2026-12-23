@@ -131,6 +131,16 @@ obligation INV-S13 {
   anti_vacuity: "test_neg_node_turn_heartbeat_after_close",
 }
 
+obligation INV-S14 {
+  category: Safety,
+  description: "Cloudflare DO turn settlement phase exclusivity, monotonic memory sync, fail-closed tool disposal, and lease-loss side-effect suppression",
+  formal: "In `cf_turn_settlement` v1 (`processSessionDoUserMessage`), `phase` (`Active(0) -> Settling(1) -> Settled(2)`), `memory_sync` (`Untouched(0) -> Synchronized(1) | Failed(1)`), and `tools` (`Open(0) -> Disposed(1)`) advance monotonically with absorbing `Settled`; `phase == Active <=> disposition == Pending` with `tools == Open` and `idle_emitted == false`; `phase == Settled => tools == Disposed`; `disposition == ParkedWorker => memory_sync == Untouched`; `idle_emitted == true => (disposition == Completed || disposition == Failed) && tools == Disposed` (never under `Pending`, `ParkedWorker`, `Cancelled`, `Terminated`, or `LeaseLost`); `disposition == Completed => terminal_reported == false`; `LeaseLost` preemption suppresses post-loss rescue memory sync, catch-all `session.status_idle`, and `portsSandbox.endExecution()`",
+  modules: ["packages/session-runtime-contract/src/ilvm/cf_turn_settlement_v1.ts", "apps/agent/src/runtime/session-host/turn-executor.ts"],
+  spec: "spec/protocols/cf_turn_settlement.ilvm",
+  gate: "ILVM BFS + Mutation Gate (zero-drift TS codegen) + `cf-turn-settlement.ilvm.test.ts` + `apps/agent/tests/cf-turn-settlement.test.ts`",
+  anti_vacuity: "test_neg_cf_turn_double_idle_or_lease_loss_side_effect",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "Fair lease expiry and reclaim progress",
@@ -211,6 +221,16 @@ obligation INV-L9 {
   spec: "spec/protocols/node_turn_lifecycle.ilvm",
   gate: "ILVM Tarjan SCC Weak-Fairness Liveness Gate + `node-turn-lifecycle.ilvm.test.ts` BFS convergence suite",
   anti_vacuity: "test_neg_node_turn_close_deadlock",
+}
+
+obligation INV-L10 {
+  category: Liveness,
+  description: "Cloudflare DO turn settlement bounded convergence to Settled with disposed tools",
+  formal: "Under weak fairness (`phase == Active ~> phase == Settled && tools == Disposed`), every reachable active or settling `CfTurnSettlement` state converges to absorbing `Settled` with `tools == Disposed` (including fail-closed `@dispose_tools` drain under `DisposeToolsOk`, `Rejected`, and `Ambiguous` outcomes)",
+  modules: ["packages/session-runtime-contract/src/ilvm/cf_turn_settlement_v1.ts", "apps/agent/src/runtime/session-host/turn-executor.ts"],
+  spec: "spec/protocols/cf_turn_settlement.ilvm",
+  gate: "ILVM Tarjan SCC Weak-Fairness Liveness Gate + `cf-turn-settlement.ilvm.test.ts` BFS convergence suite",
+  anti_vacuity: "test_neg_cf_turn_settle_deadlock",
 }
 
 obligation INV-SEC1 {
