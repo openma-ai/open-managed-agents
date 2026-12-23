@@ -62,6 +62,22 @@ pub struct NewEventInput {
     pub created_at_ms: i64,
 }
 
+impl NewEventInput {
+    /// Returns `true` for isomorphic external call result/confirmation events that close
+    /// an open external call (`mcp_call`, `custom_tool`, `server_tool`, `tool_confirmation`,
+    /// or durable `code_mode` yielded step).
+    pub fn closes_open_call(&self) -> bool {
+        matches!(
+            self.event_type.as_str(),
+            "user.mcp_tool_result"
+                | "user.custom_tool_result"
+                | "user.tool_confirmation"
+                | "user.server_tool_result"
+                | "user.code_step_result"
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadHeadPatch {
     pub expected_applied_seq: u64,
@@ -134,6 +150,21 @@ pub trait StoragePort: Send + Sync {
         epoch: u64,
         expected_applied_seq: u64,
         consumed_input_seq: u64,
+        now_ms: i64,
+    ) -> Result<SessionThreadHead, StorageError>;
+
+    /// CAS #6: Epoch-fenced cold hibernation (`RequiresAction`) releasing lease & RAM while
+    /// awaiting isomorphic external tool results (`mcp_call` / `custom_tool` / `server_tool` /
+    /// durable `code_mode` step). Fails with `CasConflict` if an event arrived concurrently.
+    #[allow(clippy::too_many_arguments)]
+    async fn park_thread_for_calls(
+        &self,
+        key: &ThreadKey,
+        owner_id: &str,
+        epoch: u64,
+        expected_applied_seq: u64,
+        consumed_input_seq: u64,
+        open_calls_count: u64,
         now_ms: i64,
     ) -> Result<SessionThreadHead, StorageError>;
 

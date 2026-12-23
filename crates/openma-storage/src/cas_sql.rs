@@ -14,6 +14,7 @@ pub enum CasStatementKind {
     EpochGuardCheck,
     AdvanceHeadOnRunnerCommit,
     SettleThreadHead,
+    ParkThreadForCalls,
     ReleaseLeaseOnSettle,
 }
 
@@ -68,15 +69,29 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
             p8 = p(dialect, 8),
             p9 = p(dialect, 9),
         ),
+        // Column order is strictly safe for BOTH MySQL (left-to-right SET evaluation) and PG/SQLite (old-row snapshot).
         CasStatementKind::AdvanceHeadOnUserAppend => format!(
             "UPDATE session_threads \
              SET applied_seq = {p1}, \
-                 last_input_seq = CASE WHEN {p2} > last_input_seq THEN {p3} ELSE last_input_seq END, \
-                 ready_kind = CASE WHEN phase = 'idle' AND (CASE WHEN {p4} > last_input_seq THEN {p5} ELSE last_input_seq END) > consumed_input_seq THEN 'immediate' ELSE ready_kind END, \
-                 wake_at_ms = CASE WHEN phase = 'idle' AND (CASE WHEN {p6} > last_input_seq THEN {p7} ELSE last_input_seq END) > consumed_input_seq THEN {p8} ELSE wake_at_ms END, \
-                 updated_at_ms = {p9} \
-             WHERE workspace_id = {p10} AND session_id = {p11} AND thread_id = {p12} \
-               AND applied_seq = {p13}",
+                 ready_kind = CASE \
+                   WHEN (phase = 'requires_action' AND {p2} > 0 AND open_calls_count <= {p3}) \
+                     OR (phase = 'idle' AND (CASE WHEN {p4} > last_input_seq THEN {p5} ELSE last_input_seq END) > consumed_input_seq) \
+                   THEN 'immediate' ELSE ready_kind END, \
+                 wake_at_ms = CASE \
+                   WHEN (phase = 'requires_action' AND {p6} > 0 AND open_calls_count <= {p7}) \
+                     OR (phase = 'idle' AND (CASE WHEN {p8} > last_input_seq THEN {p9} ELSE last_input_seq END) > consumed_input_seq) \
+                   THEN {p10} ELSE wake_at_ms END, \
+                 phase = CASE \
+                   WHEN phase = 'requires_action' AND {p11} > 0 AND open_calls_count <= {p12} \
+                   THEN 'idle' ELSE phase END, \
+                 open_calls_count = CASE \
+                   WHEN {p13} > 0 AND open_calls_count > {p14} THEN open_calls_count - {p15} \
+                   WHEN {p16} > 0 THEN 0 \
+                   ELSE open_calls_count END, \
+                 last_input_seq = CASE WHEN {p17} > last_input_seq THEN {p18} ELSE last_input_seq END, \
+                 updated_at_ms = {p19} \
+             WHERE workspace_id = {p20} AND session_id = {p21} AND thread_id = {p22} \
+               AND applied_seq = {p23}",
             p1 = p(dialect, 1),
             p2 = p(dialect, 2),
             p3 = p(dialect, 3),
@@ -90,6 +105,16 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
             p11 = p(dialect, 11),
             p12 = p(dialect, 12),
             p13 = p(dialect, 13),
+            p14 = p(dialect, 14),
+            p15 = p(dialect, 15),
+            p16 = p(dialect, 16),
+            p17 = p(dialect, 17),
+            p18 = p(dialect, 18),
+            p19 = p(dialect, 19),
+            p20 = p(dialect, 20),
+            p21 = p(dialect, 21),
+            p22 = p(dialect, 22),
+            p23 = p(dialect, 23),
         ),
         // Atomic epoch-fence subquery guard: evaluates to NULL and trips NOT NULL rollback if epoch/owner changed.
         CasStatementKind::EpochGuardCheck => format!(
@@ -154,6 +179,26 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
             p10 = p(dialect, 10),
             p11 = p(dialect, 11),
             p12 = p(dialect, 12),
+        ),
+        CasStatementKind::ParkThreadForCalls => format!(
+            "UPDATE session_threads \
+             SET consumed_input_seq = CASE WHEN {p1} > consumed_input_seq THEN {p2} ELSE consumed_input_seq END, \
+                 phase = 'requires_action', \
+                 ready_kind = 'none', \
+                 wake_at_ms = NULL, \
+                 open_calls_count = {p3}, \
+                 active_turn_id = NULL, \
+                 updated_at_ms = {p4} \
+             WHERE workspace_id = {p5} AND session_id = {p6} AND thread_id = {p7} \
+               AND applied_seq = {p8}",
+            p1 = p(dialect, 1),
+            p2 = p(dialect, 2),
+            p3 = p(dialect, 3),
+            p4 = p(dialect, 4),
+            p5 = p(dialect, 5),
+            p6 = p(dialect, 6),
+            p7 = p(dialect, 7),
+            p8 = p(dialect, 8),
         ),
         CasStatementKind::ReleaseLeaseOnSettle => format!(
             "UPDATE session_thread_leases \

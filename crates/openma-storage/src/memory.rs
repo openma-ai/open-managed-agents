@@ -221,6 +221,7 @@ impl StoragePort for InMemoryStorage {
         let staged = guard.stage_events(key, expected_applied_seq, events)?;
         let mut next_head = head;
         next_head.applied_seq = expected_applied_seq + (staged.len() as u64);
+        let closed_calls: u64 = events.iter().filter(|inp| inp.closes_open_call()).count() as u64;
         if let Some(last_user) = staged
             .iter()
             .zip(events.iter())
@@ -230,9 +231,21 @@ impl StoragePort for InMemoryStorage {
         {
             next_head.last_input_seq = next_head.last_input_seq.max(last_user);
         }
-        if next_head.phase == "idle" && next_head.has_unconsumed_input() {
-            next_head.ready_kind = "immediate".to_string();
-            next_head.wake_at_ms = Some(now_ms);
+        if next_head.phase == "requires_action" && closed_calls > 0 {
+            next_head.open_calls_count = next_head.open_calls_count.saturating_sub(closed_calls);
+            if next_head.open_calls_count == 0 {
+                next_head.phase = "idle".to_string();
+                next_head.ready_kind = "immediate".to_string();
+                next_head.wake_at_ms = Some(now_ms);
+            }
+        } else {
+            if closed_calls > 0 {
+                next_head.open_calls_count = next_head.open_calls_count.saturating_sub(closed_calls);
+            }
+            if next_head.phase == "idle" && next_head.has_unconsumed_input() {
+                next_head.ready_kind = "immediate".to_string();
+                next_head.wake_at_ms = Some(now_ms);
+            }
         }
         next_head.updated_at_ms = now_ms;
 
@@ -326,6 +339,47 @@ impl StoragePort for InMemoryStorage {
             head.ready_kind = "none".to_string();
             head.wake_at_ms = None;
         }
+        head.updated_at_ms = now_ms;
+        let out = head.clone();
+        if let Some(lease) = guard.leases.get_mut(&scope(key)) {
+            lease.owner_id = None;
+            lease.lease_expires_at_ms = now_ms;
+            lease.last_heartbeat_ms = now_ms;
+        }
+        Ok(out)
+    }
+
+    async fn park_thread_for_calls(
+        &self,
+        key: &ThreadKey,
+        owner_id: &str,
+        epoch: u64,
+        expected_applied_seq: u64,
+        consumed_input_seq: u64,
+        open_calls_count: u64,
+        now_ms: i64,
+    ) -> Result<SessionThreadHead, StorageError> {
+        let mut guard = self.inner.write().await;
+        guard.verify_lease(key, owner_id, epoch)?;
+        let head = guard
+            .heads
+            .get_mut(&scope(key))
+            .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))?;
+        if head.applied_seq != expected_applied_seq {
+            return Err(StorageError::CasConflict {
+                entity: "session_threads",
+                detail: format!(
+                    "park_thread_for_calls expected applied_seq={expected_applied_seq}, got {}",
+                    head.applied_seq
+                ),
+            });
+        }
+        head.consumed_input_seq = head.consumed_input_seq.max(consumed_input_seq);
+        head.phase = "requires_action".to_string();
+        head.ready_kind = "none".to_string();
+        head.wake_at_ms = None;
+        head.open_calls_count = open_calls_count.max(1);
+        head.active_turn_id = None;
         head.updated_at_ms = now_ms;
         let out = head.clone();
         if let Some(lease) = guard.leases.get_mut(&scope(key)) {

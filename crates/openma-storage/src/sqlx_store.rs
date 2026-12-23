@@ -405,11 +405,15 @@ macro_rules! impl_sqlx_storage {
 
                 let mut out_events = Vec::with_capacity(events.len());
                 let mut next_input_seq: i64 = 0;
+                let mut closed_calls: i64 = 0;
 
                 for (idx, ev) in events.iter().enumerate() {
                     let seq = expected_applied_seq + (idx as u64) + 1;
                     if ev.is_user_input {
                         next_input_seq = seq as i64;
+                    }
+                    if ev.closes_open_call() {
+                        closed_calls += 1;
                     }
                     let payload_str = ev.payload.to_string();
                     if let Err(err) = sqlx::query(&insert_sql)
@@ -454,13 +458,23 @@ macro_rules! impl_sqlx_storage {
                 let next_applied = (expected_applied_seq + (events.len() as u64)) as i64;
                 let res = sqlx::query(&head_sql)
                     .bind(next_applied)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
                     .bind(next_input_seq)
                     .bind(next_input_seq)
-                    .bind(next_input_seq)
-                    .bind(next_input_seq)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
                     .bind(next_input_seq)
                     .bind(next_input_seq)
                     .bind(now_ms)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
+                    .bind(closed_calls)
+                    .bind(next_input_seq)
+                    .bind(next_input_seq)
                     .bind(now_ms)
                     .bind(&key.workspace_id)
                     .bind(&key.session_id)
@@ -666,6 +680,92 @@ macro_rules! impl_sqlx_storage {
                         entity: "session_threads",
                         detail: format!(
                             "settle_thread CAS failed for applied_seq={expected_applied_seq}"
+                        ),
+                    });
+                }
+
+                sqlx::query(&release_sql)
+                    .bind(now_ms)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(epoch as i64)
+                    .bind(owner_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+
+                let head = Self::select_head_with(&mut *tx, key).await?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(head)
+            }
+
+            async fn park_thread_for_calls(
+                &self,
+                key: &ThreadKey,
+                owner_id: &str,
+                epoch: u64,
+                expected_applied_seq: u64,
+                consumed_input_seq: u64,
+                open_calls_count: u64,
+                now_ms: i64,
+            ) -> Result<SessionThreadHead, StorageError> {
+                let guard_sql = render_cas_sql($dialect, CasStatementKind::EpochGuardCheck);
+                let park_sql = render_cas_sql($dialect, CasStatementKind::ParkThreadForCalls);
+                let release_sql = render_cas_sql($dialect, CasStatementKind::ReleaseLeaseOnSettle);
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+
+                match sqlx::query(&guard_sql)
+                    .bind(epoch as i64)
+                    .bind(owner_id)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .execute(&mut *tx)
+                    .await
+                {
+                    Ok(r) if r.rows_affected() == 1 => {}
+                    Ok(_) => {
+                        tx.rollback().await.map_err(map_db_err)?;
+                        return Err(StorageError::LeaseFenceRejected {
+                            expected_epoch: epoch,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return match map_db_err(e) {
+                            StorageError::LeaseFenceRejected { .. } => {
+                                Err(StorageError::LeaseFenceRejected {
+                                    expected_epoch: epoch,
+                                })
+                            }
+                            other => Err(other),
+                        };
+                    }
+                }
+
+                let ci = consumed_input_seq as i64;
+                let res = sqlx::query(&park_sql)
+                    .bind(ci)
+                    .bind(ci)
+                    .bind(open_calls_count.max(1) as i64)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(expected_applied_seq as i64)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+
+                if res.rows_affected() != 1 {
+                    tx.rollback().await.map_err(map_db_err)?;
+                    return Err(StorageError::CasConflict {
+                        entity: "session_threads",
+                        detail: format!(
+                            "park_thread_for_calls CAS failed for applied_seq={expected_applied_seq}"
                         ),
                     });
                 }

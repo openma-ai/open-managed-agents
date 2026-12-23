@@ -1,10 +1,12 @@
-//! v2 Brain Execution Loop — concurrent semaphore-bounded episode dispatcher with
-//! background `renew_lease` heartbeat fencing, incremental in-memory thread event cache,
-//! non-blocking async tool execution, EventLog-decoupled MCP Bond integration (`tool_search`
-//! + `agent.mcp_tool_use`/`user.mcp_tool_result`/`agent.mcp_tool_result`), and epoch-fenced
-//! CAS #1 / CAS #4 / CAS #5 commits.
+//! v2 Brain Execution Loop — Shell driving the 100% stateless `openma_core::pomdp`
+//! reducer (`reconstruct_episode` + `reduce_stateless_step`) with:
+//! - Concurrent semaphore-bounded episode dispatch + background `renew_lease` heartbeat
+//! - Short in-memory Hot Wait (`hot_wait_window`) for fast tools (<ms latency via Doorbell)
+//! - Graceful Cold Hibernation (`park_thread_for_calls` -> `RequiresAction`, releasing lease & RAM)
+//!   for slow external tools (`mcp_call` / `custom_tool` / `server_tool` / durable `code_mode`)
+//! - Stateless cross-node / cross-epoch resume reconstructing `Episode` & `History` purely from EventLog
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -17,8 +19,8 @@ use openma_core::mcp_bond::{
     build_compact_catalog_index, search_mcp_tools,
 };
 use openma_core::pomdp::{
-    Belief, Budget, DeterministicShield, Episode, History, Observation, Proposal, ShieldLevel,
-    ShieldVerdict,
+    Action, ActionEffectClass, Belief, Budget, Episode, History, Observation, Priors, ShieldLevel,
+    StatelessTransition, reconstruct_episode, reduce_stateless_step,
 };
 use openma_core::protocol::SessionEventRecord;
 use openma_storage::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
@@ -37,7 +39,9 @@ pub struct BrainConfig {
     pub max_concurrent_episodes: usize,
     pub command_timeout: Duration,
     pub mcp_warmup_grace_window: Duration,
-    pub mcp_call_timeout: Duration,
+    /// Duration the resident Brain shell stays warm in RAM awaiting fast external tool results
+    /// before gracefully parking into Cold Hibernation (`RequiresAction`, lease released).
+    pub hot_wait_window: Duration,
 }
 
 impl Default for BrainConfig {
@@ -51,7 +55,7 @@ impl Default for BrainConfig {
             max_concurrent_episodes: 32,
             command_timeout: Duration::from_secs(30),
             mcp_warmup_grace_window: Duration::from_millis(DEFAULT_WARMUP_GRACE_WINDOW_MS),
-            mcp_call_timeout: Duration::from_secs(30),
+            hot_wait_window: Duration::from_secs(2),
         }
     }
 }
@@ -252,14 +256,15 @@ impl BrainRunner {
         let now = self.now_ms();
         let mut armed_reprobe = false;
         for st in &states {
-            if st.needs_reprobe && !st.should_skip_probe(now) && st.status != McpDiscoveryState::Pending {
-                if mcp_store
+            if st.needs_reprobe
+                && !st.should_skip_probe(now)
+                && st.status != McpDiscoveryState::Pending
+                && mcp_store
                     .enqueue_reprobe(key, "cloud", &st.server_name, now)
                     .await
                     .is_ok()
-                {
-                    armed_reprobe = true;
-                }
+            {
+                armed_reprobe = true;
             }
         }
         if armed_reprobe {
@@ -329,7 +334,7 @@ impl BrainRunner {
         ctx
     }
 
-    async fn wait_for_mcp_tool_result(
+    async fn hot_wait_for_external_result(
         &self,
         key: &ThreadKey,
         call_id: &str,
@@ -337,18 +342,18 @@ impl BrainRunner {
         mut doorbell_rx: tokio::sync::broadcast::Receiver<SessionEventRecord>,
         lease_lost_rx: &mut watch::Receiver<bool>,
     ) -> Result<Option<SessionEventRecord>, ()> {
-        let deadline = Instant::now() + self.config.mcp_call_timeout;
+        let deadline = Instant::now() + self.config.hot_wait_window;
         loop {
-            // Check authoritative EventLog first (covers both multi-process workers and race-free recovery)
-            if let Ok(evs) = self.storage.list_thread_events(key, after_seq).await {
-                if let Some(found) = evs.into_iter().find(|e| {
-                    e.event_type == "user.mcp_tool_result"
+            if let Ok(evs) = self.storage.list_thread_events(key, after_seq).await
+                && let Some(found) = evs.into_iter().find(|e| {
+                    is_external_result_event(&e.event_type)
                         && e.payload.get("call_id").and_then(|v| v.as_str()) == Some(call_id)
-                }) {
-                    return Ok(Some(found));
-                }
+                })
+            {
+                return Ok(Some(found));
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                // Hot-wait window elapsed — caller should gracefully park into Cold Hibernation (`RequiresAction`)
                 return Ok(None);
             };
             let poll_wait = remaining.min(Duration::from_millis(25));
@@ -357,7 +362,7 @@ impl BrainRunner {
                 res = doorbell_rx.recv() => {
                     if let Ok(ev) = res
                         && ev.thread_id == key.thread_id
-                        && ev.event_type == "user.mcp_tool_result"
+                        && is_external_result_event(&ev.event_type)
                         && ev.payload.get("call_id").and_then(|v| v.as_str()) == Some(call_id)
                     {
                         return Ok(Some(ev));
@@ -366,6 +371,117 @@ impl BrainRunner {
                 _ = tokio::time::sleep(poll_wait) => {}
             }
         }
+    }
+
+    /// Reconciles any `user.mcp_tool_result` / `user.custom_tool_result` that arrived during
+    /// Cold Hibernation (or crash recovery) and has not yet produced an `agent.mcp_tool_result`.
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_pending_external_results(
+        &self,
+        key: &ThreadKey,
+        epoch: u64,
+        turn_id: &str,
+        applied_seq: &mut u64,
+        consumed_input_seq: &mut u64,
+        cached_events: &mut Vec<SessionEventRecord>,
+    ) -> Result<bool, StorageError> {
+        let mut produced_agent_results = BTreeSet::new();
+        let mut pending_uses: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for ev in cached_events.iter() {
+            if ev.event_type == "agent.mcp_tool_result" {
+                if let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
+                    produced_agent_results.insert(cid.to_string());
+                }
+            } else if ev.event_type == "agent.mcp_tool_use" {
+                if let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
+                    let srv = ev
+                        .payload
+                        .get("server_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let tool = ev
+                        .payload
+                        .get("tool_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    pending_uses.insert(cid.to_string(), (srv, tool));
+                }
+            }
+        }
+
+        let arrived: Vec<SessionEventRecord> = cached_events
+            .iter()
+            .filter(|ev| {
+                is_external_result_event(&ev.event_type)
+                    && ev
+                        .payload
+                        .get("call_id")
+                        .and_then(|v| v.as_str())
+                        .map(|cid| {
+                            pending_uses.contains_key(cid) && !produced_agent_results.contains(cid)
+                        })
+                        .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+
+        let mut saw_ambiguous = false;
+        for res_ev in arrived {
+            let call_id = res_ev
+                .payload
+                .get("call_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let (server_name, tool_name) = pending_uses
+                .get(&call_id)
+                .cloned()
+                .unwrap_or_default();
+            *consumed_input_seq = (*consumed_input_seq).max(res_ev.thread_seq);
+
+            let obs = external_result_to_observation(&call_id, &res_ev.payload);
+            if matches!(obs, Observation::Ambiguous { .. }) {
+                saw_ambiguous = true;
+            }
+            let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+            let t_res = self.now_ms();
+            let agent_res_ev = NewEventInput {
+                event_id: self.next_ev_id("mcp_res"),
+                event_type: "agent.mcp_tool_result".to_string(),
+                dedupe_key: Some(format!("agent_mcp_res:{call_id}")),
+                payload: serde_json::json!({
+                    "call_id": call_id,
+                    "server_name": server_name,
+                    "tool_name": tool_name,
+                    "observation": obs_json
+                }),
+                is_user_input: false,
+                created_at_ms: t_res,
+            };
+            self.commit_with_steering_refresh(
+                key,
+                epoch,
+                applied_seq,
+                cached_events,
+                &[agent_res_ev],
+                |seq| ThreadHeadPatch {
+                    expected_applied_seq: seq,
+                    next_settled_seq: None,
+                    next_calls_settled_seq: Some(seq + 1),
+                    next_consumed_input_seq: Some(*consumed_input_seq),
+                    next_phase: "running".to_string(),
+                    next_ready_kind: "none".to_string(),
+                    next_wake_at_ms: None,
+                    next_open_calls_count: 0,
+                    next_active_turn_id: Some(turn_id.to_string()),
+                    now_ms: t_res,
+                },
+            )
+            .await?;
+        }
+        Ok(saw_ambiguous)
     }
 
     async fn execute_claimed_episode(
@@ -433,12 +549,13 @@ impl BrainRunner {
             None => return,
         };
 
-        // Refresh head under our newly acquired lease in case a steering message arrived right before acquire_lease.
+        // Refresh head under our newly acquired lease
         if let Ok(fresh) = self.storage.read_head(key).await {
             applied_seq = fresh.applied_seq;
+            consumed_input_seq = consumed_input_seq.max(fresh.last_input_seq);
         }
 
-        // Load thread event window ONCE from `base_seq` and maintain incrementally in memory (O(K), not O(K^2)).
+        // Load thread event window ONCE from `base_seq`
         let mut cached_events = self
             .storage
             .list_thread_events(key, base_seq)
@@ -454,6 +571,7 @@ impl BrainRunner {
             payload: serde_json::json!({
                 "turn_id": turn_id,
                 "epoch": epoch,
+                "owner_id": self.config.owner_id,
                 "provider": descriptor.provider,
                 "model": descriptor.model
             }),
@@ -486,10 +604,26 @@ impl BrainRunner {
             return;
         }
 
+        // 2. Reconcile any external tool results that arrived while parked in Cold Hibernation (`RequiresAction`)
+        let resumed_ambiguous = match self
+            .reconcile_pending_external_results(
+                key,
+                epoch,
+                &turn_id,
+                &mut applied_seq,
+                &mut consumed_input_seq,
+                &mut cached_events,
+            )
+            .await
+        {
+            Ok(amb) => amb,
+            Err(_) => return,
+        };
+
         // Load frozen MCP catalog context (0ms when Ready; up to 3s grace window when Pending)
         let mut mcp_ctx = self.load_mcp_context(key).await;
 
-        // 2. Provision & Claim Rust Native Local Environment Bond (verified by ILVM RV)
+        // 3. Provision & Claim Rust Native Local Environment Bond (verified by ILVM RV)
         let sandbox_dir = self
             .config
             .workdir_root
@@ -503,458 +637,498 @@ impl BrainRunner {
             }
         };
 
-        // 3. Drive Shielded POMDP Episode step-by-step
-        let shield = DeterministicShield;
-        let mut episode = Episode::new(
-            turn_id.clone(),
-            epoch,
-            ShieldLevel::Standard,
-            Budget::new(self.config.max_steps_per_turn, 1_000_000),
-        );
-        let mut history = History::new(&key.thread_id);
+        // 4. Drive 100% Stateless POMDP Loop step-by-step using `reconstruct_episode` + `reduce_stateless_step`
+        let initial_budget = Budget::new(self.config.max_steps_per_turn, 1_000_000);
+        let priors = Priors::default();
 
-        for step_index in 0..(self.config.max_steps_per_turn as usize) {
-            if episode.terminal || *lease_lost_rx.borrow() {
-                break;
-            }
-            let belief = project_belief(&key.thread_id, &cached_events, &episode, &mcp_ctx);
-
-            let turn_out = tokio::select! {
-                res = self.model_port.select_next(&descriptor, &belief, step_index) => match res {
-                    Ok(out) => out,
-                    Err(err) => {
-                        let _ = env_bond.release_and_tombstone();
-                        self.emit_terminal_error(key, &mut applied_seq, consumed_input_seq, epoch, &err)
-                            .await;
-                        return;
-                    }
-                },
-                _ = wait_lease_lost(&mut lease_lost_rx) => {
-                    let _ = env_bond.release_and_tombstone();
-                    return;
+        if !resumed_ambiguous {
+            loop {
+                if *lease_lost_rx.borrow() {
+                    break;
                 }
-            };
-
-            match shield.admit(&episode, turn_out.proposal) {
-                ShieldVerdict::Admit(Proposal::InvokeAction(action))
-                    if action.kind == "tool_search" =>
-                {
-                    // Progressive Disclosure `tool_search`: pure Epistemic search over frozen MCP schemas
-                    let query = action
-                        .params
-                        .get("query")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let limit = action
-                        .params
-                        .get("limit")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(5) as usize;
-                    let matches = search_mcp_tools(&mcp_ctx.server_tools, query, limit);
-                    let mut unlocked = Vec::with_capacity(matches.len());
-                    for (srv, def) in matches {
-                        let fq = format!("{srv}::{}", def.name);
-                        if !mcp_ctx.activated_tools.iter().any(|x| x == &fq) {
-                            mcp_ctx.activated_tools.push(fq);
-                        }
-                        unlocked.push(serde_json::json!({
-                            "server_name": srv,
-                            "tool": def
-                        }));
-                    }
-                    let obs = Observation::Deterministic {
-                        action_id: action.id.clone(),
-                        payload: serde_json::json!({
-                            "query": query,
-                            "matches": unlocked,
-                            "activated_tools": mcp_ctx.activated_tools
-                        }),
-                        cost_picodollars: 0,
-                    };
-                    let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
-                    let action_clone = action.clone();
-                    let _ = shield.commit_observation(&mut episode, &mut history, action, obs);
-
-                    let t_now = self.now_ms();
-                    let batch = vec![
-                        NewEventInput {
-                            event_id: self.next_ev_id("tu"),
-                            event_type: "agent.tool_use".to_string(),
-                            dedupe_key: None,
-                            payload: serde_json::json!({
-                                "call_id": action_clone.id,
-                                "name": "tool_search",
-                                "effect_class": action_clone.effect_class,
-                                "input": action_clone.params
-                            }),
-                            is_user_input: false,
-                            created_at_ms: t_now,
-                        },
-                        NewEventInput {
-                            event_id: self.next_ev_id("tr"),
-                            event_type: "agent.tool_result".to_string(),
-                            dedupe_key: Some(format!("res:{}", action_clone.id)),
-                            payload: serde_json::json!({
-                                "call_id": action_clone.id,
-                                "name": "tool_search",
-                                "observation": obs_json
-                            }),
-                            is_user_input: false,
-                            created_at_ms: t_now + 1,
-                        },
-                    ];
-                    if self
-                        .commit_with_steering_refresh(
-                            key,
-                            epoch,
-                            &mut applied_seq,
-                            &mut cached_events,
-                            &batch,
-                            |seq| ThreadHeadPatch {
-                                expected_applied_seq: seq,
-                                next_settled_seq: None,
-                                next_calls_settled_seq: Some(seq + 2),
-                                next_consumed_input_seq: Some(consumed_input_seq),
-                                next_phase: "running".to_string(),
-                                next_ready_kind: "none".to_string(),
-                                next_wake_at_ms: None,
-                                next_open_calls_count: 0,
-                                next_active_turn_id: Some(turn_id.clone()),
-                                now_ms: t_now + 1,
-                            },
-                        )
-                        .await
-                        .is_err()
-                    {
-                        let _ = env_bond.release_and_tombstone();
-                        return;
-                    }
+                let history = build_turn_history(&key.thread_id, &cached_events);
+                let episode = reconstruct_episode(
+                    turn_id.clone(),
+                    epoch,
+                    ShieldLevel::Standard,
+                    initial_budget,
+                    &history,
+                );
+                let step_index = episode.budget.spent_steps as usize;
+                if episode.terminal || step_index >= self.config.max_steps_per_turn as usize {
+                    break;
                 }
-                ShieldVerdict::Admit(Proposal::InvokeAction(action))
-                    if action.kind == "mcp_call" =>
-                {
-                    // EventLog-decoupled MCP call: Brain emits `agent.mcp_tool_use`, wakes independent
-                    // `McpBondWorker` via `mcp_leases.pending_demand`, awaits `user.mcp_tool_result`
-                    // on EventLog, and emits `agent.mcp_tool_result` (zero direct MCP calls in Brain!).
-                    let server_name = action
-                        .params
-                        .get("server_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let tool_name = action
-                        .params
-                        .get("tool_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let route = action
-                        .params
-                        .get("route")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("cloud")
-                        .to_string();
-                    let arguments = action
-                        .params
-                        .get("arguments")
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!({}));
 
-                    // Subscribe BEFORE emitting `agent.mcp_tool_use` so zero doorbell events race
-                    let doorbell_rx = self
-                        .doorbell
-                        .subscribe(&key.workspace_id, &key.session_id)
-                        .await;
-                    let t_call = self.now_ms();
-                    let use_ev = NewEventInput {
-                        event_id: self.next_ev_id("mcp_use"),
-                        event_type: "agent.mcp_tool_use".to_string(),
-                        dedupe_key: None,
-                        payload: serde_json::json!({
-                            "call_id": action.id,
-                            "server_name": server_name,
-                            "tool_name": tool_name,
-                            "route": route,
-                            "arguments": arguments,
-                            "effect_class": action.effect_class
-                        }),
-                        is_user_input: false,
-                        created_at_ms: t_call,
-                    };
-                    if self
-                        .commit_with_steering_refresh(
-                            key,
-                            epoch,
-                            &mut applied_seq,
-                            &mut cached_events,
-                            &[use_ev],
-                            |seq| ThreadHeadPatch {
-                                expected_applied_seq: seq,
-                                next_settled_seq: None,
-                                next_calls_settled_seq: None,
-                                next_consumed_input_seq: Some(consumed_input_seq),
-                                next_phase: "waiting_tools".to_string(),
-                                next_ready_kind: "none".to_string(),
-                                next_wake_at_ms: None,
-                                next_open_calls_count: 1,
-                                next_active_turn_id: Some(turn_id.clone()),
-                                now_ms: t_call,
-                            },
-                        )
-                        .await
-                        .is_err()
+                let belief = project_belief(&key.thread_id, &cached_events, &episode, &mcp_ctx);
+
+                let turn_out = tokio::select! {
+                    res = self.model_port.select_next(&descriptor, &belief, step_index) => match res {
+                        Ok(out) => out,
+                        Err(err) => {
+                            let _ = env_bond.release_and_tombstone();
+                            self.emit_terminal_error(key, &mut applied_seq, consumed_input_seq, epoch, &err)
+                                .await;
+                            return;
+                        }
+                    },
+                    _ = wait_lease_lost(&mut lease_lost_rx) => {
+                        let _ = env_bond.release_and_tombstone();
+                        return;
+                    }
+                };
+
+                let transition = reduce_stateless_step(
+                    turn_id.clone(),
+                    epoch,
+                    ShieldLevel::Standard,
+                    initial_budget,
+                    &history,
+                    &priors,
+                    turn_out.proposal,
+                );
+
+                match transition {
+                    StatelessTransition::DispatchAction { action, .. }
+                        if action.kind == "tool_search" =>
                     {
-                        let _ = env_bond.release_and_tombstone();
-                        return;
-                    }
-                    let wait_after_seq = applied_seq;
-
-                    // Signal independent MCP Bond Worker via `mcp_leases.pending_demand` + doorbell hint
-                    if let Some(mcp_store) = &self.mcp_store {
-                        let _ = mcp_store
-                            .bump_call_demand(&key.workspace_id, &key.session_id, &route, t_call)
-                            .await;
-                        self.mcp_wake.notify_one();
-                    }
-
-                    let wait_res = self
-                        .wait_for_mcp_tool_result(
-                            key,
-                            &action.id,
-                            wait_after_seq,
-                            doorbell_rx,
-                            &mut lease_lost_rx,
-                        )
-                        .await;
-                    let Ok(opt_result_ev) = wait_res else {
-                        let _ = env_bond.release_and_tombstone();
-                        return;
-                    };
-
-                    // Sync EventLog delta (`session.mcp_delivered` + `user.mcp_tool_result`) into cache
-                    if let Ok(fresh) = self.storage.read_head(key).await {
-                        if let Ok(delta) = self.storage.list_thread_events(key, applied_seq).await {
-                            for ev in delta {
-                                if ev.thread_seq > cached_events.last().map_or(0, |e| e.thread_seq) {
-                                    cached_events.push(ev);
-                                }
+                        let query = action
+                            .params
+                            .get("query")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let limit = action
+                            .params
+                            .get("limit")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(5) as usize;
+                        let matches = search_mcp_tools(&mcp_ctx.server_tools, query, limit);
+                        let mut unlocked = Vec::with_capacity(matches.len());
+                        for (srv, def) in matches {
+                            let fq = format!("{srv}::{}", def.name);
+                            if !mcp_ctx.activated_tools.iter().any(|x| x == &fq) {
+                                mcp_ctx.activated_tools.push(fq);
                             }
+                            unlocked.push(serde_json::json!({
+                                "server_name": srv,
+                                "tool": def
+                            }));
                         }
-                        applied_seq = fresh.applied_seq;
-                    }
-
-                    let obs = match opt_result_ev {
-                        Some(res_ev) => {
-                            consumed_input_seq = consumed_input_seq.max(res_ev.thread_seq);
-                            if res_ev.payload.get("status").and_then(|v| v.as_str())
-                                == Some("ambiguous")
-                            {
-                                Observation::Ambiguous {
-                                    action_id: action.id.clone(),
-                                    reason: res_ev
-                                        .payload
-                                        .get("reason")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("mcp call ambiguous")
-                                        .to_string(),
-                                }
-                            } else {
-                                Observation::Deterministic {
-                                    action_id: action.id.clone(),
-                                    payload: res_ev.payload,
-                                    cost_picodollars: 0,
-                                }
-                            }
-                        }
-                        None => Observation::Ambiguous {
+                        let obs = Observation::Deterministic {
                             action_id: action.id.clone(),
-                            reason: format!(
-                                "timed out waiting for user.mcp_tool_result after {}ms",
-                                self.config.mcp_call_timeout.as_millis()
-                            ),
-                        },
-                    };
-
-                    let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
-                    let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
-                    let action_clone = action.clone();
-                    let _ = shield.commit_observation(&mut episode, &mut history, action, obs);
-
-                    let t_res = self.now_ms();
-                    let agent_res_ev = NewEventInput {
-                        event_id: self.next_ev_id("mcp_res"),
-                        event_type: "agent.mcp_tool_result".to_string(),
-                        dedupe_key: Some(format!("agent_mcp_res:{}", action_clone.id)),
-                        payload: serde_json::json!({
-                            "call_id": action_clone.id,
-                            "server_name": server_name,
-                            "tool_name": tool_name,
-                            "observation": obs_json
-                        }),
-                        is_user_input: false,
-                        created_at_ms: t_res,
-                    };
-                    if self
-                        .commit_with_steering_refresh(
-                            key,
-                            epoch,
-                            &mut applied_seq,
-                            &mut cached_events,
-                            &[agent_res_ev],
-                            |seq| ThreadHeadPatch {
-                                expected_applied_seq: seq,
-                                next_settled_seq: None,
-                                next_calls_settled_seq: Some(seq + 1),
-                                next_consumed_input_seq: Some(consumed_input_seq),
-                                next_phase: "running".to_string(),
-                                next_ready_kind: "none".to_string(),
-                                next_wake_at_ms: None,
-                                next_open_calls_count: 0,
-                                next_active_turn_id: Some(turn_id.clone()),
-                                now_ms: t_res,
+                            payload: serde_json::json!({
+                                "query": query,
+                                "matches": unlocked,
+                                "activated_tools": mcp_ctx.activated_tools
+                            }),
+                            cost_picodollars: 0,
+                        };
+                        let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+                        let t_now = self.now_ms();
+                        let batch = vec![
+                            NewEventInput {
+                                event_id: self.next_ev_id("tu"),
+                                event_type: "agent.tool_use".to_string(),
+                                dedupe_key: None,
+                                payload: serde_json::json!({
+                                    "call_id": action.id,
+                                    "name": "tool_search",
+                                    "effect_class": action.effect_class,
+                                    "input": action.params
+                                }),
+                                is_user_input: false,
+                                created_at_ms: t_now,
                             },
-                        )
-                        .await
-                        .is_err()
-                    {
-                        let _ = env_bond.release_and_tombstone();
-                        return;
-                    }
-
-                    if is_ambiguous {
-                        episode.terminal = true;
-                        break;
-                    }
-                }
-                ShieldVerdict::Admit(Proposal::InvokeAction(action)) => {
-                    let obs = tokio::select! {
-                        obs = env_bond.step_async(&action, self.config.command_timeout) => obs,
-                        _ = wait_lease_lost(&mut lease_lost_rx) => {
+                            NewEventInput {
+                                event_id: self.next_ev_id("tr"),
+                                event_type: "agent.tool_result".to_string(),
+                                dedupe_key: Some(format!("res:{}", action.id)),
+                                payload: serde_json::json!({
+                                    "call_id": action.id,
+                                    "name": "tool_search",
+                                    "observation": obs_json
+                                }),
+                                is_user_input: false,
+                                created_at_ms: t_now + 1,
+                            },
+                        ];
+                        if self
+                            .commit_with_steering_refresh(
+                                key,
+                                epoch,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                &batch,
+                                |seq| ThreadHeadPatch {
+                                    expected_applied_seq: seq,
+                                    next_settled_seq: None,
+                                    next_calls_settled_seq: Some(seq + 2),
+                                    next_consumed_input_seq: Some(consumed_input_seq),
+                                    next_phase: "running".to_string(),
+                                    next_ready_kind: "none".to_string(),
+                                    next_wake_at_ms: None,
+                                    next_open_calls_count: 0,
+                                    next_active_turn_id: Some(turn_id.clone()),
+                                    now_ms: t_now + 1,
+                                },
+                            )
+                            .await
+                            .is_err()
+                        {
                             let _ = env_bond.release_and_tombstone();
                             return;
                         }
-                    };
-                    let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
-                    let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
-                    let action_clone = action.clone();
-                    let _ = shield.commit_observation(&mut episode, &mut history, action, obs);
+                    }
+                    StatelessTransition::DispatchAction { action, .. }
+                        if action.kind == "mcp_call" =>
+                    {
+                        let server_name = action
+                            .params
+                            .get("server_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let tool_name = action
+                            .params
+                            .get("tool_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let route = action
+                            .params
+                            .get("route")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("cloud")
+                            .to_string();
+                        let arguments = action
+                            .params
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
 
-                    let t_now = self.now_ms();
-                    let batch = vec![
-                        NewEventInput {
-                            event_id: self.next_ev_id("tu"),
-                            event_type: "agent.tool_use".to_string(),
+                        let doorbell_rx = self
+                            .doorbell
+                            .subscribe(&key.workspace_id, &key.session_id)
+                            .await;
+                        let t_call = self.now_ms();
+                        let use_ev = NewEventInput {
+                            event_id: self.next_ev_id("mcp_use"),
+                            event_type: "agent.mcp_tool_use".to_string(),
                             dedupe_key: None,
                             payload: serde_json::json!({
-                                "call_id": action_clone.id,
-                                "name": action_clone.kind,
-                                "effect_class": action_clone.effect_class,
-                                "input": action_clone.params,
-                                "env_lease_epoch": env_bond.lease_epoch()
+                                "call_id": action.id,
+                                "server_name": server_name,
+                                "tool_name": tool_name,
+                                "route": route,
+                                "arguments": arguments,
+                                "effect_class": action.effect_class
                             }),
                             is_user_input: false,
-                            created_at_ms: t_now,
-                        },
-                        NewEventInput {
-                            event_id: self.next_ev_id("tr"),
-                            event_type: "agent.tool_result".to_string(),
-                            dedupe_key: Some(format!("res:{}", action_clone.id)),
+                            created_at_ms: t_call,
+                        };
+                        if self
+                            .commit_with_steering_refresh(
+                                key,
+                                epoch,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                &[use_ev],
+                                |seq| ThreadHeadPatch {
+                                    expected_applied_seq: seq,
+                                    next_settled_seq: None,
+                                    next_calls_settled_seq: None,
+                                    next_consumed_input_seq: Some(consumed_input_seq),
+                                    next_phase: "waiting_tools".to_string(),
+                                    next_ready_kind: "none".to_string(),
+                                    next_wake_at_ms: None,
+                                    next_open_calls_count: 1,
+                                    next_active_turn_id: Some(turn_id.clone()),
+                                    now_ms: t_call,
+                                },
+                            )
+                            .await
+                            .is_err()
+                        {
+                            let _ = env_bond.release_and_tombstone();
+                            return;
+                        }
+                        let wait_after_seq = applied_seq;
+
+                        if let Some(mcp_store) = &self.mcp_store {
+                            let _ = mcp_store
+                                .bump_call_demand(&key.workspace_id, &key.session_id, &route, t_call)
+                                .await;
+                            self.mcp_wake.notify_one();
+                        }
+
+                        // Step A: Short in-memory Hot Wait for fast tools
+                        let wait_res = self
+                            .hot_wait_for_external_result(
+                                key,
+                                &action.id,
+                                wait_after_seq,
+                                doorbell_rx,
+                                &mut lease_lost_rx,
+                            )
+                            .await;
+                        let Ok(mut opt_result_ev) = wait_res else {
+                            let _ = env_bond.release_and_tombstone();
+                            return;
+                        };
+
+                        // Step B: Hot-wait expired -> gracefully park into Cold Hibernation (`RequiresAction`)
+                        // releasing lease & RAM! Protected by `WHERE applied_seq = ?` against late-arriving results.
+                        if opt_result_ev.is_none() {
+                            for _ in 0..3 {
+                                match self
+                                    .storage
+                                    .park_thread_for_calls(
+                                        key,
+                                        &self.config.owner_id,
+                                        epoch,
+                                        applied_seq,
+                                        consumed_input_seq,
+                                        1,
+                                        self.now_ms(),
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        // Parked cleanly! Drop sandbox, heartbeat, and RAM; resume on EventLog result!
+                                        let _ = env_bond.release_and_tombstone();
+                                        return;
+                                    }
+                                    Err(StorageError::CasConflict { .. }) => {
+                                        // Event arrived right at the boundary: check if it's our tool result!
+                                        if let Ok(delta) =
+                                            self.storage.list_thread_events(key, wait_after_seq).await
+                                        {
+                                            if let Some(found) = delta.iter().find(|e| {
+                                                is_external_result_event(&e.event_type)
+                                                    && e.payload.get("call_id").and_then(|v| v.as_str())
+                                                        == Some(action.id.as_str())
+                                            }) {
+                                                opt_result_ev = Some(found.clone());
+                                                break;
+                                            }
+                                            for ev in delta {
+                                                if ev.thread_seq
+                                                    > cached_events.last().map_or(0, |e| e.thread_seq)
+                                                {
+                                                    cached_events.push(ev);
+                                                }
+                                            }
+                                        }
+                                        if let Ok(fresh) = self.storage.read_head(key).await {
+                                            applied_seq = fresh.applied_seq;
+                                        } else {
+                                            let _ = env_bond.release_and_tombstone();
+                                            return;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        let _ = env_bond.release_and_tombstone();
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Result arrived hot! Sync EventLog delta and emit `agent.mcp_tool_result`
+                        let Some(res_ev) = opt_result_ev else {
+                            let _ = env_bond.release_and_tombstone();
+                            return;
+                        };
+                        if let Ok(fresh) = self.storage.read_head(key).await {
+                            if let Ok(delta) = self.storage.list_thread_events(key, applied_seq).await
+                            {
+                                for ev in delta {
+                                    if ev.thread_seq > cached_events.last().map_or(0, |e| e.thread_seq)
+                                    {
+                                        cached_events.push(ev);
+                                    }
+                                }
+                            }
+                            applied_seq = fresh.applied_seq;
+                        }
+                        consumed_input_seq = consumed_input_seq.max(res_ev.thread_seq);
+
+                        let obs = external_result_to_observation(&action.id, &res_ev.payload);
+                        let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
+                        let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+                        let t_res = self.now_ms();
+                        let agent_res_ev = NewEventInput {
+                            event_id: self.next_ev_id("mcp_res"),
+                            event_type: "agent.mcp_tool_result".to_string(),
+                            dedupe_key: Some(format!("agent_mcp_res:{}", action.id)),
                             payload: serde_json::json!({
-                                "call_id": action_clone.id,
-                                "name": action_clone.kind,
+                                "call_id": action.id,
+                                "server_name": server_name,
+                                "tool_name": tool_name,
                                 "observation": obs_json
                             }),
                             is_user_input: false,
-                            created_at_ms: t_now + 1,
-                        },
-                    ];
-
-                    if self
-                        .commit_with_steering_refresh(
-                            key,
-                            epoch,
-                            &mut applied_seq,
-                            &mut cached_events,
-                            &batch,
-                            |seq| ThreadHeadPatch {
-                                expected_applied_seq: seq,
-                                next_settled_seq: None,
-                                next_calls_settled_seq: Some(seq + 2),
-                                next_consumed_input_seq: Some(consumed_input_seq),
-                                next_phase: "running".to_string(),
-                                next_ready_kind: "none".to_string(),
-                                next_wake_at_ms: None,
-                                next_open_calls_count: 0,
-                                next_active_turn_id: Some(turn_id.clone()),
-                                now_ms: t_now + 1,
-                            },
-                        )
-                        .await
-                        .is_err()
-                    {
-                        let _ = env_bond.release_and_tombstone();
-                        return;
+                            created_at_ms: t_res,
+                        };
+                        if self
+                            .commit_with_steering_refresh(
+                                key,
+                                epoch,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                &[agent_res_ev],
+                                |seq| ThreadHeadPatch {
+                                    expected_applied_seq: seq,
+                                    next_settled_seq: None,
+                                    next_calls_settled_seq: Some(seq + 1),
+                                    next_consumed_input_seq: Some(consumed_input_seq),
+                                    next_phase: "running".to_string(),
+                                    next_ready_kind: "none".to_string(),
+                                    next_wake_at_ms: None,
+                                    next_open_calls_count: 0,
+                                    next_active_turn_id: Some(turn_id.clone()),
+                                    now_ms: t_res,
+                                },
+                            )
+                            .await
+                            .is_err()
+                        {
+                            let _ = env_bond.release_and_tombstone();
+                            return;
+                        }
+                        if is_ambiguous {
+                            break;
+                        }
                     }
+                    StatelessTransition::DispatchAction { action, .. } => {
+                        let obs = tokio::select! {
+                            obs = env_bond.step_async(&action, self.config.command_timeout) => obs,
+                            _ = wait_lease_lost(&mut lease_lost_rx) => {
+                                let _ = env_bond.release_and_tombstone();
+                                return;
+                            }
+                        };
+                        let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
+                        let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+                        let t_now = self.now_ms();
+                        let batch = vec![
+                            NewEventInput {
+                                event_id: self.next_ev_id("tu"),
+                                event_type: "agent.tool_use".to_string(),
+                                dedupe_key: None,
+                                payload: serde_json::json!({
+                                    "call_id": action.id,
+                                    "name": action.kind,
+                                    "effect_class": action.effect_class,
+                                    "input": action.params,
+                                    "env_lease_epoch": env_bond.lease_epoch()
+                                }),
+                                is_user_input: false,
+                                created_at_ms: t_now,
+                            },
+                            NewEventInput {
+                                event_id: self.next_ev_id("tr"),
+                                event_type: "agent.tool_result".to_string(),
+                                dedupe_key: Some(format!("res:{}", action.id)),
+                                payload: serde_json::json!({
+                                    "call_id": action.id,
+                                    "name": action.kind,
+                                    "observation": obs_json
+                                }),
+                                is_user_input: false,
+                                created_at_ms: t_now + 1,
+                            },
+                        ];
 
-                    if is_ambiguous {
-                        episode.terminal = true;
+                        if self
+                            .commit_with_steering_refresh(
+                                key,
+                                epoch,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                &batch,
+                                |seq| ThreadHeadPatch {
+                                    expected_applied_seq: seq,
+                                    next_settled_seq: None,
+                                    next_calls_settled_seq: Some(seq + 2),
+                                    next_consumed_input_seq: Some(consumed_input_seq),
+                                    next_phase: "running".to_string(),
+                                    next_ready_kind: "none".to_string(),
+                                    next_wake_at_ms: None,
+                                    next_open_calls_count: 0,
+                                    next_active_turn_id: Some(turn_id.clone()),
+                                    now_ms: t_now + 1,
+                                },
+                            )
+                            .await
+                            .is_err()
+                        {
+                            let _ = env_bond.release_and_tombstone();
+                            return;
+                        }
+                        if is_ambiguous {
+                            break;
+                        }
+                    }
+                    StatelessTransition::Complete {
+                        output,
+                        next_episode,
+                        ..
+                    } => {
+                        let t_now = self.now_ms();
+                        let msg_ev = NewEventInput {
+                            event_id: self.next_ev_id("msg"),
+                            event_type: "agent.message".to_string(),
+                            dedupe_key: None,
+                            payload: serde_json::json!({
+                                "content": output,
+                                "sandbox_root": env_bond.root().display().to_string(),
+                                "env_lease_epoch": env_bond.lease_epoch(),
+                                "budget_spent_steps": next_episode.budget.spent_steps,
+                                "resumed_epoch": epoch,
+                                "owner_id": self.config.owner_id
+                            }),
+                            is_user_input: false,
+                            created_at_ms: t_now,
+                        };
+                        let _ = self
+                            .commit_with_steering_refresh(
+                                key,
+                                epoch,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                &[msg_ev],
+                                |seq| ThreadHeadPatch {
+                                    expected_applied_seq: seq,
+                                    next_settled_seq: None,
+                                    next_calls_settled_seq: Some(seq + 1),
+                                    next_consumed_input_seq: Some(consumed_input_seq),
+                                    next_phase: "running".to_string(),
+                                    next_ready_kind: "none".to_string(),
+                                    next_wake_at_ms: None,
+                                    next_open_calls_count: 0,
+                                    next_active_turn_id: Some(turn_id.clone()),
+                                    now_ms: t_now,
+                                },
+                            )
+                            .await;
                         break;
                     }
-                }
-                ShieldVerdict::Admit(Proposal::Terminate { output }) => {
-                    let t_now = self.now_ms();
-                    let msg_ev = NewEventInput {
-                        event_id: self.next_ev_id("msg"),
-                        event_type: "agent.message".to_string(),
-                        dedupe_key: None,
-                        payload: serde_json::json!({
-                            "content": output,
-                            "sandbox_root": env_bond.root().display().to_string(),
-                            "env_lease_epoch": env_bond.lease_epoch(),
-                            "budget_spent_steps": episode.budget.spent_steps
-                        }),
-                        is_user_input: false,
-                        created_at_ms: t_now,
-                    };
-                    let _ = self
-                        .commit_with_steering_refresh(
+                    StatelessTransition::Halt { violation, .. } => {
+                        let _ = env_bond.release_and_tombstone();
+                        self.emit_terminal_error(
                             key,
-                            epoch,
                             &mut applied_seq,
-                            &mut cached_events,
-                            &[msg_ev],
-                            |seq| ThreadHeadPatch {
-                                expected_applied_seq: seq,
-                                next_settled_seq: None,
-                                next_calls_settled_seq: Some(seq + 1),
-                                next_consumed_input_seq: Some(consumed_input_seq),
-                                next_phase: "running".to_string(),
-                                next_ready_kind: "none".to_string(),
-                                next_wake_at_ms: None,
-                                next_open_calls_count: 0,
-                                next_active_turn_id: Some(turn_id.clone()),
-                                now_ms: t_now,
-                            },
+                            consumed_input_seq,
+                            epoch,
+                            &violation.to_string(),
                         )
                         .await;
-                    episode.terminal = true;
-                    break;
-                }
-                ShieldVerdict::Deny(violation) => {
-                    let _ = env_bond.release_and_tombstone();
-                    self.emit_terminal_error(
-                        key,
-                        &mut applied_seq,
-                        consumed_input_seq,
-                        epoch,
-                        &violation.to_string(),
-                    )
-                    .await;
-                    return;
-                }
-                ShieldVerdict::Suspend(_) | ShieldVerdict::Admit(_) => {
-                    episode.terminal = true;
-                    break;
+                        return;
+                    }
+                    StatelessTransition::Suspend { .. }
+                    | StatelessTransition::ActivateOption { .. } => {
+                        break;
+                    }
                 }
             }
         }
@@ -964,7 +1138,7 @@ impl BrainRunner {
             return;
         }
 
-        // 4. Release & Tombstone Environment Bond (verified via ILVM), emit idle, settle via CAS #5
+        // 5. Release & Tombstone Environment Bond (verified via ILVM), emit idle, settle via CAS #5
         let _ = env_bond.release_and_tombstone();
         let t_idle = self.now_ms();
         let idle_ev = NewEventInput {
@@ -974,6 +1148,7 @@ impl BrainRunner {
             payload: serde_json::json!({
                 "turn_id": turn_id,
                 "epoch": epoch,
+                "owner_id": self.config.owner_id,
                 "env_state": format!("{:?}", env_bond.lease_state().instance_state)
             }),
             is_user_input: false,
@@ -1026,9 +1201,6 @@ impl BrainRunner {
         }
     }
 
-    /// Epoch-fenced runner commit that tolerates concurrent `user.*` steering appends (`CasConflict`)
-    /// by refreshing `applied_seq` and pulling newly appended events into `cached_events`,
-    /// while immediately failing closed on `LeaseFenceRejected`.
     async fn commit_with_steering_refresh<F>(
         &self,
         key: &ThreadKey,
@@ -1129,6 +1301,103 @@ impl BrainRunner {
             )
             .await;
     }
+}
+
+fn is_external_result_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "user.mcp_tool_result"
+            | "user.custom_tool_result"
+            | "user.tool_confirmation"
+            | "user.server_tool_result"
+            | "user.code_step_result"
+    )
+}
+
+fn external_result_to_observation(call_id: &str, payload: &serde_json::Value) -> Observation {
+    if payload.get("status").and_then(|v| v.as_str()) == Some("ambiguous") {
+        Observation::Ambiguous {
+            action_id: call_id.to_string(),
+            reason: payload
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("external call ambiguous")
+                .to_string(),
+        }
+    } else {
+        Observation::Deterministic {
+            action_id: call_id.to_string(),
+            payload: payload.clone(),
+            cost_picodollars: 0,
+        }
+    }
+}
+
+/// Purely reconstructs the current turn's `pomdp::History` from committed EventLog entries
+/// since the latest `user.message`. Zero hidden state!
+fn build_turn_history(thread_id: &str, events: &[SessionEventRecord]) -> History {
+    let mut history = History::new(thread_id);
+    let start_idx = events
+        .iter()
+        .rposition(|e| e.event_type == "user.message")
+        .unwrap_or(0);
+    let turn_slice = &events[start_idx..];
+
+    let mut effect_classes: BTreeMap<String, ActionEffectClass> = BTreeMap::new();
+    for ev in turn_slice {
+        if ev.event_type == "agent.tool_use" || ev.event_type == "agent.mcp_tool_use" {
+            if let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
+                let cls = ev
+                    .payload
+                    .get("effect_class")
+                    .and_then(|v| serde_json::from_value::<ActionEffectClass>(v.clone()).ok())
+                    .unwrap_or(ActionEffectClass::Pragmatic);
+                effect_classes.insert(cid.to_string(), cls);
+            }
+        }
+    }
+
+    for ev in turn_slice {
+        if ev.event_type == "agent.tool_result" || ev.event_type == "agent.mcp_tool_result" {
+            let cid = ev
+                .payload
+                .get("call_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let kind = ev
+                .payload
+                .get("name")
+                .or_else(|| ev.payload.get("tool_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let effect_class = effect_classes
+                .get(&cid)
+                .copied()
+                .unwrap_or(ActionEffectClass::Epistemic);
+            let obs = ev
+                .payload
+                .get("observation")
+                .and_then(|v| serde_json::from_value::<Observation>(v.clone()).ok())
+                .unwrap_or_else(|| Observation::Deterministic {
+                    action_id: cid.clone(),
+                    payload: ev.payload.clone(),
+                    cost_picodollars: 0,
+                });
+            history.push(
+                Some(Action {
+                    id: cid,
+                    kind,
+                    effect_class,
+                    estimated_cost_picodollars: 0,
+                    params: serde_json::Value::Null,
+                }),
+                obs,
+            );
+        }
+    }
+    history
 }
 
 fn now_ms_raw() -> i64 {
