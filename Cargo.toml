@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/openma-core",
+    "crates/openma-wasm",
     "crates/openma-storage",
     "crates/openma-bond-mcp",
     "crates/openma-host",

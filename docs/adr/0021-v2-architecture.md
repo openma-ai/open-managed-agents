@@ -147,6 +147,17 @@ OpenMA's Meta-Harness is modeled formally as a **Safety-Shielded Hierarchical Co
   - White-box orchestrations (ReAct, Reflexion, Adaptive Model Routing, Bounded ToT/Quorum, Skill activation) can be authored directly in `.ilvm` (using `opaque`, `map`, `hidden/reveals`, `secret<T>`, `quorum`, `compose` Assume-Guarantee) and compiled to Rust with 6 verified composition guarantees: **budget conservation**, **shield lattice monotonicity**, **termination/non-Zeno**, **parallel non-interference**, **fail-closed `Ambiguous` propagation**, and **orphan cancellation**.
   - Black-box external harnesses (Claude Code / Codex / OpenCode via ACP) plug in as `OpaquePolicy` leaves under the exact same `Meta-Shield` and can even be composed inside higher-level `.ilvm` topologies.
 
+- **100% Stateless Loop (`EventIngress` / `EventSink` + Hot In-Memory Wait) & Polyglot Core**:
+  - Decoupling **Loop ⊥ Control Plane** (leases, scheduling, auth, metering) and **Loop ⊥ Transport/Communication** (EventLog push/pull, SSE, queues, MCP/Sandbox workers) reduces the Agent Loop itself to a **100% stateless pure reducer** (`reconstruct_episode` + `reduce_stateless_step` in `crates/openma-core/src/pomdp/mod.rs`):
+    - **EventIngress** pushes/reads immutable `History` entries (`SessionDoorbell` in-RAM channel, SSE/WS, Queue, or SQL delta poll).
+    - **EventSink** commits declarative next-events via epoch-fenced SQL CAS (`StoragePort` / HTTP / D1 batch).
+  - **Dual-Mode Shell Optimization (Zero Change to the Loop)**:
+    - *Hot In-Memory Wait (Resident Host / SessionDO)*: stays warm in RAM watching `EventIngress` for fast tools (`tool_search`, `read_file`, sub-second MCP/sandbox calls) so consecutive steps execute in microseconds with zero reload.
+    - *Cold Serverless Park / Failover*: dropping RAM cache or crashing at any step loses zero state — any replica, Serverless isolate, or polyglot worker reconstructs the exact `Episode` deterministically from `History[base_seq..]` and continues cleanly.
+  - **Polyglot Compilation (`crates/openma-wasm` + 4-Language `.ilvm` Codegen)**:
+    - Ring 0 `.ilvm` protocols compile zero-dep natively to **Rust, TypeScript, Python 3 (stdlib), and Go (stdlib)** with 4-way differential parity (`scripts/polyglot-core-demo.mjs`).
+    - Ring 1 full Rust `openma-core` compiles via `crates/openma-wasm` to a standalone `wasm32-unknown-unknown` binary (~470 KiB, zero `wasm-bindgen`, plain Core-WASM `openma_alloc`/`openma_dealloc`/`openma_dispatch` ABI) callable directly from Node, Bun, Browser, Cloudflare Workers, Go (`wazero`), and Python (`wasmtime`).
+
 ---
 
 ### 2.5 Language-Agnostic Environment Bond, Server Tools & TS Sandbox Bridge

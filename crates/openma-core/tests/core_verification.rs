@@ -8,7 +8,8 @@ use openma_core::mcp_bond::{
 use openma_core::pomdp::{
     Action, ActionEffectClass, Belief, BeliefEstimator, Budget, DeterministicShield, Environment,
     Episode, EpisodeOutcome, GoalCriterion, GoalVerdict, History, Observation, Policy, Priors,
-    Proposal, ShieldLevel, ShieldViolation, SuspendReason, run_episode,
+    Proposal, ShieldLevel, ShieldViolation, StatelessTransition, SuspendReason,
+    reconstruct_episode, reduce_stateless_step, run_episode,
 };
 use openma_core::protocol::SessionWatermarkVector;
 use openma_core::schema::{
@@ -543,4 +544,77 @@ fn mcp_compact_catalog_and_tool_search_are_deterministic_and_bounded() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].0, "docs");
     assert_eq!(hits[0].1.name, "search_docs");
+}
+
+#[test]
+fn stateless_loop_reducer_reconstructs_ambiguous_fence_and_budget_from_history_alone() {
+    let mut history = History::new("main");
+    let act1 = Action {
+        id: "act_mut_1".to_string(),
+        kind: "mcp_call".to_string(),
+        effect_class: ActionEffectClass::ExternalMutating,
+        estimated_cost_picodollars: 100,
+        params: serde_json::json!({}),
+    };
+    history.push(
+        Some(act1),
+        Observation::Ambiguous {
+            action_id: "act_mut_1".to_string(),
+            reason: "tcp reset".to_string(),
+        },
+    );
+
+    let budget = Budget::new(4, 1_000);
+    let priors = Priors::default();
+
+    // Pure stateless reconstruction catches prior Ambiguous and blocks blind mutating retry!
+    let ep = reconstruct_episode("ep_stateless", 1, ShieldLevel::Standard, budget, &history);
+    assert_eq!(ep.budget.spent_steps, 1);
+    assert_eq!(ep.ambiguous_action_id.as_deref(), Some("act_mut_1"));
+
+    let retry = Proposal::InvokeAction(Action {
+        id: "act_mut_2".to_string(),
+        kind: "mcp_call".to_string(),
+        effect_class: ActionEffectClass::ExternalMutating,
+        estimated_cost_picodollars: 50,
+        params: serde_json::json!({}),
+    });
+    match reduce_stateless_step(
+        "ep_stateless",
+        1,
+        ShieldLevel::Standard,
+        budget,
+        &history,
+        &priors,
+        retry,
+    ) {
+        StatelessTransition::Halt { violation, .. } => assert_eq!(
+            violation,
+            ShieldViolation::BlindRetryAfterAmbiguous {
+                action_id: "act_mut_2".to_string()
+            }
+        ),
+        other => panic!("expected blind retry halt, got {other:?}"),
+    }
+
+    // Subsequent Epistemic read clears ambiguity deterministically on next stateless reconstruction!
+    let probe = Action {
+        id: "act_read_1".to_string(),
+        kind: "read_file".to_string(),
+        effect_class: ActionEffectClass::Epistemic,
+        estimated_cost_picodollars: 10,
+        params: serde_json::json!({}),
+    };
+    history.push(
+        Some(probe),
+        Observation::Deterministic {
+            action_id: "act_read_1".to_string(),
+            payload: serde_json::json!({ "verified": true }),
+            cost_picodollars: 10,
+        },
+    );
+    let ep2 = reconstruct_episode("ep_stateless", 1, ShieldLevel::Standard, budget, &history);
+    assert_eq!(ep2.budget.spent_steps, 2);
+    assert_eq!(ep2.budget.spent_cost_picodollars, 10);
+    assert_eq!(ep2.ambiguous_action_id, None);
 }

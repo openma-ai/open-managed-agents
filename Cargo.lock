@@ -1009,6 +1009,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "openma-wasm"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "openma-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

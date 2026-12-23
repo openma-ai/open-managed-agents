@@ -244,7 +244,7 @@ pub enum ShieldViolation {
     LeaseLost { epoch: u64 },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShieldVerdict {
     Admit(Proposal),
     Suspend(SuspendReason),
@@ -542,5 +542,164 @@ where
     }
     EpisodeOutcome::Completed {
         output: serde_json::Value::Null,
+    }
+}
+
+/// Pure declarative output of ONE stateless POMDP step (decoupled from both Control Plane
+/// scheduling/leases and Communication/Transport execution).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StatelessTransition {
+    DispatchAction {
+        action: Action,
+        belief: Belief,
+        next_episode: Episode,
+    },
+    ActivateOption {
+        option_id: String,
+        child_shield: ShieldLevel,
+        child_budget: Budget,
+        belief: Belief,
+        next_episode: Episode,
+    },
+    Complete {
+        output: serde_json::Value,
+        belief: Belief,
+        next_episode: Episode,
+    },
+    Suspend {
+        reason: SuspendReason,
+        belief: Belief,
+        next_episode: Episode,
+    },
+    Halt {
+        violation: ShieldViolation,
+        belief: Belief,
+        next_episode: Episode,
+    },
+}
+
+/// Deterministically reconstructs an `Episode` purely from an immutable `History` slice.
+/// Zero in-memory state is carried across steps — any worker, serverless isolate, or language
+/// runtime can reconstruct the exact shield & budget state from the append-only History alone.
+pub fn reconstruct_episode(
+    episode_id: impl Into<String>,
+    lease_epoch: u64,
+    shield_level: ShieldLevel,
+    initial_budget: Budget,
+    history: &History,
+) -> Episode {
+    let mut ep = Episode::new(episode_id, lease_epoch, shield_level, initial_budget);
+    for entry in &history.entries {
+        match (&entry.action, &entry.observation) {
+            (Some(action), Observation::Deterministic { cost_picodollars, .. })
+            | (Some(action), Observation::Noisy { cost_picodollars, .. }) => {
+                ep.budget.spent_steps = ep.budget.spent_steps.saturating_add(1);
+                ep.budget.spent_cost_picodollars = ep
+                    .budget
+                    .spent_cost_picodollars
+                    .saturating_add(*cost_picodollars);
+                if action.effect_class == ActionEffectClass::Epistemic {
+                    ep.ambiguous_action_id = None;
+                }
+            }
+            (Some(_), Observation::Ambiguous { action_id, .. }) => {
+                ep.budget.spent_steps = ep.budget.spent_steps.saturating_add(1);
+                ep.ambiguous_action_id = Some(action_id.clone());
+            }
+            (None, Observation::GoalFeedback { satisfied: true, .. }) => {
+                ep.terminal = true;
+            }
+            (None, Observation::GoalFeedback { satisfied: false, .. }) => {
+                ep.budget.spent_steps = ep.budget.spent_steps.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    ep
+}
+
+/// 100% stateless single-step Loop reducer:
+/// `(History, Priors, Budget, Proposal) -> StatelessTransition`.
+/// Holds zero control-plane handles, zero transport sockets, zero timers, and zero mutable memory.
+pub fn reduce_stateless_step(
+    episode_id: impl Into<String>,
+    lease_epoch: u64,
+    shield_level: ShieldLevel,
+    initial_budget: Budget,
+    history: &History,
+    priors: &Priors,
+    proposal: Proposal,
+) -> StatelessTransition {
+    let mut episode = reconstruct_episode(
+        episode_id,
+        lease_epoch,
+        shield_level,
+        initial_budget,
+        history,
+    );
+    let active_options = priors
+        .available_options
+        .iter()
+        .map(|o| o.id.clone())
+        .collect();
+    let belief = Belief {
+        thread_id: history.thread_id.clone(),
+        history_watermark: history.last_seq(),
+        active_options,
+        ambiguous_unreconciled: episode.ambiguous_action_id.is_some(),
+        projected_context: serde_json::json!({
+            "history_entries": history.entries.len(),
+            "memory_mounts": priors.memory_mounts,
+        }),
+        remaining_budget: episode.budget,
+    };
+
+    let shield = DeterministicShield;
+    match shield.admit(&episode, proposal) {
+        ShieldVerdict::Admit(Proposal::InvokeAction(action)) => StatelessTransition::DispatchAction {
+            action,
+            belief,
+            next_episode: episode,
+        },
+        ShieldVerdict::Admit(Proposal::ActivateOption {
+            option_id,
+            child_shield,
+            child_budget,
+        }) => StatelessTransition::ActivateOption {
+            option_id,
+            child_shield,
+            child_budget,
+            belief,
+            next_episode: episode,
+        },
+        ShieldVerdict::Admit(Proposal::Terminate { output }) => {
+            episode.terminal = true;
+            StatelessTransition::Complete {
+                output,
+                belief,
+                next_episode: episode,
+            }
+        }
+        ShieldVerdict::Admit(Proposal::RequestAssistance { reason }) => {
+            StatelessTransition::Suspend {
+                reason: SuspendReason::AwaitExternalObservation { reason },
+                belief,
+                next_episode: episode,
+            }
+        }
+        ShieldVerdict::Suspend(reason) => StatelessTransition::Suspend {
+            reason,
+            belief,
+            next_episode: episode,
+        },
+        ShieldVerdict::Deny(violation) => {
+            episode.terminal = true;
+            StatelessTransition::Halt {
+                violation,
+                belief,
+                next_episode: episode,
+            }
+        }
     }
 }
