@@ -56,3 +56,45 @@ jobs:
         run: pnpm --dir console typecheck
       - name: Build Console web shell
         run: pnpm --dir console build
+
+  postgres-and-mysql-oracle:
+    name: Real PostgreSQL 16 & MySQL 8.0 Differential Oracle TCK
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: openma
+          POSTGRES_PASSWORD: openma_ci_password
+          POSTGRES_DB: openma_v2_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U openma -d openma_v2_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: openma_ci_password
+          MYSQL_DATABASE: openma_v2_test
+          MYSQL_USER: openma
+          MYSQL_PASSWORD: openma_ci_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uopenma -popenma_ci_password"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run 6-CAS Differential Oracle TCK on real PostgreSQL 16 & MySQL 8.0
+        env:
+          OPENMA_REQUIRE_PG_MYSQL: "1"
+          OPENMA_TEST_POSTGRES_URL: postgres://openma:openma_ci_password@127.0.0.1:5432/openma_v2_test
+          OPENMA_TEST_MYSQL_URL: mysql://openma:openma_ci_password@127.0.0.1:3306/openma_v2_test
+        run: cargo test -p openma-storage --test storage_oracle -- --nocapture

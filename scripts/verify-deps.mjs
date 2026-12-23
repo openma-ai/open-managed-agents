@@ -433,8 +433,11 @@ function checkConsoleGraphAxioms() {
     /\bEnvironmentBondPlugin\b/,
     /\bMcpBondPlugin\b/,
     /\bCodeModeBondPlugin\b/,
+    /\bServerToolBondPlugin\b/,
     /\bcreateApiKeyAuthPlugin\b/,
     /\bApiKeyAuthPluginUi\b/,
+    /\bcreateOidcCookieAuthPlugin\b/,
+    /\bmakeOidcCookieAuthPluginLayer\b/,
   ];
   for (const file of webFiles) {
     const rel = relative(ROOT, file).replaceAll("\\", "/");

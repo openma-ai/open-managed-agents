@@ -127,3 +127,13 @@ pub trait MatterBondPort: Send + Sync {
         now_ms: i64,
     ) -> Result<serde_json::Value, String>;
 }
+
+/// Narrow Ring 3 port for shielded Server Tools (`web_fetch`, `web_search`) without coupling
+/// `api.rs` or `brain.rs` to concrete `openma-bond-server-tool` internals.
+#[async_trait]
+pub trait ServerToolBondPort: Send + Sync {
+    async fn invoke(
+        &self,
+        req: openma_core::bonds::ServerToolRequest,
+    ) -> openma_core::bonds::ServerToolResponse;
+}

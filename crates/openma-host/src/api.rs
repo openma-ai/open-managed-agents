@@ -27,7 +27,7 @@ use tower_http::cors::CorsLayer;
 use crate::auth::{AuthError, AuthShell};
 use crate::doorbell::SessionDoorbell;
 use crate::idempotency::{HttpIdempotencyStore, IdemLookup};
-use crate::ports::{CodeModeBondPort, MatterBondPort, McpBondPort};
+use crate::ports::{CodeModeBondPort, MatterBondPort, McpBondPort, ServerToolBondPort};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -39,6 +39,7 @@ pub struct AppState {
     pub mcp_port: Option<Arc<dyn McpBondPort>>,
     pub code_mode_port: Option<Arc<dyn CodeModeBondPort>>,
     pub matter_port: Option<Arc<dyn MatterBondPort>>,
+    pub server_tool_port: Option<Arc<dyn ServerToolBondPort>>,
     pub mcp_wake: Arc<Notify>,
     pub mcp_ready_notify: Arc<Notify>,
     id_seq: Arc<AtomicU64>,
@@ -55,6 +56,7 @@ impl AppState {
             mcp_port: None,
             code_mode_port: None,
             matter_port: None,
+            server_tool_port: None,
             mcp_wake: Arc::new(Notify::new()),
             mcp_ready_notify: Arc::new(Notify::new()),
             id_seq: Arc::new(AtomicU64::new(1)),
@@ -73,6 +75,11 @@ impl AppState {
 
     pub fn with_matter_port(mut self, matter_port: Arc<dyn MatterBondPort>) -> Self {
         self.matter_port = Some(matter_port);
+        self
+    }
+
+    pub fn with_server_tool_port(mut self, server_tool_port: Arc<dyn ServerToolBondPort>) -> Self {
+        self.server_tool_port = Some(server_tool_port);
         self
     }
 
@@ -108,6 +115,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/bonds", post(upsert_bond).get(list_bonds))
         .route("/v1/bonds/code-mode/runs", post(run_code_mode_step))
         .route("/v1/bonds/matter/inbound", post(ingest_matter_inbound))
+        .route("/v1/bonds/server-tools/invoke", post(invoke_server_tool))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -722,4 +730,51 @@ async fn ingest_matter_inbound(
         }
         Err(msg) => json_error(StatusCode::BAD_REQUEST, "matter_inbound_error", msg),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct InvokeServerToolHttpReq {
+    #[serde(default)]
+    call_id: Option<String>,
+    tool_name: String,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
+    #[serde(default)]
+    input: serde_json::Value,
+}
+
+async fn invoke_server_tool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InvokeServerToolHttpReq>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.server_tool_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "server_tool_bond_unavailable",
+            "ServerToolBondPort is not mounted on this host",
+        );
+    };
+    let wire_req = openma_core::bonds::ServerToolRequest {
+        call_id: req.call_id.unwrap_or_else(|| state.next_id("st")),
+        tool_name: req.tool_name,
+        workspace_id: principal.workspace_id,
+        session_id: req.session_id,
+        allowed_hosts: req.allowed_hosts,
+        input: req.input,
+    };
+    let resp = port.invoke(wire_req).await;
+    let status = match &resp {
+        openma_core::bonds::ServerToolResponse::Ok { .. } => StatusCode::OK,
+        openma_core::bonds::ServerToolResponse::Denied { .. } => StatusCode::FORBIDDEN,
+        openma_core::bonds::ServerToolResponse::Ambiguous { .. } => StatusCode::GATEWAY_TIMEOUT,
+        openma_core::bonds::ServerToolResponse::Failed { .. } => StatusCode::BAD_GATEWAY,
+    };
+    (status, Json(resp)).into_response()
 }

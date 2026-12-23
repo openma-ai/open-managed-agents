@@ -7,6 +7,7 @@ import {
   EnvironmentBondPluginUi,
   McpBondPluginUi,
   OpenMatterBondPluginUi,
+  ServerToolBondPluginUi,
   createApiKeyAuthPluginUi,
 } from "./plugins/builtin.tsx";
 
@@ -16,6 +17,7 @@ const bondPlugins = [
   EnvironmentBondPluginUi,
   McpBondPluginUi,
   CodeModeBondPluginUi,
+  ServerToolBondPluginUi,
 ];
 const apiBaseUrl = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_OPENMA_API_URL;
 

@@ -86,3 +86,11 @@ export const CodeModeBondPluginDescriptor: BondPluginDescriptor = {
   navItems: [{ id: "code-mode-runs", label: "Code Mode (Durable)", route: "/bonds/code-mode" }],
   sessionPanels: [{ id: "code-mode-replay", title: "Durable Code-Mode Replay" }],
 };
+
+export const ServerToolBondPluginDescriptor: BondPluginDescriptor = {
+  id: "bond-server-tool",
+  kind: "server_tool",
+  displayName: "Server Tools (SSRF Shield)",
+  navItems: [{ id: "server-tools", label: "Server Tools", route: "/bonds/server-tools" }],
+  sessionPanels: [{ id: "server-tool-policy", title: "Server Tool SSRF & Allowlist" }],
+};

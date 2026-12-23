@@ -12,12 +12,14 @@ use openma_bond_matter::{MatterChannelStore, SqlxSqliteMatterStore};
 use openma_bond_mcp::{
     DemoMcpTransport, McpBondStore, McpBondWorker, McpWorkerConfig, SqlxSqliteMcpBondStore,
 };
+use openma_bond_server_tool::ServerToolPolicy;
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::ApiKeyAuthShell;
 use openma_host::bond_adapters::{
     CodeModeBondPortAdapter, LocalEnvironmentBondFactory, LocalLogMatterClient,
     MatterBondPortAdapter, McpBondPortAdapter, RemoteEnvironmentBondFactory,
+    ServerToolBondPortAdapter,
 };
 use openma_host::brain::{BrainConfig, BrainRunner};
 use openma_host::model_port::DefaultModelPort;
@@ -426,7 +428,10 @@ async fn main() {
 
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(&api_key, "default", "operator"));
     let mut state = AppState::new(storage.clone(), auth)
-        .with_code_mode_port(Arc::new(CodeModeBondPortAdapter::new(storage.clone())));
+        .with_code_mode_port(Arc::new(CodeModeBondPortAdapter::new(storage.clone())))
+        .with_server_tool_port(Arc::new(ServerToolBondPortAdapter::new(
+            ServerToolPolicy::default(),
+        )));
     let mcp_port = mcp_store
         .as_ref()
         .map(|ms| Arc::new(McpBondPortAdapter::new(ms.clone())) as Arc<dyn openma_host::ports::McpBondPort>);
