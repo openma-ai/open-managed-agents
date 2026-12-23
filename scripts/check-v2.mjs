@@ -4,19 +4,21 @@
  *
  * Checks:
  *  1. Formal model checking (--fairness weak) + anti-vacuity mutation testing (--mutate) on all .ilvm specs
- *  2. Compiled ledger (spec/ledger.ilvm) path & zero-drift Markdown verification (spec/invariants.md)
- *  3. Byte-for-byte zero-drift check of generated Rust (kernel + outer bonds) and TypeScript ILVM cores
- *  4. Ring 1 Pure Sans-I/O & Zero-Bond-Coupling boundary check on crates/openma-core
- *  5. Ring 3 Host Port boundary check (api.rs & brain.rs never import concrete openma-bond-* crates)
- *  6. Plugin-first Console boundary check (console/web/src/App.tsx has zero hardcoded Auth/Matter coupling)
- *  7. Cargo workspace tests + wasm32 checks for openma-core & openma-wasm
- *  8. Console Engine (Effect-TS + ILVM) tests, typecheck, and Vite production build
+ *  2. Cross-ring ILVM product compose verification (untruncated) + strict-AG negative decoupling proof
+ *  3. AST-level pure core check (`ilvm check crates/openma-core/src --purity-check`)
+ *  4. Compiled ledger (spec/ledger.ilvm) path & zero-drift Markdown verification (spec/invariants.md)
+ *  5. Byte-for-byte zero-drift check of generated Rust (kernel + outer bonds) and TypeScript ILVM cores
+ *  6. Formal transitive dependency graph verification (`scripts/verify-deps.mjs`, AX-0..AX-7 + 6/6 anti-vacuity)
+ *  7. Ring 1 Pure Sans-I/O source guard on crates/openma-core
+ *  8. Cargo workspace tests + wasm32 checks for openma-core & openma-wasm
+ *  9. Console Engine (Effect-TS + ILVM) tests, typecheck, and Vite production build
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { verifyAllDependencyAxioms } from "./verify-deps.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -86,8 +88,8 @@ function walkFiles(dir, ext) {
   return results;
 }
 
-function checkPureCoreBoundary() {
-  console.log("\n==> Checking crates/openma-core pure Sans-I/O & zero-Bond-coupling boundary");
+function checkPureCoreSourceBoundary() {
+  console.log("\n==> Checking crates/openma-core pure Sans-I/O source guard");
   const forbiddenPatterns = [
     /\btokio\b/,
     /\bsqlx\b/,
@@ -104,10 +106,6 @@ function checkPureCoreBoundary() {
     /\bmcp_leases\b/,
     /\benv_leases\b/,
   ];
-  const manifest = readFileSync(join(ROOT, "crates/openma-core/Cargo.toml"), "utf8");
-  if (/openma-bond-/.test(manifest)) {
-    throw new Error("Pure kernel violation: crates/openma-core/Cargo.toml must never depend on outer bonds");
-  }
   const files = walkFiles(join(ROOT, "crates/openma-core/src"), ".rs");
   for (const file of files) {
     const content = readFileSync(file, "utf8");
@@ -117,32 +115,62 @@ function checkPureCoreBoundary() {
       }
     }
   }
-  console.log(`OK: ${files.length} openma-core source files verified pure Sans-I/O and free of outer Bond tables/crates.`);
+  console.log(`OK: ${files.length} openma-core source files verified pure Sans-I/O and free of outer Bond symbols.`);
 }
 
-function checkHostPortBoundary() {
-  console.log("\n==> Checking crates/openma-host/src/{api,brain}.rs narrow Bond port isolation");
-  for (const rel of ["crates/openma-host/src/api.rs", "crates/openma-host/src/brain.rs"]) {
-    const src = readFileSync(join(ROOT, rel), "utf8");
-    for (const forbidden of [/\bopenma_bond_mcp\b/, /\bopenma_bond_env_local\b/]) {
-      if (forbidden.test(src)) {
-        throw new Error(`Ring 3 Host port boundary violation in ${rel}: matched forbidden ${forbidden}`);
-      }
-    }
+function runComposeProof(label, specA, specB, maxStates, jointInvariant) {
+  console.log(`\n==> ilvm compose [${label}] (untruncated product check)`);
+  const out = execFileSync(
+    "ilvm",
+    [
+      "compose",
+      specA,
+      specB,
+      "--max-states",
+      String(maxStates),
+      "--joint-invariant",
+      jointInvariant,
+      "--format",
+      "json",
+    ],
+    { cwd: ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+  );
+  const report = JSON.parse(out);
+  if (report.status !== "OK" || report.truncated !== false) {
+    throw new Error(
+      `Cross-ring compose proof '${label}' failed or truncated: status=${report.status} truncated=${report.truncated} states=${report.states_explored}`,
+    );
   }
-  console.log("OK: api.rs and brain.rs depend strictly on narrow Ring 3 ports (zero concrete Bond imports).");
+  console.log(
+    `OK compose [${label}]: ${report.states_explored} product states, ${report.edges_explored} edges, truncated=false.`,
+  );
 }
 
-function checkConsolePluginBoundary() {
-  console.log("\n==> Checking console/web/src/App.tsx plugin isolation boundary");
-  const appSource = readFileSync(join(ROOT, "console/web/src/App.tsx"), "utf8");
-  const forbidden = [/better-auth/, /OpenMatterBondPlugin/, /EnvironmentBondPlugin/, /createApiKeyAuthPlugin/];
-  for (const pattern of forbidden) {
-    if (pattern.test(appSource)) {
-      throw new Error(`Console plugin boundary violation in App.tsx: matched forbidden ${pattern}`);
-    }
+function runStrictAgNegativeProof() {
+  console.log("\n==> ilvm compose [strict-AG negative proof: sync Kernel->MCP RPC must violate AG]");
+  const res = spawnSync(
+    "ilvm",
+    [
+      "compose",
+      "spec/protocols/kernel/thread_event_log.ilvm",
+      "spec/protocols/bonds/mcp_bond_discovery.ilvm",
+      "--link",
+      "a:cas_commit_step=execute_tools_call",
+      "--strict-ag",
+      "--format",
+      "json",
+    ],
+    { cwd: ROOT, encoding: "utf8" },
+  );
+  const report = JSON.parse(res.stdout || "{}");
+  if (report.status !== "FAIL" || report.violation?.invariant_id !== "AG_ASSUMPTION_VIOLATED") {
+    throw new Error(
+      `Expected strict-AG negative proof to reject sync Kernel->MCP coupling with AG_ASSUMPTION_VIOLATED, got: ${res.stdout}`,
+    );
   }
-  console.log("OK: console/web/src/App.tsx has zero hardcoded Auth or Bond implementations.");
+  console.log(
+    `OK strict-AG negative proof: synchronous Kernel->MCP link rejected (${report.violation.invariant_id} in ${report.states_explored} states), formally proving EventLog decoupling.`,
+  );
 }
 
 function checkIlvmZeroDrift() {
@@ -163,6 +191,27 @@ function checkIlvmZeroDrift() {
         console.log(`OK zero-drift: ${f.committed}`);
       }
     }
+
+    // AST-level purity verification of Ring 1 openma-core
+    run("ilvm", ["check", "crates/openma-core/src", "--purity-check"]);
+
+    // Untruncated cross-ring ILVM product compose verification
+    runComposeProof(
+      "OuterBond Isolation: EnvironmentBond x McpBond",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      "spec/protocols/bonds/mcp_bond_discovery.ilvm",
+      100000,
+      "((a.instance_state == Tombstoned) => (a.token_state == Revoked)) && ((b.call_state == InFlight) => (b.lease == Active && b.discovery == Ready)) && ((b.discovery == AuthFailed) => !b.cooldown_active)",
+    );
+    runComposeProof(
+      "Cross-Ring: Kernel ThreadEventLog x EnvironmentBond",
+      "spec/protocols/kernel/thread_event_log.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      300000,
+      "((a.phase == Terminated) => (a.lease == Free && a.open_calls == 0)) && ((b.token_state == Bound) => (b.instance_state == Active && b.lease_clock == Valid)) && !(a.ambiguous_pending && a.lease == Held)",
+    );
+    runStrictAgNegativeProof();
+
     run("ilvm", [
       "check",
       "spec/ledger.ilvm",
@@ -184,9 +233,8 @@ if (!skipIlvm) {
 } else {
   console.log("\n==> Skipping ILVM CLI checks (--no-ilvm)");
 }
-checkPureCoreBoundary();
-checkHostPortBoundary();
-checkConsolePluginBoundary();
+verifyAllDependencyAxioms();
+checkPureCoreSourceBoundary();
 if (!process.argv.includes("--boundaries-only")) {
   run("cargo", ["test", "--workspace"]);
   run("cargo", ["check", "-p", "openma-core", "--target", "wasm32-unknown-unknown"]);

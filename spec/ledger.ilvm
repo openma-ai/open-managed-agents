@@ -111,6 +111,15 @@ obligation INV-SEC1 {
   description: "Pure kernel Sans-I/O isolation and pluggable outer Auth/Bond boundaries",
   formal: "`crates/openma-core` forbids `unsafe`, I/O, network, filesystem, wall clock, and vendor auth/sandbox SDKs, compiling cleanly to `wasm32-unknown-unknown`; `console/web/src/App.tsx` contains zero hardcoded Auth or Bond implementations",
   modules: ["crates/openma-core/src/lib.rs", "console/engine/src/plugins/auth.ts", "console/engine/src/plugins/bond.ts"],
-  gate: "Slot 1 (scripts/check-v2.mjs Boundary Gate + wasm32-unknown-unknown Check)",
+  gate: "Slot 1 (scripts/check-v2.mjs + ilvm --purity-check + wasm32-unknown-unknown)",
   anti_vacuity: "hot-plugs AuthPlugin and BondPlugin (OpenMatter + Environment) via Effect Layers",
+}
+
+obligation INV-SEC2 {
+  category: Security,
+  description: "Formal Five-Ring Onion transitive dependency DAG axioms and cross-ring protocol isolation",
+  formal: "Over complete resolved transitive closure `E+` from `cargo metadata`: `AX-0` closed-world ring classification, `AX-1` strict DAG acyclicity, `AX-2` `openma-core` zero workspace deps & zero transitive I/O/async/DB/RNG crates, `AX-3/AX-4` `openma-wasm`/`openma-storage` inward-only `<= {openma-core}`, `AX-5` `bonds/*` inward-only `<= {openma-core, openma-storage}` with zero lateral Bond-to-Bond reachability, `AX-6/AX-7` allowlist-only composition roots for `openma-host` and `console/{engine,web}`, backed by untruncated cross-ring `ilvm compose` proofs",
+  modules: ["scripts/verify-deps.mjs", "scripts/check-v2.mjs", "crates/openma-host/src/ports.rs"],
+  gate: "Slot 1 (Formal Graph Axiom Verifier AX-0..AX-7 + 6/6 Anti-Vacuity Mutants + Untruncated ILVM Compose)",
+  anti_vacuity: "runAntiVacuitySelfTests kills 6/6 synthetic violation graphs (cycle, 2-hop core->tokio, storage->bond, bond->host, lateral bond coupling, unclassified crate)",
 }
