@@ -104,7 +104,15 @@ class PlacementAcpRuntime implements AcpRuntime {
     });
     let session: AcpSession;
     try { session = await runtime.start(engineOptions); }
-    catch (error) { throw (child && await awaitSandboxAcpTransportError(child)) ?? error; }
+    catch (error) {
+      if (!child) throw error;
+      // Common requests SIGTERM on failed initialization, but returns no
+      // session to supervise. Still require the original child's exit.
+      const failure = await awaitSandboxAcpTransportError(child) ?? error;
+      if (failure instanceof SandboxGoneError) throw failure;
+      await supervisedDispose(child, this.cancelGraceMs);
+      throw failure;
+    }
     if (!child) {
       await session.dispose().catch(() => undefined);
       throw new Error("ACP runtime initialized without a child process");
@@ -165,9 +173,9 @@ function withChildLiveness(
       if (property === "dispose") {
         return () => {
           disposal ??= supervisedDispose(
-            target,
             child,
             cancelGraceMs,
+            target,
             () => { liveness.alive = false; },
           );
           return disposal;
@@ -180,10 +188,10 @@ function withChildLiveness(
 }
 
 async function supervisedDispose(
-  session: AcpSession,
   child: ChildHandle,
   cancelGraceMs: number,
-  markDead: () => void,
+  session?: AcpSession,
+  markDead?: () => void,
 ): Promise<void> {
   const transportError = sandboxAcpTransportError(child);
   if (transportError instanceof SandboxGoneError) throw transportError;
@@ -192,12 +200,10 @@ async function supervisedDispose(
   const startedAt = Date.now();
   let exitCause: unknown;
   const observedExit = child.exited.catch(cause => { exitCause = cause; throw cause; });
-  void session.dispose().catch(() => undefined);
-  if (await finishesWithin(observedExit, cancelGraceMs)) {
-    markDead();
-    return;
-  }
-  markDead();
+  void session?.dispose().catch(() => undefined);
+  const exited = await finishesWithin(observedExit, cancelGraceMs);
+  markDead?.();
+  if (exited) return;
   let killCause: unknown;
   const stopped = Promise.all([
     child.kill("SIGKILL").catch(cause => { killCause = cause; throw cause; }),
@@ -211,7 +217,7 @@ async function supervisedDispose(
       { cause: exitCause ?? killCause },
     ), {
       phase: "cleanup_failed",
-      acpSessionId: session.acpSessionId,
+      acpSessionId: session?.acpSessionId,
       startedAt: new Date(startedAt).toISOString(),
       elapsedMs: Date.now() - startedAt,
     });
