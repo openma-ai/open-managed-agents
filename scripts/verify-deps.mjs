@@ -8,8 +8,8 @@
  * and Console TypeScript package/import graphs.
  *
  * Built-in Anti-Vacuity Guarantee:
- *   Before verifying the live repository, executes 6 adversarial synthetic violation graphs
- *   against the exact same `verifyRustGraphAxioms` engine and asserts 6/6 kills (100%).
+ *   Before verifying the live repository, executes 7 adversarial synthetic violation graphs
+ *   against the exact same `verifyRustGraphAxioms` engine and asserts 7/7 kills (100%).
  */
 
 import { execFileSync } from "node:child_process";
@@ -187,13 +187,25 @@ export function verifyRustGraphAxioms(nodes, edges) {
         }
       }
     }
+
+    // AX-5b: Ring 3 Shells — peer isolation (openma-host / openma-vercel / openma-worker-cf must NOT depend on each other)
+    if (ring === "Ring3Shell") {
+      for (const dep of wsReach) {
+        if (rings.get(dep) === "Ring3Shell") {
+          violations.push({
+            axiom: "AX-5b_RING3_PEER_ISOLATION",
+            message: `Ring3Shell '${pkg}' must not depend laterally on sibling Ring3Shell '${dep}'`,
+          });
+        }
+      }
+    }
   }
 
   return violations;
 }
 
 /**
- * Anti-Vacuity Self-Test: proves our formal verifier kills 6/6 synthetic architecture violations.
+ * Anti-Vacuity Self-Test: proves our formal verifier kills 7/7 synthetic architecture violations.
  */
 function runAntiVacuitySelfTests() {
   const baseNodes = () =>
@@ -202,6 +214,8 @@ function runAntiVacuitySelfTests() {
       ["openma-wasm", { workspace: true, manifestPath: "crates/openma-wasm/Cargo.toml" }],
       ["openma-storage", { workspace: true, manifestPath: "crates/openma-storage/Cargo.toml" }],
       ["openma-host", { workspace: true, manifestPath: "crates/openma-host/Cargo.toml" }],
+      ["openma-vercel", { workspace: true, manifestPath: "crates/openma-vercel/Cargo.toml" }],
+      ["openma-worker-cf", { workspace: true, manifestPath: "crates/openma-worker-cf/Cargo.toml" }],
       ["openma-bond-mcp", { workspace: true, manifestPath: "bonds/mcp/Cargo.toml" }],
       ["openma-bond-env-local", { workspace: true, manifestPath: "bonds/env-local/Cargo.toml" }],
     ]);
@@ -213,6 +227,8 @@ function runAntiVacuitySelfTests() {
       ["openma-bond-mcp", new Set(["openma-core", "openma-storage"])],
       ["openma-bond-env-local", new Set(["openma-core"])],
       ["openma-host", new Set(["openma-core", "openma-storage", "openma-bond-mcp", "openma-bond-env-local"])],
+      ["openma-vercel", new Set(["openma-core", "openma-storage"])],
+      ["openma-worker-cf", new Set(["openma-core", "openma-storage"])],
     ]);
 
   // Sanity: clean baseline has 0 violations
@@ -267,6 +283,13 @@ function runAntiVacuitySelfTests() {
       expectedAxiom: "AX-5_BOND_ISLAND_NO_LATERAL",
       mutate(_nodes, edges) {
         edges.get("openma-bond-mcp").add("openma-bond-env-local");
+      },
+    },
+    {
+      name: "M_RING3_PEER_LATERAL",
+      expectedAxiom: "AX-5b_RING3_PEER_ISOLATION",
+      mutate(_nodes, edges) {
+        edges.get("openma-vercel").add("openma-host");
       },
     },
   ];
@@ -408,6 +431,8 @@ function checkConsoleGraphAxioms() {
     /\bbetter-auth\b/,
     /\bOpenMatterBondPlugin\b/,
     /\bEnvironmentBondPlugin\b/,
+    /\bMcpBondPlugin\b/,
+    /\bCodeModeBondPlugin\b/,
     /\bcreateApiKeyAuthPlugin\b/,
     /\bApiKeyAuthPluginUi\b/,
   ];

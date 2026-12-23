@@ -5,8 +5,12 @@ members = [
     "crates/openma-wasm",
     "crates/openma-storage",
     "crates/openma-host",
+    "crates/openma-vercel",
+    "crates/openma-worker-cf",
     "bonds/env-local",
     "bonds/mcp",
+    "bonds/code-mode",
+    "bonds/matter",
 ]
 
 [workspace.package]

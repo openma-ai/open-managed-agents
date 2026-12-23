@@ -1,5 +1,7 @@
 import {
+  CodeModeBondPluginDescriptor,
   EnvironmentBondPluginDescriptor,
+  McpBondPluginDescriptor,
   OpenMatterBondPluginDescriptor,
   makeApiKeyAuthPluginLayer,
 } from "@openma/console-engine";
@@ -57,6 +59,49 @@ export const EnvironmentBondPluginUi: BondPluginUi = {
     <div className="rounded border border-zinc-800 bg-zinc-900/50 p-3 text-xs text-zinc-300">
       <div className="font-medium text-zinc-100">Environment Lease &amp; FUSE</div>
       <div className="mt-1 text-zinc-400">Session {sessionId} — lease isolated inside Environment Bond.</div>
+    </div>
+  ),
+};
+
+export const McpBondPluginUi: BondPluginUi = {
+  descriptor: McpBondPluginDescriptor,
+  renderPage: () => (
+    <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-2">
+      <h2 className="text-sm font-semibold text-zinc-100">MCP Bond (EventLog-Decoupled Async Worker)</h2>
+      <p className="text-xs text-zinc-400">
+        Private 3-table store (thread_mcp_states / mcp_tool_schemas / mcp_leases), 3-attempt transient
+        tools/list warmup, Compaction Prompt Cache prefix freeze, zero-cooldown 401/403 fast-fail, and
+        strict non-replay on Ambiguous tools/call.
+      </p>
+    </section>
+  ),
+  renderSessionPanel: (sessionId) => (
+    <div className="rounded border border-zinc-800 bg-zinc-900/50 p-3 text-xs text-zinc-300">
+      <div className="font-medium text-zinc-100">MCP Discovery &amp; Prefix Freeze</div>
+      <div className="mt-1 text-zinc-400">
+        Session {sessionId} — frozen schema window active; deferred tools unlocked monotonically via tool_search.
+      </div>
+    </div>
+  ),
+};
+
+export const CodeModeBondPluginUi: BondPluginUi = {
+  descriptor: CodeModeBondPluginDescriptor,
+  renderPage: () => (
+    <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-2">
+      <h2 className="text-sm font-semibold text-zinc-100">Durable Code Mode (Runtime-Agnostic Replay)</h2>
+      <p className="text-xs text-zinc-400">
+        Deterministic EventLog-memoized multi-step scripts surviving Cold Hibernation (RequiresAction)
+        across openma-host, Cloudflare Workers (wasm32), and Vercel Functions with ILVM-verified at-most-once dispatch.
+      </p>
+    </section>
+  ),
+  renderSessionPanel: (sessionId) => (
+    <div className="rounded border border-zinc-800 bg-zinc-900/50 p-3 text-xs text-zinc-300">
+      <div className="font-medium text-zinc-100">Durable Code-Mode Replay</div>
+      <div className="mt-1 text-zinc-400">
+        Session {sessionId} — completed steps replay from EventLog in 0ms; Ambiguous halts fail-closed.
+      </div>
     </div>
   ),
 };

@@ -54,6 +54,16 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/code_mode_durable.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "bonds/code-mode/src/generated/code_mode_durable_v1.rs",
+        generatedFile: "code_mode_durable_v1.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/console/console_session_stream.ilvm",
     emitArgs: ["--emit", "ts", "--adapter", "effect"],
     files: [
@@ -105,6 +115,7 @@ function checkPureCoreSourceBoundary() {
     /\bmcp_tool_schemas\b/,
     /\bmcp_leases\b/,
     /\benv_leases\b/,
+    /\bmatter_channel_bindings\b/,
   ];
   const files = walkFiles(join(ROOT, "crates/openma-core/src"), ".rs");
   for (const file of files) {
@@ -204,6 +215,13 @@ function checkIlvmZeroDrift() {
       "((a.instance_state == Tombstoned) => (a.token_state == Revoked)) && ((b.call_state == InFlight) => (b.lease == Active && b.discovery == Ready)) && ((b.discovery == AuthFailed) => !b.cooldown_active)",
     );
     runComposeProof(
+      "OuterBond Isolation: CodeModeDurable x EnvironmentBond",
+      "spec/protocols/bonds/code_mode_durable.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      100000,
+      "((a.phase == Executing || a.phase == StepInFlight) => a.lease == Held) && ((a.phase == ParkedCold) => (a.lease == Free && a.pending_step_open)) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
+    );
+    runComposeProof(
       "Cross-Ring: Kernel ThreadEventLog x EnvironmentBond",
       "spec/protocols/kernel/thread_event_log.ilvm",
       "spec/protocols/bonds/environment_bond_lease.ilvm",
@@ -239,6 +257,7 @@ if (!process.argv.includes("--boundaries-only")) {
   run("cargo", ["test", "--workspace"]);
   run("cargo", ["check", "-p", "openma-core", "--target", "wasm32-unknown-unknown"]);
   run("cargo", ["build", "-p", "openma-wasm", "--target", "wasm32-unknown-unknown"]);
+  run("cargo", ["check", "-p", "openma-worker-cf", "--target", "wasm32-unknown-unknown"]);
   run("pnpm", ["--dir", "console", "test"]);
   run("pnpm", ["--dir", "console", "typecheck"]);
   run("pnpm", ["--dir", "console", "build"]);

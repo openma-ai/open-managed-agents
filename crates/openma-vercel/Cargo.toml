@@ -1,0 +1,18 @@
+[package]
+name = "openma-vercel"
+description = "Vercel Serverless Function Ring 3 Runtime Shell for Open Managed Agents v2 — stateless HTTP API + single-shot POMDP cron/webhook step handler."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+openma-core.workspace = true
+openma-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true

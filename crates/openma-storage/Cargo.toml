@@ -5,11 +5,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["sqlx-backend"]
+sqlx-backend = ["dep:sqlx", "dep:tokio"]
+
 [dependencies]
 async-trait.workspace = true
 openma-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
 tokio.workspace = true

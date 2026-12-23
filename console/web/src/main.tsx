@@ -3,13 +3,20 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App.tsx";
 import "./index.css";
 import {
+  CodeModeBondPluginUi,
   EnvironmentBondPluginUi,
+  McpBondPluginUi,
   OpenMatterBondPluginUi,
   createApiKeyAuthPluginUi,
 } from "./plugins/builtin.tsx";
 
 const authPlugin = createApiKeyAuthPluginUi();
-const bondPlugins = [OpenMatterBondPluginUi, EnvironmentBondPluginUi];
+const bondPlugins = [
+  OpenMatterBondPluginUi,
+  EnvironmentBondPluginUi,
+  McpBondPluginUi,
+  CodeModeBondPluginUi,
+];
 const apiBaseUrl = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_OPENMA_API_URL;
 
 createRoot(document.getElementById("root")!).render(

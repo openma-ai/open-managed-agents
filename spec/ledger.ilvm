@@ -70,6 +70,15 @@ obligation INV-S7 {
   anti_vacuity: "mcp_bond_discovery_anti_vacuity_catches_unleased_call_and_auth_cooldown",
 }
 
+obligation INV-S8 {
+  category: Safety,
+  description: "Runtime-agnostic Durable code_mode step monotonicity, lease-phase binding, Cold Hibernation, and fail-closed Ambiguous halt",
+  formal: "`steps_completed <= steps_dispatched && steps_replayed <= steps_completed`; `(phase == Executing || phase == StepInFlight) => lease == Held && resume_epoch >= 1`; `phase == ParkedCold => lease == Free && pending_step_open`; `HaltedAmbiguous` absorbs with `terminal_rank == 1` and forbids blind step re-execution",
+  modules: ["bonds/code-mode/src/generated/code_mode_durable_v1.rs", "bonds/code-mode/src/executor.rs"],
+  gate: "Slot 2 (ILVM BFS + Mutate 6/6) + Cross-Runtime Cold Hibernation E2E (InMemory & SQLite)",
+  anti_vacuity: "code_mode_ilvm_anti_vacuity_catches_broken_lease_and_replay_bounds",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -106,6 +115,15 @@ obligation INV-L4 {
   anti_vacuity: "mcp_bond_discovery_prefix_freeze_and_ambiguous_call_non_replay",
 }
 
+obligation INV-L5 {
+  category: Liveness,
+  description: "Durable code_mode in-flight/cold-parked steps settle and executing runs always yield or terminate",
+  formal: "Weak fairness: `(phase == StepInFlight || phase == ParkedCold) ~> (phase == Idle || phase == Executing || phase == Completed || phase == HaltedAmbiguous)` and `phase == Executing ~> (phase == Idle || phase == Completed || phase == HaltedAmbiguous || phase == StepInFlight || phase == ParkedCold)`",
+  modules: ["bonds/code-mode/src/generated/code_mode_durable_v1.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 236 states, 403 edges, untruncated)",
+  anti_vacuity: "durable_code_mode_survives_cold_hibernation_across_runtimes_in_memory_and_sqlite",
+}
+
 obligation INV-SEC1 {
   category: Security,
   description: "Pure kernel Sans-I/O isolation and pluggable outer Auth/Bond boundaries",
@@ -118,8 +136,8 @@ obligation INV-SEC1 {
 obligation INV-SEC2 {
   category: Security,
   description: "Formal Five-Ring Onion transitive dependency DAG axioms and cross-ring protocol isolation",
-  formal: "Over complete resolved transitive closure `E+` from `cargo metadata`: `AX-0` closed-world ring classification, `AX-1` strict DAG acyclicity, `AX-2` `openma-core` zero workspace deps & zero transitive I/O/async/DB/RNG crates, `AX-3/AX-4` `openma-wasm`/`openma-storage` inward-only `<= {openma-core}`, `AX-5` `bonds/*` inward-only `<= {openma-core, openma-storage}` with zero lateral Bond-to-Bond reachability, `AX-6/AX-7` allowlist-only composition roots for `openma-host` and `console/{engine,web}`, backed by untruncated cross-ring `ilvm compose` proofs",
+  formal: "Over complete resolved transitive closure `E+` from `cargo metadata`: `AX-0` closed-world ring classification, `AX-1` strict DAG acyclicity, `AX-2` `openma-core` zero workspace deps & zero transitive I/O/async/DB/RNG crates, `AX-3/AX-4` `openma-wasm`/`openma-storage` inward-only `<= {openma-core}`, `AX-5` `bonds/*` inward-only `<= {openma-core, openma-storage}` with zero lateral Bond-to-Bond reachability, `AX-5b` Ring 3 peer non-coupling across `openma-{host,vercel,worker-cf}`, `AX-6/AX-7` allowlist-only composition roots for `openma-host` and `console/{engine,web}`, backed by untruncated cross-ring `ilvm compose` proofs",
   modules: ["scripts/verify-deps.mjs", "scripts/check-v2.mjs", "crates/openma-host/src/ports.rs"],
-  gate: "Slot 1 (Formal Graph Axiom Verifier AX-0..AX-7 + 6/6 Anti-Vacuity Mutants + Untruncated ILVM Compose)",
-  anti_vacuity: "runAntiVacuitySelfTests kills 6/6 synthetic violation graphs (cycle, 2-hop core->tokio, storage->bond, bond->host, lateral bond coupling, unclassified crate)",
+  gate: "Slot 1 (Formal Graph Axiom Verifier AX-0..AX-7 + 7/7 Anti-Vacuity Mutants + Untruncated ILVM Compose)",
+  anti_vacuity: "runAntiVacuitySelfTests kills 7/7 synthetic violation graphs (cycle, 2-hop core->tokio, storage->bond, bond->host, lateral bond coupling, Ring 3 peer coupling, unclassified crate)",
 }

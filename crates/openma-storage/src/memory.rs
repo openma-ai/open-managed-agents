@@ -3,13 +3,13 @@
 //! Serves as the Slot 5 Differential Oracle against PostgreSQL, MySQL, SQLite, and Cloudflare D1.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::RwLock;
 
 use async_trait::async_trait;
 use openma_core::protocol::{
     AgentRecord, BondRecord, SessionEventRecord, SessionRecord, SessionThreadHead,
     SessionThreadLease, SessionWatermarkVector,
 };
-use tokio::sync::RwLock;
 
 use crate::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
 
@@ -123,7 +123,7 @@ impl StoragePort for InMemoryStorage {
         key: &ThreadKey,
         now_ms: i64,
     ) -> Result<SessionThreadHead, StorageError> {
-        let mut guard = self.inner.write().await;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let k = scope(key);
         let head = guard
             .heads
@@ -152,7 +152,7 @@ impl StoragePort for InMemoryStorage {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<SessionThreadLease, StorageError> {
-        let mut guard = self.inner.write().await;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let lease = guard
             .leases
             .get_mut(&scope(key))
@@ -181,7 +181,7 @@ impl StoragePort for InMemoryStorage {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<SessionThreadLease, StorageError> {
-        let mut guard = self.inner.write().await;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let lease = guard
             .leases
             .get_mut(&scope(key))
@@ -203,7 +203,7 @@ impl StoragePort for InMemoryStorage {
         events: &[NewEventInput],
         now_ms: i64,
     ) -> Result<(SessionThreadHead, Vec<SessionEventRecord>), StorageError> {
-        let mut guard = self.inner.write().await;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let head = guard
             .heads
             .get(&scope(key))
@@ -262,7 +262,7 @@ impl StoragePort for InMemoryStorage {
         events: &[NewEventInput],
         patch: &ThreadHeadPatch,
     ) -> Result<(SessionThreadHead, Vec<SessionEventRecord>), StorageError> {
-        let mut guard = self.inner.write().await;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.verify_lease(key, owner_id, epoch)?;
         let head = guard
             .heads
@@ -311,7 +311,7 @@ impl StoragePort for InMemoryStorage {
         consumed_input_seq: u64,
         now_ms: i64,
     ) -> Result<SessionThreadHead, StorageError> {
-        let mut guard = self.inner.write().await;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.verify_lease(key, owner_id, epoch)?;
         let head = guard
             .heads
@@ -359,7 +359,7 @@ impl StoragePort for InMemoryStorage {
         open_calls_count: u64,
         now_ms: i64,
     ) -> Result<SessionThreadHead, StorageError> {
-        let mut guard = self.inner.write().await;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.verify_lease(key, owner_id, epoch)?;
         let head = guard
             .heads
@@ -395,7 +395,7 @@ impl StoragePort for InMemoryStorage {
         key: &ThreadKey,
         after_seq: u64,
     ) -> Result<Vec<SessionEventRecord>, StorageError> {
-        let guard = self.inner.read().await;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let list = guard
             .events
             .get(&scope(key))
@@ -415,7 +415,7 @@ impl StoragePort for InMemoryStorage {
         session_id: &str,
         watermarks: &SessionWatermarkVector,
     ) -> Result<Vec<SessionEventRecord>, StorageError> {
-        let guard = self.inner.read().await;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for ((ws, sess, tid), bucket) in &guard.events {
             if ws == workspace_id && sess == session_id {
@@ -436,7 +436,7 @@ impl StoragePort for InMemoryStorage {
     }
 
     async fn read_head(&self, key: &ThreadKey) -> Result<SessionThreadHead, StorageError> {
-        let guard = self.inner.read().await;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         guard
             .heads
             .get(&scope(key))
@@ -449,7 +449,7 @@ impl StoragePort for InMemoryStorage {
         now_ms: i64,
         limit: usize,
     ) -> Result<Vec<(ThreadKey, SessionThreadHead, u64)>, StorageError> {
-        let guard = self.inner.read().await;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut items: Vec<(i64, ThreadKey, SessionThreadHead, u64)> = guard
             .heads
             .iter()
@@ -479,7 +479,7 @@ impl StoragePort for InMemoryStorage {
     }
 
     async fn create_agent(&self, agent: AgentRecord) -> Result<AgentRecord, StorageError> {
-        let mut guard = self.inner.write().await;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let key = (agent.workspace_id.clone(), agent.agent_id.clone());
         if guard.agents.contains_key(&key) {
             return Err(StorageError::Duplicate(format!("agent {}", agent.agent_id)));
@@ -493,7 +493,7 @@ impl StoragePort for InMemoryStorage {
         workspace_id: &str,
         agent_id: &str,
     ) -> Result<Option<AgentRecord>, StorageError> {
-        let guard = self.inner.read().await;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         Ok(guard
             .agents
             .get(&(workspace_id.to_string(), agent_id.to_string()))
@@ -501,7 +501,7 @@ impl StoragePort for InMemoryStorage {
     }
 
     async fn list_agents(&self, workspace_id: &str) -> Result<Vec<AgentRecord>, StorageError> {
-        let guard = self.inner.read().await;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut items: Vec<AgentRecord> = guard
             .agents
             .values()
@@ -517,7 +517,7 @@ impl StoragePort for InMemoryStorage {
     }
 
     async fn create_session(&self, session: SessionRecord) -> Result<SessionRecord, StorageError> {
-        let mut guard = self.inner.write().await;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let key = (session.workspace_id.clone(), session.session_id.clone());
         if guard.sessions.contains_key(&key) {
             return Err(StorageError::Duplicate(format!(
@@ -534,7 +534,7 @@ impl StoragePort for InMemoryStorage {
         workspace_id: &str,
         session_id: &str,
     ) -> Result<Option<SessionRecord>, StorageError> {
-        let guard = self.inner.read().await;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         Ok(guard
             .sessions
             .get(&(workspace_id.to_string(), session_id.to_string()))
@@ -542,7 +542,7 @@ impl StoragePort for InMemoryStorage {
     }
 
     async fn list_sessions(&self, workspace_id: &str) -> Result<Vec<SessionRecord>, StorageError> {
-        let guard = self.inner.read().await;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut items: Vec<SessionRecord> = guard
             .sessions
             .values()
@@ -558,7 +558,7 @@ impl StoragePort for InMemoryStorage {
     }
 
     async fn upsert_bond(&self, bond: BondRecord) -> Result<BondRecord, StorageError> {
-        let mut guard = self.inner.write().await;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard
             .bonds
             .insert((bond.workspace_id.clone(), bond.bond_id.clone()), bond.clone());
@@ -566,7 +566,7 @@ impl StoragePort for InMemoryStorage {
     }
 
     async fn list_bonds(&self, workspace_id: &str) -> Result<Vec<BondRecord>, StorageError> {
-        let guard = self.inner.read().await;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut items: Vec<BondRecord> = guard
             .bonds
             .values()

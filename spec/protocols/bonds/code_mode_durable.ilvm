@@ -1,0 +1,191 @@
+// Open Managed Agents v2 — Runtime-Agnostic Durable Code-Mode Replay Protocol
+//
+// Models Temporal/Restate-style deterministic EventLog replay for `code_mode` scripts
+// running identically on single binary, distributed microservices, Cloudflare Workers,
+// and Vercel Functions:
+//   - Completed steps replay from EventLog memoization (`steps_replayed <= steps_completed`)
+//   - At-most-once step dispatch (`steps_completed <= steps_dispatched`, no duplicate in-flight)
+//   - Cold Hibernation (`ParkedCold`) releases lease & RAM without losing step progress
+//   - Fail-closed `HaltedAmbiguous` blocks blind replay on uncertain side-effect outcomes
+
+module code_mode_durable version 1
+
+type RunPhase   = enum { Idle, Executing, StepInFlight, ParkedCold, Completed, HaltedAmbiguous }
+type LeaseState = enum { Free, Held }
+
+state CodeModeDurable {
+  phase: RunPhase = Idle,
+  lease: LeaseState = Free,
+  monotonic resume_epoch: u64 = 0,
+  monotonic steps_dispatched: u64 = 0,
+  monotonic steps_completed: u64 = 0,
+  monotonic steps_replayed: u64 = 0,
+  monotonic terminal_rank: u64 = 0,
+  monotonic park_rejects: u64 = 0,
+  pending_step_open: bool = false,
+}
+
+effects {
+  mutating cas_claim_code_run() -> bool;
+  mutating emit_step_call() -> bool;
+  mutating park_cold_hibernation() -> bool;
+  readonly observe_step_result() -> bool;
+}
+
+invariant INV_CM_STEP_MONOTONICITY "Completed steps never exceed dispatched steps; replayed steps never exceed completed" {
+  steps_completed <= steps_dispatched
+    && steps_replayed <= steps_completed
+    && ((pending_step_open) => (steps_dispatched == steps_completed + 1))
+    && ((!pending_step_open) => (steps_dispatched == steps_completed))
+}
+
+invariant INV_CM_LEASE_PHASE_BINDING "Executing and StepInFlight require an active fenced lease; Idle/ParkedCold/Terminal never hold a lease" {
+  ((phase == Executing || phase == StepInFlight) => (lease == Held && resume_epoch >= 1))
+    && ((phase == Idle || phase == ParkedCold || phase == Completed || phase == HaltedAmbiguous) => (lease == Free))
+}
+
+invariant INV_CM_PENDING_STEP_SHAPE "StepInFlight and ParkedCold always have an open step call; Idle/Executing/Completed never do" {
+  ((phase == StepInFlight || phase == ParkedCold) => pending_step_open)
+    && ((phase == Idle || phase == Executing || phase == Completed) => !pending_step_open)
+}
+
+invariant INV_CM_TERMINAL_ABSORBING "Completed and HaltedAmbiguous match CALM terminal_rank == 1 and never resurrect" {
+  ((phase == Completed || phase == HaltedAmbiguous) => (terminal_rank == 1 && lease == Free))
+    && ((terminal_rank == 1) => (phase == Completed || phase == HaltedAmbiguous))
+    && (terminal_rank <= 1)
+}
+
+invariant INV_CM_INIT_CLEAN "Before any lease claim succeeds (resume_epoch == 0), zero steps are dispatched, completed, or replayed" {
+  (resume_epoch == 0) => (
+    (phase == Idle || phase == HaltedAmbiguous)
+      && lease == Free
+      && steps_dispatched == 0
+      && steps_completed == 0
+      && steps_replayed == 0
+      && park_rejects == 0
+      && !pending_step_open
+  )
+}
+
+eventually weak_fair INV_CM_L_INFLIGHT_SETTLES "Any in-flight or cold-parked code_mode step eventually settles to Idle/Executing or halts fail-closed" {
+  (phase == StepInFlight || phase == ParkedCold) ~> (phase == Idle || phase == Executing || phase == Completed || phase == HaltedAmbiguous)
+}
+
+eventually weak_fair INV_CM_L_EXECUTING_PROGRESSES "An executing code_mode run eventually yields a step, releases lease to Idle, completes, or halts fail-closed" {
+  phase == Executing ~> (phase == Idle || phase == Completed || phase == HaltedAmbiguous || phase == StepInFlight || phase == ParkedCold)
+}
+
+flow start_or_resume_run() requires phase == Idle && lease == Free && terminal_rank == 0 && !pending_step_open && resume_epoch < 3 {
+  @claim_run let _ok = perform cas_claim_code_run() on {
+    Rejected  => { return Err("claim_contended"); }
+    Ambiguous => {
+      phase = HaltedAmbiguous;
+      terminal_rank = terminal_rank + 1;
+      return Err("claim_ambiguous_halted");
+    }
+  };
+  resume_epoch = resume_epoch + 1;
+  lease = Held;
+  phase = Executing;
+  // Deterministic EventLog replay of all previously completed steps on resume!
+  if steps_replayed < steps_completed {
+    steps_replayed = steps_completed;
+  }
+  return Ok();
+}
+
+flow dispatch_next_step() requires phase == Executing && lease == Held && !pending_step_open && steps_dispatched < 2 {
+  @emit_step let _ok = perform emit_step_call() on {
+    Rejected  => {
+      lease = Free;
+      phase = Idle;
+      return Err("emit_fence_lost");
+    }
+    Ambiguous => {
+      lease = Free;
+      phase = HaltedAmbiguous;
+      terminal_rank = terminal_rank + 1;
+      return Err("emit_ambiguous_halted");
+    }
+  };
+  steps_dispatched = steps_dispatched + 1;
+  pending_step_open = true;
+  phase = StepInFlight;
+  return Ok();
+}
+
+flow park_into_cold_hibernation() requires phase == StepInFlight && lease == Held && pending_step_open && resume_epoch < 3 && park_rejects < 2 {
+  @park_cold let _ok = perform park_cold_hibernation() on {
+    Rejected  => {
+      park_rejects = park_rejects + 1;
+      return Err("park_cas_result_raced");
+    }
+    Ambiguous => {
+      lease = Free;
+      phase = HaltedAmbiguous;
+      terminal_rank = terminal_rank + 1;
+      return Err("park_ambiguous_halted");
+    }
+  };
+  lease = Free;
+  phase = ParkedCold;
+  return Ok();
+}
+
+flow observe_hot_step_result() requires phase == StepInFlight && lease == Held && pending_step_open {
+  @obs_hot let ok = perform observe_step_result() on {
+    Rejected  => {
+      lease = Free;
+      phase = HaltedAmbiguous;
+      terminal_rank = terminal_rank + 1;
+      return Err("step_rejected_halted");
+    }
+    Ambiguous => {
+      lease = Free;
+      phase = HaltedAmbiguous;
+      terminal_rank = terminal_rank + 1;
+      return Err("step_ambiguous_no_replay");
+    }
+  };
+  if ok {
+    steps_completed = steps_completed + 1;
+    pending_step_open = false;
+    phase = Executing;
+  } else {
+    lease = Free;
+    phase = HaltedAmbiguous;
+    terminal_rank = terminal_rank + 1;
+  }
+  return Ok();
+}
+
+flow wake_from_cold_hibernation() requires phase == ParkedCold && lease == Free && pending_step_open {
+  @obs_cold let ok = perform observe_step_result() on {
+    Rejected  => {
+      phase = HaltedAmbiguous;
+      terminal_rank = terminal_rank + 1;
+      return Err("cold_step_rejected_halted");
+    }
+    Ambiguous => {
+      phase = HaltedAmbiguous;
+      terminal_rank = terminal_rank + 1;
+      return Err("cold_step_ambiguous_no_replay");
+    }
+  };
+  if ok {
+    steps_completed = steps_completed + 1;
+    pending_step_open = false;
+    phase = Idle;
+  } else {
+    phase = HaltedAmbiguous;
+    terminal_rank = terminal_rank + 1;
+  }
+  return Ok();
+}
+
+flow complete_code_run() requires phase == Executing && lease == Held && !pending_step_open && steps_dispatched == steps_completed {
+  lease = Free;
+  phase = Completed;
+  terminal_rank = terminal_rank + 1;
+  return Ok();
+}

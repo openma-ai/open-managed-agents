@@ -239,3 +239,56 @@ pub fn build_settle_thread_batch(
         },
     ]
 }
+
+/// CAS #6: Atomic D1 `db.batch()` statement array for epoch-fenced Cold Hibernation
+/// (`RequiresAction`, lease released, zero RAM held) awaiting isomorphic external calls.
+pub fn build_park_thread_for_calls_batch(
+    key: &ThreadKey,
+    owner_id: &str,
+    epoch: u64,
+    expected_applied_seq: u64,
+    consumed_input_seq: u64,
+    open_calls_count: u64,
+    now_ms: i64,
+) -> Vec<D1Statement> {
+    let ci = consumed_input_seq as i64;
+    let calls = open_calls_count.max(1) as i64;
+    vec![
+        D1Statement {
+            sql: render_cas_sql(SqlDialect::D1, CasStatementKind::EpochGuardCheck),
+            params: vec![
+                D1Param::Int(epoch as i64),
+                D1Param::Text(owner_id.to_string()),
+                D1Param::Int(now_ms),
+                D1Param::Text(key.workspace_id.clone()),
+                D1Param::Text(key.session_id.clone()),
+                D1Param::Text(key.thread_id.clone()),
+            ],
+        },
+        D1Statement {
+            sql: render_cas_sql(SqlDialect::D1, CasStatementKind::ParkThreadForCalls),
+            params: vec![
+                D1Param::Int(ci),
+                D1Param::Int(ci),
+                D1Param::Int(calls),
+                D1Param::Int(now_ms),
+                D1Param::Text(key.workspace_id.clone()),
+                D1Param::Text(key.session_id.clone()),
+                D1Param::Text(key.thread_id.clone()),
+                D1Param::Int(expected_applied_seq as i64),
+            ],
+        },
+        D1Statement {
+            sql: render_cas_sql(SqlDialect::D1, CasStatementKind::ReleaseLeaseOnSettle),
+            params: vec![
+                D1Param::Int(now_ms),
+                D1Param::Int(now_ms),
+                D1Param::Text(key.workspace_id.clone()),
+                D1Param::Text(key.session_id.clone()),
+                D1Param::Text(key.thread_id.clone()),
+                D1Param::Int(epoch as i64),
+                D1Param::Text(owner_id.to_string()),
+            ],
+        },
+    ]
+}
