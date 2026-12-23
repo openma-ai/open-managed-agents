@@ -951,6 +951,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "openma-bond-env-local"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "openma-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "openma-bond-mcp"
 version = "2.0.0-alpha.0"
 dependencies = [
@@ -983,6 +992,7 @@ dependencies = [
  "axum",
  "futures-util",
  "hex",
+ "openma-bond-env-local",
  "openma-bond-mcp",
  "openma-core",
  "openma-storage",

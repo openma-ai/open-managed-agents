@@ -9,7 +9,6 @@
 
 pub mod bonds;
 pub mod generated;
-pub mod mcp_bond;
 pub mod pomdp;
 pub mod protocol;
 pub mod schema;

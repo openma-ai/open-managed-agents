@@ -38,7 +38,7 @@ pub const PURE_KERNEL_BUSINESS_TABLES: [&str; 16] = [
 pub const OPTIONAL_INFRA_TABLES: [&str; 2] = ["kv_entries", "leader_leases"];
 
 impl SqlDialect {
-    pub(crate) const fn pk_col(self) -> &'static str {
+    pub const fn pk_col(self) -> &'static str {
         match self {
             Self::Postgres => "pk BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY",
             Self::Mysql => "pk BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY",
@@ -46,28 +46,28 @@ impl SqlDialect {
         }
     }
 
-    pub(crate) const fn key_str(self) -> &'static str {
+    pub const fn key_str(self) -> &'static str {
         match self {
             Self::Mysql => "VARCHAR(191) COLLATE utf8mb4_bin",
             Self::Postgres | Self::Sqlite | Self::D1 => "TEXT",
         }
     }
 
-    pub(crate) const fn text_col(self) -> &'static str {
+    pub const fn text_col(self) -> &'static str {
         match self {
             Self::Mysql => "LONGTEXT",
             Self::Postgres | Self::Sqlite | Self::D1 => "TEXT",
         }
     }
 
-    pub(crate) const fn medium_text_col(self) -> &'static str {
+    pub const fn medium_text_col(self) -> &'static str {
         match self {
             Self::Mysql => "MEDIUMTEXT",
             Self::Postgres | Self::Sqlite | Self::D1 => "TEXT",
         }
     }
 
-    pub(crate) const fn table_suffix(self) -> &'static str {
+    pub const fn table_suffix(self) -> &'static str {
         match self {
             Self::Mysql => " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;",
             Self::Postgres | Self::Sqlite | Self::D1 => ";",

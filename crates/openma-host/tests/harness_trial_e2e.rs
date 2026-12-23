@@ -8,13 +8,12 @@ use openma_bond_mcp::{
     DemoMcpTransport, McpBondWorker, McpCallOutcome, McpListOutcome, McpTransport, McpWorkerConfig,
     SqlxSqliteMcpBondStore,
 };
-use openma_core::pomdp::{Action, ActionEffectClass, Observation};
 use openma_core::protocol::SessionEventRecord;
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::ApiKeyAuthShell;
+use openma_host::bond_adapters::{LocalEnvironmentBondFactory, McpBondPortAdapter};
 use openma_host::brain::{BrainConfig, BrainRunner};
 use openma_host::doorbell::SessionDoorbell;
-use openma_host::env_bond_local::LocalEnvironmentBond;
 use openma_host::idempotency::{HttpIdempotencyStore, IdemLookup};
 use openma_host::model_port::DefaultModelPort;
 use openma_storage::sqlx_store::SqlxSqliteStorage;
@@ -37,9 +36,9 @@ async fn live_local_harness_runs_full_pomdp_episode_with_real_sandbox_tools_and_
         state.doorbell.clone(),
         state.brain_wake.clone(),
         Arc::new(DefaultModelPort::new()),
+        Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
         BrainConfig {
             owner_id: "brain_test_1".to_string(),
-            workdir_root: workdir.clone(),
             ..BrainConfig::default()
         },
     ));
@@ -197,9 +196,9 @@ async fn concurrent_8_sessions_on_file_wal_sqlite_complete_without_busy() {
         state.doorbell.clone(),
         state.brain_wake.clone(),
         Arc::new(DefaultModelPort::new()),
+        Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
         BrainConfig {
             owner_id: "brain_wal_1".to_string(),
-            workdir_root: workdir.clone(),
             max_concurrent_episodes: 8,
             ..BrainConfig::default()
         },
@@ -433,51 +432,6 @@ async fn sse_lagged_slow_consumer_recovers_all_320_events_gap_free() {
 }
 
 #[tokio::test]
-async fn async_bash_timeout_returns_ambiguous_without_blocking_runtime() {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("openma-v2-timeout-test-{stamp}"));
-    let mut bond = LocalEnvironmentBond::provision_and_claim(dir.clone()).unwrap();
-
-    let started = Instant::now();
-    let ticker = tokio::spawn(async {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        42usize
-    });
-
-    let action = Action {
-        id: "act_timeout_1".to_string(),
-        kind: "bash".to_string(),
-        effect_class: ActionEffectClass::ExternalMutating,
-        estimated_cost_picodollars: 0,
-        params: serde_json::json!({
-            "command": "sleep 5",
-            "timeout_ms": 120
-        }),
-    };
-    let obs = bond.step_async(&action, Duration::from_secs(10)).await;
-    let elapsed = started.elapsed();
-
-    assert_eq!(ticker.await.unwrap(), 42);
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "timed-out bash should kill subprocess promptly, elapsed={elapsed:?}"
-    );
-    match obs {
-        Observation::Ambiguous { action_id, reason } => {
-            assert_eq!(action_id, "act_timeout_1");
-            assert!(reason.contains("timed out"), "unexpected reason: {reason}");
-        }
-        other => panic!("expected Observation::Ambiguous on timeout, got {other:?}"),
-    }
-
-    let _ = bond.release_and_tombstone();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
 async fn doorbell_prunes_idle_channels_and_idempotency_enforces_capacity_bound() {
     let doorbell = SessionDoorbell::new();
     let rx = doorbell.subscribe("ws_1", "sess_idle").await;
@@ -536,7 +490,8 @@ async fn colocated_brain_and_mcp_bond_worker_complete_full_eventlog_mcp_loop() {
 
     let api_key = "oma_mcp_colocated_key";
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_mcp", "op_mcp"));
-    let state = AppState::new(storage.clone(), auth).with_mcp_store(mcp_store.clone());
+    let mcp_port = Arc::new(McpBondPortAdapter::new(mcp_store.clone()));
+    let state = AppState::new(storage.clone(), auth).with_mcp_port(mcp_port.clone());
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -551,14 +506,14 @@ async fn colocated_brain_and_mcp_bond_worker_complete_full_eventlog_mcp_loop() {
             state.doorbell.clone(),
             state.brain_wake.clone(),
             Arc::new(DefaultModelPort::new()),
+            Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
             BrainConfig {
                 owner_id: "brain_mcp_1".to_string(),
-                workdir_root: workdir.clone(),
                 ..BrainConfig::default()
             },
         )
-        .with_mcp_bond(
-            mcp_store.clone(),
+        .with_mcp_port(
+            mcp_port,
             state.mcp_wake.clone(),
             state.mcp_ready_notify.clone(),
         ),
@@ -756,7 +711,8 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
 
     let api_key = "oma_cold_park_key";
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_cold", "op_cold"));
-    let state = AppState::new(storage.clone(), auth).with_mcp_store(mcp_store.clone());
+    let mcp_port = Arc::new(McpBondPortAdapter::new(mcp_store.clone()));
+    let state = AppState::new(storage.clone(), auth).with_mcp_port(mcp_port.clone());
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -789,15 +745,15 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
             state.doorbell.clone(),
             state.brain_wake.clone(),
             Arc::new(DefaultModelPort::new()),
+            Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
             BrainConfig {
                 owner_id: "brain_hot_park_1".to_string(),
-                workdir_root: workdir.clone(),
                 hot_wait_window: Duration::from_millis(40),
                 ..BrainConfig::default()
             },
         )
-        .with_mcp_bond(
-            mcp_store.clone(),
+        .with_mcp_port(
+            mcp_port.clone(),
             state.mcp_wake.clone(),
             state.mcp_ready_notify.clone(),
         ),
@@ -916,14 +872,14 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
             state.doorbell.clone(),
             state.brain_wake.clone(),
             Arc::new(DefaultModelPort::new()),
+            Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
             BrainConfig {
                 owner_id: "brain_cold_resume_2".to_string(),
-                workdir_root: workdir.clone(),
                 ..BrainConfig::default()
             },
         )
-        .with_mcp_bond(
-            mcp_store,
+        .with_mcp_port(
+            mcp_port,
             state.mcp_wake.clone(),
             state.mcp_ready_notify.clone(),
         ),

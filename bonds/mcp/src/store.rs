@@ -7,12 +7,13 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use openma_core::mcp_bond::{
+use openma_core::schema::SqlDialect;
+use openma_storage::ThreadKey;
+
+use crate::contract::{
     DEFAULT_MCP_LEASE_IDLE_MS, DEFAULT_SCHEMA_TOUCH_THROTTLE_MS, McpDiscoveryState,
     McpLeaseRecord, McpToolSchemaRecord, ThreadMcpStateRecord, render_mcp_bond_ddl,
 };
-use openma_core::schema::SqlDialect;
-use openma_storage::ThreadKey;
 use sqlx::Row;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,

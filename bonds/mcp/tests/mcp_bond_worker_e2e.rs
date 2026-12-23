@@ -3,11 +3,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use openma_bond_mcp::generated::mcp_bond_discovery_v1 as mcp_fsm;
 use openma_bond_mcp::{
-    McpBondStore, McpBondWorker, McpCallOutcome, McpListOutcome, McpTransport, McpWorkerConfig,
-    SqlxSqliteMcpBondStore,
+    DEFAULT_CONNECTION_COOLDOWN_MS, MCP_BOND_CORE_TABLES, McpBondStore, McpBondWorker,
+    McpCallOutcome, McpDiscoveryState, McpListOutcome, McpPrefixWindow, McpToolDefinition,
+    McpTransport, McpWorkerConfig, SqlxSqliteMcpBondStore, build_compact_catalog_index,
+    render_mcp_bond_ddl, search_mcp_tools,
 };
-use openma_core::mcp_bond::{McpDiscoveryState, McpToolDefinition};
+use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use openma_storage::sqlx_store::SqlxSqliteStorage;
 use openma_storage::{NewEventInput, StoragePort, ThreadKey};
 use tokio::sync::Notify;
@@ -279,4 +282,176 @@ async fn mcp_worker_executes_eventlog_call_once_and_forbids_ambiguous_replay() {
     let states = mcp_store.list_thread_mcp_states(&key).await.unwrap();
     assert!(states[0].needs_reprobe);
     assert_eq!(states[0].frozen_schema_sha256.as_deref(), Some("sha_pay"));
+}
+
+#[test]
+fn mcp_bond_discovery_prefix_freeze_and_ambiguous_call_non_replay() {
+    let mut m = mcp_fsm::Machine::new();
+    let mut ok_port = mcp_fsm::InMemoryPort::new();
+
+    mcp_fsm::drive_with_port(&mut m, mcp_fsm::Input::StartEnqueueWarmup, &mut ok_port, 8)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    mcp_fsm::drive_with_port(&mut m, mcp_fsm::Input::StartAcquireMcpLease, &mut ok_port, 8)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    mcp_fsm::drive_with_port(&mut m, mcp_fsm::Input::StartRunToolsList, &mut ok_port, 8)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.state.discovery, mcp_fsm::DiscoveryStatus::Ready);
+    assert!(m.state.prefix_frozen);
+    assert_eq!(m.state.lease_generation, 1);
+
+    let mut amb_port = mcp_fsm::InMemoryPort::with_outcomes(vec![mcp_fsm::EffectOutcome::Ambiguous]);
+    let call_res = mcp_fsm::drive_with_port(&mut m, mcp_fsm::Input::StartExecuteToolsCall, &mut amb_port, 8)
+        .unwrap()
+        .unwrap();
+    assert!(call_res.is_err());
+    assert_eq!(m.state.call_state, mcp_fsm::CallState::AmbiguousOutcome);
+    assert!(m.state.needs_reprobe);
+    assert!(m.step(mcp_fsm::Input::StartExecuteToolsCall).is_err());
+
+    mcp_fsm::drive_with_port(&mut m, mcp_fsm::Input::StartReconcileAmbiguousCall, &mut ok_port, 8)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.state.call_state, mcp_fsm::CallState::Idle);
+    assert!(m.check_invariants().is_ok());
+
+    let mut win = McpPrefixWindow::new("github");
+    let req1 = win.enqueue_warmup();
+    assert!(win.apply_discovery_ready(req1, "sha256:v1"));
+    assert_eq!(win.effective_tools_schema_sha256(), Some("sha256:v1"));
+    assert!(win.should_skip_probe(1_000));
+
+    assert!(win.activate_tool_via_search("create_issue"));
+    assert!(!win.activate_tool_via_search("create_issue"));
+    assert!(win.activate_tool_via_search("list_prs"));
+    assert_eq!(win.activated_tools, vec!["create_issue", "list_prs"]);
+
+    assert!(win.apply_connection_failed(req1, 5_000, "ECONNRESET"));
+    assert_eq!(win.status, McpDiscoveryState::ConnectionFailed);
+    assert_eq!(win.effective_tools_schema_sha256(), Some("sha256:v1"));
+    assert!(win.availability_notice.is_some());
+    assert!(win.should_skip_probe(5_000 + DEFAULT_CONNECTION_COOLDOWN_MS - 1));
+    assert!(!win.should_skip_probe(5_000 + DEFAULT_CONNECTION_COOLDOWN_MS));
+
+    assert!(win.apply_auth_failed(req1, "401 Unauthorized"));
+    assert_eq!(win.status, McpDiscoveryState::AuthFailed);
+    assert_eq!(win.cooldown_until_ms, None);
+    assert!(!win.should_skip_probe(5_000));
+
+    let req2 = win.invalidate_credentials();
+    assert!(!win.apply_discovery_ready(req1, "sha256:stale"));
+    assert!(win.apply_discovery_ready(req2, "sha256:v2"));
+    assert_eq!(win.effective_tools_schema_sha256(), Some("sha256:v2"));
+
+    let req3 = win.advance_compaction_window();
+    assert_eq!(win.window_generation, 2);
+    assert_eq!(win.frozen_schema_sha256, None);
+    assert!(win.activated_tools.is_empty());
+    assert!(win.apply_discovery_ready(req3, "sha256:v3"));
+    assert_eq!(win.effective_tools_schema_sha256(), Some("sha256:v3"));
+}
+
+#[test]
+fn mcp_bond_discovery_anti_vacuity_catches_unleased_call_and_auth_cooldown() {
+    let mut broken_auth = mcp_fsm::McpBondDiscovery::initial();
+    broken_auth.initialized_rank = 1;
+    broken_auth.pending_demand = 1;
+    broken_auth.handled_demand = 1;
+    broken_auth.request_seq = 1;
+    broken_auth.active_request_seq = 1;
+    broken_auth.discovery = mcp_fsm::DiscoveryStatus::AuthFailed;
+    broken_auth.cooldown_active = true;
+    let err = mcp_fsm::check_state_invariants(&broken_auth).expect_err("must reject auth cooldown");
+    assert_eq!(err.0, "INV_MCP_AUTH_FAILED_NO_COOLDOWN");
+
+    let mut broken_call = mcp_fsm::McpBondDiscovery::initial();
+    broken_call.initialized_rank = 1;
+    broken_call.pending_demand = 1;
+    broken_call.handled_demand = 1;
+    broken_call.request_seq = 1;
+    broken_call.active_request_seq = 1;
+    broken_call.discovery = mcp_fsm::DiscoveryStatus::Ready;
+    broken_call.prefix_frozen = true;
+    broken_call.lease = mcp_fsm::LeaseState::Stopped;
+    broken_call.call_state = mcp_fsm::CallState::InFlight;
+    let err2 = mcp_fsm::check_state_invariants(&broken_call).expect_err("must reject unleased call");
+    assert_eq!(err2.0, "INV_MCP_CALL_REQUIRES_LEASE_AND_READY");
+}
+
+#[test]
+fn mcp_bond_ddl_is_outside_pure_kernel_zero_fk_zero_json_zero_pk_index_across_4_dialects() {
+    for dialect in [
+        SqlDialect::Postgres,
+        SqlDialect::Mysql,
+        SqlDialect::Sqlite,
+        SqlDialect::D1,
+    ] {
+        let kernel_sql = render_v2_kernel_ddl(dialect).join("\n");
+        let mcp_stmts = render_mcp_bond_ddl(dialect);
+        let mcp_sql = mcp_stmts.join("\n");
+
+        assert!(!mcp_sql.to_uppercase().contains("FOREIGN KEY"));
+        assert!(!mcp_sql.to_uppercase().contains("REFERENCES"));
+        assert!(!mcp_sql.to_uppercase().contains(" JSON "));
+        assert!(!mcp_sql.to_uppercase().contains(" JSONB"));
+
+        for tbl in MCP_BOND_CORE_TABLES {
+            assert!(
+                !kernel_sql.contains(&format!("CREATE TABLE IF NOT EXISTS {tbl} (")),
+                "pure kernel leaked MCP Bond table {tbl}"
+            );
+            assert!(
+                mcp_sql.contains(&format!("CREATE TABLE IF NOT EXISTS {tbl} (")),
+                "MCP Bond DDL missing table {tbl} for {dialect:?}"
+            );
+        }
+
+        for stmt in &mcp_stmts {
+            if stmt.starts_with("CREATE INDEX") {
+                assert!(!stmt.contains("(pk") && !stmt.contains(", pk") && !stmt.contains("pk)"));
+            }
+        }
+
+        if dialect == SqlDialect::Mysql {
+            assert!(mcp_sql.contains("MEDIUMTEXT"));
+            assert!(mcp_sql.contains("VARCHAR(191) COLLATE utf8mb4_bin"));
+        }
+    }
+}
+
+#[test]
+fn mcp_compact_catalog_and_tool_search_are_deterministic_and_bounded() {
+    let servers = vec![(
+        "docs".to_string(),
+        vec![
+            McpToolDefinition {
+                name: "search_docs".to_string(),
+                description: "Search internal architecture documentation".to_string(),
+                input_schema: serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+                read_only: true,
+            },
+            McpToolDefinition {
+                name: "create_ticket".to_string(),
+                description: "Create an incident ticket".to_string(),
+                input_schema: serde_json::json!({"type": "object", "properties": {"title": {"type": "string"}}}),
+                read_only: false,
+            },
+        ],
+    )];
+
+    let index = build_compact_catalog_index(&servers);
+    assert_eq!(index.len(), 2);
+    assert_eq!(index[0].tool_name, "create_ticket");
+    assert_eq!(index[1].tool_name, "search_docs");
+
+    let hits = search_mcp_tools(&servers, "search architecture", 1);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, "docs");
+    assert_eq!(hits[0].1.name, "search_docs");
 }

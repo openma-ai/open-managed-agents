@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::schema::SqlDialect;
+use openma_core::schema::SqlDialect;
 
 pub const MCP_BOND_CORE_TABLES: [&str; 3] = [
     "thread_mcp_states",

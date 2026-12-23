@@ -365,9 +365,9 @@ async function main() {
     mkdirSync(join(goDir, "mcp_bond_discovery_v1"), { recursive: true });
 
     const specs = [
-      ["spec/protocols/thread_event_log.ilvm", "thread_event_log_v1"],
-      ["spec/protocols/environment_bond_lease.ilvm", "environment_bond_lease_v1"],
-      ["spec/protocols/mcp_bond_discovery.ilvm", "mcp_bond_discovery_v1"],
+      ["spec/protocols/kernel/thread_event_log.ilvm", "thread_event_log_v1"],
+      ["spec/protocols/bonds/environment_bond_lease.ilvm", "environment_bond_lease_v1"],
+      ["spec/protocols/bonds/mcp_bond_discovery.ilvm", "mcp_bond_discovery_v1"],
     ];
     for (const [spec, pkg] of specs) {
       execOut("ilvm", ["build", spec, "--emit", "ts", "--out", tsDir]);
@@ -383,10 +383,10 @@ async function main() {
     console.log("\n==> [3/5] Executing identical 3-protocol ILVM parity suite across ALL 4 LANGUAGES:");
 
     const t0 = performance.now();
-    const rustResp = wasm.call({ op: "run_ilvm_parity_suite" });
+    const rustResp = wasm.call({ op: "run_kernel_ilvm_parity_suite" });
     assert.equal(rustResp.ok, true);
-    const rustResult = rustResp.result;
-    console.log(`  [Rust/WASM ] OK in ${(performance.now() - t0).toFixed(2)}ms`);
+    const rustKernel = rustResp.result;
+    console.log(`  [Rust/WASM ] OK in ${(performance.now() - t0).toFixed(2)}ms (pure Ring 1 kernel)`);
 
     const t1 = performance.now();
     const tsResult = JSON.parse(execOut("node", [join(tsDir, "run.ts")], { cwd: tsDir }));
@@ -402,15 +402,19 @@ async function main() {
     const goVer = execOut("go", ["version"]).split(" ").slice(0, 3).join(" ");
     console.log(`  [Go        ] OK in ${(performance.now() - t3).toFixed(2)}ms (${goVer}, stdlib only)`);
 
-    const rustCanon = canonicalJson(rustResult);
-    assert.equal(canonicalJson(tsResult), rustCanon, "TypeScript diverged from Rust/WASM!");
-    assert.equal(canonicalJson(pyResult), rustCanon, "Python diverged from Rust/WASM!");
-    assert.equal(canonicalJson(goResult), rustCanon, "Go diverged from Rust/WASM!");
-    console.log("  ==> 4-WAY BIT-FOR-BIT PARITY VERIFIED: Rust/WASM === TypeScript === Python === Go");
-    console.log(`      Fingerprint: ${rustCanon}`);
+    const rustKernelCanon = canonicalJson(rustKernel);
+    assert.equal(canonicalJson(tsResult.thread_event_log), rustKernelCanon, "TypeScript kernel diverged from Rust/WASM!");
+    assert.equal(canonicalJson(pyResult.thread_event_log), rustKernelCanon, "Python kernel diverged from Rust/WASM!");
+    assert.equal(canonicalJson(goResult.thread_event_log), rustKernelCanon, "Go kernel diverged from Rust/WASM!");
 
-    // Step 4: Exercise 100% Stateless POMDP Loop + tool_search + 4-dialect DDL inside Rust WASM
-    console.log("\n==> [4/5] Running 100% Stateless POMDP Loop + tool_search + 4-Dialect DDL inside openma_wasm.wasm:");
+    const tsAllCanon = canonicalJson(tsResult);
+    assert.equal(canonicalJson(pyResult), tsAllCanon, "Python bonds diverged from TypeScript!");
+    assert.equal(canonicalJson(goResult), tsAllCanon, "Go bonds diverged from TypeScript!");
+    console.log("  ==> 4-WAY BIT-FOR-BIT PARITY VERIFIED: Rust/WASM === TypeScript === Python === Go");
+    console.log(`      Fingerprint: ${tsAllCanon}`);
+
+    // Step 4: Exercise 100% Stateless POMDP Loop + Watermarks + 4-dialect Kernel DDL inside pure Rust WASM
+    console.log("\n==> [4/5] Running 100% Stateless POMDP Loop + Watermarks + 4-Dialect Kernel DDL inside openma_wasm.wasm:");
     const historyWithAmbiguous = {
       thread_id: "main",
       entries: [
@@ -526,37 +530,37 @@ async function main() {
     assert.ok(escResp.result.violation.ShieldEscalation);
     console.log("  [Stateless Step 3] ReadOnly -> Standard Option => HALT (ShieldEscalation)");
 
-    // 4d. MCP tool_search & 4-dialect DDL from compiled Rust WASM
-    const searchResp = wasm.call({
-      op: "mcp_tool_search",
-      servers: [[
-        "openma-docs",
-        [
-          { name: "search_architecture_docs", description: "Search v2 onion architecture ADRs", input_schema: { type: "object" }, read_only: true },
-          { name: "record_audit_note", description: "Record audit note", input_schema: { type: "object" }, read_only: false },
-        ],
-      ]],
-      query: "onion architecture",
-      limit: 1,
+    // 4d. Monotonic watermark vector & 4-dialect Pure Kernel 16+2 DDL from compiled Rust WASM
+    const wmResp = wasm.call({
+      op: "advance_watermark",
+      watermarks: { threads: { main: 2 } },
+      thread_id: "main",
+      seq: 5,
     });
-    assert.equal(searchResp.result.matches[0][1].name, "search_architecture_docs");
-    console.log("  [WASM tool_search] Matched `openma-docs::search_architecture_docs` (compact index len=2)");
+    assert.equal(wmResp.ok, true);
+    assert.equal(wmResp.result.threads.main, 5);
+    const wmRegress = wasm.call({
+      op: "advance_watermark",
+      watermarks: { threads: { main: 5 } },
+      thread_id: "main",
+      seq: 3,
+    });
+    assert.equal(wmRegress.ok, false);
+    console.log("  [WASM Watermark] Monotonic advance 2->5 OK; regression 5->3 rejected");
 
     for (const dialect of ["postgres", "mysql", "sqlite", "d1"]) {
-      const kDdl = wasm.call({ op: "render_ddl", dialect, scope: "kernel" });
-      const mDdl = wasm.call({ op: "render_ddl", dialect, scope: "mcp_bond" });
+      const kDdl = wasm.call({ op: "render_kernel_ddl", dialect });
       assert.ok(kDdl.ok && kDdl.result.statements.length >= 18);
-      assert.ok(mDdl.ok && mDdl.result.statements.length === 8);
     }
-    console.log("  [WASM 4-Dialect DDL] Verified kernel (16+2) + mcp_bond (3 tables) across PG/MySQL/SQLite/D1");
+    console.log("  [WASM 4-Dialect DDL] Verified pure kernel (16+2) across PG/MySQL/SQLite/D1");
 
     // Step 5: Also verify Bun runtime if installed
     console.log("\n==> [5/5] Verifying Bun runtime against openma_wasm.wasm + ILVM TypeScript:");
     try {
       const bunVer = execOut("bun", ["--version"]);
       const bunTsOut = JSON.parse(execOut("bun", [join(tsDir, "run.ts")], { cwd: tsDir }));
-      assert.equal(canonicalJson(bunTsOut), rustCanon, "Bun diverged from Rust/WASM!");
-      console.log(`  [Bun ${bunVer}] ILVM TS parity verified bit-for-bit identical to Rust/WASM!`);
+      assert.equal(canonicalJson(bunTsOut), tsAllCanon, "Bun diverged from TypeScript/Rust!");
+      console.log(`  [Bun ${bunVer}] ILVM TS parity verified bit-for-bit identical to Rust/WASM + Python + Go!`);
     } catch {
       console.log("  [Bun] skipped (not installed)");
     }

@@ -14,6 +14,7 @@ use openma_bond_mcp::{
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::ApiKeyAuthShell;
+use openma_host::bond_adapters::{LocalEnvironmentBondFactory, McpBondPortAdapter};
 use openma_host::brain::{BrainConfig, BrainRunner};
 use openma_host::model_port::DefaultModelPort;
 use openma_storage::StoragePort;
@@ -91,24 +92,28 @@ async fn run_local_trial(
     let api_key = "oma_trial_local";
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_trial", "local_operator"));
     let mut state = AppState::new(storage.clone(), auth);
-    if let Some(ref ms) = mcp_store {
-        state = state.with_mcp_store(ms.clone());
+    let mcp_port = mcp_store
+        .as_ref()
+        .map(|ms| Arc::new(McpBondPortAdapter::new(ms.clone())) as Arc<dyn openma_host::ports::McpBondPort>);
+    if let Some(ref mp) = mcp_port {
+        state = state.with_mcp_port(mp.clone());
     }
 
+    let env_factory = Arc::new(LocalEnvironmentBondFactory::new(workdir.clone()));
     let mut brain_runner = BrainRunner::new(
         storage.clone(),
         state.doorbell.clone(),
         state.brain_wake.clone(),
         Arc::new(DefaultModelPort::new()),
+        env_factory,
         BrainConfig {
             owner_id: "brain_trial_1".to_string(),
-            workdir_root: workdir.clone(),
             ..BrainConfig::default()
         },
     );
-    if let Some(ref ms) = mcp_store {
-        brain_runner = brain_runner.with_mcp_bond(
-            ms.clone(),
+    if let Some(ref mp) = mcp_port {
+        brain_runner = brain_runner.with_mcp_port(
+            mp.clone(),
             state.mcp_wake.clone(),
             state.mcp_ready_notify.clone(),
         );
@@ -401,24 +406,26 @@ async fn main() {
 
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(&api_key, "default", "operator"));
     let mut state = AppState::new(storage.clone(), auth);
-    if let Some(ref ms) = mcp_store {
-        state = state.with_mcp_store(ms.clone());
+    let mcp_port = mcp_store
+        .as_ref()
+        .map(|ms| Arc::new(McpBondPortAdapter::new(ms.clone())) as Arc<dyn openma_host::ports::McpBondPort>);
+    if let Some(ref mp) = mcp_port {
+        state = state.with_mcp_port(mp.clone());
     }
 
     if matches!(role, HostRole::All | HostRole::Brain) {
+        let env_factory = Arc::new(LocalEnvironmentBondFactory::new(workdir));
         let mut brain = BrainRunner::new(
             storage.clone(),
             state.doorbell.clone(),
             state.brain_wake.clone(),
             Arc::new(DefaultModelPort::new()),
-            BrainConfig {
-                workdir_root: workdir,
-                ..BrainConfig::default()
-            },
+            env_factory,
+            BrainConfig::default(),
         );
-        if let Some(ref ms) = mcp_store {
-            brain = brain.with_mcp_bond(
-                ms.clone(),
+        if let Some(ref mp) = mcp_port {
+            brain = brain.with_mcp_port(
+                mp.clone(),
                 state.mcp_wake.clone(),
                 state.mcp_ready_notify.clone(),
             );

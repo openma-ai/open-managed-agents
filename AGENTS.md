@@ -7,27 +7,27 @@ This branch (`v2`) is a clean-slate rewrite of Open Managed Agents. Every archit
 ## 1. Five-Ring Onion & Dependency Direction
 
 ```text
-spec/ (Ring 0: .ilvm specs & ledger)
+spec/protocols/{kernel,bonds,console}/ (Ring 0: .ilvm specs & ledger)
   ↓ codegen (zero-drift)
-crates/openma-core/ (Ring 1: Pure Sans-I/O Rust, wasm32-clean, #![forbid(unsafe_code)])
+crates/openma-core/ + openma-wasm/ (Ring 1: Pure Sans-I/O Rust, wasm32-clean, #![forbid(unsafe_code)])
   ↑
 crates/openma-storage/ (Ring 2: 6 SQL CAS primitives + InMemory oracle + PG/MySQL/SQLite/D1)
   ↑
-crates/openma-{host,vercel,worker-cf}/ (Ring 3: Runtime shells)
-  ↕ language-agnostic wire protocols
-bonds/* & console/* (Outer Ring: Environment/ServerTool/Channel/Auth plugins)
+crates/openma-{host,vercel,worker-cf}/ (Ring 3: Runtime shells + narrow Bond ports)
+  ↕ language-agnostic wire protocols & EventLog
+bonds/{env-local,mcp,...} & console/* (Outer Ring: Environment/MCP/ServerTool/Channel/Auth plugins)
 ```
 
 ### Non-Negotiable Core Rules
-1. **`crates/openma-core` MUST stay 100% pure Sans-I/O**: never import `tokio`, `sqlx`, `reqwest`, `std::fs`, `std::net`, `std::time::SystemTime`, or random sources. It MUST compile cleanly for `wasm32-unknown-unknown`.
-2. **Zero-drift ILVM codegen**: every `.ilvm` protocol in `spec/protocols/` MUST pass `ilvm check --fairness weak` (untruncated, 0 violations) and anti-vacuity `ilvm check --fairness weak --mutate`. Generated Rust (`crates/openma-core/src/generated/*_v1.rs`) and TypeScript (`console/engine/src/generated/*_v1*.ts`, emitted with `--adapter effect`) MUST match `ilvm build` byte-for-byte.
+1. **`crates/openma-core` MUST stay 100% pure Sans-I/O and Bond-agnostic**: never import `tokio`, `sqlx`, `reqwest`, `std::fs`, `std::net`, `std::time::SystemTime`, random sources, or any outer Bond private tables/crates (`bonds/*`). It MUST compile cleanly for `wasm32-unknown-unknown`.
+2. **Zero-drift ILVM codegen**: every `.ilvm` protocol in `spec/protocols/{kernel,bonds,console}/` MUST pass `ilvm check --fairness weak` (untruncated, 0 violations) and anti-vacuity `ilvm check --fairness weak --mutate`. Generated Rust (`crates/openma-core/src/generated/*_v1.rs`, `bonds/*/src/generated/*_v1.rs`) and TypeScript (`console/engine/src/generated/*_v1*.ts`, emitted with `--adapter effect`) MUST match `ilvm build` byte-for-byte.
 3. **Compiled Ledger SSoT**: `spec/ledger.ilvm` is the single source of truth for `INV-S*`, `INV-L*`, and `INV-SEC*`. `spec/invariants.md` is strictly auto-generated (`ilvm build spec/ledger.ilvm --emit markdown --out spec/invariants.md`).
 
 ---
 
 ## 2. Database & Storage Discipline
 
-1. **Pure Kernel Tables (16 + 2)**: Auth (`tenants`, `api_keys`), `http_idempotency`, `model_providers`, Environment Bond (`env_templates`, `env_instances`, `env_leases`), and Channel Bond tables live **outside** the pure kernel schema.
+1. **Pure Kernel Tables (16 + 2)**: Auth (`tenants`, `api_keys`), `http_idempotency`, `model_providers`, Environment Bond (`env_templates`, `env_instances`, `env_leases`), MCP Bond (`thread_mcp_states`, `mcp_tool_schemas`, `mcp_leases`), and Channel Bond tables live **outside** the pure kernel schema and outside `crates/openma-core`.
 2. **Surrogate `pk` Iron Rule**: Every business table carries an auto-increment physical `pk`. **`pk` is strictly physical storage hygiene and MUST NEVER be used in domain logic, ordering, or cursors.**
    - Single-thread order/cursor: `(thread_id, thread_seq)` (gap-free per thread).
    - Cross-thread session delta cursor: per-thread watermark vector `{ [thread_id]: thread_seq }`.

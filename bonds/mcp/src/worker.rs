@@ -17,14 +17,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use openma_core::generated::mcp_bond_discovery_v1 as mcp_fsm;
-use openma_core::mcp_bond::{
-    DEFAULT_CONNECTION_COOLDOWN_MS, McpDiscoveryState, ThreadMcpStateRecord,
-};
 use openma_core::protocol::SessionEventRecord;
 use openma_storage::{NewEventInput, StorageError, StoragePort, ThreadKey};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
+
+use crate::contract::{DEFAULT_CONNECTION_COOLDOWN_MS, McpDiscoveryState, ThreadMcpStateRecord};
+use crate::generated::mcp_bond_discovery_v1 as mcp_fsm;
 
 use crate::store::McpBondStore;
 use crate::transport::{McpCallOutcome, McpListOutcome, McpTransport};

@@ -7,17 +7,11 @@
 //! - Stateless cross-node / cross-epoch resume reconstructing `Episode` & `History` purely from EventLog
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use openma_bond_mcp::McpBondStore;
 use openma_core::bonds::ModelDescriptor;
-use openma_core::mcp_bond::{
-    DEFAULT_WARMUP_GRACE_WINDOW_MS, McpCatalogSummaryEntry, McpDiscoveryState, McpToolDefinition,
-    build_compact_catalog_index, search_mcp_tools,
-};
 use openma_core::pomdp::{
     Action, ActionEffectClass, Belief, Budget, Episode, History, Observation, Priors, ShieldLevel,
     StatelessTransition, reconstruct_episode, reduce_stateless_step,
@@ -27,12 +21,11 @@ use openma_storage::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, 
 use tokio::sync::{Notify, Semaphore, watch};
 
 use crate::doorbell::SessionDoorbell;
-use crate::env_bond_local::LocalEnvironmentBond;
 use crate::model_port::ModelPort;
+use crate::ports::{EnvironmentBondFactory, McpBondPort, McpCatalogSnapshot};
 
 pub struct BrainConfig {
     pub owner_id: String,
-    pub workdir_root: PathBuf,
     pub lease_ttl_ms: i64,
     pub poll_interval: Duration,
     pub max_steps_per_turn: u64,
@@ -48,13 +41,12 @@ impl Default for BrainConfig {
     fn default() -> Self {
         Self {
             owner_id: "brain_local_1".to_string(),
-            workdir_root: std::env::temp_dir().join("openma-v2-sandboxes"),
             lease_ttl_ms: 30_000,
             poll_interval: Duration::from_millis(50),
             max_steps_per_turn: 8,
             max_concurrent_episodes: 32,
             command_timeout: Duration::from_secs(30),
-            mcp_warmup_grace_window: Duration::from_millis(DEFAULT_WARMUP_GRACE_WINDOW_MS),
+            mcp_warmup_grace_window: Duration::from_millis(3_000),
             hot_wait_window: Duration::from_secs(2),
         }
     }
@@ -68,38 +60,13 @@ impl Drop for AbortOnDrop {
     }
 }
 
-#[derive(Default)]
-struct McpEpisodeContext {
-    server_tools: Vec<(String, Vec<McpToolDefinition>)>,
-    compact_index: Vec<McpCatalogSummaryEntry>,
-    frozen_hashes: BTreeMap<String, String>,
-    availability_notices: Vec<String>,
-    activated_tools: Vec<String>,
-}
-
-impl McpEpisodeContext {
-    fn is_empty(&self) -> bool {
-        self.compact_index.is_empty()
-            && self.frozen_hashes.is_empty()
-            && self.availability_notices.is_empty()
-    }
-
-    fn to_context_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "index": self.compact_index,
-            "frozen_hashes": self.frozen_hashes,
-            "availability_notices": self.availability_notices,
-            "activated_tools": self.activated_tools,
-        })
-    }
-}
-
 pub struct BrainRunner {
     storage: Arc<dyn StoragePort>,
     doorbell: Arc<SessionDoorbell>,
     wake_notify: Arc<Notify>,
     model_port: Arc<dyn ModelPort>,
-    mcp_store: Option<Arc<dyn McpBondStore>>,
+    env_factory: Arc<dyn EnvironmentBondFactory>,
+    mcp_port: Option<Arc<dyn McpBondPort>>,
     mcp_wake: Arc<Notify>,
     mcp_ready_notify: Arc<Notify>,
     config: BrainConfig,
@@ -114,6 +81,7 @@ impl BrainRunner {
         doorbell: Arc<SessionDoorbell>,
         wake_notify: Arc<Notify>,
         model_port: Arc<dyn ModelPort>,
+        env_factory: Arc<dyn EnvironmentBondFactory>,
         config: BrainConfig,
     ) -> Self {
         let concurrency = config.max_concurrent_episodes.max(1);
@@ -122,7 +90,8 @@ impl BrainRunner {
             doorbell,
             wake_notify,
             model_port,
-            mcp_store: None,
+            env_factory,
+            mcp_port: None,
             mcp_wake: Arc::new(Notify::new()),
             mcp_ready_notify: Arc::new(Notify::new()),
             config,
@@ -132,16 +101,15 @@ impl BrainRunner {
         }
     }
 
-    /// Attaches an EventLog-decoupled `McpBondStore` + optional wake/ready `Notify` hints.
-    /// `BrainRunner` NEVER calls MCP servers directly — all execution happens in the independent
-    /// `McpBondWorker` component via EventLog (`agent.mcp_tool_use` -> `user.mcp_tool_result`).
-    pub fn with_mcp_bond(
+    /// Attaches an EventLog-decoupled `McpBondPort` + optional wake/ready `Notify` hints.
+    /// `BrainRunner` NEVER imports concrete `openma-bond-*` crates.
+    pub fn with_mcp_port(
         mut self,
-        mcp_store: Arc<dyn McpBondStore>,
+        mcp_port: Arc<dyn McpBondPort>,
         mcp_wake: Arc<Notify>,
         mcp_ready_notify: Arc<Notify>,
     ) -> Self {
-        self.mcp_store = Some(mcp_store);
+        self.mcp_port = Some(mcp_port);
         self.mcp_wake = mcp_wake;
         self.mcp_ready_notify = mcp_ready_notify;
         self
@@ -241,97 +209,19 @@ impl BrainRunner {
         dispatched
     }
 
-    async fn load_mcp_context(&self, key: &ThreadKey) -> McpEpisodeContext {
-        let Some(mcp_store) = &self.mcp_store else {
-            return McpEpisodeContext::default();
+    async fn load_mcp_context(&self, key: &ThreadKey) -> McpCatalogSnapshot {
+        let Some(mcp_port) = &self.mcp_port else {
+            return McpCatalogSnapshot::default();
         };
-        let Ok(mut states) = mcp_store.list_thread_mcp_states(key).await else {
-            return McpEpisodeContext::default();
-        };
-        if states.is_empty() {
-            return McpEpisodeContext::default();
-        }
-
-        // 1. Trigger non-blocking reprobe for degraded/cooldown-expired servers while keeping frozen prefix
-        let now = self.now_ms();
-        let mut armed_reprobe = false;
-        for st in &states {
-            if st.needs_reprobe
-                && !st.should_skip_probe(now)
-                && st.status != McpDiscoveryState::Pending
-                && mcp_store
-                    .enqueue_reprobe(key, "cloud", &st.server_name, now)
-                    .await
-                    .is_ok()
-            {
-                armed_reprobe = true;
-            }
-        }
-        if armed_reprobe {
-            self.mcp_wake.notify_one();
-            if let Ok(refreshed) = mcp_store.list_thread_mcp_states(key).await {
-                states = refreshed;
-            }
-        }
-
-        // 2. ADR 0091: first-turn 3s warmup grace window for any `Pending` discovery
-        let deadline = Instant::now() + self.config.mcp_warmup_grace_window;
-        while states.iter().any(|s| s.status == McpDiscoveryState::Pending) {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let wait = remaining.min(Duration::from_millis(25));
-            tokio::select! {
-                _ = self.mcp_ready_notify.notified() => {}
-                _ = tokio::time::sleep(wait) => {}
-            }
-            if let Ok(refreshed) = mcp_store.list_thread_mcp_states(key).await {
-                states = refreshed;
-            } else {
-                break;
-            }
-        }
-
-        // 3. Batch-load content-addressed `mcp_tool_schemas` by `frozen_schema_sha256` (Prompt Cache safe!)
-        let mut ctx = McpEpisodeContext::default();
-        for st in states {
-            if let Some(sha) = st.effective_schema_sha256() {
-                ctx.frozen_hashes
-                    .insert(st.server_name.clone(), sha.to_string());
-                if let Ok(Some(schema_rec)) = mcp_store.get_tool_schema(&key.workspace_id, sha).await
-                    && let Ok(defs) =
-                        serde_json::from_str::<Vec<McpToolDefinition>>(&schema_rec.tools_json)
-                {
-                    ctx.server_tools.push((st.server_name.clone(), defs));
-                }
-            }
-            match st.status {
-                McpDiscoveryState::Ready => {}
-                McpDiscoveryState::Pending => {
-                    ctx.availability_notices.push(format!(
-                        "[mcp:{} discovery warmup still pending after grace window]",
-                        st.server_name
-                    ));
-                }
-                McpDiscoveryState::ConnectionFailed => {
-                    ctx.availability_notices.push(format!(
-                        "[mcp:{} temporarily unreachable ({}); frozen schema prefix preserved]",
-                        st.server_name,
-                        st.error_message.as_deref().unwrap_or("connection_failed")
-                    ));
-                }
-                McpDiscoveryState::AuthFailed => {
-                    ctx.availability_notices.push(format!(
-                        "[mcp:{} authentication failed ({}); refresh credentials]",
-                        st.server_name,
-                        st.error_message.as_deref().unwrap_or("auth_failed")
-                    ));
-                }
-                McpDiscoveryState::Uninitialized => {}
-            }
-        }
-        ctx.compact_index = build_compact_catalog_index(&ctx.server_tools);
-        ctx
+        mcp_port
+            .load_thread_catalog(
+                key,
+                self.now_ms(),
+                self.config.mcp_warmup_grace_window,
+                &self.mcp_wake,
+                &self.mcp_ready_notify,
+            )
+            .await
     }
 
     async fn hot_wait_for_external_result(
@@ -623,12 +513,11 @@ impl BrainRunner {
         // Load frozen MCP catalog context (0ms when Ready; up to 3s grace window when Pending)
         let mut mcp_ctx = self.load_mcp_context(key).await;
 
-        // 3. Provision & Claim Rust Native Local Environment Bond (verified by ILVM RV)
-        let sandbox_dir = self
-            .config
-            .workdir_root
-            .join(format!("{}_{}", key.session_id, key.thread_id));
-        let mut env_bond = match LocalEnvironmentBond::provision_and_claim(sandbox_dir) {
+        // 3. Provision & Claim Environment Bond session via narrow `EnvironmentBondFactory` port
+        let mut env_bond = match self
+            .env_factory
+            .provision_and_claim(&key.session_id, &key.thread_id)
+        {
             Ok(b) => b,
             Err(err) => {
                 self.emit_terminal_error(key, &mut applied_seq, consumed_input_seq, epoch, &err)
@@ -701,18 +590,11 @@ impl BrainRunner {
                             .get("limit")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(5) as usize;
-                        let matches = search_mcp_tools(&mcp_ctx.server_tools, query, limit);
-                        let mut unlocked = Vec::with_capacity(matches.len());
-                        for (srv, def) in matches {
-                            let fq = format!("{srv}::{}", def.name);
-                            if !mcp_ctx.activated_tools.iter().any(|x| x == &fq) {
-                                mcp_ctx.activated_tools.push(fq);
-                            }
-                            unlocked.push(serde_json::json!({
-                                "server_name": srv,
-                                "tool": def
-                            }));
-                        }
+                        let unlocked = self
+                            .mcp_port
+                            .as_ref()
+                            .map(|p| p.search_tools(&mut mcp_ctx, query, limit))
+                            .unwrap_or_default();
                         let obs = Observation::Deterministic {
                             action_id: action.id.clone(),
                             payload: serde_json::json!({
@@ -853,8 +735,8 @@ impl BrainRunner {
                         }
                         let wait_after_seq = applied_seq;
 
-                        if let Some(mcp_store) = &self.mcp_store {
-                            let _ = mcp_store
+                        if let Some(mcp_port) = &self.mcp_port {
+                            mcp_port
                                 .bump_call_demand(&key.workspace_id, &key.session_id, &route, t_call)
                                 .await;
                             self.mcp_wake.notify_one();
@@ -1081,7 +963,7 @@ impl BrainRunner {
                             dedupe_key: None,
                             payload: serde_json::json!({
                                 "content": output,
-                                "sandbox_root": env_bond.root().display().to_string(),
+                                "sandbox_root": env_bond.root_display(),
                                 "env_lease_epoch": env_bond.lease_epoch(),
                                 "budget_spent_steps": next_episode.budget.spent_steps,
                                 "resumed_epoch": epoch,
@@ -1149,7 +1031,7 @@ impl BrainRunner {
                 "turn_id": turn_id,
                 "epoch": epoch,
                 "owner_id": self.config.owner_id,
-                "env_state": format!("{:?}", env_bond.lease_state().instance_state)
+                "env_state": env_bond.lease_state_label()
             }),
             is_user_input: false,
             created_at_ms: t_idle,
@@ -1423,7 +1305,7 @@ fn project_belief(
     thread_id: &str,
     events: &[SessionEventRecord],
     episode: &Episode,
-    mcp_ctx: &McpEpisodeContext,
+    mcp_ctx: &McpCatalogSnapshot,
 ) -> Belief {
     let last_user_prompt = events
         .iter()

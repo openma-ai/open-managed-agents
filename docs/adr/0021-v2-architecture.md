@@ -105,7 +105,7 @@ Auth Shell        Environment Bond      Server Tool Bond     Channel Bond
 3. **`appendUserEvents`**: Atomic batch — `INSERT session_events (thread_seq = expected + 1..N)` (colliding on `UNIQUE` rolls back) + `UPDATE session_threads SET applied_seq = expected + N, last_input_seq = ..., wake_at_ms = ... WHERE ... AND applied_seq = expected`
 4. **`commitRunnerEvents`**: Atomic batch — `NOT NULL` subquery epoch guard verifying `(owner_id, epoch)` still holds `session_thread_leases`, `INSERT session_events`, `UPDATE session_threads SET applied_seq = ..., settled_seq = ..., calls_settled_seq = ..., consumed_input_seq = ..., wake_at_ms = CASE WHEN last_input_seq > new_consumed THEN now ELSE ... END WHERE ... AND applied_seq = expected`
 5. **`settleThread`**: Same epoch-guarded atomic batch clearing/updating `phase`, `active_turn_id`, `ready_kind`, and preserving immediate wakeup whenever `last_input_seq > consumed_input_seq` (liveness guarantee against sleep deadlock).
-6. **`acquireEnvLease` / `rotateEnvToken`**: Same monotonic `epoch` CAS on `env_leases` with tombstone check `state != 'tombstoned'` and zero-grace token hash swap.
+6. **`parkThreadForCalls` (`RequiresAction` Cold Hibernation)**: Epoch-guarded atomic batch (`WHERE applied_seq = expected`) transitioning `phase = 'requires_action'`, `ready_kind = 'none'`, keeping `open_calls_count = N`, and releasing `session_thread_leases` so slow external calls (`mcp_call`, `custom_tool`, `server_tool`, durable `code_mode`) consume zero RAM/lease until isomorphic `user.*_tool_result` appends atomically wake `phase = 'idle', ready_kind = 'immediate'`. (Environment Bond lease CAS lives strictly in `bonds/env-*`.)
 
 ---
 
@@ -172,7 +172,7 @@ OpenMA's Meta-Harness is modeled formally as a **Safety-Shielded Hierarchical Co
     - an on-demand managed **Unix-socket sidecar** on **single-machine** deployments (zero V8 embedded in Rust!).
 - **First-Class Server Tools & MCP as a Bond**:
   - `web_fetch` (including optional Cloudflare `env.AI.toMarkdown`), `web_search`, and user server-side tools move out of hardcoded kernel logic into shielded **Server Tool Bonds** governed by the same permission, `allowed_hosts`, budget, and `Ambiguous` rules.
-  - **MCP is a first-class Outer Bond (`BondKind::Mcp`)**, authored with `.ilvm` (`spec/protocols/mcp_bond_discovery.ilvm`) + Rust MCP Worker, isolated completely outside the 16+2 pure kernel tables (zero MCP SDKs/OAuth tokens in `openma-core` or sandboxes):
+  - **MCP is a first-class Outer Bond (`BondKind::Mcp`, `bonds/mcp`)**, authored with `.ilvm` (`spec/protocols/bonds/mcp_bond_discovery.ilvm`) + Rust MCP Worker, isolated completely outside `crates/openma-core` and outside the 16+2 pure kernel tables (zero MCP SDKs/OAuth tokens/private DDL in `openma-core` or sandboxes):
     - **Private 3 Core Tables** (zero FKs, physical `pk`, `BIGINT` ms, no native JSON columns):
       1. `thread_mcp_states` (`UK(workspace_id, session_id, thread_id, server_name)`): lean thread discovery pointer (`request_id` CAS, `status`, `schema_sha256`, `frozen_schema_sha256`, `window_generation`, `cooldown_until`, `needs_reprobe`) — never pollutes hot `session_threads` or `session_events`.
       2. `mcp_tool_schemas` (`UK(workspace_id, schema_sha256)`): tenant-level content-addressed deduplicated tool schema store with 24h-throttled `last_used_at` for GC.

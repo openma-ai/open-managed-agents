@@ -7,12 +7,17 @@
 //! - Non-blocking `tokio::process::Command` with `kill_on_drop(true)` and hard timeout
 //!   yielding fail-closed `Observation::Ambiguous` on timeout or unexpected I/O failure
 
+#![forbid(unsafe_code)]
+
+pub mod generated;
+
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use openma_core::generated::environment_bond_lease_v1 as ebl;
 use openma_core::pomdp::{Action, Environment, Observation};
+
+use crate::generated::environment_bond_lease_v1 as ebl;
 
 const MAX_OUTPUT_CHARS: usize = 4096;
 

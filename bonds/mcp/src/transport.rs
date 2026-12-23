@@ -1,7 +1,8 @@
 //! Outbound MCP transport port (`tools/list` & `tools/call`) + built-in demo transport.
 
 use async_trait::async_trait;
-use openma_core::mcp_bond::McpToolDefinition;
+
+use crate::contract::McpToolDefinition;
 
 #[derive(Debug, Clone)]
 pub enum McpListOutcome {

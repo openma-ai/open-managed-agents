@@ -1,10 +1,4 @@
-use openma_core::generated::environment_bond_lease_v1 as ebl;
-use openma_core::generated::mcp_bond_discovery_v1 as mcp_fsm;
 use openma_core::generated::thread_event_log_v1 as tel;
-use openma_core::mcp_bond::{
-    DEFAULT_CONNECTION_COOLDOWN_MS, MCP_BOND_CORE_TABLES, McpDiscoveryState, McpPrefixWindow,
-    McpToolDefinition, build_compact_catalog_index, render_mcp_bond_ddl, search_mcp_tools,
-};
 use openma_core::pomdp::{
     Action, ActionEffectClass, Belief, BeliefEstimator, Budget, DeterministicShield, Environment,
     Episode, EpisodeOutcome, GoalCriterion, GoalVerdict, History, Observation, Policy, Priors,
@@ -98,59 +92,6 @@ fn thread_event_log_anti_vacuity_detects_sleep_deadlock_state() {
 
     let err = tel::check_state_invariants(&broken).expect_err("must reject sleep deadlock");
     assert_eq!(err.0, "INV_TEL_NO_SLEEP_DEADLOCK");
-}
-
-#[test]
-fn environment_bond_lease_ilvm_zero_grace_token_and_absorbing_tombstone() {
-    let mut m = ebl::Machine::new();
-    let mut port = ebl::InMemoryPort::new();
-
-    ebl::drive_with_port(&mut m, ebl::Input::StartBeginProvision, &mut port, 8)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    ebl::drive_with_port(&mut m, ebl::Input::StartClaimLease, &mut port, 8)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(m.state.instance_state, ebl::InstanceState::Active);
-    assert_eq!(m.state.token_state, ebl::TokenState::Bound);
-    assert_eq!(m.state.token_epoch, 1);
-
-    // TrueTime drift/expiry immediately revokes token with zero grace period
-    m.observe(
-        ebl::Input::StartDriftOrExpireLease,
-        ebl::OnViolation::FailFast,
-        |_| {},
-        |_| panic!("unexpected invariant violation"),
-    )
-    .expect("drift ok");
-    assert_eq!(m.state.token_state, ebl::TokenState::Revoked);
-    assert_eq!(m.state.instance_state, ebl::InstanceState::Ready);
-
-    // Tombstone is irreversible
-    ebl::drive_with_port(&mut m, ebl::Input::StartTombstone, &mut port, 8)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(m.state.instance_state, ebl::InstanceState::Tombstoned);
-    assert_eq!(m.state.tombstoned_rank, 1);
-    assert!(m.step(ebl::Input::StartClaimLease).is_err());
-    assert!(m.step(ebl::Input::StartBeginProvision).is_err());
-}
-
-#[test]
-fn environment_bond_lease_anti_vacuity_catches_stale_token() {
-    let mut broken = ebl::EnvironmentBondLease::initial();
-    broken.instance_state = ebl::InstanceState::Active;
-    broken.provisioned_rank = 1;
-    broken.epoch = 2;
-    broken.token_epoch = 1; // Stale token epoch!
-    broken.token_state = ebl::TokenState::Bound;
-    broken.lease_clock = ebl::LeaseClock::Valid;
-
-    let err = ebl::check_state_invariants(&broken).expect_err("must reject stale token epoch");
-    assert_eq!(err.0, "INV_EBL_TOKEN_BOUND_ONLY_WHEN_ACTIVE");
 }
 
 struct IdentityEstimator;
@@ -362,191 +303,6 @@ fn session_watermark_vector_is_monotonic_per_thread() {
 }
 
 #[test]
-fn mcp_bond_discovery_prefix_freeze_and_ambiguous_call_non_replay() {
-    // 1. Drive ILVM-generated MCP Bond FSM through warmup -> lease -> tools/list -> Ambiguous tools/call -> reconcile
-    let mut m = mcp_fsm::Machine::new();
-    let mut ok_port = mcp_fsm::InMemoryPort::new();
-
-    mcp_fsm::drive_with_port(&mut m, mcp_fsm::Input::StartEnqueueWarmup, &mut ok_port, 8)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    mcp_fsm::drive_with_port(&mut m, mcp_fsm::Input::StartAcquireMcpLease, &mut ok_port, 8)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    mcp_fsm::drive_with_port(&mut m, mcp_fsm::Input::StartRunToolsList, &mut ok_port, 8)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(m.state.discovery, mcp_fsm::DiscoveryStatus::Ready);
-    assert!(m.state.prefix_frozen);
-    assert_eq!(m.state.lease_generation, 1);
-
-    // Mutating tools/call hitting Ambiguous MUST park in AmbiguousOutcome (strict non-replay)
-    let mut amb_port = mcp_fsm::InMemoryPort::with_outcomes(vec![mcp_fsm::EffectOutcome::Ambiguous]);
-    let call_res = mcp_fsm::drive_with_port(&mut m, mcp_fsm::Input::StartExecuteToolsCall, &mut amb_port, 8)
-        .unwrap()
-        .unwrap();
-    assert!(call_res.is_err());
-    assert_eq!(m.state.call_state, mcp_fsm::CallState::AmbiguousOutcome);
-    assert!(m.state.needs_reprobe);
-    // Blind replay MUST be rejected by ILVM FSM guard
-    assert!(m.step(mcp_fsm::Input::StartExecuteToolsCall).is_err());
-
-    // Reconcile clears AmbiguousOutcome cleanly
-    mcp_fsm::drive_with_port(&mut m, mcp_fsm::Input::StartReconcileAmbiguousCall, &mut ok_port, 8)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(m.state.call_state, mcp_fsm::CallState::Idle);
-    assert!(m.check_invariants().is_ok());
-
-    // 2. Verify McpPrefixWindow Prompt Cache freeze + monotonic tool_search + Vault invalidation
-    let mut win = McpPrefixWindow::new("github");
-    let req1 = win.enqueue_warmup();
-    assert!(win.apply_discovery_ready(req1, "sha256:v1"));
-    assert_eq!(win.effective_tools_schema_sha256(), Some("sha256:v1"));
-    assert!(win.should_skip_probe(1_000));
-
-    // Monotonic tool_search deferred activation
-    assert!(win.activate_tool_via_search("create_issue"));
-    assert!(!win.activate_tool_via_search("create_issue"));
-    assert!(win.activate_tool_via_search("list_prs"));
-    assert_eq!(win.activated_tools, vec!["create_issue", "list_prs"]);
-
-    // Transient failure preserves frozen_schema_sha256 for Prompt Cache + applies 30s cooldown
-    assert!(win.apply_connection_failed(req1, 5_000, "ECONNRESET"));
-    assert_eq!(win.status, McpDiscoveryState::ConnectionFailed);
-    assert_eq!(win.effective_tools_schema_sha256(), Some("sha256:v1"));
-    assert!(win.availability_notice.is_some());
-    assert!(win.should_skip_probe(5_000 + DEFAULT_CONNECTION_COOLDOWN_MS - 1));
-    assert!(!win.should_skip_probe(5_000 + DEFAULT_CONNECTION_COOLDOWN_MS));
-
-    // Auth failure has ZERO cooldown
-    assert!(win.apply_auth_failed(req1, "401 Unauthorized"));
-    assert_eq!(win.status, McpDiscoveryState::AuthFailed);
-    assert_eq!(win.cooldown_until_ms, None);
-    assert!(!win.should_skip_probe(5_000));
-
-    // Vault invalidation supersedes stale in-flight warmup request_seq
-    let req2 = win.invalidate_credentials();
-    assert!(!win.apply_discovery_ready(req1, "sha256:stale"));
-    assert!(win.apply_discovery_ready(req2, "sha256:v2"));
-    assert_eq!(win.effective_tools_schema_sha256(), Some("sha256:v2"));
-
-    // Compaction window bump resets frozen prefix & deferred activations cleanly
-    let req3 = win.advance_compaction_window();
-    assert_eq!(win.window_generation, 2);
-    assert_eq!(win.frozen_schema_sha256, None);
-    assert!(win.activated_tools.is_empty());
-    assert!(win.apply_discovery_ready(req3, "sha256:v3"));
-    assert_eq!(win.effective_tools_schema_sha256(), Some("sha256:v3"));
-}
-
-#[test]
-fn mcp_bond_discovery_anti_vacuity_catches_unleased_call_and_auth_cooldown() {
-    let mut broken_auth = mcp_fsm::McpBondDiscovery::initial();
-    broken_auth.initialized_rank = 1;
-    broken_auth.pending_demand = 1;
-    broken_auth.handled_demand = 1;
-    broken_auth.request_seq = 1;
-    broken_auth.active_request_seq = 1;
-    broken_auth.discovery = mcp_fsm::DiscoveryStatus::AuthFailed;
-    broken_auth.cooldown_active = true; // Forbidden!
-    let err = mcp_fsm::check_state_invariants(&broken_auth).expect_err("must reject auth cooldown");
-    assert_eq!(err.0, "INV_MCP_AUTH_FAILED_NO_COOLDOWN");
-
-    let mut broken_call = mcp_fsm::McpBondDiscovery::initial();
-    broken_call.initialized_rank = 1;
-    broken_call.pending_demand = 1;
-    broken_call.handled_demand = 1;
-    broken_call.request_seq = 1;
-    broken_call.active_request_seq = 1;
-    broken_call.discovery = mcp_fsm::DiscoveryStatus::Ready;
-    broken_call.prefix_frozen = true;
-    broken_call.lease = mcp_fsm::LeaseState::Stopped;
-    broken_call.call_state = mcp_fsm::CallState::InFlight; // Unleased in-flight call!
-    let err2 = mcp_fsm::check_state_invariants(&broken_call).expect_err("must reject unleased call");
-    assert_eq!(err2.0, "INV_MCP_CALL_REQUIRES_LEASE_AND_READY");
-}
-
-#[test]
-fn mcp_bond_ddl_is_outside_pure_kernel_zero_fk_zero_json_zero_pk_index_across_4_dialects() {
-    for dialect in [
-        SqlDialect::Postgres,
-        SqlDialect::Mysql,
-        SqlDialect::Sqlite,
-        SqlDialect::D1,
-    ] {
-        let kernel_sql = render_v2_kernel_ddl(dialect).join("\n");
-        let mcp_stmts = render_mcp_bond_ddl(dialect);
-        let mcp_sql = mcp_stmts.join("\n");
-
-        // Zero FKs & zero native JSON columns
-        assert!(!mcp_sql.to_uppercase().contains("FOREIGN KEY"));
-        assert!(!mcp_sql.to_uppercase().contains("REFERENCES"));
-        assert!(!mcp_sql.to_uppercase().contains(" JSON "));
-        assert!(!mcp_sql.to_uppercase().contains(" JSONB"));
-
-        // Strictly outside Pure Kernel DDL
-        for tbl in MCP_BOND_CORE_TABLES {
-            assert!(
-                !kernel_sql.contains(&format!("CREATE TABLE IF NOT EXISTS {tbl} (")),
-                "pure kernel leaked MCP Bond table {tbl}"
-            );
-            assert!(
-                mcp_sql.contains(&format!("CREATE TABLE IF NOT EXISTS {tbl} (")),
-                "MCP Bond DDL missing table {tbl} for {dialect:?}"
-            );
-        }
-
-        // Physical pk never enters any CREATE INDEX
-        for stmt in &mcp_stmts {
-            if stmt.starts_with("CREATE INDEX") {
-                assert!(!stmt.contains("(pk") && !stmt.contains(", pk") && !stmt.contains("pk)"));
-            }
-        }
-
-        if dialect == SqlDialect::Mysql {
-            assert!(mcp_sql.contains("MEDIUMTEXT"));
-            assert!(mcp_sql.contains("VARCHAR(191) COLLATE utf8mb4_bin"));
-        }
-    }
-}
-
-#[test]
-fn mcp_compact_catalog_and_tool_search_are_deterministic_and_bounded() {
-    let servers = vec![(
-        "docs".to_string(),
-        vec![
-            McpToolDefinition {
-                name: "search_docs".to_string(),
-                description: "Search internal architecture documentation".to_string(),
-                input_schema: serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}}),
-                read_only: true,
-            },
-            McpToolDefinition {
-                name: "create_ticket".to_string(),
-                description: "Create an incident ticket".to_string(),
-                input_schema: serde_json::json!({"type": "object", "properties": {"title": {"type": "string"}}}),
-                read_only: false,
-            },
-        ],
-    )];
-
-    let index = build_compact_catalog_index(&servers);
-    assert_eq!(index.len(), 2);
-    assert_eq!(index[0].tool_name, "create_ticket");
-    assert_eq!(index[1].tool_name, "search_docs");
-
-    let hits = search_mcp_tools(&servers, "search architecture", 1);
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].0, "docs");
-    assert_eq!(hits[0].1.name, "search_docs");
-}
-
-#[test]
 fn stateless_loop_reducer_reconstructs_ambiguous_fence_and_budget_from_history_alone() {
     let mut history = History::new("main");
     let act1 = Action {
@@ -567,7 +323,6 @@ fn stateless_loop_reducer_reconstructs_ambiguous_fence_and_budget_from_history_a
     let budget = Budget::new(4, 1_000);
     let priors = Priors::default();
 
-    // Pure stateless reconstruction catches prior Ambiguous and blocks blind mutating retry!
     let ep = reconstruct_episode("ep_stateless", 1, ShieldLevel::Standard, budget, &history);
     assert_eq!(ep.budget.spent_steps, 1);
     assert_eq!(ep.ambiguous_action_id.as_deref(), Some("act_mut_1"));
@@ -597,7 +352,6 @@ fn stateless_loop_reducer_reconstructs_ambiguous_fence_and_budget_from_history_a
         other => panic!("expected blind retry halt, got {other:?}"),
     }
 
-    // Subsequent Epistemic read clears ambiguity deterministically on next stateless reconstruction!
     let probe = Action {
         id: "act_read_1".to_string(),
         kind: "read_file".to_string(),
