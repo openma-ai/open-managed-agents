@@ -4,13 +4,17 @@
 //! - Online ILVM Runtime Verification (`environment_bond_lease_v1::Machine`, `FailFast`)
 //!   across `Provision -> ClaimLease -> Exec/Read/Write -> ReleaseLease -> Tombstone`
 //! - Strict sandbox root confinement (rejects absolute paths and `..` traversal escapes)
-//! - Fail-closed `Observation::Ambiguous` on command timeout or unexpected I/O failure
+//! - Non-blocking `tokio::process::Command` with `kill_on_drop(true)` and hard timeout
+//!   yielding fail-closed `Observation::Ambiguous` on timeout or unexpected I/O failure
 
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use openma_core::generated::environment_bond_lease_v1 as ebl;
 use openma_core::pomdp::{Action, Environment, Observation};
+
+const MAX_OUTPUT_CHARS: usize = 4096;
 
 pub struct LocalEnvironmentBond {
     root: PathBuf,
@@ -104,6 +108,194 @@ impl LocalEnvironmentBond {
             return Err("environment lease token is not Bound".to_string());
         }
         Ok(())
+    }
+
+    fn format_cmd_output(action_id: String, out: std::process::Output) -> Observation {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let truncated = stdout.len() > MAX_OUTPUT_CHARS || stderr.len() > MAX_OUTPUT_CHARS;
+        let out_s: String = stdout.chars().take(MAX_OUTPUT_CHARS).collect();
+        let err_s: String = stderr.chars().take(MAX_OUTPUT_CHARS).collect();
+        Observation::Deterministic {
+            action_id,
+            payload: serde_json::json!({
+                "exit_code": out.status.code().unwrap_or(-1),
+                "stdout": out_s,
+                "stderr": err_s,
+                "truncated": truncated
+            }),
+            cost_picodollars: 0,
+        }
+    }
+
+    /// Async non-blocking tool execution with hard timeout + `kill_on_drop(true)`.
+    /// Never blocks the Tokio worker pool; timeouts fail-closed as `Observation::Ambiguous`.
+    pub async fn step_async(&mut self, action: &Action, default_timeout: Duration) -> Observation {
+        if let Err(reason) = self.check_active_token() {
+            return Observation::Ambiguous {
+                action_id: action.id.clone(),
+                reason,
+            };
+        }
+
+        match action.kind.as_str() {
+            "list_dir" => {
+                let rel = action
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(".");
+                let dir = match self.resolve_confined(rel) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({ "error": e }),
+                            cost_picodollars: 0,
+                        };
+                    }
+                };
+                match tokio::fs::read_dir(&dir).await {
+                    Ok(mut rd) => {
+                        let mut entries = Vec::new();
+                        while let Ok(Some(entry)) = rd.next_entry().await {
+                            entries.push(entry.file_name().to_string_lossy().to_string());
+                        }
+                        entries.sort();
+                        Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({ "path": rel, "entries": entries }),
+                            cost_picodollars: 0,
+                        }
+                    }
+                    Err(e) => Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({ "error": e.to_string() }),
+                        cost_picodollars: 0,
+                    },
+                }
+            }
+            "read_file" => {
+                let rel = action
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let target = match self.resolve_confined(rel) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({ "error": e }),
+                            cost_picodollars: 0,
+                        };
+                    }
+                };
+                match tokio::fs::read_to_string(&target).await {
+                    Ok(content) => Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({ "path": rel, "content": content }),
+                        cost_picodollars: 0,
+                    },
+                    Err(e) => Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({ "error": e.to_string() }),
+                        cost_picodollars: 0,
+                    },
+                }
+            }
+            "write_file" => {
+                let rel = action
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let content = action
+                    .params
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let target = match self.resolve_confined(rel) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({ "error": e }),
+                            cost_picodollars: 0,
+                        };
+                    }
+                };
+                if let Some(parent) = target.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                match tokio::fs::write(&target, content).await {
+                    Ok(()) => Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({
+                            "path": rel,
+                            "bytes_written": content.len(),
+                            "ok": true
+                        }),
+                        cost_picodollars: 0,
+                    },
+                    Err(e) => Observation::Ambiguous {
+                        action_id: action.id.clone(),
+                        reason: format!("write_file io error: {e}"),
+                    },
+                }
+            }
+            "bash" => {
+                let cmd = action
+                    .params
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let effective_timeout = action
+                    .params
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .map(|ms| Duration::from_millis(ms.max(1)).min(default_timeout))
+                    .unwrap_or(default_timeout);
+
+                let child = match tokio::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(cmd)
+                    .current_dir(&self.root)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Observation::Ambiguous {
+                            action_id: action.id.clone(),
+                            reason: format!("bash spawn failed: {e}"),
+                        };
+                    }
+                };
+
+                match tokio::time::timeout(effective_timeout, child.wait_with_output()).await {
+                    Ok(Ok(out)) => Self::format_cmd_output(action.id.clone(), out),
+                    Ok(Err(e)) => Observation::Ambiguous {
+                        action_id: action.id.clone(),
+                        reason: format!("bash wait failed: {e}"),
+                    },
+                    Err(_) => Observation::Ambiguous {
+                        action_id: action.id.clone(),
+                        reason: format!(
+                            "bash command timed out after {}ms",
+                            effective_timeout.as_millis()
+                        ),
+                    },
+                }
+            }
+            other => Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({ "error": format!("unknown tool `{other}`") }),
+                cost_picodollars: 0,
+            },
+        }
     }
 }
 
@@ -234,24 +426,7 @@ impl Environment for LocalEnvironmentBond {
                     .current_dir(&self.root)
                     .output()
                 {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        let max_len = 4096;
-                        let truncated = stdout.len() > max_len || stderr.len() > max_len;
-                        let out_s: String = stdout.chars().take(max_len).collect();
-                        let err_s: String = stderr.chars().take(max_len).collect();
-                        Observation::Deterministic {
-                            action_id: action.id.clone(),
-                            payload: serde_json::json!({
-                                "exit_code": out.status.code().unwrap_or(-1),
-                                "stdout": out_s,
-                                "stderr": err_s,
-                                "truncated": truncated
-                            }),
-                            cost_picodollars: 0,
-                        }
-                    }
+                    Ok(out) => Self::format_cmd_output(action.id.clone(), out),
                     Err(e) => Observation::Ambiguous {
                         action_id: action.id.clone(),
                         reason: format!("bash spawn failed: {e}"),

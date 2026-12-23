@@ -61,6 +61,15 @@ obligation INV-S6 {
   anti_vacuity: "anti-vacuity: rejects unauthenticated Live stream invariant violation",
 }
 
+obligation INV-S7 {
+  category: Safety,
+  description: "MCP Bond discovery lease conservation, Prompt Cache prefix freeze, and strict non-replay on Ambiguous tools/call",
+  formal: "`lease == Active <=> lease_releases + 1 == lease_generation`, `discovery == Ready => prefix_frozen && !cooldown_active`, `discovery == AuthFailed => !cooldown_active`, `call_state == InFlight => lease == Active && discovery == Ready`, and MCP Bond private tables remain strictly outside the 16+2 Pure Kernel DDL",
+  modules: ["crates/openma-core/src/generated/mcp_bond_discovery_v1.rs", "crates/openma-core/src/mcp_bond.rs"],
+  gate: "Slot 2 (ILVM BFS + Mutate 8/8) + Core Rust RV & 4-Dialect MCP Bond DDL Verification",
+  anti_vacuity: "mcp_bond_discovery_anti_vacuity_catches_unleased_call_and_auth_cooldown",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -86,6 +95,15 @@ obligation INV-L3 {
   modules: ["console/engine/src/generated/console_session_stream_v1.ts"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 451 states, 1263 edges, untruncated)",
   anti_vacuity: "enforces fail-closed UnknownOutcome on Ambiguous submit until server snapshot reconciles",
+}
+
+obligation INV-L4 {
+  category: Liveness,
+  description: "MCP Bond ambiguous tools/call reconciles and pending discovery warmup eventually resolves",
+  formal: "Weak fairness: `call_state == AmbiguousOutcome ~> call_state == Idle`; strong fairness: `discovery == Pending ~> discovery != Pending` across bounded transient `tools/list` retries",
+  modules: ["crates/openma-core/src/generated/mcp_bond_discovery_v1.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 1396 states, 3133 edges, untruncated)",
+  anti_vacuity: "mcp_bond_discovery_prefix_freeze_and_ambiguous_call_non_replay",
 }
 
 obligation INV-SEC1 {

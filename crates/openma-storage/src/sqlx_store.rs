@@ -12,8 +12,11 @@ use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use sqlx::Row;
 use sqlx::mysql::MySqlPool;
 use sqlx::postgres::PgPool;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 use std::str::FromStr;
+use std::time::Duration;
 
 use crate::cas_sql::{CasStatementKind, render_cas_sql};
 use crate::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
@@ -124,9 +127,15 @@ pub struct SqlxSqliteStorage {
 impl SqlxSqliteStorage {
     pub async fn connect(url: &str) -> Result<Self, StorageError> {
         let is_memory = url == "sqlite::memory:" || url.contains(":memory:");
-        let opts = SqliteConnectOptions::from_str(url)
+        let mut opts = SqliteConnectOptions::from_str(url)
             .map_err(|e| StorageError::Backend(e.to_string()))?
-            .create_if_missing(true);
+            .create_if_missing(true)
+            .busy_timeout(Duration::from_secs(5));
+        if !is_memory {
+            opts = opts
+                .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Normal);
+        }
         let max_conns = if is_memory { 1 } else { 8 };
         let pool = SqlitePoolOptions::new()
             .max_connections(max_conns)
@@ -730,45 +739,79 @@ macro_rules! impl_sqlx_storage {
                 watermarks: &SessionWatermarkVector,
             ) -> Result<Vec<SessionEventRecord>, StorageError> {
                 let d = $dialect;
-                // Fetch threads via session_threads, then apply per-thread watermark filter
-                // and deterministic (created_at_ms, event_id) ordering — NEVER physical pk.
-                let sql = format!(
-                    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, \
-                            dedupe_key, payload_json, created_at_ms \
-                     FROM session_events \
-                     WHERE workspace_id = {p1} AND session_id = {p2} \
-                     ORDER BY created_at_ms ASC, event_id ASC",
+                // Step 1: Query lean `session_threads` watermarks (O(T)) to avoid scanning unchanged threads.
+                let threads_sql = format!(
+                    "SELECT thread_id, applied_seq \
+                     FROM session_threads \
+                     WHERE workspace_id = {p1} AND session_id = {p2}",
                     p1 = p(d, 1),
                     p2 = p(d, 2),
                 );
-                let rows = sqlx::query(&sql)
+                let thread_rows = sqlx::query(&threads_sql)
                     .bind(workspace_id)
                     .bind(session_id)
                     .fetch_all(&self.pool)
                     .await
                     .map_err(map_db_err)?;
-                let mut out = Vec::new();
-                for row in rows {
+
+                let mut changed_threads: Vec<(String, u64)> = Vec::new();
+                for row in thread_rows {
                     let thread_id: String = row.get("thread_id");
-                    let seq = row.get::<i64, _>("thread_seq") as u64;
-                    if seq <= watermarks.seq_for(&thread_id) {
-                        continue;
+                    let applied_seq = row.get::<i64, _>("applied_seq") as u64;
+                    let wm = watermarks.seq_for(&thread_id);
+                    if applied_seq > wm {
+                        changed_threads.push((thread_id, wm));
                     }
-                    let raw: String = row.get("payload_json");
-                    let payload = serde_json::from_str(&raw)
-                        .map_err(|e| StorageError::Backend(e.to_string()))?;
-                    out.push(SessionEventRecord {
-                        workspace_id: row.get("workspace_id"),
-                        session_id: row.get("session_id"),
-                        thread_id,
-                        thread_seq: seq,
-                        event_id: row.get("event_id"),
-                        event_type: row.get("event_type"),
-                        dedupe_key: row.get("dedupe_key"),
-                        payload,
-                        created_at_ms: row.get("created_at_ms"),
-                    });
                 }
+                if changed_threads.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                // Step 2: Range-scan ONLY changed threads via UNIQUE(workspace_id, session_id, thread_id, thread_seq).
+                let delta_sql = format!(
+                    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, \
+                            dedupe_key, payload_json, created_at_ms \
+                     FROM session_events \
+                     WHERE workspace_id = {p1} AND session_id = {p2} AND thread_id = {p3} AND thread_seq > {p4} \
+                     ORDER BY thread_seq ASC",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                );
+                let mut out = Vec::new();
+                for (thread_id, wm) in changed_threads {
+                    let rows = sqlx::query(&delta_sql)
+                        .bind(workspace_id)
+                        .bind(session_id)
+                        .bind(&thread_id)
+                        .bind(wm as i64)
+                        .fetch_all(&self.pool)
+                        .await
+                        .map_err(map_db_err)?;
+                    for row in rows {
+                        let raw: String = row.get("payload_json");
+                        let payload = serde_json::from_str(&raw)
+                            .map_err(|e| StorageError::Backend(e.to_string()))?;
+                        out.push(SessionEventRecord {
+                            workspace_id: row.get("workspace_id"),
+                            session_id: row.get("session_id"),
+                            thread_id: row.get("thread_id"),
+                            thread_seq: row.get::<i64, _>("thread_seq") as u64,
+                            event_id: row.get("event_id"),
+                            event_type: row.get("event_type"),
+                            dedupe_key: row.get("dedupe_key"),
+                            payload,
+                            created_at_ms: row.get("created_at_ms"),
+                        });
+                    }
+                }
+                // Deterministic cross-thread display ordering by (created_at_ms, event_id) — NEVER physical pk.
+                out.sort_by(|a, b| {
+                    a.created_at_ms
+                        .cmp(&b.created_at_ms)
+                        .then_with(|| a.event_id.cmp(&b.event_id))
+                });
                 Ok(out)
             }
 
@@ -791,7 +834,7 @@ macro_rules! impl_sqlx_storage {
                      FROM session_threads t \
                      JOIN session_thread_leases l \
                        ON l.workspace_id = t.workspace_id AND l.session_id = t.session_id AND l.thread_id = t.thread_id \
-                     WHERE t.ready_kind != 'none' AND t.wake_at_ms <= {p1} AND l.lease_expires_at_ms <= {p2} \
+                     WHERE t.ready_kind IN ('immediate', 'delayed') AND t.wake_at_ms <= {p1} AND l.lease_expires_at_ms <= {p2} \
                      ORDER BY t.wake_at_ms ASC, t.thread_id ASC \
                      LIMIT {p3}",
                     p1 = p(d, 1),

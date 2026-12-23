@@ -25,17 +25,6 @@ pub fn sha256_hex(raw: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 #[derive(Debug, Default)]
 pub struct ApiKeyAuthShell {
     /// SHA-256 hex digest -> principal
@@ -91,10 +80,8 @@ impl AuthShell for ApiKeyAuthShell {
             });
         };
         let digest = sha256_hex(token);
-        for (stored_hash, principal) in &self.keys {
-            if ct_eq(stored_hash.as_bytes(), digest.as_bytes()) {
-                return Ok(principal.clone());
-            }
+        if let Some(principal) = self.keys.get(&digest) {
+            return Ok(principal.clone());
         }
         Err(AuthError {
             code: "invalid_api_key",

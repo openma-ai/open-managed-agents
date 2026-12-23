@@ -41,6 +41,16 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/mcp_bond_discovery.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/mcp_bond_discovery_v1.rs",
+        generatedFile: "mcp_bond_discovery_v1.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/console_session_stream.ilvm",
     emitArgs: ["--emit", "ts", "--adapter", "effect"],
     files: [
