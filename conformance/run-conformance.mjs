@@ -316,8 +316,23 @@ async function runSuiteB_HostBlackBoxConformance(hostUrl, apiKey) {
   }).then((r) => r.json());
   assert.ok(m2.Deduplicated, `expected Matter Deduplicated, got ${JSON.stringify(m2)}`);
 
+  // 7. Server Tool Bond SSRF shield black-box verification (metadata IP must return 403 denied!)
+  const ssrfRes = await fetch(`${hostUrl}/v1/bonds/server-tools/invoke`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      tool_name: "web_fetch",
+      session_id: sess.session_id,
+      allowed_hosts: ["*.openma.ai"],
+      input: { url: "http://169.254.169.254/latest/meta-data/" },
+    }),
+  });
+  assert.equal(ssrfRes.status, 403);
+  const ssrfBody = await ssrfRes.json();
+  assert.equal(ssrfBody.status, "denied");
+
   console.log(
-    `  OK Suite B: Auth, Idempotency (201/409), contiguous EventLog (${finalEvents.length} events, 0 pk), SSE, live Rust<->TS sandbox, and Matter dedup passed.`,
+    `  OK Suite B: Auth, Idempotency (201/409), contiguous EventLog (${finalEvents.length} events, 0 pk), SSE, live Rust<->TS sandbox, Matter dedup, and ServerTool SSRF shield passed.`,
   );
 }
 
@@ -401,6 +416,11 @@ function runSuiteD_FourDialectDdlConformance() {
     if (dialect === "mysql") {
       assert.ok(ddl.includes("VARCHAR(191)"), "mysql must use VARCHAR(191)");
       assert.ok(ddl.includes("utf8mb4_bin"), "mysql must use utf8mb4_bin");
+      assert.equal(
+        upper.includes("CREATE INDEX IF NOT EXISTS"),
+        false,
+        "mysql 8.0 forbids CREATE INDEX IF NOT EXISTS (use inline INDEX inside CREATE TABLE)",
+      );
     }
   }
   console.log("  OK Suite D: All 4 SQL dialects (postgres/mysql/sqlite/d1) verified zero-FK & dialect-compliant.");

@@ -5,7 +5,7 @@ use openma_storage::d1::{
     build_commit_runner_events_batch, build_settle_thread_batch,
 };
 use openma_storage::memory::InMemoryStorage;
-use openma_storage::sqlx_store::SqlxSqliteStorage;
+use openma_storage::sqlx_store::{SqlxMysqlStorage, SqlxPostgresStorage, SqlxSqliteStorage};
 use openma_storage::tck::run_storage_conformance_tck;
 use openma_storage::{NewEventInput, StoragePort, ThreadHeadPatch, ThreadKey};
 
@@ -20,7 +20,58 @@ async fn differential_tck_passes_on_real_sqlx_sqlite() {
     let store = SqlxSqliteStorage::connect("sqlite::memory:")
         .await
         .expect("connect sqlite::memory:");
+    store.migrate().await.expect("idempotent sqlite migrate");
     run_storage_conformance_tck(&store, "sqlite").await;
+}
+
+#[tokio::test]
+async fn differential_tck_passes_on_real_sqlx_postgres() {
+    let require = std::env::var("OPENMA_REQUIRE_PG_MYSQL").as_deref() == Ok("1");
+    let Ok(url) = std::env::var("OPENMA_TEST_POSTGRES_URL") else {
+        assert!(
+            !require,
+            "OPENMA_REQUIRE_PG_MYSQL=1 requires OPENMA_TEST_POSTGRES_URL to be set"
+        );
+        return;
+    };
+    let store = SqlxPostgresStorage::connect(&url)
+        .await
+        .expect("connect real PostgreSQL");
+    // Re-running migrate proves idempotency on real PostgreSQL 16.
+    store.migrate().await.expect("idempotent postgres migrate");
+    let ns = format!(
+        "pg_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    run_storage_conformance_tck(&store, &ns).await;
+}
+
+#[tokio::test]
+async fn differential_tck_passes_on_real_sqlx_mysql() {
+    let require = std::env::var("OPENMA_REQUIRE_PG_MYSQL").as_deref() == Ok("1");
+    let Ok(url) = std::env::var("OPENMA_TEST_MYSQL_URL") else {
+        assert!(
+            !require,
+            "OPENMA_REQUIRE_PG_MYSQL=1 requires OPENMA_TEST_MYSQL_URL to be set"
+        );
+        return;
+    };
+    let store = SqlxMysqlStorage::connect(&url)
+        .await
+        .expect("connect real MySQL");
+    // Re-running migrate proves idempotency on real MySQL 8.0 (inline INDEX inside CREATE TABLE).
+    store.migrate().await.expect("idempotent mysql migrate");
+    let ns = format!(
+        "my_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    run_storage_conformance_tck(&store, &ns).await;
 }
 
 async fn exec_d1_batch_on_sqlite(

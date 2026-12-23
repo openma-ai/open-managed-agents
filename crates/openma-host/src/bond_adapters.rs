@@ -16,14 +16,19 @@ use openma_bond_mcp::{
     McpBondStore, McpDiscoveryState, McpToolDefinition, build_compact_catalog_index,
     search_mcp_tools,
 };
-use openma_core::bonds::{EnvironmentBondRequest, EnvironmentBondResponse};
+use openma_bond_server_tool::{
+    ServerToolExecutor, ServerToolPolicy, UnconfiguredSearchBackend,
+};
+use openma_core::bonds::{
+    EnvironmentBondRequest, EnvironmentBondResponse, ServerToolRequest, ServerToolResponse,
+};
 use openma_core::pomdp::{Action, Observation};
 use openma_storage::{StoragePort, ThreadKey};
 use tokio::sync::Notify;
 
 use crate::ports::{
     CodeModeBondPort, EnvironmentBondFactory, EnvironmentSession, MatterBondPort, McpBondPort,
-    McpCatalogSnapshot,
+    McpCatalogSnapshot, ServerToolBondPort,
 };
 
 struct LocalEnvSessionAdapter(LocalEnvironmentBond);
@@ -709,5 +714,25 @@ impl MatterBondPort for MatterBondPortAdapter {
             .await
             .map_err(|e| e.to_string())?;
         serde_json::to_value(delivered).map_err(|e| e.to_string())
+    }
+}
+
+/// Composition-root adapter bridging `bonds/server-tool` (`ServerToolExecutor`) to `ServerToolBondPort`.
+pub struct ServerToolBondPortAdapter {
+    executor: ServerToolExecutor,
+}
+
+impl ServerToolBondPortAdapter {
+    pub fn new(policy: ServerToolPolicy) -> Self {
+        Self {
+            executor: ServerToolExecutor::new(policy, Arc::new(UnconfiguredSearchBackend)),
+        }
+    }
+}
+
+#[async_trait]
+impl ServerToolBondPort for ServerToolBondPortAdapter {
+    async fn invoke(&self, req: ServerToolRequest) -> ServerToolResponse {
+        self.executor.execute(&req).await
     }
 }

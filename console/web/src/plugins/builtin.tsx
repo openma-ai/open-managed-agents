@@ -3,7 +3,9 @@ import {
   EnvironmentBondPluginDescriptor,
   McpBondPluginDescriptor,
   OpenMatterBondPluginDescriptor,
+  ServerToolBondPluginDescriptor,
   makeApiKeyAuthPluginLayer,
+  makeOidcCookieAuthPluginLayer,
 } from "@openma/console-engine";
 import type { AuthPluginUi, BondPluginUi } from "./types.ts";
 
@@ -80,6 +82,55 @@ export const McpBondPluginUi: BondPluginUi = {
       <div className="font-medium text-zinc-100">MCP Discovery &amp; Prefix Freeze</div>
       <div className="mt-1 text-zinc-400">
         Session {sessionId} — frozen schema window active; deferred tools unlocked monotonically via tool_search.
+      </div>
+    </div>
+  ),
+};
+
+export const createOidcCookieAuthPluginUi = (
+  issuerUrl = "https://auth.example.com",
+  clientId = "openma-console",
+): AuthPluginUi => ({
+  id: "plugin-oidc-cookie",
+  label: "OIDC / Cookie Auth",
+  layer: makeOidcCookieAuthPluginLayer({
+    issuerUrl,
+    clientId,
+    initialToken: "oidc_demo_token",
+    workspaceId: "default",
+  }),
+  renderBadge: (onAuthenticate, status) => (
+    <div className="flex items-center gap-2 text-xs">
+      <span className="rounded bg-zinc-800 px-2 py-1 text-zinc-300">OIDC: {status}</span>
+      {status !== "Authenticated" && (
+        <button
+          type="button"
+          onClick={onAuthenticate}
+          className="rounded bg-sky-600 px-2.5 py-1 font-medium text-white hover:bg-sky-500"
+        >
+          Sign in (OIDC)
+        </button>
+      )}
+    </div>
+  ),
+});
+
+export const ServerToolBondPluginUi: BondPluginUi = {
+  descriptor: ServerToolBondPluginDescriptor,
+  renderPage: () => (
+    <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 space-y-2">
+      <h2 className="text-sm font-semibold text-zinc-100">Server Tool Bond (web_fetch / web_search)</h2>
+      <p className="text-xs text-zinc-400">
+        First-class server-side tools isolated outside Ring 1 Core and sandboxes, protected by
+        DNS-rebinding SSRF shields, allowed_hosts allowlists, HTML-to-Markdown extraction, and Ambiguous timeouts.
+      </p>
+    </section>
+  ),
+  renderSessionPanel: (sessionId) => (
+    <div className="rounded border border-zinc-800 bg-zinc-900/50 p-3 text-xs text-zinc-300">
+      <div className="font-medium text-zinc-100">Server Tool SSRF &amp; Allowlist</div>
+      <div className="mt-1 text-zinc-400">
+        Session {sessionId} — private/metadata IPs &amp; redirects blocked fail-closed.
       </div>
     </div>
   ),

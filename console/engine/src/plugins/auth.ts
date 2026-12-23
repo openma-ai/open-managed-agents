@@ -99,3 +99,79 @@ export const makeApiKeyAuthPluginLayer = (initial?: {
       };
     }),
   );
+
+/**
+ * Pluggable OIDC / Enterprise SSO / Rust BFF Cookie AuthPlugin.
+ * Demonstrates swapping out the built-in API Key plugin via `Effect.Layer` with ZERO changes
+ * to `console/engine` FSMs or `console/web/src/App.tsx`.
+ */
+export const makeOidcCookieAuthPluginLayer = (config: {
+  readonly issuerUrl: string;
+  readonly clientId: string;
+  readonly initialToken?: string;
+  readonly workspaceId?: string;
+  readonly subjectId?: string;
+}): Layer.Layer<AuthPlugin> =>
+  Layer.effect(
+    AuthPlugin,
+    Effect.gen(function* () {
+      const initialSession: AuthSession | null = config.initialToken
+        ? {
+            kind: "oidc_bearer",
+            workspaceId: config.workspaceId ?? "default",
+            subjectId: config.subjectId ?? "oidc-user",
+            headers: {
+              authorization: `Bearer ${config.initialToken}`,
+              "x-openma-workspace": config.workspaceId ?? "default",
+            },
+          }
+        : null;
+      const sessionRef = yield* SubscriptionRef.make<AuthSession | null>(initialSession);
+
+      return {
+        descriptor: {
+          id: "plugin-oidc-cookie",
+          label: `OIDC (${config.clientId})`,
+          supportsInteractiveLogin: true,
+        },
+        sessionRef,
+        getHeaders: Effect.gen(function* () {
+          const current = yield* SubscriptionRef.get(sessionRef);
+          if (current === null) {
+            return yield* Effect.fail(
+              new AuthPluginError({
+                code: "UNAUTHENTICATED",
+                message: `OIDC session not established for issuer ${config.issuerUrl}`,
+              }),
+            );
+          }
+          return current.headers;
+        }),
+        signIn: (credentials) =>
+          Effect.gen(function* () {
+            const token = credentials.accessToken?.trim() ?? "";
+            if (token.length === 0) {
+              return yield* Effect.fail(
+                new AuthPluginError({
+                  code: "INVALID_CREDENTIALS",
+                  message: "OIDC accessToken cannot be empty",
+                }),
+              );
+            }
+            const workspaceId = credentials.workspaceId?.trim() || config.workspaceId || "default";
+            const next: AuthSession = {
+              kind: "oidc_bearer",
+              workspaceId,
+              subjectId: credentials.subjectId?.trim() || config.subjectId || "oidc-user",
+              headers: {
+                authorization: `Bearer ${token}`,
+                "x-openma-workspace": workspaceId,
+              },
+            };
+            yield* SubscriptionRef.set(sessionRef, next);
+            return next;
+          }),
+        signOut: SubscriptionRef.set(sessionRef, null),
+      };
+    }),
+  );

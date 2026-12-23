@@ -472,6 +472,20 @@ pub fn render_mcp_bond_ddl(dialect: SqlDialect) -> Vec<String> {
     let mt = dialect.medium_text_col();
     let s = dialect.table_suffix();
 
+    if dialect == SqlDialect::Mysql {
+        return vec![
+            format!(
+                "CREATE TABLE IF NOT EXISTS thread_mcp_states (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  server_name {k} NOT NULL,\n  request_id {k} NOT NULL,\n  request_seq BIGINT NOT NULL DEFAULT 0,\n  status {k} NOT NULL,\n  schema_sha256 {k},\n  frozen_schema_sha256 {k},\n  window_generation BIGINT NOT NULL DEFAULT 1,\n  cooldown_until_ms BIGINT,\n  needs_reprobe INTEGER NOT NULL DEFAULT 0,\n  transport_json {t} NOT NULL,\n  error_code {k},\n  error_message {t},\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, session_id, thread_id, server_name),\n  INDEX idx_tms_session_status (workspace_id, session_id, status, updated_at_ms),\n  INDEX idx_tms_session_request (workspace_id, session_id, request_id)\n){s}"
+            ),
+            format!(
+                "CREATE TABLE IF NOT EXISTS mcp_tool_schemas (\n  {pk},\n  workspace_id {k} NOT NULL,\n  schema_sha256 {k} NOT NULL,\n  tools_json {mt} NOT NULL,\n  tool_count BIGINT NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  last_used_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, schema_sha256),\n  INDEX idx_mts_ws_last_used (workspace_id, last_used_at_ms)\n){s}"
+            ),
+            format!(
+                "CREATE TABLE IF NOT EXISTS mcp_leases (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  route {k} NOT NULL,\n  generation BIGINT NOT NULL DEFAULT 0,\n  state {k} NOT NULL,\n  owner_id {k},\n  expires_at_ms BIGINT NOT NULL DEFAULT 0,\n  idle_expires_at_ms BIGINT NOT NULL DEFAULT 0,\n  pending_at_ms BIGINT,\n  pending_demand BIGINT NOT NULL DEFAULT 0,\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, session_id, route),\n  INDEX idx_ml_route_pending (route, pending_at_ms, state, expires_at_ms, session_id),\n  INDEX idx_ml_state_expires (state, expires_at_ms, session_id)\n){s}"
+            ),
+        ];
+    }
+
     vec![
         // 1. thread_mcp_states: lean thread-level discovery pointer + Compaction prefix freeze
         format!(

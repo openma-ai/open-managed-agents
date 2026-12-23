@@ -1,0 +1,44 @@
+# Open Managed Agents v2 — Cloudflare Workers Pareto Optimum Deployment Shell (ADR 0019)
+#
+# Architecture:
+#  - SessionDO (SQLite + WebSocket Hibernation + alarm()): sub-ms coordinator ONLY
+#  - CF Queue (`max_batch_size = 1`): stateless CPU-only POMDP offload (zero DO Duration hold!)
+#  - D1 (`DB`): low-frequency control-plane CRUD via atomic `db.batch()` (zero changes() hacks)
+#  - R2 (`BLOBS`): immutable blobs, skill bundles & FUSE memory files
+#  - Optional Service Binding (`ENV_BOND`): `bonds/env-bond-ts` isolated TS sandbox worker
+
+name = "openma-v2-worker"
+main = "src/worker.mjs"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "openma-v2-control-plane"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[[r2_buckets]]
+binding = "BLOBS"
+bucket_name = "openma-v2-blobs"
+
+[[durable_objects.bindings]]
+name = "SESSION_DO"
+class_name = "SessionDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SessionDO"]
+
+[[queues.producers]]
+binding = "COMPUTE_OFFLOAD"
+queue = "openma-v2-compute-offload"
+
+[[queues.consumers]]
+queue = "openma-v2-compute-offload"
+max_batch_size = 1
+max_retries = 3
+
+# Optional: bind `bonds/env-bond-ts` as a separate isolated Cloudflare Worker
+# [[services]]
+# binding = "ENV_BOND"
+# service = "openma-v2-env-bond-ts"

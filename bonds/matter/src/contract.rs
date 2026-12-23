@@ -48,6 +48,12 @@ pub fn render_matter_bond_ddl(dialect: SqlDialect) -> Vec<String> {
     let t = dialect.text_col();
     let s = dialect.table_suffix();
 
+    if dialect == SqlDialect::Mysql {
+        return vec![format!(
+            "CREATE TABLE IF NOT EXISTS matter_channel_bindings (\n  {pk},\n  workspace_id {k} NOT NULL,\n  platform {k} NOT NULL,\n  external_thread_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  agent_id {k} NOT NULL,\n  metadata_json {t} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, platform, external_thread_id),\n  INDEX idx_mcb_session_thread (workspace_id, session_id, thread_id),\n  INDEX idx_mcb_created_order (workspace_id, created_at_ms, platform, external_thread_id)\n){s}"
+        )];
+    }
+
     vec![
         format!(
             "CREATE TABLE IF NOT EXISTS matter_channel_bindings (\n  {pk},\n  workspace_id {k} NOT NULL,\n  platform {k} NOT NULL,\n  external_thread_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  agent_id {k} NOT NULL,\n  metadata_json {t} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, platform, external_thread_id)\n){s}"

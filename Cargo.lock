@@ -1002,6 +1002,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "openma-bond-server-tool"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "openma-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "openma-core"
 version = "2.0.0-alpha.0"
 dependencies = [
@@ -1022,6 +1036,7 @@ dependencies = [
  "openma-bond-env-local",
  "openma-bond-matter",
  "openma-bond-mcp",
+ "openma-bond-server-tool",
  "openma-core",
  "openma-storage",
  "reqwest",

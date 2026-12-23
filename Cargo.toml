@@ -11,6 +11,7 @@ members = [
     "bonds/mcp",
     "bonds/code-mode",
     "bonds/matter",
+    "bonds/server-tool",
 ]
 
 [workspace.package]
@@ -38,3 +39,4 @@ openma-bond-env-local = { path = "bonds/env-local" }
 openma-bond-mcp = { path = "bonds/mcp" }
 openma-bond-code-mode = { path = "bonds/code-mode" }
 openma-bond-matter = { path = "bonds/matter" }
+openma-bond-server-tool = { path = "bonds/server-tool" }

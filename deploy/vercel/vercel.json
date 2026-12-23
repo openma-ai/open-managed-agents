@@ -1,0 +1,15 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "version": 2,
+  "rewrites": [
+    { "source": "/healthz", "destination": "/api/openma" },
+    { "source": "/v1/(.*)", "destination": "/api/openma" },
+    { "source": "/internal/vercel/(.*)", "destination": "/api/openma" }
+  ],
+  "crons": [
+    {
+      "path": "/internal/vercel/cron-tick",
+      "schedule": "* * * * *"
+    }
+  ]
+}
