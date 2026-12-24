@@ -10,7 +10,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use openma_bond_matter::{MatterChannelStore, SqlxSqliteMatterStore};
 use openma_bond_mcp::{
-    CompositeMcpTransport, McpBondStore, McpBondWorker, McpWorkerConfig, SqlxSqliteMcpBondStore,
+    CompositeMcpTransport, McpBondStore, McpBondWorker, McpWorkerConfig, SqlxMysqlMcpBondStore,
+    SqlxPostgresMcpBondStore, SqlxSqliteMcpBondStore,
 };
 use openma_bond_server_tool::ServerToolPolicy;
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
@@ -77,12 +78,18 @@ async fn connect_storage(
         let s = SqlxPostgresStorage::connect(db_url)
             .await
             .map_err(|e| e.to_string())?;
-        Ok((Arc::new(s), None, None))
+        let mcp = SqlxPostgresMcpBondStore::from_pool(s.pool().clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((Arc::new(s), Some(Arc::new(mcp)), None))
     } else if db_url.starts_with("mysql://") {
         let s = SqlxMysqlStorage::connect(db_url)
             .await
             .map_err(|e| e.to_string())?;
-        Ok((Arc::new(s), None, None))
+        let mcp = SqlxMysqlMcpBondStore::from_pool(s.pool().clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((Arc::new(s), Some(Arc::new(mcp)), None))
     } else {
         let s = SqlxSqliteStorage::connect(db_url)
             .await

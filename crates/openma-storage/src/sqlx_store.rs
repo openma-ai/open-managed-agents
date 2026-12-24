@@ -209,6 +209,10 @@ impl SqlxPostgresStorage {
         Ok(store)
     }
 
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub async fn migrate(&self) -> Result<(), StorageError> {
         for stmt in render_v2_kernel_ddl(SqlDialect::Postgres) {
             sqlx::query(&stmt)
@@ -230,6 +234,10 @@ impl SqlxMysqlStorage {
         let store = Self { pool };
         store.migrate().await?;
         Ok(store)
+    }
+
+    pub fn pool(&self) -> &MySqlPool {
+        &self.pool
     }
 
     pub async fn migrate(&self) -> Result<(), StorageError> {
