@@ -174,8 +174,9 @@ function isToolResult(e: Event): boolean {
     || e.type === "user.tool_result" || e.type === "user.custom_tool_result";
 }
 
-// Scan backwards: only calls *before* a stop request followed by a close
-// in the same turn can stop waiting. A late result always takes precedence.
+// Scan backwards per thread. A child can report its own interruption without
+// a user.interrupt. Otherwise require a processed stop followed by a close.
+// A late result always takes precedence.
 function interruptedCalls(events: readonly Timed[]): Set<number> {
   const state = new Map<string, "closed" | "interrupted">();
   const calls = new Set<number>();
@@ -185,11 +186,18 @@ function interruptedCalls(events: readonly Timed[]): Set<number> {
     if (e.type === "session.status_idle" || e.type === "session.status_terminated"
       || e.type === "session.thread_idle" || e.type === "session.thread_status_idle"
       || e.type === "session.thread_status_terminated") {
-      state.set(thread, "closed");
+      const reason = field(e, "stop_reason");
+      if ((isRecord(reason) ? reason.type : reason) === "requires_action") {
+        // An approval pause cannot confirm an earlier stop.
+        state.delete(thread);
+      } else {
+        const aborted = e.type === "session.thread_status_idle" && field(e, "interrupted") === true;
+        state.set(thread, aborted ? "interrupted" : "closed");
+      }
     } else if ((e.type === "user.message" && !isQueuedSessionEvent(e))
       || e.type === "user.tool_confirmation" || e.type === "user.custom_tool_result") {
       state.delete(thread);
-    } else if (e.type === "user.interrupt" && state.has(thread)) {
+    } else if (e.type === "user.interrupt" && !isQueuedSessionEvent(e) && state.has(thread)) {
       state.set(thread, "interrupted");
     } else if (state.get(thread) === "interrupted" &&
       (e.type === "agent.tool_use" || e.type === "agent.mcp_tool_use" || e.type === "agent.custom_tool_use")) {
