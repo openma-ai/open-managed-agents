@@ -43,7 +43,7 @@ pub struct PrefetchEntry {
     pub updated_at_ms: i64,
 }
 
-/// Outcome returned when a Hand checks `PrefetchStagingPort` for a canonical `agent.tool_use`.
+/// Outcome returned when an Actuator checks `PrefetchStagingPort` for a canonical `agent.tool_use`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrefetchLookup {
     /// Speculative draft already finished at matching `env_write_epoch` — 0ms hit!

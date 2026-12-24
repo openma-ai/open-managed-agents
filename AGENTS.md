@@ -42,6 +42,9 @@ bonds/{env-local,mcp,...} & console/* (Outer Ring: Environment/MCP/ServerTool/Ch
 
 - **External Wire API & DB Schema**: Standard CMA product terms (`sessions`, `agents`, `events`, `tools`, `skills`, `vaults`, `memory_stores`, `bonds`).
 - **Internal Loop Kernel (`crates/openma-core/src/pomdp/`)**: Pure decision-theory & control-theory terms (`Episode`, `History`, `Belief`, `BeliefEstimator`, `Priors`, `Option`, `Policy`, `Action`, `Observation`, `Shield`, `Environment`, `GoalCriterion`, `Budget`, `OpaquePolicy`). Never leak colloquial chat/turn/sandbox jargon into `pomdp/`.
+- **Closed-Loop Control Triad (`Controller ↔ Actuator ↔ Environment`)**:
+  - **Ring 3 Control Plane**: `EpisodeController` (`crates/openma-host/src/controller.rs`, `--role=controller`), composing `BeliefEstimator + Policy(π) + Shield` over the EventLog.
+  - **Outer Ring Execution/Sensing Plane**: `Actuator` (realized as protocol plugins / `Bond`s: Environment, MCP, Channel, ServerTool, CodeMode) applying `Action`s to and collecting `Observation`s from external `Environment`s. Never use anthropomorphic `Brain`/`Hand` terms in specs or code.
 
 ---
 
