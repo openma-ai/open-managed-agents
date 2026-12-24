@@ -1,0 +1,214 @@
+// Open Managed Agents v2 — Unified Speculative Prefetch & Commit Protocol
+//
+// Formally verifies the shared Speculative Execution contract across:
+//   - SSE-streaming Epistemic `prefetch_log` (Local in-memory & Cloud D1/SQL parity)
+//   - Outer-Ring (Ring 4) opt-in `hS` CoW Speculative Bash Executor
+//
+// Core Guarantees:
+//   1. Canonical EventLog Isolation: speculative drafts NEVER commit into Canonical
+//      EventLog (`canonical_commits`) before `stream_phase == Closed`.
+//   2. Snapshot Consistency (`env_write_epoch`): a speculative result can ONLY promote
+//      into Canonical EventLog if `draft_epoch == env_write_epoch`; any concurrent
+//      mutation bumps `env_write_epoch` and forces stale discard + clean re-execution.
+//   3. Zero-Pollution Disconnect / Abort: mid-stream disconnect or cancellation drops
+//      drafts cleanly (`Discarded`) without leaving dirty entries in Canonical EventLog.
+//   4. Stream & Ambiguity Conservation: every started stream settles exactly once;
+//      every Ambiguous fault reconciles exactly once and blocks speculation until clear.
+
+module speculative_prefetch version 1
+
+type StreamPhase = enum { Idle, Streaming, Closed, Aborted }
+type SlotState   = enum { Empty, Drafting, Ready, Promoted, Discarded }
+
+state SpeculativePrefetch {
+  stream_phase: StreamPhase = Idle,
+  slot_state: SlotState = Empty,
+  monotonic env_write_epoch: u64 = 1,
+  draft_epoch: u64 = 0,
+  monotonic streams_started: u64 = 0,
+  monotonic streams_settled: u64 = 0,
+  monotonic canonical_commits: u64 = 0,
+  monotonic ambiguities_raised: u64 = 0,
+  monotonic ambiguities_reconciled: u64 = 0,
+  ambiguous_mutation: bool = false,
+}
+
+effects {
+  readonly run_epistemic_draft() -> bool;
+  mutating commit_canonical_promote() -> bool;
+  mutating commit_mutation_bump() -> bool;
+  readonly reconcile_ambiguous() -> bool;
+}
+
+invariant INV_SP_STREAM_CONSERVATION
+  "Stream lifecycle conserves started vs settled counts and forbids active drafts while Idle" {
+  ((stream_phase == Idle) => (
+    streams_settled == streams_started && slot_state == Empty && draft_epoch == 0
+  ))
+    && ((stream_phase == Streaming) => (streams_settled + 1 == streams_started))
+    && ((stream_phase == Closed || stream_phase == Aborted) => (
+      streams_settled == streams_started && streams_started >= 1
+    ))
+}
+
+invariant INV_SP_PROMOTION_REQUIRES_MATCHING_EPOCH
+  "Promoted speculative observations require Closed stream, exact env_write_epoch match, and no ambiguity" {
+  (slot_state == Promoted) => (
+    stream_phase == Closed
+      && draft_epoch == env_write_epoch
+      && draft_epoch >= 1
+      && canonical_commits >= 1
+      && !ambiguous_mutation
+  )
+}
+
+invariant INV_SP_ABORT_NEVER_PROMOTES
+  "Aborted streams never hold active drafts or promoted canonical entries" {
+  (stream_phase == Aborted) => (slot_state != Drafting && slot_state != Promoted)
+}
+
+invariant INV_SP_SLOT_EPOCH_INVARIANT
+  "Non-empty slots carry a valid pinned epoch <= env_write_epoch, while Empty slots hold draft_epoch == 0" {
+  ((slot_state == Empty) => (draft_epoch == 0))
+    && ((slot_state != Empty) => (draft_epoch >= 1 && draft_epoch <= env_write_epoch))
+}
+
+invariant INV_SP_AMBIGUITY_CONSERVATION
+  "Every Ambiguous fault reconciles exactly once and blocks active drafting, unverified ready slots, and promotion" {
+  (ambiguous_mutation => (
+    ambiguities_reconciled + 1 == ambiguities_raised
+      && slot_state != Drafting
+      && slot_state != Ready
+      && slot_state != Promoted
+  ))
+    && (!ambiguous_mutation => (ambiguities_reconciled == ambiguities_raised))
+    && (env_write_epoch <= 3)
+}
+
+eventually strong_fair INV_SP_L_SLOT_SETTLES
+  "Every Drafting or Ready speculative slot eventually settles to Empty, Promoted, or Discarded under fair scheduling" {
+  (slot_state == Drafting || slot_state == Ready)
+    ~> (slot_state == Empty || slot_state == Promoted || slot_state == Discarded)
+}
+
+eventually weak_fair INV_SP_L_AMBIGUOUS_CLEARS
+  "Unreconciled Ambiguous mutations eventually clear via reconciliation" {
+  ambiguous_mutation ~> !ambiguous_mutation
+}
+
+flow begin_stream() requires stream_phase == Idle && slot_state == Empty && !ambiguous_mutation && streams_started < 2 {
+  streams_started = streams_started + 1;
+  stream_phase = Streaming;
+  return Ok();
+}
+
+flow enqueue_epistemic_draft() requires stream_phase == Streaming && slot_state == Empty && !ambiguous_mutation {
+  draft_epoch = env_write_epoch;
+  slot_state = Drafting;
+  return Ok();
+}
+
+flow finish_epistemic_draft() requires slot_state == Drafting && !ambiguous_mutation {
+  @run_draft let ok = perform run_epistemic_draft() on {
+    Rejected => {
+      slot_state = Discarded;
+      return Err("draft_failed");
+    }
+    Ambiguous => {
+      slot_state = Discarded;
+      return Err("draft_unknown_discarded");
+    }
+  };
+  if ok {
+    slot_state = Ready;
+  } else {
+    slot_state = Discarded;
+  }
+  return Ok();
+}
+
+flow close_stream() requires stream_phase == Streaming && !ambiguous_mutation {
+  streams_settled = streams_settled + 1;
+  stream_phase = Closed;
+  return Ok();
+}
+
+flow abort_stream() requires stream_phase == Streaming {
+  streams_settled = streams_settled + 1;
+  stream_phase = Aborted;
+  if slot_state == Drafting || slot_state == Ready {
+    slot_state = Discarded;
+  }
+  return Ok();
+}
+
+flow promote_ready_draft() requires stream_phase == Closed && slot_state == Ready && !ambiguous_mutation {
+  if draft_epoch != env_write_epoch {
+    slot_state = Discarded;
+    return Err("stale_epoch_discarded");
+  }
+  @promote_cas let _ok = perform commit_canonical_promote() on {
+    Rejected => {
+      slot_state = Discarded;
+      return Err("cas_conflict_discarded");
+    }
+    Ambiguous => {
+      slot_state = Discarded;
+      ambiguous_mutation = true;
+      ambiguities_raised = ambiguities_raised + 1;
+      return Err("ambiguous_promote");
+    }
+  };
+  canonical_commits = canonical_commits + 1;
+  slot_state = Promoted;
+  return Ok();
+}
+
+flow ttl_expire_ready() requires slot_state == Ready && !ambiguous_mutation {
+  slot_state = Discarded;
+  return Ok();
+}
+
+flow commit_mutation() requires !ambiguous_mutation && env_write_epoch < 3 && ambiguities_raised < 2 {
+  @mutate_cas let _ok = perform commit_mutation_bump() on {
+    Rejected => { return Err("mutation_rejected"); }
+    Ambiguous => {
+      ambiguous_mutation = true;
+      ambiguities_raised = ambiguities_raised + 1;
+      if slot_state == Drafting || slot_state == Ready || slot_state == Promoted {
+        slot_state = Discarded;
+      }
+      return Err("ambiguous_mutation");
+    }
+  };
+  env_write_epoch = env_write_epoch + 1;
+  if slot_state == Promoted {
+    slot_state = Discarded;
+  }
+  return Ok();
+}
+
+flow expire_or_reset() requires (stream_phase == Closed || stream_phase == Aborted) && slot_state != Drafting && slot_state != Ready {
+  stream_phase = Idle;
+  slot_state = Empty;
+  draft_epoch = 0;
+  return Ok();
+}
+
+flow reconcile() requires ambiguous_mutation {
+  @reconcile_op let _ok = perform reconcile_ambiguous() on {
+    Rejected => {
+      ambiguous_mutation = false;
+      ambiguities_reconciled = ambiguities_reconciled + 1;
+      return Err("reconciled_fail_closed");
+    }
+    Ambiguous => {
+      ambiguous_mutation = false;
+      ambiguities_reconciled = ambiguities_reconciled + 1;
+      return Err("reconciled_ambiguous");
+    }
+  };
+  ambiguous_mutation = false;
+  ambiguities_reconciled = ambiguities_reconciled + 1;
+  return Ok();
+}

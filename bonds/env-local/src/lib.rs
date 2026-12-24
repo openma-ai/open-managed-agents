@@ -10,21 +10,26 @@
 #![forbid(unsafe_code)]
 
 pub mod generated;
+pub mod speculative_hs;
 
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use openma_core::pomdp::{Action, Environment, Observation};
+use openma_core::pomdp::{Action, ActionEffectClass, Environment, Observation};
 
 use crate::generated::environment_bond_lease_v1 as ebl;
+pub use speculative_hs::{
+    HsCapabilities, SpeculativeBatchReport, SpeculativeHsMode, SpeculativeTrace,
+    execute_bash_batch_speculative,
+};
 
 const MAX_OUTPUT_CHARS: usize = 4096;
 
 pub struct LocalEnvironmentBond {
     root: PathBuf,
-    lease_fsm: ebl::Machine,
-    port: ebl::InMemoryPort,
+    lease: Mutex<(ebl::Machine, ebl::InMemoryPort)>,
 }
 
 impl LocalEnvironmentBond {
@@ -48,8 +53,7 @@ impl LocalEnvironmentBond {
 
         Ok(Self {
             root: canonical,
-            lease_fsm,
-            port,
+            lease: Mutex::new((lease_fsm, port)),
         })
     }
 
@@ -58,31 +62,33 @@ impl LocalEnvironmentBond {
     }
 
     pub fn lease_epoch(&self) -> u64 {
-        self.lease_fsm.state.epoch
+        self.lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .state
+            .epoch
     }
 
-    pub fn lease_state(&self) -> &ebl::EnvironmentBondLease {
-        &self.lease_fsm.state
+    pub fn lease_state(&self) -> ebl::EnvironmentBondLease {
+        self.lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .state
+            .clone()
     }
 
-    pub fn release_and_tombstone(&mut self) -> Result<(), String> {
-        if self.lease_fsm.state.instance_state == ebl::InstanceState::Active {
-            ebl::drive_with_port(
-                &mut self.lease_fsm,
-                ebl::Input::StartReleaseLease,
-                &mut self.port,
-                8,
-            )
-            .map_err(|e| format!("ILVM release error: {e}"))?;
+    pub fn release_and_tombstone(&self) -> Result<(), String> {
+        let mut guard = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        let (lease_fsm, port) = &mut *guard;
+        if lease_fsm.state.instance_state == ebl::InstanceState::Active {
+            ebl::drive_with_port(lease_fsm, ebl::Input::StartReleaseLease, port, 8)
+                .map_err(|e| format!("ILVM release error: {e}"))?;
         }
-        if self.lease_fsm.state.instance_state != ebl::InstanceState::Tombstoned {
-            ebl::drive_with_port(
-                &mut self.lease_fsm,
-                ebl::Input::StartTombstone,
-                &mut self.port,
-                8,
-            )
-            .map_err(|e| format!("ILVM tombstone error: {e}"))?;
+        if lease_fsm.state.instance_state != ebl::InstanceState::Tombstoned {
+            ebl::drive_with_port(lease_fsm, ebl::Input::StartTombstone, port, 8)
+                .map_err(|e| format!("ILVM tombstone error: {e}"))?;
         }
         Ok(())
     }
@@ -106,10 +112,11 @@ impl LocalEnvironmentBond {
     }
 
     fn check_active_token(&self) -> Result<(), String> {
-        if let Err((id, desc)) = self.lease_fsm.check_invariants() {
+        let guard = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err((id, desc)) = guard.0.check_invariants() {
             return Err(format!("ILVM invariant violation {id}: {desc}"));
         }
-        if self.lease_fsm.state.token_state != ebl::TokenState::Bound {
+        if guard.0.state.token_state != ebl::TokenState::Bound {
             return Err("environment lease token is not Bound".to_string());
         }
         Ok(())
@@ -134,8 +141,9 @@ impl LocalEnvironmentBond {
     }
 
     /// Async non-blocking tool execution with hard timeout + `kill_on_drop(true)`.
+    /// Takes `&self` so Scoreboard DAG ready actions execute concurrently with zero mutex lock.
     /// Never blocks the Tokio worker pool; timeouts fail-closed as `Observation::Ambiguous`.
-    pub async fn step_async(&mut self, action: &Action, default_timeout: Duration) -> Observation {
+    pub async fn step_async(&self, action: &Action, default_timeout: Duration) -> Observation {
         if let Err(reason) = self.check_active_token() {
             return Observation::Ambiguous {
                 action_id: action.id.clone(),
@@ -249,6 +257,67 @@ impl LocalEnvironmentBond {
                     },
                 }
             }
+            "edit_file" => {
+                let rel = action
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let old_str = action
+                    .params
+                    .get("old_string")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let new_str = action
+                    .params
+                    .get("new_string")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let target = match self.resolve_confined(rel) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({ "error": e }),
+                            cost_picodollars: 0,
+                        };
+                    }
+                };
+                match tokio::fs::read_to_string(&target).await {
+                    Ok(content) => {
+                        if !content.contains(old_str) {
+                            return Observation::Deterministic {
+                                action_id: action.id.clone(),
+                                payload: serde_json::json!({
+                                    "error": format!("old_string not found in `{rel}`")
+                                }),
+                                cost_picodollars: 0,
+                            };
+                        }
+                        let updated = content.replacen(old_str, new_str, 1);
+                        match tokio::fs::write(&target, &updated).await {
+                            Ok(()) => Observation::Deterministic {
+                                action_id: action.id.clone(),
+                                payload: serde_json::json!({
+                                    "path": rel,
+                                    "bytes_written": updated.len(),
+                                    "ok": true
+                                }),
+                                cost_picodollars: 0,
+                            },
+                            Err(e) => Observation::Ambiguous {
+                                action_id: action.id.clone(),
+                                reason: format!("edit_file write error: {e}"),
+                            },
+                        }
+                    }
+                    Err(e) => Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({ "error": e.to_string() }),
+                        cost_picodollars: 0,
+                    },
+                }
+            }
             "bash" => {
                 let cmd = action
                     .params
@@ -262,15 +331,19 @@ impl LocalEnvironmentBond {
                     .map(|ms| Duration::from_millis(ms.max(1)).min(default_timeout))
                     .unwrap_or(default_timeout);
 
-                let child = match tokio::process::Command::new("/bin/sh")
+                let mut command = tokio::process::Command::new("/bin/sh");
+                command
                     .arg("-c")
                     .arg(cmd)
                     .current_dir(&self.root)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .spawn()
-                {
+                    .kill_on_drop(true);
+                if action.effect_class == ActionEffectClass::Epistemic {
+                    // Prevent concurrent read-only `git status` / `git diff` from racing `.git/index.lock`.
+                    command.env("GIT_OPTIONAL_LOCKS", "0");
+                }
+                let child = match command.spawn() {
                     Ok(c) => c,
                     Err(e) => {
                         return Observation::Ambiguous {

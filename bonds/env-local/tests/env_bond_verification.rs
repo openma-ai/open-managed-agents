@@ -93,7 +93,7 @@ async fn async_bash_timeout_returns_ambiguous_without_blocking_runtime() {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("openma-v2-env-timeout-{stamp}"));
-    let mut bond = LocalEnvironmentBond::provision_and_claim(dir.clone()).unwrap();
+    let bond = LocalEnvironmentBond::provision_and_claim(dir.clone()).unwrap();
 
     let started = Instant::now();
     let ticker = tokio::spawn(async {
@@ -126,4 +126,98 @@ async fn async_bash_timeout_returns_ambiguous_without_blocking_runtime() {
 
     let _ = bond.release_and_tombstone();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ring4_opt_in_hs_speculative_cow_commits_disjoint_and_reruns_on_raw_conflict() {
+    use openma_bond_env_local::{SpeculativeHsMode, execute_bash_batch_speculative};
+
+    // Part A: Conflict-free opaque bash commands commit speculatively in parallel (~2x speedup!)
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir_ok = std::env::temp_dir().join(format!("openma-v2-hs-ok-{stamp}"));
+    std::fs::create_dir_all(&dir_ok).unwrap();
+    std::fs::write(dir_ok.join("a.txt"), "alpha").unwrap();
+    std::fs::write(dir_ok.join("b.txt"), "beta").unwrap();
+
+    let actions_disjoint = vec![
+        Action {
+            id: "hs_1".into(),
+            kind: "bash".into(),
+            effect_class: ActionEffectClass::Pragmatic,
+            estimated_cost_picodollars: 0,
+            params: serde_json::json!({ "command": "sleep 0.12 && cat a.txt > out1.txt" }),
+        },
+        Action {
+            id: "hs_2".into(),
+            kind: "bash".into(),
+            effect_class: ActionEffectClass::Pragmatic,
+            estimated_cost_picodollars: 0,
+            params: serde_json::json!({ "command": "sleep 0.12 && cat b.txt > out2.txt" }),
+        },
+    ];
+    let t0 = Instant::now();
+    let (obs_ok, rep_ok) = execute_bash_batch_speculative(
+        &dir_ok,
+        &actions_disjoint,
+        SpeculativeHsMode::StagingCow,
+        Duration::from_secs(5),
+        None,
+    )
+    .await;
+    let elapsed = t0.elapsed();
+
+    assert_eq!(obs_ok.len(), 2);
+    assert_eq!(rep_ok.speculative_committed, 1);
+    assert_eq!(rep_ok.conflict_aborted_and_rerun, 0);
+    assert!(
+        elapsed < Duration::from_millis(230),
+        "expected Ring 4 hS CoW parallel execution (<230ms vs 240ms+ serial), took {:?}",
+        elapsed
+    );
+    assert_eq!(std::fs::read_to_string(dir_ok.join("out1.txt")).unwrap(), "alpha");
+    assert_eq!(std::fs::read_to_string(dir_ok.join("out2.txt")).unwrap(), "beta");
+    let _ = std::fs::remove_dir_all(&dir_ok);
+
+    // Part B: True RAW conflict (`shared.txt` written by cmd1 and read by cmd2) -> Abort & Rerun!
+    let dir_conflict = std::env::temp_dir().join(format!("openma-v2-hs-raw-{stamp}"));
+    std::fs::create_dir_all(&dir_conflict).unwrap();
+    std::fs::write(dir_conflict.join("shared.txt"), "v1").unwrap();
+
+    let actions_raw = vec![
+        Action {
+            id: "hs_raw_1".into(),
+            kind: "bash".into(),
+            effect_class: ActionEffectClass::Pragmatic,
+            estimated_cost_picodollars: 0,
+            params: serde_json::json!({ "command": "printf v2 > shared.txt" }),
+        },
+        Action {
+            id: "hs_raw_2".into(),
+            kind: "bash".into(),
+            effect_class: ActionEffectClass::Pragmatic,
+            estimated_cost_picodollars: 0,
+            params: serde_json::json!({ "command": "cat shared.txt > derived.txt" }),
+        },
+    ];
+    let (obs_raw, rep_raw) = execute_bash_batch_speculative(
+        &dir_conflict,
+        &actions_raw,
+        SpeculativeHsMode::StagingCow,
+        Duration::from_secs(5),
+        None,
+    )
+    .await;
+
+    assert_eq!(obs_raw.len(), 2);
+    assert_eq!(rep_raw.speculative_committed, 0);
+    assert_eq!(rep_raw.conflict_aborted_and_rerun, 1);
+    // Exact serial equivalence: derived.txt MUST contain "v2", never stale "v1"!
+    assert_eq!(
+        std::fs::read_to_string(dir_conflict.join("derived.txt")).unwrap(),
+        "v2"
+    );
+    let _ = std::fs::remove_dir_all(&dir_conflict);
 }

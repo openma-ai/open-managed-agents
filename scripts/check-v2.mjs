@@ -34,6 +34,16 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/kernel/speculative_prefetch.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/speculative_prefetch_v1.rs",
+        generatedFile: "speculative_prefetch_v1.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/environment_bond_lease.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -227,6 +237,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/bonds/environment_bond_lease.ilvm",
       300000,
       "((a.phase == Terminated) => (a.lease == Free && a.open_calls == 0)) && ((b.token_state == Bound) => (b.instance_state == Active && b.lease_clock == Valid)) && !(a.ambiguous_pending && a.lease == Held)",
+    );
+    runComposeProof(
+      "Cross-Ring: Kernel SpeculativePrefetch x EnvironmentBond",
+      "spec/protocols/kernel/speculative_prefetch.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      200000,
+      "((a.slot_state == Promoted) => (a.stream_phase == Closed && a.draft_epoch == a.env_write_epoch)) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
     );
     runStrictAgNegativeProof();
 

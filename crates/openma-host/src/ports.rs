@@ -4,6 +4,7 @@
 //! Concrete Bond adapters are wired exclusively in `bond_adapters.rs` and the composition root `main.rs`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,13 +13,25 @@ use openma_storage::ThreadKey;
 use tokio::sync::Notify;
 
 /// Active leased sandbox session abstraction used by `BrainRunner`.
+/// `Send + Sync` with `&self` `step_async` so Scoreboard DAG ready actions execute concurrently!
 #[async_trait]
-pub trait EnvironmentSession: Send {
+pub trait EnvironmentSession: Send + Sync {
     fn root_display(&self) -> String;
     fn lease_epoch(&self) -> u64;
     fn lease_state_label(&self) -> String;
-    async fn step_async(&mut self, action: &Action, default_timeout: Duration) -> Observation;
-    fn release_and_tombstone(&mut self) -> Result<(), String>;
+    async fn step_async(&self, action: &Action, default_timeout: Duration) -> Observation;
+    fn release_and_tombstone(&self) -> Result<(), String>;
+
+    /// Optional Outer-Ring (Ring 4) opt-in `hS` speculative CoW execution for an ordered
+    /// sequence of opaque `bash` commands. Returns `None` when disabled or unsupported,
+    /// transparently falling back to Tier 0 Scoreboard DAG execution.
+    async fn try_execute_speculative_bash_batch(
+        &self,
+        _actions: &[Action],
+        _default_timeout: Duration,
+    ) -> Option<Vec<Observation>> {
+        None
+    }
 }
 
 /// Factory port for provisioning & claiming an Environment Bond session.
@@ -27,7 +40,7 @@ pub trait EnvironmentBondFactory: Send + Sync {
         &self,
         session_id: &str,
         thread_id: &str,
-    ) -> Result<Box<dyn EnvironmentSession>, String>;
+    ) -> Result<Arc<dyn EnvironmentSession>, String>;
 }
 
 /// Compact, Prompt-Cache-frozen MCP catalog view exposed to `BrainRunner` without leaking

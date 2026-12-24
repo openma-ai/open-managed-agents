@@ -5,6 +5,15 @@
 //! `Policy`, `OpaquePolicy`, `Action`, `Observation`, `Shield`, `Environment`,
 //! `GoalCriterion`, `Budget`. External CMA wire terms live in `crate::protocol`.
 
+pub mod scheduler;
+
+pub use scheduler::{
+    ActionScope, BuildScope, FsScope, MAX_SCOREBOARD_CHUNK, NetScope, ScoreboardDag,
+    ScoreboardNode, SpeculativePrefetchKey, ToolHintProfile, TurnControl, VcsScope,
+    canonical_json_fingerprint, classify_action_effect_and_scope, classify_mcp_hints,
+    classify_shell_command, infer_action_scope, normalize_scope_path,
+};
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -201,6 +210,8 @@ pub struct Belief {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Proposal {
     InvokeAction(Action),
+    /// Factored joint-action sequence partitioned into a `ScoreboardDag` by Bernstein commutativity.
+    InvokeBundle(Vec<Action>),
     ActivateOption {
         option_id: String,
         child_shield: ShieldLevel,
@@ -380,6 +391,54 @@ impl DeterministicShield {
                 }
                 ShieldVerdict::Admit(proposal)
             }
+            Proposal::InvokeBundle(ref actions) => {
+                if actions.is_empty() {
+                    return ShieldVerdict::Admit(Proposal::Terminate {
+                        output: serde_json::Value::Null,
+                    });
+                }
+                let mut total_estimated_cost = 0u64;
+                for action in actions {
+                    if episode.ambiguous_action_id.is_some()
+                        && action.effect_class != ActionEffectClass::Epistemic
+                    {
+                        return ShieldVerdict::Deny(ShieldViolation::BlindRetryAfterAmbiguous {
+                            action_id: action.id.clone(),
+                        });
+                    }
+                    if episode.shield_level == ShieldLevel::ReadOnly
+                        && action.effect_class != ActionEffectClass::Epistemic
+                    {
+                        return ShieldVerdict::Deny(ShieldViolation::MutationUnderReadOnly {
+                            action_id: action.id.clone(),
+                        });
+                    }
+                    if episode.shield_level == ShieldLevel::AskBeforeMutate
+                        && action.effect_class != ActionEffectClass::Epistemic
+                    {
+                        return ShieldVerdict::Suspend(SuspendReason::AwaitAuthorization {
+                            action_id: action.id.clone(),
+                        });
+                    }
+                    total_estimated_cost =
+                        total_estimated_cost.saturating_add(action.estimated_cost_picodollars);
+                }
+                let needed_steps = actions.len() as u64;
+                if needed_steps > episode.budget.remaining_steps()
+                    || total_estimated_cost > episode.budget.remaining_cost_picodollars()
+                {
+                    return ShieldVerdict::Deny(ShieldViolation::BudgetExceeded {
+                        spent_steps: episode.budget.spent_steps.saturating_add(needed_steps),
+                        max_steps: episode.budget.max_steps,
+                        spent_cost_picodollars: episode
+                            .budget
+                            .spent_cost_picodollars
+                            .saturating_add(total_estimated_cost),
+                        max_cost_picodollars: episode.budget.max_cost_picodollars,
+                    });
+                }
+                ShieldVerdict::Admit(proposal)
+            }
             Proposal::ActivateOption {
                 child_shield,
                 child_budget,
@@ -487,6 +546,46 @@ where
                     };
                 }
             }
+            ShieldVerdict::Admit(Proposal::InvokeBundle(actions)) => {
+                let dag = ScoreboardDag::build(&actions);
+                for chunk in 0..dag.chunk_count {
+                    let mut completed = 0u64;
+                    let mut aborted = 0u64;
+                    let mut first_ambiguous: Option<String> = None;
+                    loop {
+                        let ready = dag.ready_indices_in_chunk(chunk, completed, 0, aborted);
+                        if ready.is_empty() {
+                            break;
+                        }
+                        for idx in ready {
+                            let bit = 1u64 << dag.nodes[idx].local_bit;
+                            let action = actions[idx].clone();
+                            let obs = world.step(&action);
+                            let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
+                            let action_id = action.id.clone();
+                            if let Err(violation) =
+                                shield.commit_observation(episode, history, action, obs)
+                            {
+                                episode.terminal = true;
+                                return EpisodeOutcome::Halted { violation };
+                            }
+                            completed |= bit;
+                            if is_ambiguous {
+                                aborted |=
+                                    dag.post_ambiguous_abort_mask(chunk, dag.nodes[idx].local_bit);
+                                if first_ambiguous.is_none() {
+                                    first_ambiguous = Some(action_id);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(action_id) = first_ambiguous {
+                        return EpisodeOutcome::Suspended {
+                            reason: SuspendReason::AwaitAmbiguousDisambiguation { action_id },
+                        };
+                    }
+                }
+            }
             ShieldVerdict::Admit(Proposal::ActivateOption { option_id, .. }) => {
                 history.push(
                     None,
@@ -552,6 +651,12 @@ where
 pub enum StatelessTransition {
     DispatchAction {
         action: Action,
+        belief: Belief,
+        next_episode: Episode,
+    },
+    DispatchBundle {
+        actions: Vec<Action>,
+        dag: ScoreboardDag,
         belief: Belief,
         next_episode: Episode,
     },
@@ -662,6 +767,15 @@ pub fn reduce_stateless_step(
             belief,
             next_episode: episode,
         },
+        ShieldVerdict::Admit(Proposal::InvokeBundle(actions)) => {
+            let dag = ScoreboardDag::build(&actions);
+            StatelessTransition::DispatchBundle {
+                actions,
+                dag,
+                belief,
+                next_episode: episode,
+            }
+        }
         ShieldVerdict::Admit(Proposal::ActivateOption {
             option_id,
             child_shield,

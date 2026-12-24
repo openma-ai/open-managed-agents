@@ -79,6 +79,15 @@ obligation INV-S8 {
   anti_vacuity: "code_mode_ilvm_anti_vacuity_catches_broken_lease_and_replay_bounds",
 }
 
+obligation INV-S9 {
+  category: Safety,
+  description: "Speculative prefetch epoch-pinned promotion, zero canonical pollution on abort, and Scoreboard DAG Bernstein non-interference",
+  formal: "`slot_state == Promoted => stream_phase == Closed && draft_epoch == env_write_epoch && !ambiguous_mutation`; `stream_phase == Aborted => slot_state != Drafting && slot_state != Promoted`; `ScoreboardDag` permits concurrent actions only when 5-axis `ActionScope` satisfies `W1 ∩ W2 == ∅ ∧ W1 ∩ R2 == ∅ ∧ R1 ∩ W2 == ∅`",
+  modules: ["crates/openma-core/src/generated/speculative_prefetch_v1.rs", "crates/openma-core/src/pomdp/scheduler.rs"],
+  gate: "Slot 2 (ILVM BFS + Mutate 10/10 + Cross-Ring Compose) + Ring 1 Scoreboard DAG Verification",
+  anti_vacuity: "speculative_prefetch_ilvm_anti_vacuity_catches_stale_epoch_promotion",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -122,6 +131,15 @@ obligation INV-L5 {
   modules: ["bonds/code-mode/src/generated/code_mode_durable_v1.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 236 states, 403 edges, untruncated)",
   anti_vacuity: "durable_code_mode_survives_cold_hibernation_across_runtimes_in_memory_and_sqlite",
+}
+
+obligation INV-L6 {
+  category: Liveness,
+  description: "Speculative prefetch slots eventually promote or discard and ambiguous mutations reconcile",
+  formal: "Strong fairness: `(slot_state == Drafting || slot_state == Ready) ~> (slot_state == Empty || slot_state == Promoted || slot_state == Discarded)`; weak fairness: `ambiguous_mutation ~> !ambiguous_mutation`",
+  modules: ["crates/openma-core/src/generated/speculative_prefetch_v1.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 1158 states, 3212 edges, untruncated)",
+  anti_vacuity: "speculative_prefetch_discards_on_abort_and_epoch_bump",
 }
 
 obligation INV-SEC1 {

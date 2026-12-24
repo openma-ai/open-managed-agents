@@ -7,8 +7,12 @@
 
 use std::alloc::{Layout, alloc, dealloc};
 
+use openma_core::generated::speculative_prefetch_v1 as sp;
 use openma_core::generated::thread_event_log_v1 as tel;
-use openma_core::pomdp::{Budget, History, Priors, Proposal, ShieldLevel, reduce_stateless_step};
+use openma_core::pomdp::{
+    Action, Budget, History, Priors, Proposal, ScoreboardDag, ShieldLevel,
+    classify_action_effect_and_scope, reduce_stateless_step,
+};
 use openma_core::protocol::SessionWatermarkVector;
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use serde::Deserialize;
@@ -34,7 +38,20 @@ enum WasmRequest {
         thread_id: String,
         seq: u64,
     },
+    PlanScoreboardDag {
+        actions: Vec<Action>,
+    },
+    ClassifyActionScope {
+        kind: String,
+        params: serde_json::Value,
+        #[serde(default = "default_true")]
+        trust_readonly_mcp_hint: bool,
+    },
     RunKernelIlvmParitySuite,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn parse_dialect(raw: &str) -> Result<SqlDialect, String> {
@@ -69,6 +86,19 @@ fn run_kernel_ilvm_parity_suite() -> serde_json::Value {
         .map(|(id, _)| id)
         .unwrap_or("");
 
+    let mut broken_sp = sp::SpeculativePrefetch::initial();
+    broken_sp.stream_phase = sp::StreamPhase::Closed;
+    broken_sp.streams_started = 1;
+    broken_sp.streams_settled = 1;
+    broken_sp.env_write_epoch = 2;
+    broken_sp.draft_epoch = 1;
+    broken_sp.canonical_commits = 1;
+    broken_sp.slot_state = sp::SlotState::Promoted;
+    let sp_rejected = sp::check_state_invariants(&broken_sp)
+        .err()
+        .map(|(id, _)| id)
+        .unwrap_or("");
+
     serde_json::json!({
         "phase": format!("{:?}", t.state.phase),
         "ready_kind": format!("{:?}", t.state.ready_kind),
@@ -76,6 +106,7 @@ fn run_kernel_ilvm_parity_suite() -> serde_json::Value {
         "last_input_seq": t.state.last_input_seq,
         "consumed_input_seq": t.state.consumed_input_seq,
         "anti_vacuity_rejected": tel_rejected,
+        "speculative_prefetch_anti_vacuity_rejected": sp_rejected,
     })
 }
 
@@ -123,6 +154,34 @@ pub fn handle_json_request(input: &str) -> String {
             Ok(()) => serde_json::json!({ "ok": true, "result": watermarks }),
             Err(err) => serde_json::json!({ "ok": false, "error": err }),
         },
+        WasmRequest::PlanScoreboardDag { actions } => {
+            let dag = ScoreboardDag::build(&actions);
+            let waves = dag.topological_waves();
+            let prefetch_prefix = dag.leading_epistemic_prefetch_indices();
+            serde_json::json!({
+                "ok": true,
+                "result": {
+                    "dag": dag,
+                    "waves": waves,
+                    "leading_epistemic_prefetch_indices": prefetch_prefix,
+                }
+            })
+        }
+        WasmRequest::ClassifyActionScope {
+            kind,
+            params,
+            trust_readonly_mcp_hint,
+        } => {
+            let (effect_class, scope) =
+                classify_action_effect_and_scope(&kind, &params, trust_readonly_mcp_hint);
+            serde_json::json!({
+                "ok": true,
+                "result": {
+                    "effect_class": effect_class,
+                    "scope": scope,
+                }
+            })
+        }
         WasmRequest::RunKernelIlvmParitySuite => {
             serde_json::json!({ "ok": true, "result": run_kernel_ilvm_parity_suite() })
         }
@@ -167,4 +226,77 @@ pub extern "C" fn openma_dispatch(ptr: *const u8, len: usize) -> u64 {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, bytes.len());
     }
     ((out_ptr as u32 as u64) << 32) | (bytes.len() as u32 as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handle_json_request;
+
+    #[test]
+    fn wasm_abi_plans_scoreboard_dag_classifies_scope_and_verifies_prefetch_ilvm() {
+        // 1. ILVM parity suite includes both thread_event_log & speculative_prefetch anti-vacuity
+        let parity_raw = handle_json_request(r#"{"op":"run_kernel_ilvm_parity_suite"}"#);
+        let parity: serde_json::Value = serde_json::from_str(&parity_raw).unwrap();
+        assert_eq!(parity["ok"], true);
+        assert_eq!(
+            parity["result"]["anti_vacuity_rejected"],
+            "INV_TEL_NO_SLEEP_DEADLOCK"
+        );
+        assert_eq!(
+            parity["result"]["speculative_prefetch_anti_vacuity_rejected"],
+            "INV_SP_PROMOTION_REQUIRES_MATCHING_EPOCH"
+        );
+
+        // 2. PlanScoreboardDag over JSON (bit-for-bit identical to native Rust!)
+        let plan_req = serde_json::json!({
+            "op": "plan_scoreboard_dag",
+            "actions": [
+                {
+                    "id": "r1", "kind": "read_file", "effect_class": "Epistemic",
+                    "estimated_cost_picodollars": 10, "params": {"path": "a.rs"}
+                },
+                {
+                    "id": "r2", "kind": "read_file", "effect_class": "Epistemic",
+                    "estimated_cost_picodollars": 10, "params": {"path": "b.rs"}
+                },
+                {
+                    "id": "e1", "kind": "edit_file", "effect_class": "Pragmatic",
+                    "estimated_cost_picodollars": 10, "params": {"path": "a.rs"}
+                }
+            ]
+        });
+        let plan_res: serde_json::Value =
+            serde_json::from_str(&handle_json_request(&plan_req.to_string())).unwrap();
+        assert_eq!(plan_res["ok"], true);
+        assert_eq!(plan_res["result"]["dag"]["nodes"][2]["depends_on_mask"], 1);
+        assert_eq!(
+            plan_res["result"]["leading_epistemic_prefetch_indices"],
+            serde_json::json!([0, 1])
+        );
+
+        // 3. ClassifyActionScope respects MCP readOnlyHint and polyglot bash build domains
+        let mcp_req = serde_json::json!({
+            "op": "classify_action_scope",
+            "kind": "mcp_call",
+            "params": {
+                "server_name": "docs",
+                "annotations": { "readOnlyHint": true }
+            },
+            "trust_readonly_mcp_hint": true
+        });
+        let mcp_res: serde_json::Value =
+            serde_json::from_str(&handle_json_request(&mcp_req.to_string())).unwrap();
+        assert_eq!(mcp_res["ok"], true);
+        assert_eq!(mcp_res["result"]["effect_class"], "Epistemic");
+
+        let bash_req = serde_json::json!({
+            "op": "classify_action_scope",
+            "kind": "bash",
+            "params": { "command": "cargo test -p openma-core" }
+        });
+        let bash_res: serde_json::Value =
+            serde_json::from_str(&handle_json_request(&bash_req.to_string())).unwrap();
+        assert_eq!(bash_res["ok"], true);
+        assert_eq!(bash_res["result"]["scope"]["build"]["domain"], "rust:target");
+    }
 }

@@ -44,7 +44,7 @@ async fn rust_host_drives_live_typescript_env_bond_ts_over_http_cri_protocol() {
 
     // Drive the live TS Environment Bond strictly through Rust's narrow EnvironmentBondFactory port!
     let factory = RemoteEnvironmentBondFactory::new(url);
-    let mut session = factory
+    let session = factory
         .provision_and_claim("sess_rust_ts", "main")
         .expect("provision session");
 

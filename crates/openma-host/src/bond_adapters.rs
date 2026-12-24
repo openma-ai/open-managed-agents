@@ -3,12 +3,14 @@
 //! Environment Bonds such as `bonds/env-bond-ts`) to Ring 3 runtime ports (`crate::ports`).
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use openma_bond_code_mode::{DurableCodeExecutor, parse_code_mode_script};
-use openma_bond_env_local::LocalEnvironmentBond;
+use openma_bond_env_local::{
+    LocalEnvironmentBond, SpeculativeHsMode, execute_bash_batch_speculative,
+};
 use openma_bond_matter::{
     InboundMatterMessage, MatterChannelBridge, MatterChannelStore, MatterPlatformClient,
 };
@@ -31,28 +33,50 @@ use crate::ports::{
     McpCatalogSnapshot, ServerToolBondPort,
 };
 
-struct LocalEnvSessionAdapter(LocalEnvironmentBond);
+struct LocalEnvSessionAdapter {
+    bond: LocalEnvironmentBond,
+    speculative_hs: SpeculativeHsMode,
+}
 
 #[async_trait]
 impl EnvironmentSession for LocalEnvSessionAdapter {
     fn root_display(&self) -> String {
-        self.0.root().display().to_string()
+        self.bond.root().display().to_string()
     }
 
     fn lease_epoch(&self) -> u64 {
-        self.0.lease_epoch()
+        self.bond.lease_epoch()
     }
 
     fn lease_state_label(&self) -> String {
-        format!("{:?}", self.0.lease_state().instance_state)
+        format!("{:?}", self.bond.lease_state().instance_state)
     }
 
-    async fn step_async(&mut self, action: &Action, default_timeout: Duration) -> Observation {
-        self.0.step_async(action, default_timeout).await
+    async fn step_async(&self, action: &Action, default_timeout: Duration) -> Observation {
+        self.bond.step_async(action, default_timeout).await
     }
 
-    fn release_and_tombstone(&mut self) -> Result<(), String> {
-        self.0.release_and_tombstone()
+    fn release_and_tombstone(&self) -> Result<(), String> {
+        self.bond.release_and_tombstone()
+    }
+
+    async fn try_execute_speculative_bash_batch(
+        &self,
+        actions: &[Action],
+        default_timeout: Duration,
+    ) -> Option<Vec<Observation>> {
+        if self.speculative_hs == SpeculativeHsMode::Disabled || actions.len() <= 1 {
+            return None;
+        }
+        let (obs, _report) = execute_bash_batch_speculative(
+            self.bond.root(),
+            actions,
+            self.speculative_hs,
+            default_timeout,
+            None,
+        )
+        .await;
+        Some(obs)
     }
 }
 
@@ -60,11 +84,21 @@ impl EnvironmentSession for LocalEnvSessionAdapter {
 #[derive(Debug, Clone)]
 pub struct LocalEnvironmentBondFactory {
     workdir_root: PathBuf,
+    speculative_hs: SpeculativeHsMode,
 }
 
 impl LocalEnvironmentBondFactory {
     pub fn new(workdir_root: PathBuf) -> Self {
-        Self { workdir_root }
+        Self {
+            workdir_root,
+            speculative_hs: SpeculativeHsMode::Disabled,
+        }
+    }
+
+    /// Opt-in Ring 4 `hS` speculative CoW bash execution mode (default: `Disabled`).
+    pub fn with_speculative_hs(mut self, mode: SpeculativeHsMode) -> Self {
+        self.speculative_hs = mode;
+        self
     }
 }
 
@@ -73,10 +107,13 @@ impl EnvironmentBondFactory for LocalEnvironmentBondFactory {
         &self,
         session_id: &str,
         thread_id: &str,
-    ) -> Result<Box<dyn EnvironmentSession>, String> {
+    ) -> Result<Arc<dyn EnvironmentSession>, String> {
         let dir = self.workdir_root.join(format!("{session_id}_{thread_id}"));
         let bond = LocalEnvironmentBond::provision_and_claim(dir)?;
-        Ok(Box::new(LocalEnvSessionAdapter(bond)))
+        Ok(Arc::new(LocalEnvSessionAdapter {
+            bond,
+            speculative_hs: self.speculative_hs,
+        }))
     }
 }
 
@@ -298,6 +335,13 @@ fn encode_base64(bytes: &[u8]) -> String {
 /// Remote HTTP/CRI Environment Bond session speaking OpenMA v2's language-agnostic
 /// `POST /v1/env-bond` protocol (drives `bonds/env-bond-ts`, Docker/Kata/Firecracker workers,
 /// or Cloudflare Service Binding adapters transparently).
+#[derive(Debug, Default)]
+struct RemoteLeaseState {
+    instance_id: Option<String>,
+    epoch: u64,
+    tombstoned: bool,
+}
+
 pub struct RemoteEnvironmentSession {
     http: reqwest::Client,
     endpoint_url: String,
@@ -305,9 +349,8 @@ pub struct RemoteEnvironmentSession {
     workspace_id: String,
     session_id: String,
     owner_id: String,
-    instance_id: Option<String>,
-    epoch: u64,
-    tombstoned: bool,
+    lease_state: Mutex<RemoteLeaseState>,
+    provision_gate: tokio::sync::Mutex<()>,
 }
 
 impl RemoteEnvironmentSession {
@@ -327,14 +370,31 @@ impl RemoteEnvironmentSession {
             .map_err(|e| format!("remote env-bond JSON decode error: {e}"))
     }
 
-    async fn ensure_leased(&mut self) -> Result<(String, u64), String> {
-        if self.tombstoned {
-            return Err("remote environment instance already tombstoned".to_string());
-        }
-        if let Some(ref id) = self.instance_id
-            && self.epoch >= 1
+    async fn ensure_leased(&self) -> Result<(String, u64), String> {
         {
-            return Ok((id.clone(), self.epoch));
+            let st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.tombstoned {
+                return Err("remote environment instance already tombstoned".to_string());
+            }
+            if let Some(ref id) = st.instance_id
+                && st.epoch >= 1
+            {
+                return Ok((id.clone(), st.epoch));
+            }
+        }
+
+        // Single-flight initial Provision + ClaimLease so concurrent first-wave calls share 1 lease.
+        let _gate = self.provision_gate.lock().await;
+        {
+            let st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.tombstoned {
+                return Err("remote environment instance already tombstoned".to_string());
+            }
+            if let Some(ref id) = st.instance_id
+                && st.epoch >= 1
+            {
+                return Ok((id.clone(), st.epoch));
+            }
         }
 
         let prov = self
@@ -365,8 +425,9 @@ impl RemoteEnvironmentSession {
             .await?;
         match claim {
             EnvironmentBondResponse::Ok { epoch, .. } => {
-                self.instance_id = Some(instance_id.clone());
-                self.epoch = epoch;
+                let mut st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.instance_id = Some(instance_id.clone());
+                st.epoch = epoch;
                 Ok((instance_id, epoch))
             }
             EnvironmentBondResponse::Rejected { code, message } => {
@@ -382,27 +443,32 @@ impl RemoteEnvironmentSession {
 #[async_trait]
 impl EnvironmentSession for RemoteEnvironmentSession {
     fn root_display(&self) -> String {
-        match &self.instance_id {
+        let st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+        match &st.instance_id {
             Some(id) => format!("{}#{id}", self.endpoint_url),
             None => self.endpoint_url.clone(),
         }
     }
 
     fn lease_epoch(&self) -> u64 {
-        self.epoch
+        self.lease_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch
     }
 
     fn lease_state_label(&self) -> String {
-        if self.tombstoned {
+        let st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.tombstoned {
             "Tombstoned".to_string()
-        } else if self.epoch >= 1 {
+        } else if st.epoch >= 1 {
             "Active".to_string()
         } else {
             "Uninitialized".to_string()
         }
     }
 
-    async fn step_async(&mut self, action: &Action, default_timeout: Duration) -> Observation {
+    async fn step_async(&self, action: &Action, default_timeout: Duration) -> Observation {
         let (instance_id, lease_epoch) = match self.ensure_leased().await {
             Ok(v) => v,
             Err(reason) => {
@@ -509,9 +575,13 @@ impl EnvironmentSession for RemoteEnvironmentSession {
         }
     }
 
-    fn release_and_tombstone(&mut self) -> Result<(), String> {
-        self.tombstoned = true;
-        if let Some(instance_id) = self.instance_id.take() {
+    fn release_and_tombstone(&self) -> Result<(), String> {
+        let taken = {
+            let mut st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.tombstoned = true;
+            st.instance_id.take()
+        };
+        if let Some(instance_id) = taken {
             let http = self.http.clone();
             let url = self.endpoint_url.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -557,17 +627,16 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
         &self,
         session_id: &str,
         thread_id: &str,
-    ) -> Result<Box<dyn EnvironmentSession>, String> {
-        Ok(Box::new(RemoteEnvironmentSession {
+    ) -> Result<Arc<dyn EnvironmentSession>, String> {
+        Ok(Arc::new(RemoteEnvironmentSession {
             http: reqwest::Client::new(),
             endpoint_url: self.endpoint_url.clone(),
             template_id: self.template_id.clone(),
             workspace_id: self.workspace_id.clone(),
             session_id: session_id.to_string(),
             owner_id: format!("host_{session_id}_{thread_id}"),
-            instance_id: None,
-            epoch: 0,
-            tombstoned: false,
+            lease_state: Mutex::new(RemoteLeaseState::default()),
+            provision_gate: tokio::sync::Mutex::new(()),
         }))
     }
 }

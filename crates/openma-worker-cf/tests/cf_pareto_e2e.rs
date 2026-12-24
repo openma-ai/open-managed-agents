@@ -163,3 +163,115 @@ fn cf_queue_offload_enforces_shield_fail_closed_after_ambiguous() {
         other => panic!("expected HaltedOrSuspended, got {other:?}"),
     }
 }
+
+#[test]
+fn cf_queue_offload_scoreboard_bundle_and_prefetch_staging_parity() {
+    use openma_core::pomdp::SpeculativePrefetchKey;
+    use openma_core::schema::SqlDialect;
+    use openma_storage::prefetch::render_prefetch_staging_ddl;
+
+    let offload = CfQueueComputeOffload::new();
+    let key = ThreadKey::new("ws_cf", "sess_cf_bundle", "main");
+    let mut history = History::new("main");
+    history.push(
+        None,
+        Observation::ExternalInput {
+            seq: 1,
+            payload: serde_json::json!({ "text": "read two files and edit first" }),
+        },
+    );
+
+    let bundle = Proposal::InvokeBundle(vec![
+        Action {
+            id: "c_r1".into(),
+            kind: "read_file".into(),
+            effect_class: ActionEffectClass::Epistemic,
+            estimated_cost_picodollars: 10,
+            params: serde_json::json!({ "path": "a.rs" }),
+        },
+        Action {
+            id: "c_r2".into(),
+            kind: "read_file".into(),
+            effect_class: ActionEffectClass::Epistemic,
+            estimated_cost_picodollars: 10,
+            params: serde_json::json!({ "path": "b.rs" }),
+        },
+        Action {
+            id: "c_e1".into(),
+            kind: "edit_file".into(),
+            effect_class: ActionEffectClass::Pragmatic,
+            estimated_cost_picodollars: 10,
+            params: serde_json::json!({ "path": "a.rs" }),
+        },
+    ]);
+
+    let outcome = offload.execute_single(&QueueOffloadEnvelope {
+        key,
+        episode_id: "ep_cf_bundle".into(),
+        owner_id: "cf-queue-worker-bundle".into(),
+        epoch: 1,
+        expected_applied_seq: 1,
+        consumed_input_seq: 1,
+        shield_level: ShieldLevel::Standard,
+        initial_budget: Budget::new(8, 1_000_000),
+        history,
+        priors: Priors::default(),
+        proposal: bundle,
+        now_ms: 3_000,
+    });
+
+    match outcome {
+        QueueOffloadOutcome::ParkedForExternalBundle {
+            action_ids,
+            commit_batch,
+            park_batch,
+        } => {
+            assert_eq!(action_ids, vec!["c_r1", "c_r2", "c_e1"]);
+            // EpochGuard + 3 INSERTs + AdvanceHeadOnRunnerCommit = 5 statements in 1 atomic D1 batch
+            assert_eq!(commit_batch.statements.len(), 5);
+            assert_eq!(park_batch.operation, "cas_park_thread_for_calls");
+            assert_eq!(park_batch.statements.len(), 3);
+        }
+        other => panic!("expected ParkedForExternalBundle, got {other:?}"),
+    }
+
+    // Local/Cloud parity: verify outer-ring `speculative_prefetch` DDL across all 4 SQL dialects
+    for dialect in [
+        SqlDialect::Postgres,
+        SqlDialect::Mysql,
+        SqlDialect::Sqlite,
+        SqlDialect::D1,
+    ] {
+        let ddl = render_prefetch_staging_ddl(dialect);
+        assert!(!ddl.is_empty());
+        let joined = ddl.join("\n");
+        assert!(joined.contains("speculative_prefetch"));
+        assert!(!joined.to_ascii_uppercase().contains("FOREIGN KEY"));
+        assert!(!joined.to_ascii_uppercase().contains("REFERENCES"));
+    }
+
+    let d1 = D1ControlPlaneAdapter::new();
+    let pf_migs = d1.prefetch_staging_migration_statements();
+    assert!(!pf_migs.is_empty());
+    let pf_key = SpeculativePrefetchKey::new(
+        "ws_cf",
+        "sess_cf_bundle",
+        1,
+        "env",
+        "read_file",
+        &serde_json::json!({ "path": "a.rs" }),
+    );
+    let claim = d1.prefetch_claim_pending_batch(&pf_key, "att_1", 3_000, 60_000);
+    assert_eq!(claim.operation, "prefetch_claim_pending");
+    let ready = d1.prefetch_mark_ready_batch(
+        &pf_key,
+        "att_1",
+        &serde_json::json!({ "content": "ok" }),
+        3_050,
+    );
+    assert_eq!(ready.operation, "prefetch_mark_ready");
+    let lookup = d1.prefetch_lookup_statement(&pf_key, 3_060);
+    assert!(lookup.sql.contains("env_write_epoch = ?"));
+    let evict = d1.prefetch_evict_stale_batch("ws_cf", "sess_cf_bundle", 2, 3_100);
+    assert_eq!(evict.operation, "prefetch_evict_stale");
+}

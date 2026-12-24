@@ -37,6 +37,13 @@ pub enum QueueOffloadOutcome {
         commit_batch: D1BatchPayload,
         park_batch: D1BatchPayload,
     },
+    /// Emitted a multi-action Scoreboard DAG bundle (`open_calls_count = N`) in ONE atomic
+    /// D1 batch and parked into Cold Hibernation with `depends_on_mask` metadata preserved.
+    ParkedForExternalBundle {
+        action_ids: Vec<String>,
+        commit_batch: D1BatchPayload,
+        park_batch: D1BatchPayload,
+    },
     /// Completed the turn and emitted atomic commit + settle D1 batches.
     CompletedAndSettled {
         output: serde_json::Value,
@@ -125,6 +132,73 @@ impl CfQueueComputeOffload {
                 );
                 QueueOffloadOutcome::ParkedForExternalCall {
                     action_id: action.id,
+                    commit_batch,
+                    park_batch,
+                }
+            }
+            StatelessTransition::DispatchBundle { actions, dag, .. } => {
+                let count = actions.len() as u64;
+                let mut events = Vec::with_capacity(actions.len());
+                let mut action_ids = Vec::with_capacity(actions.len());
+                for (idx, action) in actions.into_iter().enumerate() {
+                    let event_type = match action.kind.as_str() {
+                        "mcp_call" | "mcp_tool" => "agent.mcp_tool_use",
+                        "custom_tool" => "agent.custom_tool_use",
+                        "code_step" => "agent.code_step_use",
+                        _ => "agent.tool_use",
+                    };
+                    let node = &dag.nodes[idx];
+                    action_ids.push(action.id.clone());
+                    events.push(NewEventInput {
+                        event_id: format!("ev_cf_act_{}_e{}", action.id, env.epoch),
+                        event_type: event_type.to_string(),
+                        dedupe_key: Some(format!("cf_act:{}:e{}", action.id, env.epoch)),
+                        payload: serde_json::json!({
+                            "call_id": action.id,
+                            "kind": action.kind,
+                            "effect_class": action.effect_class,
+                            "params": action.params,
+                            "scoreboard": {
+                                "index": node.index,
+                                "chunk": node.chunk,
+                                "depends_on_mask": node.depends_on_mask,
+                                "scope": node.scope,
+                            },
+                        }),
+                        is_user_input: false,
+                        created_at_ms: env.now_ms,
+                    });
+                }
+                let patch = ThreadHeadPatch {
+                    expected_applied_seq: env.expected_applied_seq,
+                    next_settled_seq: None,
+                    next_calls_settled_seq: None,
+                    next_consumed_input_seq: Some(env.consumed_input_seq),
+                    next_phase: "waiting_tools".to_string(),
+                    next_ready_kind: "none".to_string(),
+                    next_wake_at_ms: None,
+                    next_open_calls_count: count,
+                    next_active_turn_id: Some(env.episode_id.clone()),
+                    now_ms: env.now_ms,
+                };
+                let commit_batch = self.d1.commit_runner_events_batch(
+                    &env.key,
+                    &env.owner_id,
+                    env.epoch,
+                    &events,
+                    &patch,
+                );
+                let park_batch = self.d1.park_thread_for_calls_batch(
+                    &env.key,
+                    &env.owner_id,
+                    env.epoch,
+                    env.expected_applied_seq + count,
+                    env.consumed_input_seq,
+                    count,
+                    env.now_ms,
+                );
+                QueueOffloadOutcome::ParkedForExternalBundle {
+                    action_ids,
                     commit_batch,
                     park_batch,
                 }

@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use openma_core::pomdp::ToolHintProfile;
 use openma_core::schema::SqlDialect;
 
 pub const MCP_BOND_CORE_TABLES: [&str; 3] = [
@@ -290,6 +291,20 @@ pub struct McpToolDefinition {
     pub input_schema: serde_json::Value,
     #[serde(default)]
     pub read_only: bool,
+    /// Standard MCP `ToolAnnotations` hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<ToolHintProfile>,
+}
+
+impl McpToolDefinition {
+    /// Returns the effective MCP hint profile, falling back to `read_only` when `annotations` is omitted.
+    pub fn effective_annotations(&self) -> ToolHintProfile {
+        let mut hints = self.annotations.clone().unwrap_or_default();
+        if hints.read_only_hint.is_none() && self.read_only {
+            hints.read_only_hint = Some(true);
+        }
+        hints
+    }
 }
 
 /// Compact directory index entry injected into `Belief` (Progressive Disclosure: zero full JSON schema).
@@ -299,6 +314,8 @@ pub struct McpCatalogSummaryEntry {
     pub tool_name: String,
     pub summary: String,
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<ToolHintProfile>,
 }
 
 /// Persisted row model for `thread_mcp_states`.
@@ -386,11 +403,13 @@ pub fn build_compact_catalog_index(
                 .chars()
                 .take(120)
                 .collect();
+            let effective = tool.effective_annotations();
             out.push(McpCatalogSummaryEntry {
                 server_name: server_name.clone(),
                 tool_name: tool.name.clone(),
                 summary,
-                read_only: tool.read_only,
+                read_only: effective.read_only_hint.unwrap_or(tool.read_only),
+                annotations: Some(effective),
             });
         }
     }
