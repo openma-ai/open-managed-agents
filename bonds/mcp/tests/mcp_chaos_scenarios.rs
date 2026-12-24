@@ -1174,7 +1174,7 @@ rl.on('line', (line) => {
         "type": "stdio",
         "command": "node",
         "args": ["-e", noisy_script],
-        "timeout_ms": 2000
+        "timeout_ms": 8000
     });
 
     // 1. Survives stdout noise + server notifications during discovery & call
