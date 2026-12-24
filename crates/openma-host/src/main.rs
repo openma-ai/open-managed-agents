@@ -112,6 +112,7 @@ async fn run_local_trial(
     model: &str,
     mcp_servers: &[String],
     prompt: &str,
+    hot_wait_override_ms: Option<u64>,
 ) {
     let api_key = "oma_trial_local";
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_trial", "local_operator"));
@@ -124,16 +125,18 @@ async fn run_local_trial(
     }
 
     let env_factory = Arc::new(LocalEnvironmentBondFactory::new(workdir.clone()));
+    let mut controller_cfg = ControllerConfig::from_env();
+    controller_cfg.owner_id = "controller_trial_1".to_string();
+    if let Some(ms) = hot_wait_override_ms {
+        controller_cfg.hot_wait_window = Duration::from_millis(ms);
+    }
     let mut controller_runner = EpisodeController::new(
         storage.clone(),
         state.doorbell.clone(),
         state.controller_wake.clone(),
         Arc::new(DefaultModelPort::new()),
         env_factory,
-        ControllerConfig {
-            owner_id: "controller_trial_1".to_string(),
-            ..ControllerConfig::default()
-        },
+        controller_cfg,
     );
     if let Some(ref mp) = mcp_port {
         controller_runner = controller_runner.with_mcp_port(
@@ -334,6 +337,7 @@ async fn main() {
         std::env::var("OPENMA_API_KEY").unwrap_or_else(|_| "oma_dev_local".into());
     let mut workdir = std::env::temp_dir().join("openma-v2-sandboxes");
     let mut env_bond_url = std::env::var("OPENMA_ENV_BOND_URL").ok();
+    let mut hot_wait_override_ms: Option<u64> = None;
     let mut trial_prompt: Option<String> = None;
     let mut mcp_servers: Vec<String> = Vec::new();
     let mut provider = "local-demo".to_string();
@@ -370,6 +374,14 @@ async fn main() {
                 env_bond_url = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--hot-wait-ms" if i + 1 < args.len() => {
+                let ms: u64 = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --hot-wait-ms '{}'; expected non-negative integer milliseconds", args[i + 1]);
+                    std::process::exit(2);
+                });
+                hot_wait_override_ms = Some(ms);
+                i += 2;
+            }
             "--provider" if i + 1 < args.len() => {
                 provider = args[i + 1].clone();
                 i += 2;
@@ -399,7 +411,7 @@ async fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "openma-host v2\n  --role <all|api|controller|mcp-bond|env-bond>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --workdir <sandbox_root_dir>\n  --env-bond-url <http://127.0.0.1:8790>\n  --trial <prompt> [--mcp-server openma-docs] [--provider local-demo|anthropic|openai|gemini] [--model <id>]\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
+                    "openma-host v2\n  --role <all|api|controller|mcp-bond|env-bond>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --workdir <sandbox_root_dir>\n  --env-bond-url <http://127.0.0.1:8790>\n  --hot-wait-ms <ms> (or OPENMA_HOT_WAIT_MS; runtime hot-wait window before Cold Hibernation, default 30000; 0 parks immediately)\n  --trial <prompt> [--mcp-server openma-docs] [--provider local-demo|anthropic|openai|gemini] [--model <id>]\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
                 );
                 return;
             }
@@ -431,6 +443,7 @@ async fn main() {
             &model,
             &mcp_servers,
             &prompt,
+            hot_wait_override_ms,
         )
         .await;
         return;
@@ -466,13 +479,17 @@ async fn main() {
             Some(url) => Arc::new(RemoteEnvironmentBondFactory::new(url)),
             None => Arc::new(LocalEnvironmentBondFactory::new(workdir)),
         };
+        let mut controller_cfg = ControllerConfig::from_env();
+        if let Some(ms) = hot_wait_override_ms {
+            controller_cfg.hot_wait_window = Duration::from_millis(ms);
+        }
         let mut controller = EpisodeController::new(
             storage.clone(),
             state.doorbell.clone(),
             state.controller_wake.clone(),
             Arc::new(DefaultModelPort::new()),
             env_factory,
-            ControllerConfig::default(),
+            controller_cfg,
         );
         if let Some(ref mp) = mcp_port {
             controller = controller.with_mcp_port(

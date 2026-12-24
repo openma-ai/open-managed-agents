@@ -129,11 +129,23 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/sessions/{session_id}/events",
             post(append_events).get(list_events),
         )
+        .route(
+            "/v1/sessions/{session_id}/events/stream",
+            get(stream_session),
+        )
         .route("/v1/sessions/{session_id}/compact", post(compact_session))
         .route("/v1/sessions/{session_id}/stream", get(stream_session))
         .route(
             "/v1/sessions/{session_id}/threads/{thread_id}",
             get(get_thread_head),
+        )
+        .route(
+            "/v1/sessions/{session_id}/threads/{thread_id}/events",
+            get(list_thread_events_route),
+        )
+        .route(
+            "/v1/sessions/{session_id}/threads/{thread_id}/events/stream",
+            get(stream_thread_events),
         )
         .route("/v1/bonds", post(upsert_bond).get(list_bonds))
         .route("/v1/vaults", post(create_vault).get(list_vaults))
@@ -625,13 +637,35 @@ async fn compact_session(
 
 #[derive(Debug, Deserialize)]
 struct ListEventsQuery {
+    /// CMA-compatible opaque pagination cursor encoding a per-thread `SessionWatermarkVector`.
+    page: Option<String>,
+    /// Maximum number of events per page (1..=1000, defaults to 1000).
+    limit: Option<usize>,
+    /// Chronological order (`asc` default, or `desc`).
+    order: Option<String>,
+    /// Optional comma-separated event type filter (e.g. `types=agent.message,user.message`).
+    types: Option<String>,
+    /// Single-thread convenience filter (`thread_id` + `after_seq`).
     thread_id: Option<String>,
     after_seq: Option<u64>,
+    /// Legacy/debug explicit watermark JSON map (prefer opaque `page`).
     watermarks: Option<String>,
 }
 
-fn parse_watermarks(raw: Option<&str>) -> Result<SessionWatermarkVector, Response> {
-    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+fn parse_watermarks(
+    page: Option<&str>,
+    raw_watermarks: Option<&str>,
+) -> Result<SessionWatermarkVector, Response> {
+    if let Some(p) = page.filter(|s| !s.trim().is_empty()) {
+        return SessionWatermarkVector::decode_opaque_page(p).map_err(|e| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_page",
+                format!("invalid opaque page cursor: {e}"),
+            )
+        });
+    }
+    let Some(s) = raw_watermarks.filter(|s| !s.trim().is_empty()) else {
         return Ok(SessionWatermarkVector::default());
     };
     let map: std::collections::BTreeMap<String, u64> = serde_json::from_str(s).map_err(|e| {
@@ -642,6 +676,58 @@ fn parse_watermarks(raw: Option<&str>) -> Result<SessionWatermarkVector, Respons
         )
     })?;
     Ok(SessionWatermarkVector { threads: map })
+}
+
+fn parse_type_filter(raw: Option<&str>) -> Option<std::collections::BTreeSet<String>> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let set: std::collections::BTreeSet<String> = s
+        .split(',')
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if set.is_empty() { None } else { Some(set) }
+}
+
+fn format_cma_events_page(
+    mut events: Vec<SessionEventRecord>,
+    base_wm: &SessionWatermarkVector,
+    limit: Option<usize>,
+    order: Option<&str>,
+    types_raw: Option<&str>,
+) -> Response {
+    if let Some(allowed) = parse_type_filter(types_raw) {
+        events.retain(|ev| allowed.contains(&ev.event_type));
+    }
+    if matches!(order, Some(o) if o.eq_ignore_ascii_case("desc")) {
+        events.reverse();
+    }
+    let eff_limit = limit.unwrap_or(1000).clamp(1, 1000);
+    let has_more = events.len() > eff_limit;
+    if has_more {
+        events.truncate(eff_limit);
+    }
+
+    let mut next_wm = base_wm.clone();
+    for ev in &events {
+        let _ = next_wm.advance(&ev.thread_id, ev.thread_seq);
+    }
+    let cursor = next_wm.encode_opaque_page();
+
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "data".to_string(),
+        serde_json::to_value(&events).unwrap_or(serde_json::Value::Array(Vec::new())),
+    );
+    body.insert("has_more".to_string(), serde_json::Value::Bool(has_more));
+    body.insert("cursor".to_string(), serde_json::Value::String(cursor.clone()));
+    if has_more {
+        body.insert("next_page".to_string(), serde_json::Value::String(cursor));
+    }
+    Json(serde_json::Value::Object(body)).into_response()
 }
 
 async fn list_events(
@@ -655,17 +741,24 @@ async fn list_events(
         Err(r) => return r,
     };
     if let Some(thread_id) = query.thread_id {
-        let key = ThreadKey::new(&principal.workspace_id, &session_id, thread_id);
-        match state
-            .storage
-            .list_thread_events(&key, query.after_seq.unwrap_or(0))
-            .await
-        {
-            Ok(events) => return Json(serde_json::json!({ "data": events })).into_response(),
-            Err(e) => return map_storage_err(e),
+        let after_seq = query.after_seq.unwrap_or(0);
+        let key = ThreadKey::new(&principal.workspace_id, &session_id, &thread_id);
+        let mut base_wm = SessionWatermarkVector::default();
+        if after_seq > 0 {
+            let _ = base_wm.advance(&thread_id, after_seq);
         }
+        return match state.storage.list_thread_events(&key, after_seq).await {
+            Ok(events) => format_cma_events_page(
+                events,
+                &base_wm,
+                query.limit,
+                query.order.as_deref(),
+                query.types.as_deref(),
+            ),
+            Err(e) => map_storage_err(e),
+        };
     }
-    let wm = match parse_watermarks(query.watermarks.as_deref()) {
+    let wm = match parse_watermarks(query.page.as_deref(), query.watermarks.as_deref()) {
         Ok(w) => w,
         Err(r) => return r,
     };
@@ -674,7 +767,41 @@ async fn list_events(
         .list_session_delta(&principal.workspace_id, &session_id, &wm)
         .await
     {
-        Ok(events) => Json(serde_json::json!({ "data": events })).into_response(),
+        Ok(events) => format_cma_events_page(
+            events,
+            &wm,
+            query.limit,
+            query.order.as_deref(),
+            query.types.as_deref(),
+        ),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn list_thread_events_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, thread_id)): Path<(String, String)>,
+    Query(query): Query<ListEventsQuery>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let wm = match parse_watermarks(query.page.as_deref(), query.watermarks.as_deref()) {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let after_seq = query.after_seq.unwrap_or_else(|| wm.seq_for(&thread_id));
+    let key = ThreadKey::new(&principal.workspace_id, &session_id, &thread_id);
+    match state.storage.list_thread_events(&key, after_seq).await {
+        Ok(events) => format_cma_events_page(
+            events,
+            &wm,
+            query.limit,
+            query.order.as_deref(),
+            query.types.as_deref(),
+        ),
         Err(e) => map_storage_err(e),
     }
 }
@@ -697,54 +824,71 @@ async fn get_thread_head(
 
 #[derive(Debug, Deserialize)]
 struct StreamQuery {
+    /// CMA-compatible opaque cursor to drain from before tailing live events.
+    page: Option<String>,
+    /// Optional explicit watermark JSON (legacy/debug; prefer `page`).
     watermarks: Option<String>,
+    /// Set `replay=0` to skip existing history and emit only events committed after connect;
+    /// default (`replay=1` / omitted) drains from `page`/`watermarks` (or seq 0) with zero gaps.
+    replay: Option<u8>,
 }
 
 struct SseResyncState {
     storage: Arc<dyn StoragePort>,
     workspace_id: String,
     session_id: String,
+    thread_filter: Option<String>,
     wm: SessionWatermarkVector,
     rx: broadcast::Receiver<SessionEventRecord>,
     pending: VecDeque<SessionEventRecord>,
 }
 
-async fn stream_session(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Query(query): Query<StreamQuery>,
+async fn open_sse_stream(
+    state: AppState,
+    principal: AuthPrincipal,
+    session_id: String,
+    thread_filter: Option<String>,
+    query: StreamQuery,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
-    let principal = require_auth(&state, &headers)?;
-    let mut wm = parse_watermarks(query.watermarks.as_deref())?;
+    let explicit_cursor = query.page.is_some() || query.watermarks.is_some();
+    let mut wm = parse_watermarks(query.page.as_deref(), query.watermarks.as_deref())?;
+    let drain_backlog = explicit_cursor || query.replay.unwrap_or(1) != 0;
 
-    // Subscribe to volatile broadcast doorbell BEFORE replaying storage so zero events are lost.
+    // Subscribe to volatile broadcast doorbell BEFORE querying storage so zero events are lost.
     let rx = state
         .doorbell
         .subscribe(&principal.workspace_id, &session_id)
         .await;
-    let replay = state
+    let existing = state
         .storage
         .list_session_delta(&principal.workspace_id, &session_id, &wm)
         .await
         .map_err(map_storage_err)?;
 
-    let mut pending = VecDeque::with_capacity(replay.len());
-    for ev in replay {
+    let mut pending = VecDeque::new();
+    for ev in existing {
+        if let Some(ref tid) = thread_filter
+            && &ev.thread_id != tid
+        {
+            continue;
+        }
         let _ = wm.advance(&ev.thread_id, ev.thread_seq);
-        pending.push_back(ev);
+        if drain_backlog {
+            pending.push_back(ev);
+        }
     }
 
     let unfold_state = SseResyncState {
         storage: state.storage.clone(),
         workspace_id: principal.workspace_id,
         session_id,
+        thread_filter,
         wm,
         rx,
         pending,
     };
 
-    // Gap-free SSE stream: drains replay queue, streams live doorbell events, and on
+    // Gap-free SSE stream: drains pending backlog cleanly, streams live doorbell events, and on
     // `RecvError::Lagged` automatically resyncs missed deltas from authoritative storage.
     let event_stream = stream::unfold(unfold_state, |mut st| async move {
         loop {
@@ -761,6 +905,11 @@ async fn stream_session(
 
             match st.rx.recv().await {
                 Ok(ev) => {
+                    if let Some(ref tid) = st.thread_filter
+                        && &ev.thread_id != tid
+                    {
+                        continue;
+                    }
                     if ev.thread_seq <= st.wm.seq_for(&ev.thread_id) {
                         continue;
                     }
@@ -780,6 +929,11 @@ async fn stream_session(
                         .await
                     {
                         for ev in missed {
+                            if let Some(ref tid) = st.thread_filter
+                                && &ev.thread_id != tid
+                            {
+                                continue;
+                            }
                             if ev.thread_seq > st.wm.seq_for(&ev.thread_id) {
                                 let _ = st.wm.advance(&ev.thread_id, ev.thread_seq);
                                 st.pending.push_back(ev);
@@ -793,6 +947,26 @@ async fn stream_session(
     });
 
     Ok(Sse::new(event_stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+async fn stream_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(query): Query<StreamQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let principal = require_auth(&state, &headers)?;
+    open_sse_stream(state, principal, session_id, None, query).await
+}
+
+async fn stream_thread_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, thread_id)): Path<(String, String)>,
+    Query(query): Query<StreamQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let principal = require_auth(&state, &headers)?;
+    open_sse_stream(state, principal, session_id, Some(thread_id), query).await
 }
 
 async fn upsert_bond(

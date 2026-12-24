@@ -300,6 +300,14 @@ fn session_watermark_vector_is_monotonic_per_thread() {
     assert_eq!(vec.seq_for("sub_1"), 4);
     assert_eq!(vec.seq_for("unknown"), 0);
     assert!(vec.advance("main", 2).is_err());
+
+    // CMA opaque `page` / `next_page` roundtrip hides multi-thread watermarks behind an opaque token
+    let token = vec.encode_opaque_page();
+    assert!(token.starts_with(SessionWatermarkVector::OPAQUE_PAGE_PREFIX));
+    let decoded = SessionWatermarkVector::decode_opaque_page(&token).unwrap();
+    assert_eq!(decoded, vec);
+    assert!(SessionWatermarkVector::decode_opaque_page("bad_prefix_123").is_err());
+    assert!(SessionWatermarkVector::decode_opaque_page("oma_p1_!!!").is_err());
 }
 
 #[test]

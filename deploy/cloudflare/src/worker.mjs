@@ -4,8 +4,9 @@
  * Binds:
  *  - Pure Ring 1 Rust WASM (`openma_wasm.wasm`) via static Cloudflare precompiled import
  *  - Cloudflare D1 (`env.DB`) with atomic `db.batch()` 6-CAS primitives (zero FK, zero `pk` cursors)
- *  - `SessionDO` (SQLite Durable Object + WebSocket Hibernation + `alarm()` liveness fallback)
+ *  - `SessionDO` (SQLite Durable Object + `alarm()` liveness fallback; zero WebSocket)
  *  - `COMPUTE_OFFLOAD` Cloudflare Queue (`max_batch_size = 1` CPU-only POMDP offload)
+ *  - Uniform CMA HTTP + SSE + opaque `page`/`next_page` watermark cursors
  */
 
 import {
@@ -242,17 +243,6 @@ async function executeStatelessOffloadStep(env, msg) {
     commitNow + 3,
   );
 
-  // Fan out committed events to any hibernated SessionDO WebSockets (sub-ms DO burst)
-  if (env.SESSION_DO) {
-    const doId = env.SESSION_DO.idFromName(`${key.workspaceId}:${key.sessionId}`);
-    const stub = env.SESSION_DO.get(doId);
-    await stub.fetch("https://session-do/fanout", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ events: committedEvents }),
-    });
-  }
-
   return {
     committed: committedEvents.length,
     epoch: acquired.epoch,
@@ -262,8 +252,8 @@ async function executeStatelessOffloadStep(env, msg) {
 }
 
 /**
- * Millisecond-burst Cloudflare Durable Object (`SessionDO`) backed by DO SQLite,
- * WebSocket Hibernation, and self-disarming `alarm()` liveness recovery.
+ * Millisecond-burst Cloudflare Durable Object (`SessionDO`) backed by DO SQLite
+ * and self-disarming `alarm()` liveness recovery (zero WebSocket state).
  */
 export class SessionDO {
   constructor(ctx, env) {
@@ -286,13 +276,6 @@ export class SessionDO {
   async fetch(request) {
     const url = new URL(request.url);
     const t0 = performance.now();
-
-    if (request.headers.get("Upgrade") === "websocket") {
-      const pair = new WebSocketPair();
-      const [client, server] = Object.values(pair);
-      this.ctx.acceptWebSocket(server);
-      return new Response(null, { status: 101, webSocket: client });
-    }
 
     if (request.method === "POST" && url.pathname === "/burst") {
       const payload = await request.json();
@@ -323,19 +306,6 @@ export class SessionDO {
         queueEnqueued = true;
       }
 
-      // Fanout ingress events immediately to hibernated WebSockets
-      const sockets = this.ctx.getWebSockets();
-      if (Array.isArray(payload.events) && payload.events.length > 0 && sockets.length > 0) {
-        const frame = JSON.stringify({ type: "events", events: payload.events });
-        for (const ws of sockets) {
-          try {
-            ws.send(frame);
-          } catch {
-            // Closed socket cleaned up by runtime
-          }
-        }
-      }
-
       // Arm 5s DO alarm liveness fallback (self-disarms when quiescent)
       await this.ctx.storage.setAlarm(nowMs + 5_000);
 
@@ -347,26 +317,9 @@ export class SessionDO {
         status: "enqueued",
         queue_enqueued: queueEnqueued,
         do_sqlite_bursts: Number(countRow?.cnt ?? 0),
-        ws_subscribers: sockets.length,
         do_burst_ms: Number((performance.now() - t0).toFixed(3)),
         alarm_armed_ms: 5_000,
       });
-    }
-
-    if (request.method === "POST" && url.pathname === "/fanout") {
-      const payload = await request.json();
-      const sockets = this.ctx.getWebSockets();
-      if (Array.isArray(payload.events) && payload.events.length > 0 && sockets.length > 0) {
-        const frame = JSON.stringify({ type: "events", events: payload.events });
-        for (const ws of sockets) {
-          try {
-            ws.send(frame);
-          } catch {
-            // ignore
-          }
-        }
-      }
-      return jsonResp({ ok: true, ws_notified: sockets.length });
     }
 
     const countRow = this.ctx.storage.sql
@@ -376,22 +329,7 @@ export class SessionDO {
       status: "ok",
       object: "SessionDO",
       do_sqlite_bursts: Number(countRow?.cnt ?? 0),
-      ws_subscribers: this.ctx.getWebSockets().length,
     });
-  }
-
-  async webSocketMessage(ws, message) {
-    if (message === "ping") {
-      ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
-    }
-  }
-
-  async webSocketClose(ws) {
-    try {
-      ws.close(1000, "closed");
-    } catch {
-      // ignore
-    }
   }
 
   async alarm() {
@@ -892,38 +830,122 @@ export default {
 
       if (request.method === "GET") {
         const threadId = url.searchParams.get("thread_id");
-        if (threadId) {
-          const afterSeq = Number(url.searchParams.get("after_seq") || "0");
-          const { results } = await env.DB.prepare(
-            "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
-          )
-            .bind(principal.workspaceId, sessionId, threadId, afterSeq)
-            .all();
-          return jsonResp({ data: (results ?? []).map(parseEventRow) });
-        }
+        const rawLimit = Number(url.searchParams.get("limit") || "1000");
+        const limit = Number.isFinite(rawLimit) ? Math.min(1000, Math.max(1, rawLimit)) : 1000;
+        const order = (url.searchParams.get("order") || "asc").toLowerCase();
+        const rawTypes = url.searchParams.get("types") || "";
+        const typeSet = new Set(
+          rawTypes
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean),
+        );
 
         let watermarks = {};
+        const rawPage = url.searchParams.get("page");
         const rawWm = url.searchParams.get("watermarks");
-        if (rawWm) {
+        if (rawPage) {
+          const decoded = dispatchWasm({ op: "decode_opaque_page", page: rawPage }).parsed;
+          if (!decoded.ok) {
+            return errorResp(400, "invalid_page", decoded.error || "invalid opaque page cursor");
+          }
+          watermarks = decoded.result?.threads || {};
+        } else if (rawWm) {
           try {
             watermarks = JSON.parse(rawWm);
           } catch {
             return errorResp(400, "invalid_watermarks", "invalid watermarks JSON");
           }
         }
-        const { results } = await env.DB.prepare(
-          "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
-        )
-          .bind(principal.workspaceId, sessionId)
-          .all();
-        const filtered = (results ?? [])
-          .map(parseEventRow)
-          .filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
-        return jsonResp({ data: filtered });
+
+        let rows = [];
+        if (threadId) {
+          const afterSeq = Number(
+            url.searchParams.get("after_seq") ?? watermarks[threadId] ?? 0,
+          );
+          if (afterSeq > 0) watermarks = { ...watermarks, [threadId]: afterSeq };
+          const { results } = await env.DB.prepare(
+            "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
+          )
+            .bind(principal.workspaceId, sessionId, threadId, afterSeq)
+            .all();
+          rows = (results ?? []).map(parseEventRow);
+        } else {
+          const { results } = await env.DB.prepare(
+            "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
+          )
+            .bind(principal.workspaceId, sessionId)
+            .all();
+          rows = (results ?? [])
+            .map(parseEventRow)
+            .filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
+        }
+
+        if (typeSet.size > 0) {
+          rows = rows.filter((ev) => typeSet.has(ev.event_type));
+        }
+        if (order === "desc") {
+          rows.reverse();
+        }
+        const hasMore = rows.length > limit;
+        const pageData = hasMore ? rows.slice(0, limit) : rows;
+        const nextWm = { ...watermarks };
+        for (const ev of pageData) {
+          nextWm[ev.thread_id] = Math.max(Number(nextWm[ev.thread_id] ?? 0), ev.thread_seq);
+        }
+        const encoded = dispatchWasm({
+          op: "encode_opaque_page",
+          watermarks: { threads: nextWm },
+        }).parsed;
+        const cursor = encoded.ok ? encoded.result.page : undefined;
+        const body = { data: pageData, has_more: hasMore, cursor };
+        if (hasMore && cursor) body.next_page = cursor;
+        return jsonResp(body);
       }
     }
 
-    // 7. Thread Head + Lease Epoch inspector
+    // 7. CMA SSE Events Stream Drain (`GET /v1/sessions/:id/events/stream` & `/stream`, zero WebSocket)
+    const streamMatch = path.match(/^\/v1\/sessions\/([^/]+)\/(?:events\/)?stream$/);
+    if (streamMatch && request.method === "GET") {
+      const sessionId = decodeURIComponent(streamMatch[1]);
+      let watermarks = {};
+      const rawPage = url.searchParams.get("page");
+      const rawWm = url.searchParams.get("watermarks");
+      if (rawPage) {
+        const decoded = dispatchWasm({ op: "decode_opaque_page", page: rawPage }).parsed;
+        if (!decoded.ok) {
+          return errorResp(400, "invalid_page", decoded.error || "invalid opaque page cursor");
+        }
+        watermarks = decoded.result?.threads || {};
+      } else if (rawWm) {
+        try {
+          watermarks = JSON.parse(rawWm);
+        } catch {
+          return errorResp(400, "invalid_watermarks", "invalid watermarks JSON");
+        }
+      }
+      const { results } = await env.DB.prepare(
+        "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
+      )
+        .bind(principal.workspaceId, sessionId)
+        .all();
+      const events = (results ?? [])
+        .map(parseEventRow)
+        .filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
+      const sseBody = events
+        .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
+        .join("");
+      return new Response(sseBody, {
+        status: 200,
+        headers: {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
+    // 8. Thread Head + Lease Epoch inspector
     const threadMatch = path.match(/^\/v1\/sessions\/([^/]+)\/threads\/([^/]+)$/);
     if (threadMatch && request.method === "GET") {
       const sessionId = decodeURIComponent(threadMatch[1]);
@@ -932,14 +954,6 @@ export default {
       const lease = await readThreadLease(env.DB, principal.workspaceId, sessionId, threadId);
       if (!head) return errorResp(404, "not_found", "thread not found");
       return jsonResp({ ...head, lease });
-    }
-
-    // 8. SessionDO WebSocket Hibernation endpoint
-    const wsMatch = path.match(/^\/v1\/sessions\/([^/]+)\/ws$/);
-    if (wsMatch && env.SESSION_DO) {
-      const sessionId = decodeURIComponent(wsMatch[1]);
-      const doId = env.SESSION_DO.idFromName(`${principal.workspaceId}:${sessionId}`);
-      return env.SESSION_DO.get(doId).fetch(request);
     }
 
     // 9. Bonds registry

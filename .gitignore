@@ -18,6 +18,7 @@ pnpm-debug.log*
 .env.local
 deploy/cloudflare/src/openma_wasm.wasm
 deploy/cloudflare/wrangler.live.toml
+deploy/vercel/src/openma_wasm.wasm
 data/
 *.db
 *.db-shm

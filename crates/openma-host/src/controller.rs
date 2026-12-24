@@ -84,6 +84,11 @@ pub struct ControllerConfig {
     pub compaction: CompactionPolicy,
 }
 
+/// Default in-memory hot-wait duration for resident `openma-host` controllers before
+/// gracefully parking into Cold Hibernation (`RequiresAction`, lease released).
+/// Strictly a Ring 3 runtime resource-budget knob (never stored in `session.config`).
+pub const DEFAULT_HOT_WAIT_MS: u64 = 30_000;
+
 impl Default for ControllerConfig {
     fn default() -> Self {
         Self {
@@ -96,9 +101,49 @@ impl Default for ControllerConfig {
             enable_speculative_prefetch: true,
             command_timeout: Duration::from_secs(30),
             mcp_warmup_grace_window: Duration::from_millis(3_000),
-            hot_wait_window: Duration::from_secs(2),
+            hot_wait_window: Duration::from_millis(DEFAULT_HOT_WAIT_MS),
             compaction: CompactionPolicy::default(),
         }
+    }
+}
+
+impl ControllerConfig {
+    /// Builds runtime controller tuning strictly from host environment variables
+    /// (`OPENMA_HOT_WAIT_MS`, `OPENMA_COMMAND_TIMEOUT_MS`, `OPENMA_LEASE_TTL_MS`,
+    /// `OPENMA_MAX_CONCURRENT_EPISODES`, `OPENMA_MAX_TOOL_CONCURRENCY`).
+    /// Setting `OPENMA_HOT_WAIT_MS=0` disables in-memory hot wait and parks immediately.
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(raw) = std::env::var("OPENMA_HOT_WAIT_MS")
+            && let Ok(ms) = raw.trim().parse::<u64>()
+        {
+            cfg.hot_wait_window = Duration::from_millis(ms);
+        }
+        if let Ok(raw) = std::env::var("OPENMA_COMMAND_TIMEOUT_MS")
+            && let Ok(ms) = raw.trim().parse::<u64>()
+            && ms > 0
+        {
+            cfg.command_timeout = Duration::from_millis(ms);
+        }
+        if let Ok(raw) = std::env::var("OPENMA_LEASE_TTL_MS")
+            && let Ok(ms) = raw.trim().parse::<i64>()
+            && ms >= 5_000
+        {
+            cfg.lease_ttl_ms = ms;
+        }
+        if let Ok(raw) = std::env::var("OPENMA_MAX_CONCURRENT_EPISODES")
+            && let Ok(n) = raw.trim().parse::<usize>()
+            && n > 0
+        {
+            cfg.max_concurrent_episodes = n;
+        }
+        if let Ok(raw) = std::env::var("OPENMA_MAX_TOOL_CONCURRENCY")
+            && let Ok(n) = raw.trim().parse::<usize>()
+            && n > 0
+        {
+            cfg.max_tool_concurrency = n;
+        }
+        cfg
     }
 }
 

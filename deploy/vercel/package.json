@@ -1,0 +1,19 @@
+{
+  "name": "@openma/deploy-vercel",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "description": "Open Managed Agents v2 — Vercel Serverless Function shell (Ring 1 openma_wasm.wasm + PostgreSQL 6-CAS)",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:wasm": "node build-wasm.mjs",
+    "test:local": "node test-local.mjs",
+    "test:live": "node test-live.mjs"
+  },
+  "dependencies": {
+    "@vercel/functions": "^2.0.0",
+    "pg": "^8.13.1"
+  }
+}

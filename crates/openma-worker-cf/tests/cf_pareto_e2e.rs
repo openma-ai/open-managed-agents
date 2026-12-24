@@ -1,7 +1,7 @@
 use openma_core::pomdp::{
     Action, ActionEffectClass, Budget, History, Observation, Priors, Proposal, ShieldLevel,
 };
-use openma_core::protocol::{SessionThreadHead, SessionWatermarkVector};
+use openma_core::protocol::SessionThreadHead;
 use openma_storage::{NewEventInput, ThreadKey};
 use openma_worker_cf::{
     CfQueueComputeOffload, D1ControlPlaneAdapter, QueueOffloadEnvelope, QueueOffloadOutcome,
@@ -11,12 +11,8 @@ use openma_worker_cf::{
 #[test]
 fn cf_pareto_loop_do_burst_queue_offload_cold_hibernation_and_alarm_recovery() {
     let mut coordinator = SessionDoCoordinator::new("ws_cf", "sess_cf_1");
-    let mut wm = SessionWatermarkVector::default();
-    wm.advance("main", 0).expect("init wm");
-    coordinator.register_ws_subscriber("ws_client_a", wm);
-    assert_eq!(coordinator.subscriber_count(), 1);
 
-    // 1. Sub-ms DO ingress burst: produces atomic D1 batch + Queue(max_batch_size=1) + WS delta frame + DO Alarm
+    // 1. Sub-ms DO ingress burst: produces atomic D1 batch + Queue(max_batch_size=1) + DO Alarm (zero WebSocket)
     let user_msg = NewEventInput {
         event_id: "ev_u1".to_string(),
         event_type: "user.message".to_string(),
@@ -34,8 +30,6 @@ fn cf_pareto_loop_do_burst_queue_offload_cold_hibernation_and_alarm_recovery() {
     assert_eq!(trigger.max_batch_size, 1);
     assert_eq!(trigger.thread_id, "main");
     assert_eq!(burst.next_alarm_at_ms, Some(6_000));
-    assert_eq!(burst.ws_frames.len(), 1);
-    assert_eq!(burst.ws_frames[0].next_watermarks.seq_for("main"), 1);
 
     // 2. Stateless CF Queue Consumer runs Ring 1 POMDP step -> parks Cold (`requires_action`) with ZERO DO lock-in
     let offload = CfQueueComputeOffload::new();
