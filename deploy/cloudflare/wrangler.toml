@@ -1,25 +1,25 @@
 # Open Managed Agents v2 — Cloudflare Workers Pareto Optimum Deployment Shell (ADR 0019)
 #
 # Architecture:
+#  - Pure Ring 1 Rust WASM (`openma_wasm.wasm`) statically precompiled at deploy time
 #  - SessionDO (SQLite + WebSocket Hibernation + alarm()): sub-ms coordinator ONLY
 #  - CF Queue (`max_batch_size = 1`): stateless CPU-only POMDP offload (zero DO Duration hold!)
-#  - D1 (`DB`): low-frequency control-plane CRUD via atomic `db.batch()` (zero changes() hacks)
-#  - R2 (`BLOBS`): immutable blobs, skill bundles & FUSE memory files
-#  - Optional Service Binding (`ENV_BOND`): `bonds/env-bond-ts` isolated TS sandbox worker
+#  - D1 (`DB`): atomic `db.batch()` 6-CAS control plane (zero FK, zero `changes()` hacks)
 
 name = "openma-v2-worker"
 main = "src/worker.mjs"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
 
+[build]
+command = "node build-wasm.mjs"
+watch_dir = ["src", "../../crates/openma-wasm/src", "../../crates/openma-core/src"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "openma-v2-control-plane"
 database_id = "00000000-0000-0000-0000-000000000000"
-
-[[r2_buckets]]
-binding = "BLOBS"
-bucket_name = "openma-v2-blobs"
+migrations_dir = "migrations"
 
 [[durable_objects.bindings]]
 name = "SESSION_DO"
@@ -38,7 +38,12 @@ queue = "openma-v2-compute-offload"
 max_batch_size = 1
 max_retries = 3
 
-# Optional: bind `bonds/env-bond-ts` as a separate isolated Cloudflare Worker
+# Optional R2 bucket for immutable blobs, skill bundles & FUSE memory files:
+# [[r2_buckets]]
+# binding = "BLOBS"
+# bucket_name = "openma-v2-blobs"
+
+# Optional Service Binding for `bonds/env-bond-ts` isolated TS sandbox worker:
 # [[services]]
 # binding = "ENV_BOND"
 # service = "openma-v2-env-bond-ts"

@@ -1,75 +1,981 @@
 /**
- * Open Managed Agents v2 — Cloudflare Workers Pareto Optimum Entry Shell.
+ * Open Managed Agents v2 — Live Cloudflare Workers Pareto Optimum Shell (ADR 0019).
  *
- * Thin deployment glue delegating all protocol invariants & stateless POMDP stepping
- * to compiled Ring 1 WASM (`openma_wasm.wasm`) / Ring 3 (`openma-worker-cf`), while
- * binding Cloudflare D1 (`db.batch()`), SessionDO SQLite + WebSocket Hibernation +
- * `alarm()`, and `max_batch_size = 1` CF Queue compute offload.
+ * Binds:
+ *  - Pure Ring 1 Rust WASM (`openma_wasm.wasm`) via static Cloudflare precompiled import
+ *  - Cloudflare D1 (`env.DB`) with atomic `db.batch()` 6-CAS primitives (zero FK, zero `pk` cursors)
+ *  - `SessionDO` (SQLite Durable Object + WebSocket Hibernation + `alarm()` liveness fallback)
+ *  - `COMPUTE_OFFLOAD` Cloudflare Queue (`max_batch_size = 1` CPU-only POMDP offload)
  */
 
+import {
+  casAcquireLease,
+  casAppendUserEvents,
+  casCommitRunnerEvents,
+  casParkThreadForCalls,
+  casSettleThread,
+  ensureThread,
+  readThreadHead,
+  readThreadLease,
+} from "./d1-cas.mjs";
+import { dispatchWasm, getWasmStats } from "./wasm-bridge.mjs";
+
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS",
+  "access-control-allow-headers": "content-type,x-api-key,authorization,idempotency-key",
+};
+
+function jsonResp(body, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...CORS_HEADERS,
+      ...extraHeaders,
+    },
+  });
+}
+
+function errorResp(status, code, message) {
+  return jsonResp({ error: { code, message } }, status);
+}
+
+function nextId(prefix) {
+  return `${prefix}_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+}
+
+function requireAuth(request, env) {
+  const configuredKey = env.OPENMA_API_KEY || "oma_dev_local";
+  const provided =
+    request.headers.get("x-api-key")?.trim() ||
+    request.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim() ||
+    "";
+  if (!provided || provided !== configuredKey) {
+    return null;
+  }
+  return {
+    workspaceId: request.headers.get("x-openma-workspace")?.trim() || "default",
+    subjectId: "cf-operator",
+  };
+}
+
+function parseEventRow(row) {
+  let payload = {};
+  try {
+    payload = JSON.parse(row.payload_json);
+  } catch {
+    payload = { raw: row.payload_json };
+  }
+  return {
+    workspace_id: row.workspace_id,
+    session_id: row.session_id,
+    thread_id: row.thread_id,
+    thread_seq: Number(row.thread_seq),
+    event_id: row.event_id,
+    event_type: row.event_type,
+    dedupe_key: row.dedupe_key ?? null,
+    payload,
+    created_at_ms: Number(row.created_at_ms),
+  };
+}
+
+/**
+ * Executes a single stateless POMDP compute offload step (runs inside CF Queue consumer
+ * with `max_batch_size = 1`, zero DO wall-clock Duration hold!).
+ */
+async function executeStatelessOffloadStep(env, msg) {
+  const key = {
+    workspaceId: msg.workspace_id || "default",
+    sessionId: msg.session_id,
+    threadId: msg.thread_id || "main",
+  };
+  const nowMs = Date.now();
+  await ensureThread(env.DB, key.workspaceId, key.sessionId, key.threadId, nowMs);
+
+  const head = await readThreadHead(env.DB, key.workspaceId, key.sessionId, key.threadId);
+  const lease = await readThreadLease(env.DB, key.workspaceId, key.sessionId, key.threadId);
+  if (!head || !lease) return { skipped: "missing_thread" };
+  if (head.phase !== "idle" || Number(head.last_input_seq) <= Number(head.consumed_input_seq)) {
+    return { skipped: "quiescent", phase: head.phase };
+  }
+
+  const ownerId = `cf_queue_${crypto.randomUUID().slice(0, 8)}`;
+  const acquired = await casAcquireLease(
+    env.DB,
+    key,
+    Number(lease.epoch),
+    ownerId,
+    nowMs,
+    30_000,
+  );
+  if (!acquired) {
+    return { skipped: "lease_busy" };
+  }
+
+  // Load thread events from D1 ordered strictly by contiguous thread_seq (zero pk!)
+  const { results: rawRows } = await env.DB.prepare(
+    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? ORDER BY thread_seq ASC",
+  )
+    .bind(key.workspaceId, key.sessionId, key.threadId)
+    .all();
+  const events = (rawRows ?? []).map(parseEventRow);
+  const lastUserMsg = [...events].reverse().find((e) => e.event_type === "user.message");
+  const promptText =
+    typeof lastUserMsg?.payload?.text === "string"
+      ? lastUserMsg.payload.text
+      : JSON.stringify(lastUserMsg?.payload ?? {});
+
+  // Invoke pure Ring 1 Rust WASM POMDP shielded loop reducer!
+  const { parsed: wasmStep, elapsedMs: wasmStepMs } = dispatchWasm({
+    op: "reduce_stateless_step",
+    episode_id: `${key.sessionId}:${key.threadId}`,
+    lease_epoch: acquired.epoch,
+    shield_level: "AskBeforeMutate",
+    budget: {
+      max_steps: 8,
+      spent_steps: 0,
+      max_cost_picodollars: 1_000_000_000,
+      spent_cost_picodollars: 0,
+    },
+    history: {
+      thread_id: key.threadId,
+      entries: events.slice(-16).map((e) => ({
+        seq: e.thread_seq,
+        action: null,
+        observation: {
+          Deterministic: {
+            action_id: e.event_id,
+            payload: e.payload,
+            cost_picodollars: 0,
+          },
+        },
+      })),
+    },
+    priors: {
+      memory_mounts: [],
+      available_options: [],
+    },
+    proposal: {
+      Terminate: {
+        output: {
+          text: `Cloudflare Workers Edge (openma_wasm.wasm, D1 batch CAS epoch=${acquired.epoch}) processed: ${promptText}`,
+        },
+      },
+    },
+  });
+
+  if (!wasmStep.ok) {
+    throw new Error(`WASM reduce_stateless_step failed: ${wasmStep.error}`);
+  }
+
+  const completedText =
+    wasmStep.result?.Completed?.output?.text ||
+    wasmStep.result?.verdict?.Allow?.Terminate?.output?.text ||
+    `Cloudflare Edge WASM processed: ${promptText}`;
+
+  const turnId = nextId("turn");
+  const commitNow = Date.now();
+  const runnerEvents = [
+    {
+      event_id: nextId("sevt"),
+      event_type: "session.status_running",
+      payload: {
+        epoch: acquired.epoch,
+        owner_id: ownerId,
+        runtime: "cloudflare-workers-wasm",
+        turn_id: turnId,
+      },
+      created_at_ms: commitNow,
+    },
+    {
+      event_id: nextId("sevt"),
+      event_type: "agent.message",
+      payload: {
+        content: {
+          text: `${completedText} [wasm=${wasmStepMs}ms]`,
+        },
+        wasm_dispatch_ms: wasmStepMs,
+        wasm_verdict: wasmStep.result,
+        lease_epoch: acquired.epoch,
+        owner_id: ownerId,
+      },
+      created_at_ms: commitNow + 1,
+    },
+    {
+      event_id: nextId("sevt"),
+      event_type: "session.status_idle",
+      payload: {
+        epoch: acquired.epoch,
+        owner_id: ownerId,
+        turn_id: turnId,
+      },
+      created_at_ms: commitNow + 2,
+    },
+  ];
+
+  const { head: afterCommit, events: committedEvents } = await casCommitRunnerEvents(
+    env.DB,
+    key,
+    ownerId,
+    acquired.epoch,
+    runnerEvents,
+    {
+      expectedAppliedSeq: Number(head.applied_seq),
+      nextConsumedInputSeq: Number(head.last_input_seq),
+      nextPhase: "running",
+      nextReadyKind: "none",
+      nextWakeAtMs: null,
+      nextOpenCallsCount: 0,
+      nextActiveTurnId: turnId,
+      nowMs: commitNow + 2,
+    },
+  );
+
+  const settled = await casSettleThread(
+    env.DB,
+    key,
+    ownerId,
+    acquired.epoch,
+    Number(afterCommit.applied_seq),
+    Number(head.last_input_seq),
+    commitNow + 3,
+  );
+
+  // Fan out committed events to any hibernated SessionDO WebSockets (sub-ms DO burst)
+  if (env.SESSION_DO) {
+    const doId = env.SESSION_DO.idFromName(`${key.workspaceId}:${key.sessionId}`);
+    const stub = env.SESSION_DO.get(doId);
+    await stub.fetch("https://session-do/fanout", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ events: committedEvents }),
+    });
+  }
+
+  return {
+    committed: committedEvents.length,
+    epoch: acquired.epoch,
+    wasm_dispatch_ms: wasmStepMs,
+    applied_seq: Number(settled.applied_seq),
+  };
+}
+
+/**
+ * Millisecond-burst Cloudflare Durable Object (`SessionDO`) backed by DO SQLite,
+ * WebSocket Hibernation, and self-disarming `alarm()` liveness recovery.
+ */
 export class SessionDO {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS do_burst_log (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          workspace_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          thread_id TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL
+        );
+      `);
+    });
   }
 
   async fetch(request) {
     const url = new URL(request.url);
+    const t0 = performance.now();
+
     if (request.headers.get("Upgrade") === "websocket") {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
       return new Response(null, { status: 101, webSocket: client });
     }
+
     if (request.method === "POST" && url.pathname === "/burst") {
       const payload = await request.json();
-      // Sub-millisecond coordination burst: enqueue stateless CF Queue offload (max_batch_size=1)
-      // and arm DO Alarm liveness fallback; NEVER await slow LLM/MCP latency inside the DO!
+      const nowMs = Date.now();
+      const wsId = payload.workspace_id || "default";
+      const sessId = payload.session_id || "default";
+      const threadId = payload.thread_id || "main";
+
+      this.ctx.storage.sql.exec(
+        "INSERT INTO do_burst_log (workspace_id, session_id, thread_id, reason, created_at_ms) VALUES (?, ?, ?, ?, ?)",
+        wsId,
+        sessId,
+        threadId,
+        payload.reason || "user_events_ingress",
+        nowMs,
+      );
+
+      let queueEnqueued = false;
       if (this.env.COMPUTE_OFFLOAD) {
         await this.env.COMPUTE_OFFLOAD.send({
-          workspace_id: payload.workspace_id,
-          session_id: payload.session_id,
-          thread_id: payload.thread_id ?? "main",
+          workspace_id: wsId,
+          session_id: sessId,
+          thread_id: threadId,
           expected_epoch: payload.expected_epoch ?? 0,
-          reason: "do_ingress_burst",
+          reason: payload.reason || "user_events_ingress",
+          enqueued_at_ms: nowMs,
         });
+        queueEnqueued = true;
       }
-      await this.ctx.storage.setAlarm(Date.now() + 5_000);
-      return Response.json({ status: "enqueued", alarm_armed_ms: 5_000 });
+
+      // Fanout ingress events immediately to hibernated WebSockets
+      const sockets = this.ctx.getWebSockets();
+      if (Array.isArray(payload.events) && payload.events.length > 0 && sockets.length > 0) {
+        const frame = JSON.stringify({ type: "events", events: payload.events });
+        for (const ws of sockets) {
+          try {
+            ws.send(frame);
+          } catch {
+            // Closed socket cleaned up by runtime
+          }
+        }
+      }
+
+      // Arm 5s DO alarm liveness fallback (self-disarms when quiescent)
+      await this.ctx.storage.setAlarm(nowMs + 5_000);
+
+      const countRow = this.ctx.storage.sql
+        .exec("SELECT COUNT(*) AS cnt FROM do_burst_log")
+        .one();
+
+      return jsonResp({
+        status: "enqueued",
+        queue_enqueued: queueEnqueued,
+        do_sqlite_bursts: Number(countRow?.cnt ?? 0),
+        ws_subscribers: sockets.length,
+        do_burst_ms: Number((performance.now() - t0).toFixed(3)),
+        alarm_armed_ms: 5_000,
+      });
     }
-    return Response.json({ status: "ok", object: "SessionDO" });
+
+    if (request.method === "POST" && url.pathname === "/fanout") {
+      const payload = await request.json();
+      const sockets = this.ctx.getWebSockets();
+      if (Array.isArray(payload.events) && payload.events.length > 0 && sockets.length > 0) {
+        const frame = JSON.stringify({ type: "events", events: payload.events });
+        for (const ws of sockets) {
+          try {
+            ws.send(frame);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return jsonResp({ ok: true, ws_notified: sockets.length });
+    }
+
+    const countRow = this.ctx.storage.sql
+      .exec("SELECT COUNT(*) AS cnt FROM do_burst_log")
+      .one();
+    return jsonResp({
+      status: "ok",
+      object: "SessionDO",
+      do_sqlite_bursts: Number(countRow?.cnt ?? 0),
+      ws_subscribers: this.ctx.getWebSockets().length,
+    });
+  }
+
+  async webSocketMessage(ws, message) {
+    if (message === "ping") {
+      ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+    }
+  }
+
+  async webSocketClose(ws) {
+    try {
+      ws.close(1000, "closed");
+    } catch {
+      // ignore
+    }
   }
 
   async alarm() {
-    // Liveness fallback: wake stateless Queue consumer if any ready thread remains unconsumed.
-    if (this.env.COMPUTE_OFFLOAD) {
-      await this.env.COMPUTE_OFFLOAD.send({ reason: "do_alarm_liveness_recovery" });
+    // Check last burst target in DO SQLite; if still unconsumed in D1, re-enqueue offload;
+    // otherwise remain disarmed (zero background DO duration billing!).
+    const rows = [
+      ...this.ctx.storage.sql.exec(
+        "SELECT workspace_id, session_id, thread_id FROM do_burst_log ORDER BY seq DESC LIMIT 1",
+      ),
+    ];
+    const last = rows[0];
+    if (!last || !this.env.DB || !this.env.COMPUTE_OFFLOAD) return;
+
+    const head = await readThreadHead(
+      this.env.DB,
+      String(last.workspace_id),
+      String(last.session_id),
+      String(last.thread_id),
+    );
+    if (head && head.phase === "idle" && Number(head.last_input_seq) > Number(head.consumed_input_seq)) {
+      await this.env.COMPUTE_OFFLOAD.send({
+        workspace_id: String(last.workspace_id),
+        session_id: String(last.session_id),
+        thread_id: String(last.thread_id),
+        reason: "do_alarm_liveness_recovery",
+        enqueued_at_ms: Date.now(),
+      });
+      await this.ctx.storage.setAlarm(Date.now() + 5_000);
     }
   }
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
     const url = new URL(request.url);
-    if (request.method === "GET" && url.pathname === "/healthz") {
-      return Response.json({
+    const path = url.pathname;
+
+    // 1. Public health + WASM telemetry + live ILVM parity check
+    if (request.method === "GET" && path === "/healthz") {
+      const { parsed: parity, elapsedMs: parityMs } = dispatchWasm({
+        op: "run_kernel_ilvm_parity_suite",
+      });
+      const stats = getWasmStats();
+      return jsonResp({
         status: "ok",
+        version: "2.0.0-alpha.0",
         runtime: "openma-worker-cf",
-        pareto_mode: "session_do_burst+cf_queue_offload+d1_batch",
+        pareto_mode: "session_do_burst+cf_queue_offload+d1_batch+openma_wasm",
+        bindings: {
+          d1: Boolean(env.DB),
+          session_do: Boolean(env.SESSION_DO),
+          compute_offload_queue: Boolean(env.COMPUTE_OFFLOAD),
+          r2: Boolean(env.BLOBS),
+        },
+        wasm: {
+          ...stats,
+          ilvm_parity_ms: parityMs,
+          ilvm_parity: parity.result,
+        },
       });
     }
-    if (url.pathname.startsWith("/v1/sessions/")) {
-      const sessionId = url.pathname.split("/")[3] || "default";
-      const id = env.SESSION_DO.idFromName(sessionId);
-      return env.SESSION_DO.get(id).fetch(request);
+
+    // 2. Live edge WASM overhead benchmark (answers real CPU/memory overhead on CF edge)
+    if (request.method === "GET" && path === "/internal/wasm-bench") {
+      const iters = Math.min(500, Math.max(1, Number(url.searchParams.get("iters") || "50")));
+      const historyLen = Math.min(200, Math.max(1, Number(url.searchParams.get("history") || "1")));
+      const sampleEntries = Array.from({ length: historyLen }, (_, idx) => ({
+        seq: idx + 1,
+        action: null,
+        observation: {
+          Deterministic: {
+            action_id: `evt_${idx + 1}`,
+            payload: { text: `benchmark history entry #${idx + 1} with representative metadata payload` },
+            cost_picodollars: 0,
+          },
+        },
+      }));
+      const sampleBytes = new TextEncoder().encode(JSON.stringify(sampleEntries)).length;
+      const times = [];
+      let lastAntiVacuity = null;
+      let lastStepKind = null;
+      for (let i = 0; i < iters; i += 1) {
+        const { parsed: stepRes, elapsedMs } = dispatchWasm({
+          op: "reduce_stateless_step",
+          episode_id: `bench_${i}`,
+          lease_epoch: 1,
+          shield_level: "AskBeforeMutate",
+          budget: {
+            max_steps: 10,
+            spent_steps: 1,
+            max_cost_picodollars: 1_000_000,
+            spent_cost_picodollars: 0,
+          },
+          history: {
+            thread_id: "main",
+            entries: sampleEntries,
+          },
+          priors: { memory_mounts: [], available_options: [] },
+          proposal: { Terminate: { output: { text: "ok" } } },
+        });
+        if (!stepRes.ok) {
+          return errorResp(500, "wasm_bench_error", stepRes.error || "WASM step failed");
+        }
+        times.push(elapsedMs);
+        lastStepKind = Object.keys(stepRes.result || {})[0] ?? null;
+      }
+      const { parsed: parityRes, elapsedMs: parityMs } = dispatchWasm({
+        op: "run_kernel_ilvm_parity_suite",
+      });
+      lastAntiVacuity = parityRes.result?.anti_vacuity_rejected ?? null;
+
+      const sorted = [...times].sort((a, b) => a - b);
+      const sum = times.reduce((a, b) => a + b, 0);
+      const p50 = sorted[Math.floor(sorted.length * 0.5)] ?? 0;
+      const p95 = sorted[Math.floor(sorted.length * 0.95)] ?? 0;
+      const max = sorted[sorted.length - 1] ?? 0;
+
+      return jsonResp({
+        iters,
+        history_entries: historyLen,
+        history_payload_bytes: sampleBytes,
+        ...getWasmStats(),
+        avg_dispatch_ms: Number((sum / times.length).toFixed(4)),
+        p50_dispatch_ms: p50,
+        p95_dispatch_ms: p95,
+        max_dispatch_ms: max,
+        total_cpu_ms: Number(sum.toFixed(3)),
+        ilvm_parity_ms: parityMs,
+        ilvm_anti_vacuity_rejected: lastAntiVacuity,
+        last_step_kind: lastStepKind,
+      });
     }
-    return Response.json({ error: "not_found" }, { status: 404 });
+
+    const principal = requireAuth(request, env);
+    if (!principal) {
+      return errorResp(401, "unauthorized", "Missing or invalid x-api-key");
+    }
+
+    // 3. Adversarial live D1 6-CAS verification endpoint (proves zero partial writes & Cold Hibernation on real D1)
+    if (request.method === "POST" && path === "/internal/cas-test") {
+      const t0 = performance.now();
+      const now = Date.now();
+      const testSession = nextId("sess_cas");
+      const key = { workspaceId: principal.workspaceId, sessionId: testSession, threadId: "main" };
+      await ensureThread(env.DB, key.workspaceId, key.sessionId, key.threadId, now);
+
+      // (a) Append initial user event
+      await casAppendUserEvents(
+        env.DB,
+        key,
+        0,
+        [
+          {
+            event_id: nextId("sevt"),
+            event_type: "user.message",
+            dedupe_key: `dedupe_${testSession}`,
+            payload: { text: "cas test" },
+            is_user_input: true,
+            created_at_ms: now,
+          },
+        ],
+        now,
+      );
+
+      // (b) Duplicate dedupe_key MUST fail atomically without incrementing applied_seq
+      let duplicateRejected = false;
+      try {
+        await casAppendUserEvents(
+          env.DB,
+          key,
+          1,
+          [
+            {
+              event_id: nextId("sevt"),
+              event_type: "user.message",
+              dedupe_key: `dedupe_${testSession}`,
+              payload: { text: "duplicate" },
+              is_user_input: true,
+              created_at_ms: now + 1,
+            },
+          ],
+          now + 1,
+        );
+      } catch {
+        duplicateRejected = true;
+      }
+
+      // (c) Acquire valid epoch 1 lease, then verify STALE epoch 0 commit rolls back atomically via NOT NULL guard
+      const lease = await casAcquireLease(env.DB, key, 0, "worker_live", now + 2, 30_000);
+      let staleEpochRejected = false;
+      try {
+        await casCommitRunnerEvents(
+          env.DB,
+          key,
+          "worker_stale",
+          0,
+          [
+            {
+              event_id: nextId("sevt"),
+              event_type: "agent.message",
+              payload: { text: "zombie write must rollback" },
+              created_at_ms: now + 3,
+            },
+          ],
+          {
+            expectedAppliedSeq: 1,
+            nextPhase: "running",
+            nextReadyKind: "none",
+            nowMs: now + 3,
+          },
+        );
+      } catch {
+        staleEpochRejected = true;
+      }
+
+      const countAfterRollback = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM session_events WHERE workspace_id = ? AND session_id = ?",
+      )
+        .bind(key.workspaceId, key.sessionId)
+        .first();
+
+      // (d) Cold Hibernation (CAS #6: park_thread_for_calls) releases lease & parks in requires_action
+      const parked = await casParkThreadForCalls(
+        env.DB,
+        key,
+        "worker_live",
+        lease.epoch,
+        1,
+        1,
+        1,
+        now + 4,
+      );
+      const leaseAfterPark = await readThreadLease(
+        env.DB,
+        key.workspaceId,
+        key.sessionId,
+        key.threadId,
+      );
+
+      // (e) External tool result wakes parked thread back to idle/immediate automatically
+      const woken = await casAppendUserEvents(
+        env.DB,
+        key,
+        1,
+        [
+          {
+            event_id: nextId("sevt"),
+            event_type: "user.mcp_tool_result",
+            payload: { call_id: "call_1", output: { ok: true } },
+            is_user_input: false,
+            created_at_ms: now + 5,
+          },
+        ],
+        now + 5,
+      );
+
+      return jsonResp({
+        ok:
+          duplicateRejected &&
+          staleEpochRejected &&
+          Number(countAfterRollback?.cnt) === 1 &&
+          parked.phase === "requires_action" &&
+          leaseAfterPark.owner_id === null &&
+          woken.head.phase === "idle" &&
+          woken.head.ready_kind === "immediate",
+        session_id: testSession,
+        duplicate_rejected: duplicateRejected,
+        stale_epoch_rolled_back: staleEpochRejected,
+        events_after_rollback: Number(countAfterRollback?.cnt),
+        parked_phase: parked.phase,
+        lease_released_on_park: leaseAfterPark.owner_id === null,
+        woken_phase: woken.head.phase,
+        woken_ready_kind: woken.head.ready_kind,
+        elapsed_ms: Number((performance.now() - t0).toFixed(2)),
+      });
+    }
+
+    // 4. Agents CRUD
+    if (path === "/v1/agents" && request.method === "POST") {
+      const req = await request.json();
+      const now = Date.now();
+      const agentId = req.agent_id || nextId("agt");
+      const version = 1;
+      await env.DB.batch([
+        env.DB.prepare(
+          "INSERT INTO agents (workspace_id, agent_id, name, latest_version, archived_at_ms, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, NULL, ?, ?)",
+        ).bind(principal.workspaceId, agentId, req.name || "Agent", version, now, now),
+        env.DB.prepare(
+          "INSERT INTO agent_versions (workspace_id, agent_id, version, provider, model, harness, spec_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ).bind(
+          principal.workspaceId,
+          agentId,
+          version,
+          req.provider || "local-demo",
+          req.model || "local-demo-v2",
+          req.harness || "pomdp-shielded",
+          JSON.stringify(req.spec ?? {}),
+          now,
+        ),
+      ]);
+      return jsonResp(
+        {
+          workspace_id: principal.workspaceId,
+          agent_id: agentId,
+          name: req.name || "Agent",
+          version,
+          provider: req.provider || "local-demo",
+          model: req.model || "local-demo-v2",
+          harness: req.harness || "pomdp-shielded",
+          spec: req.spec ?? {},
+          created_at_ms: now,
+          updated_at_ms: now,
+        },
+        201,
+      );
+    }
+
+    if (path === "/v1/agents" && request.method === "GET") {
+      const { results } = await env.DB.prepare(
+        "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version AS version, v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms FROM agents a JOIN agent_versions v ON a.workspace_id = v.workspace_id AND a.agent_id = v.agent_id AND a.latest_version = v.version WHERE a.workspace_id = ? ORDER BY a.created_at_ms DESC, a.agent_id DESC",
+      )
+        .bind(principal.workspaceId)
+        .all();
+      const data = (results ?? []).map((r) => ({
+        workspace_id: r.workspace_id,
+        agent_id: r.agent_id,
+        name: r.name,
+        version: Number(r.version),
+        provider: r.provider,
+        model: r.model,
+        harness: r.harness,
+        spec: JSON.parse(r.spec_json || "{}"),
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      }));
+      return jsonResp({ data });
+    }
+
+    // 5. Sessions CRUD
+    if (path === "/v1/sessions" && request.method === "POST") {
+      const req = await request.json();
+      const agt = await env.DB.prepare(
+        "SELECT agent_id, latest_version FROM agents WHERE workspace_id = ? AND agent_id = ?",
+      )
+        .bind(principal.workspaceId, req.agent_id)
+        .first();
+      if (!agt) {
+        return errorResp(404, "agent_not_found", `agent '${req.agent_id}' not found`);
+      }
+      const now = Date.now();
+      const sessionId = req.session_id || nextId("sess");
+      const agentVersion = req.agent_version ?? Number(agt.latest_version);
+      await env.DB.prepare(
+        "INSERT INTO sessions (workspace_id, session_id, agent_id, agent_version, config_json, status, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, 'idle', ?, ?)",
+      )
+        .bind(
+          principal.workspaceId,
+          sessionId,
+          agt.agent_id,
+          agentVersion,
+          JSON.stringify(req.config ?? {}),
+          now,
+          now,
+        )
+        .run();
+      await ensureThread(env.DB, principal.workspaceId, sessionId, "main", now);
+      return jsonResp(
+        {
+          workspace_id: principal.workspaceId,
+          session_id: sessionId,
+          agent_id: agt.agent_id,
+          agent_version: agentVersion,
+          config: req.config ?? {},
+          status: "idle",
+          created_at_ms: now,
+          updated_at_ms: now,
+        },
+        201,
+      );
+    }
+
+    if (path === "/v1/sessions" && request.method === "GET") {
+      const { results } = await env.DB.prepare(
+        "SELECT workspace_id, session_id, agent_id, agent_version, config_json, status, created_at_ms, updated_at_ms FROM sessions WHERE workspace_id = ? ORDER BY created_at_ms DESC, session_id DESC",
+      )
+        .bind(principal.workspaceId)
+        .all();
+      const data = (results ?? []).map((r) => ({
+        workspace_id: r.workspace_id,
+        session_id: r.session_id,
+        agent_id: r.agent_id,
+        agent_version: Number(r.agent_version),
+        config: JSON.parse(r.config_json || "{}"),
+        status: r.status,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      }));
+      return jsonResp({ data });
+    }
+
+    // 6. Session Events append & read
+    const eventsMatch = path.match(/^\/v1\/sessions\/([^/]+)\/events$/);
+    if (eventsMatch) {
+      const sessionId = decodeURIComponent(eventsMatch[1]);
+      if (request.method === "POST") {
+        const req = await request.json();
+        const threadId = req.thread_id || "main";
+        const rawEvents = Array.isArray(req.events) ? req.events : [];
+        if (rawEvents.length === 0) {
+          return errorResp(400, "invalid_request", "events array cannot be empty");
+        }
+
+        const sess = await env.DB.prepare(
+          "SELECT session_id FROM sessions WHERE workspace_id = ? AND session_id = ?",
+        )
+          .bind(principal.workspaceId, sessionId)
+          .first();
+        if (!sess) return errorResp(404, "not_found", "session not found");
+
+        const now = Date.now();
+        const key = { workspaceId: principal.workspaceId, sessionId, threadId };
+        await ensureThread(env.DB, key.workspaceId, key.sessionId, key.threadId, now);
+
+        const inputs = rawEvents.map((ev) => {
+          const eventType = ev.type || ev.event_type || "user.message";
+          return {
+            event_id: ev.event_id || nextId("sevt"),
+            event_type: eventType,
+            dedupe_key: ev.dedupe_key ?? null,
+            payload: ev.payload ?? {},
+            is_user_input: eventType.startsWith("user."),
+            created_at_ms: now,
+          };
+        });
+
+        let appendResult = null;
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          const head = await readThreadHead(env.DB, key.workspaceId, key.sessionId, key.threadId);
+          try {
+            appendResult = await casAppendUserEvents(
+              env.DB,
+              key,
+              Number(head.applied_seq),
+              inputs,
+              now,
+            );
+            break;
+          } catch (err) {
+            if (String(err?.message || err).includes("CAS_CONFLICT")) continue;
+            return errorResp(409, "conflict", String(err?.message || err));
+          }
+        }
+        if (!appendResult) {
+          return errorResp(409, "cas_conflict", "concurrent writes exhausted CAS retries");
+        }
+
+        // Sub-ms SessionDO coordination burst -> CF Queue offload (`max_batch_size = 1`)
+        let doBurst = null;
+        if (env.SESSION_DO) {
+          const doId = env.SESSION_DO.idFromName(`${key.workspaceId}:${key.sessionId}`);
+          const stub = env.SESSION_DO.get(doId);
+          const burstResp = await stub.fetch("https://session-do/burst", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              workspace_id: key.workspaceId,
+              session_id: key.sessionId,
+              thread_id: key.threadId,
+              events: appendResult.events,
+              reason: "user_events_ingress",
+            }),
+          });
+          doBurst = await burstResp.json();
+        }
+        if (!env.COMPUTE_OFFLOAD) {
+          ctx.waitUntil(
+            executeStatelessOffloadStep(env, {
+              workspace_id: key.workspaceId,
+              session_id: key.sessionId,
+              thread_id: key.threadId,
+            }),
+          );
+        }
+
+        return jsonResp(
+          {
+            head: appendResult.head,
+            events: appendResult.events,
+            do_burst: doBurst,
+          },
+          201,
+        );
+      }
+
+      if (request.method === "GET") {
+        const threadId = url.searchParams.get("thread_id");
+        if (threadId) {
+          const afterSeq = Number(url.searchParams.get("after_seq") || "0");
+          const { results } = await env.DB.prepare(
+            "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
+          )
+            .bind(principal.workspaceId, sessionId, threadId, afterSeq)
+            .all();
+          return jsonResp({ data: (results ?? []).map(parseEventRow) });
+        }
+
+        let watermarks = {};
+        const rawWm = url.searchParams.get("watermarks");
+        if (rawWm) {
+          try {
+            watermarks = JSON.parse(rawWm);
+          } catch {
+            return errorResp(400, "invalid_watermarks", "invalid watermarks JSON");
+          }
+        }
+        const { results } = await env.DB.prepare(
+          "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
+        )
+          .bind(principal.workspaceId, sessionId)
+          .all();
+        const filtered = (results ?? [])
+          .map(parseEventRow)
+          .filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
+        return jsonResp({ data: filtered });
+      }
+    }
+
+    // 7. Thread Head + Lease Epoch inspector
+    const threadMatch = path.match(/^\/v1\/sessions\/([^/]+)\/threads\/([^/]+)$/);
+    if (threadMatch && request.method === "GET") {
+      const sessionId = decodeURIComponent(threadMatch[1]);
+      const threadId = decodeURIComponent(threadMatch[2]);
+      const head = await readThreadHead(env.DB, principal.workspaceId, sessionId, threadId);
+      const lease = await readThreadLease(env.DB, principal.workspaceId, sessionId, threadId);
+      if (!head) return errorResp(404, "not_found", "thread not found");
+      return jsonResp({ ...head, lease });
+    }
+
+    // 8. SessionDO WebSocket Hibernation endpoint
+    const wsMatch = path.match(/^\/v1\/sessions\/([^/]+)\/ws$/);
+    if (wsMatch && env.SESSION_DO) {
+      const sessionId = decodeURIComponent(wsMatch[1]);
+      const doId = env.SESSION_DO.idFromName(`${principal.workspaceId}:${sessionId}`);
+      return env.SESSION_DO.get(doId).fetch(request);
+    }
+
+    // 9. Bonds registry
+    if (path === "/v1/bonds" && request.method === "GET") {
+      const { results } = await env.DB.prepare(
+        "SELECT workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms FROM bonds WHERE workspace_id = ? ORDER BY created_at_ms DESC, bond_id DESC",
+      )
+        .bind(principal.workspaceId)
+        .all();
+      return jsonResp({
+        data: (results ?? []).map((r) => ({
+          workspace_id: r.workspace_id,
+          bond_id: r.bond_id,
+          kind: r.kind,
+          endpoint: r.endpoint,
+          config: JSON.parse(r.config_json || "{}"),
+          status: r.status,
+          created_at_ms: Number(r.created_at_ms),
+          updated_at_ms: Number(r.updated_at_ms),
+        })),
+      });
+    }
+
+    return errorResp(404, "not_found", `route '${path}' not found`);
   },
 
-  async queue(batch, _env) {
-    // ADR 0019: `max_batch_size = 1` stateless compute offload (CPU-only billing, zero DO Duration hold).
-    for (const msg of batch.messages) {
-      msg.ack();
+  async queue(batch, env) {
+    // ADR 0019: `max_batch_size = 1` stateless CPU-only POMDP offload (zero DO Duration hold!)
+    for (const message of batch.messages) {
+      try {
+        await executeStatelessOffloadStep(env, message.body || {});
+        message.ack();
+      } catch (err) {
+        console.error("openma-v2 queue offload error:", err);
+        message.retry();
+      }
     }
   },
 };
