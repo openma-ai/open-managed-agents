@@ -6,9 +6,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aes-gcm.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 hex.workspace = true
 openma-bond-code-mode.workspace = true
 openma-bond-env-local.workspace = true
@@ -21,6 +23,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tower-http.workspace = true

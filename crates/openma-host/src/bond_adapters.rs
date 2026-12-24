@@ -15,8 +15,8 @@ use openma_bond_matter::{
     InboundMatterMessage, MatterChannelBridge, MatterChannelStore, MatterPlatformClient,
 };
 use openma_bond_mcp::{
-    McpBondStore, McpDiscoveryState, McpToolDefinition, build_compact_catalog_index,
-    diff_frozen_and_live_tools, search_mcp_tools,
+    EnvAndConfigCredentialProvider, McpBondStore, McpCredentialProvider, McpDiscoveryState,
+    McpToolDefinition, build_compact_catalog_index, diff_frozen_and_live_tools, search_mcp_tools,
 };
 use openma_bond_server_tool::{
     ServerToolExecutor, ServerToolPolicy, UnconfiguredSearchBackend,
@@ -33,6 +33,7 @@ use crate::ports::{
     CodeModeBondPort, EnvironmentBondFactory, EnvironmentSession, MatterBondPort, McpBondPort,
     McpCatalogSnapshot, ServerToolBondPort,
 };
+use crate::vault::VaultService;
 
 struct LocalEnvSessionAdapter {
     bond: LocalEnvironmentBond,
@@ -457,6 +458,75 @@ impl McpBondPort for McpBondPortAdapter {
                 .await;
         }
         true
+    }
+
+    async fn invalidate_credentials(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        route: &str,
+        server_name: &str,
+        now_ms: i64,
+    ) -> bool {
+        self.store
+            .invalidate_credentials(workspace_id, session_id, route, server_name, now_ms)
+            .await
+            .is_ok()
+    }
+}
+
+/// Composition-root `McpCredentialProvider` resolving encrypted `vault_ref` secrets
+/// (`{ "vault_id": "...", "credential_id": "..." }`) just-in-time via Ring 3 `VaultService`
+/// (with authoritative `__workspace_id` stamped by `McpBondWorker` to prevent cross-tenant spoofing),
+/// falling back cleanly to `EnvAndConfigCredentialProvider` when `vault_ref` is absent.
+pub struct VaultMcpCredentialProvider {
+    vault: Arc<VaultService>,
+}
+
+impl VaultMcpCredentialProvider {
+    pub fn new(vault: Arc<VaultService>) -> Self {
+        Self { vault }
+    }
+}
+
+#[async_trait]
+impl McpCredentialProvider for VaultMcpCredentialProvider {
+    async fn resolve_headers(
+        &self,
+        server_name: &str,
+        transport_config: &serde_json::Value,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        let mut headers = EnvAndConfigCredentialProvider::new()
+            .resolve_headers(server_name, transport_config)
+            .await?;
+        if let Some(vref) = transport_config.get("vault_ref") {
+            let workspace_id = transport_config
+                .get("__workspace_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "missing authoritative __workspace_id for vault_ref MCP credential resolution"
+                        .to_string()
+                })?;
+            let vault_id = vref
+                .get("vault_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "vault_ref missing vault_id".to_string())?;
+            let credential_id = vref
+                .get("credential_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "vault_ref missing credential_id".to_string())?;
+            let vault_headers = self
+                .vault
+                .resolve_http_headers(workspace_id, vault_id, credential_id)
+                .await?;
+            for (k, v) in vault_headers {
+                headers.insert(k, v);
+            }
+        }
+        Ok(headers)
     }
 }
 

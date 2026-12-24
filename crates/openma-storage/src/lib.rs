@@ -14,8 +14,8 @@ pub mod tck;
 
 use async_trait::async_trait;
 use openma_core::protocol::{
-    AgentRecord, BondRecord, SessionEventRecord, SessionRecord, SessionThreadHead,
-    SessionThreadLease, SessionWatermarkVector,
+    AgentRecord, BondRecord, CredentialRecord, SessionEventRecord, SessionRecord,
+    SessionThreadHead, SessionThreadLease, SessionWatermarkVector, VaultRecord,
 };
 use thiserror::Error;
 
@@ -252,4 +252,36 @@ pub trait StoragePort: Send + Sync {
     ) -> Result<Option<serde_json::Value>, StorageError>;
 
     async fn delete_kv(&self, namespace: &str, entry_key: &str) -> Result<(), StorageError>;
+
+    // --- Pure Kernel Tables #7 & #8 (`vaults` & `credentials`, ciphertext-only at rest) ---
+
+    async fn create_vault(&self, vault: VaultRecord) -> Result<VaultRecord, StorageError>;
+    async fn get_vault(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+    ) -> Result<Option<VaultRecord>, StorageError>;
+    async fn list_vaults(&self, workspace_id: &str) -> Result<Vec<VaultRecord>, StorageError>;
+
+    async fn upsert_credential(
+        &self,
+        credential: CredentialRecord,
+    ) -> Result<CredentialRecord, StorageError>;
+    async fn get_credential(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+        credential_id: &str,
+    ) -> Result<Option<CredentialRecord>, StorageError>;
+    async fn list_credentials(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+    ) -> Result<Vec<CredentialRecord>, StorageError>;
+    async fn delete_credential(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+        credential_id: &str,
+    ) -> Result<bool, StorageError>;
 }

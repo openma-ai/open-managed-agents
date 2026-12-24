@@ -7,8 +7,8 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use openma_core::protocol::{
-    AgentRecord, BondRecord, SessionEventRecord, SessionRecord, SessionThreadHead,
-    SessionThreadLease, SessionWatermarkVector,
+    AgentRecord, BondRecord, CredentialRecord, SessionEventRecord, SessionRecord,
+    SessionThreadHead, SessionThreadLease, SessionWatermarkVector, VaultRecord,
 };
 
 use crate::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
@@ -34,6 +34,8 @@ struct InnerState {
     sessions: BTreeMap<(String, String), SessionRecord>,
     bonds: BTreeMap<(String, String), BondRecord>,
     kv_entries: BTreeMap<(String, String), (serde_json::Value, i64)>,
+    vaults: BTreeMap<(String, String), VaultRecord>,
+    credentials: BTreeMap<(String, String, String), CredentialRecord>,
 }
 
 impl InnerState {
@@ -711,5 +713,114 @@ impl StoragePort for InMemoryStorage {
             .kv_entries
             .remove(&(namespace.to_string(), entry_key.to_string()));
         Ok(())
+    }
+
+    async fn create_vault(&self, vault: VaultRecord) -> Result<VaultRecord, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let key = (vault.workspace_id.clone(), vault.vault_id.clone());
+        if guard.vaults.contains_key(&key) {
+            return Err(StorageError::Duplicate(format!("vault {}", vault.vault_id)));
+        }
+        guard.vaults.insert(key, vault.clone());
+        Ok(vault)
+    }
+
+    async fn get_vault(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+    ) -> Result<Option<VaultRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .vaults
+            .get(&(workspace_id.to_string(), vault_id.to_string()))
+            .cloned())
+    }
+
+    async fn list_vaults(&self, workspace_id: &str) -> Result<Vec<VaultRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<VaultRecord> = guard
+            .vaults
+            .values()
+            .filter(|v| v.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.vault_id.cmp(&b.vault_id))
+        });
+        Ok(items)
+    }
+
+    async fn upsert_credential(
+        &self,
+        mut credential: CredentialRecord,
+    ) -> Result<CredentialRecord, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let key = (
+            credential.workspace_id.clone(),
+            credential.vault_id.clone(),
+            credential.credential_id.clone(),
+        );
+        if let Some(existing) = guard.credentials.get(&key) {
+            credential.created_at_ms = existing.created_at_ms;
+        }
+        guard.credentials.insert(key, credential.clone());
+        Ok(credential)
+    }
+
+    async fn get_credential(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+        credential_id: &str,
+    ) -> Result<Option<CredentialRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .credentials
+            .get(&(
+                workspace_id.to_string(),
+                vault_id.to_string(),
+                credential_id.to_string(),
+            ))
+            .cloned())
+    }
+
+    async fn list_credentials(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+    ) -> Result<Vec<CredentialRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<CredentialRecord> = guard
+            .credentials
+            .values()
+            .filter(|c| c.workspace_id == workspace_id && c.vault_id == vault_id)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.credential_id.cmp(&b.credential_id))
+        });
+        Ok(items)
+    }
+
+    async fn delete_credential(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+        credential_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .credentials
+            .remove(&(
+                workspace_id.to_string(),
+                vault_id.to_string(),
+                credential_id.to_string(),
+            ))
+            .is_some())
     }
 }

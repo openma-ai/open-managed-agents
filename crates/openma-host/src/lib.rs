@@ -13,3 +13,4 @@ pub mod doorbell;
 pub mod idempotency;
 pub mod model_port;
 pub mod ports;
+pub mod vault;

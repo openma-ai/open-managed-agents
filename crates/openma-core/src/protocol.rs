@@ -217,3 +217,69 @@ pub struct AppendEventsResponse {
     pub head: SessionThreadHead,
     pub events: Vec<SessionEventRecord>,
 }
+
+/// Pure Kernel Table #7 (`vaults`): tenant-scoped secret container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultRecord {
+    pub workspace_id: String,
+    pub vault_id: String,
+    pub name: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Internal Pure Kernel Table #8 (`credentials`): stores ONLY DEK-wrapped AEAD ciphertext.
+/// NEVER serialize `CredentialRecord` directly in external HTTP list/get API responses —
+/// always project to `CredentialSummary` (`INV-SEC3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialRecord {
+    pub workspace_id: String,
+    pub vault_id: String,
+    pub credential_id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub ciphertext: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// External wire-safe metadata projection for `credentials` — strictly omits `ciphertext` & secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialSummary {
+    pub workspace_id: String,
+    pub vault_id: String,
+    pub credential_id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl From<CredentialRecord> for CredentialSummary {
+    fn from(r: CredentialRecord) -> Self {
+        Self {
+            workspace_id: r.workspace_id,
+            vault_id: r.vault_id,
+            credential_id: r.credential_id,
+            kind: r.kind,
+            display_name: r.display_name,
+            created_at_ms: r.created_at_ms,
+            updated_at_ms: r.updated_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateVaultRequest {
+    pub vault_id: Option<String>,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertCredentialRequest {
+    pub credential_id: Option<String>,
+    pub kind: String,
+    pub display_name: String,
+    /// Raw secret payload (sealed via AES-256-GCM DEK envelope before storage; never echoed back).
+    pub secret: serde_json::Value,
+}

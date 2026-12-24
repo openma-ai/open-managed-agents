@@ -132,6 +132,19 @@ pub trait McpBondPort: Send + Sync {
     async fn advance_compaction_window(&self, _key: &ThreadKey, _now_ms: i64) -> bool {
         false
     }
+
+    /// Invalidates cached MCP discovery schemas (`schema_sha256` & `frozen_schema_sha256`) and
+    /// supersedes in-flight warmups when a bound Vault credential rotates or is revoked (`INV-SEC3`).
+    async fn invalidate_credentials(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+        _route: &str,
+        _server_name: &str,
+        _now_ms: i64,
+    ) -> bool {
+        false
+    }
 }
 
 /// Narrow Ring 3 port for invoking a Durable `code_mode` script turn without coupling

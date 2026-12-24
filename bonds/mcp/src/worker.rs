@@ -218,7 +218,10 @@ impl McpBondWorker {
         let mut tool_hints: BTreeMap<(String, String), ToolHintProfile> = BTreeMap::new();
         for st in &states {
             threads_seen.insert(st.thread_id.clone());
-            server_transports.insert(st.server_name.clone(), st.transport_json.clone());
+            server_transports.insert(
+                st.server_name.clone(),
+                stamp_authoritative_workspace(&st.transport_json, workspace_id),
+            );
             if st.status == McpDiscoveryState::Pending {
                 self.run_discovery_for_server(st).await;
             }
@@ -264,12 +267,13 @@ impl McpBondWorker {
         let _ = mcp_fsm::drive_with_port(&mut fsm, mcp_fsm::Input::StartAcquireMcpLease, &mut ok_port, 8);
 
         let key = ThreadKey::new(&st.workspace_id, &st.session_id, &st.thread_id);
+        let auth_transport = stamp_authoritative_workspace(&st.transport_json, &st.workspace_id);
         let max_attempts = self.config.max_list_attempts.max(1);
 
         for attempt in 0..max_attempts {
             match self
                 .transport
-                .list_tools(&st.server_name, &st.transport_json)
+                .list_tools(&st.server_name, &auth_transport)
                 .await
             {
                 McpListOutcome::Ok(tools) => {
@@ -842,6 +846,22 @@ impl McpBondWorker {
             sink.on_events_committed(events).await;
         }
     }
+}
+
+fn stamp_authoritative_workspace(
+    transport_json: &serde_json::Value,
+    workspace_id: &str,
+) -> serde_json::Value {
+    let mut out = transport_json.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "__workspace_id".to_string(),
+            serde_json::Value::String(workspace_id.to_string()),
+        );
+    } else {
+        out = serde_json::json!({ "__workspace_id": workspace_id });
+    }
+    out
 }
 
 fn sha256_hex(raw: &str) -> String {

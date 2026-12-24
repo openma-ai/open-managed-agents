@@ -5,7 +5,7 @@
 //! millisecond pagination tests against ANY `StoragePort` implementation.
 
 use openma_core::protocol::{
-    AgentRecord, BondRecord, SessionRecord, SessionWatermarkVector,
+    AgentRecord, BondRecord, CredentialRecord, SessionRecord, SessionWatermarkVector, VaultRecord,
 };
 
 use crate::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
@@ -479,4 +479,78 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
             .await,
         Err(StorageError::CasConflict { .. })
     ));
+
+    // 8. Pure Kernel Tables #7 & #8 (`vaults` & `credentials`) CRUD, rotation upsert & tenant isolation!
+    let vault = VaultRecord {
+        workspace_id: ws.clone(),
+        vault_id: format!("vlt_{ns}_1"),
+        name: "Production MCP Secrets".to_string(),
+        created_at_ms: 30_000,
+        updated_at_ms: 30_000,
+    };
+    let created_v = store.create_vault(vault.clone()).await.expect("create_vault");
+    assert_eq!(created_v.vault_id, vault.vault_id);
+    assert!(matches!(
+        store.create_vault(vault.clone()).await,
+        Err(StorageError::Duplicate(_))
+    ));
+    assert_eq!(store.list_vaults(&ws).await.unwrap().len(), 1);
+    assert!(store.get_vault("ws_other_tenant", &vault.vault_id).await.unwrap().is_none());
+
+    let cred_v1 = CredentialRecord {
+        workspace_id: ws.clone(),
+        vault_id: vault.vault_id.clone(),
+        credential_id: format!("cred_{ns}_gh"),
+        kind: "bearer".to_string(),
+        display_name: "GitHub MCP Token".to_string(),
+        ciphertext: "{\"v\":1,\"ciphertext\":\"sealed_v1\"}".to_string(),
+        created_at_ms: 30_010,
+        updated_at_ms: 30_010,
+    };
+    let saved1 = store.upsert_credential(cred_v1.clone()).await.expect("upsert cred v1");
+    assert_eq!(saved1.ciphertext, cred_v1.ciphertext);
+
+    // Rotation upsert updates ciphertext & updated_at_ms while preserving original created_at_ms
+    let cred_v2 = CredentialRecord {
+        ciphertext: "{\"v\":1,\"ciphertext\":\"sealed_v2\"}".to_string(),
+        updated_at_ms: 30_500,
+        created_at_ms: 30_500,
+        ..cred_v1.clone()
+    };
+    let saved2 = store.upsert_credential(cred_v2).await.expect("rotate cred v2");
+    assert_eq!(saved2.ciphertext, "{\"v\":1,\"ciphertext\":\"sealed_v2\"}");
+    assert_eq!(saved2.created_at_ms, 30_010);
+    assert_eq!(saved2.updated_at_ms, 30_500);
+
+    // Cross-tenant isolation on credential lookup
+    assert!(
+        store
+            .get_credential("ws_other_tenant", &vault.vault_id, &cred_v1.credential_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.list_credentials(&ws, &vault.vault_id).await.unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .delete_credential(&ws, &vault.vault_id, &cred_v1.credential_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .delete_credential(&ws, &vault.vault_id, &cred_v1.credential_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .get_credential(&ws, &vault.vault_id, &cred_v1.credential_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

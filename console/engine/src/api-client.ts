@@ -43,6 +43,32 @@ export interface BondRecordView {
   readonly updated_at_ms: number;
 }
 
+export interface VaultRecordView {
+  readonly workspace_id: string;
+  readonly vault_id: string;
+  readonly name: string;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+/** Zero-leak wire metadata for credentials (strictly omits ciphertext & secrets). */
+export interface CredentialSummaryView {
+  readonly workspace_id: string;
+  readonly vault_id: string;
+  readonly credential_id: string;
+  readonly kind: string;
+  readonly display_name: string;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export interface UpsertCredentialInput {
+  readonly credential_id?: string;
+  readonly kind: "bearer" | "static_headers" | "oauth2" | string;
+  readonly display_name: string;
+  readonly secret: Record<string, unknown>;
+}
+
 export interface CreateAgentInput {
   readonly agent_id?: string;
   readonly name: string;
@@ -88,6 +114,30 @@ export interface ConsoleApiClient {
   readonly listSessionEvents: (
     sessionId: string,
   ) => Effect.Effect<ReadonlyArray<LiveEventRecord>, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly compactSession: (
+    sessionId: string,
+    opts?: { readonly thread_id?: string; readonly reason?: string },
+  ) => Effect.Effect<{ readonly head: unknown; readonly events: ReadonlyArray<LiveEventRecord> }, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly listVaults: Effect.Effect<
+    ReadonlyArray<VaultRecordView>,
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
+  readonly createVault: (input: {
+    readonly vault_id?: string;
+    readonly name: string;
+  }) => Effect.Effect<VaultRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly listCredentials: (
+    vaultId: string,
+  ) => Effect.Effect<ReadonlyArray<CredentialSummaryView>, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly upsertCredential: (
+    vaultId: string,
+    input: UpsertCredentialInput,
+  ) => Effect.Effect<CredentialSummaryView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly deleteCredential: (
+    vaultId: string,
+    credentialId: string,
+  ) => Effect.Effect<{ readonly deleted: boolean; readonly mcp_servers_invalidated: number }, AuthPluginError | ConsoleApiError, AuthPlugin>;
 }
 
 /**
@@ -99,7 +149,7 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
   const fetcher = config.fetchImpl ?? globalThis.fetch;
 
   const requestJson = <T>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "DELETE",
     path: string,
     body?: unknown,
   ): Effect.Effect<T, AuthPluginError | ConsoleApiError, AuthPlugin> =>
@@ -175,5 +225,31 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
         "GET",
         `/v1/sessions/${encodeURIComponent(sessionId)}/events`,
       ).pipe(Effect.map((r) => r.data ?? [])),
+    compactSession: (sessionId, opts) =>
+      requestJson<{ head: unknown; events: LiveEventRecord[] }>(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/compact`,
+        { thread_id: opts?.thread_id ?? "main", reason: opts?.reason },
+      ),
+    listVaults: requestJson<{ data?: VaultRecordView[] }>("GET", "/v1/vaults").pipe(
+      Effect.map((r) => r.data ?? []),
+    ),
+    createVault: (input) => requestJson<VaultRecordView>("POST", "/v1/vaults", input),
+    listCredentials: (vaultId) =>
+      requestJson<{ data?: CredentialSummaryView[] }>(
+        "GET",
+        `/v1/vaults/${encodeURIComponent(vaultId)}/credentials`,
+      ).pipe(Effect.map((r) => r.data ?? [])),
+    upsertCredential: (vaultId, input) =>
+      requestJson<CredentialSummaryView>(
+        "POST",
+        `/v1/vaults/${encodeURIComponent(vaultId)}/credentials`,
+        input,
+      ),
+    deleteCredential: (vaultId, credentialId) =>
+      requestJson<{ deleted: boolean; mcp_servers_invalidated: number }>(
+        "DELETE",
+        `/v1/vaults/${encodeURIComponent(vaultId)}/credentials/${encodeURIComponent(credentialId)}`,
+      ),
   };
 };

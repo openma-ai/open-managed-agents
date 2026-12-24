@@ -383,3 +383,28 @@ pub fn build_put_kv_batch(
         ],
     }]
 }
+
+/// D1 `credentials` atomic upsert for encrypted DEK envelope creation/rotation (`INV-SEC3`).
+pub fn build_upsert_credential_batch(
+    cred: &openma_core::protocol::CredentialRecord,
+) -> Vec<D1Statement> {
+    vec![D1Statement {
+        sql: "INSERT INTO credentials \
+              (workspace_id, vault_id, credential_id, kind, display_name, ciphertext, created_at_ms, updated_at_ms) \
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+              ON CONFLICT (workspace_id, vault_id, credential_id) DO UPDATE SET \
+                kind = excluded.kind, display_name = excluded.display_name, \
+                ciphertext = excluded.ciphertext, updated_at_ms = excluded.updated_at_ms"
+            .to_string(),
+        params: vec![
+            D1Param::Text(cred.workspace_id.clone()),
+            D1Param::Text(cred.vault_id.clone()),
+            D1Param::Text(cred.credential_id.clone()),
+            D1Param::Text(cred.kind.clone()),
+            D1Param::Text(cred.display_name.clone()),
+            D1Param::Text(cred.ciphertext.clone()),
+            D1Param::Int(cred.created_at_ms),
+            D1Param::Int(cred.updated_at_ms),
+        ],
+    }]
+}
