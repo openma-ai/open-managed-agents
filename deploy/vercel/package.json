@@ -3,12 +3,14 @@
   "version": "2.0.0-alpha.0",
   "private": true,
   "type": "module",
-  "description": "Open Managed Agents v2 — Vercel Serverless Function shell (Ring 1 openma_wasm.wasm + PostgreSQL 6-CAS)",
+  "description": "Open Managed Agents v2 — Unified Vercel deployment (Console Web SPA + Ring 1 openma_wasm.wasm API + PostgreSQL 6-CAS)",
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "build:wasm": "node build-wasm.mjs",
+    "build:console": "node build-console.mjs",
+    "build:all": "node build-wasm.mjs && node build-console.mjs",
     "test:local": "node test-local.mjs",
     "test:live": "node test-live.mjs"
   },

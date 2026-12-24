@@ -33,6 +33,13 @@ async function req(method, path, body, auth = true) {
 }
 
 async function main() {
+  console.log(`\n==> [0/5] Console Web SPA Static Hosting Check (${BASE}/)`);
+  const spaRes = await fetch(`${BASE}/`);
+  const spaHtml = await spaRes.text();
+  assert.equal(spaRes.status, 200, `Console SPA root failed: HTTP ${spaRes.status}`);
+  assert.ok(spaHtml.includes('id="root"'), "Console SPA HTML missing #root mount");
+  console.log(`  OK GET / (HTTP 200, ${spaHtml.length} bytes HTML, #root present)`);
+
   console.log(`\n==> [1/5] Healthz, Ring 1 WASM ILVM Parity & Vercel Postgres Probe (${BASE})`);
   const health = await req("GET", "/healthz", undefined, false);
   assert.equal(health.status, 200, `healthz failed: ${JSON.stringify(health.json)}`);
