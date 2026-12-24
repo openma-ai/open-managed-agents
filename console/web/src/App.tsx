@@ -218,6 +218,10 @@ function createControlPlaneStore(
     );
   };
 
+  if (client) {
+    queueMicrotask(refresh);
+  }
+
   return {
     subscribe: (listener) => {
       listeners.add(listener);
@@ -334,6 +338,7 @@ function createEngineBridge(
   };
 
   const apiClient = apiBaseUrl ? makeConsoleApiClient({ baseUrl: apiBaseUrl }) : null;
+  let lastCursor: string | undefined;
 
   const transportLayer = apiBaseUrl
     ? makeHttpSessionTransportLayer({
@@ -341,6 +346,9 @@ function createEngineBridge(
         sessionId,
         nextMessagePayload: () => ({ text: pendingText }),
         onEventsReceived: mergeEvents,
+        onCursorChanged: (next) => {
+          lastCursor = next;
+        },
       })
     : makeScriptedTransportLayer();
 
@@ -371,9 +379,28 @@ function createEngineBridge(
 
   const syncLiveEvents = () => {
     if (!apiClient) return;
-    void Effect.runPromise(
-      apiClient.listSessionEvents(sessionId).pipe(Effect.provide(authPlugin.layer)),
-    ).then(mergeEvents, () => {});
+    const drainIncremental = Effect.gen(function* () {
+      let cursor = lastCursor;
+      for (let i = 0; i < 16; i += 1) {
+        const res = yield* apiClient.listSessionEventsPage(sessionId, {
+          page: cursor,
+          limit: 1000,
+        });
+        if (res.data.length > 0) {
+          mergeEvents(res.data);
+        }
+        const nextCur = res.cursor ?? res.next_page;
+        if (nextCur) {
+          lastCursor = nextCur;
+        }
+        if (!res.has_more || !res.next_page) {
+          break;
+        }
+        cursor = res.next_page;
+      }
+    }).pipe(Effect.provide(authPlugin.layer));
+
+    void Effect.runPromise(drainIncremental).catch(() => {});
   };
 
   return {

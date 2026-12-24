@@ -9,6 +9,7 @@
   "rewrites": [
     { "source": "/healthz", "destination": "/api/openma?__path=/healthz" },
     { "source": "/internal/:path*", "destination": "/api/openma?__path=/internal/:path*" },
-    { "source": "/v1/:path*", "destination": "/api/openma?__path=/v1/:path*" }
+    { "source": "/v1/:path*", "destination": "/api/openma?__path=/v1/:path*" },
+    { "source": "/((?!api/|v1/|internal/|healthz|assets/|.*\\..*).*)", "destination": "/index.html" }
   ]
 }

@@ -159,6 +159,23 @@ export interface CreateSessionInput {
   readonly config?: unknown;
 }
 
+export interface SessionEventsPageResponse {
+  readonly data: ReadonlyArray<LiveEventRecord>;
+  readonly has_more: boolean;
+  readonly next_page?: string;
+  readonly cursor?: string;
+}
+
+export interface ListSessionEventsOptions {
+  readonly page?: string;
+  readonly limit?: number;
+  readonly order?: "asc" | "desc";
+  readonly types?: ReadonlyArray<string>;
+  readonly thread_id?: string;
+  readonly after_seq?: number;
+  readonly maxPages?: number;
+}
+
 export interface ConsoleApiClientConfig {
   readonly baseUrl: string;
   readonly fetchImpl?: typeof fetch;
@@ -186,8 +203,13 @@ export interface ConsoleApiClient {
     AuthPluginError | ConsoleApiError,
     AuthPlugin
   >;
+  readonly listSessionEventsPage: (
+    sessionId: string,
+    opts?: ListSessionEventsOptions,
+  ) => Effect.Effect<SessionEventsPageResponse, AuthPluginError | ConsoleApiError, AuthPlugin>;
   readonly listSessionEvents: (
     sessionId: string,
+    opts?: ListSessionEventsOptions,
   ) => Effect.Effect<ReadonlyArray<LiveEventRecord>, AuthPluginError | ConsoleApiError, AuthPlugin>;
   readonly compactSession: (
     sessionId: string,
@@ -333,11 +355,60 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
     listBonds: requestJson<{ data?: BondRecordView[] }>("GET", "/v1/bonds").pipe(
       Effect.map((r) => r.data ?? []),
     ),
-    listSessionEvents: (sessionId) =>
-      requestJson<{ data?: LiveEventRecord[] }>(
-        "GET",
-        `/v1/sessions/${encodeURIComponent(sessionId)}/events`,
-      ).pipe(Effect.map((r) => r.data ?? [])),
+    listSessionEventsPage: (sessionId, opts) => {
+      const qs = new URLSearchParams();
+      if (opts?.page) qs.set("page", opts.page);
+      if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+      if (opts?.order) qs.set("order", opts.order);
+      if (opts?.types && opts.types.length > 0) qs.set("types", opts.types.join(","));
+      if (opts?.thread_id) qs.set("thread_id", opts.thread_id);
+      if (opts?.after_seq !== undefined) qs.set("after_seq", String(opts.after_seq));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return requestJson<{
+        data?: LiveEventRecord[];
+        has_more?: boolean;
+        next_page?: string;
+        cursor?: string;
+      }>("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/events${suffix}`).pipe(
+        Effect.map((r) => ({
+          data: r.data ?? [],
+          has_more: Boolean(r.has_more && r.next_page),
+          next_page: r.next_page,
+          cursor: r.cursor,
+        })),
+      );
+    },
+    listSessionEvents: (sessionId, opts) =>
+      Effect.gen(function* () {
+        const maxPages = Math.max(1, opts?.maxPages ?? 32);
+        const collected: LiveEventRecord[] = [];
+        let cursor = opts?.page;
+        for (let i = 0; i < maxPages; i += 1) {
+          const qs = new URLSearchParams();
+          if (cursor) qs.set("page", cursor);
+          if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+          if (opts?.order) qs.set("order", opts.order);
+          if (opts?.types && opts.types.length > 0) qs.set("types", opts.types.join(","));
+          if (opts?.thread_id) qs.set("thread_id", opts.thread_id);
+          if (opts?.after_seq !== undefined && i === 0) {
+            qs.set("after_seq", String(opts.after_seq));
+          }
+          const suffix = qs.toString() ? `?${qs.toString()}` : "";
+          const page = yield* requestJson<{
+            data?: LiveEventRecord[];
+            has_more?: boolean;
+            next_page?: string;
+          }>("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/events${suffix}`);
+          if (page.data && page.data.length > 0) {
+            collected.push(...page.data);
+          }
+          if (!page.has_more || !page.next_page) {
+            break;
+          }
+          cursor = page.next_page;
+        }
+        return collected;
+      }),
     compactSession: (sessionId, opts) =>
       requestJson<{ head: unknown; events: LiveEventRecord[] }>(
         "POST",

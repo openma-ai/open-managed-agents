@@ -90,6 +90,52 @@ describe("Console v2 Engine Effect-TS API Client", () => {
         );
         return;
       }
+      if (req.method === "GET" && req.url?.startsWith("/v1/sessions/sess_1/events")) {
+        const u = new URL(req.url, "http://127.0.0.1");
+        const page = u.searchParams.get("page");
+        res.writeHead(200, { "content-type": "application/json" });
+        if (!page) {
+          res.end(
+            JSON.stringify({
+              data: [
+                {
+                  workspace_id: "default",
+                  session_id: "sess_1",
+                  thread_id: "main",
+                  thread_seq: 1,
+                  event_id: "sevt_p1",
+                  event_type: "user.message",
+                  payload: { text: "one" },
+                  created_at_ms: 2100,
+                },
+              ],
+              has_more: true,
+              next_page: "oma_p1_p1",
+              cursor: "oma_p1_p1",
+            }),
+          );
+        } else {
+          res.end(
+            JSON.stringify({
+              data: [
+                {
+                  workspace_id: "default",
+                  session_id: "sess_1",
+                  thread_id: "main",
+                  thread_seq: 2,
+                  event_id: "sevt_p2",
+                  event_type: "agent.message",
+                  payload: { text: "two" },
+                  created_at_ms: 2200,
+                },
+              ],
+              has_more: false,
+              cursor: "oma_p1_p2",
+            }),
+          );
+        }
+        return;
+      }
       if (req.method === "POST" && req.url === "/v1/sessions/sess_1/compact") {
         res.writeHead(202, { "content-type": "application/json" });
         res.end(JSON.stringify({ head: { base_seq: 1 }, events: [] }));
@@ -149,6 +195,10 @@ describe("Console v2 Engine Effect-TS API Client", () => {
         const createdSession = yield* client.createSession({ agent_id: createdAgent.agent_id });
         const sessionList = yield* client.listSessions;
         const bondList = yield* client.listBonds;
+        const pageOne = yield* client.listSessionEventsPage(createdSession.session_id, {
+          limit: 1,
+        });
+        const allEvents = yield* client.listSessionEvents(createdSession.session_id, { limit: 1 });
         const compacted = yield* client.compactSession(createdSession.session_id, {
           reason: "test",
         });
@@ -166,6 +216,8 @@ describe("Console v2 Engine Effect-TS API Client", () => {
           createdSession,
           sessionList,
           bondList,
+          pageOne,
+          allEvents,
           compacted,
           vault,
           cred,
@@ -181,6 +233,9 @@ describe("Console v2 Engine Effect-TS API Client", () => {
     expect(out.cred.credential_id).toBe("cred_1");
     expect(out.deleted.mcp_servers_invalidated).toBe(1);
     expect(out.sessionList[0]?.agent_id).toBe(out.createdAgent.agent_id);
+    expect(out.pageOne.has_more).toBe(true);
+    expect(out.pageOne.next_page).toBe("oma_p1_p1");
+    expect(out.allEvents.map((e) => e.event_id)).toEqual(["sevt_p1", "sevt_p2"]);
     expect(out.bondList[0]?.bond_id).toBe("bond_env_1");
     expect(seenKeys.every((k) => k === "oma_client_test")).toBe(true);
   });
