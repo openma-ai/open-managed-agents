@@ -44,6 +44,16 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/kernel/thread_compaction.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/thread_compaction_v1.rs",
+        generatedFile: "thread_compaction_v1.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/environment_bond_lease.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -261,6 +271,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/bonds/environment_bond_lease.ilvm",
       200000,
       "((a.slot_state == Promoted) => (a.stream_phase == Closed && a.draft_epoch == a.env_write_epoch)) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
+    );
+    runComposeProof(
+      "Cross-Ring: Kernel ThreadCompaction x EnvironmentBond",
+      "spec/protocols/kernel/thread_compaction.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      200000,
+      "(a.base_seq <= a.settled_seq && a.mcp_window_gen == a.compactions + 1) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
     );
     runStrictAgNegativeProof();
 

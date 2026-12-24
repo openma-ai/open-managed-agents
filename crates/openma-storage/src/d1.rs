@@ -292,3 +292,94 @@ pub fn build_park_thread_for_calls_batch(
         },
     ]
 }
+
+/// Atomic D1 `db.batch()` for epoch-fenced Compaction cutover (`INV-S11`):
+/// verifies lease epoch, appends `session.compaction`, and advances `base_seq` iff
+/// `open_calls_count = 0`, `base_seq = expected_base_seq`, and `next_base_seq <= min(settled_seq, calls_settled_seq)`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_commit_compaction_cutover_batch(
+    key: &ThreadKey,
+    owner_id: &str,
+    epoch: u64,
+    expected_applied_seq: u64,
+    expected_base_seq: u64,
+    next_base_seq: u64,
+    compaction_event: &NewEventInput,
+    now_ms: i64,
+) -> Vec<D1Statement> {
+    let next_applied = (expected_applied_seq + 1) as i64;
+    let exp_applied = expected_applied_seq as i64;
+    let nb = next_base_seq as i64;
+    vec![
+        D1Statement {
+            sql: render_cas_sql(SqlDialect::D1, CasStatementKind::EpochGuardCheck),
+            params: vec![
+                D1Param::Int(epoch as i64),
+                D1Param::Text(owner_id.to_string()),
+                D1Param::Int(now_ms),
+                D1Param::Text(key.workspace_id.clone()),
+                D1Param::Text(key.session_id.clone()),
+                D1Param::Text(key.thread_id.clone()),
+            ],
+        },
+        D1Statement {
+            sql: render_cas_sql(SqlDialect::D1, CasStatementKind::InsertSessionEvent),
+            params: vec![
+                D1Param::Text(key.workspace_id.clone()),
+                D1Param::Text(key.session_id.clone()),
+                D1Param::Text(key.thread_id.clone()),
+                D1Param::Int(next_applied),
+                D1Param::Text(compaction_event.event_id.clone()),
+                D1Param::Text(compaction_event.event_type.clone()),
+                compaction_event
+                    .dedupe_key
+                    .as_ref()
+                    .map_or(D1Param::Null, |k| D1Param::Text(k.clone())),
+                D1Param::Text(compaction_event.payload.to_string()),
+                D1Param::Int(compaction_event.created_at_ms),
+            ],
+        },
+        D1Statement {
+            sql: render_cas_sql(SqlDialect::D1, CasStatementKind::CommitCompactionBase),
+            params: vec![
+                D1Param::Int(next_applied),
+                D1Param::Int(nb),
+                D1Param::Int(exp_applied),
+                D1Param::Int(next_applied),
+                D1Param::Int(exp_applied),
+                D1Param::Int(next_applied),
+                D1Param::Int(now_ms),
+                D1Param::Text(key.workspace_id.clone()),
+                D1Param::Text(key.session_id.clone()),
+                D1Param::Text(key.thread_id.clone()),
+                D1Param::Int(exp_applied),
+                D1Param::Int(expected_base_seq as i64),
+                D1Param::Int(nb),
+                D1Param::Int(nb),
+                D1Param::Int(nb),
+            ],
+        },
+    ]
+}
+
+/// D1 `kv_entries` upsert for precomputed `CompactionDraft` storage (`HybridAsync`).
+pub fn build_put_kv_batch(
+    namespace: &str,
+    entry_key: &str,
+    value: &serde_json::Value,
+    expires_at_ms: i64,
+) -> Vec<D1Statement> {
+    vec![D1Statement {
+        sql: "INSERT INTO kv_entries (namespace, entry_key, value_json, expires_at_ms) \
+              VALUES (?, ?, ?, ?) \
+              ON CONFLICT (namespace, entry_key) DO UPDATE SET \
+                value_json = excluded.value_json, expires_at_ms = excluded.expires_at_ms"
+            .to_string(),
+        params: vec![
+            D1Param::Text(namespace.to_string()),
+            D1Param::Text(entry_key.to_string()),
+            D1Param::Text(value.to_string()),
+            D1Param::Int(expires_at_ms),
+        ],
+    }]
+}

@@ -387,4 +387,96 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
     assert_eq!(woke.open_calls_count, 0);
     assert_eq!(woke.ready_kind, "immediate");
     assert_eq!(woke.wake_at_ms, Some(8500));
+
+    // 7. Kernel `kv_entries` TTL + atomic Compaction cutover CAS (`INV-S11`) across all 4 dialects!
+    let kv_ns = format!("compaction_draft_{ns}");
+    let kv_k = format!("ws_{ns}:sess_{ns}:main");
+    store
+        .put_kv(&kv_ns, &kv_k, &serde_json::json!({ "from_base_seq": 0, "through_seq": 2 }), 9_500)
+        .await
+        .expect("put_kv");
+    assert_eq!(
+        store.get_kv(&kv_ns, &kv_k, 9_000).await.unwrap(),
+        Some(serde_json::json!({ "from_base_seq": 0, "through_seq": 2 }))
+    );
+    // Expired TTL returns None
+    assert_eq!(store.get_kv(&kv_ns, &kv_k, 9_500).await.unwrap(), None);
+    store.delete_kv(&kv_ns, &kv_k).await.expect("delete_kv");
+    assert_eq!(store.get_kv(&kv_ns, &kv_k, 8_000).await.unwrap(), None);
+
+    // Compaction cutover on settled thread `main_key` (`applied_seq == settled_seq == calls_settled_seq`)
+    let cur_head = store.read_head(&main_key).await.unwrap();
+    let cmp_lease = store
+        .acquire_lease(&main_key, 2, "runner_cmp", 20_000, 10_000)
+        .await
+        .expect("acquire lease for compaction");
+    let cmp_ev = NewEventInput {
+        event_id: format!("sevt_{ns}_cmp_1"),
+        event_type: "session.compaction".to_string(),
+        dedupe_key: Some(format!("cmp:{ns}:0:{}", cur_head.settled_seq)),
+        payload: serde_json::json!({
+            "from_base_seq": 0,
+            "compacted_through_seq": cur_head.settled_seq,
+            "summary": "compacted summary"
+        }),
+        is_user_input: false,
+        created_at_ms: 20_001,
+    };
+    // Stale expected_base_seq=1 MUST fail CAS!
+    let stale_cmp = store
+        .commit_compaction_cutover(
+            &main_key,
+            "runner_cmp",
+            cmp_lease.epoch,
+            cur_head.applied_seq,
+            1,
+            cur_head.settled_seq,
+            &cmp_ev,
+            20_001,
+        )
+        .await;
+    assert!(matches!(stale_cmp, Err(StorageError::CasConflict { .. })));
+
+    // Valid compaction cutover succeeds atomically and advances `base_seq` + `applied_seq`!
+    let (cmp_head, cmp_rec) = store
+        .commit_compaction_cutover(
+            &main_key,
+            "runner_cmp",
+            cmp_lease.epoch,
+            cur_head.applied_seq,
+            0,
+            cur_head.settled_seq,
+            &cmp_ev,
+            20_002,
+        )
+        .await
+        .expect("commit_compaction_cutover");
+    assert_eq!(cmp_head.base_seq, cur_head.settled_seq);
+    assert_eq!(cmp_head.applied_seq, cur_head.applied_seq + 1);
+    assert_eq!(cmp_rec.event_type, "session.compaction");
+
+    // Monotonicity: trying to move `base_seq` backward MUST fail CAS!
+    let back_ev = NewEventInput {
+        event_id: format!("sevt_{ns}_cmp_back"),
+        event_type: "session.compaction".to_string(),
+        dedupe_key: None,
+        payload: serde_json::json!({}),
+        is_user_input: false,
+        created_at_ms: 20_003,
+    };
+    assert!(matches!(
+        store
+            .commit_compaction_cutover(
+                &main_key,
+                "runner_cmp",
+                cmp_lease.epoch,
+                cmp_head.applied_seq,
+                cmp_head.base_seq,
+                cmp_head.base_seq,
+                &back_ev,
+                20_003,
+            )
+            .await,
+        Err(StorageError::CasConflict { .. })
+    ));
 }

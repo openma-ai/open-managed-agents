@@ -107,6 +107,7 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/sessions/{session_id}/events",
             post(append_events).get(list_events),
         )
+        .route("/v1/sessions/{session_id}/compact", post(compact_session))
         .route("/v1/sessions/{session_id}/stream", get(stream_session))
         .route(
             "/v1/sessions/{session_id}/threads/{thread_id}",
@@ -478,6 +479,87 @@ async fn append_events(
         }
     }
 
+    json_error(
+        StatusCode::CONFLICT,
+        "cas_conflict",
+        "concurrent writes exhausted CAS retries",
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CompactSessionRequest {
+    #[serde(default = "default_thread_id")]
+    thread_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn compact_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    body: Option<Json<CompactSessionRequest>>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if state
+        .storage
+        .get_session(&principal.workspace_id, &session_id)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "session not found");
+    }
+    let req = body.map(|Json(r)| r).unwrap_or_else(|| CompactSessionRequest {
+        thread_id: default_thread_id(),
+        reason: None,
+    });
+    let key = ThreadKey::new(&principal.workspace_id, &session_id, &req.thread_id);
+    let now = state.now_ms();
+    if let Err(e) = state.storage.ensure_thread(&key, now).await {
+        return map_storage_err(e);
+    }
+
+    let input = NewEventInput {
+        event_id: state.next_id("sevt"),
+        event_type: "user.compact".to_string(),
+        dedupe_key: None,
+        payload: serde_json::json!({
+            "reason": req.reason.unwrap_or_else(|| "explicit_api_compact".to_string())
+        }),
+        is_user_input: true,
+        created_at_ms: now,
+    };
+    for _ in 0..4 {
+        let head = match state.storage.read_head(&key).await {
+            Ok(h) => h,
+            Err(e) => return map_storage_err(e),
+        };
+        match state
+            .storage
+            .append_user_events(&key, head.applied_seq, &[input.clone()], now)
+            .await
+        {
+            Ok((next_head, committed)) => {
+                state.doorbell.publish(&committed).await;
+                state.brain_wake.notify_one();
+                return (
+                    StatusCode::ACCEPTED,
+                    Json(AppendEventsResponse {
+                        head: next_head,
+                        events: committed,
+                    }),
+                )
+                    .into_response();
+            }
+            Err(StorageError::CasConflict { .. }) => continue,
+            Err(e) => return map_storage_err(e),
+        }
+    }
     json_error(
         StatusCode::CONFLICT,
         "cas_conflict",

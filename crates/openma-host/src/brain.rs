@@ -11,13 +11,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use openma_core::bonds::ModelDescriptor;
 use openma_core::pomdp::{
-    Action, ActionEffectClass, Belief, Budget, Episode, History, Observation, Priors,
-    ScoreboardDag, ShieldLevel, SpeculativePrefetchKey, StatelessTransition, infer_action_scope,
-    reconstruct_episode, reduce_stateless_step,
+    Action, ActionEffectClass, Belief, Budget, COMPACTION_DRAFT_KV_NAMESPACE,
+    CompactionCutDecision, CompactionDraft, CompactionMode, CompactionPolicy, Episode, History,
+    Observation, Priors, ScoreboardDag, ShieldLevel, SpeculativePrefetchKey, StatelessTransition,
+    build_deterministic_compaction_summary, compaction_draft_kv_key, decide_compaction_cutover,
+    estimate_window_chars, find_safe_compaction_cut_seq, has_unreconciled_ambiguous_in_events,
+    infer_action_scope, micro_compact_events, reconstruct_episode, reduce_stateless_step,
+    slice_events_for_active_window, verify_compaction_cutover_rv,
 };
-use openma_core::protocol::SessionEventRecord;
+use openma_core::protocol::{SessionEventRecord, SessionThreadHead};
 use openma_storage::prefetch::{
     DEFAULT_PREFETCH_TTL_MS, InMemoryPrefetchStore, PrefetchStagingPort,
 };
@@ -28,6 +33,32 @@ use tokio::task::JoinSet;
 use crate::doorbell::SessionDoorbell;
 use crate::model_port::{ModelDelta, ModelPort};
 use crate::ports::{EnvironmentBondFactory, EnvironmentSession, McpBondPort, McpCatalogSnapshot};
+
+/// Pluggable summarizer used by both `SyncOnly` (inline at `hard_context_chars`) and
+/// `HybridAsync` (background draft precomputation into `kv_entries` at `soft_context_chars`).
+#[async_trait]
+pub trait CompactionSummarizer: Send + Sync {
+    async fn summarize(
+        &self,
+        slice: &[SessionEventRecord],
+        prior_summary: Option<&str>,
+    ) -> Result<String, String>;
+}
+
+/// Zero-cost deterministic summarizer (`build_deterministic_compaction_summary`).
+#[derive(Debug, Default)]
+pub struct DeterministicCompactionSummarizer;
+
+#[async_trait]
+impl CompactionSummarizer for DeterministicCompactionSummarizer {
+    async fn summarize(
+        &self,
+        slice: &[SessionEventRecord],
+        prior_summary: Option<&str>,
+    ) -> Result<String, String> {
+        Ok(build_deterministic_compaction_summary(slice, prior_summary))
+    }
+}
 
 pub struct BrainConfig {
     pub owner_id: String,
@@ -44,6 +75,9 @@ pub struct BrainConfig {
     /// Duration the resident Brain shell stays warm in RAM awaiting fast external tool results
     /// before gracefully parking into Cold Hibernation (`RequiresAction`, lease released).
     pub hot_wait_window: Duration,
+    /// Dual-mode thread compaction policy (`CompactionMode::SyncOnly` default; `Disabled` or
+    /// opt-in `HybridAsync` configurable per host or per session via `session.config.compaction`).
+    pub compaction: CompactionPolicy,
 }
 
 impl Default for BrainConfig {
@@ -59,6 +93,7 @@ impl Default for BrainConfig {
             command_timeout: Duration::from_secs(30),
             mcp_warmup_grace_window: Duration::from_millis(3_000),
             hot_wait_window: Duration::from_secs(2),
+            compaction: CompactionPolicy::default(),
         }
     }
 }
@@ -81,6 +116,7 @@ pub struct BrainRunner {
     mcp_wake: Arc<Notify>,
     mcp_ready_notify: Arc<Notify>,
     prefetch: Arc<dyn PrefetchStagingPort>,
+    compaction_summarizer: Arc<dyn CompactionSummarizer>,
     config: BrainConfig,
     permits: Arc<Semaphore>,
     ev_seq: AtomicU64,
@@ -107,6 +143,7 @@ impl BrainRunner {
             mcp_wake: Arc::new(Notify::new()),
             mcp_ready_notify: Arc::new(Notify::new()),
             prefetch: Arc::new(InMemoryPrefetchStore::new()),
+            compaction_summarizer: Arc::new(DeterministicCompactionSummarizer),
             config,
             permits: Arc::new(Semaphore::new(concurrency)),
             ev_seq: AtomicU64::new(1),
@@ -123,6 +160,15 @@ impl BrainRunner {
 
     pub fn prefetch_store(&self) -> Arc<dyn PrefetchStagingPort> {
         Arc::clone(&self.prefetch)
+    }
+
+    /// Overrides the compaction summarizer (defaults to deterministic zero-cost summarizer).
+    pub fn with_compaction_summarizer(
+        mut self,
+        summarizer: Arc<dyn CompactionSummarizer>,
+    ) -> Self {
+        self.compaction_summarizer = summarizer;
+        self
     }
 
     /// Attaches an EventLog-decoupled `McpBondPort` + optional wake/ready `Notify` hints.
@@ -438,7 +484,7 @@ impl BrainRunner {
     async fn execute_claimed_episode(
         &self,
         key: &ThreadKey,
-        base_seq: u64,
+        mut base_seq: u64,
         mut applied_seq: u64,
         mut consumed_input_seq: u64,
         epoch: u64,
@@ -471,37 +517,43 @@ impl BrainRunner {
             }
         }));
 
-        // Resolve Session & Agent `pi`-style `(provider, model)` descriptor
-        let descriptor = match self
+        // Resolve Session, per-session CompactionPolicy, & Agent `pi`-style `(provider, model)` descriptor
+        let (descriptor, session_config) = match self
             .storage
             .get_session(&key.workspace_id, &key.session_id)
             .await
             .ok()
             .flatten()
         {
-            Some(sess) => match self
-                .storage
-                .get_agent(&key.workspace_id, &sess.agent_id)
-                .await
-                .ok()
-                .flatten()
-            {
-                Some(agent) => ModelDescriptor {
-                    provider: agent.provider,
-                    model: agent.model,
-                    provider_config_id: None,
-                },
-                None => ModelDescriptor {
-                    provider: "local-demo".to_string(),
-                    model: "local-demo-v2".to_string(),
-                    provider_config_id: None,
-                },
-            },
+            Some(sess) => {
+                let desc = match self
+                    .storage
+                    .get_agent(&key.workspace_id, &sess.agent_id)
+                    .await
+                    .ok()
+                    .flatten()
+                {
+                    Some(agent) => ModelDescriptor {
+                        provider: agent.provider,
+                        model: agent.model,
+                        provider_config_id: None,
+                    },
+                    None => ModelDescriptor {
+                        provider: "local-demo".to_string(),
+                        model: "local-demo-v2".to_string(),
+                        provider_config_id: None,
+                    },
+                };
+                (desc, sess.config)
+            }
             None => return,
         };
+        let effective_compaction =
+            CompactionPolicy::resolve_for_session(&session_config, &self.config.compaction);
 
         // Refresh head under our newly acquired lease
         if let Ok(fresh) = self.storage.read_head(key).await {
+            base_seq = fresh.base_seq;
             applied_seq = fresh.applied_seq;
             consumed_input_seq = consumed_input_seq.max(fresh.last_input_seq);
         }
@@ -571,11 +623,234 @@ impl BrainRunner {
             Err(_) => return,
         };
 
-        // Load frozen MCP catalog context (0ms when Ready; up to 3s grace window when Pending)
-        // and deterministically restore `activated_tools` / `unlocked_tools` from EventLog!
+        // Load frozen MCP catalog context (0ms when Ready; up to 3s grace window when Pending).
         let mut mcp_ctx = self.load_mcp_context(key).await;
+
+        // 2b. Formally Verified Pre-Inference Compaction Cutover (`INV-S11`):
+        // Supports `Disabled`, `SyncOnly` (default, zero background work), and `HybridAsync`
+        // (0ms CAS promotion of kv_entries draft + stale-draft discard + sync emergency fallback).
+        // Atomically advances MCP `window_generation` & unfreezes drifted schemas whenever `base_seq` moves!
+        let last_compaction_seq = cached_events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == "session.compaction")
+            .map_or(0, |e| e.thread_seq);
+        let explicit_compact_requested = cached_events.iter().any(|e| {
+            e.event_type == "user.compact"
+                && e.thread_seq > base_seq
+                && e.thread_seq > last_compaction_seq
+        });
+        let last_idle_seq = cached_events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == "session.status_idle")
+            .map_or(0, |e| e.thread_seq);
+        let has_new_user_message = cached_events
+            .iter()
+            .any(|e| e.event_type == "user.message" && e.thread_seq > last_idle_seq);
+        let is_compact_only_turn = explicit_compact_requested && !has_new_user_message;
+
+        let fresh_head = self.storage.read_head(key).await.ok();
+        if let Some(ref fh) = fresh_head {
+            base_seq = fh.base_seq;
+            applied_seq = fh.applied_seq;
+            let settled_seq = fh.settled_seq;
+            let calls_settled_seq = fh.calls_settled_seq;
+            let open_calls_count = fh.open_calls_count;
+            let ambiguous_unreconciled = resumed_ambiguous
+                || has_unreconciled_ambiguous_in_events(&cached_events, base_seq);
+
+            let kv_key = compaction_draft_kv_key(&key.workspace_id, &key.session_id, &key.thread_id);
+            let mut ready_draft: Option<CompactionDraft> = None;
+            if effective_compaction.mode == CompactionMode::HybridAsync
+                && let Ok(Some(raw_draft)) = self
+                    .storage
+                    .get_kv(COMPACTION_DRAFT_KV_NAMESPACE, &kv_key, self.now_ms())
+                    .await
+                && let Ok(draft) = serde_json::from_value::<CompactionDraft>(raw_draft)
+            {
+                if draft.from_base_seq < base_seq {
+                    // Formally verified stale-draft discard (`discard_stale_draft` in `thread_compaction.ilvm`)
+                    let _ = self
+                        .storage
+                        .delete_kv(COMPACTION_DRAFT_KV_NAMESPACE, &kv_key)
+                        .await;
+                } else {
+                    ready_draft = Some(draft);
+                }
+            }
+
+            let prior_drift_voi_renew = effective_compaction.renew_on_mcp_drift
+                && effective_compaction.mode != CompactionMode::Disabled
+                && mcp_ctx.has_schema_drift
+                && base_seq < settled_seq.min(calls_settled_seq);
+
+            let cut_decision = decide_compaction_cutover(
+                &effective_compaction,
+                &cached_events,
+                base_seq,
+                settled_seq,
+                calls_settled_seq,
+                open_calls_count,
+                ambiguous_unreconciled,
+                explicit_compact_requested,
+                prior_drift_voi_renew,
+                ready_draft.as_ref(),
+            );
+
+            let mut compacted_now = false;
+            match cut_decision {
+                CompactionCutDecision::None => {}
+                CompactionCutDecision::RefusedUnsettled { reason } => {
+                    if explicit_compact_requested {
+                        let t_ref = self.now_ms();
+                        let ref_ev = NewEventInput {
+                            event_id: self.next_ev_id("cmp_ref"),
+                            event_type: "session.compaction_refused".to_string(),
+                            dedupe_key: None,
+                            payload: serde_json::json!({
+                                "reason": reason,
+                                "base_seq": base_seq,
+                                "open_calls_count": open_calls_count,
+                                "ambiguous_unreconciled": ambiguous_unreconciled
+                            }),
+                            is_user_input: false,
+                            created_at_ms: t_ref,
+                        };
+                        let _ = self
+                            .commit_with_steering_refresh(
+                                key,
+                                epoch,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                &[ref_ev],
+                                |seq| ThreadHeadPatch {
+                                    expected_applied_seq: seq,
+                                    next_settled_seq: None,
+                                    next_calls_settled_seq: None,
+                                    next_consumed_input_seq: Some(consumed_input_seq),
+                                    next_phase: "running".to_string(),
+                                    next_ready_kind: "none".to_string(),
+                                    next_wake_at_ms: None,
+                                    next_open_calls_count: open_calls_count,
+                                    next_active_turn_id: Some(turn_id.clone()),
+                                    now_ms: t_ref,
+                                },
+                            )
+                            .await;
+                    }
+                }
+                CompactionCutDecision::PromoteAsyncDraft(draft) => {
+                    if verify_compaction_cutover_rv(
+                        true,
+                        base_seq,
+                        draft.through_seq,
+                        settled_seq,
+                        calls_settled_seq,
+                        open_calls_count,
+                        ambiguous_unreconciled,
+                    )
+                    .is_ok()
+                        && self
+                            .commit_compaction_with_retry(
+                                key,
+                                epoch,
+                                &mut base_seq,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                draft.from_base_seq,
+                                draft.through_seq,
+                                draft.compacted_events,
+                                draft.summary,
+                                "hybrid_async_promote",
+                            )
+                            .await
+                            .is_ok()
+                    {
+                        let _ = self
+                            .storage
+                            .delete_kv(COMPACTION_DRAFT_KV_NAMESPACE, &kv_key)
+                            .await;
+                        compacted_now = true;
+                    }
+                }
+                CompactionCutDecision::RunSyncCompaction {
+                    from_base_seq,
+                    through_seq,
+                } => {
+                    if verify_compaction_cutover_rv(
+                        false,
+                        base_seq,
+                        through_seq,
+                        settled_seq,
+                        calls_settled_seq,
+                        open_calls_count,
+                        ambiguous_unreconciled,
+                    )
+                    .is_ok()
+                    {
+                        let (prior_summary, _) =
+                            slice_events_for_active_window(&cached_events, from_base_seq);
+                        let slice: Vec<SessionEventRecord> = cached_events
+                            .iter()
+                            .filter(|e| {
+                                e.thread_seq > from_base_seq
+                                    && e.thread_seq <= through_seq
+                                    && e.event_type != "session.compaction"
+                            })
+                            .cloned()
+                            .collect();
+                        let summary = match self
+                            .compaction_summarizer
+                            .summarize(&slice, prior_summary.as_deref())
+                            .await
+                        {
+                            Ok(s) => s,
+                            Err(_) => build_deterministic_compaction_summary(
+                                &slice,
+                                prior_summary.as_deref(),
+                            ),
+                        };
+                        if self
+                            .commit_compaction_with_retry(
+                                key,
+                                epoch,
+                                &mut base_seq,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                from_base_seq,
+                                through_seq,
+                                slice.len(),
+                                summary,
+                                "sync_compaction",
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            let _ = self
+                                .storage
+                                .delete_kv(COMPACTION_DRAFT_KV_NAMESPACE, &kv_key)
+                                .await;
+                            compacted_now = true;
+                        }
+                    }
+                }
+            }
+
+            if compacted_now
+                && let Some(mcp_port) = &self.mcp_port
+                && mcp_port.advance_compaction_window(key, self.now_ms()).await
+            {
+                self.mcp_wake.notify_one();
+                mcp_ctx = self.load_mcp_context(key).await;
+            }
+        }
+
+        // Deterministically restore `activated_tools` / `unlocked_tools` strictly from the active
+        // post-compaction EventLog window (`thread_seq > base_seq`)!
         if let Some(mcp_port) = &self.mcp_port {
-            mcp_port.restore_activated_from_events(&mut mcp_ctx, &cached_events);
+            let (_, active_for_mcp) = slice_events_for_active_window(&cached_events, base_seq);
+            mcp_port.restore_activated_from_events(&mut mcp_ctx, &active_for_mcp);
         }
 
         // 3. Provision & Claim Environment Bond session via narrow `EnvironmentBondFactory` port
@@ -595,12 +870,14 @@ impl BrainRunner {
         let initial_budget = Budget::new(self.config.max_steps_per_turn, 1_000_000);
         let priors = Priors::default();
 
-        if !resumed_ambiguous {
+        if !resumed_ambiguous && !is_compact_only_turn {
             loop {
                 if *lease_lost_rx.borrow() {
                     break;
                 }
-                let history = build_turn_history(&key.thread_id, &cached_events);
+                let (_, active_window_events) =
+                    slice_events_for_active_window(&cached_events, base_seq);
+                let history = build_turn_history(&key.thread_id, &active_window_events);
                 let episode = reconstruct_episode(
                     turn_id.clone(),
                     epoch,
@@ -613,7 +890,14 @@ impl BrainRunner {
                     break;
                 }
 
-                let belief = project_belief(&key.thread_id, &cached_events, &episode, &mcp_ctx);
+                let belief = project_belief(
+                    &key.thread_id,
+                    base_seq,
+                    &cached_events,
+                    &effective_compaction,
+                    &episode,
+                    &mcp_ctx,
+                );
 
                 // Stream model response while launching zero-canonical-pollution Speculative Prefetch
                 // for leading pure `Epistemic` tool calls (`INV-S9`).
@@ -1575,6 +1859,7 @@ impl BrainRunner {
                 },
             )
             .await;
+        let mut settled_head: Option<SessionThreadHead> = None;
         for _ in 0..3 {
             match self
                 .storage
@@ -1588,7 +1873,10 @@ impl BrainRunner {
                 )
                 .await
             {
-                Ok(_) => break,
+                Ok(h) => {
+                    settled_head = Some(h);
+                    break;
+                }
                 Err(StorageError::CasConflict { .. }) => {
                     if let Ok(fresh) = self.storage.read_head(key).await {
                         applied_seq = fresh.applied_seq;
@@ -1599,6 +1887,184 @@ impl BrainRunner {
                 Err(_) => break,
             }
         }
+
+        // 6. Opt-in `HybridAsync` ONLY: spawn non-blocking background draft precomputation into
+        // `kv_entries` once settled context crosses `soft_context_chars` (`SyncOnly` / `Disabled`
+        // spawn ZERO background tasks and incur ZERO speculative summary tokens!).
+        if effective_compaction.mode == CompactionMode::HybridAsync
+            && let Some(ref sh) = settled_head
+        {
+            self.maybe_spawn_async_compaction_draft(key, sh, &cached_events, &effective_compaction)
+                .await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_compaction_with_retry(
+        &self,
+        key: &ThreadKey,
+        epoch: u64,
+        base_seq: &mut u64,
+        applied_seq: &mut u64,
+        cached_events: &mut Vec<SessionEventRecord>,
+        from_base_seq: u64,
+        through_seq: u64,
+        compacted_events: usize,
+        summary: String,
+        mode_tag: &str,
+    ) -> Result<(), StorageError> {
+        let t_now = self.now_ms();
+        let cmp_ev = NewEventInput {
+            event_id: self.next_ev_id("cmp"),
+            event_type: "session.compaction".to_string(),
+            dedupe_key: Some(format!("cmp:{from_base_seq}:{through_seq}")),
+            payload: serde_json::json!({
+                "from_base_seq": from_base_seq,
+                "compacted_through_seq": through_seq,
+                "compacted_events": compacted_events,
+                "mode": mode_tag,
+                "summary": summary,
+            }),
+            is_user_input: false,
+            created_at_ms: t_now,
+        };
+        for _ in 0..3 {
+            match self
+                .storage
+                .commit_compaction_cutover(
+                    key,
+                    &self.config.owner_id,
+                    epoch,
+                    *applied_seq,
+                    from_base_seq,
+                    through_seq,
+                    &cmp_ev,
+                    t_now,
+                )
+                .await
+            {
+                Ok((next_head, committed)) => {
+                    *base_seq = next_head.base_seq;
+                    *applied_seq = next_head.applied_seq;
+                    cached_events.push(committed.clone());
+                    self.doorbell.publish(&[committed]).await;
+                    return Ok(());
+                }
+                Err(StorageError::CasConflict { .. }) => {
+                    let prev = *applied_seq;
+                    let fresh = self.storage.read_head(key).await?;
+                    if fresh.base_seq != from_base_seq
+                        || fresh.open_calls_count > 0
+                        || through_seq > fresh.settled_seq.min(fresh.calls_settled_seq)
+                    {
+                        return Err(StorageError::CasConflict {
+                            entity: "session_threads",
+                            detail: "compaction cutover preconditions shifted during steering retry"
+                                .to_string(),
+                        });
+                    }
+                    if let Ok(delta) = self.storage.list_thread_events(key, prev).await {
+                        for ev in delta {
+                            if ev.thread_seq > cached_events.last().map_or(0, |e| e.thread_seq) {
+                                cached_events.push(ev);
+                            }
+                        }
+                    }
+                    *applied_seq = fresh.applied_seq;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(StorageError::CasConflict {
+            entity: "session_threads",
+            detail: "compaction cutover exhausted CAS retries".to_string(),
+        })
+    }
+
+    async fn maybe_spawn_async_compaction_draft(
+        &self,
+        key: &ThreadKey,
+        settled_head: &SessionThreadHead,
+        cached_events: &[SessionEventRecord],
+        policy: &CompactionPolicy,
+    ) {
+        if settled_head.open_calls_count > 0
+            || has_unreconciled_ambiguous_in_events(cached_events, settled_head.base_seq)
+        {
+            return;
+        }
+        let (prior_summary, active_events) =
+            slice_events_for_active_window(cached_events, settled_head.base_seq);
+        let window_chars = estimate_window_chars(prior_summary.as_deref(), &active_events);
+        if window_chars < policy.soft_context_chars {
+            return;
+        }
+        let Some(through_seq) = find_safe_compaction_cut_seq(
+            cached_events,
+            settled_head.base_seq,
+            settled_head.settled_seq,
+            settled_head.calls_settled_seq,
+            settled_head.open_calls_count,
+            false,
+            policy.keep_recent_events,
+        ) else {
+            return;
+        };
+
+        let kv_key = compaction_draft_kv_key(&key.workspace_id, &key.session_id, &key.thread_id);
+        let now = self.now_ms();
+        if let Ok(Some(existing)) = self
+            .storage
+            .get_kv(COMPACTION_DRAFT_KV_NAMESPACE, &kv_key, now)
+            .await
+            && let Ok(d) = serde_json::from_value::<CompactionDraft>(existing)
+            && d.from_base_seq == settled_head.base_seq
+            && d.through_seq >= through_seq
+        {
+            return;
+        }
+
+        let from_base_seq = settled_head.base_seq;
+        let slice: Vec<SessionEventRecord> = cached_events
+            .iter()
+            .filter(|e| {
+                e.thread_seq > from_base_seq
+                    && e.thread_seq <= through_seq
+                    && e.event_type != "session.compaction"
+            })
+            .cloned()
+            .collect();
+        if slice.is_empty() {
+            return;
+        }
+
+        let storage = Arc::clone(&self.storage);
+        let summarizer = Arc::clone(&self.compaction_summarizer);
+        let draft_ttl_ms = policy.draft_ttl_ms;
+        tokio::spawn(async move {
+            let summary = match summarizer.summarize(&slice, prior_summary.as_deref()).await {
+                Ok(s) => s,
+                Err(_) => build_deterministic_compaction_summary(&slice, prior_summary.as_deref()),
+            };
+            let created_at_ms = now_ms_raw();
+            let draft = CompactionDraft {
+                from_base_seq,
+                through_seq,
+                compacted_events: slice.len(),
+                summary,
+                created_at_ms,
+            };
+            if let Ok(val) = serde_json::to_value(&draft) {
+                let _ = storage
+                    .put_kv(
+                        COMPACTION_DRAFT_KV_NAMESPACE,
+                        &kv_key,
+                        &val,
+                        created_at_ms + draft_ttl_ms,
+                    )
+                    .await;
+            }
+        });
     }
 
     async fn execute_env_action_with_prefetch(
@@ -2015,24 +2481,33 @@ async fn wait_lease_lost(rx: &mut watch::Receiver<bool>) {
 
 fn project_belief(
     thread_id: &str,
+    base_seq: u64,
     events: &[SessionEventRecord],
+    policy: &CompactionPolicy,
     episode: &Episode,
     mcp_ctx: &McpCatalogSnapshot,
 ) -> Belief {
-    let last_user_prompt = events
+    let (compaction_summary, active_events) = slice_events_for_active_window(events, base_seq);
+    let micro_compacted = micro_compact_events(
+        &active_events,
+        policy.keep_recent_events,
+        policy.micro_compact_max_payload_chars,
+    );
+
+    let last_user_prompt = micro_compacted
         .iter()
         .rev()
         .find(|e| e.event_type == "user.message")
         .and_then(|e| e.payload.get("text").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
-    let last_observation = events
+    let last_observation = micro_compacted
         .iter()
         .rev()
         .find(|e| e.event_type == "agent.tool_result" || e.event_type == "agent.mcp_tool_result")
         .map(|e| e.payload.clone())
         .unwrap_or(serde_json::Value::Null);
-    let compact_events: Vec<serde_json::Value> = events
+    let compact_events: Vec<serde_json::Value> = micro_compacted
         .iter()
         .map(|e| {
             serde_json::json!({
@@ -2044,10 +2519,14 @@ fn project_belief(
         .collect();
 
     let mut projected = serde_json::json!({
+        "base_seq": base_seq,
         "last_user_prompt": last_user_prompt,
         "last_observation": last_observation,
         "events": compact_events
     });
+    if let Some(summary) = compaction_summary {
+        projected["compaction_summary"] = serde_json::Value::String(summary);
+    }
     if !mcp_ctx.is_empty() {
         projected["mcp_catalog"] = mcp_ctx.to_context_json();
     }
