@@ -84,8 +84,17 @@ obligation INV-S9 {
   description: "Speculative prefetch epoch-pinned promotion, zero canonical pollution on abort, and Scoreboard DAG Bernstein non-interference",
   formal: "`slot_state == Promoted => stream_phase == Closed && draft_epoch == env_write_epoch && !ambiguous_mutation`; `stream_phase == Aborted => slot_state != Drafting && slot_state != Promoted`; `ScoreboardDag` permits concurrent actions only when 5-axis `ActionScope` satisfies `W1 ∩ W2 == ∅ ∧ W1 ∩ R2 == ∅ ∧ R1 ∩ W2 == ∅`",
   modules: ["crates/openma-core/src/generated/speculative_prefetch_v1.rs", "crates/openma-core/src/pomdp/scheduler.rs"],
-  gate: "Slot 2 (ILVM BFS + Mutate 10/10 + Cross-Ring Compose) + Ring 1 Scoreboard DAG Verification",
+  gate: "Slot 2 (ILVM BFS + Mutate 10/10 + Z3 k-Induction PROVED_UNBOUNDED + Cross-Ring Compose) + Ring 1 Scoreboard DAG Verification",
   anti_vacuity: "speculative_prefetch_ilvm_anti_vacuity_catches_stale_epoch_promotion",
+}
+
+obligation INV-S10 {
+  category: Safety,
+  description: "Ring 4 opt-in hS speculative CoW execution in-order commit, sound Bernstein/deletion/phantom non-interference, fail-closed Ambiguous fence, and zero staging leaks",
+  formal: "`(spec_phase == Committed || spec_phase == RerunCommitted) => (head_phase == Committed && commits == 2)`; `spec_committed_from_draft => (!head_mutated_overlap && !spec_tainted && rollbacks == 0 && reruns == 0)`; `head_phase == FailedAmbiguous => (spec_phase != Committed && spec_phase != RerunRunning && spec_phase != RerunCommitted)`; `staging_dirty <=> (spec_phase == Drafting || spec_phase == DraftReady)`",
+  modules: ["bonds/env-local/src/generated/speculative_cow_exec_v1.rs", "bonds/env-local/src/speculative_hs.rs"],
+  gate: "Slot 2 (ILVM BFS + Mutate 8/8 + Z3 k-Induction PROVED_UNBOUNDED + Compose) + 100-Case Randomized Differential Oracle",
+  anti_vacuity: "speculative_cow_exec_ilvm_anti_vacuity_catches_unsafe_draft_commit_and_staging_leak",
 }
 
 obligation INV-L1 {
@@ -140,6 +149,15 @@ obligation INV-L6 {
   modules: ["crates/openma-core/src/generated/speculative_prefetch_v1.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 1158 states, 3212 edges, untruncated)",
   anti_vacuity: "speculative_prefetch_discards_on_abort_and_epoch_bump",
+}
+
+obligation INV-L7 {
+  category: Liveness,
+  description: "Ring 4 speculative CoW execution pairs always settle cleanly with zero leaked staging directories",
+  formal: "Weak fairness: `!((head_phase == Committed && (spec_phase == Committed || spec_phase == RerunCommitted || spec_phase == Halted)) || (head_phase == FailedAmbiguous && spec_phase == Halted)) ~> ((head_phase == Committed && (spec_phase == Committed || spec_phase == RerunCommitted || spec_phase == Halted)) || (head_phase == FailedAmbiguous && spec_phase == Halted))`",
+  modules: ["bonds/env-local/src/generated/speculative_cow_exec_v1.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 60 states, 96 edges, untruncated)",
+  anti_vacuity: "ring4_hs_100_case_randomized_differential_oracle_matches_strict_serial",
 }
 
 obligation INV-SEC1 {

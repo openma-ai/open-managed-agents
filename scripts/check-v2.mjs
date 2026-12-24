@@ -54,6 +54,16 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/speculative_cow_exec.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "bonds/env-local/src/generated/speculative_cow_exec_v1.rs",
+        generatedFile: "speculative_cow_exec_v1.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/mcp_bond_discovery.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -230,6 +240,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/bonds/environment_bond_lease.ilvm",
       100000,
       "((a.phase == Executing || a.phase == StepInFlight) => a.lease == Held) && ((a.phase == ParkedCold) => (a.lease == Free && a.pending_step_open)) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
+    );
+    runComposeProof(
+      "OuterBond: SpeculativeCowExec x EnvironmentBond",
+      "spec/protocols/bonds/speculative_cow_exec.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      50000,
+      "(a.spec_committed_from_draft => (a.head_phase == Committed && !a.head_mutated_overlap && !a.spec_tainted)) && ((a.head_phase == FailedAmbiguous) => (a.spec_phase != Committed && a.spec_phase != RerunCommitted)) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
     );
     runComposeProof(
       "Cross-Ring: Kernel ThreadEventLog x EnvironmentBond",
