@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod contract;
+pub mod d1;
 pub mod generated;
 pub mod security;
 pub mod store;
@@ -27,7 +28,10 @@ pub use security::{
     check_mcp_ip_allowed, frame_and_bound_mcp_output, validate_and_pin_mcp_url,
     validate_mcp_url_static,
 };
-pub use store::{McpBondError, McpBondStore, SqlxSqliteMcpBondStore};
+pub use store::{
+    McpBondError, McpBondStore, SqlxMysqlMcpBondStore, SqlxPostgresMcpBondStore,
+    SqlxSqliteMcpBondStore,
+};
 pub use transport::{
     CompositeMcpTransport, DemoMcpTransport, HttpMcpTransport, McpCallOutcome, McpListOutcome,
     McpTransport, StdioMcpTransport,

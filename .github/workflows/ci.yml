@@ -97,4 +97,6 @@ jobs:
           OPENMA_REQUIRE_PG_MYSQL: "1"
           OPENMA_TEST_POSTGRES_URL: postgres://openma:openma_ci_password@127.0.0.1:5432/openma_v2_test
           OPENMA_TEST_MYSQL_URL: mysql://openma:openma_ci_password@127.0.0.1:3306/openma_v2_test
-        run: cargo test -p openma-storage --test storage_oracle -- --nocapture
+        run: |
+          cargo test -p openma-storage --test storage_oracle -- --nocapture
+          cargo test -p openma-bond-mcp --test mcp_store_oracle -- --nocapture
