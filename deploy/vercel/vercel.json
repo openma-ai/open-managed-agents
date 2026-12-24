@@ -1,15 +1,14 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
-  "rewrites": [
-    { "source": "/healthz", "destination": "/api/openma" },
-    { "source": "/v1/(.*)", "destination": "/api/openma" },
-    { "source": "/internal/vercel/(.*)", "destination": "/api/openma" }
-  ],
-  "crons": [
-    {
-      "path": "/internal/vercel/cron-tick",
-      "schedule": "* * * * *"
+  "functions": {
+    "api/openma.mjs": {
+      "includeFiles": "src/openma_wasm.wasm"
     }
+  },
+  "rewrites": [
+    { "source": "/healthz", "destination": "/api/openma?__path=/healthz" },
+    { "source": "/internal/:path*", "destination": "/api/openma?__path=/internal/:path*" },
+    { "source": "/v1/:path*", "destination": "/api/openma?__path=/v1/:path*" }
   ]
 }

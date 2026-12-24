@@ -447,3 +447,144 @@ async fn skills_versioning_files_content_addressing_and_tenant_isolation_e2e() {
 
     srv.abort();
 }
+
+/// Proves CMA opaque `page` / `next_page` pagination (hiding multi-thread watermarks),
+/// `/v1/sessions/{id}/events/stream` backlog drain, and Ring 3 runtime `hot_wait_window` defaults.
+#[tokio::test]
+async fn cma_opaque_page_pagination_sse_drain_and_runtime_hot_wait_config() {
+    assert_eq!(
+        ControllerConfig::default().hot_wait_window,
+        std::time::Duration::from_secs(30)
+    );
+
+    let storage = Arc::new(SqlxSqliteStorage::connect("sqlite::memory:").await.unwrap());
+    let auth = Arc::new(ApiKeyAuthShell::new().with_key("k_cma", "ws_cma", "u1"));
+    let state = AppState::new(storage, auth);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let _agt: serde_json::Value = http
+        .post(format!("{base}/v1/agents"))
+        .header("x-api-key", "k_cma")
+        .json(&serde_json::json!({
+            "agent_id": "agt_cma",
+            "name": "CMA Cursor Agent",
+            "provider": "local-demo",
+            "model": "local-demo-v2"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _sess: serde_json::Value = http
+        .post(format!("{base}/v1/sessions"))
+        .header("x-api-key", "k_cma")
+        .json(&serde_json::json!({
+            "session_id": "sess_cma",
+            "agent_id": "agt_cma"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Append 3 events across main + sub_1 threads
+    let r1 = http
+        .post(format!("{base}/v1/sessions/sess_cma/events"))
+        .header("x-api-key", "k_cma")
+        .json(&serde_json::json!({
+            "thread_id": "main",
+            "events": [
+                { "type": "user.message", "payload": { "text": "m1" } },
+                { "type": "user.message", "payload": { "text": "m2" } }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::CREATED);
+    let r2 = http
+        .post(format!("{base}/v1/sessions/sess_cma/events"))
+        .header("x-api-key", "k_cma")
+        .json(&serde_json::json!({
+            "thread_id": "sub_1",
+            "events": [
+                { "type": "user.message", "payload": { "text": "s1" } }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::CREATED);
+
+    // Page 1 (`limit=2`): returns 2 events, `has_more=true`, opaque `next_page`
+    let p1: serde_json::Value = http
+        .get(format!("{base}/v1/sessions/sess_cma/events?limit=2"))
+        .header("x-api-key", "k_cma")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p1["data"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["has_more"], true);
+    let next_page = p1["next_page"].as_str().expect("opaque next_page");
+    assert!(next_page.starts_with("oma_p1_"));
+
+    // Page 2 (`page=next_page`): returns remaining 1 event, `has_more=false`, omits `next_page`
+    let p2: serde_json::Value = http
+        .get(format!(
+            "{base}/v1/sessions/sess_cma/events?limit=2&page={next_page}"
+        ))
+        .header("x-api-key", "k_cma")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p2["data"].as_array().unwrap().len(), 1);
+    assert_eq!(p2["has_more"], false);
+    assert!(p2.get("next_page").is_none());
+
+    // CMA `/v1/sessions/{id}/events/stream?page=...` drains remaining delta over SSE cleanly
+    let mut sse = http
+        .get(format!(
+            "{base}/v1/sessions/sess_cma/events/stream?page={next_page}"
+        ))
+        .header("x-api-key", "k_cma")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), sse.chunk())
+        .await
+        .expect("sse drain chunk timeout")
+        .unwrap()
+        .expect("non-empty sse chunk");
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(text.contains("event: user.message"));
+    assert!(text.contains("\"text\":\"s1\""));
+
+    // Malformed opaque cursor returns 400
+    let bad = http
+        .get(format!("{base}/v1/sessions/sess_cma/events?page=not_a_cursor"))
+        .header("x-api-key", "k_cma")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    srv.abort();
+}

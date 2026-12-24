@@ -2,7 +2,7 @@
 #
 # Architecture:
 #  - Pure Ring 1 Rust WASM (`openma_wasm.wasm`) statically precompiled at deploy time
-#  - SessionDO (SQLite + WebSocket Hibernation + alarm()): sub-ms coordinator ONLY
+#  - SessionDO (SQLite + alarm()): sub-ms coordinator ONLY (zero WebSocket)
 #  - CF Queue (`max_batch_size = 1`): stateless CPU-only POMDP offload (zero DO Duration hold!)
 #  - D1 (`DB`): atomic `db.batch()` 6-CAS control plane (zero FK, zero `changes()` hacks)
 

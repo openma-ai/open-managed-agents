@@ -1,0 +1,11 @@
+# Override root .gitignore so prebuilt Ring 1 WASM (`src/openma_wasm.wasm`) uploads
+# cleanly during `vercel deploy`, while keeping local scratch/test artifacts out.
+node_modules
+.vercel
+.env
+.env.local
+test-live.mjs
+test-local.mjs
+build-wasm.mjs
+README.md
+!src/openma_wasm.wasm

@@ -38,6 +38,12 @@ enum WasmRequest {
         thread_id: String,
         seq: u64,
     },
+    EncodeOpaquePage {
+        watermarks: SessionWatermarkVector,
+    },
+    DecodeOpaquePage {
+        page: String,
+    },
     PlanScoreboardDag {
         actions: Vec<Action>,
     },
@@ -154,6 +160,15 @@ pub fn handle_json_request(input: &str) -> String {
             Ok(()) => serde_json::json!({ "ok": true, "result": watermarks }),
             Err(err) => serde_json::json!({ "ok": false, "error": err }),
         },
+        WasmRequest::EncodeOpaquePage { watermarks } => {
+            serde_json::json!({ "ok": true, "result": { "page": watermarks.encode_opaque_page() } })
+        }
+        WasmRequest::DecodeOpaquePage { page } => {
+            match SessionWatermarkVector::decode_opaque_page(&page) {
+                Ok(wm) => serde_json::json!({ "ok": true, "result": wm }),
+                Err(err) => serde_json::json!({ "ok": false, "error": err }),
+            }
+        }
         WasmRequest::PlanScoreboardDag { actions } => {
             let dag = ScoreboardDag::build(&actions);
             let waves = dag.topological_waves();
@@ -298,5 +313,26 @@ mod tests {
             serde_json::from_str(&handle_json_request(&bash_req.to_string())).unwrap();
         assert_eq!(bash_res["ok"], true);
         assert_eq!(bash_res["result"]["scope"]["build"]["domain"], "rust:target");
+
+        // 4. CMA opaque page cursor encode/decode parity across Ring 1 WASM
+        let enc_req = serde_json::json!({
+            "op": "encode_opaque_page",
+            "watermarks": { "threads": { "main": 5, "sub_1": 2 } }
+        });
+        let enc_res: serde_json::Value =
+            serde_json::from_str(&handle_json_request(&enc_req.to_string())).unwrap();
+        assert_eq!(enc_res["ok"], true);
+        let page_tok = enc_res["result"]["page"].as_str().unwrap();
+        assert!(page_tok.starts_with("oma_p1_"));
+
+        let dec_req = serde_json::json!({
+            "op": "decode_opaque_page",
+            "page": page_tok
+        });
+        let dec_res: serde_json::Value =
+            serde_json::from_str(&handle_json_request(&dec_req.to_string())).unwrap();
+        assert_eq!(dec_res["ok"], true);
+        assert_eq!(dec_res["result"]["threads"]["main"], 5);
+        assert_eq!(dec_res["result"]["threads"]["sub_1"], 2);
     }
 }

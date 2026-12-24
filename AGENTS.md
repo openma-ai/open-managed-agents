@@ -30,7 +30,8 @@ bonds/{env-local,mcp,...} & console/* (Outer Ring: Environment/MCP/ServerTool/Ch
 1. **Pure Kernel Tables (16 + 2)**: Auth (`tenants`, `api_keys`), `http_idempotency`, `model_providers`, Environment Bond (`env_templates`, `env_instances`, `env_leases`), MCP Bond (`thread_mcp_states`, `mcp_tool_schemas`, `mcp_leases`), and Channel Bond tables live **outside** the pure kernel schema and outside `crates/openma-core`.
 2. **Surrogate `pk` Iron Rule**: Every business table carries an auto-increment physical `pk`. **`pk` is strictly physical storage hygiene and MUST NEVER be used in domain logic, ordering, or cursors.**
    - Single-thread order/cursor: `(thread_id, thread_seq)` (gap-free per thread).
-   - Cross-thread session delta cursor: per-thread watermark vector `{ [thread_id]: thread_seq }`.
+   - Cross-thread session delta cursor: per-thread watermark vector `{ [thread_id]: thread_seq }`, exposed externally as a CMA-compatible opaque `page` / `next_page` cursor (`oma_p1_...`).
+   - Streaming & transport parity: uniform **HTTP + SSE (backlog drain + live tail)** across all runtimes (local host, Cloudflare Workers, Vercel Serverless); **zero WebSocket**.
    - Resource/display ordering: `(created_at_ms, id)`.
 3. **Zero Foreign Keys**: `FOREIGN KEY` / `REFERENCES` are prohibited across all dialects (PG, MySQL, SQLite, D1).
 4. **Zero `FOR UPDATE` & Zero `changes()` Overflow Hacks**: All concurrency control uses the 6 standard SQL CAS primitives (atomic `UNIQUE` + `NOT NULL` subquery epoch guards) shared identically across PG, MySQL, SQLite, and Cloudflare D1 `db.batch()`.

@@ -17,6 +17,8 @@ pub struct SessionWatermarkVector {
 }
 
 impl SessionWatermarkVector {
+    pub const OPAQUE_PAGE_PREFIX: &'static str = "oma_p1_";
+
     pub fn advance(&mut self, thread_id: impl Into<String>, thread_seq: u64) -> Result<(), &'static str> {
         let key = thread_id.into();
         if let Some(&prev) = self.threads.get(&key)
@@ -31,6 +33,115 @@ impl SessionWatermarkVector {
     pub fn seq_for(&self, thread_id: &str) -> u64 {
         self.threads.get(thread_id).copied().unwrap_or(0)
     }
+
+    /// Encodes the per-thread watermark vector into a CMA-compatible opaque `page` / `next_page`
+    /// cursor token (`oma_p1_<base64url-unpadded(canonical_json)>`), hiding internal multi-thread
+    /// watermarks behind an opaque wire token without leaking physical `pk`.
+    pub fn encode_opaque_page(&self) -> String {
+        let payload = serde_json::json!({ "v": 1, "t": self.threads }).to_string();
+        let mut out = String::with_capacity(Self::OPAQUE_PAGE_PREFIX.len() + (payload.len() * 4).div_ceil(3));
+        out.push_str(Self::OPAQUE_PAGE_PREFIX);
+        encode_base64url_unpadded(payload.as_bytes(), &mut out);
+        out
+    }
+
+    /// Decodes a CMA-compatible opaque `page` cursor token back into a `SessionWatermarkVector`.
+    pub fn decode_opaque_page(token: &str) -> Result<Self, &'static str> {
+        let encoded = token
+            .trim()
+            .strip_prefix(Self::OPAQUE_PAGE_PREFIX)
+            .ok_or("invalid opaque page cursor prefix")?;
+        let raw = decode_base64url_unpadded(encoded)?;
+        #[derive(Deserialize)]
+        struct OpaquePagePayload {
+            v: u8,
+            t: BTreeMap<String, u64>,
+        }
+        let parsed: OpaquePagePayload =
+            serde_json::from_slice(&raw).map_err(|_| "invalid opaque page cursor payload")?;
+        if parsed.v != 1 {
+            return Err("unsupported opaque page cursor version");
+        }
+        Ok(Self { threads: parsed.t })
+    }
+}
+
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn encode_base64url_unpadded(input: &[u8], out: &mut String) {
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        }
+        _ => {}
+    }
+}
+
+fn decode_b64url_byte(b: u8) -> Result<u8, &'static str> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'-' => Ok(62),
+        b'_' => Ok(63),
+        _ => Err("invalid base64url character in page cursor"),
+    }
+}
+
+fn decode_base64url_unpadded(input: &str) -> Result<Vec<u8>, &'static str> {
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return Err("invalid base64url length in page cursor");
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let a = decode_b64url_byte(bytes[i])? as u32;
+        let b = decode_b64url_byte(bytes[i + 1])? as u32;
+        let c = decode_b64url_byte(bytes[i + 2])? as u32;
+        let d = decode_b64url_byte(bytes[i + 3])? as u32;
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+    match bytes.len() - i {
+        2 => {
+            let a = decode_b64url_byte(bytes[i])? as u32;
+            let b = decode_b64url_byte(bytes[i + 1])? as u32;
+            let n = (a << 18) | (b << 12);
+            out.push(((n >> 16) & 0xff) as u8);
+        }
+        3 => {
+            let a = decode_b64url_byte(bytes[i])? as u32;
+            let b = decode_b64url_byte(bytes[i + 1])? as u32;
+            let c = decode_b64url_byte(bytes[i + 2])? as u32;
+            let n = (a << 18) | (b << 12) | (c << 6);
+            out.push(((n >> 16) & 0xff) as u8);
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        _ => {}
+    }
+    Ok(out)
 }
 
 /// External event envelope stored in `session_events` and streamed over SSE.
