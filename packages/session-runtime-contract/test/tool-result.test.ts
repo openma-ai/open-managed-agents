@@ -57,6 +57,15 @@ class FakeToolFailureError extends Error {
 }
 
 describe("shared tool-result contract (#412 / #413)", () => {
+  it("makes stored tool text publishable when replaying an older worker result", () => {
+    const text = "a\0b\uD83D";
+    const expected = [{ type: "text", text: "a\uFFFDb\uFFFD" }];
+    for (const value of [text, [{ type: "text", text }]]) {
+      expect(toToolResultDomainContentBlocks(value)).toEqual(expected);
+      expect(toToolResultWireContentBlocks(value)).toEqual(expected);
+    }
+  });
+
   it("classifies builtin vs MCP families consistently by tool name, use type, and history", () => {
     expect(isMcpToolName("mcp__github__list_issues")).toBe(true);
     expect(isMcpToolName("mcp_github_call")).toBe(true);

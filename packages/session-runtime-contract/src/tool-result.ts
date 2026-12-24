@@ -168,10 +168,17 @@ export function resolveToolResultFamily(
   return fallbackToolName ? toolResultFamilyForToolName(fallbackToolName) : "builtin";
 }
 
+/** PostgreSQL JSONB indexes reject NUL and unpaired UTF-16 surrogates.
+ * Unicode mode matches lone surrogates without splitting valid pairs. Apply
+ * this to display text only, including results queued by older workers. */
+export function normalizeToolResultText(text: string): string {
+  return text.replace(/[\u0000\uD800-\uDFFF]/gu, "\uFFFD");
+}
+
 function toWireContentBlock(item: unknown): WireToolResultContentBlock | null {
   if (!isObjectRecord(item) || typeof item.type !== "string") return null;
   if (item.type === "text" && typeof item.text === "string") {
-    return { type: "text", text: item.text };
+    return { type: "text", text: normalizeToolResultText(item.text) };
   }
   if (item.type === "search_result") {
     return {
@@ -267,7 +274,7 @@ function toWireContentBlock(item: unknown): WireToolResultContentBlock | null {
 function toDomainContentBlock(item: unknown): ToolResultContentBlock | null {
   if (!isObjectRecord(item) || typeof item.type !== "string") return null;
   if (item.type === "text" && typeof item.text === "string") {
-    return { type: "text", text: item.text };
+    return { type: "text", text: normalizeToolResultText(item.text) };
   }
   if (
     item.type === "search_result" &&
@@ -367,7 +374,7 @@ function toDomainContentBlock(item: unknown): ToolResultContentBlock | null {
  * snake_case `ContentBlock[]`.
  */
 export function toToolResultWireContentBlocks(value: unknown): WireToolResultContentBlock[] {
-  if (typeof value === "string") return [{ type: "text", text: value }];
+  if (typeof value === "string") return [{ type: "text", text: normalizeToolResultText(value) }];
   if (value === undefined) return [{ type: "text", text: "" }];
   const single = toWireContentBlock(value);
   if (single !== null) return [single];
@@ -395,7 +402,7 @@ export function toToolResultWireContentBlocks(value: unknown): WireToolResultCon
  * camelCase `ToolResultContentBlock[]`.
  */
 export function toToolResultDomainContentBlocks(value: unknown): ToolResultContentBlock[] {
-  if (typeof value === "string") return [{ type: "text", text: value }];
+  if (typeof value === "string") return [{ type: "text", text: normalizeToolResultText(value) }];
   if (value === undefined) return [{ type: "text", text: "" }];
   const single = toDomainContentBlock(value);
   if (single !== null) return [single];
