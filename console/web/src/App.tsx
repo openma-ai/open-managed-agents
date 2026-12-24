@@ -148,18 +148,18 @@ const CORE_KERNEL_SECTIONS: ReadonlyArray<KernelSectionDescriptor> = [
   },
   {
     route: "/skills",
-    label: "Skills (Options)",
-    title: "Skills (Hierarchical POMDP Options)",
+    label: "Skills",
+    title: "Skills & Reusable Capabilities",
     subtitle:
-      "Versioned hierarchical Options <I, pi, beta> with progressive disclosure into Belief and monotonic Prompt Cache prefix freezing.",
+      "Versioned agent skills with progressive schema disclosure, scoped permissions, and monotonic Prompt Cache prefix freezing.",
     kpis: [
-      ["Abstraction", "<I, pi, beta>", "Formal semi-MDP Option tuple"],
-      ["Budget Guard", "child <= parent", "Strict ShieldLevel & budget lattice"],
+      ["Disclosure", "Lazy", "Loaded on demand into session context"],
+      ["Permission Guard", "child <= parent", "Strict ShieldLevel & budget inheritance"],
       ["Tool Loading", "Monotonic", "tool_search preserves Prompt Cache"],
       ["Long Actions", "Cold Pause", "Unified RequiresAction hibernation"],
     ],
     invariants: [
-      ["INV-S4", "Child Option ShieldLevel and Budget strictly bounded by parent state"],
+      ["INV-S4", "Nested skill ShieldLevel and budget strictly bounded by parent state"],
       ["Prompt Cache", "Deferred schemas append monotonically without breaking frozen prefix"],
       ["Isomorphic Pause", "External MCP/Env/CodeMode tools hibernate via RequiresAction"],
     ],
@@ -453,10 +453,10 @@ function ViewTab({
       role="tab"
       aria-selected={active}
       onClick={onClick}
-      className={`my-1 inline-flex cursor-pointer items-center justify-center rounded-md px-3 py-1.5 text-sm transition-colors ${
+      className={`inline-flex cursor-pointer items-center justify-center rounded px-2.5 py-0.5 text-xs transition-colors ${
         active
-          ? "bg-bg-bubble font-semibold text-fg"
-          : "text-fg-muted hover:bg-bg-surface hover:text-fg"
+          ? "bg-bg font-medium text-fg shadow-xs"
+          : "text-fg-muted hover:text-fg"
       }`}
     >
       {label}
@@ -641,7 +641,7 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
               {[
                 { route: "/memory", label: "Memory Stores", Icon: MemoryIcon },
                 { route: "/vaults", label: "Credential Vaults", Icon: VaultIcon },
-                { route: "/skills", label: "Skills (Options)", Icon: SkillsIcon },
+                { route: "/skills", label: "Skills", Icon: SkillsIcon },
               ].map(({ route, label, Icon }) => (
                 <button
                   key={route}
@@ -732,122 +732,63 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
               )}
               <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-xs">
                 <span className="font-medium text-fg-muted">OpenMA</span>
-                <ChevronRightIcon className="size-3.5 text-fg-subtle" />
+                <ChevronRightIcon className="size-3.5 shrink-0 text-fg-subtle" />
                 <span className="font-medium text-fg">{routeTitle}</span>
                 {isSessionDetailRoute && (
                   <>
-                    <ChevronRightIcon className="size-3.5 text-fg-subtle" />
+                    <ChevronRightIcon className="size-3.5 shrink-0 text-fg-subtle" />
                     <span className="truncate font-mono text-fg-muted">{snapshot.sessionId}</span>
                   </>
                 )}
               </nav>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-2">
-              <StatusPill
-                status={streamStatusTone(state.stream)}
-                label={`Stream · ${state.stream}`}
-              />
-              {authPlugin.renderBadge(handleAuthenticate, state.auth)}
-            </div>
-          </header>
-
-          {isSessionDetailRoute ? (
-            /* Exact v1 SessionDetail.tsx layout: full-height flex column,
-               compact metadata band + wireless Conversation/Trace tabs,
-               centered Backchat transcript + pinned bottom composer,
-               and toggleable slide-over Inspector drawer. */
-            <main className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
-              <div className="flex shrink-0 flex-col gap-2 px-4 pt-3 pb-1">
-                <div className="flex min-h-7 flex-wrap items-center gap-2">
-                  <h1 className="truncate text-sm font-medium text-fg">
-                    {activeAgentMeta?.name ?? snapshot.sessionId}
-                  </h1>
-                  {cpState.sessions.length > 1 && (
-                    <div className="flex items-center gap-1">
-                      {cpState.sessions.map((s) => (
-                        <button
-                          key={s.session_id}
-                          type="button"
-                          onClick={() => setActiveSessionId(s.session_id)}
-                          className={`cursor-pointer rounded px-2 py-0.5 font-mono text-[11px] transition-colors ${
-                            s.session_id === activeSessionId
-                              ? "bg-bg-bubble font-medium text-fg"
-                              : "text-fg-subtle hover:bg-bg-surface hover:text-fg"
-                          }`}
-                        >
-                          {s.session_id}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  <div className="ml-auto flex items-center gap-1.5">
-                    {state.stream !== "Live" ? (
-                      <button
-                        type="button"
-                        onClick={handleConnect}
-                        className="console-pill-btn console-pill-btn--brand"
-                      >
-                        <RadioIcon className="size-3.5" />
-                        Connect SSE
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => bridge.syncLiveEvents()}
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-bg-surface px-2.5 py-1 text-xs font-medium text-fg-muted transition-colors hover:bg-bg-bubble hover:text-fg"
-                      >
-                        <RefreshIcon className="size-3.5" />
-                        Sync
-                      </button>
-                    )}
+              {isSessionDetailRoute && cpState.sessions.length > 1 && (
+                <div className="hidden items-center gap-1 xl:flex">
+                  {cpState.sessions.map((s) => (
                     <button
+                      key={s.session_id}
                       type="button"
-                      onClick={() => void handleCreateSession()}
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-bg-surface px-2.5 py-1 text-xs font-medium text-fg-muted transition-colors hover:bg-bg-bubble hover:text-fg"
-                    >
-                      <PlusIcon className="size-3.5" />
-                      New
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowInspector((v) => !v)}
-                      aria-pressed={showInspector}
-                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                        showInspector
-                          ? "bg-bg-bubble text-fg"
-                          : "bg-bg-surface text-fg-muted hover:bg-bg-bubble hover:text-fg"
+                      onClick={() => setActiveSessionId(s.session_id)}
+                      className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[11px] transition-colors ${
+                        s.session_id === activeSessionId
+                          ? "bg-bg-bubble font-medium text-fg"
+                          : "text-fg-subtle hover:bg-bg-surface hover:text-fg"
                       }`}
                     >
-                      <PanelRightIcon className="size-3.5" />
-                      Inspector
+                      {s.session_id}
                     </button>
-                  </div>
+                  ))}
                 </div>
+              )}
+            </div>
 
-                {/* v1 resource badges row */}
-                <div className="flex flex-wrap items-center gap-2">
-                  <StatusPill status={sessionStatus} />
+            {isSessionDetailRoute ? (
+              <div className="flex shrink-0 items-center gap-1.5">
+                <StatusPill status={sessionStatus} />
+                <span className="hidden lg:inline-flex">
                   <Badge
                     icon={<AgentIcon className="size-3.5" />}
                     label={activeAgentMeta?.agent_id ?? "agt_v2_demo"}
                     onClick={() => setActiveRoute("/agents")}
                   />
+                </span>
+                <span className="hidden xl:inline-flex">
                   <Badge
-                    icon={<BondIcon className="size-3.5" />}
-                    label={`${bondPlugins.length} Bonds`}
-                    onClick={() => setShowInspector(true)}
+                    label={
+                      watermarkEntries.length > 0
+                        ? watermarkEntries.map(([t, s]) => `${t}:${s}`).join(" ")
+                        : `main:${maxWatermarkSeq}`
+                    }
+                    title="Per-thread watermark"
                   />
-                  {watermarkEntries.map(([tid, seq]) => (
-                    <Badge key={tid} label={`${tid}:${seq}`} title="Per-thread watermark" />
-                  ))}
-                  {watermarkEntries.length === 0 && (
-                    <Badge label={`main:${maxWatermarkSeq}`} title="Per-thread watermark" />
-                  )}
-                </div>
+                </span>
 
-                {/* v1 wireless view tabs (Conversation | Trace) */}
-                <div role="tablist" aria-label="Session view" className="flex items-center gap-1">
+                <span className="mx-0.5 hidden h-4 w-px bg-border/80 sm:inline-block" aria-hidden="true" />
+
+                <div
+                  role="tablist"
+                  aria-label="Session view"
+                  className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-bg-surface p-0.5"
+                >
                   <ViewTab
                     label="Conversation"
                     active={sessionView === "chat"}
@@ -858,32 +799,69 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                     active={sessionView === "trace"}
                     onClick={() => setSessionView("trace")}
                   />
-                  {sessionView === "trace" && (
-                    <div className="ml-auto flex items-center gap-2">
-                      <span className="font-mono text-xs text-fg-subtle">
-                        {events.length} events
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => bridge.run((h) => h.dropStream)}
-                        className="console-pill-btn"
-                      >
-                        Drop Stream
-                      </button>
-                      {state.submit === "UnknownOutcome" && (
-                        <button
-                          type="button"
-                          onClick={() => bridge.run((h) => h.reconcileAmbiguousSubmit)}
-                          className="console-pill-btn console-pill-btn--warning"
-                        >
-                          Reconcile
-                        </button>
-                      )}
-                    </div>
-                  )}
                 </div>
-              </div>
 
+                {state.stream !== "Live" ? (
+                  <button
+                    type="button"
+                    onClick={handleConnect}
+                    className="console-pill-btn console-pill-btn--brand"
+                  >
+                    <RadioIcon className="size-3.5" />
+                    Connect SSE
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => bridge.syncLiveEvents()}
+                    title="Sync events"
+                    aria-label="Sync events"
+                    className="console-sidebar-icon-btn"
+                  >
+                    <RefreshIcon className="size-3.5" />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleCreateSession()}
+                  title="New session"
+                  aria-label="New session"
+                  className="console-sidebar-icon-btn"
+                >
+                  <PlusIcon className="size-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowInspector((v) => !v)}
+                  aria-pressed={showInspector}
+                  title="Toggle session inspector"
+                  className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
+                    showInspector
+                      ? "bg-bg-bubble text-fg"
+                      : "text-fg-muted hover:bg-bg-surface hover:text-fg"
+                  }`}
+                >
+                  <PanelRightIcon className="size-3.5" />
+                  <span className="hidden md:inline">Inspector</span>
+                </button>
+
+                {authPlugin.renderBadge(handleAuthenticate, state.auth)}
+              </div>
+            ) : (
+              <div className="flex shrink-0 items-center gap-2">
+                <StatusPill
+                  status={streamStatusTone(state.stream)}
+                  label={`Stream · ${state.stream}`}
+                />
+                {authPlugin.renderBadge(handleAuthenticate, state.auth)}
+              </div>
+            )}
+          </header>
+
+          {isSessionDetailRoute ? (
+            <main className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
               <div className="flex min-h-0 flex-1 overflow-hidden">
                 <div className="flex min-h-0 min-w-0 flex-1 flex-col">
                   {sessionView === "chat" ? (
@@ -899,6 +877,31 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                     />
                   ) : (
                     <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs text-fg-muted">
+                          <span className="font-mono">{events.length} events</span>
+                          <span>·</span>
+                          <span className="font-mono">cursor = (thread_id, thread_seq)</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => bridge.run((h) => h.dropStream)}
+                            className="console-pill-btn"
+                          >
+                            Drop Stream
+                          </button>
+                          {state.submit === "UnknownOutcome" && (
+                            <button
+                              type="button"
+                              onClick={() => bridge.run((h) => h.reconcileAmbiguousSubmit)}
+                              className="console-pill-btn console-pill-btn--warning"
+                            >
+                              Reconcile
+                            </button>
+                          )}
+                        </div>
+                      </div>
                       <div className="console-data-table-wrap">
                         <table className="console-data-table">
                           <thead className="console-data-head">
@@ -941,14 +944,14 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                   )}
                 </div>
 
-                {/* v1-style toggleable right Inspector drawer (closed by default) */}
+                {/* Toggleable right Inspector drawer (closed by default) */}
                 {showInspector && (
                   <aside
                     className="w-[348px] shrink-0 space-y-3 overflow-y-auto border-l border-border/70 bg-bg p-4"
                     aria-label="Session inspector"
                   >
                     <section className="console-property-group">
-                      <h2 className="console-property-group-title">FSM &amp; POMDP Telemetry</h2>
+                      <h2 className="console-property-group-title">Session Telemetry</h2>
                       <dl className="console-property-list">
                         <div className="console-property-row">
                           <dt>Stream</dt>

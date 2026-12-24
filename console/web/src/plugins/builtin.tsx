@@ -10,13 +10,6 @@ import {
 import { Badge, StatusPill } from "../components/Badge.tsx";
 import type { AuthPluginUi, BondPluginUi } from "./types.ts";
 
-function mapAuthTone(status: string): "completed" | "running" | "errored" | "idle" {
-  if (status === "Authenticated") return "completed";
-  if (status === "Authenticating") return "running";
-  if (status === "Expired") return "errored";
-  return "idle";
-}
-
 function BondPageShell({
   title,
   subtitle,
@@ -87,9 +80,10 @@ export const createApiKeyAuthPluginUi = (apiKey = "oma_dev_local"): AuthPluginUi
   label: "API Key Auth",
   layer: makeApiKeyAuthPluginLayer({ apiKey, workspaceId: "default" }),
   renderBadge: (onAuthenticate, status) => (
-    <div className="flex items-center gap-2">
-      <StatusPill status={mapAuthTone(status)} label={`Auth · ${status}`} />
-      {status !== "Authenticated" && (
+    <div className="flex items-center gap-1.5">
+      {status === "Authenticated" ? (
+        <StatusPill status="completed" label="API Key" />
+      ) : (
         <button
           type="button"
           onClick={onAuthenticate}
@@ -115,9 +109,10 @@ export const createOidcCookieAuthPluginUi = (
     workspaceId: "default",
   }),
   renderBadge: (onAuthenticate, status) => (
-    <div className="flex items-center gap-2">
-      <StatusPill status={mapAuthTone(status)} label={`OIDC · ${status}`} />
-      {status !== "Authenticated" && (
+    <div className="flex items-center gap-1.5">
+      {status === "Authenticated" ? (
+        <StatusPill status="completed" label="OIDC" />
+      ) : (
         <button
           type="button"
           onClick={onAuthenticate}
