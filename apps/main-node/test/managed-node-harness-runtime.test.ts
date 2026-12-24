@@ -333,6 +333,55 @@ describe("ManagedNodeHarnessRuntime", () => {
     }]);
   });
 
+  describe("durable tool dispatch", () => {
+    const call = { toolCallId: "call1", toolName: "bash", args: { command: "pwd" }, concurrency: "exclusive" } as const;
+
+    async function setup(output: () => Promise<void>, sessionThreadId = "sthr_primary") {
+      const { ManagedNodeHarnessRuntime } = await import("../../../packages/control-plane-node/src/lib/node-managed-harness-runtime");
+      const enqueued: string[] = [];
+      const runtime = new ManagedNodeHarnessRuntime({
+        initialEvents: [], events: [], sessionThreadId, sandbox: {} as SandboxExecutor,
+        output, clock: { now: () => new Date(0) }, ids: { nextEventId: () => "event_x" },
+        toolDispatcher: {
+          async dispatch(input) {
+            enqueued.push(input.toolCallId);
+            return { status: "succeeded", pending: true, isError: false };
+          },
+        },
+      });
+      runtime.broadcast({ type: "agent.tool_use", id: call.toolCallId, name: call.toolName, input: call.args });
+      return { runtime, enqueued };
+    }
+
+    it.each(["sthr_primary", "sthr_child"])("waits for the tool call to be recorded on %s before enqueue", async thread => {
+      const recorded = Promise.withResolvers<void>();
+      const { runtime, enqueued } = await setup(() => recorded.promise, thread);
+      const pending = runtime.toolDispatcher!.dispatch(call, new AbortController().signal);
+      await Promise.resolve();
+      expect(enqueued).toEqual([]);
+      recorded.resolve();
+      await expect(pending).resolves.toMatchObject({ pending: true });
+      expect(enqueued).toEqual(["call1"]);
+    });
+
+    it("never enqueues when projecting the call fails", async () => {
+      const { runtime, enqueued } = await setup(async () => { throw new Error("projection failed"); });
+      await expect(runtime.toolDispatcher!.dispatch(call, new AbortController().signal)).rejects.toThrow("projection failed");
+      expect(enqueued).toEqual([]);
+    });
+
+    it("honors cancellation while the tool call is being recorded", async () => {
+      const recorded = Promise.withResolvers<void>();
+      const { runtime, enqueued } = await setup(() => recorded.promise);
+      const controller = new AbortController();
+      const pending = runtime.toolDispatcher!.dispatch(call, controller.signal);
+      controller.abort(new Error("cancelled"));
+      recorded.resolve();
+      await expect(pending).rejects.toThrow("cancelled");
+      expect(enqueued).toEqual([]);
+    });
+  });
+
   it("advertises steering only when wired and appends steered inputs to this turn's history", async () => {
     const { ManagedNodeHarnessRuntime } = await import("../../../packages/control-plane-node/src/lib/node-managed-harness-runtime");
     const base = {
