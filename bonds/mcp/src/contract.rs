@@ -387,26 +387,83 @@ pub struct McpLeaseRecord {
     pub updated_at_ms: i64,
 }
 
+/// Summary of mid-window capability drift between `frozen_schema_sha256` and live `schema_sha256`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSchemaDriftSummary {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub modified: Vec<String>,
+}
+
+impl McpSchemaDriftSummary {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.modified.is_empty()
+    }
+}
+
+/// Computes deterministic capability drift between the Compaction-frozen prior schema and
+/// the latest observed live schema so Brain can emit a tail POMDP drift signal without
+/// mutating the frozen `tools[]` prefix.
+pub fn diff_frozen_and_live_tools(
+    frozen: &[McpToolDefinition],
+    live: &[McpToolDefinition],
+) -> McpSchemaDriftSummary {
+    let mut frozen_map: BTreeMap<&str, &McpToolDefinition> = BTreeMap::new();
+    for t in frozen {
+        frozen_map.insert(t.name.as_str(), t);
+    }
+    let mut live_map: BTreeMap<&str, &McpToolDefinition> = BTreeMap::new();
+    for t in live {
+        live_map.insert(t.name.as_str(), t);
+    }
+
+    let mut summary = McpSchemaDriftSummary::default();
+    for (name, live_def) in &live_map {
+        match frozen_map.get(name) {
+            None => summary.added.push((*name).to_string()),
+            Some(frozen_def) if frozen_def != live_def => {
+                summary.modified.push((*name).to_string());
+            }
+            Some(_) => {}
+        }
+    }
+    for name in frozen_map.keys() {
+        if !live_map.contains_key(name) {
+            summary.removed.push((*name).to_string());
+        }
+    }
+    summary
+}
+
+fn sanitize_untrusted_inline_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '<' | '>' => ' ',
+            c if c.is_control() => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
 /// Builds a compact untrusted-data-safe directory index from frozen MCP schemas
-/// without leaking full JSON schemas into the initial LLM prompt.
+/// without leaking full JSON schemas or control/tag-spoofing characters into the LLM prompt.
 pub fn build_compact_catalog_index(
     servers: &[(String, Vec<McpToolDefinition>)],
 ) -> Vec<McpCatalogSummaryEntry> {
     let mut out = Vec::new();
     for (server_name, tools) in servers {
         for tool in tools {
-            let summary: String = tool
-                .description
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(120)
-                .collect();
+            let summary = sanitize_untrusted_inline_text(&tool.description, 120);
             let effective = tool.effective_annotations();
             out.push(McpCatalogSummaryEntry {
-                server_name: server_name.clone(),
-                tool_name: tool.name.clone(),
+                server_name: sanitize_untrusted_inline_text(server_name, 64),
+                tool_name: sanitize_untrusted_inline_text(&tool.name, 64),
                 summary,
                 read_only: effective.read_only_hint.unwrap_or(tool.read_only),
                 annotations: Some(effective),

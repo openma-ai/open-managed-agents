@@ -572,7 +572,11 @@ impl BrainRunner {
         };
 
         // Load frozen MCP catalog context (0ms when Ready; up to 3s grace window when Pending)
+        // and deterministically restore `activated_tools` / `unlocked_tools` from EventLog!
         let mut mcp_ctx = self.load_mcp_context(key).await;
+        if let Some(mcp_port) = &self.mcp_port {
+            mcp_port.restore_activated_from_events(&mut mcp_ctx, &cached_events);
+        }
 
         // 3. Provision & Claim Environment Bond session via narrow `EnvironmentBondFactory` port
         let env_bond: Arc<dyn EnvironmentSession> = match self
@@ -824,8 +828,9 @@ impl BrainRunner {
                             .params
                             .get("route")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("cloud")
-                            .to_string();
+                            .map(str::to_string)
+                            .or_else(|| mcp_ctx.server_routes.get(&server_name).cloned())
+                            .unwrap_or_else(|| "cloud".to_string());
                         let arguments = action
                             .params
                             .get("arguments")
@@ -1130,8 +1135,9 @@ impl BrainRunner {
                                     .params
                                     .get("route")
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or("cloud")
-                                    .to_string();
+                                    .map(str::to_string)
+                                    .or_else(|| mcp_ctx.server_routes.get(&server_name).cloned())
+                                    .unwrap_or_else(|| "cloud".to_string());
                                 let arguments = action
                                     .params
                                     .get("arguments")

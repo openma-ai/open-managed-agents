@@ -5,8 +5,14 @@
 //! `Policy`, `OpaquePolicy`, `Action`, `Observation`, `Shield`, `Environment`,
 //! `GoalCriterion`, `Budget`. External CMA wire terms live in `crate::protocol`.
 
+pub mod channel_belief;
 pub mod scheduler;
 
+pub use channel_belief::{
+    CapabilityChannelBelief, ChannelObservation, ChannelReachability, ChannelShieldDecision,
+    ChannelTailSignal, PriorDriftState, evaluate_channel_action, should_renew_prior_window,
+    update_channel_belief,
+};
 pub use scheduler::{
     ActionScope, BuildScope, FsScope, MAX_SCOREBOARD_CHUNK, NetScope, ScoreboardDag,
     ScoreboardNode, SpeculativePrefetchKey, ToolHintProfile, TurnControl, VcsScope,
