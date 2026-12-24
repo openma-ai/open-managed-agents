@@ -94,26 +94,26 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
 
     // 3. CAS #1 acquire_lease & contention guard + CAS #2 renew_lease
     let lease_a = store
-        .acquire_lease(&main_key, 0, "brain_a", 1020, 5000)
+        .acquire_lease(&main_key, 0, "controller_a", 1020, 5000)
         .await
         .unwrap();
     assert_eq!(lease_a.epoch, 1);
     assert!(matches!(
-        store.acquire_lease(&main_key, 1, "brain_b", 2000, 5000).await,
+        store.acquire_lease(&main_key, 1, "controller_b", 2000, 5000).await,
         Err(StorageError::CasConflict { .. })
     ));
 
     let renewed = store
-        .renew_lease(&main_key, 1, "brain_a", 2000, 5000)
+        .renew_lease(&main_key, 1, "controller_a", 2000, 5000)
         .await
         .unwrap();
     assert_eq!(renewed.lease_expires_at_ms, 7000);
     assert!(matches!(
-        store.renew_lease(&main_key, 1, "brain_b", 2100, 5000).await,
+        store.renew_lease(&main_key, 1, "controller_b", 2100, 5000).await,
         Err(StorageError::LeaseFenceRejected { expected_epoch: 1 })
     ));
 
-    // 4. Concurrent steering input #2 while brain_a holds epoch 1
+    // 4. Concurrent steering input #2 while controller_a holds epoch 1
     let (h2, _) = store
         .append_user_events(
             &main_key,
@@ -137,7 +137,7 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
     let (h3, _) = store
         .commit_runner_events(
             &main_key,
-            "brain_a",
+            "controller_a",
             1,
             &[NewEventInput {
                 event_id: format!("sevt_{ns}_3"),
@@ -167,7 +167,7 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
 
     // 6. CAS #5 settle_thread consumes #1, MUST keep ready_kind="immediate" because last_input_seq=2 > 1
     let settled = store
-        .settle_thread(&main_key, "brain_a", 1, 3, 1, 2300)
+        .settle_thread(&main_key, "controller_a", 1, 3, 1, 2300)
         .await
         .unwrap();
     assert_eq!(settled.phase, "idle");
@@ -178,7 +178,7 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
 
     // 7. Runner B acquires epoch 2; stale Runner A epoch 1 write MUST be rejected atomically
     let lease_b = store
-        .acquire_lease(&main_key, 1, "brain_b", 2301, 5000)
+        .acquire_lease(&main_key, 1, "controller_b", 2301, 5000)
         .await
         .unwrap();
     assert_eq!(lease_b.epoch, 2);
@@ -186,7 +186,7 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
     let zombie_write = store
         .commit_runner_events(
             &main_key,
-            "brain_a",
+            "controller_a",
             1,
             &[NewEventInput {
                 event_id: format!("sevt_{ns}_zombie"),
@@ -328,13 +328,13 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
     let park_key = ThreadKey::new(&ws, &sess, "park_thread");
     store.ensure_thread(&park_key, 8000).await.unwrap();
     let p_lease = store
-        .acquire_lease(&park_key, 0, "brain_park", 8001, 5000)
+        .acquire_lease(&park_key, 0, "controller_park", 8001, 5000)
         .await
         .unwrap();
     let (p_use, _) = store
         .commit_runner_events(
             &park_key,
-            "brain_park",
+            "controller_park",
             p_lease.epoch,
             &[NewEventInput {
                 event_id: format!("sevt_{ns}_park_use"),
@@ -360,7 +360,7 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
         .await
         .unwrap();
     let parked = store
-        .park_thread_for_calls(&park_key, "brain_park", p_lease.epoch, p_use.applied_seq, 0, 1, 8010)
+        .park_thread_for_calls(&park_key, "controller_park", p_lease.epoch, p_use.applied_seq, 0, 1, 8010)
         .await
         .unwrap();
     assert_eq!(parked.phase, "requires_action");

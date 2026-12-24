@@ -1,6 +1,6 @@
 [package]
 name = "openma-host"
-description = "Single-binary and distributed microservice host for Open Managed Agents v2 (--role=all|api|brain|env-bond)."
+description = "Single-binary and distributed microservice host for Open Managed Agents v2 (--role=all|api|controller|mcp-bond|env-bond)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

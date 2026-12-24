@@ -141,9 +141,9 @@ async fn matter_bridge_dedups_inbound_webhooks_and_wakes_cold_hibernation_on_rep
     assert_eq!(head_after_in.applied_seq, 1);
     assert_eq!(head_after_in.ready_kind, "immediate");
 
-    // 3. Brain claims lease, emits agent.custom_tool_use(matter_reply), and parks Cold (`requires_action`)
+    // 3. EpisodeController claims lease, emits agent.custom_tool_use(matter_reply), and parks Cold (`requires_action`)
     let lease = kernel_store
-        .acquire_lease(&key, 0, "brain-1", 1_500, 30_000)
+        .acquire_lease(&key, 0, "controller-1", 1_500, 30_000)
         .await
         .expect("acquire lease");
     let call_ev = NewEventInput {
@@ -171,11 +171,11 @@ async fn matter_bridge_dedups_inbound_webhooks_and_wakes_cold_hibernation_on_rep
         now_ms: 1_600,
     };
     let (h2, _) = kernel_store
-        .commit_runner_events(&key, "brain-1", lease.epoch, &[call_ev], &patch)
+        .commit_runner_events(&key, "controller-1", lease.epoch, &[call_ev], &patch)
         .await
         .expect("commit call");
     kernel_store
-        .park_thread_for_calls(&key, "brain-1", lease.epoch, h2.applied_seq, 1, 1, 1_700)
+        .park_thread_for_calls(&key, "controller-1", lease.epoch, h2.applied_seq, 1, 1, 1_700)
         .await
         .expect("park cold");
 

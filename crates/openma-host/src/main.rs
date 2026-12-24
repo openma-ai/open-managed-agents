@@ -1,4 +1,4 @@
-//! Open Managed Agents v2 Host Binary (`--role=all|api|brain|mcp-bond|env-bond`, `--trial "<prompt>"`).
+//! Open Managed Agents v2 Host Binary (`--role=all|api|controller|mcp-bond|env-bond`, `--trial "<prompt>"`).
 
 #![forbid(unsafe_code)]
 
@@ -22,7 +22,7 @@ use openma_host::bond_adapters::{
     MatterBondPortAdapter, McpBondPortAdapter, RemoteEnvironmentBondFactory,
     ServerToolBondPortAdapter, VaultMcpCredentialProvider,
 };
-use openma_host::brain::{BrainConfig, BrainRunner};
+use openma_host::controller::{ControllerConfig, EpisodeController};
 use openma_host::model_port::DefaultModelPort;
 use openma_host::ports::EnvironmentBondFactory;
 use openma_storage::StoragePort;
@@ -32,7 +32,7 @@ use openma_storage::sqlx_store::{SqlxMysqlStorage, SqlxPostgresStorage, SqlxSqli
 pub enum HostRole {
     All,
     Api,
-    Brain,
+    Controller,
     McpBond,
     EnvBond,
 }
@@ -42,11 +42,11 @@ impl HostRole {
         match raw {
             "all" => Ok(Self::All),
             "api" => Ok(Self::Api),
-            "brain" => Ok(Self::Brain),
+            "controller" => Ok(Self::Controller),
             "mcp-bond" => Ok(Self::McpBond),
             "env-bond" => Ok(Self::EnvBond),
             other => Err(format!(
-                "invalid --role '{other}'; expected one of: all, api, brain, mcp-bond, env-bond"
+                "invalid --role '{other}'; expected one of: all, api, controller, mcp-bond, env-bond"
             )),
         }
     }
@@ -124,28 +124,28 @@ async fn run_local_trial(
     }
 
     let env_factory = Arc::new(LocalEnvironmentBondFactory::new(workdir.clone()));
-    let mut brain_runner = BrainRunner::new(
+    let mut controller_runner = EpisodeController::new(
         storage.clone(),
         state.doorbell.clone(),
-        state.brain_wake.clone(),
+        state.controller_wake.clone(),
         Arc::new(DefaultModelPort::new()),
         env_factory,
-        BrainConfig {
-            owner_id: "brain_trial_1".to_string(),
-            ..BrainConfig::default()
+        ControllerConfig {
+            owner_id: "controller_trial_1".to_string(),
+            ..ControllerConfig::default()
         },
     );
     if let Some(ref mp) = mcp_port {
-        brain_runner = brain_runner.with_mcp_port(
+        controller_runner = controller_runner.with_mcp_port(
             mp.clone(),
             state.mcp_wake.clone(),
             state.mcp_ready_notify.clone(),
         );
     }
-    let brain = Arc::new(brain_runner);
+    let controller = Arc::new(controller_runner);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let brain_task = tokio::spawn(brain.run_until(async move {
+    let controller_task = tokio::spawn(controller.run_until(async move {
         let _ = shutdown_rx.await;
     }));
 
@@ -163,7 +163,7 @@ async fn run_local_trial(
             ms,
             transport,
             state.mcp_wake.clone(),
-            state.brain_wake.clone(),
+            state.controller_wake.clone(),
             state.mcp_ready_notify.clone(),
             Some(state.doorbell.clone()),
             McpWorkerConfig::default(),
@@ -312,7 +312,7 @@ async fn run_local_trial(
     );
 
     let _ = shutdown_tx.send(());
-    let _ = brain_task.await;
+    let _ = controller_task.await;
     if let Some(tx) = mcp_shutdown_tx {
         let _ = tx.send(());
     }
@@ -399,7 +399,7 @@ async fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "openma-host v2\n  --role <all|api|brain|mcp-bond|env-bond>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --workdir <sandbox_root_dir>\n  --env-bond-url <http://127.0.0.1:8790>\n  --trial <prompt> [--mcp-server openma-docs] [--provider local-demo|anthropic|openai|gemini] [--model <id>]\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
+                    "openma-host v2\n  --role <all|api|controller|mcp-bond|env-bond>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --workdir <sandbox_root_dir>\n  --env-bond-url <http://127.0.0.1:8790>\n  --trial <prompt> [--mcp-server openma-docs] [--provider local-demo|anthropic|openai|gemini] [--model <id>]\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
                 );
                 return;
             }
@@ -461,27 +461,27 @@ async fn main() {
         )));
     }
 
-    if matches!(role, HostRole::All | HostRole::Brain) {
+    if matches!(role, HostRole::All | HostRole::Controller) {
         let env_factory: Arc<dyn EnvironmentBondFactory> = match env_bond_url {
             Some(url) => Arc::new(RemoteEnvironmentBondFactory::new(url)),
             None => Arc::new(LocalEnvironmentBondFactory::new(workdir)),
         };
-        let mut brain = BrainRunner::new(
+        let mut controller = EpisodeController::new(
             storage.clone(),
             state.doorbell.clone(),
-            state.brain_wake.clone(),
+            state.controller_wake.clone(),
             Arc::new(DefaultModelPort::new()),
             env_factory,
-            BrainConfig::default(),
+            ControllerConfig::default(),
         );
         if let Some(ref mp) = mcp_port {
-            brain = brain.with_mcp_port(
+            controller = controller.with_mcp_port(
                 mp.clone(),
                 state.mcp_wake.clone(),
                 state.mcp_ready_notify.clone(),
             );
         }
-        tokio::spawn(Arc::new(brain).run_until(std::future::pending()));
+        tokio::spawn(Arc::new(controller).run_until(std::future::pending()));
     }
 
     if matches!(role, HostRole::All | HostRole::McpBond) {
@@ -495,7 +495,7 @@ async fn main() {
                 ms,
                 transport,
                 state.mcp_wake.clone(),
-                state.brain_wake.clone(),
+                state.controller_wake.clone(),
                 state.mcp_ready_notify.clone(),
                 Some(state.doorbell.clone()),
                 McpWorkerConfig::default(),
@@ -586,7 +586,7 @@ mod tests {
     fn parses_all_host_roles() {
         assert_eq!(HostRole::parse("all").unwrap(), HostRole::All);
         assert_eq!(HostRole::parse("api").unwrap(), HostRole::Api);
-        assert_eq!(HostRole::parse("brain").unwrap(), HostRole::Brain);
+        assert_eq!(HostRole::parse("controller").unwrap(), HostRole::Controller);
         assert_eq!(HostRole::parse("mcp-bond").unwrap(), HostRole::McpBond);
         assert_eq!(HostRole::parse("env-bond").unwrap(), HostRole::EnvBond);
         assert!(HostRole::parse("invalid").is_err());

@@ -1,6 +1,6 @@
-//! Narrow Ring 3 Runtime Ports decoupling `api.rs` and `brain.rs` from concrete Outer Bonds.
+//! Narrow Ring 3 Runtime Ports decoupling `api.rs` and `controller.rs` from concrete Outer Bonds.
 //!
-//! `api.rs` and `brain.rs` depend ONLY on these traits — never on concrete `openma-bond-*` crates.
+//! `api.rs` and `controller.rs` depend ONLY on these traits — never on concrete `openma-bond-*` crates.
 //! Concrete Bond adapters are wired exclusively in `bond_adapters.rs` and the composition root `main.rs`.
 
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use openma_core::protocol::SessionEventRecord;
 use openma_storage::ThreadKey;
 use tokio::sync::Notify;
 
-/// Active leased sandbox session abstraction used by `BrainRunner`.
+/// Active leased sandbox session abstraction used by `EpisodeController`.
 /// `Send + Sync` with `&self` `step_async` so Scoreboard DAG ready actions execute concurrently!
 #[async_trait]
 pub trait EnvironmentSession: Send + Sync {
@@ -44,7 +44,7 @@ pub trait EnvironmentBondFactory: Send + Sync {
     ) -> Result<Arc<dyn EnvironmentSession>, String>;
 }
 
-/// Compact, Prompt-Cache-frozen MCP catalog view exposed to `BrainRunner` without leaking
+/// Compact, Prompt-Cache-frozen MCP catalog view exposed to `EpisodeController` without leaking
 /// private MCP Bond storage tables or concrete MCP SDK types into Ring 3.
 #[derive(Debug, Clone, Default)]
 pub struct McpCatalogSnapshot {
@@ -82,7 +82,7 @@ impl McpCatalogSnapshot {
     }
 }
 
-/// Narrow EventLog-decoupled MCP Bond port used by `api.rs` and `brain.rs`.
+/// Narrow EventLog-decoupled MCP Bond port used by `api.rs` and `controller.rs`.
 #[async_trait]
 pub trait McpBondPort: Send + Sync {
     async fn register_session_servers_pending(
@@ -148,7 +148,7 @@ pub trait McpBondPort: Send + Sync {
 }
 
 /// Narrow Ring 3 port for invoking a Durable `code_mode` script turn without coupling
-/// `api.rs` or `brain.rs` to concrete `openma-bond-code-mode` internals.
+/// `api.rs` or `controller.rs` to concrete `openma-bond-code-mode` internals.
 #[async_trait]
 pub trait CodeModeBondPort: Send + Sync {
     #[allow(clippy::too_many_arguments)]
@@ -182,7 +182,7 @@ pub trait MatterBondPort: Send + Sync {
 }
 
 /// Narrow Ring 3 port for shielded Server Tools (`web_fetch`, `web_search`) without coupling
-/// `api.rs` or `brain.rs` to concrete `openma-bond-server-tool` internals.
+/// `api.rs` or `controller.rs` to concrete `openma-bond-server-tool` internals.
 #[async_trait]
 pub trait ServerToolBondPort: Send + Sync {
     async fn invoke(

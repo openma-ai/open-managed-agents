@@ -1,6 +1,6 @@
 //! Independent EventLog-driven `McpBondWorker` component.
 //!
-//! Runs identically whether spawned in-process alongside `BrainRunner` (`--role=all`)
+//! Runs identically whether spawned in-process alongside `EpisodeController` (`--role=all`)
 //! or deployed in a separate process/pool (`--role=mcp-bond`):
 //! 1. Claims `mcp_leases` via CAS monotonic `generation` (isolated from sandbox `work_leases`).
 //! 2. Drives `mcp_bond_discovery_v1` ILVM runtime verification on every server discovery/call.
@@ -9,7 +9,7 @@
 //! 4. Polls `agent.mcp_tool_use` from `StoragePort` EventLog, appends idempotent `session.mcp_delivered`
 //!    (`dedupe_key = "mcp_delivered:{call_id}"`), calls `McpTransport::call_tool` ONCE (strict non-replay
 //!    on `Ambiguous`), appends `user.mcp_tool_result` (`dedupe_key = "mcp_result:{call_id}"`,
-//!    `is_user_input: true`), and wakes the Brain via optional `Notify` / event sink.
+//!    `is_user_input: true`), and wakes the `EpisodeController` via optional `Notify` / event sink.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -85,7 +85,7 @@ pub struct McpBondWorker {
     mcp_store: Arc<dyn McpBondStore>,
     transport: Arc<dyn McpTransport>,
     mcp_wake: Arc<Notify>,
-    brain_wake: Arc<Notify>,
+    controller_wake: Arc<Notify>,
     mcp_ready_notify: Arc<Notify>,
     event_sink: Option<Arc<dyn McpEventSink>>,
     prefetch: Option<Arc<dyn PrefetchStagingPort>>,
@@ -100,7 +100,7 @@ impl McpBondWorker {
         mcp_store: Arc<dyn McpBondStore>,
         transport: Arc<dyn McpTransport>,
         mcp_wake: Arc<Notify>,
-        brain_wake: Arc<Notify>,
+        controller_wake: Arc<Notify>,
         mcp_ready_notify: Arc<Notify>,
         event_sink: Option<Arc<dyn McpEventSink>>,
         config: McpWorkerConfig,
@@ -110,7 +110,7 @@ impl McpBondWorker {
             mcp_store,
             transport,
             mcp_wake,
-            brain_wake,
+            controller_wake,
             mcp_ready_notify,
             event_sink,
             prefetch: None,
@@ -311,7 +311,7 @@ impl McpBondWorker {
                             )
                             .await;
                         self.mcp_ready_notify.notify_waiters();
-                        self.brain_wake.notify_one();
+                        self.controller_wake.notify_one();
                     }
                     return;
                 }
@@ -341,7 +341,7 @@ impl McpBondWorker {
                         )
                         .await;
                     self.mcp_ready_notify.notify_waiters();
-                    self.brain_wake.notify_one();
+                    self.controller_wake.notify_one();
                     return;
                 }
                 McpListOutcome::TransientError { code, message } => {
@@ -376,7 +376,7 @@ impl McpBondWorker {
                         )
                         .await;
                     self.mcp_ready_notify.notify_waiters();
-                    self.brain_wake.notify_one();
+                    self.controller_wake.notify_one();
                     return;
                 }
             }
@@ -807,12 +807,12 @@ impl McpBondWorker {
                 }
 
                 // 3. Coalesced Worker write-back: 1 atomic CAS writes all `k` results and decrements
-                //    `open_calls_count -= k`, closing & waking the Brain when `open_calls_count == 0`!
+                //    `open_calls_count -= k`, closing & waking the EpisodeController when `open_calls_count == 0`!
                 if !result_evs.is_empty()
                     && let Ok(committed) = self.append_events_cas(key, &result_evs).await
                 {
                     self.notify_committed(&committed).await;
-                    self.brain_wake.notify_one();
+                    self.controller_wake.notify_one();
                 }
             }
         }

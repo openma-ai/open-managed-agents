@@ -12,7 +12,7 @@ use openma_core::protocol::SessionEventRecord;
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::ApiKeyAuthShell;
 use openma_host::bond_adapters::{LocalEnvironmentBondFactory, McpBondPortAdapter};
-use openma_host::brain::{BrainConfig, BrainRunner};
+use openma_host::controller::{ControllerConfig, EpisodeController};
 use openma_host::doorbell::SessionDoorbell;
 use openma_host::idempotency::{HttpIdempotencyStore, IdemLookup};
 use openma_host::model_port::DefaultModelPort;
@@ -31,19 +31,19 @@ async fn live_local_harness_runs_full_pomdp_episode_with_real_sandbox_tools_and_
         .as_nanos();
     let workdir = std::env::temp_dir().join(format!("openma-v2-trial-test-{stamp}"));
 
-    let brain = Arc::new(BrainRunner::new(
+    let controller = Arc::new(EpisodeController::new(
         storage,
         state.doorbell.clone(),
-        state.brain_wake.clone(),
+        state.controller_wake.clone(),
         Arc::new(DefaultModelPort::new()),
         Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
-        BrainConfig {
-            owner_id: "brain_test_1".to_string(),
-            ..BrainConfig::default()
+        ControllerConfig {
+            owner_id: "controller_test_1".to_string(),
+            ..ControllerConfig::default()
         },
     ));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let brain_task = tokio::spawn(brain.run_until(async move {
+    let controller_task = tokio::spawn(controller.run_until(async move {
         let _ = shutdown_rx.await;
     }));
 
@@ -169,7 +169,7 @@ async fn live_local_harness_runs_full_pomdp_episode_with_real_sandbox_tools_and_
     assert_eq!(head["calls_settled_seq"], head["applied_seq"]);
 
     let _ = shutdown_tx.send(());
-    let _ = brain_task.await;
+    let _ = controller_task.await;
     server_task.abort();
     let _ = std::fs::remove_dir_all(&workdir);
 }
@@ -191,20 +191,20 @@ async fn concurrent_8_sessions_on_file_wal_sqlite_complete_without_busy() {
     let state = AppState::new(storage.clone(), auth);
 
     let workdir = root.join("sandboxes");
-    let brain = Arc::new(BrainRunner::new(
+    let controller = Arc::new(EpisodeController::new(
         storage,
         state.doorbell.clone(),
-        state.brain_wake.clone(),
+        state.controller_wake.clone(),
         Arc::new(DefaultModelPort::new()),
         Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
-        BrainConfig {
-            owner_id: "brain_wal_1".to_string(),
+        ControllerConfig {
+            owner_id: "controller_wal_1".to_string(),
             max_concurrent_episodes: 8,
-            ..BrainConfig::default()
+            ..ControllerConfig::default()
         },
     ));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let brain_task = tokio::spawn(brain.run_until(async move {
+    let controller_task = tokio::spawn(controller.run_until(async move {
         let _ = shutdown_rx.await;
     }));
 
@@ -319,7 +319,7 @@ async fn concurrent_8_sessions_on_file_wal_sqlite_complete_without_busy() {
     }
 
     let _ = shutdown_tx.send(());
-    let _ = brain_task.await;
+    let _ = controller_task.await;
     server_task.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -480,7 +480,7 @@ async fn doorbell_prunes_idle_channels_and_idempotency_enforces_capacity_bound()
 }
 
 #[tokio::test]
-async fn colocated_brain_and_mcp_bond_worker_complete_full_eventlog_mcp_loop() {
+async fn colocated_controller_and_mcp_bond_worker_complete_full_eventlog_mcp_loop() {
     let storage = Arc::new(SqlxSqliteStorage::connect("sqlite::memory:").await.unwrap());
     let mcp_store = Arc::new(
         SqlxSqliteMcpBondStore::from_pool(storage.pool().clone())
@@ -499,17 +499,17 @@ async fn colocated_brain_and_mcp_bond_worker_complete_full_eventlog_mcp_loop() {
         .as_nanos();
     let workdir = std::env::temp_dir().join(format!("openma-v2-mcp-e2e-{stamp}"));
 
-    // 1. Spawn BrainRunner (ZERO direct MCP transport / worker references!)
-    let brain = Arc::new(
-        BrainRunner::new(
+    // 1. Spawn EpisodeController (ZERO direct MCP transport / worker references!)
+    let controller = Arc::new(
+        EpisodeController::new(
             storage.clone(),
             state.doorbell.clone(),
-            state.brain_wake.clone(),
+            state.controller_wake.clone(),
             Arc::new(DefaultModelPort::new()),
             Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
-            BrainConfig {
-                owner_id: "brain_mcp_1".to_string(),
-                ..BrainConfig::default()
+            ControllerConfig {
+                owner_id: "controller_mcp_1".to_string(),
+                ..ControllerConfig::default()
             },
         )
         .with_mcp_port(
@@ -518,9 +518,9 @@ async fn colocated_brain_and_mcp_bond_worker_complete_full_eventlog_mcp_loop() {
             state.mcp_ready_notify.clone(),
         ),
     );
-    let (brain_stop_tx, brain_stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let brain_task = tokio::spawn(brain.run_until(async move {
-        let _ = brain_stop_rx.await;
+    let (controller_stop_tx, controller_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let controller_task = tokio::spawn(controller.run_until(async move {
+        let _ = controller_stop_rx.await;
     }));
 
     // 2. Spawn independent McpBondWorker co-located in the same process, communicating ONLY via EventLog + MCP store
@@ -529,7 +529,7 @@ async fn colocated_brain_and_mcp_bond_worker_complete_full_eventlog_mcp_loop() {
         mcp_store,
         Arc::new(DemoMcpTransport::new()),
         state.mcp_wake.clone(),
-        state.brain_wake.clone(),
+        state.controller_wake.clone(),
         state.mcp_ready_notify.clone(),
         Some(state.doorbell.clone()),
         McpWorkerConfig::default(),
@@ -636,10 +636,10 @@ async fn colocated_brain_and_mcp_bond_worker_complete_full_eventlog_mcp_loop() {
             "session.status_running",
             "agent.tool_use",        // Epistemic tool_search progressive disclosure
             "agent.tool_result",     // Full schema returned for matched tool
-            "agent.mcp_tool_use",    // Brain emits EventLog MCP call
+            "agent.mcp_tool_use",    // EpisodeController emits EventLog MCP call
             "session.mcp_delivered", // Independent McpBondWorker marks delivery
             "user.mcp_tool_result",  // Independent McpBondWorker writes result to EventLog
-            "agent.mcp_tool_result", // Brain consumes EventLog result
+            "agent.mcp_tool_result", // EpisodeController consumes EventLog result
             "agent.message",         // Final answer with verified MCP observation
             "session.status_idle",
         ]
@@ -662,9 +662,9 @@ async fn colocated_brain_and_mcp_bond_worker_complete_full_eventlog_mcp_loop() {
     assert_eq!(head["calls_settled_seq"], head["applied_seq"]);
     assert_eq!(head["consumed_input_seq"], head["last_input_seq"]);
 
-    let _ = brain_stop_tx.send(());
+    let _ = controller_stop_tx.send(());
     let _ = mcp_stop_tx.send(());
-    let _ = brain_task.await;
+    let _ = controller_task.await;
     let _ = mcp_task.await;
     server_task.abort();
     let _ = std::fs::remove_dir_all(&workdir);
@@ -701,7 +701,7 @@ impl McpTransport for SlowDemoMcpTransport {
 }
 
 #[tokio::test]
-async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on_brain_2_epoch_2() {
+async fn slow_mcp_parks_controller_1_into_cold_hibernation_and_resumes_statelessly_on_controller_2_epoch_2() {
     let storage = Arc::new(SqlxSqliteStorage::connect("sqlite::memory:").await.unwrap());
     let mcp_store = Arc::new(
         SqlxSqliteMcpBondStore::from_pool(storage.pool().clone())
@@ -728,7 +728,7 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
             delay: Duration::from_millis(250),
         }),
         state.mcp_wake.clone(),
-        state.brain_wake.clone(),
+        state.controller_wake.clone(),
         state.mcp_ready_notify.clone(),
         Some(state.doorbell.clone()),
         McpWorkerConfig::default(),
@@ -738,18 +738,18 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
         let _ = mcp_stop_rx.await;
     }));
 
-    // 2. Start Brain #1 with short 40ms hot-wait window -> MUST park cleanly into `requires_action`!
-    let brain1 = Arc::new(
-        BrainRunner::new(
+    // 2. Start Controller #1 with short 40ms hot-wait window -> MUST park cleanly into `requires_action`!
+    let controller1 = Arc::new(
+        EpisodeController::new(
             storage.clone(),
             state.doorbell.clone(),
-            state.brain_wake.clone(),
+            state.controller_wake.clone(),
             Arc::new(DefaultModelPort::new()),
             Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
-            BrainConfig {
-                owner_id: "brain_hot_park_1".to_string(),
+            ControllerConfig {
+                owner_id: "controller_hot_park_1".to_string(),
                 hot_wait_window: Duration::from_millis(40),
-                ..BrainConfig::default()
+                ..ControllerConfig::default()
             },
         )
         .with_mcp_port(
@@ -759,7 +759,7 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
         ),
     );
     let (b1_stop_tx, b1_stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let b1_task = tokio::spawn(brain1.run_until(async move {
+    let b1_task = tokio::spawn(controller1.run_until(async move {
         let _ = b1_stop_rx.await;
     }));
 
@@ -816,7 +816,7 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
         .unwrap();
     assert_eq!(post.status(), 201);
 
-    // 3. Wait until Brain #1 parks thread into Cold Hibernation (`phase == "requires_action"`), then kill Brain #1!
+    // 3. Wait until Controller #1 parks thread into Cold Hibernation (`phase == "requires_action"`), then kill Controller #1!
     let park_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let head: serde_json::Value = client
@@ -834,11 +834,11 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
         }
         assert!(
             Instant::now() < park_deadline,
-            "Brain #1 never entered cold hibernation requires_action: last head={head}"
+            "Controller #1 never entered cold hibernation requires_action: last head={head}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // Completely shut down Brain #1 so ONLY a brand-new Brain #2 can resume!
+    // Completely shut down Controller #1 so ONLY a brand-new Controller #2 can resume!
     let _ = b1_stop_tx.send(());
     let _ = b1_task.await;
 
@@ -865,17 +865,17 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
 
-    // 5. Launch a brand-new Brain #2 (zero shared memory with Brain #1!) -> MUST resume statelessly on epoch=2!
-    let brain2 = Arc::new(
-        BrainRunner::new(
+    // 5. Launch a brand-new Controller #2 (zero shared memory with Controller #1!) -> MUST resume statelessly on epoch=2!
+    let controller2 = Arc::new(
+        EpisodeController::new(
             storage,
             state.doorbell.clone(),
-            state.brain_wake.clone(),
+            state.controller_wake.clone(),
             Arc::new(DefaultModelPort::new()),
             Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
-            BrainConfig {
-                owner_id: "brain_cold_resume_2".to_string(),
-                ..BrainConfig::default()
+            ControllerConfig {
+                owner_id: "controller_cold_resume_2".to_string(),
+                ..ControllerConfig::default()
             },
         )
         .with_mcp_port(
@@ -885,7 +885,7 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
         ),
     );
     let (b2_stop_tx, b2_stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let b2_task = tokio::spawn(brain2.run_until(async move {
+    let b2_task = tokio::spawn(controller2.run_until(async move {
         let _ = b2_stop_rx.await;
     }));
 
@@ -910,12 +910,12 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
         }
         assert!(
             Instant::now() < settle_deadline,
-            "Brain #2 failed to resume & settle: last head={head}"
+            "Controller #2 failed to resume & settle: last head={head}"
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
 
-    // 6. Verify exact EventLog handoff: epoch=1 (brain_hot_park_1) -> park -> epoch=2 (brain_cold_resume_2) -> agent.message
+    // 6. Verify exact EventLog handoff: epoch=1 (controller_hot_park_1) -> park -> epoch=2 (controller_cold_resume_2) -> agent.message
     let evs_resp: serde_json::Value = client
         .get(format!("{base}/v1/sessions/{sid}/events?thread_id=main&after_seq=0"))
         .header("x-api-key", api_key)
@@ -934,15 +934,15 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
         types,
         vec![
             "user.message",
-            "session.status_running", // epoch=1 brain_hot_park_1
+            "session.status_running", // epoch=1 controller_hot_park_1
             "agent.tool_use",         // tool_search
             "agent.tool_result",
-            "agent.mcp_tool_use",     // Brain #1 parks into requires_action & exits
+            "agent.mcp_tool_use",     // Controller #1 parks into requires_action & exits
             "session.mcp_delivered",  // Independent slow McpBondWorker
             "user.mcp_tool_result",   // Atomically wakes requires_action -> idle + immediate
-            "session.status_running", // epoch=2 brain_cold_resume_2 resumes statelessly!
-            "agent.mcp_tool_result",  // Brain #2 reconciles EventLog result
-            "agent.message",          // Brain #2 completes turn cleanly
+            "session.status_running", // epoch=2 controller_cold_resume_2 resumes statelessly!
+            "agent.mcp_tool_result",  // Controller #2 reconciles EventLog result
+            "agent.message",          // Controller #2 completes turn cleanly
             "session.status_idle",
         ]
     );
@@ -951,7 +951,7 @@ async fn slow_mcp_parks_brain_1_into_cold_hibernation_and_resumes_statelessly_on
         .find(|e| e["event_type"] == "agent.message")
         .unwrap();
     assert_eq!(final_msg["payload"]["resumed_epoch"], 2);
-    assert_eq!(final_msg["payload"]["owner_id"], "brain_cold_resume_2");
+    assert_eq!(final_msg["payload"]["owner_id"], "controller_cold_resume_2");
     assert_eq!(final_msg["payload"]["budget_spent_steps"], 2);
 
     let _ = b2_stop_tx.send(());

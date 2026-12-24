@@ -42,7 +42,7 @@ pub struct AppState {
     pub vault: Arc<VaultService>,
     pub idempotency: Arc<HttpIdempotencyStore>,
     pub doorbell: Arc<SessionDoorbell>,
-    pub brain_wake: Arc<Notify>,
+    pub controller_wake: Arc<Notify>,
     pub mcp_port: Option<Arc<dyn McpBondPort>>,
     pub code_mode_port: Option<Arc<dyn CodeModeBondPort>>,
     pub matter_port: Option<Arc<dyn MatterBondPort>>,
@@ -64,7 +64,7 @@ impl AppState {
             vault,
             idempotency: Arc::new(HttpIdempotencyStore::new()),
             doorbell: Arc::new(SessionDoorbell::new()),
-            brain_wake: Arc::new(Notify::new()),
+            controller_wake: Arc::new(Notify::new()),
             mcp_port: None,
             code_mode_port: None,
             matter_port: None,
@@ -508,7 +508,7 @@ async fn append_events(
         {
             Ok((next_head, committed)) => {
                 state.doorbell.publish(&committed).await;
-                state.brain_wake.notify_one();
+                state.controller_wake.notify_one();
                 let resp = AppendEventsResponse {
                     head: next_head,
                     events: committed,
@@ -602,7 +602,7 @@ async fn compact_session(
         {
             Ok((next_head, committed)) => {
                 state.doorbell.publish(&committed).await;
-                state.brain_wake.notify_one();
+                state.controller_wake.notify_one();
                 return (
                     StatusCode::ACCEPTED,
                     Json(AppendEventsResponse {
@@ -908,7 +908,7 @@ async fn ingest_matter_inbound(
     {
         Ok(outcome) => {
             if outcome.get("Appended").is_some() {
-                state.brain_wake.notify_one();
+                state.controller_wake.notify_one();
             }
             (StatusCode::OK, Json(outcome)).into_response()
         }

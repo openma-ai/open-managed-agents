@@ -90,7 +90,7 @@ eventually weak_fair INV_TEL_L_AMBIGUOUS_RECONCILES "Ambiguous commit outcomes e
   ambiguous_pending ~> !ambiguous_pending
 }
 
-eventually strong_fair INV_TEL_L_INPUT_CONSUMED "Unconsumed input on an idle thread is eventually consumed or thread terminates under fair brain scheduling" {
+eventually strong_fair INV_TEL_L_INPUT_CONSUMED "Unconsumed input on an idle thread is eventually consumed or thread terminates under fair controller scheduling" {
   (phase == Idle && lease == Free && last_input_seq > consumed_input_seq)
     ~> (consumed_input_seq == last_input_seq || phase == Terminated)
 }

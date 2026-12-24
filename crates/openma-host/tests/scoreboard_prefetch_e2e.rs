@@ -19,7 +19,7 @@ use openma_core::pomdp::{
     ToolHintProfile,
 };
 use openma_core::protocol::{AgentRecord, SessionRecord};
-use openma_host::brain::{BrainConfig, BrainRunner};
+use openma_host::controller::{ControllerConfig, EpisodeController};
 use openma_host::doorbell::SessionDoorbell;
 use openma_host::model_port::{ModelDelta, ModelPort, ModelTurnOutput};
 use openma_host::ports::{EnvironmentBondFactory, EnvironmentSession};
@@ -271,7 +271,7 @@ async fn scoreboard_dag_executes_critical_path_concurrently_and_preserves_canoni
         },
     ];
 
-    let brain = Arc::new(BrainRunner::new(
+    let controller = Arc::new(EpisodeController::new(
         storage.clone(),
         Arc::new(SessionDoorbell::new()),
         Arc::new(Notify::new()),
@@ -286,14 +286,14 @@ async fn scoreboard_dag_executes_critical_path_concurrently_and_preserves_canoni
             end_times_ms: Arc::clone(&end_times_ms),
             t0,
         }),
-        BrainConfig {
+        ControllerConfig {
             enable_speculative_prefetch: false,
-            ..BrainConfig::default()
+            ..ControllerConfig::default()
         },
     ));
 
     let started = Instant::now();
-    assert_eq!(brain.tick_once().await, 1);
+    assert_eq!(controller.tick_once().await, 1);
 
     // Wait for settlement
     for _ in 0..80 {
@@ -368,8 +368,8 @@ async fn streaming_speculative_prefetch_hits_zero_duplicate_and_aborts_cleanly_o
         params: serde_json::json!({ "path": "second.rs", "delay_ms": 20 }),
     };
 
-    let brain = Arc::new(
-        BrainRunner::new(
+    let controller = Arc::new(
+        EpisodeController::new(
             storage.clone(),
             Arc::new(SessionDoorbell::new()),
             Arc::new(Notify::new()),
@@ -384,12 +384,12 @@ async fn streaming_speculative_prefetch_hits_zero_duplicate_and_aborts_cleanly_o
                 end_times_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 t0: Instant::now(),
             }),
-            BrainConfig::default(),
+            ControllerConfig::default(),
         )
         .with_prefetch_store(prefetch.clone()),
     );
 
-    assert_eq!(brain.tick_once().await, 1);
+    assert_eq!(controller.tick_once().await, 1);
     for _ in 0..80 {
         let head = storage.read_head(&key).await.unwrap();
         if head.phase == "idle" && head.settled_seq > 1 {
@@ -422,7 +422,7 @@ async fn streaming_speculative_prefetch_hits_zero_duplicate_and_aborts_cleanly_o
     // Part B: Mid-stream disconnect leaves ZERO `agent.tool_use` / `agent.tool_result` in Canonical EventLog!
     let storage2 = Arc::new(InMemoryStorage::new());
     let key2 = setup_session(&storage2, "sess_pf_abort").await;
-    let brain2 = Arc::new(BrainRunner::new(
+    let controller2 = Arc::new(EpisodeController::new(
         storage2.clone(),
         Arc::new(SessionDoorbell::new()),
         Arc::new(Notify::new()),
@@ -437,9 +437,9 @@ async fn streaming_speculative_prefetch_hits_zero_duplicate_and_aborts_cleanly_o
             end_times_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             t0: Instant::now(),
         }),
-        BrainConfig::default(),
+        ControllerConfig::default(),
     ));
-    assert_eq!(brain2.tick_once().await, 1);
+    assert_eq!(controller2.tick_once().await, 1);
     for _ in 0..80 {
         let head = storage2.read_head(&key2).await.unwrap();
         if head.phase == "idle" && head.settled_seq > 1 {
@@ -550,7 +550,7 @@ async fn mcp_worker_respects_readonly_hint_parallelism_serializes_mutations_and_
 
     // Park thread with 5 open MCP calls: 3 readOnlyHint=true + 2 readOnlyHint=false
     let lease = storage
-        .acquire_lease(&key, 0, "brain_1", 1_000, 30_000)
+        .acquire_lease(&key, 0, "controller_1", 1_000, 30_000)
         .await
         .unwrap();
     let call_evs = vec![
@@ -608,7 +608,7 @@ async fn mcp_worker_respects_readonly_hint_parallelism_serializes_mutations_and_
     let (h2, _) = storage
         .commit_runner_events(
             &key,
-            "brain_1",
+            "controller_1",
             lease.epoch,
             &call_evs,
             &openma_storage::ThreadHeadPatch {
@@ -627,7 +627,7 @@ async fn mcp_worker_respects_readonly_hint_parallelism_serializes_mutations_and_
         .await
         .unwrap();
     storage
-        .park_thread_for_calls(&key, "brain_1", lease.epoch, h2.applied_seq, 0, 5, 1_003)
+        .park_thread_for_calls(&key, "controller_1", lease.epoch, h2.applied_seq, 0, 5, 1_003)
         .await
         .unwrap();
 
