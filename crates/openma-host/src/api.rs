@@ -245,12 +245,26 @@ async fn create_session(
     };
     let now = state.now_ms();
     let session_id = req.session_id.unwrap_or_else(|| state.next_id("sess"));
+    // Freeze merged `agent.spec.mcp_servers` + `session.config.mcp_servers` (session overrides same name).
+    let merged_mcp_servers = merge_mcp_server_configs(
+        agent.spec.get("mcp_servers").and_then(|v| v.as_array()),
+        req.config.get("mcp_servers").and_then(|v| v.as_array()),
+    );
+    let mut frozen_config = req.config;
+    if !merged_mcp_servers.is_empty()
+        && let Some(obj) = frozen_config.as_object_mut()
+    {
+        obj.insert(
+            "mcp_servers".to_string(),
+            serde_json::Value::Array(merged_mcp_servers.clone()),
+        );
+    }
     let session = SessionRecord {
         workspace_id: principal.workspace_id.clone(),
         session_id: session_id.clone(),
         agent_id: agent.agent_id,
         agent_version: req.agent_version.unwrap_or(agent.version),
-        config: req.config,
+        config: frozen_config,
         status: "idle".to_string(),
         created_at_ms: now,
         updated_at_ms: now,
@@ -266,15 +280,47 @@ async fn create_session(
 
     // Non-blocking MCP Bond warmup registration via narrow `McpBondPort` (returns 201 immediately).
     if let Some(mcp_port) = &state.mcp_port
-        && let Some(servers) = created.config.get("mcp_servers").and_then(|v| v.as_array())
+        && !merged_mcp_servers.is_empty()
         && mcp_port
-            .register_session_servers_pending(&main_key, servers, now)
+            .register_session_servers_pending(&main_key, &merged_mcp_servers, now)
             .await
     {
         state.mcp_wake.notify_one();
     }
 
     (StatusCode::CREATED, Json(created)).into_response()
+}
+
+fn mcp_server_entry_name(entry: &serde_json::Value) -> Option<&str> {
+    entry
+        .as_str()
+        .or_else(|| entry.get("name").and_then(|v| v.as_str()))
+}
+
+fn merge_mcp_server_configs(
+    agent_servers: Option<&Vec<serde_json::Value>>,
+    session_servers: Option<&Vec<serde_json::Value>>,
+) -> Vec<serde_json::Value> {
+    let mut merged: Vec<serde_json::Value> = Vec::new();
+    let mut index_by_name: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for entry in agent_servers.into_iter().flatten() {
+        if let Some(name) = mcp_server_entry_name(entry) {
+            index_by_name.insert(name.to_string(), merged.len());
+            merged.push(entry.clone());
+        }
+    }
+    for entry in session_servers.into_iter().flatten() {
+        if let Some(name) = mcp_server_entry_name(entry) {
+            if let Some(&pos) = index_by_name.get(name) {
+                merged[pos] = entry.clone();
+            } else {
+                index_by_name.insert(name.to_string(), merged.len());
+                merged.push(entry.clone());
+            }
+        }
+    }
+    merged
 }
 
 async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {

@@ -25,6 +25,7 @@ use openma_core::bonds::{
     EnvironmentBondRequest, EnvironmentBondResponse, ServerToolRequest, ServerToolResponse,
 };
 use openma_core::pomdp::{Action, Observation};
+use openma_core::protocol::SessionEventRecord;
 use openma_storage::{StoragePort, ThreadKey};
 use tokio::sync::Notify;
 
@@ -138,7 +139,7 @@ impl McpBondPort for McpBondPortAdapter {
     ) -> bool {
         let mut armed = false;
         for entry in servers {
-            let (name, route, transport) = if let Some(s) = entry.as_str() {
+            let (name, route, mut transport) = if let Some(s) = entry.as_str() {
                 (s.to_string(), "cloud".to_string(), serde_json::json!({}))
             } else if let Some(name) = entry.get("name").and_then(|v| v.as_str()) {
                 let route = entry
@@ -154,6 +155,10 @@ impl McpBondPort for McpBondPortAdapter {
             } else {
                 continue;
             };
+            if let Some(obj) = transport.as_object_mut() {
+                obj.entry("__route".to_string())
+                    .or_insert_with(|| serde_json::Value::String(route.clone()));
+            }
             if self
                 .store
                 .register_server_pending(key, &route, &name, &transport, now_ms)
@@ -184,12 +189,18 @@ impl McpBondPort for McpBondPortAdapter {
         // 1. Trigger non-blocking reprobe for degraded/cooldown-expired servers while preserving frozen prefix
         let mut armed_reprobe = false;
         for st in &states {
+            let route = st
+                .transport_json
+                .get("__route")
+                .or_else(|| st.transport_json.get("route"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("cloud");
             if st.needs_reprobe
                 && !st.should_skip_probe(now_ms)
                 && st.status != McpDiscoveryState::Pending
                 && self
                     .store
-                    .enqueue_reprobe(key, "cloud", &st.server_name, now_ms)
+                    .enqueue_reprobe(key, route, &st.server_name, now_ms)
                     .await
                     .is_ok()
             {
@@ -225,6 +236,14 @@ impl McpBondPort for McpBondPortAdapter {
         let mut snapshot = McpCatalogSnapshot::default();
         let mut server_tools: Vec<(String, Vec<McpToolDefinition>)> = Vec::new();
         for st in states {
+            let route = st
+                .transport_json
+                .get("__route")
+                .or_else(|| st.transport_json.get("route"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("cloud")
+                .to_string();
+            snapshot.server_routes.insert(st.server_name.clone(), route);
             if let Some(sha) = st.effective_schema_sha256() {
                 snapshot
                     .frozen_hashes
@@ -295,15 +314,84 @@ impl McpBondPort for McpBondPortAdapter {
         let mut unlocked = Vec::with_capacity(matches.len());
         for (srv, def) in matches {
             let fq = format!("{srv}::{}", def.name);
-            if !catalog.activated_tools.iter().any(|x| x == &fq) {
-                catalog.activated_tools.push(fq);
-            }
-            unlocked.push(serde_json::json!({
+            let entry = serde_json::json!({
                 "server_name": srv,
                 "tool": def
-            }));
+            });
+            if !catalog.activated_tools.iter().any(|x| x == &fq) {
+                catalog.activated_tools.push(fq);
+                catalog.unlocked_tools.push(entry.clone());
+            }
+            unlocked.push(entry);
         }
         unlocked
+    }
+
+    fn restore_activated_from_events(
+        &self,
+        catalog: &mut McpCatalogSnapshot,
+        events: &[SessionEventRecord],
+    ) {
+        let servers: Vec<(String, Vec<McpToolDefinition>)> =
+            serde_json::from_value(catalog.opaque_catalog_json.clone()).unwrap_or_default();
+        if servers.is_empty() {
+            return;
+        }
+        let mut by_fq: std::collections::BTreeMap<String, (String, McpToolDefinition)> =
+            std::collections::BTreeMap::new();
+        for (srv, defs) in servers {
+            for def in defs {
+                let fq = format!("{srv}::{}", def.name);
+                by_fq.insert(fq, (srv.clone(), def));
+            }
+        }
+
+        let mut push_fq = |fq: &str| {
+            if catalog.activated_tools.iter().any(|x| x == fq) {
+                return;
+            }
+            if let Some((srv, def)) = by_fq.get(fq) {
+                catalog.activated_tools.push(fq.to_string());
+                catalog.unlocked_tools.push(serde_json::json!({
+                    "server_name": srv,
+                    "tool": def
+                }));
+            }
+        };
+
+        for ev in events {
+            if ev.event_type != "agent.tool_result" {
+                continue;
+            }
+            if ev.payload.get("name").and_then(|v| v.as_str()) != Some("tool_search") {
+                continue;
+            }
+            let Some(obs_payload) = ev.payload.get("observation").and_then(|o| {
+                o.get("Deterministic")
+                    .and_then(|d| d.get("payload"))
+                    .or_else(|| o.get("payload"))
+            }) else {
+                continue;
+            };
+            if let Some(arr) = obs_payload.get("activated_tools").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(fq) = item.as_str() {
+                        push_fq(fq);
+                    }
+                }
+            } else if let Some(matches) = obs_payload.get("matches").and_then(|v| v.as_array()) {
+                for m in matches {
+                    if let (Some(srv), Some(tname)) = (
+                        m.get("server_name").and_then(|v| v.as_str()),
+                        m.get("tool")
+                            .and_then(|t| t.get("name"))
+                            .and_then(|v| v.as_str()),
+                    ) {
+                        push_fq(&format!("{srv}::{tname}"));
+                    }
+                }
+            }
+        }
     }
 }
 

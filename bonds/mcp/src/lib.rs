@@ -10,6 +10,7 @@
 
 pub mod contract;
 pub mod generated;
+pub mod security;
 pub mod store;
 pub mod transport;
 pub mod worker;
@@ -19,6 +20,15 @@ pub use contract::{
     McpCatalogSummaryEntry, McpDiscoveryState, McpPrefixWindow, McpToolDefinition,
     build_compact_catalog_index, render_mcp_bond_ddl, search_mcp_tools,
 };
+pub use security::{
+    BoundedMcpOutput, DEFAULT_MCP_MAX_INLINE_RESULT_BYTES, EnvAndConfigCredentialProvider,
+    McpCredentialProvider, McpTransportPolicy, ParsedMcpUrl, StaticHeaderCredentialProvider,
+    check_mcp_ip_allowed, frame_and_bound_mcp_output, validate_and_pin_mcp_url,
+    validate_mcp_url_static,
+};
 pub use store::{McpBondError, McpBondStore, SqlxSqliteMcpBondStore};
-pub use transport::{DemoMcpTransport, McpCallOutcome, McpListOutcome, McpTransport};
+pub use transport::{
+    CompositeMcpTransport, DemoMcpTransport, HttpMcpTransport, McpCallOutcome, McpListOutcome,
+    McpTransport, StdioMcpTransport,
+};
 pub use worker::{McpBondWorker, McpEventSink, McpWorkerConfig};

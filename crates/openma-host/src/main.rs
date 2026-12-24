@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use openma_bond_matter::{MatterChannelStore, SqlxSqliteMatterStore};
 use openma_bond_mcp::{
-    DemoMcpTransport, McpBondStore, McpBondWorker, McpWorkerConfig, SqlxSqliteMcpBondStore,
+    CompositeMcpTransport, McpBondStore, McpBondWorker, McpWorkerConfig, SqlxSqliteMcpBondStore,
 };
 use openma_bond_server_tool::ServerToolPolicy;
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
@@ -150,7 +150,7 @@ async fn run_local_trial(
         let worker = Arc::new(McpBondWorker::new(
             storage,
             ms,
-            Arc::new(DemoMcpTransport::new()),
+            Arc::new(CompositeMcpTransport::from_env()),
             state.mcp_wake.clone(),
             state.brain_wake.clone(),
             state.mcp_ready_notify.clone(),
@@ -205,7 +205,11 @@ async fn run_local_trial(
     let session_config = if mcp_servers.is_empty() {
         serde_json::json!({})
     } else {
-        serde_json::json!({ "mcp_servers": mcp_servers })
+        let parsed: Vec<serde_json::Value> = mcp_servers
+            .iter()
+            .map(|raw| parse_cli_mcp_server_spec(raw))
+            .collect();
+        serde_json::json!({ "mcp_servers": parsed })
     };
     let session: serde_json::Value = client
         .post(format!("{base}/v1/sessions"))
@@ -474,7 +478,7 @@ async fn main() {
             let worker = Arc::new(McpBondWorker::new(
                 storage,
                 ms,
-                Arc::new(DemoMcpTransport::new()),
+                Arc::new(CompositeMcpTransport::from_env()),
                 state.mcp_wake.clone(),
                 state.brain_wake.clone(),
                 state.mcp_ready_notify.clone(),
@@ -512,6 +516,51 @@ async fn main() {
         })
         .await
         .expect("axum serve");
+}
+
+/// Parses `--mcp-server` CLI specs into normalized session `mcp_servers` JSON entries:
+/// - Raw JSON object: `{"name":"docs","transport":{...}}`
+/// - Streamable HTTP: `docs=https://mcp.example.com/mcp`
+/// - Legacy SSE: `docs=sse+https://mcp.example.com/sse`
+/// - Local stdio: `fs=stdio:node:/path/to/mcp-server.js` (colon-separated program & args)
+/// - Built-in demo: `openma-docs`
+fn parse_cli_mcp_server_spec(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        return v;
+    }
+    if let Some((name, spec)) = trimmed.split_once('=') {
+        let name = name.trim();
+        let spec = spec.trim();
+        if let Some(sse_url) = spec.strip_prefix("sse+") {
+            return serde_json::json!({
+                "name": name,
+                "route": "cloud",
+                "transport": { "type": "sse", "url": sse_url }
+            });
+        }
+        if spec.starts_with("http://") || spec.starts_with("https://") {
+            return serde_json::json!({
+                "name": name,
+                "route": "cloud",
+                "transport": { "type": "streamable_http", "url": spec }
+            });
+        }
+        if let Some(stdio_spec) = spec.strip_prefix("stdio:") {
+            let mut parts = stdio_spec.split(':');
+            if let Some(command) = parts.next() {
+                let args: Vec<&str> = parts.collect();
+                return serde_json::json!({
+                    "name": name,
+                    "route": "cloud",
+                    "transport": { "type": "stdio", "command": command, "args": args }
+                });
+            }
+        }
+    }
+    serde_json::Value::String(trimmed.to_string())
 }
 
 #[cfg(test)]

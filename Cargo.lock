@@ -991,9 +991,12 @@ name = "openma-bond-mcp"
 version = "2.0.0-alpha.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "futures-util",
  "hex",
  "openma-core",
  "openma-storage",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

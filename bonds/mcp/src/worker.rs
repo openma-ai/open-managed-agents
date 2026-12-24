@@ -12,6 +12,7 @@
 //!    `is_user_input: true`), and wakes the Brain via optional `Notify` / event sink.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -32,6 +33,7 @@ use crate::contract::{
     DEFAULT_CONNECTION_COOLDOWN_MS, McpDiscoveryState, McpToolDefinition, ThreadMcpStateRecord,
 };
 use crate::generated::mcp_bond_discovery_v1 as mcp_fsm;
+use crate::security::{DEFAULT_MCP_MAX_INLINE_RESULT_BYTES, frame_and_bound_mcp_output};
 
 use crate::store::McpBondStore;
 use crate::transport::{McpCallOutcome, McpListOutcome, McpTransport};
@@ -55,6 +57,10 @@ pub struct McpWorkerConfig {
     pub max_concurrent_calls: usize,
     /// Whether to respect MCP server `annotations.readOnlyHint == true` for concurrent execution.
     pub trust_readonly_hint: bool,
+    /// Max serialized bytes persisted inline inside `user.mcp_tool_result` before truncation/offload.
+    pub max_inline_result_bytes: usize,
+    /// Optional local directory where oversized MCP outputs are spilled as `mcp_out_{sha256}.json`.
+    pub spill_dir: Option<PathBuf>,
 }
 
 impl Default for McpWorkerConfig {
@@ -68,6 +74,8 @@ impl Default for McpWorkerConfig {
             retry_backoff: Duration::from_millis(15),
             max_concurrent_calls: 8,
             trust_readonly_hint: true,
+            max_inline_result_bytes: DEFAULT_MCP_MAX_INLINE_RESULT_BYTES,
+            spill_dir: None,
         }
     }
 }
@@ -672,13 +680,27 @@ impl McpBondWorker {
                     }
 
                     let result_payload = match done.outcome {
-                        McpCallOutcome::Ok { output } => serde_json::json!({
-                            "call_id": done.call_id,
-                            "server_name": done.server_name,
-                            "tool_name": done.tool_name,
-                            "status": "ok",
-                            "output": output
-                        }),
+                        McpCallOutcome::Ok { output } => {
+                            let framed = frame_and_bound_mcp_output(
+                                &done.server_name,
+                                &done.tool_name,
+                                output,
+                                self.config.max_inline_result_bytes,
+                                self.config.spill_dir.as_deref(),
+                            );
+                            serde_json::json!({
+                                "call_id": done.call_id,
+                                "server_name": done.server_name,
+                                "tool_name": done.tool_name,
+                                "status": "ok",
+                                "untrusted_source": framed.untrusted_source,
+                                "truncated": framed.truncated,
+                                "total_bytes": framed.total_bytes,
+                                "sha256": framed.sha256,
+                                "spill_path": framed.spill_path,
+                                "output": framed.output
+                            })
+                        }
                         McpCallOutcome::AuthFailed { code, message } => {
                             let _ = self
                                 .mcp_store

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use openma_core::pomdp::{Action, Observation};
+use openma_core::protocol::SessionEventRecord;
 use openma_storage::ThreadKey;
 use tokio::sync::Notify;
 
@@ -49,8 +50,12 @@ pub trait EnvironmentBondFactory: Send + Sync {
 pub struct McpCatalogSnapshot {
     pub index: Vec<serde_json::Value>,
     pub frozen_hashes: BTreeMap<String, String>,
+    pub server_routes: BTreeMap<String, String>,
     pub availability_notices: Vec<String>,
     pub activated_tools: Vec<String>,
+    /// Monotonically appended full `{ server_name, tool }` definitions unlocked via `tool_search`
+    /// within the current Compaction window (appended to LLM `tools[]` tail to preserve Prompt Cache).
+    pub unlocked_tools: Vec<serde_json::Value>,
     /// Opaque serialized tool definitions owned by the MCP Bond adapter for `tool_search`.
     pub opaque_catalog_json: serde_json::Value,
 }
@@ -66,8 +71,10 @@ impl McpCatalogSnapshot {
         serde_json::json!({
             "index": self.index,
             "frozen_hashes": self.frozen_hashes,
+            "server_routes": self.server_routes,
             "availability_notices": self.availability_notices,
             "activated_tools": self.activated_tools,
+            "unlocked_tools": self.unlocked_tools,
         })
     }
 }
@@ -105,6 +112,16 @@ pub trait McpBondPort: Send + Sync {
         query: &str,
         limit: usize,
     ) -> Vec<serde_json::Value>;
+
+    /// Deterministically reconstructs `activated_tools` and `unlocked_tools` from durable
+    /// `agent.tool_result(tool_search)` EventLog records so Cold Hibernation and restarts
+    /// preserve the exact Prompt Cache tool declaration order with zero extra DB writes.
+    fn restore_activated_from_events(
+        &self,
+        _catalog: &mut McpCatalogSnapshot,
+        _events: &[SessionEventRecord],
+    ) {
+    }
 }
 
 /// Narrow Ring 3 port for invoking a Durable `code_mode` script turn without coupling
