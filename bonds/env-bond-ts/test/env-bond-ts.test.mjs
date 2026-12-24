@@ -48,7 +48,7 @@ test("env-bond-ts enforces CRI/CSI lifecycle, epoch fencing, Ambiguous timeout, 
       op: "claim_lease",
       instance_id: instanceId,
       expected_epoch: 0,
-      owner_id: "brain-1",
+      owner_id: "controller-1",
       ttl_ms: 30_000,
     });
     assert.equal(claim1.status, 200);
@@ -100,7 +100,7 @@ test("env-bond-ts enforces CRI/CSI lifecycle, epoch fencing, Ambiguous timeout, 
       op: "claim_lease",
       instance_id: instanceId,
       expected_epoch: 1,
-      owner_id: "brain-2",
+      owner_id: "controller-2",
       ttl_ms: 30_000,
     });
     assert.equal(claim2.body.epoch, 2);
@@ -132,7 +132,7 @@ test("env-bond-ts enforces CRI/CSI lifecycle, epoch fencing, Ambiguous timeout, 
       op: "claim_lease",
       instance_id: instanceId,
       expected_epoch: 2,
-      owner_id: "brain-3",
+      owner_id: "controller-3",
       ttl_ms: 30_000,
     });
     assert.equal(resurrect.status, 409);

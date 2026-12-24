@@ -256,7 +256,7 @@ async function runSuiteB_HostBlackBoxConformance(hostUrl, apiKey) {
   });
   assert.equal(e1Conflict.status, 409);
 
-  // 4. Wait for Brain to execute all 4 sandbox steps through live `bonds/env-bond-ts` sidecar and settle!
+  // 4. Wait for EpisodeController to execute all 4 sandbox steps through live `bonds/env-bond-ts` sidecar and settle!
   const deadline = Date.now() + 10_000;
   let finalEvents = [];
   while (Date.now() < deadline) {
@@ -269,7 +269,7 @@ async function runSuiteB_HostBlackBoxConformance(hostUrl, apiKey) {
   }
   assert.ok(
     finalEvents.some((ev) => ev.event_type === "agent.message"),
-    `expected agent.message from Brain using live TS Environment Bond, saw: ${finalEvents.map((e) => e.event_type).join(", ")}`,
+    `expected agent.message from EpisodeController using live TS Environment Bond, saw: ${finalEvents.map((e) => e.event_type).join(", ")}`,
   );
   // Verify contiguous gap-free thread_seq and ZERO physical `pk` leakage
   finalEvents.forEach((ev, idx) => {

@@ -829,16 +829,16 @@ async fn scenario_5_ambiguous_mid_bundle_fences_trailing_mutation_and_closes_ope
         .unwrap();
     assert_eq!(worker.tick_once().await, 1);
 
-    // Simulate Brain dispatching a 2-call mutating bundle (`open_calls_count = 2`, `phase = waiting_tools`)
+    // Simulate EpisodeController dispatching a 2-call mutating bundle (`open_calls_count = 2`, `phase = waiting_tools`)
     let lease = storage
-        .acquire_lease(&key, 0, "brain_1", 1100, 30_000)
+        .acquire_lease(&key, 0, "controller_1", 1100, 30_000)
         .await
         .unwrap();
     let head = storage.read_head(&key).await.unwrap();
     storage
         .commit_runner_events(
             &key,
-            "brain_1",
+            "controller_1",
             lease.epoch,
             &[
                 NewEventInput {
@@ -881,7 +881,7 @@ async fn scenario_5_ambiguous_mid_bundle_fences_trailing_mutation_and_closes_ope
     storage
         .park_thread_for_calls(
             &key,
-            "brain_1",
+            "controller_1",
             lease.epoch,
             head_committed.applied_seq,
             head_committed.consumed_input_seq,

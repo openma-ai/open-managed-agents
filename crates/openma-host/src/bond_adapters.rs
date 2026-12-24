@@ -821,7 +821,7 @@ impl EnvironmentSession for RemoteEnvironmentSession {
     }
 }
 
-/// Factory wiring a remote HTTP Environment Bond (e.g., `bonds/env-bond-ts`) into `BrainRunner`.
+/// Factory wiring a remote HTTP Environment Bond (e.g., `bonds/env-bond-ts`) into `EpisodeController`.
 #[derive(Debug, Clone)]
 pub struct RemoteEnvironmentBondFactory {
     endpoint_url: String,

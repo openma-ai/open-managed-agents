@@ -118,7 +118,7 @@ obligation INV-S12 {
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
-  formal: "Weak fairness: `ambiguous_pending ~> !ambiguous_pending`; strong fairness over independent brain scheduler: `(phase == Idle && lease == Free && last_input_seq > consumed_input_seq) ~> (consumed_input_seq == last_input_seq || phase == Terminated)`",
+  formal: "Weak fairness: `ambiguous_pending ~> !ambiguous_pending`; strong fairness over independent controller scheduler: `(phase == Idle && lease == Free && last_input_seq > consumed_input_seq) ~> (consumed_input_seq == last_input_seq || phase == Terminated)`",
   modules: ["crates/openma-core/src/generated/thread_event_log_v1.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 5493 states, 15239 edges, untruncated)",
   anti_vacuity: "thread_event_log_ilvm_ambiguous_commit_fences_lease_and_reconciles",

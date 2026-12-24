@@ -402,7 +402,7 @@ impl McpSchemaDriftSummary {
 }
 
 /// Computes deterministic capability drift between the Compaction-frozen prior schema and
-/// the latest observed live schema so Brain can emit a tail POMDP drift signal without
+/// the latest observed live schema so EpisodeController can emit a tail POMDP drift signal without
 /// mutating the frozen `tools[]` prefix.
 pub fn diff_frozen_and_live_tools(
     frozen: &[McpToolDefinition],

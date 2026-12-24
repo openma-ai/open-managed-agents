@@ -9,7 +9,7 @@ use openma_core::pomdp::{Action, ActionEffectClass, Belief, Proposal};
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::ApiKeyAuthShell;
 use openma_host::bond_adapters::LocalEnvironmentBondFactory;
-use openma_host::brain::{BrainConfig, BrainRunner};
+use openma_host::controller::{ControllerConfig, EpisodeController};
 use openma_host::model_port::{ModelPort, ModelTurnOutput};
 use openma_storage::sqlx_store::SqlxSqliteStorage;
 use openma_storage::{StoragePort, ThreadKey};
@@ -57,7 +57,7 @@ impl ModelPort for MemoryToolModelPort {
                 estimated_cost_picodollars: 0,
                 params: serde_json::json!({
                     "path": "/notes/arch.md",
-                    "content": "v3 updated by BrainRunner agent",
+                    "content": "v3 updated by EpisodeController agent",
                     "expected_version": 2
                 }),
             }),
@@ -82,10 +82,10 @@ impl ModelPort for MemoryToolModelPort {
     }
 }
 
-/// Proves end-to-end across SQLite + HTTP API + BrainRunner (`INV-S12`, `INV-L10`, Table #16):
+/// Proves end-to-end across SQLite + HTTP API + EpisodeController (`INV-S12`, `INV-L10`, Table #16):
 /// 1. Strong-consistent versioned Memory Stores: CAS create v1, stale CAS conflict 409, exact CAS v2,
 ///    path traversal rejection 400, contiguous audit versions, and absorbing redaction;
-/// 2. Live BrainRunner episode invoking `memory_read`, `memory_write` (v2 -> v3), and `memory_list`;
+/// 2. Live EpisodeController episode invoking `memory_read`, `memory_write` (v2 -> v3), and `memory_list`;
 /// 3. Automatic immutable token & fixed-point picodollar metering in `usage_events` (`GET /v1/usage`).
 #[tokio::test]
 async fn memory_stores_cas_versions_absorbing_redaction_and_agent_tools_e2e() {
@@ -94,7 +94,7 @@ async fn memory_stores_cas_versions_absorbing_redaction_and_agent_tools_e2e() {
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_kern", "operator"));
     let state = AppState::new(storage.clone(), auth);
     let doorbell = state.doorbell.clone();
-    let brain_wake = state.brain_wake.clone();
+    let controller_wake = state.controller_wake.clone();
 
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_addr = api_listener.local_addr().unwrap();
@@ -107,20 +107,20 @@ async fn memory_stores_cas_versions_absorbing_redaction_and_agent_tools_e2e() {
         step_calls: step_calls.clone(),
     });
     let workdir = std::env::temp_dir().join(format!("openma_kern_mem_{}", now_ms()));
-    let brain = Arc::new(BrainRunner::new(
+    let controller = Arc::new(EpisodeController::new(
         storage.clone(),
         doorbell,
-        brain_wake,
+        controller_wake,
         model_port,
         Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
-        BrainConfig {
-            owner_id: "brain_kern".to_string(),
+        ControllerConfig {
+            owner_id: "controller_kern".to_string(),
             poll_interval: Duration::from_millis(15),
-            ..BrainConfig::default()
+            ..ControllerConfig::default()
         },
     ));
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let brain_task = tokio::spawn(brain.run_until(async move {
+    let controller_task = tokio::spawn(controller.run_until(async move {
         let _ = stop_rx.await;
     }));
 
@@ -225,7 +225,7 @@ async fn memory_stores_cas_versions_absorbing_redaction_and_agent_tools_e2e() {
         "Redaction MUST be strictly absorbing & idempotent"
     );
 
-    // 2. Run live BrainRunner episode bound to `ms_e2e` -> updates memory v2 -> v3 + records usage!
+    // 2. Run live EpisodeController episode bound to `ms_e2e` -> updates memory v2 -> v3 + records usage!
     let agt: serde_json::Value = http
         .post(format!("{base}/v1/agents"))
         .header("x-api-key", api_key)
@@ -288,7 +288,7 @@ async fn memory_stores_cas_versions_absorbing_redaction_and_agent_tools_e2e() {
     assert_eq!(head_mem["memory"]["version"], 3);
     assert_eq!(
         head_mem["head_version"]["inline_content"],
-        "v3 updated by BrainRunner agent"
+        "v3 updated by EpisodeController agent"
     );
 
     let versions: serde_json::Value = http
@@ -306,7 +306,7 @@ async fn memory_stores_cas_versions_absorbing_redaction_and_agent_tools_e2e() {
     assert_eq!(ver_arr.len(), 3);
     assert!(ver_arr[0]["inline_content"].is_null()); // v1 redacted!
     assert_eq!(ver_arr[1]["inline_content"], "v2 clean architecture");
-    assert_eq!(ver_arr[2]["inline_content"], "v3 updated by BrainRunner agent");
+    assert_eq!(ver_arr[2]["inline_content"], "v3 updated by EpisodeController agent");
 
     // 3. Verify immutable `usage_events` metering ledger recorded all 4 LLM steps with fixed-point picodollars!
     let usage: serde_json::Value = http
@@ -326,7 +326,7 @@ async fn memory_stores_cas_versions_absorbing_redaction_and_agent_tools_e2e() {
     assert_eq!(usage["totals"]["cost_picodollars"], 18_600_000_000u64);
 
     let _ = stop_tx.send(());
-    let _ = brain_task.await;
+    let _ = controller_task.await;
     api_srv.abort();
     let _ = std::fs::remove_dir_all(&workdir);
 }

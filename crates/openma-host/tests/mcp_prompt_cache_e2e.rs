@@ -15,7 +15,7 @@ use openma_bond_mcp::{
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::ApiKeyAuthShell;
 use openma_host::bond_adapters::{LocalEnvironmentBondFactory, McpBondPortAdapter};
-use openma_host::brain::{BrainConfig, BrainRunner};
+use openma_host::controller::{ControllerConfig, EpisodeController};
 use openma_host::model_port::{DefaultModelPort, ProviderOverrides, make_mcp_wire_tool_name};
 use openma_storage::sqlx_store::SqlxSqliteStorage;
 use openma_storage::{StoragePort, ThreadKey};
@@ -28,7 +28,7 @@ use tokio::net::TcpListener;
 ///    Anthropic Prompt Cache `cache_control` breakpoints across turns;
 /// 4. First-class typed wire tool `mcp__real_docs__search_architecture_docs` mapped transparently
 ///    to EventLog `mcp_call` -> `<untrusted_mcp_output>` framing in multi-turn messages;
-/// 5. Stateless EventLog reconstruction of `activated_tools` across a full BrainRunner restart;
+/// 5. Stateless EventLog reconstruction of `activated_tools` across a full EpisodeController restart;
 /// 6. Transient MCP `ConnectionFailed` preserves byte-for-byte identical `tools[]` & `system`
 ///    prefix while emitting availability notice ONLY at the tail of `messages`.
 #[tokio::test]
@@ -187,7 +187,7 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
         axum::serve(ant_listener, ant_app).await.unwrap();
     });
 
-    // 3. Boot storage + HTTP API + McpBondWorker + BrainRunner #1
+    // 3. Boot storage + HTTP API + McpBondWorker + EpisodeController #1
     let storage = Arc::new(SqlxSqliteStorage::connect("sqlite::memory:").await.unwrap());
     let mcp_store = Arc::new(
         SqlxSqliteMcpBondStore::from_pool(storage.pool().clone())
@@ -200,7 +200,7 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_cache", "tester"));
     let state = AppState::new(storage.clone(), auth).with_mcp_port(mcp_port.clone());
     let doorbell = state.doorbell.clone();
-    let brain_wake = state.brain_wake.clone();
+    let controller_wake = state.controller_wake.clone();
     let mcp_wake = state.mcp_wake.clone();
     let mcp_ready = state.mcp_ready_notify.clone();
 
@@ -227,7 +227,7 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
         mcp_store.clone(),
         transport,
         mcp_wake.clone(),
-        brain_wake.clone(),
+        controller_wake.clone(),
         mcp_ready.clone(),
         Some(doorbell.clone()),
         McpWorkerConfig {
@@ -250,18 +250,18 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
         ..ProviderOverrides::default()
     }));
 
-    let make_brain = |owner: &str, hot_wait: Duration| {
+    let make_controller = |owner: &str, hot_wait: Duration| {
         Arc::new(
-            BrainRunner::new(
+            EpisodeController::new(
                 storage.clone(),
                 doorbell.clone(),
-                brain_wake.clone(),
+                controller_wake.clone(),
                 model_port.clone(),
                 Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
-                BrainConfig {
+                ControllerConfig {
                     owner_id: owner.to_string(),
                     hot_wait_window: hot_wait,
-                    ..BrainConfig::default()
+                    ..ControllerConfig::default()
                 },
             )
             .with_mcp_port(mcp_port.clone(), mcp_wake.clone(), mcp_ready.clone()),
@@ -314,8 +314,8 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
     let session_id = session["session_id"].as_str().unwrap().to_string();
     let key = ThreadKey::new("ws_cache", &session_id, "main");
 
-    // Post user message #1 -> Brain #1 runs Turn 1 (tool_search) + Turn 2 (mcp__real_docs__search_architecture_docs)
-    // With 0ms hot wait, Brain #1 parks into Cold Hibernation so Brain #2 (brand-new instance!) must resume Turn 3!
+    // Post user message #1 -> Controller #1 runs Turn 1 (tool_search) + Turn 2 (mcp__real_docs__search_architecture_docs)
+    // With 0ms hot wait, Controller #1 parks into Cold Hibernation so Controller #2 (brand-new instance!) must resume Turn 3!
     client
         .post(format!("{api_base}/v1/sessions/{session_id}/events"))
         .header("x-api-key", api_key)
@@ -327,8 +327,8 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
         .await
         .unwrap();
 
-    let brain1 = make_brain("brain_1", Duration::from_millis(0));
-    assert_eq!(brain1.tick_once().await, 1);
+    let controller1 = make_controller("controller_1", Duration::from_millis(0));
+    assert_eq!(controller1.tick_once().await, 1);
 
     // Wait until McpBondWorker completes real HTTP MCP call and wakes the thread back to idle/immediate!
     for _ in 0..100 {
@@ -340,9 +340,9 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
     }
     assert_eq!(mcp_call_count.load(Ordering::SeqCst), 1);
 
-    // Brand-new BrainRunner #2 (zero in-memory state!) resumes Turn 3 from EventLog!
-    let brain2 = make_brain("brain_2", Duration::from_millis(500));
-    assert_eq!(brain2.tick_once().await, 1);
+    // Brand-new EpisodeController #2 (zero in-memory state!) resumes Turn 3 from EventLog!
+    let controller2 = make_controller("controller_2", Duration::from_millis(500));
+    assert_eq!(controller2.tick_once().await, 1);
     for _ in 0..100 {
         let head = storage.read_head(&key).await.unwrap();
         if head.phase == "idle" && head.ready_kind == "none" && captured_reqs.lock().unwrap().len() >= 3 {
@@ -381,7 +381,7 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
         "frozen_schema_sha256 must stay pinned across outage"
     );
 
-    // Post user message #2 -> Brain #3 runs Turn 4 during MCP outage!
+    // Post user message #2 -> Controller #3 runs Turn 4 during MCP outage!
     client
         .post(format!("{api_base}/v1/sessions/{session_id}/events"))
         .header("x-api-key", api_key)
@@ -392,8 +392,8 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
         .send()
         .await
         .unwrap();
-    let brain3 = make_brain("brain_3", Duration::from_millis(500));
-    assert_eq!(brain3.tick_once().await, 1);
+    let controller3 = make_controller("controller_3", Duration::from_millis(500));
+    assert_eq!(controller3.tick_once().await, 1);
     for _ in 0..100 {
         let head = storage.read_head(&key).await.unwrap();
         if head.phase == "idle" && head.ready_kind == "none" && captured_reqs.lock().unwrap().len() >= 4 {
@@ -441,9 +441,9 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
     assert_eq!(t2[6]["name"], wire_tool);
     assert_eq!(reqs[1]["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"], "ephemeral");
 
-    // Turn 3 (brand-new BrainRunner #2 after Cold Hibernation): statelessly reconstructed exact same 7 tools!
+    // Turn 3 (brand-new EpisodeController #2 after Cold Hibernation): statelessly reconstructed exact same 7 tools!
     let t3 = strip_cache_control(&reqs[2]["tools"]);
-    assert_eq!(t3, t2, "Brain #2 after restart MUST reconstruct exact same unlocked tools[] from EventLog");
+    assert_eq!(t3, t2, "Controller #2 after restart MUST reconstruct exact same unlocked tools[] from EventLog");
     // Multi-turn messages carry <untrusted_mcp_output> framing AND cache_control on penultimate message!
     let m3 = reqs[2]["messages"].as_array().unwrap();
     assert!(m3.len() >= 4, "expected real multi-turn Anthropic messages, got {m3:?}");
@@ -577,7 +577,7 @@ async fn multi_server_partial_warmup_and_mid_window_schema_drift_tail_notice_e2e
     storage.ensure_thread(&key, 1000).await.unwrap();
 
     let mcp_wake = Arc::new(Notify::new());
-    let brain_wake = Arc::new(Notify::new());
+    let controller_wake = Arc::new(Notify::new());
     let mcp_ready = Arc::new(Notify::new());
 
     let transport = Arc::new(CompositeMcpTransport::new(
@@ -593,7 +593,7 @@ async fn multi_server_partial_warmup_and_mid_window_schema_drift_tail_notice_e2e
         mcp_store.clone(),
         transport,
         mcp_wake.clone(),
-        brain_wake.clone(),
+        controller_wake.clone(),
         mcp_ready.clone(),
         None,
         McpWorkerConfig {

@@ -21,7 +21,7 @@ use openma_core::protocol::SessionEventRecord;
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::ApiKeyAuthShell;
 use openma_host::bond_adapters::{LocalEnvironmentBondFactory, McpBondPortAdapter};
-use openma_host::brain::{BrainConfig, BrainRunner, CompactionSummarizer};
+use openma_host::controller::{ControllerConfig, EpisodeController, CompactionSummarizer};
 use openma_host::model_port::{ModelPort, ModelTurnOutput};
 use openma_storage::sqlx_store::SqlxSqliteStorage;
 use openma_storage::{NewEventInput, StoragePort, ThreadKey};
@@ -126,7 +126,7 @@ async fn wait_for_idle_events(
 }
 
 /// Proves:
-/// 1. `BrainConfig::default().compaction.mode` is `CompactionMode::SyncOnly`;
+/// 1. `ControllerConfig::default().compaction.mode` is `CompactionMode::SyncOnly`;
 /// 2. Crossing `soft_context_chars` in `SyncOnly` spawns ZERO background tasks & writes ZERO `kv_entries` drafts;
 /// 3. Mid-window MCP schema drift keeps `frozen_schema_sha256` intact (`window_generation == 1`);
 /// 4. Crossing `hard_context_chars` triggers inline synchronous compaction (`mode = "sync_compaction"`),
@@ -136,7 +136,7 @@ async fn wait_for_idle_events(
 async fn sync_only_mode_spawns_zero_background_drafts_compacts_at_hard_limit_and_unfreezes_mcp_window()
 {
     assert_eq!(
-        BrainConfig::default().compaction.mode,
+        ControllerConfig::default().compaction.mode,
         CompactionMode::SyncOnly,
         "default compaction mode MUST be SyncOnly (zero background tasks / zero wasted summary tokens)"
     );
@@ -196,7 +196,7 @@ async fn sync_only_mode_spawns_zero_background_drafts_compacts_at_hard_limit_and
         axum::serve(mcp_listener, mcp_app).await.unwrap();
     });
 
-    // 2. Boot SQLite storage + MCP Bond Worker + SyncOnly BrainRunner
+    // 2. Boot SQLite storage + MCP Bond Worker + SyncOnly EpisodeController
     let storage = Arc::new(SqlxSqliteStorage::connect("sqlite::memory:").await.unwrap());
     let mcp_store = Arc::new(
         SqlxSqliteMcpBondStore::from_pool(storage.pool().clone())
@@ -209,7 +209,7 @@ async fn sync_only_mode_spawns_zero_background_drafts_compacts_at_hard_limit_and
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_cmp", "tester"));
     let state = AppState::new(storage.clone(), auth).with_mcp_port(mcp_port.clone());
     let doorbell = state.doorbell.clone();
-    let brain_wake = state.brain_wake.clone();
+    let controller_wake = state.controller_wake.clone();
     let mcp_wake = state.mcp_wake.clone();
     let mcp_ready = state.mcp_ready_notify.clone();
 
@@ -231,7 +231,7 @@ async fn sync_only_mode_spawns_zero_background_drafts_compacts_at_hard_limit_and
         mcp_store.clone(),
         transport,
         mcp_wake.clone(),
-        brain_wake.clone(),
+        controller_wake.clone(),
         mcp_ready.clone(),
         Some(doorbell.clone()),
         McpWorkerConfig {
@@ -254,15 +254,15 @@ async fn sync_only_mode_spawns_zero_background_drafts_compacts_at_hard_limit_and
         tag: "sync".to_string(),
     });
     let workdir = std::env::temp_dir().join(format!("openma_cmp_sync_{}", now_ms()));
-    let brain = Arc::new(
-        BrainRunner::new(
+    let controller = Arc::new(
+        EpisodeController::new(
             storage.clone(),
             doorbell.clone(),
-            brain_wake.clone(),
+            controller_wake.clone(),
             model_port.clone(),
             Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
-            BrainConfig {
-                owner_id: "brain_sync".to_string(),
+            ControllerConfig {
+                owner_id: "controller_sync".to_string(),
                 poll_interval: Duration::from_millis(15),
                 compaction: CompactionPolicy {
                     mode: CompactionMode::SyncOnly,
@@ -271,15 +271,15 @@ async fn sync_only_mode_spawns_zero_background_drafts_compacts_at_hard_limit_and
                     keep_recent_events: 1,
                     ..CompactionPolicy::default()
                 },
-                ..BrainConfig::default()
+                ..ControllerConfig::default()
             },
         )
         .with_mcp_port(mcp_port.clone(), mcp_wake.clone(), mcp_ready.clone())
         .with_compaction_summarizer(summarizer),
     );
-    let (brain_stop_tx, brain_stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let brain_task = tokio::spawn(brain.run_until(async move {
-        let _ = brain_stop_rx.await;
+    let (controller_stop_tx, controller_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let controller_task = tokio::spawn(controller.run_until(async move {
+        let _ = controller_stop_rx.await;
     }));
 
     let http = reqwest::Client::new();
@@ -429,9 +429,9 @@ async fn sync_only_mode_spawns_zero_background_drafts_compacts_at_hard_limit_and
     assert_eq!(st_after.window_generation, 2);
     assert_eq!(st_after.schema_sha256, st_after.frozen_schema_sha256);
 
-    let _ = brain_stop_tx.send(());
+    let _ = controller_stop_tx.send(());
     let _ = mcp_stop_tx.send(());
-    let _ = brain_task.await;
+    let _ = controller_task.await;
     let _ = mcp_task.await;
     api_srv.abort();
     mcp_srv.abort();
@@ -450,7 +450,7 @@ async fn hybrid_async_precomputes_draft_in_kv_entries_promotes_in_zero_ms_and_di
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_hyb", "tester"));
     let state = AppState::new(storage.clone(), auth);
     let doorbell = state.doorbell.clone();
-    let brain_wake = state.brain_wake.clone();
+    let controller_wake = state.controller_wake.clone();
 
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_addr = api_listener.local_addr().unwrap();
@@ -467,24 +467,24 @@ async fn hybrid_async_precomputes_draft_in_kv_entries_promotes_in_zero_ms_and_di
     });
     let workdir = std::env::temp_dir().join(format!("openma_cmp_hyb_{}", now_ms()));
     // Host default stays `SyncOnly` — session explicitly opts into `HybridAsync`!
-    let brain = Arc::new(
-        BrainRunner::new(
+    let controller = Arc::new(
+        EpisodeController::new(
             storage.clone(),
             doorbell.clone(),
-            brain_wake.clone(),
+            controller_wake.clone(),
             model_port.clone(),
             Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
-            BrainConfig {
-                owner_id: "brain_hyb".to_string(),
+            ControllerConfig {
+                owner_id: "controller_hyb".to_string(),
                 poll_interval: Duration::from_millis(15),
-                ..BrainConfig::default()
+                ..ControllerConfig::default()
             },
         )
         .with_compaction_summarizer(summarizer),
     );
-    let (brain_stop_tx, brain_stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let brain_task = tokio::spawn(brain.run_until(async move {
-        let _ = brain_stop_rx.await;
+    let (controller_stop_tx, controller_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let controller_task = tokio::spawn(controller.run_until(async move {
+        let _ = controller_stop_rx.await;
     }));
 
     let http = reqwest::Client::new();
@@ -614,7 +614,7 @@ async fn hybrid_async_precomputes_draft_in_kv_entries_promotes_in_zero_ms_and_di
         .await
         .unwrap();
 
-    // Turn 3: short turn -> Brain MUST discard stale draft (`from_base_seq < base_seq`) and never promote it!
+    // Turn 3: short turn -> EpisodeController MUST discard stale draft (`from_base_seq < base_seq`) and never promote it!
     http.post(format!("{base_url}/v1/sessions/{session_id}/events"))
         .header("authorization", format!("Bearer {api_key}"))
         .json(&serde_json::json!({
@@ -636,8 +636,8 @@ async fn hybrid_async_precomputes_draft_in_kv_entries_promotes_in_zero_ms_and_di
         "Stale draft with from_base_seq < base_seq MUST NEVER be promoted!"
     );
 
-    let _ = brain_stop_tx.send(());
-    let _ = brain_task.await;
+    let _ = controller_stop_tx.send(());
+    let _ = controller_task.await;
     api_srv.abort();
     let _ = std::fs::remove_dir_all(&workdir);
 }
@@ -654,7 +654,7 @@ async fn compaction_refuses_unresolved_ambiguous_and_explicit_compact_endpoint_w
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_exp", "tester"));
     let state = AppState::new(storage.clone(), auth);
     let doorbell = state.doorbell.clone();
-    let brain_wake = state.brain_wake.clone();
+    let controller_wake = state.controller_wake.clone();
 
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_addr = api_listener.local_addr().unwrap();
@@ -664,21 +664,21 @@ async fn compaction_refuses_unresolved_ambiguous_and_explicit_compact_endpoint_w
 
     let model_port = Arc::new(RecordingModelPort::new());
     let workdir = std::env::temp_dir().join(format!("openma_cmp_exp_{}", now_ms()));
-    let brain = Arc::new(BrainRunner::new(
+    let controller = Arc::new(EpisodeController::new(
         storage.clone(),
         doorbell.clone(),
-        brain_wake.clone(),
+        controller_wake.clone(),
         model_port.clone(),
         Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
-        BrainConfig {
-            owner_id: "brain_exp".to_string(),
+        ControllerConfig {
+            owner_id: "controller_exp".to_string(),
             poll_interval: Duration::from_millis(15),
-            ..BrainConfig::default()
+            ..ControllerConfig::default()
         },
     ));
-    let (brain_stop_tx, brain_stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let brain_task = tokio::spawn(brain.run_until(async move {
-        let _ = brain_stop_rx.await;
+    let (controller_stop_tx, controller_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let controller_task = tokio::spawn(controller.run_until(async move {
+        let _ = controller_stop_rx.await;
     }));
 
     let http = reqwest::Client::new();
@@ -765,7 +765,7 @@ async fn compaction_refuses_unresolved_ambiguous_and_explicit_compact_endpoint_w
         )
         .await
         .unwrap();
-    brain_wake.notify_one();
+    controller_wake.notify_one();
     wait_for_idle_events(&storage, &key, 3).await;
 
     let base_before_refused = storage.read_head(&key).await.unwrap().base_seq;
@@ -808,7 +808,7 @@ async fn compaction_refuses_unresolved_ambiguous_and_explicit_compact_endpoint_w
         )
         .await
         .unwrap();
-    brain_wake.notify_one();
+    controller_wake.notify_one();
     wait_for_idle_events(&storage, &key, 5).await;
 
     let cmp_resp3 = http
@@ -825,8 +825,8 @@ async fn compaction_refuses_unresolved_ambiguous_and_explicit_compact_endpoint_w
         "Once Ambiguous is disambiguated, compaction MUST cleanly advance base_seq!"
     );
 
-    let _ = brain_stop_tx.send(());
-    let _ = brain_task.await;
+    let _ = controller_stop_tx.send(());
+    let _ = controller_task.await;
     api_srv.abort();
     let _ = std::fs::remove_dir_all(&workdir);
 }

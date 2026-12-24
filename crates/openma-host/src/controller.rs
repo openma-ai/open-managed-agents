@@ -1,4 +1,4 @@
-//! v2 Brain Execution Loop — Shell driving the 100% stateless `openma_core::pomdp`
+//! v2 Closed-Loop `EpisodeController` — Ring 3 runtime shell driving the 100% stateless `openma_core::pomdp`
 //! reducer (`reconstruct_episode` + `reduce_stateless_step`) with:
 //! - Concurrent semaphore-bounded episode dispatch + background `renew_lease` heartbeat
 //! - Short in-memory Hot Wait (`hot_wait_window`) for fast tools (<ms latency via Doorbell)
@@ -64,7 +64,7 @@ impl CompactionSummarizer for DeterministicCompactionSummarizer {
     }
 }
 
-pub struct BrainConfig {
+pub struct ControllerConfig {
     pub owner_id: String,
     pub lease_ttl_ms: i64,
     pub poll_interval: Duration,
@@ -76,7 +76,7 @@ pub struct BrainConfig {
     pub enable_speculative_prefetch: bool,
     pub command_timeout: Duration,
     pub mcp_warmup_grace_window: Duration,
-    /// Duration the resident Brain shell stays warm in RAM awaiting fast external tool results
+    /// Duration the resident controller shell stays warm in RAM awaiting fast external tool results
     /// before gracefully parking into Cold Hibernation (`RequiresAction`, lease released).
     pub hot_wait_window: Duration,
     /// Dual-mode thread compaction policy (`CompactionMode::SyncOnly` default; `Disabled` or
@@ -84,10 +84,10 @@ pub struct BrainConfig {
     pub compaction: CompactionPolicy,
 }
 
-impl Default for BrainConfig {
+impl Default for ControllerConfig {
     fn default() -> Self {
         Self {
-            owner_id: "brain_local_1".to_string(),
+            owner_id: "controller_local_1".to_string(),
             lease_ttl_ms: 30_000,
             poll_interval: Duration::from_millis(50),
             max_steps_per_turn: 8,
@@ -110,7 +110,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-pub struct BrainRunner {
+pub struct EpisodeController {
     storage: Arc<dyn StoragePort>,
     doorbell: Arc<SessionDoorbell>,
     wake_notify: Arc<Notify>,
@@ -121,20 +121,20 @@ pub struct BrainRunner {
     mcp_ready_notify: Arc<Notify>,
     prefetch: Arc<dyn PrefetchStagingPort>,
     compaction_summarizer: Arc<dyn CompactionSummarizer>,
-    config: BrainConfig,
+    config: ControllerConfig,
     permits: Arc<Semaphore>,
     ev_seq: AtomicU64,
     tick_cursor: AtomicUsize,
 }
 
-impl BrainRunner {
+impl EpisodeController {
     pub fn new(
         storage: Arc<dyn StoragePort>,
         doorbell: Arc<SessionDoorbell>,
         wake_notify: Arc<Notify>,
         model_port: Arc<dyn ModelPort>,
         env_factory: Arc<dyn EnvironmentBondFactory>,
-        config: BrainConfig,
+        config: ControllerConfig,
     ) -> Self {
         let concurrency = config.max_concurrent_episodes.max(1);
         Self {
@@ -176,7 +176,7 @@ impl BrainRunner {
     }
 
     /// Attaches an EventLog-decoupled `McpBondPort` + optional wake/ready `Notify` hints.
-    /// `BrainRunner` NEVER imports concrete `openma-bond-*` crates.
+    /// `EpisodeController` NEVER imports concrete `openma-bond-*` crates.
     pub fn with_mcp_port(
         mut self,
         mcp_port: Arc<dyn McpBondPort>,

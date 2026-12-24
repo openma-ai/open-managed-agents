@@ -94,7 +94,7 @@ async fn vault_rotation_automatically_invalidates_and_recovers_auth_failed_mcp_s
     let vault_svc = state.vault.clone();
     let mcp_wake = state.mcp_wake.clone();
     let mcp_ready = state.mcp_ready_notify.clone();
-    let brain_wake = state.brain_wake.clone();
+    let controller_wake = state.controller_wake.clone();
     let doorbell = state.doorbell.clone();
 
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -115,7 +115,7 @@ async fn vault_rotation_automatically_invalidates_and_recovers_auth_failed_mcp_s
         mcp_store.clone(),
         transport,
         mcp_wake.clone(),
-        brain_wake,
+        controller_wake,
         mcp_ready,
         Some(doorbell),
         McpWorkerConfig {
