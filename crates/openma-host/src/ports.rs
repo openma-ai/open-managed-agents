@@ -58,6 +58,9 @@ pub struct McpCatalogSnapshot {
     pub unlocked_tools: Vec<serde_json::Value>,
     /// Opaque serialized tool definitions owned by the MCP Bond adapter for `tool_search`.
     pub opaque_catalog_json: serde_json::Value,
+    /// `true` when any server's live `schema_sha256` drifted from its `frozen_schema_sha256`
+    /// within the current Compaction window (uPOMDP VoI signal for window renewal).
+    pub has_schema_drift: bool,
 }
 
 impl McpCatalogSnapshot {
@@ -121,6 +124,13 @@ pub trait McpBondPort: Send + Sync {
         _catalog: &mut McpCatalogSnapshot,
         _events: &[SessionEventRecord],
     ) {
+    }
+
+    /// Advances the MCP Prompt Cache compaction window for all routes bound to `key`
+    /// (`window_generation += 1`, unfreezes `frozen_schema_sha256`, schedules fresh `tools/list`).
+    /// Returns `true` if any server states were bumped.
+    async fn advance_compaction_window(&self, _key: &ThreadKey, _now_ms: i64) -> bool {
+        false
     }
 }
 

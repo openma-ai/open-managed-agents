@@ -217,4 +217,39 @@ pub trait StoragePort: Send + Sync {
 
     async fn upsert_bond(&self, bond: BondRecord) -> Result<BondRecord, StorageError>;
     async fn list_bonds(&self, workspace_id: &str) -> Result<Vec<BondRecord>, StorageError>;
+
+    /// Atomic epoch-fenced compaction cutover (`INV-S11`): appends `session.compaction` and
+    /// monotonically advances `base_seq` iff `base_seq == expected_base_seq`, `open_calls_count == 0`,
+    /// and `next_base_seq <= min(settled_seq, calls_settled_seq)`.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_compaction_cutover(
+        &self,
+        key: &ThreadKey,
+        owner_id: &str,
+        epoch: u64,
+        expected_applied_seq: u64,
+        expected_base_seq: u64,
+        next_base_seq: u64,
+        compaction_event: &NewEventInput,
+        now_ms: i64,
+    ) -> Result<(SessionThreadHead, SessionEventRecord), StorageError>;
+
+    /// Generic TTL key-value storage on kernel table #15 (`kv_entries`) — used by
+    /// `CompactionMode::HybridAsync` to persist epoch-pinned `CompactionDraft`s with zero new tables.
+    async fn put_kv(
+        &self,
+        namespace: &str,
+        entry_key: &str,
+        value: &serde_json::Value,
+        expires_at_ms: i64,
+    ) -> Result<(), StorageError>;
+
+    async fn get_kv(
+        &self,
+        namespace: &str,
+        entry_key: &str,
+        now_ms: i64,
+    ) -> Result<Option<serde_json::Value>, StorageError>;
+
+    async fn delete_kv(&self, namespace: &str, entry_key: &str) -> Result<(), StorageError>;
 }

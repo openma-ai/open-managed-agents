@@ -309,6 +309,17 @@ impl DefaultModelPort {
         let mut msgs: Vec<TurnMsg> = Vec::new();
         let mut call_wire_names: BTreeMap<String, String> = BTreeMap::new();
 
+        if let Some(summary) = belief
+            .projected_context
+            .get("compaction_summary")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            msgs.push(TurnMsg::UserText(format!(
+                "[Compacted conversation summary]\n{summary}"
+            )));
+        }
+
         if let Some(events) = belief
             .projected_context
             .get("events")

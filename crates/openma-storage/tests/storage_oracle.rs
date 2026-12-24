@@ -2,7 +2,8 @@ use openma_core::schema::SqlDialect;
 use openma_storage::cas_sql::{CasStatementKind, render_cas_sql};
 use openma_storage::d1::{
     D1Param, D1Statement, build_acquire_lease_batch, build_append_user_events_batch,
-    build_commit_runner_events_batch, build_settle_thread_batch,
+    build_commit_compaction_cutover_batch, build_commit_runner_events_batch, build_put_kv_batch,
+    build_settle_thread_batch,
 };
 use openma_storage::memory::InMemoryStorage;
 use openma_storage::sqlx_store::{SqlxMysqlStorage, SqlxPostgresStorage, SqlxSqliteStorage};
@@ -159,6 +160,50 @@ async fn d1_batch_statements_execute_atomically_and_enforce_not_null_epoch_guard
     let head = store.read_head(&key).await.unwrap();
     assert_eq!(head.settled_seq, 1);
     assert_eq!(head.ready_kind, "none");
+
+    // 5. Re-acquire lease epoch 2 + D1 kv_entries draft + atomic D1 compaction cutover (INV-S11)
+    let b_acq2 = build_acquire_lease_batch(&key, 1, "do_runner_2", 1030, 5000);
+    assert_eq!(exec_d1_batch_on_sqlite(&store, &b_acq2).await.unwrap(), vec![1]);
+
+    let kv_batch = build_put_kv_batch(
+        "compaction_draft",
+        "ws_d1:sess_d1:main",
+        &serde_json::json!({ "from_base_seq": 0, "through_seq": 1, "summary": "d1 summary" }),
+        5000,
+    );
+    exec_d1_batch_on_sqlite(&store, &kv_batch).await.unwrap();
+    assert!(
+        store
+            .get_kv("compaction_draft", "ws_d1:sess_d1:main", 1031)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let cmp_ev = NewEventInput {
+        event_id: "sevt_d1_cmp_1".to_string(),
+        event_type: "session.compaction".to_string(),
+        dedupe_key: None,
+        payload: serde_json::json!({ "from_base_seq": 0, "through_seq": 1, "summary": "d1 summary" }),
+        is_user_input: false,
+        created_at_ms: 1032,
+    };
+    let cmp_batch = build_commit_compaction_cutover_batch(
+        &key,
+        "do_runner_2",
+        2,
+        1,
+        0,
+        1,
+        &cmp_ev,
+        1032,
+    );
+    let cmp_rows = exec_d1_batch_on_sqlite(&store, &cmp_batch).await.unwrap();
+    assert_eq!(cmp_rows[2], 1, "CommitCompactionBase must advance base_seq on valid epoch");
+    let head2 = store.read_head(&key).await.unwrap();
+    assert_eq!(head2.base_seq, 1);
+    assert_eq!(head2.applied_seq, 2);
+    assert_eq!(head2.settled_seq, 2);
 }
 
 #[test]
@@ -172,6 +217,8 @@ fn cas_sql_templates_have_no_for_update_and_no_pk_logic() {
         CasStatementKind::AdvanceHeadOnRunnerCommit,
         CasStatementKind::SettleThreadHead,
         CasStatementKind::ReleaseLeaseOnSettle,
+        CasStatementKind::ParkThreadForCalls,
+        CasStatementKind::CommitCompactionBase,
     ];
     for dialect in [
         SqlDialect::Postgres,

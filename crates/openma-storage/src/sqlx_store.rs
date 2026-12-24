@@ -155,6 +155,28 @@ fn upsert_bond_sql(dialect: SqlDialect) -> String {
     }
 }
 
+fn upsert_kv_sql(dialect: SqlDialect) -> String {
+    match dialect {
+        SqlDialect::Mysql => "INSERT INTO kv_entries \
+             (namespace, entry_key, value_json, expires_at_ms) \
+             VALUES (?, ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE value_json = VALUES(value_json), expires_at_ms = VALUES(expires_at_ms)"
+            .to_string(),
+        SqlDialect::Postgres => "INSERT INTO kv_entries \
+             (namespace, entry_key, value_json, expires_at_ms) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (namespace, entry_key) DO UPDATE SET \
+               value_json = EXCLUDED.value_json, expires_at_ms = EXCLUDED.expires_at_ms"
+            .to_string(),
+        SqlDialect::Sqlite | SqlDialect::D1 => "INSERT INTO kv_entries \
+             (namespace, entry_key, value_json, expires_at_ms) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT (namespace, entry_key) DO UPDATE SET \
+               value_json = excluded.value_json, expires_at_ms = excluded.expires_at_ms"
+            .to_string(),
+    }
+}
+
 pub struct SqlxSqliteStorage {
     pool: SqlitePool,
 }
@@ -1311,6 +1333,181 @@ macro_rules! impl_sqlx_storage {
                         })
                     })
                     .collect()
+            }
+
+            async fn commit_compaction_cutover(
+                &self,
+                key: &ThreadKey,
+                owner_id: &str,
+                epoch: u64,
+                expected_applied_seq: u64,
+                expected_base_seq: u64,
+                next_base_seq: u64,
+                compaction_event: &NewEventInput,
+                now_ms: i64,
+            ) -> Result<(SessionThreadHead, SessionEventRecord), StorageError> {
+                let d = $dialect;
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+
+                // 1. Atomic NOT NULL subquery epoch fence
+                let guard_sql = render_cas_sql(d, CasStatementKind::EpochGuardCheck);
+                let g_res = sqlx::query(&guard_sql)
+                    .bind(epoch as i64)
+                    .bind(owner_id)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| match map_db_err(e) {
+                        StorageError::LeaseFenceRejected { .. } => {
+                            StorageError::LeaseFenceRejected {
+                                expected_epoch: epoch,
+                            }
+                        }
+                        other => other,
+                    })?;
+                if g_res.rows_affected() != 1 {
+                    tx.rollback().await.map_err(map_db_err)?;
+                    return Err(StorageError::LeaseFenceRejected {
+                        expected_epoch: epoch,
+                    });
+                }
+
+                // 2. Append durable `session.compaction` event at `expected_applied_seq + 1`
+                let next_applied = expected_applied_seq + 1;
+                let insert_sql = render_cas_sql(d, CasStatementKind::InsertSessionEvent);
+                sqlx::query(&insert_sql)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(next_applied as i64)
+                    .bind(&compaction_event.event_id)
+                    .bind(&compaction_event.event_type)
+                    .bind(&compaction_event.dedupe_key)
+                    .bind(compaction_event.payload.to_string())
+                    .bind(compaction_event.created_at_ms)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+
+                // 3. Monotonic CAS advancing `base_seq` + `applied_seq` guarded by `open_calls_count = 0`
+                let upd_sql = render_cas_sql(d, CasStatementKind::CommitCompactionBase);
+                let res = sqlx::query(&upd_sql)
+                    .bind(next_applied as i64)
+                    .bind(next_base_seq as i64)
+                    .bind(expected_applied_seq as i64)
+                    .bind(next_applied as i64)
+                    .bind(expected_applied_seq as i64)
+                    .bind(next_applied as i64)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(expected_applied_seq as i64)
+                    .bind(expected_base_seq as i64)
+                    .bind(next_base_seq as i64)
+                    .bind(next_base_seq as i64)
+                    .bind(next_base_seq as i64)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                if res.rows_affected() != 1 {
+                    tx.rollback().await.map_err(map_db_err)?;
+                    return Err(StorageError::CasConflict {
+                        entity: "session_threads",
+                        detail: format!(
+                            "compaction cutover CAS rejected for applied_seq={expected_applied_seq}, base_seq={expected_base_seq} -> {next_base_seq}"
+                        ),
+                    });
+                }
+
+                let head = Self::select_head_with(&mut *tx, key).await?;
+                tx.commit().await.map_err(map_db_err)?;
+                let rec = SessionEventRecord {
+                    workspace_id: key.workspace_id.clone(),
+                    session_id: key.session_id.clone(),
+                    thread_id: key.thread_id.clone(),
+                    thread_seq: next_applied,
+                    event_id: compaction_event.event_id.clone(),
+                    event_type: compaction_event.event_type.clone(),
+                    dedupe_key: compaction_event.dedupe_key.clone(),
+                    payload: compaction_event.payload.clone(),
+                    created_at_ms: compaction_event.created_at_ms,
+                };
+                Ok((head, rec))
+            }
+
+            async fn put_kv(
+                &self,
+                namespace: &str,
+                entry_key: &str,
+                value: &serde_json::Value,
+                expires_at_ms: i64,
+            ) -> Result<(), StorageError> {
+                let sql = upsert_kv_sql($dialect);
+                sqlx::query(&sql)
+                    .bind(namespace)
+                    .bind(entry_key)
+                    .bind(value.to_string())
+                    .bind(expires_at_ms)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(())
+            }
+
+            async fn get_kv(
+                &self,
+                namespace: &str,
+                entry_key: &str,
+                now_ms: i64,
+            ) -> Result<Option<serde_json::Value>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT value_json FROM kv_entries \
+                     WHERE namespace = {p1} AND entry_key = {p2} AND expires_at_ms > {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let opt = sqlx::query(&sql)
+                    .bind(namespace)
+                    .bind(entry_key)
+                    .bind(now_ms)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                match opt {
+                    Some(row) => {
+                        let raw = get_text(&row, "value_json")?;
+                        let val = serde_json::from_str(&raw)
+                            .map_err(|e| StorageError::Backend(e.to_string()))?;
+                        Ok(Some(val))
+                    }
+                    None => Ok(None),
+                }
+            }
+
+            async fn delete_kv(
+                &self,
+                namespace: &str,
+                entry_key: &str,
+            ) -> Result<(), StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "DELETE FROM kv_entries WHERE namespace = {p1} AND entry_key = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                sqlx::query(&sql)
+                    .bind(namespace)
+                    .bind(entry_key)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(())
             }
         }
     };

@@ -6,12 +6,20 @@
 //! `GoalCriterion`, `Budget`. External CMA wire terms live in `crate::protocol`.
 
 pub mod channel_belief;
+pub mod compaction;
 pub mod scheduler;
 
 pub use channel_belief::{
     CapabilityChannelBelief, ChannelObservation, ChannelReachability, ChannelShieldDecision,
     ChannelTailSignal, PriorDriftState, evaluate_channel_action, should_renew_prior_window,
     update_channel_belief,
+};
+pub use compaction::{
+    COMPACTION_DRAFT_KV_NAMESPACE, CompactionCutDecision, CompactionDraft, CompactionMode,
+    CompactionPolicy, build_deterministic_compaction_summary, compaction_draft_kv_key,
+    decide_compaction_cutover, estimate_window_chars, find_safe_compaction_cut_seq,
+    has_unreconciled_ambiguous_in_events, micro_compact_events, slice_events_for_active_window,
+    verify_compaction_cutover_rv,
 };
 pub use scheduler::{
     ActionScope, BuildScope, FsScope, MAX_SCOREBOARD_CHUNK, NetScope, ScoreboardDag,

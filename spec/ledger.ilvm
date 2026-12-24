@@ -97,6 +97,15 @@ obligation INV-S10 {
   anti_vacuity: "speculative_cow_exec_ilvm_anti_vacuity_catches_unsafe_draft_commit_and_staging_leak",
 }
 
+obligation INV-S11 {
+  category: Safety,
+  description: "Dual-mode thread compaction (`SyncOnly` / `HybridAsync`) monotonic `base_seq`, unsettled/Ambiguous non-cut safety, stale draft discard, and atomic MCP window sync",
+  formal: "`base_seq <= settled_seq <= applied_seq`; `mcp_window_gen == compactions + 1`; `(safety == Clean) => (settled_seq == applied_seq)`; `(draft_phase == Drafting || draft_phase == Ready) => (draft_from_base < draft_through_seq && draft_through_seq <= settled_seq && draft_from_base <= base_seq)`; `PROVED_UNBOUNDED` via Z3 k-induction (--depth 5)",
+  modules: ["crates/openma-core/src/generated/thread_compaction_v1.rs", "crates/openma-core/src/pomdp/compaction.rs"],
+  gate: "Slot 2 (ILVM BFS + Mutate 11/11 + Z3 k-Induction PROVED_UNBOUNDED + Cross-Ring Compose) + Dual-Mode Compaction E2E",
+  anti_vacuity: "thread_compaction_ilvm_anti_vacuity_catches_invalid_base_and_unsettled_cut",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -158,6 +167,15 @@ obligation INV-L7 {
   modules: ["bonds/env-local/src/generated/speculative_cow_exec_v1.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 60 states, 96 edges, untruncated)",
   anti_vacuity: "ring4_hs_100_case_randomized_differential_oracle_matches_strict_serial",
+}
+
+obligation INV-L8 {
+  category: Liveness,
+  description: "Compaction Ambiguous CAS commits always reconcile and async drafts always promote or discard cleanly",
+  formal: "Weak fairness: `ambiguous_commit ~> !ambiguous_commit`; strong fairness: `(draft_phase == Drafting || draft_phase == Ready) ~> (draft_phase == Empty)`",
+  modules: ["crates/openma-core/src/generated/thread_compaction_v1.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 2855 states, 8747 edges, untruncated)",
+  anti_vacuity: "hybrid_async_precomputes_draft_in_kv_entries_promotes_in_zero_ms_and_discards_stale_drafts",
 }
 
 obligation INV-SEC1 {

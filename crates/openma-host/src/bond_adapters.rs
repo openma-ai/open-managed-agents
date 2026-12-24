@@ -274,6 +274,7 @@ impl McpBondPort for McpBondPortAdapter {
             {
                 let drift = diff_frozen_and_live_tools(frozen_defs, &live_defs);
                 if !drift.is_empty() {
+                    snapshot.has_schema_drift = true;
                     snapshot.availability_notices.push(format!(
                         "[mcp:{} schema drifted since window freeze (added={:?}, removed={:?}, modified={:?}); frozen tool declarations preserved until compaction]",
                         st.server_name, drift.added, drift.removed, drift.modified
@@ -417,6 +418,45 @@ impl McpBondPort for McpBondPortAdapter {
                 }
             }
         }
+    }
+
+    async fn advance_compaction_window(&self, key: &ThreadKey, now_ms: i64) -> bool {
+        let Ok(states) = self.store.list_thread_mcp_states(key).await else {
+            return false;
+        };
+        if states.is_empty() {
+            return false;
+        }
+        let mut routes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for st in &states {
+            let route = st
+                .transport_json
+                .get("__route")
+                .or_else(|| st.transport_json.get("route"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("cloud")
+                .to_string();
+            routes.insert(route);
+        }
+        let mut iter = routes.into_iter();
+        let Some(first_route) = iter.next() else {
+            return false;
+        };
+        if self
+            .store
+            .advance_compaction_window(key, &first_route, now_ms)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        for extra_route in iter {
+            let _ = self
+                .store
+                .bump_call_demand(&key.workspace_id, &key.session_id, &extra_route, now_ms)
+                .await;
+        }
+        true
     }
 }
 

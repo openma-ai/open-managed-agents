@@ -16,6 +16,7 @@ pub enum CasStatementKind {
     SettleThreadHead,
     ParkThreadForCalls,
     ReleaseLeaseOnSettle,
+    CommitCompactionBase,
 }
 
 fn p(dialect: SqlDialect, index: usize) -> String {
@@ -212,6 +213,39 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
             p5 = p(dialect, 5),
             p6 = p(dialect, 6),
             p7 = p(dialect, 7),
+        ),
+        // Atomic compaction cutover guard (`INV-S11`): enforces monotonic `base_seq`,
+        // exact `expected_base_seq` (stale async drafts rejected), `open_calls_count = 0`,
+        // and `next_base_seq <= settled_seq AND next_base_seq <= calls_settled_seq`.
+        CasStatementKind::CommitCompactionBase => format!(
+            "UPDATE session_threads \
+             SET applied_seq = {p1}, \
+                 base_seq = {p2}, \
+                 settled_seq = CASE WHEN settled_seq = {p3} THEN {p4} ELSE settled_seq END, \
+                 calls_settled_seq = CASE WHEN calls_settled_seq = {p5} THEN {p6} ELSE calls_settled_seq END, \
+                 updated_at_ms = {p7} \
+             WHERE workspace_id = {p8} AND session_id = {p9} AND thread_id = {p10} \
+               AND applied_seq = {p11} \
+               AND base_seq = {p12} \
+               AND open_calls_count = 0 \
+               AND {p13} > base_seq \
+               AND {p14} <= settled_seq \
+               AND {p15} <= calls_settled_seq",
+            p1 = p(dialect, 1),
+            p2 = p(dialect, 2),
+            p3 = p(dialect, 3),
+            p4 = p(dialect, 4),
+            p5 = p(dialect, 5),
+            p6 = p(dialect, 6),
+            p7 = p(dialect, 7),
+            p8 = p(dialect, 8),
+            p9 = p(dialect, 9),
+            p10 = p(dialect, 10),
+            p11 = p(dialect, 11),
+            p12 = p(dialect, 12),
+            p13 = p(dialect, 13),
+            p14 = p(dialect, 14),
+            p15 = p(dialect, 15),
         ),
     }
 }

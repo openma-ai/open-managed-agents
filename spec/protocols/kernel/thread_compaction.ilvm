@@ -1,0 +1,255 @@
+// Open Managed Agents v2 — Formal Dual-Mode Thread Compaction Protocol (Ring 0)
+//
+// Formally verifies BOTH `CompactionMode::SyncOnly` (strict sub-behavior without async draft
+// flows) AND `CompactionMode::HybridAsync` (background speculative draft in `kv_entries` +
+// 0ms CAS cutover + emergency sync fallback), plus atomic MCP Prompt Cache window linkage:
+//   - `base_seq` is strictly monotonic and bounded by `settled_seq <= applied_seq`
+//   - Compaction cutover NEVER splits open tool calls (`OpenCalls`) or erases unresolved `Ambiguous`
+//   - Async drafts pinned to `draft_from_base == base_seq`; stale drafts after concurrent sync
+//     compaction are strictly rejected and discarded (zero rollback, zero double-compaction)
+//   - Every `base_seq` advancement atomically increments `mcp_window_gen` for Prompt Cache unfreeze
+
+module thread_compaction version 1
+
+type DraftPhase = enum { Empty, Drafting, Ready }
+type ThreadSafety = enum { Clean, OpenCalls, AmbiguousCall }
+
+state ThreadCompaction {
+  monotonic applied_seq: u64 = 0,
+  monotonic settled_seq: u64 = 0,
+  monotonic base_seq: u64 = 0,
+  monotonic mcp_window_gen: u64 = 1,
+  monotonic compactions: u64 = 0,
+  monotonic ambiguous_events: u64 = 0,
+  monotonic disambiguations: u64 = 0,
+  monotonic ambiguous_commits_seen: u64 = 0,
+  monotonic ambiguous_commits_reconciled: u64 = 0,
+  monotonic stale_discards: u64 = 0,
+  safety: ThreadSafety = Clean,
+  draft_phase: DraftPhase = Empty,
+  draft_from_base: u64 = 0,
+  draft_through_seq: u64 = 0,
+  ambiguous_commit: bool = false,
+}
+
+effects {
+  readonly summarize_async() -> bool;
+  readonly summarize_sync() -> bool;
+  mutating cas_advance_base_and_mcp_window() -> bool;
+  readonly reconcile_base_head() -> bool;
+}
+
+invariant INV_CMP_BASE_MONOTONIC
+  "base_seq never exceeds settled_seq and settled_seq never exceeds applied_seq" {
+  base_seq <= settled_seq && settled_seq <= applied_seq && applied_seq <= 3
+}
+
+invariant INV_CMP_MCP_WINDOW_SYNC
+  "Every compaction atomically advances mcp_window_gen and base_seq strictly increases once compacted" {
+  mcp_window_gen == compactions + 1
+    && ((compactions == 0) => (base_seq == 0 && stale_discards == 0))
+    && ((compactions > 0) => base_seq > 0)
+    && stale_discards <= compactions
+    && (((draft_phase == Drafting || draft_phase == Ready) && draft_from_base < base_seq) => (
+      stale_discards < compactions
+    ))
+}
+
+invariant INV_CMP_NO_CUT_UNSETTLED
+  "Thread safety watermarks and Ambiguous conservation prevent cutting across open or ambiguous calls" {
+  ((safety == Clean) => (settled_seq == applied_seq))
+    && ((safety != Clean) => (settled_seq < applied_seq))
+    && ((safety == AmbiguousCall) => (ambiguous_events == disambiguations + 1))
+    && ((safety != AmbiguousCall) => (ambiguous_events == disambiguations))
+    && (ambiguous_commit => (ambiguous_commits_seen == ambiguous_commits_reconciled + 1))
+    && (!ambiguous_commit => (ambiguous_commits_seen == ambiguous_commits_reconciled))
+}
+
+invariant INV_CMP_DRAFT_BASE_PINNED
+  "Async compaction drafts always span a strictly positive settled prefix and never exceed settled_seq" {
+  ((draft_phase == Empty) => (draft_from_base == 0 && draft_through_seq == 0))
+    && ((draft_phase == Drafting || draft_phase == Ready) => (
+      draft_from_base < draft_through_seq
+        && draft_through_seq <= settled_seq
+        && draft_from_base <= base_seq
+    ))
+}
+
+eventually weak_fair INV_CMP_L_AMBIGUOUS_RECONCILES
+  "Every Ambiguous compaction CAS commit eventually reconciles cleanly" {
+  ambiguous_commit ~> !ambiguous_commit
+}
+
+eventually strong_fair INV_CMP_L_DRAFT_SETTLES
+  "Every active or ready async compaction draft eventually promotes or discards cleanly" {
+  (draft_phase == Drafting || draft_phase == Ready) ~> (draft_phase == Empty)
+}
+
+flow append_and_settle_turn()
+  requires safety == Clean && !ambiguous_commit && applied_seq < 3
+{
+  applied_seq = applied_seq + 1;
+  settled_seq = applied_seq;
+  return Ok();
+}
+
+flow open_tool_call()
+  requires safety == Clean && !ambiguous_commit && applied_seq < 3
+{
+  applied_seq = applied_seq + 1;
+  safety = OpenCalls;
+  return Ok();
+}
+
+flow close_tool_call_ok()
+  requires safety == OpenCalls && !ambiguous_commit
+{
+  settled_seq = applied_seq;
+  safety = Clean;
+  return Ok();
+}
+
+flow mark_call_ambiguous()
+  requires safety == OpenCalls && !ambiguous_commit && ambiguous_events < 2
+{
+  ambiguous_events = ambiguous_events + 1;
+  safety = AmbiguousCall;
+  return Ok();
+}
+
+flow disambiguate_call()
+  requires safety == AmbiguousCall && !ambiguous_commit
+{
+  disambiguations = disambiguations + 1;
+  settled_seq = applied_seq;
+  safety = Clean;
+  return Ok();
+}
+
+flow begin_async_draft()
+  requires draft_phase == Empty && !ambiguous_commit && base_seq < settled_seq && ambiguous_commits_seen < 2
+{
+  draft_from_base = base_seq;
+  draft_through_seq = settled_seq;
+  draft_phase = Drafting;
+  return Ok();
+}
+
+flow finish_async_draft()
+  requires draft_phase == Drafting
+{
+  @async_sum let _ok = perform summarize_async() on {
+    Rejected => {
+      draft_phase = Empty;
+      draft_from_base = 0;
+      draft_through_seq = 0;
+      return Err("async_summary_rejected");
+    }
+    Ambiguous => {
+      draft_phase = Empty;
+      draft_from_base = 0;
+      draft_through_seq = 0;
+      return Err("async_summary_ambiguous");
+    }
+  };
+  draft_phase = Ready;
+  return Ok();
+}
+
+flow promote_async_draft()
+  requires draft_phase == Ready
+    && safety == Clean
+    && !ambiguous_commit
+    && draft_from_base == base_seq
+    && draft_through_seq > base_seq
+    && draft_through_seq <= settled_seq
+{
+  @promote_cas let _ok = perform cas_advance_base_and_mcp_window() on {
+    Rejected => {
+      draft_phase = Empty;
+      draft_from_base = 0;
+      draft_through_seq = 0;
+      return Err("promote_cas_conflict");
+    }
+    Ambiguous => {
+      draft_phase = Empty;
+      draft_from_base = 0;
+      draft_through_seq = 0;
+      ambiguous_commits_seen = ambiguous_commits_seen + 1;
+      ambiguous_commit = true;
+      return Err("promote_cas_ambiguous");
+    }
+  };
+  base_seq = draft_through_seq;
+  compactions = compactions + 1;
+  mcp_window_gen = mcp_window_gen + 1;
+  draft_phase = Empty;
+  draft_from_base = 0;
+  draft_through_seq = 0;
+  return Ok();
+}
+
+flow discard_stale_draft()
+  requires draft_phase == Ready && draft_from_base < base_seq
+{
+  stale_discards = stale_discards + 1;
+  draft_phase = Empty;
+  draft_from_base = 0;
+  draft_through_seq = 0;
+  return Ok();
+}
+
+flow run_sync_compaction()
+  requires safety == Clean && !ambiguous_commit && base_seq < settled_seq && ambiguous_commits_seen < 2
+{
+  @sync_sum let _s = perform summarize_sync() on {
+    Rejected => {
+      return Err("sync_summary_rejected");
+    }
+    Ambiguous => {
+      return Err("sync_summary_ambiguous");
+    }
+  };
+  @sync_cas let _c = perform cas_advance_base_and_mcp_window() on {
+    Rejected => {
+      return Err("sync_cas_conflict");
+    }
+    Ambiguous => {
+      draft_phase = Empty;
+      draft_from_base = 0;
+      draft_through_seq = 0;
+      ambiguous_commits_seen = ambiguous_commits_seen + 1;
+      ambiguous_commit = true;
+      return Err("sync_cas_ambiguous");
+    }
+  };
+  base_seq = settled_seq;
+  compactions = compactions + 1;
+  mcp_window_gen = mcp_window_gen + 1;
+  return Ok();
+}
+
+flow reconcile_ambiguous_commit()
+  requires ambiguous_commit
+{
+  @reconcile let committed = perform reconcile_base_head() on {
+    Rejected => {
+      ambiguous_commits_reconciled = ambiguous_commits_reconciled + 1;
+      ambiguous_commit = false;
+      return Err("reconcile_fail_closed");
+    }
+    Ambiguous => {
+      ambiguous_commits_reconciled = ambiguous_commits_reconciled + 1;
+      ambiguous_commit = false;
+      return Err("reconcile_ambiguous_fail_closed");
+    }
+  };
+  if committed && base_seq < settled_seq {
+    base_seq = settled_seq;
+    compactions = compactions + 1;
+    mcp_window_gen = mcp_window_gen + 1;
+  }
+  ambiguous_commits_reconciled = ambiguous_commits_reconciled + 1;
+  ambiguous_commit = false;
+  return Ok();
+}

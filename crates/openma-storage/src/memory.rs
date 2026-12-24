@@ -33,6 +33,7 @@ struct InnerState {
     agents: BTreeMap<(String, String), AgentRecord>,
     sessions: BTreeMap<(String, String), SessionRecord>,
     bonds: BTreeMap<(String, String), BondRecord>,
+    kv_entries: BTreeMap<(String, String), (serde_json::Value, i64)>,
 }
 
 impl InnerState {
@@ -582,5 +583,133 @@ impl StoragePort for InMemoryStorage {
                 .then_with(|| a.bond_id.cmp(&b.bond_id))
         });
         Ok(items)
+    }
+
+    async fn commit_compaction_cutover(
+        &self,
+        key: &ThreadKey,
+        owner_id: &str,
+        epoch: u64,
+        expected_applied_seq: u64,
+        expected_base_seq: u64,
+        next_base_seq: u64,
+        compaction_event: &NewEventInput,
+        now_ms: i64,
+    ) -> Result<(SessionThreadHead, SessionEventRecord), StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.verify_lease(key, owner_id, epoch)?;
+        let sc = scope(key);
+        let head = guard
+            .heads
+            .get(&sc)
+            .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))?
+            .clone();
+        if head.applied_seq != expected_applied_seq {
+            return Err(StorageError::CasConflict {
+                entity: "session_threads",
+                detail: format!(
+                    "compaction expected applied_seq={expected_applied_seq}, got {}",
+                    head.applied_seq
+                ),
+            });
+        }
+        if head.base_seq != expected_base_seq
+            || head.open_calls_count != 0
+            || next_base_seq <= head.base_seq
+            || next_base_seq > head.settled_seq
+            || next_base_seq > head.calls_settled_seq
+        {
+            return Err(StorageError::CasConflict {
+                entity: "session_threads",
+                detail: format!(
+                    "compaction guard rejected: base_seq={} (expected {expected_base_seq}), next={next_base_seq}, settled={}, calls_settled={}, open_calls={}",
+                    head.base_seq, head.settled_seq, head.calls_settled_seq, head.open_calls_count
+                ),
+            });
+        }
+        let eid_key = (
+            key.workspace_id.clone(),
+            key.session_id.clone(),
+            compaction_event.event_id.clone(),
+        );
+        if guard.event_ids.contains(&eid_key) {
+            return Err(StorageError::Duplicate(format!(
+                "event_id {}",
+                compaction_event.event_id
+            )));
+        }
+        if let Some(dk) = &compaction_event.dedupe_key {
+            let dkey = (key.workspace_id.clone(), key.session_id.clone(), dk.clone());
+            if guard.dedupe_keys.contains(&dkey) {
+                return Err(StorageError::Duplicate(format!("dedupe_key {dk}")));
+            }
+            guard.dedupe_keys.insert(dkey);
+        }
+        guard.event_ids.insert(eid_key);
+
+        let next_applied = expected_applied_seq + 1;
+        let rec = SessionEventRecord {
+            workspace_id: key.workspace_id.clone(),
+            session_id: key.session_id.clone(),
+            thread_id: key.thread_id.clone(),
+            thread_seq: next_applied,
+            event_id: compaction_event.event_id.clone(),
+            event_type: compaction_event.event_type.clone(),
+            dedupe_key: compaction_event.dedupe_key.clone(),
+            payload: compaction_event.payload.clone(),
+            created_at_ms: compaction_event.created_at_ms,
+        };
+        guard.events.entry(sc.clone()).or_default().push(rec.clone());
+        if let Some(lease) = guard.leases.get_mut(&sc) {
+            lease.last_heartbeat_ms = now_ms;
+        }
+        let h = guard.heads.get_mut(&sc).unwrap();
+        if h.settled_seq == expected_applied_seq {
+            h.settled_seq = next_applied;
+        }
+        if h.calls_settled_seq == expected_applied_seq {
+            h.calls_settled_seq = next_applied;
+        }
+        h.applied_seq = next_applied;
+        h.base_seq = next_base_seq;
+        h.updated_at_ms = now_ms;
+        Ok((h.clone(), rec))
+    }
+
+    async fn put_kv(
+        &self,
+        namespace: &str,
+        entry_key: &str,
+        value: &serde_json::Value,
+        expires_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.kv_entries.insert(
+            (namespace.to_string(), entry_key.to_string()),
+            (value.clone(), expires_at_ms),
+        );
+        Ok(())
+    }
+
+    async fn get_kv(
+        &self,
+        namespace: &str,
+        entry_key: &str,
+        now_ms: i64,
+    ) -> Result<Option<serde_json::Value>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .kv_entries
+            .get(&(namespace.to_string(), entry_key.to_string()))
+            .filter(|(_, exp)| *exp > now_ms)
+            .map(|(v, _)| v.clone()))
+    }
+
+    async fn delete_kv(&self, namespace: &str, entry_key: &str) -> Result<(), StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard
+            .kv_entries
+            .remove(&(namespace.to_string(), entry_key.to_string()));
+        Ok(())
     }
 }
