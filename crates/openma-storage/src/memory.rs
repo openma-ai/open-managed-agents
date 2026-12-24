@@ -7,8 +7,9 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use openma_core::protocol::{
-    AgentRecord, BondRecord, CredentialRecord, SessionEventRecord, SessionRecord,
-    SessionThreadHead, SessionThreadLease, SessionWatermarkVector, VaultRecord,
+    AgentRecord, BondRecord, CredentialRecord, FileRecord, MemoryRecord, MemoryStoreRecord,
+    MemoryVersionRecord, SessionEventRecord, SessionRecord, SessionThreadHead, SessionThreadLease,
+    SessionWatermarkVector, SkillRecord, SkillVersionRecord, UsageEventRecord, VaultRecord,
 };
 
 use crate::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
@@ -36,6 +37,13 @@ struct InnerState {
     kv_entries: BTreeMap<(String, String), (serde_json::Value, i64)>,
     vaults: BTreeMap<(String, String), VaultRecord>,
     credentials: BTreeMap<(String, String, String), CredentialRecord>,
+    skills: BTreeMap<(String, String), SkillRecord>,
+    skill_versions: BTreeMap<(String, String, u64), SkillVersionRecord>,
+    files: BTreeMap<(String, String), FileRecord>,
+    memory_stores: BTreeMap<(String, String), MemoryStoreRecord>,
+    memories: BTreeMap<(String, String, String), MemoryRecord>,
+    memory_versions: BTreeMap<(String, String, String), MemoryVersionRecord>,
+    usage_events: BTreeMap<(String, String), UsageEventRecord>,
 }
 
 impl InnerState {
@@ -822,5 +830,392 @@ impl StoragePort for InMemoryStorage {
                 credential_id.to_string(),
             ))
             .is_some())
+    }
+
+    async fn upsert_skill_version(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+        name: &str,
+        blob_key: &str,
+        sha256: &str,
+        now_ms: i64,
+    ) -> Result<(SkillRecord, SkillVersionRecord), StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let sk = (workspace_id.to_string(), skill_id.to_string());
+        let skill = match guard.skills.get_mut(&sk) {
+            Some(existing) => {
+                existing.name = name.to_string();
+                existing.latest_version += 1;
+                existing.updated_at_ms = now_ms;
+                existing.clone()
+            }
+            None => {
+                let rec = SkillRecord {
+                    workspace_id: workspace_id.to_string(),
+                    skill_id: skill_id.to_string(),
+                    name: name.to_string(),
+                    latest_version: 1,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                };
+                guard.skills.insert(sk, rec.clone());
+                rec
+            }
+        };
+        let ver = SkillVersionRecord {
+            workspace_id: workspace_id.to_string(),
+            skill_id: skill_id.to_string(),
+            version: skill.latest_version,
+            blob_key: blob_key.to_string(),
+            sha256: sha256.to_string(),
+            created_at_ms: now_ms,
+        };
+        guard.skill_versions.insert(
+            (workspace_id.to_string(), skill_id.to_string(), ver.version),
+            ver.clone(),
+        );
+        Ok((skill, ver))
+    }
+
+    async fn list_skills(&self, workspace_id: &str) -> Result<Vec<SkillRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<SkillRecord> = guard
+            .skills
+            .values()
+            .filter(|s| s.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.skill_id.cmp(&b.skill_id))
+        });
+        Ok(items)
+    }
+
+    async fn list_skill_versions(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+    ) -> Result<Vec<SkillVersionRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<SkillVersionRecord> = guard
+            .skill_versions
+            .values()
+            .filter(|v| v.workspace_id == workspace_id && v.skill_id == skill_id)
+            .cloned()
+            .collect();
+        items.sort_by_key(|v| v.version);
+        Ok(items)
+    }
+
+    async fn create_file(&self, file: FileRecord) -> Result<FileRecord, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let fk = (file.workspace_id.clone(), file.file_id.clone());
+        if guard.files.contains_key(&fk) {
+            return Err(StorageError::Duplicate(format!("file {}", file.file_id)));
+        }
+        guard.files.insert(fk, file.clone());
+        Ok(file)
+    }
+
+    async fn get_file(
+        &self,
+        workspace_id: &str,
+        file_id: &str,
+    ) -> Result<Option<FileRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .files
+            .get(&(workspace_id.to_string(), file_id.to_string()))
+            .cloned())
+    }
+
+    async fn list_files(&self, workspace_id: &str) -> Result<Vec<FileRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<FileRecord> = guard
+            .files
+            .values()
+            .filter(|f| f.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.file_id.cmp(&b.file_id))
+        });
+        Ok(items)
+    }
+
+    async fn create_memory_store(
+        &self,
+        store: MemoryStoreRecord,
+    ) -> Result<MemoryStoreRecord, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mk = (store.workspace_id.clone(), store.store_id.clone());
+        if guard.memory_stores.contains_key(&mk) {
+            return Err(StorageError::Duplicate(format!(
+                "memory_store {}",
+                store.store_id
+            )));
+        }
+        guard.memory_stores.insert(mk, store.clone());
+        Ok(store)
+    }
+
+    async fn get_memory_store(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+    ) -> Result<Option<MemoryStoreRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .memory_stores
+            .get(&(workspace_id.to_string(), store_id.to_string()))
+            .cloned())
+    }
+
+    async fn list_memory_stores(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<MemoryStoreRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<MemoryStoreRecord> = guard
+            .memory_stores
+            .values()
+            .filter(|s| s.workspace_id == workspace_id)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.store_id.cmp(&b.store_id))
+        });
+        Ok(items)
+    }
+
+    async fn write_memory_cas(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        memory_id: &str,
+        path: &str,
+        expected_version: Option<u64>,
+        version_id: &str,
+        inline_content: &str,
+        content_sha256: &str,
+        now_ms: i64,
+    ) -> Result<(MemoryRecord, MemoryVersionRecord), StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let vk = (
+            workspace_id.to_string(),
+            store_id.to_string(),
+            version_id.to_string(),
+        );
+        if guard.memory_versions.contains_key(&vk) {
+            return Err(StorageError::Duplicate(format!(
+                "memory_version {version_id}"
+            )));
+        }
+        let existing_key = guard
+            .memories
+            .iter()
+            .find(|((ws, st, _), m)| ws == workspace_id && st == store_id && m.path == path)
+            .map(|(k, _)| k.clone());
+
+        let (mem_rec, next_ver) = match existing_key {
+            None => {
+                if expected_version.is_some_and(|v| v != 0) {
+                    return Err(StorageError::CasConflict {
+                        entity: "memories",
+                        detail: format!(
+                            "memory `{path}` does not exist (expected_version={expected_version:?})"
+                        ),
+                    });
+                }
+                let mk = (
+                    workspace_id.to_string(),
+                    store_id.to_string(),
+                    memory_id.to_string(),
+                );
+                if guard.memories.contains_key(&mk) {
+                    return Err(StorageError::Duplicate(format!("memory_id {memory_id}")));
+                }
+                let rec = MemoryRecord {
+                    workspace_id: workspace_id.to_string(),
+                    store_id: store_id.to_string(),
+                    memory_id: memory_id.to_string(),
+                    path: path.to_string(),
+                    content_sha256: content_sha256.to_string(),
+                    size_bytes: inline_content.len() as u64,
+                    version: 1,
+                    updated_at_ms: now_ms,
+                };
+                guard.memories.insert(mk, rec.clone());
+                (rec, 1u64)
+            }
+            Some(mk) => {
+                let existing = guard.memories.get_mut(&mk).unwrap();
+                let exp = expected_version.unwrap_or(0);
+                if exp != existing.version {
+                    return Err(StorageError::CasConflict {
+                        entity: "memories",
+                        detail: format!(
+                            "memory `{path}` CAS mismatch: expected_version={exp}, actual={}",
+                            existing.version
+                        ),
+                    });
+                }
+                existing.version += 1;
+                existing.content_sha256 = content_sha256.to_string();
+                existing.size_bytes = inline_content.len() as u64;
+                existing.updated_at_ms = now_ms;
+                let v = existing.version;
+                (existing.clone(), v)
+            }
+        };
+
+        let ver_rec = MemoryVersionRecord {
+            workspace_id: workspace_id.to_string(),
+            store_id: store_id.to_string(),
+            memory_id: mem_rec.memory_id.clone(),
+            version_id: version_id.to_string(),
+            version: next_ver,
+            content_sha256: Some(content_sha256.to_string()),
+            inline_content: Some(inline_content.to_string()),
+            redacted_at_ms: None,
+            created_at_ms: now_ms,
+        };
+        guard.memory_versions.insert(vk, ver_rec.clone());
+        Ok((mem_rec, ver_rec))
+    }
+
+    async fn get_memory_by_path(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        path: &str,
+    ) -> Result<Option<(MemoryRecord, Option<MemoryVersionRecord>)>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Some(mem) = guard
+            .memories
+            .values()
+            .find(|m| m.workspace_id == workspace_id && m.store_id == store_id && m.path == path)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let head_ver = guard
+            .memory_versions
+            .values()
+            .find(|v| {
+                v.workspace_id == workspace_id
+                    && v.store_id == store_id
+                    && v.memory_id == mem.memory_id
+                    && v.version == mem.version
+            })
+            .cloned();
+        Ok(Some((mem, head_ver)))
+    }
+
+    async fn list_memories(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+    ) -> Result<Vec<MemoryRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<MemoryRecord> = guard
+            .memories
+            .values()
+            .filter(|m| m.workspace_id == workspace_id && m.store_id == store_id)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.memory_id.cmp(&b.memory_id)));
+        Ok(items)
+    }
+
+    async fn list_memory_versions(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        memory_id: &str,
+    ) -> Result<Vec<MemoryVersionRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<MemoryVersionRecord> = guard
+            .memory_versions
+            .values()
+            .filter(|v| {
+                v.workspace_id == workspace_id
+                    && v.store_id == store_id
+                    && v.memory_id == memory_id
+            })
+            .cloned()
+            .collect();
+        items.sort_by_key(|v| v.version);
+        Ok(items)
+    }
+
+    async fn redact_memory_version(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        version_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<MemoryVersionRecord>, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let vk = (
+            workspace_id.to_string(),
+            store_id.to_string(),
+            version_id.to_string(),
+        );
+        let Some(rec) = guard.memory_versions.get_mut(&vk) else {
+            return Ok(None);
+        };
+        if rec.redacted_at_ms.is_none() {
+            rec.inline_content = None;
+            rec.content_sha256 = None;
+            rec.redacted_at_ms = Some(now_ms);
+        }
+        Ok(Some(rec.clone()))
+    }
+
+    async fn record_usage_event(
+        &self,
+        event: UsageEventRecord,
+    ) -> Result<UsageEventRecord, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let uk = (event.workspace_id.clone(), event.usage_event_id.clone());
+        if guard.usage_events.contains_key(&uk) {
+            return Err(StorageError::Duplicate(format!(
+                "usage_event {}",
+                event.usage_event_id
+            )));
+        }
+        guard.usage_events.insert(uk, event.clone());
+        Ok(event)
+    }
+
+    async fn list_usage_events(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Vec<UsageEventRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<UsageEventRecord> = guard
+            .usage_events
+            .values()
+            .filter(|u| {
+                u.workspace_id == workspace_id
+                    && session_id.is_none_or(|sid| u.session_id == sid)
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.usage_event_id.cmp(&b.usage_event_id))
+        });
+        Ok(items)
     }
 }

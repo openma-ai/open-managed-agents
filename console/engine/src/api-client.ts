@@ -69,6 +69,81 @@ export interface UpsertCredentialInput {
   readonly secret: Record<string, unknown>;
 }
 
+export interface MemoryStoreRecordView {
+  readonly workspace_id: string;
+  readonly store_id: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export interface MemoryRecordView {
+  readonly workspace_id: string;
+  readonly store_id: string;
+  readonly memory_id: string;
+  readonly path: string;
+  readonly content_sha256: string;
+  readonly size_bytes: number;
+  readonly version: number;
+  readonly updated_at_ms: number;
+}
+
+export interface MemoryVersionRecordView {
+  readonly workspace_id: string;
+  readonly store_id: string;
+  readonly memory_id: string;
+  readonly version_id: string;
+  readonly version: number;
+  readonly content_sha256: string | null;
+  readonly inline_content: string | null;
+  readonly redacted_at_ms: number | null;
+  readonly created_at_ms: number;
+}
+
+export interface SkillRecordView {
+  readonly workspace_id: string;
+  readonly skill_id: string;
+  readonly name: string;
+  readonly latest_version: number;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export interface FileRecordView {
+  readonly workspace_id: string;
+  readonly file_id: string;
+  readonly filename: string;
+  readonly mime_type: string;
+  readonly size_bytes: number;
+  readonly blob_key: string;
+  readonly sha256: string;
+  readonly created_at_ms: number;
+}
+
+export interface UsageEventRecordView {
+  readonly workspace_id: string;
+  readonly usage_event_id: string;
+  readonly session_id: string;
+  readonly thread_id: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cost_picodollars: number;
+  readonly created_at_ms: number;
+}
+
+export interface UsageSummaryResponse {
+  readonly data: ReadonlyArray<UsageEventRecordView>;
+  readonly totals: {
+    readonly events_count: number;
+    readonly input_tokens: number;
+    readonly output_tokens: number;
+    readonly cost_picodollars: number;
+  };
+}
+
 export interface CreateAgentInput {
   readonly agent_id?: string;
   readonly name: string;
@@ -138,6 +213,44 @@ export interface ConsoleApiClient {
     vaultId: string,
     credentialId: string,
   ) => Effect.Effect<{ readonly deleted: boolean; readonly mcp_servers_invalidated: number }, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly listMemoryStores: Effect.Effect<
+    ReadonlyArray<MemoryStoreRecordView>,
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
+  readonly createMemoryStore: (input: {
+    readonly store_id?: string;
+    readonly name: string;
+    readonly description?: string;
+  }) => Effect.Effect<MemoryStoreRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly listMemories: (
+    storeId: string,
+  ) => Effect.Effect<ReadonlyArray<MemoryRecordView>, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly writeMemory: (
+    storeId: string,
+    input: { readonly path: string; readonly content: string; readonly expected_version?: number },
+  ) => Effect.Effect<
+    { readonly memory: MemoryRecordView; readonly version: MemoryVersionRecordView },
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
+  readonly redactMemoryVersion: (
+    storeId: string,
+    versionId: string,
+  ) => Effect.Effect<MemoryVersionRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly listSkills: Effect.Effect<
+    ReadonlyArray<SkillRecordView>,
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
+  readonly listFiles: Effect.Effect<
+    ReadonlyArray<FileRecordView>,
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
+  readonly getUsage: (
+    sessionId?: string,
+  ) => Effect.Effect<UsageSummaryResponse, AuthPluginError | ConsoleApiError, AuthPlugin>;
 }
 
 /**
@@ -250,6 +363,38 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
       requestJson<{ deleted: boolean; mcp_servers_invalidated: number }>(
         "DELETE",
         `/v1/vaults/${encodeURIComponent(vaultId)}/credentials/${encodeURIComponent(credentialId)}`,
+      ),
+    listMemoryStores: requestJson<{ data?: MemoryStoreRecordView[] }>("GET", "/v1/memory-stores").pipe(
+      Effect.map((r) => r.data ?? []),
+    ),
+    createMemoryStore: (input) =>
+      requestJson<MemoryStoreRecordView>("POST", "/v1/memory-stores", input),
+    listMemories: (storeId) =>
+      requestJson<{ data?: MemoryRecordView[] }>(
+        "GET",
+        `/v1/memory-stores/${encodeURIComponent(storeId)}/memories`,
+      ).pipe(Effect.map((r) => r.data ?? [])),
+    writeMemory: (storeId, input) =>
+      requestJson<{ memory: MemoryRecordView; version: MemoryVersionRecordView }>(
+        "POST",
+        `/v1/memory-stores/${encodeURIComponent(storeId)}/memories`,
+        input,
+      ),
+    redactMemoryVersion: (storeId, versionId) =>
+      requestJson<MemoryVersionRecordView>(
+        "POST",
+        `/v1/memory-stores/${encodeURIComponent(storeId)}/versions/${encodeURIComponent(versionId)}/redact`,
+      ),
+    listSkills: requestJson<{ data?: SkillRecordView[] }>("GET", "/v1/skills").pipe(
+      Effect.map((r) => r.data ?? []),
+    ),
+    listFiles: requestJson<{ data?: FileRecordView[] }>("GET", "/v1/files").pipe(
+      Effect.map((r) => r.data ?? []),
+    ),
+    getUsage: (sessionId) =>
+      requestJson<UsageSummaryResponse>(
+        "GET",
+        sessionId ? `/v1/usage?session_id=${encodeURIComponent(sessionId)}` : "/v1/usage",
       ),
   };
 };

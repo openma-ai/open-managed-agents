@@ -1,6 +1,7 @@
 //! Zero-drift Ring 1 kernel Rust state machines compiled directly from `spec/protocols/kernel/*.ilvm`.
 //! Do NOT edit files in this directory manually; regenerate via `ilvm build`.
 
+pub mod memory_version_audit_v1;
 pub mod speculative_prefetch_v1;
 pub mod thread_compaction_v1;
 pub mod thread_event_log_v1;

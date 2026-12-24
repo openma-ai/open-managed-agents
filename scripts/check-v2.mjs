@@ -64,6 +64,16 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/kernel/memory_version_audit.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/memory_version_audit_v1.rs",
+        generatedFile: "memory_version_audit_v1.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/environment_bond_lease.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -295,6 +305,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/bonds/mcp_bond_discovery.ilvm",
       350000,
       "(!a.plaintext_exposed && ((a.status == Revoked) => !a.dek_sealed) && ((b.discovery == AuthFailed) => !b.cooldown_active) && ((b.call_state == InFlight) => (b.lease == Active && b.discovery == Ready)))",
+    );
+    runComposeProof(
+      "Cross-Ring: Kernel MemoryVersionAudit x EnvironmentBond",
+      "spec/protocols/kernel/memory_version_audit.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      200000,
+      "(a.head_version == a.version_rows && a.redacted_rows <= a.version_rows && ((b.instance_state == Tombstoned) => (b.token_state == Revoked)))",
     );
     runStrictAgNegativeProof();
 

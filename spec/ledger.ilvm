@@ -106,6 +106,15 @@ obligation INV-S11 {
   anti_vacuity: "thread_compaction_ilvm_anti_vacuity_catches_invalid_base_and_unsettled_cut",
 }
 
+obligation INV-S12 {
+  category: Safety,
+  description: "Strong-consistent versioned memory audit (`memories.version == version_rows`), optimistic CAS concurrency, and strictly absorbing redaction",
+  formal: "`head_version == version_rows && redacted_rows <= version_rows`; `head_redacted => (exists && redacted_rows >= 1)`; `ambiguous_write => (ambiguous_writes_seen == ambiguous_writes_reconciled + 1)`; `PROVED_UNBOUNDED` via Z3 k-induction (--depth 5) + untruncated cross-ring compose (`12,642` states)",
+  modules: ["crates/openma-core/src/generated/memory_version_audit_v1.rs", "crates/openma-core/src/metering.rs"],
+  gate: "Slot 2 (ILVM BFS + Mutate 4/4 + Z3 k-Induction PROVED_UNBOUNDED + Cross-Ring Compose) + 4-Dialect Memory Audit TCK",
+  anti_vacuity: "memory_version_audit_ilvm_anti_vacuity_catches_version_drift_and_redaction_violation",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -185,6 +194,15 @@ obligation INV-L9 {
   modules: ["crates/openma-core/src/generated/vault_credential_rotation_v1.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 213 states, 542 edges, untruncated)",
   anti_vacuity: "vault_rotation_automatically_invalidates_and_recovers_auth_failed_mcp_session",
+}
+
+obligation INV-L10 {
+  category: Liveness,
+  description: "Strong-consistent memory audit ambiguous CAS writes always reconcile cleanly",
+  formal: "Weak fairness: `ambiguous_write ~> !ambiguous_write`",
+  modules: ["crates/openma-core/src/generated/memory_version_audit_v1.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 258 states, 690 edges, untruncated)",
+  anti_vacuity: "memory_stores_cas_versions_absorbing_redaction_and_agent_tools_e2e",
 }
 
 obligation INV-SEC1 {

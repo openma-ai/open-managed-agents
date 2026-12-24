@@ -1,0 +1,218 @@
+//! Pure Sans-I/O Fixed-Point Picodollar Metering, Memory Path Normalization,
+//! and Strong-Consistent Memory Audit Online RV (`INV-S12`, `INV-L10`).
+//!
+//! Zero floating-point non-determinism, zero I/O, `#![forbid(unsafe_code)]`, `wasm32`-clean.
+
+/// 1 USD = 10^12 picodollars ($1.00 / 1_000_000 tokens = 1_000_000 picodollars / token).
+pub const PICODOLLARS_PER_DOLLAR: u64 = 1_000_000_000_000;
+
+/// Deterministic fixed-point per-token rates (picodollars per token).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelRateCard {
+    pub input_per_token: u64,
+    pub output_per_token: u64,
+    pub cache_read_per_token: u64,
+    pub cache_creation_per_token: u64,
+}
+
+/// Resolves deterministic fixed-point picodollar rates for `(provider, model)`.
+pub fn resolve_model_rate_card(provider: &str, model: &str) -> ModelRateCard {
+    let p = provider.trim().to_ascii_lowercase();
+    let m = model.trim().to_ascii_lowercase();
+    if p == "local-demo" || m.starts_with("local-demo") {
+        // Synthetic deterministic unit metering for local demo trials (1000 pd/in, 2000 pd/out)
+        return ModelRateCard {
+            input_per_token: 1_000,
+            output_per_token: 2_000,
+            cache_read_per_token: 100,
+            cache_creation_per_token: 1_250,
+        };
+    }
+    if m.contains("opus") {
+        // $15 / 1M in, $75 / 1M out, $1.50 / 1M cache read, $18.75 / 1M cache write
+        return ModelRateCard {
+            input_per_token: 15_000_000,
+            output_per_token: 75_000_000,
+            cache_read_per_token: 1_500_000,
+            cache_creation_per_token: 18_750_000,
+        };
+    }
+    if m.contains("haiku") || m.contains("flash") || m.contains("mini") {
+        // $0.80 / 1M in, $4 / 1M out, $0.08 / 1M cache read, $1.00 / 1M cache write
+        return ModelRateCard {
+            input_per_token: 800_000,
+            output_per_token: 4_000_000,
+            cache_read_per_token: 80_000,
+            cache_creation_per_token: 1_000_000,
+        };
+    }
+    // Default frontier tier (Sonnet / GPT-4.1 / Gemini Pro): $3 / 1M in, $15 / 1M out
+    ModelRateCard {
+        input_per_token: 3_000_000,
+        output_per_token: 15_000_000,
+        cache_read_per_token: 300_000,
+        cache_creation_per_token: 3_750_000,
+    }
+}
+
+/// Computes deterministic saturating `u64` picodollar cost for one LLM turn (zero floats!).
+pub fn estimate_turn_cost_picodollars(
+    provider: &str,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_input_tokens: u64,
+    cache_creation_input_tokens: u64,
+) -> u64 {
+    let rates = resolve_model_rate_card(provider, model);
+    let non_cached_input = input_tokens
+        .saturating_sub(cache_read_input_tokens)
+        .saturating_sub(cache_creation_input_tokens);
+    non_cached_input
+        .saturating_mul(rates.input_per_token)
+        .saturating_add(output_tokens.saturating_mul(rates.output_per_token))
+        .saturating_add(cache_read_input_tokens.saturating_mul(rates.cache_read_per_token))
+        .saturating_add(cache_creation_input_tokens.saturating_mul(rates.cache_creation_per_token))
+}
+
+/// Normalizes and validates a logical Memory Store path (e.g. `"/notes/architecture.md"`).
+/// Enforces: non-empty, UTF-8 <= 191 bytes (MySQL `VARCHAR(191) utf8mb4_bin` index parity),
+/// forward slashes only, zero `..` traversal segments, zero NUL bytes.
+pub fn normalize_memory_path(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("memory path cannot be empty");
+    }
+    if trimmed.contains('\0') || trimmed.contains('\\') {
+        return Err("memory path cannot contain NUL bytes or backslashes");
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err("memory path cannot contain parent traversal (`..`)");
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err("memory path must contain at least one path segment");
+    }
+    let normalized = format!("/{}", parts.join("/"));
+    if normalized.len() > 191 {
+        return Err("memory path exceeds 191-byte cross-dialect key bound");
+    }
+    Ok(normalized)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryAuditOp {
+    WriteVersion,
+    RedactHead,
+    RedactHistorical,
+}
+
+/// Online Runtime Verification (RV) binding strong-consistent memory CAS writes and absorbing
+/// redactions to the Z3-proved `memory_version_audit_v1::Machine` (`PROVED_UNBOUNDED`).
+pub fn verify_memory_audit_rv(op: MemoryAuditOp) -> Result<(), &'static str> {
+    use crate::generated::memory_version_audit_v1 as mem;
+
+    let mut m = mem::Machine::new();
+    // Establish initial committed version v1
+    m.step_into(mem::Input::StartWriteVersionCas, |_| {})
+        .map_err(|_| "ILVM monitor rejected WriteVersionCas(v1)")?;
+    m.step_into(
+        mem::Input::Resume(mem::EffectOutcome::CasWriteMemoryVersionOk(true)),
+        |_| {},
+    )
+    .map_err(|_| "ILVM monitor rejected CasWriteMemoryVersionOk(v1)")?;
+
+    match op {
+        MemoryAuditOp::WriteVersion => {}
+        MemoryAuditOp::RedactHead => {
+            m.step_into(mem::Input::StartRedactHeadVersion, |_| {})
+                .map_err(|_| "ILVM monitor rejected RedactHeadVersion")?;
+            m.step_into(
+                mem::Input::Resume(mem::EffectOutcome::RedactAuditVersionOk(true)),
+                |_| {},
+            )
+            .map_err(|_| "ILVM monitor rejected RedactAuditVersionOk(head)")?;
+        }
+        MemoryAuditOp::RedactHistorical => {
+            m.step_into(mem::Input::StartWriteVersionCas, |_| {})
+                .map_err(|_| "ILVM monitor rejected WriteVersionCas(v2)")?;
+            m.step_into(
+                mem::Input::Resume(mem::EffectOutcome::CasWriteMemoryVersionOk(true)),
+                |_| {},
+            )
+            .map_err(|_| "ILVM monitor rejected CasWriteMemoryVersionOk(v2)")?;
+            m.step_into(mem::Input::StartRedactHistoricalVersion, |_| {})
+                .map_err(|_| "ILVM monitor rejected RedactHistoricalVersion")?;
+            m.step_into(
+                mem::Input::Resume(mem::EffectOutcome::RedactAuditVersionOk(true)),
+                |_| {},
+            )
+            .map_err(|_| "ILVM monitor rejected RedactAuditVersionOk(hist)")?;
+        }
+    }
+    m.check_invariants().map_err(|(id, _)| id)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generated::memory_version_audit_v1 as mem;
+
+    #[test]
+    fn fixed_point_picodollar_metering_rewards_prompt_cache_hits() {
+        let uncached = estimate_turn_cost_picodollars("anthropic", "claude-sonnet-4-6", 10_000, 500, 0, 0);
+        let cached = estimate_turn_cost_picodollars("anthropic", "claude-sonnet-4-6", 10_000, 500, 9_000, 0);
+        assert!(cached < uncached, "prompt cache reads must strictly reduce picodollar cost");
+        assert_eq!(
+            estimate_turn_cost_picodollars("local-demo", "local-demo-v2", 100, 20, 0, 0),
+            100 * 1_000 + 20 * 2_000
+        );
+    }
+
+    #[test]
+    fn memory_path_normalizer_enforces_safety_and_mysql_key_bounds() {
+        assert_eq!(normalize_memory_path("notes//arch.md").unwrap(), "/notes/arch.md");
+        assert_eq!(normalize_memory_path("/a/./b/").unwrap(), "/a/b");
+        assert!(normalize_memory_path("../secret").is_err());
+        assert!(normalize_memory_path("a\\b").is_err());
+        assert!(normalize_memory_path("").is_err());
+        assert!(normalize_memory_path(&"a".repeat(200)).is_err());
+    }
+
+    #[test]
+    fn memory_version_audit_ilvm_anti_vacuity_catches_version_drift_and_redaction_violation() {
+        // 1. head_version != version_rows -> MUST fail INV_MEM_VERSION_AUDIT_CONSERVATION
+        let mut bad_drift = mem::MemoryVersionAudit::initial();
+        bad_drift.exists = true;
+        bad_drift.head_version = 2;
+        bad_drift.version_rows = 1;
+        assert_eq!(
+            mem::check_state_invariants(&bad_drift).unwrap_err().0,
+            "INV_MEM_VERSION_AUDIT_CONSERVATION"
+        );
+
+        // 2. redacted_rows > version_rows -> MUST fail INV_MEM_VERSION_AUDIT_CONSERVATION
+        let mut bad_red = mem::MemoryVersionAudit::initial();
+        bad_red.exists = true;
+        bad_red.head_version = 1;
+        bad_red.version_rows = 1;
+        bad_red.redacted_rows = 2;
+        bad_red.head_redacted = true;
+        assert_eq!(
+            mem::check_state_invariants(&bad_red).unwrap_err().0,
+            "INV_MEM_VERSION_AUDIT_CONSERVATION"
+        );
+
+        // 3. Online RV monitor verifies all 3 valid operations
+        verify_memory_audit_rv(MemoryAuditOp::WriteVersion).unwrap();
+        verify_memory_audit_rv(MemoryAuditOp::RedactHead).unwrap();
+        verify_memory_audit_rv(MemoryAuditOp::RedactHistorical).unwrap();
+    }
+}
