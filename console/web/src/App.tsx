@@ -12,6 +12,7 @@ import {
   makeHttpSessionTransportLayer,
   makeScriptedTransportLayer,
   makeSessionStreamEngine,
+  projectEventsToTurns,
 } from "@openma/console-engine";
 import { Effect, Layer, SubscriptionRef } from "effect";
 import { type FormEvent, useMemo, useState, useSyncExternalStore } from "react";
@@ -23,17 +24,17 @@ import {
   MemoryIcon,
   MonitorIcon,
   MoonIcon,
+  PanelRightIcon,
   PlusIcon,
   RadioIcon,
   RefreshIcon,
-  SendIcon,
   SessionsIcon,
   SidebarIcon,
   SkillsIcon,
   SunIcon,
-  TerminalIcon,
   VaultIcon,
 } from "./components/Icons.tsx";
+import { SessionConversation } from "./components/SessionConversation.tsx";
 import { type Theme, useTheme } from "./components/theme.ts";
 import type { AuthPluginUi, BondPluginUi } from "./plugins/types.ts";
 
@@ -408,8 +409,8 @@ function createEngineBridge(
               },
             ]);
           } else {
-            // Pull follow-up brain events shortly after POST commits
-            window.setTimeout(syncLiveEvents, 350);
+            window.setTimeout(syncLiveEvents, 400);
+            window.setTimeout(syncLiveEvents, 1100);
           }
         },
       );
@@ -437,144 +438,29 @@ function formatClock(ms: number): string {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
-function extractText(payload: unknown): string {
-  if (typeof payload === "string") return payload;
-  if (payload && typeof payload === "object") {
-    const rec = payload as Record<string, unknown>;
-    if (typeof rec.text === "string") return rec.text;
-    if (typeof rec.content === "string") return rec.content;
-    if (rec.content && typeof rec.content === "object") {
-      if (Array.isArray(rec.content)) {
-        const joined = rec.content
-          .map((block) =>
-            block && typeof block === "object" && "text" in block && typeof block.text === "string"
-              ? block.text
-              : "",
-          )
-          .filter(Boolean)
-          .join("\n");
-        if (joined) return joined;
-      } else {
-        const nested = rec.content as Record<string, unknown>;
-        if (typeof nested.text === "string") return nested.text;
-      }
-    }
-    if (typeof rec.output === "string") return rec.output;
-    if (typeof rec.stdout === "string") return rec.stdout;
-    if (typeof rec.message === "string") return rec.message;
-  }
-  return JSON.stringify(payload);
-}
-
-function EventTranscriptItem({ event }: { readonly event: LiveEventRecord }) {
-  const payloadObj =
-    event.payload && typeof event.payload === "object"
-      ? (event.payload as Record<string, unknown>)
-      : null;
-
-  if (event.event_type === "user.message") {
-    return (
-      <div className="flex justify-end">
-        <div className="max-w-[82%] rounded-xl border border-border bg-bg-bubble px-3.5 py-2.5 text-fg shadow-xs">
-          <div className="mb-1 flex items-center justify-between gap-3 font-mono text-[11px] text-fg-subtle">
-            <span>user · {event.thread_id}#{event.thread_seq}</span>
-            <span>{formatClock(event.created_at_ms)}</span>
-          </div>
-          <p className="whitespace-pre-wrap text-sm leading-relaxed text-fg">
-            {extractText(event.payload)}
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  if (event.event_type === "agent.message" || event.event_type === "agent.thinking") {
-    const isThinking = event.event_type === "agent.thinking";
-    const steps =
-      typeof payloadObj?.budget_spent_steps === "number" ? payloadObj.budget_spent_steps : null;
-    const leaseEpoch =
-      typeof payloadObj?.env_lease_epoch === "number" ? payloadObj.env_lease_epoch : null;
-    return (
-      <div className="rounded-xl border border-border bg-bg px-4 py-3 shadow-xs">
-        <div className="mb-1.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <img src="/logo.svg" alt="" className="size-3.5 shrink-0" />
-            <span className="font-display text-sm font-semibold text-fg">
-              {isThinking ? "Agent Reasoning" : "Agent Response"}
-            </span>
-            <Badge label={`${event.thread_id}#${event.thread_seq}`} />
-          </div>
-          <span className="font-mono text-[11px] text-fg-subtle">
-            {formatClock(event.created_at_ms)}
-          </span>
-        </div>
-        <p
-          className={`break-words whitespace-pre-wrap text-sm leading-relaxed ${
-            isThinking ? "italic text-fg-muted" : "text-fg"
-          }`}
-        >
-          {extractText(event.payload)}
-        </p>
-        {(steps !== null || leaseEpoch !== null) && (
-          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
-            {steps !== null && <Badge label={`steps:${steps}`} />}
-            {leaseEpoch !== null && <Badge label={`env_epoch:${leaseEpoch}`} />}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  if (event.event_type.includes("tool")) {
-    const toolName =
-      typeof payloadObj?.name === "string"
-        ? payloadObj.name
-        : typeof payloadObj?.tool_name === "string"
-          ? payloadObj.tool_name
-          : event.event_type;
-    const isResult = event.event_type.includes("result");
-    const isError = payloadObj?.is_error === true || payloadObj?.status === "error";
-    return (
-      <details className="group rounded-lg border border-border bg-bg-surface/70">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-bg-surface">
-          <div className="flex min-w-0 items-center gap-2">
-            <ChevronRightIcon className="size-3.5 shrink-0 text-fg-subtle transition-transform group-open:rotate-90" />
-            <TerminalIcon className="size-3.5 shrink-0 text-fg-muted" />
-            <span className="truncate font-mono font-medium text-fg">{toolName}</span>
-            <span className="font-mono text-[11px] text-fg-subtle">{event.event_type}</span>
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <StatusPill
-              status={isError ? "errored" : isResult ? "completed" : "awaiting"}
-              label={isError ? "Failed" : isResult ? "Result" : "Dispatch"}
-            />
-            <span className="font-mono text-[11px] text-fg-subtle">
-              {event.thread_id}#{event.thread_seq}
-            </span>
-          </div>
-        </summary>
-        <div className="border-t border-border px-3 py-2.5">
-          <pre className="max-h-56 overflow-auto rounded bg-bg p-2.5 font-mono text-[11px] leading-relaxed text-fg-muted">
-            {JSON.stringify(event.payload, null, 2)}
-          </pre>
-        </div>
-      </details>
-    );
-  }
-
+function ViewTab({
+  label,
+  active,
+  onClick,
+}: {
+  readonly label: string;
+  readonly active: boolean;
+  readonly onClick: () => void;
+}) {
   return (
-    <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-bg-surface/40 px-3 py-1.5 text-xs">
-      <div className="flex min-w-0 items-center gap-2">
-        <Badge label={`${event.thread_id}#${event.thread_seq}`} />
-        <span className="shrink-0 font-mono font-medium text-fg-muted">{event.event_type}</span>
-        <span className="min-w-0 truncate font-mono text-[11px] text-fg-subtle">
-          {JSON.stringify(event.payload)}
-        </span>
-      </div>
-      <span className="shrink-0 font-mono text-[11px] text-fg-subtle">
-        {formatClock(event.created_at_ms)}
-      </span>
-    </div>
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      onClick={onClick}
+      className={`my-1 inline-flex cursor-pointer items-center justify-center rounded-md px-3 py-1.5 text-sm transition-colors ${
+        active
+          ? "bg-bg-bubble font-semibold text-fg"
+          : "text-fg-muted hover:bg-bg-surface hover:text-fg"
+      }`}
+    >
+      {label}
+    </button>
   );
 }
 
@@ -583,8 +469,8 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [activeRoute, setActiveRoute] = useState<string>("/sessions");
   const [activeSessionId, setActiveSessionId] = useState<string>("sess_v2_demo");
-  const [timelineMode, setTimelineMode] = useState<"transcript" | "eventlog">("transcript");
-  const [composerText, setComposerText] = useState("");
+  const [sessionView, setSessionView] = useState<"chat" | "trace">("chat");
+  const [showInspector, setShowInspector] = useState(false);
   const [newAgentName, setNewAgentName] = useState("");
   const [newAgentProvider, setNewAgentProvider] = useState("anthropic");
   const [newAgentModel, setNewAgentModel] = useState("claude-sonnet-4-6");
@@ -603,11 +489,17 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
   const events = useSyncExternalStore(bridge.subscribe, bridge.getEvents);
   const state = snapshot.machine.state;
+  const turns = useMemo(() => projectEventsToTurns(events), [events]);
 
   const activeBond = bondPlugins.find((p) =>
     p.descriptor.navItems.some((n) => n.route === activeRoute),
   );
   const activeKernelSection = CORE_KERNEL_SECTIONS.find((s) => s.route === activeRoute);
+
+  const activeSessionMeta = cpState.sessions.find((s) => s.session_id === activeSessionId);
+  const activeAgentMeta = cpState.agents.find(
+    (a) => a.agent_id === (activeSessionMeta?.agent_id ?? "agt_v2_demo"),
+  );
 
   const effectiveWatermarks: Record<string, number> = { ...snapshot.watermarks };
   for (const ev of events) {
@@ -622,6 +514,15 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
     state.watermark_seq,
   );
 
+  const sessionRunning = turns.some((t) => t.status === "running");
+  const sessionStatus: StatusTone = sessionRunning
+    ? "running"
+    : turns.some((t) => t.status === "awaiting")
+      ? "awaiting"
+      : turns.some((t) => t.status === "errored")
+        ? "errored"
+        : "idle";
+
   const handleAuthenticate = () => {
     bridge.run((h) => h.authenticateFromPlugin);
     controlPlane.refresh();
@@ -630,13 +531,6 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const handleConnect = () => {
     bridge.run((h) => h.connect);
     controlPlane.refresh();
-  };
-
-  const handleSendComposer = (e?: FormEvent) => {
-    e?.preventDefault();
-    if (!composerText.trim()) return;
-    bridge.submitText(composerText);
-    setComposerText("");
   };
 
   const handleCreateAgent = async (e: FormEvent) => {
@@ -675,6 +569,8 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
     { id: "dark", label: "Dark", Icon: MoonIcon },
     { id: "system", label: "System", Icon: MonitorIcon },
   ];
+
+  const isSessionDetailRoute = !activeBond && !activeKernelSection && activeRoute === "/sessions";
 
   return (
     <div
@@ -838,16 +734,13 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                 <span className="font-medium text-fg-muted">OpenMA</span>
                 <ChevronRightIcon className="size-3.5 text-fg-subtle" />
                 <span className="font-medium text-fg">{routeTitle}</span>
-                {activeRoute === "/sessions" && (
+                {isSessionDetailRoute && (
                   <>
                     <ChevronRightIcon className="size-3.5 text-fg-subtle" />
                     <span className="truncate font-mono text-fg-muted">{snapshot.sessionId}</span>
                   </>
                 )}
               </nav>
-              <span className="hidden sm:inline-flex">
-                <Badge label="ILVM + Effect-TS" />
-              </span>
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
@@ -859,231 +752,117 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
             </div>
           </header>
 
-          <main className="console-route-main">
-            {activeBond ? (
-              activeBond.renderPage()
-            ) : activeKernelSection ? (
-              <div className="console-detail-layout">
-                <div className="console-detail-stack max-w-5xl">
-                  <div className="console-detail-title-block">
-                    <h1>{activeKernelSection.title}</h1>
-                    <p>{activeKernelSection.subtitle}</p>
-                  </div>
-
-                  <div className="console-kpi-row">
-                    {activeKernelSection.kpis.map(([label, value, hint]) => (
-                      <div key={label} className="console-kpi-card">
-                        <div className="text-xs font-medium text-fg-subtle">{label}</div>
-                        <div className="mt-1 font-display text-2xl font-semibold text-fg">
-                          {value}
-                        </div>
-                        <div className="mt-1 truncate font-mono text-[11px] text-fg-muted">
-                          {hint}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-
-                  <section className="console-property-group">
-                    <h2 className="console-property-group-title">
-                      Formal Architecture Invariants
-                    </h2>
-                    <dl className="console-property-list">
-                      {activeKernelSection.invariants.map(([key, detail]) => (
-                        <div key={key} className="console-property-row">
-                          <dt className="font-mono text-xs">{key}</dt>
-                          <dd>{detail}</dd>
-                        </div>
+          {isSessionDetailRoute ? (
+            /* Exact v1 SessionDetail.tsx layout: full-height flex column,
+               compact metadata band + wireless Conversation/Trace tabs,
+               centered Backchat transcript + pinned bottom composer,
+               and toggleable slide-over Inspector drawer. */
+            <main className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
+              <div className="flex shrink-0 flex-col gap-2 px-4 pt-3 pb-1">
+                <div className="flex min-h-7 flex-wrap items-center gap-2">
+                  <h1 className="truncate text-sm font-medium text-fg">
+                    {activeAgentMeta?.name ?? snapshot.sessionId}
+                  </h1>
+                  {cpState.sessions.length > 1 && (
+                    <div className="flex items-center gap-1">
+                      {cpState.sessions.map((s) => (
+                        <button
+                          key={s.session_id}
+                          type="button"
+                          onClick={() => setActiveSessionId(s.session_id)}
+                          className={`cursor-pointer rounded px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                            s.session_id === activeSessionId
+                              ? "bg-bg-bubble font-medium text-fg"
+                              : "text-fg-subtle hover:bg-bg-surface hover:text-fg"
+                          }`}
+                        >
+                          {s.session_id}
+                        </button>
                       ))}
-                    </dl>
-                  </section>
-                </div>
-              </div>
-            ) : activeRoute === "/agents" ? (
-              <div className="console-detail-layout">
-                <div className="console-detail-stack max-w-5xl">
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div className="console-detail-title-block">
-                      <h1>Agents &amp; Versioned Specs</h1>
-                      <p>
-                        Immutable agent revisions ordered strictly by{" "}
-                        <span className="font-mono">(created_at_ms, id)</span> with ShieldLevel
-                        lattice enforcement and pluggable Bond policies.
-                      </p>
                     </div>
-                    <div className="flex items-center gap-2">
+                  )}
+                  <div className="ml-auto flex items-center gap-1.5">
+                    {state.stream !== "Live" ? (
                       <button
                         type="button"
-                        onClick={() => controlPlane.refresh()}
-                        className="console-pill-btn"
-                      >
-                        <RefreshIcon className="size-3.5" />
-                        Refresh
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowNewAgentForm((v) => !v)}
+                        onClick={handleConnect}
                         className="console-pill-btn console-pill-btn--brand"
                       >
-                        <PlusIcon className="size-3.5" />
-                        New Agent
+                        <RadioIcon className="size-3.5" />
+                        Connect SSE
                       </button>
-                    </div>
-                  </div>
-
-                  {showNewAgentForm && (
-                    <form
-                      onSubmit={(e) => void handleCreateAgent(e)}
-                      className="console-property-group space-y-3"
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => bridge.syncLiveEvents()}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-bg-surface px-2.5 py-1 text-xs font-medium text-fg-muted transition-colors hover:bg-bg-bubble hover:text-fg"
+                      >
+                        <RefreshIcon className="size-3.5" />
+                        Sync
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleCreateSession()}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-bg-surface px-2.5 py-1 text-xs font-medium text-fg-muted transition-colors hover:bg-bg-bubble hover:text-fg"
                     >
-                      <h2 className="console-property-group-title">Create Agent Revision</h2>
-                      <div className="grid gap-3 sm:grid-cols-3">
-                        <label className="space-y-1 text-xs text-fg-muted">
-                          <span>Name</span>
-                          <input
-                            type="text"
-                            required
-                            value={newAgentName}
-                            onChange={(e) => setNewAgentName(e.target.value)}
-                            placeholder="Shielded Code Reviewer"
-                            className="w-full rounded-md border border-border bg-bg px-2.5 py-1.5 text-sm text-fg"
-                          />
-                        </label>
-                        <label className="space-y-1 text-xs text-fg-muted">
-                          <span>Provider</span>
-                          <input
-                            type="text"
-                            value={newAgentProvider}
-                            onChange={(e) => setNewAgentProvider(e.target.value)}
-                            className="w-full rounded-md border border-border bg-bg px-2.5 py-1.5 font-mono text-xs text-fg"
-                          />
-                        </label>
-                        <label className="space-y-1 text-xs text-fg-muted">
-                          <span>Model</span>
-                          <input
-                            type="text"
-                            value={newAgentModel}
-                            onChange={(e) => setNewAgentModel(e.target.value)}
-                            className="w-full rounded-md border border-border bg-bg px-2.5 py-1.5 font-mono text-xs text-fg"
-                          />
-                        </label>
-                      </div>
-                      <div className="flex justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setShowNewAgentForm(false)}
-                          className="console-pill-btn"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="submit"
-                          className="console-pill-btn console-pill-btn--brand"
-                        >
-                          Create Agent
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
-                  {cpState.error && (
-                    <div className="rounded-lg border border-danger/30 bg-danger-subtle px-3 py-2 text-xs text-danger">
-                      {cpState.error}
-                    </div>
-                  )}
-
-                  <div className="console-data-table-wrap">
-                    <table className="console-data-table">
-                      <thead className="console-data-head">
-                        <tr>
-                          <th className="w-[26%]">Name</th>
-                          <th className="w-[24%]">Agent ID</th>
-                          <th className="w-[26%]">Provider / Model</th>
-                          <th className="w-[14%]">Harness</th>
-                          <th className="w-[10%]">Rev</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {cpState.agents.length === 0 ? (
-                          <tr className="console-data-row">
-                            <td colSpan={5} className="text-center text-fg-muted">
-                              No agents loaded yet. Click Refresh or Authenticate first.
-                            </td>
-                          </tr>
-                        ) : (
-                          cpState.agents.map((agt) => (
-                            <tr key={agt.agent_id} className="console-data-row is-interactive">
-                              <td className="truncate font-medium text-fg">{agt.name}</td>
-                              <td className="truncate font-mono text-xs text-fg-muted">
-                                {agt.agent_id}
-                              </td>
-                              <td className="truncate font-mono text-xs text-fg-muted">
-                                {agt.provider} / {agt.model}
-                              </td>
-                              <td>
-                                <Badge label={agt.harness} />
-                              </td>
-                              <td className="font-mono text-xs text-fg-subtle">v{agt.version}</td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
+                      <PlusIcon className="size-3.5" />
+                      New
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowInspector((v) => !v)}
+                      aria-pressed={showInspector}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                        showInspector
+                          ? "bg-bg-bubble text-fg"
+                          : "bg-bg-surface text-fg-muted hover:bg-bg-bubble hover:text-fg"
+                      }`}
+                    >
+                      <PanelRightIcon className="size-3.5" />
+                      Inspector
+                    </button>
                   </div>
                 </div>
-              </div>
-            ) : (
-              <div className="console-detail-layout console-detail-layout--rail">
-                <div className="console-detail-body console-detail-stack">
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div className="console-detail-title-block">
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <h1>{snapshot.sessionId}</h1>
-                        <StatusPill
-                          status={streamStatusTone(state.stream)}
-                          label={state.stream}
-                        />
-                        <StatusPill
-                          status={submitStatusTone(state.submit)}
-                          label={`Submit · ${state.submit}`}
-                        />
-                      </div>
-                      <p>
-                        Append-only gap-free EventLog cursor{" "}
-                        <span className="font-mono">(thread_id, thread_seq)</span> driven by
-                        ILVM-verified Effect-TS session state machine.
-                      </p>
-                    </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      {state.stream !== "Live" ? (
-                        <button
-                          type="button"
-                          onClick={handleConnect}
-                          className="console-pill-btn console-pill-btn--brand"
-                        >
-                          <RadioIcon className="size-3.5" />
-                          Connect SSE
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => bridge.syncLiveEvents()}
-                          className="console-pill-btn"
-                        >
-                          <RefreshIcon className="size-3.5" />
-                          Sync Events
-                        </button>
-                      )}
-                      {state.submit === "UnknownOutcome" && (
-                        <button
-                          type="button"
-                          onClick={() => bridge.run((h) => h.reconcileAmbiguousSubmit)}
-                          className="console-pill-btn console-pill-btn--warning"
-                        >
-                          Reconcile Snapshot
-                        </button>
-                      )}
+                {/* v1 resource badges row */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusPill status={sessionStatus} />
+                  <Badge
+                    icon={<AgentIcon className="size-3.5" />}
+                    label={activeAgentMeta?.agent_id ?? "agt_v2_demo"}
+                    onClick={() => setActiveRoute("/agents")}
+                  />
+                  <Badge
+                    icon={<BondIcon className="size-3.5" />}
+                    label={`${bondPlugins.length} Bonds`}
+                    onClick={() => setShowInspector(true)}
+                  />
+                  {watermarkEntries.map(([tid, seq]) => (
+                    <Badge key={tid} label={`${tid}:${seq}`} title="Per-thread watermark" />
+                  ))}
+                  {watermarkEntries.length === 0 && (
+                    <Badge label={`main:${maxWatermarkSeq}`} title="Per-thread watermark" />
+                  )}
+                </div>
+
+                {/* v1 wireless view tabs (Conversation | Trace) */}
+                <div role="tablist" aria-label="Session view" className="flex items-center gap-1">
+                  <ViewTab
+                    label="Conversation"
+                    active={sessionView === "chat"}
+                    onClick={() => setSessionView("chat")}
+                  />
+                  <ViewTab
+                    label="Trace"
+                    active={sessionView === "trace"}
+                    onClick={() => setSessionView("trace")}
+                  />
+                  {sessionView === "trace" && (
+                    <div className="ml-auto flex items-center gap-2">
+                      <span className="font-mono text-xs text-fg-subtle">
+                        {events.length} events
+                      </span>
                       <button
                         type="button"
                         onClick={() => bridge.run((h) => h.dropStream)}
@@ -1091,209 +870,317 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                       >
                         Drop Stream
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleCreateSession()}
-                        className="console-pill-btn"
-                      >
-                        <PlusIcon className="size-3.5" />
-                        New Session
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Session switcher & view toggle bar */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-y border-border/70 py-2.5">
-                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                      {(cpState.sessions.length > 0
-                        ? cpState.sessions.map((s) => s.session_id)
-                        : [activeSessionId]
-                      ).map((sid) => (
+                      {state.submit === "UnknownOutcome" && (
                         <button
-                          key={sid}
                           type="button"
-                          onClick={() => setActiveSessionId(sid)}
-                          className={`console-pill-btn font-mono text-xs ${
-                            sid === activeSessionId ? "console-pill-btn--active" : ""
-                          }`}
+                          onClick={() => bridge.run((h) => h.reconcileAmbiguousSubmit)}
+                          className="console-pill-btn console-pill-btn--warning"
                         >
-                          {sid}
+                          Reconcile
                         </button>
-                      ))}
-                      {watermarkEntries.map(([tid, seq]) => (
-                        <Badge key={tid} label={`${tid}:${seq}`} title="Per-thread watermark" />
-                      ))}
+                      )}
                     </div>
+                  )}
+                </div>
+              </div>
 
-                    <div className="flex items-center gap-1 rounded-lg border border-border bg-bg-surface p-0.5">
-                      <button
-                        type="button"
-                        onClick={() => setTimelineMode("transcript")}
-                        className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                          timelineMode === "transcript"
-                            ? "bg-bg text-fg shadow-xs"
-                            : "text-fg-muted hover:text-fg"
-                        }`}
-                      >
-                        Transcript
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setTimelineMode("eventlog")}
-                        className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                          timelineMode === "eventlog"
-                            ? "bg-bg text-fg shadow-xs"
-                            : "text-fg-muted hover:text-fg"
-                        }`}
-                      >
-                        EventLog ({events.length})
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Timeline Surface */}
-                  {events.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-border bg-bg-surface/40 px-6 py-10 text-center">
-                      <p className="font-display text-base font-semibold text-fg">
-                        No events synced yet
-                      </p>
-                      <p className="mt-1 text-xs text-fg-muted">
-                        Authenticate with your AuthPlugin and click{" "}
-                        <span className="font-medium text-fg">Connect SSE</span> to stream the
-                        authoritative EventLog.
-                      </p>
-                    </div>
-                  ) : timelineMode === "transcript" ? (
-                    <div className="space-y-3">
-                      {events.map((ev) => (
-                        <EventTranscriptItem key={ev.event_id} event={ev} />
-                      ))}
-                    </div>
+              <div className="flex min-h-0 flex-1 overflow-hidden">
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+                  {sessionView === "chat" ? (
+                    <SessionConversation
+                      turns={turns}
+                      streamState={state.stream}
+                      authState={state.auth}
+                      submitState={state.submit}
+                      onAuthenticate={handleAuthenticate}
+                      onConnect={handleConnect}
+                      onReconcile={() => bridge.run((h) => h.reconcileAmbiguousSubmit)}
+                      onSendMessage={(text) => bridge.submitText(text)}
+                    />
                   ) : (
+                    <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+                      <div className="console-data-table-wrap">
+                        <table className="console-data-table">
+                          <thead className="console-data-head">
+                            <tr>
+                              <th className="w-[13%]">Cursor</th>
+                              <th className="w-[24%]">Event Type</th>
+                              <th className="w-[51%]">Payload</th>
+                              <th className="w-[12%] text-right">Time</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {events.length === 0 ? (
+                              <tr className="console-data-row">
+                                <td colSpan={4} className="text-center text-fg-muted">
+                                  No events in EventLog yet.
+                                </td>
+                              </tr>
+                            ) : (
+                              events.map((ev) => (
+                                <tr key={ev.event_id} className="console-data-row">
+                                  <td className="font-mono text-xs font-medium text-brand">
+                                    {ev.thread_id}#{ev.thread_seq}
+                                  </td>
+                                  <td className="truncate font-mono text-xs text-fg">
+                                    {ev.event_type}
+                                  </td>
+                                  <td className="truncate font-mono text-xs text-fg-muted">
+                                    {JSON.stringify(ev.payload)}
+                                  </td>
+                                  <td className="text-right font-mono text-[11px] text-fg-subtle">
+                                    {formatClock(ev.created_at_ms)}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* v1-style toggleable right Inspector drawer (closed by default) */}
+                {showInspector && (
+                  <aside
+                    className="w-[348px] shrink-0 space-y-3 overflow-y-auto border-l border-border/70 bg-bg p-4"
+                    aria-label="Session inspector"
+                  >
+                    <section className="console-property-group">
+                      <h2 className="console-property-group-title">FSM &amp; POMDP Telemetry</h2>
+                      <dl className="console-property-list">
+                        <div className="console-property-row">
+                          <dt>Stream</dt>
+                          <dd>
+                            <StatusPill
+                              status={streamStatusTone(state.stream)}
+                              label={state.stream}
+                            />
+                          </dd>
+                        </div>
+                        <div className="console-property-row">
+                          <dt>Auth</dt>
+                          <dd className="font-mono text-xs">{state.auth}</dd>
+                        </div>
+                        <div className="console-property-row">
+                          <dt>Submit</dt>
+                          <dd>
+                            <StatusPill
+                              status={submitStatusTone(state.submit)}
+                              label={state.submit}
+                            />
+                          </dd>
+                        </div>
+                        <div className="console-property-row">
+                          <dt>Approval</dt>
+                          <dd className="font-mono text-xs">{state.approval}</dd>
+                        </div>
+                        <div className="console-property-row">
+                          <dt>Reconnect Epoch</dt>
+                          <dd className="font-mono text-xs">{state.reconnect_epoch}</dd>
+                        </div>
+                        <div className="console-property-row">
+                          <dt>Watermark</dt>
+                          <dd className="font-mono text-xs">
+                            {watermarkEntries.length > 0
+                              ? watermarkEntries.map(([t, s]) => `${t}:${s}`).join(", ")
+                              : `main:${maxWatermarkSeq}`}
+                          </dd>
+                        </div>
+                        <div className="console-property-row">
+                          <dt>Events</dt>
+                          <dd className="font-mono text-xs">{events.length}</dd>
+                        </div>
+                      </dl>
+                    </section>
+
+                    {bondPlugins.map((plugin) => (
+                      <div key={plugin.descriptor.id}>
+                        {plugin.renderSessionPanel(snapshot.sessionId)}
+                      </div>
+                    ))}
+                  </aside>
+                )}
+              </div>
+            </main>
+          ) : (
+            <main className="console-route-main">
+              {activeBond ? (
+                activeBond.renderPage()
+              ) : activeKernelSection ? (
+                <div className="console-detail-layout">
+                  <div className="console-detail-stack max-w-5xl">
+                    <div className="console-detail-title-block">
+                      <h1>{activeKernelSection.title}</h1>
+                      <p>{activeKernelSection.subtitle}</p>
+                    </div>
+
+                    <div className="console-kpi-row">
+                      {activeKernelSection.kpis.map(([label, value, hint]) => (
+                        <div key={label} className="console-kpi-card">
+                          <div className="text-xs font-medium text-fg-subtle">{label}</div>
+                          <div className="mt-1 font-display text-2xl font-semibold text-fg">
+                            {value}
+                          </div>
+                          <div className="mt-1 truncate font-mono text-[11px] text-fg-muted">
+                            {hint}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <section className="console-property-group">
+                      <h2 className="console-property-group-title">
+                        Formal Architecture Invariants
+                      </h2>
+                      <dl className="console-property-list">
+                        {activeKernelSection.invariants.map(([key, detail]) => (
+                          <div key={key} className="console-property-row">
+                            <dt className="font-mono text-xs">{key}</dt>
+                            <dd>{detail}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </section>
+                  </div>
+                </div>
+              ) : (
+                <div className="console-detail-layout">
+                  <div className="console-detail-stack max-w-5xl">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div className="console-detail-title-block">
+                        <h1>Agents &amp; Versioned Specs</h1>
+                        <p>
+                          Immutable agent revisions ordered strictly by{" "}
+                          <span className="font-mono">(created_at_ms, id)</span> with ShieldLevel
+                          lattice enforcement and pluggable Bond policies.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => controlPlane.refresh()}
+                          className="console-pill-btn"
+                        >
+                          <RefreshIcon className="size-3.5" />
+                          Refresh
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowNewAgentForm((v) => !v)}
+                          className="console-pill-btn console-pill-btn--brand"
+                        >
+                          <PlusIcon className="size-3.5" />
+                          New Agent
+                        </button>
+                      </div>
+                    </div>
+
+                    {showNewAgentForm && (
+                      <form
+                        onSubmit={(e) => void handleCreateAgent(e)}
+                        className="console-property-group space-y-3"
+                      >
+                        <h2 className="console-property-group-title">Create Agent Revision</h2>
+                        <div className="grid gap-3 sm:grid-cols-3">
+                          <label className="space-y-1 text-xs text-fg-muted">
+                            <span>Name</span>
+                            <input
+                              type="text"
+                              required
+                              value={newAgentName}
+                              onChange={(e) => setNewAgentName(e.target.value)}
+                              placeholder="Shielded Code Reviewer"
+                              className="w-full rounded-md border border-border bg-bg px-2.5 py-1.5 text-sm text-fg"
+                            />
+                          </label>
+                          <label className="space-y-1 text-xs text-fg-muted">
+                            <span>Provider</span>
+                            <input
+                              type="text"
+                              value={newAgentProvider}
+                              onChange={(e) => setNewAgentProvider(e.target.value)}
+                              className="w-full rounded-md border border-border bg-bg px-2.5 py-1.5 font-mono text-xs text-fg"
+                            />
+                          </label>
+                          <label className="space-y-1 text-xs text-fg-muted">
+                            <span>Model</span>
+                            <input
+                              type="text"
+                              value={newAgentModel}
+                              onChange={(e) => setNewAgentModel(e.target.value)}
+                              className="w-full rounded-md border border-border bg-bg px-2.5 py-1.5 font-mono text-xs text-fg"
+                            />
+                          </label>
+                        </div>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setShowNewAgentForm(false)}
+                            className="console-pill-btn"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            className="console-pill-btn console-pill-btn--brand"
+                          >
+                            Create Agent
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    {cpState.error && (
+                      <div className="rounded-lg border border-danger/30 bg-danger-subtle px-3 py-2 text-xs text-danger">
+                        {cpState.error}
+                      </div>
+                    )}
+
                     <div className="console-data-table-wrap">
                       <table className="console-data-table">
                         <thead className="console-data-head">
                           <tr>
-                            <th className="w-[14%]">Cursor</th>
-                            <th className="w-[26%]">Event Type</th>
-                            <th className="w-[46%]">Payload</th>
-                            <th className="w-[14%] text-right">Time</th>
+                            <th className="w-[26%]">Name</th>
+                            <th className="w-[24%]">Agent ID</th>
+                            <th className="w-[26%]">Provider / Model</th>
+                            <th className="w-[14%]">Harness</th>
+                            <th className="w-[10%]">Rev</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {events.map((ev) => (
-                            <tr key={ev.event_id} className="console-data-row">
-                              <td className="font-mono text-xs font-medium text-brand">
-                                {ev.thread_id}#{ev.thread_seq}
-                              </td>
-                              <td className="truncate font-mono text-xs text-fg">
-                                {ev.event_type}
-                              </td>
-                              <td className="truncate font-mono text-xs text-fg-muted">
-                                {JSON.stringify(ev.payload)}
-                              </td>
-                              <td className="text-right font-mono text-[11px] text-fg-subtle">
-                                {formatClock(ev.created_at_ms)}
+                          {cpState.agents.length === 0 ? (
+                            <tr className="console-data-row">
+                              <td colSpan={5} className="text-center text-fg-muted">
+                                No agents loaded yet. Click Refresh or Authenticate first.
                               </td>
                             </tr>
-                          ))}
+                          ) : (
+                            cpState.agents.map((agt) => (
+                              <tr key={agt.agent_id} className="console-data-row is-interactive">
+                                <td className="truncate font-medium text-fg">{agt.name}</td>
+                                <td className="truncate font-mono text-xs text-fg-muted">
+                                  {agt.agent_id}
+                                </td>
+                                <td className="truncate font-mono text-xs text-fg-muted">
+                                  {agt.provider} / {agt.model}
+                                </td>
+                                <td>
+                                  <Badge label={agt.harness} />
+                                </td>
+                                <td className="font-mono text-xs text-fg-subtle">v{agt.version}</td>
+                              </tr>
+                            ))
+                          )}
                         </tbody>
                       </table>
                     </div>
-                  )}
-
-                  {/* v1-style Managed Session Composer */}
-                  <form onSubmit={handleSendComposer} className="session-composer-card space-y-2.5">
-                    <textarea
-                      rows={2}
-                      value={composerText}
-                      onChange={(e) => setComposerText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          handleSendComposer();
-                        }
-                      }}
-                      placeholder="Send a user.message event to this session (Enter to submit)..."
-                      className="w-full resize-none bg-transparent px-1 text-sm leading-relaxed text-fg placeholder:text-fg-subtle focus:outline-none"
-                    />
-                    <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2">
-                      <div className="flex items-center gap-2 font-mono text-[11px] text-fg-subtle">
-                        <span>thread: main</span>
-                        <span>·</span>
-                        <span>watermark: {maxWatermarkSeq}</span>
-                      </div>
-                      <button
-                        type="submit"
-                        disabled={!composerText.trim() || state.stream !== "Live"}
-                        className="console-pill-btn console-pill-btn--brand"
-                      >
-                        <SendIcon className="size-3.5" />
-                        Send Event
-                      </button>
-                    </div>
-                  </form>
+                  </div>
                 </div>
-
-                {/* Right Inspector Rail */}
-                <aside className="console-detail-rail" aria-label="Session inspector">
-                  <section className="console-property-group">
-                    <h2 className="console-property-group-title">FSM &amp; POMDP Telemetry</h2>
-                    <dl className="console-property-list">
-                      <div className="console-property-row">
-                        <dt>Stream</dt>
-                        <dd>
-                          <StatusPill
-                            status={streamStatusTone(state.stream)}
-                            label={state.stream}
-                          />
-                        </dd>
-                      </div>
-                      <div className="console-property-row">
-                        <dt>Auth</dt>
-                        <dd className="font-mono text-xs">{state.auth}</dd>
-                      </div>
-                      <div className="console-property-row">
-                        <dt>Submit</dt>
-                        <dd>
-                          <StatusPill
-                            status={submitStatusTone(state.submit)}
-                            label={state.submit}
-                          />
-                        </dd>
-                      </div>
-                      <div className="console-property-row">
-                        <dt>Approval</dt>
-                        <dd className="font-mono text-xs">{state.approval}</dd>
-                      </div>
-                      <div className="console-property-row">
-                        <dt>Reconnect Epoch</dt>
-                        <dd className="font-mono text-xs">{state.reconnect_epoch}</dd>
-                      </div>
-                      <div className="console-property-row">
-                        <dt>Watermark</dt>
-                        <dd className="font-mono text-xs">
-                          {watermarkEntries.length > 0
-                            ? watermarkEntries.map(([t, s]) => `${t}:${s}`).join(", ")
-                            : `main:${maxWatermarkSeq}`}
-                        </dd>
-                      </div>
-                      <div className="console-property-row">
-                        <dt>Events</dt>
-                        <dd className="font-mono text-xs">{events.length}</dd>
-                      </div>
-                    </dl>
-                  </section>
-
-                  {bondPlugins.map((plugin) => (
-                    <div key={plugin.descriptor.id}>
-                      {plugin.renderSessionPanel(snapshot.sessionId)}
-                    </div>
-                  ))}
-                </aside>
-              </div>
-            )}
-          </main>
+              )}
+            </main>
+          )}
         </div>
       </div>
     </div>

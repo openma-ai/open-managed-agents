@@ -172,10 +172,72 @@
   background: color-mix(in srgb, var(--surface-stage) 42%, var(--surface-route));
 }
 
-/* Session composer card matching v1 Backchat geometry */
-.session-composer-card {
-  border: 1px solid var(--border);
-  border-radius: 14px;
+/* Exact v1 Backchat chat transcript & composer geometry (from v1 index.css + @openma/common/chat-ui) */
+:root {
+  --composer-card-border-width: 1px;
+  --composer-body-min-height: 48px;
+  --composer-radius: 16px;
+  --composer-resting-height: calc(
+    (var(--composer-card-border-width) * 2) +
+    (var(--console-pad-md) * 2) +
+    var(--composer-body-min-height) +
+    var(--console-gap-sm) +
+    var(--control-h)
+  );
+}
+
+.chat-turn-frame {
+  width: 100%;
+  max-width: 48rem;
+  min-width: 0;
+  margin-inline: auto;
+  padding: 24px 32px;
+}
+
+.chat-disclosure-row {
+  display: inline-flex;
+  min-height: 24px;
+  max-width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--dur-quick) var(--ease-soft);
+}
+
+.chat-disclosure-row:hover {
+  color: var(--fg);
+}
+
+.chat-composer-frame {
+  flex-shrink: 0;
+  width: 100%;
+  max-width: 48rem;
+  min-width: 0;
+  margin-inline: auto;
+  padding: 0 12px 16px;
+  background: var(--bg);
+}
+
+.session-composer {
+  margin-bottom: var(--console-gap-xs);
+}
+
+.session-composer-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: var(--composer-resting-height);
+  align-items: stretch;
+  gap: var(--console-gap-sm);
+  overflow: hidden;
+  border: var(--composer-card-border-width) solid var(--border);
+  border-radius: var(--composer-radius);
   background: var(--bg-surface);
   padding: var(--console-pad-md);
   box-shadow: var(--shadow-input-rest);
@@ -184,8 +246,62 @@
     box-shadow var(--dur-quick) var(--ease-soft);
 }
 
-.session-composer-card:focus-within {
+.session-composer:focus-within .session-composer-shell {
   border-color: var(--fg-muted);
+}
+
+.session-composer-textarea {
+  width: 100%;
+  min-height: var(--composer-body-min-height);
+  max-height: 240px;
+  resize: none;
+  border: 0;
+  background: transparent;
+  padding: 0 0.25rem;
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  line-height: 1.75rem;
+  outline: none;
+}
+
+.session-composer-textarea::placeholder {
+  color: var(--fg-muted);
+}
+
+.session-composer-footer {
+  display: flex;
+  min-height: var(--control-h);
+  align-items: center;
+  justify-content: space-between;
+  padding: 0;
+}
+
+.session-composer-control {
+  display: inline-flex;
+  width: var(--control-h);
+  height: var(--control-h);
+  min-height: var(--control-h);
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition:
+    background var(--dur-quick) var(--ease-soft),
+    color var(--dur-quick) var(--ease-soft);
+}
+
+.session-composer-control:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+
+.session-composer-control:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 @media (max-width: 1120px) {
