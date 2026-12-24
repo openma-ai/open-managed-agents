@@ -1,0 +1,314 @@
+/* v1 separated rounded-row DataTable & page layout styling */
+.console-data-table-wrap {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.console-data-table {
+  width: 100%;
+  min-width: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0 var(--data-row-gap);
+  color: var(--fg);
+  font-size: var(--console-type-body);
+  line-height: var(--type-line);
+}
+
+.console-data-head {
+  color: var(--fg-subtle);
+  font-size: var(--console-type-label);
+  font-weight: 560;
+}
+
+.console-data-head th {
+  height: var(--table-head-h);
+  padding: 0 var(--console-pad-sm);
+  border: 0;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.console-data-row {
+  height: var(--data-row-h);
+}
+
+.console-data-row td {
+  height: var(--data-row-h);
+  padding: 0 var(--console-pad-sm);
+  border: 0;
+  background: var(--data-row-bg);
+  vertical-align: middle;
+}
+
+.console-data-row td:first-child {
+  border-radius: var(--console-radius-row) 0 0 var(--console-radius-row);
+}
+
+.console-data-row td:last-child {
+  border-radius: 0 var(--console-radius-row) var(--console-radius-row) 0;
+}
+
+.console-data-row.is-interactive {
+  cursor: pointer;
+}
+
+.console-data-row.is-interactive:hover td {
+  background: var(--pill-hover-bg);
+}
+
+/* Detail & Property Group cards matching v1 console-pages.css */
+.console-detail-layout {
+  width: 100%;
+  min-height: 100%;
+  padding: var(--detail-frame-inset);
+}
+
+.console-detail-layout--rail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(290px, var(--detail-rail-w));
+  align-items: start;
+  gap: var(--detail-layout-gap);
+}
+
+.console-detail-body,
+.console-detail-rail {
+  min-width: 0;
+}
+
+.console-detail-rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--console-pad-lg);
+}
+
+.console-detail-stack {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--console-pad-xl);
+}
+
+.console-detail-title-block h1 {
+  color: var(--fg);
+  font-family: var(--font-display);
+  font-size: var(--console-type-title);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.console-detail-title-block p {
+  max-width: 72ch;
+  margin-top: var(--console-gap-sm);
+  color: var(--fg-muted);
+  font-size: var(--console-type-body);
+  line-height: var(--type-line);
+}
+
+.console-property-group {
+  min-width: 0;
+  border: 1px solid var(--border-chrome);
+  border-radius: var(--console-radius-card);
+  padding: var(--console-pad-lg);
+  background: color-mix(in srgb, var(--surface-stage) 42%, var(--surface-route));
+}
+
+.console-property-group-title {
+  margin: 0 0 var(--console-gap-lg);
+  color: var(--fg);
+  font-family: var(--font-display);
+  font-size: var(--console-type-ui);
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.console-property-list {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--console-gap-2xs);
+}
+
+.console-property-row {
+  display: grid;
+  min-height: var(--control-h);
+  grid-template-columns: minmax(116px, 0.46fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--console-gap-lg);
+  border-radius: var(--console-radius-sm);
+  padding-inline: var(--console-pad-xs);
+  font-size: var(--console-type-body);
+  line-height: var(--type-line);
+}
+
+.console-property-row:hover {
+  background: var(--surface-row-hover);
+}
+
+.console-property-row dt {
+  color: var(--fg-subtle);
+  white-space: nowrap;
+}
+
+.console-property-row dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+}
+
+.console-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--console-pad-lg);
+}
+
+.console-kpi-card {
+  min-width: 0;
+  border: 1px solid var(--border-chrome);
+  border-radius: var(--console-radius-card);
+  padding: var(--console-pad-lg);
+  background: color-mix(in srgb, var(--surface-stage) 42%, var(--surface-route));
+}
+
+/* Exact v1 Backchat chat transcript & composer geometry (from v1 index.css + @openma/common/chat-ui) */
+:root {
+  --composer-card-border-width: 1px;
+  --composer-body-min-height: 48px;
+  --composer-radius: 16px;
+  --composer-resting-height: calc(
+    (var(--composer-card-border-width) * 2) +
+    (var(--console-pad-md) * 2) +
+    var(--composer-body-min-height) +
+    var(--console-gap-sm) +
+    var(--control-h)
+  );
+}
+
+.chat-turn-frame {
+  width: 100%;
+  max-width: 48rem;
+  min-width: 0;
+  margin-inline: auto;
+  padding: 24px 32px;
+}
+
+.chat-disclosure-row {
+  display: inline-flex;
+  min-height: 24px;
+  max-width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--dur-quick) var(--ease-soft);
+}
+
+.chat-disclosure-row:hover {
+  color: var(--fg);
+}
+
+.chat-composer-frame {
+  flex-shrink: 0;
+  width: 100%;
+  max-width: 48rem;
+  min-width: 0;
+  margin-inline: auto;
+  padding: 0 12px 16px;
+  background: var(--bg);
+}
+
+.session-composer {
+  margin-bottom: var(--console-gap-xs);
+}
+
+.session-composer-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: var(--composer-resting-height);
+  align-items: stretch;
+  gap: var(--console-gap-sm);
+  overflow: hidden;
+  border: var(--composer-card-border-width) solid var(--border);
+  border-radius: var(--composer-radius);
+  background: var(--bg-surface);
+  padding: var(--console-pad-md);
+  box-shadow: var(--shadow-input-rest);
+  transition:
+    border-color var(--dur-quick) var(--ease-soft),
+    box-shadow var(--dur-quick) var(--ease-soft);
+}
+
+.session-composer:focus-within .session-composer-shell {
+  border-color: var(--fg-muted);
+}
+
+.session-composer-textarea {
+  width: 100%;
+  min-height: var(--composer-body-min-height);
+  max-height: 240px;
+  resize: none;
+  border: 0;
+  background: transparent;
+  padding: 0 0.25rem;
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  line-height: 1.75rem;
+  outline: none;
+}
+
+.session-composer-textarea::placeholder {
+  color: var(--fg-muted);
+}
+
+.session-composer-footer {
+  display: flex;
+  min-height: var(--control-h);
+  align-items: center;
+  justify-content: space-between;
+  padding: 0;
+}
+
+.session-composer-control {
+  display: inline-flex;
+  width: var(--control-h);
+  height: var(--control-h);
+  min-height: var(--control-h);
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition:
+    background var(--dur-quick) var(--ease-soft),
+    color var(--dur-quick) var(--ease-soft);
+}
+
+.session-composer-control:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+
+.session-composer-control:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+@media (max-width: 1120px) {
+  .console-detail-layout--rail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .console-kpi-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

@@ -1,1 +1,100 @@
 @import "tailwindcss";
+@import "./styles/brand-tokens.css";
+@import "./styles/console-tokens.css";
+@import "./styles/console-shell.css";
+@import "./styles/console-pages.css";
+
+/* Contrast tuning over shared @openma/common light tokens so semantic status
+   pills, subtle labels, and destructive actions clear WCAG AA (4.5:1)
+   in light mode without altering the coral brand fill (#f84f32) or dark palette. */
+@media not print {
+  :root:not(.dark) {
+    --fg-muted: oklch(0.42 0.002 85);
+    --fg-subtle: oklch(0.48 0.002 85);
+    --success: oklch(0.47 0.155 145);
+    --warning: oklch(0.5 0.14 68);
+    --danger: oklch(0.5 0.21 25);
+    --info: oklch(0.49 0.17 260);
+  }
+}
+
+/* Dark mode: class-based */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Tailwind v4 semantic theme mapping (identical to Console v1) */
+@theme {
+  --font-display: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --text-xs: var(--console-type-label);
+  --text-xs--line-height: 16px;
+  --text-sm: var(--console-type-body);
+  --text-sm--line-height: var(--type-line);
+  --text-base: var(--console-type-ui);
+  --text-base--line-height: 20px;
+  --text-lg: var(--console-type-section);
+  --text-lg--line-height: 24px;
+  --text-xl: var(--console-type-title);
+  --text-xl--line-height: 34px;
+
+  --color-brand: var(--brand);
+  --color-brand-hover: var(--brand-hover);
+  --color-brand-subtle: var(--brand-subtle);
+  --color-brand-fg: var(--brand-fg);
+
+  --color-bg: var(--bg);
+  --color-bg-sidebar: var(--bg-sidebar);
+  --color-bg-surface: var(--bg-surface);
+  --color-bg-bubble: var(--bg-bubble);
+  --color-bg-overlay: var(--bg-overlay);
+
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+
+  --color-success: var(--success);
+  --color-success-subtle: var(--success-subtle);
+  --color-warning: var(--warning);
+  --color-warning-subtle: var(--warning-subtle);
+  --color-danger: var(--danger);
+  --color-danger-subtle: var(--danger-subtle);
+  --color-info: var(--info);
+  --color-info-subtle: var(--info-subtle);
+  --color-accent-violet: var(--accent-violet);
+  --color-accent-violet-subtle: var(--accent-violet-subtle);
+  --color-trace-compaction: var(--trace-compaction);
+
+  --color-ring: var(--fg);
+
+  --shadow-card-soft: var(--shadow-card-soft);
+  --shadow-card-press: var(--shadow-card-press);
+  --shadow-input-rest: var(--shadow-input-rest);
+  --shadow-chip-press: var(--shadow-chip-press);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 0.78125rem;
+  line-height: var(--type-line);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+@layer base {
+  *:focus-visible {
+    outline: 1px solid color-mix(in srgb, var(--fg) 45%, transparent);
+    outline-offset: 2px;
+  }
+}
