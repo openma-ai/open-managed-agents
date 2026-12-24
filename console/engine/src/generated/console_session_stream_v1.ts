@@ -14,7 +14,6 @@ export interface ConsoleSessionStream {
   stream: StreamState;
   submit: SubmitState;
   approval: ApprovalState;
-  watermark_seq: number;
   reconnect_epoch: number;
   closed_rank: number;
   ever_live: boolean;
@@ -26,7 +25,6 @@ export function initialState(): ConsoleSessionStream {
     stream: "Disconnected",
     submit: "Idle",
     approval: "NoApproval",
-    watermark_seq: 0,
     reconnect_epoch: 0,
     closed_rank: 0,
     ever_live: false,
@@ -48,9 +46,6 @@ export function checkInvariants(state: ConsoleSessionStream): InvariantViolation
   if (!((!((state.stream === "Live")) || ((state.reconnect_epoch >= 1))))) {
     return { id: "INV_CSS_LIVE_HAS_EPOCH", description: "Live SSE stream always has a positive reconnect_epoch" };
   }
-  if (!((!((state.watermark_seq > 0)) || (state.ever_live)))) {
-    return { id: "INV_CSS_WATERMARK_REQUIRES_CONNECT", description: "Watermark only advances after at least one Live connection" };
-  }
   if (!((!((state.approval !== "NoApproval")) || (state.ever_live)))) {
     return { id: "INV_CSS_APPROVAL_REQUIRES_CONNECT", description: "Tool approval prompts only appear after at least one Live connection" };
   }
@@ -67,14 +62,14 @@ export type Effect =
   | { kind: "OpenSseStream" }
   | { kind: "PostToolConfirmation" }
   | { kind: "PostUserEvent" }
-  | { kind: "SyncWatermarkSnapshot" }
+  | { kind: "SyncEventsPage" }
 ;
 
 export type EffectOutcome =
   | { kind: "OpenSseStreamOk"; value: boolean }
   | { kind: "PostToolConfirmationOk"; value: boolean }
   | { kind: "PostUserEventOk"; value: boolean }
-  | { kind: "SyncWatermarkSnapshotOk"; value: boolean }
+  | { kind: "SyncEventsPageOk"; value: boolean }
   | { kind: "Rejected" }
   | { kind: "Ambiguous" };
 
@@ -98,7 +93,6 @@ export type Input =
   | { kind: "StartAuthenticate" }
   | { kind: "StartExpireAuth" }
   | { kind: "StartConnect" }
-  | { kind: "StartReceiveEvent" }
   | { kind: "StartDropStream" }
   | { kind: "StartSubmitMessage" }
   | { kind: "StartReconcileAmbiguousSubmit" }
@@ -133,7 +127,6 @@ export function tryStep(machine: Machine, input: Input): TryStepResult {
     stream: machine.state.stream,
     submit: machine.state.submit,
     approval: machine.state.approval,
-    watermark_seq: machine.state.watermark_seq,
     reconnect_epoch: machine.state.reconnect_epoch,
     closed_rank: machine.state.closed_rank,
     ever_live: machine.state.ever_live,
@@ -172,13 +165,6 @@ export function tryStep(machine: Machine, input: Input): TryStepResult {
       activeFrame = { step: "v1_open_stream" };
       break;
     }
-    case "StartReceiveEvent": {
-      if (activeFrame !== null) return { ok: false, code: "FLOW_IN_PROGRESS", message: "flow already in progress" };
-      if (!((((state.auth === "Authenticated") && (state.stream === "Live")) && (state.watermark_seq < 3)))) return { ok: false, code: "PRECONDITION_FAILED", message: "precondition not satisfied" };
-      state.watermark_seq = (state.watermark_seq + 1);
-      finished = { ok: true };
-      break;
-    }
     case "StartDropStream": {
       if (activeFrame !== null) return { ok: false, code: "FLOW_IN_PROGRESS", message: "flow already in progress" };
       if (!(((state.auth === "Authenticated") && (state.stream === "Live")))) return { ok: false, code: "PRECONDITION_FAILED", message: "precondition not satisfied" };
@@ -197,7 +183,7 @@ export function tryStep(machine: Machine, input: Input): TryStepResult {
     case "StartReconcileAmbiguousSubmit": {
       if (activeFrame !== null) return { ok: false, code: "FLOW_IN_PROGRESS", message: "flow already in progress" };
       if (!((((state.auth === "Authenticated") && (state.submit === "UnknownOutcome")) && (state.closed_rank === 0)))) return { ok: false, code: "PRECONDITION_FAILED", message: "precondition not satisfied" };
-      effects.push({ kind: "SyncWatermarkSnapshot" });
+      effects.push({ kind: "SyncEventsPage" });
       activeFrame = { step: "v1_reconcile_submit" };
       break;
     }
@@ -290,12 +276,9 @@ export function tryStep(machine: Machine, input: Input): TryStepResult {
         }
         case "v1_reconcile_submit": {
           switch (input.outcome.kind) {
-            case "SyncWatermarkSnapshotOk": {
+            case "SyncEventsPageOk": {
               const synced = input.outcome.value;
               if (synced) {
-                if ((state.watermark_seq < 3)) {
-                  state.watermark_seq = (state.watermark_seq + 1);
-                }
                 state.submit = "Idle";
               } else {
                 state.stream = "Closed";
@@ -377,11 +360,6 @@ export function observe(
 ): TryStepResult {
   const res = tryStep(machine, input);
   if (!res.ok) return res;
-  if (res.machine.state.watermark_seq < machine.state.watermark_seq) {
-    const ev: ViolationEvent = { kind: "MONOTONIC", id: "MONOTONIC_watermark_seq", description: "CALM monotonic regression on watermark_seq" };
-    onViolation?.(ev);
-    if (policy === "FailFast") throw new Error(`${ev.id}: ${ev.description}`);
-  }
   if (res.machine.state.reconnect_epoch < machine.state.reconnect_epoch) {
     const ev: ViolationEvent = { kind: "MONOTONIC", id: "MONOTONIC_reconnect_epoch", description: "CALM monotonic regression on reconnect_epoch" };
     onViolation?.(ev);
@@ -435,8 +413,8 @@ export class InMemoryPort implements ConsoleSessionStreamPort {
         if (outcome === undefined) outcome = { kind: "PostUserEventOk", value: true };
         return outcome;
       }
-      case "SyncWatermarkSnapshot": {
-        if (outcome === undefined) outcome = { kind: "SyncWatermarkSnapshotOk", value: true };
+      case "SyncEventsPage": {
+        if (outcome === undefined) outcome = { kind: "SyncEventsPageOk", value: true };
         return outcome;
       }
     }

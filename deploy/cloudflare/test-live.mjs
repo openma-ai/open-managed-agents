@@ -111,16 +111,35 @@ async function main() {
     `  OK Queue -> WASM -> D1 committed 4 contiguous events | agent.message wasm_dispatch=${agentMsg.payload.wasm_dispatch_ms}ms | text="${agentMsg.payload.content.text}"`,
   );
 
-  console.log("\n==> [5/5] Watermark Delta Query & Thread Head / Lease Release Verification");
-  const delta = await req(
-    "GET",
-    `/v1/sessions/${sess.json.session_id}/events?watermarks=${encodeURIComponent(JSON.stringify({ main: 2 }))}`,
-  );
-  assert.equal(delta.status, 200);
+  console.log("\n==> [5/5] CMA Opaque Page/NextPage Cursor, SSE Drain & Thread Head / Lease Release");
+  const page1 = await req("GET", `/v1/sessions/${sess.json.session_id}/events?limit=2`);
+  assert.equal(page1.status, 200);
+  assert.equal(page1.json.has_more, true);
+  assert.ok(page1.json.next_page?.startsWith("oma_p1_"));
   assert.deepEqual(
-    delta.json.data.map((e) => e.thread_seq),
+    page1.json.data.map((e) => e.thread_seq),
+    [1, 2],
+  );
+
+  const page2 = await req(
+    "GET",
+    `/v1/sessions/${sess.json.session_id}/events?limit=2&page=${encodeURIComponent(page1.json.next_page)}`,
+  );
+  assert.equal(page2.status, 200);
+  assert.equal(page2.json.has_more, false);
+  assert.equal(page2.json.next_page, undefined);
+  assert.deepEqual(
+    page2.json.data.map((e) => e.thread_seq),
     [3, 4],
   );
+
+  const sseRes = await fetch(
+    `${BASE}/v1/sessions/${sess.json.session_id}/events/stream?page=${encodeURIComponent(page1.json.next_page)}`,
+    { headers: { "x-api-key": API_KEY } },
+  );
+  assert.equal(sseRes.status, 200);
+  const sseText = await sseRes.text();
+  assert.ok(sseText.includes("event: agent.message") && sseText.includes("event: session.status_idle"));
 
   const head = await req("GET", `/v1/sessions/${sess.json.session_id}/threads/main`);
   assert.equal(head.status, 200);
@@ -131,7 +150,7 @@ async function main() {
   assert.equal(Number(head.json.lease.epoch), 1);
   assert.equal(head.json.lease.owner_id, null);
   console.log(
-    `  OK watermark delta=[3,4] | head applied=4 settled=4 phase=idle | lease epoch=1 released (owner_id=null)\n`,
+    `  OK CMA page=[1,2]->next_page->[3,4] | SSE drain ok | head applied=4 settled=4 phase=idle | lease epoch=1 released (owner_id=null)\n`,
   );
   console.log("ALL CLOUDFLARE WORKERS LIVE E2E TESTS PASSED!");
 }

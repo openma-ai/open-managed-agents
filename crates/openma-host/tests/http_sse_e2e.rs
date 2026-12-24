@@ -170,11 +170,23 @@ async fn live_http_auth_idempotency_and_sse_watermark_stream_e2e() {
         "expected live broadcast event in SSE: {second_text}"
     );
 
-    // 5. Cross-thread watermark delta query skips main<=2
+    // 5. Server-authoritative opaque CMA `cursor` / `page` skips already-seen events
+    let page_all: serde_json::Value = client
+        .get(format!("{base}/v1/sessions/{session_id}/events"))
+        .header("x-api-key", &api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page_all["data"].as_array().unwrap().len(), 2);
+    assert_eq!(page_all["has_more"], false);
+    let cursor = page_all["cursor"].as_str().expect("server opaque cursor");
+    assert!(cursor.starts_with("oma_p1_"));
+
     let delta: serde_json::Value = client
-        .get(format!(
-            "{base}/v1/sessions/{session_id}/events?watermarks=%7B%22main%22%3A2%7D"
-        ))
+        .get(format!("{base}/v1/sessions/{session_id}/events?page={cursor}"))
         .header("x-api-key", &api_key)
         .send()
         .await

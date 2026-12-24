@@ -18,7 +18,7 @@ import {
 } from "../src/index.ts";
 
 describe("Console v2 Engine (ILVM + Effect-TS + Auth/Bond Plugins)", () => {
-  it("gates stream & mutations behind AuthPlugin and tracks monotonic per-thread watermarks", async () => {
+  it("gates stream & mutations behind AuthPlugin with zero client-side watermark state", async () => {
     const layer = Layer.mergeAll(
       makeApiKeyAuthPluginLayer({ apiKey: "oma_test_key", workspaceId: "ws_demo" }),
       makeScriptedTransportLayer(),
@@ -37,13 +37,10 @@ describe("Console v2 Engine (ILVM + Effect-TS + Auth/Bond Plugins)", () => {
         expect(live.machine.state.stream).toBe("Live");
         expect(live.machine.state.reconnect_epoch).toBe(1);
 
-        yield* engine.receiveThreadEvent("main", 1);
-        const afterSub = yield* engine.receiveThreadEvent("sub_1", 4);
-        expect(afterSub.watermarks).toEqual({ main: 1, sub_1: 4 });
-
-        // Regression on per-thread watermark MUST fail
-        const regressed = yield* Effect.either(engine.receiveThreadEvent("sub_1", 2));
-        expect(regressed._tag).toBe("Left");
+        yield* engine.dropStream;
+        const reconnected = yield* engine.connect;
+        expect(reconnected.machine.state.stream).toBe("Live");
+        expect(reconnected.machine.state.reconnect_epoch).toBe(2);
 
         return yield* engine.close;
       }).pipe(Effect.provide(layer)),
@@ -53,13 +50,13 @@ describe("Console v2 Engine (ILVM + Effect-TS + Auth/Bond Plugins)", () => {
     expect(finalSnap.machine.state.closed_rank).toBe(1);
   });
 
-  it("enforces fail-closed UnknownOutcome on Ambiguous submit until server snapshot reconciles", async () => {
+  it("enforces fail-closed UnknownOutcome on Ambiguous submit until server events page syncs", async () => {
     const layer = Layer.mergeAll(
       makeApiKeyAuthPluginLayer({ apiKey: "oma_test_key" }),
       makeScriptedTransportLayer([
         { kind: "OpenSseStreamOk", value: true },
         { kind: "Ambiguous" },
-        { kind: "SyncWatermarkSnapshotOk", value: true },
+        { kind: "SyncEventsPageOk", value: true },
       ]),
     );
 
@@ -79,17 +76,21 @@ describe("Console v2 Engine (ILVM + Effect-TS + Auth/Bond Plugins)", () => {
         const blockedApproval = yield* Effect.either(engine.submitApproval);
         expect(blockedApproval._tag).toBe("Left");
 
-        // Reconciling against server watermark snapshot unlocks state cleanly
+        // Reconciling against server CMA events page unlocks state cleanly
         return yield* engine.reconcileAmbiguousSubmit;
       }).pipe(Effect.provide(layer)),
     );
 
     expect(reconciled.machine.state.submit).toBe("Idle");
-    expect(reconciled.machine.state.watermark_seq).toBe(1);
   });
 
   it("anti-vacuity: rejects unauthenticated Live stream invariant violation", () => {
-    const broken = { ...initialState(), auth: "Unauthenticated" as const, stream: "Live" as const, reconnect_epoch: 1 };
+    const broken = {
+      ...initialState(),
+      auth: "Unauthenticated" as const,
+      stream: "Live" as const,
+      reconnect_epoch: 1,
+    };
     const violation = checkInvariants(broken);
     expect(violation?.id).toBe("INV_CSS_STREAM_REQUIRES_AUTH");
   });

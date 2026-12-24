@@ -33,8 +33,8 @@ const defaultHappyOutcome = (effect: IlvmEffect): EffectOutcome => {
       return { kind: "PostUserEventOk", value: true };
     case "PostToolConfirmation":
       return { kind: "PostToolConfirmationOk", value: true };
-    case "SyncWatermarkSnapshot":
-      return { kind: "SyncWatermarkSnapshotOk", value: true };
+    case "SyncEventsPage":
+      return { kind: "SyncEventsPageOk", value: true };
   }
 };
 
