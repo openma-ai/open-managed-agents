@@ -17,8 +17,9 @@ pub mod worker;
 
 pub use contract::{
     DEFAULT_CONNECTION_COOLDOWN_MS, DEFAULT_WARMUP_GRACE_WINDOW_MS, MCP_BOND_CORE_TABLES,
-    McpCatalogSummaryEntry, McpDiscoveryState, McpPrefixWindow, McpToolDefinition,
-    build_compact_catalog_index, render_mcp_bond_ddl, search_mcp_tools,
+    McpCatalogSummaryEntry, McpDiscoveryState, McpPrefixWindow, McpSchemaDriftSummary,
+    McpToolDefinition, build_compact_catalog_index, diff_frozen_and_live_tools,
+    render_mcp_bond_ddl, search_mcp_tools,
 };
 pub use security::{
     BoundedMcpOutput, DEFAULT_MCP_MAX_INLINE_RESULT_BYTES, EnvAndConfigCredentialProvider,

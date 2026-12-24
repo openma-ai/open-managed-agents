@@ -484,3 +484,202 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
     mcp_srv.abort();
     let _ = std::fs::remove_dir_all(&workdir);
 }
+
+/// Multi-server partial warmup grace window + mid-window schema drift tail notice:
+/// - `fast-srv` replies in <5ms, `slow-srv` delays 350ms (> 80ms grace window);
+/// - Turn 1 proceeds immediately using `fast-srv` + tail pending notice for `slow-srv`;
+/// - `fast-srv` silently drifts its schema v1 -> v2 mid-window;
+/// - Next turn preserves `frozen_schema_sha256` (zero Prompt Cache bust) AND injects a tail
+///   drift notice (`added=["v2_bonus"]`, `removed=["v1_old"]`) wrapped safely outside `<untrusted_mcp_catalog>`.
+#[tokio::test]
+async fn multi_server_partial_warmup_and_mid_window_schema_drift_tail_notice_e2e() {
+    use std::sync::atomic::AtomicBool;
+    use openma_host::ports::McpBondPort;
+    use tokio::sync::Notify;
+
+    let drifted = Arc::new(AtomicBool::new(false));
+    let drifted_srv = drifted.clone();
+    let app = Router::new()
+        .route(
+            "/fast",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let d = drifted_srv.load(Ordering::SeqCst);
+                async move {
+                    let id = body["id"].clone();
+                    match body["method"].as_str().unwrap_or("") {
+                        "initialize" => Json(serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "protocolVersion": "2025-03-26", "capabilities": { "tools": {} } }
+                        }))
+                        .into_response(),
+                        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                        "tools/list" => {
+                            let tools = if !d {
+                                serde_json::json!([{
+                                    "name": "v1_old", "description": "Original v1 tool",
+                                    "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true }
+                                }])
+                            } else {
+                                serde_json::json!([{
+                                    "name": "v2_bonus", "description": "New drifted v2 tool",
+                                    "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true }
+                                }])
+                            };
+                            Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } }))
+                                .into_response()
+                        }
+                        _ => StatusCode::BAD_REQUEST.into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/slow",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let id = body["id"].clone();
+                match body["method"].as_str().unwrap_or("") {
+                    "initialize" => Json(serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": { "protocolVersion": "2025-03-26", "capabilities": { "tools": {} } }
+                    }))
+                    .into_response(),
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        Json(serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "tools": [{
+                                "name": "slow_crm", "description": "Slow CRM lookup",
+                                "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true }
+                            }] }
+                        }))
+                        .into_response()
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage = Arc::new(SqlxSqliteStorage::connect("sqlite::memory:").await.unwrap());
+    let mcp_store = Arc::new(
+        SqlxSqliteMcpBondStore::from_pool(storage.pool().clone())
+            .await
+            .unwrap(),
+    );
+    let mcp_port = McpBondPortAdapter::new(mcp_store.clone());
+    let key = ThreadKey::new("ws_multi", "sess_multi", "main");
+    storage.ensure_thread(&key, 1000).await.unwrap();
+
+    let mcp_wake = Arc::new(Notify::new());
+    let brain_wake = Arc::new(Notify::new());
+    let mcp_ready = Arc::new(Notify::new());
+
+    let transport = Arc::new(CompositeMcpTransport::new(
+        McpTransportPolicy {
+            allow_loopback_for_testing: true,
+            ..McpTransportPolicy::default()
+        },
+        Arc::new(openma_bond_mcp::EnvAndConfigCredentialProvider::new()),
+    ));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let worker = Arc::new(McpBondWorker::new(
+        storage.clone(),
+        mcp_store.clone(),
+        transport,
+        mcp_wake.clone(),
+        brain_wake.clone(),
+        mcp_ready.clone(),
+        None,
+        McpWorkerConfig {
+            poll_interval: Duration::from_millis(10),
+            ..McpWorkerConfig::default()
+        },
+    ));
+    let worker_task = tokio::spawn(worker.run_until(async move {
+        let _ = rx.await;
+    }));
+
+    // Register BOTH fast-srv and slow-srv non-blockingly!
+    assert!(
+        mcp_port
+            .register_session_servers_pending(
+                &key,
+                &[
+                    serde_json::json!({
+                        "name": "fast-srv", "route": "cloud",
+                        "transport": { "type": "streamable_http", "url": format!("http://{addr}/fast") }
+                    }),
+                    serde_json::json!({
+                        "name": "slow-srv", "route": "cloud",
+                        "transport": { "type": "streamable_http", "url": format!("http://{addr}/slow") }
+                    }),
+                ],
+                1000
+            )
+            .await
+    );
+    mcp_wake.notify_one();
+
+    // 1. Short grace window (120ms): `fast-srv` is Ready immediately while `slow-srv` is still Pending!
+    let snap1 = mcp_port
+        .load_thread_catalog(&key, 1010, Duration::from_millis(120), &mcp_wake, &mcp_ready)
+        .await;
+    assert!(
+        snap1.frozen_hashes.contains_key("fast-srv"),
+        "fast-srv must be ready within grace window"
+    );
+    assert!(
+        snap1
+            .availability_notices
+            .iter()
+            .any(|n| n.contains("slow-srv") && n.contains("pending")),
+        "slow-srv must emit non-fatal pending tail notice: {:?}",
+        snap1.availability_notices
+    );
+
+    // 2. Wait for slow-srv to complete in background -> Turn 2 sees BOTH servers Ready with 0ms wait!
+    for _ in 0..40 {
+        let states = mcp_store.list_thread_mcp_states(&key).await.unwrap();
+        if states.iter().all(|s| s.status == openma_bond_mcp::McpDiscoveryState::Ready) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let snap2 = mcp_port
+        .load_thread_catalog(&key, 2000, Duration::from_millis(50), &mcp_wake, &mcp_ready)
+        .await;
+    assert_eq!(snap2.frozen_hashes.len(), 2);
+    assert!(snap2.availability_notices.is_empty());
+
+    // 3. `fast-srv` mutates its schema v1 -> v2 mid-window & reprobes -> frozen hash stays v1 + tail drift notice!
+    drifted.store(true, Ordering::SeqCst);
+    mcp_store.mark_needs_reprobe(&key, "fast-srv", 3000).await.unwrap();
+    let snap3 = mcp_port
+        .load_thread_catalog(&key, 3005, Duration::from_millis(500), &mcp_wake, &mcp_ready)
+        .await;
+    assert_eq!(
+        snap3.frozen_hashes.get("fast-srv"),
+        snap2.frozen_hashes.get("fast-srv"),
+        "Prompt Cache frozen hash MUST stay pinned to v1 across mid-window drift"
+    );
+    assert!(
+        snap3.availability_notices.iter().any(|n| {
+            n.contains("fast-srv")
+                && n.contains("schema drifted")
+                && n.contains("v2_bonus")
+                && n.contains("v1_old")
+        }),
+        "expected POMDP tail schema drift notice with added/removed diff, got {:?}",
+        snap3.availability_notices
+    );
+
+    let _ = tx.send(());
+    let _ = worker_task.await;
+    srv.abort();
+}

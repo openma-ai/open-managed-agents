@@ -9,7 +9,7 @@
 //! - Enforces SSRF + DNS-pinning (`validate_and_pin_mcp_url`), per-call credential resolution,
 //!   401/403 fast-fail (`AuthFailed`), and strict `Ambiguous` on `tools/call` timeouts/network drops.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -309,6 +309,8 @@ impl HttpMcpTransport {
 
         if is_list {
             let mut all_tools = Vec::new();
+            let mut seen_names = BTreeSet::new();
+            let mut seen_cursors = BTreeSet::new();
             let mut cursor: Option<String> = None;
             for page in 0..self.policy.max_list_pages {
                 let req_id = 2 + page as u64;
@@ -334,10 +336,14 @@ impl HttpMcpTransport {
                 .await?;
                 let result = check_jsonrpc_error(&resp_msg)?;
                 let (page_tools, next_cursor) = parse_tools_list_result(result);
-                all_tools.extend(page_tools);
-                cursor = next_cursor;
-                if cursor.is_none() {
-                    break;
+                for t in page_tools {
+                    if seen_names.insert(t.name.clone()) {
+                        all_tools.push(t);
+                    }
+                }
+                match next_cursor {
+                    Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                    _ => break,
                 }
             }
             Ok(serde_json::to_value(&all_tools).unwrap_or(serde_json::json!([])))
@@ -492,8 +498,10 @@ impl McpTransport for HttpMcpTransport {
             )
             .await;
 
-        // 3. Paginated tools/list
+        // 3. Paginated tools/list (deduplicated & protected against repeating cursor loops)
         let mut all_tools = Vec::new();
+        let mut seen_names = BTreeSet::new();
+        let mut seen_cursors = BTreeSet::new();
         let mut cursor: Option<String> = None;
         for page in 0..self.policy.max_list_pages {
             let req_id = 2 + page as u64;
@@ -512,10 +520,14 @@ impl McpTransport for HttpMcpTransport {
                 Ok((_sid, resp)) => match check_jsonrpc_error(&resp) {
                     Ok(result) => {
                         let (page_tools, next_cursor) = parse_tools_list_result(result);
-                        all_tools.extend(page_tools);
-                        cursor = next_cursor;
-                        if cursor.is_none() {
-                            break;
+                        for t in page_tools {
+                            if seen_names.insert(t.name.clone()) {
+                                all_tools.push(t);
+                            }
+                        }
+                        match next_cursor {
+                            Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                            _ => break,
                         }
                     }
                     Err(e) => {
@@ -786,6 +798,8 @@ impl StdioMcpTransport {
 
         let result = if is_list {
             let mut all_tools = Vec::new();
+            let mut seen_names = BTreeSet::new();
+            let mut seen_cursors = BTreeSet::new();
             let mut cursor: Option<String> = None;
             for page in 0..self.policy.max_list_pages {
                 let req_id = 2 + page as u64;
@@ -799,10 +813,14 @@ impl StdioMcpTransport {
                 .await?;
                 let res_obj = check_jsonrpc_error(&resp)?;
                 let (page_tools, next_cursor) = parse_tools_list_result(res_obj);
-                all_tools.extend(page_tools);
-                cursor = next_cursor;
-                if cursor.is_none() {
-                    break;
+                for t in page_tools {
+                    if seen_names.insert(t.name.clone()) {
+                        all_tools.push(t);
+                    }
+                }
+                match next_cursor {
+                    Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                    _ => break,
                 }
             }
             serde_json::to_value(&all_tools).unwrap_or(serde_json::json!([]))

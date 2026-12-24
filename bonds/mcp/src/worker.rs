@@ -506,6 +506,8 @@ impl McpBondWorker {
             let mut completed_mask = 0u64;
             let mut in_flight_mask = 0u64;
             let mut aborted_mask = 0u64;
+            let mut fenced_by_ambiguous_mask = 0u64;
+            let mut fenced_emitted_mask = 0u64;
             let mut join_set: JoinSet<FinishedCall> = JoinSet::new();
 
             loop {
@@ -716,10 +718,19 @@ impl McpBondWorker {
                             })
                         }
                         McpCallOutcome::Rejected { code, message } => {
-                            let _ = self
-                                .mcp_store
-                                .mark_needs_reprobe(key, &done.server_name, self.now_ms())
-                                .await;
+                            // Only trigger background reprobe when rejection suggests schema/endpoint
+                            // drift (`-32601`, `tool_not_found`, `http_404`, `init_*`), NOT on normal
+                            // application validation errors (`tool_is_error`, `-32602`, `http_429`).
+                            let schema_or_endpoint_suspect = matches!(
+                                code.as_str(),
+                                "rpc_-32601" | "tool_not_found" | "http_404"
+                            ) || code.starts_with("init_");
+                            if schema_or_endpoint_suspect {
+                                let _ = self
+                                    .mcp_store
+                                    .mark_needs_reprobe(key, &done.server_name, self.now_ms())
+                                    .await;
+                            }
                             serde_json::json!({
                                 "call_id": done.call_id,
                                 "server_name": done.server_name,
@@ -735,7 +746,9 @@ impl McpBondWorker {
                                 .mark_needs_reprobe(key, &done.server_name, self.now_ms())
                                 .await;
                             // Fail-closed: fence all dependent / subsequent mutating calls in this chunk!
-                            aborted_mask |= dag.post_ambiguous_abort_mask(chunk, done.local_bit);
+                            let newly_fenced = dag.post_ambiguous_abort_mask(chunk, done.local_bit);
+                            aborted_mask |= newly_fenced;
+                            fenced_by_ambiguous_mask |= newly_fenced;
                             serde_json::json!({
                                 "call_id": done.call_id,
                                 "server_name": done.server_name,
@@ -754,6 +767,39 @@ impl McpBondWorker {
                         is_user_input: true,
                         created_at_ms: now_res,
                     });
+                }
+
+                // Emit fail-closed `user.mcp_tool_result` for any unlaunched calls fenced by a prior
+                // Ambiguous outcome in this chunk so `open_calls_count` decrements cleanly to 0
+                // (prevents thread deadlock in `waiting_tools` / Cold Hibernation!).
+                let to_emit_fenced = fenced_by_ambiguous_mask
+                    & !(completed_mask | in_flight_mask | fenced_emitted_mask);
+                if to_emit_fenced != 0 {
+                    for (idx, node) in dag.nodes.iter().enumerate() {
+                        if node.chunk != chunk {
+                            continue;
+                        }
+                        let bit = 1u64 << node.local_bit;
+                        if (to_emit_fenced & bit) != 0 {
+                            fenced_emitted_mask |= bit;
+                            let p = &pending[idx];
+                            result_evs.push(NewEventInput {
+                                event_id: self.next_ev_id("fence"),
+                                event_type: "user.mcp_tool_result".to_string(),
+                                dedupe_key: Some(format!("mcp_result:{}", p.call_id)),
+                                payload: serde_json::json!({
+                                    "call_id": p.call_id,
+                                    "server_name": p.server_name,
+                                    "tool_name": p.tool_name,
+                                    "status": "ambiguous",
+                                    "fenced_by_prior_ambiguous": true,
+                                    "reason": "fenced: prior MCP call in bundle settled Ambiguous"
+                                }),
+                                is_user_input: true,
+                                created_at_ms: now_res,
+                            });
+                        }
+                    }
                 }
 
                 // 3. Coalesced Worker write-back: 1 atomic CAS writes all `k` results and decrements

@@ -16,7 +16,7 @@ use openma_bond_matter::{
 };
 use openma_bond_mcp::{
     McpBondStore, McpDiscoveryState, McpToolDefinition, build_compact_catalog_index,
-    search_mcp_tools,
+    diff_frozen_and_live_tools, search_mcp_tools,
 };
 use openma_bond_server_tool::{
     ServerToolExecutor, ServerToolPolicy, UnconfiguredSearchBackend,
@@ -244,6 +244,7 @@ impl McpBondPort for McpBondPortAdapter {
                 .unwrap_or("cloud")
                 .to_string();
             snapshot.server_routes.insert(st.server_name.clone(), route);
+            let mut frozen_defs_for_drift: Option<Vec<McpToolDefinition>> = None;
             if let Some(sha) = st.effective_schema_sha256() {
                 snapshot
                     .frozen_hashes
@@ -252,7 +253,31 @@ impl McpBondPort for McpBondPortAdapter {
                     && let Ok(defs) =
                         serde_json::from_str::<Vec<McpToolDefinition>>(&schema_rec.tools_json)
                 {
+                    frozen_defs_for_drift = Some(defs.clone());
                     server_tools.push((st.server_name.clone(), defs));
+                }
+            }
+            // uPOMDP Prior Drift signal: if live `schema_sha256` diverged from `frozen_schema_sha256`
+            // within the same Compaction window, keep frozen prefix intact (0 Prompt Cache bust)
+            // and emit a concise tail drift notice so Belief reflects added/removed/modified tools!
+            if let (Some(frozen_sha), Some(live_sha), Some(frozen_defs)) = (
+                st.frozen_schema_sha256.as_deref(),
+                st.schema_sha256.as_deref(),
+                frozen_defs_for_drift.as_deref(),
+            ) && frozen_sha != live_sha
+                && let Ok(Some(live_rec)) = self
+                    .store
+                    .get_tool_schema(&key.workspace_id, live_sha)
+                    .await
+                && let Ok(live_defs) =
+                    serde_json::from_str::<Vec<McpToolDefinition>>(&live_rec.tools_json)
+            {
+                let drift = diff_frozen_and_live_tools(frozen_defs, &live_defs);
+                if !drift.is_empty() {
+                    snapshot.availability_notices.push(format!(
+                        "[mcp:{} schema drifted since window freeze (added={:?}, removed={:?}, modified={:?}); frozen tool declarations preserved until compaction]",
+                        st.server_name, drift.added, drift.removed, drift.modified
+                    ));
                 }
             }
             match st.status {
