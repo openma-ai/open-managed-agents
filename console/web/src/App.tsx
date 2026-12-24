@@ -453,9 +453,9 @@ function ViewTab({
       role="tab"
       aria-selected={active}
       onClick={onClick}
-      className={`inline-flex cursor-pointer items-center justify-center rounded px-2.5 py-0.5 text-xs transition-colors ${
+      className={`inline-flex cursor-pointer items-center justify-center rounded-md px-2 py-1 text-xs transition-colors ${
         active
-          ? "bg-bg font-medium text-fg shadow-xs"
+          ? "bg-bg-surface font-medium text-fg shadow-xs"
           : "text-fg-muted hover:text-fg"
       }`}
     >
@@ -741,271 +741,325 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                   </>
                 )}
               </nav>
-              {isSessionDetailRoute && cpState.sessions.length > 1 && (
-                <div className="hidden items-center gap-1 xl:flex">
-                  {cpState.sessions.map((s) => (
-                    <button
-                      key={s.session_id}
-                      type="button"
-                      onClick={() => setActiveSessionId(s.session_id)}
-                      className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[11px] transition-colors ${
-                        s.session_id === activeSessionId
-                          ? "bg-bg-bubble font-medium text-fg"
-                          : "text-fg-subtle hover:bg-bg-surface hover:text-fg"
-                      }`}
-                    >
-                      {s.session_id}
-                    </button>
-                  ))}
-                </div>
-              )}
             </div>
 
-            {isSessionDetailRoute ? (
-              <div className="flex shrink-0 items-center gap-1.5">
-                <StatusPill status={sessionStatus} />
-                <span className="hidden lg:inline-flex">
-                  <Badge
-                    icon={<AgentIcon className="size-3.5" />}
-                    label={activeAgentMeta?.agent_id ?? "agt_v2_demo"}
-                    onClick={() => setActiveRoute("/agents")}
-                  />
-                </span>
-                <span className="hidden xl:inline-flex">
-                  <Badge
-                    label={
-                      watermarkEntries.length > 0
-                        ? watermarkEntries.map(([t, s]) => `${t}:${s}`).join(" ")
-                        : `main:${maxWatermarkSeq}`
-                    }
-                    title="Per-thread watermark"
-                  />
-                </span>
-
-                <span className="mx-0.5 hidden h-4 w-px bg-border/80 sm:inline-block" aria-hidden="true" />
-
-                <div
-                  role="tablist"
-                  aria-label="Session view"
-                  className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-bg-surface p-0.5"
-                >
-                  <ViewTab
-                    label="Conversation"
-                    active={sessionView === "chat"}
-                    onClick={() => setSessionView("chat")}
-                  />
-                  <ViewTab
-                    label="Trace"
-                    active={sessionView === "trace"}
-                    onClick={() => setSessionView("trace")}
-                  />
-                </div>
-
-                {state.stream !== "Live" ? (
-                  <button
-                    type="button"
-                    onClick={handleConnect}
-                    className="console-pill-btn console-pill-btn--brand"
-                  >
-                    <RadioIcon className="size-3.5" />
-                    Connect SSE
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => bridge.syncLiveEvents()}
-                    title="Sync events"
-                    aria-label="Sync events"
-                    className="console-sidebar-icon-btn"
-                  >
-                    <RefreshIcon className="size-3.5" />
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => void handleCreateSession()}
-                  title="New session"
-                  aria-label="New session"
-                  className="console-sidebar-icon-btn"
-                >
-                  <PlusIcon className="size-3.5" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowInspector((v) => !v)}
-                  aria-pressed={showInspector}
-                  title="Toggle session inspector"
-                  className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
-                    showInspector
-                      ? "bg-bg-bubble text-fg"
-                      : "text-fg-muted hover:bg-bg-surface hover:text-fg"
-                  }`}
-                >
-                  <PanelRightIcon className="size-3.5" />
-                  <span className="hidden md:inline">Inspector</span>
-                </button>
-
-                {authPlugin.renderBadge(handleAuthenticate, state.auth)}
-              </div>
-            ) : (
-              <div className="flex shrink-0 items-center gap-2">
-                <StatusPill
-                  status={streamStatusTone(state.stream)}
-                  label={`Stream · ${state.stream}`}
-                />
-                {authPlugin.renderBadge(handleAuthenticate, state.auth)}
-              </div>
-            )}
+            <div className="flex shrink-0 items-center gap-2">
+              <StatusPill
+                status={streamStatusTone(state.stream)}
+                label={`Stream · ${state.stream}`}
+              />
+              {authPlugin.renderBadge(handleAuthenticate, state.auth)}
+            </div>
           </header>
 
           {isSessionDetailRoute ? (
-            <main className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg">
-              <div className="flex min-h-0 flex-1 overflow-hidden">
-                <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-                  {sessionView === "chat" ? (
-                    <SessionConversation
-                      turns={turns}
-                      streamState={state.stream}
-                      authState={state.auth}
-                      submitState={state.submit}
-                      onAuthenticate={handleAuthenticate}
-                      onConnect={handleConnect}
-                      onReconcile={() => bridge.run((h) => h.reconcileAmbiguousSubmit)}
-                      onSendMessage={(text) => bridge.submitText(text)}
-                    />
-                  ) : (
-                    <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-xs text-fg-muted">
-                          <span className="font-mono">{events.length} events</span>
-                          <span>·</span>
-                          <span className="font-mono">cursor = (thread_id, thread_seq)</span>
+            <main className="relative flex min-h-0 flex-1 overflow-hidden bg-bg">
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+                {/* Floating top-right session card (sits cleanly in open right margin on xl,
+                    aligns top-right on narrower viewports, and expands into Inspector drawer). */}
+                {!showInspector && (
+                  <section
+                    aria-label="Session header card"
+                    className="z-10 mx-4 mt-3 w-[276px] self-end rounded-xl border border-border/80 bg-bg-surface/92 p-3 shadow-card-soft backdrop-blur-md xl:absolute xl:top-4 xl:right-4 xl:m-0"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <h1 className="truncate font-display text-sm font-semibold text-fg">
+                          {activeAgentMeta?.name ?? snapshot.sessionId}
+                        </h1>
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-fg-subtle">
+                          {snapshot.sessionId}
                         </div>
-                        <div className="flex items-center gap-2">
+                      </div>
+                      <StatusPill status={sessionStatus} />
+                    </div>
+
+                    {cpState.sessions.length > 1 && (
+                      <div className="mt-2 flex flex-wrap gap-1">
+                        {cpState.sessions.map((s) => (
+                          <button
+                            key={s.session_id}
+                            type="button"
+                            onClick={() => setActiveSessionId(s.session_id)}
+                            className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[11px] transition-colors ${
+                              s.session_id === activeSessionId
+                                ? "bg-bg font-medium text-fg shadow-xs"
+                                : "text-fg-subtle hover:bg-bg/60 hover:text-fg"
+                            }`}
+                          >
+                            {s.session_id}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      <Badge
+                        icon={<AgentIcon className="size-3.5" />}
+                        label={activeAgentMeta?.agent_id ?? "agt_v2_demo"}
+                        onClick={() => setActiveRoute("/agents")}
+                      />
+                      <Badge
+                        icon={<BondIcon className="size-3.5" />}
+                        label={`${bondPlugins.length} Bonds`}
+                        onClick={() => setShowInspector(true)}
+                      />
+                      <Badge
+                        label={
+                          watermarkEntries.length > 0
+                            ? watermarkEntries.map(([t, s]) => `${t}:${s}`).join(" ")
+                            : `main:${maxWatermarkSeq}`
+                        }
+                        title="Per-thread watermark"
+                      />
+                    </div>
+
+                    <div
+                      role="tablist"
+                      aria-label="Session view"
+                      className="mt-2.5 grid grid-cols-2 gap-1 rounded-lg border border-border/70 bg-bg p-0.5"
+                    >
+                      <ViewTab
+                        label="Conversation"
+                        active={sessionView === "chat"}
+                        onClick={() => setSessionView("chat")}
+                      />
+                      <ViewTab
+                        label={`Trace (${events.length})`}
+                        active={sessionView === "trace"}
+                        onClick={() => setSessionView("trace")}
+                      />
+                    </div>
+
+                    <div className="mt-2.5 flex items-center justify-between gap-1.5 border-t border-border/60 pt-2">
+                      <div className="flex items-center gap-1">
+                        {state.stream !== "Live" ? (
                           <button
                             type="button"
-                            onClick={() => bridge.run((h) => h.dropStream)}
-                            className="console-pill-btn"
+                            onClick={handleConnect}
+                            className="console-pill-btn console-pill-btn--brand h-7 px-2.5 text-xs"
                           >
-                            Drop Stream
+                            <RadioIcon className="size-3.5" />
+                            Connect
                           </button>
-                          {state.submit === "UnknownOutcome" && (
-                            <button
-                              type="button"
-                              onClick={() => bridge.run((h) => h.reconcileAmbiguousSubmit)}
-                              className="console-pill-btn console-pill-btn--warning"
-                            >
-                              Reconcile
-                            </button>
-                          )}
-                        </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => bridge.syncLiveEvents()}
+                            title="Sync events"
+                            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs text-fg-muted transition-colors hover:bg-bg hover:text-fg"
+                          >
+                            <RefreshIcon className="size-3.5" />
+                            Sync
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleCreateSession()}
+                          title="New session"
+                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs text-fg-muted transition-colors hover:bg-bg hover:text-fg"
+                        >
+                          <PlusIcon className="size-3.5" />
+                          New
+                        </button>
                       </div>
-                      <div className="console-data-table-wrap">
-                        <table className="console-data-table">
-                          <thead className="console-data-head">
-                            <tr>
-                              <th className="w-[13%]">Cursor</th>
-                              <th className="w-[24%]">Event Type</th>
-                              <th className="w-[51%]">Payload</th>
-                              <th className="w-[12%] text-right">Time</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {events.length === 0 ? (
-                              <tr className="console-data-row">
-                                <td colSpan={4} className="text-center text-fg-muted">
-                                  No events in EventLog yet.
-                                </td>
-                              </tr>
-                            ) : (
-                              events.map((ev) => (
-                                <tr key={ev.event_id} className="console-data-row">
-                                  <td className="font-mono text-xs font-medium text-brand">
-                                    {ev.thread_id}#{ev.thread_seq}
-                                  </td>
-                                  <td className="truncate font-mono text-xs text-fg">
-                                    {ev.event_type}
-                                  </td>
-                                  <td className="truncate font-mono text-xs text-fg-muted">
-                                    {JSON.stringify(ev.payload)}
-                                  </td>
-                                  <td className="text-right font-mono text-[11px] text-fg-subtle">
-                                    {formatClock(ev.created_at_ms)}
-                                  </td>
-                                </tr>
-                              ))
-                            )}
-                          </tbody>
-                        </table>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowInspector(true)}
+                        title="Expand session inspector"
+                        className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-medium text-fg-muted transition-colors hover:bg-bg hover:text-fg"
+                      >
+                        <PanelRightIcon className="size-3.5" />
+                        Inspector
+                      </button>
+                    </div>
+                  </section>
+                )}
+
+                {sessionView === "chat" ? (
+                  <SessionConversation
+                    turns={turns}
+                    streamState={state.stream}
+                    authState={state.auth}
+                    submitState={state.submit}
+                    onAuthenticate={handleAuthenticate}
+                    onConnect={handleConnect}
+                    onReconcile={() => bridge.run((h) => h.reconcileAmbiguousSubmit)}
+                    onSendMessage={(text) => bridge.submitText(text)}
+                  />
+                ) : (
+                  <div
+                    className={`min-h-0 flex-1 overflow-y-auto px-5 py-4 ${
+                      !showInspector ? "xl:pr-[312px]" : ""
+                    }`}
+                  >
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs text-fg-muted">
+                        <span className="font-mono">{events.length} events</span>
+                        <span>·</span>
+                        <span className="font-mono">cursor = (thread_id, thread_seq)</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => bridge.run((h) => h.dropStream)}
+                          className="console-pill-btn"
+                        >
+                          Drop Stream
+                        </button>
+                        {state.submit === "UnknownOutcome" && (
+                          <button
+                            type="button"
+                            onClick={() => bridge.run((h) => h.reconcileAmbiguousSubmit)}
+                            className="console-pill-btn console-pill-btn--warning"
+                          >
+                            Reconcile
+                          </button>
+                        )}
                       </div>
                     </div>
-                  )}
-                </div>
-
-                {/* Toggleable right Inspector drawer (closed by default) */}
-                {showInspector && (
-                  <aside
-                    className="w-[348px] shrink-0 space-y-3 overflow-y-auto border-l border-border/70 bg-bg p-4"
-                    aria-label="Session inspector"
-                  >
-                    <section className="console-property-group">
-                      <h2 className="console-property-group-title">Session Telemetry</h2>
-                      <dl className="console-property-list">
-                        <div className="console-property-row">
-                          <dt>Stream</dt>
-                          <dd>
-                            <StatusPill
-                              status={streamStatusTone(state.stream)}
-                              label={state.stream}
-                            />
-                          </dd>
-                        </div>
-                        <div className="console-property-row">
-                          <dt>Auth</dt>
-                          <dd className="font-mono text-xs">{state.auth}</dd>
-                        </div>
-                        <div className="console-property-row">
-                          <dt>Submit</dt>
-                          <dd>
-                            <StatusPill
-                              status={submitStatusTone(state.submit)}
-                              label={state.submit}
-                            />
-                          </dd>
-                        </div>
-                        <div className="console-property-row">
-                          <dt>Approval</dt>
-                          <dd className="font-mono text-xs">{state.approval}</dd>
-                        </div>
-                        <div className="console-property-row">
-                          <dt>Reconnect Epoch</dt>
-                          <dd className="font-mono text-xs">{state.reconnect_epoch}</dd>
-                        </div>
-                        <div className="console-property-row">
-                          <dt>Watermark</dt>
-                          <dd className="font-mono text-xs">
-                            {watermarkEntries.length > 0
-                              ? watermarkEntries.map(([t, s]) => `${t}:${s}`).join(", ")
-                              : `main:${maxWatermarkSeq}`}
-                          </dd>
-                        </div>
-                        <div className="console-property-row">
-                          <dt>Events</dt>
-                          <dd className="font-mono text-xs">{events.length}</dd>
-                        </div>
-                      </dl>
-                    </section>
-
-                    {bondPlugins.map((plugin) => (
-                      <div key={plugin.descriptor.id}>
-                        {plugin.renderSessionPanel(snapshot.sessionId)}
-                      </div>
-                    ))}
-                  </aside>
+                    <div className="console-data-table-wrap">
+                      <table className="console-data-table">
+                        <thead className="console-data-head">
+                          <tr>
+                            <th className="w-[13%]">Cursor</th>
+                            <th className="w-[24%]">Event Type</th>
+                            <th className="w-[51%]">Payload</th>
+                            <th className="w-[12%] text-right">Time</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {events.length === 0 ? (
+                            <tr className="console-data-row">
+                              <td colSpan={4} className="text-center text-fg-muted">
+                                No events in EventLog yet.
+                              </td>
+                            </tr>
+                          ) : (
+                            events.map((ev) => (
+                              <tr key={ev.event_id} className="console-data-row">
+                                <td className="font-mono text-xs font-medium text-brand">
+                                  {ev.thread_id}#{ev.thread_seq}
+                                </td>
+                                <td className="truncate font-mono text-xs text-fg">
+                                  {ev.event_type}
+                                </td>
+                                <td className="truncate font-mono text-xs text-fg-muted">
+                                  {JSON.stringify(ev.payload)}
+                                </td>
+                                <td className="text-right font-mono text-[11px] text-fg-subtle">
+                                  {formatClock(ev.created_at_ms)}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
                 )}
               </div>
+
+              {/* Expanded right Inspector drawer (replaces the compact top-right card cleanly) */}
+              {showInspector && (
+                <aside
+                  className="w-[348px] shrink-0 space-y-3 overflow-y-auto border-l border-border/70 bg-bg p-4"
+                  aria-label="Session inspector"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <h2 className="truncate font-display text-sm font-semibold text-fg">
+                        {activeAgentMeta?.name ?? snapshot.sessionId}
+                      </h2>
+                      <div className="truncate font-mono text-[11px] text-fg-subtle">
+                        {snapshot.sessionId}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowInspector(false)}
+                      title="Collapse to card"
+                      aria-label="Collapse inspector"
+                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md bg-bg-surface px-2 text-xs text-fg-muted hover:bg-bg-bubble hover:text-fg"
+                    >
+                      <PanelRightIcon className="size-3.5" />
+                      Close
+                    </button>
+                  </div>
+
+                  <div
+                    role="tablist"
+                    aria-label="Session view"
+                    className="grid grid-cols-2 gap-1 rounded-lg border border-border/70 bg-bg-surface p-0.5"
+                  >
+                    <ViewTab
+                      label="Conversation"
+                      active={sessionView === "chat"}
+                      onClick={() => setSessionView("chat")}
+                    />
+                    <ViewTab
+                      label={`Trace (${events.length})`}
+                      active={sessionView === "trace"}
+                      onClick={() => setSessionView("trace")}
+                    />
+                  </div>
+
+                  <section className="console-property-group">
+                    <h3 className="console-property-group-title">Session Telemetry</h3>
+                    <dl className="console-property-list">
+                      <div className="console-property-row">
+                        <dt>Stream</dt>
+                        <dd>
+                          <StatusPill
+                            status={streamStatusTone(state.stream)}
+                            label={state.stream}
+                          />
+                        </dd>
+                      </div>
+                      <div className="console-property-row">
+                        <dt>Auth</dt>
+                        <dd className="font-mono text-xs">{state.auth}</dd>
+                      </div>
+                      <div className="console-property-row">
+                        <dt>Submit</dt>
+                        <dd>
+                          <StatusPill
+                            status={submitStatusTone(state.submit)}
+                            label={state.submit}
+                          />
+                        </dd>
+                      </div>
+                      <div className="console-property-row">
+                        <dt>Approval</dt>
+                        <dd className="font-mono text-xs">{state.approval}</dd>
+                      </div>
+                      <div className="console-property-row">
+                        <dt>Reconnect Epoch</dt>
+                        <dd className="font-mono text-xs">{state.reconnect_epoch}</dd>
+                      </div>
+                      <div className="console-property-row">
+                        <dt>Watermark</dt>
+                        <dd className="font-mono text-xs">
+                          {watermarkEntries.length > 0
+                            ? watermarkEntries.map(([t, s]) => `${t}:${s}`).join(", ")
+                            : `main:${maxWatermarkSeq}`}
+                        </dd>
+                      </div>
+                      <div className="console-property-row">
+                        <dt>Events</dt>
+                        <dd className="font-mono text-xs">{events.length}</dd>
+                      </div>
+                    </dl>
+                  </section>
+
+                  {bondPlugins.map((plugin) => (
+                    <div key={plugin.descriptor.id}>
+                      {plugin.renderSessionPanel(snapshot.sessionId)}
+                    </div>
+                  ))}
+                </aside>
+              )}
             </main>
           ) : (
             <main className="console-route-main">
