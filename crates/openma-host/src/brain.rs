@@ -13,16 +13,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use openma_core::bonds::ModelDescriptor;
 use openma_core::pomdp::{
-    Action, ActionEffectClass, Belief, Budget, Episode, History, Observation, Priors, ShieldLevel,
-    StatelessTransition, reconstruct_episode, reduce_stateless_step,
+    Action, ActionEffectClass, Belief, Budget, Episode, History, Observation, Priors,
+    ScoreboardDag, ShieldLevel, SpeculativePrefetchKey, StatelessTransition, infer_action_scope,
+    reconstruct_episode, reduce_stateless_step,
 };
 use openma_core::protocol::SessionEventRecord;
+use openma_storage::prefetch::{
+    DEFAULT_PREFETCH_TTL_MS, InMemoryPrefetchStore, PrefetchStagingPort,
+};
 use openma_storage::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
 use tokio::sync::{Notify, Semaphore, watch};
+use tokio::task::JoinSet;
 
 use crate::doorbell::SessionDoorbell;
-use crate::model_port::ModelPort;
-use crate::ports::{EnvironmentBondFactory, McpBondPort, McpCatalogSnapshot};
+use crate::model_port::{ModelDelta, ModelPort};
+use crate::ports::{EnvironmentBondFactory, EnvironmentSession, McpBondPort, McpCatalogSnapshot};
 
 pub struct BrainConfig {
     pub owner_id: String,
@@ -30,6 +35,10 @@ pub struct BrainConfig {
     pub poll_interval: Duration,
     pub max_steps_per_turn: u64,
     pub max_concurrent_episodes: usize,
+    /// Maximum concurrent ready actions within a single turn's `ScoreboardDag`.
+    pub max_tool_concurrency: usize,
+    /// Enables SSE-streaming prefix `Epistemic` speculative prefetch (`INV-S9`).
+    pub enable_speculative_prefetch: bool,
     pub command_timeout: Duration,
     pub mcp_warmup_grace_window: Duration,
     /// Duration the resident Brain shell stays warm in RAM awaiting fast external tool results
@@ -45,6 +54,8 @@ impl Default for BrainConfig {
             poll_interval: Duration::from_millis(50),
             max_steps_per_turn: 8,
             max_concurrent_episodes: 32,
+            max_tool_concurrency: 8,
+            enable_speculative_prefetch: true,
             command_timeout: Duration::from_secs(30),
             mcp_warmup_grace_window: Duration::from_millis(3_000),
             hot_wait_window: Duration::from_secs(2),
@@ -69,6 +80,7 @@ pub struct BrainRunner {
     mcp_port: Option<Arc<dyn McpBondPort>>,
     mcp_wake: Arc<Notify>,
     mcp_ready_notify: Arc<Notify>,
+    prefetch: Arc<dyn PrefetchStagingPort>,
     config: BrainConfig,
     permits: Arc<Semaphore>,
     ev_seq: AtomicU64,
@@ -94,11 +106,23 @@ impl BrainRunner {
             mcp_port: None,
             mcp_wake: Arc::new(Notify::new()),
             mcp_ready_notify: Arc::new(Notify::new()),
+            prefetch: Arc::new(InMemoryPrefetchStore::new()),
             config,
             permits: Arc::new(Semaphore::new(concurrency)),
             ev_seq: AtomicU64::new(1),
             tick_cursor: AtomicUsize::new(0),
         }
+    }
+
+    /// Overrides the out-of-band `PrefetchStagingPort` (e.g. shared store wired alongside
+    /// `McpBondWorker` or Cloud SQL/D1 staging backend).
+    pub fn with_prefetch_store(mut self, prefetch: Arc<dyn PrefetchStagingPort>) -> Self {
+        self.prefetch = prefetch;
+        self
+    }
+
+    pub fn prefetch_store(&self) -> Arc<dyn PrefetchStagingPort> {
+        Arc::clone(&self.prefetch)
     }
 
     /// Attaches an EventLog-decoupled `McpBondPort` + optional wake/ready `Notify` hints.
@@ -224,27 +248,34 @@ impl BrainRunner {
             .await
     }
 
-    async fn hot_wait_for_external_result(
+    async fn hot_wait_for_external_results_batch(
         &self,
         key: &ThreadKey,
-        call_id: &str,
+        call_ids: &[String],
         after_seq: u64,
         mut doorbell_rx: tokio::sync::broadcast::Receiver<SessionEventRecord>,
         lease_lost_rx: &mut watch::Receiver<bool>,
-    ) -> Result<Option<SessionEventRecord>, ()> {
+    ) -> Result<BTreeMap<String, SessionEventRecord>, ()> {
+        let target: BTreeSet<&str> = call_ids.iter().map(String::as_str).collect();
+        let mut collected: BTreeMap<String, SessionEventRecord> = BTreeMap::new();
         let deadline = Instant::now() + self.config.hot_wait_window;
+
         loop {
-            if let Ok(evs) = self.storage.list_thread_events(key, after_seq).await
-                && let Some(found) = evs.into_iter().find(|e| {
-                    is_external_result_event(&e.event_type)
-                        && e.payload.get("call_id").and_then(|v| v.as_str()) == Some(call_id)
-                })
-            {
-                return Ok(Some(found));
+            if let Ok(evs) = self.storage.list_thread_events(key, after_seq).await {
+                for ev in evs {
+                    if is_external_result_event(&ev.event_type)
+                        && let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str())
+                        && target.contains(cid)
+                    {
+                        collected.entry(cid.to_string()).or_insert(ev);
+                    }
+                }
+            }
+            if collected.len() == target.len() {
+                return Ok(collected);
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                // Hot-wait window elapsed — caller should gracefully park into Cold Hibernation (`RequiresAction`)
-                return Ok(None);
+                return Ok(collected);
             };
             let poll_wait = remaining.min(Duration::from_millis(25));
             tokio::select! {
@@ -253,14 +284,38 @@ impl BrainRunner {
                     if let Ok(ev) = res
                         && ev.thread_id == key.thread_id
                         && is_external_result_event(&ev.event_type)
-                        && ev.payload.get("call_id").and_then(|v| v.as_str()) == Some(call_id)
+                        && let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str())
+                        && target.contains(cid)
                     {
-                        return Ok(Some(ev));
+                        collected.entry(cid.to_string()).or_insert(ev);
+                        if collected.len() == target.len() {
+                            return Ok(collected);
+                        }
                     }
                 }
                 _ = tokio::time::sleep(poll_wait) => {}
             }
         }
+    }
+
+    async fn hot_wait_for_external_result(
+        &self,
+        key: &ThreadKey,
+        call_id: &str,
+        after_seq: u64,
+        doorbell_rx: tokio::sync::broadcast::Receiver<SessionEventRecord>,
+        lease_lost_rx: &mut watch::Receiver<bool>,
+    ) -> Result<Option<SessionEventRecord>, ()> {
+        let mut map = self
+            .hot_wait_for_external_results_batch(
+                key,
+                &[call_id.to_string()],
+                after_seq,
+                doorbell_rx,
+                lease_lost_rx,
+            )
+            .await?;
+        Ok(map.remove(call_id))
     }
 
     /// Reconciles any `user.mcp_tool_result` / `user.custom_tool_result` that arrived during
@@ -318,6 +373,12 @@ impl BrainRunner {
             .collect();
 
         let mut saw_ambiguous = false;
+        if arrived.is_empty() {
+            return Ok(false);
+        }
+        // Coalesce all arrived external results into ONE atomic runner commit!
+        let t_res = self.now_ms();
+        let mut agent_res_evs: Vec<NewEventInput> = Vec::with_capacity(arrived.len());
         for res_ev in arrived {
             let call_id = res_ev
                 .payload
@@ -336,8 +397,7 @@ impl BrainRunner {
                 saw_ambiguous = true;
             }
             let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
-            let t_res = self.now_ms();
-            let agent_res_ev = NewEventInput {
+            agent_res_evs.push(NewEventInput {
                 event_id: self.next_ev_id("mcp_res"),
                 event_type: "agent.mcp_tool_result".to_string(),
                 dedupe_key: Some(format!("agent_mcp_res:{call_id}")),
@@ -349,28 +409,29 @@ impl BrainRunner {
                 }),
                 is_user_input: false,
                 created_at_ms: t_res,
-            };
-            self.commit_with_steering_refresh(
-                key,
-                epoch,
-                applied_seq,
-                cached_events,
-                &[agent_res_ev],
-                |seq| ThreadHeadPatch {
-                    expected_applied_seq: seq,
-                    next_settled_seq: None,
-                    next_calls_settled_seq: Some(seq + 1),
-                    next_consumed_input_seq: Some(*consumed_input_seq),
-                    next_phase: "running".to_string(),
-                    next_ready_kind: "none".to_string(),
-                    next_wake_at_ms: None,
-                    next_open_calls_count: 0,
-                    next_active_turn_id: Some(turn_id.to_string()),
-                    now_ms: t_res,
-                },
-            )
-            .await?;
+            });
         }
+        let batch_len = agent_res_evs.len() as u64;
+        self.commit_with_steering_refresh(
+            key,
+            epoch,
+            applied_seq,
+            cached_events,
+            &agent_res_evs,
+            |seq| ThreadHeadPatch {
+                expected_applied_seq: seq,
+                next_settled_seq: None,
+                next_calls_settled_seq: Some(seq + batch_len),
+                next_consumed_input_seq: Some(*consumed_input_seq),
+                next_phase: "running".to_string(),
+                next_ready_kind: "none".to_string(),
+                next_wake_at_ms: None,
+                next_open_calls_count: 0,
+                next_active_turn_id: Some(turn_id.to_string()),
+                now_ms: t_res,
+            },
+        )
+        .await?;
         Ok(saw_ambiguous)
     }
 
@@ -514,7 +575,7 @@ impl BrainRunner {
         let mut mcp_ctx = self.load_mcp_context(key).await;
 
         // 3. Provision & Claim Environment Bond session via narrow `EnvironmentBondFactory` port
-        let mut env_bond = match self
+        let env_bond: Arc<dyn EnvironmentSession> = match self
             .env_factory
             .provision_and_claim(&key.session_id, &key.thread_id)
         {
@@ -550,19 +611,103 @@ impl BrainRunner {
 
                 let belief = project_belief(&key.thread_id, &cached_events, &episode, &mcp_ctx);
 
-                let turn_out = tokio::select! {
-                    res = self.model_port.select_next(&descriptor, &belief, step_index) => match res {
-                        Ok(out) => out,
-                        Err(err) => {
+                // Stream model response while launching zero-canonical-pollution Speculative Prefetch
+                // for leading pure `Epistemic` tool calls (`INV-S9`).
+                let attempt_id = format!("{turn_id}_step_{step_index}");
+                let pinned_epoch = self
+                    .prefetch
+                    .current_write_epoch(&key.workspace_id, &key.session_id)
+                    .await;
+                let mut saw_non_epistemic = false;
+                let mut prefetch_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+                let turn_out = {
+                    let prefetch_store = Arc::clone(&self.prefetch);
+                    let env_for_pf = Arc::clone(&env_bond);
+                    let ws_id = key.workspace_id.clone();
+                    let sess_id = key.session_id.clone();
+                    let attempt_clone = attempt_id.clone();
+                    let cmd_timeout = self.config.command_timeout;
+                    let enable_pf = self.config.enable_speculative_prefetch;
+                    let mut on_delta = |delta: ModelDelta| {
+                        if let ModelDelta::ToolCallReady(action) = delta {
+                            if !enable_pf || saw_non_epistemic {
+                                saw_non_epistemic = true;
+                                return;
+                            }
+                            let scope = infer_action_scope(&action);
+                            let is_pure_env_read = action.effect_class
+                                == ActionEffectClass::Epistemic
+                                && !scope.is_mutating()
+                                && matches!(
+                                    action.kind.as_str(),
+                                    "read_file" | "list_dir" | "bash"
+                                );
+                            if !is_pure_env_read {
+                                saw_non_epistemic = true;
+                                return;
+                            }
+                            let pf = Arc::clone(&prefetch_store);
+                            let env_s = Arc::clone(&env_for_pf);
+                            let ws = ws_id.clone();
+                            let ss = sess_id.clone();
+                            let att = attempt_clone.clone();
+                            prefetch_handles.push(tokio::spawn(async move {
+                                let pf_key = SpeculativePrefetchKey::new(
+                                    &ws,
+                                    &ss,
+                                    pinned_epoch,
+                                    "env",
+                                    &action.kind,
+                                    &action.params,
+                                );
+                                let now = now_ms_raw();
+                                if !pf
+                                    .try_claim_pending(&pf_key, &att, now, DEFAULT_PREFETCH_TTL_MS)
+                                    .await
+                                {
+                                    return;
+                                }
+                                let obs = env_s.step_async(&action, cmd_timeout).await;
+                                match &obs {
+                                    Observation::Deterministic { .. }
+                                    | Observation::Noisy { .. } => {
+                                        if let Ok(v) = serde_json::to_value(&obs) {
+                                            pf.mark_ready(&pf_key, &att, v, now_ms_raw()).await;
+                                        } else {
+                                            pf.mark_failed(&pf_key, &att, now_ms_raw()).await;
+                                        }
+                                    }
+                                    _ => {
+                                        pf.mark_failed(&pf_key, &att, now_ms_raw()).await;
+                                    }
+                                }
+                            }));
+                        }
+                    };
+
+                    tokio::select! {
+                        res = self.model_port.select_next_streaming(&descriptor, &belief, step_index, &mut on_delta) => match res {
+                            Ok(out) => out,
+                            Err(err) => {
+                                for h in prefetch_handles {
+                                    h.abort();
+                                }
+                                self.prefetch.abort_attempt(&attempt_id).await;
+                                let _ = env_bond.release_and_tombstone();
+                                self.emit_terminal_error(key, &mut applied_seq, consumed_input_seq, epoch, &err)
+                                    .await;
+                                return;
+                            }
+                        },
+                        _ = wait_lease_lost(&mut lease_lost_rx) => {
+                            for h in prefetch_handles {
+                                h.abort();
+                            }
+                            self.prefetch.abort_attempt(&attempt_id).await;
                             let _ = env_bond.release_and_tombstone();
-                            self.emit_terminal_error(key, &mut applied_seq, consumed_input_seq, epoch, &err)
-                                .await;
                             return;
                         }
-                    },
-                    _ = wait_lease_lost(&mut lease_lost_rx) => {
-                        let _ = env_bond.release_and_tombstone();
-                        return;
                     }
                 };
 
@@ -883,7 +1028,7 @@ impl BrainRunner {
                     }
                     StatelessTransition::DispatchAction { action, .. } => {
                         let obs = tokio::select! {
-                            obs = env_bond.step_async(&action, self.config.command_timeout) => obs,
+                            obs = self.execute_env_action_with_prefetch(key, &env_bond, &action) => obs,
                             _ = wait_lease_lost(&mut lease_lost_rx) => {
                                 let _ = env_bond.release_and_tombstone();
                                 return;
@@ -949,6 +1094,373 @@ impl BrainRunner {
                         }
                         if is_ambiguous {
                             break;
+                        }
+                    }
+                    StatelessTransition::DispatchBundle { actions, dag, .. } => {
+                        let all_mcp = !actions.is_empty()
+                            && actions.iter().all(|a| a.kind == "mcp_call");
+                        if all_mcp {
+                            // External MCP bundle: 1 batched CAS (`open_calls_count = N`),
+                            // parallel EventLog Pull execution by McpBondWorker, hot-wait -> Cold Hibernation.
+                            let doorbell_rx = self
+                                .doorbell
+                                .subscribe(&key.workspace_id, &key.session_id)
+                                .await;
+                            let t_call = self.now_ms();
+                            let mut use_evs = Vec::with_capacity(actions.len());
+                            let mut call_ids = Vec::with_capacity(actions.len());
+                            let mut routes = BTreeSet::new();
+                            let mut meta_by_id: BTreeMap<String, (String, String)> =
+                                BTreeMap::new();
+
+                            for (idx, action) in actions.iter().enumerate() {
+                                let server_name = action
+                                    .params
+                                    .get("server_name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let tool_name = action
+                                    .params
+                                    .get("tool_name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let route = action
+                                    .params
+                                    .get("route")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("cloud")
+                                    .to_string();
+                                let arguments = action
+                                    .params
+                                    .get("arguments")
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!({}));
+                                let node = &dag.nodes[idx];
+                                routes.insert(route.clone());
+                                call_ids.push(action.id.clone());
+                                meta_by_id.insert(
+                                    action.id.clone(),
+                                    (server_name.clone(), tool_name.clone()),
+                                );
+                                let mut payload = serde_json::json!({
+                                    "call_id": action.id,
+                                    "server_name": server_name,
+                                    "tool_name": tool_name,
+                                    "route": route,
+                                    "arguments": arguments,
+                                    "effect_class": action.effect_class,
+                                    "scoreboard": {
+                                        "index": node.index,
+                                        "depends_on_mask": node.depends_on_mask,
+                                        "scope": node.scope,
+                                    }
+                                });
+                                if let Some(ann) = action.params.get("annotations") {
+                                    payload["annotations"] = ann.clone();
+                                }
+                                use_evs.push(NewEventInput {
+                                    event_id: self.next_ev_id("mcp_use"),
+                                    event_type: "agent.mcp_tool_use".to_string(),
+                                    dedupe_key: None,
+                                    payload,
+                                    is_user_input: false,
+                                    created_at_ms: t_call,
+                                });
+                            }
+                            let open_count = use_evs.len() as u64;
+                            if self
+                                .commit_with_steering_refresh(
+                                    key,
+                                    epoch,
+                                    &mut applied_seq,
+                                    &mut cached_events,
+                                    &use_evs,
+                                    |seq| ThreadHeadPatch {
+                                        expected_applied_seq: seq,
+                                        next_settled_seq: None,
+                                        next_calls_settled_seq: None,
+                                        next_consumed_input_seq: Some(consumed_input_seq),
+                                        next_phase: "waiting_tools".to_string(),
+                                        next_ready_kind: "none".to_string(),
+                                        next_wake_at_ms: None,
+                                        next_open_calls_count: open_count,
+                                        next_active_turn_id: Some(turn_id.clone()),
+                                        now_ms: t_call,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                            {
+                                let _ = env_bond.release_and_tombstone();
+                                return;
+                            }
+                            let wait_after_seq = applied_seq;
+
+                            if let Some(mcp_port) = &self.mcp_port {
+                                for r in routes {
+                                    mcp_port
+                                        .bump_call_demand(
+                                            &key.workspace_id,
+                                            &key.session_id,
+                                            &r,
+                                            t_call,
+                                        )
+                                        .await;
+                                }
+                                self.mcp_wake.notify_one();
+                            }
+
+                            let Ok(mut arrived_map) = self
+                                .hot_wait_for_external_results_batch(
+                                    key,
+                                    &call_ids,
+                                    wait_after_seq,
+                                    doorbell_rx,
+                                    &mut lease_lost_rx,
+                                )
+                                .await
+                            else {
+                                let _ = env_bond.release_and_tombstone();
+                                return;
+                            };
+
+                            if arrived_map.len() < call_ids.len() {
+                                let remaining = (call_ids.len() - arrived_map.len()) as u64;
+                                for _ in 0..3 {
+                                    match self
+                                        .storage
+                                        .park_thread_for_calls(
+                                            key,
+                                            &self.config.owner_id,
+                                            epoch,
+                                            applied_seq,
+                                            consumed_input_seq,
+                                            remaining,
+                                            self.now_ms(),
+                                        )
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            let _ = env_bond.release_and_tombstone();
+                                            return;
+                                        }
+                                        Err(StorageError::CasConflict { .. }) => {
+                                            if let Ok(delta) = self
+                                                .storage
+                                                .list_thread_events(key, wait_after_seq)
+                                                .await
+                                            {
+                                                for ev in delta {
+                                                    if is_external_result_event(&ev.event_type)
+                                                        && let Some(cid) = ev
+                                                            .payload
+                                                            .get("call_id")
+                                                            .and_then(|v| v.as_str())
+                                                    {
+                                                        arrived_map
+                                                            .entry(cid.to_string())
+                                                            .or_insert_with(|| ev.clone());
+                                                    }
+                                                    if ev.thread_seq
+                                                        > cached_events
+                                                            .last()
+                                                            .map_or(0, |e| e.thread_seq)
+                                                    {
+                                                        cached_events.push(ev);
+                                                    }
+                                                }
+                                            }
+                                            if let Ok(fresh) = self.storage.read_head(key).await {
+                                                applied_seq = fresh.applied_seq;
+                                            } else {
+                                                let _ = env_bond.release_and_tombstone();
+                                                return;
+                                            }
+                                            if arrived_map.len() == call_ids.len() {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => {
+                                            let _ = env_bond.release_and_tombstone();
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if arrived_map.len() < call_ids.len() {
+                                let _ = env_bond.release_and_tombstone();
+                                return;
+                            }
+                            if let Ok(fresh) = self.storage.read_head(key).await {
+                                if let Ok(delta) =
+                                    self.storage.list_thread_events(key, applied_seq).await
+                                {
+                                    for ev in delta {
+                                        if ev.thread_seq
+                                            > cached_events.last().map_or(0, |e| e.thread_seq)
+                                        {
+                                            cached_events.push(ev);
+                                        }
+                                    }
+                                }
+                                applied_seq = fresh.applied_seq;
+                            }
+
+                            let t_res = self.now_ms();
+                            let mut agent_res_evs = Vec::with_capacity(call_ids.len());
+                            let mut any_ambiguous = false;
+                            for cid in &call_ids {
+                                let Some(res_ev) = arrived_map.get(cid) else {
+                                    continue;
+                                };
+                                consumed_input_seq = consumed_input_seq.max(res_ev.thread_seq);
+                                let (srv, tool) =
+                                    meta_by_id.get(cid).cloned().unwrap_or_default();
+                                let obs = external_result_to_observation(cid, &res_ev.payload);
+                                if matches!(obs, Observation::Ambiguous { .. }) {
+                                    any_ambiguous = true;
+                                }
+                                let obs_json =
+                                    serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+                                agent_res_evs.push(NewEventInput {
+                                    event_id: self.next_ev_id("mcp_res"),
+                                    event_type: "agent.mcp_tool_result".to_string(),
+                                    dedupe_key: Some(format!("agent_mcp_res:{cid}")),
+                                    payload: serde_json::json!({
+                                        "call_id": cid,
+                                        "server_name": srv,
+                                        "tool_name": tool,
+                                        "observation": obs_json
+                                    }),
+                                    is_user_input: false,
+                                    created_at_ms: t_res,
+                                });
+                            }
+                            let res_len = agent_res_evs.len() as u64;
+                            if self
+                                .commit_with_steering_refresh(
+                                    key,
+                                    epoch,
+                                    &mut applied_seq,
+                                    &mut cached_events,
+                                    &agent_res_evs,
+                                    |seq| ThreadHeadPatch {
+                                        expected_applied_seq: seq,
+                                        next_settled_seq: None,
+                                        next_calls_settled_seq: Some(seq + res_len),
+                                        next_consumed_input_seq: Some(consumed_input_seq),
+                                        next_phase: "running".to_string(),
+                                        next_ready_kind: "none".to_string(),
+                                        next_wake_at_ms: None,
+                                        next_open_calls_count: 0,
+                                        next_active_turn_id: Some(turn_id.clone()),
+                                        now_ms: t_res,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                            {
+                                let _ = env_bond.release_and_tombstone();
+                                return;
+                            }
+                            if any_ambiguous {
+                                break;
+                            }
+                        } else {
+                            // Local Environment / Scoreboard DAG bundle: true critical-path concurrent
+                            // execution (`u64` Scoreboard + `PrefetchStagingPort` + opt-in Ring 4 `hS`)
+                            // followed by ONE coalesced CAS commit in canonical `call_id` order!
+                            let executed = tokio::select! {
+                                res = self.execute_local_scoreboard_bundle(
+                                    key,
+                                    &env_bond,
+                                    &mut mcp_ctx,
+                                    &actions,
+                                    &dag,
+                                ) => res,
+                                _ = wait_lease_lost(&mut lease_lost_rx) => {
+                                    let _ = env_bond.release_and_tombstone();
+                                    return;
+                                }
+                            };
+
+                            let t_now = self.now_ms();
+                            let mut batch = Vec::with_capacity(executed.len() * 2);
+                            let mut any_ambiguous = false;
+                            for (idx, obs) in executed {
+                                let action = &actions[idx];
+                                if matches!(obs, Observation::Ambiguous { .. }) {
+                                    any_ambiguous = true;
+                                }
+                                let obs_json =
+                                    serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+                                let node = &dag.nodes[idx];
+                                batch.push(NewEventInput {
+                                    event_id: self.next_ev_id("tu"),
+                                    event_type: "agent.tool_use".to_string(),
+                                    dedupe_key: None,
+                                    payload: serde_json::json!({
+                                        "call_id": action.id,
+                                        "name": action.kind,
+                                        "effect_class": action.effect_class,
+                                        "input": action.params,
+                                        "env_lease_epoch": env_bond.lease_epoch(),
+                                        "scoreboard": {
+                                            "index": node.index,
+                                            "depends_on_mask": node.depends_on_mask,
+                                        }
+                                    }),
+                                    is_user_input: false,
+                                    created_at_ms: t_now,
+                                });
+                                batch.push(NewEventInput {
+                                    event_id: self.next_ev_id("tr"),
+                                    event_type: "agent.tool_result".to_string(),
+                                    dedupe_key: Some(format!("res:{}", action.id)),
+                                    payload: serde_json::json!({
+                                        "call_id": action.id,
+                                        "name": action.kind,
+                                        "observation": obs_json
+                                    }),
+                                    is_user_input: false,
+                                    created_at_ms: t_now,
+                                });
+                            }
+
+                            let batch_len = batch.len() as u64;
+                            if batch_len > 0
+                                && self
+                                    .commit_with_steering_refresh(
+                                        key,
+                                        epoch,
+                                        &mut applied_seq,
+                                        &mut cached_events,
+                                        &batch,
+                                        |seq| ThreadHeadPatch {
+                                            expected_applied_seq: seq,
+                                            next_settled_seq: None,
+                                            next_calls_settled_seq: Some(seq + batch_len),
+                                            next_consumed_input_seq: Some(consumed_input_seq),
+                                            next_phase: "running".to_string(),
+                                            next_ready_kind: "none".to_string(),
+                                            next_wake_at_ms: None,
+                                            next_open_calls_count: 0,
+                                            next_active_turn_id: Some(turn_id.clone()),
+                                            now_ms: t_now + 1,
+                                        },
+                                    )
+                                    .await
+                                    .is_err()
+                            {
+                                let _ = env_bond.release_and_tombstone();
+                                return;
+                            }
+                            if any_ambiguous {
+                                break;
+                            }
                         }
                     }
                     StatelessTransition::Complete {
@@ -1083,6 +1595,148 @@ impl BrainRunner {
         }
     }
 
+    async fn execute_env_action_with_prefetch(
+        &self,
+        key: &ThreadKey,
+        env_bond: &Arc<dyn EnvironmentSession>,
+        action: &Action,
+    ) -> Observation {
+        execute_env_action_with_prefetch_shared(
+            key,
+            env_bond,
+            &self.prefetch,
+            action,
+            self.config.command_timeout,
+            self.config.enable_speculative_prefetch,
+        )
+        .await
+    }
+
+    async fn execute_local_scoreboard_bundle(
+        &self,
+        key: &ThreadKey,
+        env_bond: &Arc<dyn EnvironmentSession>,
+        mcp_ctx: &mut McpCatalogSnapshot,
+        actions: &[Action],
+        dag: &ScoreboardDag,
+    ) -> Vec<(usize, Observation)> {
+        // Optional Ring 4 (`hS`) opt-in fast path for opaque serialized multi-bash batches:
+        // zero overhead when disabled (returns `None` immediately).
+        let all_serialized_bash = actions.len() > 1
+            && actions.iter().all(|a| a.kind == "bash")
+            && dag.nodes.iter().skip(1).all(|n| n.depends_on_mask != 0);
+        if all_serialized_bash
+            && let Some(spec_obs) = env_bond
+                .try_execute_speculative_bash_batch(actions, self.config.command_timeout)
+                .await
+        {
+            self.prefetch
+                .bump_write_epoch(&key.workspace_id, &key.session_id)
+                .await;
+            return spec_obs.into_iter().enumerate().collect();
+        }
+
+        let max_conc = self.config.max_tool_concurrency.max(1);
+        let mut results: BTreeMap<usize, Observation> = BTreeMap::new();
+
+        for chunk in 0..dag.chunk_count {
+            let mut completed_mask = 0u64;
+            let mut in_flight_mask = 0u64;
+            let mut aborted_mask = 0u64;
+            let mut join_set: JoinSet<(usize, u8, Observation)> = JoinSet::new();
+
+            loop {
+                // 1. Launch every newly ready action up to `max_conc` (true critical-path Scoreboard!).
+                let ready =
+                    dag.ready_indices_in_chunk(chunk, completed_mask, in_flight_mask, aborted_mask);
+                for idx in ready {
+                    let action = &actions[idx];
+                    let local_bit = dag.nodes[idx].local_bit;
+                    if action.kind == "tool_search" {
+                        // `tool_search` is `ExclusiveEpoch`, so `join_set` is empty when it becomes ready.
+                        let query = action
+                            .params
+                            .get("query")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let limit = action
+                            .params
+                            .get("limit")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(5) as usize;
+                        let unlocked = self
+                            .mcp_port
+                            .as_ref()
+                            .map(|p| p.search_tools(mcp_ctx, query, limit))
+                            .unwrap_or_default();
+                        let obs = Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({
+                                "query": query,
+                                "matches": unlocked,
+                                "activated_tools": mcp_ctx.activated_tools
+                            }),
+                            cost_picodollars: 0,
+                        };
+                        results.insert(idx, obs);
+                        completed_mask |= 1u64 << local_bit;
+                        continue;
+                    }
+                    if join_set.len() >= max_conc {
+                        break;
+                    }
+                    in_flight_mask |= 1u64 << local_bit;
+                    let key_c = key.clone();
+                    let env_c = Arc::clone(env_bond);
+                    let pf_c = Arc::clone(&self.prefetch);
+                    let act_c = action.clone();
+                    let timeout = self.config.command_timeout;
+                    let enable_pf = self.config.enable_speculative_prefetch;
+                    join_set.spawn(async move {
+                        let obs = execute_env_action_with_prefetch_shared(
+                            &key_c, &env_c, &pf_c, &act_c, timeout, enable_pf,
+                        )
+                        .await;
+                        (idx, local_bit, obs)
+                    });
+                }
+
+                // 2. Await first completion and immediately drain any co-finished siblings so newly
+                //    unblocked critical-path dependents launch with zero extra turn delay!
+                let Some(first) = join_set.join_next().await else {
+                    if dag
+                        .ready_indices_in_chunk(chunk, completed_mask, in_flight_mask, aborted_mask)
+                        .is_empty()
+                    {
+                        break;
+                    }
+                    continue;
+                };
+                let mut done_batch = Vec::new();
+                if let Ok(item) = first {
+                    done_batch.push(item);
+                }
+                while let Some(next) = join_set.try_join_next() {
+                    if let Ok(item) = next {
+                        done_batch.push(item);
+                    }
+                }
+                for (idx, local_bit, obs) in done_batch {
+                    let bit = 1u64 << local_bit;
+                    in_flight_mask &= !bit;
+                    completed_mask |= bit;
+                    if matches!(obs, Observation::Ambiguous { .. }) {
+                        aborted_mask |= dag.post_ambiguous_abort_mask(chunk, local_bit);
+                    }
+                    results.insert(idx, obs);
+                }
+            }
+        }
+
+        // Canonical `call_id` order (`BTreeMap` ordered by original action index).
+        results.into_iter().collect()
+    }
+
     async fn commit_with_steering_refresh<F>(
         &self,
         key: &ThreadKey,
@@ -1183,6 +1837,58 @@ impl BrainRunner {
             )
             .await;
     }
+}
+
+async fn execute_env_action_with_prefetch_shared(
+    key: &ThreadKey,
+    env_bond: &Arc<dyn EnvironmentSession>,
+    prefetch: &Arc<dyn PrefetchStagingPort>,
+    action: &Action,
+    timeout: Duration,
+    enable_prefetch: bool,
+) -> Observation {
+    let scope = infer_action_scope(action);
+    let is_pure_epistemic = action.effect_class == ActionEffectClass::Epistemic
+        && !scope.is_mutating()
+        && matches!(action.kind.as_str(), "read_file" | "list_dir" | "bash");
+
+    if enable_prefetch && is_pure_epistemic {
+        let epoch = prefetch
+            .current_write_epoch(&key.workspace_id, &key.session_id)
+            .await;
+        let pf_key = SpeculativePrefetchKey::new(
+            &key.workspace_id,
+            &key.session_id,
+            epoch,
+            "env",
+            &action.kind,
+            &action.params,
+        );
+        if let Some(cached) = prefetch
+            .wait_for_ready(&pf_key, now_ms_raw(), Duration::from_millis(250))
+            .await
+            && let Ok(mut obs) = serde_json::from_value::<Observation>(cached)
+        {
+            // Rebind `action_id` cleanly in case a retried turn hit the exact same epoch-valid read.
+            match &mut obs {
+                Observation::Deterministic { action_id, .. }
+                | Observation::Noisy { action_id, .. }
+                | Observation::Ambiguous { action_id, .. } => {
+                    *action_id = action.id.clone();
+                }
+                _ => {}
+            }
+            return obs;
+        }
+    }
+
+    let obs = env_bond.step_async(action, timeout).await;
+    if !is_pure_epistemic {
+        prefetch
+            .bump_write_epoch(&key.workspace_id, &key.session_id)
+            .await;
+    }
+    obs
 }
 
 fn is_external_result_event(event_type: &str) -> bool {

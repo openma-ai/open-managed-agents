@@ -7,6 +7,7 @@
 pub mod cas_sql;
 pub mod d1;
 pub mod memory;
+pub mod prefetch;
 #[cfg(feature = "sqlx-backend")]
 pub mod sqlx_store;
 pub mod tck;
@@ -71,6 +72,7 @@ impl NewEventInput {
         matches!(
             self.event_type.as_str(),
             "user.mcp_tool_result"
+                | "user.env_tool_result"
                 | "user.custom_tool_result"
                 | "user.tool_confirmation"
                 | "user.server_tool_result"

@@ -179,7 +179,16 @@ async fn streaming_model_port_verifies_anthropic_openai_and_gemini_sse_and_promp
     assert_eq!(gem_out.input_tokens, 210);
     assert_eq!(gem_out.output_tokens, 19);
     assert_eq!(gem_out.cache_read_input_tokens, 180);
-    assert_eq!(gem_deltas.len(), 1);
+    assert!(
+        gem_deltas
+            .iter()
+            .any(|d| matches!(d, ModelDelta::ToolInputDelta { name, .. } if name == "list_dir"))
+    );
+    assert!(
+        gem_deltas
+            .iter()
+            .any(|d| matches!(d, ModelDelta::ToolCallReady(act) if act.kind == "list_dir"))
+    );
     match gem_out.proposal {
         Proposal::InvokeAction(act) => {
             assert_eq!(act.kind, "list_dir");

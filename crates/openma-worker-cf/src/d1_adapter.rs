@@ -3,10 +3,15 @@
 //! Emits exact atomic D1 batch payloads covering all 6 lock-free SQL CAS primitives without
 //! any `changes()` overflow hacks, foreign keys, or SQLx/Tokio runtime dependencies.
 
+use openma_core::pomdp::SpeculativePrefetchKey;
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use openma_storage::d1::{
     D1Statement, build_acquire_lease_batch, build_append_user_events_batch,
     build_commit_runner_events_batch, build_park_thread_for_calls_batch, build_settle_thread_batch,
+};
+use openma_storage::prefetch::{
+    build_d1_prefetch_claim_pending, build_d1_prefetch_evict_stale, build_d1_prefetch_lookup,
+    build_d1_prefetch_mark_ready, render_prefetch_staging_ddl,
 };
 use openma_storage::{NewEventInput, ThreadHeadPatch, ThreadKey};
 
@@ -33,6 +38,75 @@ impl D1ControlPlaneAdapter {
                 params: Vec::new(),
             })
             .collect()
+    }
+
+    pub fn prefetch_staging_migration_statements(&self) -> Vec<D1Statement> {
+        render_prefetch_staging_ddl(SqlDialect::D1)
+            .into_iter()
+            .map(|sql| D1Statement {
+                sql,
+                params: Vec::new(),
+            })
+            .collect()
+    }
+
+    pub fn prefetch_claim_pending_batch(
+        &self,
+        key: &SpeculativePrefetchKey,
+        attempt_id: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> D1BatchPayload {
+        D1BatchPayload {
+            operation: "prefetch_claim_pending",
+            statements: vec![build_d1_prefetch_claim_pending(
+                key, attempt_id, now_ms, ttl_ms,
+            )],
+        }
+    }
+
+    pub fn prefetch_mark_ready_batch(
+        &self,
+        key: &SpeculativePrefetchKey,
+        attempt_id: &str,
+        result_json: &serde_json::Value,
+        now_ms: i64,
+    ) -> D1BatchPayload {
+        D1BatchPayload {
+            operation: "prefetch_mark_ready",
+            statements: vec![build_d1_prefetch_mark_ready(
+                key,
+                attempt_id,
+                result_json,
+                now_ms,
+            )],
+        }
+    }
+
+    pub fn prefetch_lookup_statement(
+        &self,
+        key: &SpeculativePrefetchKey,
+        now_ms: i64,
+    ) -> D1Statement {
+        build_d1_prefetch_lookup(key, now_ms)
+    }
+
+    pub fn prefetch_evict_stale_batch(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        min_valid_epoch: u64,
+        now_ms: i64,
+    ) -> D1BatchPayload {
+        D1BatchPayload {
+            operation: "prefetch_evict_stale",
+            statements: vec![build_d1_prefetch_evict_stale(
+                workspace_id,
+                session_id,
+                min_valid_epoch,
+                now_ms,
+            )],
+        }
     }
 
     pub fn acquire_lease_batch(

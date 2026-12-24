@@ -1,6 +1,7 @@
 //! Outbound MCP transport port (`tools/list` & `tools/call`) + built-in demo transport.
 
 use async_trait::async_trait;
+use openma_core::pomdp::ToolHintProfile;
 
 use crate::contract::McpToolDefinition;
 
@@ -65,6 +66,12 @@ impl McpTransport for DemoMcpTransport {
                         "required": ["query"]
                     }),
                     read_only: true,
+                    annotations: Some(ToolHintProfile {
+                        read_only_hint: Some(true),
+                        destructive_hint: Some(false),
+                        idempotent_hint: Some(true),
+                        open_world_hint: Some(false),
+                    }),
                 },
                 McpToolDefinition {
                     name: "get_adr_summary".to_string(),
@@ -75,6 +82,12 @@ impl McpTransport for DemoMcpTransport {
                         "required": ["adr"]
                     }),
                     read_only: true,
+                    annotations: Some(ToolHintProfile {
+                        read_only_hint: Some(true),
+                        destructive_hint: Some(false),
+                        idempotent_hint: Some(true),
+                        open_world_hint: Some(false),
+                    }),
                 },
                 McpToolDefinition {
                     name: "record_audit_note".to_string(),
@@ -85,6 +98,12 @@ impl McpTransport for DemoMcpTransport {
                         "required": ["note"]
                     }),
                     read_only: false,
+                    annotations: Some(ToolHintProfile {
+                        read_only_hint: Some(false),
+                        destructive_hint: Some(false),
+                        idempotent_hint: Some(false),
+                        open_world_hint: Some(true),
+                    }),
                 },
             ]),
             other => McpListOutcome::TransientError {

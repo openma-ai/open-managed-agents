@@ -8,10 +8,14 @@
 //! - `openai` / `openai-compat`: live OpenAI Chat Completions API with SSE streaming + `include_usage`.
 //! - `gemini` / `google`: live Gemini `streamGenerateContent?alt=sse` API with `functionDeclarations`.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use openma_core::bonds::ModelDescriptor;
-use openma_core::pomdp::{Action, ActionEffectClass, Belief, Proposal};
+use openma_core::pomdp::{
+    Action, ActionEffectClass, Belief, Proposal, classify_action_effect_and_scope,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelDelta {
@@ -21,6 +25,10 @@ pub enum ModelDelta {
         name: String,
         delta: String,
     },
+    /// Emitted live during SSE streaming as soon as an individual tool call's arguments
+    /// complete — enables zero-canonical-pollution `SpeculativePrefetch` for leading
+    /// `Epistemic` calls BEFORE the full LLM stream closes (`INV-S9`).
+    ToolCallReady(Action),
 }
 
 #[derive(Debug, Clone)]
@@ -236,10 +244,17 @@ impl DefaultModelPort {
         }])
     }
 
-    fn classify_tool(name: &str) -> ActionEffectClass {
-        match name {
-            "list_dir" | "read_file" | "tool_search" => ActionEffectClass::Epistemic,
-            _ => ActionEffectClass::Pragmatic,
+    fn classify_tool(name: &str, params: &serde_json::Value) -> ActionEffectClass {
+        classify_action_effect_and_scope(name, params, true).0
+    }
+
+    fn proposal_from_actions(mut actions: Vec<Action>, fallback_text: String) -> Proposal {
+        match actions.len() {
+            0 => Proposal::Terminate {
+                output: serde_json::json!({ "text": fallback_text }),
+            },
+            1 => Proposal::InvokeAction(actions.remove(0)),
+            _ => Proposal::InvokeBundle(actions),
         }
     }
 
@@ -381,10 +396,16 @@ impl DefaultModelPort {
         }
     }
 
-    async fn collect_sse_data_events(resp: reqwest::Response) -> Result<Vec<String>, String> {
-        let mut events = Vec::new();
+    async fn stream_sse_data_events<F>(
+        resp: reqwest::Response,
+        mut on_event: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str) -> bool,
+    {
         let mut buffer = String::new();
         let mut stream = resp.bytes_stream();
+        let mut stopped = false;
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.map_err(|e| format!("SSE stream read error: {e}"))?;
             buffer.push_str(&String::from_utf8_lossy(&bytes));
@@ -393,20 +414,26 @@ impl DefaultModelPort {
                 buffer.drain(..=pos);
                 if let Some(data) = line.strip_prefix("data:") {
                     let trimmed = data.trim();
-                    if !trimmed.is_empty() {
-                        events.push(trimmed.to_string());
+                    if !trimmed.is_empty() && !on_event(trimmed) {
+                        stopped = true;
+                        break;
                     }
                 }
             }
-        }
-        let tail = buffer.trim();
-        if let Some(data) = tail.strip_prefix("data:") {
-            let trimmed = data.trim();
-            if !trimmed.is_empty() {
-                events.push(trimmed.to_string());
+            if stopped {
+                break;
             }
         }
-        Ok(events)
+        if !stopped {
+            let tail = buffer.trim();
+            if let Some(data) = tail.strip_prefix("data:") {
+                let trimmed = data.trim();
+                if !trimmed.is_empty() {
+                    let _ = on_event(trimmed);
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn run_openai(
@@ -478,21 +505,19 @@ impl DefaultModelPort {
             return Self::parse_openai_complete_json(&json, step_index, on_delta);
         }
 
-        let chunks = Self::collect_sse_data_events(resp).await?;
         let mut text_acc = String::new();
-        let mut tool_id = String::new();
-        let mut tool_name = String::new();
-        let mut tool_args = String::new();
+        let mut tools_by_idx: BTreeMap<usize, (String, String, String, bool)> = BTreeMap::new();
+        let mut finish_reason: Option<String> = None;
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         let mut cache_read_input_tokens = 0u64;
 
-        for raw in chunks {
+        Self::stream_sse_data_events(resp, |raw| {
             if raw == "[DONE]" {
-                break;
+                return false;
             }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                continue;
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+                return true;
             };
             if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
                 input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(input_tokens);
@@ -501,6 +526,9 @@ impl DefaultModelPort {
                     .as_u64()
                     .unwrap_or(cache_read_input_tokens);
             }
+            if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
+                finish_reason = Some(fr.to_string());
+            }
             let delta = &v["choices"][0]["delta"];
             if let Some(s) = delta["content"].as_str()
                 && !s.is_empty()
@@ -508,56 +536,94 @@ impl DefaultModelPort {
                 text_acc.push_str(s);
                 on_delta(ModelDelta::TextDelta(s.to_string()));
             }
-            if let Some(tc) = delta["tool_calls"].as_array().and_then(|arr| arr.first()) {
-                if let Some(id) = tc["id"].as_str() {
-                    tool_id = id.to_string();
-                }
-                if let Some(name) = tc["function"]["name"].as_str() {
-                    tool_name = name.to_string();
-                }
-                if let Some(args_delta) = tc["function"]["arguments"].as_str()
-                    && !args_delta.is_empty()
-                {
-                    tool_args.push_str(args_delta);
-                    on_delta(ModelDelta::ToolInputDelta {
-                        call_id: if tool_id.is_empty() {
-                            format!("call_oai_{}", step_index + 1)
-                        } else {
-                            tool_id.clone()
-                        },
-                        name: tool_name.clone(),
-                        delta: args_delta.to_string(),
+            if let Some(arr) = delta["tool_calls"].as_array() {
+                for tc in arr {
+                    let tc_idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                    // When a higher tool_call index begins arriving, emit `ToolCallReady` live for
+                    // all completed earlier tool calls so `SpeculativePrefetch` can overlap streaming!
+                    for (prev_idx, (pid, pname, pargs, emitted)) in tools_by_idx.iter_mut() {
+                        if *prev_idx < tc_idx
+                            && !*emitted
+                            && !pname.is_empty()
+                            && let Ok(params) = serde_json::from_str::<serde_json::Value>(pargs)
+                        {
+                            *emitted = true;
+                            let id = if pid.is_empty() {
+                                format!("call_oai_{}_{}", step_index + 1, prev_idx + 1)
+                            } else {
+                                pid.clone()
+                            };
+                            on_delta(ModelDelta::ToolCallReady(Action {
+                                id,
+                                effect_class: Self::classify_tool(pname, &params),
+                                kind: pname.clone(),
+                                estimated_cost_picodollars: 500,
+                                params,
+                            }));
+                        }
+                    }
+                    let entry = tools_by_idx.entry(tc_idx).or_insert_with(|| {
+                        (String::new(), String::new(), String::new(), false)
                     });
+                    if let Some(id) = tc["id"].as_str()
+                        && !id.is_empty()
+                    {
+                        entry.0 = id.to_string();
+                    }
+                    if let Some(name) = tc["function"]["name"].as_str()
+                        && !name.is_empty()
+                    {
+                        entry.1 = name.to_string();
+                    }
+                    if let Some(args_delta) = tc["function"]["arguments"].as_str()
+                        && !args_delta.is_empty()
+                    {
+                        entry.2.push_str(args_delta);
+                        on_delta(ModelDelta::ToolInputDelta {
+                            call_id: if entry.0.is_empty() {
+                                format!("call_oai_{}_{}", step_index + 1, tc_idx + 1)
+                            } else {
+                                entry.0.clone()
+                            },
+                            name: entry.1.clone(),
+                            delta: args_delta.to_string(),
+                        });
+                    }
                 }
             }
+            true
+        })
+        .await?;
+
+        if finish_reason.as_deref() == Some("length") && !tools_by_idx.is_empty() {
+            return Err(
+                "openai output reached token limit (`finish_reason=length`); truncated tool calls rejected"
+                    .to_string(),
+            );
         }
 
-        if !tool_name.is_empty() {
+        let mut actions = Vec::with_capacity(tools_by_idx.len());
+        for (tc_idx, (tool_id, tool_name, tool_args, _)) in tools_by_idx {
+            if tool_name.is_empty() {
+                continue;
+            }
             let id = if tool_id.is_empty() {
-                format!("call_oai_{}", step_index + 1)
+                format!("call_oai_{}_{}", step_index + 1, tc_idx + 1)
             } else {
                 tool_id
             };
             let params = serde_json::from_str(&tool_args).unwrap_or(serde_json::json!({}));
-            return Ok(ModelTurnOutput {
-                proposal: Proposal::InvokeAction(Action {
-                    id,
-                    effect_class: Self::classify_tool(&tool_name),
-                    kind: tool_name,
-                    estimated_cost_picodollars: 500,
-                    params,
-                }),
-                input_tokens,
-                output_tokens,
-                cache_read_input_tokens,
-                cache_creation_input_tokens: 0,
+            actions.push(Action {
+                id,
+                effect_class: Self::classify_tool(&tool_name, &params),
+                kind: tool_name,
+                estimated_cost_picodollars: 500,
+                params,
             });
         }
 
         Ok(ModelTurnOutput {
-            proposal: Proposal::Terminate {
-                output: serde_json::json!({ "text": text_acc }),
-            },
+            proposal: Self::proposal_from_actions(actions, text_acc),
             input_tokens,
             output_tokens,
             cache_read_input_tokens,
@@ -571,31 +637,44 @@ impl DefaultModelPort {
         on_delta: &mut (dyn FnMut(ModelDelta) + Send),
     ) -> Result<ModelTurnOutput, String> {
         let msg = &json["choices"][0]["message"];
+        let finish_reason = json["choices"][0]["finish_reason"].as_str();
         let input_tokens = json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
         let output_tokens = json["usage"]["completion_tokens"].as_u64().unwrap_or(0);
         let cache_read_input_tokens = json["usage"]["prompt_tokens_details"]["cached_tokens"]
             .as_u64()
             .unwrap_or(0);
 
-        if let Some(tc) = msg["tool_calls"].as_array().and_then(|arr| arr.first()) {
-            let id = tc["id"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("call_oai_{}", step_index + 1));
-            let name = tc["function"]["name"]
-                .as_str()
-                .unwrap_or("list_dir")
-                .to_string();
-            let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
-            let params = serde_json::from_str(raw_args).unwrap_or(serde_json::json!({}));
-            return Ok(ModelTurnOutput {
-                proposal: Proposal::InvokeAction(Action {
+        if let Some(arr) = msg["tool_calls"].as_array()
+            && !arr.is_empty()
+        {
+            if finish_reason == Some("length") {
+                return Err(
+                    "openai output reached token limit (`finish_reason=length`); truncated tool calls rejected"
+                        .to_string(),
+                );
+            }
+            let mut actions = Vec::with_capacity(arr.len());
+            for (idx, tc) in arr.iter().enumerate() {
+                let id = tc["id"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call_oai_{}_{}", step_index + 1, idx + 1));
+                let name = tc["function"]["name"]
+                    .as_str()
+                    .unwrap_or("list_dir")
+                    .to_string();
+                let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                let params = serde_json::from_str(raw_args).unwrap_or(serde_json::json!({}));
+                actions.push(Action {
                     id,
-                    effect_class: Self::classify_tool(&name),
+                    effect_class: Self::classify_tool(&name, &params),
                     kind: name,
                     estimated_cost_picodollars: 500,
                     params,
-                }),
+                });
+            }
+            return Ok(ModelTurnOutput {
+                proposal: Self::proposal_from_actions(actions, String::new()),
                 input_tokens,
                 output_tokens,
                 cache_read_input_tokens,
@@ -691,19 +770,18 @@ impl DefaultModelPort {
             return Self::parse_anthropic_complete_json(&json, step_index, on_delta);
         }
 
-        let chunks = Self::collect_sse_data_events(resp).await?;
         let mut text_acc = String::new();
-        let mut tool_id = String::new();
-        let mut tool_name = String::new();
-        let mut tool_args = String::new();
+        let mut blocks_by_idx: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut completed_actions: Vec<Action> = Vec::new();
+        let mut stop_reason: Option<String> = None;
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         let mut cache_read_input_tokens = 0u64;
         let mut cache_creation_input_tokens = 0u64;
 
-        for raw in chunks {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                continue;
+        Self::stream_sse_data_events(resp, |raw| {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+                return true;
             };
             match v["type"].as_str().unwrap_or("") {
                 "message_start" => {
@@ -718,12 +796,14 @@ impl DefaultModelPort {
                 }
                 "content_block_start" => {
                     let cb = &v["content_block"];
-                    if cb["type"].as_str() == Some("tool_use") && tool_name.is_empty() {
-                        tool_id = cb["id"]
+                    if cb["type"].as_str() == Some("tool_use") {
+                        let b_idx = v["index"].as_u64().unwrap_or(blocks_by_idx.len() as u64) as usize;
+                        let id = cb["id"]
                             .as_str()
                             .map(str::to_string)
-                            .unwrap_or_else(|| format!("call_ant_{}", step_index + 1));
-                        tool_name = cb["name"].as_str().unwrap_or("list_dir").to_string();
+                            .unwrap_or_else(|| format!("call_ant_{}_{}", step_index + 1, b_idx + 1));
+                        let name = cb["name"].as_str().unwrap_or("list_dir").to_string();
+                        blocks_by_idx.insert(b_idx, (id, name, String::new()));
                     }
                 }
                 "content_block_delta" => {
@@ -738,13 +818,15 @@ impl DefaultModelPort {
                             }
                         }
                         "input_json_delta" => {
+                            let b_idx = v["index"].as_u64().unwrap_or(0) as usize;
                             if let Some(partial) = d["partial_json"].as_str()
                                 && !partial.is_empty()
+                                && let Some((tid, tname, targs)) = blocks_by_idx.get_mut(&b_idx)
                             {
-                                tool_args.push_str(partial);
+                                targs.push_str(partial);
                                 on_delta(ModelDelta::ToolInputDelta {
-                                    call_id: tool_id.clone(),
-                                    name: tool_name.clone(),
+                                    call_id: tid.clone(),
+                                    name: tname.clone(),
                                     delta: partial.to_string(),
                                 });
                             }
@@ -752,40 +834,65 @@ impl DefaultModelPort {
                         _ => {}
                     }
                 }
+                "content_block_stop" => {
+                    let b_idx = v["index"].as_u64().unwrap_or(0) as usize;
+                    if let Some((tid, tname, targs)) = blocks_by_idx.remove(&b_idx) {
+                        let params = if targs.trim().is_empty() {
+                            serde_json::json!({})
+                        } else {
+                            serde_json::from_str(&targs).unwrap_or(serde_json::json!({}))
+                        };
+                        let action = Action {
+                            id: tid,
+                            effect_class: Self::classify_tool(&tname, &params),
+                            kind: tname,
+                            estimated_cost_picodollars: 500,
+                            params,
+                        };
+                        // Live `ToolCallReady` emission during SSE before full turn closes!
+                        on_delta(ModelDelta::ToolCallReady(action.clone()));
+                        completed_actions.push(action);
+                    }
+                }
                 "message_delta" => {
                     output_tokens = v["usage"]["output_tokens"]
                         .as_u64()
                         .unwrap_or(output_tokens);
+                    if let Some(sr) = v["delta"]["stop_reason"].as_str() {
+                        stop_reason = Some(sr.to_string());
+                    }
                 }
                 _ => {}
             }
-        }
+            true
+        })
+        .await?;
 
-        if !tool_name.is_empty() {
-            let params = serde_json::from_str(&tool_args).unwrap_or(serde_json::json!({}));
-            return Ok(ModelTurnOutput {
-                proposal: Proposal::InvokeAction(Action {
-                    id: if tool_id.is_empty() {
-                        format!("call_ant_{}", step_index + 1)
-                    } else {
-                        tool_id
-                    },
-                    effect_class: Self::classify_tool(&tool_name),
-                    kind: tool_name,
-                    estimated_cost_picodollars: 500,
-                    params,
-                }),
-                input_tokens,
-                output_tokens,
-                cache_read_input_tokens,
-                cache_creation_input_tokens,
+        // Drain any unstopped tool block if the server omitted `content_block_stop`
+        for (_b_idx, (tid, tname, targs)) in blocks_by_idx {
+            let params = if targs.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(&targs).unwrap_or(serde_json::json!({}))
+            };
+            completed_actions.push(Action {
+                id: tid,
+                effect_class: Self::classify_tool(&tname, &params),
+                kind: tname,
+                estimated_cost_picodollars: 500,
+                params,
             });
         }
 
+        if stop_reason.as_deref() == Some("max_tokens") && !completed_actions.is_empty() {
+            return Err(
+                "anthropic output reached token limit (`stop_reason=max_tokens`); truncated tool calls rejected"
+                    .to_string(),
+            );
+        }
+
         Ok(ModelTurnOutput {
-            proposal: Proposal::Terminate {
-                output: serde_json::json!({ "text": text_acc }),
-            },
+            proposal: Self::proposal_from_actions(completed_actions, text_acc),
             input_tokens,
             output_tokens,
             cache_read_input_tokens,
@@ -798,6 +905,7 @@ impl DefaultModelPort {
         step_index: usize,
         on_delta: &mut (dyn FnMut(ModelDelta) + Send),
     ) -> Result<ModelTurnOutput, String> {
+        let stop_reason = json["stop_reason"].as_str();
         let input_tokens = json["usage"]["input_tokens"].as_u64().unwrap_or(0);
         let output_tokens = json["usage"]["output_tokens"].as_u64().unwrap_or(0);
         let cache_read_input_tokens = json["usage"]["cache_read_input_tokens"]
@@ -808,28 +916,38 @@ impl DefaultModelPort {
             .unwrap_or(0);
 
         if let Some(blocks) = json["content"].as_array() {
-            for b in blocks {
+            let mut actions = Vec::new();
+            for (idx, b) in blocks.iter().enumerate() {
                 if b["type"].as_str() == Some("tool_use") {
                     let id = b["id"]
                         .as_str()
                         .map(str::to_string)
-                        .unwrap_or_else(|| format!("call_ant_{}", step_index + 1));
+                        .unwrap_or_else(|| format!("call_ant_{}_{}", step_index + 1, idx + 1));
                     let name = b["name"].as_str().unwrap_or("list_dir").to_string();
                     let params = b["input"].clone();
-                    return Ok(ModelTurnOutput {
-                        proposal: Proposal::InvokeAction(Action {
-                            id,
-                            effect_class: Self::classify_tool(&name),
-                            kind: name,
-                            estimated_cost_picodollars: 500,
-                            params,
-                        }),
-                        input_tokens,
-                        output_tokens,
-                        cache_read_input_tokens,
-                        cache_creation_input_tokens,
+                    actions.push(Action {
+                        id,
+                        effect_class: Self::classify_tool(&name, &params),
+                        kind: name,
+                        estimated_cost_picodollars: 500,
+                        params,
                     });
                 }
+            }
+            if !actions.is_empty() {
+                if stop_reason == Some("max_tokens") {
+                    return Err(
+                        "anthropic output reached token limit (`stop_reason=max_tokens`); truncated tool calls rejected"
+                            .to_string(),
+                    );
+                }
+                return Ok(ModelTurnOutput {
+                    proposal: Self::proposal_from_actions(actions, String::new()),
+                    input_tokens,
+                    output_tokens,
+                    cache_read_input_tokens,
+                    cache_creation_input_tokens,
+                });
             }
             let text = blocks
                 .iter()
@@ -913,16 +1031,16 @@ impl DefaultModelPort {
             return Err(format!("gemini HTTP {status}: {text}"));
         }
 
-        let chunks = Self::collect_sse_data_events(resp).await?;
         let mut text_acc = String::new();
-        let mut chosen_call: Option<(String, serde_json::Value)> = None;
+        let mut actions: Vec<Action> = Vec::new();
+        let mut finish_reason: Option<String> = None;
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         let mut cache_read_input_tokens = 0u64;
 
-        for raw in chunks {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                continue;
+        Self::stream_sse_data_events(resp, |raw| {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+                return true;
             };
             if let Some(u) = v.get("usageMetadata") {
                 input_tokens = u["promptTokenCount"].as_u64().unwrap_or(input_tokens);
@@ -930,6 +1048,9 @@ impl DefaultModelPort {
                 cache_read_input_tokens = u["cachedContentTokenCount"]
                     .as_u64()
                     .unwrap_or(cache_read_input_tokens);
+            }
+            if let Some(fr) = v["candidates"][0]["finishReason"].as_str() {
+                finish_reason = Some(fr.to_string());
             }
             if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
                 for p in parts {
@@ -939,43 +1060,41 @@ impl DefaultModelPort {
                         text_acc.push_str(txt);
                         on_delta(ModelDelta::TextDelta(txt.to_string()));
                     }
-                    if let Some(fc) = p.get("functionCall")
-                        && chosen_call.is_none()
-                    {
+                    if let Some(fc) = p.get("functionCall") {
                         let name = fc["name"].as_str().unwrap_or("list_dir").to_string();
                         let args = fc.get("args").cloned().unwrap_or(serde_json::json!({}));
                         let args_str = args.to_string();
+                        let call_id = format!("call_gem_{}_{}", step_index + 1, actions.len() + 1);
                         on_delta(ModelDelta::ToolInputDelta {
-                            call_id: format!("call_gem_{}", step_index + 1),
+                            call_id: call_id.clone(),
                             name: name.clone(),
                             delta: args_str,
                         });
-                        chosen_call = Some((name, args));
+                        let action = Action {
+                            id: call_id,
+                            effect_class: Self::classify_tool(&name, &args),
+                            kind: name,
+                            estimated_cost_picodollars: 500,
+                            params: args,
+                        };
+                        on_delta(ModelDelta::ToolCallReady(action.clone()));
+                        actions.push(action);
                     }
                 }
             }
-        }
+            true
+        })
+        .await?;
 
-        if let Some((name, params)) = chosen_call {
-            return Ok(ModelTurnOutput {
-                proposal: Proposal::InvokeAction(Action {
-                    id: format!("call_gem_{}", step_index + 1),
-                    effect_class: Self::classify_tool(&name),
-                    kind: name,
-                    estimated_cost_picodollars: 500,
-                    params,
-                }),
-                input_tokens,
-                output_tokens,
-                cache_read_input_tokens,
-                cache_creation_input_tokens: 0,
-            });
+        if finish_reason.as_deref() == Some("MAX_TOKENS") && !actions.is_empty() {
+            return Err(
+                "gemini output reached token limit (`finishReason=MAX_TOKENS`); truncated tool calls rejected"
+                    .to_string(),
+            );
         }
 
         Ok(ModelTurnOutput {
-            proposal: Proposal::Terminate {
-                output: serde_json::json!({ "text": text_acc }),
-            },
+            proposal: Self::proposal_from_actions(actions, text_acc),
             input_tokens,
             output_tokens,
             cache_read_input_tokens,

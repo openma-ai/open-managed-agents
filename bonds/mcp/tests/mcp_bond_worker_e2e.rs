@@ -41,6 +41,7 @@ impl McpTransport for FlakyDiscoveryTransport {
                         description: "Read doc".to_string(),
                         input_schema: serde_json::json!({ "type": "object" }),
                         read_only: true,
+                        annotations: None,
                     }])
                 }
             }
@@ -435,12 +436,14 @@ fn mcp_compact_catalog_and_tool_search_are_deterministic_and_bounded() {
                 description: "Search internal architecture documentation".to_string(),
                 input_schema: serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}}),
                 read_only: true,
+                annotations: None,
             },
             McpToolDefinition {
                 name: "create_ticket".to_string(),
                 description: "Create an incident ticket".to_string(),
                 input_schema: serde_json::json!({"type": "object", "properties": {"title": {"type": "string"}}}),
                 read_only: false,
+                annotations: None,
             },
         ],
     )];

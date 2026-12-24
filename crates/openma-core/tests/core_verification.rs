@@ -372,3 +372,171 @@ fn stateless_loop_reducer_reconstructs_ambiguous_fence_and_budget_from_history_a
     assert_eq!(ep2.budget.spent_cost_picodollars, 10);
     assert_eq!(ep2.ambiguous_action_id, None);
 }
+
+#[test]
+fn speculative_prefetch_ilvm_anti_vacuity_catches_stale_epoch_promotion() {
+    use openma_core::generated::speculative_prefetch_v1 as sp;
+
+    let mut m = sp::Machine::new();
+    let mut port = sp::InMemoryPort::new();
+    sp::drive_with_port(&mut m, sp::Input::StartBeginStream, &mut port, 8)
+        .expect("begin stream");
+    sp::drive_with_port(&mut m, sp::Input::StartEnqueueEpistemicDraft, &mut port, 8)
+        .expect("enqueue draft");
+    sp::drive_with_port(&mut m, sp::Input::StartFinishEpistemicDraft, &mut port, 8)
+        .expect("finish draft");
+    sp::drive_with_port(&mut m, sp::Input::StartCloseStream, &mut port, 8)
+        .expect("close stream");
+    sp::drive_with_port(&mut m, sp::Input::StartPromoteReadyDraft, &mut port, 8)
+        .expect("promote ready");
+    assert_eq!(m.state.slot_state, sp::SlotState::Promoted);
+    assert_eq!(m.state.canonical_commits, 1);
+
+    // Anti-vacuity: promoting a draft whose `draft_epoch < env_write_epoch` MUST fail INV_SP_PROMOTION_REQUIRES_MATCHING_EPOCH.
+    let mut broken = m.state.clone();
+    broken.env_write_epoch = 2;
+    broken.draft_epoch = 1;
+    let err = sp::check_state_invariants(&broken).expect_err("stale epoch promotion must violate");
+    assert_eq!(err.0, "INV_SP_PROMOTION_REQUIRES_MATCHING_EPOCH");
+}
+
+#[test]
+fn speculative_prefetch_discards_on_abort_and_epoch_bump() {
+    use openma_core::generated::speculative_prefetch_v1 as sp;
+
+    // 1. Mid-stream abort discards draft and leaves canonical_commits == 0
+    let mut m = sp::Machine::new();
+    let mut port = sp::InMemoryPort::new();
+    sp::drive_with_port(&mut m, sp::Input::StartBeginStream, &mut port, 8).unwrap();
+    sp::drive_with_port(&mut m, sp::Input::StartEnqueueEpistemicDraft, &mut port, 8).unwrap();
+    sp::drive_with_port(&mut m, sp::Input::StartAbortStream, &mut port, 8).unwrap();
+    assert_eq!(m.state.stream_phase, sp::StreamPhase::Aborted);
+    assert_eq!(m.state.slot_state, sp::SlotState::Discarded);
+    assert_eq!(m.state.canonical_commits, 0);
+    assert!(m.check_invariants().is_ok());
+
+    // 2. Concurrent mutation bumps env_write_epoch -> promote_ready_draft discards stale draft!
+    sp::drive_with_port(&mut m, sp::Input::StartExpireOrReset, &mut port, 8).unwrap();
+    sp::drive_with_port(&mut m, sp::Input::StartBeginStream, &mut port, 8).unwrap();
+    sp::drive_with_port(&mut m, sp::Input::StartEnqueueEpistemicDraft, &mut port, 8).unwrap();
+    sp::drive_with_port(&mut m, sp::Input::StartFinishEpistemicDraft, &mut port, 8).unwrap();
+    sp::drive_with_port(&mut m, sp::Input::StartCommitMutation, &mut port, 8).unwrap();
+    assert_eq!(m.state.env_write_epoch, 2);
+    sp::drive_with_port(&mut m, sp::Input::StartCloseStream, &mut port, 8).unwrap();
+    let res = sp::drive_with_port(&mut m, sp::Input::StartPromoteReadyDraft, &mut port, 8)
+        .expect("drive ok");
+    assert!(matches!(res, Some(Err("stale_epoch_discarded"))));
+    assert_eq!(m.state.slot_state, sp::SlotState::Discarded);
+    assert_eq!(m.state.canonical_commits, 0);
+}
+
+#[test]
+fn scoreboard_dag_5_axis_scope_mcp_hints_and_bash_parallelism() {
+    use openma_core::pomdp::{
+        BuildScope, FsScope, NetScope, ScoreboardDag, ToolHintProfile, VcsScope,
+        classify_mcp_hints, classify_shell_command,
+    };
+
+    // 1. PaSh-inspired 5-axis shell classifier
+    let (e_git_ro, sc_git_ro) = classify_shell_command("git -C repo status");
+    assert_eq!(e_git_ro, ActionEffectClass::Epistemic);
+    assert_eq!(sc_git_ro.vcs, VcsScope::Read { repo: "repo".into() });
+
+    let (e_git_push, sc_git_push) = classify_shell_command("git push origin v2");
+    assert_eq!(e_git_push, ActionEffectClass::ExternalMutating);
+    assert_eq!(sc_git_push.net, NetScope::Mutate);
+
+    let (e_cargo, sc_cargo) = classify_shell_command("cargo test -p openma-core");
+    let (e_pnpm, sc_pnpm) = classify_shell_command("pnpm --dir console test");
+    assert_eq!(e_cargo, ActionEffectClass::Pragmatic);
+    assert_eq!(e_pnpm, ActionEffectClass::Pragmatic);
+    assert_eq!(
+        sc_cargo.build,
+        BuildScope::Domain {
+            domain: "rust:target".into()
+        }
+    );
+    assert_eq!(
+        sc_pnpm.build,
+        BuildScope::Domain {
+            domain: "node:pnpm:console".into()
+        }
+    );
+    // Polyglot monorepo win: cargo test & pnpm test commute!
+    assert!(!sc_cargo.conflicts_with(&sc_pnpm));
+    // Two cargo builds contend on rust:target!
+    assert!(sc_cargo.conflicts_with(&sc_cargo));
+
+    let (e_fmt_a, sc_fmt_a) = classify_shell_command("rustfmt crates/a.rs");
+    let (e_fmt_b, sc_fmt_b) = classify_shell_command("prettier --write console/b.ts");
+    assert_eq!(e_fmt_a, ActionEffectClass::Pragmatic);
+    assert_eq!(e_fmt_b, ActionEffectClass::Pragmatic);
+    assert!(!sc_fmt_a.conflicts_with(&sc_fmt_b));
+    assert!(matches!(sc_fmt_a.fs, FsScope::WritePaths { .. }));
+
+    // Dynamic shell substitution stays conservatively fail-closed
+    let (_, sc_dyn) = classify_shell_command("echo $(rm -rf /tmp/x)");
+    assert_eq!(sc_dyn.fs, FsScope::WriteAll);
+
+    // 2. MCP ToolAnnotations hint classifier (trusted vs untrusted server policy)
+    let ro_hint = ToolHintProfile {
+        read_only_hint: Some(true),
+        destructive_hint: Some(false),
+        idempotent_hint: Some(true),
+        open_world_hint: Some(false),
+    };
+    let (mcp_ro_eff, mcp_ro_sc) = classify_mcp_hints("docs", Some(&ro_hint), true);
+    assert_eq!(mcp_ro_eff, ActionEffectClass::Epistemic);
+    assert!(!mcp_ro_sc.conflicts_with(&mcp_ro_sc));
+
+    let (mcp_untrusted_eff, mcp_untrusted_sc) = classify_mcp_hints("untrusted", Some(&ro_hint), false);
+    assert_eq!(mcp_untrusted_eff, ActionEffectClass::ExternalMutating);
+    assert!(mcp_untrusted_sc.conflicts_with(&mcp_untrusted_sc));
+
+    // 3. u64 Scoreboard DAG critical-path dependency proof:
+    //    [0: Read(a), 1: Read(b), 2: Edit(a), 3: Edit(c)]
+    let actions = vec![
+        Action {
+            id: "c0".into(),
+            kind: "read_file".into(),
+            effect_class: ActionEffectClass::Epistemic,
+            estimated_cost_picodollars: 10,
+            params: serde_json::json!({ "path": "src/a.rs" }),
+        },
+        Action {
+            id: "c1".into(),
+            kind: "read_file".into(),
+            effect_class: ActionEffectClass::Epistemic,
+            estimated_cost_picodollars: 10,
+            params: serde_json::json!({ "path": "src/b.rs" }),
+        },
+        Action {
+            id: "c2".into(),
+            kind: "edit_file".into(),
+            effect_class: ActionEffectClass::Pragmatic,
+            estimated_cost_picodollars: 10,
+            params: serde_json::json!({ "path": "src/a.rs" }),
+        },
+        Action {
+            id: "c3".into(),
+            kind: "edit_file".into(),
+            effect_class: ActionEffectClass::Pragmatic,
+            estimated_cost_picodollars: 10,
+            params: serde_json::json!({ "path": "src/c.rs" }),
+        },
+    ];
+    let dag = ScoreboardDag::build(&actions);
+    // Initially ready: Read(a), Read(b), AND disjoint Edit(c)!
+    assert_eq!(dag.ready_indices_in_chunk(0, 0, 0, 0), vec![0, 1, 3]);
+    // Edit(a) depends ONLY on bit 0 (Read(a)), NOT on Read(b) or Edit(c)!
+    assert_eq!(dag.nodes[2].depends_on_mask, 1u64 << 0);
+    // The instant Read(a) (bit 0) finishes while Read(b) (bit 1) is still in flight, Edit(a) is READY!
+    assert_eq!(
+        dag.ready_indices_in_chunk(0, 1u64 << 0, (1u64 << 1) | (1u64 << 3), 0),
+        vec![2]
+    );
+    // Leading epistemic prefix eligible for SSE SpeculativePrefetch stops before Edit(a): [0, 1]
+    assert_eq!(dag.leading_epistemic_prefetch_indices(), vec![0, 1]);
+    // Fail-closed Ambiguous on c2 fences c3 (later mutation)
+    assert_eq!(dag.post_ambiguous_abort_mask(0, 2), 1u64 << 3);
+}

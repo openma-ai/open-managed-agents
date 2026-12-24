@@ -197,6 +197,61 @@ impl<S: StoragePort> VercelStatelessStepHandler<S> {
                         .await?;
                     report.parked_cold += 1;
                 }
+                StatelessTransition::DispatchBundle { actions, dag, .. } => {
+                    let count = actions.len() as u64;
+                    let call_evs: Vec<NewEventInput> = actions
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, action)| {
+                            let node = &dag.nodes[idx];
+                            NewEventInput {
+                                event_id: format!("ev_v_call_{}", action.id),
+                                event_type: "agent.custom_tool_use".to_string(),
+                                dedupe_key: Some(format!("v_call:{}:e{}", action.id, lease.epoch)),
+                                payload: serde_json::json!({
+                                    "call_id": action.id,
+                                    "tool_name": action.params.get("tool_name").cloned().unwrap_or_else(|| serde_json::json!(action.kind)),
+                                    "arguments": action.params,
+                                    "scoreboard": {
+                                        "index": node.index,
+                                        "depends_on_mask": node.depends_on_mask,
+                                        "scope": node.scope,
+                                    },
+                                }),
+                                is_user_input: false,
+                                created_at_ms: now_ms,
+                            }
+                        })
+                        .collect();
+                    let patch = ThreadHeadPatch {
+                        expected_applied_seq: head.applied_seq,
+                        next_settled_seq: None,
+                        next_calls_settled_seq: None,
+                        next_consumed_input_seq: Some(head.last_input_seq),
+                        next_phase: "waiting_tools".to_string(),
+                        next_ready_kind: "none".to_string(),
+                        next_wake_at_ms: None,
+                        next_open_calls_count: count,
+                        next_active_turn_id: Some(episode_id),
+                        now_ms,
+                    };
+                    let (h2, _) = self
+                        .store
+                        .commit_runner_events(&key, &self.worker_id, lease.epoch, &call_evs, &patch)
+                        .await?;
+                    self.store
+                        .park_thread_for_calls(
+                            &key,
+                            &self.worker_id,
+                            lease.epoch,
+                            h2.applied_seq,
+                            head.last_input_seq,
+                            count,
+                            now_ms,
+                        )
+                        .await?;
+                    report.parked_cold += 1;
+                }
                 StatelessTransition::Complete { output, .. } => {
                     let msg_ev = NewEventInput {
                         event_id: format!("ev_v_msg_{}_e{}", key.thread_id, lease.epoch),
