@@ -54,8 +54,8 @@ obligation INV-S5 {
 
 obligation INV-S6 {
   category: Safety,
-  description: "Console headless stream auth fencing, monotonic watermarks, and fail-closed Ambiguous submit",
-  formal: "Live/Connecting/Reconnecting stream and in-flight mutations require `auth == Authenticated`; `submit == UnknownOutcome` blocks blind resubmission and tool approval submission until server watermark snapshot reconciliation succeeds or stream closes",
+  description: "Console headless stream auth fencing and fail-closed Ambiguous submit (server-authoritative opaque cursors)",
+  formal: "Live/Connecting/Reconnecting stream and in-flight mutations require `auth == Authenticated`; `submit == UnknownOutcome` blocks blind resubmission and tool approval submission until server CMA events page sync succeeds or stream closes",
   modules: ["console/engine/src/generated/console_session_stream_v1.ts", "console/engine/src/session-engine.ts"],
   gate: "Slot 2 (ILVM BFS + Mutate) + Effect-TS Engine Vitest Suite",
   anti_vacuity: "anti-vacuity: rejects unauthenticated Live stream invariant violation",
@@ -138,8 +138,8 @@ obligation INV-L3 {
   description: "Console stream reconnects and UnknownOutcome submissions always settle cleanly",
   formal: "Weak fairness: `stream == Reconnecting ~> (Live | Disconnected | Closed)` and `(submit == UnknownOutcome && auth == Authenticated && stream != Closed) ~> (submit == Idle || stream == Closed || auth != Authenticated)`",
   modules: ["console/engine/src/generated/console_session_stream_v1.ts"],
-  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 451 states, 1263 edges, untruncated)",
-  anti_vacuity: "enforces fail-closed UnknownOutcome on Ambiguous submit until server snapshot reconciles",
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 130 states, 336 edges, untruncated)",
+  anti_vacuity: "enforces fail-closed UnknownOutcome on Ambiguous submit until server events page syncs",
 }
 
 obligation INV-L4 {

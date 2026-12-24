@@ -68,7 +68,7 @@ export function parseSseBlocks(buffer: string): {
  *  - `OpenSseStream`         -> `GET  /v1/sessions/:id/events/stream` (drains backlog + live tail)
  *  - `PostUserEvent`         -> `POST /v1/sessions/:id/events` (network/5xx fail-closed to Ambiguous)
  *  - `PostToolConfirmation`  -> `POST /v1/sessions/:id/events` (`user.tool_confirmation`)
- *  - `SyncWatermarkSnapshot` -> `GET  /v1/sessions/:id/events?page=...` (walks CMA `next_page`)
+ *  - `SyncEventsPage`        -> `GET  /v1/sessions/:id/events?page=...` (walks CMA `next_page`)
  */
 export const makeHttpSessionTransportLayer = (
   config: HttpTransportConfig,
@@ -252,10 +252,10 @@ export const makeHttpSessionTransportLayer = (
           }
           return { kind: "PostToolConfirmationOk", value: true };
         }
-        case "SyncWatermarkSnapshot": {
+        case "SyncEventsPage": {
           const ok = await drainCmaPages(headers, signal);
           if (!ok) return { kind: "Rejected" };
-          return { kind: "SyncWatermarkSnapshotOk", value: true };
+          return { kind: "SyncEventsPageOk", value: true };
         }
       }
     } catch {

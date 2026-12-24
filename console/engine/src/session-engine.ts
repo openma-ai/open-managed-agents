@@ -17,14 +17,9 @@ export class EngineTransitionError extends Data.TaggedError("EngineTransitionErr
   readonly message: string;
 }> {}
 
-export interface WatermarkVector {
-  readonly [threadId: string]: number;
-}
-
 export interface ConsoleEngineSnapshot {
   readonly sessionId: string;
   readonly machine: Machine;
-  readonly watermarks: WatermarkVector;
 }
 
 export interface SessionStreamEngineHandle {
@@ -39,10 +34,6 @@ export interface SessionStreamEngineHandle {
     ConsoleEngineSnapshot,
     AuthPluginError | EngineTransitionError | IlvmStepError
   >;
-  readonly receiveThreadEvent: (
-    threadId: string,
-    threadSeq: number,
-  ) => Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError | IlvmStepError>;
   readonly dropStream: Effect.Effect<ConsoleEngineSnapshot, EngineTransitionError | IlvmStepError>;
   readonly submitMessage: Effect.Effect<
     ConsoleEngineSnapshot,
@@ -66,6 +57,8 @@ export interface SessionStreamEngineHandle {
 /**
  * Creates a headless Effect-TS + ILVM session stream engine backed directly by
  * ILVM's native `--adapter effect` (`driveEffect` + `ConsoleSessionStreamPortTag`).
+ * Server is authoritative for ordering and opaque CMA `page`/`next_page` cursors;
+ * the client tracks zero watermark state.
  */
 export const makeSessionStreamEngine = (
   sessionId: string,
@@ -77,7 +70,6 @@ export const makeSessionStreamEngine = (
     const snapshotRef = yield* SubscriptionRef.make<ConsoleEngineSnapshot>({
       sessionId,
       machine: initialMachine(),
-      watermarks: {},
     });
 
     const stepViaGeneratedEffect = (
@@ -109,26 +101,6 @@ export const makeSessionStreamEngine = (
       authenticateFromPlugin: withAuthHeaders({ kind: "StartAuthenticate" }),
       expireAuth: stepViaGeneratedEffect({ kind: "StartExpireAuth" }, {}),
       connect: withAuthHeaders({ kind: "StartConnect" }),
-      receiveThreadEvent: (threadId, threadSeq) =>
-        Effect.gen(function* () {
-          const cur = yield* SubscriptionRef.get(snapshotRef);
-          const prev = cur.watermarks[threadId] ?? 0;
-          if (threadSeq < prev) {
-            return yield* Effect.fail(
-              new EngineTransitionError({
-                code: "WATERMARK_REGRESSION",
-                message: `thread ${threadId} seq ${threadSeq} < ${prev}`,
-              }),
-            );
-          }
-          const next = yield* stepViaGeneratedEffect({ kind: "StartReceiveEvent" }, {});
-          const updated: ConsoleEngineSnapshot = {
-            ...next,
-            watermarks: { ...next.watermarks, [threadId]: threadSeq },
-          };
-          yield* SubscriptionRef.set(snapshotRef, updated);
-          return updated;
-        }),
       dropStream: stepViaGeneratedEffect({ kind: "StartDropStream" }, {}),
       submitMessage: withAuthHeaders({ kind: "StartSubmitMessage" }),
       reconcileAmbiguousSubmit: withAuthHeaders({ kind: "StartReconcileAmbiguousSubmit" }),

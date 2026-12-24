@@ -637,7 +637,7 @@ async fn compact_session(
 
 #[derive(Debug, Deserialize)]
 struct ListEventsQuery {
-    /// CMA-compatible opaque pagination cursor encoding a per-thread `SessionWatermarkVector`.
+    /// CMA-compatible opaque pagination cursor (`oma_p1_...`); server is authoritative.
     page: Option<String>,
     /// Maximum number of events per page (1..=1000, defaults to 1000).
     limit: Option<usize>,
@@ -648,34 +648,19 @@ struct ListEventsQuery {
     /// Single-thread convenience filter (`thread_id` + `after_seq`).
     thread_id: Option<String>,
     after_seq: Option<u64>,
-    /// Legacy/debug explicit watermark JSON map (prefer opaque `page`).
-    watermarks: Option<String>,
 }
 
-fn parse_watermarks(
-    page: Option<&str>,
-    raw_watermarks: Option<&str>,
-) -> Result<SessionWatermarkVector, Response> {
-    if let Some(p) = page.filter(|s| !s.trim().is_empty()) {
-        return SessionWatermarkVector::decode_opaque_page(p).map_err(|e| {
-            json_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_page",
-                format!("invalid opaque page cursor: {e}"),
-            )
-        });
-    }
-    let Some(s) = raw_watermarks.filter(|s| !s.trim().is_empty()) else {
+fn parse_opaque_page(page: Option<&str>) -> Result<SessionWatermarkVector, Response> {
+    let Some(p) = page.filter(|s| !s.trim().is_empty()) else {
         return Ok(SessionWatermarkVector::default());
     };
-    let map: std::collections::BTreeMap<String, u64> = serde_json::from_str(s).map_err(|e| {
+    SessionWatermarkVector::decode_opaque_page(p).map_err(|e| {
         json_error(
             StatusCode::BAD_REQUEST,
-            "invalid_watermarks",
-            format!("invalid watermarks JSON: {e}"),
+            "invalid_page",
+            format!("invalid opaque page cursor: {e}"),
         )
-    })?;
-    Ok(SessionWatermarkVector { threads: map })
+    })
 }
 
 fn parse_type_filter(raw: Option<&str>) -> Option<std::collections::BTreeSet<String>> {
@@ -758,7 +743,7 @@ async fn list_events(
             Err(e) => map_storage_err(e),
         };
     }
-    let wm = match parse_watermarks(query.page.as_deref(), query.watermarks.as_deref()) {
+    let wm = match parse_opaque_page(query.page.as_deref()) {
         Ok(w) => w,
         Err(r) => return r,
     };
@@ -788,7 +773,7 @@ async fn list_thread_events_route(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let wm = match parse_watermarks(query.page.as_deref(), query.watermarks.as_deref()) {
+    let wm = match parse_opaque_page(query.page.as_deref()) {
         Ok(w) => w,
         Err(r) => return r,
     };
@@ -826,10 +811,8 @@ async fn get_thread_head(
 struct StreamQuery {
     /// CMA-compatible opaque cursor to drain from before tailing live events.
     page: Option<String>,
-    /// Optional explicit watermark JSON (legacy/debug; prefer `page`).
-    watermarks: Option<String>,
     /// Set `replay=0` to skip existing history and emit only events committed after connect;
-    /// default (`replay=1` / omitted) drains from `page`/`watermarks` (or seq 0) with zero gaps.
+    /// default (`replay=1` / omitted) drains from `page` (or seq 0) with zero gaps.
     replay: Option<u8>,
 }
 
@@ -850,8 +833,8 @@ async fn open_sse_stream(
     thread_filter: Option<String>,
     query: StreamQuery,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
-    let explicit_cursor = query.page.is_some() || query.watermarks.is_some();
-    let mut wm = parse_watermarks(query.page.as_deref(), query.watermarks.as_deref())?;
+    let explicit_cursor = query.page.is_some();
+    let mut wm = parse_opaque_page(query.page.as_deref())?;
     let drain_backlog = explicit_cursor || query.replay.unwrap_or(1) != 0;
 
     // Subscribe to volatile broadcast doorbell BEFORE querying storage so zero events are lost.

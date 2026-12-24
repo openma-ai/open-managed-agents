@@ -65,6 +65,7 @@ interface EngineBridge {
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => ConsoleEngineSnapshot;
   readonly getEvents: () => ReadonlyArray<LiveEventRecord>;
+  readonly getCursor: () => string | undefined;
   readonly run: (
     action: (h: SessionStreamEngineHandle) => Effect.Effect<ConsoleEngineSnapshot, unknown>,
   ) => void;
@@ -347,7 +348,10 @@ function createEngineBridge(
         nextMessagePayload: () => ({ text: pendingText }),
         onEventsReceived: mergeEvents,
         onCursorChanged: (next) => {
-          lastCursor = next;
+          if (next !== lastCursor) {
+            lastCursor = next;
+            notify();
+          }
         },
       })
     : makeScriptedTransportLayer();
@@ -390,8 +394,9 @@ function createEngineBridge(
           mergeEvents(res.data);
         }
         const nextCur = res.cursor ?? res.next_page;
-        if (nextCur) {
+        if (nextCur && nextCur !== lastCursor) {
           lastCursor = nextCur;
+          notify();
         }
         if (!res.has_more || !res.next_page) {
           break;
@@ -412,6 +417,7 @@ function createEngineBridge(
     },
     getSnapshot: () => current,
     getEvents: () => events,
+    getCursor: () => lastCursor,
     run: (action) => runAction(action),
     syncLiveEvents,
     submitText: (text) => {
@@ -515,6 +521,7 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   );
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
   const events = useSyncExternalStore(bridge.subscribe, bridge.getEvents);
+  const cursor = useSyncExternalStore(bridge.subscribe, bridge.getCursor);
   const state = snapshot.machine.state;
   const turns = useMemo(() => projectEventsToTurns(events), [events]);
 
@@ -526,19 +533,6 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const activeSessionMeta = cpState.sessions.find((s) => s.session_id === activeSessionId);
   const activeAgentMeta = cpState.agents.find(
     (a) => a.agent_id === (activeSessionMeta?.agent_id ?? "agt_v2_demo"),
-  );
-
-  const effectiveWatermarks: Record<string, number> = { ...snapshot.watermarks };
-  for (const ev of events) {
-    effectiveWatermarks[ev.thread_id] = Math.max(
-      effectiveWatermarks[ev.thread_id] ?? 0,
-      ev.thread_seq,
-    );
-  }
-  const watermarkEntries = Object.entries(effectiveWatermarks);
-  const maxWatermarkSeq = watermarkEntries.reduce(
-    (acc, [, seq]) => Math.max(acc, seq),
-    state.watermark_seq,
   );
 
   const sessionRunning = turns.some((t) => t.status === "running");
@@ -832,12 +826,8 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                         onClick={() => setShowInspector(true)}
                       />
                       <Badge
-                        label={
-                          watermarkEntries.length > 0
-                            ? watermarkEntries.map(([t, s]) => `${t}:${s}`).join(" ")
-                            : `main:${maxWatermarkSeq}`
-                        }
-                        title="Per-thread watermark"
+                        label={`${events.length} Events`}
+                        title={cursor ? `Opaque CMA cursor: ${cursor}` : "Server-authoritative event log"}
                       />
                     </div>
 
@@ -1066,11 +1056,9 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                         <dd className="font-mono text-xs">{state.reconnect_epoch}</dd>
                       </div>
                       <div className="console-property-row">
-                        <dt>Watermark</dt>
-                        <dd className="font-mono text-xs">
-                          {watermarkEntries.length > 0
-                            ? watermarkEntries.map(([t, s]) => `${t}:${s}`).join(", ")
-                            : `main:${maxWatermarkSeq}`}
+                        <dt>Cursor</dt>
+                        <dd className="font-mono text-xs truncate" title={cursor ?? "none"}>
+                          {cursor ? `${cursor.slice(0, 18)}…` : "—"}
                         </dd>
                       </div>
                       <div className="console-property-row">

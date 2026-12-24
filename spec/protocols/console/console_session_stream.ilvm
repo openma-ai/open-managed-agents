@@ -1,11 +1,12 @@
 // Open Managed Agents v2 — Console Headless Session Stream Protocol
 //
 // Compiled to TypeScript for `console/engine` and driven by Effect-TS (`Stream`,
-// `SubscriptionRef`, `Schedule`, `Layer`). Enforces:
-//   - Strictly monotonic client watermark cursor (`watermark_seq`)
+// `SubscriptionRef`, `Schedule`, `Layer`). Server is authoritative for event ordering
+// and opaque CMA `page`/`next_page` cursors (zero client-side watermark tracking).
+// Enforces:
 //   - Auth boundary fencing (Unauthenticated / Expired halts streams & mutations)
-//   - Fail-closed `UnknownOutcome` submission (no blind auto-retry before server sync;
-//     sync failure degrades cleanly to Reconnecting/Closed rather than livelocking)
+//   - Fail-closed `UnknownOutcome` submission (no blind auto-retry before server
+//     page sync; sync failure degrades cleanly to Closed rather than livelocking)
 //   - CALM `closed_rank` absorbing terminal close
 
 module console_session_stream version 1
@@ -20,7 +21,6 @@ state ConsoleSessionStream {
   stream: StreamState = Disconnected,
   submit: SubmitState = Idle,
   approval: ApprovalState = NoApproval,
-  monotonic watermark_seq: u64 = 0,
   monotonic reconnect_epoch: u64 = 0,
   monotonic closed_rank: u64 = 0,
   ever_live: bool = false,
@@ -30,7 +30,7 @@ effects {
   readonly open_sse_stream() -> bool;
   mutating post_user_event() -> bool;
   mutating post_tool_confirmation() -> bool;
-  readonly sync_watermark_snapshot() -> bool;
+  readonly sync_events_page() -> bool;
 }
 
 invariant INV_CSS_STREAM_REQUIRES_AUTH "Connecting, Live, or Reconnecting stream requires Authenticated session" {
@@ -43,10 +43,6 @@ invariant INV_CSS_MUTATIONS_REQUIRE_AUTH "In-flight submissions and approvals re
 
 invariant INV_CSS_LIVE_HAS_EPOCH "Live SSE stream always has a positive reconnect_epoch" {
   (stream == Live) => (reconnect_epoch >= 1)
-}
-
-invariant INV_CSS_WATERMARK_REQUIRES_CONNECT "Watermark only advances after at least one Live connection" {
-  (watermark_seq > 0) => ever_live
 }
 
 invariant INV_CSS_APPROVAL_REQUIRES_CONNECT "Tool approval prompts only appear after at least one Live connection" {
@@ -117,11 +113,6 @@ flow connect() requires auth == Authenticated && (stream == Disconnected || stre
   return Ok();
 }
 
-flow receive_event() requires auth == Authenticated && stream == Live && watermark_seq < 3 {
-  watermark_seq = watermark_seq + 1;
-  return Ok();
-}
-
 flow drop_stream() requires auth == Authenticated && stream == Live {
   stream = Reconnecting;
   return Ok();
@@ -144,9 +135,9 @@ flow submit_message() requires auth == Authenticated && stream == Live && submit
 }
 
 flow reconcile_ambiguous_submit() requires auth == Authenticated && submit == UnknownOutcome && closed_rank == 0 {
-  @reconcile_submit let synced = perform sync_watermark_snapshot() on {
+  @reconcile_submit let synced = perform sync_events_page() on {
     Rejected => {
-      // Fail-closed: snapshot sync failed; close session view cleanly for manual refresh
+      // Fail-closed: server events page sync failed; close session view cleanly for manual refresh
       stream = Closed;
       closed_rank = 1;
       if approval == Submitting {
@@ -164,9 +155,6 @@ flow reconcile_ambiguous_submit() requires auth == Authenticated && submit == Un
     }
   };
   if synced {
-    if watermark_seq < 3 {
-      watermark_seq = watermark_seq + 1;
-    }
     submit = Idle;
   } else {
     stream = Closed;

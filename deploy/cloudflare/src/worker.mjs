@@ -843,19 +843,12 @@ export default {
 
         let watermarks = {};
         const rawPage = url.searchParams.get("page");
-        const rawWm = url.searchParams.get("watermarks");
         if (rawPage) {
           const decoded = dispatchWasm({ op: "decode_opaque_page", page: rawPage }).parsed;
           if (!decoded.ok) {
             return errorResp(400, "invalid_page", decoded.error || "invalid opaque page cursor");
           }
           watermarks = decoded.result?.threads || {};
-        } else if (rawWm) {
-          try {
-            watermarks = JSON.parse(rawWm);
-          } catch {
-            return errorResp(400, "invalid_watermarks", "invalid watermarks JSON");
-          }
         }
 
         let rows = [];
@@ -910,19 +903,12 @@ export default {
       const sessionId = decodeURIComponent(streamMatch[1]);
       let watermarks = {};
       const rawPage = url.searchParams.get("page");
-      const rawWm = url.searchParams.get("watermarks");
       if (rawPage) {
         const decoded = dispatchWasm({ op: "decode_opaque_page", page: rawPage }).parsed;
         if (!decoded.ok) {
           return errorResp(400, "invalid_page", decoded.error || "invalid opaque page cursor");
         }
         watermarks = decoded.result?.threads || {};
-      } else if (rawWm) {
-        try {
-          watermarks = JSON.parse(rawWm);
-        } catch {
-          return errorResp(400, "invalid_watermarks", "invalid watermarks JSON");
-        }
       }
       const { results } = await env.DB.prepare(
         "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
