@@ -364,6 +364,27 @@ describe("ManagedNodeHarnessRuntime", () => {
       expect(enqueued).toEqual(["call1"]);
     });
 
+    it("does not make an earlier dispatch wait for a later call to be recorded", async () => {
+      const secondWrite = Promise.withResolvers<void>();
+      let writes = 0;
+      const { runtime, enqueued } = await setup(async () => {
+        if (++writes === 2) await secondWrite.promise;
+      });
+      const signal = new AbortController().signal;
+      const first = runtime.toolDispatcher!.dispatch(call, signal);
+      const secondCall = { ...call, toolCallId: "call2" };
+      runtime.broadcast({ type: "agent.tool_use", id: secondCall.toolCallId, name: secondCall.toolName, input: secondCall.args });
+      const second = runtime.toolDispatcher!.dispatch(secondCall, signal);
+      try {
+        await first;
+        expect(enqueued).toEqual(["call1"]);
+      } finally {
+        secondWrite.resolve();
+      }
+      await second;
+      expect(enqueued).toEqual(["call1", "call2"]);
+    });
+
     it("never enqueues when projecting the call fails", async () => {
       const { runtime, enqueued } = await setup(async () => { throw new Error("projection failed"); });
       await expect(runtime.toolDispatcher!.dispatch(call, new AbortController().signal)).rejects.toThrow("projection failed");
