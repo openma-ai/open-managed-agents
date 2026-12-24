@@ -13,6 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use openma_core::bonds::ModelDescriptor;
+use openma_core::metering::{
+    MemoryAuditOp, estimate_turn_cost_picodollars, normalize_memory_path, verify_memory_audit_rv,
+};
 use openma_core::pomdp::{
     Action, ActionEffectClass, Belief, Budget, COMPACTION_DRAFT_KV_NAMESPACE,
     CompactionCutDecision, CompactionDraft, CompactionMode, CompactionPolicy, Episode, History,
@@ -22,7 +25,8 @@ use openma_core::pomdp::{
     infer_action_scope, micro_compact_events, reconstruct_episode, reduce_stateless_step,
     slice_events_for_active_window, verify_compaction_cutover_rv,
 };
-use openma_core::protocol::{SessionEventRecord, SessionThreadHead};
+use openma_core::protocol::{SessionEventRecord, SessionThreadHead, UsageEventRecord};
+use sha2::{Digest, Sha256};
 use openma_storage::prefetch::{
     DEFAULT_PREFETCH_TTL_MS, InMemoryPrefetchStore, PrefetchStagingPort,
 };
@@ -550,6 +554,11 @@ impl BrainRunner {
         };
         let effective_compaction =
             CompactionPolicy::resolve_for_session(&session_config, &self.config.compaction);
+        let session_memory_store_id = session_config
+            .get("memory_store_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         // Refresh head under our newly acquired lease
         if let Ok(fresh) = self.storage.read_head(key).await {
@@ -897,6 +906,7 @@ impl BrainRunner {
                     &effective_compaction,
                     &episode,
                     &mcp_ctx,
+                    session_memory_store_id.as_deref(),
                 );
 
                 // Stream model response while launching zero-canonical-pollution Speculative Prefetch
@@ -999,6 +1009,31 @@ impl BrainRunner {
                     }
                 };
 
+                // Record immutable fixed-point token & picodollar metering ledger (`usage_events`, table #16)
+                if turn_out.input_tokens > 0 || turn_out.output_tokens > 0 {
+                    let cost_picodollars = estimate_turn_cost_picodollars(
+                        &descriptor.provider,
+                        &descriptor.model,
+                        turn_out.input_tokens,
+                        turn_out.output_tokens,
+                        turn_out.cache_read_input_tokens,
+                        turn_out.cache_creation_input_tokens,
+                    );
+                    let usage_ev = UsageEventRecord {
+                        workspace_id: key.workspace_id.clone(),
+                        usage_event_id: self.next_ev_id("usage"),
+                        session_id: key.session_id.clone(),
+                        thread_id: key.thread_id.clone(),
+                        provider: descriptor.provider.clone(),
+                        model: descriptor.model.clone(),
+                        input_tokens: turn_out.input_tokens,
+                        output_tokens: turn_out.output_tokens,
+                        cost_picodollars,
+                        created_at_ms: self.now_ms(),
+                    };
+                    let _ = self.storage.record_usage_event(usage_ev).await;
+                }
+
                 let transition = reduce_stateless_step(
                     turn_id.clone(),
                     epoch,
@@ -1010,6 +1045,75 @@ impl BrainRunner {
                 );
 
                 match transition {
+                    StatelessTransition::DispatchAction { action, .. }
+                        if matches!(
+                            action.kind.as_str(),
+                            "memory_list" | "memory_read" | "memory_write"
+                        ) =>
+                    {
+                        let obs = self
+                            .execute_memory_tool_action(
+                                key,
+                                session_memory_store_id.as_deref(),
+                                &action,
+                            )
+                            .await;
+                        let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+                        let t_now = self.now_ms();
+                        let batch = vec![
+                            NewEventInput {
+                                event_id: self.next_ev_id("tu"),
+                                event_type: "agent.tool_use".to_string(),
+                                dedupe_key: None,
+                                payload: serde_json::json!({
+                                    "call_id": action.id,
+                                    "name": action.kind,
+                                    "effect_class": action.effect_class,
+                                    "input": action.params
+                                }),
+                                is_user_input: false,
+                                created_at_ms: t_now,
+                            },
+                            NewEventInput {
+                                event_id: self.next_ev_id("tr"),
+                                event_type: "agent.tool_result".to_string(),
+                                dedupe_key: Some(format!("res:{}", action.id)),
+                                payload: serde_json::json!({
+                                    "call_id": action.id,
+                                    "name": action.kind,
+                                    "observation": obs_json
+                                }),
+                                is_user_input: false,
+                                created_at_ms: t_now,
+                            },
+                        ];
+                        if self
+                            .commit_with_steering_refresh(
+                                key,
+                                epoch,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                &batch,
+                                |seq| ThreadHeadPatch {
+                                    expected_applied_seq: seq,
+                                    next_settled_seq: None,
+                                    next_calls_settled_seq: Some(seq + 2),
+                                    next_consumed_input_seq: Some(consumed_input_seq),
+                                    next_phase: "running".to_string(),
+                                    next_ready_kind: "none".to_string(),
+                                    next_wake_at_ms: None,
+                                    next_open_calls_count: 0,
+                                    next_active_turn_id: Some(turn_id.clone()),
+                                    now_ms: t_now + 1,
+                                },
+                            )
+                            .await
+                            .is_err()
+                        {
+                            let _ = env_bond.release_and_tombstone();
+                            return;
+                        }
+                    }
                     StatelessTransition::DispatchAction { action, .. }
                         if action.kind == "tool_search" =>
                     {
@@ -2067,6 +2171,107 @@ impl BrainRunner {
         });
     }
 
+    async fn execute_memory_tool_action(
+        &self,
+        key: &ThreadKey,
+        memory_store_id: Option<&str>,
+        action: &Action,
+    ) -> Observation {
+        let Some(store_id) = memory_store_id else {
+            return Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({
+                    "ok": false,
+                    "error": "no memory_store_id configured on this session"
+                }),
+                cost_picodollars: 0,
+            };
+        };
+        let payload = match action.kind.as_str() {
+            "memory_list" => match self.storage.list_memories(&key.workspace_id, store_id).await {
+                Ok(items) => serde_json::json!({ "ok": true, "store_id": store_id, "memories": items }),
+                Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+            },
+            "memory_read" => {
+                let raw_path = action.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                match normalize_memory_path(raw_path) {
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                    Ok(path) => match self
+                        .storage
+                        .get_memory_by_path(&key.workspace_id, store_id, &path)
+                        .await
+                    {
+                        Ok(Some((mem, head_ver))) => serde_json::json!({
+                            "ok": true,
+                            "memory": mem,
+                            "content": head_ver.as_ref().and_then(|v| v.inline_content.clone()),
+                            "redacted_at_ms": head_ver.as_ref().and_then(|v| v.redacted_at_ms),
+                            "version_id": head_ver.as_ref().map(|v| v.version_id.clone()),
+                        }),
+                        Ok(None) => serde_json::json!({ "ok": false, "error": "not_found", "path": path }),
+                        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+                    },
+                }
+            }
+            "memory_write" => {
+                let raw_path = action.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let content = action
+                    .params
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let expected_version = action
+                    .params
+                    .get("expected_version")
+                    .and_then(|v| v.as_u64());
+                match normalize_memory_path(raw_path) {
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                    Ok(path) => {
+                        let _ = verify_memory_audit_rv(MemoryAuditOp::WriteVersion);
+                        let mut h = Sha256::new();
+                        h.update(content.as_bytes());
+                        let sha = hex::encode(h.finalize());
+                        let mem_id = self.next_ev_id("mem");
+                        let ver_id = self.next_ev_id("mver");
+                        match self
+                            .storage
+                            .write_memory_cas(
+                                &key.workspace_id,
+                                store_id,
+                                &mem_id,
+                                &path,
+                                expected_version,
+                                &ver_id,
+                                content,
+                                &sha,
+                                self.now_ms(),
+                            )
+                            .await
+                        {
+                            Ok((mem, ver)) => serde_json::json!({
+                                "ok": true,
+                                "memory": mem,
+                                "version_id": ver.version_id
+                            }),
+                            Err(StorageError::CasConflict { detail, .. }) => serde_json::json!({
+                                "ok": false,
+                                "error": "cas_conflict",
+                                "detail": detail
+                            }),
+                            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                }
+            }
+            _ => serde_json::json!({ "ok": false, "error": "unsupported memory action" }),
+        };
+        Observation::Deterministic {
+            action_id: action.id.clone(),
+            payload,
+            cost_picodollars: 0,
+        }
+    }
+
     async fn execute_env_action_with_prefetch(
         &self,
         key: &ThreadKey,
@@ -2486,6 +2691,7 @@ fn project_belief(
     policy: &CompactionPolicy,
     episode: &Episode,
     mcp_ctx: &McpCatalogSnapshot,
+    memory_store_id: Option<&str>,
 ) -> Belief {
     let (compaction_summary, active_events) = slice_events_for_active_window(events, base_seq);
     let micro_compacted = micro_compact_events(
@@ -2526,6 +2732,9 @@ fn project_belief(
     });
     if let Some(summary) = compaction_summary {
         projected["compaction_summary"] = serde_json::Value::String(summary);
+    }
+    if let Some(ms_id) = memory_store_id {
+        projected["memory_store_id"] = serde_json::Value::String(ms_id.to_string());
     }
     if !mcp_ctx.is_empty() {
         projected["mcp_catalog"] = mcp_ctx.to_context_json();

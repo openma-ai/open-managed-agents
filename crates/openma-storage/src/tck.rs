@@ -5,7 +5,8 @@
 //! millisecond pagination tests against ANY `StoragePort` implementation.
 
 use openma_core::protocol::{
-    AgentRecord, BondRecord, CredentialRecord, SessionRecord, SessionWatermarkVector, VaultRecord,
+    AgentRecord, BondRecord, CredentialRecord, FileRecord, MemoryStoreRecord, SessionRecord,
+    SessionWatermarkVector, UsageEventRecord, VaultRecord,
 };
 
 use crate::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
@@ -553,4 +554,152 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
             .unwrap()
             .is_none()
     );
+
+    // 9. Remaining Pure Kernel Tables (#9-#14 & #16): Skills, Files, Strong-Consistent Memory Audit, Usage Metering!
+    let (sk1, sv1) = store
+        .upsert_skill_version(
+            &ws,
+            &format!("sk_{ns}_1"),
+            "Rust FVDD Skill",
+            "blob://sk/v1",
+            "sha_sk_v1",
+            40_000,
+        )
+        .await
+        .expect("upsert skill v1");
+    assert_eq!(sk1.latest_version, 1);
+    assert_eq!(sv1.version, 1);
+    let (sk2, sv2) = store
+        .upsert_skill_version(
+            &ws,
+            &sk1.skill_id,
+            "Rust FVDD Skill v2",
+            "blob://sk/v2",
+            "sha_sk_v2",
+            40_010,
+        )
+        .await
+        .expect("upsert skill v2");
+    assert_eq!(sk2.latest_version, 2);
+    assert_eq!(sv2.version, 2);
+    assert_eq!(store.list_skills(&ws).await.unwrap().len(), 1);
+    assert_eq!(store.list_skill_versions(&ws, &sk1.skill_id).await.unwrap().len(), 2);
+
+    let file = FileRecord {
+        workspace_id: ws.clone(),
+        file_id: format!("file_{ns}_1"),
+        filename: "spec.md".to_string(),
+        mime_type: "text/markdown".to_string(),
+        size_bytes: 128,
+        blob_key: "blob://files/spec".to_string(),
+        sha256: "sha_file_1".to_string(),
+        created_at_ms: 40_100,
+    };
+    store.create_file(file.clone()).await.expect("create_file");
+    assert_eq!(store.get_file(&ws, &file.file_id).await.unwrap(), Some(file.clone()));
+    assert_eq!(store.list_files(&ws).await.unwrap().len(), 1);
+
+    let ms = MemoryStoreRecord {
+        workspace_id: ws.clone(),
+        store_id: format!("ms_{ns}_1"),
+        name: "Agent Architecture Memory".to_string(),
+        description: Some("Strong-consistent versioned notes".to_string()),
+        created_at_ms: 40_200,
+        updated_at_ms: 40_200,
+    };
+    store.create_memory_store(ms.clone()).await.expect("create_memory_store");
+    assert_eq!(store.list_memory_stores(&ws).await.unwrap().len(), 1);
+
+    // CAS v0 -> v1 create
+    let (m1, mv1) = store
+        .write_memory_cas(
+            &ws,
+            &ms.store_id,
+            &format!("mem_{ns}_1"),
+            "/notes/arch.md",
+            None,
+            &format!("mver_{ns}_1"),
+            "v1 body",
+            "sha_m1",
+            40_210,
+        )
+        .await
+        .expect("write_memory_cas v1");
+    assert_eq!(m1.version, 1);
+    assert_eq!(mv1.version, 1);
+
+    // Stale expected_version=0 MUST conflict (`INV-S12`)!
+    assert!(matches!(
+        store
+            .write_memory_cas(
+                &ws,
+                &ms.store_id,
+                &format!("mem_{ns}_dup"),
+                "/notes/arch.md",
+                Some(0),
+                &format!("mver_{ns}_stale"),
+                "stale overwrite",
+                "sha_stale",
+                40_215,
+            )
+            .await,
+        Err(StorageError::CasConflict { .. })
+    ));
+
+    // Exact expected_version=1 -> v2 succeeds and appends immutable audit version 2!
+    let (m2, mv2) = store
+        .write_memory_cas(
+            &ws,
+            &ms.store_id,
+            &m1.memory_id,
+            "/notes/arch.md",
+            Some(1),
+            &format!("mver_{ns}_2"),
+            "v2 body updated",
+            "sha_m2",
+            40_220,
+        )
+        .await
+        .expect("write_memory_cas v2");
+    assert_eq!(m2.version, 2);
+    assert_eq!(m2.memory_id, m1.memory_id);
+    assert_eq!(mv2.version, 2);
+    assert_eq!(
+        store.list_memory_versions(&ws, &ms.store_id, &m1.memory_id).await.unwrap().len(),
+        2
+    );
+
+    // Absorbing audit redaction of v1 nulls inline_content & content_sha256 permanently!
+    let red1 = store
+        .redact_memory_version(&ws, &ms.store_id, &mv1.version_id, 40_300)
+        .await
+        .unwrap()
+        .expect("redacted v1");
+    assert_eq!(red1.inline_content, None);
+    assert_eq!(red1.content_sha256, None);
+    assert_eq!(red1.redacted_at_ms, Some(40_300));
+    // Re-redacting is idempotent & preserves original redacted_at_ms
+    let red1_again = store
+        .redact_memory_version(&ws, &ms.store_id, &mv1.version_id, 40_999)
+        .await
+        .unwrap()
+        .expect("redacted v1 idempotent");
+    assert_eq!(red1_again.redacted_at_ms, Some(40_300));
+
+    // Usage metering ledger (#16)
+    let ue = UsageEventRecord {
+        workspace_id: ws.clone(),
+        usage_event_id: format!("ue_{ns}_1"),
+        session_id: sess.clone(),
+        thread_id: "main".to_string(),
+        provider: "anthropic".to_string(),
+        model: "claude-sonnet-4-6".to_string(),
+        input_tokens: 1200,
+        output_tokens: 300,
+        cost_picodollars: 8_100_000_000,
+        created_at_ms: 40_400,
+    };
+    store.record_usage_event(ue.clone()).await.expect("record_usage_event");
+    assert_eq!(store.list_usage_events(&ws, Some(&sess)).await.unwrap(), vec![ue]);
+    assert_eq!(store.list_usage_events(&ws, Some("sess_other")).await.unwrap().len(), 0);
 }

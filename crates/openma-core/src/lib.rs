@@ -9,6 +9,7 @@
 
 pub mod bonds;
 pub mod generated;
+pub mod metering;
 pub mod pomdp;
 pub mod protocol;
 pub mod schema;

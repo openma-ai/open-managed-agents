@@ -14,8 +14,9 @@ pub mod tck;
 
 use async_trait::async_trait;
 use openma_core::protocol::{
-    AgentRecord, BondRecord, CredentialRecord, SessionEventRecord, SessionRecord,
-    SessionThreadHead, SessionThreadLease, SessionWatermarkVector, VaultRecord,
+    AgentRecord, BondRecord, CredentialRecord, FileRecord, MemoryRecord, MemoryStoreRecord,
+    MemoryVersionRecord, SessionEventRecord, SessionRecord, SessionThreadHead, SessionThreadLease,
+    SessionWatermarkVector, SkillRecord, SkillVersionRecord, UsageEventRecord, VaultRecord,
 };
 use thiserror::Error;
 
@@ -284,4 +285,105 @@ pub trait StoragePort: Send + Sync {
         vault_id: &str,
         credential_id: &str,
     ) -> Result<bool, StorageError>;
+
+    // --- Pure Kernel Tables #9-#10 (`skills`, `skill_versions`) ---
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_skill_version(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+        name: &str,
+        blob_key: &str,
+        sha256: &str,
+        now_ms: i64,
+    ) -> Result<(SkillRecord, SkillVersionRecord), StorageError>;
+    async fn list_skills(&self, workspace_id: &str) -> Result<Vec<SkillRecord>, StorageError>;
+    async fn list_skill_versions(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+    ) -> Result<Vec<SkillVersionRecord>, StorageError>;
+
+    // --- Pure Kernel Table #11 (`files`) ---
+
+    async fn create_file(&self, file: FileRecord) -> Result<FileRecord, StorageError>;
+    async fn get_file(
+        &self,
+        workspace_id: &str,
+        file_id: &str,
+    ) -> Result<Option<FileRecord>, StorageError>;
+    async fn list_files(&self, workspace_id: &str) -> Result<Vec<FileRecord>, StorageError>;
+
+    // --- Pure Kernel Tables #12-#14 (`memory_stores`, `memories`, `memory_versions`, INV-S12) ---
+
+    async fn create_memory_store(
+        &self,
+        store: MemoryStoreRecord,
+    ) -> Result<MemoryStoreRecord, StorageError>;
+    async fn get_memory_store(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+    ) -> Result<Option<MemoryStoreRecord>, StorageError>;
+    async fn list_memory_stores(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<MemoryStoreRecord>, StorageError>;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_memory_cas(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        memory_id: &str,
+        path: &str,
+        expected_version: Option<u64>,
+        version_id: &str,
+        inline_content: &str,
+        content_sha256: &str,
+        now_ms: i64,
+    ) -> Result<(MemoryRecord, MemoryVersionRecord), StorageError>;
+
+    async fn get_memory_by_path(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        path: &str,
+    ) -> Result<Option<(MemoryRecord, Option<MemoryVersionRecord>)>, StorageError>;
+
+    async fn list_memories(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+    ) -> Result<Vec<MemoryRecord>, StorageError>;
+
+    async fn list_memory_versions(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        memory_id: &str,
+    ) -> Result<Vec<MemoryVersionRecord>, StorageError>;
+
+    /// Strictly absorbing GDPR/compliance audit redaction (`INV-S12`): nulls `inline_content`
+    /// & `content_sha256` and stamps `redacted_at_ms` once (idempotent if already redacted).
+    async fn redact_memory_version(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        version_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<MemoryVersionRecord>, StorageError>;
+
+    // --- Pure Kernel Table #16 (`usage_events`) ---
+
+    async fn record_usage_event(
+        &self,
+        event: UsageEventRecord,
+    ) -> Result<UsageEventRecord, StorageError>;
+    async fn list_usage_events(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Vec<UsageEventRecord>, StorageError>;
 }

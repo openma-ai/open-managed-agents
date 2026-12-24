@@ -408,3 +408,27 @@ pub fn build_upsert_credential_batch(
         ],
     }]
 }
+
+/// D1 `usage_events` append-only metering insert (`usage_events`, table #16).
+pub fn build_record_usage_event_batch(
+    ev: &openma_core::protocol::UsageEventRecord,
+) -> Vec<D1Statement> {
+    vec![D1Statement {
+        sql: "INSERT INTO usage_events \
+              (workspace_id, usage_event_id, session_id, thread_id, provider, model, input_tokens, output_tokens, cost_picodollars, created_at_ms) \
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            .to_string(),
+        params: vec![
+            D1Param::Text(ev.workspace_id.clone()),
+            D1Param::Text(ev.usage_event_id.clone()),
+            D1Param::Text(ev.session_id.clone()),
+            D1Param::Text(ev.thread_id.clone()),
+            D1Param::Text(ev.provider.clone()),
+            D1Param::Text(ev.model.clone()),
+            D1Param::Int(ev.input_tokens as i64),
+            D1Param::Int(ev.output_tokens as i64),
+            D1Param::Int(ev.cost_picodollars as i64),
+            D1Param::Int(ev.created_at_ms),
+        ],
+    }]
+}

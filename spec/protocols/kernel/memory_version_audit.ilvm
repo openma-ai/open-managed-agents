@@ -1,0 +1,120 @@
+// Open Managed Agents v2 — Strong-Consistent Versioned Memory Audit & Absorbing Redaction Protocol
+//
+// Models Pure Kernel Tables #12-#14 (`memory_stores`, `memories`, `memory_versions`) (`INV-S12`, `INV-L10`):
+//   - Optimistic CAS Versioned Writes: every write requires exact `expected_version == head_version`
+//     and atomically increments `head_version` while appending a contiguous `memory_versions` audit row.
+//   - Stale CAS rejection: mismatched `expected_version` leaves `head_version` and `version_rows` untouched.
+//   - Strictly Absorbing Redaction: redacting an audit version nulls `inline_content` & `content_sha256`
+//     and stamps `redacted_at_ms` permanently (`redacted_rows` is monotonic, `redacted_rows <= version_rows`,
+//     and `head_redacted` stays true until a fresh higher version supersedes the head).
+//   - Fail-closed Ambiguous write reconciliation: ambiguous storage commit fences further writes until reconciled.
+
+module memory_version_audit version 1
+
+state MemoryVersionAudit {
+  exists: bool = false,
+  head_redacted: bool = false,
+  ambiguous_write: bool = false,
+  monotonic head_version: u64 = 0,
+  monotonic version_rows: u64 = 0,
+  monotonic redacted_rows: u64 = 0,
+  monotonic cas_conflicts: u64 = 0,
+  monotonic ambiguous_writes_seen: u64 = 0,
+  monotonic ambiguous_writes_reconciled: u64 = 0,
+}
+
+effects {
+  mutating cas_write_memory_version() -> bool;
+  mutating redact_audit_version() -> bool;
+  readonly reconcile_memory_head() -> bool;
+}
+
+invariant INV_MEM_VERSION_AUDIT_CONSERVATION "memories.version strictly equals immutable memory_versions audit row count and stays bounded" {
+  head_version == version_rows
+    && head_version <= 3
+    && redacted_rows <= version_rows
+    && (exists => (head_version >= 1))
+    && (!exists => (head_version == 0 && version_rows == 0 && redacted_rows == 0 && !head_redacted))
+    && (head_redacted => (exists && redacted_rows >= 1))
+    && ((redacted_rows == version_rows && exists) => head_redacted)
+    && ((redacted_rows == 0) => !head_redacted)
+}
+
+invariant INV_MEM_AMBIGUOUS_WRITE_CONSERVATION "Ambiguous memory commits conserve seen/reconciled counters and fence concurrent writes" {
+  (ambiguous_write => (ambiguous_writes_seen == ambiguous_writes_reconciled + 1))
+    && (!ambiguous_write => (ambiguous_writes_seen == ambiguous_writes_reconciled))
+}
+
+eventually weak_fair INV_MEM_L_AMBIGUOUS_RECONCILES "Ambiguous memory CAS write always reconciles cleanly" {
+  ambiguous_write ~> !ambiguous_write
+}
+
+flow write_version_cas() requires !ambiguous_write && head_version < 3 && cas_conflicts < 2 && ambiguous_writes_seen < 2 {
+  @cas_write let ok = perform cas_write_memory_version() on {
+    Rejected => {
+      cas_conflicts = cas_conflicts + 1;
+      return Err("memory_version_cas_conflict");
+    }
+    Ambiguous => {
+      ambiguous_write = true;
+      ambiguous_writes_seen = ambiguous_writes_seen + 1;
+      return Err("memory_write_ambiguous");
+    }
+  };
+  if ok {
+    exists = true;
+    head_version = head_version + 1;
+    version_rows = version_rows + 1;
+    head_redacted = false;
+  } else {
+    cas_conflicts = cas_conflicts + 1;
+  }
+  return Ok();
+}
+
+flow redact_head_version() requires exists && !head_redacted && !ambiguous_write && redacted_rows < version_rows {
+  @redact_head let ok = perform redact_audit_version() on {
+    Rejected => { return Err("redact_rejected"); }
+    Ambiguous => { return Err("redact_ambiguous"); }
+  };
+  if ok {
+    redacted_rows = redacted_rows + 1;
+    head_redacted = true;
+  }
+  return Ok();
+}
+
+flow redact_historical_version() requires exists && !ambiguous_write && ((head_redacted && redacted_rows < version_rows) || (!head_redacted && redacted_rows + 1 < version_rows)) {
+  @redact_hist let ok = perform redact_audit_version() on {
+    Rejected => { return Err("redact_hist_rejected"); }
+    Ambiguous => { return Err("redact_hist_ambiguous"); }
+  };
+  if ok {
+    redacted_rows = redacted_rows + 1;
+  }
+  return Ok();
+}
+
+flow reconcile_ambiguous_write() requires ambiguous_write {
+  @reconcile let committed = perform reconcile_memory_head() on {
+    Rejected => {
+      ambiguous_write = false;
+      ambiguous_writes_reconciled = ambiguous_writes_reconciled + 1;
+      return Err("reconcile_fail_closed");
+    }
+    Ambiguous => {
+      ambiguous_write = false;
+      ambiguous_writes_reconciled = ambiguous_writes_reconciled + 1;
+      return Err("reconcile_ambiguous_fail_closed");
+    }
+  };
+  if committed {
+    exists = true;
+    head_version = head_version + 1;
+    version_rows = version_rows + 1;
+    head_redacted = false;
+  }
+  ambiguous_write = false;
+  ambiguous_writes_reconciled = ambiguous_writes_reconciled + 1;
+  return Ok();
+}

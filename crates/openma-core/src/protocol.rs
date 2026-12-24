@@ -283,3 +283,139 @@ pub struct UpsertCredentialRequest {
     /// Raw secret payload (sealed via AES-256-GCM DEK envelope before storage; never echoed back).
     pub secret: serde_json::Value,
 }
+
+// --- Pure Kernel Tables #9-#10 (`skills`, `skill_versions`) ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRecord {
+    pub workspace_id: String,
+    pub skill_id: String,
+    pub name: String,
+    pub latest_version: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillVersionRecord {
+    pub workspace_id: String,
+    pub skill_id: String,
+    pub version: u64,
+    pub blob_key: String,
+    pub sha256: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertSkillRequest {
+    pub skill_id: Option<String>,
+    pub name: String,
+    /// Raw UTF-8 skill package/markdown content (hashed via SHA-256 into content-addressed blob).
+    pub content: String,
+}
+
+// --- Pure Kernel Table #11 (`files`) ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRecord {
+    pub workspace_id: String,
+    pub file_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub blob_key: String,
+    pub sha256: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateFileRequest {
+    pub file_id: Option<String>,
+    pub filename: String,
+    #[serde(default = "default_mime_type")]
+    pub mime_type: String,
+    /// UTF-8 content or base64-encoded content when `encoding == "base64"`.
+    pub content: String,
+}
+
+fn default_mime_type() -> String {
+    "text/plain; charset=utf-8".to_string()
+}
+
+// --- Pure Kernel Tables #12-#14 (`memory_stores`, `memories`, `memory_versions`) ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryStoreRecord {
+    pub workspace_id: String,
+    pub store_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateMemoryStoreRequest {
+    pub store_id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    pub workspace_id: String,
+    pub store_id: String,
+    pub memory_id: String,
+    pub path: String,
+    pub content_sha256: String,
+    pub size_bytes: u64,
+    pub version: u64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryVersionRecord {
+    pub workspace_id: String,
+    pub store_id: String,
+    pub memory_id: String,
+    pub version_id: String,
+    pub version: u64,
+    pub content_sha256: Option<String>,
+    pub inline_content: Option<String>,
+    pub redacted_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteMemoryRequest {
+    pub path: String,
+    pub content: String,
+    /// Optimistic CAS concurrency guard (`None` / `Some(0)` creates new; `Some(v)` updates v -> v+1).
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+}
+
+// --- Pure Kernel Table #16 (`usage_events`) ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageEventRecord {
+    pub workspace_id: String,
+    pub usage_event_id: String,
+    pub session_id: String,
+    pub thread_id: String,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_picodollars: u64,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageTotals {
+    pub events_count: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_picodollars: u64,
+}

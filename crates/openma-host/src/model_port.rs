@@ -146,6 +146,41 @@ impl DefaultModelPort {
         let mut mcp_wire_map: BTreeMap<String, McpWireBinding> = BTreeMap::new();
         let mut reverse_mcp_wire: BTreeMap<(String, String), String> = BTreeMap::new();
 
+        if belief
+            .projected_context
+            .get("memory_store_id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        {
+            specs.push(DynamicToolSpec {
+                wire_name: "memory_list".to_string(),
+                description: "List persistent memory paths and versions in the session's strong-consistent memory store (epistemic read).".to_string(),
+                parameters: serde_json::json!({ "type": "object", "properties": {} }),
+            });
+            specs.push(DynamicToolSpec {
+                wire_name: "memory_read".to_string(),
+                description: "Read the latest versioned content of a path from the session's memory store (epistemic read).".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }),
+            });
+            specs.push(DynamicToolSpec {
+                wire_name: "memory_write".to_string(),
+                description: "Write a new audited version to the session's memory store using optimistic CAS `expected_version`.".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" },
+                        "expected_version": { "type": "integer" }
+                    },
+                    "required": ["path", "content"]
+                }),
+            });
+        }
+
         if let Some(catalog) = belief.projected_context.get("mcp_catalog") {
             // Progressive Disclosure entry points: fixed immediately after base sandbox tools.
             specs.push(DynamicToolSpec {
