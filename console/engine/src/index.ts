@@ -1,3 +1,4 @@
+export * from "./api-client.ts";
 export * from "./generated/console_session_stream_v1.ts";
 export * from "./generated/console_session_stream_v1_effect.ts";
 export * from "./http-transport.ts";

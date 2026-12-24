@@ -1,0 +1,179 @@
+import { Data, Effect } from "effect";
+import type { LiveEventRecord } from "./http-transport.ts";
+import { AuthPlugin, type AuthPluginError } from "./plugins/auth.ts";
+
+export class ConsoleApiError extends Data.TaggedError("ConsoleApiError")<{
+  readonly status: number;
+  readonly code: string;
+  readonly message: string;
+}> {}
+
+export interface AgentRecordView {
+  readonly workspace_id: string;
+  readonly agent_id: string;
+  readonly name: string;
+  readonly version: number;
+  readonly provider: string;
+  readonly model: string;
+  readonly harness: string;
+  readonly spec: unknown;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export interface SessionRecordView {
+  readonly workspace_id: string;
+  readonly session_id: string;
+  readonly agent_id: string;
+  readonly agent_version: number;
+  readonly config: unknown;
+  readonly status: string;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export interface BondRecordView {
+  readonly workspace_id: string;
+  readonly bond_id: string;
+  readonly kind: string;
+  readonly endpoint: string;
+  readonly config: unknown;
+  readonly status: string;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export interface CreateAgentInput {
+  readonly agent_id?: string;
+  readonly name: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly harness?: string;
+  readonly spec?: unknown;
+}
+
+export interface CreateSessionInput {
+  readonly session_id?: string;
+  readonly agent_id: string;
+  readonly config?: unknown;
+}
+
+export interface ConsoleApiClientConfig {
+  readonly baseUrl: string;
+  readonly fetchImpl?: typeof fetch;
+}
+
+export interface ConsoleApiClient {
+  readonly listAgents: Effect.Effect<
+    ReadonlyArray<AgentRecordView>,
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
+  readonly createAgent: (
+    input: CreateAgentInput,
+  ) => Effect.Effect<AgentRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly listSessions: Effect.Effect<
+    ReadonlyArray<SessionRecordView>,
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
+  readonly createSession: (
+    input: CreateSessionInput,
+  ) => Effect.Effect<SessionRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly listBonds: Effect.Effect<
+    ReadonlyArray<BondRecordView>,
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
+  readonly listSessionEvents: (
+    sessionId: string,
+  ) => Effect.Effect<ReadonlyArray<LiveEventRecord>, AuthPluginError | ConsoleApiError, AuthPlugin>;
+}
+
+/**
+ * Typed Effect-TS control-plane client for Console v2.
+ * All requests derive credentials strictly from the injected `AuthPlugin` layer.
+ */
+export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApiClient => {
+  const base = config.baseUrl.replace(/\/+$/, "");
+  const fetcher = config.fetchImpl ?? globalThis.fetch;
+
+  const requestJson = <T>(
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+  ): Effect.Effect<T, AuthPluginError | ConsoleApiError, AuthPlugin> =>
+    Effect.gen(function* () {
+      const auth = yield* AuthPlugin;
+      const headers = yield* auth.getHeaders;
+      return yield* Effect.tryPromise({
+        try: async () => {
+          const res = await fetcher(`${base}${path}`, {
+            method,
+            headers:
+              body !== undefined
+                ? { "content-type": "application/json", ...headers }
+                : headers,
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+          });
+          const text = await res.text();
+          let parsed: unknown = null;
+          if (text.length > 0) {
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              parsed = null;
+            }
+          }
+          if (!res.ok) {
+            const errObj =
+              parsed && typeof parsed === "object" && "error" in parsed
+                ? (parsed as { error?: { code?: string; message?: string } }).error
+                : undefined;
+            throw new ConsoleApiError({
+              status: res.status,
+              code: errObj?.code ?? `http_${res.status}`,
+              message: errObj?.message ?? (text || `HTTP ${res.status}`),
+            });
+          }
+          return parsed as T;
+        },
+        catch: (err) => {
+          if (err instanceof ConsoleApiError) return err;
+          return new ConsoleApiError({
+            status: 0,
+            code: "network_error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        },
+      });
+    });
+
+  return {
+    listAgents: requestJson<{ data?: AgentRecordView[] }>("GET", "/v1/agents").pipe(
+      Effect.map((r) => r.data ?? []),
+    ),
+    createAgent: (input) =>
+      requestJson<AgentRecordView>("POST", "/v1/agents", {
+        ...input,
+        harness: input.harness ?? "pomdp-shielded",
+        spec: input.spec ?? {},
+      }),
+    listSessions: requestJson<{ data?: SessionRecordView[] }>("GET", "/v1/sessions").pipe(
+      Effect.map((r) => r.data ?? []),
+    ),
+    createSession: (input) =>
+      requestJson<SessionRecordView>("POST", "/v1/sessions", {
+        ...input,
+        config: input.config ?? {},
+      }),
+    listBonds: requestJson<{ data?: BondRecordView[] }>("GET", "/v1/bonds").pipe(
+      Effect.map((r) => r.data ?? []),
+    ),
+    listSessionEvents: (sessionId) =>
+      requestJson<{ data?: LiveEventRecord[] }>(
+        "GET",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/events`,
+      ).pipe(Effect.map((r) => r.data ?? [])),
+  };
+};

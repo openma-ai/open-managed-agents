@@ -1,0 +1,198 @@
+/* v1 separated rounded-row DataTable & page layout styling */
+.console-data-table-wrap {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.console-data-table {
+  width: 100%;
+  min-width: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0 var(--data-row-gap);
+  color: var(--fg);
+  font-size: var(--console-type-body);
+  line-height: var(--type-line);
+}
+
+.console-data-head {
+  color: var(--fg-subtle);
+  font-size: var(--console-type-label);
+  font-weight: 560;
+}
+
+.console-data-head th {
+  height: var(--table-head-h);
+  padding: 0 var(--console-pad-sm);
+  border: 0;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.console-data-row {
+  height: var(--data-row-h);
+}
+
+.console-data-row td {
+  height: var(--data-row-h);
+  padding: 0 var(--console-pad-sm);
+  border: 0;
+  background: var(--data-row-bg);
+  vertical-align: middle;
+}
+
+.console-data-row td:first-child {
+  border-radius: var(--console-radius-row) 0 0 var(--console-radius-row);
+}
+
+.console-data-row td:last-child {
+  border-radius: 0 var(--console-radius-row) var(--console-radius-row) 0;
+}
+
+.console-data-row.is-interactive {
+  cursor: pointer;
+}
+
+.console-data-row.is-interactive:hover td {
+  background: var(--pill-hover-bg);
+}
+
+/* Detail & Property Group cards matching v1 console-pages.css */
+.console-detail-layout {
+  width: 100%;
+  min-height: 100%;
+  padding: var(--detail-frame-inset);
+}
+
+.console-detail-layout--rail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(290px, var(--detail-rail-w));
+  align-items: start;
+  gap: var(--detail-layout-gap);
+}
+
+.console-detail-body,
+.console-detail-rail {
+  min-width: 0;
+}
+
+.console-detail-rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--console-pad-lg);
+}
+
+.console-detail-stack {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--console-pad-xl);
+}
+
+.console-detail-title-block h1 {
+  color: var(--fg);
+  font-family: var(--font-display);
+  font-size: var(--console-type-title);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.console-detail-title-block p {
+  max-width: 72ch;
+  margin-top: var(--console-gap-sm);
+  color: var(--fg-muted);
+  font-size: var(--console-type-body);
+  line-height: var(--type-line);
+}
+
+.console-property-group {
+  min-width: 0;
+  border: 1px solid var(--border-chrome);
+  border-radius: var(--console-radius-card);
+  padding: var(--console-pad-lg);
+  background: color-mix(in srgb, var(--surface-stage) 42%, var(--surface-route));
+}
+
+.console-property-group-title {
+  margin: 0 0 var(--console-gap-lg);
+  color: var(--fg);
+  font-family: var(--font-display);
+  font-size: var(--console-type-ui);
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.console-property-list {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--console-gap-2xs);
+}
+
+.console-property-row {
+  display: grid;
+  min-height: var(--control-h);
+  grid-template-columns: minmax(116px, 0.46fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--console-gap-lg);
+  border-radius: var(--console-radius-sm);
+  padding-inline: var(--console-pad-xs);
+  font-size: var(--console-type-body);
+  line-height: var(--type-line);
+}
+
+.console-property-row:hover {
+  background: var(--surface-row-hover);
+}
+
+.console-property-row dt {
+  color: var(--fg-subtle);
+  white-space: nowrap;
+}
+
+.console-property-row dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+}
+
+.console-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--console-pad-lg);
+}
+
+.console-kpi-card {
+  min-width: 0;
+  border: 1px solid var(--border-chrome);
+  border-radius: var(--console-radius-card);
+  padding: var(--console-pad-lg);
+  background: color-mix(in srgb, var(--surface-stage) 42%, var(--surface-route));
+}
+
+/* Session composer card matching v1 Backchat geometry */
+.session-composer-card {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-surface);
+  padding: var(--console-pad-md);
+  box-shadow: var(--shadow-input-rest);
+  transition:
+    border-color var(--dur-quick) var(--ease-soft),
+    box-shadow var(--dur-quick) var(--ease-soft);
+}
+
+.session-composer-card:focus-within {
+  border-color: var(--fg-muted);
+}
+
+@media (max-width: 1120px) {
+  .console-detail-layout--rail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .console-kpi-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
