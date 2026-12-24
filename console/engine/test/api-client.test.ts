@@ -90,6 +90,44 @@ describe("Console v2 Engine Effect-TS API Client", () => {
         );
         return;
       }
+      if (req.method === "POST" && req.url === "/v1/sessions/sess_1/compact") {
+        res.writeHead(202, { "content-type": "application/json" });
+        res.end(JSON.stringify({ head: { base_seq: 1 }, events: [] }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/vaults") {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            workspace_id: "default",
+            vault_id: body.vault_id ?? "vlt_1",
+            name: body.name,
+            created_at_ms: 4000,
+            updated_at_ms: 4000,
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/vaults/vlt_1/credentials") {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            workspace_id: "default",
+            vault_id: "vlt_1",
+            credential_id: body.credential_id ?? "cred_1",
+            kind: body.kind,
+            display_name: body.display_name,
+            created_at_ms: 4010,
+            updated_at_ms: 4010,
+          }),
+        );
+        return;
+      }
+      if (req.method === "DELETE" && req.url === "/v1/vaults/vlt_1/credentials/cred_1") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ deleted: true, mcp_servers_invalidated: 1 }));
+        return;
+      }
       res.writeHead(404);
       res.end();
     });
@@ -111,13 +149,37 @@ describe("Console v2 Engine Effect-TS API Client", () => {
         const createdSession = yield* client.createSession({ agent_id: createdAgent.agent_id });
         const sessionList = yield* client.listSessions;
         const bondList = yield* client.listBonds;
-        return { createdAgent, agentList, createdSession, sessionList, bondList };
+        const compacted = yield* client.compactSession(createdSession.session_id, {
+          reason: "test",
+        });
+        const vault = yield* client.createVault({ vault_id: "vlt_1", name: "Prod Vault" });
+        const cred = yield* client.upsertCredential(vault.vault_id, {
+          credential_id: "cred_1",
+          kind: "bearer",
+          display_name: "Token",
+          secret: { token: "secret_never_echoed" },
+        });
+        const deleted = yield* client.deleteCredential(vault.vault_id, cred.credential_id);
+        return {
+          createdAgent,
+          agentList,
+          createdSession,
+          sessionList,
+          bondList,
+          compacted,
+          vault,
+          cred,
+          deleted,
+        };
       }).pipe(Effect.provide(authLayer)),
     );
 
     expect(out.agentList).toHaveLength(1);
     expect(out.agentList[0]?.name).toBe("Shielded Coder");
     expect(out.sessionList).toHaveLength(1);
+    expect(out.vault.vault_id).toBe("vlt_1");
+    expect(out.cred.credential_id).toBe("cred_1");
+    expect(out.deleted.mcp_servers_invalidated).toBe(1);
     expect(out.sessionList[0]?.agent_id).toBe(out.createdAgent.agent_id);
     expect(out.bondList[0]?.bond_id).toBe("bond_env_1");
     expect(seenKeys.every((k) => k === "oma_client_test")).toBe(true);

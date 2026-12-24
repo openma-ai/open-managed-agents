@@ -10,15 +10,17 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use openma_core::bonds::AuthPrincipal;
 use openma_core::protocol::{
     AgentRecord, AppendEventsRequest, AppendEventsResponse, BondRecord, CreateAgentRequest,
-    CreateBondRequest, CreateSessionRequest, SessionEventRecord, SessionRecord,
-    SessionWatermarkVector,
+    CreateBondRequest, CreateSessionRequest, CreateVaultRequest, CredentialSummary,
+    SessionEventRecord, SessionRecord, SessionWatermarkVector, UpsertCredentialRequest,
+    VaultRecord,
 };
+use openma_core::vault::{VaultLifecycleOp, verify_vault_lifecycle_rv};
 use openma_storage::{NewEventInput, StorageError, StoragePort, ThreadKey};
 use serde::Deserialize;
 use tokio::sync::{Notify, broadcast};
@@ -28,11 +30,13 @@ use crate::auth::{AuthError, AuthShell};
 use crate::doorbell::SessionDoorbell;
 use crate::idempotency::{HttpIdempotencyStore, IdemLookup};
 use crate::ports::{CodeModeBondPort, MatterBondPort, McpBondPort, ServerToolBondPort};
+use crate::vault::{VaultKeyring, VaultService, VaultServiceError};
 
 #[derive(Clone)]
 pub struct AppState {
     pub storage: Arc<dyn StoragePort>,
     pub auth: Arc<dyn AuthShell>,
+    pub vault: Arc<VaultService>,
     pub idempotency: Arc<HttpIdempotencyStore>,
     pub doorbell: Arc<SessionDoorbell>,
     pub brain_wake: Arc<Notify>,
@@ -47,9 +51,14 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(storage: Arc<dyn StoragePort>, auth: Arc<dyn AuthShell>) -> Self {
+        let vault = Arc::new(VaultService::new(
+            storage.clone(),
+            Arc::new(VaultKeyring::from_env()),
+        ));
         Self {
             storage,
             auth,
+            vault,
             idempotency: Arc::new(HttpIdempotencyStore::new()),
             doorbell: Arc::new(SessionDoorbell::new()),
             brain_wake: Arc::new(Notify::new()),
@@ -61,6 +70,16 @@ impl AppState {
             mcp_ready_notify: Arc::new(Notify::new()),
             id_seq: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn with_vault_keyring(mut self, keyring: Arc<VaultKeyring>) -> Self {
+        self.vault = Arc::new(VaultService::new(self.storage.clone(), keyring));
+        self
+    }
+
+    pub fn with_vault_service(mut self, vault: Arc<VaultService>) -> Self {
+        self.vault = vault;
+        self
     }
 
     pub fn with_mcp_port(mut self, mcp_port: Arc<dyn McpBondPort>) -> Self {
@@ -114,6 +133,15 @@ pub fn build_router(state: AppState) -> Router {
             get(get_thread_head),
         )
         .route("/v1/bonds", post(upsert_bond).get(list_bonds))
+        .route("/v1/vaults", post(create_vault).get(list_vaults))
+        .route(
+            "/v1/vaults/{vault_id}/credentials",
+            post(upsert_credential).get(list_credentials),
+        )
+        .route(
+            "/v1/vaults/{vault_id}/credentials/{credential_id}",
+            delete(delete_credential),
+        )
         .route("/v1/bonds/code-mode/runs", post(run_code_mode_step))
         .route("/v1/bonds/matter/inbound", post(ingest_matter_inbound))
         .route("/v1/bonds/server-tools/invoke", post(invoke_server_tool))
@@ -251,7 +279,11 @@ async fn create_session(
         agent.spec.get("mcp_servers").and_then(|v| v.as_array()),
         req.config.get("mcp_servers").and_then(|v| v.as_array()),
     );
-    let mut frozen_config = req.config;
+    let mut frozen_config = if req.config.is_null() {
+        serde_json::json!({})
+    } else {
+        req.config
+    };
     if !merged_mcp_servers.is_empty()
         && let Some(obj) = frozen_config.as_object_mut()
     {
@@ -905,4 +937,232 @@ async fn invoke_server_tool(
         openma_core::bonds::ServerToolResponse::Failed { .. } => StatusCode::BAD_GATEWAY,
     };
     (status, Json(resp)).into_response()
+}
+
+// --- Pure Kernel Vaults & Encrypted Credentials API (`INV-SEC3`, `INV-L9`) ---
+
+async fn create_vault(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateVaultRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if req.name.trim().is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "vault name cannot be empty",
+        );
+    }
+    let now = state.now_ms();
+    let vault = VaultRecord {
+        workspace_id: principal.workspace_id,
+        vault_id: req.vault_id.unwrap_or_else(|| state.next_id("vlt")),
+        name: req.name,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    match state.storage.create_vault(vault).await {
+        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn list_vaults(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state.storage.list_vaults(&principal.workspace_id).await {
+        Ok(items) => Json(serde_json::json!({ "data": items })).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn upsert_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(vault_id): Path<String>,
+    Json(req): Json<UpsertCredentialRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let cred_id = req.credential_id.unwrap_or_else(|| state.next_id("cred"));
+    let now = state.now_ms();
+    let (summary, was_rotation) = match state
+        .vault
+        .seal_and_upsert_credential(
+            &principal.workspace_id,
+            &vault_id,
+            &cred_id,
+            &req.kind,
+            &req.display_name,
+            &req.secret,
+            now,
+        )
+        .await
+    {
+        Ok(res) => res,
+        Err(VaultServiceError::NotFound(m)) => {
+            return json_error(StatusCode::NOT_FOUND, "vault_not_found", m);
+        }
+        Err(VaultServiceError::InvalidInput(m)) => {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_credential", m);
+        }
+        Err(VaultServiceError::Crypto(e)) => {
+            return json_error(StatusCode::BAD_REQUEST, "vault_crypto_error", e.to_string());
+        }
+        Err(VaultServiceError::Storage(e)) => return map_storage_err(e),
+    };
+
+    // Automatic MCP Bond cache invalidation on credential creation or rotation (`INV-SEC3`, `INV-L9`)!
+    let _invalidated =
+        invalidate_bound_mcp_servers(&state, &principal.workspace_id, &vault_id, &cred_id, now)
+            .await;
+
+    let status = if was_rotation {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    // Strictly returns `CredentialSummary`: NEVER echoes ciphertext or plaintext secret!
+    (status, Json(summary)).into_response()
+}
+
+async fn list_credentials(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(vault_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if state
+        .storage
+        .get_vault(&principal.workspace_id, &vault_id)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return json_error(StatusCode::NOT_FOUND, "vault_not_found", "vault not found");
+    }
+    match state
+        .storage
+        .list_credentials(&principal.workspace_id, &vault_id)
+        .await
+    {
+        Ok(items) => {
+            let summaries: Vec<CredentialSummary> =
+                items.into_iter().map(CredentialSummary::from).collect();
+            Json(serde_json::json!({ "data": summaries })).into_response()
+        }
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn delete_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((vault_id, credential_id)): Path<(String, String)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let _ = verify_vault_lifecycle_rv(VaultLifecycleOp::RevokeAndInvalidate);
+    let deleted = match state
+        .storage
+        .delete_credential(&principal.workspace_id, &vault_id, &credential_id)
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => return map_storage_err(e),
+    };
+    if !deleted {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "credential_not_found",
+            "credential not found",
+        );
+    }
+    let now = state.now_ms();
+    let invalidated = invalidate_bound_mcp_servers(
+        &state,
+        &principal.workspace_id,
+        &vault_id,
+        &credential_id,
+        now,
+    )
+    .await;
+    Json(serde_json::json!({
+        "deleted": true,
+        "vault_id": vault_id,
+        "credential_id": credential_id,
+        "mcp_servers_invalidated": invalidated
+    }))
+    .into_response()
+}
+
+async fn invalidate_bound_mcp_servers(
+    state: &AppState,
+    workspace_id: &str,
+    vault_id: &str,
+    credential_id: &str,
+    now_ms: i64,
+) -> usize {
+    let Some(mcp_port) = &state.mcp_port else {
+        return 0;
+    };
+    let Ok(sessions) = state.storage.list_sessions(workspace_id).await else {
+        return 0;
+    };
+    let mut invalidated = 0usize;
+    for sess in sessions {
+        let Some(servers) = sess.config.get("mcp_servers").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for entry in servers {
+            let Some(server_name) = entry.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let vref = entry
+                .get("transport")
+                .and_then(|t| t.get("vault_ref"))
+                .or_else(|| entry.get("vault_ref"));
+            let Some(vref) = vref else {
+                continue;
+            };
+            if vref.get("vault_id").and_then(|v| v.as_str()) == Some(vault_id)
+                && vref.get("credential_id").and_then(|v| v.as_str()) == Some(credential_id)
+            {
+                let route = entry
+                    .get("route")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("cloud");
+                if mcp_port
+                    .invalidate_credentials(
+                        workspace_id,
+                        &sess.session_id,
+                        route,
+                        server_name,
+                        now_ms,
+                    )
+                    .await
+                {
+                    invalidated += 1;
+                }
+            }
+        }
+    }
+    if invalidated > 0 {
+        state.mcp_wake.notify_one();
+    }
+    invalidated
 }

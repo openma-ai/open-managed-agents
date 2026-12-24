@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use openma_core::protocol::{
-    AgentRecord, BondRecord, SessionEventRecord, SessionRecord, SessionThreadHead,
-    SessionThreadLease, SessionWatermarkVector,
+    AgentRecord, BondRecord, CredentialRecord, SessionEventRecord, SessionRecord,
+    SessionThreadHead, SessionThreadLease, SessionWatermarkVector, VaultRecord,
 };
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use sqlx::Row;
@@ -173,6 +173,32 @@ fn upsert_kv_sql(dialect: SqlDialect) -> String {
              VALUES (?, ?, ?, ?) \
              ON CONFLICT (namespace, entry_key) DO UPDATE SET \
                value_json = excluded.value_json, expires_at_ms = excluded.expires_at_ms"
+            .to_string(),
+    }
+}
+
+fn upsert_credential_sql(dialect: SqlDialect) -> String {
+    match dialect {
+        SqlDialect::Mysql => "INSERT INTO credentials \
+             (workspace_id, vault_id, credential_id, kind, display_name, ciphertext, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE \
+               kind = VALUES(kind), display_name = VALUES(display_name), \
+               ciphertext = VALUES(ciphertext), updated_at_ms = VALUES(updated_at_ms)"
+            .to_string(),
+        SqlDialect::Postgres => "INSERT INTO credentials \
+             (workspace_id, vault_id, credential_id, kind, display_name, ciphertext, created_at_ms, updated_at_ms) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (workspace_id, vault_id, credential_id) DO UPDATE SET \
+               kind = EXCLUDED.kind, display_name = EXCLUDED.display_name, \
+               ciphertext = EXCLUDED.ciphertext, updated_at_ms = EXCLUDED.updated_at_ms"
+            .to_string(),
+        SqlDialect::Sqlite | SqlDialect::D1 => "INSERT INTO credentials \
+             (workspace_id, vault_id, credential_id, kind, display_name, ciphertext, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (workspace_id, vault_id, credential_id) DO UPDATE SET \
+               kind = excluded.kind, display_name = excluded.display_name, \
+               ciphertext = excluded.ciphertext, updated_at_ms = excluded.updated_at_ms"
             .to_string(),
     }
 }
@@ -1508,6 +1534,210 @@ macro_rules! impl_sqlx_storage {
                     .await
                     .map_err(map_db_err)?;
                 Ok(())
+            }
+
+            async fn create_vault(&self, vault: VaultRecord) -> Result<VaultRecord, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "INSERT INTO vaults (workspace_id, vault_id, name, created_at_ms, updated_at_ms) \
+                     VALUES ({p1}, {p2}, {p3}, {p4}, {p5})",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                    p5 = p(d, 5),
+                );
+                sqlx::query(&sql)
+                    .bind(&vault.workspace_id)
+                    .bind(&vault.vault_id)
+                    .bind(&vault.name)
+                    .bind(vault.created_at_ms)
+                    .bind(vault.updated_at_ms)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(vault)
+            }
+
+            async fn get_vault(
+                &self,
+                workspace_id: &str,
+                vault_id: &str,
+            ) -> Result<Option<VaultRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, vault_id, name, created_at_ms, updated_at_ms \
+                     FROM vaults WHERE workspace_id = {p1} AND vault_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let opt = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(vault_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                match opt {
+                    Some(row) => Ok(Some(VaultRecord {
+                        workspace_id: get_text(&row, "workspace_id")?,
+                        vault_id: get_text(&row, "vault_id")?,
+                        name: get_text(&row, "name")?,
+                        created_at_ms: row.try_get("created_at_ms").map_err(map_db_err)?,
+                        updated_at_ms: row.try_get("updated_at_ms").map_err(map_db_err)?,
+                    })),
+                    None => Ok(None),
+                }
+            }
+
+            async fn list_vaults(&self, workspace_id: &str) -> Result<Vec<VaultRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, vault_id, name, created_at_ms, updated_at_ms \
+                     FROM vaults WHERE workspace_id = {p1} \
+                     ORDER BY created_at_ms ASC, vault_id ASC",
+                    p1 = p(d, 1),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    out.push(VaultRecord {
+                        workspace_id: get_text(&row, "workspace_id")?,
+                        vault_id: get_text(&row, "vault_id")?,
+                        name: get_text(&row, "name")?,
+                        created_at_ms: row.try_get("created_at_ms").map_err(map_db_err)?,
+                        updated_at_ms: row.try_get("updated_at_ms").map_err(map_db_err)?,
+                    });
+                }
+                Ok(out)
+            }
+
+            async fn upsert_credential(
+                &self,
+                credential: CredentialRecord,
+            ) -> Result<CredentialRecord, StorageError> {
+                let sql = upsert_credential_sql($dialect);
+                sqlx::query(&sql)
+                    .bind(&credential.workspace_id)
+                    .bind(&credential.vault_id)
+                    .bind(&credential.credential_id)
+                    .bind(&credential.kind)
+                    .bind(&credential.display_name)
+                    .bind(&credential.ciphertext)
+                    .bind(credential.created_at_ms)
+                    .bind(credential.updated_at_ms)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                self.get_credential(
+                    &credential.workspace_id,
+                    &credential.vault_id,
+                    &credential.credential_id,
+                )
+                .await?
+                .ok_or_else(|| {
+                    StorageError::Backend("upserted credential disappeared immediately".into())
+                })
+            }
+
+            async fn get_credential(
+                &self,
+                workspace_id: &str,
+                vault_id: &str,
+                credential_id: &str,
+            ) -> Result<Option<CredentialRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, vault_id, credential_id, kind, display_name, ciphertext, created_at_ms, updated_at_ms \
+                     FROM credentials \
+                     WHERE workspace_id = {p1} AND vault_id = {p2} AND credential_id = {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let opt = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(vault_id)
+                    .bind(credential_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                match opt {
+                    Some(row) => Ok(Some(CredentialRecord {
+                        workspace_id: get_text(&row, "workspace_id")?,
+                        vault_id: get_text(&row, "vault_id")?,
+                        credential_id: get_text(&row, "credential_id")?,
+                        kind: get_text(&row, "kind")?,
+                        display_name: get_text(&row, "display_name")?,
+                        ciphertext: get_text(&row, "ciphertext")?,
+                        created_at_ms: row.try_get("created_at_ms").map_err(map_db_err)?,
+                        updated_at_ms: row.try_get("updated_at_ms").map_err(map_db_err)?,
+                    })),
+                    None => Ok(None),
+                }
+            }
+
+            async fn list_credentials(
+                &self,
+                workspace_id: &str,
+                vault_id: &str,
+            ) -> Result<Vec<CredentialRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, vault_id, credential_id, kind, display_name, ciphertext, created_at_ms, updated_at_ms \
+                     FROM credentials \
+                     WHERE workspace_id = {p1} AND vault_id = {p2} \
+                     ORDER BY created_at_ms ASC, credential_id ASC",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(vault_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    out.push(CredentialRecord {
+                        workspace_id: get_text(&row, "workspace_id")?,
+                        vault_id: get_text(&row, "vault_id")?,
+                        credential_id: get_text(&row, "credential_id")?,
+                        kind: get_text(&row, "kind")?,
+                        display_name: get_text(&row, "display_name")?,
+                        ciphertext: get_text(&row, "ciphertext")?,
+                        created_at_ms: row.try_get("created_at_ms").map_err(map_db_err)?,
+                        updated_at_ms: row.try_get("updated_at_ms").map_err(map_db_err)?,
+                    });
+                }
+                Ok(out)
+            }
+
+            async fn delete_credential(
+                &self,
+                workspace_id: &str,
+                vault_id: &str,
+                credential_id: &str,
+            ) -> Result<bool, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "DELETE FROM credentials \
+                     WHERE workspace_id = {p1} AND vault_id = {p2} AND credential_id = {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let res = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(vault_id)
+                    .bind(credential_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(res.rows_affected() > 0)
             }
         }
     };

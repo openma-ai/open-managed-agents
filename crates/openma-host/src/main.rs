@@ -10,8 +10,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use openma_bond_matter::{MatterChannelStore, SqlxSqliteMatterStore};
 use openma_bond_mcp::{
-    CompositeMcpTransport, McpBondStore, McpBondWorker, McpWorkerConfig, SqlxMysqlMcpBondStore,
-    SqlxPostgresMcpBondStore, SqlxSqliteMcpBondStore,
+    CompositeMcpTransport, McpBondStore, McpBondWorker, McpTransportPolicy, McpWorkerConfig,
+    SqlxMysqlMcpBondStore, SqlxPostgresMcpBondStore, SqlxSqliteMcpBondStore,
 };
 use openma_bond_server_tool::ServerToolPolicy;
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
@@ -20,7 +20,7 @@ use openma_host::auth::ApiKeyAuthShell;
 use openma_host::bond_adapters::{
     CodeModeBondPortAdapter, LocalEnvironmentBondFactory, LocalLogMatterClient,
     MatterBondPortAdapter, McpBondPortAdapter, RemoteEnvironmentBondFactory,
-    ServerToolBondPortAdapter,
+    ServerToolBondPortAdapter, VaultMcpCredentialProvider,
 };
 use openma_host::brain::{BrainConfig, BrainRunner};
 use openma_host::model_port::DefaultModelPort;
@@ -154,10 +154,14 @@ async fn run_local_trial(
     let mut mcp_task = None;
     if let Some(ms) = mcp_store {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let transport = Arc::new(CompositeMcpTransport::new(
+            McpTransportPolicy::from_env(),
+            Arc::new(VaultMcpCredentialProvider::new(state.vault.clone())),
+        ));
         let worker = Arc::new(McpBondWorker::new(
             storage,
             ms,
-            Arc::new(CompositeMcpTransport::from_env()),
+            transport,
             state.mcp_wake.clone(),
             state.brain_wake.clone(),
             state.mcp_ready_notify.clone(),
@@ -482,10 +486,14 @@ async fn main() {
 
     if matches!(role, HostRole::All | HostRole::McpBond) {
         if let Some(ms) = mcp_store {
+            let transport = Arc::new(CompositeMcpTransport::new(
+                McpTransportPolicy::from_env(),
+                Arc::new(VaultMcpCredentialProvider::new(state.vault.clone())),
+            ));
             let worker = Arc::new(McpBondWorker::new(
                 storage,
                 ms,
-                Arc::new(CompositeMcpTransport::from_env()),
+                transport,
                 state.mcp_wake.clone(),
                 state.brain_wake.clone(),
                 state.mcp_ready_notify.clone(),

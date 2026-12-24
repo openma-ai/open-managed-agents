@@ -54,6 +54,16 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/kernel/vault_credential_rotation.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/vault_credential_rotation_v1.rs",
+        generatedFile: "vault_credential_rotation_v1.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/environment_bond_lease.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -278,6 +288,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/bonds/environment_bond_lease.ilvm",
       200000,
       "(a.base_seq <= a.settled_seq && a.mcp_window_gen == a.compactions + 1) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
+    );
+    runComposeProof(
+      "Cross-Ring: Kernel VaultCredentialRotation x McpBond",
+      "spec/protocols/kernel/vault_credential_rotation.ilvm",
+      "spec/protocols/bonds/mcp_bond_discovery.ilvm",
+      350000,
+      "(!a.plaintext_exposed && ((a.status == Revoked) => !a.dek_sealed) && ((b.discovery == AuthFailed) => !b.cooldown_active) && ((b.call_state == InFlight) => (b.lease == Active && b.discovery == Ready)))",
     );
     runStrictAgNegativeProof();
 

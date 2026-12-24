@@ -12,3 +12,4 @@ pub mod generated;
 pub mod pomdp;
 pub mod protocol;
 pub mod schema;
+pub mod vault;
