@@ -5,6 +5,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["all-llm", "all-ddl"]
+all-llm = ["llm-anthropic", "llm-openai", "llm-gemini"]
+llm-anthropic = []
+llm-openai = []
+llm-gemini = []
+all-ddl = ["ddl-postgres", "ddl-mysql", "ddl-sqlite", "ddl-d1"]
+ddl-postgres = []
+ddl-mysql = []
+ddl-sqlite = []
+ddl-d1 = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

@@ -24,6 +24,11 @@ jobs:
         run: cargo test --workspace
       - name: Check pure openma-core for wasm32-unknown-unknown
         run: cargo check -p openma-core --target wasm32-unknown-unknown
+      - name: Check minimal composable feature profiles (edge-cf, slim-sqlite, slim-postgres)
+        run: |
+          cargo check -p openma-wasm --target wasm32-unknown-unknown --no-default-features --features ddl-d1,llm-anthropic
+          cargo check -p openma-host --no-default-features --features db-sqlite,llm-anthropic
+          cargo check -p openma-host --no-default-features --features db-postgres,llm-openai
       - name: Build universal openma-wasm binary for wasm32-unknown-unknown
         run: cargo build -p openma-wasm --target wasm32-unknown-unknown
       - name: Check Cloudflare Workers Ring 3 shell for wasm32-unknown-unknown

@@ -8,26 +8,59 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use openma_bond_matter::{MatterChannelStore, SqlxSqliteMatterStore};
+#[cfg(feature = "bond-matter")]
+use openma_bond_matter::MatterChannelStore;
+#[cfg(all(feature = "bond-matter", feature = "db-sqlite"))]
+use openma_bond_matter::SqlxSqliteMatterStore;
+#[cfg(feature = "bond-mcp")]
 use openma_bond_mcp::{
     CompositeMcpTransport, McpBondStore, McpBondWorker, McpTransportPolicy, McpWorkerConfig,
-    SqlxMysqlMcpBondStore, SqlxPostgresMcpBondStore, SqlxSqliteMcpBondStore,
 };
+#[cfg(all(feature = "bond-mcp", feature = "db-mysql"))]
+use openma_bond_mcp::SqlxMysqlMcpBondStore;
+#[cfg(all(feature = "bond-mcp", feature = "db-postgres"))]
+use openma_bond_mcp::SqlxPostgresMcpBondStore;
+#[cfg(all(feature = "bond-mcp", feature = "db-sqlite"))]
+use openma_bond_mcp::SqlxSqliteMcpBondStore;
+#[cfg(feature = "bond-server-tool")]
 use openma_bond_server_tool::ServerToolPolicy;
-use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
+use openma_core::llm::LlmWireProvider;
+use openma_core::schema::{SqlDialect, try_render_v2_kernel_ddl};
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::ApiKeyAuthShell;
 use openma_host::blob_s3::resolve_blob_store_from_env;
-use openma_host::bond_adapters::{
-    CodeModeBondPortAdapter, LocalEnvironmentBondFactory, LocalLogMatterClient,
-    MatterBondPortAdapter, McpBondPortAdapter, RemoteEnvironmentBondFactory,
-    ServerToolBondPortAdapter, VaultMcpCredentialProvider,
-};
+#[cfg(feature = "bond-code-mode")]
+use openma_host::bond_adapters::CodeModeBondPortAdapter;
+#[cfg(feature = "bond-env-local")]
+use openma_host::bond_adapters::LocalEnvironmentBondFactory;
+#[cfg(feature = "bond-matter")]
+use openma_host::bond_adapters::{LocalLogMatterClient, MatterBondPortAdapter};
+#[cfg(feature = "bond-mcp")]
+use openma_host::bond_adapters::{McpBondPortAdapter, VaultMcpCredentialProvider};
+use openma_host::bond_adapters::RemoteEnvironmentBondFactory;
+#[cfg(feature = "bond-server-tool")]
+use openma_host::bond_adapters::ServerToolBondPortAdapter;
 use openma_host::controller::{ControllerConfig, EpisodeController};
-use openma_host::model_port::DefaultModelPort;
+use openma_host::model_port::{DefaultModelPort, resolve_default_llm_preset};
 use openma_host::ports::EnvironmentBondFactory;
+#[cfg(not(feature = "bond-env-local"))]
+use openma_host::ports::NoopEnvironmentBondFactory;
 use openma_storage::StoragePort;
-use openma_storage::sqlx_store::{SqlxMysqlStorage, SqlxPostgresStorage, SqlxSqliteStorage};
+use openma_storage::memory::InMemoryStorage;
+#[cfg(feature = "db-mysql")]
+use openma_storage::sqlx_store::SqlxMysqlStorage;
+#[cfg(feature = "db-postgres")]
+use openma_storage::sqlx_store::SqlxPostgresStorage;
+#[cfg(feature = "db-sqlite")]
+use openma_storage::sqlx_store::SqlxSqliteStorage;
+
+struct ConnectedStores {
+    storage: Arc<dyn StoragePort>,
+    #[cfg(feature = "bond-mcp")]
+    mcp_store: Option<Arc<dyn McpBondStore>>,
+    #[cfg(feature = "bond-matter")]
+    matter_store: Option<Arc<dyn MatterChannelStore>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostRole {
@@ -65,49 +98,122 @@ fn parse_dialect(raw: &str) -> Result<SqlDialect, String> {
     }
 }
 
-async fn connect_storage(
-    db_url: &str,
-) -> Result<
-    (
-        Arc<dyn StoragePort>,
-        Option<Arc<dyn McpBondStore>>,
-        Option<Arc<dyn MatterChannelStore>>,
-    ),
-    String,
-> {
+async fn connect_storage(db_url: &str) -> Result<ConnectedStores, String> {
+    if db_url == "inmemory://" || db_url == "memory" {
+        return Ok(ConnectedStores {
+            storage: Arc::new(InMemoryStorage::new()),
+            #[cfg(feature = "bond-mcp")]
+            mcp_store: None,
+            #[cfg(feature = "bond-matter")]
+            matter_store: None,
+        });
+    }
     if db_url.starts_with("postgres://") || db_url.starts_with("postgresql://") {
-        let s = SqlxPostgresStorage::connect(db_url)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mcp = SqlxPostgresMcpBondStore::from_pool(s.pool().clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok((Arc::new(s), Some(Arc::new(mcp)), None))
+        #[cfg(feature = "db-postgres")]
+        {
+            let s = SqlxPostgresStorage::connect(db_url)
+                .await
+                .map_err(|e| e.to_string())?;
+            #[cfg(feature = "bond-mcp")]
+            let mcp_store = Some(
+                Arc::new(
+                    SqlxPostgresMcpBondStore::from_pool(s.pool().clone())
+                        .await
+                        .map_err(|e| e.to_string())?,
+                ) as Arc<dyn McpBondStore>,
+            );
+            return Ok(ConnectedStores {
+                storage: Arc::new(s),
+                #[cfg(feature = "bond-mcp")]
+                mcp_store,
+                #[cfg(feature = "bond-matter")]
+                matter_store: None,
+            });
+        }
+        #[cfg(not(feature = "db-postgres"))]
+        return Err(
+            "PostgreSQL backend is disabled in this minimal build (compile with feature `db-postgres`)"
+                .to_string(),
+        );
     } else if db_url.starts_with("mysql://") {
-        let s = SqlxMysqlStorage::connect(db_url)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mcp = SqlxMysqlMcpBondStore::from_pool(s.pool().clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok((Arc::new(s), Some(Arc::new(mcp)), None))
+        #[cfg(feature = "db-mysql")]
+        {
+            let s = SqlxMysqlStorage::connect(db_url)
+                .await
+                .map_err(|e| e.to_string())?;
+            #[cfg(feature = "bond-mcp")]
+            let mcp_store = Some(
+                Arc::new(
+                    SqlxMysqlMcpBondStore::from_pool(s.pool().clone())
+                        .await
+                        .map_err(|e| e.to_string())?,
+                ) as Arc<dyn McpBondStore>,
+            );
+            return Ok(ConnectedStores {
+                storage: Arc::new(s),
+                #[cfg(feature = "bond-mcp")]
+                mcp_store,
+                #[cfg(feature = "bond-matter")]
+                matter_store: None,
+            });
+        }
+        #[cfg(not(feature = "db-mysql"))]
+        return Err(
+            "MySQL backend is disabled in this minimal build (compile with feature `db-mysql`)"
+                .to_string(),
+        );
     } else {
-        let s = SqlxSqliteStorage::connect(db_url)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mcp = SqlxSqliteMcpBondStore::from_pool(s.pool().clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        let matter = SqlxSqliteMatterStore::from_pool(s.pool().clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok((Arc::new(s), Some(Arc::new(mcp)), Some(Arc::new(matter))))
+        #[cfg(feature = "db-sqlite")]
+        {
+            let s = SqlxSqliteStorage::connect(db_url)
+                .await
+                .map_err(|e| e.to_string())?;
+            #[cfg(feature = "bond-mcp")]
+            let mcp_store = Some(
+                Arc::new(
+                    SqlxSqliteMcpBondStore::from_pool(s.pool().clone())
+                        .await
+                        .map_err(|e| e.to_string())?,
+                ) as Arc<dyn McpBondStore>,
+            );
+            #[cfg(feature = "bond-matter")]
+            let matter_store = Some(
+                Arc::new(
+                    SqlxSqliteMatterStore::from_pool(s.pool().clone())
+                        .await
+                        .map_err(|e| e.to_string())?,
+                ) as Arc<dyn MatterChannelStore>,
+            );
+            return Ok(ConnectedStores {
+                storage: Arc::new(s),
+                #[cfg(feature = "bond-mcp")]
+                mcp_store,
+                #[cfg(feature = "bond-matter")]
+                matter_store,
+            });
+        }
+        #[cfg(not(feature = "db-sqlite"))]
+        return Err(
+            "SQLite backend is disabled in this minimal build (compile with feature `db-sqlite` or pass `--db inmemory://`)"
+                .to_string(),
+        );
     }
 }
 
+fn default_env_factory(_workdir: PathBuf) -> Arc<dyn EnvironmentBondFactory> {
+    #[cfg(feature = "bond-env-local")]
+    {
+        Arc::new(LocalEnvironmentBondFactory::new(_workdir))
+    }
+    #[cfg(not(feature = "bond-env-local"))]
+    {
+        Arc::new(NoopEnvironmentBondFactory)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_local_trial(
-    storage: Arc<dyn StoragePort>,
-    mcp_store: Option<Arc<dyn McpBondStore>>,
+    stores: ConnectedStores,
     workdir: PathBuf,
     provider: &str,
     model: &str,
@@ -115,22 +221,29 @@ async fn run_local_trial(
     prompt: &str,
     hot_wait_override_ms: Option<u64>,
 ) {
+    let storage = stores.storage;
     let api_key = "oma_trial_local";
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_trial", "local_operator"));
+    #[allow(unused_mut)]
     let mut state = AppState::new(storage.clone(), auth);
-    let mcp_port = mcp_store
+
+    #[cfg(feature = "bond-mcp")]
+    let mcp_port = stores
+        .mcp_store
         .as_ref()
         .map(|ms| Arc::new(McpBondPortAdapter::new(ms.clone())) as Arc<dyn openma_host::ports::McpBondPort>);
+    #[cfg(feature = "bond-mcp")]
     if let Some(ref mp) = mcp_port {
         state = state.with_mcp_port(mp.clone());
     }
 
-    let env_factory = Arc::new(LocalEnvironmentBondFactory::new(workdir.clone()));
+    let env_factory = default_env_factory(workdir.clone());
     let mut controller_cfg = ControllerConfig::from_env();
     controller_cfg.owner_id = "controller_trial_1".to_string();
     if let Some(ms) = hot_wait_override_ms {
         controller_cfg.hot_wait_window = Duration::from_millis(ms);
     }
+    #[allow(unused_mut)]
     let mut controller_runner = EpisodeController::new(
         storage.clone(),
         state.doorbell.clone(),
@@ -139,6 +252,7 @@ async fn run_local_trial(
         env_factory,
         controller_cfg,
     );
+    #[cfg(feature = "bond-mcp")]
     if let Some(ref mp) = mcp_port {
         controller_runner = controller_runner.with_mcp_port(
             mp.clone(),
@@ -154,9 +268,8 @@ async fn run_local_trial(
     }));
 
     // Co-locate independent EventLog-driven McpBondWorker in the same process when MCP store is active
-    let mut mcp_shutdown_tx = None;
-    let mut mcp_task = None;
-    if let Some(ms) = mcp_store {
+    #[cfg(feature = "bond-mcp")]
+    let (mcp_shutdown_tx, mcp_task) = if let Some(ms) = stores.mcp_store {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let transport = Arc::new(CompositeMcpTransport::new(
             McpTransportPolicy::from_env(),
@@ -172,11 +285,15 @@ async fn run_local_trial(
             Some(state.doorbell.clone()),
             McpWorkerConfig::default(),
         ));
-        mcp_task = Some(tokio::spawn(worker.run_until(async move {
-            let _ = rx.await;
-        })));
-        mcp_shutdown_tx = Some(tx);
-    }
+        (
+            Some(tx),
+            Some(tokio::spawn(worker.run_until(async move {
+                let _ = rx.await;
+            }))),
+        )
+    } else {
+        (None, None)
+    };
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -317,11 +434,14 @@ async fn run_local_trial(
 
     let _ = shutdown_tx.send(());
     let _ = controller_task.await;
-    if let Some(tx) = mcp_shutdown_tx {
-        let _ = tx.send(());
-    }
-    if let Some(t) = mcp_task {
-        let _ = t.await;
+    #[cfg(feature = "bond-mcp")]
+    {
+        if let Some(tx) = mcp_shutdown_tx {
+            let _ = tx.send(());
+        }
+        if let Some(t) = mcp_task {
+            let _ = t.await;
+        }
     }
     server_task.abort();
 }
@@ -329,9 +449,15 @@ async fn run_local_trial(
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let default_llm = resolve_default_llm_preset();
     let mut role = HostRole::All;
     let mut emit_ddl: Option<SqlDialect> = None;
-    let mut db_url = std::env::var("OPENMA_DB_URL").unwrap_or_else(|_| "sqlite::memory:".into());
+    let default_db = if cfg!(feature = "db-sqlite") {
+        "sqlite::memory:"
+    } else {
+        "inmemory://"
+    };
+    let mut db_url = std::env::var("OPENMA_DB_URL").unwrap_or_else(|_| default_db.into());
     let mut bind_addr =
         std::env::var("OPENMA_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
     let mut api_key =
@@ -341,8 +467,8 @@ async fn main() {
     let mut hot_wait_override_ms: Option<u64> = None;
     let mut trial_prompt: Option<String> = None;
     let mut mcp_servers: Vec<String> = Vec::new();
-    let mut provider = "local-demo".to_string();
-    let mut model = "local-demo-v2".to_string();
+    let mut provider = default_llm.provider.clone();
+    let mut model = default_llm.model.clone();
     let mut smoke_only = false;
 
     let mut i = 0;
@@ -424,21 +550,24 @@ async fn main() {
     }
 
     if let Some(dialect) = emit_ddl {
-        for stmt in render_v2_kernel_ddl(dialect) {
+        let stmts = try_render_v2_kernel_ddl(dialect).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        });
+        for stmt in stmts {
             println!("{stmt}\n");
         }
         return;
     }
 
-    let (storage, mcp_store, matter_store) = connect_storage(&db_url).await.unwrap_or_else(|e| {
+    let stores = connect_storage(&db_url).await.unwrap_or_else(|e| {
         eprintln!("failed to connect storage: {e}");
         std::process::exit(1);
     });
 
     if let Some(prompt) = trial_prompt {
         run_local_trial(
-            storage,
-            mcp_store,
+            stores,
             workdir,
             &provider,
             &model,
@@ -451,26 +580,43 @@ async fn main() {
     }
 
     if smoke_only {
-        println!("openma-host v2 smoke ok (role={role:?}, db={db_url})");
+        println!(
+            "openma-host v2 smoke ok (role={role:?}, db={db_url}, llm={:?}, default={}/{})",
+            LlmWireProvider::enabled_providers(),
+            default_llm.provider,
+            default_llm.model
+        );
         return;
     }
 
+    let storage = stores.storage;
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(&api_key, "default", "operator"));
     let fallback_blob_dir = workdir.join(".openma-blobs");
     let blob_store = resolve_blob_store_from_env(Some(&fallback_blob_dir));
-    let mut state = AppState::new(storage.clone(), auth)
-        .with_blob_store(blob_store.clone())
-        .with_code_mode_port(Arc::new(CodeModeBondPortAdapter::new(storage.clone())))
-        .with_server_tool_port(Arc::new(ServerToolBondPortAdapter::new(
+    #[allow(unused_mut)]
+    let mut state = AppState::new(storage.clone(), auth).with_blob_store(blob_store.clone());
+
+    #[cfg(feature = "bond-code-mode")]
+    {
+        state = state.with_code_mode_port(Arc::new(CodeModeBondPortAdapter::new(storage.clone())));
+    }
+    #[cfg(feature = "bond-server-tool")]
+    {
+        state = state.with_server_tool_port(Arc::new(ServerToolBondPortAdapter::new(
             ServerToolPolicy::default(),
         )));
-    let mcp_port = mcp_store
+    }
+    #[cfg(feature = "bond-mcp")]
+    let mcp_port = stores
+        .mcp_store
         .as_ref()
         .map(|ms| Arc::new(McpBondPortAdapter::new(ms.clone())) as Arc<dyn openma_host::ports::McpBondPort>);
+    #[cfg(feature = "bond-mcp")]
     if let Some(ref mp) = mcp_port {
         state = state.with_mcp_port(mp.clone());
     }
-    if let Some(ms) = matter_store {
+    #[cfg(feature = "bond-matter")]
+    if let Some(ms) = stores.matter_store {
         state = state.with_matter_port(Arc::new(MatterBondPortAdapter::new(
             storage.clone(),
             ms,
@@ -481,12 +627,13 @@ async fn main() {
     if matches!(role, HostRole::All | HostRole::Controller) {
         let env_factory: Arc<dyn EnvironmentBondFactory> = match env_bond_url {
             Some(url) => Arc::new(RemoteEnvironmentBondFactory::new(url)),
-            None => Arc::new(LocalEnvironmentBondFactory::new(workdir)),
+            None => default_env_factory(workdir),
         };
         let mut controller_cfg = ControllerConfig::from_env();
         if let Some(ms) = hot_wait_override_ms {
             controller_cfg.hot_wait_window = Duration::from_millis(ms);
         }
+        #[allow(unused_mut)]
         let mut controller = EpisodeController::new(
             storage.clone(),
             state.doorbell.clone(),
@@ -496,6 +643,7 @@ async fn main() {
             controller_cfg,
         )
         .with_blob_store(blob_store);
+        #[cfg(feature = "bond-mcp")]
         if let Some(ref mp) = mcp_port {
             controller = controller.with_mcp_port(
                 mp.clone(),
@@ -506,8 +654,9 @@ async fn main() {
         tokio::spawn(Arc::new(controller).run_until(std::future::pending()));
     }
 
+    #[cfg(feature = "bond-mcp")]
     if matches!(role, HostRole::All | HostRole::McpBond) {
-        if let Some(ms) = mcp_store {
+        if let Some(ms) = stores.mcp_store {
             let transport = Arc::new(CompositeMcpTransport::new(
                 McpTransportPolicy::from_env(),
                 Arc::new(VaultMcpCredentialProvider::new(state.vault.clone())),
@@ -533,6 +682,11 @@ async fn main() {
             }
             tokio::spawn(worker.run_until(std::future::pending()));
         }
+    }
+    #[cfg(not(feature = "bond-mcp"))]
+    if role == HostRole::McpBond {
+        eprintln!("error: --role=mcp-bond requires feature `bond-mcp`");
+        std::process::exit(2);
     }
 
     let app = build_router(state);

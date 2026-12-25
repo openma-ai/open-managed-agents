@@ -41,6 +41,26 @@ async fn live_http_auth_idempotency_and_sse_watermark_stream_e2e() {
         .await
         .unwrap();
     assert_eq!(health["status"], "ok");
+    assert!(
+        health["capabilities"]["llm"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("anthropic"))
+    );
+    assert!(
+        health["capabilities"]["db"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("sqlite"))
+    );
+    let default_provider = health["capabilities"]["default_llm"]["provider"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let default_model = health["capabilities"]["default_llm"]["model"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let unauth = client
         .get(format!("{base}/v1/agents"))
@@ -48,6 +68,20 @@ async fn live_http_auth_idempotency_and_sse_watermark_stream_e2e() {
         .await
         .unwrap();
     assert_eq!(unauth.status(), 401);
+
+    // 1b. Omitting provider/model inherits preset default LLM automatically
+    let default_agent: serde_json::Value = client
+        .post(format!("{base}/v1/agents"))
+        .header("x-api-key", &api_key)
+        .json(&serde_json::json!({ "name": "Preset Default Agent" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(default_agent["provider"], default_provider);
+    assert_eq!(default_agent["model"], default_model);
 
     // 2. Create Agent & Session via x-api-key
     let agent: serde_json::Value = client

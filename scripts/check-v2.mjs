@@ -395,6 +395,32 @@ checkSharedHostPortsZeroDrift();
 if (!process.argv.includes("--boundaries-only")) {
   run("cargo", ["test", "--workspace"]);
   run("cargo", ["check", "-p", "openma-core", "--target", "wasm32-unknown-unknown"]);
+  run("cargo", [
+    "check",
+    "-p",
+    "openma-wasm",
+    "--target",
+    "wasm32-unknown-unknown",
+    "--no-default-features",
+    "--features",
+    "ddl-d1,llm-anthropic",
+  ]);
+  run("cargo", [
+    "check",
+    "-p",
+    "openma-host",
+    "--no-default-features",
+    "--features",
+    "db-sqlite,llm-anthropic",
+  ]);
+  run("cargo", [
+    "check",
+    "-p",
+    "openma-host",
+    "--no-default-features",
+    "--features",
+    "db-postgres,llm-openai",
+  ]);
   run("cargo", ["build", "-p", "openma-wasm", "--target", "wasm32-unknown-unknown"]);
   run("cargo", ["check", "-p", "openma-worker-cf", "--target", "wasm32-unknown-unknown"]);
   run("node", ["--test", "bonds/env-bond-ts/test/env-bond-ts.test.mjs"]);

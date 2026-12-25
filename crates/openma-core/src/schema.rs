@@ -38,6 +38,32 @@ pub const PURE_KERNEL_BUSINESS_TABLES: [&str; 16] = [
 pub const OPTIONAL_INFRA_TABLES: [&str; 2] = ["kv_entries", "leader_leases"];
 
 impl SqlDialect {
+    pub const fn is_compiled(self) -> bool {
+        match self {
+            Self::Postgres => cfg!(feature = "ddl-postgres"),
+            Self::Mysql => cfg!(feature = "ddl-mysql"),
+            Self::Sqlite => cfg!(feature = "ddl-sqlite"),
+            Self::D1 => cfg!(feature = "ddl-d1"),
+        }
+    }
+
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+            Self::Sqlite => "sqlite",
+            Self::D1 => "d1",
+        }
+    }
+
+    pub fn enabled_dialects() -> Vec<&'static str> {
+        [Self::Postgres, Self::Mysql, Self::Sqlite, Self::D1]
+            .into_iter()
+            .filter(|d| d.is_compiled())
+            .map(Self::canonical_name)
+            .collect()
+    }
+
     pub const fn pk_col(self) -> &'static str {
         match self {
             Self::Postgres => "pk BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY",
@@ -76,8 +102,25 @@ impl SqlDialect {
 }
 
 /// Renders the canonical v2 Pure Kernel DDL statements (16 business + 2 optional infra tables)
+/// for the requested SQL dialect, returning `Err` if that dialect was compiled out via Cargo features.
+pub fn try_render_v2_kernel_ddl(dialect: SqlDialect) -> Result<Vec<String>, String> {
+    if !dialect.is_compiled() {
+        return Err(format!(
+            "SQL dialect `{}` is disabled in this build (compile with feature `ddl-{}`)",
+            dialect.canonical_name(),
+            dialect.canonical_name()
+        ));
+    }
+    Ok(render_v2_kernel_ddl_unchecked(dialect))
+}
+
+/// Renders the canonical v2 Pure Kernel DDL statements (16 business + 2 optional infra tables)
 /// for the requested SQL dialect.
 pub fn render_v2_kernel_ddl(dialect: SqlDialect) -> Vec<String> {
+    try_render_v2_kernel_ddl(dialect).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn render_v2_kernel_ddl_unchecked(dialect: SqlDialect) -> Vec<String> {
     let pk = dialect.pk_col();
     let k = dialect.key_str();
     let t = dialect.text_col();
@@ -89,22 +132,26 @@ pub fn render_v2_kernel_ddl(dialect: SqlDialect) -> Vec<String> {
         "CREATE TABLE IF NOT EXISTS sessions (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  agent_id {k} NOT NULL,\n  agent_version BIGINT NOT NULL,\n  config_json {t} NOT NULL,\n  status {k} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, session_id)\n){s}"
     ));
     // 2. session_events (100% append-only; per-thread contiguous thread_seq)
+    #[cfg(feature = "ddl-mysql")]
     if dialect == SqlDialect::Mysql {
         stmts.push(format!(
             "CREATE TABLE IF NOT EXISTS session_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  thread_seq BIGINT NOT NULL,\n  event_id {k} NOT NULL,\n  event_type {k} NOT NULL,\n  dedupe_key {k},\n  payload_json {t} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  CONSTRAINT uk_se_thread_seq UNIQUE (workspace_id, session_id, thread_id, thread_seq),\n  CONSTRAINT uk_se_event_id UNIQUE (workspace_id, session_id, event_id),\n  CONSTRAINT uk_se_dedupe_key UNIQUE (workspace_id, session_id, dedupe_key),\n  INDEX idx_se_session_time (workspace_id, session_id, created_at_ms, event_id)\n){s}"
         ));
-    } else {
+    }
+    if dialect != SqlDialect::Mysql {
         stmts.push(format!(
             "CREATE TABLE IF NOT EXISTS session_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  thread_seq BIGINT NOT NULL,\n  event_id {k} NOT NULL,\n  event_type {k} NOT NULL,\n  dedupe_key {k},\n  payload_json {t} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  CONSTRAINT uk_se_thread_seq UNIQUE (workspace_id, session_id, thread_id, thread_seq),\n  CONSTRAINT uk_se_event_id UNIQUE (workspace_id, session_id, event_id),\n  CONSTRAINT uk_se_dedupe_key UNIQUE (workspace_id, session_id, dedupe_key)\n){s}"
         ));
         stmts.push("CREATE INDEX IF NOT EXISTS idx_se_session_time ON session_events (workspace_id, session_id, created_at_ms, event_id);".to_string());
     }
     // 3. session_threads (zero-JSON fixed-width scalar watermark index, 100% rebuildable)
+    #[cfg(feature = "ddl-mysql")]
     if dialect == SqlDialect::Mysql {
         stmts.push(format!(
             "CREATE TABLE IF NOT EXISTS session_threads (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  applied_seq BIGINT NOT NULL DEFAULT 0,\n  base_seq BIGINT NOT NULL DEFAULT 0,\n  settled_seq BIGINT NOT NULL DEFAULT 0,\n  calls_settled_seq BIGINT NOT NULL DEFAULT 0,\n  last_input_seq BIGINT NOT NULL DEFAULT 0,\n  consumed_input_seq BIGINT NOT NULL DEFAULT 0,\n  outcome_seq BIGINT NOT NULL DEFAULT 0,\n  outcome_iteration BIGINT NOT NULL DEFAULT 0,\n  interrupt_seq BIGINT NOT NULL DEFAULT 0,\n  active_turn_id {k},\n  phase {k} NOT NULL,\n  ready_kind {k} NOT NULL,\n  wake_at_ms BIGINT,\n  open_calls_count BIGINT NOT NULL DEFAULT 0,\n  archived_seq BIGINT NOT NULL DEFAULT 0,\n  archive_manifest_key {k},\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, session_id, thread_id),\n  INDEX idx_st_ready_wake (ready_kind, wake_at_ms),\n  INDEX idx_st_ws_ready_wake (workspace_id, ready_kind, wake_at_ms),\n  INDEX idx_st_ws_phase_updated (workspace_id, phase, updated_at_ms)\n){s}"
         ));
-    } else {
+    }
+    if dialect != SqlDialect::Mysql {
         stmts.push(format!(
             "CREATE TABLE IF NOT EXISTS session_threads (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  applied_seq BIGINT NOT NULL DEFAULT 0,\n  base_seq BIGINT NOT NULL DEFAULT 0,\n  settled_seq BIGINT NOT NULL DEFAULT 0,\n  calls_settled_seq BIGINT NOT NULL DEFAULT 0,\n  last_input_seq BIGINT NOT NULL DEFAULT 0,\n  consumed_input_seq BIGINT NOT NULL DEFAULT 0,\n  outcome_seq BIGINT NOT NULL DEFAULT 0,\n  outcome_iteration BIGINT NOT NULL DEFAULT 0,\n  interrupt_seq BIGINT NOT NULL DEFAULT 0,\n  active_turn_id {k},\n  phase {k} NOT NULL,\n  ready_kind {k} NOT NULL,\n  wake_at_ms BIGINT,\n  open_calls_count BIGINT NOT NULL DEFAULT 0,\n  archived_seq BIGINT NOT NULL DEFAULT 0,\n  archive_manifest_key {k},\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, session_id, thread_id)\n){s}"
         ));

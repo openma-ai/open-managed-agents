@@ -11,6 +11,7 @@ use openma_core::bonds::ModelDescriptor;
 pub use openma_core::llm::{LlmDelta as ModelDelta, make_mcp_wire_tool_name};
 use openma_core::llm::{
     LlmRequestConfig, LlmStreamSession, LlmWireProvider, build_llm_http_request,
+    compile_time_llm_preset,
 };
 use openma_core::pomdp::{Action, ActionEffectClass, Belief, Proposal};
 
@@ -31,6 +32,47 @@ pub struct ProviderOverrides {
     pub openai_base_url: Option<String>,
     pub gemini_api_key: Option<String>,
     pub gemini_base_url: Option<String>,
+}
+
+/// Effective default LLM configuration resolved in priority order:
+/// 1. Runtime env (`OPENMA_DEFAULT_PROVIDER` / `OPENMA_DEFAULT_MODEL` / `OPENMA_DEFAULT_BASE_URL`)
+/// 2. Compile-time preset (`OPENMA_PRESET_PROVIDER` / `OPENMA_PRESET_MODEL` / `OPENMA_PRESET_BASE_URL`)
+/// 3. Single compiled-in `llm-*` feature (for minimal single-provider builds)
+/// 4. Safe zero-config fallback (`local-demo` / `local-demo-v2`)
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DefaultLlmPreset {
+    pub provider: String,
+    pub model: String,
+    pub base_url: Option<String>,
+}
+
+pub fn resolve_default_llm_preset() -> DefaultLlmPreset {
+    let ct = compile_time_llm_preset();
+    let provider = std::env::var("OPENMA_DEFAULT_PROVIDER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ct.provider.map(str::to_string))
+        .unwrap_or_else(|| "local-demo".to_string());
+    let model = std::env::var("OPENMA_DEFAULT_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ct.model.map(str::to_string))
+        .unwrap_or_else(|| match provider.to_ascii_lowercase().as_str() {
+            "anthropic" => "claude-sonnet-4-6".to_string(),
+            "openai" | "openai-compat" => "gpt-4o".to_string(),
+            "openai-responses" => "gpt-5".to_string(),
+            "gemini" | "google" => "gemini-2.5-pro".to_string(),
+            _ => "local-demo-v2".to_string(),
+        });
+    let base_url = std::env::var("OPENMA_DEFAULT_BASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ct.base_url.map(str::to_string));
+    DefaultLlmPreset {
+        provider,
+        model,
+        base_url,
+    }
 }
 
 #[async_trait]
@@ -96,6 +138,7 @@ impl DefaultModelPort {
         provider: LlmWireProvider,
         model: &str,
     ) -> Result<LlmRequestConfig, String> {
+        let default_base = resolve_default_llm_preset().base_url;
         let (api_key, base_url) = match provider {
             LlmWireProvider::Anthropic => {
                 let key = match &self.overrides.anthropic_api_key {
@@ -109,7 +152,8 @@ impl DefaultModelPort {
                     .overrides
                     .anthropic_base_url
                     .clone()
-                    .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok());
+                    .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
+                    .or(default_base);
                 (key, base)
             }
             LlmWireProvider::OpenAi
@@ -126,7 +170,8 @@ impl DefaultModelPort {
                     .overrides
                     .openai_base_url
                     .clone()
-                    .or_else(|| std::env::var("OPENAI_BASE_URL").ok());
+                    .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
+                    .or(default_base);
                 (key, base)
             }
             LlmWireProvider::Gemini => {
@@ -141,7 +186,8 @@ impl DefaultModelPort {
                     .overrides
                     .gemini_base_url
                     .clone()
-                    .or_else(|| std::env::var("GEMINI_BASE_URL").ok());
+                    .or_else(|| std::env::var("GEMINI_BASE_URL").ok())
+                    .or(default_base);
                 (key, base)
             }
         };

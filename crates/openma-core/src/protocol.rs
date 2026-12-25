@@ -286,7 +286,9 @@ pub struct BondRecord {
 pub struct CreateAgentRequest {
     pub agent_id: Option<String>,
     pub name: String,
+    #[serde(default)]
     pub provider: String,
+    #[serde(default)]
     pub model: String,
     #[serde(default = "default_harness")]
     pub harness: String,

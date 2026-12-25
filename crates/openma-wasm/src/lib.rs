@@ -11,13 +11,16 @@ use openma_core::generated::event_log_tiering_v1 as elt;
 use openma_core::generated::model_stream_protocol_v1 as msp;
 use openma_core::generated::speculative_prefetch_v1 as sp;
 use openma_core::generated::thread_event_log_v1 as tel;
-use openma_core::llm::{LlmRequestConfig, build_llm_http_request, parse_llm_http_response};
+use openma_core::llm::{
+    LlmRequestConfig, LlmWireProvider, build_llm_http_request, compile_time_llm_preset,
+    parse_llm_http_response,
+};
 use openma_core::pomdp::{
     Action, Belief, Budget, History, Priors, Proposal, ScoreboardDag, ShieldLevel,
     classify_action_effect_and_scope, reduce_stateless_step,
 };
 use openma_core::protocol::SessionWatermarkVector;
-use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
+use openma_core::schema::{SqlDialect, try_render_v2_kernel_ddl};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +72,7 @@ enum WasmRequest {
         #[serde(default = "default_true")]
         trust_readonly_mcp_hint: bool,
     },
+    BuildCapabilities,
     RunKernelIlvmParitySuite,
 }
 
@@ -156,6 +160,9 @@ fn run_kernel_ilvm_parity_suite() -> serde_json::Value {
         "speculative_prefetch_anti_vacuity_rejected": sp_rejected,
         "model_stream_anti_vacuity_rejected": msp_rejected,
         "event_log_tiering_anti_vacuity_rejected": elt_rejected,
+        "enabled_llm_providers": LlmWireProvider::enabled_providers(),
+        "enabled_ddl_dialects": SqlDialect::enabled_dialects(),
+        "preset_llm": compile_time_llm_preset(),
     })
 }
 
@@ -189,10 +196,10 @@ pub fn handle_json_request(input: &str) -> String {
             serde_json::json!({ "ok": true, "result": transition })
         }
         WasmRequest::RenderKernelDdl { dialect } => match parse_dialect(&dialect) {
-            Ok(d) => {
-                let stmts = render_v2_kernel_ddl(d);
-                serde_json::json!({ "ok": true, "result": { "statements": stmts } })
-            }
+            Ok(d) => match try_render_v2_kernel_ddl(d) {
+                Ok(stmts) => serde_json::json!({ "ok": true, "result": { "statements": stmts } }),
+                Err(err) => serde_json::json!({ "ok": false, "error": err }),
+            },
             Err(err) => serde_json::json!({ "ok": false, "error": err }),
         },
         WasmRequest::AdvanceWatermark {
@@ -259,6 +266,14 @@ pub fn handle_json_request(input: &str) -> String {
                 }
             })
         }
+        WasmRequest::BuildCapabilities => serde_json::json!({
+            "ok": true,
+            "result": {
+                "enabled_llm_providers": LlmWireProvider::enabled_providers(),
+                "enabled_ddl_dialects": SqlDialect::enabled_dialects(),
+                "preset_llm": compile_time_llm_preset(),
+            }
+        }),
         WasmRequest::RunKernelIlvmParitySuite => {
             serde_json::json!({ "ok": true, "result": run_kernel_ilvm_parity_suite() })
         }

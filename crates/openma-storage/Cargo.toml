@@ -6,12 +6,15 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["sqlx-backend"]
+default = ["sqlx-backend", "db-sqlite", "db-postgres", "db-mysql"]
 sqlx-backend = ["dep:sqlx", "dep:tokio"]
+db-sqlite = ["sqlx-backend", "sqlx/sqlite", "openma-core/ddl-sqlite"]
+db-postgres = ["sqlx-backend", "sqlx/postgres", "openma-core/ddl-postgres"]
+db-mysql = ["sqlx-backend", "sqlx/mysql", "openma-core/ddl-mysql"]
 
 [dependencies]
 async-trait.workspace = true
-openma-core.workspace = true
+openma-core = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, optional = true }

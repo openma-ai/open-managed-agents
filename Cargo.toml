@@ -30,10 +30,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "mysql"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 openma-core = { path = "crates/openma-core" }
 openma-storage = { path = "crates/openma-storage" }
@@ -44,6 +43,14 @@ openma-bond-matter = { path = "bonds/matter" }
 openma-bond-server-tool = { path = "bonds/server-tool" }
 
 [profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.slim-release]
 inherits = "release"
 opt-level = "z"
 lto = true
