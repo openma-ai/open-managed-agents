@@ -4,10 +4,15 @@
   "functions": {
     "api/openma.mjs": {
       "includeFiles": "src/openma_wasm.wasm"
+    },
+    "api/controller.mjs": {
+      "includeFiles": "src/openma_wasm.wasm"
     }
   },
   "rewrites": [
     { "source": "/healthz", "destination": "/api/openma?__path=/healthz" },
+    { "source": "/internal/controller/:path*", "destination": "/api/controller?__path=/internal/controller/:path*" },
+    { "source": "/internal/vercel/cron-tick", "destination": "/api/controller?__path=/internal/vercel/cron-tick" },
     { "source": "/internal/:path*", "destination": "/api/openma?__path=/internal/:path*" },
     { "source": "/v1/:path*", "destination": "/api/openma?__path=/v1/:path*" },
     { "source": "/((?!api/|v1/|internal/|healthz|assets/|.*\\..*).*)", "destination": "/index.html" }

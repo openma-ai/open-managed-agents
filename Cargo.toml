@@ -42,3 +42,11 @@ openma-bond-mcp = { path = "bonds/mcp" }
 openma-bond-code-mode = { path = "bonds/code-mode" }
 openma-bond-matter = { path = "bonds/matter" }
 openma-bond-server-tool = { path = "bonds/server-tool" }
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

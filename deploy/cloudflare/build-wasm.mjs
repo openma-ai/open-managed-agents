@@ -14,7 +14,7 @@ const ROOT = resolve(CF_DIR, "../..");
 
 execFileSync(
   "cargo",
-  ["build", "-p", "openma-wasm", "--target", "wasm32-unknown-unknown", "--release"],
+  ["build", "-p", "openma-wasm", "--target", "wasm32-unknown-unknown", "--profile", "wasm-release"],
   { cwd: ROOT, stdio: "inherit" },
 );
 
@@ -24,18 +24,20 @@ const metaRaw = execFileSync("cargo", ["metadata", "--format-version=1", "--no-d
   maxBuffer: 16 * 1024 * 1024,
 });
 const targetDir = JSON.parse(metaRaw).target_directory;
-const srcWasm = resolve(targetDir, "wasm32-unknown-unknown/release/openma_wasm.wasm");
+const srcWasm = resolve(targetDir, "wasm32-unknown-unknown/wasm-release/openma_wasm.wasm");
 const dstWasm = resolve(CF_DIR, "src/openma_wasm.wasm");
 const wasmBytes = readFileSync(srcWasm);
 if (!existsSync(dstWasm) || !readFileSync(dstWasm).equals(wasmBytes)) {
   writeFileSync(dstWasm, wasmBytes);
 }
 
-// Sync generic Ring 3 Host HTTP Port from single source of truth (`deploy/shared/http-port.mjs`)
-const sharedHttpPort = readFileSync(resolve(ROOT, "deploy/shared/http-port.mjs"), "utf8");
-const dstHttpPort = resolve(CF_DIR, "src/http-port.mjs");
-if (!existsSync(dstHttpPort) || readFileSync(dstHttpPort, "utf8") !== sharedHttpPort) {
-  writeFileSync(dstHttpPort, sharedHttpPort, "utf8");
+// Sync generic Ring 3 Host Ports from single source of truth (`deploy/shared/*.mjs`)
+for (const filename of ["http-port.mjs", "wakeup-port.mjs"]) {
+  const sharedSrc = readFileSync(resolve(ROOT, "deploy/shared", filename), "utf8");
+  const dstFile = resolve(CF_DIR, "src", filename);
+  if (!existsSync(dstFile) || readFileSync(dstFile, "utf8") !== sharedSrc) {
+    writeFileSync(dstFile, sharedSrc, "utf8");
+  }
 }
 
 const sizeBytes = statSync(dstWasm).size;
