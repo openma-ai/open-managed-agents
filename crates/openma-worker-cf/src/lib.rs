@@ -15,5 +15,6 @@ pub mod session_do;
 pub use d1_adapter::{D1BatchPayload, D1ControlPlaneAdapter};
 pub use queue_offload::{CfQueueComputeOffload, QueueOffloadEnvelope, QueueOffloadOutcome};
 pub use session_do::{
-    DEFAULT_DO_ALARM_FALLBACK_MS, DoBurstEffects, QueueOffloadTrigger, SessionDoCoordinator,
+    DEFAULT_DO_ALARM_FALLBACK_MS, DoBurstEffects, DoFreezeDecision, QueueOffloadTrigger,
+    SessionDoCoordinator,
 };

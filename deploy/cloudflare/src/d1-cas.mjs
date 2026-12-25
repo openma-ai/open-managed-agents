@@ -32,6 +32,9 @@ export const SQL_PARK_THREAD_FOR_CALLS =
 export const SQL_RELEASE_LEASE_ON_SETTLE =
   "UPDATE session_thread_leases SET owner_id = NULL, lease_expires_at_ms = ?, last_heartbeat_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND epoch = ? AND owner_id = ?";
 
+export const SQL_COMMIT_COMPACTION_BASE =
+  "UPDATE session_threads SET applied_seq = ?, base_seq = ?, settled_seq = CASE WHEN settled_seq = ? THEN ? ELSE settled_seq END, calls_settled_seq = CASE WHEN calls_settled_seq = ? THEN ? ELSE calls_settled_seq END, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND applied_seq = ? AND base_seq = ? AND open_calls_count = 0 AND ? > base_seq AND ? <= settled_seq AND ? <= calls_settled_seq";
+
 export const SQL_COMMIT_ARCHIVE_WATERMARK =
   "UPDATE session_threads SET archived_seq = ?, archive_manifest_key = ?, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND archived_seq = ? AND open_calls_count = 0 AND ? > archived_seq AND ? <= applied_seq AND ? <= settled_seq AND ? <= calls_settled_seq AND ((? = 0 AND ? <= base_seq) OR (? = 1 AND phase = 'idle' AND settled_seq = applied_seq AND calls_settled_seq = applied_seq AND ? = applied_seq))";
 
@@ -246,7 +249,11 @@ export async function casCommitRunnerEvents(db, key, ownerId, epoch, events, pat
       ),
   );
 
-  await db.batch(stmts);
+  const results = await db.batch(stmts);
+  const headUpdate = results[results.length - 1];
+  if (!headUpdate?.meta?.changes) {
+    throw new Error("CAS_CONFLICT: runner commit expected_applied_seq mismatch");
+  }
   const head = await readThreadHead(db, key.workspaceId, key.sessionId, key.threadId);
   return { head, events: committed };
 }
@@ -260,7 +267,7 @@ export async function casSettleThread(
   consumedInputSeq,
   nowMs,
 ) {
-  await db.batch([
+  const results = await db.batch([
     db
       .prepare(SQL_EPOCH_GUARD_CHECK)
       .bind(epoch, ownerId, nowMs, key.workspaceId, key.sessionId, key.threadId),
@@ -284,58 +291,10 @@ export async function casSettleThread(
       .prepare(SQL_RELEASE_LEASE_ON_SETTLE)
       .bind(nowMs, nowMs, key.workspaceId, key.sessionId, key.threadId, epoch, ownerId),
   ]);
-  return readThreadHead(db, key.workspaceId, key.sessionId, key.threadId);
-}
-
-export async function casCommitArchiveWatermark(
-  db,
-  key,
-  expectedArchivedSeq,
-  nextArchivedSeq,
-  manifestKey,
-  allowDormantFreeze,
-  nowMs,
-) {
-  const freezeFlag = allowDormantFreeze ? 1 : 0;
-  const res = await db
-    .prepare(SQL_COMMIT_ARCHIVE_WATERMARK)
-    .bind(
-      nextArchivedSeq,
-      manifestKey,
-      nowMs,
-      key.workspaceId,
-      key.sessionId,
-      key.threadId,
-      expectedArchivedSeq,
-      nextArchivedSeq,
-      nextArchivedSeq,
-      nextArchivedSeq,
-      nextArchivedSeq,
-      freezeFlag,
-      nextArchivedSeq,
-      freezeFlag,
-      nextArchivedSeq,
-    )
-    .run();
-  if (!res?.meta?.changes) {
-    throw new Error("CAS_CONFLICT: archive watermark guard rejected");
+  if (!results?.[1]?.meta?.changes) {
+    throw new Error("CAS_CONFLICT: settle expected_applied_seq mismatch");
   }
   return readThreadHead(db, key.workspaceId, key.sessionId, key.threadId);
-}
-
-export async function gcArchivedEvents(db, key) {
-  const res = await db
-    .prepare(SQL_GC_ARCHIVED_EVENTS)
-    .bind(
-      key.workspaceId,
-      key.sessionId,
-      key.threadId,
-      key.workspaceId,
-      key.sessionId,
-      key.threadId,
-    )
-    .run();
-  return res?.meta?.changes ?? 0;
 }
 
 export async function casParkThreadForCalls(
@@ -349,7 +308,7 @@ export async function casParkThreadForCalls(
   nowMs,
 ) {
   const calls = Math.max(1, openCallsCount);
-  await db.batch([
+  const results = await db.batch([
     db
       .prepare(SQL_EPOCH_GUARD_CHECK)
       .bind(epoch, ownerId, nowMs, key.workspaceId, key.sessionId, key.threadId),
@@ -369,6 +328,64 @@ export async function casParkThreadForCalls(
       .prepare(SQL_RELEASE_LEASE_ON_SETTLE)
       .bind(nowMs, nowMs, key.workspaceId, key.sessionId, key.threadId, epoch, ownerId),
   ]);
+  if (!results?.[1]?.meta?.changes) {
+    throw new Error("CAS_CONFLICT: park expected_applied_seq mismatch");
+  }
+  return readThreadHead(db, key.workspaceId, key.sessionId, key.threadId);
+}
+
+export async function casCommitCompactionBase(
+  db,
+  key,
+  ownerId,
+  epoch,
+  expectedAppliedSeq,
+  expectedBaseSeq,
+  nextBaseSeq,
+  summaryEvent,
+  nowMs,
+) {
+  const nextApplied = expectedAppliedSeq + 1;
+  const results = await db.batch([
+    db
+      .prepare(SQL_EPOCH_GUARD_CHECK)
+      .bind(epoch, ownerId, nowMs, key.workspaceId, key.sessionId, key.threadId),
+    db
+      .prepare(SQL_INSERT_EVENT)
+      .bind(
+        key.workspaceId,
+        key.sessionId,
+        key.threadId,
+        nextApplied,
+        summaryEvent.event_id,
+        summaryEvent.event_type,
+        summaryEvent.dedupe_key ?? null,
+        JSON.stringify(summaryEvent.payload ?? {}),
+        summaryEvent.created_at_ms,
+      ),
+    db
+      .prepare(SQL_COMMIT_COMPACTION_BASE)
+      .bind(
+        nextApplied,
+        nextBaseSeq,
+        expectedAppliedSeq,
+        nextApplied,
+        expectedAppliedSeq,
+        nextApplied,
+        nowMs,
+        key.workspaceId,
+        key.sessionId,
+        key.threadId,
+        expectedAppliedSeq,
+        expectedBaseSeq,
+        nextBaseSeq,
+        nextBaseSeq,
+        nextBaseSeq,
+      ),
+  ]);
+  if (!results?.[2]?.meta?.changes) {
+    throw new Error("CAS_CONFLICT: compaction guard rejected stale base_seq or open calls");
+  }
   return readThreadHead(db, key.workspaceId, key.sessionId, key.threadId);
 }
 

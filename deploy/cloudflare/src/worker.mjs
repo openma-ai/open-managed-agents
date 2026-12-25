@@ -3,9 +3,13 @@
  *
  * Binds:
  *  - Pure Ring 1 Rust WASM (`openma_wasm.wasm`) via static Cloudflare precompiled import
- *  - Cloudflare D1 (`env.DB`) with atomic `db.batch()` 6-CAS primitives (zero FK, zero `pk` cursors)
- *  - `SessionDO` (SQLite Durable Object + `alarm()` liveness fallback; zero WebSocket)
- *  - `COMPUTE_OFFLOAD` Cloudflare Queue (`max_batch_size = 1` CPU-only POMDP offload)
+ *  - `SessionDO` Per-Session SQLite Shard (`1 Session = 1 Independent 10GB SQLite Database`,
+ *    linear horizontal write scaling for `session_events` / `session_threads` / `session_thread_leases`,
+ *    self-disarming `alarm()` liveness + automatic R2/S3 dormant cold freeze; zero WebSocket)
+ *  - Global Cloudflare D1 (`env.DB`) for low-frequency control-plane metadata (`agents`, `sessions`,
+ *    `bonds`, `usage_events`) and backwards-compatible fallback (`OPENMA_CF_HOT_STORE=d1`)
+ *  - `COMPUTE_OFFLOAD` Cloudflare Queue (`max_batch_size = 1` stateless CPU-only POMDP offload)
+ *  - Cloudflare R2 (`env.BLOBS`) / S3 SigV4 `BlobPort` for cold EventLog offloading & lazy hydration
  *  - Uniform CMA HTTP + SSE + opaque `page`/`next_page` watermark cursors
  */
 
@@ -18,6 +22,7 @@ import {
   casAcquireLease,
   casAppendUserEvents,
   casCommitArchiveWatermark,
+  casCommitCompactionBase,
   casCommitRunnerEvents,
   casParkThreadForCalls,
   casSettleThread,
@@ -26,6 +31,12 @@ import {
   readThreadHead,
   readThreadLease,
 } from "./d1-cas.mjs";
+import { createDoSqlDatabase, ensureSessionDoHotSchema } from "./do-sql-adapter.mjs";
+import {
+  createSessionHotStore,
+  resolveHotStoreMode,
+  runAdversarialCasSelfTest,
+} from "./hot-store.mjs";
 import { createHttpPort } from "./http-port.mjs";
 import { createCloudflareWakeupPort } from "./wakeup-port.mjs";
 import { dispatchWasm, getWasmStats } from "./wasm-bridge.mjs";
@@ -115,32 +126,13 @@ function compareSessionEvents(a, b) {
   return a.event_id < b.event_id ? -1 : a.event_id > b.event_id ? 1 : 0;
 }
 
-async function readSessionEventsViaHeadsD1(
-  db,
-  workspaceId,
-  sessionId,
+async function readSessionEventsViaHotStore(
+  hotStore,
   watermarks,
   perThreadCap,
   { blobPort = null, typeSet = null } = {},
 ) {
-  const { results: threads } = await db
-    .prepare(
-      "SELECT thread_id, applied_seq, base_seq, archived_seq, archive_manifest_key FROM session_threads WHERE workspace_id = ? AND session_id = ? ORDER BY thread_id ASC",
-    )
-    .bind(workspaceId, sessionId)
-    .all();
-  if (!threads || threads.length === 0) {
-    const { results } = await db
-      .prepare(
-        "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
-      )
-      .bind(workspaceId, sessionId)
-      .all();
-    return (results ?? [])
-      .map(parseEventRow)
-      .filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
-  }
-
+  const threads = await hotStore.listSessionHeads();
   const merged = [];
   for (const t of threads) {
     const tid = t.thread_id;
@@ -158,15 +150,9 @@ async function readSessionEventsViaHeadsD1(
       hotAfterSeq = Math.max(afterSeq, archivedSeq);
     }
     if (hotAfterSeq < appliedSeq) {
-      const { results } = await db
-        .prepare(
-          "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC LIMIT ?",
-        )
-        .bind(workspaceId, sessionId, tid, hotAfterSeq, perThreadCap)
-        .all();
-      for (const row of results ?? []) {
-        const ev = parseEventRow(row);
-        bySeq.set(ev.thread_seq, ev);
+      const hotRows = await hotStore.listThreadEvents(tid, hotAfterSeq, perThreadCap);
+      for (const ev of hotRows) {
+        bySeq.set(Number(ev.thread_seq), ev);
       }
     }
     for (const ev of bySeq.values()) {
@@ -252,19 +238,18 @@ async function executeStatelessOffloadStep(env, msg) {
     threadId: msg.thread_id || "main",
   };
   const nowMs = Date.now();
-  await ensureThread(env.DB, key.workspaceId, key.sessionId, key.threadId, nowMs);
+  const hotStore = createSessionHotStore(env, key.workspaceId, key.sessionId);
+  await hotStore.ensureThread(key.threadId, nowMs);
 
-  const head = await readThreadHead(env.DB, key.workspaceId, key.sessionId, key.threadId);
-  const lease = await readThreadLease(env.DB, key.workspaceId, key.sessionId, key.threadId);
+  const { head, lease } = await hotStore.readThreadHeadAndLease(key.threadId);
   if (!head || !lease) return { skipped: "missing_thread" };
   if (head.phase !== "idle" || Number(head.last_input_seq) <= Number(head.consumed_input_seq)) {
     return { skipped: "quiescent", phase: head.phase };
   }
 
   const ownerId = `cf_queue_${crypto.randomUUID().slice(0, 8)}`;
-  const acquired = await casAcquireLease(
-    env.DB,
-    key,
+  const acquired = await hotStore.acquireLease(
+    key.threadId,
     Number(lease.epoch),
     ownerId,
     nowMs,
@@ -274,6 +259,7 @@ async function executeStatelessOffloadStep(env, msg) {
     return { skipped: "lease_busy" };
   }
 
+  // Low-frequency control-plane metadata always lives in global D1 (`env.DB`)
   const metaRow = await env.DB.prepare(
     "SELECT s.config_json, v.provider, v.model, v.spec_json FROM sessions s JOIN agent_versions v ON s.workspace_id = v.workspace_id AND s.agent_id = v.agent_id AND s.agent_version = v.version WHERE s.workspace_id = ? AND s.session_id = ?",
   )
@@ -299,13 +285,25 @@ async function executeStatelessOffloadStep(env, msg) {
     ? sessionConfig.shield_level
     : "AskBeforeMutate";
 
-  // Load active uncompacted thread events (`thread_seq > base_seq`, zero pk!)
-  const { results: rawRows } = await env.DB.prepare(
-    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
-  )
-    .bind(key.workspaceId, key.sessionId, key.threadId, Number(head.base_seq || 0))
-    .all();
-  const events = (rawRows ?? []).map(parseEventRow);
+  // Load active uncompacted thread window (`thread_seq > base_seq`, zero pk!):
+  //  - ActiveHot (`archived_seq <= base_seq`): 0 cold R2/S3 reads!
+  //  - Dormant ColdFrozen woken on write (`archived_seq > base_seq`): transparently lazy-hydrates
+  //    `(base_seq, archived_seq]` from R2/S3 `BlobPort` + hot SQLite tail!
+  const baseSeq = Number(head.base_seq || 0);
+  const archivedSeq = Number(head.archived_seq || 0);
+  const blobPort = resolveBlobPort(env);
+  const bySeq = new Map();
+  let coldHydratedSegments = 0;
+  let hotAfterSeq = baseSeq;
+  if (blobPort && archivedSeq > baseSeq && head.archive_manifest_key) {
+    const cold = await readColdThreadEvents({ blobPort, head, afterSeq: baseSeq });
+    coldHydratedSegments = cold.coldSegmentsFetched;
+    for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
+    hotAfterSeq = Math.max(baseSeq, archivedSeq);
+  }
+  const hotEvents = await hotStore.listThreadEvents(key.threadId, hotAfterSeq, 2000);
+  for (const ev of hotEvents) bySeq.set(Number(ev.thread_seq), ev);
+  const events = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
   const lastUserMsg = [...events].reverse().find((e) => e.event_type === "user.message");
   const promptText =
     typeof lastUserMsg?.payload?.text === "string"
@@ -464,9 +462,8 @@ async function executeStatelessOffloadStep(env, msg) {
       })),
     ];
 
-    const { head: afterCommit, events: committedEvents } = await casCommitRunnerEvents(
-      env.DB,
-      key,
+    const { head: afterCommit, events: committedEvents } = await hotStore.commitRunnerEvents(
+      key.threadId,
       ownerId,
       acquired.epoch,
       runnerEvents,
@@ -482,9 +479,8 @@ async function executeStatelessOffloadStep(env, msg) {
       },
     );
 
-    const parked = await casParkThreadForCalls(
-      env.DB,
-      key,
+    const parked = await hotStore.parkThreadForCalls(
+      key.threadId,
       ownerId,
       acquired.epoch,
       Number(afterCommit.applied_seq),
@@ -496,6 +492,8 @@ async function executeStatelessOffloadStep(env, msg) {
     return {
       committed: committedEvents.length,
       epoch: acquired.epoch,
+      hot_store_mode: hotStore.mode,
+      cold_hydrated_segments: coldHydratedSegments,
       llm_mode: llmMode,
       parked_for_calls: actions.length,
       phase: parked.phase,
@@ -532,9 +530,8 @@ async function executeStatelessOffloadStep(env, msg) {
         created_at_ms: commitNow + 1,
       },
     ];
-    const { head: afterCommit, events: committedEvents } = await casCommitRunnerEvents(
-      env.DB,
-      key,
+    const { head: afterCommit, events: committedEvents } = await hotStore.commitRunnerEvents(
+      key.threadId,
       ownerId,
       acquired.epoch,
       runnerEvents,
@@ -549,9 +546,8 @@ async function executeStatelessOffloadStep(env, msg) {
         nowMs: commitNow + 2,
       },
     );
-    const parked = await casParkThreadForCalls(
-      env.DB,
-      key,
+    const parked = await hotStore.parkThreadForCalls(
+      key.threadId,
       ownerId,
       acquired.epoch,
       Number(afterCommit.applied_seq),
@@ -562,6 +558,8 @@ async function executeStatelessOffloadStep(env, msg) {
     return {
       committed: committedEvents.length,
       epoch: acquired.epoch,
+      hot_store_mode: hotStore.mode,
+      cold_hydrated_segments: coldHydratedSegments,
       llm_mode: llmMode,
       suspended: transition.reason,
       parked_for_calls: 1,
@@ -637,9 +635,8 @@ async function executeStatelessOffloadStep(env, msg) {
     },
   ];
 
-  const { head: afterCommit, events: committedEvents } = await casCommitRunnerEvents(
-    env.DB,
-    key,
+  const { head: afterCommit, events: committedEvents } = await hotStore.commitRunnerEvents(
+    key.threadId,
     ownerId,
     acquired.epoch,
     runnerEvents,
@@ -655,9 +652,8 @@ async function executeStatelessOffloadStep(env, msg) {
     },
   );
 
-  const settled = await casSettleThread(
-    env.DB,
-    key,
+  const settled = await hotStore.settleThread(
+    key.threadId,
     ownerId,
     acquired.epoch,
     Number(afterCommit.applied_seq),
@@ -668,6 +664,8 @@ async function executeStatelessOffloadStep(env, msg) {
   return {
     committed: committedEvents.length,
     epoch: acquired.epoch,
+    hot_store_mode: hotStore.mode,
+    cold_hydrated_segments: coldHydratedSegments,
     llm_mode: llmMode,
     provider: usageProvider,
     model: usageModel,
@@ -698,32 +696,242 @@ async function drainStatelessOffloadSteps(env, msg, maxSteps = 4) {
   return { ...(lastOutcome || { skipped: "no_steps" }), steps_executed: stepsExecuted };
 }
 
+function resolveDormantFreezeAfterMs(env = {}) {
+  const raw = env.OPENMA_CF_DORMANT_FREEZE_AFTER_MS ?? env.OPENMA_DORMANT_FREEZE_AFTER_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  const ms = Number(raw);
+  return Number.isFinite(ms) && ms >= 0 ? ms : null;
+}
+
 /**
- * Millisecond-burst Cloudflare Durable Object (`SessionDO`) backed by DO SQLite
- * and self-disarming `alarm()` liveness recovery (zero WebSocket state).
+ * ADR 0019 Per-Session Durable Object SQLite Shard (`SessionDO`):
+ *  - Owns ONLY the 3 hot EventLog tables (`session_events`, `session_threads`, `session_thread_leases`)
+ *    in its private 10GB SQLite shard -> linear write scaling per session, zero D1 write bottleneck!
+ *  - Executes ONLY sub-millisecond local SQLite CAS bursts (NEVER awaits LLM/MCP HTTP latency!).
+ *  - Self-disarming `alarm()` performs multi-thread liveness recovery AND automatic dormant-to-R2/S3
+ *    cold freezing (leaving 0 hot SQL rows + 0 idle DO alarms when dormant!).
  */
 export class SessionDO {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
+    this.doDb = createDoSqlDatabase(this.ctx.storage);
     this.ctx.blockConcurrencyWhile(async () => {
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS do_burst_log (
-          seq INTEGER PRIMARY KEY AUTOINCREMENT,
-          workspace_id TEXT NOT NULL,
-          session_id TEXT NOT NULL,
-          thread_id TEXT NOT NULL,
-          reason TEXT NOT NULL,
-          created_at_ms INTEGER NOT NULL
-        );
-      `);
+      ensureSessionDoHotSchema(this.ctx.storage, dispatchWasm);
     });
+  }
+
+  async scheduleDormantFreezeAlarmIfConfigured(nowMs) {
+    const idleAfterMs = resolveDormantFreezeAfterMs(this.env);
+    if (idleAfterMs === null || !resolveBlobPort(this.env)) return false;
+    await this.ctx.storage.setAlarm(nowMs + Math.max(50, idleAfterMs));
+    return true;
   }
 
   async fetch(request) {
     const url = new URL(request.url);
     const t0 = performance.now();
 
+    if (request.method === "POST" && url.pathname.startsWith("/shard/")) {
+      const body = await request.json();
+      const wsId = body.workspace_id || "default";
+      const sessId = body.session_id || "default";
+      const threadId = body.thread_id || "main";
+      const key = { workspaceId: wsId, sessionId: sessId, threadId };
+      const nowMs = Number(body.now_ms ?? Date.now());
+
+      try {
+        if (url.pathname === "/shard/ensure-thread") {
+          await ensureThread(this.doDb, wsId, sessId, threadId, nowMs);
+          const head = await readThreadHead(this.doDb, wsId, sessId, threadId);
+          return jsonResp({ head });
+        }
+
+        if (url.pathname === "/shard/read-head") {
+          const head = await readThreadHead(this.doDb, wsId, sessId, threadId);
+          const lease = await readThreadLease(this.doDb, wsId, sessId, threadId);
+          return jsonResp({ head, lease });
+        }
+
+        if (url.pathname === "/shard/list-session-heads") {
+          const { results } = await this.doDb
+            .prepare(
+              "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms FROM session_threads WHERE workspace_id = ? AND session_id = ? ORDER BY thread_id ASC",
+            )
+            .bind(wsId, sessId)
+            .all();
+          return jsonResp({ heads: results ?? [] });
+        }
+
+        if (url.pathname === "/shard/list-thread-events") {
+          const afterSeq = Number(body.after_seq ?? 0);
+          const limit = Math.min(2000, Math.max(1, Number(body.limit ?? 2000)));
+          const { results } = await this.doDb
+            .prepare(
+              "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC LIMIT ?",
+            )
+            .bind(wsId, sessId, threadId, afterSeq, limit)
+            .all();
+          return jsonResp({ events: (results ?? []).map(parseEventRow) });
+        }
+
+        if (url.pathname === "/shard/append-user-events") {
+          const events = Array.isArray(body.events) ? body.events : [];
+          await ensureThread(this.doDb, wsId, sessId, threadId, nowMs);
+          let appended = null;
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            const head = await readThreadHead(this.doDb, wsId, sessId, threadId);
+            try {
+              appended = await casAppendUserEvents(
+                this.doDb,
+                key,
+                Number(head.applied_seq),
+                events,
+                nowMs,
+              );
+              break;
+            } catch (err) {
+              if (String(err?.message || err).includes("CAS_CONFLICT")) continue;
+              throw err;
+            }
+          }
+          if (!appended) {
+            return errorResp(409, "cas_conflict", "concurrent writes exhausted CAS retries");
+          }
+
+          this.ctx.storage.sql.exec(
+            "INSERT INTO do_burst_log (workspace_id, session_id, thread_id, reason, created_at_ms) VALUES (?, ?, ?, ?, ?)",
+            wsId,
+            sessId,
+            threadId,
+            body.reason || "user_events_ingress",
+            nowMs,
+          );
+
+          let queueEnqueued = false;
+          if (this.env.COMPUTE_OFFLOAD) {
+            await this.env.COMPUTE_OFFLOAD.send({
+              workspace_id: wsId,
+              session_id: sessId,
+              thread_id: threadId,
+              reason: body.reason || "user_events_ingress",
+              enqueued_at_ms: nowMs,
+            });
+            queueEnqueued = true;
+          }
+          await this.ctx.storage.setAlarm(nowMs + 5_000);
+
+          return jsonResp({
+            head: appended.head,
+            events: appended.events,
+            do_burst: {
+              shard: "session_do_sqlite",
+              queue_enqueued: queueEnqueued,
+              do_burst_ms: Number((performance.now() - t0).toFixed(3)),
+              alarm_armed_ms: 5_000,
+            },
+          });
+        }
+
+        if (url.pathname === "/shard/acquire-lease") {
+          const lease = await casAcquireLease(
+            this.doDb,
+            key,
+            Number(body.expected_epoch ?? 0),
+            String(body.owner_id || "cf_queue"),
+            nowMs,
+            Number(body.ttl_ms ?? 30_000),
+          );
+          return jsonResp({ lease });
+        }
+
+        if (url.pathname === "/shard/commit-runner-events") {
+          const res = await casCommitRunnerEvents(
+            this.doDb,
+            key,
+            String(body.owner_id),
+            Number(body.epoch),
+            Array.isArray(body.events) ? body.events : [],
+            body.patch || {},
+          );
+          return jsonResp(res);
+        }
+
+        if (url.pathname === "/shard/settle-thread") {
+          const head = await casSettleThread(
+            this.doDb,
+            key,
+            String(body.owner_id),
+            Number(body.epoch),
+            Number(body.expected_applied_seq),
+            Number(body.consumed_input_seq),
+            nowMs,
+          );
+          if (head?.ready_kind === "none") {
+            await this.scheduleDormantFreezeAlarmIfConfigured(nowMs);
+          }
+          return jsonResp({ head });
+        }
+
+        if (url.pathname === "/shard/park-thread") {
+          const head = await casParkThreadForCalls(
+            this.doDb,
+            key,
+            String(body.owner_id),
+            Number(body.epoch),
+            Number(body.expected_applied_seq),
+            Number(body.consumed_input_seq),
+            Number(body.open_calls_count ?? 1),
+            nowMs,
+          );
+          return jsonResp({ head });
+        }
+
+        if (url.pathname === "/shard/commit-compaction") {
+          const head = await casCommitCompactionBase(
+            this.doDb,
+            key,
+            String(body.owner_id),
+            Number(body.epoch),
+            Number(body.expected_applied_seq),
+            Number(body.expected_base_seq),
+            Number(body.next_base_seq),
+            body.summary_event,
+            nowMs,
+          );
+          return jsonResp({ head });
+        }
+
+        if (url.pathname === "/shard/commit-archive-watermark") {
+          const head = await casCommitArchiveWatermark(
+            this.doDb,
+            key,
+            Number(body.expected_archived_seq),
+            Number(body.next_archived_seq),
+            String(body.manifest_key),
+            Boolean(body.allow_dormant_freeze),
+            nowMs,
+          );
+          return jsonResp({ head });
+        }
+
+        if (url.pathname === "/shard/gc-archived-events") {
+          const gcDeleted = await gcArchivedEvents(this.doDb, key);
+          return jsonResp({ gc_deleted_rows: gcDeleted });
+        }
+
+        if (url.pathname === "/shard/cas-test") {
+          const report = await runAdversarialCasSelfTest(this.doDb, wsId, sessId, nextId);
+          return jsonResp({ ...report, hot_store_mode: "session_do_sqlite_shard" });
+        }
+
+        return errorResp(404, "not_found", `unknown SessionDO shard route '${url.pathname}'`);
+      } catch (err) {
+        return errorResp(409, "shard_cas_error", String(err?.message || err));
+      }
+    }
+
+    // Legacy D1-mode `/burst` doorway (preserved when OPENMA_CF_HOT_STORE=d1)
     if (request.method === "POST" && url.pathname === "/burst") {
       const payload = await request.json();
       const nowMs = Date.now();
@@ -753,7 +961,6 @@ export class SessionDO {
         queueEnqueued = true;
       }
 
-      // Arm 5s DO alarm liveness fallback (self-disarms when quiescent)
       await this.ctx.storage.setAlarm(nowMs + 5_000);
 
       const countRow = this.ctx.storage.sql
@@ -772,17 +979,114 @@ export class SessionDO {
     const countRow = this.ctx.storage.sql
       .exec("SELECT COUNT(*) AS cnt FROM do_burst_log")
       .one();
+    const hotEventsRow = this.ctx.storage.sql
+      .exec("SELECT COUNT(*) AS cnt FROM session_events")
+      .one();
     return jsonResp({
       status: "ok",
       object: "SessionDO",
+      hot_store_mode: resolveHotStoreMode(this.env),
       do_sqlite_bursts: Number(countRow?.cnt ?? 0),
+      do_sqlite_hot_events: Number(hotEventsRow?.cnt ?? 0),
     });
   }
 
   async alarm() {
-    // Check ALL ready threads belonging to this session in D1 (multi-thread safe!);
-    // re-enqueue every unconsumed ready thread and re-arm 5s alarm, or self-disarm when quiescent
-    // (zero background DO duration billing!).
+    const nowMs = Date.now();
+    // 1. Check ALL threads in this SessionDO's private SQLite shard for ready work (0 D1 queries!)
+    const { results: localThreads } = await this.doDb
+      .prepare(
+        "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms FROM session_threads ORDER BY updated_at_ms ASC LIMIT 32",
+      )
+      .all();
+
+    if ((localThreads ?? []).length > 0) {
+      const readyThreads = localThreads.filter(
+        (t) =>
+          t.phase === "idle" &&
+          (t.ready_kind === "immediate" ||
+            (t.ready_kind === "delayed" && Number(t.wake_at_ms ?? Infinity) <= nowMs)),
+      );
+      if (readyThreads.length > 0) {
+        if (this.env.COMPUTE_OFFLOAD) {
+          for (const t of readyThreads) {
+            await this.env.COMPUTE_OFFLOAD.send({
+              workspace_id: String(t.workspace_id),
+              session_id: String(t.session_id),
+              thread_id: String(t.thread_id),
+              reason: "do_alarm_liveness_recovery",
+              enqueued_at_ms: nowMs,
+            });
+          }
+        }
+        await this.ctx.storage.setAlarm(nowMs + 5_000);
+        return;
+      }
+
+      // 2. All local threads are quiescent! If R2/S3 BlobPort & dormant freeze threshold are configured,
+      //    freeze idle threads down to 0 hot SQL rows and disarm the DO alarm completely ($0 idle cost!).
+      const idleAfterMs = resolveDormantFreezeAfterMs(this.env);
+      const blobPort = resolveBlobPort(this.env);
+      if (idleAfterMs !== null && blobPort) {
+        let nextFreezeAt = null;
+        for (const t of localThreads) {
+          const appliedSeq = Number(t.applied_seq ?? 0);
+          const archivedSeq = Number(t.archived_seq ?? 0);
+          const settledSeq = Number(t.settled_seq ?? 0);
+          const callsSettledSeq = Number(t.calls_settled_seq ?? 0);
+          const openCalls = Number(t.open_calls_count ?? 0);
+          const unconsumed = Number(t.last_input_seq ?? 0) > Number(t.consumed_input_seq ?? 0);
+          if (
+            t.phase !== "idle" ||
+            openCalls > 0 ||
+            unconsumed ||
+            appliedSeq <= archivedSeq ||
+            settledSeq !== appliedSeq ||
+            callsSettledSeq !== appliedSeq
+          ) {
+            continue;
+          }
+          const freezeAt = Number(t.updated_at_ms ?? 0) + idleAfterMs;
+          if (nowMs >= freezeAt) {
+            const key = {
+              workspaceId: String(t.workspace_id),
+              sessionId: String(t.session_id),
+              threadId: String(t.thread_id),
+            };
+            try {
+              await offloadThreadEvents({
+                blobPort,
+                head: t,
+                mode: "freeze",
+                nowMs,
+                loadHotEvents: async (afterSeq) => {
+                  const { results } = await this.doDb
+                    .prepare(
+                      "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
+                    )
+                    .bind(key.workspaceId, key.sessionId, key.threadId, afterSeq)
+                    .all();
+                  return (results ?? []).map(parseEventRow);
+                },
+                commitArchiveWatermark: (exp, next, manifestKey, isFreeze, ts) =>
+                  casCommitArchiveWatermark(this.doDb, key, exp, next, manifestKey, isFreeze, ts),
+                gcArchivedEvents: () => gcArchivedEvents(this.doDb, key),
+              });
+            } catch (err) {
+              console.error("SessionDO dormant freeze failed (will stay hot safely):", err);
+            }
+          } else {
+            nextFreezeAt = nextFreezeAt === null ? freezeAt : Math.min(nextFreezeAt, freezeAt);
+          }
+        }
+        if (nextFreezeAt !== null) {
+          await this.ctx.storage.setAlarm(nextFreezeAt);
+        }
+      }
+      return;
+    }
+
+    // Legacy D1-global mode liveness fallback when `OPENMA_CF_HOT_STORE=d1`
     const rows = [
       ...this.ctx.storage.sql.exec(
         "SELECT workspace_id, session_id FROM do_burst_log ORDER BY seq DESC LIMIT 1",
@@ -791,7 +1095,6 @@ export class SessionDO {
     const last = rows[0];
     if (!last || !this.env.DB || !this.env.COMPUTE_OFFLOAD) return;
 
-    const nowMs = Date.now();
     const { results: readyThreads } = await this.env.DB.prepare(
       "SELECT workspace_id, session_id, thread_id FROM session_threads WHERE workspace_id = ? AND session_id = ? AND phase = 'idle' AND (ready_kind = 'immediate' OR (ready_kind = 'delayed' AND wake_at_ms <= ?)) ORDER BY updated_at_ms ASC LIMIT 16",
     )
@@ -828,11 +1131,18 @@ export default {
         op: "run_kernel_ilvm_parity_suite",
       });
       const stats = getWasmStats();
+      const hotStoreMode = resolveHotStoreMode(env);
+      const blobPort = resolveBlobPort(env);
       return jsonResp({
         status: "ok",
         version: "2.0.0-alpha.0",
         runtime: "openma-worker-cf",
-        pareto_mode: "session_do_burst+cf_queue_offload+d1_batch+openma_wasm",
+        hot_store_mode: hotStoreMode,
+        blob_backend: blobPort ? blobPort.backend : "none",
+        pareto_mode:
+          hotStoreMode === "session_do_sqlite_shard"
+            ? "session_do_sqlite_shard+cf_queue_offload+d1_meta+r2_cold+openma_wasm"
+            : "session_do_burst+cf_queue_offload+d1_batch+openma_wasm",
         bindings: {
           d1: Boolean(env.DB),
           session_do: Boolean(env.SESSION_DO),
@@ -923,142 +1233,16 @@ export default {
       return errorResp(401, "unauthorized", "Missing or invalid x-api-key");
     }
 
-    // 3. Adversarial live D1 6-CAS verification endpoint (proves zero partial writes & Cold Hibernation on real D1)
+    // 3. Adversarial live 6-CAS + Cold Hibernation + Archive/GC verification endpoint
+    //    Executes inside per-session `SessionDO` SQLite shard (or D1 fallback)
     if (request.method === "POST" && path === "/internal/cas-test") {
-      const t0 = performance.now();
-      const now = Date.now();
       const testSession = nextId("sess_cas");
-      const key = { workspaceId: principal.workspaceId, sessionId: testSession, threadId: "main" };
-      await ensureThread(env.DB, key.workspaceId, key.sessionId, key.threadId, now);
-
-      // (a) Append initial user event
-      await casAppendUserEvents(
-        env.DB,
-        key,
-        0,
-        [
-          {
-            event_id: nextId("sevt"),
-            event_type: "user.message",
-            dedupe_key: `dedupe_${testSession}`,
-            payload: { text: "cas test" },
-            is_user_input: true,
-            created_at_ms: now,
-          },
-        ],
-        now,
-      );
-
-      // (b) Duplicate dedupe_key MUST fail atomically without incrementing applied_seq
-      let duplicateRejected = false;
-      try {
-        await casAppendUserEvents(
-          env.DB,
-          key,
-          1,
-          [
-            {
-              event_id: nextId("sevt"),
-              event_type: "user.message",
-              dedupe_key: `dedupe_${testSession}`,
-              payload: { text: "duplicate" },
-              is_user_input: true,
-              created_at_ms: now + 1,
-            },
-          ],
-          now + 1,
-        );
-      } catch {
-        duplicateRejected = true;
-      }
-
-      // (c) Acquire valid epoch 1 lease, then verify STALE epoch 0 commit rolls back atomically via NOT NULL guard
-      const lease = await casAcquireLease(env.DB, key, 0, "worker_live", now + 2, 30_000);
-      let staleEpochRejected = false;
-      try {
-        await casCommitRunnerEvents(
-          env.DB,
-          key,
-          "worker_stale",
-          0,
-          [
-            {
-              event_id: nextId("sevt"),
-              event_type: "agent.message",
-              payload: { text: "zombie write must rollback" },
-              created_at_ms: now + 3,
-            },
-          ],
-          {
-            expectedAppliedSeq: 1,
-            nextPhase: "running",
-            nextReadyKind: "none",
-            nowMs: now + 3,
-          },
-        );
-      } catch {
-        staleEpochRejected = true;
-      }
-
-      const countAfterRollback = await env.DB.prepare(
-        "SELECT COUNT(*) AS cnt FROM session_events WHERE workspace_id = ? AND session_id = ?",
-      )
-        .bind(key.workspaceId, key.sessionId)
-        .first();
-
-      // (d) Cold Hibernation (CAS #6: park_thread_for_calls) releases lease & parks in requires_action
-      const parked = await casParkThreadForCalls(
-        env.DB,
-        key,
-        "worker_live",
-        lease.epoch,
-        1,
-        1,
-        1,
-        now + 4,
-      );
-      const leaseAfterPark = await readThreadLease(
-        env.DB,
-        key.workspaceId,
-        key.sessionId,
-        key.threadId,
-      );
-
-      // (e) External tool result wakes parked thread back to idle/immediate automatically
-      const woken = await casAppendUserEvents(
-        env.DB,
-        key,
-        1,
-        [
-          {
-            event_id: nextId("sevt"),
-            event_type: "user.mcp_tool_result",
-            payload: { call_id: "call_1", output: { ok: true } },
-            is_user_input: false,
-            created_at_ms: now + 5,
-          },
-        ],
-        now + 5,
-      );
-
+      const hotStore = createSessionHotStore(env, principal.workspaceId, testSession);
+      const report = await hotStore.runCasTest();
       return jsonResp({
-        ok:
-          duplicateRejected &&
-          staleEpochRejected &&
-          Number(countAfterRollback?.cnt) === 1 &&
-          parked.phase === "requires_action" &&
-          leaseAfterPark.owner_id === null &&
-          woken.head.phase === "idle" &&
-          woken.head.ready_kind === "immediate",
+        ...report,
         session_id: testSession,
-        duplicate_rejected: duplicateRejected,
-        stale_epoch_rolled_back: staleEpochRejected,
-        events_after_rollback: Number(countAfterRollback?.cnt),
-        parked_phase: parked.phase,
-        lease_released_on_park: leaseAfterPark.owner_id === null,
-        woken_phase: woken.head.phase,
-        woken_ready_kind: woken.head.ready_kind,
-        elapsed_ms: Number((performance.now() - t0).toFixed(2)),
+        hot_store_mode: hotStore.mode,
       });
     }
 
@@ -1150,7 +1334,8 @@ export default {
           now,
         )
         .run();
-      await ensureThread(env.DB, principal.workspaceId, sessionId, "main", now);
+      const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
+      await hotStore.ensureThread("main", now);
       return jsonResp(
         {
           workspace_id: principal.workspaceId,
@@ -1159,6 +1344,7 @@ export default {
           agent_version: agentVersion,
           config: req.config ?? {},
           status: "idle",
+          hot_store_mode: hotStore.mode,
           created_at_ms: now,
           updated_at_ms: now,
         },
@@ -1206,7 +1392,7 @@ export default {
 
         const now = Date.now();
         const key = { workspaceId: principal.workspaceId, sessionId, threadId };
-        await ensureThread(env.DB, key.workspaceId, key.sessionId, key.threadId, now);
+        const hotStore = createSessionHotStore(env, key.workspaceId, key.sessionId);
 
         const inputs = rawEvents.map((ev) => {
           const eventType = ev.type || ev.event_type || "user.message";
@@ -1221,47 +1407,59 @@ export default {
         });
 
         let appendResult = null;
-        for (let attempt = 0; attempt < 4; attempt += 1) {
-          const head = await readThreadHead(env.DB, key.workspaceId, key.sessionId, key.threadId);
-          try {
-            appendResult = await casAppendUserEvents(
-              env.DB,
-              key,
-              Number(head.applied_seq),
-              inputs,
-              now,
-            );
-            break;
-          } catch (err) {
-            if (String(err?.message || err).includes("CAS_CONFLICT")) continue;
-            return errorResp(409, "conflict", String(err?.message || err));
-          }
-        }
-        if (!appendResult) {
-          return errorResp(409, "cas_conflict", "concurrent writes exhausted CAS retries");
+        try {
+          appendResult = await hotStore.appendUserEvents(
+            key.threadId,
+            inputs,
+            now,
+            "user_events_ingress",
+          );
+        } catch (err) {
+          return errorResp(409, "conflict", String(err?.message || err));
         }
 
-        // Unified Ring 3 WakeupPort doorbell: SessionDO sub-ms burst -> CF Queue offload
-        const wakeupPort = createCloudflareWakeupPort({
-          sessionDoNamespace: env.SESSION_DO,
-          hasComputeQueue: Boolean(env.COMPUTE_OFFLOAD),
-          waitUntil: (p) => ctx.waitUntil(p),
-          fallbackRunStep: (target) => drainStatelessOffloadSteps(env, target),
-        });
-        const wakeReceipt = await wakeupPort.wake({
-          workspace_id: key.workspaceId,
-          session_id: key.sessionId,
-          thread_id: key.threadId,
-          events: appendResult.events,
-          reason: "user_events_ingress",
-        });
+        // In `session_do_sqlite_shard` mode, SessionDO already atomically committed the events,
+        // enqueued `COMPUTE_OFFLOAD`, and armed the 5s alarm in ONE sub-ms burst!
+        // Only fall back to WakeupPort when running in legacy `d1_global` mode or without Queue.
+        let dispatchMode = "cf_do_shard_queue";
+        let doBurst = appendResult.do_burst ?? null;
+        if (hotStore.mode === "session_do_sqlite_shard") {
+          if (!env.COMPUTE_OFFLOAD) {
+            dispatchMode = "cf_do_shard_wait_until";
+            const p = drainStatelessOffloadSteps(env, {
+              workspace_id: key.workspaceId,
+              session_id: key.sessionId,
+              thread_id: key.threadId,
+              reason: "user_events_ingress",
+            });
+            if (ctx?.waitUntil) ctx.waitUntil(p);
+            else await p;
+          }
+        } else {
+          const wakeupPort = createCloudflareWakeupPort({
+            sessionDoNamespace: env.SESSION_DO,
+            hasComputeQueue: Boolean(env.COMPUTE_OFFLOAD),
+            waitUntil: ctx?.waitUntil ? (p) => ctx.waitUntil(p) : null,
+            fallbackRunStep: (target) => drainStatelessOffloadSteps(env, target),
+          });
+          const wakeReceipt = await wakeupPort.wake({
+            workspace_id: key.workspaceId,
+            session_id: key.sessionId,
+            thread_id: key.threadId,
+            events: appendResult.events,
+            reason: "user_events_ingress",
+          });
+          dispatchMode = wakeReceipt.mode;
+          doBurst = wakeReceipt.do_burst ?? null;
+        }
 
         return jsonResp(
           {
             head: appendResult.head,
             events: appendResult.events,
-            dispatch_mode: wakeReceipt.mode,
-            do_burst: wakeReceipt.do_burst ?? null,
+            hot_store_mode: hotStore.mode,
+            dispatch_mode: dispatchMode,
+            do_burst: doBurst,
           },
           201,
         );
@@ -1290,6 +1488,7 @@ export default {
           watermarks = decoded.result?.threads || {};
         }
 
+        const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
         const blobPort = resolveBlobPort(env);
         let rows = [];
         if (threadId) {
@@ -1298,7 +1497,7 @@ export default {
           );
           if (afterSeq > 0) watermarks = { ...watermarks, [threadId]: afterSeq };
           const fetchCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
-          const head = await readThreadHead(env.DB, principal.workspaceId, sessionId, threadId);
+          const head = await hotStore.readThreadHead(threadId);
           const bySeq = new Map();
           let hotAfterSeq = afterSeq;
           if (blobPort && head && Number(head.archived_seq ?? 0) > afterSeq && head.archive_manifest_key) {
@@ -1306,26 +1505,17 @@ export default {
             for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
             hotAfterSeq = Math.max(afterSeq, Number(head.archived_seq));
           }
-          const { results } = await env.DB.prepare(
-            "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC LIMIT ?",
-          )
-            .bind(principal.workspaceId, sessionId, threadId, hotAfterSeq, fetchCap)
-            .all();
-          for (const row of results ?? []) {
-            const ev = parseEventRow(row);
-            bySeq.set(ev.thread_seq, ev);
+          const hotRows = await hotStore.listThreadEvents(threadId, hotAfterSeq, fetchCap);
+          for (const ev of hotRows) {
+            bySeq.set(Number(ev.thread_seq), ev);
           }
           rows = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
         } else {
           const perThreadCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
-          rows = await readSessionEventsViaHeadsD1(
-            env.DB,
-            principal.workspaceId,
-            sessionId,
-            watermarks,
-            perThreadCap,
-            { blobPort, typeSet },
-          );
+          rows = await readSessionEventsViaHotStore(hotStore, watermarks, perThreadCap, {
+            blobPort,
+            typeSet,
+          });
         }
 
         if (typeSet.size > 0) {
@@ -1364,15 +1554,9 @@ export default {
         }
         watermarks = decoded.result?.threads || {};
       }
+      const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
       const blobPort = resolveBlobPort(env);
-      const events = await readSessionEventsViaHeadsD1(
-        env.DB,
-        principal.workspaceId,
-        sessionId,
-        watermarks,
-        1000,
-        { blobPort },
-      );
+      const events = await readSessionEventsViaHotStore(hotStore, watermarks, 1000, { blobPort });
       const sseBody = events
         .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
         .join("");
@@ -1401,28 +1585,21 @@ export default {
       }
       const req = await request.json().catch(() => ({}));
       const mode = String(req?.mode || "active").trim().toLowerCase();
-      const head = await readThreadHead(env.DB, principal.workspaceId, sessionId, threadId);
+      const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
+      const head = await hotStore.readThreadHead(threadId);
       if (!head) return errorResp(404, "not_found", "thread not found");
-      const key = { workspaceId: principal.workspaceId, sessionId, threadId };
       try {
         const result = await offloadThreadEvents({
           blobPort,
           head,
           mode,
           nowMs: Date.now(),
-          loadHotEvents: async (afterSeq) => {
-            const { results } = await env.DB.prepare(
-              "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
-            )
-              .bind(principal.workspaceId, sessionId, threadId, afterSeq)
-              .all();
-            return (results ?? []).map(parseEventRow);
-          },
+          loadHotEvents: (afterSeq) => hotStore.listThreadEvents(threadId, afterSeq, 2000),
           commitArchiveWatermark: (exp, next, manifestKey, isFreeze, now) =>
-            casCommitArchiveWatermark(env.DB, key, exp, next, manifestKey, isFreeze, now),
-          gcArchivedEvents: () => gcArchivedEvents(env.DB, key),
+            hotStore.commitArchiveWatermark(threadId, exp, next, manifestKey, isFreeze, now),
+          gcArchivedEvents: () => hotStore.gcArchivedEvents(threadId),
         });
-        return jsonResp(result);
+        return jsonResp({ ...result, hot_store_mode: hotStore.mode });
       } catch (err) {
         return errorResp(409, "offload_error", String(err?.message || err));
       }
@@ -1432,10 +1609,10 @@ export default {
     if (threadMatch && request.method === "GET") {
       const sessionId = decodeURIComponent(threadMatch[1]);
       const threadId = decodeURIComponent(threadMatch[2]);
-      const head = await readThreadHead(env.DB, principal.workspaceId, sessionId, threadId);
-      const lease = await readThreadLease(env.DB, principal.workspaceId, sessionId, threadId);
+      const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
+      const { head, lease } = await hotStore.readThreadHeadAndLease(threadId);
       if (!head) return errorResp(404, "not_found", "thread not found");
-      return jsonResp({ ...head, lease });
+      return jsonResp({ ...head, lease, hot_store_mode: hotStore.mode });
     }
 
     // 9. Bonds registry

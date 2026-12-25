@@ -35,6 +35,20 @@ pub struct DoBurstEffects {
     pub next_alarm_at_ms: Option<i64>,
 }
 
+/// Pure decision for ADR 0019 `SessionDO` dormant-to-R2 full cold freeze inside `alarm()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoFreezeDecision {
+    /// Thread is active, unsettled, has open calls, or is already fully archived (`0` hot rows).
+    NotEligible,
+    /// Thread is quiescent but has not yet exceeded `idle_after_ms`; arm one future alarm.
+    ScheduleAlarmAt(i64),
+    /// Thread exceeded `idle_after_ms`; upload `(expected_archived_seq, target_archived_seq]` to R2/S3 & GC to 0 hot rows.
+    FreezeNow {
+        expected_archived_seq: u64,
+        target_archived_seq: u64,
+    },
+}
+
 /// Millisecond-burst coordinator living inside a Cloudflare Durable Object (`SessionDO`).
 #[derive(Debug, Clone)]
 pub struct SessionDoCoordinator {
@@ -128,6 +142,36 @@ impl SessionDoCoordinator {
                 queue_trigger: None,
                 next_alarm_at_ms: None,
             }
+        }
+    }
+
+    /// Evaluates whether a quiescent `SessionDO` SQLite thread should be frozen to R2/S3
+    /// (leaving 0 hot SQL rows and disarming DO alarms completely) or scheduled for one
+    /// single future alarm at `updated_at_ms + idle_after_ms`.
+    pub fn on_dormant_freeze_check(
+        &self,
+        head: &SessionThreadHead,
+        idle_after_ms: i64,
+        now_ms: i64,
+    ) -> DoFreezeDecision {
+        if idle_after_ms < 0
+            || head.phase != "idle"
+            || head.open_calls_count > 0
+            || head.has_unconsumed_input()
+            || head.applied_seq <= head.archived_seq
+            || head.settled_seq != head.applied_seq
+            || head.calls_settled_seq != head.applied_seq
+        {
+            return DoFreezeDecision::NotEligible;
+        }
+        let freeze_at_ms = head.updated_at_ms.saturating_add(idle_after_ms);
+        if now_ms >= freeze_at_ms {
+            DoFreezeDecision::FreezeNow {
+                expected_archived_seq: head.archived_seq,
+                target_archived_seq: head.applied_seq,
+            }
+        } else {
+            DoFreezeDecision::ScheduleAlarmAt(freeze_at_ms)
         }
     }
 }
