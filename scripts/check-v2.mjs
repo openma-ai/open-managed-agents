@@ -189,21 +189,22 @@ function checkPureCoreSourceBoundary() {
   console.log(`OK: ${files.length} openma-core source files verified pure Sans-I/O and free of outer Bond symbols.`);
 }
 
-function checkSharedHostHttpPortZeroDrift() {
-  console.log("\n==> Checking zero-drift generic Host HttpPort across deploy/{shared,vercel,cloudflare}");
-  const sourcePath = join(ROOT, "deploy/shared/http-port.mjs");
-  const expected = readFileSync(sourcePath, "utf8");
-  for (const rel of [
-    "deploy/vercel/src/http-port.mjs",
-    "deploy/cloudflare/src/http-port.mjs",
-  ]) {
-    const actual = readFileSync(join(ROOT, rel), "utf8");
-    if (actual !== expected) {
-      throw new Error(
-        `Zero-drift mismatch for ${rel}; sync from deploy/shared/http-port.mjs via build-wasm.mjs`,
-      );
+function checkSharedHostPortsZeroDrift() {
+  console.log("\n==> Checking zero-drift generic Host Ports (http-port + wakeup-port) across deploy/{shared,vercel,cloudflare}");
+  for (const filename of ["http-port.mjs", "wakeup-port.mjs"]) {
+    const expected = readFileSync(join(ROOT, "deploy/shared", filename), "utf8");
+    for (const rel of [
+      `deploy/vercel/src/${filename}`,
+      `deploy/cloudflare/src/${filename}`,
+    ]) {
+      const actual = readFileSync(join(ROOT, rel), "utf8");
+      if (actual !== expected) {
+        throw new Error(
+          `Zero-drift mismatch for ${rel}; sync from deploy/shared/${filename} via build-wasm.mjs`,
+        );
+      }
+      console.log(`OK zero-drift: ${rel}`);
     }
-    console.log(`OK zero-drift: ${rel}`);
   }
 }
 
@@ -373,7 +374,7 @@ if (!skipIlvm) {
 }
 verifyAllDependencyAxioms();
 checkPureCoreSourceBoundary();
-checkSharedHostHttpPortZeroDrift();
+checkSharedHostPortsZeroDrift();
 if (!process.argv.includes("--boundaries-only")) {
   run("cargo", ["test", "--workspace"]);
   run("cargo", ["check", "-p", "openma-core", "--target", "wasm32-unknown-unknown"]);

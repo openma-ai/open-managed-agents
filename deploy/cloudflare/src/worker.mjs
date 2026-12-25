@@ -20,6 +20,7 @@ import {
   readThreadLease,
 } from "./d1-cas.mjs";
 import { createHttpPort } from "./http-port.mjs";
+import { createCloudflareWakeupPort } from "./wakeup-port.mjs";
 import { dispatchWasm, getWasmStats } from "./wasm-bridge.mjs";
 
 // Cloudflare Workers allows up to 6 concurrent outbound subrequests per request;
@@ -586,11 +587,31 @@ async function executeStatelessOffloadStep(env, msg) {
     llm_mode: llmMode,
     provider: usageProvider,
     model: usageModel,
+    phase: settled.phase,
+    ready_kind: settled.ready_kind,
     cost_picodollars: costPicodollars,
     wasm_codec_ms: wasmCodecMs,
     wasm_dispatch_ms: wasmStepMs,
     applied_seq: Number(settled.applied_seq),
   };
+}
+
+/**
+ * Bounded self-draining steering loop for CF Queue offload consumer: if concurrent user
+ * steering arrives while a step is executing, immediately drain follow-up ready turns
+ * without waiting 5s for `SessionDO.alarm()`.
+ */
+async function drainStatelessOffloadSteps(env, msg, maxSteps = 4) {
+  let lastOutcome = null;
+  let stepsExecuted = 0;
+  for (let i = 0; i < maxSteps; i += 1) {
+    const outcome = await executeStatelessOffloadStep(env, msg);
+    lastOutcome = outcome;
+    if (outcome?.skipped) break;
+    stepsExecuted += 1;
+    if (outcome?.phase !== "idle" || outcome?.ready_kind !== "immediate") break;
+  }
+  return { ...(lastOutcome || { skipped: "no_steps" }), steps_executed: stepsExecuted };
 }
 
 /**
@@ -675,31 +696,35 @@ export class SessionDO {
   }
 
   async alarm() {
-    // Check last burst target in DO SQLite; if still unconsumed in D1, re-enqueue offload;
-    // otherwise remain disarmed (zero background DO duration billing!).
+    // Check ALL ready threads belonging to this session in D1 (multi-thread safe!);
+    // re-enqueue every unconsumed ready thread and re-arm 5s alarm, or self-disarm when quiescent
+    // (zero background DO duration billing!).
     const rows = [
       ...this.ctx.storage.sql.exec(
-        "SELECT workspace_id, session_id, thread_id FROM do_burst_log ORDER BY seq DESC LIMIT 1",
+        "SELECT workspace_id, session_id FROM do_burst_log ORDER BY seq DESC LIMIT 1",
       ),
     ];
     const last = rows[0];
     if (!last || !this.env.DB || !this.env.COMPUTE_OFFLOAD) return;
 
-    const head = await readThreadHead(
-      this.env.DB,
-      String(last.workspace_id),
-      String(last.session_id),
-      String(last.thread_id),
-    );
-    if (head && head.phase === "idle" && Number(head.last_input_seq) > Number(head.consumed_input_seq)) {
-      await this.env.COMPUTE_OFFLOAD.send({
-        workspace_id: String(last.workspace_id),
-        session_id: String(last.session_id),
-        thread_id: String(last.thread_id),
-        reason: "do_alarm_liveness_recovery",
-        enqueued_at_ms: Date.now(),
-      });
-      await this.ctx.storage.setAlarm(Date.now() + 5_000);
+    const nowMs = Date.now();
+    const { results: readyThreads } = await this.env.DB.prepare(
+      "SELECT workspace_id, session_id, thread_id FROM session_threads WHERE workspace_id = ? AND session_id = ? AND phase = 'idle' AND (ready_kind = 'immediate' OR (ready_kind = 'delayed' AND wake_at_ms <= ?)) ORDER BY updated_at_ms ASC LIMIT 16",
+    )
+      .bind(String(last.workspace_id), String(last.session_id), nowMs)
+      .all();
+
+    if ((readyThreads ?? []).length > 0) {
+      for (const t of readyThreads) {
+        await this.env.COMPUTE_OFFLOAD.send({
+          workspace_id: String(t.workspace_id),
+          session_id: String(t.session_id),
+          thread_id: String(t.thread_id),
+          reason: "do_alarm_liveness_recovery",
+          enqueued_at_ms: nowMs,
+        });
+      }
+      await this.ctx.storage.setAlarm(nowMs + 5_000);
     }
   }
 }
@@ -1132,39 +1157,27 @@ export default {
           return errorResp(409, "cas_conflict", "concurrent writes exhausted CAS retries");
         }
 
-        // Sub-ms SessionDO coordination burst -> CF Queue offload (`max_batch_size = 1`)
-        let doBurst = null;
-        if (env.SESSION_DO) {
-          const doId = env.SESSION_DO.idFromName(`${key.workspaceId}:${key.sessionId}`);
-          const stub = env.SESSION_DO.get(doId);
-          const burstResp = await stub.fetch("https://session-do/burst", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              workspace_id: key.workspaceId,
-              session_id: key.sessionId,
-              thread_id: key.threadId,
-              events: appendResult.events,
-              reason: "user_events_ingress",
-            }),
-          });
-          doBurst = await burstResp.json();
-        }
-        if (!env.COMPUTE_OFFLOAD) {
-          ctx.waitUntil(
-            executeStatelessOffloadStep(env, {
-              workspace_id: key.workspaceId,
-              session_id: key.sessionId,
-              thread_id: key.threadId,
-            }),
-          );
-        }
+        // Unified Ring 3 WakeupPort doorbell: SessionDO sub-ms burst -> CF Queue offload
+        const wakeupPort = createCloudflareWakeupPort({
+          sessionDoNamespace: env.SESSION_DO,
+          hasComputeQueue: Boolean(env.COMPUTE_OFFLOAD),
+          waitUntil: (p) => ctx.waitUntil(p),
+          fallbackRunStep: (target) => drainStatelessOffloadSteps(env, target),
+        });
+        const wakeReceipt = await wakeupPort.wake({
+          workspace_id: key.workspaceId,
+          session_id: key.sessionId,
+          thread_id: key.threadId,
+          events: appendResult.events,
+          reason: "user_events_ingress",
+        });
 
         return jsonResp(
           {
             head: appendResult.head,
             events: appendResult.events,
-            do_burst: doBurst,
+            dispatch_mode: wakeReceipt.mode,
+            do_burst: wakeReceipt.do_burst ?? null,
           },
           201,
         );
@@ -1312,7 +1325,7 @@ export default {
     // ADR 0019: `max_batch_size = 1` stateless CPU-only POMDP offload (zero DO Duration hold!)
     for (const message of batch.messages) {
       try {
-        await executeStatelessOffloadStep(env, message.body || {});
+        await drainStatelessOffloadSteps(env, message.body || {});
         message.ack();
       } catch (err) {
         console.error("openma-v2 queue offload error:", err);

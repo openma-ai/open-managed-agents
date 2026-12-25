@@ -4,8 +4,14 @@
  */
 
 import assert from "node:assert/strict";
+import { handleControllerRequest } from "./src/controller.mjs";
 import { handleRequest } from "./src/handler.mjs";
 import { createHttpPort, executeWasmHttpCall } from "./src/http-port.mjs";
+import {
+  createHttpRpcWakeupPort,
+  createInProcessWakeupPort,
+  createNoopWakeupPort,
+} from "./src/wakeup-port.mjs";
 import { dispatchWasm } from "./src/wasm-bridge.mjs";
 
 async function main() {
@@ -21,6 +27,9 @@ async function main() {
   assert.equal(healthRes.status, 200);
   const health = await healthRes.json();
   assert.equal(health.status, "ok");
+  assert.equal(health.role, "api");
+  assert.deepEqual(health.split_roles, ["api", "controller"]);
+  assert.equal(health.wakeup_mode, "in-process");
   assert.equal(health.wasm.ilvm_parity.anti_vacuity_rejected, "INV_TEL_NO_SLEEP_DEADLOCK");
   assert.equal(
     health.wasm.ilvm_parity.speculative_prefetch_anti_vacuity_rejected,
@@ -351,6 +360,55 @@ async function main() {
       ),
     /timeout|abort/i,
   );
+
+  //    (e) Verify Ring 3 WakeupPort abstraction: InProcess vs HttpRpc (-> isolated api/controller) vs Noop
+  let inProcTarget = null;
+  const inProcPort = createInProcessWakeupPort({
+    runStep: async (target) => {
+      inProcTarget = target;
+      return { ok: true, steps_executed: 1 };
+    },
+  });
+  const inProcReceipt = await inProcPort.wake(
+    { workspace_id: "default", session_id: "sess_w1", thread_id: "main", reason: "test" },
+    { sync: true },
+  );
+  assert.equal(inProcReceipt.mode, "in_process_inline");
+  assert.equal(inProcTarget.session_id, "sess_w1");
+
+  const rpcPort = createHttpRpcWakeupPort({
+    controllerUrl: "https://local.test/internal/controller/step",
+    httpPort: createHttpPort({ maxAttempts: 1 }),
+    authHeaders: { "x-openma-internal-secret": "sec_test" },
+    fetchImpl: async (url, init) => {
+      // Route directly into the isolated Controller Plane handler (`handleControllerRequest`)!
+      return handleControllerRequest(
+        new Request(url, { method: init.method, headers: init.headers, body: init.body }),
+        { env: { OPENMA_INTERNAL_SECRET: "sec_test" }, pool: mockPool },
+      );
+    },
+  });
+  const rpcReceipt = await rpcPort.wake(
+    { workspace_id: "default", session_id: "sess_rpc", thread_id: "main", reason: "test_rpc" },
+    { sync: true },
+  );
+  assert.equal(rpcReceipt.mode, "http_rpc_inline");
+  assert.equal(rpcReceipt.status, 200);
+  assert.equal(rpcReceipt.result.skipped, "missing_thread");
+
+  const noopReceipt = await createNoopWakeupPort().wake({ session_id: "sess_noop" });
+  assert.equal(noopReceipt.mode, "noop_polling");
+
+  // Unauthorized request to isolated Controller Plane MUST return 401
+  const unauthCtrl = await handleControllerRequest(
+    new Request("https://local.test/api/controller", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: "sess_unauth" }),
+    }),
+    { env: { OPENMA_INTERNAL_SECRET: "sec_test" }, pool: mockPool },
+  );
+  assert.equal(unauthCtrl.status, 401);
 
   console.log(
     `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak}`,
