@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { handleRequest } from "./src/handler.mjs";
-import { invokeWasmLlmProvider } from "./src/llm-fetch.mjs";
+import { createHttpPort, executeWasmHttpCall } from "./src/http-port.mjs";
 import { dispatchWasm } from "./src/wasm-bridge.mjs";
 
 async function main() {
@@ -150,7 +150,7 @@ async function main() {
   const sseBody = await sseRes.text();
   assert.ok(sseBody.includes("id: ev_3") && sseBody.includes("event: session.status_idle"));
 
-  // 7. Verify thin host fetch() + Ring 1 openma_wasm.wasm Sans-I/O LLM Codec:
+  // 7. Verify generic Ring 3 Host HttpPort (`http-port.mjs`) + Ring 1 openma_wasm.wasm:
   //    (a) Anthropic SSE streaming text + Prompt Cache markers + picodollar metering
   const belief = {
     thread_id: "main",
@@ -169,11 +169,28 @@ async function main() {
     },
   };
   let capturedAntReq = null;
-  const antTurn = await invokeWasmLlmProvider({
-    provider: "anthropic",
-    model: "claude-sonnet-4-6",
-    apiKey: "sk-ant-test",
-    belief,
+  const antTurn = await executeWasmHttpCall({
+    dispatchWasm,
+    buildRequest: {
+      op: "build_llm_request",
+      config: {
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        api_key: "sk-ant-test",
+        stream: true,
+        max_tokens: 512,
+      },
+      belief,
+    },
+    parseRequest: ({ contentType, body }) => ({
+      op: "parse_llm_response",
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      step_index: 0,
+      belief,
+      content_type: contentType,
+      body,
+    }),
     fetchImpl: async (url, init) => {
       capturedAntReq = { url, headers: init.headers, body: JSON.parse(init.body) };
       const body = [
@@ -196,11 +213,28 @@ async function main() {
 
   //    (b) OpenAI 429 transient retry -> succeeds on attempt 2 with tool_call
   let oaiAttempts = 0;
-  const oaiTurn = await invokeWasmLlmProvider({
-    provider: "openai",
-    model: "gpt-4.1",
-    apiKey: "sk-oai-test",
-    belief,
+  const oaiTurn = await executeWasmHttpCall({
+    dispatchWasm,
+    buildRequest: {
+      op: "build_llm_request",
+      config: {
+        provider: "openai",
+        model: "gpt-4.1",
+        api_key: "sk-oai-test",
+        stream: false,
+        max_tokens: 512,
+      },
+      belief,
+    },
+    parseRequest: ({ contentType, body }) => ({
+      op: "parse_llm_response",
+      provider: "openai",
+      model: "gpt-4.1",
+      step_index: 0,
+      belief,
+      content_type: contentType,
+      body,
+    }),
     fetchImpl: async () => {
       oaiAttempts += 1;
       if (oaiAttempts === 1) {
@@ -228,17 +262,35 @@ async function main() {
     },
   });
   assert.equal(oaiAttempts, 2);
+  assert.equal(oaiTurn.http_attempts, 2);
   assert.equal(oaiTurn.proposal.InvokeAction.kind, "read_file");
   assert.equal(oaiTurn.proposal.InvokeAction.params.path, "README.md");
 
   //    (c) INV-S13 anti-vacuity: truncated finish_reason=length with partial tool call MUST reject
   await assert.rejects(
     () =>
-      invokeWasmLlmProvider({
-        provider: "openai",
-        model: "gpt-4.1",
-        apiKey: "sk-oai-test",
-        belief,
+      executeWasmHttpCall({
+        dispatchWasm,
+        buildRequest: {
+          op: "build_llm_request",
+          config: {
+            provider: "openai",
+            model: "gpt-4.1",
+            api_key: "sk-oai-test",
+            stream: false,
+            max_tokens: 512,
+          },
+          belief,
+        },
+        parseRequest: ({ contentType, body }) => ({
+          op: "parse_llm_response",
+          provider: "openai",
+          model: "gpt-4.1",
+          step_index: 0,
+          belief,
+          content_type: contentType,
+          body,
+        }),
         fetchImpl: async () =>
           new Response(
             JSON.stringify({
@@ -262,8 +314,46 @@ async function main() {
     /INV-S13/,
   );
 
+  //    (d) Verify HttpPort maxInFlight concurrency semaphore + per-attempt timeout guardrail
+  let active = 0;
+  let peak = 0;
+  const boundedPort = createHttpPort({ maxInFlight: 2, defaultTimeoutMs: 50, maxAttempts: 1 });
+  await Promise.all(
+    [1, 2, 3, 4].map((i) =>
+      boundedPort.executeHttpRequest(
+        { url: `https://pool.test/${i}`, method: "GET" },
+        {
+          fetchImpl: async () => {
+            active += 1;
+            peak = Math.max(peak, active);
+            await new Promise((r) => setTimeout(r, 15));
+            active -= 1;
+            return new Response('{"ok":true}', { status: 200 });
+          },
+        },
+      ),
+    ),
+  );
+  assert.equal(peak, 2, "HttpPort semaphore must cap peak concurrency at maxInFlight=2");
+
+  await assert.rejects(
+    () =>
+      boundedPort.executeHttpRequest(
+        { url: "https://timeout.test/hang", method: "GET" },
+        {
+          fetchImpl: (_url, init) =>
+            new Promise((_resolve, reject) => {
+              init.signal?.addEventListener("abort", () =>
+                reject(init.signal.reason || new Error("aborted")),
+              );
+            }),
+        },
+      ),
+    /timeout|abort/i,
+  );
+
   console.log(
-    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms`,
+    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak}`,
   );
 }
 

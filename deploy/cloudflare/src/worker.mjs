@@ -19,12 +19,78 @@ import {
   readThreadHead,
   readThreadLease,
 } from "./d1-cas.mjs";
-import {
-  buildProjectedBelief,
-  invokeWasmLlmProvider,
-  resolveProviderCredentials,
-} from "./llm-fetch.mjs";
+import { createHttpPort } from "./http-port.mjs";
 import { dispatchWasm, getWasmStats } from "./wasm-bridge.mjs";
+
+// Cloudflare Workers allows up to 6 concurrent outbound subrequests per request;
+// cap isolate HttpPort concurrency at 5 to leave headroom for D1/DO coordination.
+const hostHttpPort = createHttpPort({
+  maxAttempts: 3,
+  defaultTimeoutMs: 25_000,
+  maxInFlight: 5,
+});
+
+const SUPPORTED_WIRE_PROVIDERS = new Set([
+  "anthropic",
+  "openai",
+  "openai-compat",
+  "openai-responses",
+  "gemini",
+  "google",
+]);
+
+function resolveProviderCredentials(provider, env = {}, spec = {}) {
+  const norm = String(provider || "local-demo").trim().toLowerCase();
+  if (!SUPPORTED_WIRE_PROVIDERS.has(norm)) return null;
+  if (norm === "anthropic") {
+    const apiKey = env.ANTHROPIC_API_KEY?.trim();
+    return apiKey
+      ? { provider: "anthropic", apiKey, baseUrl: spec?.base_url || env.ANTHROPIC_BASE_URL?.trim() || null }
+      : null;
+  }
+  if (norm === "openai" || norm === "openai-responses") {
+    const apiKey = env.OPENAI_API_KEY?.trim();
+    return apiKey
+      ? { provider: norm, apiKey, baseUrl: spec?.base_url || env.OPENAI_BASE_URL?.trim() || null }
+      : null;
+  }
+  if (norm === "openai-compat") {
+    const apiKey = (env.OPENAI_COMPAT_API_KEY || env.OPENAI_API_KEY)?.trim();
+    return apiKey
+      ? {
+          provider: "openai-compat",
+          apiKey,
+          baseUrl:
+            spec?.base_url ||
+            env.OPENAI_COMPAT_BASE_URL?.trim() ||
+            env.OPENAI_BASE_URL?.trim() ||
+            null,
+        }
+      : null;
+  }
+  const apiKey = (env.GEMINI_API_KEY || env.GOOGLE_API_KEY)?.trim();
+  return apiKey
+    ? { provider: "gemini", apiKey, baseUrl: spec?.base_url || env.GEMINI_BASE_URL?.trim() || null }
+    : null;
+}
+
+function buildProjectedBelief(threadId, events, promptText, budget, spec = {}) {
+  const projectedContext = {
+    last_user_prompt: promptText,
+    events: events.slice(-64).map((e) => ({ type: e.event_type, payload: e.payload })),
+  };
+  if (typeof spec?.system_prompt === "string" && spec.system_prompt.trim()) {
+    projectedContext.system_prompt = spec.system_prompt;
+  }
+  return {
+    thread_id: threadId,
+    history_watermark: events.length > 0 ? events[events.length - 1].thread_seq : 0,
+    active_options: [],
+    ambiguous_unreconciled: false,
+    projected_context: projectedContext,
+    remaining_budget: budget,
+  };
+}
 
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",
@@ -182,14 +248,29 @@ async function executeStatelessOffloadStep(env, msg) {
   let wasmCodecMs = 0;
 
   if (creds) {
-    const turn = await invokeWasmLlmProvider({
-      provider: creds.provider,
-      model: agentModel,
-      apiKey: creds.apiKey,
-      baseUrl: creds.baseUrl,
-      belief,
-      stream: agentSpec.stream !== false,
-      maxTokens: Number(agentSpec.max_tokens || 2048),
+    const turn = await hostHttpPort.executeWasmHttpCall({
+      dispatchWasm,
+      buildRequest: {
+        op: "build_llm_request",
+        config: {
+          provider: creds.provider,
+          model: agentModel,
+          api_key: creds.apiKey,
+          base_url: creds.baseUrl,
+          stream: agentSpec.stream !== false,
+          max_tokens: Number(agentSpec.max_tokens || 2048),
+        },
+        belief,
+      },
+      parseRequest: ({ contentType, body }) => ({
+        op: "parse_llm_response",
+        provider: creds.provider,
+        model: agentModel,
+        step_index: 0,
+        belief,
+        content_type: contentType,
+        body,
+      }),
     });
     proposal = turn.proposal;
     usageProvider = creds.provider;

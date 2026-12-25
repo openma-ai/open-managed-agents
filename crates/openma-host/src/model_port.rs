@@ -67,16 +67,26 @@ impl Default for DefaultModelPort {
 }
 
 impl DefaultModelPort {
+    fn build_pooled_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    }
+
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: Self::build_pooled_http_client(),
             overrides: ProviderOverrides::default(),
         }
     }
 
     pub fn with_overrides(overrides: ProviderOverrides) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: Self::build_pooled_http_client(),
             overrides,
         }
     }

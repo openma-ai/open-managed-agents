@@ -31,6 +31,13 @@ if (!existsSync(dstWasm) || !readFileSync(dstWasm).equals(wasmBytes)) {
   writeFileSync(dstWasm, wasmBytes);
 }
 
+// Sync generic Ring 3 Host HTTP Port from single source of truth (`deploy/shared/http-port.mjs`)
+const sharedHttpPort = readFileSync(resolve(ROOT, "deploy/shared/http-port.mjs"), "utf8");
+const dstHttpPort = resolve(CF_DIR, "src/http-port.mjs");
+if (!existsSync(dstHttpPort) || readFileSync(dstHttpPort, "utf8") !== sharedHttpPort) {
+  writeFileSync(dstHttpPort, sharedHttpPort, "utf8");
+}
+
 const sizeBytes = statSync(dstWasm).size;
 
 // Emit zero-drift D1 migration directly from the compiled Ring 1 WASM module
