@@ -56,6 +56,12 @@ pub fn resolve_model_rate_card(provider: &str, model: &str) -> ModelRateCard {
 }
 
 /// Computes deterministic saturating `u64` picodollar cost for one LLM turn (zero floats!).
+///
+/// Provider wire semantics (verified against `@anthropic-ai/sdk` & `@ai-sdk/{anthropic,openai,google}`):
+/// - **Anthropic**: `input_tokens` is **exclusive** of `cache_read_input_tokens` and
+///   `cache_creation_input_tokens` (`total_input = input_tokens + cache_read + cache_creation`).
+/// - **OpenAI / OpenAI Responses / Gemini**: `input_tokens` (`prompt_tokens` / `promptTokenCount`)
+///   is **inclusive** of `cache_read_input_tokens`, so non-cached input is `input_tokens - cache_read`.
 pub fn estimate_turn_cost_picodollars(
     provider: &str,
     model: &str,
@@ -65,9 +71,14 @@ pub fn estimate_turn_cost_picodollars(
     cache_creation_input_tokens: u64,
 ) -> u64 {
     let rates = resolve_model_rate_card(provider, model);
-    let non_cached_input = input_tokens
-        .saturating_sub(cache_read_input_tokens)
-        .saturating_sub(cache_creation_input_tokens);
+    let p = provider.trim().to_ascii_lowercase();
+    let non_cached_input = if p == "anthropic" {
+        input_tokens
+    } else {
+        input_tokens
+            .saturating_sub(cache_read_input_tokens)
+            .saturating_sub(cache_creation_input_tokens)
+    };
     non_cached_input
         .saturating_mul(rates.input_per_token)
         .saturating_add(output_tokens.saturating_mul(rates.output_per_token))
@@ -167,9 +178,31 @@ mod tests {
 
     #[test]
     fn fixed_point_picodollar_metering_rewards_prompt_cache_hits() {
-        let uncached = estimate_turn_cost_picodollars("anthropic", "claude-sonnet-4-6", 10_000, 500, 0, 0);
-        let cached = estimate_turn_cost_picodollars("anthropic", "claude-sonnet-4-6", 10_000, 500, 9_000, 0);
-        assert!(cached < uncached, "prompt cache reads must strictly reduce picodollar cost");
+        // Anthropic: `input_tokens` is exclusive of cache read/creation tokens.
+        // Same 10,000-token prompt: 10,000 uncached vs (1,000 uncached + 9,000 cache_read).
+        let ant_uncached =
+            estimate_turn_cost_picodollars("anthropic", "claude-sonnet-4-6", 10_000, 500, 0, 0);
+        let ant_cached =
+            estimate_turn_cost_picodollars("anthropic", "claude-sonnet-4-6", 1_000, 500, 9_000, 0);
+        assert!(
+            ant_cached < ant_uncached,
+            "Anthropic prompt cache reads must strictly reduce picodollar cost"
+        );
+        assert_eq!(
+            estimate_turn_cost_picodollars("anthropic", "claude-sonnet-4-6", 1, 1, 0, 1),
+            3_000_000 + 15_000_000 + 3_750_000
+        );
+
+        // OpenAI / Gemini: `input_tokens` is inclusive of `cache_read_input_tokens`.
+        let oai_uncached = estimate_turn_cost_picodollars("openai", "gpt-4o", 10_000, 500, 0, 0);
+        let oai_cached =
+            estimate_turn_cost_picodollars("openai", "gpt-4o", 10_000, 500, 9_000, 0);
+        assert!(
+            oai_cached < oai_uncached,
+            "OpenAI prompt cache reads must strictly reduce picodollar cost"
+        );
+        assert_eq!(oai_cached, ant_cached);
+
         assert_eq!(
             estimate_turn_cost_picodollars("local-demo", "local-demo-v2", 100, 20, 0, 0),
             100 * 1_000 + 20 * 2_000

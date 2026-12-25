@@ -322,8 +322,9 @@ async fn memory_stores_cas_versions_absorbing_redaction_and_agent_tools_e2e() {
     assert_eq!(usage["totals"]["events_count"], 4);
     assert_eq!(usage["totals"]["input_tokens"], 4_000);
     assert_eq!(usage["totals"]["output_tokens"], 800);
-    // Sonnet rate: (500 non-cached * 3M + 500 cache-read * 300k + 200 out * 15M) * 4 = 4_650_000_000 * 4 = 18_600_000_000
-    assert_eq!(usage["totals"]["cost_picodollars"], 18_600_000_000u64);
+    // Anthropic Sonnet rate (`input_tokens` is exclusive of `cache_read_input_tokens`):
+    // (1000 non-cached * 3M + 500 cache-read * 300k + 200 out * 15M) * 4 = 6_150_000_000 * 4 = 24_600_000_000
+    assert_eq!(usage["totals"]["cost_picodollars"], 24_600_000_000u64);
 
     let _ = stop_tx.send(());
     let _ = controller_task.await;

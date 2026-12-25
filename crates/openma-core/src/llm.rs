@@ -1107,8 +1107,8 @@ pub struct LlmStreamSession {
     text_acc: String,
     /// OpenAI Chat tool calls indexed by `tool_calls[].index`: `(id, name, args_json, ready_emitted)`
     openai_tools: BTreeMap<usize, (String, String, String, bool)>,
-    /// Anthropic / OpenAI Responses active blocks: `(id, name, args_json)`
-    active_blocks: BTreeMap<usize, (String, String, String)>,
+    /// Anthropic / OpenAI Responses active blocks: `(id, name, args_json, initial_inline_input)`
+    active_blocks: BTreeMap<usize, (String, String, String, Option<serde_json::Value>)>,
     completed_actions: Vec<Action>,
     finish_reason: Option<String>,
     input_tokens: u64,
@@ -1382,7 +1382,11 @@ impl LlmStreamSession {
                                     format!("call_resp_{}_{}", self.step_index + 1, idx + 1)
                                 });
                             let name = item["name"].as_str().unwrap_or("list_dir").to_string();
-                            self.active_blocks.insert(idx, (id, name, String::new()));
+                            let init_args = item["arguments"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            self.active_blocks.insert(idx, (id, name, init_args, None));
                             self.ilvm_mark_tool_partial();
                         }
                     }
@@ -1390,7 +1394,7 @@ impl LlmStreamSession {
                         let idx = v["output_index"].as_u64().unwrap_or(0) as usize;
                         if let Some(partial) = v["delta"].as_str()
                             && !partial.is_empty()
-                            && let Some((tid, tname, targs)) = self.active_blocks.get_mut(&idx)
+                            && let Some((tid, tname, targs, _)) = self.active_blocks.get_mut(&idx)
                         {
                             targs.push_str(partial);
                             deltas.push(LlmDelta::ToolInputDelta {
@@ -1402,12 +1406,14 @@ impl LlmStreamSession {
                     }
                     "response.function_call_arguments.done" => {
                         let idx = v["output_index"].as_u64().unwrap_or(0) as usize;
-                        if let Some((tid, tname, mut targs)) = self.active_blocks.remove(&idx) {
+                        if let Some((tid, tname, mut targs, init_input)) =
+                            self.active_blocks.remove(&idx)
+                        {
                             if let Some(full) = v["arguments"].as_str() {
                                 targs = full.to_string();
                             }
                             let parsed_params = if targs.trim().is_empty() {
-                                Ok(serde_json::json!({}))
+                                Ok(init_input.clone().unwrap_or_else(|| serde_json::json!({})))
                             } else {
                                 serde_json::from_str::<serde_json::Value>(&targs)
                             };
@@ -1422,8 +1428,41 @@ impl LlmStreamSession {
                                 }
                             } else {
                                 // Invalid JSON args: keep block open so ILVM fails closed at EOF
-                                self.active_blocks.insert(idx, (tid, tname, targs));
+                                self.active_blocks.insert(idx, (tid, tname, targs, init_input));
                                 self.ilvm_mark_tool_partial();
+                            }
+                        }
+                    }
+                    "response.output_item.done" => {
+                        let item = &v["item"];
+                        if item["type"].as_str() == Some("function_call") {
+                            let idx = v["output_index"].as_u64().unwrap_or(0) as usize;
+                            if let Some((tid, tname, mut targs, init_input)) =
+                                self.active_blocks.remove(&idx)
+                            {
+                                if let Some(full) = item["arguments"].as_str()
+                                    && !full.trim().is_empty()
+                                {
+                                    targs = full.to_string();
+                                }
+                                let parsed_params = if targs.trim().is_empty() {
+                                    Ok(init_input.clone().unwrap_or_else(|| serde_json::json!({})))
+                                } else {
+                                    serde_json::from_str::<serde_json::Value>(&targs)
+                                };
+                                if let Ok(params) = parsed_params {
+                                    let action =
+                                        self.registry.resolve_wire_action(tid, &tname, params);
+                                    let eff = action.effect_class;
+                                    deltas.push(LlmDelta::ToolCallReady(action.clone()));
+                                    self.completed_actions.push(action);
+                                    if self.active_blocks.is_empty() {
+                                        self.ilvm_mark_tool_closed(eff);
+                                    }
+                                } else {
+                                    self.active_blocks.insert(idx, (tid, tname, targs, init_input));
+                                    self.ilvm_mark_tool_partial();
+                                }
                             }
                         }
                     }
@@ -1474,7 +1513,12 @@ impl LlmStreamSession {
                                 format!("call_ant_{}_{}", self.step_index + 1, b_idx + 1)
                             });
                         let name = cb["name"].as_str().unwrap_or("list_dir").to_string();
-                        self.active_blocks.insert(b_idx, (id, name, String::new()));
+                        let inline_input = cb
+                            .get("input")
+                            .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                            .cloned();
+                        self.active_blocks
+                            .insert(b_idx, (id, name, String::new(), inline_input));
                         self.ilvm_mark_tool_partial();
                     }
                 }
@@ -1493,7 +1537,7 @@ impl LlmStreamSession {
                             let b_idx = v["index"].as_u64().unwrap_or(0) as usize;
                             if let Some(partial) = d["partial_json"].as_str()
                                 && !partial.is_empty()
-                                && let Some((tid, tname, targs)) =
+                                && let Some((tid, tname, targs, _)) =
                                     self.active_blocks.get_mut(&b_idx)
                             {
                                 targs.push_str(partial);
@@ -1509,9 +1553,11 @@ impl LlmStreamSession {
                 }
                 "content_block_stop" => {
                     let b_idx = v["index"].as_u64().unwrap_or(0) as usize;
-                    if let Some((tid, tname, targs)) = self.active_blocks.remove(&b_idx) {
+                    if let Some((tid, tname, targs, inline_input)) =
+                        self.active_blocks.remove(&b_idx)
+                    {
                         let parsed_params = if targs.trim().is_empty() {
-                            Ok(serde_json::json!({}))
+                            Ok(inline_input.clone().unwrap_or_else(|| serde_json::json!({})))
                         } else {
                             serde_json::from_str::<serde_json::Value>(&targs)
                         };
@@ -1524,7 +1570,8 @@ impl LlmStreamSession {
                                 self.ilvm_mark_tool_closed(eff);
                             }
                         } else {
-                            self.active_blocks.insert(b_idx, (tid, tname, targs));
+                            self.active_blocks
+                                .insert(b_idx, (tid, tname, targs, inline_input));
                             self.ilvm_mark_tool_partial();
                         }
                     }
@@ -1649,7 +1696,7 @@ impl LlmStreamSession {
                             }
                             Err(_) => {
                                 self.active_blocks
-                                    .insert(idx, (id, name, raw_args.to_string()));
+                                    .insert(idx, (id, name, raw_args.to_string(), None));
                                 self.ilvm_mark_tool_partial();
                             }
                         }
@@ -1701,7 +1748,7 @@ impl LlmStreamSession {
                                     }
                                     Err(_) => {
                                         self.active_blocks
-                                            .insert(idx, (id, name, raw_args.to_string()));
+                                            .insert(idx, (id, name, raw_args.to_string(), None));
                                         self.ilvm_mark_tool_partial();
                                     }
                                 }
@@ -1839,9 +1886,9 @@ impl LlmStreamSession {
         }
 
         let active_blocks = std::mem::take(&mut self.active_blocks);
-        for (_idx, (tid, tname, targs)) in active_blocks {
+        for (_idx, (tid, tname, targs, inline_input)) in active_blocks {
             let parsed = if targs.trim().is_empty() {
-                Ok(serde_json::json!({}))
+                Ok(inline_input.unwrap_or_else(|| serde_json::json!({})))
             } else {
                 serde_json::from_str::<serde_json::Value>(&targs)
             };
@@ -2225,5 +2272,59 @@ mod tests {
         assert_eq!(tool_results[0]["type"], "tool_result");
         assert_eq!(tool_results[0]["tool_use_id"], "call_mm_1");
         assert!(tool_results[0]["content"].as_str().unwrap().contains("2.0.0"));
+    }
+
+    #[test]
+    fn preserves_anthropic_inline_tool_input_and_openai_responses_output_item_done() {
+        let belief = sample_belief("inspect");
+        // 1. Anthropic inline `content_block_start.content_block.input` without `input_json_delta`
+        let ant_inline_sse = [
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":80,"output_tokens":0}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_in","name":"read_file","input":{"path":"README.md"}}}"#,
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":18}}"#,
+        ]
+        .join("\n");
+        let ant_out = parse_llm_http_response(
+            "anthropic",
+            "claude-sonnet-4-6",
+            0,
+            &belief,
+            "text/event-stream",
+            &ant_inline_sse,
+        )
+        .unwrap();
+        match ant_out.proposal {
+            Proposal::InvokeAction(act) => {
+                assert_eq!(act.id, "tu_in");
+                assert_eq!(act.kind, "read_file");
+                assert_eq!(act.params["path"], "README.md");
+            }
+            other => panic!("expected InvokeAction, got {other:?}"),
+        }
+
+        // 2. OpenAI Responses `response.output_item.done` without `function_call_arguments.done`
+        let resp_done_sse = [
+            r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_r_done","name":"read_file","arguments":""}}"#,
+            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_r_done","name":"read_file","arguments":"{\"path\":\"Cargo.toml\"}","status":"completed"}}"#,
+            r#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":400,"output_tokens":25,"input_tokens_details":{"cached_tokens":100}}}}"#,
+        ]
+        .join("\n");
+        let resp_out = parse_llm_http_response(
+            "openai-responses",
+            "gpt-5",
+            0,
+            &belief,
+            "text/event-stream",
+            &resp_done_sse,
+        )
+        .unwrap();
+        match resp_out.proposal {
+            Proposal::InvokeAction(act) => {
+                assert_eq!(act.id, "call_r_done");
+                assert_eq!(act.params["path"], "Cargo.toml");
+            }
+            other => panic!("expected InvokeAction, got {other:?}"),
+        }
     }
 }
