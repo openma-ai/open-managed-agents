@@ -514,12 +514,15 @@ async function main() {
 
   const vercelBlobMap = new Map();
   const vBlobPort = createVercelBlobPort({
-    token: "vercel_blob_rw_test",
+    token: "vercel_blob_rw_store123_secret",
     fetchImpl: async (u, init) => {
-      assert.equal(init.headers.authorization, "Bearer vercel_blob_rw_test");
+      assert.equal(init.headers.authorization, "Bearer vercel_blob_rw_store123_secret");
       if (init.method === "PUT") {
-        const pathname = new URL(u).pathname.replace(/^\/+/, "");
-        const urlOut = `https://public.blob.vercel-storage.com/${pathname}`;
+        assert.equal(init.headers["x-vercel-blob-access"], "private");
+        assert.equal(init.headers["x-api-version"], "13");
+        const pathname = new URL(u).searchParams.get("pathname");
+        assert.ok(pathname, "Vercel Blob v13 PUT must pass ?pathname=");
+        const urlOut = `https://store123.private.blob.vercel-storage.com/${pathname}`;
         vercelBlobMap.set(urlOut, new Uint8Array(init.body));
         return new Response(JSON.stringify({ url: urlOut, pathname }), { status: 200 });
       }

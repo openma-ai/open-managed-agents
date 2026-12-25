@@ -896,6 +896,119 @@ export async function handleRequest(request, options = {}) {
     });
   }
 
+  // 7c. Explicit Compaction Cutover (`POST /v1/sessions/:id/compact`, INV-S11)
+  const compactMatch = path.match(/^\/v1\/sessions\/([^/]+)\/compact$/);
+  if (compactMatch && request.method === "POST") {
+    const sessionId = decodeURIComponent(compactMatch[1]);
+    const req = await request.json().catch(() => ({}));
+    const threadId = req?.thread_id || "main";
+    const now = Date.now();
+    const key = { workspaceId: principal.workspaceId, sessionId, threadId };
+    const head = await readThreadHead(pool, key.workspaceId, key.sessionId, key.threadId);
+    const lease = await readThreadLease(pool, key.workspaceId, key.sessionId, key.threadId);
+    if (!head || !lease) return errorResp(404, "not_found", "thread not found");
+    const baseSeq = Number(head.base_seq ?? 0);
+    const settledSeq = Math.min(Number(head.settled_seq ?? 0), Number(head.calls_settled_seq ?? 0));
+    if (Number(head.open_calls_count ?? 0) > 0 || settledSeq <= baseSeq) {
+      return errorResp(
+        409,
+        "compaction_refused",
+        "thread must be settled with open_calls_count=0 and settled_seq > base_seq",
+      );
+    }
+    const ownerId = `vercel_compact_${crypto.randomUUID().slice(0, 8)}`;
+    const acquired = await casAcquireLease(pool, key, lease.epoch, ownerId, now, 15_000);
+    if (!acquired) return errorResp(409, "lease_busy", "thread lease currently held");
+
+    const blobPort = resolveBlobPort(env, options);
+    const bySeq = new Map();
+    let hotAfter = baseSeq;
+    if (blobPort && head.archived_seq > baseSeq && head.archive_manifest_key) {
+      const cold = await readColdThreadEvents({ blobPort, head, afterSeq: baseSeq });
+      for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
+      hotAfter = Math.max(baseSeq, head.archived_seq);
+    }
+    const hotRes = await pool.query(
+      "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq > $4 ORDER BY thread_seq ASC",
+      [key.workspaceId, key.sessionId, key.threadId, hotAfter],
+    );
+    for (const row of hotRes.rows ?? []) {
+      const ev = parseEventRow(row);
+      bySeq.set(ev.thread_seq, ev);
+    }
+    const slice = [...bySeq.values()]
+      .filter((e) => e.thread_seq > baseSeq && e.thread_seq <= settledSeq)
+      .sort((a, b) => a.thread_seq - b.thread_seq);
+
+    const summaryParts = [];
+    for (const ev of slice) {
+      if (ev.event_type === "user.message" && ev.payload?.text) {
+        summaryParts.push(`User: ${String(ev.payload.text).slice(0, 160)}`);
+      } else if (ev.event_type === "agent.message") {
+        const t = ev.payload?.content?.text || ev.payload?.text;
+        if (t) summaryParts.push(`Assistant: ${String(t).slice(0, 200)}`);
+      } else if (ev.event_type === "user.custom_tool_result" || ev.event_type === "user.mcp_tool_result") {
+        summaryParts.push(`ToolResult(${ev.payload?.call_id || "call"}): ${JSON.stringify(ev.payload?.output ?? ev.payload).slice(0, 160)}`);
+      }
+    }
+    const summary =
+      typeof req?.summary === "string" && req.summary.trim()
+        ? req.summary.trim()
+        : `[Compacted seq ${baseSeq + 1}..=${settledSeq} (${slice.length} events)]\n${summaryParts.join("\n")}`;
+
+    const cmpEvent = {
+      event_id: nextId("sevt"),
+      event_type: "session.compaction",
+      dedupe_key: `cmp:${baseSeq}:${settledSeq}`,
+      payload: {
+        from_base_seq: baseSeq,
+        compacted_through_seq: settledSeq,
+        compacted_events: slice.length,
+        mode: "explicit_sync_compaction",
+        summary,
+        checkpoint: {
+          cumulative_spent_steps: slice.length,
+          cumulative_spent_cost_picodollars: 0,
+          mcp_window_gen: 2,
+          active_options: [],
+        },
+      },
+      created_at_ms: now + 1,
+    };
+    try {
+      const afterCmp = await casCommitCompactionBase(
+        pool,
+        key,
+        ownerId,
+        acquired.epoch,
+        head.applied_seq,
+        baseSeq,
+        settledSeq,
+        cmpEvent,
+        now + 1,
+      );
+      const settledHead = await casSettleThread(
+        pool,
+        key,
+        ownerId,
+        acquired.epoch,
+        afterCmp.applied_seq,
+        afterCmp.last_input_seq,
+        now + 2,
+      );
+      return jsonResp({
+        compacted: true,
+        from_base_seq: baseSeq,
+        compacted_through_seq: settledSeq,
+        compacted_events: slice.length,
+        summary,
+        head: settledHead,
+      });
+    } catch (err) {
+      return errorResp(409, "compaction_conflict", String(err?.message || err));
+    }
+  }
+
   // 8. Thread Head + Lease Epoch inspector & Cold-Tiering Offload
   const offloadMatch = path.match(/^\/v1\/sessions\/([^/]+)\/threads\/([^/]+)\/offload$/);
   if (offloadMatch && request.method === "POST") {

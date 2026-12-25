@@ -243,7 +243,10 @@ async function executeStatelessOffloadStep(env, msg) {
 
   const { head, lease } = await hotStore.readThreadHeadAndLease(key.threadId);
   if (!head || !lease) return { skipped: "missing_thread" };
-  if (head.phase !== "idle" || Number(head.last_input_seq) <= Number(head.consumed_input_seq)) {
+  if (
+    head.phase !== "idle" ||
+    (head.ready_kind === "none" && Number(head.last_input_seq) <= Number(head.consumed_input_seq))
+  ) {
     return { skipped: "quiescent", phase: head.phase };
   }
 
@@ -451,9 +454,22 @@ async function executeStatelessOffloadStep(env, msg) {
         event_type: act.kind === "mcp_call" ? "agent.mcp_tool_use" : "agent.tool_use",
         payload: {
           call_id: act.id,
+          name: act.kind,
           tool_name: act.kind,
           effect_class: act.effect_class,
+          input: act.params,
           params: act.params,
+          llm_mode: llmMode,
+          provider: usageProvider,
+          model: usageModel,
+          cold_hydrated_segments: coldHydratedSegments,
+          usage: {
+            input_tokens: inputTokens,
+            output_tokens: outputTokens,
+            cache_read_input_tokens: cacheReadTokens,
+            cache_creation_input_tokens: cacheCreationTokens,
+            cost_picodollars: costPicodollars,
+          },
           turn_id: turnId,
           lease_epoch: acquired.epoch,
           owner_id: ownerId,
@@ -608,6 +624,7 @@ async function executeStatelessOffloadStep(env, msg) {
         llm_mode: llmMode,
         provider: usageProvider,
         model: usageModel,
+        cold_hydrated_segments: coldHydratedSegments,
         usage: {
           input_tokens: inputTokens,
           output_tokens: outputTokens,
@@ -1568,6 +1585,112 @@ export default {
           ...CORS_HEADERS,
         },
       });
+    }
+
+    // 7b. Explicit Compaction Cutover (`POST /v1/sessions/:id/compact`, INV-S11)
+    const compactMatch = path.match(/^\/v1\/sessions\/([^/]+)\/compact$/);
+    if (compactMatch && request.method === "POST") {
+      const sessionId = decodeURIComponent(compactMatch[1]);
+      const req = await request.json().catch(() => ({}));
+      const threadId = req?.thread_id || "main";
+      const now = Date.now();
+      const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
+      const { head, lease } = await hotStore.readThreadHeadAndLease(threadId);
+      if (!head || !lease) return errorResp(404, "not_found", "thread not found");
+      const baseSeq = Number(head.base_seq ?? 0);
+      const settledSeq = Math.min(Number(head.settled_seq ?? 0), Number(head.calls_settled_seq ?? 0));
+      if (Number(head.open_calls_count ?? 0) > 0 || settledSeq <= baseSeq) {
+        return errorResp(
+          409,
+          "compaction_refused",
+          "thread must be settled with open_calls_count=0 and settled_seq > base_seq",
+        );
+      }
+      const ownerId = `cf_compact_${crypto.randomUUID().slice(0, 8)}`;
+      const acquired = await hotStore.acquireLease(threadId, Number(lease.epoch), ownerId, now, 15_000);
+      if (!acquired) return errorResp(409, "lease_busy", "thread lease currently held");
+
+      const blobPort = resolveBlobPort(env);
+      const bySeq = new Map();
+      let hotAfter = baseSeq;
+      if (blobPort && Number(head.archived_seq ?? 0) > baseSeq && head.archive_manifest_key) {
+        const cold = await readColdThreadEvents({ blobPort, head, afterSeq: baseSeq });
+        for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
+        hotAfter = Math.max(baseSeq, Number(head.archived_seq));
+      }
+      for (const ev of await hotStore.listThreadEvents(threadId, hotAfter, 2000)) {
+        bySeq.set(Number(ev.thread_seq), ev);
+      }
+      const slice = [...bySeq.values()]
+        .filter((e) => e.thread_seq > baseSeq && e.thread_seq <= settledSeq)
+        .sort((a, b) => a.thread_seq - b.thread_seq);
+
+      const summaryParts = [];
+      for (const ev of slice) {
+        if (ev.event_type === "user.message" && ev.payload?.text) {
+          summaryParts.push(`User: ${String(ev.payload.text).slice(0, 160)}`);
+        } else if (ev.event_type === "agent.message") {
+          const t = ev.payload?.content?.text || ev.payload?.text;
+          if (t) summaryParts.push(`Assistant: ${String(t).slice(0, 200)}`);
+        } else if (ev.event_type === "user.custom_tool_result" || ev.event_type === "user.mcp_tool_result") {
+          summaryParts.push(`ToolResult(${ev.payload?.call_id || "call"}): ${JSON.stringify(ev.payload?.output ?? ev.payload).slice(0, 160)}`);
+        }
+      }
+      const summary =
+        typeof req?.summary === "string" && req.summary.trim()
+          ? req.summary.trim()
+          : `[Compacted seq ${baseSeq + 1}..=${settledSeq} (${slice.length} events)]\n${summaryParts.join("\n")}`;
+
+      const cmpEvent = {
+        event_id: nextId("sevt"),
+        event_type: "session.compaction",
+        dedupe_key: `cmp:${baseSeq}:${settledSeq}`,
+        payload: {
+          from_base_seq: baseSeq,
+          compacted_through_seq: settledSeq,
+          compacted_events: slice.length,
+          mode: "explicit_sync_compaction",
+          summary,
+          checkpoint: {
+            cumulative_spent_steps: slice.length,
+            cumulative_spent_cost_picodollars: 0,
+            mcp_window_gen: 2,
+            active_options: [],
+          },
+        },
+        created_at_ms: now + 1,
+      };
+      try {
+        const afterCmp = await hotStore.commitCompactionBase(
+          threadId,
+          ownerId,
+          acquired.epoch,
+          Number(head.applied_seq),
+          baseSeq,
+          settledSeq,
+          cmpEvent,
+          now + 1,
+        );
+        const settledHead = await hotStore.settleThread(
+          threadId,
+          ownerId,
+          acquired.epoch,
+          Number(afterCmp.applied_seq),
+          Number(afterCmp.last_input_seq),
+          now + 2,
+        );
+        return jsonResp({
+          compacted: true,
+          from_base_seq: baseSeq,
+          compacted_through_seq: settledSeq,
+          compacted_events: slice.length,
+          summary,
+          head: settledHead,
+          hot_store_mode: hotStore.mode,
+        });
+      } catch (err) {
+        return errorResp(409, "compaction_conflict", String(err?.message || err));
+      }
     }
 
     // 8. Thread Head + Lease Epoch inspector & Cold-Tiering Offload (R2 / S3 SigV4)

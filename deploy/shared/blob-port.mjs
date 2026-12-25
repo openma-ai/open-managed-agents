@@ -393,16 +393,27 @@ export function createS3BlobPort({
 
 /**
  * Vercel Blob REST API adapter (`BLOB_READ_WRITE_TOKEN`, zero `@vercel/blob` dependency needed).
+ * Defaults to `access = "private"` (never exposes tenant EventLogs publicly) and supports
+ * `OPENMA_VERCEL_BLOB_ACCESS=public` for legacy public stores.
  */
 export function createVercelBlobPort({
   token,
-  apiBaseUrl = "https://blob.vercel-storage.com",
+  access = "private",
+  apiBaseUrl = "https://vercel.com/api/blob",
   storeBaseUrl = null,
   fetchImpl = globalThis.fetch,
 }) {
   if (!token) throw new Error("Vercel Blob BLOB_READ_WRITE_TOKEN is required");
   const apiRoot = String(apiBaseUrl).replace(/\/+$/, "");
-  const storeRoot = storeBaseUrl ? String(storeBaseUrl).replace(/\/+$/, "") : null;
+  const normalizedAccess =
+    String(access || "private").trim().toLowerCase() === "public" ? "public" : "private";
+  const tokenMatch = /^vercel_blob_rw_([A-Za-z0-9]+)_/.exec(String(token).trim());
+  const derivedStoreRoot = tokenMatch
+    ? `https://${tokenMatch[1].toLowerCase()}.${normalizedAccess}.blob.vercel-storage.com`
+    : null;
+  const storeRoot = storeBaseUrl
+    ? String(storeBaseUrl).replace(/\/+$/, "")
+    : derivedStoreRoot;
   const urlCache = new Map();
 
   async function resolveBlobUrl(norm) {
@@ -413,7 +424,7 @@ export function createVercelBlobPort({
       method: "GET",
       headers: {
         authorization: `Bearer ${token}`,
-        "x-api-version": "7",
+        "x-api-version": "13",
       },
     });
     if (!res.ok) return null;
@@ -429,14 +440,16 @@ export function createVercelBlobPort({
     async put(key, data, sha256 = "") {
       const norm = validateBlobKey(key);
       const bytes = toUint8Array(data);
-      const putUrl = `${apiRoot}/${awsUriEncode(norm, false)}`;
+      const putUrl = `${apiRoot}/?pathname=${encodeURIComponent(norm)}`;
       const res = await fetchImpl(putUrl, {
         method: "PUT",
         headers: {
           authorization: `Bearer ${token}`,
-          "x-api-version": "7",
+          "x-api-version": "13",
+          "x-vercel-blob-access": normalizedAccess,
           "x-add-random-suffix": "0",
           "x-allow-overwrite": "1",
+          "x-content-length": String(bytes.byteLength),
           "x-content-type": "application/octet-stream",
           "content-type": "application/octet-stream",
         },
@@ -488,7 +501,7 @@ export function createVercelBlobPort({
         method: "POST",
         headers: {
           authorization: `Bearer ${token}`,
-          "x-api-version": "7",
+          "x-api-version": "13",
           "content-type": "application/json",
         },
         body: JSON.stringify({ urls: [targetUrl] }),
@@ -513,8 +526,8 @@ export function resolveBlobPort(env = {}, options = {}) {
   if (env.BLOBS && typeof env.BLOBS.get === "function" && typeof env.BLOBS.put === "function") {
     return createR2BlobPort(env.BLOBS);
   }
-  const s3Bucket = env.OPENMA_S3_BUCKET?.trim();
-  const s3Endpoint = env.OPENMA_S3_ENDPOINT?.trim();
+  const s3Bucket = (env.OPENMA_S3_BUCKET || env.AWS_S3_BUCKET || env.BUCKET_NAME)?.trim();
+  const s3Endpoint = (env.OPENMA_S3_ENDPOINT || env.AWS_ENDPOINT_URL_S3)?.trim();
   const s3Key = (env.OPENMA_S3_ACCESS_KEY_ID || env.AWS_ACCESS_KEY_ID)?.trim();
   const s3Secret = (env.OPENMA_S3_SECRET_ACCESS_KEY || env.AWS_SECRET_ACCESS_KEY)?.trim();
   if (s3Bucket && s3Endpoint && s3Key && s3Secret) {
@@ -536,7 +549,8 @@ export function resolveBlobPort(env = {}, options = {}) {
   if (vercelToken) {
     return createVercelBlobPort({
       token: vercelToken,
-      apiBaseUrl: env.OPENMA_VERCEL_BLOB_API_URL?.trim() || "https://blob.vercel-storage.com",
+      access: env.OPENMA_VERCEL_BLOB_ACCESS?.trim() || "private",
+      apiBaseUrl: env.OPENMA_VERCEL_BLOB_API_URL?.trim() || "https://vercel.com/api/blob",
       storeBaseUrl: env.OPENMA_VERCEL_BLOB_STORE_URL?.trim() || null,
       fetchImpl,
     });

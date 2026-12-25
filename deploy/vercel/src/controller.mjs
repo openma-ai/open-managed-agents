@@ -12,6 +12,7 @@
  */
 
 import crypto from "node:crypto";
+import { readColdThreadEvents, resolveBlobPort } from "./blob-port.mjs";
 import { createHttpPort } from "./http-port.mjs";
 import {
   casAcquireLease,
@@ -160,7 +161,10 @@ export async function executeStatelessControllerStep(pool, target, runtimeOpts =
   const head = await readThreadHead(pool, key.workspaceId, key.sessionId, key.threadId);
   const lease = await readThreadLease(pool, key.workspaceId, key.sessionId, key.threadId);
   if (!head || !lease) return { skipped: "missing_thread" };
-  if (head.phase !== "idle" || head.last_input_seq <= head.consumed_input_seq) {
+  if (
+    head.phase !== "idle" ||
+    (head.ready_kind === "none" && head.last_input_seq <= head.consumed_input_seq)
+  ) {
     return { skipped: "quiescent", phase: head.phase };
   }
 
@@ -195,11 +199,25 @@ export async function executeStatelessControllerStep(pool, target, runtimeOpts =
     ? sessionConfig.shield_level
     : "AskBeforeMutate";
 
+  const blobPort = resolveBlobPort(env, runtimeOpts);
+  const bySeq = new Map();
+  let coldHydratedSegments = 0;
+  let hotAfterSeq = head.base_seq;
+  if (blobPort && head.archived_seq > head.base_seq && head.archive_manifest_key) {
+    const cold = await readColdThreadEvents({ blobPort, head, afterSeq: head.base_seq });
+    coldHydratedSegments = cold.coldSegmentsFetched;
+    for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
+    hotAfterSeq = Math.max(head.base_seq, head.archived_seq);
+  }
   const rowsRes = await pool.query(
     "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq > $4 ORDER BY thread_seq ASC",
-    [key.workspaceId, key.sessionId, key.threadId, head.base_seq],
+    [key.workspaceId, key.sessionId, key.threadId, hotAfterSeq],
   );
-  const events = (rowsRes.rows ?? []).map(parseEventRow);
+  for (const row of rowsRes.rows ?? []) {
+    const ev = parseEventRow(row);
+    bySeq.set(ev.thread_seq, ev);
+  }
+  const events = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
   const lastUserMsg = [...events].reverse().find((e) => e.event_type === "user.message");
   const promptText =
     typeof lastUserMsg?.payload?.text === "string"
@@ -347,9 +365,22 @@ export async function executeStatelessControllerStep(pool, target, runtimeOpts =
         event_type: act.kind === "mcp_call" ? "agent.mcp_tool_use" : "agent.tool_use",
         payload: {
           call_id: act.id,
+          name: act.kind,
           tool_name: act.kind,
           effect_class: act.effect_class,
+          input: act.params,
           params: act.params,
+          llm_mode: llmMode,
+          provider: usageProvider,
+          model: usageModel,
+          cold_hydrated_segments: coldHydratedSegments,
+          usage: {
+            input_tokens: inputTokens,
+            output_tokens: outputTokens,
+            cache_read_input_tokens: cacheReadTokens,
+            cache_creation_input_tokens: cacheCreationTokens,
+            cost_picodollars: costPicodollars,
+          },
           turn_id: turnId,
           lease_epoch: acquired.epoch,
           owner_id: ownerId,
@@ -510,6 +541,7 @@ export async function executeStatelessControllerStep(pool, target, runtimeOpts =
         llm_mode: llmMode,
         provider: usageProvider,
         model: usageModel,
+        cold_hydrated_segments: coldHydratedSegments,
         usage: {
           input_tokens: inputTokens,
           output_tokens: outputTokens,

@@ -45,8 +45,11 @@ impl S3BlobStoreConfig {
     /// - `OPENMA_S3_PREFIX` (optional logical bucket prefix)
     /// - `OPENMA_S3_PATH_STYLE` (optional bool, defaults to `true`)
     pub fn from_env() -> Option<Self> {
-        let bucket = non_empty_env("OPENMA_S3_BUCKET")?;
-        let endpoint = non_empty_env("OPENMA_S3_ENDPOINT")?;
+        let bucket = non_empty_env("OPENMA_S3_BUCKET")
+            .or_else(|| non_empty_env("AWS_S3_BUCKET"))
+            .or_else(|| non_empty_env("BUCKET_NAME"))?;
+        let endpoint = non_empty_env("OPENMA_S3_ENDPOINT")
+            .or_else(|| non_empty_env("AWS_ENDPOINT_URL_S3"))?;
         let access_key_id =
             non_empty_env("OPENMA_S3_ACCESS_KEY_ID").or_else(|| non_empty_env("AWS_ACCESS_KEY_ID"))?;
         let secret_access_key = non_empty_env("OPENMA_S3_SECRET_ACCESS_KEY")
