@@ -210,6 +210,67 @@ describe("ACP sandbox harness", () => {
     }
   });
 
+  it.each(["recoverable", "unreachable"] as const)("checks child exit after a failed ACP initialize: %s", async mode => {
+    const workdir = await mkdtemp(join(tmpdir(), "oma-acp-start-"));
+    const sandbox = new LocalSubprocessSandbox({ workdir });
+    const spawn = sandbox.spawnDuplexProcess.bind(sandbox);
+    let child: Awaited<ReturnType<typeof spawn>> | undefined;
+    const signals: string[] = [];
+    sandbox.spawnDuplexProcess = async spec => {
+      const real = await spawn(spec);
+      child = real;
+      let disconnect!: (error: Error) => void;
+      const exited = mode === "recoverable" ? real.exited
+        : new Promise<never>((_, reject) => { disconnect = reject; });
+      return {
+        ...real, exited,
+        kill: async signal => {
+          signals.push(signal ?? "SIGTERM");
+          if (mode === "unreachable") disconnect(new Error("connection reset"));
+          if (mode === "unreachable" || signal !== "SIGKILL") throw new Error("kill unavailable");
+          await real.kill(signal);
+        },
+      };
+    };
+    // Reject initialize but stay alive. Keep the real exit handle for teardown,
+    // independent of the transport failure seen by the harness.
+    const program = String.raw`
+      setTimeout(() => process.exit(99), 15000);
+      require("node:readline").createInterface({ input: process.stdin }).once("line", line => {
+        const { id } = JSON.parse(line);
+        const error = { code: -32603, message: "initialize failed" };
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error }) + "\n");
+      });
+    `;
+    const events: SessionEvent[] = [];
+    registerCoreHarnesses();
+    const harness = resolveHarness("acp-sandbox");
+    const agent = {
+      id: "startup", name: "Startup", model: "unused", system: "", tools: [], version: 1,
+      harness: "acp-sandbox",
+      acp: { agent: { id: "claude-acp", command: process.execPath, args: ["-e", program], cwd: "/workspace" } },
+    } as unknown as AgentConfig;
+    try {
+      const context = createContext(agent, createRuntime(sandbox, events), "hello");
+      await harness.run(context);
+      if (mode === "recoverable") {
+        expect(events).toContainEqual(expect.objectContaining({ type: "session.error", error: expect.stringContaining("initialize failed") }));
+        await expect(harness.dispose?.("shutdown")).resolves.toBeUndefined();
+        expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
+        await expect(child?.exited).resolves.toMatchObject({ signal: "SIGKILL" });
+      } else {
+        await expect(harness.dispose?.("shutdown")).rejects.toMatchObject({ phase: "cleanup_failed" });
+        await expect(harness.run(context)).rejects.toMatchObject({ phase: "cleanup_failed" });
+        expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
+      }
+    } finally {
+      await child?.kill("SIGKILL");
+      await child?.exited;
+      await sandbox.destroy();
+      await rm(workdir, { recursive: true, force: true });
+    }
+  }, 12_000);
+
   it.each(["shutdown", "destroy", "execution-end", "wait-transport-error"] as const)("does not capture or delete native state when exit is unconfirmed: %s", async reason => {
     const workdir = await mkdtemp(join(tmpdir(), "oma-acp-unconfirmed-exit-"));
     const sandbox = new LocalSubprocessSandbox({ workdir });

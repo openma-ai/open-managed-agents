@@ -96,6 +96,7 @@ export class AcpSandboxHarness implements HarnessInterface {
   }
 
   async run(ctx: HarnessContext): Promise<void> {
+    if (this.#disposeFailure) throw this.#disposeFailure;
     await this.#runAttempt(ctx, true);
   }
 
@@ -346,7 +347,7 @@ export class AcpSandboxHarness implements HarnessInterface {
           && (reportedPiVersion !== undefined || reportedAdapterIsOpenmaPi)
           && reportedPiVersion !== expectedPiVersion
         ) {
-          await started.dispose().catch(() => undefined);
+          await started.dispose();
           throw new Error(
             `ACP adapter loaded Pi ${reportedPiVersion ?? "unknown"}, expected ${expectedPiVersion}`,
           );
@@ -433,6 +434,10 @@ export class AcpSandboxHarness implements HarnessInterface {
       await translator.flush(runtime.abortSignal?.aborted ? "aborted" : "completed");
       this.#semanticRecoveryReason = null;
     } catch (error) {
+      // Failed startup can leave a live child without ever returning a session.
+      if (!this.#session && error instanceof Error && "phase" in error && error.phase === "cleanup_failed") {
+        this.#disposeFailure ??= error;
+      }
       // The placement owns process liveness; a lost sandbox is not a lost
       // Session claim. First close the protocol call with its correlated error.
       if (ctx.budget?.refused) {
@@ -446,7 +451,7 @@ export class AcpSandboxHarness implements HarnessInterface {
         this.#session = null; this.#runtime = null; this.#preparation = null;
       }
       await this.#endExecution(runtime, preparation);
-      const processStopped = this.#session === null;
+      const processStopped = this.#session === null && !this.#disposeFailure;
       const failedCall = runtime.history.getEvents().some(e => e.type === "agent.tool_result" && e.is_error && !priorResults.has(e.tool_use_id));
       if (!runtime.abortSignal?.aborted && processStopped && failedCall && allowRecovery
         && !(error instanceof Error && (error.name === "AcpTurnTimeoutError" || error.name === "AcpPromptCancellationTimeoutError"))) {
@@ -515,7 +520,6 @@ export class AcpSandboxHarness implements HarnessInterface {
     this.#runtime = null;
     this.#preparation = null;
     this.#mcpReceiptMirror = null;
-    this.#disposeFailure = null;
     this.#semanticRecoveryReason = null;
     if (runtime && mirror) {
       await stopAcpSandboxMcpReceiptMirror(runtime.sandbox, mirror).catch(() => undefined);
