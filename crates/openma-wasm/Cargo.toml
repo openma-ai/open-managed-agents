@@ -8,7 +8,19 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["all-llm", "all-ddl"]
+all-llm = ["llm-anthropic", "llm-openai", "llm-gemini"]
+llm-anthropic = ["openma-core/llm-anthropic"]
+llm-openai = ["openma-core/llm-openai"]
+llm-gemini = ["openma-core/llm-gemini"]
+all-ddl = ["ddl-postgres", "ddl-mysql", "ddl-sqlite", "ddl-d1"]
+ddl-postgres = ["openma-core/ddl-postgres"]
+ddl-mysql = ["openma-core/ddl-mysql"]
+ddl-sqlite = ["openma-core/ddl-sqlite"]
+ddl-d1 = ["openma-core/ddl-d1"]
+
 [dependencies]
-openma-core.workspace = true
+openma-core = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true

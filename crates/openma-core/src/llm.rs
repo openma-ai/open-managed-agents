@@ -37,17 +37,57 @@ pub enum LlmWireProvider {
 }
 
 impl LlmWireProvider {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "anthropic" => Ok(Self::Anthropic),
-            "openai" => Ok(Self::OpenAi),
-            "openai-compat" => Ok(Self::OpenAiCompat),
-            "openai-responses" => Ok(Self::OpenAiResponses),
-            "gemini" | "google" => Ok(Self::Gemini),
-            other => Err(format!(
-                "unsupported wire provider `{other}`; expected anthropic, openai, openai-compat, openai-responses, or gemini"
-            )),
+    pub const fn is_compiled(self) -> bool {
+        match self {
+            Self::Anthropic => cfg!(feature = "llm-anthropic"),
+            Self::OpenAi | Self::OpenAiCompat | Self::OpenAiResponses => {
+                cfg!(feature = "llm-openai")
+            }
+            Self::Gemini => cfg!(feature = "llm-gemini"),
         }
+    }
+
+    pub const fn required_feature(self) -> &'static str {
+        match self {
+            Self::Anthropic => "llm-anthropic",
+            Self::OpenAi | Self::OpenAiCompat | Self::OpenAiResponses => "llm-openai",
+            Self::Gemini => "llm-gemini",
+        }
+    }
+
+    pub fn enabled_providers() -> Vec<&'static str> {
+        #[allow(unused_mut)]
+        let mut out = Vec::new();
+        #[cfg(feature = "llm-anthropic")]
+        out.push("anthropic");
+        #[cfg(feature = "llm-openai")]
+        out.extend(["openai", "openai-compat", "openai-responses"]);
+        #[cfg(feature = "llm-gemini")]
+        out.push("gemini");
+        out
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let wire = match raw.trim().to_ascii_lowercase().as_str() {
+            "anthropic" => Self::Anthropic,
+            "openai" => Self::OpenAi,
+            "openai-compat" => Self::OpenAiCompat,
+            "openai-responses" => Self::OpenAiResponses,
+            "gemini" | "google" => Self::Gemini,
+            other => {
+                return Err(format!(
+                    "unsupported wire provider `{other}`; expected anthropic, openai, openai-compat, openai-responses, or gemini"
+                ));
+            }
+        };
+        if !wire.is_compiled() {
+            return Err(format!(
+                "wire provider `{}` is disabled in this minimal build (compile with feature `{}`)",
+                wire.canonical_name(),
+                wire.required_feature()
+            ));
+        }
+        Ok(wire)
     }
 
     pub fn canonical_name(self) -> &'static str {
@@ -58,6 +98,45 @@ impl LlmWireProvider {
             Self::OpenAiResponses => "openai-responses",
             Self::Gemini => "gemini",
         }
+    }
+}
+
+/// Optional compile-time preset LLM defaults (`OPENMA_PRESET_PROVIDER`, `OPENMA_PRESET_MODEL`,
+/// `OPENMA_PRESET_BASE_URL`) baked cleanly at build time (100% pure Sans-I/O, `wasm32`-clean).
+/// When omitted and exactly ONE `llm-*` feature family is compiled in, returns that provider family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CompileTimeLlmPreset {
+    pub provider: Option<&'static str>,
+    pub model: Option<&'static str>,
+    pub base_url: Option<&'static str>,
+}
+
+pub const fn compile_time_llm_preset() -> CompileTimeLlmPreset {
+    let preset_provider = option_env!("OPENMA_PRESET_PROVIDER");
+    let inferred_provider = if preset_provider.is_some() {
+        preset_provider
+    } else if cfg!(feature = "llm-anthropic")
+        && !cfg!(feature = "llm-openai")
+        && !cfg!(feature = "llm-gemini")
+    {
+        Some("anthropic")
+    } else if cfg!(feature = "llm-openai")
+        && !cfg!(feature = "llm-anthropic")
+        && !cfg!(feature = "llm-gemini")
+    {
+        Some("openai")
+    } else if cfg!(feature = "llm-gemini")
+        && !cfg!(feature = "llm-anthropic")
+        && !cfg!(feature = "llm-openai")
+    {
+        Some("gemini")
+    } else {
+        None
+    };
+    CompileTimeLlmPreset {
+        provider: inferred_provider,
+        model: option_env!("OPENMA_PRESET_MODEL"),
+        base_url: option_env!("OPENMA_PRESET_BASE_URL"),
     }
 }
 
@@ -130,6 +209,7 @@ struct McpWireBinding {
 
 #[derive(Debug, Clone)]
 pub struct DynamicToolRegistry {
+    #[allow(dead_code)]
     specs: Vec<DynamicToolSpec>,
     mcp_wire_map: BTreeMap<String, McpWireBinding>,
     reverse_mcp_wire: BTreeMap<(String, String), String>,
@@ -351,6 +431,7 @@ impl DynamicToolRegistry {
         }
     }
 
+    #[cfg(feature = "llm-openai")]
     pub fn to_openai_tools(&self) -> serde_json::Value {
         serde_json::Value::Array(
             self.specs
@@ -369,6 +450,7 @@ impl DynamicToolRegistry {
         )
     }
 
+    #[cfg(feature = "llm-openai")]
     pub fn to_openai_responses_tools(&self) -> serde_json::Value {
         serde_json::Value::Array(
             self.specs
@@ -387,6 +469,7 @@ impl DynamicToolRegistry {
 
     /// Emits Anthropic tool definitions with `cache_control: {"type": "ephemeral"}` pinned
     /// to the final tool declaration so the entire static + unlocked tool prefix caches cleanly.
+    #[cfg(feature = "llm-anthropic")]
     pub fn to_anthropic_tools(&self) -> serde_json::Value {
         let len = self.specs.len();
         serde_json::Value::Array(
@@ -408,6 +491,7 @@ impl DynamicToolRegistry {
         )
     }
 
+    #[cfg(feature = "llm-gemini")]
     pub fn to_gemini_tools(&self) -> serde_json::Value {
         let decls: Vec<serde_json::Value> = self
             .specs
@@ -468,6 +552,7 @@ pub fn make_mcp_wire_tool_name(server_name: &str, tool_name: &str) -> String {
     format!("{prefix}_{h:08x}")
 }
 
+#[cfg(feature = "llm-gemini")]
 fn normalize_schema_for_gemini(val: &serde_json::Value) -> serde_json::Value {
     match val {
         serde_json::Value::Object(map) => {
@@ -710,6 +795,7 @@ fn build_turn_messages(belief: &Belief, registry: &DynamicToolRegistry) -> Vec<T
     msgs
 }
 
+#[cfg(feature = "llm-openai")]
 fn to_openai_messages(sys_prompt: &str, msgs: &[TurnMsg]) -> serde_json::Value {
     let mut out = vec![serde_json::json!({ "role": "system", "content": sys_prompt })];
     for m in msgs {
@@ -752,6 +838,7 @@ fn to_openai_messages(sys_prompt: &str, msgs: &[TurnMsg]) -> serde_json::Value {
     serde_json::Value::Array(out)
 }
 
+#[cfg(feature = "llm-openai")]
 fn to_openai_responses_input(msgs: &[TurnMsg]) -> serde_json::Value {
     let mut out: Vec<serde_json::Value> = Vec::new();
     for m in msgs {
@@ -788,6 +875,7 @@ fn to_openai_responses_input(msgs: &[TurnMsg]) -> serde_json::Value {
     serde_json::Value::Array(out)
 }
 
+#[cfg(feature = "llm-anthropic")]
 fn to_anthropic_messages(msgs: &[TurnMsg]) -> serde_json::Value {
     let mut grouped: Vec<(&'static str, Vec<serde_json::Value>)> = Vec::new();
     for m in msgs {
@@ -853,6 +941,7 @@ fn to_anthropic_messages(msgs: &[TurnMsg]) -> serde_json::Value {
     )
 }
 
+#[cfg(feature = "llm-gemini")]
 fn to_gemini_contents(msgs: &[TurnMsg]) -> serde_json::Value {
     let mut out: Vec<serde_json::Value> = Vec::new();
     for m in msgs {
@@ -895,6 +984,7 @@ fn to_gemini_contents(msgs: &[TurnMsg]) -> serde_json::Value {
 
 /// Builds a complete provider HTTP request blueprint (`HttpRequestSpec`) + `DynamicToolRegistry`
 /// purely without performing any I/O.
+#[allow(unused_variables, unused_mut, unreachable_code)]
 pub fn build_llm_http_request(
     cfg: &LlmRequestConfig,
     belief: &Belief,
@@ -907,6 +997,7 @@ pub fn build_llm_http_request(
     headers.insert("content-type".to_string(), "application/json".to_string());
 
     let spec = match provider {
+        #[cfg(feature = "llm-anthropic")]
         LlmWireProvider::Anthropic => {
             let base = cfg
                 .base_url
@@ -937,6 +1028,7 @@ pub fn build_llm_http_request(
                 body,
             }
         }
+        #[cfg(feature = "llm-openai")]
         LlmWireProvider::OpenAi | LlmWireProvider::OpenAiCompat => {
             let base = cfg
                 .base_url
@@ -968,6 +1060,7 @@ pub fn build_llm_http_request(
                 body,
             }
         }
+        #[cfg(feature = "llm-openai")]
         LlmWireProvider::OpenAiResponses => {
             let base = cfg
                 .base_url
@@ -996,6 +1089,7 @@ pub fn build_llm_http_request(
                 body,
             }
         }
+        #[cfg(feature = "llm-gemini")]
         LlmWireProvider::Gemini => {
             let base = cfg
                 .base_url
@@ -1025,6 +1119,14 @@ pub fn build_llm_http_request(
                 headers,
                 body,
             }
+        }
+        #[allow(unreachable_patterns)]
+        other => {
+            return Err(format!(
+                "wire provider `{}` is disabled in this minimal build (compile with feature `{}`)",
+                other.canonical_name(),
+                other.required_feature()
+            ));
         }
     };
 
@@ -1273,12 +1375,16 @@ impl LlmStreamSession {
         if trimmed == "[DONE]" {
             return (Vec::new(), false);
         }
+        #[allow(unused_variables)]
         let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             return (Vec::new(), true);
         };
 
+        #[allow(unused_mut)]
         let mut deltas = Vec::new();
+        #[allow(unused_variables)]
         match self.provider {
+            #[cfg(feature = "llm-openai")]
             LlmWireProvider::OpenAi | LlmWireProvider::OpenAiCompat => {
                 if let Some(usage) = v.get("usage").filter(|u| !u.is_null()) {
                     self.input_tokens = usage["prompt_tokens"].as_u64().unwrap_or(self.input_tokens);
@@ -1357,6 +1463,7 @@ impl LlmStreamSession {
                     }
                 }
             }
+            #[cfg(feature = "llm-openai")]
             LlmWireProvider::OpenAiResponses => {
                 match v["type"].as_str().unwrap_or("") {
                     "response.output_text.delta" => {
@@ -1488,6 +1595,7 @@ impl LlmStreamSession {
                     _ => {}
                 }
             }
+            #[cfg(feature = "llm-anthropic")]
             LlmWireProvider::Anthropic => match v["type"].as_str().unwrap_or("") {
                 "message_start" => {
                     let u = &v["message"]["usage"];
@@ -1600,6 +1708,7 @@ impl LlmStreamSession {
                 }
                 _ => {}
             },
+            #[cfg(feature = "llm-gemini")]
             LlmWireProvider::Gemini => {
                 if let Some(u) = v.get("usageMetadata") {
                     self.input_tokens = u["promptTokenCount"].as_u64().unwrap_or(self.input_tokens);
@@ -1644,12 +1753,15 @@ impl LlmStreamSession {
                     }
                 }
             }
+            #[allow(unreachable_patterns)]
+            _ => {}
         }
         (deltas, true)
     }
 
     /// Parses a complete (non-streaming) JSON response body directly through the same
     /// ILVM `model_stream_protocol_v1::Machine` control plane.
+    #[allow(unused_variables, unused_mut, unreachable_code)]
     pub fn parse_complete_json(
         mut self,
         json: &serde_json::Value,
@@ -1657,6 +1769,7 @@ impl LlmStreamSession {
         self.ensure_streaming()?;
         let mut deltas = Vec::new();
         match self.provider {
+            #[cfg(feature = "llm-openai")]
             LlmWireProvider::OpenAi | LlmWireProvider::OpenAiCompat => {
                 let msg = &json["choices"][0]["message"];
                 self.finish_reason = json["choices"][0]["finish_reason"]
@@ -1711,6 +1824,7 @@ impl LlmStreamSession {
                     deltas.push(LlmDelta::TextDelta(t.to_string()));
                 }
             }
+            #[cfg(feature = "llm-openai")]
             LlmWireProvider::OpenAiResponses => {
                 self.finish_reason = json["status"].as_str().map(str::to_string);
                 self.input_tokens = json["usage"]["input_tokens"].as_u64().unwrap_or(0);
@@ -1773,6 +1887,7 @@ impl LlmStreamSession {
                     }
                 }
             }
+            #[cfg(feature = "llm-anthropic")]
             LlmWireProvider::Anthropic => {
                 self.finish_reason = json["stop_reason"].as_str().map(str::to_string);
                 self.input_tokens = json["usage"]["input_tokens"].as_u64().unwrap_or(0);
@@ -1816,9 +1931,18 @@ impl LlmStreamSession {
                     }
                 }
             }
+            #[cfg(feature = "llm-gemini")]
             LlmWireProvider::Gemini => {
                 let (d, _) = self.feed_sse_data(&json.to_string());
                 deltas.extend(d);
+            }
+            #[allow(unreachable_patterns)]
+            other => {
+                return Err(format!(
+                    "wire provider `{}` is disabled in this minimal build (compile with feature `{}`)",
+                    other.canonical_name(),
+                    other.required_feature()
+                ));
             }
         }
         let out = self.finish()?;
@@ -1991,7 +2115,12 @@ pub fn parse_llm_http_response(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "llm-anthropic",
+    feature = "llm-openai",
+    feature = "llm-gemini"
+))]
 mod tests {
     use super::*;
 

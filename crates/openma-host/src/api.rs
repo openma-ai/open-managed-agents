@@ -241,7 +241,39 @@ fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthPrincipal, 
 }
 
 async fn healthz() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok", "version": "2.0.0-alpha.0" }))
+    let preset = crate::model_port::resolve_default_llm_preset();
+    #[allow(unused_mut)]
+    let mut db = vec!["inmemory"];
+    #[cfg(feature = "db-sqlite")]
+    db.push("sqlite");
+    #[cfg(feature = "db-postgres")]
+    db.push("postgres");
+    #[cfg(feature = "db-mysql")]
+    db.push("mysql");
+
+    #[allow(unused_mut)]
+    let mut bonds: Vec<&'static str> = vec!["env-remote-http"];
+    #[cfg(feature = "bond-env-local")]
+    bonds.push("env-local");
+    #[cfg(feature = "bond-mcp")]
+    bonds.push("mcp");
+    #[cfg(feature = "bond-code-mode")]
+    bonds.push("code-mode");
+    #[cfg(feature = "bond-matter")]
+    bonds.push("matter");
+    #[cfg(feature = "bond-server-tool")]
+    bonds.push("server-tool");
+
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": "2.0.0-alpha.0",
+        "capabilities": {
+            "db": db,
+            "llm": openma_core::llm::LlmWireProvider::enabled_providers(),
+            "bonds": bonds,
+            "default_llm": preset,
+        }
+    }))
 }
 
 async fn create_agent(
@@ -254,13 +286,24 @@ async fn create_agent(
         Err(r) => return r,
     };
     let now = state.now_ms();
+    let preset = crate::model_port::resolve_default_llm_preset();
+    let provider = if req.provider.trim().is_empty() {
+        preset.provider
+    } else {
+        req.provider
+    };
+    let model = if req.model.trim().is_empty() {
+        preset.model
+    } else {
+        req.model
+    };
     let agent = AgentRecord {
         workspace_id: principal.workspace_id,
         agent_id: req.agent_id.unwrap_or_else(|| state.next_id("agt")),
         name: req.name,
         version: 1,
-        provider: req.provider,
-        model: req.model,
+        provider,
+        model,
         harness: req.harness,
         spec: req.spec,
         created_at_ms: now,

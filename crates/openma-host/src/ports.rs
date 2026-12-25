@@ -44,6 +44,24 @@ pub trait EnvironmentBondFactory: Send + Sync {
     ) -> Result<Arc<dyn EnvironmentSession>, String>;
 }
 
+/// Zero-dependency fallback Environment Bond factory used by minimal 0-Bond builds
+/// (when compiled without `bond-env-local` and no `--env-bond-url` sidecar is attached).
+#[derive(Debug, Default)]
+pub struct NoopEnvironmentBondFactory;
+
+impl EnvironmentBondFactory for NoopEnvironmentBondFactory {
+    fn provision_and_claim(
+        &self,
+        _session_id: &str,
+        _thread_id: &str,
+    ) -> Result<Arc<dyn EnvironmentSession>, String> {
+        Err(
+            "no environment bond attached (compile with feature `bond-env-local` or pass `--env-bond-url`)"
+                .to_string(),
+        )
+    }
+}
+
 /// Compact, Prompt-Cache-frozen MCP catalog view exposed to `EpisodeController` without leaking
 /// private MCP Bond storage tables or concrete MCP SDK types into Ring 3.
 #[derive(Debug, Clone, Default)]

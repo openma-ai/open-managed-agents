@@ -2,38 +2,61 @@
 //! `bonds/mcp`, `bonds/code-mode`, `bonds/matter`, and remote language-agnostic HTTP
 //! Environment Bonds such as `bonds/env-bond-ts`) to Ring 3 runtime ports (`crate::ports`).
 
+#[cfg(feature = "bond-env-local")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+#[cfg(any(feature = "bond-env-local", feature = "bond-mcp"))]
+use std::time::Instant;
+use std::time::Duration;
 
 use async_trait::async_trait;
+#[cfg(feature = "bond-code-mode")]
 use openma_bond_code_mode::{DurableCodeExecutor, parse_code_mode_script};
+#[cfg(feature = "bond-env-local")]
 use openma_bond_env_local::{
     LocalEnvironmentBond, SpeculativeHsMode, execute_bash_batch_speculative,
 };
+#[cfg(feature = "bond-matter")]
 use openma_bond_matter::{
     InboundMatterMessage, MatterChannelBridge, MatterChannelStore, MatterPlatformClient,
 };
+#[cfg(feature = "bond-mcp")]
 use openma_bond_mcp::{
     EnvAndConfigCredentialProvider, McpBondStore, McpCredentialProvider, McpDiscoveryState,
     McpToolDefinition, build_compact_catalog_index, diff_frozen_and_live_tools, search_mcp_tools,
 };
+#[cfg(feature = "bond-server-tool")]
 use openma_bond_server_tool::{
     ServerToolExecutor, ServerToolPolicy, UnconfiguredSearchBackend,
 };
-use openma_core::bonds::{
-    EnvironmentBondRequest, EnvironmentBondResponse, ServerToolRequest, ServerToolResponse,
-};
+use openma_core::bonds::{EnvironmentBondRequest, EnvironmentBondResponse};
+#[cfg(feature = "bond-server-tool")]
+use openma_core::bonds::{ServerToolRequest, ServerToolResponse};
 use openma_core::pomdp::{Action, Observation};
+#[cfg(feature = "bond-mcp")]
 use openma_core::protocol::SessionEventRecord;
-use openma_storage::{StoragePort, ThreadKey};
+#[cfg(any(feature = "bond-mcp", feature = "bond-code-mode", feature = "bond-matter"))]
+use openma_storage::ThreadKey;
+#[cfg(any(feature = "bond-code-mode", feature = "bond-matter"))]
+use openma_storage::StoragePort;
+#[cfg(feature = "bond-mcp")]
 use tokio::sync::Notify;
 
-use crate::ports::{
-    CodeModeBondPort, EnvironmentBondFactory, EnvironmentSession, MatterBondPort, McpBondPort,
-    McpCatalogSnapshot, ServerToolBondPort,
-};
+use crate::ports::{EnvironmentBondFactory, EnvironmentSession};
+#[cfg(feature = "bond-code-mode")]
+use crate::ports::CodeModeBondPort;
+#[cfg(feature = "bond-matter")]
+use crate::ports::MatterBondPort;
+#[cfg(feature = "bond-mcp")]
+use crate::ports::{McpBondPort, McpCatalogSnapshot};
+#[cfg(feature = "bond-server-tool")]
+use crate::ports::ServerToolBondPort;
+#[cfg(feature = "bond-mcp")]
 use crate::vault::VaultService;
+
+#[cfg(feature = "bond-env-local")]
+mod env_local_adapter {
+    use super::*;
 
 struct LocalEnvSessionAdapter {
     bond: LocalEnvironmentBond,
@@ -118,6 +141,13 @@ impl EnvironmentBondFactory for LocalEnvironmentBondFactory {
         }))
     }
 }
+}
+#[cfg(feature = "bond-env-local")]
+pub use env_local_adapter::LocalEnvironmentBondFactory;
+
+#[cfg(feature = "bond-mcp")]
+mod mcp_adapter {
+    use super::*;
 
 /// Adapts `bonds/mcp` (`McpBondStore`) to Ring 3's narrow `McpBondPort`.
 pub struct McpBondPortAdapter {
@@ -529,6 +559,9 @@ impl McpCredentialProvider for VaultMcpCredentialProvider {
         Ok(headers)
     }
 }
+}
+#[cfg(feature = "bond-mcp")]
+pub use mcp_adapter::{McpBondPortAdapter, VaultMcpCredentialProvider};
 
 /// Zero-dep RFC 4648 base64 encoder for language-agnostic Environment Bond `write_file`.
 fn encode_base64(bytes: &[u8]) -> String {
@@ -864,6 +897,10 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
     }
 }
 
+#[cfg(feature = "bond-code-mode")]
+mod code_mode_adapter {
+    use super::*;
+
 /// Composition-root adapter bridging `bonds/code-mode` (`DurableCodeExecutor`) to `CodeModeBondPort`.
 pub struct CodeModeBondPortAdapter {
     storage: Arc<dyn StoragePort>,
@@ -908,6 +945,13 @@ impl CodeModeBondPort for CodeModeBondPortAdapter {
         serde_json::to_value(outcome).map_err(|e| e.to_string())
     }
 }
+}
+#[cfg(feature = "bond-code-mode")]
+pub use code_mode_adapter::CodeModeBondPortAdapter;
+
+#[cfg(feature = "bond-matter")]
+mod matter_adapter {
+    use super::*;
 
 /// Default local stdout/no-op Matter platform client for single-binary trial deployments.
 #[derive(Debug, Default)]
@@ -1008,6 +1052,13 @@ impl MatterBondPort for MatterBondPortAdapter {
         serde_json::to_value(delivered).map_err(|e| e.to_string())
     }
 }
+}
+#[cfg(feature = "bond-matter")]
+pub use matter_adapter::{LocalLogMatterClient, MatterBondPortAdapter};
+
+#[cfg(feature = "bond-server-tool")]
+mod server_tool_adapter {
+    use super::*;
 
 /// Composition-root adapter bridging `bonds/server-tool` (`ServerToolExecutor`) to `ServerToolBondPort`.
 pub struct ServerToolBondPortAdapter {
@@ -1028,3 +1079,6 @@ impl ServerToolBondPort for ServerToolBondPortAdapter {
         self.executor.execute(&req).await
     }
 }
+}
+#[cfg(feature = "bond-server-tool")]
+pub use server_tool_adapter::ServerToolBondPortAdapter;

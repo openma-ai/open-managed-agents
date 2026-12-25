@@ -12,11 +12,20 @@ import { resolve } from "node:path";
 const CF_DIR = import.meta.dirname;
 const ROOT = resolve(CF_DIR, "../..");
 
-execFileSync(
-  "cargo",
-  ["build", "-p", "openma-wasm", "--target", "wasm32-unknown-unknown", "--profile", "wasm-release"],
-  { cwd: ROOT, stdio: "inherit" },
-);
+const wasmFeatures = (process.env.OPENMA_WASM_FEATURES || "").trim();
+const cargoArgs = [
+  "build",
+  "-p",
+  "openma-wasm",
+  "--target",
+  "wasm32-unknown-unknown",
+  "--profile",
+  "wasm-release",
+];
+if (wasmFeatures) {
+  cargoArgs.push("--no-default-features", "--features", wasmFeatures);
+}
+execFileSync("cargo", cargoArgs, { cwd: ROOT, stdio: "inherit" });
 
 const metaRaw = execFileSync("cargo", ["metadata", "--format-version=1", "--no-deps"], {
   cwd: ROOT,

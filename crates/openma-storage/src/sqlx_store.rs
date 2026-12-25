@@ -3,6 +3,8 @@
 //! All three relational engines execute the exact same 6 lock-free CAS primitives from
 //! `cas_sql.rs` and the exact same 16+2 zero-FK DDL from `openma_core::schema`.
 
+#![allow(dead_code, unused_imports)]
+
 use async_trait::async_trait;
 use openma_core::protocol::{
     AgentRecord, BondRecord, CredentialRecord, FileRecord, MemoryRecord, MemoryStoreRecord,
@@ -11,12 +13,17 @@ use openma_core::protocol::{
 };
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use sqlx::Row;
+#[cfg(feature = "db-mysql")]
 use sqlx::mysql::MySqlPool;
+#[cfg(feature = "db-postgres")]
 use sqlx::postgres::PgPool;
+#[cfg(feature = "db-sqlite")]
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
+#[cfg(feature = "db-sqlite")]
 use std::str::FromStr;
+#[cfg(feature = "db-sqlite")]
 use std::time::Duration;
 
 use crate::cas_sql::{CasStatementKind, render_cas_sql};
@@ -204,10 +211,12 @@ fn upsert_credential_sql(dialect: SqlDialect) -> String {
     }
 }
 
+#[cfg(feature = "db-sqlite")]
 pub struct SqlxSqliteStorage {
     pool: SqlitePool,
 }
 
+#[cfg(feature = "db-sqlite")]
 impl SqlxSqliteStorage {
     pub async fn connect(url: &str) -> Result<Self, StorageError> {
         let is_memory = url == "sqlite::memory:" || url.contains(":memory:");
@@ -265,10 +274,12 @@ impl SqlxSqliteStorage {
     }
 }
 
+#[cfg(feature = "db-postgres")]
 pub struct SqlxPostgresStorage {
     pool: PgPool,
 }
 
+#[cfg(feature = "db-postgres")]
 impl SqlxPostgresStorage {
     pub async fn connect(url: &str) -> Result<Self, StorageError> {
         let pool = PgPool::connect(url).await.map_err(map_db_err)?;
@@ -301,10 +312,12 @@ impl SqlxPostgresStorage {
     }
 }
 
+#[cfg(feature = "db-mysql")]
 pub struct SqlxMysqlStorage {
     pool: MySqlPool,
 }
 
+#[cfg(feature = "db-mysql")]
 impl SqlxMysqlStorage {
     pub async fn connect(url: &str) -> Result<Self, StorageError> {
         let pool = MySqlPool::connect(url).await.map_err(map_db_err)?;
@@ -2806,16 +2819,22 @@ trait SqlxDbMarker {
     type Db: sqlx::Database;
 }
 
+#[cfg(feature = "db-sqlite")]
 impl SqlxDbMarker for SqlxSqliteStorage {
     type Db = sqlx::Sqlite;
 }
+#[cfg(feature = "db-postgres")]
 impl SqlxDbMarker for SqlxPostgresStorage {
     type Db = sqlx::Postgres;
 }
+#[cfg(feature = "db-mysql")]
 impl SqlxDbMarker for SqlxMysqlStorage {
     type Db = sqlx::MySql;
 }
 
+#[cfg(feature = "db-sqlite")]
 impl_sqlx_storage!(SqlxSqliteStorage, SqlDialect::Sqlite);
+#[cfg(feature = "db-postgres")]
 impl_sqlx_storage!(SqlxPostgresStorage, SqlDialect::Postgres);
+#[cfg(feature = "db-mysql")]
 impl_sqlx_storage!(SqlxMysqlStorage, SqlDialect::Mysql);

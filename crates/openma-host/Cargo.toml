@@ -5,6 +5,29 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["all-db", "all-llm", "all-bonds"]
+all-db = ["db-sqlite", "db-postgres", "db-mysql"]
+db-sqlite = ["openma-storage/db-sqlite"]
+db-postgres = ["openma-storage/db-postgres"]
+db-mysql = ["openma-storage/db-mysql"]
+all-llm = ["llm-anthropic", "llm-openai", "llm-gemini"]
+llm-anthropic = ["openma-core/llm-anthropic"]
+llm-openai = ["openma-core/llm-openai"]
+llm-gemini = ["openma-core/llm-gemini"]
+all-bonds = [
+    "bond-env-local",
+    "bond-mcp",
+    "bond-code-mode",
+    "bond-matter",
+    "bond-server-tool",
+]
+bond-env-local = ["dep:openma-bond-env-local"]
+bond-mcp = ["dep:openma-bond-mcp"]
+bond-code-mode = ["dep:openma-bond-code-mode"]
+bond-matter = ["dep:openma-bond-matter"]
+bond-server-tool = ["dep:openma-bond-server-tool"]
+
 [dependencies]
 aes-gcm.workspace = true
 async-trait.workspace = true
@@ -12,20 +35,19 @@ axum.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
-openma-bond-code-mode.workspace = true
-openma-bond-env-local.workspace = true
-openma-bond-matter.workspace = true
-openma-bond-mcp.workspace = true
-openma-bond-server-tool.workspace = true
-openma-core.workspace = true
-openma-storage.workspace = true
+openma-bond-code-mode = { workspace = true, optional = true }
+openma-bond-env-local = { workspace = true, optional = true }
+openma-bond-matter = { workspace = true, optional = true }
+openma-bond-mcp = { workspace = true, optional = true }
+openma-bond-server-tool = { workspace = true, optional = true }
+openma-core = { workspace = true, default-features = false }
+openma-storage = { workspace = true, default-features = false }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
 tower-http.workspace = true
 
 [dev-dependencies]

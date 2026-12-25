@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "bond-mcp")]
 use async_trait::async_trait;
+#[cfg(feature = "bond-mcp")]
 use openma_bond_mcp::McpEventSink;
 use openma_core::protocol::SessionEventRecord;
 use tokio::sync::{RwLock, broadcast};
@@ -104,6 +106,7 @@ impl SessionDoorbell {
     }
 }
 
+#[cfg(feature = "bond-mcp")]
 #[async_trait]
 impl McpEventSink for SessionDoorbell {
     async fn on_events_committed(&self, events: &[SessionEventRecord]) {
