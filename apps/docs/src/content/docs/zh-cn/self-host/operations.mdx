@@ -275,6 +275,10 @@ npx wrangler deploy --config apps/integrations/wrangler.jsonc
 
 ## 常见故障排查
 
+### Node 进程在工具调用期间退出
+
+Node 托管运行时会先把工具调用写入会话历史，再把请求送入执行队列。接管进程可以从历史中识别这次调用。如果进程在写入调用后、请求入队前退出，本轮可能以 `retries_exhausted` 结束。再次发送请求前，请核对工具结果和外部操作是否已经生效。这个写入顺序无法保证外部命令恰好执行一次。
+
 ### POST 上出现 “1010 Cloudflare Browser Integrity”
 
 Cloudflare 的 Bot Fight Mode 正在拒绝该请求。可以：

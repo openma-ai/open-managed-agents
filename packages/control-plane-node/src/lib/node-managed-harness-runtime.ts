@@ -296,7 +296,19 @@ export class ManagedNodeHarnessRuntime implements HarnessRuntime {
 
   constructor(private readonly input: ManagedNodeHarnessRuntimeInput) {
     this.sessionThreadId = input.sessionThreadId ?? "sthr_primary";
-    this.toolDispatcher = input.toolDispatcher;
+    const dispatcher = input.toolDispatcher;
+    if (dispatcher) {
+      this.toolDispatcher = {
+        dispatch: async (call, signal) => {
+          // broadcast() queues tool_use asynchronously. A worker can claim a
+          // request immediately, so recovery must already see the call in
+          // history. Wait only for output queued on this thread so far.
+          await this.drain();
+          signal.throwIfAborted();
+          return dispatcher.dispatch(call, signal);
+        },
+      };
+    }
     const take = input.takeSteeringInputs;
     if (take !== undefined) {
       this.takeSteeringInputs = async () => {

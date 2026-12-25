@@ -276,6 +276,10 @@ per-minute cron tick and dispatches the same jobs with `waitUntil`; use
 
 ## Common troubleshooting
 
+### Node worker stopped during a tool call
+
+The managed Node harness waits for the tool call to reach session history before queuing execution. A replacement worker can then see that call during recovery. If the process exits after recording the call but before queuing it, the turn may end with `retries_exhausted`. Check the tool result and any external side effects before sending another request. This ordering does not guarantee exactly-once execution of external commands.
+
 ### "1010 Cloudflare Browser Integrity" on POST
 
 CF Bot Fight Mode is rejecting the request. Either:
