@@ -1,0 +1,481 @@
+#!/usr/bin/env node
+/**
+ * Real SQLite-backed zero-network E2E verification for OpenMA v2 Cloudflare Workers Shell
+ * (ADR 0019 `SessionDO` Per-Session SQLite Sharding + CF Queue Offload + R2 Dormant Freeze + Lazy Hydration).
+ *
+ * Uses Node's built-in `node:sqlite` (`DatabaseSync`) + `node:module` (`registerHooks`) to execute
+ * the EXACT unmodified `deploy/cloudflare/src/worker.mjs` and `SessionDO` class locally.
+ */
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const CF_DIR = import.meta.dirname;
+const WASM_PATH = resolve(CF_DIR, "src/openma_wasm.wasm");
+const MIGRATION_PATH = resolve(CF_DIR, "migrations/0001_v2_kernel.sql");
+
+// Emulate Cloudflare Workers static precompiled `.wasm` ES module import
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.endsWith(".wasm")) {
+      const parentDir = context.parentURL ? resolve(fileURLToPath(context.parentURL), "..") : CF_DIR;
+      return {
+        url: pathToFileURL(resolve(parentDir, specifier)).href,
+        shortCircuit: true,
+      };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith(".wasm")) {
+      const abs = fileURLToPath(url);
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: `
+          import { readFileSync } from "node:fs";
+          export default new WebAssembly.Module(readFileSync(${JSON.stringify(abs)}));
+        `,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const { default: worker, SessionDO } = await import("./src/worker.mjs");
+
+// ---------------------------------------------------------------------------
+// Real `node:sqlite` Harnesses for Global D1, Per-Session `SessionDO`, Queue & R2
+// ---------------------------------------------------------------------------
+
+function createSqliteD1Shim(sqliteDb) {
+  function execOne(sql, params) {
+    const stmt = sqliteDb.prepare(sql);
+    const upper = sql.trimStart().toUpperCase();
+    if (upper.startsWith("SELECT") || upper.startsWith("PRAGMA")) {
+      const results = stmt.all(...params);
+      return { success: true, results, meta: { changes: 0 } };
+    }
+    const info = stmt.run(...params);
+    return { success: true, results: [], meta: { changes: Number(info.changes ?? 0) } };
+  }
+
+  function makePrepared(sql, params = []) {
+    return {
+      _sql: sql,
+      _params: params,
+      bind(...next) {
+        return makePrepared(sql, next);
+      },
+      async run() {
+        return execOne(sql, params);
+      },
+      async all() {
+        return execOne(sql, params);
+      },
+      async first() {
+        const res = execOne(sql, params);
+        return res.results[0] ?? null;
+      },
+    };
+  }
+
+  return {
+    _raw: sqliteDb,
+    prepare(sql) {
+      return makePrepared(sql, []);
+    },
+    async batch(stmts) {
+      sqliteDb.exec("BEGIN IMMEDIATE");
+      try {
+        const out = stmts.map((s) => execOne(s._sql, s._params));
+        sqliteDb.exec("COMMIT");
+        return out;
+      } catch (err) {
+        sqliteDb.exec("ROLLBACK");
+        throw err;
+      }
+    },
+  };
+}
+
+function createSessionDoStorageShim(sqliteDb) {
+  let alarmAtMs = null;
+
+  const sql = {
+    exec(query, ...params) {
+      const stmt = sqliteDb.prepare(query);
+      const upper = query.trimStart().toUpperCase();
+      let rows = [];
+      let rowsWritten = 0;
+      if (upper.startsWith("SELECT") || upper.startsWith("PRAGMA")) {
+        rows = stmt.all(...params);
+      } else {
+        const info = stmt.run(...params);
+        rowsWritten = Number(info.changes ?? 0);
+      }
+      return {
+        rowsWritten,
+        [Symbol.iterator]() {
+          return rows[Symbol.iterator]();
+        },
+        one() {
+          return rows[0] ?? null;
+        },
+        toArray() {
+          return rows;
+        },
+      };
+    },
+  };
+
+  return {
+    _raw: sqliteDb,
+    getAlarmAtMs: () => alarmAtMs,
+    clearAlarm: () => {
+      alarmAtMs = null;
+    },
+    sql,
+    transactionSync(fn) {
+      sqliteDb.exec("BEGIN IMMEDIATE");
+      try {
+        const out = fn();
+        sqliteDb.exec("COMMIT");
+        return out;
+      } catch (err) {
+        sqliteDb.exec("ROLLBACK");
+        throw err;
+      }
+    },
+    async setAlarm(ts) {
+      alarmAtMs = Number(ts);
+    },
+  };
+}
+
+function createSessionDoNamespaceShim(getEnv) {
+  const shards = new Map();
+  return {
+    shards,
+    idFromName(name) {
+      return { toString: () => String(name), name: String(name) };
+    },
+    get(id) {
+      const key = id.name || id.toString();
+      if (!shards.has(key)) {
+        const sqliteDb = new DatabaseSync(":memory:");
+        const storage = createSessionDoStorageShim(sqliteDb);
+        let initPromise = Promise.resolve();
+        const ctx = {
+          storage,
+          blockConcurrencyWhile(fn) {
+            initPromise = Promise.resolve().then(fn);
+            return initPromise;
+          },
+        };
+        const instance = new SessionDO(ctx, getEnv());
+        shards.set(key, { instance, storage, sqliteDb, ready: () => initPromise });
+      }
+      const entry = shards.get(key);
+      return {
+        async fetch(urlOrReq, init) {
+          await entry.ready();
+          const req = urlOrReq instanceof Request ? urlOrReq : new Request(urlOrReq, init);
+          return entry.instance.fetch(req);
+        },
+        async triggerAlarm() {
+          await entry.ready();
+          entry.storage.clearAlarm();
+          await entry.instance.alarm();
+        },
+      };
+    },
+  };
+}
+
+function createR2Mock() {
+  const map = new Map();
+  return {
+    map,
+    async put(key, data, opts = {}) {
+      const bytes = data instanceof Uint8Array ? new Uint8Array(data) : new Uint8Array(data);
+      map.set(key, { bytes, customMetadata: opts.customMetadata || {} });
+    },
+    async get(key) {
+      const entry = map.get(key);
+      if (!entry) return null;
+      return {
+        async arrayBuffer() {
+          return entry.bytes.buffer.slice(
+            entry.bytes.byteOffset,
+            entry.bytes.byteOffset + entry.bytes.byteLength,
+          );
+        },
+      };
+    },
+    async head(key) {
+      const entry = map.get(key);
+      if (!entry) return null;
+      return { size: entry.bytes.byteLength, customMetadata: entry.customMetadata };
+    },
+    async delete(key) {
+      map.delete(key);
+    },
+  };
+}
+
+async function main() {
+  const globalD1Raw = new DatabaseSync(":memory:");
+  globalD1Raw.exec(readFileSync(MIGRATION_PATH, "utf8"));
+  const globalD1 = createSqliteD1Shim(globalD1Raw);
+  const r2 = createR2Mock();
+  const queueMessages = [];
+
+  const env = {
+    DB: globalD1,
+    BLOBS: r2,
+    OPENMA_API_KEY: "oma_cf_test",
+    OPENMA_CF_DORMANT_FREEZE_AFTER_MS: "0",
+    COMPUTE_OFFLOAD: {
+      async send(msg) {
+        queueMessages.push(msg);
+      },
+    },
+  };
+  env.SESSION_DO = createSessionDoNamespaceShim(() => env);
+
+  const auth = { "x-api-key": "oma_cf_test" };
+  const execCtx = { waitUntil: () => {} };
+
+  // 1. `/healthz` reports `session_do_sqlite_shard` + `cloudflare_r2` + all 4 WASM ILVM checks!
+  const healthRes = await worker.fetch(new Request("https://cf.test/healthz"), env, execCtx);
+  assert.equal(healthRes.status, 200);
+  const health = await healthRes.json();
+  assert.equal(health.hot_store_mode, "session_do_sqlite_shard");
+  assert.equal(health.blob_backend, "cloudflare_r2");
+  assert.equal(health.wasm.ilvm_parity.anti_vacuity_rejected, "INV_TEL_NO_SLEEP_DEADLOCK");
+  assert.equal(
+    health.wasm.ilvm_parity.event_log_tiering_anti_vacuity_rejected,
+    "INV_ELT_NEVER_DELETE_UNARCHIVED",
+  );
+
+  // 2. Adversarial `/internal/cas-test` passes ALL 6-CAS + Cold Hibernation + Archive/GC inside SessionDO SQLite!
+  const casRes = await worker.fetch(
+    new Request("https://cf.test/internal/cas-test", { method: "POST", headers: auth }),
+    env,
+    execCtx,
+  );
+  assert.equal(casRes.status, 200);
+  const cas = await casRes.json();
+  assert.equal(cas.ok, true, `CAS self-test failed inside SessionDO SQLite: ${JSON.stringify(cas)}`);
+  assert.equal(cas.hot_store_mode, "session_do_sqlite_shard");
+  assert.equal(cas.hot_rows_after_freeze_gc, 0);
+
+  // 3. Create Agent + 2 Independent Sessions (`sess_a`, `sess_b`) -> physically isolated SQLite shards!
+  const agtRes = await worker.fetch(
+    new Request("https://cf.test/v1/agents", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ name: "CF Sharded Agent", provider: "local-demo", model: "local-demo-v2" }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(agtRes.status, 201);
+  const agt = await agtRes.json();
+
+  for (const sid of ["sess_a", "sess_b"]) {
+    const sRes = await worker.fetch(
+      new Request("https://cf.test/v1/sessions", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ session_id: sid, agent_id: agt.agent_id }),
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(sRes.status, 201);
+    const sJson = await sRes.json();
+    assert.equal(sJson.hot_store_mode, "session_do_sqlite_shard");
+
+    const evRes = await worker.fetch(
+      new Request(`https://cf.test/v1/sessions/${sid}/events`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({
+          thread_id: "main",
+          events: [{ type: "user.message", payload: { text: `hello from ${sid}` } }],
+        }),
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(evRes.status, 201);
+    const evJson = await evRes.json();
+    assert.equal(evJson.hot_store_mode, "session_do_sqlite_shard");
+    assert.equal(evJson.dispatch_mode, "cf_do_shard_queue");
+  }
+
+  // Verify 2 physically isolated SessionDO SQLite shards exist AND global D1 `session_events` has 0 rows!
+  assert.ok(env.SESSION_DO.shards.has("default:sess_a"));
+  assert.ok(env.SESSION_DO.shards.has("default:sess_b"));
+  const globalD1HotCount = globalD1Raw.prepare("SELECT COUNT(*) AS cnt FROM session_events").get();
+  assert.equal(
+    Number(globalD1HotCount.cnt),
+    0,
+    "Global D1 must hold 0 hot session_events rows in session_do_sqlite_shard mode!",
+  );
+
+  // 4. Drain `COMPUTE_OFFLOAD` Queue -> runs Ring 1 WASM on `sess_a` DO SQLite + writes usage_events to global D1!
+  assert.equal(queueMessages.length, 2);
+  let acked = 0;
+  await worker.queue(
+    {
+      messages: queueMessages.splice(0).map((body) => ({
+        body,
+        ack: () => {
+          acked += 1;
+        },
+        retry: () => {
+          throw new Error("queue message should not retry");
+        },
+      })),
+    },
+    env,
+  );
+  assert.equal(acked, 2);
+
+  const usageRows = globalD1Raw.prepare("SELECT COUNT(*) AS cnt FROM usage_events").get();
+  assert.equal(Number(usageRows.cnt), 2, "Low-frequency usage_events metering stays in global D1");
+
+  const shardA = env.SESSION_DO.shards.get("default:sess_a");
+  assert.equal(
+    Number(shardA.sqliteDb.prepare("SELECT COUNT(*) AS cnt FROM session_events").get().cnt),
+    4,
+    "sess_a DO SQLite must hold 4 events (user + running + agent.message + idle)",
+  );
+
+  // 5. Trigger `SessionDO.alarm()` on quiescent `sess_a`:
+  //    (a) Before `idle_after_ms` elapses -> schedules ONE future alarm without freezing prematurely!
+  env.OPENMA_CF_DORMANT_FREEZE_AFTER_MS = "60";
+  const doAStub = env.SESSION_DO.get(env.SESSION_DO.idFromName("default:sess_a"));
+  await doAStub.triggerAlarm();
+  assert.equal(
+    Number(shardA.sqliteDb.prepare("SELECT COUNT(*) AS cnt FROM session_events").get().cnt),
+    4,
+    "must not freeze before idle_after_ms elapses",
+  );
+  assert.ok(
+    shardA.storage.getAlarmAtMs() > Date.now(),
+    "must schedule one single future alarm at updated_at_ms + idle_after_ms",
+  );
+
+  //    (b) Once idle_after_ms elapses -> auto-freezes to R2 `env.BLOBS`, GCs DO SQLite to 0 hot rows,
+  //        and disarms alarm completely ($0 idle DO billing)!
+  await new Promise((r) => setTimeout(r, 75));
+  await doAStub.triggerAlarm();
+
+  assert.equal(
+    Number(shardA.sqliteDb.prepare("SELECT COUNT(*) AS cnt FROM session_events").get().cnt),
+    0,
+    "Dormant freeze alarm must GC SessionDO SQLite down to 0 hot event rows!",
+  );
+  assert.equal(
+    shardA.storage.getAlarmAtMs(),
+    null,
+    "Once fully frozen, SessionDO alarm MUST disarm completely ($0 idle DO cost)!",
+  );
+  assert.ok(r2.map.size >= 2, "R2 BLOBS must contain immutable cold segment + Zone-Map manifest");
+
+  // 6. Transparent cold read (`GET /v1/sessions/sess_a/events` + `?types=agent.message` + SSE)
+  const coldReadRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_a/events", { headers: auth }),
+    env,
+    execCtx,
+  );
+  assert.equal(coldReadRes.status, 200);
+  const coldRead = await coldReadRes.json();
+  assert.deepEqual(
+    coldRead.data.map((e) => e.thread_seq),
+    [1, 2, 3, 4],
+  );
+
+  const filteredRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_a/events?types=agent.message", { headers: auth }),
+    env,
+    execCtx,
+  );
+  const filtered = await filteredRes.json();
+  assert.equal(filtered.data.length, 1);
+  assert.equal(filtered.data[0].event_type, "agent.message");
+
+  // 7. Zero-blocking wake-on-write on 0-hot-row frozen `sess_a` -> Queue consumer lazy-hydrates from R2!
+  const wakeRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_a/events", {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        thread_id: "main",
+        events: [{ type: "user.message", payload: { text: "wake after freeze" } }],
+      }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(wakeRes.status, 201);
+  assert.equal(queueMessages.length, 1);
+
+  await worker.queue(
+    {
+      messages: queueMessages.splice(0).map((body) => ({
+        body,
+        ack: () => {},
+        retry: () => {
+          throw new Error("wake offload should not retry");
+        },
+      })),
+    },
+    env,
+  );
+
+  // Full session read now seamlessly stitches R2 cold `[1..4]` + DO SQLite hot `[5..8]`!
+  const stitchedRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_a/events", { headers: auth }),
+    env,
+    execCtx,
+  );
+  const stitched = await stitchedRes.json();
+  assert.deepEqual(
+    stitched.data.map((e) => e.thread_seq),
+    [1, 2, 3, 4, 5, 6, 7, 8],
+  );
+
+  // 8. Legacy `OPENMA_CF_HOT_STORE=d1` backwards-compatibility verification
+  const legacyEnv = { ...env, OPENMA_CF_HOT_STORE: "d1" };
+  const legHealth = await (
+    await worker.fetch(new Request("https://cf.test/healthz"), legacyEnv, execCtx)
+  ).json();
+  assert.equal(legHealth.hot_store_mode, "d1_global");
+  const legCas = await (
+    await worker.fetch(
+      new Request("https://cf.test/internal/cas-test", { method: "POST", headers: auth }),
+      legacyEnv,
+      execCtx,
+    )
+  ).json();
+  assert.equal(legCas.ok, true);
+  assert.equal(legCas.hot_store_mode, "d1_global");
+
+  console.log(
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok`,
+  );
+}
+
+main().catch((err) => {
+  console.error("LOCAL CLOUDFLARE SHARD TEST FAILED:", err);
+  process.exit(1);
+});

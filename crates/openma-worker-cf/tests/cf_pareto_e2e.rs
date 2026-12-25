@@ -4,8 +4,8 @@ use openma_core::pomdp::{
 use openma_core::protocol::SessionThreadHead;
 use openma_storage::{NewEventInput, ThreadKey};
 use openma_worker_cf::{
-    CfQueueComputeOffload, D1ControlPlaneAdapter, QueueOffloadEnvelope, QueueOffloadOutcome,
-    SessionDoCoordinator,
+    CfQueueComputeOffload, D1ControlPlaneAdapter, DoFreezeDecision, QueueOffloadEnvelope,
+    QueueOffloadOutcome, SessionDoCoordinator,
 };
 
 #[test]
@@ -268,4 +268,67 @@ fn cf_queue_offload_scoreboard_bundle_and_prefetch_staging_parity() {
     assert!(lookup.sql.contains("env_write_epoch = ?"));
     let evict = d1.prefetch_evict_stale_batch("ws_cf", "sess_cf_bundle", 2, 3_100);
     assert_eq!(evict.operation, "prefetch_evict_stale");
+}
+
+#[test]
+fn cf_session_do_sqlite_shard_ddl_and_dormant_freeze_alarm_scheduling() {
+    let d1 = D1ControlPlaneAdapter::new();
+    let shard_stmts = d1.session_do_shard_migration_statements();
+    let joined: String = shard_stmts
+        .iter()
+        .map(|s| s.sql.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // ADR 0019 shard owns ONLY the 3 hot EventLog tables (plus their indexes), never D1 control-plane tables!
+    assert!(joined.contains("CREATE TABLE IF NOT EXISTS session_events "));
+    assert!(joined.contains("CREATE TABLE IF NOT EXISTS session_threads "));
+    assert!(joined.contains("CREATE TABLE IF NOT EXISTS session_thread_leases "));
+    assert!(joined.contains("archived_seq"));
+    assert!(joined.contains("archive_manifest_key"));
+    assert!(!joined.contains("CREATE TABLE IF NOT EXISTS agents "));
+    assert!(!joined.contains("CREATE TABLE IF NOT EXISTS sessions "));
+    assert!(!joined.to_ascii_uppercase().contains("FOREIGN KEY"));
+
+    let key = ThreadKey::new("ws_cf", "sess_shard", "main");
+    let arc = d1.commit_archive_watermark_batch(
+        &key,
+        0,
+        5,
+        "events/ws_cf/sess_shard/main/manifest-5.json",
+        true,
+        50_000,
+    );
+    assert_eq!(arc.operation, "cas_commit_archive_watermark");
+    let gc = d1.gc_archived_events_batch(&key);
+    assert_eq!(gc.operation, "cas_gc_archived_events");
+
+    let coordinator = SessionDoCoordinator::new("ws_cf", "sess_shard");
+    let mut head = SessionThreadHead::initial("ws_cf", "sess_shard", "main", 10_000);
+    head.applied_seq = 5;
+    head.settled_seq = 5;
+    head.calls_settled_seq = 5;
+    head.last_input_seq = 4;
+    head.consumed_input_seq = 4;
+    head.updated_at_ms = 10_000;
+
+    // Before idle_after_ms=60_000 -> schedules one future alarm at 70_000 (zero busy-polling!)
+    assert_eq!(
+        coordinator.on_dormant_freeze_check(&head, 60_000, 20_000),
+        DoFreezeDecision::ScheduleAlarmAt(70_000)
+    );
+    // At/after 70_000 -> FreezeNow!
+    assert_eq!(
+        coordinator.on_dormant_freeze_check(&head, 60_000, 70_000),
+        DoFreezeDecision::FreezeNow {
+            expected_archived_seq: 0,
+            target_archived_seq: 5,
+        }
+    );
+    // Once frozen (`archived_seq == applied_seq`), NotEligible -> disarms alarm ($0 idle cost!)
+    head.archived_seq = 5;
+    assert_eq!(
+        coordinator.on_dormant_freeze_check(&head, 60_000, 80_000),
+        DoFreezeDecision::NotEligible
+    );
 }

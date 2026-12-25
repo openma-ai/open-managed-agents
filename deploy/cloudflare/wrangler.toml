@@ -2,9 +2,12 @@
 #
 # Architecture:
 #  - Pure Ring 1 Rust WASM (`openma_wasm.wasm`) statically precompiled at deploy time
-#  - SessionDO (SQLite + alarm()): sub-ms coordinator ONLY (zero WebSocket)
+#  - SessionDO (1 Session = 1 Independent 10GB SQLite Shard + self-disarming alarm(); zero WebSocket)
+#    Owns hot `session_events` / `session_threads` / `session_thread_leases` (linear write scaling!)
+#    Set `OPENMA_CF_HOT_STORE=d1` to fall back to global D1 hot tables if desired.
+#    Set `OPENMA_CF_DORMANT_FREEZE_AFTER_MS=3600000` with R2 `BLOBS` to auto-freeze idle shards to 0 rows.
 #  - CF Queue (`max_batch_size = 1`): stateless CPU-only POMDP offload (zero DO Duration hold!)
-#  - D1 (`DB`): atomic `db.batch()` 6-CAS control plane (zero FK, zero `changes()` hacks)
+#  - Global D1 (`DB`): low-frequency control-plane metadata (`agents`, `sessions`, `bonds`, `usage_events`)
 
 name = "openma-v2-worker"
 main = "src/worker.mjs"

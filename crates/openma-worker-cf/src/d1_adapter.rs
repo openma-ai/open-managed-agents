@@ -7,7 +7,9 @@ use openma_core::pomdp::SpeculativePrefetchKey;
 use openma_core::schema::{SqlDialect, render_v2_kernel_ddl};
 use openma_storage::d1::{
     D1Statement, build_acquire_lease_batch, build_append_user_events_batch,
-    build_commit_runner_events_batch, build_park_thread_for_calls_batch, build_settle_thread_batch,
+    build_commit_archive_watermark_batch, build_commit_compaction_cutover_batch,
+    build_commit_runner_events_batch, build_gc_archived_events_batch,
+    build_park_thread_for_calls_batch, build_settle_thread_batch,
 };
 use openma_storage::prefetch::{
     build_d1_prefetch_claim_pending, build_d1_prefetch_evict_stale, build_d1_prefetch_lookup,
@@ -33,6 +35,27 @@ impl D1ControlPlaneAdapter {
     pub fn kernel_migration_statements(&self) -> Vec<D1Statement> {
         render_v2_kernel_ddl(SqlDialect::D1)
             .into_iter()
+            .map(|sql| D1Statement {
+                sql,
+                params: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Renders ONLY the 3 high-frequency per-session hot EventLog tables
+    /// (`session_events`, `session_threads`, `session_thread_leases` + indexes)
+    /// directly from Ring 1 `render_v2_kernel_ddl(D1)` for ADR 0019 `SessionDO` SQLite sharding
+    /// (`1 Session = 1 Independent 10GB SQLite Shard`). Zero hand-typed DDL drift.
+    pub fn session_do_shard_migration_statements(&self) -> Vec<D1Statement> {
+        render_v2_kernel_ddl(SqlDialect::D1)
+            .into_iter()
+            .filter(|sql| {
+                sql.contains("CREATE TABLE IF NOT EXISTS session_events ")
+                    || sql.contains("CREATE TABLE IF NOT EXISTS session_threads ")
+                    || sql.contains("CREATE TABLE IF NOT EXISTS session_thread_leases ")
+                    || sql.contains(" ON session_events ")
+                    || sql.contains(" ON session_threads ")
+            })
             .map(|sql| D1Statement {
                 sql,
                 params: Vec::new(),
@@ -194,6 +217,63 @@ impl D1ControlPlaneAdapter {
                 open_calls_count,
                 now_ms,
             ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_compaction_cutover_batch(
+        &self,
+        key: &ThreadKey,
+        owner_id: &str,
+        epoch: u64,
+        expected_applied_seq: u64,
+        expected_base_seq: u64,
+        next_base_seq: u64,
+        compaction_event: &NewEventInput,
+        now_ms: i64,
+    ) -> D1BatchPayload {
+        D1BatchPayload {
+            operation: "cas_commit_compaction_cutover",
+            statements: build_commit_compaction_cutover_batch(
+                key,
+                owner_id,
+                epoch,
+                expected_applied_seq,
+                expected_base_seq,
+                next_base_seq,
+                compaction_event,
+                now_ms,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_archive_watermark_batch(
+        &self,
+        key: &ThreadKey,
+        expected_archived_seq: u64,
+        next_archived_seq: u64,
+        manifest_key: &str,
+        allow_dormant_freeze: bool,
+        now_ms: i64,
+    ) -> D1BatchPayload {
+        D1BatchPayload {
+            operation: "cas_commit_archive_watermark",
+            statements: build_commit_archive_watermark_batch(
+                key,
+                expected_archived_seq,
+                next_archived_seq,
+                manifest_key,
+                allow_dormant_freeze,
+                now_ms,
+            ),
+        }
+    }
+
+    pub fn gc_archived_events_batch(&self, key: &ThreadKey) -> D1BatchPayload {
+        D1BatchPayload {
+            operation: "cas_gc_archived_events",
+            statements: build_gc_archived_events_batch(key),
         }
     }
 }
