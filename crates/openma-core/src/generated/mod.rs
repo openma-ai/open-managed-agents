@@ -2,6 +2,7 @@
 //! Do NOT edit files in this directory manually; regenerate via `ilvm build`.
 
 pub mod memory_version_audit_v1;
+pub mod model_stream_protocol_v1;
 pub mod speculative_prefetch_v1;
 pub mod thread_compaction_v1;
 pub mod thread_event_log_v1;

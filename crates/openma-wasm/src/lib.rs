@@ -7,10 +7,12 @@
 
 use std::alloc::{Layout, alloc, dealloc};
 
+use openma_core::generated::model_stream_protocol_v1 as msp;
 use openma_core::generated::speculative_prefetch_v1 as sp;
 use openma_core::generated::thread_event_log_v1 as tel;
+use openma_core::llm::{LlmRequestConfig, build_llm_http_request, parse_llm_http_response};
 use openma_core::pomdp::{
-    Action, Budget, History, Priors, Proposal, ScoreboardDag, ShieldLevel,
+    Action, Belief, Budget, History, Priors, Proposal, ScoreboardDag, ShieldLevel,
     classify_action_effect_and_scope, reduce_stateless_step,
 };
 use openma_core::protocol::SessionWatermarkVector;
@@ -43,6 +45,19 @@ enum WasmRequest {
     },
     DecodeOpaquePage {
         page: String,
+    },
+    BuildLlmRequest {
+        config: LlmRequestConfig,
+        belief: Belief,
+    },
+    ParseLlmResponse {
+        provider: String,
+        model: String,
+        #[serde(default)]
+        step_index: usize,
+        belief: Belief,
+        content_type: String,
+        body: String,
     },
     PlanScoreboardDag {
         actions: Vec<Action>,
@@ -105,6 +120,18 @@ fn run_kernel_ilvm_parity_suite() -> serde_json::Value {
         .map(|(id, _)| id)
         .unwrap_or("");
 
+    let mut broken_msp = msp::ModelStreamProtocol::initial();
+    broken_msp.attempts = 1;
+    broken_msp.closed_rank = 1;
+    broken_msp.phase = msp::StreamPhase::FailedTerminal;
+    broken_msp.finish = msp::FinishClass::TruncatedLength;
+    broken_msp.tool_buf = msp::ToolBufferState::CompleteValidated;
+    broken_msp.dispatched_actions = true;
+    let msp_rejected = msp::check_state_invariants(&broken_msp)
+        .err()
+        .map(|(id, _)| id)
+        .unwrap_or("");
+
     serde_json::json!({
         "phase": format!("{:?}", t.state.phase),
         "ready_kind": format!("{:?}", t.state.ready_kind),
@@ -113,6 +140,7 @@ fn run_kernel_ilvm_parity_suite() -> serde_json::Value {
         "consumed_input_seq": t.state.consumed_input_seq,
         "anti_vacuity_rejected": tel_rejected,
         "speculative_prefetch_anti_vacuity_rejected": sp_rejected,
+        "model_stream_anti_vacuity_rejected": msp_rejected,
     })
 }
 
@@ -169,6 +197,25 @@ pub fn handle_json_request(input: &str) -> String {
                 Err(err) => serde_json::json!({ "ok": false, "error": err }),
             }
         }
+        WasmRequest::BuildLlmRequest { config, belief } => {
+            match build_llm_http_request(&config, &belief) {
+                Ok((http_request, _registry)) => {
+                    serde_json::json!({ "ok": true, "result": { "http_request": http_request } })
+                }
+                Err(err) => serde_json::json!({ "ok": false, "error": err }),
+            }
+        }
+        WasmRequest::ParseLlmResponse {
+            provider,
+            model,
+            step_index,
+            belief,
+            content_type,
+            body,
+        } => match parse_llm_http_response(&provider, &model, step_index, &belief, &content_type, &body) {
+            Ok(out) => serde_json::json!({ "ok": true, "result": out }),
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        },
         WasmRequest::PlanScoreboardDag { actions } => {
             let dag = ScoreboardDag::build(&actions);
             let waves = dag.topological_waves();
@@ -261,6 +308,10 @@ mod tests {
             parity["result"]["speculative_prefetch_anti_vacuity_rejected"],
             "INV_SP_PROMOTION_REQUIRES_MATCHING_EPOCH"
         );
+        assert_eq!(
+            parity["result"]["model_stream_anti_vacuity_rejected"],
+            "INV_MSP_NO_TRUNCATED_TOOL_DISPATCH"
+        );
 
         // 2. PlanScoreboardDag over JSON (bit-for-bit identical to native Rust!)
         let plan_req = serde_json::json!({
@@ -334,5 +385,87 @@ mod tests {
         assert_eq!(dec_res["ok"], true);
         assert_eq!(dec_res["result"]["threads"]["main"], 5);
         assert_eq!(dec_res["result"]["threads"]["sub_1"], 2);
+
+        // 5. Ring 1 Sans-I/O LLM codec (build_llm_request + parse_llm_response + INV-S13)
+        let belief = serde_json::json!({
+            "thread_id": "main",
+            "history_watermark": 1,
+            "active_options": [],
+            "ambiguous_unreconciled": false,
+            "projected_context": {
+                "last_user_prompt": "Inspect Cargo.toml",
+                "events": [{ "type": "user.message", "payload": { "text": "Inspect Cargo.toml" } }]
+            },
+            "remaining_budget": {
+                "max_steps": 8,
+                "spent_steps": 0,
+                "max_cost_picodollars": 1_000_000_000u64,
+                "spent_cost_picodollars": 0
+            }
+        });
+        let build_req = serde_json::json!({
+            "op": "build_llm_request",
+            "config": {
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "api_key": "sk-test",
+                "stream": true,
+                "max_tokens": 512
+            },
+            "belief": belief
+        });
+        let build_res: serde_json::Value =
+            serde_json::from_str(&handle_json_request(&build_req.to_string())).unwrap();
+        assert_eq!(build_res["ok"], true);
+        assert_eq!(
+            build_res["result"]["http_request"]["url"],
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            build_res["result"]["http_request"]["headers"]["x-api-key"],
+            "sk-test"
+        );
+
+        // Parse Anthropic SSE stream with tool call + usage + cache read tokens
+        let sse = [
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":80}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"read_file"}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"Cargo.toml\"}"}}"#,
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":24}}"#,
+            "",
+        ]
+        .join("\n");
+        let parse_req = serde_json::json!({
+            "op": "parse_llm_response",
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-6",
+            "step_index": 0,
+            "belief": belief,
+            "content_type": "text/event-stream",
+            "body": sse
+        });
+        let parse_res: serde_json::Value =
+            serde_json::from_str(&handle_json_request(&parse_req.to_string())).unwrap();
+        assert_eq!(parse_res["ok"], true);
+        assert_eq!(parse_res["result"]["proposal"]["InvokeAction"]["kind"], "read_file");
+        assert_eq!(parse_res["result"]["cache_read_input_tokens"], 80);
+        assert!(parse_res["result"]["cost_picodollars"].as_u64().unwrap() > 0);
+
+        // Verify INV-S13 rejects truncated tool calls (`stop_reason=max_tokens`) over WASM ABI
+        let trunc_sse = sse.replace(r#""stop_reason":"tool_use""#, r#""stop_reason":"max_tokens""#);
+        let trunc_req = serde_json::json!({
+            "op": "parse_llm_response",
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-6",
+            "step_index": 0,
+            "belief": belief,
+            "content_type": "text/event-stream",
+            "body": trunc_sse
+        });
+        let trunc_res: serde_json::Value =
+            serde_json::from_str(&handle_json_request(&trunc_req.to_string())).unwrap();
+        assert_eq!(trunc_res["ok"], false);
+        assert!(trunc_res["error"].as_str().unwrap().contains("INV-S13"));
     }
 }

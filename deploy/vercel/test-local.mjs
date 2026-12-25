@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import { handleRequest } from "./src/handler.mjs";
+import { invokeWasmLlmProvider } from "./src/llm-fetch.mjs";
 import { dispatchWasm } from "./src/wasm-bridge.mjs";
 
 async function main() {
@@ -24,6 +25,10 @@ async function main() {
   assert.equal(
     health.wasm.ilvm_parity.speculative_prefetch_anti_vacuity_rejected,
     "INV_SP_PROMOTION_REQUIRES_MATCHING_EPOCH",
+  );
+  assert.equal(
+    health.wasm.ilvm_parity.model_stream_anti_vacuity_rejected,
+    "INV_MSP_NO_TRUNCATED_TOOL_DISPATCH",
   );
 
   // 3. Verify /internal/wasm-bench runs 20 iterations locally with sub-ms dispatch
@@ -145,8 +150,120 @@ async function main() {
   const sseBody = await sseRes.text();
   assert.ok(sseBody.includes("id: ev_3") && sseBody.includes("event: session.status_idle"));
 
+  // 7. Verify thin host fetch() + Ring 1 openma_wasm.wasm Sans-I/O LLM Codec:
+  //    (a) Anthropic SSE streaming text + Prompt Cache markers + picodollar metering
+  const belief = {
+    thread_id: "main",
+    history_watermark: 1,
+    active_options: [],
+    ambiguous_unreconciled: false,
+    projected_context: {
+      last_user_prompt: "Summarize README",
+      events: [{ type: "user.message", payload: { text: "Summarize README" } }],
+    },
+    remaining_budget: {
+      max_steps: 8,
+      spent_steps: 0,
+      max_cost_picodollars: 1_000_000_000,
+      spent_cost_picodollars: 0,
+    },
+  };
+  let capturedAntReq = null;
+  const antTurn = await invokeWasmLlmProvider({
+    provider: "anthropic",
+    model: "claude-sonnet-4-6",
+    apiKey: "sk-ant-test",
+    belief,
+    fetchImpl: async (url, init) => {
+      capturedAntReq = { url, headers: init.headers, body: JSON.parse(init.body) };
+      const body = [
+        `data: {"type":"message_start","message":{"usage":{"input_tokens":500,"cache_read_input_tokens":400}}}`,
+        `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Verified via WASM!"}}`,
+        `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":32}}`,
+      ].join("\n");
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  assert.equal(capturedAntReq.url, "https://api.anthropic.com/v1/messages");
+  assert.equal(capturedAntReq.headers["x-api-key"], "sk-ant-test");
+  assert.equal(capturedAntReq.body.system[0].cache_control.type, "ephemeral");
+  assert.equal(antTurn.proposal.Terminate.output.text, "Verified via WASM!");
+  assert.equal(antTurn.cache_read_input_tokens, 400);
+  assert.ok(antTurn.cost_picodollars > 0);
+
+  //    (b) OpenAI 429 transient retry -> succeeds on attempt 2 with tool_call
+  let oaiAttempts = 0;
+  const oaiTurn = await invokeWasmLlmProvider({
+    provider: "openai",
+    model: "gpt-4.1",
+    apiKey: "sk-oai-test",
+    belief,
+    fetchImpl: async () => {
+      oaiAttempts += 1;
+      if (oaiAttempts === 1) {
+        return new Response('{"error":"rate_limited"}', { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "tool_calls",
+              message: {
+                tool_calls: [
+                  {
+                    id: "call_read_1",
+                    function: { name: "read_file", arguments: '{"path":"README.md"}' },
+                  },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 200, completion_tokens: 25 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  assert.equal(oaiAttempts, 2);
+  assert.equal(oaiTurn.proposal.InvokeAction.kind, "read_file");
+  assert.equal(oaiTurn.proposal.InvokeAction.params.path, "README.md");
+
+  //    (c) INV-S13 anti-vacuity: truncated finish_reason=length with partial tool call MUST reject
+  await assert.rejects(
+    () =>
+      invokeWasmLlmProvider({
+        provider: "openai",
+        model: "gpt-4.1",
+        apiKey: "sk-oai-test",
+        belief,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: "length",
+                  message: {
+                    tool_calls: [
+                      {
+                        id: "call_trunc",
+                        function: { name: "write_file", arguments: '{"path":"a.rs"' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+      }),
+    /INV-S13/,
+  );
+
   console.log(
-    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB`,
+    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms`,
   );
 }
 

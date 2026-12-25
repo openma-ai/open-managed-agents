@@ -19,6 +19,11 @@ import {
   readThreadHead,
   readThreadLease,
 } from "./d1-cas.mjs";
+import {
+  buildProjectedBelief,
+  invokeWasmLlmProvider,
+  resolveProviderCredentials,
+} from "./llm-fetch.mjs";
 import { dispatchWasm, getWasmStats } from "./wasm-bridge.mjs";
 
 const CORS_HEADERS = {
@@ -84,6 +89,10 @@ function parseEventRow(row) {
 /**
  * Executes a single stateless POMDP compute offload step (runs inside CF Queue consumer
  * with `max_batch_size = 1`, zero DO wall-clock Duration hold!).
+ *
+ * Uses Ring 1 `openma_wasm.wasm` (`build_llm_request` / `parse_llm_response` /
+ * `reduce_stateless_step`) + thin host `fetch()` for real Anthropic / OpenAI / Gemini
+ * providers, with automatic Cold Hibernation (`casParkThreadForCalls`) on tool calls.
  */
 async function executeStatelessOffloadStep(env, msg) {
   const key = {
@@ -114,11 +123,36 @@ async function executeStatelessOffloadStep(env, msg) {
     return { skipped: "lease_busy" };
   }
 
+  const metaRow = await env.DB.prepare(
+    "SELECT s.config_json, v.provider, v.model, v.spec_json FROM sessions s JOIN agent_versions v ON s.workspace_id = v.workspace_id AND s.agent_id = v.agent_id AND s.agent_version = v.version WHERE s.workspace_id = ? AND s.session_id = ?",
+  )
+    .bind(key.workspaceId, key.sessionId)
+    .first();
+  const agentProvider = metaRow?.provider || "local-demo";
+  const agentModel = metaRow?.model || "local-demo-v2";
+  let agentSpec = {};
+  let sessionConfig = {};
+  try {
+    agentSpec = JSON.parse(metaRow?.spec_json || "{}");
+  } catch {
+    agentSpec = {};
+  }
+  try {
+    sessionConfig = JSON.parse(metaRow?.config_json || "{}");
+  } catch {
+    sessionConfig = {};
+  }
+  const shieldLevel = ["ReadOnly", "AskBeforeMutate", "Standard"].includes(
+    sessionConfig.shield_level,
+  )
+    ? sessionConfig.shield_level
+    : "AskBeforeMutate";
+
   // Load thread events from D1 ordered strictly by contiguous thread_seq (zero pk!)
   const { results: rawRows } = await env.DB.prepare(
-    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? ORDER BY thread_seq ASC",
+    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq >= ? ORDER BY thread_seq ASC",
   )
-    .bind(key.workspaceId, key.sessionId, key.threadId)
+    .bind(key.workspaceId, key.sessionId, key.threadId, Number(head.base_seq || 0))
     .all();
   const events = (rawRows ?? []).map(parseEventRow);
   const lastUserMsg = [...events].reverse().find((e) => e.event_type === "user.message");
@@ -127,18 +161,63 @@ async function executeStatelessOffloadStep(env, msg) {
       ? lastUserMsg.payload.text
       : JSON.stringify(lastUserMsg?.payload ?? {});
 
+  const budget = {
+    max_steps: Number(sessionConfig.max_steps || 16),
+    spent_steps: 0,
+    max_cost_picodollars: Number(sessionConfig.max_cost_picodollars || 5_000_000_000),
+    spent_cost_picodollars: 0,
+  };
+  const belief = buildProjectedBelief(key.threadId, events, promptText, budget, agentSpec);
+
+  const creds = resolveProviderCredentials(agentProvider, env, agentSpec);
+  let proposal;
+  let usageProvider = agentProvider;
+  let usageModel = agentModel;
+  let inputTokens = Math.max(1, Math.ceil(promptText.length / 4));
+  let outputTokens = 16;
+  let cacheReadTokens = 0;
+  let cacheCreationTokens = 0;
+  let costPicodollars = 0;
+  let llmMode = "local_demo_fallback";
+  let wasmCodecMs = 0;
+
+  if (creds) {
+    const turn = await invokeWasmLlmProvider({
+      provider: creds.provider,
+      model: agentModel,
+      apiKey: creds.apiKey,
+      baseUrl: creds.baseUrl,
+      belief,
+      stream: agentSpec.stream !== false,
+      maxTokens: Number(agentSpec.max_tokens || 2048),
+    });
+    proposal = turn.proposal;
+    usageProvider = creds.provider;
+    usageModel = agentModel;
+    inputTokens = Number(turn.input_tokens || 0);
+    outputTokens = Number(turn.output_tokens || 0);
+    cacheReadTokens = Number(turn.cache_read_input_tokens || 0);
+    cacheCreationTokens = Number(turn.cache_creation_input_tokens || 0);
+    costPicodollars = Number(turn.cost_picodollars || 0);
+    wasmCodecMs = Number(turn.wasm_codec_ms || 0);
+    llmMode = "wasm_wire_provider";
+  } else {
+    const demoText = `Cloudflare Workers Edge (openma_wasm.wasm, D1 batch CAS epoch=${acquired.epoch}) processed: ${promptText}`;
+    outputTokens = Math.max(1, Math.ceil(demoText.length / 4));
+    proposal = {
+      Terminate: {
+        output: { text: demoText },
+      },
+    };
+  }
+
   // Invoke pure Ring 1 Rust WASM POMDP shielded loop reducer!
   const { parsed: wasmStep, elapsedMs: wasmStepMs } = dispatchWasm({
     op: "reduce_stateless_step",
     episode_id: `${key.sessionId}:${key.threadId}`,
     lease_epoch: acquired.epoch,
-    shield_level: "AskBeforeMutate",
-    budget: {
-      max_steps: 8,
-      spent_steps: 0,
-      max_cost_picodollars: 1_000_000_000,
-      spent_cost_picodollars: 0,
-    },
+    shield_level: shieldLevel,
+    budget,
     history: {
       thread_id: key.threadId,
       entries: events.slice(-16).map((e) => ({
@@ -157,26 +236,189 @@ async function executeStatelessOffloadStep(env, msg) {
       memory_mounts: [],
       available_options: [],
     },
-    proposal: {
-      Terminate: {
-        output: {
-          text: `Cloudflare Workers Edge (openma_wasm.wasm, D1 batch CAS epoch=${acquired.epoch}) processed: ${promptText}`,
-        },
-      },
-    },
+    proposal,
   });
 
   if (!wasmStep.ok) {
     throw new Error(`WASM reduce_stateless_step failed: ${wasmStep.error}`);
   }
 
-  const completedText =
-    wasmStep.result?.Completed?.output?.text ||
-    wasmStep.result?.verdict?.Allow?.Terminate?.output?.text ||
-    `Cloudflare Edge WASM processed: ${promptText}`;
-
+  const transition = wasmStep.result || {};
   const turnId = nextId("turn");
   const commitNow = Date.now();
+
+  await env.DB.prepare(
+    "INSERT INTO usage_events (workspace_id, usage_event_id, session_id, thread_id, provider, model, input_tokens, output_tokens, cost_picodollars, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  )
+    .bind(
+      key.workspaceId,
+      nextId("uevt"),
+      key.sessionId,
+      key.threadId,
+      usageProvider,
+      usageModel,
+      inputTokens,
+      outputTokens,
+      costPicodollars,
+      commitNow + 1,
+    )
+    .run();
+
+  if (transition.kind === "dispatch_action" || transition.kind === "dispatch_bundle") {
+    const actions =
+      transition.kind === "dispatch_action" ? [transition.action] : transition.actions || [];
+    const runnerEvents = [
+      {
+        event_id: nextId("sevt"),
+        event_type: "session.status_running",
+        payload: {
+          epoch: acquired.epoch,
+          owner_id: ownerId,
+          runtime: "cloudflare-workers-wasm",
+          llm_mode: llmMode,
+          provider: usageProvider,
+          model: usageModel,
+          turn_id: turnId,
+        },
+        created_at_ms: commitNow,
+      },
+      ...actions.map((act, idx) => ({
+        event_id: nextId("sevt"),
+        event_type: act.kind === "mcp_call" ? "agent.mcp_tool_use" : "agent.tool_use",
+        payload: {
+          call_id: act.id,
+          tool_name: act.kind,
+          effect_class: act.effect_class,
+          params: act.params,
+          turn_id: turnId,
+          lease_epoch: acquired.epoch,
+          owner_id: ownerId,
+        },
+        created_at_ms: commitNow + 1 + idx,
+      })),
+    ];
+
+    const { head: afterCommit, events: committedEvents } = await casCommitRunnerEvents(
+      env.DB,
+      key,
+      ownerId,
+      acquired.epoch,
+      runnerEvents,
+      {
+        expectedAppliedSeq: Number(head.applied_seq),
+        nextConsumedInputSeq: Number(head.last_input_seq),
+        nextPhase: "running",
+        nextReadyKind: "none",
+        nextWakeAtMs: null,
+        nextOpenCallsCount: actions.length,
+        nextActiveTurnId: turnId,
+        nowMs: commitNow + actions.length + 1,
+      },
+    );
+
+    const parked = await casParkThreadForCalls(
+      env.DB,
+      key,
+      ownerId,
+      acquired.epoch,
+      Number(afterCommit.applied_seq),
+      Number(head.last_input_seq),
+      actions.length,
+      commitNow + actions.length + 2,
+    );
+
+    return {
+      committed: committedEvents.length,
+      epoch: acquired.epoch,
+      llm_mode: llmMode,
+      parked_for_calls: actions.length,
+      phase: parked.phase,
+      cost_picodollars: costPicodollars,
+      wasm_codec_ms: wasmCodecMs,
+      wasm_dispatch_ms: wasmStepMs,
+      applied_seq: Number(parked.applied_seq),
+    };
+  }
+
+  if (transition.kind === "suspend") {
+    const runnerEvents = [
+      {
+        event_id: nextId("sevt"),
+        event_type: "session.status_running",
+        payload: {
+          epoch: acquired.epoch,
+          owner_id: ownerId,
+          runtime: "cloudflare-workers-wasm",
+          llm_mode: llmMode,
+          turn_id: turnId,
+        },
+        created_at_ms: commitNow,
+      },
+      {
+        event_id: nextId("sevt"),
+        event_type: "agent.tool_confirmation_requested",
+        payload: {
+          reason: transition.reason,
+          proposal,
+          turn_id: turnId,
+          lease_epoch: acquired.epoch,
+        },
+        created_at_ms: commitNow + 1,
+      },
+    ];
+    const { head: afterCommit, events: committedEvents } = await casCommitRunnerEvents(
+      env.DB,
+      key,
+      ownerId,
+      acquired.epoch,
+      runnerEvents,
+      {
+        expectedAppliedSeq: Number(head.applied_seq),
+        nextConsumedInputSeq: Number(head.last_input_seq),
+        nextPhase: "running",
+        nextReadyKind: "none",
+        nextWakeAtMs: null,
+        nextOpenCallsCount: 1,
+        nextActiveTurnId: turnId,
+        nowMs: commitNow + 2,
+      },
+    );
+    const parked = await casParkThreadForCalls(
+      env.DB,
+      key,
+      ownerId,
+      acquired.epoch,
+      Number(afterCommit.applied_seq),
+      Number(head.last_input_seq),
+      1,
+      commitNow + 3,
+    );
+    return {
+      committed: committedEvents.length,
+      epoch: acquired.epoch,
+      llm_mode: llmMode,
+      suspended: transition.reason,
+      parked_for_calls: 1,
+      phase: parked.phase,
+      cost_picodollars: costPicodollars,
+      wasm_codec_ms: wasmCodecMs,
+      wasm_dispatch_ms: wasmStepMs,
+      applied_seq: Number(parked.applied_seq),
+    };
+  }
+
+  const completedText =
+    transition.kind === "halt"
+      ? `Shield halted step: ${JSON.stringify(transition.violation)}`
+      : transition.output?.text ||
+        transition.Completed?.output?.text ||
+        `Cloudflare Edge WASM processed: ${promptText}`;
+
+  const renderedText =
+    llmMode === "wasm_wire_provider"
+      ? completedText
+      : `${completedText} [wasm=${wasmStepMs}ms]`;
+
   const runnerEvents = [
     {
       event_id: nextId("sevt"),
@@ -185,6 +427,9 @@ async function executeStatelessOffloadStep(env, msg) {
         epoch: acquired.epoch,
         owner_id: ownerId,
         runtime: "cloudflare-workers-wasm",
+        llm_mode: llmMode,
+        provider: usageProvider,
+        model: usageModel,
         turn_id: turnId,
       },
       created_at_ms: commitNow,
@@ -194,10 +439,21 @@ async function executeStatelessOffloadStep(env, msg) {
       event_type: "agent.message",
       payload: {
         content: {
-          text: `${completedText} [wasm=${wasmStepMs}ms]`,
+          text: renderedText,
         },
+        llm_mode: llmMode,
+        provider: usageProvider,
+        model: usageModel,
+        usage: {
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          cache_read_input_tokens: cacheReadTokens,
+          cache_creation_input_tokens: cacheCreationTokens,
+          cost_picodollars: costPicodollars,
+        },
+        wasm_codec_ms: wasmCodecMs,
         wasm_dispatch_ms: wasmStepMs,
-        wasm_verdict: wasmStep.result,
+        wasm_verdict: transition,
         lease_epoch: acquired.epoch,
         owner_id: ownerId,
       },
@@ -246,6 +502,11 @@ async function executeStatelessOffloadStep(env, msg) {
   return {
     committed: committedEvents.length,
     epoch: acquired.epoch,
+    llm_mode: llmMode,
+    provider: usageProvider,
+    model: usageModel,
+    cost_picodollars: costPicodollars,
+    wasm_codec_ms: wasmCodecMs,
     wasm_dispatch_ms: wasmStepMs,
     applied_seq: Number(settled.applied_seq),
   };

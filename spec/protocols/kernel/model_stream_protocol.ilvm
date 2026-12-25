@@ -1,0 +1,201 @@
+// Open Managed Agents v2 — Formally Verified LLM Streaming & Host HTTP Protocol (Ring 0)
+//
+// Directly compiled into the live control-plane `Machine` embedded inside Ring 1
+// `crates/openma-core/src/llm.rs` (`LlmStreamSession`), shared identically across
+// native `openma-host` (`reqwest`) and `openma_wasm.wasm` (Vercel & Cloudflare `fetch()`).
+//
+// Proves:
+//   - Truncated streams (`finish_reason=length` / `stop_reason=max_tokens` / `MAX_TOKENS`)
+//     ALWAYS discard buffered tool calls and NEVER dispatch partial actions (`INV-S13`)
+//   - Unclosed partial tool args at EOF ALWAYS fail closed without dispatch
+//   - Canonical action dispatch requires a cleanly completed stream with validated tool args
+//   - Transient 429/5xx/mid-stream drops clear all partial tool buffers before bounded retry
+//   - CALM `closed_rank` absorbing terminal completion / failure
+//   - Weak-fairness liveness: every started request settles to Completed or FailedTerminal
+//     with ZERO artificial SSE frame cap (arbitrary stream lengths supported online!)
+
+module model_stream_protocol version 1
+
+type StreamPhase = enum { Idle, Requesting, Streaming, Completed, FailedRetryable, FailedTerminal }
+type FinishClass = enum { Unfinished, NormalStop, ToolCalls, TruncatedLength }
+type ToolBufferState = enum { Empty, PartialArgs, CompleteValidated, Discarded }
+
+state ModelStreamProtocol {
+  phase: StreamPhase = Idle,
+  finish: FinishClass = Unfinished,
+  tool_buf: ToolBufferState = Empty,
+  epistemic_prefix_open: bool = true,
+  dispatched_actions: bool = false,
+  monotonic attempts: u64 = 0,
+  monotonic closed_rank: u64 = 0,
+}
+
+effects {
+  readonly open_http_stream() -> bool;
+  readonly read_sse_frame() -> bool;
+}
+
+invariant INV_MSP_NO_TRUNCATED_TOOL_DISPATCH "Truncated token-limit stream always discards buffered tools and never dispatches actions" {
+  (finish == TruncatedLength) => (
+    !dispatched_actions && tool_buf == Discarded && phase == FailedTerminal && closed_rank == 1
+  )
+}
+
+invariant INV_MSP_DISPATCH_REQUIRES_COMPLETED_VALIDATED "Actions are dispatched only after clean stream completion with validated complete tool arguments" {
+  dispatched_actions => (
+    phase == Completed && finish == ToolCalls && tool_buf == CompleteValidated && closed_rank == 1
+  )
+}
+
+invariant INV_MSP_NO_PARTIAL_DISPATCH "Partial or discarded tool buffers never dispatch canonical actions" {
+  (tool_buf == PartialArgs || tool_buf == Discarded) => !dispatched_actions
+}
+
+invariant INV_MSP_STREAMING_REQUIRES_ATTEMPT "Every non-Idle stream phase has recorded at least one HTTP attempt" {
+  (phase != Idle) => (attempts >= 1)
+}
+
+invariant INV_MSP_CLOSED_ABSORBING "Terminal Completed/FailedTerminal states match CALM closed_rank == 1" {
+  ((phase == Completed || phase == FailedTerminal) => (closed_rank == 1))
+    && ((closed_rank == 1) => (phase == Completed || phase == FailedTerminal))
+}
+
+invariant INV_MSP_RETRY_CLEARS_PARTIAL "Transient retry state always discards prior partial buffers and never dispatches" {
+  (phase == FailedRetryable) => (tool_buf == Discarded && !dispatched_actions && closed_rank == 0 && attempts < 3)
+}
+
+invariant INV_MSP_ATTEMPT_BOUND "HTTP retry attempts remain strictly bounded at 3" {
+  attempts <= 3
+}
+
+eventually strong_fair INV_MSP_L_SETTLES "Under strong fairness (finite stream / read timeout), every active or retrying LLM HTTP stream eventually reaches Completed or FailedTerminal" {
+  (phase == Requesting || phase == Streaming || phase == FailedRetryable)
+    ~> (phase == Completed || phase == FailedTerminal)
+}
+
+flow start_request() requires (phase == Idle || phase == FailedRetryable) && attempts < 3 && closed_rank == 0 {
+  attempts = attempts + 1;
+  phase = Requesting;
+  finish = Unfinished;
+  tool_buf = Empty;
+  epistemic_prefix_open = true;
+  @open_http let ok = perform open_http_stream() on {
+    Rejected => {
+      tool_buf = Discarded;
+      phase = FailedTerminal;
+      closed_rank = 1;
+      return Err("http_terminal_error");
+    }
+    Ambiguous => {
+      tool_buf = Discarded;
+      if attempts < 3 {
+        phase = FailedRetryable;
+      } else {
+        phase = FailedTerminal;
+        closed_rank = 1;
+      }
+      return Err("http_transient_error");
+    }
+  };
+  if ok {
+    phase = Streaming;
+  } else {
+    tool_buf = Discarded;
+    if attempts < 3 {
+      phase = FailedRetryable;
+    } else {
+      phase = FailedTerminal;
+      closed_rank = 1;
+    }
+  }
+  return Ok();
+}
+
+flow poll_sse_frame() requires phase == Streaming && closed_rank == 0 {
+  @read_sse let more = perform read_sse_frame() on {
+    Rejected => {
+      tool_buf = Discarded;
+      phase = FailedTerminal;
+      closed_rank = 1;
+      return Err("malformed_sse_frame");
+    }
+    Ambiguous => {
+      tool_buf = Discarded;
+      if attempts < 3 {
+        phase = FailedRetryable;
+      } else {
+        phase = FailedTerminal;
+        closed_rank = 1;
+      }
+      return Err("sse_stream_drop");
+    }
+  };
+  if !more {
+    if tool_buf == PartialArgs {
+      // Unclosed tool JSON at EOF is unsafe; fail closed without dispatch
+      tool_buf = Discarded;
+      phase = FailedTerminal;
+      closed_rank = 1;
+      return Err("unclosed_tool_args_at_eof");
+    } else {
+      if tool_buf == CompleteValidated {
+        finish = ToolCalls;
+        dispatched_actions = true;
+        phase = Completed;
+        closed_rank = 1;
+      } else {
+        finish = NormalStop;
+        phase = Completed;
+        closed_rank = 1;
+      }
+    }
+  }
+  return Ok();
+}
+
+flow begin_tool_block() requires phase == Streaming && closed_rank == 0 {
+  tool_buf = PartialArgs;
+  return Ok();
+}
+
+flow close_tool_block_epistemic() requires phase == Streaming && tool_buf == PartialArgs && closed_rank == 0 {
+  tool_buf = CompleteValidated;
+  return Ok();
+}
+
+flow close_tool_block_mutating() requires phase == Streaming && tool_buf == PartialArgs && closed_rank == 0 {
+  epistemic_prefix_open = false;
+  tool_buf = CompleteValidated;
+  return Ok();
+}
+
+flow finish_truncated_length() requires phase == Streaming && closed_rank == 0 {
+  finish = TruncatedLength;
+  tool_buf = Discarded;
+  dispatched_actions = false;
+  phase = FailedTerminal;
+  closed_rank = 1;
+  return Ok();
+}
+
+flow finish_stream() requires phase == Streaming && closed_rank == 0 {
+  if tool_buf == PartialArgs {
+    tool_buf = Discarded;
+    dispatched_actions = false;
+    phase = FailedTerminal;
+    closed_rank = 1;
+    return Err("unclosed_tool_args_at_eof");
+  } else {
+    if tool_buf == CompleteValidated {
+      finish = ToolCalls;
+      dispatched_actions = true;
+      phase = Completed;
+      closed_rank = 1;
+    } else {
+      finish = NormalStop;
+      phase = Completed;
+      closed_rank = 1;
+    }
+  }
+  return Ok();
+}
