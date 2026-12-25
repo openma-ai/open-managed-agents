@@ -31,7 +31,10 @@ use sha2::{Digest, Sha256};
 use openma_storage::prefetch::{
     DEFAULT_PREFETCH_TTL_MS, InMemoryPrefetchStore, PrefetchStagingPort,
 };
-use openma_storage::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
+use openma_storage::{
+    BlobStorePort, EventLogTieringService, NewEventInput, OffloadOutcome, StorageError,
+    StoragePort, ThreadHeadPatch, ThreadKey,
+};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
@@ -83,6 +86,14 @@ pub struct ControllerConfig {
     /// Dual-mode thread compaction policy (`CompactionMode::SyncOnly` default; `Disabled` or
     /// opt-in `HybridAsync` configurable per host or per session via `session.config.compaction`).
     pub compaction: CompactionPolicy,
+    /// When a shared `BlobStorePort` is attached to `EpisodeController`, automatically offload
+    /// settled compacted prefixes `(archived_seq, base_seq]` to cold storage right after
+    /// `commit_compaction_cutover` succeeds (default `true`, env `OPENMA_AUTO_OFFLOAD_ON_COMPACTION`).
+    pub auto_offload_on_compaction: bool,
+    /// Optional automatic Dormant Full Cold Freeze idle threshold (`OPENMA_DORMANT_FREEZE_AFTER_MS`).
+    /// When set and a `BlobStorePort` is attached, quiescent idle threads older than this threshold
+    /// are periodically frozen to 0 hot SQL rows.
+    pub dormant_freeze_after: Option<Duration>,
 }
 
 /// Default in-memory hot-wait duration for resident `openma-host` controllers before
@@ -104,6 +115,8 @@ impl Default for ControllerConfig {
             mcp_warmup_grace_window: Duration::from_millis(3_000),
             hot_wait_window: Duration::from_millis(DEFAULT_HOT_WAIT_MS),
             compaction: CompactionPolicy::default(),
+            auto_offload_on_compaction: true,
+            dormant_freeze_after: None,
         }
     }
 }
@@ -144,6 +157,16 @@ impl ControllerConfig {
         {
             cfg.max_tool_concurrency = n;
         }
+        if let Ok(raw) = std::env::var("OPENMA_AUTO_OFFLOAD_ON_COMPACTION") {
+            let norm = raw.trim().to_ascii_lowercase();
+            cfg.auto_offload_on_compaction = !matches!(norm.as_str(), "0" | "false" | "no" | "off");
+        }
+        if let Ok(raw) = std::env::var("OPENMA_DORMANT_FREEZE_AFTER_MS")
+            && let Ok(ms) = raw.trim().parse::<u64>()
+            && ms > 0
+        {
+            cfg.dormant_freeze_after = Some(Duration::from_millis(ms));
+        }
         cfg
     }
 }
@@ -158,6 +181,7 @@ impl Drop for AbortOnDrop {
 
 pub struct EpisodeController {
     storage: Arc<dyn StoragePort>,
+    blob_store: Option<Arc<dyn BlobStorePort>>,
     doorbell: Arc<SessionDoorbell>,
     wake_notify: Arc<Notify>,
     model_port: Arc<dyn ModelPort>,
@@ -185,6 +209,7 @@ impl EpisodeController {
         let concurrency = config.max_concurrent_episodes.max(1);
         Self {
             storage,
+            blob_store: None,
             doorbell,
             wake_notify,
             model_port,
@@ -221,6 +246,35 @@ impl EpisodeController {
         self
     }
 
+    /// Attaches a shared `BlobStorePort` (`S3CompatibleBlobStore`, `LocalFsBlobStore`, or
+    /// `InMemoryBlobStore`) enabling post-compaction active cold offloading, dormant full freeze,
+    /// and transparent lazy hydration upon wake-on-write.
+    pub fn with_blob_store(mut self, blob_store: Arc<dyn BlobStorePort>) -> Self {
+        self.blob_store = Some(blob_store);
+        self
+    }
+
+    pub fn tiering_service(&self) -> Option<EventLogTieringService> {
+        self.blob_store
+            .as_ref()
+            .map(|b| EventLogTieringService::new(self.storage.clone(), b.clone()))
+    }
+
+    /// Runs a single dormant-thread cold-freeze sweep (`updated_at_ms <= now - idle_after_ms`).
+    pub async fn sweep_dormant_threads_once(
+        &self,
+        idle_after_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<OffloadOutcome>, StorageError> {
+        let Some(tiering) = self.tiering_service() else {
+            return Ok(Vec::new());
+        };
+        let now = self.now_ms();
+        tiering
+            .sweep_dormant_threads(now.saturating_sub(idle_after_ms.max(0)), now, limit)
+            .await
+    }
+
     /// Attaches an EventLog-decoupled `McpBondPort` + optional wake/ready `Notify` hints.
     /// `EpisodeController` NEVER imports concrete `openma-bond-*` crates.
     pub fn with_mcp_port(
@@ -248,8 +302,18 @@ impl EpisodeController {
     /// Truth lives in `session_threads.wake_at_ms`; `wake_notify` is purely a low-latency hint.
     pub async fn run_until<F: std::future::Future<Output = ()>>(self: Arc<Self>, shutdown: F) {
         tokio::pin!(shutdown);
+        let mut last_sweep = Instant::now();
         loop {
             let dispatched = self.tick_once().await;
+            if let Some(idle_dur) = self.config.dormant_freeze_after {
+                let sweep_cadence = idle_dur.clamp(Duration::from_secs(1), Duration::from_secs(30));
+                if last_sweep.elapsed() >= sweep_cadence {
+                    last_sweep = Instant::now();
+                    let _ = self
+                        .sweep_dormant_threads_once(idle_dur.as_millis() as i64, 16)
+                        .await;
+                }
+            }
             if dispatched > 0 && self.permits.available_permits() > 0 {
                 continue;
             }
@@ -613,12 +677,22 @@ impl EpisodeController {
             consumed_input_seq = consumed_input_seq.max(fresh.last_input_seq);
         }
 
-        // Load thread event window ONCE from `base_seq`
-        let mut cached_events = self
-            .storage
-            .list_thread_events(key, base_seq)
-            .await
-            .unwrap_or_default();
+        // Load thread event window ONCE from `base_seq`:
+        //  - ActiveHot (`archived_seq <= base_seq`): 0 cold blob reads (hot SQL only)
+        //  - ColdFrozen after wake-on-write (`archived_seq > base_seq`): transparently lazy-hydrates
+        //    `(base_seq, archived_seq]` from BlobStorePort + hot SQL tail!
+        let mut cached_events = if let Some(tiering) = self.tiering_service() {
+            tiering
+                .read_thread_events_tiered(key, base_seq, None)
+                .await
+                .map(|r| r.events)
+                .unwrap_or_default()
+        } else {
+            self.storage
+                .list_thread_events(key, base_seq)
+                .await
+                .unwrap_or_default()
+        };
 
         // 1. Emit `session.status_running` via epoch-fenced CAS #4
         let now = self.now_ms();
@@ -2146,6 +2220,15 @@ impl EpisodeController {
                     *applied_seq = next_head.applied_seq;
                     cached_events.push(committed.clone());
                     self.doorbell.publish(&[committed]).await;
+                    // Best-effort post-compaction Active Partial Offload (`archived_seq <= base_seq`):
+                    // immediately offloads settled compacted prefix to S3/R2/LocalFS and GCs hot SQL
+                    // while keeping the active inference window `(base_seq, applied_seq]` 100% hot!
+                    if self.config.auto_offload_on_compaction
+                        && next_head.base_seq > next_head.archived_seq
+                        && let Some(tiering) = self.tiering_service()
+                    {
+                        let _ = tiering.offload_active_prefix(key, self.now_ms()).await;
+                    }
                     return Ok(());
                 }
                 Err(StorageError::CasConflict { .. }) => {

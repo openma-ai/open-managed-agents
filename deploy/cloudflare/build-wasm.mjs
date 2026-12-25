@@ -32,7 +32,7 @@ if (!existsSync(dstWasm) || !readFileSync(dstWasm).equals(wasmBytes)) {
 }
 
 // Sync generic Ring 3 Host Ports from single source of truth (`deploy/shared/*.mjs`)
-for (const filename of ["http-port.mjs", "wakeup-port.mjs"]) {
+for (const filename of ["http-port.mjs", "wakeup-port.mjs", "blob-port.mjs"]) {
   const sharedSrc = readFileSync(resolve(ROOT, "deploy/shared", filename), "utf8");
   const dstFile = resolve(CF_DIR, "src", filename);
   if (!existsSync(dstFile) || readFileSync(dstFile, "utf8") !== sharedSrc) {

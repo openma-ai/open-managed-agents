@@ -24,7 +24,8 @@ use openma_core::protocol::{
 };
 use openma_core::vault::{VaultLifecycleOp, verify_vault_lifecycle_rv};
 use openma_storage::{
-    BlobStorePort, InMemoryBlobStore, NewEventInput, StorageError, StoragePort, ThreadKey,
+    BlobStorePort, EventLogTieringService, InMemoryBlobStore, NewEventInput, StorageError,
+    StoragePort, ThreadKey,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -87,6 +88,10 @@ impl AppState {
     pub fn with_blob_store(mut self, blob_store: Arc<dyn BlobStorePort>) -> Self {
         self.blob_store = blob_store;
         self
+    }
+
+    pub fn tiering_service(&self) -> EventLogTieringService {
+        EventLogTieringService::new(self.storage.clone(), self.blob_store.clone())
     }
 
     pub fn with_vault_service(mut self, vault: Arc<VaultService>) -> Self {
@@ -156,6 +161,11 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/sessions/{session_id}/threads/{thread_id}/events/stream",
             get(stream_thread_events),
         )
+        .route(
+            "/v1/sessions/{session_id}/threads/{thread_id}/offload",
+            post(offload_thread_route),
+        )
+        .route("/v1/internal/tiering/sweep", post(sweep_dormant_threads_route))
         .route("/v1/bonds", post(upsert_bond).get(list_bonds))
         .route("/v1/vaults", post(create_vault).get(list_vaults))
         .route(
@@ -734,6 +744,10 @@ async fn list_events(
         Ok(p) => p,
         Err(r) => return r,
     };
+    let filter_vec: Option<Vec<String>> =
+        parse_type_filter(query.types.as_deref()).map(|set| set.into_iter().collect());
+    let tiering = state.tiering_service();
+
     if let Some(thread_id) = query.thread_id {
         let after_seq = query.after_seq.unwrap_or(0);
         let key = ThreadKey::new(&principal.workspace_id, &session_id, &thread_id);
@@ -741,9 +755,19 @@ async fn list_events(
         if after_seq > 0 {
             let _ = base_wm.advance(&thread_id, after_seq);
         }
-        return match state.storage.list_thread_events(&key, after_seq).await {
-            Ok(events) => format_cma_events_page(
-                events,
+        return match tiering
+            .read_thread_events_tiered(&key, after_seq, filter_vec.as_deref())
+            .await
+        {
+            Ok(out) => format_cma_events_page(
+                out.events,
+                &base_wm,
+                query.limit,
+                query.order.as_deref(),
+                query.types.as_deref(),
+            ),
+            Err(StorageError::NotFound(_)) => format_cma_events_page(
+                Vec::new(),
                 &base_wm,
                 query.limit,
                 query.order.as_deref(),
@@ -756,13 +780,17 @@ async fn list_events(
         Ok(w) => w,
         Err(r) => return r,
     };
-    match state
-        .storage
-        .list_session_delta(&principal.workspace_id, &session_id, &wm)
+    match tiering
+        .read_session_delta_tiered(
+            &principal.workspace_id,
+            &session_id,
+            &wm,
+            filter_vec.as_deref(),
+        )
         .await
     {
-        Ok(events) => format_cma_events_page(
-            events,
+        Ok(out) => format_cma_events_page(
+            out.events,
             &wm,
             query.limit,
             query.order.as_deref(),
@@ -788,14 +816,138 @@ async fn list_thread_events_route(
     };
     let after_seq = query.after_seq.unwrap_or_else(|| wm.seq_for(&thread_id));
     let key = ThreadKey::new(&principal.workspace_id, &session_id, &thread_id);
-    match state.storage.list_thread_events(&key, after_seq).await {
-        Ok(events) => format_cma_events_page(
-            events,
+    let filter_vec: Option<Vec<String>> =
+        parse_type_filter(query.types.as_deref()).map(|set| set.into_iter().collect());
+    match state
+        .tiering_service()
+        .read_thread_events_tiered(&key, after_seq, filter_vec.as_deref())
+        .await
+    {
+        Ok(out) => format_cma_events_page(
+            out.events,
             &wm,
             query.limit,
             query.order.as_deref(),
             query.types.as_deref(),
         ),
+        Err(StorageError::NotFound(_)) => format_cma_events_page(
+            Vec::new(),
+            &wm,
+            query.limit,
+            query.order.as_deref(),
+            query.types.as_deref(),
+        ),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OffloadThreadRequest {
+    /// `"active"` (default: `archived_seq <= base_seq`) or `"freeze"` (dormant full freeze -> 0 hot rows).
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+async fn offload_thread_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, thread_id)): Path<(String, String)>,
+    body: Option<Json<OffloadThreadRequest>>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let mode = body
+        .and_then(|Json(r)| r.mode)
+        .unwrap_or_else(|| "active".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let key = ThreadKey::new(&principal.workspace_id, &session_id, &thread_id);
+    let now = state.now_ms();
+    let tiering = state.tiering_service();
+    let outcome = match mode.as_str() {
+        "freeze" | "dormant" | "dormant_freeze" => tiering.freeze_dormant_thread(&key, now).await,
+        "active" | "prefix" | "" => tiering.offload_active_prefix(&key, now).await,
+        other => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_offload_mode",
+                format!("unsupported offload mode `{other}`; expected `active` or `freeze`"),
+            );
+        }
+    };
+    match outcome {
+        Ok(Some(out)) => Json(serde_json::json!({
+            "offloaded": true,
+            "operation": out.operation,
+            "archived_from_seq": out.archived_from_seq,
+            "archived_to_seq": out.archived_to_seq,
+            "archived_events": out.archived_events,
+            "segment_blob_key": out.segment_blob_key,
+            "manifest_blob_key": out.manifest_blob_key,
+            "gc_deleted_rows": out.gc_deleted_rows,
+            "head": out.head,
+        }))
+        .into_response(),
+        Ok(None) => {
+            let head = state.storage.read_head(&key).await.ok();
+            Json(serde_json::json!({
+                "offloaded": false,
+                "head": head,
+            }))
+            .into_response()
+        }
+        Err(e) => map_storage_err(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TieringSweepRequest {
+    #[serde(default)]
+    idle_after_ms: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn sweep_dormant_threads_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<TieringSweepRequest>>,
+) -> Response {
+    let _principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let idle_after_ms = req.idle_after_ms.unwrap_or(3_600_000).max(0);
+    let limit = req.limit.unwrap_or(32).clamp(1, 256);
+    let now = state.now_ms();
+    match state
+        .tiering_service()
+        .sweep_dormant_threads(now.saturating_sub(idle_after_ms), now, limit)
+        .await
+    {
+        Ok(outcomes) => {
+            let items: Vec<serde_json::Value> = outcomes
+                .into_iter()
+                .map(|o| {
+                    serde_json::json!({
+                        "session_id": o.head.session_id,
+                        "thread_id": o.head.thread_id,
+                        "archived_from_seq": o.archived_from_seq,
+                        "archived_to_seq": o.archived_to_seq,
+                        "gc_deleted_rows": o.gc_deleted_rows,
+                        "manifest_blob_key": o.manifest_blob_key,
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({
+                "frozen_count": items.len(),
+                "frozen": items,
+            }))
+            .into_response()
+        }
         Err(e) => map_storage_err(e),
     }
 }
@@ -852,9 +1004,10 @@ async fn open_sse_stream(
         .subscribe(&principal.workspace_id, &session_id)
         .await;
     let existing = state
-        .storage
-        .list_session_delta(&principal.workspace_id, &session_id, &wm)
+        .tiering_service()
+        .read_session_delta_tiered(&principal.workspace_id, &session_id, &wm, None)
         .await
+        .map(|o| o.events)
         .map_err(map_storage_err)?;
 
     let mut pending = VecDeque::new();

@@ -4,6 +4,14 @@
  */
 
 import assert from "node:assert/strict";
+import {
+  createMemoryBlobPort,
+  createR2BlobPort,
+  createS3BlobPort,
+  createVercelBlobPort,
+  fnv128Hex,
+  signAwsSigV4,
+} from "./src/blob-port.mjs";
 import { handleControllerRequest } from "./src/controller.mjs";
 import { handleRequest } from "./src/handler.mjs";
 import { createHttpPort, executeWasmHttpCall } from "./src/http-port.mjs";
@@ -439,8 +447,208 @@ async function main() {
   );
   assert.equal(unauthCtrl.status, 401);
 
+  // 8. Verify Unified Ring 3 Cloud BlobPort (`blob-port.mjs`):
+  //    (a) Pure Web Crypto AWS SigV4 matches the exact official AWS S3 GetObject test vector
+  const sigHeaders = await signAwsSigV4({
+    method: "GET",
+    host: "examplebucket.s3.amazonaws.com",
+    canonicalUri: "/test.txt",
+    extraHeaders: { range: "bytes=0-9" },
+    region: "us-east-1",
+    service: "s3",
+    accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+    secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    amzDate: "20130524T000000Z",
+    dateStamp: "20130524",
+  });
+  assert.equal(
+    sigHeaders.authorization,
+    "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
+  );
+
+  //    (b) Verify S3 SigV4, R2 binding, and Vercel Blob adapters roundtrip put/get/head/delete
+  const fakeS3Objects = new Map();
+  const s3Port = createS3BlobPort({
+    endpoint: "https://acct.r2.cloudflarestorage.com",
+    bucket: "openma-cold",
+    region: "auto",
+    accessKeyId: "r2_key",
+    secretAccessKey: "r2_secret",
+    fetchImpl: async (u, init) => {
+      assert.ok(init.headers.authorization.startsWith("AWS4-HMAC-SHA256 Credential=r2_key/"));
+      if (init.method === "PUT") {
+        fakeS3Objects.set(u, new Uint8Array(init.body));
+        return new Response("", { status: 200 });
+      }
+      if (init.method === "GET") {
+        const b = fakeS3Objects.get(u);
+        return b ? new Response(b, { status: 200 }) : new Response("", { status: 404 });
+      }
+      if (init.method === "HEAD") {
+        const b = fakeS3Objects.get(u);
+        return b
+          ? new Response(null, { status: 200, headers: { "content-length": String(b.byteLength) } })
+          : new Response(null, { status: 404 });
+      }
+      if (init.method === "DELETE") {
+        return new Response(null, { status: fakeS3Objects.delete(u) ? 204 : 404 });
+      }
+      return new Response("", { status: 405 });
+    },
+  });
+  await s3Port.put("events/default/s1/main/seg.jsonl", "{\"ok\":1}\n", fnv128Hex("{\"ok\":1}\n"));
+  assert.equal(new TextDecoder().decode(await s3Port.get("events/default/s1/main/seg.jsonl")), "{\"ok\":1}\n");
+  assert.equal((await s3Port.head("events/default/s1/main/seg.jsonl")).size_bytes, 9);
+  assert.equal(await s3Port.delete("events/default/s1/main/seg.jsonl"), true);
+
+  const r2Map = new Map();
+  const r2Port = createR2BlobPort({
+    put: async (k, v, opts) => r2Map.set(k, { bytes: new Uint8Array(v), meta: opts?.customMetadata }),
+    get: async (k) => (r2Map.has(k) ? { arrayBuffer: async () => r2Map.get(k).bytes.buffer } : null),
+    head: async (k) =>
+      r2Map.has(k) ? { size: r2Map.get(k).bytes.byteLength, customMetadata: r2Map.get(k).meta } : null,
+    delete: async (k) => r2Map.delete(k),
+  });
+  await r2Port.put("events/r2/a.jsonl", "r2data", "sha_r2");
+  assert.equal(new TextDecoder().decode(await r2Port.get("events/r2/a.jsonl")), "r2data");
+
+  const vercelBlobMap = new Map();
+  const vBlobPort = createVercelBlobPort({
+    token: "vercel_blob_rw_test",
+    fetchImpl: async (u, init) => {
+      assert.equal(init.headers.authorization, "Bearer vercel_blob_rw_test");
+      if (init.method === "PUT") {
+        const pathname = new URL(u).pathname.replace(/^\/+/, "");
+        const urlOut = `https://public.blob.vercel-storage.com/${pathname}`;
+        vercelBlobMap.set(urlOut, new Uint8Array(init.body));
+        return new Response(JSON.stringify({ url: urlOut, pathname }), { status: 200 });
+      }
+      if (init.method === "GET") {
+        const b = vercelBlobMap.get(u);
+        return b ? new Response(b, { status: 200 }) : new Response("", { status: 404 });
+      }
+      return new Response("{}", { status: 200 });
+    },
+  });
+  await vBlobPort.put("events/vb/a.jsonl", "vbdata", "sha_vb");
+  assert.equal(new TextDecoder().decode(await vBlobPort.get("events/vb/a.jsonl")), "vbdata");
+
+  //    (c) Live Vercel handler cold offload + Zone-Map transparent cold+hot stitched read!
+  const memBlobs = createMemoryBlobPort();
+  const coldRows = [
+    {
+      workspace_id: "default",
+      session_id: "sess_cold",
+      thread_id: "main",
+      thread_seq: 1,
+      event_id: "ev_c1",
+      event_type: "user.message",
+      dedupe_key: null,
+      payload_json: JSON.stringify({ text: "old msg" }),
+      created_at_ms: 1000,
+    },
+    {
+      workspace_id: "default",
+      session_id: "sess_cold",
+      thread_id: "main",
+      thread_seq: 2,
+      event_id: "ev_c2",
+      event_type: "agent.tool_result",
+      dedupe_key: null,
+      payload_json: JSON.stringify({ ok: true }),
+      created_at_ms: 1001,
+    },
+    {
+      workspace_id: "default",
+      session_id: "sess_cold",
+      thread_id: "main",
+      thread_seq: 3,
+      event_id: "ev_c3",
+      event_type: "session.compaction",
+      dedupe_key: null,
+      payload_json: JSON.stringify({ summary: "compacted" }),
+      created_at_ms: 1002,
+    },
+  ];
+  const coldHead = {
+    workspace_id: "default",
+    session_id: "sess_cold",
+    thread_id: "main",
+    applied_seq: 3,
+    base_seq: 2,
+    settled_seq: 3,
+    calls_settled_seq: 3,
+    last_input_seq: 1,
+    consumed_input_seq: 1,
+    outcome_seq: 0,
+    outcome_iteration: 0,
+    interrupt_seq: 0,
+    active_turn_id: null,
+    phase: "idle",
+    ready_kind: "none",
+    wake_at_ms: null,
+    open_calls_count: 0,
+    archived_seq: 0,
+    archive_manifest_key: null,
+    updated_at_ms: 1002,
+  };
+  let hotSqlRows = [...coldRows];
+  const coldPool = {
+    connect: async () => mockClient,
+    query: async (sql, params = []) => {
+      if (sql.includes("UPDATE session_threads SET archived_seq")) {
+        coldHead.archived_seq = Number(params[0]);
+        coldHead.archive_manifest_key = params[1];
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("DELETE FROM session_events")) {
+        const before = hotSqlRows.length;
+        hotSqlRows = hotSqlRows.filter((r) => r.thread_seq > coldHead.archived_seq);
+        return { rows: [], rowCount: before - hotSqlRows.length };
+      }
+      if (sql.includes("FROM session_threads") && sql.includes("ORDER BY thread_id")) {
+        return { rows: [coldHead], rowCount: 1 };
+      }
+      if (sql.includes("FROM session_threads")) {
+        return { rows: [coldHead], rowCount: 1 };
+      }
+      if (sql.includes("FROM session_events")) {
+        const afterSeq = Number(params[3] ?? 0);
+        const filtered = hotSqlRows.filter((r) => r.thread_seq > afterSeq);
+        return { rows: filtered, rowCount: filtered.length };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  const offRes = await handleRequest(
+    new Request("https://local.test/v1/sessions/sess_cold/threads/main/offload", {
+      method: "POST",
+      headers: { ...authHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ mode: "active" }),
+    }),
+    { env: {}, pool: coldPool, blobPort: memBlobs },
+  );
+  assert.equal(offRes.status, 200);
+  const offJson = await offRes.json();
+  assert.equal(offJson.offloaded, true);
+  assert.equal(offJson.archived_to_seq, 2);
+  assert.equal(offJson.gc_deleted_rows, 2);
+  assert.equal(hotSqlRows.length, 1, "only seq=3 must remain hot in SQL after active offload");
+
+  // Full session read transparently stitches cold [1, 2] from BlobPort + hot [3] from SQL!
+  const stitchedRes = await handleRequest(
+    new Request("https://local.test/v1/sessions/sess_cold/events", { headers: authHeaders }),
+    { env: {}, pool: coldPool, blobPort: memBlobs },
+  );
+  assert.equal(stitchedRes.status, 200);
+  const stitched = await stitchedRes.json();
+  assert.deepEqual(
+    stitched.data.map((e) => e.thread_seq),
+    [1, 2, 3],
+  );
+
   console.log(
-    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak}`,
+    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak} | blob_tiering=ok`,
   );
 }
 

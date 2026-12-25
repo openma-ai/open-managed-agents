@@ -1070,6 +1070,116 @@ macro_rules! impl_sqlx_storage {
                 Self::select_head_with(&self.pool, key).await
             }
 
+            async fn list_session_threads(
+                &self,
+                workspace_id: &str,
+                session_id: &str,
+            ) -> Result<Vec<SessionThreadHead>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, \
+                            calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, \
+                            outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, \
+                            wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms \
+                     FROM session_threads \
+                     WHERE workspace_id = {p1} AND session_id = {p2} \
+                     ORDER BY thread_id ASC",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(session_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                rows.into_iter()
+                    .map(|row| {
+                        Ok(SessionThreadHead {
+                            workspace_id: get_text(&row, "workspace_id")?,
+                            session_id: get_text(&row, "session_id")?,
+                            thread_id: get_text(&row, "thread_id")?,
+                            applied_seq: row.get::<i64, _>("applied_seq") as u64,
+                            base_seq: row.get::<i64, _>("base_seq") as u64,
+                            settled_seq: row.get::<i64, _>("settled_seq") as u64,
+                            calls_settled_seq: row.get::<i64, _>("calls_settled_seq") as u64,
+                            last_input_seq: row.get::<i64, _>("last_input_seq") as u64,
+                            consumed_input_seq: row.get::<i64, _>("consumed_input_seq") as u64,
+                            outcome_seq: row.get::<i64, _>("outcome_seq") as u64,
+                            outcome_iteration: row.get::<i64, _>("outcome_iteration") as u64,
+                            interrupt_seq: row.get::<i64, _>("interrupt_seq") as u64,
+                            active_turn_id: get_opt_text(&row, "active_turn_id")?,
+                            phase: get_text(&row, "phase")?,
+                            ready_kind: get_text(&row, "ready_kind")?,
+                            wake_at_ms: row.get("wake_at_ms"),
+                            open_calls_count: row.get::<i64, _>("open_calls_count") as u64,
+                            archived_seq: row.get::<i64, _>("archived_seq") as u64,
+                            archive_manifest_key: get_opt_text(&row, "archive_manifest_key")?,
+                            updated_at_ms: row.get("updated_at_ms"),
+                        })
+                    })
+                    .collect()
+            }
+
+            async fn list_dormant_freeze_candidates(
+                &self,
+                idle_before_ms: i64,
+                limit: usize,
+            ) -> Result<Vec<(ThreadKey, SessionThreadHead)>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, \
+                            calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, \
+                            outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, \
+                            wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms \
+                     FROM session_threads \
+                     WHERE phase = 'idle' \
+                       AND open_calls_count = 0 \
+                       AND applied_seq > archived_seq \
+                       AND settled_seq = applied_seq \
+                       AND calls_settled_seq = applied_seq \
+                       AND updated_at_ms <= {p1} \
+                     ORDER BY updated_at_ms ASC, thread_id ASC \
+                     LIMIT {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(idle_before_ms)
+                    .bind(limit as i64)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                rows.into_iter()
+                    .map(|row| {
+                        let head = SessionThreadHead {
+                            workspace_id: get_text(&row, "workspace_id")?,
+                            session_id: get_text(&row, "session_id")?,
+                            thread_id: get_text(&row, "thread_id")?,
+                            applied_seq: row.get::<i64, _>("applied_seq") as u64,
+                            base_seq: row.get::<i64, _>("base_seq") as u64,
+                            settled_seq: row.get::<i64, _>("settled_seq") as u64,
+                            calls_settled_seq: row.get::<i64, _>("calls_settled_seq") as u64,
+                            last_input_seq: row.get::<i64, _>("last_input_seq") as u64,
+                            consumed_input_seq: row.get::<i64, _>("consumed_input_seq") as u64,
+                            outcome_seq: row.get::<i64, _>("outcome_seq") as u64,
+                            outcome_iteration: row.get::<i64, _>("outcome_iteration") as u64,
+                            interrupt_seq: row.get::<i64, _>("interrupt_seq") as u64,
+                            active_turn_id: get_opt_text(&row, "active_turn_id")?,
+                            phase: get_text(&row, "phase")?,
+                            ready_kind: get_text(&row, "ready_kind")?,
+                            wake_at_ms: row.get("wake_at_ms"),
+                            open_calls_count: row.get::<i64, _>("open_calls_count") as u64,
+                            archived_seq: row.get::<i64, _>("archived_seq") as u64,
+                            archive_manifest_key: get_opt_text(&row, "archive_manifest_key")?,
+                            updated_at_ms: row.get("updated_at_ms"),
+                        };
+                        let key = ThreadKey::new(&head.workspace_id, &head.session_id, &head.thread_id);
+                        Ok((key, head))
+                    })
+                    .collect()
+            }
+
             async fn list_ready_threads(
                 &self,
                 now_ms: i64,

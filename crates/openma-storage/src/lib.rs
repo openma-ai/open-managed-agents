@@ -199,6 +199,21 @@ pub trait StoragePort: Send + Sync {
     /// Read scalar watermark head for `session_threads`.
     async fn read_head(&self, key: &ThreadKey) -> Result<SessionThreadHead, StorageError>;
 
+    /// List all `session_threads` head rows belonging to a session ordered deterministically by `thread_id`.
+    async fn list_session_threads(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<SessionThreadHead>, StorageError>;
+
+    /// Poll quiescent idle threads eligible for Dormant Full Cold Freeze
+    /// (`phase = 'idle' AND open_calls_count = 0 AND applied_seq > archived_seq AND settled_seq = applied_seq AND updated_at_ms <= idle_before_ms`).
+    async fn list_dormant_freeze_candidates(
+        &self,
+        idle_before_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<(ThreadKey, SessionThreadHead)>, StorageError>;
+
     /// Poll candidate ready threads (`ready_kind != 'none' AND wake_at_ms <= now_ms`)
     /// paired with their current lease `epoch` for lock-free CAS #1 acquisition.
     async fn list_ready_threads(
