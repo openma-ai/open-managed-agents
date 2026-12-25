@@ -115,6 +115,15 @@ obligation INV-S12 {
   anti_vacuity: "memory_version_audit_ilvm_anti_vacuity_catches_version_drift_and_redaction_violation",
 }
 
+obligation INV-S13 {
+  category: Safety,
+  description: "ILVM-driven pure Sans-I/O LLM stream protocol codec: truncated token-limit outputs and unclosed tool JSON at EOF never dispatch partial tool calls, and transient retries clear partial buffers",
+  formal: "`finish == TruncatedLength => (!dispatched_actions && tool_buf == Discarded && phase == FailedTerminal && closed_rank == 1)`; `dispatched_actions => (phase == Completed && finish == ToolCalls && tool_buf == CompleteValidated && closed_rank == 1)`; `phase == FailedRetryable => (tool_buf == Discarded && !dispatched_actions && attempts < 3)`; `PROVED_UNBOUNDED` via Z3 k-induction (--depth 5) + untruncated compose with `speculative_prefetch` (`68,322` states)",
+  modules: ["crates/openma-core/src/generated/model_stream_protocol_v1.rs", "crates/openma-core/src/llm.rs"],
+  gate: "Slot 2 (ILVM BFS + Mutate 7/7 + Z3 k-Induction PROVED_UNBOUNDED + Untruncated Compose) + Live ILVM-Machine Native & WASM LLM Codec Tests",
+  anti_vacuity: "ilvm_machine_drives_retry_partial_discard_and_unclosed_eof_fail_closed",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -203,6 +212,15 @@ obligation INV-L10 {
   modules: ["crates/openma-core/src/generated/memory_version_audit_v1.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 258 states, 690 edges, untruncated)",
   anti_vacuity: "memory_stores_cas_versions_absorbing_redaction_and_agent_tools_e2e",
+}
+
+obligation INV-L11 {
+  category: Liveness,
+  description: "Every active or retrying LLM HTTP stream eventually settles to Completed or FailedTerminal with bounded retries and arbitrary SSE stream length",
+  formal: "Strong fairness (finite stream / read timeout): `(phase == Requesting || phase == Streaming || phase == FailedRetryable) ~> (phase == Completed || phase == FailedTerminal)` under `attempts <= 3`",
+  modules: ["crates/openma-core/src/generated/model_stream_protocol_v1.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 59 states, 149 edges, untruncated)",
+  anti_vacuity: "streaming_model_port_verifies_anthropic_openai_and_gemini_sse_and_prompt_cache",
 }
 
 obligation INV-SEC1 {

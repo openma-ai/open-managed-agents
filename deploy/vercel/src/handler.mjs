@@ -23,6 +23,11 @@ import {
   readThreadLease,
   withTx,
 } from "./pg-cas.mjs";
+import {
+  buildProjectedBelief,
+  invokeWasmLlmProvider,
+  resolveProviderCredentials,
+} from "./llm-fetch.mjs";
 import { dispatchWasm, getWasmStats } from "./wasm-bridge.mjs";
 
 const CORS_HEADERS = {
@@ -89,11 +94,16 @@ function parseEventRow(row) {
 }
 
 /**
- * Executes a single stateless POMDP controller step against PostgreSQL using
- * lock-free CAS #1 (acquire_lease) -> Ring 1 WASM `reduce_stateless_step` ->
- * CAS #4 (commit_runner_events) -> CAS #5 (settle_thread).
+ * Executes a single stateless POMDP controller step against PostgreSQL using:
+ *  CAS #1 (acquire_lease) ->
+ *  Ring 1 WASM `build_llm_request` + thin host `fetch()` + WASM `parse_llm_response` (or `local-demo`) ->
+ *  Ring 1 WASM `reduce_stateless_step` ->
+ *  CAS #4 (commit_runner_events) ->
+ *  CAS #5 (settle_thread) OR CAS #6 Cold Hibernation (`park_thread_for_calls` on tool calls).
  */
-export async function executeStatelessControllerStep(pool, target) {
+export async function executeStatelessControllerStep(pool, target, runtimeOpts = {}) {
+  const env = runtimeOpts.env || process.env;
+  const fetchImpl = runtimeOpts.fetchImpl || globalThis.fetch;
   const key = {
     workspaceId: target.workspace_id || "default",
     sessionId: target.session_id,
@@ -115,6 +125,32 @@ export async function executeStatelessControllerStep(pool, target) {
     return { skipped: "lease_busy" };
   }
 
+  // Load session + bound agent version metadata
+  const metaRes = await pool.query(
+    "SELECT s.config_json, v.provider, v.model, v.spec_json FROM sessions s JOIN agent_versions v ON s.workspace_id = v.workspace_id AND s.agent_id = v.agent_id AND s.agent_version = v.version WHERE s.workspace_id = $1 AND s.session_id = $2",
+    [key.workspaceId, key.sessionId],
+  );
+  const metaRow = metaRes.rows?.[0] || null;
+  const agentProvider = metaRow?.provider || "local-demo";
+  const agentModel = metaRow?.model || "local-demo-v2";
+  let agentSpec = {};
+  let sessionConfig = {};
+  try {
+    agentSpec = JSON.parse(metaRow?.spec_json || "{}");
+  } catch {
+    agentSpec = {};
+  }
+  try {
+    sessionConfig = JSON.parse(metaRow?.config_json || "{}");
+  } catch {
+    sessionConfig = {};
+  }
+  const shieldLevel = ["ReadOnly", "AskBeforeMutate", "Standard"].includes(
+    sessionConfig.shield_level,
+  )
+    ? sessionConfig.shield_level
+    : "AskBeforeMutate";
+
   // Load thread events ordered strictly by contiguous thread_seq (never physical pk!)
   const rowsRes = await pool.query(
     "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq >= $4 ORDER BY thread_seq ASC",
@@ -127,18 +163,66 @@ export async function executeStatelessControllerStep(pool, target) {
       ? lastUserMsg.payload.text
       : JSON.stringify(lastUserMsg?.payload ?? {});
 
+  const budget = {
+    max_steps: Number(sessionConfig.max_steps || 16),
+    spent_steps: 0,
+    max_cost_picodollars: Number(sessionConfig.max_cost_picodollars || 5_000_000_000),
+    spent_cost_picodollars: 0,
+  };
+  const belief = buildProjectedBelief(key.threadId, events, promptText, budget, agentSpec);
+
+  // Use Ring 1 WASM Sans-I/O LLM codec + thin host fetch() when real provider credentials exist;
+  // fall back cleanly to deterministic local-demo when provider is local-demo or key is unset.
+  const creds = resolveProviderCredentials(agentProvider, env, agentSpec);
+  let proposal;
+  let usageProvider = agentProvider;
+  let usageModel = agentModel;
+  let inputTokens = Math.max(1, Math.ceil(promptText.length / 4));
+  let outputTokens = 16;
+  let cacheReadTokens = 0;
+  let cacheCreationTokens = 0;
+  let costPicodollars = 0;
+  let llmMode = "local_demo_fallback";
+  let wasmCodecMs = 0;
+
+  if (creds) {
+    const turn = await invokeWasmLlmProvider({
+      provider: creds.provider,
+      model: agentModel,
+      apiKey: creds.apiKey,
+      baseUrl: creds.baseUrl,
+      belief,
+      stream: agentSpec.stream !== false,
+      maxTokens: Number(agentSpec.max_tokens || 2048),
+      fetchImpl,
+    });
+    proposal = turn.proposal;
+    usageProvider = creds.provider;
+    usageModel = agentModel;
+    inputTokens = Number(turn.input_tokens || 0);
+    outputTokens = Number(turn.output_tokens || 0);
+    cacheReadTokens = Number(turn.cache_read_input_tokens || 0);
+    cacheCreationTokens = Number(turn.cache_creation_input_tokens || 0);
+    costPicodollars = Number(turn.cost_picodollars || 0);
+    wasmCodecMs = Number(turn.wasm_codec_ms || 0);
+    llmMode = "wasm_wire_provider";
+  } else {
+    const demoText = `Vercel Serverless (openma_wasm.wasm, Postgres 6-CAS epoch=${acquired.epoch}) processed: ${promptText}`;
+    outputTokens = Math.max(1, Math.ceil(demoText.length / 4));
+    proposal = {
+      Terminate: {
+        output: { text: demoText },
+      },
+    };
+  }
+
   // Invoke pure Ring 1 Rust WASM POMDP shielded loop reducer!
   const { parsed: wasmStep, elapsedMs: wasmStepMs } = dispatchWasm({
     op: "reduce_stateless_step",
     episode_id: `${key.sessionId}:${key.threadId}`,
     lease_epoch: acquired.epoch,
-    shield_level: "AskBeforeMutate",
-    budget: {
-      max_steps: 8,
-      spent_steps: 0,
-      max_cost_picodollars: 1_000_000_000,
-      spent_cost_picodollars: 0,
-    },
+    shield_level: shieldLevel,
+    budget,
     history: {
       thread_id: key.threadId,
       entries: events.slice(-16).map((e) => ({
@@ -157,26 +241,194 @@ export async function executeStatelessControllerStep(pool, target) {
       memory_mounts: [],
       available_options: [],
     },
-    proposal: {
-      Terminate: {
-        output: {
-          text: `Vercel Serverless (openma_wasm.wasm, Postgres 6-CAS epoch=${acquired.epoch}) processed: ${promptText}`,
-        },
-      },
-    },
+    proposal,
   });
 
   if (!wasmStep.ok) {
     throw new Error(`WASM reduce_stateless_step failed: ${wasmStep.error}`);
   }
 
-  const completedText =
-    wasmStep.result?.Completed?.output?.text ||
-    wasmStep.result?.verdict?.Allow?.Terminate?.output?.text ||
-    `Vercel Serverless WASM processed: ${promptText}`;
-
+  const transition = wasmStep.result || {};
   const turnId = nextId("turn");
   const commitNow = Date.now();
+
+  // Record integer picodollar usage event (zero float!) before committing
+  await pool.query(
+    "INSERT INTO usage_events (workspace_id, usage_event_id, session_id, thread_id, provider, model, input_tokens, output_tokens, cost_picodollars, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    [
+      key.workspaceId,
+      nextId("uevt"),
+      key.sessionId,
+      key.threadId,
+      usageProvider,
+      usageModel,
+      inputTokens,
+      outputTokens,
+      costPicodollars,
+      commitNow + 1,
+    ],
+  );
+
+  // Branch A: Admitted tool call(s) -> commit agent.tool_use / agent.mcp_tool_use + Cold Hibernate (CAS #6)
+  if (transition.kind === "dispatch_action" || transition.kind === "dispatch_bundle") {
+    const actions =
+      transition.kind === "dispatch_action" ? [transition.action] : transition.actions || [];
+    const runnerEvents = [
+      {
+        event_id: nextId("sevt"),
+        event_type: "session.status_running",
+        payload: {
+          epoch: acquired.epoch,
+          owner_id: ownerId,
+          runtime: "openma-vercel-wasm",
+          llm_mode: llmMode,
+          provider: usageProvider,
+          model: usageModel,
+          turn_id: turnId,
+        },
+        created_at_ms: commitNow,
+      },
+      ...actions.map((act, idx) => ({
+        event_id: nextId("sevt"),
+        event_type: act.kind === "mcp_call" ? "agent.mcp_tool_use" : "agent.tool_use",
+        payload: {
+          call_id: act.id,
+          tool_name: act.kind,
+          effect_class: act.effect_class,
+          params: act.params,
+          turn_id: turnId,
+          lease_epoch: acquired.epoch,
+          owner_id: ownerId,
+        },
+        created_at_ms: commitNow + 1 + idx,
+      })),
+    ];
+
+    const { head: afterCommit, events: committedEvents } = await casCommitRunnerEvents(
+      pool,
+      key,
+      ownerId,
+      acquired.epoch,
+      runnerEvents,
+      {
+        expectedAppliedSeq: head.applied_seq,
+        nextConsumedInputSeq: head.last_input_seq,
+        nextPhase: "running",
+        nextReadyKind: "none",
+        nextWakeAtMs: null,
+        nextOpenCallsCount: actions.length,
+        nextActiveTurnId: turnId,
+        nowMs: commitNow + actions.length + 1,
+      },
+    );
+
+    const parked = await casParkThreadForCalls(
+      pool,
+      key,
+      ownerId,
+      acquired.epoch,
+      afterCommit.applied_seq,
+      head.last_input_seq,
+      actions.length,
+      commitNow + actions.length + 2,
+    );
+
+    return {
+      committed: committedEvents.length,
+      epoch: acquired.epoch,
+      llm_mode: llmMode,
+      provider: usageProvider,
+      model: usageModel,
+      parked_for_calls: actions.length,
+      phase: parked.phase,
+      cost_picodollars: costPicodollars,
+      wasm_codec_ms: wasmCodecMs,
+      wasm_dispatch_ms: wasmStepMs,
+      applied_seq: parked.applied_seq,
+    };
+  }
+
+  // Branch B: Shield suspended for authorization / assistance -> Cold Hibernate (CAS #6)
+  if (transition.kind === "suspend") {
+    const runnerEvents = [
+      {
+        event_id: nextId("sevt"),
+        event_type: "session.status_running",
+        payload: {
+          epoch: acquired.epoch,
+          owner_id: ownerId,
+          runtime: "openma-vercel-wasm",
+          llm_mode: llmMode,
+          turn_id: turnId,
+        },
+        created_at_ms: commitNow,
+      },
+      {
+        event_id: nextId("sevt"),
+        event_type: "agent.tool_confirmation_requested",
+        payload: {
+          reason: transition.reason,
+          proposal,
+          turn_id: turnId,
+          lease_epoch: acquired.epoch,
+        },
+        created_at_ms: commitNow + 1,
+      },
+    ];
+    const { head: afterCommit, events: committedEvents } = await casCommitRunnerEvents(
+      pool,
+      key,
+      ownerId,
+      acquired.epoch,
+      runnerEvents,
+      {
+        expectedAppliedSeq: head.applied_seq,
+        nextConsumedInputSeq: head.last_input_seq,
+        nextPhase: "running",
+        nextReadyKind: "none",
+        nextWakeAtMs: null,
+        nextOpenCallsCount: 1,
+        nextActiveTurnId: turnId,
+        nowMs: commitNow + 2,
+      },
+    );
+    const parked = await casParkThreadForCalls(
+      pool,
+      key,
+      ownerId,
+      acquired.epoch,
+      afterCommit.applied_seq,
+      head.last_input_seq,
+      1,
+      commitNow + 3,
+    );
+    return {
+      committed: committedEvents.length,
+      epoch: acquired.epoch,
+      llm_mode: llmMode,
+      suspended: transition.reason,
+      parked_for_calls: 1,
+      phase: parked.phase,
+      cost_picodollars: costPicodollars,
+      wasm_codec_ms: wasmCodecMs,
+      wasm_dispatch_ms: wasmStepMs,
+      applied_seq: parked.applied_seq,
+    };
+  }
+
+  // Branch C: Completed text response (or Shield Halt) -> commit agent.message + settle thread
+  const completedText =
+    transition.kind === "halt"
+      ? `Shield halted step: ${JSON.stringify(transition.violation)}`
+      : transition.output?.text ||
+        transition.Completed?.output?.text ||
+        `Vercel Serverless WASM processed: ${promptText}`;
+
+  const renderedText =
+    llmMode === "wasm_wire_provider"
+      ? completedText
+      : `${completedText} [wasm=${wasmStepMs}ms]`;
+
   const runnerEvents = [
     {
       event_id: nextId("sevt"),
@@ -185,6 +437,9 @@ export async function executeStatelessControllerStep(pool, target) {
         epoch: acquired.epoch,
         owner_id: ownerId,
         runtime: "openma-vercel-wasm",
+        llm_mode: llmMode,
+        provider: usageProvider,
+        model: usageModel,
         turn_id: turnId,
       },
       created_at_ms: commitNow,
@@ -194,10 +449,21 @@ export async function executeStatelessControllerStep(pool, target) {
       event_type: "agent.message",
       payload: {
         content: {
-          text: `${completedText} [wasm=${wasmStepMs}ms]`,
+          text: renderedText,
         },
+        llm_mode: llmMode,
+        provider: usageProvider,
+        model: usageModel,
+        usage: {
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          cache_read_input_tokens: cacheReadTokens,
+          cache_creation_input_tokens: cacheCreationTokens,
+          cost_picodollars: costPicodollars,
+        },
+        wasm_codec_ms: wasmCodecMs,
         wasm_dispatch_ms: wasmStepMs,
-        wasm_verdict: wasmStep.result,
+        wasm_verdict: transition,
         lease_epoch: acquired.epoch,
         owner_id: ownerId,
       },
@@ -214,23 +480,6 @@ export async function executeStatelessControllerStep(pool, target) {
       created_at_ms: commitNow + 2,
     },
   ];
-
-  // Record integer picodollar usage event (zero float!) before committing & settling
-  await pool.query(
-    "INSERT INTO usage_events (workspace_id, usage_event_id, session_id, thread_id, provider, model, input_tokens, output_tokens, cost_picodollars, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-    [
-      key.workspaceId,
-      nextId("uevt"),
-      key.sessionId,
-      key.threadId,
-      "openma-vercel",
-      "local-demo-v2",
-      Math.max(1, Math.ceil(promptText.length / 4)),
-      Math.max(1, Math.ceil(completedText.length / 4)),
-      0,
-      commitNow + 1,
-    ],
-  );
 
   const { head: afterCommit, events: committedEvents } = await casCommitRunnerEvents(
     pool,
@@ -263,6 +512,11 @@ export async function executeStatelessControllerStep(pool, target) {
   return {
     committed: committedEvents.length,
     epoch: acquired.epoch,
+    llm_mode: llmMode,
+    provider: usageProvider,
+    model: usageModel,
+    cost_picodollars: costPicodollars,
+    wasm_codec_ms: wasmCodecMs,
     wasm_dispatch_ms: wasmStepMs,
     applied_seq: settled.applied_seq,
   };
@@ -425,7 +679,10 @@ export async function handleRequest(request, options = {}) {
     );
     const processed = [];
     for (const row of readyRes.rows ?? []) {
-      const outcome = await executeStatelessControllerStep(pool, row);
+      const outcome = await executeStatelessControllerStep(pool, row, {
+        env,
+        fetchImpl: options.fetchImpl || globalThis.fetch,
+      });
       processed.push({
         workspace_id: row.workspace_id,
         session_id: row.session_id,
@@ -807,11 +1064,18 @@ export async function handleRequest(request, options = {}) {
       // or inline if caller explicitly requested `?sync=1`.
       let stepResult = null;
       const syncMode = url.searchParams.get("sync") === "1";
-      const stepPromise = executeStatelessControllerStep(pool, {
-        workspace_id: key.workspaceId,
-        session_id: key.sessionId,
-        thread_id: key.threadId,
-      });
+      const stepPromise = executeStatelessControllerStep(
+        pool,
+        {
+          workspace_id: key.workspaceId,
+          session_id: key.sessionId,
+          thread_id: key.threadId,
+        },
+        {
+          env,
+          fetchImpl: options.fetchImpl || globalThis.fetch,
+        },
+      );
 
       if (syncMode || !scheduleBackground) {
         stepResult = await stepPromise;

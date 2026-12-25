@@ -74,6 +74,16 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/kernel/model_stream_protocol.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/model_stream_protocol_v1.rs",
+        generatedFile: "model_stream_protocol_v1.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/environment_bond_lease.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -312,6 +322,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/bonds/environment_bond_lease.ilvm",
       200000,
       "(a.head_version == a.version_rows && a.redacted_rows <= a.version_rows && ((b.instance_state == Tombstoned) => (b.token_state == Revoked)))",
+    );
+    runComposeProof(
+      "Cross-Ring: ModelStreamProtocol x SpeculativePrefetch",
+      "spec/protocols/kernel/model_stream_protocol.ilvm",
+      "spec/protocols/kernel/speculative_prefetch.ilvm",
+      250000,
+      "!(a.finish == TruncatedLength && a.dispatched_actions) && !(b.stream_phase == Aborted && b.slot_state == Promoted)",
     );
     runStrictAgNegativeProof();
 
