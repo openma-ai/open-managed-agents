@@ -1,0 +1,17 @@
+{
+  "name": "@openma/llm-differential-oracle",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Dev-only differential verification oracle comparing Ring 1 openma_wasm.wasm (crates/openma-core/src/llm.rs + model_stream_protocol_v1) against mature reference SDKs (@anthropic-ai/sdk, @ai-sdk/anthropic, @ai-sdk/openai, @ai-sdk/google).",
+  "scripts": {
+    "test": "node run-llm-oracle.mjs"
+  },
+  "devDependencies": {
+    "@ai-sdk/anthropic": "^3.0.0",
+    "@ai-sdk/google": "^3.0.0",
+    "@ai-sdk/openai": "^3.0.0",
+    "@anthropic-ai/sdk": "^0.78.0",
+    "fast-check": "^3.23.2"
+  }
+}

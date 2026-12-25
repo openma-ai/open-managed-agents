@@ -15,7 +15,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { verifyAllDependencyAxioms } from "./verify-deps.mjs";
@@ -399,6 +399,15 @@ if (!process.argv.includes("--boundaries-only")) {
   run("cargo", ["check", "-p", "openma-worker-cf", "--target", "wasm32-unknown-unknown"]);
   run("node", ["--test", "bonds/env-bond-ts/test/env-bond-ts.test.mjs"]);
   run("node", ["conformance/run-conformance.mjs"]);
+  if (!existsSync(join(ROOT, "conformance/llm-oracle/node_modules"))) {
+    run("pnpm", ["--dir", "conformance/llm-oracle", "install", "--frozen-lockfile"]);
+  }
+  run(
+    "node",
+    skipIlvm
+      ? ["conformance/llm-oracle/run-llm-oracle.mjs", "--no-ilvm"]
+      : ["conformance/llm-oracle/run-llm-oracle.mjs"],
+  );
   run("pnpm", ["--dir", "console", "test"]);
   run("pnpm", ["--dir", "console", "typecheck"]);
   run("pnpm", ["--dir", "console", "build"]);

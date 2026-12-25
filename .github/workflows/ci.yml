@@ -28,10 +28,21 @@ jobs:
         run: cargo build -p openma-wasm --target wasm32-unknown-unknown
       - name: Check Cloudflare Workers Ring 3 shell for wasm32-unknown-unknown
         run: cargo check -p openma-worker-cf --target wasm32-unknown-unknown
-      - name: Run TS Environment Bond bridge & black-box Conformance Suite
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: conformance/llm-oracle/pnpm-lock.yaml
+      - name: Install dev-only Mature SDK Differential Oracle dependencies
+        run: pnpm --dir conformance/llm-oracle install --frozen-lockfile
+      - name: Run TS Environment Bond bridge, black-box Conformance & Mature SDK Differential Oracle
         run: |
           node --test bonds/env-bond-ts/test/env-bond-ts.test.mjs
           node conformance/run-conformance.mjs
+          node conformance/llm-oracle/run-llm-oracle.mjs --no-ilvm
       - name: Run v2 architecture boundary checks
         run: node scripts/check-v2.mjs --no-ilvm --boundaries-only
 
