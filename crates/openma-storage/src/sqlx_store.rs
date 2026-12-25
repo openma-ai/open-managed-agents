@@ -225,6 +225,23 @@ impl SqlxSqliteStorage {
             .create_if_missing(true)
             .busy_timeout(Duration::from_secs(5));
         if !is_memory {
+            let raw_path = url
+                .strip_prefix("sqlite://")
+                .or_else(|| url.strip_prefix("sqlite:"))
+                .unwrap_or(url);
+            let path_only = raw_path.split('?').next().unwrap_or(raw_path);
+            if !path_only.is_empty() && path_only != ":memory:" {
+                if let Some(parent) = std::path::Path::new(path_only).parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        StorageError::Backend(format!(
+                            "failed to create sqlite parent directory '{}': {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+            }
             opts = opts
                 .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Normal);
@@ -2838,3 +2855,31 @@ impl_sqlx_storage!(SqlxSqliteStorage, SqlDialect::Sqlite);
 impl_sqlx_storage!(SqlxPostgresStorage, SqlDialect::Postgres);
 #[cfg(feature = "db-mysql")]
 impl_sqlx_storage!(SqlxMysqlStorage, SqlDialect::Mysql);
+
+#[cfg(all(test, feature = "db-sqlite"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sqlite_connect_auto_creates_missing_parent_directories_and_migrates() {
+        let dir = std::env::temp_dir().join(format!(
+            "openma_sqlite_autocreate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = dir.join("nested").join(".openma").join("openma.db");
+        let url = format!("sqlite://{}", db_path.display());
+        let store = SqlxSqliteStorage::connect(&url).await.expect("auto-create sqlite db");
+        assert!(db_path.exists(), "expected sqlite file to be created at {}", db_path.display());
+        let head = store
+            .ensure_thread(&ThreadKey::new("ws_auto", "sess_auto", "main"), 1000)
+            .await
+            .expect("ensure_thread on newly created db");
+        assert_eq!(head.applied_seq, 0);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

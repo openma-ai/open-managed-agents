@@ -8,11 +8,11 @@
  *
  * Usage:
  *   node scripts/build-minimal.mjs --preset <name> [--llm anthropic|openai|gemini|all|none] \
- *     [--model <model-id>] [--base-url <url>] [--bonds <csv>] [--profile slim-release|release]
+ *     [--model <model-id>] [--base-url <url>] [--db <db-url>] [--bonds <csv>] [--profile slim-release|release]
  *
  * Presets:
  *   - nano           : `openma-host` (0 SQL drivers / inmemory, 1 LLM, 0 Bonds)
- *   - slim-sqlite    : `openma-host` (SQLite only, 1 LLM, 0 Bonds)
+ *   - slim-sqlite    : `openma-host` (SQLite only, auto-creates `sqlite://./.openma/openma.db`, 1 LLM, 0 Bonds)
  *   - slim-postgres  : `openma-host` (PostgreSQL only, 1 LLM, 0 Bonds)
  *   - full-host      : `openma-host` (all 3 DBs, all 3 LLMs, all 5 Bonds)
  *   - edge-cf        : `openma-wasm` (D1 DDL only, 1 LLM, wasm32-unknown-unknown)
@@ -32,6 +32,7 @@ function parseArgs(argv) {
     llm: "anthropic",
     model: "",
     baseUrl: "",
+    db: "",
     bonds: "",
     profile: "slim-release",
   };
@@ -41,11 +42,12 @@ function parseArgs(argv) {
     else if (a === "--llm" && argv[i + 1]) opts.llm = argv[++i];
     else if (a === "--model" && argv[i + 1]) opts.model = argv[++i];
     else if (a === "--base-url" && argv[i + 1]) opts.baseUrl = argv[++i];
+    else if (a === "--db" && argv[i + 1]) opts.db = argv[++i];
     else if (a === "--bonds" && argv[i + 1]) opts.bonds = argv[++i];
     else if (a === "--profile" && argv[i + 1]) opts.profile = argv[++i];
     else if (a === "--help" || a === "-h") {
       console.log(
-        "Usage: node scripts/build-minimal.mjs --preset <nano|slim-sqlite|slim-postgres|full-host|edge-cf|edge-vercel|full-wasm> [--llm anthropic|openai|gemini|all|none] [--model <id>] [--base-url <url>] [--bonds env-local,mcp,...]",
+        "Usage: node scripts/build-minimal.mjs --preset <nano|slim-sqlite|slim-postgres|full-host|edge-cf|edge-vercel|full-wasm> [--llm anthropic|openai|gemini|all|none] [--model <id>] [--base-url <url>] [--db <url>] [--bonds env-local,mcp,...]",
       );
       process.exit(0);
     }
@@ -139,6 +141,8 @@ function main() {
   }
   if (opts.model) env.OPENMA_PRESET_MODEL = opts.model;
   if (opts.baseUrl) env.OPENMA_PRESET_BASE_URL = opts.baseUrl;
+  const presetDb = opts.db || (opts.preset === "slim-sqlite" ? "sqlite://./.openma/openma.db" : "");
+  if (presetDb) env.OPENMA_PRESET_DB_URL = presetDb;
 
   console.log(`==> cargo ${cargoArgs.join(" ")}`);
   execFileSync("cargo", cargoArgs, { cwd: ROOT, env, stdio: "inherit" });
