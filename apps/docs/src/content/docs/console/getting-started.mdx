@@ -80,7 +80,7 @@ While a session is running, an additional message stays in the queue until consu
 2. Edit your agent → **Environment** → select the new environment.
 3. The agent now has `bash`, `read`, `write`, `edit`, `glob`, `grep` running inside a per-session container.
 
-In **Trace**, a worker receipt and the final result for one tool call share a step. Expand the source events for both records. **turn interrupted** means the turn ended after a stop request without a recorded result. It does not confirm that the command stopped.
+In **Trace**, a worker receipt and the final result for one tool call share a step. Expand the source events for both records. A tool step without a result shows **turn interrupted** when its thread explicitly reports an interruption, or when a processed stop request is followed by the end of the turn. A queued stop or a pause for approval leaves the step pending. An interruption does not confirm that the command stopped. A later result replaces the interruption label.
 
 ### Connect a custom MCP server
 

@@ -136,6 +136,31 @@ describe("interrupted tool calls", () => {
     expect(tool([call, { type: "user.message", delivery: "queued" }, stop, idle]).pending).toBe(false);
   });
 
+  it("honors an explicit child interruption without requiring a second stop event", () => {
+    const child = { session_thread_id: "child" };
+    const end = { ...child, type: "session.thread_status_idle", interrupted: true, stop_reason: { type: "end_turn" } };
+    const rows = [{ ...call, ...child }, call, end];
+    expect(buildTrace(rows).steps.filter(s => s.kind === "tool")).toMatchObject([
+      { pending: false, interrupted: true }, { pending: true },
+    ]);
+    expect(tool([{ ...call, ...child }, { ...end, interrupted: false }]).pending).toBe(true);
+    const late = tool([...rows, { ...child, type: "agent.tool_result", tool_use_id: call.id, content: "done" }]);
+    expect(late.output).toBe("done");
+    expect(late.interrupted).toBeFalsy();
+  });
+
+  it("does not use a queued interrupt as proof of interruption", () => {
+    expect(tool([call, { ...stop, delivery: "queued" }, idle]).pending).toBe(true);
+    expect(tool([call, { ...stop, delivery: "processed" }, idle]).interrupted).toBe(true);
+  });
+
+  it("does not treat an approval pause as the end of an interrupted turn", () => {
+    const approval = { ...idle, stop_reason: { type: "requires_action" } };
+    expect(tool([call, stop, approval]).pending).toBe(true);
+    expect(tool([call, stop, approval, { type: "user.tool_confirmation" }, idle]).pending).toBe(true);
+    expect(tool([call, stop, { ...idle, stop_reason: "requires_action" }]).pending).toBe(true);
+  });
+
   it("closes only the interrupted child when a sibling reuses the same call id", () => {
     const rows = [
       { ...call, session_thread_id: "child" }, call,
