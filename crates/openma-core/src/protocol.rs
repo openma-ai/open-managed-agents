@@ -178,6 +178,12 @@ pub struct SessionThreadHead {
     pub ready_kind: String,
     pub wake_at_ms: Option<i64>,
     pub open_calls_count: u64,
+    /// Monotonic cold-tiering watermark (`INV-S14`): events `<= archived_seq` are durably in OSS.
+    #[serde(default)]
+    pub archived_seq: u64,
+    /// Immutable Zone-Map archive manifest key in `BlobStorePort` (NULL when `archived_seq == 0`).
+    #[serde(default)]
+    pub archive_manifest_key: Option<String>,
     pub updated_at_ms: i64,
 }
 
@@ -206,12 +212,20 @@ impl SessionThreadHead {
             ready_kind: "none".to_string(),
             wake_at_ms: None,
             open_calls_count: 0,
+            archived_seq: 0,
+            archive_manifest_key: None,
             updated_at_ms: now_ms,
         }
     }
 
     pub fn has_unconsumed_input(&self) -> bool {
         self.last_input_seq > self.consumed_input_seq
+    }
+
+    /// Returns `true` when the thread was dormant-frozen past `base_seq` and needs lazy hydration
+    /// from cold storage before reconstructing its full `(base_seq, applied_seq]` window.
+    pub fn needs_lazy_hydration(&self) -> bool {
+        self.archived_seq > self.base_seq
     }
 }
 

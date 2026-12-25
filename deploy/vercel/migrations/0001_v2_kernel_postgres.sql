@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS session_threads (
   ready_kind TEXT NOT NULL,
   wake_at_ms BIGINT,
   open_calls_count BIGINT NOT NULL DEFAULT 0,
+  archived_seq BIGINT NOT NULL DEFAULT 0,
+  archive_manifest_key TEXT,
   updated_at_ms BIGINT NOT NULL,
   UNIQUE (workspace_id, session_id, thread_id)
 );

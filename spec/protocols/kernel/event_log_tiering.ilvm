@@ -1,0 +1,241 @@
+// Open Managed Agents v2 — Formal EventLog Cold Tiering & Lazy-Hydrate Protocol (Ring 0)
+//
+// Proves the safety and liveness of two-tier SQL <-> OSS/R2/S3 EventLog offloading:
+//   - Active partial offload (`archived_seq <= base_seq && archived_seq <= settled_seq`):
+//     hot inference window `(base_seq, applied_seq]` ALWAYS stays 100% in SQL (0 OSS reads)
+//   - Dormant full cold freeze (`archived_seq == applied_seq`, 0 hot rows in SQL) when
+//     completely quiescent, with zero-blocking wake-on-write and lazy hydration back to ActiveHot
+//   - Upload-before-CAS-before-GC causal chain: `hot_floor_seq <= archived_seq <= oss_uploaded_seq`
+//     (physically impossible for GC to delete any unarchived SQL row!)
+//   - Exact conservation of open/closed calls, compactions, GC runs, freeze/hydrate transitions,
+//     and fail-closed `Ambiguous` CAS reconciliation
+
+module event_log_tiering version 1
+
+type TierMode = enum { ActiveHot, ColdFrozen }
+
+state EventLogTiering {
+  monotonic applied_seq: u64 = 0,
+  monotonic settled_seq: u64 = 0,
+  monotonic base_seq: u64 = 0,
+  monotonic oss_uploaded_seq: u64 = 0,
+  monotonic archived_seq: u64 = 0,
+  monotonic hot_floor_seq: u64 = 0,
+  monotonic calls_opened: u64 = 0,
+  monotonic calls_closed: u64 = 0,
+  monotonic compactions: u64 = 0,
+  monotonic gc_runs: u64 = 0,
+  monotonic freezes: u64 = 0,
+  monotonic hydrations: u64 = 0,
+  monotonic ambiguous_seen: u64 = 0,
+  monotonic ambiguous_reconciled: u64 = 0,
+  tier_mode: TierMode = ActiveHot,
+  open_calls: bool = false,
+  ambiguous_cas: bool = false,
+}
+
+effects {
+  readonly put_oss_segment() -> bool;
+  mutating cas_advance_archived_seq() -> bool;
+  readonly reconcile_archived_head() -> bool;
+  readonly gc_delete_hot_rows() -> bool;
+  readonly hydrate_from_oss() -> bool;
+}
+
+invariant INV_ELT_NEVER_DELETE_UNARCHIVED
+  "Physical GC hot_floor_seq never exceeds archived_seq, archived_seq never exceeds durable OSS upload, and every GC run deletes at least one archived row" {
+  hot_floor_seq <= archived_seq
+    && archived_seq <= oss_uploaded_seq
+    && oss_uploaded_seq <= applied_seq
+    && gc_runs <= hot_floor_seq
+    && applied_seq <= 3
+}
+
+invariant INV_ELT_ACTIVE_RESPECTS_BASE
+  "While ActiveHot, archived_seq never crosses base_seq or settled_seq and every compaction strictly advances base_seq" {
+  base_seq <= settled_seq
+    && settled_seq <= applied_seq
+    && compactions <= base_seq
+    && ((tier_mode == ActiveHot) => (archived_seq <= base_seq && archived_seq <= settled_seq))
+}
+
+invariant INV_ELT_FREEZE_HYDRATE_CONSERVATION
+  "ColdFrozen and ActiveHot conserve freeze/hydrate transitions 1-to-1 and never hold open calls while frozen" {
+  ((tier_mode == ColdFrozen) => (freezes == hydrations + 1 && !open_calls && archived_seq <= settled_seq))
+    && ((tier_mode == ActiveHot) => (freezes == hydrations))
+    && freezes <= 1
+}
+
+invariant INV_ELT_OPEN_CALLS_CONSERVATION
+  "Open calls conserve opened/closed counters and match settled_seq < applied_seq" {
+  (open_calls => (settled_seq < applied_seq && calls_opened == calls_closed + 1))
+    && (!open_calls => (settled_seq == applied_seq && calls_opened == calls_closed))
+}
+
+invariant INV_ELT_AMBIGUOUS_CONSERVATION
+  "Every Ambiguous archive CAS is conserved and blocks further archive CAS or GC until reconciled" {
+  (ambiguous_cas => (ambiguous_seen == ambiguous_reconciled + 1))
+    && (!ambiguous_cas => (ambiguous_seen == ambiguous_reconciled))
+    && ambiguous_seen <= 1
+}
+
+eventually weak_fair INV_ELT_L_RECONCILES
+  "Every Ambiguous archive watermark CAS eventually reconciles cleanly" {
+  ambiguous_cas ~> !ambiguous_cas
+}
+
+eventually strong_fair INV_ELT_L_FROZEN_HYDRATES
+  "A ColdFrozen thread that receives new user input eventually hydrates back to ActiveHot" {
+  (tier_mode == ColdFrozen && applied_seq > archived_seq) ~> (tier_mode == ActiveHot)
+}
+
+flow append_and_settle()
+  requires !open_calls && !ambiguous_cas && applied_seq < 3
+{
+  applied_seq = applied_seq + 1;
+  settled_seq = applied_seq;
+  return Ok();
+}
+
+flow open_call()
+  requires tier_mode == ActiveHot && !open_calls && !ambiguous_cas && applied_seq < 3
+{
+  applied_seq = applied_seq + 1;
+  calls_opened = calls_opened + 1;
+  open_calls = true;
+  return Ok();
+}
+
+flow close_call()
+  requires open_calls && !ambiguous_cas
+{
+  settled_seq = applied_seq;
+  calls_closed = calls_closed + 1;
+  open_calls = false;
+  return Ok();
+}
+
+flow compact_advance_base()
+  requires tier_mode == ActiveHot && !open_calls && !ambiguous_cas && base_seq < settled_seq
+{
+  base_seq = settled_seq;
+  compactions = compactions + 1;
+  return Ok();
+}
+
+// Step 1 (Active Partial Offload): upload [archived_seq+1 .. base_seq] to OSS, then CAS archived_seq
+flow offload_active_prefix()
+  requires tier_mode == ActiveHot && !open_calls && !ambiguous_cas && archived_seq < base_seq && ambiguous_seen < 1
+{
+  @upload_active let up_ok = perform put_oss_segment() on {
+    Rejected => { return Err("oss_upload_rejected"); }
+    Ambiguous => { return Err("oss_upload_ambiguous"); }
+  };
+  if !up_ok {
+    return Err("oss_upload_failed");
+  }
+  if oss_uploaded_seq < base_seq {
+    oss_uploaded_seq = base_seq;
+  }
+  @cas_active let cas_ok = perform cas_advance_archived_seq() on {
+    Rejected => { return Err("cas_conflict"); }
+    Ambiguous => {
+      ambiguous_cas = true;
+      ambiguous_seen = ambiguous_seen + 1;
+      return Err("cas_ambiguous");
+    }
+  };
+  if cas_ok {
+    archived_seq = base_seq;
+  }
+  return Ok();
+}
+
+// Step 1b (Dormant Full Freeze): when quiescent & idle, upload up to applied_seq and freeze to 0 hot rows
+flow freeze_dormant_thread()
+  requires tier_mode == ActiveHot && !open_calls && !ambiguous_cas && applied_seq > archived_seq && settled_seq == applied_seq && freezes < 1 && ambiguous_seen < 1
+{
+  @upload_freeze let up_ok = perform put_oss_segment() on {
+    Rejected => { return Err("oss_freeze_rejected"); }
+    Ambiguous => { return Err("oss_freeze_ambiguous"); }
+  };
+  if !up_ok {
+    return Err("oss_freeze_failed");
+  }
+  if oss_uploaded_seq < applied_seq {
+    oss_uploaded_seq = applied_seq;
+  }
+  @cas_freeze let cas_ok = perform cas_advance_archived_seq() on {
+    Rejected => { return Err("freeze_cas_conflict"); }
+    Ambiguous => {
+      ambiguous_cas = true;
+      ambiguous_seen = ambiguous_seen + 1;
+      return Err("freeze_cas_ambiguous");
+    }
+  };
+  if cas_ok {
+    archived_seq = applied_seq;
+    freezes = freezes + 1;
+    tier_mode = ColdFrozen;
+  }
+  return Ok();
+}
+
+// Step 2: Reconcile any Ambiguous archive watermark CAS by reading authoritative head
+flow reconcile_ambiguous_archive()
+  requires ambiguous_cas
+{
+  @reconcile_arc let committed = perform reconcile_archived_head() on {
+    Rejected => {
+      ambiguous_cas = false;
+      ambiguous_reconciled = ambiguous_reconciled + 1;
+      return Err("reconcile_read_fail_closed");
+    }
+    Ambiguous => {
+      ambiguous_cas = false;
+      ambiguous_reconciled = ambiguous_reconciled + 1;
+      return Err("reconcile_read_ambiguous_fail_closed");
+    }
+  };
+  if committed {
+    if tier_mode == ActiveHot && base_seq <= oss_uploaded_seq && archived_seq < base_seq {
+      archived_seq = base_seq;
+    }
+  }
+  ambiguous_cas = false;
+  ambiguous_reconciled = ambiguous_reconciled + 1;
+  return Ok();
+}
+
+// Step 3: Physical GC deletes hot SQL rows strictly <= archived_seq (never unarchived rows!)
+flow gc_archived_hot_rows()
+  requires !ambiguous_cas && hot_floor_seq < archived_seq
+{
+  @gc_rows let ok = perform gc_delete_hot_rows() on {
+    Rejected => { return Err("gc_rejected"); }
+    Ambiguous => { return Err("gc_ambiguous"); }
+  };
+  if ok {
+    hot_floor_seq = archived_seq;
+    gc_runs = gc_runs + 1;
+  }
+  return Ok();
+}
+
+// Step 4: Lazy hydrate a ColdFrozen thread back to ActiveHot upon wake-on-write
+flow hydrate_frozen_thread()
+  requires tier_mode == ColdFrozen && !ambiguous_cas && applied_seq > archived_seq
+{
+  @hydrate let ok = perform hydrate_from_oss() on {
+    Rejected => { return Err("hydrate_rejected"); }
+    Ambiguous => { return Err("hydrate_ambiguous"); }
+  };
+  if ok {
+    if base_seq < archived_seq {
+      base_seq = archived_seq;
+    }
+    hydrations = hydrations + 1;
+    tier_mode = ActiveHot;
+  }
+  return Ok();
+}

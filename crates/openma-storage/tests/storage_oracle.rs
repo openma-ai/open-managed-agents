@@ -2,7 +2,8 @@ use openma_core::schema::SqlDialect;
 use openma_storage::cas_sql::{CasStatementKind, render_cas_sql};
 use openma_storage::d1::{
     D1Param, D1Statement, build_acquire_lease_batch, build_append_user_events_batch,
-    build_commit_compaction_cutover_batch, build_commit_runner_events_batch, build_put_kv_batch,
+    build_commit_archive_watermark_batch, build_commit_compaction_cutover_batch,
+    build_commit_runner_events_batch, build_gc_archived_events_batch, build_put_kv_batch,
     build_settle_thread_batch,
 };
 use openma_storage::memory::InMemoryStorage;
@@ -204,6 +205,22 @@ async fn d1_batch_statements_execute_atomically_and_enforce_not_null_epoch_guard
     assert_eq!(head2.base_seq, 1);
     assert_eq!(head2.applied_seq, 2);
     assert_eq!(head2.settled_seq, 2);
+
+    // 6. D1 atomic archive watermark CAS + physical hot-row GC (`INV-S14`)
+    let arc_batch = build_commit_archive_watermark_batch(
+        &key,
+        0,
+        1,
+        "events/ws_d1/sess_d1/main/manifest-1.json",
+        false,
+        1040,
+    );
+    assert_eq!(exec_d1_batch_on_sqlite(&store, &arc_batch).await.unwrap(), vec![1]);
+    let gc_batch = build_gc_archived_events_batch(&key);
+    assert_eq!(exec_d1_batch_on_sqlite(&store, &gc_batch).await.unwrap(), vec![1]);
+    let rem = store.list_thread_events(&key, 0).await.unwrap();
+    assert_eq!(rem.len(), 1);
+    assert_eq!(rem[0].thread_seq, 2);
 }
 
 #[test]
@@ -219,6 +236,8 @@ fn cas_sql_templates_have_no_for_update_and_no_pk_logic() {
         CasStatementKind::ReleaseLeaseOnSettle,
         CasStatementKind::ParkThreadForCalls,
         CasStatementKind::CommitCompactionBase,
+        CasStatementKind::CommitArchiveWatermark,
+        CasStatementKind::GcArchivedEvents,
     ];
     for dialect in [
         SqlDialect::Postgres,

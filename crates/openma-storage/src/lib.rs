@@ -12,10 +12,14 @@ pub mod prefetch;
 #[cfg(feature = "sqlx-backend")]
 pub mod sqlx_store;
 pub mod tck;
+pub mod tiering;
 
 pub use blob::{BlobMeta, BlobStorePort, InMemoryBlobStore, validate_blob_key};
 #[cfg(not(target_arch = "wasm32"))]
 pub use blob::LocalFsBlobStore;
+pub use tiering::{
+    EventLogTieringService, HydratedInferenceWindow, OffloadOutcome, TieredReadOutcome,
+};
 
 use async_trait::async_trait;
 use openma_core::protocol::{
@@ -239,6 +243,25 @@ pub trait StoragePort: Send + Sync {
         compaction_event: &NewEventInput,
         now_ms: i64,
     ) -> Result<(SessionThreadHead, SessionEventRecord), StorageError>;
+
+    /// Atomic cold-tiering watermark CAS (`INV-S14`): monotonically advances
+    /// `(archived_seq, archive_manifest_key)` after durable object upload.
+    /// When `allow_dormant_freeze == false` (active session), enforces `next_archived_seq <= base_seq`.
+    /// When `allow_dormant_freeze == true` (quiescent idle session), permits `next_archived_seq == applied_seq`.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_archive_watermark(
+        &self,
+        key: &ThreadKey,
+        expected_archived_seq: u64,
+        next_archived_seq: u64,
+        manifest_key: &str,
+        allow_dormant_freeze: bool,
+        now_ms: i64,
+    ) -> Result<SessionThreadHead, StorageError>;
+
+    /// Physical hot-table GC (`INV_ELT_NEVER_DELETE_UNARCHIVED`): deletes ONLY `session_events`
+    /// rows strictly `<= session_threads.archived_seq`, returning the number of deleted rows.
+    async fn gc_archived_events(&self, key: &ThreadKey) -> Result<u64, StorageError>;
 
     /// Generic TTL key-value storage on kernel table #15 (`kv_entries`) — used by
     /// `CompactionMode::HybridAsync` to persist epoch-pinned `CompactionDraft`s with zero new tables.

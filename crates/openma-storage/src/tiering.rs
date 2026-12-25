@@ -1,0 +1,390 @@
+//! Ring 2 Runtime-Agnostic EventLog Cold-Tiering & Lazy-Hydration Service (`wasm32`-clean).
+//!
+//! Composes `StoragePort` (hot SQL CAS) + `BlobStorePort` (immutable cold OSS/R2/LocalFS) +
+//! Ring 1 `openma_core::pomdp::tiering` (Zone-Map Manifest + formal `event_log_tiering_v1` RV):
+//! - **Active Partial Offload**: uploads `(archived_seq, base_seq]` to `BlobStorePort`,
+//!   CAS-advances `session_threads.(archived_seq, archive_manifest_key)`, and physically GCs
+//!   archived SQL rows while keeping the hot inference window `(base_seq, applied_seq]`
+//!   (including the latest `session.compaction` checkpoint!) 100% in hot SQL (**0 OSS reads**).
+//! - **Dormant Full Cold Freeze**: freezes quiescent idle threads all the way through
+//!   `applied_seq`, physically GC'ing hot SQL down to **0 event rows**.
+//! - **Zone-Map Tiered Reads & Lazy Hydration**: skips cold storage entirely when
+//!   `after_seq >= archived_seq`, prunes non-matching cold segments via range + `type_counts`
+//!   Zone Maps, and lazily hydrates dormant threads upon wake-on-write without blocking ingress.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use openma_core::pomdp::{
+    ArchiveReadPlan, CompactionCheckpoint, ThreadArchiveManifest, TieringOperation,
+    archive_manifest_blob_key, cold_segment_blob_key, decode_cold_segment_jsonl,
+    encode_cold_segment_jsonl, extract_latest_compaction_checkpoint, fnv128_hex,
+    plan_archive_read, slice_events_for_active_window, verify_event_log_tiering_rv,
+};
+use openma_core::protocol::{SessionEventRecord, SessionThreadHead};
+
+use crate::{BlobStorePort, StorageError, StoragePort, ThreadKey};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffloadOutcome {
+    pub operation: TieringOperation,
+    pub archived_from_seq: u64,
+    pub archived_to_seq: u64,
+    pub archived_events: u64,
+    pub segment_blob_key: String,
+    pub manifest_blob_key: String,
+    pub gc_deleted_rows: u64,
+    pub head: SessionThreadHead,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TieredReadOutcome {
+    pub events: Vec<SessionEventRecord>,
+    pub cold_segments_fetched: usize,
+    pub skipped_segments_by_zone_map: usize,
+    pub hot_events_read: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HydratedInferenceWindow {
+    pub head: SessionThreadHead,
+    pub summary: Option<String>,
+    pub checkpoint: Option<CompactionCheckpoint>,
+    pub active_events: Vec<SessionEventRecord>,
+    pub cold_segments_fetched: usize,
+}
+
+/// Composable EventLog cold-tiering orchestrator shared by local hosts, cloud shells, and tests.
+#[derive(Clone)]
+pub struct EventLogTieringService {
+    storage: Arc<dyn StoragePort>,
+    blobs: Arc<dyn BlobStorePort>,
+}
+
+impl EventLogTieringService {
+    pub fn new(storage: Arc<dyn StoragePort>, blobs: Arc<dyn BlobStorePort>) -> Self {
+        Self { storage, blobs }
+    }
+
+    /// Active partial offload: uploads compacted, settled prefix `(archived_seq, base_seq]`
+    /// to immutable cold storage, CAS-advances `archived_seq <= base_seq`, and GCs archived rows.
+    /// Hot active inference window `(base_seq, applied_seq]` stays 100% in SQL.
+    pub async fn offload_active_prefix(
+        &self,
+        key: &ThreadKey,
+        now_ms: i64,
+    ) -> Result<Option<OffloadOutcome>, StorageError> {
+        let head = self.storage.read_head(key).await?;
+        let target_seq = head
+            .base_seq
+            .min(head.settled_seq)
+            .min(head.calls_settled_seq);
+        if head.open_calls_count > 0 || target_seq <= head.archived_seq {
+            return Ok(None);
+        }
+        self.execute_offload(key, &head, target_seq, TieringOperation::ActivePrefixOffload, now_ms)
+            .await
+            .map(Some)
+    }
+
+    /// Dormant full cold freeze: when quiescent (`phase == "idle"`, `open_calls_count == 0`,
+    /// `settled_seq == applied_seq`), uploads `(archived_seq, applied_seq]` to cold storage,
+    /// CAS-advances `archived_seq == applied_seq`, and GCs hot SQL down to **0 rows**.
+    pub async fn freeze_dormant_thread(
+        &self,
+        key: &ThreadKey,
+        now_ms: i64,
+    ) -> Result<Option<OffloadOutcome>, StorageError> {
+        let head = self.storage.read_head(key).await?;
+        if head.phase != "idle"
+            || head.open_calls_count > 0
+            || head.settled_seq != head.applied_seq
+            || head.calls_settled_seq != head.applied_seq
+            || head.applied_seq <= head.archived_seq
+        {
+            return Ok(None);
+        }
+        self.execute_offload(
+            key,
+            &head,
+            head.applied_seq,
+            TieringOperation::DormantFullFreeze,
+            now_ms,
+        )
+        .await
+        .map(Some)
+    }
+
+    /// Tiered single-thread read with Parquet-style Zone-Map predicate pushdown:
+    /// - **0 object reads** when `after_seq >= head.archived_seq`;
+    /// - Fetches ONLY Zone-Map-matching cold segments when reading across `archived_seq`,
+    ///   verifies FNV-128 integrity digests, and merges cleanly with hot SQL rows.
+    pub async fn read_thread_events_tiered(
+        &self,
+        key: &ThreadKey,
+        after_seq: u64,
+        filter_types: Option<&[String]>,
+    ) -> Result<TieredReadOutcome, StorageError> {
+        let head = self.storage.read_head(key).await?;
+        if head.archived_seq == 0 || after_seq >= head.archived_seq {
+            let hot = self.storage.list_thread_events(key, after_seq).await?;
+            let hot_events_read = hot.len();
+            let filtered = apply_type_filter(hot, filter_types);
+            return Ok(TieredReadOutcome {
+                events: filtered,
+                cold_segments_fetched: 0,
+                skipped_segments_by_zone_map: 0,
+                hot_events_read,
+            });
+        }
+
+        let manifest = self.load_manifest_for_head(&head).await?;
+        let plan = plan_archive_read(head.archived_seq, manifest.as_ref(), after_seq, filter_types);
+
+        match plan {
+            ArchiveReadPlan::HotSqlOnly { hot_after_seq } => {
+                let hot = self.storage.list_thread_events(key, hot_after_seq).await?;
+                let hot_events_read = hot.len();
+                Ok(TieredReadOutcome {
+                    events: apply_type_filter(hot, filter_types),
+                    cold_segments_fetched: 0,
+                    skipped_segments_by_zone_map: 0,
+                    hot_events_read,
+                })
+            }
+            ArchiveReadPlan::ColdThenHot {
+                segments_to_fetch,
+                hot_after_seq,
+                skipped_segments_by_zone_map,
+            } => {
+                let mut merged: BTreeMap<u64, SessionEventRecord> = BTreeMap::new();
+                let mut cold_segments_fetched = 0usize;
+
+                for seg in &segments_to_fetch {
+                    let bytes = self
+                        .blobs
+                        .get_blob(&seg.blob_key)
+                        .await?
+                        .ok_or_else(|| {
+                            StorageError::NotFound(format!("cold segment {}", seg.blob_key))
+                        })?;
+                    cold_segments_fetched += 1;
+                    let decoded = decode_cold_segment_jsonl(&bytes, Some(&seg.digest_fnv128))
+                        .map_err(|e| StorageError::Backend(e.to_string()))?;
+                    for ev in decoded {
+                        if ev.thread_seq > after_seq && matches_filter(&ev.event_type, filter_types) {
+                            merged.insert(ev.thread_seq, ev);
+                        }
+                    }
+                }
+
+                let hot = self.storage.list_thread_events(key, hot_after_seq).await?;
+                let hot_events_read = hot.len();
+                for ev in hot {
+                    if ev.thread_seq > after_seq && matches_filter(&ev.event_type, filter_types) {
+                        merged.insert(ev.thread_seq, ev);
+                    }
+                }
+
+                Ok(TieredReadOutcome {
+                    events: merged.into_values().collect(),
+                    cold_segments_fetched,
+                    skipped_segments_by_zone_map,
+                    hot_events_read,
+                })
+            }
+        }
+    }
+
+    /// Reconstructs the exact active inference window `(base_seq, applied_seq]`, latest compaction
+    /// summary, and deterministic `CompactionCheckpoint`:
+    /// - Active hot thread (`archived_seq <= base_seq`): **0 cold object reads**!
+    /// - Dormant frozen thread after wake-on-write (`archived_seq > base_seq`): lazily hydrates
+    ///   ONLY the cold segment(s) covering `(base_seq, archived_seq]` + hot SQL tail.
+    pub async fn hydrate_window_for_inference(
+        &self,
+        key: &ThreadKey,
+    ) -> Result<HydratedInferenceWindow, StorageError> {
+        let head = self.storage.read_head(key).await?;
+        let read = self
+            .read_thread_events_tiered(key, head.base_seq, None)
+            .await?;
+        let checkpoint = extract_latest_compaction_checkpoint(&read.events);
+        let (summary, active_events) = slice_events_for_active_window(&read.events, head.base_seq);
+        Ok(HydratedInferenceWindow {
+            head,
+            summary,
+            checkpoint,
+            active_events,
+            cold_segments_fetched: read.cold_segments_fetched,
+        })
+    }
+
+    async fn load_manifest_for_head(
+        &self,
+        head: &SessionThreadHead,
+    ) -> Result<Option<ThreadArchiveManifest>, StorageError> {
+        let Some(manifest_key) = head.archive_manifest_key.as_deref() else {
+            return Ok(None);
+        };
+        let bytes = self
+            .blobs
+            .get_blob(manifest_key)
+            .await?
+            .ok_or_else(|| StorageError::NotFound(format!("archive manifest {manifest_key}")))?;
+        let manifest: ThreadArchiveManifest = serde_json::from_slice(&bytes)
+            .map_err(|e| StorageError::Backend(format!("corrupt archive manifest: {e}")))?;
+        manifest
+            .validate()
+            .map_err(|e| StorageError::Backend(format!("invalid archive manifest: {e}")))?;
+        Ok(Some(manifest))
+    }
+
+    async fn execute_offload(
+        &self,
+        key: &ThreadKey,
+        head: &SessionThreadHead,
+        target_seq: u64,
+        operation: TieringOperation,
+        now_ms: i64,
+    ) -> Result<OffloadOutcome, StorageError> {
+        verify_event_log_tiering_rv(
+            operation,
+            head.applied_seq,
+            head.settled_seq,
+            head.calls_settled_seq,
+            head.base_seq,
+            head.archived_seq,
+            target_seq,
+            head.open_calls_count,
+            &head.phase,
+        )
+        .map_err(|e| StorageError::CasConflict {
+            entity: "event_log_tiering_rv",
+            detail: e.to_string(),
+        })?;
+
+        let hot_events = self
+            .storage
+            .list_thread_events(key, head.archived_seq)
+            .await?;
+        let slice: Vec<SessionEventRecord> = hot_events
+            .into_iter()
+            .filter(|ev| ev.thread_seq > head.archived_seq && ev.thread_seq <= target_seq)
+            .collect();
+        if slice.is_empty() {
+            return Err(StorageError::CasConflict {
+                entity: "session_events",
+                detail: format!(
+                    "no hot events available for offload range ({}, {}]",
+                    head.archived_seq, target_seq
+                ),
+            });
+        }
+        let from_seq = slice[0].thread_seq;
+        let to_seq = slice[slice.len() - 1].thread_seq;
+        if from_seq != head.archived_seq + 1 || to_seq != target_seq {
+            return Err(StorageError::CasConflict {
+                entity: "session_events",
+                detail: format!(
+                    "non-contiguous hot slice [{from_seq}..={to_seq}] for expected ({}..={target_seq}]",
+                    head.archived_seq
+                ),
+            });
+        }
+
+        // Step 1: Upload immutable cold JSONL segment BEFORE touching SQL (`archived_seq <= oss_uploaded_seq`)
+        let seg_key = cold_segment_blob_key(
+            &key.workspace_id,
+            &key.session_id,
+            &key.thread_id,
+            from_seq,
+            to_seq,
+        );
+        let (seg_bytes, seg_desc) = encode_cold_segment_jsonl(&slice, &seg_key)
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        self.blobs
+            .put_blob(&seg_key, seg_bytes, &seg_desc.digest_fnv128)
+            .await?;
+
+        // Step 2: Upload immutable Zone-Map manifest snapshot pinned to `target_seq`
+        let mut manifest = match self.load_manifest_for_head(head).await? {
+            Some(m) => m,
+            None => ThreadArchiveManifest::empty(
+                &key.workspace_id,
+                &key.session_id,
+                &key.thread_id,
+                now_ms,
+            ),
+        };
+        manifest
+            .append_segment(seg_desc, now_ms)
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        let manifest_key = archive_manifest_blob_key(
+            &key.workspace_id,
+            &key.session_id,
+            &key.thread_id,
+            target_seq,
+        );
+        let manifest_bytes = serde_json::to_vec(&manifest)
+            .map_err(|e| StorageError::Backend(format!("serialize manifest failed: {e}")))?;
+        let manifest_digest = fnv128_hex(&manifest_bytes);
+        self.blobs
+            .put_blob(&manifest_key, manifest_bytes, &manifest_digest)
+            .await?;
+
+        // Step 3: Atomic SQL CAS advancing `archived_seq` + `archive_manifest_key`
+        let allow_dormant_freeze = operation == TieringOperation::DormantFullFreeze;
+        let next_head = self
+            .storage
+            .commit_archive_watermark(
+                key,
+                head.archived_seq,
+                target_seq,
+                &manifest_key,
+                allow_dormant_freeze,
+                now_ms,
+            )
+            .await?;
+
+        // Step 4: Physical hot-table GC (`thread_seq <= session_threads.archived_seq`)
+        let gc_deleted_rows = self.storage.gc_archived_events(key).await?;
+
+        Ok(OffloadOutcome {
+            operation,
+            archived_from_seq: from_seq,
+            archived_to_seq: to_seq,
+            archived_events: slice.len() as u64,
+            segment_blob_key: seg_key,
+            manifest_blob_key: manifest_key,
+            gc_deleted_rows,
+            head: next_head,
+        })
+    }
+}
+
+fn matches_filter(event_type: &str, filter_types: Option<&[String]>) -> bool {
+    let Some(types) = filter_types else {
+        return true;
+    };
+    if types.is_empty() {
+        return true;
+    }
+    types.iter().any(|t| t == event_type)
+}
+
+fn apply_type_filter(
+    events: Vec<SessionEventRecord>,
+    filter_types: Option<&[String]>,
+) -> Vec<SessionEventRecord> {
+    let Some(types) = filter_types else {
+        return events;
+    };
+    if types.is_empty() {
+        return events;
+    }
+    events
+        .into_iter()
+        .filter(|e| types.iter().any(|t| t == &e.event_type))
+        .collect()
+}

@@ -51,6 +51,12 @@ export const SQL_RELEASE_LEASE_ON_SETTLE =
 export const SQL_COMMIT_COMPACTION_BASE =
   "UPDATE session_threads SET applied_seq = $1::bigint, base_seq = $2::bigint, settled_seq = CASE WHEN settled_seq = $3::bigint THEN $4::bigint ELSE settled_seq END, calls_settled_seq = CASE WHEN calls_settled_seq = $5::bigint THEN $6::bigint ELSE calls_settled_seq END, updated_at_ms = $7::bigint WHERE workspace_id = $8::text AND session_id = $9::text AND thread_id = $10::text AND applied_seq = $11::bigint AND base_seq = $12::bigint AND open_calls_count = 0 AND $13::bigint > base_seq AND $14::bigint <= settled_seq AND $15::bigint <= calls_settled_seq";
 
+export const SQL_COMMIT_ARCHIVE_WATERMARK =
+  "UPDATE session_threads SET archived_seq = $1::bigint, archive_manifest_key = $2::text, updated_at_ms = $3::bigint WHERE workspace_id = $4::text AND session_id = $5::text AND thread_id = $6::text AND archived_seq = $7::bigint AND open_calls_count = 0 AND $8::bigint > archived_seq AND $9::bigint <= applied_seq AND $10::bigint <= settled_seq AND $11::bigint <= calls_settled_seq AND (($12::bigint = 0 AND $13::bigint <= base_seq) OR ($14::bigint = 1 AND phase = 'idle' AND settled_seq = applied_seq AND calls_settled_seq = applied_seq AND $15::bigint = applied_seq))";
+
+export const SQL_GC_ARCHIVED_EVENTS =
+  "DELETE FROM session_events WHERE workspace_id = $1::text AND session_id = $2::text AND thread_id = $3::text AND thread_seq <= COALESCE((SELECT archived_seq FROM session_threads WHERE workspace_id = $4::text AND session_id = $5::text AND thread_id = $6::text), 0)";
+
 export function resolveDbConnection(env = process.env) {
   for (const key of DB_ENV_KEYS) {
     const val = env[key]?.trim();
@@ -108,6 +114,13 @@ export async function ensureSchema(pool) {
             await client.query(trimmed);
           }
         }
+        // Idempotent additive column upgrades for pre-existing PostgreSQL deployments
+        await client.query(
+          "ALTER TABLE session_threads ADD COLUMN IF NOT EXISTS archived_seq BIGINT NOT NULL DEFAULT 0",
+        );
+        await client.query(
+          "ALTER TABLE session_threads ADD COLUMN IF NOT EXISTS archive_manifest_key TEXT",
+        );
       } finally {
         client.release();
       }
@@ -167,6 +180,8 @@ function normalizeHead(row) {
     ready_kind: row.ready_kind,
     wake_at_ms: row.wake_at_ms === null || row.wake_at_ms === undefined ? null : Number(row.wake_at_ms),
     open_calls_count: Number(row.open_calls_count),
+    archived_seq: Number(row.archived_seq ?? 0),
+    archive_manifest_key: row.archive_manifest_key ?? null,
     updated_at_ms: Number(row.updated_at_ms),
   };
 }
@@ -184,7 +199,7 @@ function normalizeLease(row) {
 export async function ensureThread(pool, workspaceId, sessionId, threadId, nowMs) {
   await withTx(pool, async (client) => {
     await client.query(
-      "INSERT INTO session_threads (workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, updated_at_ms) VALUES ($1, $2, $3, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 'idle', 'none', NULL, 0, $4) ON CONFLICT (workspace_id, session_id, thread_id) DO NOTHING",
+      "INSERT INTO session_threads (workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms) VALUES ($1, $2, $3, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 'idle', 'none', NULL, 0, 0, NULL, $4) ON CONFLICT (workspace_id, session_id, thread_id) DO NOTHING",
       [workspaceId, sessionId, threadId, nowMs],
     );
     await client.query(
@@ -196,7 +211,7 @@ export async function ensureThread(pool, workspaceId, sessionId, threadId, nowMs
 
 export async function readThreadHead(pool, workspaceId, sessionId, threadId) {
   const res = await pool.query(
-    "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, updated_at_ms FROM session_threads WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3",
+    "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms FROM session_threads WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3",
     [workspaceId, sessionId, threadId],
   );
   return normalizeHead(res.rows[0] ?? null);
@@ -519,4 +534,49 @@ export async function casCommitCompactionBase(
     }
   });
   return readThreadHead(pool, key.workspaceId, key.sessionId, key.threadId);
+}
+
+export async function casCommitArchiveWatermark(
+  pool,
+  key,
+  expectedArchivedSeq,
+  nextArchivedSeq,
+  manifestKey,
+  allowDormantFreeze,
+  nowMs,
+) {
+  const freezeFlag = allowDormantFreeze ? 1 : 0;
+  const upd = await pool.query(SQL_COMMIT_ARCHIVE_WATERMARK, [
+    nextArchivedSeq,
+    manifestKey,
+    nowMs,
+    key.workspaceId,
+    key.sessionId,
+    key.threadId,
+    expectedArchivedSeq,
+    nextArchivedSeq,
+    nextArchivedSeq,
+    nextArchivedSeq,
+    nextArchivedSeq,
+    freezeFlag,
+    nextArchivedSeq,
+    freezeFlag,
+    nextArchivedSeq,
+  ]);
+  if (!upd.rowCount) {
+    throw new Error("CAS_CONFLICT: archive watermark guard rejected");
+  }
+  return readThreadHead(pool, key.workspaceId, key.sessionId, key.threadId);
+}
+
+export async function gcArchivedEvents(pool, key) {
+  const res = await pool.query(SQL_GC_ARCHIVED_EVENTS, [
+    key.workspaceId,
+    key.sessionId,
+    key.threadId,
+    key.workspaceId,
+    key.sessionId,
+    key.threadId,
+  ]);
+  return res.rowCount ?? 0;
 }

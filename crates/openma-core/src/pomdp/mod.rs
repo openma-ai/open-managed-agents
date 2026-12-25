@@ -8,6 +8,7 @@
 pub mod channel_belief;
 pub mod compaction;
 pub mod scheduler;
+pub mod tiering;
 
 pub use channel_belief::{
     CapabilityChannelBelief, ChannelObservation, ChannelReachability, ChannelShieldDecision,
@@ -27,6 +28,12 @@ pub use scheduler::{
     ScoreboardNode, SpeculativePrefetchKey, ToolHintProfile, TurnControl, VcsScope,
     canonical_json_fingerprint, classify_action_effect_and_scope, classify_mcp_hints,
     classify_shell_command, infer_action_scope, normalize_scope_path,
+};
+pub use tiering::{
+    ArchiveReadPlan, COLD_ARCHIVE_SCHEMA_VERSION, ColdSegmentDescriptor, ThreadArchiveManifest,
+    TieringOperation, archive_manifest_blob_key, cold_segment_blob_key, decode_cold_segment_jsonl,
+    encode_cold_segment_jsonl, fnv128_hex, plan_archive_read, sanitize_key_component,
+    thread_archive_prefix, verify_event_log_tiering_rv,
 };
 
 use std::collections::BTreeMap;

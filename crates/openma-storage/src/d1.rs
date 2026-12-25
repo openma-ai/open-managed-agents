@@ -432,3 +432,52 @@ pub fn build_record_usage_event_batch(
         ],
     }]
 }
+
+/// D1 atomic CAS advancing `session_threads.(archived_seq, archive_manifest_key)` (`INV-S14`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_commit_archive_watermark_batch(
+    key: &ThreadKey,
+    expected_archived_seq: u64,
+    next_archived_seq: u64,
+    manifest_key: &str,
+    allow_dormant_freeze: bool,
+    now_ms: i64,
+) -> Vec<D1Statement> {
+    let next = next_archived_seq as i64;
+    let freeze_flag: i64 = if allow_dormant_freeze { 1 } else { 0 };
+    vec![D1Statement {
+        sql: render_cas_sql(SqlDialect::D1, CasStatementKind::CommitArchiveWatermark),
+        params: vec![
+            D1Param::Int(next),
+            D1Param::Text(manifest_key.to_string()),
+            D1Param::Int(now_ms),
+            D1Param::Text(key.workspace_id.clone()),
+            D1Param::Text(key.session_id.clone()),
+            D1Param::Text(key.thread_id.clone()),
+            D1Param::Int(expected_archived_seq as i64),
+            D1Param::Int(next),
+            D1Param::Int(next),
+            D1Param::Int(next),
+            D1Param::Int(next),
+            D1Param::Int(freeze_flag),
+            D1Param::Int(next),
+            D1Param::Int(freeze_flag),
+            D1Param::Int(next),
+        ],
+    }]
+}
+
+/// D1 physical GC deleting hot `session_events` strictly `<= session_threads.archived_seq`.
+pub fn build_gc_archived_events_batch(key: &ThreadKey) -> Vec<D1Statement> {
+    vec![D1Statement {
+        sql: render_cas_sql(SqlDialect::D1, CasStatementKind::GcArchivedEvents),
+        params: vec![
+            D1Param::Text(key.workspace_id.clone()),
+            D1Param::Text(key.session_id.clone()),
+            D1Param::Text(key.thread_id.clone()),
+            D1Param::Text(key.workspace_id.clone()),
+            D1Param::Text(key.session_id.clone()),
+            D1Param::Text(key.thread_id.clone()),
+        ],
+    }]
+}

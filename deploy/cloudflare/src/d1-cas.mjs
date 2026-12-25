@@ -32,6 +32,12 @@ export const SQL_PARK_THREAD_FOR_CALLS =
 export const SQL_RELEASE_LEASE_ON_SETTLE =
   "UPDATE session_thread_leases SET owner_id = NULL, lease_expires_at_ms = ?, last_heartbeat_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND epoch = ? AND owner_id = ?";
 
+export const SQL_COMMIT_ARCHIVE_WATERMARK =
+  "UPDATE session_threads SET archived_seq = ?, archive_manifest_key = ?, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND archived_seq = ? AND open_calls_count = 0 AND ? > archived_seq AND ? <= applied_seq AND ? <= settled_seq AND ? <= calls_settled_seq AND ((? = 0 AND ? <= base_seq) OR (? = 1 AND phase = 'idle' AND settled_seq = applied_seq AND calls_settled_seq = applied_seq AND ? = applied_seq))";
+
+export const SQL_GC_ARCHIVED_EVENTS =
+  "DELETE FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq <= COALESCE((SELECT archived_seq FROM session_threads WHERE workspace_id = ? AND session_id = ? AND thread_id = ?), 0)";
+
 export function closesOpenCall(eventType) {
   return (
     eventType === "user.custom_tool_result" ||
@@ -44,7 +50,7 @@ export async function ensureThread(db, workspaceId, sessionId, threadId, nowMs) 
   await db.batch([
     db
       .prepare(
-        "INSERT OR IGNORE INTO session_threads (workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, updated_at_ms) VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 'idle', 'none', NULL, 0, ?)",
+        "INSERT OR IGNORE INTO session_threads (workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms) VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 'idle', 'none', NULL, 0, 0, NULL, ?)",
       )
       .bind(workspaceId, sessionId, threadId, nowMs),
     db
@@ -58,7 +64,7 @@ export async function ensureThread(db, workspaceId, sessionId, threadId, nowMs) 
 export async function readThreadHead(db, workspaceId, sessionId, threadId) {
   const row = await db
     .prepare(
-      "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, updated_at_ms FROM session_threads WHERE workspace_id = ? AND session_id = ? AND thread_id = ?",
+      "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms FROM session_threads WHERE workspace_id = ? AND session_id = ? AND thread_id = ?",
     )
     .bind(workspaceId, sessionId, threadId)
     .first();
@@ -281,6 +287,57 @@ export async function casSettleThread(
   return readThreadHead(db, key.workspaceId, key.sessionId, key.threadId);
 }
 
+export async function casCommitArchiveWatermark(
+  db,
+  key,
+  expectedArchivedSeq,
+  nextArchivedSeq,
+  manifestKey,
+  allowDormantFreeze,
+  nowMs,
+) {
+  const freezeFlag = allowDormantFreeze ? 1 : 0;
+  const res = await db
+    .prepare(SQL_COMMIT_ARCHIVE_WATERMARK)
+    .bind(
+      nextArchivedSeq,
+      manifestKey,
+      nowMs,
+      key.workspaceId,
+      key.sessionId,
+      key.threadId,
+      expectedArchivedSeq,
+      nextArchivedSeq,
+      nextArchivedSeq,
+      nextArchivedSeq,
+      nextArchivedSeq,
+      freezeFlag,
+      nextArchivedSeq,
+      freezeFlag,
+      nextArchivedSeq,
+    )
+    .run();
+  if (!res?.meta?.changes) {
+    throw new Error("CAS_CONFLICT: archive watermark guard rejected");
+  }
+  return readThreadHead(db, key.workspaceId, key.sessionId, key.threadId);
+}
+
+export async function gcArchivedEvents(db, key) {
+  const res = await db
+    .prepare(SQL_GC_ARCHIVED_EVENTS)
+    .bind(
+      key.workspaceId,
+      key.sessionId,
+      key.threadId,
+      key.workspaceId,
+      key.sessionId,
+      key.threadId,
+    )
+    .run();
+  return res?.meta?.changes ?? 0;
+}
+
 export async function casParkThreadForCalls(
   db,
   key,
@@ -313,4 +370,55 @@ export async function casParkThreadForCalls(
       .bind(nowMs, nowMs, key.workspaceId, key.sessionId, key.threadId, epoch, ownerId),
   ]);
   return readThreadHead(db, key.workspaceId, key.sessionId, key.threadId);
+}
+
+export async function casCommitArchiveWatermark(
+  db,
+  key,
+  expectedArchivedSeq,
+  nextArchivedSeq,
+  manifestKey,
+  allowDormantFreeze,
+  nowMs,
+) {
+  const freezeFlag = allowDormantFreeze ? 1 : 0;
+  const res = await db
+    .prepare(SQL_COMMIT_ARCHIVE_WATERMARK)
+    .bind(
+      nextArchivedSeq,
+      manifestKey,
+      nowMs,
+      key.workspaceId,
+      key.sessionId,
+      key.threadId,
+      expectedArchivedSeq,
+      nextArchivedSeq,
+      nextArchivedSeq,
+      nextArchivedSeq,
+      nextArchivedSeq,
+      freezeFlag,
+      nextArchivedSeq,
+      freezeFlag,
+      nextArchivedSeq,
+    )
+    .run();
+  if (!res?.meta?.changes) {
+    throw new Error("CAS_CONFLICT: archive watermark guard rejected");
+  }
+  return readThreadHead(db, key.workspaceId, key.sessionId, key.threadId);
+}
+
+export async function gcArchivedEvents(db, key) {
+  const res = await db
+    .prepare(SQL_GC_ARCHIVED_EVENTS)
+    .bind(
+      key.workspaceId,
+      key.sessionId,
+      key.threadId,
+      key.workspaceId,
+      key.sessionId,
+      key.threadId,
+    )
+    .run();
+  return res?.meta?.changes ?? 0;
 }

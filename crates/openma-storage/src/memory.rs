@@ -686,6 +686,73 @@ impl StoragePort for InMemoryStorage {
         Ok((h.clone(), rec))
     }
 
+    async fn commit_archive_watermark(
+        &self,
+        key: &ThreadKey,
+        expected_archived_seq: u64,
+        next_archived_seq: u64,
+        manifest_key: &str,
+        allow_dormant_freeze: bool,
+        now_ms: i64,
+    ) -> Result<SessionThreadHead, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let sc = scope(key);
+        let head = guard
+            .heads
+            .get_mut(&sc)
+            .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))?;
+        let active_ok = !allow_dormant_freeze && next_archived_seq <= head.base_seq;
+        let freeze_ok = allow_dormant_freeze
+            && head.phase == "idle"
+            && head.settled_seq == head.applied_seq
+            && head.calls_settled_seq == head.applied_seq
+            && next_archived_seq == head.applied_seq;
+        if head.archived_seq != expected_archived_seq
+            || head.open_calls_count != 0
+            || next_archived_seq <= head.archived_seq
+            || next_archived_seq > head.applied_seq
+            || next_archived_seq > head.settled_seq
+            || next_archived_seq > head.calls_settled_seq
+            || (!active_ok && !freeze_ok)
+        {
+            return Err(StorageError::CasConflict {
+                entity: "session_threads",
+                detail: format!(
+                    "archive watermark guard rejected: archived_seq={} (expected {expected_archived_seq}), next={next_archived_seq}, base={}, applied={}, settled={}, calls_settled={}, open_calls={}, phase={}, freeze={allow_dormant_freeze}",
+                    head.archived_seq,
+                    head.base_seq,
+                    head.applied_seq,
+                    head.settled_seq,
+                    head.calls_settled_seq,
+                    head.open_calls_count,
+                    head.phase
+                ),
+            });
+        }
+        head.archived_seq = next_archived_seq;
+        head.archive_manifest_key = Some(manifest_key.to_string());
+        head.updated_at_ms = now_ms;
+        Ok(head.clone())
+    }
+
+    async fn gc_archived_events(&self, key: &ThreadKey) -> Result<u64, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let sc = scope(key);
+        let archived_seq = guard
+            .heads
+            .get(&sc)
+            .map_or(0, |head| head.archived_seq);
+        if archived_seq == 0 {
+            return Ok(0);
+        }
+        let Some(bucket) = guard.events.get_mut(&sc) else {
+            return Ok(0);
+        };
+        let before = bucket.len();
+        bucket.retain(|ev| ev.thread_seq > archived_seq);
+        Ok((before - bucket.len()) as u64)
+    }
+
     async fn put_kv(
         &self,
         namespace: &str,

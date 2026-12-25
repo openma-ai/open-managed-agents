@@ -21,6 +21,8 @@ async function main() {
   assert.ok(ddl.parsed.result.statements.length >= 18);
   const fullSql = ddl.parsed.result.statements.join("\n");
   assert.equal(/FOREIGN\s+KEY/i.test(fullSql), false, "zero foreign keys allowed");
+  assert.ok(fullSql.includes("archived_seq"), "session_threads DDL must include archived_seq");
+  assert.ok(fullSql.includes("archive_manifest_key"), "session_threads DDL must include archive_manifest_key");
 
   // 2. Verify /healthz works without DB configured (status=ok, wasm parity passed)
   const healthRes = await handleRequest(new Request("https://local.test/healthz"), { env: {} });
@@ -38,6 +40,10 @@ async function main() {
   assert.equal(
     health.wasm.ilvm_parity.model_stream_anti_vacuity_rejected,
     "INV_MSP_NO_TRUNCATED_TOOL_DISPATCH",
+  );
+  assert.equal(
+    health.wasm.ilvm_parity.event_log_tiering_anti_vacuity_rejected,
+    "INV_ELT_NEVER_DELETE_UNARCHIVED",
   );
 
   // 3. Verify /internal/wasm-bench runs 20 iterations locally with sub-ms dispatch
