@@ -29,6 +29,7 @@ import {
   type OpenMAAgentConnector,
   type OpenMAEvent,
 } from "@openma/common/agent-contract";
+import { createHash } from "node:crypto";
 import { managedEventToOpenMA } from "@openma/common/agent-contract/managed";
 import { OPERATION_CALL_METHOD, type AgentTool } from "@openma/matter/agent";
 import type { OmaClient, OmaEvent } from "./oma-client.js";
@@ -98,6 +99,14 @@ type Next =
   | { readonly kind: "event"; readonly result: IteratorResult<OmaEvent> }
   | { readonly kind: "call" };
 
+/** The Idempotency-Key of the `user.message` that starts a Turn. It covers
+ * the message itself: content built from outside input (an image that failed
+ * to download the first time) can differ on redelivery, and OpenMA refuses a
+ * reused key with different input, which would fail that Turn on every retry.
+ * A changed message is appended once more instead, as before keys were sent. */
+export const turnIdempotencyKey = (turnId: string, message: Record<string, unknown>): string =>
+  `matter-turn:${turnId}:${createHash("sha256").update(JSON.stringify(message), "utf8").digest("base64url")}`;
+
 const userMessage = (content: AgentContent): Record<string, unknown> => ({
   type: "user.message",
   content:
@@ -111,7 +120,9 @@ export const createOpenMAConnector = (
   const now = options.now ?? (() => new Date());
   const { client, bridge } = options;
   /** The `user.message` event that started each Turn, so a repeated turnId
-   * replays it; null when the server returned no id for it. */
+   * replays it; null when the server returned no id for it. This is only the
+   * same-instance fast path: a restarted host or another replica finds the
+   * Turn's message through its idempotency key instead. */
   const turnStarts = new Map<string, string | null>();
 
   /** The logged events after `eventId`, oldest first. */
@@ -203,8 +214,18 @@ export const createOpenMAConnector = (
     if (known === undefined) {
       await bridge.setTools(input.sessionId, [...tools.values()]);
       const content = options.content === undefined ? input.content : await options.content(input.content);
-      const sent = await client.sendEvents(omaSessionId, [userMessage(content)]);
-      turnStarts.set(input.turnId, sent[0]?.id ?? null);
+      // The kernel's turnId is deterministic, so a Turn redelivered after a
+      // crash reaches a connector that never saw it. The key makes OpenMA
+      // return the Turn's original message instead of appending it again
+      // (when the message is unchanged);
+      // replay what was logged after it, since the stream only has new events.
+      const start = userMessage(content);
+      const sent = await client.sendEvents(omaSessionId, [start], {
+        idempotencyKey: turnIdempotencyKey(input.turnId, start),
+      });
+      const started = sent[0]?.id ?? null;
+      turnStarts.set(input.turnId, started);
+      if (started !== null) backlog = await eventsAfter(omaSessionId, started);
     } else if (known !== null) {
       backlog = await eventsAfter(omaSessionId, known);
     }
