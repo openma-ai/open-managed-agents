@@ -452,11 +452,13 @@ async fn main() {
     let default_llm = resolve_default_llm_preset();
     let mut role = HostRole::All;
     let mut emit_ddl: Option<SqlDialect> = None;
-    let default_db = if cfg!(feature = "db-sqlite") {
-        "sqlite::memory:"
-    } else {
-        "inmemory://"
-    };
+    let default_db = option_env!("OPENMA_PRESET_DB_URL").unwrap_or_else(|| {
+        if cfg!(feature = "db-sqlite") {
+            "sqlite::memory:"
+        } else {
+            "inmemory://"
+        }
+    });
     let mut db_url = std::env::var("OPENMA_DB_URL").unwrap_or_else(|_| default_db.into());
     let mut bind_addr =
         std::env::var("OPENMA_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
