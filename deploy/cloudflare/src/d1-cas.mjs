@@ -45,7 +45,10 @@ export function closesOpenCall(eventType) {
   return (
     eventType === "user.custom_tool_result" ||
     eventType === "user.mcp_tool_result" ||
-    eventType === "user.tool_confirmation"
+    eventType === "user.env_tool_result" ||
+    eventType === "user.tool_confirmation" ||
+    eventType === "user.server_tool_result" ||
+    eventType === "user.code_step_result"
   );
 }
 

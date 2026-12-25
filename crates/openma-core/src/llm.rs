@@ -15,7 +15,7 @@
 //! (`INV-S13` / `INV-L11`, Z3 `PROVED_UNBOUNDED`, 7/7 mutants killed): truncated streams
 //! (`length` / `max_tokens` / `MAX_TOKENS` / `incomplete`) NEVER dispatch partial tool calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -536,6 +536,7 @@ fn build_turn_messages(belief: &Belief, registry: &DynamicToolRegistry) -> Vec<T
         .get("events")
         .and_then(|v| v.as_array())
     {
+        let mut seen_tool_results: BTreeSet<String> = BTreeSet::new();
         for ev in events {
             let etype = ev["type"].as_str().unwrap_or("");
             let payload = &ev["payload"];
@@ -569,8 +570,16 @@ fn build_turn_messages(belief: &Belief, registry: &DynamicToolRegistry) -> Vec<T
                 }
                 "agent.tool_use" => {
                     let call_id = payload["call_id"].as_str().unwrap_or("call_0").to_string();
-                    let name = payload["name"].as_str().unwrap_or("bash").to_string();
-                    let input = payload.get("input").cloned().unwrap_or(serde_json::json!({}));
+                    let name = payload["name"]
+                        .as_str()
+                        .or_else(|| payload["tool_name"].as_str())
+                        .unwrap_or("bash")
+                        .to_string();
+                    let input = payload
+                        .get("input")
+                        .or_else(|| payload.get("params"))
+                        .cloned()
+                        .unwrap_or(serde_json::json!({}));
                     call_wire_names.insert(call_id.clone(), name.clone());
                     if let Some(TurnMsg::AssistantToolUses(uses)) = msgs.last_mut() {
                         uses.push((call_id, name, input));
@@ -584,6 +593,7 @@ fn build_turn_messages(belief: &Belief, registry: &DynamicToolRegistry) -> Vec<T
                     let tool = payload["tool_name"].as_str().unwrap_or("").to_string();
                     let args = payload
                         .get("arguments")
+                        .or_else(|| payload.get("params"))
                         .cloned()
                         .unwrap_or(serde_json::json!({}));
                     let (wire_name, wire_input) = if let Some(wn) =
@@ -609,16 +619,26 @@ fn build_turn_messages(belief: &Belief, registry: &DynamicToolRegistry) -> Vec<T
                         )]));
                     }
                 }
-                "agent.tool_result" => {
+                "agent.tool_result" | "user.custom_tool_result" | "user.env_tool_result" => {
                     let call_id = payload["call_id"].as_str().unwrap_or("call_0").to_string();
+                    if !seen_tool_results.insert(call_id.clone()) {
+                        continue;
+                    }
                     let wire_name = call_wire_names
                         .get(&call_id)
                         .cloned()
                         .unwrap_or_else(|| {
-                            payload["name"].as_str().unwrap_or("tool").to_string()
+                            payload["name"]
+                                .as_str()
+                                .or_else(|| payload["tool_name"].as_str())
+                                .unwrap_or("tool")
+                                .to_string()
                         });
                     let content = serde_json::to_string(
-                        payload.get("observation").unwrap_or(payload),
+                        payload
+                            .get("observation")
+                            .or_else(|| payload.get("output"))
+                            .unwrap_or(payload),
                     )
                     .unwrap_or_else(|_| "{}".to_string());
                     if let Some(TurnMsg::ToolResults(res)) = msgs.last_mut() {
@@ -627,8 +647,11 @@ fn build_turn_messages(belief: &Belief, registry: &DynamicToolRegistry) -> Vec<T
                         msgs.push(TurnMsg::ToolResults(vec![(call_id, wire_name, content)]));
                     }
                 }
-                "agent.mcp_tool_result" => {
+                "agent.mcp_tool_result" | "user.mcp_tool_result" => {
                     let call_id = payload["call_id"].as_str().unwrap_or("call_mcp").to_string();
+                    if !seen_tool_results.insert(call_id.clone()) {
+                        continue;
+                    }
                     let srv = payload["server_name"].as_str().unwrap_or("");
                     let tool = payload["tool_name"].as_str().unwrap_or("");
                     let wire_name = call_wire_names
@@ -636,7 +659,10 @@ fn build_turn_messages(belief: &Belief, registry: &DynamicToolRegistry) -> Vec<T
                         .cloned()
                         .unwrap_or_else(|| "mcp_call".to_string());
                     let raw_json = serde_json::to_string(
-                        payload.get("observation").unwrap_or(payload),
+                        payload
+                            .get("observation")
+                            .or_else(|| payload.get("output"))
+                            .unwrap_or(payload),
                     )
                     .unwrap_or_else(|_| "{}".to_string());
                     let framed = format!(
@@ -1504,9 +1530,23 @@ impl LlmStreamSession {
                     }
                 }
                 "message_delta" => {
-                    self.output_tokens = v["usage"]["output_tokens"]
-                        .as_u64()
-                        .unwrap_or(self.output_tokens);
+                    let u = &v["usage"];
+                    if let Some(inp) = u["input_tokens"].as_u64()
+                        && inp > 0
+                    {
+                        self.input_tokens = self.input_tokens.max(inp);
+                    }
+                    self.output_tokens = u["output_tokens"].as_u64().unwrap_or(self.output_tokens);
+                    if let Some(cr) = u["cache_read_input_tokens"].as_u64()
+                        && cr > 0
+                    {
+                        self.cache_read_input_tokens = self.cache_read_input_tokens.max(cr);
+                    }
+                    if let Some(cc) = u["cache_creation_input_tokens"].as_u64()
+                        && cc > 0
+                    {
+                        self.cache_creation_input_tokens = self.cache_creation_input_tokens.max(cc);
+                    }
                     if let Some(sr) = v["delta"]["stop_reason"].as_str() {
                         self.finish_reason = Some(sr.to_string());
                     }
@@ -2099,5 +2139,91 @@ mod tests {
         );
         let err = eof_sess.finish().unwrap_err();
         assert!(err.contains("unclosed_tool_args_at_eof"), "got: {err}");
+    }
+
+    #[test]
+    fn anthropic_sse_captures_message_delta_input_and_cache_tokens_and_multiturn_custom_tool_results()
+    {
+        // 1. MiniMax-M4 Anthropic-compatible SSE reports `input_tokens: 0` in `message_start`
+        //    and final `input_tokens` + `cache_read_input_tokens` in `message_delta.usage`.
+        let belief = sample_belief("Read Cargo.toml");
+        let minimax_sse = [
+            r#"data: {"type":"message_start","message":{"id":"msg_mm","model":"MiniMax-M4","usage":{"input_tokens":0,"output_tokens":0}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_mm_1","name":"read_file","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"Cargo.toml\"}"}}"#,
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":308,"output_tokens":29,"cache_read_input_tokens":128}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ]
+        .join("\n");
+        let out = parse_llm_http_response(
+            "anthropic",
+            "MiniMax-M4",
+            0,
+            &belief,
+            "text/event-stream",
+            &minimax_sse,
+        )
+        .unwrap();
+        assert_eq!(out.input_tokens, 308);
+        assert_eq!(out.output_tokens, 29);
+        assert_eq!(out.cache_read_input_tokens, 128);
+        assert!(out.cost_picodollars > 0, "MiniMax-M4 must incur deterministic picodollar cost");
+        match out.proposal {
+            Proposal::InvokeAction(act) => {
+                assert_eq!(act.id, "call_mm_1");
+                assert_eq!(act.kind, "read_file");
+                assert_eq!(act.params["path"], "Cargo.toml");
+            }
+            other => panic!("expected InvokeAction, got {other:?}"),
+        }
+
+        // 2. Multi-turn Cold Hibernation belief (`agent.tool_use` + `user.custom_tool_result` +
+        //    duplicate `agent.tool_result` + `compaction_summary`) maps cleanly to paired
+        //    Anthropic `assistant(tool_use)` -> `user(tool_result)` with deduplication!
+        let multi_belief = Belief {
+            thread_id: "main".to_string(),
+            history_watermark: 5,
+            active_options: Vec::new(),
+            ambiguous_unreconciled: false,
+            projected_context: serde_json::json!({
+                "compaction_summary": "Prior context summary: project is OpenMA v2.",
+                "last_user_prompt": "Read Cargo.toml",
+                "events": [
+                    { "type": "user.message", "payload": { "text": "Read Cargo.toml" } },
+                    { "type": "agent.tool_use", "payload": { "call_id": "call_mm_1", "tool_name": "read_file", "params": { "path": "Cargo.toml" } } },
+                    { "type": "user.custom_tool_result", "payload": { "call_id": "call_mm_1", "output": { "content": "[workspace]\nversion = \"2.0.0\"" } } },
+                    { "type": "agent.tool_result", "payload": { "call_id": "call_mm_1", "observation": { "content": "duplicate should be ignored" } } }
+                ]
+            }),
+            remaining_budget: crate::pomdp::Budget::new(8, 1_000_000_000),
+        };
+        let cfg = LlmRequestConfig {
+            provider: "anthropic".to_string(),
+            model: "MiniMax-M4".to_string(),
+            api_key: "k_test".to_string(),
+            base_url: Some("https://api.minimaxi.com/anthropic".to_string()),
+            stream: true,
+            max_tokens: Some(512),
+        };
+        let (req, _reg) = build_llm_http_request(&cfg, &multi_belief).unwrap();
+        assert_eq!(req.url, "https://api.minimaxi.com/anthropic/v1/messages");
+        let messages = req.body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "must alternate user -> assistant(tool_use) -> user(tool_result)");
+        assert_eq!(messages[0]["role"], "user");
+        assert!(messages[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[Compacted conversation summary]"));
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+        assert_eq!(messages[1]["content"][0]["id"], "call_mm_1");
+        assert_eq!(messages[1]["content"][0]["name"], "read_file");
+        assert_eq!(messages[2]["role"], "user");
+        let tool_results = messages[2]["content"].as_array().unwrap();
+        assert_eq!(tool_results.len(), 1, "duplicate call_id must be deduplicated");
+        assert_eq!(tool_results[0]["type"], "tool_result");
+        assert_eq!(tool_results[0]["tool_use_id"], "call_mm_1");
+        assert!(tool_results[0]["content"].as_str().unwrap().contains("2.0.0"));
     }
 }

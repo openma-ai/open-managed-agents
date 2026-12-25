@@ -4,13 +4,29 @@
  * Works identically against local `vercel dev` and live `https://*.vercel.app`.
  *
  * Usage:
- *   node deploy/vercel/test-live.mjs <base-url> [api-key]
+ *   node deploy/vercel/test-live.mjs <base-url> [api-key] [--llm-model MiniMax-M4] [--llm-provider anthropic]
  */
 
 import assert from "node:assert/strict";
 
-const BASE = (process.argv[2] || "http://127.0.0.1:3000").replace(/\/+$/, "");
-const API_KEY = process.argv[3] || process.env.OPENMA_API_KEY || "oma_dev_local";
+const rawArgs = process.argv.slice(2);
+const positional = [];
+let llmModel = null;
+let llmProvider = "anthropic";
+for (let i = 0; i < rawArgs.length; i += 1) {
+  if (rawArgs[i] === "--llm-model" && rawArgs[i + 1]) {
+    llmModel = rawArgs[i + 1];
+    i += 1;
+  } else if (rawArgs[i] === "--llm-provider" && rawArgs[i + 1]) {
+    llmProvider = rawArgs[i + 1];
+    i += 1;
+  } else {
+    positional.push(rawArgs[i]);
+  }
+}
+
+const BASE = (positional[0] || "http://127.0.0.1:3000").replace(/\/+$/, "");
+const API_KEY = positional[1] || process.env.OPENMA_API_KEY || "oma_dev_local";
 
 async function req(method, path, body, auth = true) {
   const t0 = performance.now();
@@ -177,6 +193,173 @@ async function main() {
   console.log(
     `  OK CMA page=[1,2]->next_page->[3,4] (has_more=false) | SSE drain ok | head applied=4 settled=4 phase=idle | lease epoch=1 released | usage_events=1 | cron_tick ok\n`,
   );
+
+  if (llmModel) {
+    console.log(
+      `==> [6/6] Live LLM (${llmProvider}/${llmModel}) Multi-Turn Tool Call + Cold Hibernation + Compaction${health.json.blob_backend && health.json.blob_backend !== "none" ? ` + Cold Offload (${health.json.blob_backend})` : ""}`,
+    );
+    const lSuffix = `llm_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
+    const lAgt = await req("POST", "/v1/agents", {
+      agent_id: `agt_vc_${lSuffix}`,
+      name: `Live Vercel ${llmModel} Agent`,
+      provider: llmProvider,
+      model: llmModel,
+      spec: {
+        system_prompt:
+          "You are a concise verification assistant. When asked to inspect a file, ALWAYS call the `read_file` tool first before answering. Answer briefly in plain text.",
+        max_tokens: 512,
+      },
+    });
+    assert.equal(lAgt.status, 201, `create llm agent failed: ${JSON.stringify(lAgt.json)}`);
+
+    const lSess = await req("POST", "/v1/sessions", {
+      session_id: `sess_vc_${lSuffix}`,
+      agent_id: lAgt.json.agent_id,
+      config: { shield_level: "Standard", max_steps: 8 },
+    });
+    assert.equal(lSess.status, 201, `create llm session failed: ${JSON.stringify(lSess.json)}`);
+    const sid = lSess.json.session_id;
+
+    const turn1 = await req("POST", `/v1/sessions/${sid}/events`, {
+      thread_id: "main",
+      events: [
+        {
+          type: "user.message",
+          payload: {
+            text: "Use the `read_file` tool to read `Cargo.toml` and tell me the workspace codename.",
+          },
+        },
+      ],
+    });
+    assert.equal(turn1.status, 201, `turn1 append failed: ${JSON.stringify(turn1.json)}`);
+
+    let t1Events = [];
+    let t1Head = null;
+    const t1Deadline = Date.now() + 45_000;
+    while (Date.now() < t1Deadline) {
+      const h = await req("GET", `/v1/sessions/${sid}/threads/main`);
+      t1Head = h.json;
+      if (t1Head.phase === "requires_action" || (Number(t1Head.applied_seq) >= 3 && t1Head.phase === "idle" && t1Head.ready_kind === "none")) {
+        const list = await req("GET", `/v1/sessions/${sid}/events?thread_id=main&after_seq=0`);
+        t1Events = list.json.data || [];
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.equal(t1Head?.phase, "requires_action", `expected requires_action, got ${JSON.stringify(t1Head)}`);
+    assert.equal(t1Head.lease.owner_id, null, "lease must be released during Cold Hibernation");
+    const toolUse = t1Events.find((e) => e.event_type === "agent.tool_use");
+    assert.ok(toolUse, `expected agent.tool_use, got ${JSON.stringify(t1Events)}`);
+    assert.equal(toolUse.payload.llm_mode, "wasm_wire_provider");
+    assert.equal(toolUse.payload.name, "read_file");
+    console.log(
+      `  OK Turn 1a Tool Call + Cold Hibernation | tool=${toolUse.payload.name}(${JSON.stringify(toolUse.payload.input)}) | phase=${t1Head.phase} | lease=released | usage=${JSON.stringify(toolUse.payload.usage)}`,
+    );
+
+    const codename = `VERCEL-ORBIT-${lSuffix.slice(-4).toUpperCase()}`;
+    const toolRes = await req("POST", `/v1/sessions/${sid}/events`, {
+      thread_id: "main",
+      events: [
+        {
+          type: "user.custom_tool_result",
+          payload: {
+            call_id: toolUse.payload.call_id,
+            name: toolUse.payload.name,
+            output: {
+              path: "Cargo.toml",
+              content: `[workspace]\nname = "open-managed-agents"\ncodename = "${codename}"\nversion = "2.0.0"\n`,
+            },
+          },
+        },
+      ],
+    });
+    assert.equal(toolRes.status, 201);
+
+    let t1bEvents = [];
+    const t1bDeadline = Date.now() + 45_000;
+    while (Date.now() < t1bDeadline) {
+      const h = await req("GET", `/v1/sessions/${sid}/threads/main`);
+      if (h.json.phase === "idle" && h.json.ready_kind === "none" && Number(h.json.applied_seq) > Number(t1Head.applied_seq) + 1) {
+        const list = await req("GET", `/v1/sessions/${sid}/events?thread_id=main&after_seq=0`);
+        t1bEvents = list.json.data || [];
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    const reply1 = [...t1bEvents].reverse().find((e) => e.event_type === "agent.message");
+    assert.ok(reply1, `expected Turn 1b agent.message, got ${JSON.stringify(t1bEvents)}`);
+    assert.ok(String(reply1.payload.content?.text || "").includes(codename), `missing codename ${codename}`);
+    console.log(
+      `  OK Turn 1b Wake -> Answer | usage=${JSON.stringify(reply1.payload.usage)} | text=${JSON.stringify(reply1.payload.content.text.slice(0, 140))}`,
+    );
+
+    const cmp = await req("POST", `/v1/sessions/${sid}/compact`, { thread_id: "main" });
+    assert.equal(cmp.status, 200, `compact failed: ${JSON.stringify(cmp.json)}`);
+    assert.equal(cmp.json.compacted, true);
+    console.log(
+      `  OK Compaction (INV-S11) | base_seq=0->${cmp.json.head.base_seq} | applied_seq=${cmp.json.head.applied_seq} | compacted_events=${cmp.json.compacted_events}`,
+    );
+
+    if (health.json.blob_backend && health.json.blob_backend !== "none") {
+      const actOff = await req("POST", `/v1/sessions/${sid}/threads/main/offload`, { mode: "active" });
+      assert.equal(actOff.status, 200, `active offload failed: ${JSON.stringify(actOff.json)}`);
+      assert.equal(actOff.json.offloaded, true);
+      assert.ok(Number(actOff.json.gc_deleted_rows) > 0, "active offload must GC hot rows");
+      const freeze = await req("POST", `/v1/sessions/${sid}/threads/main/offload`, { mode: "freeze" });
+      assert.equal(freeze.status, 200, `freeze failed: ${JSON.stringify(freeze.json)}`);
+      assert.equal(freeze.json.offloaded, true);
+      assert.ok(Number(freeze.json.gc_deleted_rows) >= 1, "dormant freeze must GC remaining hot summary row");
+      const stitched = await req("GET", `/v1/sessions/${sid}/events?thread_id=main&after_seq=0`);
+      assert.equal(stitched.status, 200);
+      assert.equal(
+        stitched.json.data.length,
+        Number(cmp.json.head.applied_seq),
+        `expected ${cmp.json.head.applied_seq} stitched events from ${actOff.json.backend}`,
+      );
+      console.log(
+        `  OK Cold Offload & Freeze (${actOff.json.backend}) | active_to=${actOff.json.archived_to_seq} (gc=${actOff.json.gc_deleted_rows}) | freeze_to=${freeze.json.archived_to_seq} (gc=${freeze.json.gc_deleted_rows}) | stitched=${stitched.json.data.length}/${cmp.json.head.applied_seq}`,
+      );
+    }
+
+    const preWakeSeq = Number(cmp.json.head.applied_seq);
+    const wake = await req("POST", `/v1/sessions/${sid}/events`, {
+      thread_id: "main",
+      events: [
+        {
+          type: "user.message",
+          payload: {
+            text: "Without calling any tool, repeat the exact workspace codename from our earlier Cargo.toml inspection.",
+          },
+        },
+      ],
+    });
+    assert.equal(wake.status, 201);
+
+    let t2Events = [];
+    const t2Deadline = Date.now() + 45_000;
+    while (Date.now() < t2Deadline) {
+      const h = await req("GET", `/v1/sessions/${sid}/threads/main`);
+      if (h.json.phase === "idle" && h.json.ready_kind === "none" && Number(h.json.applied_seq) > preWakeSeq + 1) {
+        const list = await req("GET", `/v1/sessions/${sid}/events?thread_id=main&after_seq=${preWakeSeq}`);
+        t2Events = list.json.data || [];
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    const reply2 = [...t2Events].reverse().find((e) => e.event_type === "agent.message");
+    assert.ok(reply2, `expected Turn 2 agent.message, got ${JSON.stringify(t2Events)}`);
+    if (health.json.blob_backend && health.json.blob_backend !== "none") {
+      assert.ok(
+        Number(reply2.payload.cold_hydrated_segments ?? 0) >= 1,
+        `expected cold_hydrated_segments >= 1 from ${health.json.blob_backend}, got ${JSON.stringify(reply2.payload)}`,
+      );
+    }
+    assert.ok(String(reply2.payload.content?.text || "").includes(codename), `Turn 2 missed ${codename}`);
+    console.log(
+      `  OK Turn 2 Wake-on-Write Lazy Hydration | cold_hydrated_segments=${reply2.payload.cold_hydrated_segments} | usage=${JSON.stringify(reply2.payload.usage)} | text=${JSON.stringify(reply2.payload.content.text.slice(0, 140))}\n`,
+    );
+  }
+
   console.log("ALL VERCEL SERVERLESS LIVE E2E TESTS PASSED!");
 }
 
