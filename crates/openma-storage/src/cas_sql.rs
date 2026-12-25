@@ -17,6 +17,8 @@ pub enum CasStatementKind {
     ParkThreadForCalls,
     ReleaseLeaseOnSettle,
     CommitCompactionBase,
+    CommitArchiveWatermark,
+    GcArchivedEvents,
 }
 
 fn p(dialect: SqlDialect, index: usize) -> String {
@@ -246,6 +248,57 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
             p13 = p(dialect, 13),
             p14 = p(dialect, 14),
             p15 = p(dialect, 15),
+        ),
+        // Atomic cold-tiering watermark CAS (`INV-S14`):
+        //  - freeze_flag == 0 (ActiveHot): strictly enforces `next_archived_seq <= base_seq`
+        //  - freeze_flag == 1 (DormantFullFreeze): requires quiescent idle thread through `applied_seq`
+        CasStatementKind::CommitArchiveWatermark => format!(
+            "UPDATE session_threads \
+             SET archived_seq = {p1}, \
+                 archive_manifest_key = {p2}, \
+                 updated_at_ms = {p3} \
+             WHERE workspace_id = {p4} AND session_id = {p5} AND thread_id = {p6} \
+               AND archived_seq = {p7} \
+               AND open_calls_count = 0 \
+               AND {p8} > archived_seq \
+               AND {p9} <= applied_seq \
+               AND {p10} <= settled_seq \
+               AND {p11} <= calls_settled_seq \
+               AND (({p12} = 0 AND {p13} <= base_seq) \
+                    OR ({p14} = 1 AND phase = 'idle' AND settled_seq = applied_seq \
+                        AND calls_settled_seq = applied_seq AND {p15} = applied_seq))",
+            p1 = p(dialect, 1),
+            p2 = p(dialect, 2),
+            p3 = p(dialect, 3),
+            p4 = p(dialect, 4),
+            p5 = p(dialect, 5),
+            p6 = p(dialect, 6),
+            p7 = p(dialect, 7),
+            p8 = p(dialect, 8),
+            p9 = p(dialect, 9),
+            p10 = p(dialect, 10),
+            p11 = p(dialect, 11),
+            p12 = p(dialect, 12),
+            p13 = p(dialect, 13),
+            p14 = p(dialect, 14),
+            p15 = p(dialect, 15),
+        ),
+        // Physical hot-table GC (`INV_ELT_NEVER_DELETE_UNARCHIVED`):
+        // deletes ONLY rows strictly `<= session_threads.archived_seq` across PG/MySQL/SQLite/D1.
+        CasStatementKind::GcArchivedEvents => format!(
+            "DELETE FROM session_events \
+             WHERE workspace_id = {p1} AND session_id = {p2} AND thread_id = {p3} \
+               AND thread_seq <= COALESCE( \
+                 (SELECT archived_seq FROM session_threads \
+                  WHERE workspace_id = {p4} AND session_id = {p5} AND thread_id = {p6}), \
+                 0 \
+               )",
+            p1 = p(dialect, 1),
+            p2 = p(dialect, 2),
+            p3 = p(dialect, 3),
+            p4 = p(dialect, 4),
+            p5 = p(dialect, 5),
+            p6 = p(dialect, 6),
         ),
     }
 }

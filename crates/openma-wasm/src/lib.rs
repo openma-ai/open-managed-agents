@@ -7,6 +7,7 @@
 
 use std::alloc::{Layout, alloc, dealloc};
 
+use openma_core::generated::event_log_tiering_v1 as elt;
 use openma_core::generated::model_stream_protocol_v1 as msp;
 use openma_core::generated::speculative_prefetch_v1 as sp;
 use openma_core::generated::thread_event_log_v1 as tel;
@@ -132,6 +133,19 @@ fn run_kernel_ilvm_parity_suite() -> serde_json::Value {
         .map(|(id, _)| id)
         .unwrap_or("");
 
+    let mut broken_elt = elt::EventLogTiering::initial();
+    broken_elt.applied_seq = 2;
+    broken_elt.settled_seq = 2;
+    broken_elt.base_seq = 2;
+    broken_elt.oss_uploaded_seq = 1;
+    broken_elt.archived_seq = 1;
+    broken_elt.hot_floor_seq = 2;
+    broken_elt.gc_runs = 1;
+    let elt_rejected = elt::check_state_invariants(&broken_elt)
+        .err()
+        .map(|(id, _)| id)
+        .unwrap_or("");
+
     serde_json::json!({
         "phase": format!("{:?}", t.state.phase),
         "ready_kind": format!("{:?}", t.state.ready_kind),
@@ -141,6 +155,7 @@ fn run_kernel_ilvm_parity_suite() -> serde_json::Value {
         "anti_vacuity_rejected": tel_rejected,
         "speculative_prefetch_anti_vacuity_rejected": sp_rejected,
         "model_stream_anti_vacuity_rejected": msp_rejected,
+        "event_log_tiering_anti_vacuity_rejected": elt_rejected,
     })
 }
 
@@ -311,6 +326,10 @@ mod tests {
         assert_eq!(
             parity["result"]["model_stream_anti_vacuity_rejected"],
             "INV_MSP_NO_TRUNCATED_TOOL_DISPATCH"
+        );
+        assert_eq!(
+            parity["result"]["event_log_tiering_anti_vacuity_rejected"],
+            "INV_ELT_NEVER_DELETE_UNARCHIVED"
         );
 
         // 2. PlanScoreboardDag over JSON (bit-for-bit identical to native Rust!)

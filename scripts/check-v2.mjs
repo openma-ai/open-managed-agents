@@ -84,6 +84,16 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/kernel/event_log_tiering.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/event_log_tiering_v1.rs",
+        generatedFile: "event_log_tiering_v1.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/environment_bond_lease.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -348,6 +358,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/speculative_prefetch.ilvm",
       250000,
       "!(a.finish == TruncatedLength && a.dispatched_actions) && !(b.stream_phase == Aborted && b.slot_state == Promoted)",
+    );
+    runComposeProof(
+      "Cross-Ring: Kernel EventLogTiering x EnvironmentBond",
+      "spec/protocols/kernel/event_log_tiering.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      250000,
+      "(a.hot_floor_seq <= a.archived_seq && a.archived_seq <= a.oss_uploaded_seq && ((a.tier_mode == ActiveHot) => (a.archived_seq <= a.base_seq))) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
     );
     runStrictAgNegativeProof();
 

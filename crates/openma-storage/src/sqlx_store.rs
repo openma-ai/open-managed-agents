@@ -87,8 +87,8 @@ fn ensure_thread_sql(dialect: SqlDialect) -> (String, String) {
             "INSERT IGNORE INTO session_threads \
              (workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, \
               last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, \
-              active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, updated_at_ms) \
-             VALUES ({p1}, {p2}, {p3}, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 'idle', 'none', NULL, 0, {p4})",
+              active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms) \
+             VALUES ({p1}, {p2}, {p3}, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 'idle', 'none', NULL, 0, 0, NULL, {p4})",
             p1 = p(dialect, 1),
             p2 = p(dialect, 2),
             p3 = p(dialect, 3),
@@ -98,8 +98,8 @@ fn ensure_thread_sql(dialect: SqlDialect) -> (String, String) {
             "INSERT INTO session_threads \
              (workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, \
               last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, \
-              active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, updated_at_ms) \
-             VALUES ({p1}, {p2}, {p3}, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 'idle', 'none', NULL, 0, {p4}) \
+              active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms) \
+             VALUES ({p1}, {p2}, {p3}, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 'idle', 'none', NULL, 0, 0, NULL, {p4}) \
              ON CONFLICT (workspace_id, session_id, thread_id) DO NOTHING",
             p1 = p(dialect, 1),
             p2 = p(dialect, 2),
@@ -242,6 +242,25 @@ impl SqlxSqliteStorage {
                 .await
                 .map_err(map_db_err)?;
         }
+        let cols: Vec<String> = sqlx::query("PRAGMA table_info(session_threads)")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_db_err)?
+            .into_iter()
+            .filter_map(|r| r.try_get::<String, _>("name").ok())
+            .collect();
+        if !cols.iter().any(|c| c == "archived_seq") {
+            sqlx::query("ALTER TABLE session_threads ADD COLUMN archived_seq BIGINT NOT NULL DEFAULT 0")
+                .execute(&self.pool)
+                .await
+                .map_err(map_db_err)?;
+        }
+        if !cols.iter().any(|c| c == "archive_manifest_key") {
+            sqlx::query("ALTER TABLE session_threads ADD COLUMN archive_manifest_key TEXT")
+                .execute(&self.pool)
+                .await
+                .map_err(map_db_err)?;
+        }
         Ok(())
     }
 }
@@ -265,6 +284,15 @@ impl SqlxPostgresStorage {
     pub async fn migrate(&self) -> Result<(), StorageError> {
         for stmt in render_v2_kernel_ddl(SqlDialect::Postgres) {
             sqlx::query(&stmt)
+                .execute(&self.pool)
+                .await
+                .map_err(map_db_err)?;
+        }
+        for alter in [
+            "ALTER TABLE session_threads ADD COLUMN IF NOT EXISTS archived_seq BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE session_threads ADD COLUMN IF NOT EXISTS archive_manifest_key TEXT",
+        ] {
+            sqlx::query(alter)
                 .execute(&self.pool)
                 .await
                 .map_err(map_db_err)?;
@@ -296,6 +324,26 @@ impl SqlxMysqlStorage {
                 .await
                 .map_err(map_db_err)?;
         }
+        for (col, def) in [
+            ("archived_seq", "BIGINT NOT NULL DEFAULT 0"),
+            ("archive_manifest_key", "VARCHAR(191) COLLATE utf8mb4_bin"),
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'session_threads' AND COLUMN_NAME = ?",
+            )
+            .bind(col)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_db_err)?;
+            if exists == 0 {
+                let alter = format!("ALTER TABLE session_threads ADD COLUMN {col} {def}");
+                sqlx::query(&alter)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+            }
+        }
         Ok(())
     }
 }
@@ -315,7 +363,7 @@ macro_rules! impl_sqlx_storage {
                     "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, \
                             calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, \
                             outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, \
-                            wake_at_ms, open_calls_count, updated_at_ms \
+                            wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms \
                      FROM session_threads \
                      WHERE workspace_id = {p1} AND session_id = {p2} AND thread_id = {p3}",
                     p1 = p(d, 1),
@@ -348,6 +396,8 @@ macro_rules! impl_sqlx_storage {
                     ready_kind: get_text(&row, "ready_kind")?,
                     wake_at_ms: row.get::<Option<i64>, _>("wake_at_ms"),
                     open_calls_count: row.get::<i64, _>("open_calls_count") as u64,
+                    archived_seq: row.get::<i64, _>("archived_seq") as u64,
+                    archive_manifest_key: get_opt_text(&row, "archive_manifest_key")?,
                     updated_at_ms: row.get::<i64, _>("updated_at_ms"),
                 })
             }
@@ -1030,7 +1080,8 @@ macro_rules! impl_sqlx_storage {
                     "SELECT t.workspace_id, t.session_id, t.thread_id, t.applied_seq, t.base_seq, \
                             t.settled_seq, t.calls_settled_seq, t.last_input_seq, t.consumed_input_seq, \
                             t.outcome_seq, t.outcome_iteration, t.interrupt_seq, t.active_turn_id, \
-                            t.phase, t.ready_kind, t.wake_at_ms, t.open_calls_count, t.updated_at_ms, \
+                            t.phase, t.ready_kind, t.wake_at_ms, t.open_calls_count, \
+                            t.archived_seq, t.archive_manifest_key, t.updated_at_ms, \
                             l.epoch AS lease_epoch \
                      FROM session_threads t \
                      JOIN session_thread_leases l \
@@ -1069,6 +1120,8 @@ macro_rules! impl_sqlx_storage {
                             ready_kind: get_text(&row, "ready_kind")?,
                             wake_at_ms: row.get("wake_at_ms"),
                             open_calls_count: row.get::<i64, _>("open_calls_count") as u64,
+                            archived_seq: row.get::<i64, _>("archived_seq") as u64,
+                            archive_manifest_key: get_opt_text(&row, "archive_manifest_key")?,
                             updated_at_ms: row.get("updated_at_ms"),
                         };
                         let key = ThreadKey::new(&head.workspace_id, &head.session_id, &head.thread_id);
@@ -1464,6 +1517,69 @@ macro_rules! impl_sqlx_storage {
                     created_at_ms: compaction_event.created_at_ms,
                 };
                 Ok((head, rec))
+            }
+
+            async fn commit_archive_watermark(
+                &self,
+                key: &ThreadKey,
+                expected_archived_seq: u64,
+                next_archived_seq: u64,
+                manifest_key: &str,
+                allow_dormant_freeze: bool,
+                now_ms: i64,
+            ) -> Result<SessionThreadHead, StorageError> {
+                let d = $dialect;
+                let sql = render_cas_sql(d, CasStatementKind::CommitArchiveWatermark);
+                let next = next_archived_seq as i64;
+                let freeze_flag: i64 = if allow_dormant_freeze { 1 } else { 0 };
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+                let res = sqlx::query(&sql)
+                    .bind(next)
+                    .bind(manifest_key)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(expected_archived_seq as i64)
+                    .bind(next)
+                    .bind(next)
+                    .bind(next)
+                    .bind(next)
+                    .bind(freeze_flag)
+                    .bind(next)
+                    .bind(freeze_flag)
+                    .bind(next)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                if res.rows_affected() != 1 {
+                    tx.rollback().await.map_err(map_db_err)?;
+                    return Err(StorageError::CasConflict {
+                        entity: "session_threads",
+                        detail: format!(
+                            "commit_archive_watermark CAS rejected for archived_seq={expected_archived_seq} -> {next_archived_seq} (freeze={allow_dormant_freeze})"
+                        ),
+                    });
+                }
+                let head = Self::select_head_with(&mut *tx, key).await?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(head)
+            }
+
+            async fn gc_archived_events(&self, key: &ThreadKey) -> Result<u64, StorageError> {
+                let d = $dialect;
+                let sql = render_cas_sql(d, CasStatementKind::GcArchivedEvents);
+                let res = sqlx::query(&sql)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(res.rows_affected())
             }
 
             async fn put_kv(

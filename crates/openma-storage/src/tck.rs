@@ -702,4 +702,91 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
     store.record_usage_event(ue.clone()).await.expect("record_usage_event");
     assert_eq!(store.list_usage_events(&ws, Some(&sess)).await.unwrap(), vec![ue]);
     assert_eq!(store.list_usage_events(&ws, Some("sess_other")).await.unwrap().len(), 0);
+
+    // 10. Cold-tiering archive watermark CAS & physical GC (`INV-S14`) across all 4 dialects!
+    // At this point `main_key` has `applied_seq == 4`, `base_seq == 3`, `settled_seq == 4`,
+    // `phase == "idle"`, `open_calls_count == 0`, `archived_seq == 0`.
+    let pre_arc = store.read_head(&main_key).await.unwrap();
+    assert_eq!(pre_arc.archived_seq, 0);
+    assert_eq!(pre_arc.archive_manifest_key, None);
+
+    // (a) Active mode MUST reject crossing `base_seq` (`applied_seq=4 > base_seq=3`)!
+    assert!(matches!(
+        store
+            .commit_archive_watermark(
+                &main_key,
+                0,
+                pre_arc.applied_seq,
+                "events/bad/manifest.json",
+                false,
+                50_000,
+            )
+            .await,
+        Err(StorageError::CasConflict { .. })
+    ));
+
+    // (b) Active mode accepts advancing `archived_seq = base_seq` (`0 -> 3`) and GC deletes ONLY `<= 3`!
+    let arc1 = store
+        .commit_archive_watermark(
+            &main_key,
+            0,
+            pre_arc.base_seq,
+            &format!("events/{ws}/{sess}/main/manifest-3.json"),
+            false,
+            50_010,
+        )
+        .await
+        .expect("active commit_archive_watermark");
+    assert_eq!(arc1.archived_seq, pre_arc.base_seq);
+    assert_eq!(
+        arc1.archive_manifest_key.as_deref(),
+        Some(format!("events/{ws}/{sess}/main/manifest-3.json").as_str())
+    );
+
+    // Stale expected_archived_seq=0 MUST conflict!
+    assert!(matches!(
+        store
+            .commit_archive_watermark(
+                &main_key,
+                0,
+                pre_arc.applied_seq,
+                "events/stale/manifest.json",
+                true,
+                50_015,
+            )
+            .await,
+        Err(StorageError::CasConflict { .. })
+    ));
+
+    let deleted1 = store.gc_archived_events(&main_key).await.expect("gc_archived_events active");
+    assert_eq!(deleted1, pre_arc.base_seq);
+    let hot_after_active = store.list_thread_events(&main_key, 0).await.unwrap();
+    assert_eq!(
+        hot_after_active.len(),
+        1,
+        "only seq 4 (session.compaction > base_seq) must remain in hot SQL"
+    );
+    assert_eq!(hot_after_active[0].thread_seq, pre_arc.applied_seq);
+
+    // (c) Dormant full freeze advances `archived_seq` to `applied_seq` (4) and GC leaves 0 hot rows!
+    let arc2 = store
+        .commit_archive_watermark(
+            &main_key,
+            pre_arc.base_seq,
+            pre_arc.applied_seq,
+            &format!("events/{ws}/{sess}/main/manifest-4.json"),
+            true,
+            50_020,
+        )
+        .await
+        .expect("dormant freeze commit_archive_watermark");
+    assert_eq!(arc2.archived_seq, pre_arc.applied_seq);
+    let deleted2 = store.gc_archived_events(&main_key).await.expect("gc_archived_events freeze");
+    assert_eq!(deleted2, 1);
+    assert!(
+        store.list_thread_events(&main_key, 0).await.unwrap().is_empty(),
+        "dormant full freeze + GC must leave 0 hot SQL event rows"
+    );
+    // Idempotent second GC deletes 0 rows
+    assert_eq!(store.gc_archived_events(&main_key).await.unwrap(), 0);
 }
