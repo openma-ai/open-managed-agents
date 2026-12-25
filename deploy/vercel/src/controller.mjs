@@ -113,10 +113,18 @@ export function resolveProviderCredentials(provider, env = {}, spec = {}) {
 }
 
 export function buildProjectedBelief(threadId, events, promptText, budget, spec = {}) {
+  const latestCompaction = [...events].reverse().find((e) => e.event_type === "session.compaction");
+  const activeEvents = events.filter((e) => e.event_type !== "session.compaction");
   const projectedContext = {
     last_user_prompt: promptText,
-    events: events.slice(-64).map((e) => ({ type: e.event_type, payload: e.payload })),
+    events: activeEvents.slice(-64).map((e) => ({ type: e.event_type, payload: e.payload })),
   };
+  if (typeof latestCompaction?.payload?.summary === "string" && latestCompaction.payload.summary) {
+    projectedContext.compaction_summary = latestCompaction.payload.summary;
+  }
+  if (latestCompaction?.payload?.checkpoint) {
+    projectedContext.compaction_checkpoint = latestCompaction.payload.checkpoint;
+  }
   if (typeof spec?.system_prompt === "string" && spec.system_prompt.trim()) {
     projectedContext.system_prompt = spec.system_prompt;
   }
@@ -188,7 +196,7 @@ export async function executeStatelessControllerStep(pool, target, runtimeOpts =
     : "AskBeforeMutate";
 
   const rowsRes = await pool.query(
-    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq >= $4 ORDER BY thread_seq ASC",
+    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq > $4 ORDER BY thread_seq ASC",
     [key.workspaceId, key.sessionId, key.threadId, head.base_seq],
   );
   const events = (rowsRes.rows ?? []).map(parseEventRow);

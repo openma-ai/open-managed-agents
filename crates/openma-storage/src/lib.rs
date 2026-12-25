@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blob;
 pub mod cas_sql;
 pub mod d1;
 pub mod memory;
@@ -11,6 +12,10 @@ pub mod prefetch;
 #[cfg(feature = "sqlx-backend")]
 pub mod sqlx_store;
 pub mod tck;
+
+pub use blob::{BlobMeta, BlobStorePort, InMemoryBlobStore, validate_blob_key};
+#[cfg(not(target_arch = "wasm32"))]
+pub use blob::LocalFsBlobStore;
 
 use async_trait::async_trait;
 use openma_core::protocol::{

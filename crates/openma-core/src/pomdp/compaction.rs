@@ -129,6 +129,70 @@ impl CompactionPolicy {
     }
 }
 
+/// Default payload byte threshold above which a single event observation should be
+/// offloaded via Claim-Check (`BlobRef`) to `BlobStorePort` before SQL persistence.
+pub const EXTERNAL_PAYLOAD_THRESHOLD_BYTES: usize = 32_768;
+
+/// Deterministic control-plane snapshot embedded inside `session.compaction` payloads.
+///
+/// Guarantees that when historical events `<= base_seq` are compacted or physically offloaded
+/// to cold OSS/R2, `reconstruct_episode_with_checkpoint` restores exact cumulative budget
+/// accounting and window metadata in O(1) with ZERO cold-storage reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionCheckpoint {
+    pub cumulative_spent_steps: u64,
+    pub cumulative_spent_cost_picodollars: u64,
+    #[serde(default = "default_window_gen")]
+    pub mcp_window_gen: u64,
+    #[serde(default)]
+    pub active_options: Vec<String>,
+}
+
+fn default_window_gen() -> u64 {
+    1
+}
+
+/// Content-addressed Claim-Check pointer replacing oversized inline event payloads (`> 32 KiB`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub key: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub preview: String,
+}
+
+/// Extracts the latest structured `CompactionCheckpoint` from durable `session.compaction` events.
+pub fn extract_latest_compaction_checkpoint(
+    events: &[SessionEventRecord],
+) -> Option<CompactionCheckpoint> {
+    events
+        .iter()
+        .rev()
+        .find(|e| e.event_type == "session.compaction")
+        .and_then(|e| e.payload.get("checkpoint"))
+        .and_then(|v| serde_json::from_value::<CompactionCheckpoint>(v.clone()).ok())
+}
+
+/// Wraps a `BlobRef` into a compact Claim-Check JSON payload for `session_events.payload_json`.
+pub fn make_blob_ref_payload(blob_ref: &BlobRef, extra_meta: serde_json::Value) -> serde_json::Value {
+    let mut obj = match extra_meta {
+        serde_json::Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    obj.insert("externalized".to_string(), serde_json::Value::Bool(true));
+    if let Ok(v) = serde_json::to_value(blob_ref) {
+        obj.insert("blob_ref".to_string(), v);
+    }
+    serde_json::Value::Object(obj)
+}
+
+/// Extracts a Claim-Check `BlobRef` if an event payload was externalized to `BlobStorePort`.
+pub fn extract_blob_ref(payload: &serde_json::Value) -> Option<BlobRef> {
+    payload
+        .get("blob_ref")
+        .and_then(|v| serde_json::from_value::<BlobRef>(v.clone()).ok())
+}
+
 /// Epoch-pinned asynchronous compaction draft stored in `kv_entries` (`namespace = compaction_draft`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionDraft {
@@ -682,5 +746,69 @@ mod tests {
         assert_eq!(compacted[0].payload["micro_compacted"], true);
         assert!(compacted[0].payload["fnv128"].as_str().unwrap().len() == 32);
         assert_eq!(compacted[1].payload["data"].as_str().unwrap().len(), 8000);
+    }
+
+    #[test]
+    fn compaction_checkpoint_and_claim_check_blob_ref_roundtrip() {
+        let cp = CompactionCheckpoint {
+            cumulative_spent_steps: 14,
+            cumulative_spent_cost_picodollars: 3_500_000_000,
+            mcp_window_gen: 3,
+            active_options: vec!["skill_rust".into()],
+        };
+        let events = vec![
+            mk_ev(
+                7,
+                "session.compaction",
+                serde_json::json!({
+                    "from_base_seq": 0,
+                    "compacted_through_seq": 6,
+                    "summary": "prior summary",
+                    "checkpoint": cp,
+                }),
+            ),
+            mk_ev(8, "user.message", serde_json::json!({ "text": "next" })),
+        ];
+        let extracted = extract_latest_compaction_checkpoint(&events).expect("checkpoint present");
+        assert_eq!(extracted, cp);
+
+        // Verify reconstruct_episode_with_checkpoint preserves cumulative budget across compaction!
+        let mut h = crate::pomdp::History::new("main");
+        h.push(
+            Some(crate::pomdp::Action {
+                id: "a1".into(),
+                kind: "read_file".into(),
+                effect_class: crate::pomdp::ActionEffectClass::Epistemic,
+                estimated_cost_picodollars: 100,
+                params: serde_json::json!({ "path": "a.rs" }),
+            }),
+            crate::pomdp::Observation::Deterministic {
+                action_id: "a1".into(),
+                payload: serde_json::json!({ "ok": true }),
+                cost_picodollars: 500_000_000,
+            },
+        );
+        let ep = crate::pomdp::reconstruct_episode_with_checkpoint(
+            "ep_cmp",
+            2,
+            crate::pomdp::ShieldLevel::Standard,
+            crate::pomdp::Budget::new(20, 5_000_000_000),
+            Some(&extracted),
+            &h,
+        );
+        assert_eq!(ep.budget.spent_steps, 15);
+        assert_eq!(ep.budget.spent_cost_picodollars, 4_000_000_000);
+
+        // Claim-Check BlobRef helper round-trip
+        let br = BlobRef {
+            key: "ws_1/blobs/sha256/abc123".into(),
+            sha256: "abc123".into(),
+            size_bytes: 65_536,
+            preview: "head preview...".into(),
+        };
+        let wrapped = make_blob_ref_payload(&br, serde_json::json!({ "call_id": "c_big" }));
+        assert_eq!(wrapped["externalized"], true);
+        assert_eq!(wrapped["call_id"], "c_big");
+        assert_eq!(extract_blob_ref(&wrapped), Some(br));
     }
 }

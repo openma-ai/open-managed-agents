@@ -17,12 +17,13 @@ use openma_core::metering::{
     MemoryAuditOp, estimate_turn_cost_picodollars, normalize_memory_path, verify_memory_audit_rv,
 };
 use openma_core::pomdp::{
-    Action, ActionEffectClass, Belief, Budget, COMPACTION_DRAFT_KV_NAMESPACE,
+    Action, ActionEffectClass, Belief, Budget, COMPACTION_DRAFT_KV_NAMESPACE, CompactionCheckpoint,
     CompactionCutDecision, CompactionDraft, CompactionMode, CompactionPolicy, Episode, History,
     Observation, Priors, ScoreboardDag, ShieldLevel, SpeculativePrefetchKey, StatelessTransition,
     build_deterministic_compaction_summary, compaction_draft_kv_key, decide_compaction_cutover,
-    estimate_window_chars, find_safe_compaction_cut_seq, has_unreconciled_ambiguous_in_events,
-    infer_action_scope, micro_compact_events, reconstruct_episode, reduce_stateless_step,
+    estimate_window_chars, extract_latest_compaction_checkpoint, find_safe_compaction_cut_seq,
+    has_unreconciled_ambiguous_in_events, infer_action_scope, micro_compact_events,
+    reconstruct_episode, reconstruct_episode_with_checkpoint, reduce_stateless_step,
     slice_events_for_active_window, verify_compaction_cutover_rv,
 };
 use openma_core::protocol::{SessionEventRecord, SessionThreadHead, UsageEventRecord};
@@ -921,7 +922,17 @@ impl EpisodeController {
         };
 
         // 4. Drive 100% Stateless POMDP Loop step-by-step using `reconstruct_episode` + `reduce_stateless_step`
-        let initial_budget = Budget::new(self.config.max_steps_per_turn, 1_000_000);
+        let max_session_steps = session_config
+            .get("max_session_steps")
+            .and_then(|v| v.as_u64());
+        let max_cost_picodollars = session_config
+            .get("max_cost_picodollars")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1_000_000_000);
+        let initial_budget = Budget::new(
+            max_session_steps.unwrap_or(self.config.max_steps_per_turn),
+            max_cost_picodollars,
+        );
         let priors = Priors::default();
 
         if !resumed_ambiguous && !is_compact_only_turn {
@@ -929,18 +940,34 @@ impl EpisodeController {
                 if *lease_lost_rx.borrow() {
                     break;
                 }
+                let latest_checkpoint = extract_latest_compaction_checkpoint(&cached_events);
                 let (_, active_window_events) =
                     slice_events_for_active_window(&cached_events, base_seq);
                 let history = build_turn_history(&key.thread_id, &active_window_events);
-                let episode = reconstruct_episode(
+                let turn_episode = reconstruct_episode(
                     turn_id.clone(),
                     epoch,
                     ShieldLevel::Standard,
-                    initial_budget,
+                    Budget::new(self.config.max_steps_per_turn, max_cost_picodollars),
                     &history,
                 );
-                let step_index = episode.budget.spent_steps as usize;
-                if episode.terminal || step_index >= self.config.max_steps_per_turn as usize {
+                let episode = if max_session_steps.is_some() {
+                    reconstruct_episode_with_checkpoint(
+                        turn_id.clone(),
+                        epoch,
+                        ShieldLevel::Standard,
+                        initial_budget,
+                        latest_checkpoint.as_ref(),
+                        &history,
+                    )
+                } else {
+                    turn_episode.clone()
+                };
+                let step_index = turn_episode.budget.spent_steps as usize;
+                if episode.terminal
+                    || episode.budget.is_exhausted()
+                    || step_index >= self.config.max_steps_per_turn as usize
+                {
                     break;
                 }
 
@@ -2063,6 +2090,27 @@ impl EpisodeController {
         mode_tag: &str,
     ) -> Result<(), StorageError> {
         let t_now = self.now_ms();
+        // Embed deterministic `CompactionCheckpoint` inside `session.compaction` so offloading
+        // or deleting compacted history (`<= base_seq`) never resets cumulative session budget
+        // or window metadata.
+        let prior_cp = extract_latest_compaction_checkpoint(cached_events).unwrap_or_default();
+        let slice_steps = cached_events
+            .iter()
+            .filter(|e| {
+                e.thread_seq > from_base_seq
+                    && e.thread_seq <= through_seq
+                    && matches!(
+                        e.event_type.as_str(),
+                        "agent.tool_result" | "agent.mcp_tool_result" | "agent.tool_ambiguous"
+                    )
+            })
+            .count() as u64;
+        let checkpoint = CompactionCheckpoint {
+            cumulative_spent_steps: prior_cp.cumulative_spent_steps.saturating_add(slice_steps),
+            cumulative_spent_cost_picodollars: prior_cp.cumulative_spent_cost_picodollars,
+            mcp_window_gen: prior_cp.mcp_window_gen.max(1).saturating_add(1),
+            active_options: prior_cp.active_options,
+        };
         let cmp_ev = NewEventInput {
             event_id: self.next_ev_id("cmp"),
             event_type: "session.compaction".to_string(),
@@ -2073,6 +2121,7 @@ impl EpisodeController {
                 "compacted_events": compacted_events,
                 "mode": mode_tag,
                 "summary": summary,
+                "checkpoint": checkpoint,
             }),
             is_user_input: false,
             created_at_ms: t_now,

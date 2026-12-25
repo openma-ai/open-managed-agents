@@ -71,7 +71,7 @@ async function main() {
   );
   assert.equal(noDbRes.status, 503);
 
-  // 6. Verify CMA opaque page/next_page pagination & SSE /events/stream drain via injected PG pool mock
+  // 6. Verify head-table-driven O(K*limit) CMA pagination & SSE /events/stream drain via injected PG pool mock
   const sampleRows = [
     {
       workspace_id: "default",
@@ -107,13 +107,33 @@ async function main() {
       created_at_ms: 1002,
     },
   ];
+  const queriedThreads = [];
   const mockClient = {
     query: async () => ({ rows: [], rowCount: 0 }),
     release: () => {},
   };
   const mockPool = {
     connect: async () => mockClient,
-    query: async (sql) => {
+    query: async (sql, params = []) => {
+      if (sql.includes("FROM session_threads") && sql.includes("ORDER BY thread_id")) {
+        return {
+          rows: [
+            { thread_id: "main", applied_seq: 2, base_seq: 0 },
+            { thread_id: "sub_1", applied_seq: 1, base_seq: 0 },
+          ],
+          rowCount: 2,
+        };
+      }
+      if (sql.includes("FROM session_events") && sql.includes("AND thread_id = $3")) {
+        const tid = params[2];
+        const afterSeq = Number(params[3] ?? 0);
+        const cap = Number(params[4] ?? 1000);
+        queriedThreads.push(`${tid}>${afterSeq}`);
+        const filtered = sampleRows
+          .filter((r) => r.thread_id === tid && r.thread_seq > afterSeq)
+          .slice(0, cap);
+        return { rows: filtered, rowCount: filtered.length };
+      }
       if (sql.includes("FROM session_events")) {
         return { rows: sampleRows, rowCount: sampleRows.length };
       }
@@ -131,6 +151,7 @@ async function main() {
   assert.equal(p1.data.length, 2);
   assert.ok(p1.next_page?.startsWith("oma_p1_"));
 
+  queriedThreads.length = 0;
   const p2Res = await handleRequest(
     new Request(
       `https://local.test/v1/sessions/sess_mock/events?limit=2&page=${encodeURIComponent(p1.next_page)}`,
@@ -146,6 +167,8 @@ async function main() {
     p2.data.map((e) => e.event_id),
     ["ev_3"],
   );
+  // Proves head-table routing skipped quiescent thread `main` (applied_seq=2 <= after_seq=2) with 0 queries!
+  assert.deepEqual(queriedThreads, ["sub_1>0"]);
 
   const sseRes = await handleRequest(
     new Request(
