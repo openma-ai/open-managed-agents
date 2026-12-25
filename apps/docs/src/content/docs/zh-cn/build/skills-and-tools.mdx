@@ -18,6 +18,8 @@ import { Aside, Tabs, TabItem, LinkCard } from '@astrojs/starlight/components';
 
 `agent_toolset_20260401` 工具集随附：`bash`、`read`、`write`、`edit`、`glob`、`grep`、`web_fetch`、`web_search`。把它加到 Agent 上，模型就可以在按 Session 隔离的容器里做文件系统和 shell 工作。
 
+OpenMA 按文本处理 Bash 输出，把 NUL 字符和未配对的 UTF-16 代理项替换为 U+FFFD。输出截到 50,000 个 UTF-16 码元时，如果最后一个字符只保留了一半，也会做同样的替换。需要保留二进制数据时，请写入文件或使用 Base64 编码。
+
 ```json
 {
   "name": "my-agent",

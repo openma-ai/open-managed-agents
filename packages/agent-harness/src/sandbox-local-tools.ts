@@ -1,3 +1,4 @@
+import { normalizeToolResultText } from "@open-managed-agents/session-runtime-contract/tool-result";
 import { workspaceRootOf } from "@open-managed-agents/sandbox";
 import type { SandboxPort } from "./interface";
 
@@ -30,7 +31,7 @@ export function isSandboxLocalTool(name: string): name is SandboxLocalTool {
  */
 export class ToolFailureError extends Error {
   constructor(message: string) {
-    super(message);
+    super(normalizeToolResultText(message));
     this.name = "ToolFailureError";
   }
 
@@ -84,9 +85,9 @@ export function withToolFailureBoundary<T>(
 
 export function truncateResult(result: string): string {
   if (result.length > MAX_TOOL_RESULT_CHARS) {
-    return result.slice(0, MAX_TOOL_RESULT_CHARS) + `\n...(truncated, total ${result.length} chars)`;
+    return normalizeToolResultText(result.slice(0, MAX_TOOL_RESULT_CHARS)) + `\n...(truncated, total ${result.length} chars)`;
   }
-  return result;
+  return normalizeToolResultText(result);
 }
 
 /** Shell-quote an argument safely (POSIX single-quote escaping). */

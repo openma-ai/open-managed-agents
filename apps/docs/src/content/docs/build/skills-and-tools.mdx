@@ -18,6 +18,8 @@ Three ways to give your agent new capabilities: **tools**, **skills**, and **MCP
 
 The `agent_toolset_20260401` toolset ships with: `bash`, `read`, `write`, `edit`, `glob`, `grep`, `web_fetch`, `web_search`. Add it to your agent and the model can do filesystem and shell work in the per-session container.
 
+Bash output is text. OpenMA replaces NUL characters and unpaired UTF-16 surrogates with the replacement character (U+FFFD), including when truncation splits a character at 50,000 UTF-16 code units. To preserve binary data, write it to a file or encode it as Base64.
+
 ```json
 {
   "name": "my-agent",
