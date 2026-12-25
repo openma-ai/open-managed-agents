@@ -12,6 +12,11 @@
 
 import crypto from "node:crypto";
 import {
+  offloadThreadEvents,
+  readColdThreadEvents,
+  resolveBlobPort,
+} from "./blob-port.mjs";
+import {
   controllerHttpPort,
   drainStatelessControllerSteps,
   executeStatelessControllerStep,
@@ -21,12 +26,14 @@ import {
 import {
   casAcquireLease,
   casAppendUserEvents,
+  casCommitArchiveWatermark,
   casCommitCompactionBase,
   casCommitRunnerEvents,
   casParkThreadForCalls,
   casSettleThread,
   ensureSchema,
   ensureThread,
+  gcArchivedEvents,
   getPool,
   readThreadHead,
   readThreadLease,
@@ -146,14 +153,21 @@ function compareSessionEvents(a, b) {
 }
 
 /**
- * Head-table-driven O(K * limit) cross-thread session event reader:
+ * Head-table-driven O(K * limit) cross-thread session event reader with transparent cold-tiering:
  * reads the compact `session_threads` head index first, skips quiescent threads
- * (`after_seq >= applied_seq`) with ZERO event queries, and runs indexed per-thread
- * `(thread_id, thread_seq > after_seq)` queries before K-way merging.
+ * (`after_seq >= applied_seq`) with ZERO queries, performs ZERO object reads when
+ * `after_seq >= archived_seq`, and stitches Zone-Map-filtered cold segments + hot SQL otherwise.
  */
-async function readSessionEventsViaHeads(pool, workspaceId, sessionId, watermarks, perThreadCap) {
+async function readSessionEventsViaHeads(
+  pool,
+  workspaceId,
+  sessionId,
+  watermarks,
+  perThreadCap,
+  { blobPort = null, typeSet = null } = {},
+) {
   const headRes = await pool.query(
-    "SELECT thread_id, applied_seq, base_seq FROM session_threads WHERE workspace_id = $1 AND session_id = $2 ORDER BY thread_id ASC",
+    "SELECT thread_id, applied_seq, base_seq, archived_seq, archive_manifest_key FROM session_threads WHERE workspace_id = $1 AND session_id = $2 ORDER BY thread_id ASC",
     [workspaceId, sessionId],
   );
   const threads = headRes.rows ?? [];
@@ -172,16 +186,37 @@ async function readSessionEventsViaHeads(pool, workspaceId, sessionId, watermark
   for (const t of threads) {
     const tid = t.thread_id;
     const appliedSeq = Number(t.applied_seq ?? 0);
+    const archivedSeq = Number(t.archived_seq ?? 0);
     const afterSeq = Number(watermarks[tid] ?? 0);
     if (afterSeq >= appliedSeq) {
       continue;
     }
-    const res = await pool.query(
-      "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq > $4 ORDER BY thread_seq ASC LIMIT $5",
-      [workspaceId, sessionId, tid, afterSeq, perThreadCap],
-    );
-    for (const row of res.rows ?? []) {
-      merged.push(parseEventRow(row));
+    const bySeq = new Map();
+    let hotAfterSeq = afterSeq;
+    if (blobPort && archivedSeq > afterSeq && t.archive_manifest_key) {
+      const cold = await readColdThreadEvents({
+        blobPort,
+        head: t,
+        afterSeq,
+        typeSet,
+      });
+      for (const ev of cold.events) {
+        bySeq.set(Number(ev.thread_seq), ev);
+      }
+      hotAfterSeq = Math.max(afterSeq, archivedSeq);
+    }
+    if (hotAfterSeq < appliedSeq) {
+      const res = await pool.query(
+        "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq > $4 ORDER BY thread_seq ASC LIMIT $5",
+        [workspaceId, sessionId, tid, hotAfterSeq, perThreadCap],
+      );
+      for (const row of res.rows ?? []) {
+        const ev = parseEventRow(row);
+        bySeq.set(ev.thread_seq, ev);
+      }
+    }
+    for (const ev of bySeq.values()) {
+      merged.push(ev);
     }
   }
   merged.sort(compareSessionEvents);
@@ -238,6 +273,7 @@ export async function handleRequest(request, options = {}) {
     const wakeupMode =
       (env.OPENMA_WAKEUP_MODE || "").trim().toLowerCase() ||
       (env.OPENMA_CONTROLLER_URL?.trim() ? "http-rpc" : "in-process");
+    const blobPort = resolveBlobPort(env, options);
 
     return jsonResp({
       status: dbStatus.configured && !dbStatus.connected ? "degraded" : "ok",
@@ -246,6 +282,7 @@ export async function handleRequest(request, options = {}) {
       role: "api",
       split_roles: ["api", "controller"],
       wakeup_mode: wakeupMode,
+      blob_backend: blobPort ? blobPort.backend : "none",
       vercel_region: env.VERCEL_REGION || "local",
       database: dbStatus,
       wasm: {
@@ -764,6 +801,7 @@ export async function handleRequest(request, options = {}) {
         watermarks = decoded.result?.threads || {};
       }
 
+      const blobPort = resolveBlobPort(env, options);
       let rows = [];
       if (threadId) {
         const afterSeq = Number(
@@ -771,11 +809,23 @@ export async function handleRequest(request, options = {}) {
         );
         if (afterSeq > 0) watermarks = { ...watermarks, [threadId]: afterSeq };
         const fetchCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
+        const head = await readThreadHead(pool, principal.workspaceId, sessionId, threadId);
+        const bySeq = new Map();
+        let hotAfterSeq = afterSeq;
+        if (blobPort && head && Number(head.archived_seq ?? 0) > afterSeq && head.archive_manifest_key) {
+          const cold = await readColdThreadEvents({ blobPort, head, afterSeq, typeSet });
+          for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
+          hotAfterSeq = Math.max(afterSeq, Number(head.archived_seq));
+        }
         const res = await pool.query(
           "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq > $4 ORDER BY thread_seq ASC LIMIT $5",
-          [principal.workspaceId, sessionId, threadId, afterSeq, fetchCap],
+          [principal.workspaceId, sessionId, threadId, hotAfterSeq, fetchCap],
         );
-        rows = (res.rows ?? []).map(parseEventRow);
+        for (const row of res.rows ?? []) {
+          const ev = parseEventRow(row);
+          bySeq.set(ev.thread_seq, ev);
+        }
+        rows = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
       } else {
         const perThreadCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
         rows = await readSessionEventsViaHeads(
@@ -784,6 +834,7 @@ export async function handleRequest(request, options = {}) {
           sessionId,
           watermarks,
           perThreadCap,
+          { blobPort, typeSet },
         );
       }
 
@@ -823,12 +874,14 @@ export async function handleRequest(request, options = {}) {
       }
       watermarks = decoded.result?.threads || {};
     }
+    const blobPort = resolveBlobPort(env, options);
     const events = await readSessionEventsViaHeads(
       pool,
       principal.workspaceId,
       sessionId,
       watermarks,
       1000,
+      { blobPort },
     );
     const sseBody = events
       .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
@@ -843,7 +896,47 @@ export async function handleRequest(request, options = {}) {
     });
   }
 
-  // 8. Thread Head + Lease Epoch inspector
+  // 8. Thread Head + Lease Epoch inspector & Cold-Tiering Offload
+  const offloadMatch = path.match(/^\/v1\/sessions\/([^/]+)\/threads\/([^/]+)\/offload$/);
+  if (offloadMatch && request.method === "POST") {
+    const sessionId = decodeURIComponent(offloadMatch[1]);
+    const threadId = decodeURIComponent(offloadMatch[2]);
+    const blobPort = resolveBlobPort(env, options);
+    if (!blobPort) {
+      return errorResp(
+        503,
+        "blob_store_not_configured",
+        "Set OPENMA_S3_BUCKET + OPENMA_S3_ENDPOINT + credentials or BLOB_READ_WRITE_TOKEN to enable cold offloading",
+      );
+    }
+    const req = await request.json().catch(() => ({}));
+    const mode = String(req?.mode || "active").trim().toLowerCase();
+    const head = await readThreadHead(pool, principal.workspaceId, sessionId, threadId);
+    if (!head) return errorResp(404, "not_found", "thread not found");
+    const key = { workspaceId: principal.workspaceId, sessionId, threadId };
+    try {
+      const result = await offloadThreadEvents({
+        blobPort,
+        head,
+        mode,
+        nowMs: Date.now(),
+        loadHotEvents: async (afterSeq) => {
+          const res = await pool.query(
+            "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq > $4 ORDER BY thread_seq ASC",
+            [principal.workspaceId, sessionId, threadId, afterSeq],
+          );
+          return (res.rows ?? []).map(parseEventRow);
+        },
+        commitArchiveWatermark: (exp, next, manifestKey, isFreeze, now) =>
+          casCommitArchiveWatermark(pool, key, exp, next, manifestKey, isFreeze, now),
+        gcArchivedEvents: () => gcArchivedEvents(pool, key),
+      });
+      return jsonResp(result);
+    } catch (err) {
+      return errorResp(409, "offload_error", String(err?.message || err));
+    }
+  }
+
   const threadMatch = path.match(/^\/v1\/sessions\/([^/]+)\/threads\/([^/]+)$/);
   if (threadMatch && request.method === "GET") {
     const sessionId = decodeURIComponent(threadMatch[1]);

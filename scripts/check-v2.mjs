@@ -200,8 +200,8 @@ function checkPureCoreSourceBoundary() {
 }
 
 function checkSharedHostPortsZeroDrift() {
-  console.log("\n==> Checking zero-drift generic Host Ports (http-port + wakeup-port) across deploy/{shared,vercel,cloudflare}");
-  for (const filename of ["http-port.mjs", "wakeup-port.mjs"]) {
+  console.log("\n==> Checking zero-drift generic Host Ports (http-port + wakeup-port + blob-port) across deploy/{shared,vercel,cloudflare}");
+  for (const filename of ["http-port.mjs", "wakeup-port.mjs", "blob-port.mjs"]) {
     const expected = readFileSync(join(ROOT, "deploy/shared", filename), "utf8");
     for (const rel of [
       `deploy/vercel/src/${filename}`,

@@ -348,3 +348,357 @@ async fn event_log_cold_tiering_active_offload_zone_map_freeze_and_lazy_hydrate_
     run_cold_tiering_e2e(storage, blobs, "sqlite_fs").await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn full_stack_s3_sigv4_auto_offload_dormant_freeze_and_lazy_hydrate_controller_e2e() {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, RwLock};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::{Path as AxumPath, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+    use openma_core::bonds::ModelDescriptor;
+    use openma_core::pomdp::{Belief, Proposal};
+    use openma_host::api::{AppState, build_router};
+    use openma_host::auth::ApiKeyAuthShell;
+    use openma_host::blob_s3::{S3BlobStoreConfig, S3CompatibleBlobStore};
+    use openma_host::bond_adapters::LocalEnvironmentBondFactory;
+    use openma_host::controller::{ControllerConfig, EpisodeController};
+    use openma_host::model_port::{ModelPort, ModelTurnOutput};
+
+    #[derive(Default)]
+    struct MockS3State {
+        objects: RwLock<BTreeMap<String, Vec<u8>>>,
+        sigv4_requests: RwLock<usize>,
+    }
+
+    let s3_state = Arc::new(MockS3State::default());
+    let s3_app = Router::new()
+        .route(
+            "/{bucket}/{*key}",
+            get(
+                |State(st): State<Arc<MockS3State>>,
+                 AxumPath((bucket, key)): AxumPath<(String, String)>,
+                 headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if !auth.starts_with("AWS4-HMAC-SHA256 ") {
+                        return (StatusCode::FORBIDDEN, Vec::new());
+                    }
+                    *st.sigv4_requests.write().unwrap() += 1;
+                    match st.objects.read().unwrap().get(&format!("{bucket}/{key}")) {
+                        Some(bytes) => (StatusCode::OK, bytes.clone()),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                },
+            )
+            .put(
+                |State(st): State<Arc<MockS3State>>,
+                 AxumPath((bucket, key)): AxumPath<(String, String)>,
+                 headers: HeaderMap,
+                 body: Bytes| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if !auth.starts_with("AWS4-HMAC-SHA256 ") {
+                        return StatusCode::FORBIDDEN;
+                    }
+                    *st.sigv4_requests.write().unwrap() += 1;
+                    st.objects
+                        .write()
+                        .unwrap()
+                        .insert(format!("{bucket}/{key}"), body.to_vec());
+                    StatusCode::OK
+                },
+            ),
+        )
+        .with_state(s3_state.clone());
+
+    let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let s3_srv = tokio::spawn(async move {
+        let _ = axum::serve(s3_listener, s3_app).await;
+    });
+
+    struct RecordingModelPort {
+        beliefs: Mutex<Vec<Belief>>,
+    }
+
+    #[async_trait]
+    impl ModelPort for RecordingModelPort {
+        async fn select_next(
+            &self,
+            _descriptor: &ModelDescriptor,
+            belief: &Belief,
+            _step_index: usize,
+        ) -> Result<ModelTurnOutput, String> {
+            self.beliefs.lock().unwrap().push(belief.clone());
+            let prompt = belief
+                .projected_context
+                .get("last_user_prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let has_summary = belief
+                .projected_context
+                .get("compaction_summary")
+                .and_then(|v| v.as_str())
+                .is_some();
+            Ok(ModelTurnOutput {
+                proposal: Proposal::Terminate {
+                    output: serde_json::json!({
+                        "text": format!("reply({prompt}) summary={has_summary}"),
+                    }),
+                },
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            })
+        }
+    }
+
+    let storage: Arc<dyn StoragePort> = Arc::new(
+        SqlxSqliteStorage::connect("sqlite::memory:")
+            .await
+            .expect("sqlite memory"),
+    );
+    let s3_blobs: Arc<dyn BlobStorePort> = Arc::new(
+        S3CompatibleBlobStore::new(S3BlobStoreConfig {
+            endpoint: format!("http://{s3_addr}"),
+            bucket: "openma-r2-e2e".to_string(),
+            region: "auto".to_string(),
+            access_key_id: "AKIA_E2E".to_string(),
+            secret_access_key: "SECRET_E2E".to_string(),
+            session_token: None,
+            key_prefix: Some("v2".to_string()),
+            path_style: true,
+            request_timeout: Duration::from_secs(5),
+            max_attempts: 2,
+        })
+        .unwrap(),
+    );
+
+    let api_key = "oma_s3_e2e";
+    let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_s3", "op"));
+    let state = AppState::new(storage.clone(), auth).with_blob_store(s3_blobs.clone());
+    let model_port = Arc::new(RecordingModelPort {
+        beliefs: Mutex::new(Vec::new()),
+    });
+    let workdir = std::env::temp_dir().join(format!("openma-s3-e2e-wd-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&workdir);
+
+    let mut cfg = ControllerConfig::default();
+    cfg.owner_id = "ctrl_s3_e2e".to_string();
+    cfg.poll_interval = Duration::from_millis(15);
+    cfg.auto_offload_on_compaction = true;
+
+    let controller = Arc::new(
+        EpisodeController::new(
+            storage.clone(),
+            state.doorbell.clone(),
+            state.controller_wake.clone(),
+            model_port.clone(),
+            Arc::new(LocalEnvironmentBondFactory::new(workdir.clone())),
+            cfg,
+        )
+        .with_blob_store(s3_blobs.clone()),
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let ctrl_task = tokio::spawn(controller.run_until(async move {
+        let _ = shutdown_rx.await;
+    }));
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Create Agent + Session + Run Turn 1
+    let agt: serde_json::Value = http
+        .post(format!("{base}/v1/agents"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "name": "S3 Tiered Agent",
+            "provider": "local-demo",
+            "model": "local-demo-v2"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sess: serde_json::Value = http
+        .post(format!("{base}/v1/sessions"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({ "agent_id": agt["agent_id"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = sess["session_id"].as_str().unwrap().to_string();
+    let key = ThreadKey::new("ws_s3", &session_id, "main");
+
+    http.post(format!("{base}/v1/sessions/{session_id}/events"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "thread_id": "main",
+            "events": [{ "type": "user.message", "payload": { "text": "turn one" } }]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // Wait for Turn 1 to settle
+    for _ in 0..80 {
+        let h = storage.read_head(&key).await.unwrap();
+        if h.phase == "idle" && h.consumed_input_seq >= 1 && h.settled_seq == h.applied_seq {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 2. Explicit `/compact` -> auto-offloads compacted prefix to S3 via SigV4!
+    let cmp_resp = http
+        .post(format!("{base}/v1/sessions/{session_id}/compact"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({ "thread_id": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cmp_resp.status(), 202);
+
+    let mut head_after_cmp = storage.read_head(&key).await.unwrap();
+    for _ in 0..80 {
+        head_after_cmp = storage.read_head(&key).await.unwrap();
+        if head_after_cmp.base_seq > 0
+            && head_after_cmp.archived_seq == head_after_cmp.base_seq
+            && head_after_cmp.phase == "idle"
+            && head_after_cmp.settled_seq == head_after_cmp.applied_seq
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(head_after_cmp.base_seq > 0, "compaction must advance base_seq");
+    assert_eq!(
+        head_after_cmp.archived_seq, head_after_cmp.base_seq,
+        "auto_offload_on_compaction MUST automatically offload [1..=base_seq] to S3!"
+    );
+    assert!(
+        *s3_state.sigv4_requests.read().unwrap() >= 2,
+        "mock S3 server must have received SigV4 PUTs for segment + manifest"
+    );
+
+    // 3. Sweep dormant threads via `/v1/internal/tiering/sweep` -> freezes down to 0 hot SQL rows!
+    let sweep_res: serde_json::Value = http
+        .post(format!("{base}/v1/internal/tiering/sweep"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({ "idle_after_ms": 0, "limit": 16 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sweep_res["frozen_count"], 1);
+    assert!(
+        storage.list_thread_events(&key, 0).await.unwrap().is_empty(),
+        "frozen session MUST consume 0 hot SQL rows!"
+    );
+
+    // 4. `GET /v1/sessions/:id/events` transparently stitches cold S3 segments back into gap-free stream!
+    let full_page: serde_json::Value = http
+        .get(format!("{base}/v1/sessions/{session_id}/events"))
+        .header("x-api-key", api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let seqs: Vec<u64> = full_page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["thread_seq"].as_u64().unwrap())
+        .collect();
+    let head_frozen = storage.read_head(&key).await.unwrap();
+    let expected_seqs: Vec<u64> = (1..=head_frozen.applied_seq).collect();
+    assert_eq!(
+        seqs, expected_seqs,
+        "HTTP API must transparently stitch 100% of archived S3 events with zero gaps"
+    );
+
+    // Filtered read (`?types=agent.message`) uses Zone-Map predicate pushdown over S3!
+    let filtered_page: serde_json::Value = http
+        .get(format!(
+            "{base}/v1/sessions/{session_id}/events?types=agent.message"
+        ))
+        .header("x-api-key", api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent_msgs = filtered_page["data"].as_array().unwrap();
+    assert_eq!(agent_msgs.len(), 1);
+    assert_eq!(agent_msgs[0]["event_type"], "agent.message");
+
+    // 5. Wake-on-write on 0-hot-row frozen session -> Controller transparently lazy-hydrates from S3!
+    let wake_resp = http
+        .post(format!("{base}/v1/sessions/{session_id}/events"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "thread_id": "main",
+            "events": [{ "type": "user.message", "payload": { "text": "turn two after freeze" } }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wake_resp.status(), 201);
+
+    for _ in 0..80 {
+        let beliefs = model_port.beliefs.lock().unwrap();
+        if beliefs.len() >= 2 {
+            break;
+        }
+        drop(beliefs);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let beliefs = model_port.beliefs.lock().unwrap().clone();
+    assert!(beliefs.len() >= 2, "Turn 2 must run after waking frozen thread");
+    let turn2_belief = &beliefs[1];
+    assert_eq!(
+        turn2_belief.projected_context["last_user_prompt"],
+        "turn two after freeze"
+    );
+    assert!(
+        turn2_belief.projected_context["compaction_summary"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "EpisodeController MUST transparently lazy-hydrate compaction_summary from S3 upon wake-on-write!"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = ctrl_task.await;
+    srv_task.abort();
+    s3_srv.abort();
+    let _ = std::fs::remove_dir_all(&workdir);
+}

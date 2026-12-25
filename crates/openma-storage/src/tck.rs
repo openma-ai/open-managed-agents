@@ -768,7 +768,18 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
     );
     assert_eq!(hot_after_active[0].thread_seq, pre_arc.applied_seq);
 
-    // (c) Dormant full freeze advances `archived_seq` to `applied_seq` (4) and GC leaves 0 hot rows!
+    // (c) Dormant full freeze candidate discovery & full freeze to 0 hot rows!
+    let sess_threads = store.list_session_threads(&ws, &sess).await.unwrap();
+    assert!(sess_threads.iter().any(|h| h.thread_id == "main"));
+    let freeze_candidates = store
+        .list_dormant_freeze_candidates(50_015, 32)
+        .await
+        .unwrap();
+    assert!(
+        freeze_candidates.iter().any(|(k, _)| k == &main_key),
+        "idle main thread with applied_seq > archived_seq must appear in dormant freeze candidates"
+    );
+
     let arc2 = store
         .commit_archive_watermark(
             &main_key,
@@ -781,6 +792,12 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
         .await
         .expect("dormant freeze commit_archive_watermark");
     assert_eq!(arc2.archived_seq, pre_arc.applied_seq);
+    // Once archived_seq == applied_seq, main_key MUST no longer appear in dormant freeze candidates!
+    let post_freeze_candidates = store
+        .list_dormant_freeze_candidates(99_999, 32)
+        .await
+        .unwrap();
+    assert!(!post_freeze_candidates.iter().any(|(k, _)| k == &main_key));
     let deleted2 = store.gc_archived_events(&main_key).await.expect("gc_archived_events freeze");
     assert_eq!(deleted2, 1);
     assert!(

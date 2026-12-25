@@ -21,7 +21,7 @@ use openma_core::pomdp::{
     encode_cold_segment_jsonl, extract_latest_compaction_checkpoint, fnv128_hex,
     plan_archive_read, slice_events_for_active_window, verify_event_log_tiering_rv,
 };
-use openma_core::protocol::{SessionEventRecord, SessionThreadHead};
+use openma_core::protocol::{SessionEventRecord, SessionThreadHead, SessionWatermarkVector};
 
 use crate::{BlobStorePort, StorageError, StoragePort, ThreadKey};
 
@@ -218,6 +218,85 @@ impl EventLogTieringService {
             active_events,
             cold_segments_fetched: read.cold_segments_fetched,
         })
+    }
+
+    /// Transparent multi-thread cross-session delta reader stitching cold segments + hot SQL:
+    /// - Queries lean `session_threads` head rows first;
+    /// - Skips quiescent threads (`after_seq >= applied_seq`) with **0 queries**;
+    /// - Skips cold storage (`0` blob reads) for threads whose cursor is already `>= archived_seq`;
+    /// - Applies Parquet-style Zone-Map predicate pushdown when `filter_types` is supplied.
+    pub async fn read_session_delta_tiered(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        watermarks: &SessionWatermarkVector,
+        filter_types: Option<&[String]>,
+    ) -> Result<TieredReadOutcome, StorageError> {
+        let heads = self
+            .storage
+            .list_session_threads(workspace_id, session_id)
+            .await?;
+        let mut tagged: Vec<(i64, SessionEventRecord)> = Vec::new();
+        let mut cold_segments_fetched = 0usize;
+        let mut skipped_segments_by_zone_map = 0usize;
+        let mut hot_events_read = 0usize;
+
+        for head in heads {
+            let after_seq = watermarks.seq_for(&head.thread_id);
+            if after_seq >= head.applied_seq {
+                continue;
+            }
+            let key = ThreadKey::new(workspace_id, session_id, &head.thread_id);
+            let res = self
+                .read_thread_events_tiered(&key, after_seq, filter_types)
+                .await?;
+            cold_segments_fetched += res.cold_segments_fetched;
+            skipped_segments_by_zone_map += res.skipped_segments_by_zone_map;
+            hot_events_read += res.hot_events_read;
+            let mut eff_ts = i64::MIN;
+            for ev in res.events {
+                eff_ts = eff_ts.max(ev.created_at_ms);
+                tagged.push((eff_ts, ev));
+            }
+        }
+        tagged.sort_by(|(ta, a), (tb, b)| {
+            ta.cmp(tb)
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+                .then_with(|| a.thread_seq.cmp(&b.thread_seq))
+                .then_with(|| a.event_id.cmp(&b.event_id))
+        });
+        Ok(TieredReadOutcome {
+            events: tagged.into_iter().map(|(_, ev)| ev).collect(),
+            cold_segments_fetched,
+            skipped_segments_by_zone_map,
+            hot_events_read,
+        })
+    }
+
+    /// Sweeps quiescent idle threads (`updated_at_ms <= idle_before_ms`) and executes
+    /// Dormant Full Cold Freeze -> physical GC (leaving 0 hot SQL rows per frozen thread).
+    /// Concurrent user writes safely trip CAS conflict and are skipped without error.
+    pub async fn sweep_dormant_threads(
+        &self,
+        idle_before_ms: i64,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<OffloadOutcome>, StorageError> {
+        let candidates = self
+            .storage
+            .list_dormant_freeze_candidates(idle_before_ms, limit)
+            .await?;
+        let mut outcomes = Vec::new();
+        for (key, _head) in candidates {
+            match self.freeze_dormant_thread(&key, now_ms).await {
+                Ok(Some(out)) => outcomes.push(out),
+                Ok(None) | Err(StorageError::CasConflict { .. }) => {
+                    // Thread became active concurrently; skip cleanly without failing sweep.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(outcomes)
     }
 
     async fn load_manifest_for_head(

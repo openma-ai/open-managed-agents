@@ -458,6 +458,52 @@ impl StoragePort for InMemoryStorage {
             .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))
     }
 
+    async fn list_session_threads(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<SessionThreadHead>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut heads: Vec<SessionThreadHead> = guard
+            .heads
+            .values()
+            .filter(|h| h.workspace_id == workspace_id && h.session_id == session_id)
+            .cloned()
+            .collect();
+        heads.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
+        Ok(heads)
+    }
+
+    async fn list_dormant_freeze_candidates(
+        &self,
+        idle_before_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<(ThreadKey, SessionThreadHead)>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<(i64, ThreadKey, SessionThreadHead)> = guard
+            .heads
+            .values()
+            .filter(|h| {
+                h.phase == "idle"
+                    && h.open_calls_count == 0
+                    && h.applied_seq > h.archived_seq
+                    && h.settled_seq == h.applied_seq
+                    && h.calls_settled_seq == h.applied_seq
+                    && h.updated_at_ms <= idle_before_ms
+            })
+            .map(|h| {
+                (
+                    h.updated_at_ms,
+                    ThreadKey::new(&h.workspace_id, &h.session_id, &h.thread_id),
+                    h.clone(),
+                )
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.thread_id.cmp(&b.1.thread_id)));
+        items.truncate(limit);
+        Ok(items.into_iter().map(|(_, k, h)| (k, h)).collect())
+    }
+
     async fn list_ready_threads(
         &self,
         now_ms: i64,

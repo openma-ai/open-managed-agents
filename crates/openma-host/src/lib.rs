@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod blob_s3;
 pub mod bond_adapters;
 pub mod controller;
 pub mod doorbell;
