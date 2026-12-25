@@ -23,7 +23,9 @@ use openma_core::protocol::{
     UsageTotals, VaultRecord, WriteMemoryRequest,
 };
 use openma_core::vault::{VaultLifecycleOp, verify_vault_lifecycle_rv};
-use openma_storage::{NewEventInput, StorageError, StoragePort, ThreadKey};
+use openma_storage::{
+    BlobStorePort, InMemoryBlobStore, NewEventInput, StorageError, StoragePort, ThreadKey,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, broadcast};
@@ -38,6 +40,7 @@ use crate::vault::{VaultKeyring, VaultService, VaultServiceError};
 #[derive(Clone)]
 pub struct AppState {
     pub storage: Arc<dyn StoragePort>,
+    pub blob_store: Arc<dyn BlobStorePort>,
     pub auth: Arc<dyn AuthShell>,
     pub vault: Arc<VaultService>,
     pub idempotency: Arc<HttpIdempotencyStore>,
@@ -60,6 +63,7 @@ impl AppState {
         ));
         Self {
             storage,
+            blob_store: Arc::new(InMemoryBlobStore::new()),
             auth,
             vault,
             idempotency: Arc::new(HttpIdempotencyStore::new()),
@@ -77,6 +81,11 @@ impl AppState {
 
     pub fn with_vault_keyring(mut self, keyring: Arc<VaultKeyring>) -> Self {
         self.vault = Arc::new(VaultService::new(self.storage.clone(), keyring));
+        self
+    }
+
+    pub fn with_blob_store(mut self, blob_store: Arc<dyn BlobStorePort>) -> Self {
+        self.blob_store = blob_store;
         self
     }
 
@@ -1351,7 +1360,6 @@ async fn invalidate_bound_mcp_servers(
 // --- Pure Kernel Tables #9-#11 (`skills`, `skill_versions`, `files`) ---
 
 const KERNEL_BLOB_KV_NAMESPACE: &str = "kernel_blob";
-const BLOB_PERPETUAL_EXPIRES_MS: i64 = 4_102_444_800_000; // 2100-01-01T00:00:00Z
 
 fn sha256_hex_bytes(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -1377,17 +1385,14 @@ async fn upsert_skill(
     }
     let skill_id = req.skill_id.unwrap_or_else(|| state.next_id("sk"));
     let sha = sha256_hex_bytes(req.content.as_bytes());
-    let blob_key = format!("sha256:{sha}");
-    let kv_key = format!("{}:skill:{sha}", principal.workspace_id);
-    let _ = state
-        .storage
-        .put_kv(
-            KERNEL_BLOB_KV_NAMESPACE,
-            &kv_key,
-            &serde_json::json!({ "content": req.content }),
-            BLOB_PERPETUAL_EXPIRES_MS,
-        )
-        .await;
+    let blob_key = format!("{}/skills/{sha}", principal.workspace_id);
+    if let Err(e) = state
+        .blob_store
+        .put_blob(&blob_key, req.content.as_bytes().to_vec(), &sha)
+        .await
+    {
+        return map_storage_err(e);
+    }
     let now = state.now_ms();
     match state
         .storage
@@ -1464,17 +1469,14 @@ async fn create_file(
         );
     }
     let sha = sha256_hex_bytes(req.content.as_bytes());
-    let blob_key = format!("sha256:{sha}");
-    let kv_key = format!("{}:file:{sha}", principal.workspace_id);
-    let _ = state
-        .storage
-        .put_kv(
-            KERNEL_BLOB_KV_NAMESPACE,
-            &kv_key,
-            &serde_json::json!({ "content": req.content }),
-            BLOB_PERPETUAL_EXPIRES_MS,
-        )
-        .await;
+    let blob_key = format!("{}/files/{sha}", principal.workspace_id);
+    if let Err(e) = state
+        .blob_store
+        .put_blob(&blob_key, req.content.as_bytes().to_vec(), &sha)
+        .await
+    {
+        return map_storage_err(e);
+    }
     let file = FileRecord {
         workspace_id: principal.workspace_id,
         file_id: req.file_id.unwrap_or_else(|| state.next_id("file")),
@@ -1527,14 +1529,25 @@ async fn get_file(
             if !query.include_content {
                 return Json(file).into_response();
             }
-            let kv_key = format!("{}:file:{}", principal.workspace_id, file.sha256);
-            let content = state
-                .storage
-                .get_kv(KERNEL_BLOB_KV_NAMESPACE, &kv_key, state.now_ms())
+            let blob_bytes = state
+                .blob_store
+                .get_blob(&file.blob_key)
                 .await
                 .ok()
-                .flatten()
-                .and_then(|v| v.get("content").and_then(|c| c.as_str()).map(str::to_string));
+                .flatten();
+            let content = if let Some(bytes) = blob_bytes {
+                String::from_utf8(bytes).ok()
+            } else {
+                // Backward-compatible fallback for legacy kv_entries-stored blobs
+                let kv_key = format!("{}:file:{}", principal.workspace_id, file.sha256);
+                state
+                    .storage
+                    .get_kv(KERNEL_BLOB_KV_NAMESPACE, &kv_key, state.now_ms())
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.get("content").and_then(|c| c.as_str()).map(str::to_string))
+            };
             Json(serde_json::json!({ "file": file, "content": content })).into_response()
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "file not found"),

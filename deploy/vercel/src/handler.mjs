@@ -138,6 +138,56 @@ function parseEventRow(row) {
   };
 }
 
+function compareSessionEvents(a, b) {
+  if (a.created_at_ms !== b.created_at_ms) return a.created_at_ms - b.created_at_ms;
+  if (a.thread_id !== b.thread_id) return a.thread_id < b.thread_id ? -1 : 1;
+  if (a.thread_seq !== b.thread_seq) return a.thread_seq - b.thread_seq;
+  return a.event_id < b.event_id ? -1 : a.event_id > b.event_id ? 1 : 0;
+}
+
+/**
+ * Head-table-driven O(K * limit) cross-thread session event reader:
+ * reads the compact `session_threads` head index first, skips quiescent threads
+ * (`after_seq >= applied_seq`) with ZERO event queries, and runs indexed per-thread
+ * `(thread_id, thread_seq > after_seq)` queries before K-way merging.
+ */
+async function readSessionEventsViaHeads(pool, workspaceId, sessionId, watermarks, perThreadCap) {
+  const headRes = await pool.query(
+    "SELECT thread_id, applied_seq, base_seq FROM session_threads WHERE workspace_id = $1 AND session_id = $2 ORDER BY thread_id ASC",
+    [workspaceId, sessionId],
+  );
+  const threads = headRes.rows ?? [];
+  if (threads.length === 0) {
+    // Graceful fallback when reading mock/unindexed sessions without thread heads
+    const res = await pool.query(
+      "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
+      [workspaceId, sessionId],
+    );
+    return (res.rows ?? [])
+      .map(parseEventRow)
+      .filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
+  }
+
+  const merged = [];
+  for (const t of threads) {
+    const tid = t.thread_id;
+    const appliedSeq = Number(t.applied_seq ?? 0);
+    const afterSeq = Number(watermarks[tid] ?? 0);
+    if (afterSeq >= appliedSeq) {
+      continue;
+    }
+    const res = await pool.query(
+      "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq > $4 ORDER BY thread_seq ASC LIMIT $5",
+      [workspaceId, sessionId, tid, afterSeq, perThreadCap],
+    );
+    for (const row of res.rows ?? []) {
+      merged.push(parseEventRow(row));
+    }
+  }
+  merged.sort(compareSessionEvents);
+  return merged;
+}
+
 export async function handleRequest(request, options = {}) {
   const env = options.env || process.env;
 
@@ -720,19 +770,21 @@ export async function handleRequest(request, options = {}) {
           url.searchParams.get("after_seq") ?? watermarks[threadId] ?? 0,
         );
         if (afterSeq > 0) watermarks = { ...watermarks, [threadId]: afterSeq };
+        const fetchCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
         const res = await pool.query(
-          "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq > $4 ORDER BY thread_seq ASC",
-          [principal.workspaceId, sessionId, threadId, afterSeq],
+          "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND thread_seq > $4 ORDER BY thread_seq ASC LIMIT $5",
+          [principal.workspaceId, sessionId, threadId, afterSeq, fetchCap],
         );
         rows = (res.rows ?? []).map(parseEventRow);
       } else {
-        const res = await pool.query(
-          "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
-          [principal.workspaceId, sessionId],
+        const perThreadCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
+        rows = await readSessionEventsViaHeads(
+          pool,
+          principal.workspaceId,
+          sessionId,
+          watermarks,
+          perThreadCap,
         );
-        rows = (res.rows ?? [])
-          .map(parseEventRow)
-          .filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
       }
 
       if (typeSet.size > 0) {
@@ -771,13 +823,13 @@ export async function handleRequest(request, options = {}) {
       }
       watermarks = decoded.result?.threads || {};
     }
-    const res = await pool.query(
-      "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = $1 AND session_id = $2 ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
-      [principal.workspaceId, sessionId],
+    const events = await readSessionEventsViaHeads(
+      pool,
+      principal.workspaceId,
+      sessionId,
+      watermarks,
+      1000,
     );
-    const events = (res.rows ?? [])
-      .map(parseEventRow)
-      .filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
     const sseBody = events
       .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
       .join("");

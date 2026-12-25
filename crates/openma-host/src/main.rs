@@ -25,7 +25,7 @@ use openma_host::bond_adapters::{
 use openma_host::controller::{ControllerConfig, EpisodeController};
 use openma_host::model_port::DefaultModelPort;
 use openma_host::ports::EnvironmentBondFactory;
-use openma_storage::StoragePort;
+use openma_storage::{LocalFsBlobStore, StoragePort};
 use openma_storage::sqlx_store::{SqlxMysqlStorage, SqlxPostgresStorage, SqlxSqliteStorage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,11 +455,17 @@ async fn main() {
     }
 
     let auth = Arc::new(ApiKeyAuthShell::new().with_key(&api_key, "default", "operator"));
+    let blob_dir = std::env::var("OPENMA_BLOB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| workdir.join(".openma-blobs"));
     let mut state = AppState::new(storage.clone(), auth)
         .with_code_mode_port(Arc::new(CodeModeBondPortAdapter::new(storage.clone())))
         .with_server_tool_port(Arc::new(ServerToolBondPortAdapter::new(
             ServerToolPolicy::default(),
         )));
+    if let Ok(fs_blobs) = LocalFsBlobStore::new(&blob_dir) {
+        state = state.with_blob_store(Arc::new(fs_blobs));
+    }
     let mcp_port = mcp_store
         .as_ref()
         .map(|ms| Arc::new(McpBondPortAdapter::new(ms.clone())) as Arc<dyn openma_host::ports::McpBondPort>);

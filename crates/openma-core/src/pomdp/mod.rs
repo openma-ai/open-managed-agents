@@ -15,11 +15,12 @@ pub use channel_belief::{
     update_channel_belief,
 };
 pub use compaction::{
-    COMPACTION_DRAFT_KV_NAMESPACE, CompactionCutDecision, CompactionDraft, CompactionMode,
-    CompactionPolicy, build_deterministic_compaction_summary, compaction_draft_kv_key,
-    decide_compaction_cutover, estimate_window_chars, find_safe_compaction_cut_seq,
-    has_unreconciled_ambiguous_in_events, micro_compact_events, slice_events_for_active_window,
-    verify_compaction_cutover_rv,
+    BlobRef, COMPACTION_DRAFT_KV_NAMESPACE, CompactionCheckpoint, CompactionCutDecision,
+    CompactionDraft, CompactionMode, CompactionPolicy, EXTERNAL_PAYLOAD_THRESHOLD_BYTES,
+    build_deterministic_compaction_summary, compaction_draft_kv_key, decide_compaction_cutover,
+    estimate_window_chars, extract_blob_ref, extract_latest_compaction_checkpoint,
+    find_safe_compaction_cut_seq, has_unreconciled_ambiguous_in_events, make_blob_ref_payload,
+    micro_compact_events, slice_events_for_active_window, verify_compaction_cutover_rv,
 };
 pub use scheduler::{
     ActionScope, BuildScope, FsScope, MAX_SCOREBOARD_CHUNK, NetScope, ScoreboardDag,
@@ -708,6 +709,35 @@ pub fn reconstruct_episode(
     initial_budget: Budget,
     history: &History,
 ) -> Episode {
+    reconstruct_episode_with_checkpoint(
+        episode_id,
+        lease_epoch,
+        shield_level,
+        initial_budget,
+        None,
+        history,
+    )
+}
+
+/// Deterministically reconstructs an `Episode` starting from an optional `CompactionCheckpoint`
+/// embedded in the latest durable `session.compaction` event, preserving exact cumulative
+/// budget consumption even after compacted history (`thread_seq <= base_seq`) is offloaded to OSS.
+pub fn reconstruct_episode_with_checkpoint(
+    episode_id: impl Into<String>,
+    lease_epoch: u64,
+    shield_level: ShieldLevel,
+    mut initial_budget: Budget,
+    checkpoint: Option<&CompactionCheckpoint>,
+    history: &History,
+) -> Episode {
+    if let Some(cp) = checkpoint {
+        initial_budget.spent_steps = initial_budget
+            .spent_steps
+            .saturating_add(cp.cumulative_spent_steps);
+        initial_budget.spent_cost_picodollars = initial_budget
+            .spent_cost_picodollars
+            .saturating_add(cp.cumulative_spent_cost_picodollars);
+    }
     let mut ep = Episode::new(episode_id, lease_epoch, shield_level, initial_budget);
     for entry in &history.entries {
         match (&entry.action, &entry.observation) {

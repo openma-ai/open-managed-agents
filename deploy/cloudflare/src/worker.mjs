@@ -76,10 +76,18 @@ function resolveProviderCredentials(provider, env = {}, spec = {}) {
 }
 
 function buildProjectedBelief(threadId, events, promptText, budget, spec = {}) {
+  const latestCompaction = [...events].reverse().find((e) => e.event_type === "session.compaction");
+  const activeEvents = events.filter((e) => e.event_type !== "session.compaction");
   const projectedContext = {
     last_user_prompt: promptText,
-    events: events.slice(-64).map((e) => ({ type: e.event_type, payload: e.payload })),
+    events: activeEvents.slice(-64).map((e) => ({ type: e.event_type, payload: e.payload })),
   };
+  if (typeof latestCompaction?.payload?.summary === "string" && latestCompaction.payload.summary) {
+    projectedContext.compaction_summary = latestCompaction.payload.summary;
+  }
+  if (latestCompaction?.payload?.checkpoint) {
+    projectedContext.compaction_checkpoint = latestCompaction.payload.checkpoint;
+  }
   if (typeof spec?.system_prompt === "string" && spec.system_prompt.trim()) {
     projectedContext.system_prompt = spec.system_prompt;
   }
@@ -91,6 +99,54 @@ function buildProjectedBelief(threadId, events, promptText, budget, spec = {}) {
     projected_context: projectedContext,
     remaining_budget: budget,
   };
+}
+
+function compareSessionEvents(a, b) {
+  if (a.created_at_ms !== b.created_at_ms) return a.created_at_ms - b.created_at_ms;
+  if (a.thread_id !== b.thread_id) return a.thread_id < b.thread_id ? -1 : 1;
+  if (a.thread_seq !== b.thread_seq) return a.thread_seq - b.thread_seq;
+  return a.event_id < b.event_id ? -1 : a.event_id > b.event_id ? 1 : 0;
+}
+
+async function readSessionEventsViaHeadsD1(db, workspaceId, sessionId, watermarks, perThreadCap) {
+  const { results: threads } = await db
+    .prepare(
+      "SELECT thread_id, applied_seq, base_seq FROM session_threads WHERE workspace_id = ? AND session_id = ? ORDER BY thread_id ASC",
+    )
+    .bind(workspaceId, sessionId)
+    .all();
+  if (!threads || threads.length === 0) {
+    const { results } = await db
+      .prepare(
+        "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
+      )
+      .bind(workspaceId, sessionId)
+      .all();
+    return (results ?? [])
+      .map(parseEventRow)
+      .filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
+  }
+
+  const merged = [];
+  for (const t of threads) {
+    const tid = t.thread_id;
+    const appliedSeq = Number(t.applied_seq ?? 0);
+    const afterSeq = Number(watermarks[tid] ?? 0);
+    if (afterSeq >= appliedSeq) {
+      continue;
+    }
+    const { results } = await db
+      .prepare(
+        "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC LIMIT ?",
+      )
+      .bind(workspaceId, sessionId, tid, afterSeq, perThreadCap)
+      .all();
+    for (const row of results ?? []) {
+      merged.push(parseEventRow(row));
+    }
+  }
+  merged.sort(compareSessionEvents);
+  return merged;
 }
 
 const CORS_HEADERS = {
@@ -215,9 +271,9 @@ async function executeStatelessOffloadStep(env, msg) {
     ? sessionConfig.shield_level
     : "AskBeforeMutate";
 
-  // Load thread events from D1 ordered strictly by contiguous thread_seq (zero pk!)
+  // Load active uncompacted thread events (`thread_seq > base_seq`, zero pk!)
   const { results: rawRows } = await env.DB.prepare(
-    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq >= ? ORDER BY thread_seq ASC",
+    "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
   )
     .bind(key.workspaceId, key.sessionId, key.threadId, Number(head.base_seq || 0))
     .all();
@@ -1212,21 +1268,22 @@ export default {
             url.searchParams.get("after_seq") ?? watermarks[threadId] ?? 0,
           );
           if (afterSeq > 0) watermarks = { ...watermarks, [threadId]: afterSeq };
+          const fetchCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
           const { results } = await env.DB.prepare(
-            "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
+            "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC LIMIT ?",
           )
-            .bind(principal.workspaceId, sessionId, threadId, afterSeq)
+            .bind(principal.workspaceId, sessionId, threadId, afterSeq, fetchCap)
             .all();
           rows = (results ?? []).map(parseEventRow);
         } else {
-          const { results } = await env.DB.prepare(
-            "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
-          )
-            .bind(principal.workspaceId, sessionId)
-            .all();
-          rows = (results ?? [])
-            .map(parseEventRow)
-            .filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
+          const perThreadCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
+          rows = await readSessionEventsViaHeadsD1(
+            env.DB,
+            principal.workspaceId,
+            sessionId,
+            watermarks,
+            perThreadCap,
+          );
         }
 
         if (typeSet.size > 0) {
@@ -1265,14 +1322,13 @@ export default {
         }
         watermarks = decoded.result?.threads || {};
       }
-      const { results } = await env.DB.prepare(
-        "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? ORDER BY created_at_ms ASC, thread_id ASC, thread_seq ASC, event_id ASC",
-      )
-        .bind(principal.workspaceId, sessionId)
-        .all();
-      const events = (results ?? [])
-        .map(parseEventRow)
-        .filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
+      const events = await readSessionEventsViaHeadsD1(
+        env.DB,
+        principal.workspaceId,
+        sessionId,
+        watermarks,
+        1000,
+      );
       const sseBody = events
         .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
         .join("");
