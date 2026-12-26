@@ -419,6 +419,14 @@ if (!process.argv.includes("--boundaries-only")) {
     "openma-host",
     "--no-default-features",
     "--features",
+    "db-sqlite,llm-anthropic,bond-acp",
+  ]);
+  run("cargo", [
+    "check",
+    "-p",
+    "openma-host",
+    "--no-default-features",
+    "--features",
     "db-postgres,llm-openai",
   ]);
   run("cargo", ["build", "-p", "openma-wasm", "--target", "wasm32-unknown-unknown"]);

@@ -44,6 +44,41 @@ pub trait EnvironmentBondFactory: Send + Sync {
     ) -> Result<Arc<dyn EnvironmentSession>, String>;
 }
 
+/// Zero-dependency fallback Environment Bond session used by minimal 0-Bond builds:
+/// allows pure LLM conversation, memory tools, and external MCP/custom tools to run cleanly,
+/// returning a clear deterministic error observation only if a local sandbox tool is invoked.
+#[derive(Debug, Default)]
+struct NoopEnvironmentSession;
+
+#[async_trait]
+impl EnvironmentSession for NoopEnvironmentSession {
+    fn root_display(&self) -> String {
+        "(no-env-bond)".to_string()
+    }
+
+    fn lease_epoch(&self) -> u64 {
+        0
+    }
+
+    fn lease_state_label(&self) -> String {
+        "noop".to_string()
+    }
+
+    async fn step_async(&self, action: &Action, _default_timeout: Duration) -> Observation {
+        Observation::Deterministic {
+            action_id: action.id.clone(),
+            payload: serde_json::json!({
+                "error": "no environment bond attached (compile with feature `bond-env-local` or pass `--env-bond-url`)"
+            }),
+            cost_picodollars: 0,
+        }
+    }
+
+    fn release_and_tombstone(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// Zero-dependency fallback Environment Bond factory used by minimal 0-Bond builds
 /// (when compiled without `bond-env-local` and no `--env-bond-url` sidecar is attached).
 #[derive(Debug, Default)]
@@ -55,10 +90,7 @@ impl EnvironmentBondFactory for NoopEnvironmentBondFactory {
         _session_id: &str,
         _thread_id: &str,
     ) -> Result<Arc<dyn EnvironmentSession>, String> {
-        Err(
-            "no environment bond attached (compile with feature `bond-env-local` or pass `--env-bond-url`)"
-                .to_string(),
-        )
+        Ok(Arc::new(NoopEnvironmentSession))
     }
 }
 
