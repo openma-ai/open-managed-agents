@@ -110,6 +110,21 @@ export interface SkillRecordView {
   readonly updated_at_ms: number;
 }
 
+export interface SkillVersionRecordView {
+  readonly workspace_id: string;
+  readonly skill_id: string;
+  readonly version: number;
+  readonly blob_key: string;
+  readonly sha256: string;
+  readonly created_at_ms: number;
+}
+
+export interface UpsertSkillInput {
+  readonly skill_id?: string;
+  readonly name: string;
+  readonly content: string;
+}
+
 export interface FileRecordView {
   readonly workspace_id: string;
   readonly file_id: string;
@@ -119,6 +134,28 @@ export interface FileRecordView {
   readonly blob_key: string;
   readonly sha256: string;
   readonly created_at_ms: number;
+}
+
+export interface CreateFileInput {
+  readonly file_id?: string;
+  readonly filename: string;
+  readonly mime_type?: string;
+  readonly content: string;
+}
+
+export interface FileWithContentResponse {
+  readonly file: FileRecordView;
+  readonly content: string | null;
+}
+
+export interface OffloadOutcomeView {
+  readonly offloaded: boolean;
+  readonly operation?: string;
+  readonly archived_from_seq?: number;
+  readonly archived_to_seq?: number;
+  readonly archived_events?: number;
+  readonly gc_deleted_rows?: number;
+  readonly manifest_blob_key?: string;
 }
 
 export interface UsageEventRecordView {
@@ -215,6 +252,10 @@ export interface ConsoleApiClient {
     sessionId: string,
     opts?: { readonly thread_id?: string; readonly reason?: string },
   ) => Effect.Effect<{ readonly head: unknown; readonly events: ReadonlyArray<LiveEventRecord> }, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly offloadThread: (
+    sessionId: string,
+    opts?: { readonly thread_id?: string; readonly mode?: "active" | "freeze" },
+  ) => Effect.Effect<OffloadOutcomeView, AuthPluginError | ConsoleApiError, AuthPlugin>;
   readonly listVaults: Effect.Effect<
     ReadonlyArray<VaultRecordView>,
     AuthPluginError | ConsoleApiError,
@@ -256,6 +297,10 @@ export interface ConsoleApiClient {
     AuthPluginError | ConsoleApiError,
     AuthPlugin
   >;
+  readonly listMemoryVersions: (
+    storeId: string,
+    memoryId: string,
+  ) => Effect.Effect<ReadonlyArray<MemoryVersionRecordView>, AuthPluginError | ConsoleApiError, AuthPlugin>;
   readonly redactMemoryVersion: (
     storeId: string,
     versionId: string,
@@ -265,11 +310,28 @@ export interface ConsoleApiClient {
     AuthPluginError | ConsoleApiError,
     AuthPlugin
   >;
+  readonly upsertSkill: (
+    input: UpsertSkillInput,
+  ) => Effect.Effect<
+    { readonly skill: SkillRecordView; readonly version: SkillVersionRecordView },
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
+  readonly listSkillVersions: (
+    skillId: string,
+  ) => Effect.Effect<ReadonlyArray<SkillVersionRecordView>, AuthPluginError | ConsoleApiError, AuthPlugin>;
   readonly listFiles: Effect.Effect<
     ReadonlyArray<FileRecordView>,
     AuthPluginError | ConsoleApiError,
     AuthPlugin
   >;
+  readonly createFile: (
+    input: CreateFileInput,
+  ) => Effect.Effect<FileRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly getFile: (
+    fileId: string,
+    includeContent?: boolean,
+  ) => Effect.Effect<FileWithContentResponse, AuthPluginError | ConsoleApiError, AuthPlugin>;
   readonly getUsage: (
     sessionId?: string,
   ) => Effect.Effect<UsageSummaryResponse, AuthPluginError | ConsoleApiError, AuthPlugin>;
@@ -415,6 +477,12 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
         `/v1/sessions/${encodeURIComponent(sessionId)}/compact`,
         { thread_id: opts?.thread_id ?? "main", reason: opts?.reason },
       ),
+    offloadThread: (sessionId, opts) =>
+      requestJson<OffloadOutcomeView>(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/threads/${encodeURIComponent(opts?.thread_id ?? "main")}/offload`,
+        { mode: opts?.mode ?? "active" },
+      ),
     listVaults: requestJson<{ data?: VaultRecordView[] }>("GET", "/v1/vaults").pipe(
       Effect.map((r) => r.data ?? []),
     ),
@@ -451,6 +519,11 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
         `/v1/memory-stores/${encodeURIComponent(storeId)}/memories`,
         input,
       ),
+    listMemoryVersions: (storeId, memoryId) =>
+      requestJson<{ data?: MemoryVersionRecordView[] }>(
+        "GET",
+        `/v1/memory-stores/${encodeURIComponent(storeId)}/memories/${encodeURIComponent(memoryId)}/versions`,
+      ).pipe(Effect.map((r) => r.data ?? [])),
     redactMemoryVersion: (storeId, versionId) =>
       requestJson<MemoryVersionRecordView>(
         "POST",
@@ -459,13 +532,63 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
     listSkills: requestJson<{ data?: SkillRecordView[] }>("GET", "/v1/skills").pipe(
       Effect.map((r) => r.data ?? []),
     ),
+    upsertSkill: (input) =>
+      requestJson<{ skill: SkillRecordView; version: SkillVersionRecordView }>(
+        "POST",
+        "/v1/skills",
+        input,
+      ),
+    listSkillVersions: (skillId) =>
+      requestJson<{ data?: SkillVersionRecordView[] }>(
+        "GET",
+        `/v1/skills/${encodeURIComponent(skillId)}/versions`,
+      ).pipe(Effect.map((r) => r.data ?? [])),
     listFiles: requestJson<{ data?: FileRecordView[] }>("GET", "/v1/files").pipe(
       Effect.map((r) => r.data ?? []),
     ),
+    createFile: (input) =>
+      requestJson<FileRecordView>("POST", "/v1/files", {
+        ...input,
+        mime_type: input.mime_type ?? "text/plain; charset=utf-8",
+      }),
+    getFile: (fileId, includeContent = true) =>
+      requestJson<FileWithContentResponse | FileRecordView>(
+        "GET",
+        `/v1/files/${encodeURIComponent(fileId)}${includeContent ? "?include_content=true" : ""}`,
+      ).pipe(
+        Effect.map((r) =>
+          "file" in r ? r : { file: r, content: null },
+        ),
+      ),
     getUsage: (sessionId) =>
-      requestJson<UsageSummaryResponse>(
+      requestJson<{
+        data?: UsageEventRecordView[];
+        totals?: UsageSummaryResponse["totals"];
+      }>(
         "GET",
         sessionId ? `/v1/usage?session_id=${encodeURIComponent(sessionId)}` : "/v1/usage",
+      ).pipe(
+        Effect.map((r) => {
+          const data = r.data ?? [];
+          if (r.totals) return { data, totals: r.totals };
+          let input_tokens = 0;
+          let output_tokens = 0;
+          let cost_picodollars = 0;
+          for (const u of data) {
+            input_tokens += u.input_tokens;
+            output_tokens += u.output_tokens;
+            cost_picodollars += u.cost_picodollars;
+          }
+          return {
+            data,
+            totals: {
+              events_count: data.length,
+              input_tokens,
+              output_tokens,
+              cost_picodollars,
+            },
+          };
+        }),
       ),
   };
 };

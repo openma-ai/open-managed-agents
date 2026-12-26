@@ -8,6 +8,7 @@ import {
   type ManagedDeltaState,
   type SessionRecordView,
   type SessionStreamEngineHandle,
+  createKernelResourcesStore,
   createManagedDeltaState,
   liveEventToManagedFrame,
   makeBondPluginRegistryLayer,
@@ -25,6 +26,7 @@ import {
   AgentIcon,
   BondIcon,
   ChevronRightIcon,
+  FilesIcon,
   MemoryIcon,
   MonitorIcon,
   MoonIcon,
@@ -36,8 +38,16 @@ import {
   SidebarIcon,
   SkillsIcon,
   SunIcon,
+  UsageIcon,
   VaultIcon,
 } from "./components/Icons.tsx";
+import {
+  FilesPage,
+  MemoryStoresPage,
+  SkillsPage,
+  UsagePage,
+  VaultsPage,
+} from "./components/KernelResourcesPages.tsx";
 import { SessionConversation } from "./components/SessionConversation.tsx";
 import { type Theme, useTheme } from "./components/theme.ts";
 import type { AuthPluginUi, BondPluginUi } from "./plugins/types.ts";
@@ -78,15 +88,6 @@ interface EngineBridge {
   readonly syncLiveEvents: () => void;
 }
 
-interface KernelSectionDescriptor {
-  readonly route: string;
-  readonly label: string;
-  readonly title: string;
-  readonly subtitle: string;
-  readonly kpis: ReadonlyArray<readonly [string, string, string]>;
-  readonly invariants: ReadonlyArray<readonly [string, string]>;
-}
-
 const DEMO_AGENTS: ReadonlyArray<AgentRecordView> = [
   {
     workspace_id: "default",
@@ -112,63 +113,6 @@ const DEMO_SESSIONS: ReadonlyArray<SessionRecordView> = [
     status: "idle",
     created_at_ms: 1766500001000,
     updated_at_ms: 1766500001000,
-  },
-];
-
-const CORE_KERNEL_SECTIONS: ReadonlyArray<KernelSectionDescriptor> = [
-  {
-    route: "/memory",
-    label: "Memory Stores",
-    title: "Memory Stores & FUSE Mounts",
-    subtitle:
-      "Versioned workspace memory stores exposed deterministically as read/write Belief Priors or sandbox FUSE mounts.",
-    kpis: [
-      ["Core Tables", "3", "memory_stores / memories / versions"],
-      ["Foreign Keys", "0", "Zero FK across PG, MySQL, SQLite, D1"],
-      ["Ordering Key", "(ts, id)", "Physical pk never exposed to API"],
-      ["Mount Mode", "FUSE", "Lazy sandbox projection"],
-    ],
-    invariants: [
-      ["INV-S5", "Zero physical pk in API cursors or resource display ordering"],
-      ["Storage Parity", "Identical 6-CAS behavior across PostgreSQL 16, MySQL 8.0, SQLite & D1"],
-      ["Belief Replay", "Content-versioned updates preserve deterministic belief reconstruction"],
-    ],
-  },
-  {
-    route: "/vaults",
-    label: "Credential Vaults",
-    title: "Vaults & Credential Isolation",
-    subtitle:
-      "Short-lived per-route credential resolution scoped to outer Bonds with zero secret material injected into LLM prompts or EventLog.",
-    kpis: [
-      ["Prompt Leakage", "0 B", "Secrets never serialized into beliefs"],
-      ["Auth Recovery", "0 s", "401/403 bypasses 30s network cooldown"],
-      ["Token Scope", "Per-Bond", "Cryptographically separated from sandbox"],
-      ["Core Coupling", "None", "Credentials resolved in outer Bonds only"],
-    ],
-    invariants: [
-      ["INV-S7", "401/403 auth errors bypass network cooldown for instant Vault rotation recovery"],
-      ["Zero Secret Log", "session_events stores opaque call references, never raw credentials"],
-      ["Least Privilege", "Each Bond receives scoped short-lived headers for one target route"],
-    ],
-  },
-  {
-    route: "/skills",
-    label: "Skills",
-    title: "Skills & Reusable Capabilities",
-    subtitle:
-      "Versioned agent skills with progressive schema disclosure, scoped permissions, and monotonic Prompt Cache prefix freezing.",
-    kpis: [
-      ["Disclosure", "Lazy", "Loaded on demand into session context"],
-      ["Permission Guard", "child <= parent", "Strict ShieldLevel & budget inheritance"],
-      ["Tool Loading", "Monotonic", "tool_search preserves Prompt Cache"],
-      ["Long Actions", "Cold Pause", "Unified RequiresAction hibernation"],
-    ],
-    invariants: [
-      ["INV-S4", "Nested skill ShieldLevel and budget strictly bounded by parent state"],
-      ["Prompt Cache", "Deferred schemas append monotonically without breaking frozen prefix"],
-      ["Isomorphic Pause", "External MCP/Env/CodeMode tools hibernate via RequiresAction"],
-    ],
   },
 ];
 
@@ -543,6 +487,15 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   );
   const cpState = useSyncExternalStore(controlPlane.subscribe, controlPlane.getState);
 
+  const resourcesStore = useMemo(
+    () => createKernelResourcesStore({ authLayer: authPlugin.layer, apiBaseUrl }),
+    [authPlugin, apiBaseUrl],
+  );
+  const resourcesState = useSyncExternalStore(
+    resourcesStore.subscribe,
+    resourcesStore.getState,
+  );
+
   const bridge = useMemo(
     () => createEngineBridge(activeSessionId, authPlugin, bondPlugins, apiBaseUrl),
     [activeSessionId, authPlugin, bondPlugins, apiBaseUrl],
@@ -560,7 +513,14 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const activeBond = bondPlugins.find((p) =>
     p.descriptor.navItems.some((n) => n.route === activeRoute),
   );
-  const activeKernelSection = CORE_KERNEL_SECTIONS.find((s) => s.route === activeRoute);
+  const KERNEL_ROUTE_TITLES: Readonly<Record<string, string>> = {
+    "/memory": "Memory Stores",
+    "/vaults": "Credential Vaults",
+    "/skills": "Skills",
+    "/files": "Workspace Files",
+    "/usage": "Usage & Metering",
+  };
+  const activeKernelTitle = KERNEL_ROUTE_TITLES[activeRoute];
 
   const activeSessionMeta = cpState.sessions.find((s) => s.session_id === activeSessionId);
   const activeAgentMeta = cpState.agents.find(
@@ -579,11 +539,13 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const handleAuthenticate = () => {
     bridge.run((h) => h.authenticateFromPlugin);
     controlPlane.refresh();
+    void resourcesStore.refreshAll();
   };
 
   const handleConnect = () => {
     bridge.run((h) => h.connect);
     controlPlane.refresh();
+    void resourcesStore.refreshAll();
   };
 
   const handleCreateAgent = async (e: FormEvent) => {
@@ -611,8 +573,8 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
 
   const routeTitle = activeBond
     ? activeBond.descriptor.displayName
-    : activeKernelSection
-      ? activeKernelSection.label
+    : activeKernelTitle
+      ? activeKernelTitle
       : activeRoute === "/agents"
         ? "Agents"
         : "Sessions";
@@ -623,7 +585,7 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
     { id: "system", label: "System", Icon: MonitorIcon },
   ];
 
-  const isSessionDetailRoute = !activeBond && !activeKernelSection && activeRoute === "/sessions";
+  const isSessionDetailRoute = !activeBond && !activeKernelTitle && activeRoute === "/sessions";
 
   return (
     <div
@@ -692,19 +654,54 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
             <section className="console-sidebar-group">
               <div className="console-sidebar-group-label">Core Kernel</div>
               {[
-                { route: "/memory", label: "Memory Stores", Icon: MemoryIcon },
-                { route: "/vaults", label: "Credential Vaults", Icon: VaultIcon },
-                { route: "/skills", label: "Skills", Icon: SkillsIcon },
-              ].map(({ route, label, Icon }) => (
+                {
+                  route: "/memory",
+                  label: "Memory Stores",
+                  Icon: MemoryIcon,
+                  count: resourcesState.memoryStores.length,
+                },
+                {
+                  route: "/vaults",
+                  label: "Credential Vaults",
+                  Icon: VaultIcon,
+                  count: resourcesState.vaults.length,
+                },
+                {
+                  route: "/skills",
+                  label: "Skills",
+                  Icon: SkillsIcon,
+                  count: resourcesState.skills.length,
+                },
+                {
+                  route: "/files",
+                  label: "Files",
+                  Icon: FilesIcon,
+                  count: resourcesState.files.length,
+                },
+                {
+                  route: "/usage",
+                  label: "Usage",
+                  Icon: UsageIcon,
+                  count: resourcesState.usage.totals.events_count,
+                },
+              ].map(({ route, label, Icon, count }) => (
                 <button
                   key={route}
                   type="button"
-                  onClick={() => setActiveRoute(route)}
+                  onClick={() => {
+                    setActiveRoute(route);
+                    if (!resourcesState.loadedOnce) {
+                      void resourcesStore.refreshAll();
+                    }
+                  }}
                   className="console-sidebar-row"
                   data-active={activeRoute === route || undefined}
                 >
                   <Icon className="size-4" />
                   <span className="console-sidebar-row-label">{label}</span>
+                  {count > 0 && (
+                    <span className="font-mono text-[11px] text-fg-subtle">{count}</span>
+                  )}
                 </button>
               ))}
             </section>
@@ -1100,6 +1097,54 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                     </dl>
                   </section>
 
+                  <section className="console-property-group space-y-2">
+                    <h3 className="console-property-group-title">Thread Lifecycle Actions</h3>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        disabled={resourcesState.busy}
+                        onClick={() =>
+                          void resourcesStore
+                            .compactSession(snapshot.sessionId, { reason: "console_manual_compact" })
+                            .then(() => bridge.syncLiveEvents())
+                        }
+                        className="console-pill-btn"
+                      >
+                        Compact (INV-S11)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={resourcesState.busy}
+                        onClick={() =>
+                          void resourcesStore.offloadThread(snapshot.sessionId, { mode: "active" })
+                        }
+                        className="console-pill-btn"
+                      >
+                        Cold Offload
+                      </button>
+                      <button
+                        type="button"
+                        disabled={resourcesState.busy}
+                        onClick={() =>
+                          void resourcesStore.offloadThread(snapshot.sessionId, { mode: "freeze" })
+                        }
+                        className="console-pill-btn"
+                      >
+                        Dormant Freeze
+                      </button>
+                    </div>
+                    {resourcesState.notice && (
+                      <div className="rounded border border-brand/30 bg-brand-subtle px-2 py-1 text-[11px] text-brand">
+                        {resourcesState.notice}
+                      </div>
+                    )}
+                    {resourcesState.error && (
+                      <div className="rounded border border-danger/30 bg-danger-subtle px-2 py-1 text-[11px] text-danger">
+                        {resourcesState.error}
+                      </div>
+                    )}
+                  </section>
+
                   {bondPlugins.map((plugin) => (
                     <div key={plugin.descriptor.id}>
                       {plugin.renderSessionPanel(snapshot.sessionId)}
@@ -1112,43 +1157,16 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
             <main className="console-route-main">
               {activeBond ? (
                 activeBond.renderPage()
-              ) : activeKernelSection ? (
-                <div className="console-detail-layout">
-                  <div className="console-detail-stack max-w-5xl">
-                    <div className="console-detail-title-block">
-                      <h1>{activeKernelSection.title}</h1>
-                      <p>{activeKernelSection.subtitle}</p>
-                    </div>
-
-                    <div className="console-kpi-row">
-                      {activeKernelSection.kpis.map(([label, value, hint]) => (
-                        <div key={label} className="console-kpi-card">
-                          <div className="text-xs font-medium text-fg-subtle">{label}</div>
-                          <div className="mt-1 font-display text-2xl font-semibold text-fg">
-                            {value}
-                          </div>
-                          <div className="mt-1 truncate font-mono text-[11px] text-fg-muted">
-                            {hint}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-
-                    <section className="console-property-group">
-                      <h2 className="console-property-group-title">
-                        Formal Architecture Invariants
-                      </h2>
-                      <dl className="console-property-list">
-                        {activeKernelSection.invariants.map(([key, detail]) => (
-                          <div key={key} className="console-property-row">
-                            <dt className="font-mono text-xs">{key}</dt>
-                            <dd>{detail}</dd>
-                          </div>
-                        ))}
-                      </dl>
-                    </section>
-                  </div>
-                </div>
+              ) : activeRoute === "/vaults" ? (
+                <VaultsPage state={resourcesState} store={resourcesStore} />
+              ) : activeRoute === "/memory" ? (
+                <MemoryStoresPage state={resourcesState} store={resourcesStore} />
+              ) : activeRoute === "/skills" ? (
+                <SkillsPage state={resourcesState} store={resourcesStore} />
+              ) : activeRoute === "/files" ? (
+                <FilesPage state={resourcesState} store={resourcesStore} />
+              ) : activeRoute === "/usage" ? (
+                <UsagePage state={resourcesState} store={resourcesStore} />
               ) : (
                 <div className="console-detail-layout">
                   <div className="console-detail-stack max-w-5xl">

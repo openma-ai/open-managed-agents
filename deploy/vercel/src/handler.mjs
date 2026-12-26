@@ -107,6 +107,83 @@ function nextId(prefix) {
   return `${prefix}_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
 }
 
+const KERNEL_BLOB_KV_NAMESPACE = "kernel_blob";
+const KERNEL_BLOB_KV_TTL_MS = 315_360_000_000; // ~10 years for fallback content blobs
+
+function sha256Hex(input) {
+  return crypto.createHash("sha256").update(input).digest("hex");
+}
+
+function sealCredentialSecret(secret, env) {
+  const seed = (env.OPENMA_VAULT_KEK || env.OPENMA_API_KEY || "openma-v2-dev-vault-kek").trim();
+  const key = crypto.createHash("sha256").update(seed, "utf8").digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const plaintext = typeof secret === "string" ? secret : JSON.stringify(secret ?? {});
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString("base64")}:${tag.toString("base64")}:${encrypted.toString("base64")}`;
+}
+
+function normalizeMemoryPath(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) throw new Error("memory path cannot be empty");
+  if (trimmed.includes("\0") || trimmed.includes("\\")) {
+    throw new Error(`invalid memory path '${raw}': forbidden character`);
+  }
+  const segments = trimmed.split("/").filter((s) => s.length > 0);
+  if (segments.length === 0) throw new Error("memory path cannot be empty");
+  for (const seg of segments) {
+    if (seg === "." || seg === "..") {
+      throw new Error(`invalid memory path '${raw}': traversal segment '${seg}' forbidden`);
+    }
+  }
+  return segments.join("/");
+}
+
+async function putKernelBlob(pool, blobPort, workspaceId, kind, blobKey, sha, content, nowMs) {
+  const bytes = Buffer.from(content, "utf8");
+  if (blobPort) {
+    await blobPort.put(blobKey, bytes, sha);
+    return;
+  }
+  const kvKey = `${workspaceId}:${kind}:${sha}`;
+  await pool.query(
+    `INSERT INTO kv_entries (namespace, entry_key, value_json, expires_at_ms)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (namespace, entry_key) DO UPDATE
+       SET value_json = EXCLUDED.value_json,
+           expires_at_ms = EXCLUDED.expires_at_ms`,
+    [KERNEL_BLOB_KV_NAMESPACE, kvKey, JSON.stringify({ content }), nowMs + KERNEL_BLOB_KV_TTL_MS],
+  );
+}
+
+async function getKernelBlobUtf8(pool, blobPort, workspaceId, kind, blobKey, sha) {
+  if (blobPort) {
+    try {
+      const bytes = await blobPort.get(blobKey);
+      if (bytes) {
+        return new TextDecoder().decode(bytes);
+      }
+    } catch {
+      // Fall through to legacy kv_entries fallback if blob was written prior to BlobPort enablement
+    }
+  }
+  const kvKey = `${workspaceId}:${kind}:${sha}`;
+  const kvRes = await pool.query(
+    "SELECT value_json FROM kv_entries WHERE namespace = $1 AND entry_key = $2",
+    [KERNEL_BLOB_KV_NAMESPACE, kvKey],
+  );
+  const raw = kvRes.rows?.[0]?.value_json;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.content === "string" ? parsed.content : null;
+  } catch {
+    return null;
+  }
+}
+
 function requireAuth(request, env) {
   const configuredKey = env.OPENMA_API_KEY || "oma_dev_local";
   const provided =
@@ -1092,19 +1169,642 @@ export async function handleRequest(request, options = {}) {
           "SELECT workspace_id, usage_event_id, session_id, thread_id, provider, model, input_tokens, output_tokens, cost_picodollars, created_at_ms FROM usage_events WHERE workspace_id = $1 ORDER BY created_at_ms DESC, usage_event_id DESC LIMIT 100",
           [principal.workspaceId],
         );
+    const data = (res.rows ?? []).map((r) => ({
+      workspace_id: r.workspace_id,
+      usage_event_id: r.usage_event_id,
+      session_id: r.session_id,
+      thread_id: r.thread_id,
+      provider: r.provider,
+      model: r.model,
+      input_tokens: Number(r.input_tokens),
+      output_tokens: Number(r.output_tokens),
+      cost_picodollars: Number(r.cost_picodollars),
+      created_at_ms: Number(r.created_at_ms),
+    }));
+    const totals = data.reduce(
+      (acc, item) => ({
+        events_count: acc.events_count + 1,
+        input_tokens: acc.input_tokens + item.input_tokens,
+        output_tokens: acc.output_tokens + item.output_tokens,
+        cost_picodollars: acc.cost_picodollars + item.cost_picodollars,
+      }),
+      { events_count: 0, input_tokens: 0, output_tokens: 0, cost_picodollars: 0 },
+    );
+    return jsonResp({ data, totals });
+  }
+
+  // 11. Pure Kernel Vaults & Encrypted Credentials (`INV-SEC3`, `INV-L9`, zero secret echo)
+  if (path === "/v1/vaults" && request.method === "POST") {
+    const req = await request.json().catch(() => ({}));
+    const name = String(req?.name ?? "").trim();
+    if (!name) return errorResp(400, "invalid_request", "vault name cannot be empty");
+    const now = Date.now();
+    const vaultId = req.vault_id || nextId("vlt");
+    try {
+      await pool.query(
+        "INSERT INTO vaults (workspace_id, vault_id, name, created_at_ms, updated_at_ms) VALUES ($1, $2, $3, $4, $5)",
+        [principal.workspaceId, vaultId, name, now, now],
+      );
+    } catch (err) {
+      if (String(err?.code || err?.message || "").includes("23505")) {
+        return errorResp(409, "conflict", `vault '${vaultId}' already exists`);
+      }
+      throw err;
+    }
+    return jsonResp(
+      {
+        workspace_id: principal.workspaceId,
+        vault_id: vaultId,
+        name,
+        created_at_ms: now,
+        updated_at_ms: now,
+      },
+      201,
+    );
+  }
+
+  if (path === "/v1/vaults" && request.method === "GET") {
+    const res = await pool.query(
+      "SELECT workspace_id, vault_id, name, created_at_ms, updated_at_ms FROM vaults WHERE workspace_id = $1 ORDER BY created_at_ms DESC, vault_id DESC",
+      [principal.workspaceId],
+    );
     return jsonResp({
       data: (res.rows ?? []).map((r) => ({
         workspace_id: r.workspace_id,
-        usage_event_id: r.usage_event_id,
-        session_id: r.session_id,
-        thread_id: r.thread_id,
-        provider: r.provider,
-        model: r.model,
-        input_tokens: Number(r.input_tokens),
-        output_tokens: Number(r.output_tokens),
-        cost_picodollars: Number(r.cost_picodollars),
+        vault_id: r.vault_id,
+        name: r.name,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      })),
+    });
+  }
+
+  const vaultCredsMatch = path.match(/^\/v1\/vaults\/([^/]+)\/credentials$/);
+  if (vaultCredsMatch) {
+    const vaultId = decodeURIComponent(vaultCredsMatch[1]);
+    const vRes = await pool.query(
+      "SELECT vault_id FROM vaults WHERE workspace_id = $1 AND vault_id = $2",
+      [principal.workspaceId, vaultId],
+    );
+    if (!vRes.rows?.[0]) {
+      return errorResp(404, "vault_not_found", `vault '${vaultId}' not found`);
+    }
+
+    if (request.method === "GET") {
+      // Strictly projects summary columns only — NEVER selects or returns `ciphertext`.
+      const res = await pool.query(
+        "SELECT workspace_id, vault_id, credential_id, kind, display_name, created_at_ms, updated_at_ms FROM credentials WHERE workspace_id = $1 AND vault_id = $2 ORDER BY created_at_ms DESC, credential_id DESC",
+        [principal.workspaceId, vaultId],
+      );
+      return jsonResp({
+        data: (res.rows ?? []).map((r) => ({
+          workspace_id: r.workspace_id,
+          vault_id: r.vault_id,
+          credential_id: r.credential_id,
+          kind: r.kind,
+          display_name: r.display_name,
+          created_at_ms: Number(r.created_at_ms),
+          updated_at_ms: Number(r.updated_at_ms),
+        })),
+      });
+    }
+
+    if (request.method === "POST") {
+      const req = await request.json().catch(() => ({}));
+      const kind = String(req?.kind ?? "").trim();
+      const displayName = String(req?.display_name ?? "").trim();
+      if (!kind || !displayName) {
+        return errorResp(400, "invalid_credential", "kind and display_name are required");
+      }
+      if (req?.secret === undefined || req?.secret === null || req?.secret === "") {
+        return errorResp(400, "invalid_credential", "secret payload cannot be empty");
+      }
+      const credId = req.credential_id || nextId("cred");
+      const now = Date.now();
+      const ciphertext = sealCredentialSecret(req.secret, env);
+
+      const { summary, wasRotation } = await withTx(pool, async (client) => {
+        const existing = await client.query(
+          "SELECT created_at_ms FROM credentials WHERE workspace_id = $1 AND vault_id = $2 AND credential_id = $3",
+          [principal.workspaceId, vaultId, credId],
+        );
+        const createdAt = existing.rows?.[0] ? Number(existing.rows[0].created_at_ms) : now;
+        const rotated = Boolean(existing.rows?.[0]);
+        await client.query(
+          `INSERT INTO credentials (workspace_id, vault_id, credential_id, kind, display_name, ciphertext, created_at_ms, updated_at_ms)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           ON CONFLICT (workspace_id, vault_id, credential_id) DO UPDATE
+             SET kind = EXCLUDED.kind,
+                 display_name = EXCLUDED.display_name,
+                 ciphertext = EXCLUDED.ciphertext,
+                 updated_at_ms = EXCLUDED.updated_at_ms`,
+          [principal.workspaceId, vaultId, credId, kind, displayName, ciphertext, createdAt, now],
+        );
+        return {
+          wasRotation: rotated,
+          summary: {
+            workspace_id: principal.workspaceId,
+            vault_id: vaultId,
+            credential_id: credId,
+            kind,
+            display_name: displayName,
+            created_at_ms: createdAt,
+            updated_at_ms: now,
+          },
+        };
+      });
+      return jsonResp(summary, wasRotation ? 200 : 201);
+    }
+  }
+
+  const vaultCredDeleteMatch = path.match(/^\/v1\/vaults\/([^/]+)\/credentials\/([^/]+)$/);
+  if (vaultCredDeleteMatch && request.method === "DELETE") {
+    const vaultId = decodeURIComponent(vaultCredDeleteMatch[1]);
+    const credId = decodeURIComponent(vaultCredDeleteMatch[2]);
+    const delRes = await pool.query(
+      "DELETE FROM credentials WHERE workspace_id = $1 AND vault_id = $2 AND credential_id = $3",
+      [principal.workspaceId, vaultId, credId],
+    );
+    if (!delRes.rowCount) {
+      return errorResp(404, "credential_not_found", "credential not found");
+    }
+    return jsonResp({
+      deleted: true,
+      vault_id: vaultId,
+      credential_id: credId,
+      mcp_servers_invalidated: 0,
+    });
+  }
+
+  // 12. Pure Kernel Skills & Content-Addressed Versions
+  if (path === "/v1/skills" && request.method === "POST") {
+    const req = await request.json().catch(() => ({}));
+    const name = String(req?.name ?? "").trim();
+    if (!name) return errorResp(400, "invalid_request", "skill name cannot be empty");
+    const content = String(req?.content ?? "");
+    const skillId = req.skill_id || nextId("sk");
+    const now = Date.now();
+    const sha = sha256Hex(Buffer.from(content, "utf8"));
+    const blobKey = `${principal.workspaceId}/skills/${sha}`;
+    const blobPort = resolveBlobPort(env, options);
+    await putKernelBlob(pool, blobPort, principal.workspaceId, "skill", blobKey, sha, content, now);
+
+    let saved;
+    try {
+      saved = await withTx(pool, async (client) => {
+        const existingRes = await client.query(
+          "SELECT skill_id, latest_version, created_at_ms FROM skills WHERE workspace_id = $1 AND skill_id = $2",
+          [principal.workspaceId, skillId],
+        );
+        const existing = existingRes.rows?.[0];
+        let nextVer = 1;
+        let createdAt = now;
+        if (!existing) {
+          await client.query(
+            "INSERT INTO skills (workspace_id, skill_id, name, latest_version, created_at_ms, updated_at_ms) VALUES ($1, $2, $3, 1, $4, $5)",
+            [principal.workspaceId, skillId, name, now, now],
+          );
+        } else {
+          const curVer = Number(existing.latest_version);
+          nextVer = curVer + 1;
+          createdAt = Number(existing.created_at_ms);
+          const upd = await client.query(
+            "UPDATE skills SET name = $3, latest_version = $4, updated_at_ms = $5 WHERE workspace_id = $1 AND skill_id = $2 AND latest_version = $6",
+            [principal.workspaceId, skillId, name, nextVer, now, curVer],
+          );
+          if (!upd.rowCount) {
+            throw new Error("CAS_CONFLICT: concurrent skill version update");
+          }
+        }
+        await client.query(
+          "INSERT INTO skill_versions (workspace_id, skill_id, version, blob_key, sha256, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6)",
+          [principal.workspaceId, skillId, nextVer, blobKey, sha, now],
+        );
+        return {
+          skill: {
+            workspace_id: principal.workspaceId,
+            skill_id: skillId,
+            name,
+            latest_version: nextVer,
+            created_at_ms: createdAt,
+            updated_at_ms: now,
+          },
+          version: {
+            workspace_id: principal.workspaceId,
+            skill_id: skillId,
+            version: nextVer,
+            blob_key: blobKey,
+            sha256: sha,
+            created_at_ms: now,
+          },
+        };
+      });
+    } catch (err) {
+      if (String(err?.message || err).includes("CAS_CONFLICT")) {
+        return errorResp(409, "cas_conflict", String(err.message));
+      }
+      throw err;
+    }
+    return jsonResp(saved, saved.version.version === 1 ? 201 : 200);
+  }
+
+  if (path === "/v1/skills" && request.method === "GET") {
+    const res = await pool.query(
+      "SELECT workspace_id, skill_id, name, latest_version, created_at_ms, updated_at_ms FROM skills WHERE workspace_id = $1 ORDER BY created_at_ms DESC, skill_id DESC",
+      [principal.workspaceId],
+    );
+    return jsonResp({
+      data: (res.rows ?? []).map((r) => ({
+        workspace_id: r.workspace_id,
+        skill_id: r.skill_id,
+        name: r.name,
+        latest_version: Number(r.latest_version),
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      })),
+    });
+  }
+
+  const skillVersMatch = path.match(/^\/v1\/skills\/([^/]+)\/versions$/);
+  if (skillVersMatch && request.method === "GET") {
+    const skillId = decodeURIComponent(skillVersMatch[1]);
+    const res = await pool.query(
+      "SELECT workspace_id, skill_id, version, blob_key, sha256, created_at_ms FROM skill_versions WHERE workspace_id = $1 AND skill_id = $2 ORDER BY version DESC",
+      [principal.workspaceId, skillId],
+    );
+    return jsonResp({
+      data: (res.rows ?? []).map((r) => ({
+        workspace_id: r.workspace_id,
+        skill_id: r.skill_id,
+        version: Number(r.version),
+        blob_key: r.blob_key,
+        sha256: r.sha256,
         created_at_ms: Number(r.created_at_ms),
       })),
+    });
+  }
+
+  // 13. Pure Kernel Files & Content-Addressed Blob Preview
+  if (path === "/v1/files" && request.method === "POST") {
+    const req = await request.json().catch(() => ({}));
+    const filename = String(req?.filename ?? "").trim();
+    if (!filename) return errorResp(400, "invalid_request", "filename cannot be empty");
+    const content = String(req?.content ?? "");
+    const mimeType = String(req?.mime_type || "text/plain").trim() || "text/plain";
+    const fileId = req.file_id || nextId("file");
+    const bytes = Buffer.from(content, "utf8");
+    const sha = sha256Hex(bytes);
+    const blobKey = `${principal.workspaceId}/files/${sha}`;
+    const now = Date.now();
+    const blobPort = resolveBlobPort(env, options);
+    await putKernelBlob(pool, blobPort, principal.workspaceId, "file", blobKey, sha, content, now);
+
+    try {
+      await pool.query(
+        "INSERT INTO files (workspace_id, file_id, filename, mime_type, size_bytes, blob_key, sha256, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        [principal.workspaceId, fileId, filename, mimeType, bytes.byteLength, blobKey, sha, now],
+      );
+    } catch (err) {
+      if (String(err?.code || err?.message || "").includes("23505")) {
+        return errorResp(409, "conflict", `file '${fileId}' already exists`);
+      }
+      throw err;
+    }
+    return jsonResp(
+      {
+        workspace_id: principal.workspaceId,
+        file_id: fileId,
+        filename,
+        mime_type: mimeType,
+        size_bytes: bytes.byteLength,
+        blob_key: blobKey,
+        sha256: sha,
+        created_at_ms: now,
+      },
+      201,
+    );
+  }
+
+  if (path === "/v1/files" && request.method === "GET") {
+    const res = await pool.query(
+      "SELECT workspace_id, file_id, filename, mime_type, size_bytes, blob_key, sha256, created_at_ms FROM files WHERE workspace_id = $1 ORDER BY created_at_ms DESC, file_id DESC",
+      [principal.workspaceId],
+    );
+    return jsonResp({
+      data: (res.rows ?? []).map((r) => ({
+        workspace_id: r.workspace_id,
+        file_id: r.file_id,
+        filename: r.filename,
+        mime_type: r.mime_type,
+        size_bytes: Number(r.size_bytes),
+        blob_key: r.blob_key,
+        sha256: r.sha256,
+        created_at_ms: Number(r.created_at_ms),
+      })),
+    });
+  }
+
+  const fileGetMatch = path.match(/^\/v1\/files\/([^/]+)$/);
+  if (fileGetMatch && request.method === "GET") {
+    const fileId = decodeURIComponent(fileGetMatch[1]);
+    const res = await pool.query(
+      "SELECT workspace_id, file_id, filename, mime_type, size_bytes, blob_key, sha256, created_at_ms FROM files WHERE workspace_id = $1 AND file_id = $2",
+      [principal.workspaceId, fileId],
+    );
+    const r = res.rows?.[0];
+    if (!r) return errorResp(404, "not_found", "file not found");
+    const file = {
+      workspace_id: r.workspace_id,
+      file_id: r.file_id,
+      filename: r.filename,
+      mime_type: r.mime_type,
+      size_bytes: Number(r.size_bytes),
+      blob_key: r.blob_key,
+      sha256: r.sha256,
+      created_at_ms: Number(r.created_at_ms),
+    };
+    const inc = (url.searchParams.get("include_content") || "").toLowerCase();
+    if (inc !== "true" && inc !== "1") {
+      return jsonResp(file);
+    }
+    const blobPort = resolveBlobPort(env, options);
+    const content = await getKernelBlobUtf8(
+      pool,
+      blobPort,
+      principal.workspaceId,
+      "file",
+      file.blob_key,
+      file.sha256,
+    );
+    return jsonResp({ file, content });
+  }
+
+  // 14. Pure Kernel Memory Stores, Optimistic CAS Writes & Audit Redaction (`INV-S12`)
+  if (path === "/v1/memory-stores" && request.method === "POST") {
+    const req = await request.json().catch(() => ({}));
+    const name = String(req?.name ?? "").trim();
+    if (!name) return errorResp(400, "invalid_request", "memory store name cannot be empty");
+    const storeId = req.store_id || nextId("ms");
+    const description =
+      typeof req?.description === "string" && req.description.trim()
+        ? req.description.trim()
+        : null;
+    const now = Date.now();
+    try {
+      await pool.query(
+        "INSERT INTO memory_stores (workspace_id, store_id, name, description, created_at_ms, updated_at_ms) VALUES ($1, $2, $3, $4, $5, $6)",
+        [principal.workspaceId, storeId, name, description, now, now],
+      );
+    } catch (err) {
+      if (String(err?.code || err?.message || "").includes("23505")) {
+        return errorResp(409, "conflict", `memory store '${storeId}' already exists`);
+      }
+      throw err;
+    }
+    return jsonResp(
+      {
+        workspace_id: principal.workspaceId,
+        store_id: storeId,
+        name,
+        description,
+        created_at_ms: now,
+        updated_at_ms: now,
+      },
+      201,
+    );
+  }
+
+  if (path === "/v1/memory-stores" && request.method === "GET") {
+    const res = await pool.query(
+      "SELECT workspace_id, store_id, name, description, created_at_ms, updated_at_ms FROM memory_stores WHERE workspace_id = $1 ORDER BY created_at_ms DESC, store_id DESC",
+      [principal.workspaceId],
+    );
+    return jsonResp({
+      data: (res.rows ?? []).map((r) => ({
+        workspace_id: r.workspace_id,
+        store_id: r.store_id,
+        name: r.name,
+        description: r.description ?? null,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      })),
+    });
+  }
+
+  const memListMatch = path.match(/^\/v1\/memory-stores\/([^/]+)\/memories$/);
+  if (memListMatch) {
+    const storeId = decodeURIComponent(memListMatch[1]);
+    if (request.method === "POST") {
+      const storeRes = await pool.query(
+        "SELECT store_id FROM memory_stores WHERE workspace_id = $1 AND store_id = $2",
+        [principal.workspaceId, storeId],
+      );
+      if (!storeRes.rows?.[0]) {
+        return errorResp(404, "memory_store_not_found", "memory store not found");
+      }
+      const req = await request.json().catch(() => ({}));
+      let normPath;
+      try {
+        normPath = normalizeMemoryPath(req?.path);
+      } catch (err) {
+        return errorResp(400, "invalid_memory_path", String(err.message || err));
+      }
+      const content = String(req?.content ?? "");
+      const bytes = Buffer.from(content, "utf8");
+      const sha = sha256Hex(bytes);
+      const expectedVersion =
+        req?.expected_version !== undefined && req?.expected_version !== null
+          ? Number(req.expected_version)
+          : null;
+      const now = Date.now();
+      const candidateMemId = nextId("mem");
+      const versionId = nextId("mver");
+
+      let written;
+      try {
+        written = await withTx(pool, async (client) => {
+          const existingRes = await client.query(
+            "SELECT memory_id, version FROM memories WHERE workspace_id = $1 AND store_id = $2 AND path = $3",
+            [principal.workspaceId, storeId, normPath],
+          );
+          const existing = existingRes.rows?.[0];
+          let memoryId = candidateMemId;
+          let nextVer = 1;
+          if (!existing) {
+            if (expectedVersion !== null && expectedVersion !== 0) {
+              throw new Error(`CAS_CONFLICT: expected version ${expectedVersion}, actual 0`);
+            }
+            await client.query(
+              "INSERT INTO memories (workspace_id, store_id, memory_id, path, content_sha256, size_bytes, version, updated_at_ms) VALUES ($1, $2, $3, $4, $5, $6, 1, $7)",
+              [principal.workspaceId, storeId, memoryId, normPath, sha, bytes.byteLength, now],
+            );
+          } else {
+            const curVer = Number(existing.version);
+            if (expectedVersion !== null && expectedVersion !== curVer) {
+              throw new Error(`CAS_CONFLICT: expected version ${expectedVersion}, actual ${curVer}`);
+            }
+            memoryId = existing.memory_id;
+            nextVer = curVer + 1;
+            const upd = await client.query(
+              "UPDATE memories SET content_sha256 = $4, size_bytes = $5, version = $6, updated_at_ms = $7 WHERE workspace_id = $1 AND store_id = $2 AND memory_id = $3 AND version = $8",
+              [principal.workspaceId, storeId, memoryId, sha, bytes.byteLength, nextVer, now, curVer],
+            );
+            if (!upd.rowCount) {
+              throw new Error("CAS_CONFLICT: concurrent memory update");
+            }
+          }
+          await client.query(
+            "INSERT INTO memory_versions (workspace_id, store_id, memory_id, version_id, version, content_sha256, inline_content, redacted_at_ms, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8)",
+            [principal.workspaceId, storeId, memoryId, versionId, nextVer, sha, content, now],
+          );
+          return {
+            memory: {
+              workspace_id: principal.workspaceId,
+              store_id: storeId,
+              memory_id: memoryId,
+              path: normPath,
+              content_sha256: sha,
+              size_bytes: bytes.byteLength,
+              version: nextVer,
+              updated_at_ms: now,
+            },
+            version: {
+              workspace_id: principal.workspaceId,
+              store_id: storeId,
+              memory_id: memoryId,
+              version_id: versionId,
+              version: nextVer,
+              content_sha256: sha,
+              inline_content: content,
+              redacted_at_ms: null,
+              created_at_ms: now,
+            },
+          };
+        });
+      } catch (err) {
+        if (String(err?.message || err).includes("CAS_CONFLICT")) {
+          return errorResp(409, "cas_conflict", String(err.message));
+        }
+        throw err;
+      }
+      return jsonResp(written, written.memory.version === 1 ? 201 : 200);
+    }
+
+    if (request.method === "GET") {
+      const rawPath = url.searchParams.get("path");
+      if (rawPath !== null) {
+        let normPath;
+        try {
+          normPath = normalizeMemoryPath(rawPath);
+        } catch (err) {
+          return errorResp(400, "invalid_memory_path", String(err.message || err));
+        }
+        const mRes = await pool.query(
+          "SELECT workspace_id, store_id, memory_id, path, content_sha256, size_bytes, version, updated_at_ms FROM memories WHERE workspace_id = $1 AND store_id = $2 AND path = $3",
+          [principal.workspaceId, storeId, normPath],
+        );
+        const m = mRes.rows?.[0];
+        if (!m) return errorResp(404, "not_found", "memory path not found");
+        const vRes = await pool.query(
+          "SELECT workspace_id, store_id, memory_id, version_id, version, content_sha256, inline_content, redacted_at_ms, created_at_ms FROM memory_versions WHERE workspace_id = $1 AND store_id = $2 AND memory_id = $3 AND version = $4",
+          [principal.workspaceId, storeId, m.memory_id, Number(m.version)],
+        );
+        const v = vRes.rows?.[0];
+        return jsonResp({
+          memory: {
+            workspace_id: m.workspace_id,
+            store_id: m.store_id,
+            memory_id: m.memory_id,
+            path: m.path,
+            content_sha256: m.content_sha256,
+            size_bytes: Number(m.size_bytes),
+            version: Number(m.version),
+            updated_at_ms: Number(m.updated_at_ms),
+          },
+          head_version: v
+            ? {
+                workspace_id: v.workspace_id,
+                store_id: v.store_id,
+                memory_id: v.memory_id,
+                version_id: v.version_id,
+                version: Number(v.version),
+                content_sha256: v.content_sha256 ?? null,
+                inline_content: v.inline_content ?? null,
+                redacted_at_ms: v.redacted_at_ms !== null && v.redacted_at_ms !== undefined ? Number(v.redacted_at_ms) : null,
+                created_at_ms: Number(v.created_at_ms),
+              }
+            : null,
+        });
+      }
+
+      const res = await pool.query(
+        "SELECT workspace_id, store_id, memory_id, path, content_sha256, size_bytes, version, updated_at_ms FROM memories WHERE workspace_id = $1 AND store_id = $2 ORDER BY path ASC",
+        [principal.workspaceId, storeId],
+      );
+      return jsonResp({
+        data: (res.rows ?? []).map((r) => ({
+          workspace_id: r.workspace_id,
+          store_id: r.store_id,
+          memory_id: r.memory_id,
+          path: r.path,
+          content_sha256: r.content_sha256,
+          size_bytes: Number(r.size_bytes),
+          version: Number(r.version),
+          updated_at_ms: Number(r.updated_at_ms),
+        })),
+      });
+    }
+  }
+
+  const memVersMatch = path.match(/^\/v1\/memory-stores\/([^/]+)\/memories\/([^/]+)\/versions$/);
+  if (memVersMatch && request.method === "GET") {
+    const storeId = decodeURIComponent(memVersMatch[1]);
+    const memoryId = decodeURIComponent(memVersMatch[2]);
+    const res = await pool.query(
+      "SELECT workspace_id, store_id, memory_id, version_id, version, content_sha256, inline_content, redacted_at_ms, created_at_ms FROM memory_versions WHERE workspace_id = $1 AND store_id = $2 AND memory_id = $3 ORDER BY version DESC",
+      [principal.workspaceId, storeId, memoryId],
+    );
+    return jsonResp({
+      data: (res.rows ?? []).map((v) => ({
+        workspace_id: v.workspace_id,
+        store_id: v.store_id,
+        memory_id: v.memory_id,
+        version_id: v.version_id,
+        version: Number(v.version),
+        content_sha256: v.content_sha256 ?? null,
+        inline_content: v.inline_content ?? null,
+        redacted_at_ms: v.redacted_at_ms !== null && v.redacted_at_ms !== undefined ? Number(v.redacted_at_ms) : null,
+        created_at_ms: Number(v.created_at_ms),
+      })),
+    });
+  }
+
+  const memRedactMatch = path.match(/^\/v1\/memory-stores\/([^/]+)\/versions\/([^/]+)\/redact$/);
+  if (memRedactMatch && request.method === "POST") {
+    const storeId = decodeURIComponent(memRedactMatch[1]);
+    const versionId = decodeURIComponent(memRedactMatch[2]);
+    const now = Date.now();
+    const res = await pool.query(
+      `UPDATE memory_versions
+       SET content_sha256 = NULL,
+           inline_content = NULL,
+           redacted_at_ms = COALESCE(redacted_at_ms, $4)
+       WHERE workspace_id = $1 AND store_id = $2 AND version_id = $3
+       RETURNING workspace_id, store_id, memory_id, version_id, version, content_sha256, inline_content, redacted_at_ms, created_at_ms`,
+      [principal.workspaceId, storeId, versionId, now],
+    );
+    const v = res.rows?.[0];
+    if (!v) return errorResp(404, "not_found", "memory version not found");
+    return jsonResp({
+      workspace_id: v.workspace_id,
+      store_id: v.store_id,
+      memory_id: v.memory_id,
+      version_id: v.version_id,
+      version: Number(v.version),
+      content_sha256: v.content_sha256 ?? null,
+      inline_content: v.inline_content ?? null,
+      redacted_at_ms: v.redacted_at_ms !== null && v.redacted_at_ms !== undefined ? Number(v.redacted_at_ms) : null,
+      created_at_ms: Number(v.created_at_ms),
     });
   }
 
