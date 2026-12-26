@@ -8,6 +8,7 @@
 pub mod channel_belief;
 pub mod compaction;
 pub mod delegation;
+pub mod outcome;
 pub mod scheduler;
 pub mod tiering;
 
@@ -30,6 +31,15 @@ pub use delegation::{
     PRIMARY_THREAD_ID, admit_subagent_delegation, callable_agent_tool_name,
     is_delegation_action_kind, parse_shield_level, shield_level_label, shield_level_rank,
     validate_thread_archive,
+};
+pub use outcome::{
+    ActiveOutcomeSpec, DEFAULT_OUTCOME_GRADER_MAX_STEPS, DEFAULT_OUTCOME_MAX_ITERATIONS,
+    MAX_OUTCOME_ITERATIONS, OUTCOME_GRADER_AGENT_ID, OUTCOME_GRADER_AGENT_NAME,
+    OutcomeEvidenceCompleteness, OutcomeEvidenceEntry, OutcomeEvidenceKind, OutcomeResultKind,
+    OutcomeRubric, OutcomeUsageSummary, OutcomeVerdict, SUBMIT_OUTCOME_VERDICT_TOOL_NAME,
+    SessionOutcomeSummary, VERIFY_COMMAND_TOOL_NAME, build_outcome_grader_prompt,
+    extract_active_outcome_from_events, finalize_grader_verdict, outcome_grader_tool_schemas,
+    summarize_session_outcomes, verify_outcome_evaluation_rv,
 };
 pub use scheduler::{
     ActionScope, BuildScope, FsScope, MAX_SCOREBOARD_CHUNK, NetScope, ScoreboardDag,

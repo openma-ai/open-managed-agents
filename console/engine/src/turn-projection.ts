@@ -47,6 +47,36 @@ export type ProjectedTurnStatus =
   | "errored"
   | "idle";
 
+export type ProjectedOutcomeStatus =
+  | "running"
+  | "satisfied"
+  | "needs_revision"
+  | "max_iterations_reached"
+  | "failed"
+  | "interrupted";
+
+export interface ProjectedOutcomeEvidence {
+  readonly kind: string;
+  readonly target: string;
+  readonly exit_code?: number;
+  readonly summary: string;
+}
+
+export interface ProjectedOutcomeEvaluation {
+  readonly id: string;
+  readonly outcomeId: string;
+  readonly description?: string;
+  readonly iteration: number;
+  readonly maxIterations?: number;
+  readonly status: ProjectedOutcomeStatus;
+  readonly explanation?: string;
+  readonly graderThreadId?: string;
+  readonly graderThread?: ProjectedChildThread;
+  readonly evidence: ReadonlyArray<ProjectedOutcomeEvidence>;
+  readonly startedAtMs: number;
+  readonly endedAtMs?: number;
+}
+
 export interface ProjectedTurn {
   readonly id: string;
   readonly threadId: string;
@@ -55,6 +85,7 @@ export interface ProjectedTurn {
   readonly assistantText: string;
   readonly tools: ReadonlyArray<ProjectedToolCall>;
   readonly subThreads: ReadonlyArray<ProjectedChildThread>;
+  readonly outcomes: ReadonlyArray<ProjectedOutcomeEvaluation>;
   readonly status: ProjectedTurnStatus;
   readonly errorMessage?: string;
   readonly startedAtMs: number;
@@ -269,6 +300,20 @@ export function projectEventsToTurns(
     endedAtMs?: number;
   }
 
+  interface MutableOutcomeEval {
+    id: string;
+    outcomeId: string;
+    description?: string;
+    iteration: number;
+    maxIterations?: number;
+    status: ProjectedOutcomeStatus;
+    explanation?: string;
+    graderThreadId?: string;
+    evidence: ProjectedOutcomeEvidence[];
+    startedAtMs: number;
+    endedAtMs?: number;
+  }
+
   interface MutableTurn {
     id: string;
     threadId: string;
@@ -278,6 +323,8 @@ export function projectEventsToTurns(
     tools: ProjectedToolCall[];
     toolIndexById: Map<string, number>;
     childThreadIds: string[];
+    outcomes: MutableOutcomeEval[];
+    outcomeIndexByStartId: Map<string, number>;
     status: ProjectedTurnStatus;
     errorMessage?: string;
     startedAtMs: number;
@@ -455,6 +502,8 @@ export function projectEventsToTurns(
       tools: [],
       toolIndexById: new Map(),
       childThreadIds: [],
+      outcomes: [],
+      outcomeIndexByStartId: new Map(),
       status: "running",
       startedAtMs: ev.created_at_ms,
     };
@@ -551,6 +600,8 @@ export function projectEventsToTurns(
         tools: [],
         toolIndexById: new Map(),
         childThreadIds: [],
+        outcomes: [],
+        outcomeIndexByStartId: new Map(),
         status: "running",
         startedAtMs: ev.created_at_ms,
       };
@@ -561,6 +612,113 @@ export function projectEventsToTurns(
     const turn = ensureTurn(ev);
 
     switch (ev.event_type) {
+      case "user.define_outcome": {
+        const desc =
+          typeof rec?.description === "string"
+            ? rec.description
+            : extractEventText(ev.payload);
+        if (!turn.userText && desc) {
+          turn.userText = `Outcome: ${desc}`;
+        }
+        break;
+      }
+      case "span.outcome_evaluation_start": {
+        const outcomeId = typeof rec?.outcome_id === "string" ? rec.outcome_id : ev.event_id;
+        const iteration = typeof rec?.iteration === "number" ? rec.iteration : 0;
+        const maxIterations =
+          typeof rec?.max_iterations === "number" ? rec.max_iterations : undefined;
+        const description = typeof rec?.description === "string" ? rec.description : undefined;
+        const graderThreadId =
+          typeof rec?.grader_thread_id === "string" ? rec.grader_thread_id : undefined;
+        if (graderThreadId && !turn.childThreadIds.includes(graderThreadId)) {
+          turn.childThreadIds.push(graderThreadId);
+        }
+        turn.outcomeIndexByStartId.set(ev.event_id, turn.outcomes.length);
+        turn.outcomes.push({
+          id: ev.event_id,
+          outcomeId,
+          description,
+          iteration,
+          maxIterations,
+          status: "running",
+          graderThreadId,
+          evidence: [],
+          startedAtMs: ev.created_at_ms,
+        });
+        break;
+      }
+      case "span.outcome_evaluation_end": {
+        const startId =
+          typeof rec?.outcome_evaluation_start_id === "string"
+            ? rec.outcome_evaluation_start_id
+            : undefined;
+        const outcomeId = typeof rec?.outcome_id === "string" ? rec.outcome_id : ev.event_id;
+        const iteration = typeof rec?.iteration === "number" ? rec.iteration : 0;
+        const rawResult = typeof rec?.result === "string" ? rec.result : "failed";
+        const status: ProjectedOutcomeStatus =
+          rawResult === "satisfied" ||
+          rawResult === "needs_revision" ||
+          rawResult === "max_iterations_reached" ||
+          rawResult === "failed" ||
+          rawResult === "interrupted"
+            ? rawResult
+            : "failed";
+        const explanation =
+          typeof rec?.explanation === "string"
+            ? rec.explanation
+            : typeof rec?.feedback === "string"
+              ? rec.feedback
+              : undefined;
+        const graderThreadId =
+          typeof rec?.grader_thread_id === "string" ? rec.grader_thread_id : undefined;
+        const rawEvidence = Array.isArray(rec?.evidence) ? rec.evidence : [];
+        const evidence: ProjectedOutcomeEvidence[] = rawEvidence
+          .map((item) => asRecord(item))
+          .filter((item): item is Record<string, unknown> => Boolean(item))
+          .map((item) => ({
+            kind: typeof item.kind === "string" ? item.kind : "file",
+            target: typeof item.target === "string" ? item.target : "",
+            exit_code: typeof item.exit_code === "number" ? item.exit_code : undefined,
+            summary: typeof item.summary === "string" ? item.summary : "",
+          }));
+
+        let idx = startId ? turn.outcomeIndexByStartId.get(startId) : undefined;
+        if (idx === undefined) {
+          for (let i = turn.outcomes.length - 1; i >= 0; i -= 1) {
+            if (
+              turn.outcomes[i]!.outcomeId === outcomeId &&
+              turn.outcomes[i]!.iteration === iteration
+            ) {
+              idx = i;
+              break;
+            }
+          }
+        }
+        if (idx !== undefined) {
+          const prev = turn.outcomes[idx]!;
+          prev.status = status;
+          prev.explanation = explanation ?? prev.explanation;
+          prev.graderThreadId = graderThreadId ?? prev.graderThreadId;
+          prev.evidence = evidence;
+          prev.endedAtMs = ev.created_at_ms;
+        } else {
+          turn.outcomes.push({
+            id: ev.event_id,
+            outcomeId,
+            iteration,
+            status,
+            explanation,
+            graderThreadId,
+            evidence,
+            startedAtMs: ev.created_at_ms,
+            endedAtMs: ev.created_at_ms,
+          });
+        }
+        if (graderThreadId && !turn.childThreadIds.includes(graderThreadId)) {
+          turn.childThreadIds.push(graderThreadId);
+        }
+        break;
+      }
       case "session.thread_created": {
         const childTid = typeof rec?.child_thread_id === "string" ? rec.child_thread_id : "";
         if (childTid) {
@@ -702,6 +860,26 @@ export function projectEventsToTurns(
       return tool;
     });
 
+    const outcomes: ProjectedOutcomeEvaluation[] = t.outcomes.map((o) => {
+      const graderThread = o.graderThreadId
+        ? finalizedChildren.get(o.graderThreadId)
+        : undefined;
+      return {
+        id: o.id,
+        outcomeId: o.outcomeId,
+        description: o.description,
+        iteration: o.iteration,
+        maxIterations: o.maxIterations,
+        status: o.status,
+        explanation: o.explanation,
+        graderThreadId: o.graderThreadId,
+        graderThread,
+        evidence: o.evidence,
+        startedAtMs: o.startedAtMs,
+        endedAtMs: o.endedAtMs,
+      };
+    });
+
     const subThreads: ProjectedChildThread[] = [];
     for (const cid of linkedChildIds) {
       const child = finalizedChildren.get(cid);
@@ -716,6 +894,7 @@ export function projectEventsToTurns(
       assistantText: t.assistantParts.join("\n\n"),
       tools: enrichedTools,
       subThreads,
+      outcomes,
       status: t.status,
       errorMessage: t.errorMessage,
       startedAtMs: t.startedAtMs,

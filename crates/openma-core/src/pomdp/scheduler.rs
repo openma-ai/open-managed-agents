@@ -1273,6 +1273,9 @@ pub fn classify_action_effect_and_scope(
             (ActionEffectClass::Pragmatic, scope)
         }
         "tool_search" => (ActionEffectClass::Epistemic, ActionScope::exclusive_epoch()),
+        "verify_command" | "submit_outcome_verdict" => {
+            (ActionEffectClass::Epistemic, ActionScope::pure_read_all())
+        }
         "bash" | "shell" => {
             let cmd = params
                 .get("command")

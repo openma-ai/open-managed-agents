@@ -4,6 +4,7 @@
 pub mod event_log_tiering_v1;
 pub mod memory_version_audit_v1;
 pub mod model_stream_protocol_v1;
+pub mod outcome_evaluation_v1;
 pub mod speculative_prefetch_v1;
 pub mod subagent_delegation_v1;
 pub mod thread_compaction_v1;

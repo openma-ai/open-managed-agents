@@ -1,0 +1,329 @@
+// Open Managed Agents v2 — Formal Independent Outcome Evaluator Protocol (Ring 0)
+//
+// Formally verifies the Goal-Conditioned Outcome Evaluation Loop (`INV-S16`, `INV-L14`)
+// unified over the isolated child-thread substrate (`subagent_delegation.ilvm`):
+//   - Independent Grader runs on an isolated child thread (`grader_depth == 1`, `ReadOnly` shield)
+//     with ZERO mutation of the primary workspace and ZERO double-billing (`usage_events` per thread).
+//   - Every `span.outcome_evaluation_start` is paired with either a fenced `span.outcome_evaluation_end`
+//     or an explicit lease-authority abort (`stale_aborts`) — stale parent leases NEVER commit verdicts.
+//   - Bounded revision iterations (`iteration <= max_iterations`), normalizing exhaustion to
+//     `MaxIterationsReached` and clearing `active_outcome` on any terminal verdict.
+//   - Parent `user.interrupt` cancels an in-flight Grader child thread with zero orphans.
+
+module outcome_evaluation version 1
+
+type ParentOutcomePhase = enum { Working, Grading, Interrupted, Settled }
+type GraderPhase = enum { Inactive, Running, Settled }
+type VerdictKind = enum { Pending, Satisfied, NeedsRevision, MaxIterationsReached, Failed, Interrupted }
+
+state OutcomeEvaluation {
+  active_outcome: bool = false,
+  parent_phase: ParentOutcomePhase = Working,
+  grader_phase: GraderPhase = Inactive,
+  grader_depth: u64 = 0,
+  grader_shield: u64 = 0,
+  workspace_mutated_by_grader: bool = false,
+  double_billed: bool = false,
+  iteration: u64 = 0,
+  max_iterations: u64 = 2,
+  parent_authority_valid: bool = true,
+  monotonic starts_emitted: u64 = 0,
+  monotonic ends_emitted: u64 = 0,
+  monotonic stale_aborts: u64 = 0,
+  grader_steps_in_round: u64 = 0,
+  last_verdict: VerdictKind = Pending,
+  ambiguous_eval: bool = false,
+  monotonic ambiguous_seen: u64 = 0,
+  monotonic ambiguous_reconciled: u64 = 0,
+}
+
+effects {
+  mutating commit_eval_start() -> bool;
+  readonly execute_grader_inspect() -> bool;
+  mutating commit_eval_end() -> bool;
+  readonly reconcile_eval_span() -> bool;
+}
+
+invariant INV_OUT_GRADER_ISOLATED_AND_READONLY
+  "Outcome Grader runs strictly isolated at depth=1 under ReadOnly shield with zero workspace mutation and zero double billing" {
+  grader_shield == 0
+    && !workspace_mutated_by_grader
+    && !double_billed
+    && grader_depth <= 1
+    && grader_steps_in_round <= 2
+    && ((grader_phase == Running) => (grader_depth == 1 && (parent_phase == Grading || parent_phase == Interrupted) && active_outcome && parent_authority_valid && !ambiguous_eval))
+    && ((grader_phase != Running) => (grader_depth == 0 && grader_steps_in_round == 0))
+}
+
+invariant INV_OUT_ITERATION_AND_VERDICT_BOUND
+  "Outcome iterations remain strictly bounded and terminal verdicts always clear active_outcome" {
+  max_iterations == 2
+    && iteration <= max_iterations
+    && ((last_verdict == Satisfied || last_verdict == MaxIterationsReached || last_verdict == Failed || last_verdict == Interrupted) => (!active_outcome && grader_phase != Running))
+    && (active_outcome => (last_verdict == Pending || last_verdict == NeedsRevision))
+    && ((parent_phase == Grading) => (active_outcome && parent_authority_valid))
+    && ((parent_phase == Interrupted) => (active_outcome && parent_authority_valid))
+}
+
+invariant INV_OUT_SPAN_PAIRING_AND_AUTHORITY
+  "Evaluation start spans balance fenced end spans plus lease-loss aborts; Ambiguous commits stay conserved" {
+  ends_emitted + stale_aborts <= starts_emitted
+    && starts_emitted <= ends_emitted + stale_aborts + 1
+    && ((starts_emitted == ends_emitted + stale_aborts + 1) => (parent_phase == Grading || parent_phase == Interrupted || ambiguous_eval))
+    && ((parent_phase == Working || parent_phase == Settled) => (starts_emitted == ends_emitted + stale_aborts && grader_phase != Running && !ambiguous_eval))
+    && (ambiguous_eval => (ambiguous_seen == ambiguous_reconciled + 1 && grader_phase != Running && parent_authority_valid))
+    && (!ambiguous_eval => (ambiguous_seen == ambiguous_reconciled))
+    && ((!parent_authority_valid) => (parent_phase == Settled && !active_outcome && grader_phase != Running && !ambiguous_eval && stale_aborts >= 1))
+}
+
+eventually weak_fair INV_OUT_L_AMBIGUOUS_RECONCILES
+  "Every Ambiguous outcome span commit eventually reconciles fail-closed" {
+  ambiguous_eval ~> !ambiguous_eval
+}
+
+eventually weak_fair INV_OUT_L_INTERRUPT_CANCELS_GRADER
+  "Parent user.interrupt while Grader is running always cancels the Grader with zero orphans" {
+  (parent_phase == Interrupted && grader_phase == Running) ~> (grader_phase != Running)
+}
+
+eventually strong_fair INV_OUT_L_GRADING_SETTLES
+  "Every active Grading cycle eventually settles to Working, Interrupted, or Settled" {
+  (parent_phase == Grading) ~> (parent_phase != Grading)
+}
+
+flow define_outcome()
+  requires parent_phase == Working
+    && !active_outcome
+    && parent_authority_valid
+    && !ambiguous_eval
+    && starts_emitted == ends_emitted + stale_aborts
+    && starts_emitted < 2
+{
+  active_outcome = true;
+  iteration = 0;
+  last_verdict = Pending;
+  return Ok();
+}
+
+flow start_grading_on_terminate()
+  requires parent_phase == Working
+    && active_outcome
+    && parent_authority_valid
+    && !ambiguous_eval
+    && grader_phase != Running
+    && iteration < max_iterations
+    && starts_emitted == ends_emitted + stale_aborts
+    && starts_emitted < 2
+    && ambiguous_seen < 2
+{
+  @emit_start let _ok = perform commit_eval_start() on {
+    Rejected => { return Err("start_rejected"); }
+    Ambiguous => {
+      starts_emitted = starts_emitted + 1;
+      parent_phase = Grading;
+      ambiguous_seen = ambiguous_seen + 1;
+      ambiguous_eval = true;
+      return Err("start_ambiguous");
+    }
+  };
+  starts_emitted = starts_emitted + 1;
+  parent_phase = Grading;
+  grader_phase = Running;
+  grader_depth = 1;
+  grader_shield = 0;
+  grader_steps_in_round = 0;
+  return Ok();
+}
+
+flow grader_readonly_inspect()
+  requires parent_phase == Grading
+    && grader_phase == Running
+    && active_outcome
+    && parent_authority_valid
+    && !ambiguous_eval
+    && grader_steps_in_round < 2
+{
+  @inspect_step let _ok = perform execute_grader_inspect() on {
+    Rejected => { return Err("inspect_rejected"); }
+    Ambiguous => { return Err("inspect_ambiguous"); }
+  };
+  grader_steps_in_round = grader_steps_in_round + 1;
+  return Ok();
+}
+
+flow finish_grader_satisfied()
+  requires parent_phase == Grading
+    && grader_phase == Running
+    && active_outcome
+    && parent_authority_valid
+    && !ambiguous_eval
+    && starts_emitted == ends_emitted + stale_aborts + 1
+    && ambiguous_seen < 2
+{
+  @emit_end_sat let _ok = perform commit_eval_end() on {
+    Rejected => { return Err("end_rejected"); }
+    Ambiguous => {
+      grader_phase = Settled;
+      grader_depth = 0;
+      grader_steps_in_round = 0;
+      ambiguous_seen = ambiguous_seen + 1;
+      ambiguous_eval = true;
+      return Err("end_ambiguous");
+    }
+  };
+  ends_emitted = ends_emitted + 1;
+  grader_phase = Settled;
+  grader_depth = 0;
+  grader_steps_in_round = 0;
+  active_outcome = false;
+  last_verdict = Satisfied;
+  parent_phase = Settled;
+  return Ok();
+}
+
+flow finish_grader_needs_revision()
+  requires parent_phase == Grading
+    && grader_phase == Running
+    && active_outcome
+    && parent_authority_valid
+    && !ambiguous_eval
+    && iteration < max_iterations
+    && starts_emitted == ends_emitted + stale_aborts + 1
+    && ambiguous_seen < 2
+{
+  @emit_end_rev let _ok = perform commit_eval_end() on {
+    Rejected => { return Err("end_rejected"); }
+    Ambiguous => {
+      grader_phase = Settled;
+      grader_depth = 0;
+      grader_steps_in_round = 0;
+      ambiguous_seen = ambiguous_seen + 1;
+      ambiguous_eval = true;
+      return Err("end_ambiguous");
+    }
+  };
+  ends_emitted = ends_emitted + 1;
+  grader_phase = Settled;
+  grader_depth = 0;
+  grader_steps_in_round = 0;
+  iteration = iteration + 1;
+  if iteration >= max_iterations {
+    active_outcome = false;
+    last_verdict = MaxIterationsReached;
+    parent_phase = Settled;
+  } else {
+    last_verdict = NeedsRevision;
+    parent_phase = Working;
+  }
+  return Ok();
+}
+
+flow finish_grader_failed()
+  requires parent_phase == Grading
+    && grader_phase == Running
+    && active_outcome
+    && parent_authority_valid
+    && !ambiguous_eval
+    && starts_emitted == ends_emitted + stale_aborts + 1
+    && ambiguous_seen < 2
+{
+  @emit_end_fail let _ok = perform commit_eval_end() on {
+    Rejected => { return Err("end_rejected"); }
+    Ambiguous => {
+      grader_phase = Settled;
+      grader_depth = 0;
+      grader_steps_in_round = 0;
+      ambiguous_seen = ambiguous_seen + 1;
+      ambiguous_eval = true;
+      return Err("end_ambiguous");
+    }
+  };
+  ends_emitted = ends_emitted + 1;
+  grader_phase = Settled;
+  grader_depth = 0;
+  grader_steps_in_round = 0;
+  active_outcome = false;
+  last_verdict = Failed;
+  parent_phase = Settled;
+  return Ok();
+}
+
+flow interrupt_during_grading()
+  requires parent_phase == Grading
+    && grader_phase == Running
+    && active_outcome
+    && parent_authority_valid
+    && !ambiguous_eval
+{
+  parent_phase = Interrupted;
+  return Ok();
+}
+
+flow cancel_grader_on_interrupt()
+  requires parent_phase == Interrupted
+    && grader_phase == Running
+    && active_outcome
+    && parent_authority_valid
+    && !ambiguous_eval
+    && starts_emitted == ends_emitted + stale_aborts + 1
+{
+  grader_phase = Settled;
+  grader_depth = 0;
+  grader_steps_in_round = 0;
+  ends_emitted = ends_emitted + 1;
+  active_outcome = false;
+  last_verdict = Interrupted;
+  parent_phase = Settled;
+  return Ok();
+}
+
+flow abort_on_parent_authority_lost()
+  requires (parent_phase == Grading || parent_phase == Interrupted)
+    && parent_authority_valid
+    && !ambiguous_eval
+    && starts_emitted == ends_emitted + stale_aborts + 1
+{
+  parent_authority_valid = false;
+  grader_phase = Settled;
+  grader_depth = 0;
+  grader_steps_in_round = 0;
+  stale_aborts = stale_aborts + 1;
+  active_outcome = false;
+  last_verdict = Pending;
+  parent_phase = Settled;
+  return Ok();
+}
+
+flow reconcile_ambiguous_eval()
+  requires ambiguous_eval
+    && parent_authority_valid
+    && starts_emitted == ends_emitted + stale_aborts + 1
+{
+  @reconcile_ev let _ok = perform reconcile_eval_span() on {
+    Rejected => {
+      ambiguous_reconciled = ambiguous_reconciled + 1;
+      ambiguous_eval = false;
+      ends_emitted = ends_emitted + 1;
+      active_outcome = false;
+      last_verdict = Failed;
+      parent_phase = Settled;
+      return Err("reconcile_fail_closed");
+    }
+    Ambiguous => {
+      ambiguous_reconciled = ambiguous_reconciled + 1;
+      ambiguous_eval = false;
+      ends_emitted = ends_emitted + 1;
+      active_outcome = false;
+      last_verdict = Failed;
+      parent_phase = Settled;
+      return Err("reconcile_ambiguous_fail_closed");
+    }
+  };
+  ambiguous_reconciled = ambiguous_reconciled + 1;
+  ambiguous_eval = false;
+  ends_emitted = ends_emitted + 1;
+  active_outcome = false;
+  last_verdict = Failed;
+  parent_phase = Settled;
+  return Ok();
+}

@@ -221,6 +221,12 @@ pub struct DynamicToolRegistry {
 
 impl DynamicToolRegistry {
     pub fn from_belief(belief: &Belief) -> Self {
+        let is_outcome_grader = belief
+            .projected_context
+            .get("outcome_grader_mode")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         let mut specs = vec![
             DynamicToolSpec {
                 wire_name: "list_dir".to_string(),
@@ -240,7 +246,10 @@ impl DynamicToolRegistry {
                     "required": ["path"]
                 }),
             },
-            DynamicToolSpec {
+        ];
+
+        if !is_outcome_grader {
+            specs.push(DynamicToolSpec {
                 wire_name: "write_file".to_string(),
                 description: "Write a UTF-8 text file inside the sandbox (pragmatic mutation)"
                     .to_string(),
@@ -252,8 +261,8 @@ impl DynamicToolRegistry {
                     },
                     "required": ["path", "content"]
                 }),
-            },
-            DynamicToolSpec {
+            });
+            specs.push(DynamicToolSpec {
                 wire_name: "bash".to_string(),
                 description: "Run a shell command inside the sandbox workspace".to_string(),
                 parameters: serde_json::json!({
@@ -261,8 +270,38 @@ impl DynamicToolRegistry {
                     "properties": { "command": { "type": "string" } },
                     "required": ["command"]
                 }),
-            },
-        ];
+            });
+        }
+
+        if let Some(grader_tools) = belief
+            .projected_context
+            .get("grader_tools")
+            .and_then(|v| v.as_array())
+        {
+            for tool in grader_tools {
+                let Some(wire_name) = tool
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let description = tool
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Read-only outcome evaluation tool")
+                    .to_string();
+                let parameters = tool
+                    .get("input_schema")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
+                specs.push(DynamicToolSpec {
+                    wire_name: wire_name.to_string(),
+                    description,
+                    parameters,
+                });
+            }
+        }
 
         let mut mcp_wire_map: BTreeMap<String, McpWireBinding> = BTreeMap::new();
         let mut reverse_mcp_wire: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -660,7 +699,7 @@ fn build_turn_messages(belief: &Belief, registry: &DynamicToolRegistry) -> Vec<T
             let etype = ev["type"].as_str().unwrap_or("");
             let payload = &ev["payload"];
             match etype {
-                "user.message" => {
+                "user.message" | "user.outcome_revision" => {
                     let text = payload["text"]
                         .as_str()
                         .map(str::to_string)
@@ -670,6 +709,22 @@ fn build_turn_messages(belief: &Belief, registry: &DynamicToolRegistry) -> Vec<T
                         prev.push_str(&text);
                     } else {
                         msgs.push(TurnMsg::UserText(text));
+                    }
+                }
+                "user.define_outcome" => {
+                    let desc = payload["description"]
+                        .as_str()
+                        .or_else(|| payload["text"].as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !desc.is_empty() {
+                        let line = format!("[Target Outcome] {desc}");
+                        if let Some(TurnMsg::UserText(prev)) = msgs.last_mut() {
+                            prev.push('\n');
+                            prev.push_str(&line);
+                        } else {
+                            msgs.push(TurnMsg::UserText(line));
+                        }
                     }
                 }
                 "agent.message" => {

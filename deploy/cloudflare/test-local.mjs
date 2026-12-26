@@ -756,8 +756,41 @@ async function main() {
   const archivedErr = await archivedAppendRes.json();
   assert.equal(archivedErr.error?.code, "thread_archived");
 
+  // 11. Verify AMA Outcomes summary endpoint (`GET /v1/sessions/:id/outcomes`)
+  const defOutRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/events", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({
+        thread_id: "main",
+        events: [
+          {
+            type: "user.define_outcome",
+            payload: {
+              outcome_id: "out_cf_smoke",
+              description: "Edge outcome check",
+              max_iterations: 2,
+            },
+          },
+        ],
+      }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(defOutRes.status, 201);
+  const outSummaryRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/outcomes", { headers: auth }),
+    env,
+    execCtx,
+  );
+  assert.equal(outSummaryRes.status, 200);
+  const outSummary = await outSummaryRes.json();
+  assert.equal(outSummary.active_outcome?.outcome_id, "out_cf_smoke");
+  assert.equal(outSummary.active_outcome?.max_iterations, 2);
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok`,
   );
 }
 

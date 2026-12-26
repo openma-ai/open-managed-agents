@@ -210,6 +210,23 @@ export interface SessionThreadHeadView {
   readonly updated_at_ms: number;
 }
 
+export interface SessionOutcomeSummaryView {
+  readonly active_outcome: {
+    readonly outcome_id: string;
+    readonly outcome_seq: number;
+    readonly description: string;
+    readonly max_iterations: number;
+    readonly current_iteration: number;
+  } | null;
+  readonly evaluations: ReadonlyArray<{
+    readonly outcome_id: string;
+    readonly result: string;
+    readonly iteration: number;
+    readonly explanation: string;
+    readonly grader_thread_id?: string | null;
+  }>;
+}
+
 export interface SessionEventsPageResponse {
   readonly data: ReadonlyArray<LiveEventRecord>;
   readonly has_more: boolean;
@@ -278,6 +295,9 @@ export interface ConsoleApiClient {
     sessionId: string,
     threadId: string,
   ) => Effect.Effect<SessionThreadHeadView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly getSessionOutcomes: (
+    sessionId: string,
+  ) => Effect.Effect<SessionOutcomeSummaryView, AuthPluginError | ConsoleApiError, AuthPlugin>;
   readonly listVaults: Effect.Effect<
     ReadonlyArray<VaultRecordView>,
     AuthPluginError | ConsoleApiError,
@@ -516,6 +536,11 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
       requestJson<SessionThreadHeadView>(
         "POST",
         `/v1/sessions/${encodeURIComponent(sessionId)}/threads/${encodeURIComponent(threadId)}/archive`,
+      ),
+    getSessionOutcomes: (sessionId) =>
+      requestJson<SessionOutcomeSummaryView>(
+        "GET",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/outcomes`,
       ),
     listVaults: requestJson<{ data?: VaultRecordView[] }>("GET", "/v1/vaults").pipe(
       Effect.map((r) => r.data ?? []),

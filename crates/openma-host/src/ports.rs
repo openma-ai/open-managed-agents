@@ -33,6 +33,22 @@ pub trait EnvironmentSession: Send + Sync {
     ) -> Option<Vec<Observation>> {
         None
     }
+
+    /// Zero-side-effect CoW staging command verification for Independent Outcome Graders (`INV-S16`):
+    /// runs `action` inside an ephemeral copy of the workspace that is discarded on completion or cancel.
+    async fn step_readonly_staging_async(
+        &self,
+        action: &Action,
+        _default_timeout: Duration,
+    ) -> Observation {
+        Observation::Deterministic {
+            action_id: action.id.clone(),
+            payload: serde_json::json!({
+                "error": "read-only CoW staging verification unsupported on this environment bond"
+            }),
+            cost_picodollars: 0,
+        }
+    }
 }
 
 /// Factory port for provisioning & claiming an Environment Bond session.

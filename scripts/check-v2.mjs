@@ -104,6 +104,16 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/kernel/outcome_evaluation.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/outcome_evaluation_v1.rs",
+        generatedFile: "outcome_evaluation_v1.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/environment_bond_lease.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -382,6 +392,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/bonds/environment_bond_lease.ilvm",
       250000,
       "(a.hot_floor_seq <= a.archived_seq && a.archived_seq <= a.oss_uploaded_seq && ((a.tier_mode == ActiveHot) => (a.archived_seq <= a.base_seq))) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
+    );
+    runComposeProof(
+      "Cross-Module: Kernel OutcomeEvaluation x SubagentDelegation",
+      "spec/protocols/kernel/outcome_evaluation.ilvm",
+      "spec/protocols/kernel/subagent_delegation.ilvm",
+      250000,
+      "(a.grader_shield == 0 && !a.workspace_mutated_by_grader && !a.double_billed && a.grader_depth <= 1 && a.ends_emitted + a.stale_aborts <= a.starts_emitted) && (b.child_shield <= b.parent_shield && b.child_depth <= 1 && !b.primary_archived)",
     );
     runStrictAgNegativeProof();
 
