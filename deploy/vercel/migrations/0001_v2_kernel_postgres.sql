@@ -30,10 +30,8 @@ CREATE TABLE IF NOT EXISTS session_events (
   created_at_ms BIGINT NOT NULL,
   CONSTRAINT uk_se_thread_seq UNIQUE (workspace_id, session_id, thread_id, thread_seq),
   CONSTRAINT uk_se_event_id UNIQUE (workspace_id, session_id, event_id),
-  CONSTRAINT uk_se_dedupe_key UNIQUE (workspace_id, session_id, dedupe_key)
+  CONSTRAINT uk_se_dedupe_key UNIQUE (workspace_id, session_id, thread_id, dedupe_key)
 );
-
-CREATE INDEX IF NOT EXISTS idx_se_session_time ON session_events (workspace_id, session_id, created_at_ms, event_id);
 
 CREATE TABLE IF NOT EXISTS session_threads (
   pk BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -62,9 +60,7 @@ CREATE TABLE IF NOT EXISTS session_threads (
 
 CREATE INDEX IF NOT EXISTS idx_st_ready_wake ON session_threads (ready_kind, wake_at_ms);
 
-CREATE INDEX IF NOT EXISTS idx_st_ws_ready_wake ON session_threads (workspace_id, ready_kind, wake_at_ms);
-
-CREATE INDEX IF NOT EXISTS idx_st_ws_phase_updated ON session_threads (workspace_id, phase, updated_at_ms);
+CREATE INDEX IF NOT EXISTS idx_st_phase_updated ON session_threads (phase, updated_at_ms);
 
 CREATE TABLE IF NOT EXISTS session_thread_leases (
   pk BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -245,4 +241,8 @@ CREATE TABLE IF NOT EXISTS leader_leases (
   expires_at_ms BIGINT NOT NULL,
   UNIQUE (lease_key)
 );
+
+CREATE INDEX IF NOT EXISTS idx_ue_ws_session_time ON usage_events (workspace_id, session_id, created_at_ms, usage_event_id);
+
+CREATE INDEX IF NOT EXISTS idx_ue_ws_time ON usage_events (workspace_id, created_at_ms, usage_event_id);
 

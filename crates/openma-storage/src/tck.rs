@@ -792,7 +792,11 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
         .await
         .expect("dormant freeze commit_archive_watermark");
     assert_eq!(arc2.archived_seq, pre_arc.applied_seq);
-    // Once archived_seq == applied_seq, main_key MUST no longer appear in dormant freeze candidates!
+    assert_eq!(
+        arc2.phase, "frozen",
+        "dormant full freeze must transition phase -> 'frozen' to keep idx_st_phase_updated clean"
+    );
+    // Once frozen, main_key MUST no longer appear in dormant freeze candidates!
     let post_freeze_candidates = store
         .list_dormant_freeze_candidates(99_999, 32)
         .await
@@ -806,4 +810,47 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
     );
     // Idempotent second GC deletes 0 rows
     assert_eq!(store.gc_archived_events(&main_key).await.unwrap(), 0);
+
+    // (d) Appending a new user event to a 'frozen' thread atomically wakes phase 'frozen' -> 'idle' + ready_kind='immediate'
+    let (woke_frozen, _) = store
+        .append_user_events(
+            &main_key,
+            arc2.applied_seq,
+            &[NewEventInput {
+                event_id: format!("ev_wake_frozen_{ws}"),
+                event_type: "user.message".into(),
+                dedupe_key: Some("shared_call_dedupe".into()),
+                payload: serde_json::json!({ "text": "wake from frozen" }),
+                is_user_input: true,
+                created_at_ms: 50_030,
+            }],
+            50_030,
+        )
+        .await
+        .expect("append_user_events must wake frozen thread");
+    assert_eq!(woke_frozen.phase, "idle");
+    assert_eq!(woke_frozen.ready_kind, "immediate");
+
+    // (e) Thread-scoped `uk_se_dedupe_key`: a sibling child thread MAY reuse the same `dedupe_key`
+    //     without colliding across threads!
+    let sub_dedupe_key = ThreadKey::new(&ws, &sess, "sub_dedupe");
+    store.ensure_thread(&sub_dedupe_key, 50_031).await.unwrap();
+    let (sub_head, sub_evs) = store
+        .append_user_events(
+            &sub_dedupe_key,
+            0,
+            &[NewEventInput {
+                event_id: format!("ev_sub_dedupe_{ws}"),
+                event_type: "user.message".into(),
+                dedupe_key: Some("shared_call_dedupe".into()),
+                payload: serde_json::json!({ "text": "isolated thread dedupe" }),
+                is_user_input: true,
+                created_at_ms: 50_032,
+            }],
+            50_032,
+        )
+        .await
+        .expect("same dedupe_key on distinct thread must succeed");
+    assert_eq!(sub_head.applied_seq, 1);
+    assert_eq!(sub_evs.len(), 1);
 }

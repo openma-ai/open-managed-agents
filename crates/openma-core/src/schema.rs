@@ -131,24 +131,15 @@ fn render_v2_kernel_ddl_unchecked(dialect: SqlDialect) -> Vec<String> {
     stmts.push(format!(
         "CREATE TABLE IF NOT EXISTS sessions (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  agent_id {k} NOT NULL,\n  agent_version BIGINT NOT NULL,\n  config_json {t} NOT NULL,\n  status {k} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, session_id)\n){s}"
     ));
-    // 2. session_events (100% append-only; per-thread contiguous thread_seq)
-    #[cfg(feature = "ddl-mysql")]
-    if dialect == SqlDialect::Mysql {
-        stmts.push(format!(
-            "CREATE TABLE IF NOT EXISTS session_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  thread_seq BIGINT NOT NULL,\n  event_id {k} NOT NULL,\n  event_type {k} NOT NULL,\n  dedupe_key {k},\n  payload_json {t} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  CONSTRAINT uk_se_thread_seq UNIQUE (workspace_id, session_id, thread_id, thread_seq),\n  CONSTRAINT uk_se_event_id UNIQUE (workspace_id, session_id, event_id),\n  CONSTRAINT uk_se_dedupe_key UNIQUE (workspace_id, session_id, dedupe_key),\n  INDEX idx_se_session_time (workspace_id, session_id, created_at_ms, event_id)\n){s}"
-        ));
-    }
-    if dialect != SqlDialect::Mysql {
-        stmts.push(format!(
-            "CREATE TABLE IF NOT EXISTS session_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  thread_seq BIGINT NOT NULL,\n  event_id {k} NOT NULL,\n  event_type {k} NOT NULL,\n  dedupe_key {k},\n  payload_json {t} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  CONSTRAINT uk_se_thread_seq UNIQUE (workspace_id, session_id, thread_id, thread_seq),\n  CONSTRAINT uk_se_event_id UNIQUE (workspace_id, session_id, event_id),\n  CONSTRAINT uk_se_dedupe_key UNIQUE (workspace_id, session_id, dedupe_key)\n){s}"
-        ));
-        stmts.push("CREATE INDEX IF NOT EXISTS idx_se_session_time ON session_events (workspace_id, session_id, created_at_ms, event_id);".to_string());
-    }
+    // 2. session_events (100% append-only; per-thread contiguous thread_seq & thread-scoped dedupe)
+    stmts.push(format!(
+        "CREATE TABLE IF NOT EXISTS session_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  thread_seq BIGINT NOT NULL,\n  event_id {k} NOT NULL,\n  event_type {k} NOT NULL,\n  dedupe_key {k},\n  payload_json {t} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  CONSTRAINT uk_se_thread_seq UNIQUE (workspace_id, session_id, thread_id, thread_seq),\n  CONSTRAINT uk_se_event_id UNIQUE (workspace_id, session_id, event_id),\n  CONSTRAINT uk_se_dedupe_key UNIQUE (workspace_id, session_id, thread_id, dedupe_key)\n){s}"
+    ));
     // 3. session_threads (zero-JSON fixed-width scalar watermark index, 100% rebuildable)
     #[cfg(feature = "ddl-mysql")]
     if dialect == SqlDialect::Mysql {
         stmts.push(format!(
-            "CREATE TABLE IF NOT EXISTS session_threads (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  applied_seq BIGINT NOT NULL DEFAULT 0,\n  base_seq BIGINT NOT NULL DEFAULT 0,\n  settled_seq BIGINT NOT NULL DEFAULT 0,\n  calls_settled_seq BIGINT NOT NULL DEFAULT 0,\n  last_input_seq BIGINT NOT NULL DEFAULT 0,\n  consumed_input_seq BIGINT NOT NULL DEFAULT 0,\n  outcome_seq BIGINT NOT NULL DEFAULT 0,\n  outcome_iteration BIGINT NOT NULL DEFAULT 0,\n  interrupt_seq BIGINT NOT NULL DEFAULT 0,\n  active_turn_id {k},\n  phase {k} NOT NULL,\n  ready_kind {k} NOT NULL,\n  wake_at_ms BIGINT,\n  open_calls_count BIGINT NOT NULL DEFAULT 0,\n  archived_seq BIGINT NOT NULL DEFAULT 0,\n  archive_manifest_key {k},\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, session_id, thread_id),\n  INDEX idx_st_ready_wake (ready_kind, wake_at_ms),\n  INDEX idx_st_ws_ready_wake (workspace_id, ready_kind, wake_at_ms),\n  INDEX idx_st_ws_phase_updated (workspace_id, phase, updated_at_ms)\n){s}"
+            "CREATE TABLE IF NOT EXISTS session_threads (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  applied_seq BIGINT NOT NULL DEFAULT 0,\n  base_seq BIGINT NOT NULL DEFAULT 0,\n  settled_seq BIGINT NOT NULL DEFAULT 0,\n  calls_settled_seq BIGINT NOT NULL DEFAULT 0,\n  last_input_seq BIGINT NOT NULL DEFAULT 0,\n  consumed_input_seq BIGINT NOT NULL DEFAULT 0,\n  outcome_seq BIGINT NOT NULL DEFAULT 0,\n  outcome_iteration BIGINT NOT NULL DEFAULT 0,\n  interrupt_seq BIGINT NOT NULL DEFAULT 0,\n  active_turn_id {k},\n  phase {k} NOT NULL,\n  ready_kind {k} NOT NULL,\n  wake_at_ms BIGINT,\n  open_calls_count BIGINT NOT NULL DEFAULT 0,\n  archived_seq BIGINT NOT NULL DEFAULT 0,\n  archive_manifest_key {k},\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, session_id, thread_id),\n  INDEX idx_st_ready_wake (ready_kind, wake_at_ms),\n  INDEX idx_st_phase_updated (phase, updated_at_ms)\n){s}"
         ));
     }
     if dialect != SqlDialect::Mysql {
@@ -156,8 +147,7 @@ fn render_v2_kernel_ddl_unchecked(dialect: SqlDialect) -> Vec<String> {
             "CREATE TABLE IF NOT EXISTS session_threads (\n  {pk},\n  workspace_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  applied_seq BIGINT NOT NULL DEFAULT 0,\n  base_seq BIGINT NOT NULL DEFAULT 0,\n  settled_seq BIGINT NOT NULL DEFAULT 0,\n  calls_settled_seq BIGINT NOT NULL DEFAULT 0,\n  last_input_seq BIGINT NOT NULL DEFAULT 0,\n  consumed_input_seq BIGINT NOT NULL DEFAULT 0,\n  outcome_seq BIGINT NOT NULL DEFAULT 0,\n  outcome_iteration BIGINT NOT NULL DEFAULT 0,\n  interrupt_seq BIGINT NOT NULL DEFAULT 0,\n  active_turn_id {k},\n  phase {k} NOT NULL,\n  ready_kind {k} NOT NULL,\n  wake_at_ms BIGINT,\n  open_calls_count BIGINT NOT NULL DEFAULT 0,\n  archived_seq BIGINT NOT NULL DEFAULT 0,\n  archive_manifest_key {k},\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, session_id, thread_id)\n){s}"
         ));
         stmts.push("CREATE INDEX IF NOT EXISTS idx_st_ready_wake ON session_threads (ready_kind, wake_at_ms);".to_string());
-        stmts.push("CREATE INDEX IF NOT EXISTS idx_st_ws_ready_wake ON session_threads (workspace_id, ready_kind, wake_at_ms);".to_string());
-        stmts.push("CREATE INDEX IF NOT EXISTS idx_st_ws_phase_updated ON session_threads (workspace_id, phase, updated_at_ms);".to_string());
+        stmts.push("CREATE INDEX IF NOT EXISTS idx_st_phase_updated ON session_threads (phase, updated_at_ms);".to_string());
     }
     stmts.extend([
         // 4. session_thread_leases (1:1 monotonic epoch fence isolated from projection rebuilds)
@@ -204,6 +194,17 @@ fn render_v2_kernel_ddl_unchecked(dialect: SqlDialect) -> Vec<String> {
             "CREATE TABLE IF NOT EXISTS bonds (\n  {pk},\n  workspace_id {k} NOT NULL,\n  bond_id {k} NOT NULL,\n  kind {k} NOT NULL,\n  endpoint {k} NOT NULL,\n  config_json {t} NOT NULL,\n  status {k} NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  updated_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, bond_id)\n){s}"
         ),
         // 16. usage_events (immutable token & picodollar metering ledger)
+        #[cfg(feature = "ddl-mysql")]
+        if dialect == SqlDialect::Mysql {
+            format!(
+                "CREATE TABLE IF NOT EXISTS usage_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  usage_event_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  provider {k} NOT NULL,\n  model {k} NOT NULL,\n  input_tokens BIGINT NOT NULL,\n  output_tokens BIGINT NOT NULL,\n  cost_picodollars BIGINT NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, usage_event_id),\n  INDEX idx_ue_ws_session_time (workspace_id, session_id, created_at_ms, usage_event_id),\n  INDEX idx_ue_ws_time (workspace_id, created_at_ms, usage_event_id)\n){s}"
+            )
+        } else {
+            format!(
+                "CREATE TABLE IF NOT EXISTS usage_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  usage_event_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  provider {k} NOT NULL,\n  model {k} NOT NULL,\n  input_tokens BIGINT NOT NULL,\n  output_tokens BIGINT NOT NULL,\n  cost_picodollars BIGINT NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, usage_event_id)\n){s}"
+            )
+        },
+        #[cfg(not(feature = "ddl-mysql"))]
         format!(
             "CREATE TABLE IF NOT EXISTS usage_events (\n  {pk},\n  workspace_id {k} NOT NULL,\n  usage_event_id {k} NOT NULL,\n  session_id {k} NOT NULL,\n  thread_id {k} NOT NULL,\n  provider {k} NOT NULL,\n  model {k} NOT NULL,\n  input_tokens BIGINT NOT NULL,\n  output_tokens BIGINT NOT NULL,\n  cost_picodollars BIGINT NOT NULL,\n  created_at_ms BIGINT NOT NULL,\n  UNIQUE (workspace_id, usage_event_id)\n){s}"
         ),
@@ -215,5 +216,9 @@ fn render_v2_kernel_ddl_unchecked(dialect: SqlDialect) -> Vec<String> {
             "CREATE TABLE IF NOT EXISTS leader_leases (\n  {pk},\n  lease_key {k} NOT NULL,\n  owner_id {k} NOT NULL,\n  epoch BIGINT NOT NULL DEFAULT 0,\n  expires_at_ms BIGINT NOT NULL,\n  UNIQUE (lease_key)\n){s}"
         ),
     ]);
+    if dialect != SqlDialect::Mysql {
+        stmts.push("CREATE INDEX IF NOT EXISTS idx_ue_ws_session_time ON usage_events (workspace_id, session_id, created_at_ms, usage_event_id);".to_string());
+        stmts.push("CREATE INDEX IF NOT EXISTS idx_ue_ws_time ON usage_events (workspace_id, created_at_ms, usage_event_id);".to_string());
+    }
     stmts
 }

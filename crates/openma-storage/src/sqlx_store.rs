@@ -1733,6 +1733,7 @@ macro_rules! impl_sqlx_storage {
                     .bind(next)
                     .bind(manifest_key)
                     .bind(now_ms)
+                    .bind(freeze_flag)
                     .bind(&key.workspace_id)
                     .bind(&key.session_id)
                     .bind(&key.thread_id)

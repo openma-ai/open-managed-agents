@@ -1057,7 +1057,7 @@ export class SessionDO {
     if (!last || !this.env.DB || !this.env.COMPUTE_OFFLOAD) return;
 
     const { results: readyThreads } = await this.env.DB.prepare(
-      "SELECT workspace_id, session_id, thread_id FROM session_threads WHERE workspace_id = ? AND session_id = ? AND phase = 'idle' AND (ready_kind = 'immediate' OR (ready_kind = 'delayed' AND wake_at_ms <= ?)) ORDER BY updated_at_ms ASC LIMIT 16",
+      "SELECT workspace_id, session_id, thread_id FROM session_threads WHERE workspace_id = ? AND session_id = ? AND phase = 'idle' AND ready_kind IN ('immediate', 'delayed') AND wake_at_ms <= ? ORDER BY wake_at_ms ASC, thread_id ASC LIMIT 16",
     )
       .bind(String(last.workspace_id), String(last.session_id), nowMs)
       .all();

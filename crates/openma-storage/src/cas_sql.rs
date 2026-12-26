@@ -73,19 +73,21 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
             p9 = p(dialect, 9),
         ),
         // Column order is strictly safe for BOTH MySQL (left-to-right SET evaluation) and PG/SQLite (old-row snapshot).
+        // Atomically wakes BOTH `requires_action` (when open calls drain) AND `frozen` dormant threads back to `idle`!
         CasStatementKind::AdvanceHeadOnUserAppend => format!(
             "UPDATE session_threads \
              SET applied_seq = {p1}, \
                  ready_kind = CASE \
                    WHEN (phase = 'requires_action' AND {p2} > 0 AND open_calls_count <= {p3}) \
-                     OR (phase = 'idle' AND (CASE WHEN {p4} > last_input_seq THEN {p5} ELSE last_input_seq END) > consumed_input_seq) \
+                     OR (phase IN ('idle', 'frozen') AND (CASE WHEN {p4} > last_input_seq THEN {p5} ELSE last_input_seq END) > consumed_input_seq) \
                    THEN 'immediate' ELSE ready_kind END, \
                  wake_at_ms = CASE \
                    WHEN (phase = 'requires_action' AND {p6} > 0 AND open_calls_count <= {p7}) \
-                     OR (phase = 'idle' AND (CASE WHEN {p8} > last_input_seq THEN {p9} ELSE last_input_seq END) > consumed_input_seq) \
+                     OR (phase IN ('idle', 'frozen') AND (CASE WHEN {p8} > last_input_seq THEN {p9} ELSE last_input_seq END) > consumed_input_seq) \
                    THEN {p10} ELSE wake_at_ms END, \
                  phase = CASE \
-                   WHEN phase = 'requires_action' AND {p11} > 0 AND open_calls_count <= {p12} \
+                   WHEN (phase = 'requires_action' AND {p11} > 0 AND open_calls_count <= {p12}) \
+                     OR phase = 'frozen' \
                    THEN 'idle' ELSE phase END, \
                  open_calls_count = CASE \
                    WHEN {p13} > 0 AND open_calls_count > {p14} THEN open_calls_count - {p15} \
@@ -250,23 +252,26 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
             p15 = p(dialect, 15),
         ),
         // Atomic cold-tiering watermark CAS (`INV-S14`):
-        //  - freeze_flag == 0 (ActiveHot): strictly enforces `next_archived_seq <= base_seq`
+        //  - freeze_flag == 0 (ActiveHot): strictly enforces `next_archived_seq <= base_seq`, keeps `phase`
         //  - freeze_flag == 1 (DormantFullFreeze): requires quiescent idle thread through `applied_seq`
+        //    and atomically moves `phase` -> `'frozen'` so `idx_st_phase_updated (phase, updated_at_ms)`
+        //    never accumulates dead frozen rows in the `'idle'` scan slice!
         CasStatementKind::CommitArchiveWatermark => format!(
             "UPDATE session_threads \
              SET archived_seq = {p1}, \
                  archive_manifest_key = {p2}, \
-                 updated_at_ms = {p3} \
-             WHERE workspace_id = {p4} AND session_id = {p5} AND thread_id = {p6} \
-               AND archived_seq = {p7} \
+                 updated_at_ms = {p3}, \
+                 phase = CASE WHEN {p4} = 1 THEN 'frozen' ELSE phase END \
+             WHERE workspace_id = {p5} AND session_id = {p6} AND thread_id = {p7} \
+               AND archived_seq = {p8} \
                AND open_calls_count = 0 \
-               AND {p8} > archived_seq \
-               AND {p9} <= applied_seq \
-               AND {p10} <= settled_seq \
-               AND {p11} <= calls_settled_seq \
-               AND (({p12} = 0 AND {p13} <= base_seq) \
-                    OR ({p14} = 1 AND phase = 'idle' AND settled_seq = applied_seq \
-                        AND calls_settled_seq = applied_seq AND {p15} = applied_seq))",
+               AND {p9} > archived_seq \
+               AND {p10} <= applied_seq \
+               AND {p11} <= settled_seq \
+               AND {p12} <= calls_settled_seq \
+               AND (({p13} = 0 AND {p14} <= base_seq) \
+                    OR ({p15} = 1 AND phase = 'idle' AND settled_seq = applied_seq \
+                        AND calls_settled_seq = applied_seq AND {p16} = applied_seq))",
             p1 = p(dialect, 1),
             p2 = p(dialect, 2),
             p3 = p(dialect, 3),
@@ -282,6 +287,7 @@ pub fn render_cas_sql(dialect: SqlDialect, kind: CasStatementKind) -> String {
             p13 = p(dialect, 13),
             p14 = p(dialect, 14),
             p15 = p(dialect, 15),
+            p16 = p(dialect, 16),
         ),
         // Physical hot-table GC (`INV_ELT_NEVER_DELETE_UNARCHIVED`):
         // deletes ONLY rows strictly `<= session_threads.archived_seq` across PG/MySQL/SQLite/D1.
