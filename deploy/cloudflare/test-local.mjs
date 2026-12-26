@@ -628,8 +628,136 @@ async function main() {
   );
   assert.equal(badDeltaRes.status, 400);
 
+  // 10. Verify AMA Multi-Thread CRUD (`GET /threads`, `POST /threads/:tid/archive`, 400 primary, 409 archived append, per-thread SSE)
+  // Seed a child thread `sub_audit` on `sess_b`
+  const subAppendRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/events", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({
+        thread_id: "sub_audit",
+        events: [{ type: "user.message", payload: { text: "Audit sub-task" } }],
+      }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(subAppendRes.status, 201);
+  // Drain queue so `sub_audit` settles to idle before archiving
+  await worker.queue(
+    {
+      messages: queueMessages.splice(0).map((body) => ({
+        body,
+        ack: () => {},
+        retry: () => {
+          throw new Error("sub_audit queue should not retry");
+        },
+      })),
+    },
+    env,
+  );
+
+  // List threads includes both `main` and `sub_audit`
+  const threads1Res = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/threads", { headers: auth }),
+    env,
+    execCtx,
+  );
+  assert.equal(threads1Res.status, 200);
+  const threads1 = await threads1Res.json();
+  assert.deepEqual(
+    threads1.data.map((t) => t.thread_id),
+    ["main", "sub_audit"],
+  );
+
+  // Per-thread SSE stream alias (`/threads/:tid/stream`) returns ONLY `sub_audit` events
+  const threadSseRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/threads/sub_audit/stream", { headers: auth }),
+    env,
+    execCtx,
+  );
+  assert.equal(threadSseRes.status, 200);
+  assert.ok(threadSseRes.headers.get("content-type")?.includes("text/event-stream"));
+  const threadSseBody = await threadSseRes.text();
+  assert.ok(threadSseBody.includes("Audit sub-task"), "per-thread SSE must include sub_audit events");
+  assert.equal(
+    threadSseBody.includes("hello from sess_b"),
+    false,
+    "per-thread SSE must NOT leak main thread events",
+  );
+
+  // Archiving primary thread MUST fail 400 (INV-S15)
+  const badPrimArchRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/threads/main/archive", {
+      method: "POST",
+      headers: auth,
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(badPrimArchRes.status, 400);
+
+  // Archiving idle child thread succeeds (200) and is idempotent on repeat
+  const arch1Res = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/threads/sub_audit/archive", {
+      method: "POST",
+      headers: auth,
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(arch1Res.status, 200);
+  assert.equal((await arch1Res.json()).phase, "archived");
+  const arch2Res = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/threads/sub_audit/archive", {
+      method: "POST",
+      headers: auth,
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(arch2Res.status, 200);
+  assert.equal((await arch2Res.json()).phase, "archived");
+
+  // Default GET /threads excludes archived; ?include_archived=true returns both
+  const threadsActive = await (
+    await worker.fetch(new Request("https://cf.test/v1/sessions/sess_b/threads", { headers: auth }), env, execCtx)
+  ).json();
+  assert.deepEqual(
+    threadsActive.data.map((t) => t.thread_id),
+    ["main"],
+  );
+  const threadsAll = await (
+    await worker.fetch(
+      new Request("https://cf.test/v1/sessions/sess_b/threads?include_archived=true", { headers: auth }),
+      env,
+      execCtx,
+    )
+  ).json();
+  assert.deepEqual(
+    threadsAll.data.map((t) => t.thread_id),
+    ["main", "sub_audit"],
+  );
+
+  // Appending to an archived thread MUST return 409 thread_archived
+  const archivedAppendRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/events", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({
+        thread_id: "sub_audit",
+        events: [{ type: "user.message", payload: { text: "late write" } }],
+      }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(archivedAppendRes.status, 409);
+  const archivedErr = await archivedAppendRes.json();
+  assert.equal(archivedErr.error?.code, "thread_archived");
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok`,
   );
 }
 

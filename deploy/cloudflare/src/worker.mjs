@@ -855,6 +855,32 @@ export class SessionDO {
           return jsonResp({ gc_deleted_rows: gcDeleted });
         }
 
+        if (url.pathname === "/shard/archive-thread") {
+          const head = await readThreadHead(this.doDb, key.workspaceId, key.sessionId, key.threadId);
+          if (!head) return errorResp(404, "not_found", `thread '${key.threadId}' not found`);
+          if (head.phase === "archived") return jsonResp({ head });
+          if (head.phase === "running" || Number(head.open_calls_count ?? 0) > 0) {
+            return errorResp(
+              409,
+              "cas_conflict",
+              `cannot archive active thread '${key.threadId}' (phase=${head.phase})`,
+            );
+          }
+          await this.doDb
+            .prepare(
+              "UPDATE session_threads SET phase = 'archived', ready_kind = 'none', wake_at_ms = NULL, active_turn_id = NULL, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND phase != 'running' AND open_calls_count = 0",
+            )
+            .bind(nowMs, key.workspaceId, key.sessionId, key.threadId)
+            .run();
+          const archived = await readThreadHead(
+            this.doDb,
+            key.workspaceId,
+            key.sessionId,
+            key.threadId,
+          );
+          return jsonResp({ head: archived });
+        }
+
         if (url.pathname === "/shard/cas-test") {
           const report = await runAdversarialCasSelfTest(this.doDb, wsId, sessId, nextId);
           return jsonResp({ ...report, hot_store_mode: "session_do_sqlite_shard" });

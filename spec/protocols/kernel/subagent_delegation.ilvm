@@ -1,0 +1,281 @@
+// Open Managed Agents v2 — Formal Multi-Thread Sub-Agent Delegation Protocol (Ring 0)
+//
+// Formally verifies hierarchical multi-thread sub-agent orchestration (`INV-S4`, `INV-S15`, `INV-L13`):
+//   - Strict Shield lattice monotonicity (`child_shield <= parent_shield`)
+//   - Strict single-level delegation depth (`child_depth <= 1`, forbids recursive fork-bombs)
+//   - Assume-Guarantee budget conservation (`parent_spent + child_budget_alloc <= parent_budget_limit`
+//     and exact child spend rollup on completion/interruption/failure)
+//   - Orphan cancellation on parent `user.interrupt` (interrupted parent MUST cancel running child,
+//     emitting `session.thread_status_idle(interrupted=true)` instead of orphaned completion)
+//   - Primary thread (`main`) is NEVER archived; child archiving requires settled child thread
+
+module subagent_delegation version 1
+
+type ParentPhase = enum { Idle, Delegating, Interrupted }
+type ChildPhase = enum { Inactive, Running, Completed, Interrupted, Failed, Archived }
+
+state SubagentDelegation {
+  parent_phase: ParentPhase = Idle,
+  child_phase: ChildPhase = Inactive,
+  parent_shield: u64 = 2,
+  child_shield: u64 = 0,
+  parent_budget_limit: u64 = 4,
+  monotonic parent_spent: u64 = 0,
+  child_budget_alloc: u64 = 0,
+  child_spent: u64 = 0,
+  child_depth: u64 = 0,
+  monotonic children_spawned: u64 = 0,
+  monotonic children_settled: u64 = 0,
+  monotonic child_archives: u64 = 0,
+  primary_archived: bool = false,
+  ambiguous_spawn: bool = false,
+  monotonic ambiguous_seen: u64 = 0,
+  monotonic ambiguous_reconciled: u64 = 0,
+}
+
+effects {
+  mutating spawn_child_thread() -> bool;
+  readonly execute_child_step() -> bool;
+  mutating commit_child_idle() -> bool;
+  readonly reconcile_child_thread() -> bool;
+}
+
+invariant INV_SUB_SHIELD_AND_DEPTH
+  "Running sub-agent never escalates parent ShieldLevel and never exceeds delegation depth 1" {
+  parent_shield <= 2
+    && child_shield <= parent_shield
+    && child_depth <= 1
+    && ((child_phase == Running) => (child_depth == 1))
+    && ((child_phase != Running) => (child_depth == 0 && child_shield == 0))
+}
+
+invariant INV_SUB_BUDGET_CONSERVED
+  "Parent remaining budget bounds every delegated child budget and rolls up exact child spend" {
+  parent_budget_limit == 4
+    && parent_spent <= parent_budget_limit
+    && child_spent <= child_budget_alloc
+    && ((child_phase == Running) => (child_budget_alloc >= 1 && parent_spent + child_budget_alloc <= parent_budget_limit))
+    && ((child_phase != Running) => (child_budget_alloc == 0 && child_spent == 0))
+}
+
+invariant INV_SUB_LIFECYCLE_CONSERVATION
+  "Spawned vs settled child counts, parent phase, and Ambiguous spawns remain conserved" {
+  ((child_phase == Running) => (children_spawned == children_settled + 1 && !ambiguous_spawn))
+    && ((children_spawned == children_settled + 1) => (child_phase == Running && !ambiguous_spawn))
+    && ((child_phase != Running) => (children_spawned == children_settled))
+    && (ambiguous_spawn => (ambiguous_seen == ambiguous_reconciled + 1 && children_spawned == children_settled))
+    && (!ambiguous_spawn => (ambiguous_seen == ambiguous_reconciled))
+    && ((parent_phase == Delegating) => (child_phase == Running || ambiguous_spawn))
+    && ((child_phase == Running) => (parent_phase == Delegating || parent_phase == Interrupted))
+    && ((parent_phase == Interrupted) => (child_phase == Running || child_phase == Interrupted || child_phase == Inactive || child_phase == Archived))
+}
+
+invariant INV_SUB_ARCHIVE_GUARDS
+  "Primary thread is never archived and child archiving requires a settled child thread" {
+  !primary_archived
+    && child_archives <= children_settled
+    && ((child_phase == Archived) => (children_spawned > 0 && children_settled == children_spawned && child_archives > 0))
+}
+
+eventually weak_fair INV_SUB_L_AMBIGUOUS_RECONCILES
+  "Every Ambiguous sub-agent spawn or commit eventually reconciles cleanly" {
+  ambiguous_spawn ~> !ambiguous_spawn
+}
+
+eventually weak_fair INV_SUB_L_ORPHAN_CANCELLED
+  "When parent is interrupted while a child sub-agent is running, the child never remains orphaned" {
+  (parent_phase == Interrupted && child_phase == Running) ~> (child_phase != Running)
+}
+
+eventually strong_fair INV_SUB_L_CHILD_SETTLES
+  "Every running child sub-agent eventually reaches a settled terminal state" {
+  (child_phase == Running) ~> (child_phase != Running)
+}
+
+flow tighten_parent_shield()
+  requires parent_phase == Idle && child_phase == Inactive && !ambiguous_spawn && parent_shield > 0
+{
+  parent_shield = parent_shield - 1;
+  return Ok();
+}
+
+flow spawn_subagent_tight()
+  requires parent_phase == Idle
+    && child_phase != Running
+    && !ambiguous_spawn
+    && parent_spent + 1 <= parent_budget_limit
+    && children_spawned < 2
+    && ambiguous_seen < 2
+{
+  @spawn_tight let _ok = perform spawn_child_thread() on {
+    Rejected => { return Err("spawn_rejected"); }
+    Ambiguous => {
+      parent_phase = Delegating;
+      ambiguous_seen = ambiguous_seen + 1;
+      ambiguous_spawn = true;
+      return Err("spawn_ambiguous");
+    }
+  };
+  parent_phase = Delegating;
+  child_phase = Running;
+  child_shield = parent_shield;
+  child_budget_alloc = 1;
+  child_spent = 0;
+  child_depth = 1;
+  children_spawned = children_spawned + 1;
+  return Ok();
+}
+
+flow spawn_subagent_readonly()
+  requires parent_phase == Idle
+    && child_phase != Running
+    && !ambiguous_spawn
+    && parent_spent + 2 <= parent_budget_limit
+    && children_spawned < 2
+    && ambiguous_seen < 2
+{
+  @spawn_ro let _ok = perform spawn_child_thread() on {
+    Rejected => { return Err("spawn_rejected"); }
+    Ambiguous => {
+      parent_phase = Delegating;
+      ambiguous_seen = ambiguous_seen + 1;
+      ambiguous_spawn = true;
+      return Err("spawn_ambiguous");
+    }
+  };
+  parent_phase = Delegating;
+  child_phase = Running;
+  child_shield = 0;
+  child_budget_alloc = 2;
+  child_spent = 0;
+  child_depth = 1;
+  children_spawned = children_spawned + 1;
+  return Ok();
+}
+
+flow child_run_step()
+  requires parent_phase == Delegating
+    && child_phase == Running
+    && !ambiguous_spawn
+    && child_spent < child_budget_alloc
+{
+  @child_step let _ok = perform execute_child_step() on {
+    Rejected => {
+      parent_spent = parent_spent + child_spent;
+      child_budget_alloc = 0;
+      child_spent = 0;
+      child_shield = 0;
+      child_depth = 0;
+      child_phase = Failed;
+      children_settled = children_settled + 1;
+      parent_phase = Idle;
+      return Err("child_step_failed");
+    }
+    Ambiguous => {
+      parent_spent = parent_spent + child_spent;
+      child_budget_alloc = 0;
+      child_spent = 0;
+      child_shield = 0;
+      child_depth = 0;
+      child_phase = Failed;
+      children_settled = children_settled + 1;
+      parent_phase = Idle;
+      return Err("child_step_ambiguous");
+    }
+  };
+  child_spent = child_spent + 1;
+  return Ok();
+}
+
+flow complete_subagent()
+  requires parent_phase == Delegating
+    && child_phase == Running
+    && !ambiguous_spawn
+    && ambiguous_seen < 2
+{
+  @complete_child let _ok = perform commit_child_idle() on {
+    Rejected => { return Err("complete_rejected"); }
+    Ambiguous => {
+      parent_spent = parent_spent + child_spent;
+      child_budget_alloc = 0;
+      child_spent = 0;
+      child_shield = 0;
+      child_depth = 0;
+      child_phase = Failed;
+      children_settled = children_settled + 1;
+      ambiguous_seen = ambiguous_seen + 1;
+      ambiguous_spawn = true;
+      return Err("complete_ambiguous");
+    }
+  };
+  parent_spent = parent_spent + child_spent;
+  child_budget_alloc = 0;
+  child_spent = 0;
+  child_shield = 0;
+  child_depth = 0;
+  child_phase = Completed;
+  children_settled = children_settled + 1;
+  parent_phase = Idle;
+  return Ok();
+}
+
+flow interrupt_parent()
+  requires parent_phase == Delegating && child_phase == Running && !ambiguous_spawn
+{
+  parent_phase = Interrupted;
+  return Ok();
+}
+
+flow cancel_orphaned_child()
+  requires parent_phase == Interrupted && child_phase == Running && !ambiguous_spawn
+{
+  parent_spent = parent_spent + child_spent;
+  child_budget_alloc = 0;
+  child_spent = 0;
+  child_shield = 0;
+  child_depth = 0;
+  child_phase = Interrupted;
+  children_settled = children_settled + 1;
+  return Ok();
+}
+
+flow settle_interrupted_parent()
+  requires parent_phase == Interrupted && child_phase != Running && !ambiguous_spawn
+{
+  parent_phase = Idle;
+  return Ok();
+}
+
+flow archive_settled_child()
+  requires parent_phase == Idle
+    && !ambiguous_spawn
+    && (child_phase == Completed || child_phase == Interrupted || child_phase == Failed)
+    && child_archives < children_settled
+{
+  child_phase = Archived;
+  child_archives = child_archives + 1;
+  return Ok();
+}
+
+flow reconcile_ambiguous_delegation()
+  requires ambiguous_spawn
+{
+  @reconcile_sub let _ok = perform reconcile_child_thread() on {
+    Rejected => {
+      ambiguous_reconciled = ambiguous_reconciled + 1;
+      ambiguous_spawn = false;
+      parent_phase = Idle;
+      return Err("reconcile_fail_closed");
+    }
+    Ambiguous => {
+      ambiguous_reconciled = ambiguous_reconciled + 1;
+      ambiguous_spawn = false;
+      parent_phase = Idle;
+      return Err("reconcile_ambiguous_fail_closed");
+    }
+  };
+  ambiguous_reconciled = ambiguous_reconciled + 1;
+  ambiguous_spawn = false;
+  parent_phase = Idle;
+  return Ok();
+}

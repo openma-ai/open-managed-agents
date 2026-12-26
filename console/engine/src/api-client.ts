@@ -196,6 +196,20 @@ export interface CreateSessionInput {
   readonly config?: unknown;
 }
 
+export interface SessionThreadHeadView {
+  readonly workspace_id: string;
+  readonly session_id: string;
+  readonly thread_id: string;
+  readonly applied_seq: number;
+  readonly base_seq: number;
+  readonly settled_seq: number;
+  readonly phase: string;
+  readonly ready_kind: string;
+  readonly open_calls_count: number;
+  readonly archived_seq: number;
+  readonly updated_at_ms: number;
+}
+
 export interface SessionEventsPageResponse {
   readonly data: ReadonlyArray<LiveEventRecord>;
   readonly has_more: boolean;
@@ -256,6 +270,14 @@ export interface ConsoleApiClient {
     sessionId: string,
     opts?: { readonly thread_id?: string; readonly mode?: "active" | "freeze" },
   ) => Effect.Effect<OffloadOutcomeView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly listSessionThreads: (
+    sessionId: string,
+    includeArchived?: boolean,
+  ) => Effect.Effect<ReadonlyArray<SessionThreadHeadView>, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly archiveSessionThread: (
+    sessionId: string,
+    threadId: string,
+  ) => Effect.Effect<SessionThreadHeadView, AuthPluginError | ConsoleApiError, AuthPlugin>;
   readonly listVaults: Effect.Effect<
     ReadonlyArray<VaultRecordView>,
     AuthPluginError | ConsoleApiError,
@@ -482,6 +504,18 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
         "POST",
         `/v1/sessions/${encodeURIComponent(sessionId)}/threads/${encodeURIComponent(opts?.thread_id ?? "main")}/offload`,
         { mode: opts?.mode ?? "active" },
+      ),
+    listSessionThreads: (sessionId, includeArchived) => {
+      const qs = includeArchived ? "?include_archived=true" : "";
+      return requestJson<{ data?: SessionThreadHeadView[] }>(
+        "GET",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/threads${qs}`,
+      ).pipe(Effect.map((r) => r.data ?? []));
+    },
+    archiveSessionThread: (sessionId, threadId) =>
+      requestJson<SessionThreadHeadView>(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/threads/${encodeURIComponent(threadId)}/archive`,
       ),
     listVaults: requestJson<{ data?: VaultRecordView[] }>("GET", "/v1/vaults").pipe(
       Effect.map((r) => r.data ?? []),

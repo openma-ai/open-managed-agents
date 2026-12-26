@@ -18,12 +18,14 @@ use openma_core::metering::{
 };
 use openma_core::pomdp::{
     Action, ActionEffectClass, Belief, Budget, COMPACTION_DRAFT_KV_NAMESPACE, CompactionCheckpoint,
-    CompactionCutDecision, CompactionDraft, CompactionMode, CompactionPolicy, Episode, History,
-    Observation, Priors, ScoreboardDag, ShieldLevel, SpeculativePrefetchKey, StatelessTransition,
-    build_deterministic_compaction_summary, compaction_draft_kv_key, decide_compaction_cutover,
-    estimate_window_chars, extract_latest_compaction_checkpoint, find_safe_compaction_cut_seq,
-    has_unreconciled_ambiguous_in_events, infer_action_scope, micro_compact_events,
-    reconstruct_episode, reconstruct_episode_with_checkpoint, reduce_stateless_step,
+    CompactionCutDecision, CompactionDraft, CompactionMode, CompactionPolicy, DelegationConfig,
+    DelegationTarget, Episode, GENERAL_SUBAGENT_AGENT_ID, History, Observation, Priors,
+    ScoreboardDag, ShieldLevel, SpeculativePrefetchKey, StatelessTransition,
+    admit_subagent_delegation, build_deterministic_compaction_summary, compaction_draft_kv_key,
+    decide_compaction_cutover, estimate_window_chars, extract_latest_compaction_checkpoint,
+    find_safe_compaction_cut_seq, has_unreconciled_ambiguous_in_events, infer_action_scope,
+    is_delegation_action_kind, micro_compact_events, parse_shield_level, reconstruct_episode,
+    reconstruct_episode_with_checkpoint, reduce_stateless_step, shield_level_label,
     slice_events_for_active_window, verify_compaction_cutover_rv,
 };
 use openma_core::protocol::{SessionEventRecord, SessionThreadHead, UsageEventRecord};
@@ -732,7 +734,7 @@ impl EpisodeController {
         }));
 
         // Resolve Session, per-session CompactionPolicy, & Agent `pi`-style `(provider, model)` descriptor
-        let (descriptor, session_config) = match self
+        let (descriptor, agent_spec, session_config) = match self
             .storage
             .get_session(&key.workspace_id, &key.session_id)
             .await
@@ -740,28 +742,46 @@ impl EpisodeController {
             .flatten()
         {
             Some(sess) => {
-                let desc = match self
+                let (desc, spec) = match self
                     .storage
                     .get_agent(&key.workspace_id, &sess.agent_id)
                     .await
                     .ok()
                     .flatten()
                 {
-                    Some(agent) => ModelDescriptor {
-                        provider: agent.provider,
-                        model: agent.model,
-                        provider_config_id: None,
-                    },
-                    None => ModelDescriptor {
-                        provider: "local-demo".to_string(),
-                        model: "local-demo-v2".to_string(),
-                        provider_config_id: None,
-                    },
+                    Some(agent) => (
+                        ModelDescriptor {
+                            provider: agent.provider,
+                            model: agent.model,
+                            provider_config_id: None,
+                        },
+                        agent.spec,
+                    ),
+                    None => (
+                        ModelDescriptor {
+                            provider: "local-demo".to_string(),
+                            model: "local-demo-v2".to_string(),
+                            provider_config_id: None,
+                        },
+                        serde_json::json!({}),
+                    ),
                 };
-                (desc, sess.config)
+                (desc, spec, sess.config)
             }
             None => return,
         };
+        let parent_depth: u64 = if key.thread_id.starts_with("sthr_") { 1 } else { 0 };
+        let parent_shield = agent_spec
+            .get("shield_level")
+            .and_then(|v| v.as_str())
+            .and_then(parse_shield_level)
+            .unwrap_or(ShieldLevel::Standard);
+        let delegation_cfg = if parent_depth == 0 {
+            DelegationConfig::from_agent_spec(&agent_spec)
+        } else {
+            DelegationConfig::default()
+        };
+        let delegation_tool_schemas = delegation_cfg.tool_schemas();
         let effective_compaction =
             CompactionPolicy::resolve_for_session(&session_config, &self.config.compaction);
         let session_memory_store_id = session_config
@@ -1167,7 +1187,7 @@ impl EpisodeController {
                 let turn_episode = reconstruct_episode(
                     turn_id.clone(),
                     epoch,
-                    ShieldLevel::Standard,
+                    parent_shield,
                     Budget::new(self.config.max_steps_per_turn, max_cost_picodollars),
                     &history,
                 );
@@ -1175,7 +1195,7 @@ impl EpisodeController {
                     reconstruct_episode_with_checkpoint(
                         turn_id.clone(),
                         epoch,
-                        ShieldLevel::Standard,
+                        parent_shield,
                         initial_budget,
                         latest_checkpoint.as_ref(),
                         &history,
@@ -1199,6 +1219,7 @@ impl EpisodeController {
                     &episode,
                     &mcp_ctx,
                     session_memory_store_id.as_deref(),
+                    &delegation_tool_schemas,
                 );
 
                 // Official CMA `span.model_request_start` + pre-allocated stable IDs for
@@ -1532,7 +1553,7 @@ impl EpisodeController {
                 let transition = reduce_stateless_step(
                     turn_id.clone(),
                     epoch,
-                    ShieldLevel::Standard,
+                    parent_shield,
                     initial_budget,
                     &history,
                     &priors,
@@ -1604,6 +1625,44 @@ impl EpisodeController {
                 }
 
                 match transition {
+                    StatelessTransition::DispatchAction { action, .. }
+                        if is_delegation_action_kind(&action.kind) =>
+                    {
+                        let outcome = self
+                            .execute_delegation_batch(
+                                key,
+                                epoch,
+                                &turn_id,
+                                parent_depth,
+                                parent_shield,
+                                episode.budget,
+                                &descriptor,
+                                &delegation_cfg,
+                                &env_bond,
+                                &effective_compaction,
+                                session_memory_store_id.as_deref(),
+                                &[action],
+                                &mut applied_seq,
+                                &mut consumed_input_seq,
+                                &mut cached_events,
+                                &mut interrupt_rx,
+                                turn_interrupt_floor,
+                                &mut lease_lost_rx,
+                            )
+                            .await;
+                        match outcome {
+                            DelegationBatchStatus::Completed => {}
+                            DelegationBatchStatus::Interrupted(int_seq) => {
+                                consumed_input_seq = consumed_input_seq.max(int_seq);
+                                interrupted_by_seq = Some(int_seq);
+                                break 'step_loop;
+                            }
+                            DelegationBatchStatus::LeaseLost => {
+                                let _ = env_bond.release_and_tombstone();
+                                return;
+                            }
+                        }
+                    }
                     StatelessTransition::DispatchAction { action, .. }
                         if matches!(
                             action.kind.as_str(),
@@ -2227,9 +2286,46 @@ impl EpisodeController {
                         }
                     }
                     StatelessTransition::DispatchBundle { actions, dag, .. } => {
+                        let all_delegation = !actions.is_empty()
+                            && actions.iter().all(|a| is_delegation_action_kind(&a.kind));
                         let all_mcp = !actions.is_empty()
                             && actions.iter().all(|a| a.kind == "mcp_call");
-                        if all_mcp {
+                        if all_delegation {
+                            let outcome = self
+                                .execute_delegation_batch(
+                                    key,
+                                    epoch,
+                                    &turn_id,
+                                    parent_depth,
+                                    parent_shield,
+                                    episode.budget,
+                                    &descriptor,
+                                    &delegation_cfg,
+                                    &env_bond,
+                                    &effective_compaction,
+                                    session_memory_store_id.as_deref(),
+                                    &actions,
+                                    &mut applied_seq,
+                                    &mut consumed_input_seq,
+                                    &mut cached_events,
+                                    &mut interrupt_rx,
+                                    turn_interrupt_floor,
+                                    &mut lease_lost_rx,
+                                )
+                                .await;
+                            match outcome {
+                                DelegationBatchStatus::Completed => {}
+                                DelegationBatchStatus::Interrupted(int_seq) => {
+                                    consumed_input_seq = consumed_input_seq.max(int_seq);
+                                    interrupted_by_seq = Some(int_seq);
+                                    break 'step_loop;
+                                }
+                                DelegationBatchStatus::LeaseLost => {
+                                    let _ = env_bond.release_and_tombstone();
+                                    return;
+                                }
+                            }
+                        } else if all_mcp {
                             // External MCP bundle: 1 batched CAS (`open_calls_count = N`),
                             // parallel EventLog Pull execution by McpBondWorker, hot-wait -> Cold Hibernation.
                             let doorbell_rx = self
@@ -3527,6 +3623,967 @@ impl EpisodeController {
             )
             .await;
     }
+
+    /// Executes 1 or N parallel Multi-Thread Sub-Agent / Callable Agent delegations under
+    /// `INV-S4` + `INV-S15` + `INV-L13`:
+    /// - Enforces single-level depth (`parent_depth == 0`), Shield lattice monotonicity
+    ///   (`child_shield <= parent_shield`), and additive Assume-Guarantee budget conservation
+    ///   across all parallel children (`sum(child_budgets) <= parent.remaining_budget()`).
+    /// - WAL-commits `agent.tool_use` + `session.thread_created` on the parent thread BEFORE
+    ///   spawning concurrent child tasks on isolated `sthr_*` threads.
+    /// - Propagates parent `user.interrupt` / lease loss to EVERY running child via a shared
+    ///   cancellation channel and joins all children cleanly so zero orphan tasks remain.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_delegation_batch(
+        &self,
+        key: &ThreadKey,
+        epoch: u64,
+        turn_id: &str,
+        parent_depth: u64,
+        parent_shield: ShieldLevel,
+        parent_budget: Budget,
+        parent_descriptor: &ModelDescriptor,
+        delegation_cfg: &DelegationConfig,
+        env_bond: &Arc<dyn EnvironmentSession>,
+        compaction_policy: &CompactionPolicy,
+        memory_store_id: Option<&str>,
+        actions: &[Action],
+        applied_seq: &mut u64,
+        consumed_input_seq: &mut u64,
+        cached_events: &mut Vec<SessionEventRecord>,
+        interrupt_rx: &mut tokio::sync::broadcast::Receiver<DoorbellFrame>,
+        turn_interrupt_floor: u64,
+        lease_lost_rx: &mut watch::Receiver<bool>,
+    ) -> DelegationBatchStatus {
+        struct AdmittedSpawn {
+            idx: usize,
+            action: Action,
+            child_thread_id: String,
+            agent_id: String,
+            agent_name: String,
+            task: String,
+            descriptor: ModelDescriptor,
+            child_shield: ShieldLevel,
+            child_budget: Budget,
+        }
+
+        let t_wal = self.now_ms();
+        let mut remaining_pool = parent_budget;
+        let mut admitted: Vec<AdmittedSpawn> = Vec::new();
+        let mut immediate_results: BTreeMap<usize, (Option<String>, Observation, bool)> =
+            BTreeMap::new();
+        let mut wal_events: Vec<NewEventInput> = Vec::with_capacity(actions.len() * 2);
+
+        for (idx, action) in actions.iter().enumerate() {
+            wal_events.push(NewEventInput {
+                event_id: self.next_ev_id("tu"),
+                event_type: "agent.tool_use".to_string(),
+                dedupe_key: None,
+                payload: serde_json::json!({
+                    "call_id": action.id,
+                    "name": action.kind,
+                    "effect_class": action.effect_class,
+                    "input": action.params,
+                }),
+                is_user_input: false,
+                created_at_ms: t_wal,
+            });
+
+            let Some(target) = delegation_cfg.resolve_target(&action.kind) else {
+                immediate_results.insert(
+                    idx,
+                    (
+                        None,
+                        Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({
+                                "ok": false,
+                                "error": format!("delegation tool `{}` is not enabled on this agent", action.kind),
+                            }),
+                            cost_picodollars: 0,
+                        },
+                        false,
+                    ),
+                );
+                continue;
+            };
+
+            let task = action
+                .params
+                .get("task")
+                .or_else(|| action.params.get("prompt"))
+                .or_else(|| action.params.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if task.is_empty() {
+                immediate_results.insert(
+                    idx,
+                    (
+                        None,
+                        Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({
+                                "ok": false,
+                                "error": "delegation task cannot be empty",
+                            }),
+                            cost_picodollars: 0,
+                        },
+                        false,
+                    ),
+                );
+                continue;
+            }
+
+            let req_param_shield = action
+                .params
+                .get("shield_level")
+                .and_then(|v| v.as_str())
+                .and_then(parse_shield_level);
+            let req_param_steps = action.params.get("max_steps").and_then(|v| v.as_u64());
+            let req_param_cost = action
+                .params
+                .get("max_cost_picodollars")
+                .and_then(|v| v.as_u64());
+
+            let (agent_id, agent_name, child_desc, cfg_shield, cfg_steps, cfg_cost) = match target {
+                DelegationTarget::General => (
+                    GENERAL_SUBAGENT_AGENT_ID.to_string(),
+                    "General Sub-Agent".to_string(),
+                    parent_descriptor.clone(),
+                    req_param_shield,
+                    req_param_steps,
+                    req_param_cost,
+                ),
+                DelegationTarget::Callable(c) => {
+                    let resolved_desc = match self
+                        .storage
+                        .get_agent(&key.workspace_id, &c.agent_id)
+                        .await
+                        .ok()
+                        .flatten()
+                    {
+                        Some(rec) => ModelDescriptor {
+                            provider: rec.provider,
+                            model: rec.model,
+                            provider_config_id: None,
+                        },
+                        None => parent_descriptor.clone(),
+                    };
+                    (
+                        c.agent_id,
+                        c.name,
+                        resolved_desc,
+                        req_param_shield.or(c.shield_level),
+                        req_param_steps.or(c.max_steps),
+                        req_param_cost.or(c.max_cost_picodollars),
+                    )
+                }
+            };
+
+            let remaining_slots = (actions.len().saturating_sub(idx)).max(1) as u64;
+            let default_steps_share = Some(
+                (remaining_pool.remaining_steps() / remaining_slots)
+                    .max(1)
+                    .min(remaining_pool.remaining_steps())
+                    .min(openma_core::pomdp::DEFAULT_SUBAGENT_MAX_STEPS),
+            );
+            let default_cost_share = Some(
+                (remaining_pool.remaining_cost_picodollars() / remaining_slots)
+                    .max(1)
+                    .min(remaining_pool.remaining_cost_picodollars()),
+            );
+
+            let adm = match admit_subagent_delegation(
+                parent_depth,
+                parent_shield,
+                remaining_pool,
+                cfg_shield,
+                cfg_steps.or(default_steps_share),
+                cfg_cost.or(default_cost_share),
+            ) {
+                Ok(a) => a,
+                Err(reason) => {
+                    immediate_results.insert(
+                        idx,
+                        (
+                            None,
+                            Observation::Deterministic {
+                                action_id: action.id.clone(),
+                                payload: serde_json::json!({
+                                    "ok": false,
+                                    "error": reason,
+                                }),
+                                cost_picodollars: 0,
+                            },
+                            false,
+                        ),
+                    );
+                    continue;
+                }
+            };
+
+            // Deduct allocated budget from remaining pool so parallel siblings satisfy
+            // Assume-Guarantee additive conservation (`sum(child_alloc) <= parent.remaining()`).
+            remaining_pool.spent_steps = remaining_pool
+                .spent_steps
+                .saturating_add(adm.child_budget.max_steps);
+            remaining_pool.spent_cost_picodollars = remaining_pool
+                .spent_cost_picodollars
+                .saturating_add(adm.child_budget.max_cost_picodollars);
+
+            let safe_slug: String = action
+                .id
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                        ch
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let child_thread_id = format!("sthr_{safe_slug}");
+            let child_key = ThreadKey::new(&key.workspace_id, &key.session_id, &child_thread_id);
+            let _ = self.storage.ensure_thread(&child_key, t_wal).await;
+
+            wal_events.push(NewEventInput {
+                event_id: self.next_ev_id("thrc"),
+                event_type: "session.thread_created".to_string(),
+                dedupe_key: Some(format!("thread_created:{child_thread_id}")),
+                payload: serde_json::json!({
+                    "child_thread_id": child_thread_id,
+                    "parent_thread_id": key.thread_id,
+                    "call_id": action.id,
+                    "agent_id": agent_id,
+                    "agent_name": agent_name,
+                    "task": task,
+                    "shield_level": shield_level_label(adm.child_shield),
+                    "max_steps": adm.child_budget.max_steps,
+                    "max_cost_picodollars": adm.child_budget.max_cost_picodollars,
+                }),
+                is_user_input: false,
+                created_at_ms: t_wal,
+            });
+
+            admitted.push(AdmittedSpawn {
+                idx,
+                action: action.clone(),
+                child_thread_id,
+                agent_id,
+                agent_name,
+                task,
+                descriptor: child_desc,
+                child_shield: adm.child_shield,
+                child_budget: adm.child_budget,
+            });
+        }
+
+        // WAL-commit parent `agent.tool_use` + `session.thread_created` BEFORE launching children!
+        let open_n = actions.len() as u64;
+        if self
+            .commit_with_steering_refresh(
+                key,
+                epoch,
+                applied_seq,
+                cached_events,
+                &wal_events,
+                |seq| ThreadHeadPatch {
+                    expected_applied_seq: seq,
+                    next_settled_seq: None,
+                    next_calls_settled_seq: None,
+                    next_consumed_input_seq: Some(*consumed_input_seq),
+                    next_phase: "running".to_string(),
+                    next_ready_kind: "none".to_string(),
+                    next_wake_at_ms: None,
+                    next_open_calls_count: open_n,
+                    next_active_turn_id: Some(turn_id.to_string()),
+                    now_ms: t_wal,
+                },
+            )
+            .await
+            .is_err()
+        {
+            return DelegationBatchStatus::LeaseLost;
+        }
+
+        // Spawn all admitted child sub-agents concurrently via JoinSet with shared cancellation!
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut join_set: JoinSet<(usize, String, Observation, bool)> = JoinSet::new();
+
+        for spawn in admitted {
+            let storage = self.storage.clone();
+            let doorbell = self.doorbell.clone();
+            let model_port = self.model_port.clone();
+            let prefetch = self.prefetch.clone();
+            let env_bond = env_bond.clone();
+            let owner_id = format!("{}_sub_{}", self.config.owner_id, spawn.child_thread_id);
+            let lease_ttl_ms = self.config.lease_ttl_ms;
+            let command_timeout = self.config.command_timeout;
+            let enable_prefetch = self.config.enable_speculative_prefetch;
+            let policy = compaction_policy.clone();
+            let mem_store_id = memory_store_id.map(str::to_string);
+            let parent_key = key.clone();
+            let mut child_cancel_rx = cancel_rx.clone();
+
+            join_set.spawn(async move {
+                let (obs, interrupted) = run_child_subagent_episode(
+                    storage,
+                    doorbell,
+                    model_port,
+                    prefetch,
+                    env_bond,
+                    parent_key,
+                    spawn.child_thread_id.clone(),
+                    spawn.action.id.clone(),
+                    spawn.agent_id,
+                    spawn.agent_name,
+                    spawn.task,
+                    spawn.descriptor,
+                    spawn.child_shield,
+                    spawn.child_budget,
+                    owner_id,
+                    lease_ttl_ms,
+                    command_timeout,
+                    enable_prefetch,
+                    policy,
+                    mem_store_id,
+                    &mut child_cancel_rx,
+                )
+                .await;
+                (spawn.idx, spawn.child_thread_id, obs, interrupted)
+            });
+        }
+
+        let mut interrupted_seq: Option<u64> = None;
+        let mut lost_lease = false;
+
+        while !join_set.is_empty() {
+            tokio::select! {
+                biased;
+                int_seq = wait_for_user_interrupt(
+                    &self.storage,
+                    key,
+                    interrupt_rx,
+                    turn_interrupt_floor,
+                ), if interrupted_seq.is_none() => {
+                    interrupted_seq = Some(int_seq);
+                    let _ = cancel_tx.send(true);
+                }
+                _ = wait_lease_lost(lease_lost_rx), if !lost_lease => {
+                    lost_lease = true;
+                    let _ = cancel_tx.send(true);
+                }
+                joined = join_set.join_next() => {
+                    match joined {
+                        Some(Ok((idx, child_tid, obs, was_interrupted))) => {
+                            immediate_results.insert(idx, (Some(child_tid), obs, was_interrupted));
+                        }
+                        Some(Err(err)) => {
+                            let _ = err;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        if lost_lease {
+            return DelegationBatchStatus::LeaseLost;
+        }
+
+        // Commit all parent `agent.tool_result` entries atomically in canonical action order
+        let t_res = self.now_ms();
+        let mut res_evs = Vec::with_capacity(actions.len());
+        for (idx, action) in actions.iter().enumerate() {
+            let (child_tid, obs, was_int) = immediate_results.remove(&idx).unwrap_or_else(|| {
+                (
+                    None,
+                    Observation::Ambiguous {
+                        action_id: action.id.clone(),
+                        reason: "sub-agent task ended without result".to_string(),
+                    },
+                    interrupted_seq.is_some(),
+                )
+            });
+            let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+            let mut payload = serde_json::json!({
+                "call_id": action.id,
+                "name": action.kind,
+                "observation": obs_json,
+                "interrupted": was_int || interrupted_seq.is_some(),
+            });
+            if let Some(tid) = child_tid {
+                payload["child_thread_id"] = serde_json::Value::String(tid);
+            }
+            res_evs.push(NewEventInput {
+                event_id: self.next_ev_id("tr"),
+                event_type: "agent.tool_result".to_string(),
+                dedupe_key: Some(format!("res:{}", action.id)),
+                payload,
+                is_user_input: false,
+                created_at_ms: t_res,
+            });
+        }
+        let res_len = res_evs.len() as u64;
+        if let Some(int_seq) = interrupted_seq {
+            *consumed_input_seq = (*consumed_input_seq).max(int_seq);
+        }
+        if self
+            .commit_with_steering_refresh(
+                key,
+                epoch,
+                applied_seq,
+                cached_events,
+                &res_evs,
+                |seq| ThreadHeadPatch {
+                    expected_applied_seq: seq,
+                    next_settled_seq: None,
+                    next_calls_settled_seq: Some(seq + res_len),
+                    next_consumed_input_seq: Some(*consumed_input_seq),
+                    next_phase: "running".to_string(),
+                    next_ready_kind: "none".to_string(),
+                    next_wake_at_ms: None,
+                    next_open_calls_count: 0,
+                    next_active_turn_id: Some(turn_id.to_string()),
+                    now_ms: t_res,
+                },
+            )
+            .await
+            .is_err()
+        {
+            return DelegationBatchStatus::LeaseLost;
+        }
+
+        if let Some(int_seq) = interrupted_seq {
+            DelegationBatchStatus::Interrupted(int_seq)
+        } else {
+            DelegationBatchStatus::Completed
+        }
+    }
+}
+
+enum DelegationBatchStatus {
+    Completed,
+    Interrupted(u64),
+    LeaseLost,
+}
+
+async fn wait_cancel_flag(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Runs a single isolated child sub-agent thread (`depth = 1`) sharing the parent's
+/// `EnvironmentSession`, bounded strictly by `child_shield` and `child_budget` (`INV-S4`),
+/// with zero recursive delegation tools and immediate cancellation on parent `user.interrupt`.
+#[allow(clippy::too_many_arguments)]
+async fn run_child_subagent_episode(
+    storage: Arc<dyn StoragePort>,
+    doorbell: Arc<SessionDoorbell>,
+    model_port: Arc<dyn ModelPort>,
+    prefetch: Arc<dyn PrefetchStagingPort>,
+    env_bond: Arc<dyn EnvironmentSession>,
+    parent_key: ThreadKey,
+    child_thread_id: String,
+    parent_call_id: String,
+    agent_id: String,
+    agent_name: String,
+    task: String,
+    descriptor: ModelDescriptor,
+    child_shield: ShieldLevel,
+    child_budget: Budget,
+    owner_id: String,
+    lease_ttl_ms: i64,
+    command_timeout: Duration,
+    enable_prefetch: bool,
+    compaction_policy: CompactionPolicy,
+    memory_store_id: Option<String>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> (Observation, bool) {
+    let child_key = ThreadKey::new(&parent_key.workspace_id, &parent_key.session_id, &child_thread_id);
+    let mut seq_counter = 1u64;
+    let mut next_id = |prefix: &str| {
+        seq_counter += 1;
+        format!("{prefix}_{}_{}_{}", child_thread_id, now_ms_raw(), seq_counter)
+    };
+
+    let t0 = now_ms_raw();
+    if let Err(err) = storage.ensure_thread(&child_key, t0).await {
+        return (
+            Observation::Deterministic {
+                action_id: parent_call_id,
+                payload: serde_json::json!({ "ok": false, "error": err.to_string() }),
+                cost_picodollars: 0,
+            },
+            false,
+        );
+    }
+
+    // Append initial delegated task `user.message` on child thread
+    let head0 = match storage.read_head(&child_key).await {
+        Ok(h) => h,
+        Err(err) => {
+            return (
+                Observation::Deterministic {
+                    action_id: parent_call_id,
+                    payload: serde_json::json!({ "ok": false, "error": err.to_string() }),
+                    cost_picodollars: 0,
+                },
+                false,
+            );
+        }
+    };
+    let mut child_applied = head0.applied_seq;
+    let mut child_events = storage
+        .list_thread_events(&child_key, 0)
+        .await
+        .unwrap_or_default();
+    let user_ev = NewEventInput {
+        event_id: next_id("cu"),
+        event_type: "user.message".to_string(),
+        dedupe_key: None,
+        payload: serde_json::json!({
+            "text": task,
+            "parent_thread_id": parent_key.thread_id,
+            "parent_call_id": parent_call_id,
+            "agent_id": agent_id,
+            "agent_name": agent_name,
+        }),
+        is_user_input: true,
+        created_at_ms: t0,
+    };
+    let child_input_seq = match storage
+        .append_user_events(&child_key, child_applied, &[user_ev], t0)
+        .await
+    {
+        Ok((h, committed)) => {
+            child_applied = h.applied_seq;
+            child_events.extend(committed.clone());
+            doorbell.publish(&committed).await;
+            h.last_input_seq
+        }
+        Err(err) => {
+            return (
+                Observation::Deterministic {
+                    action_id: parent_call_id,
+                    payload: serde_json::json!({ "ok": false, "error": err.to_string() }),
+                    cost_picodollars: 0,
+                },
+                false,
+            );
+        }
+    };
+
+    // Acquire lease on child thread (epoch 0 -> 1)
+    let child_epoch = match storage
+        .acquire_lease(&child_key, 0, &owner_id, t0, lease_ttl_ms)
+        .await
+    {
+        Ok(lease) => lease.epoch,
+        Err(err) => {
+            return (
+                Observation::Deterministic {
+                    action_id: parent_call_id,
+                    payload: serde_json::json!({ "ok": false, "error": err.to_string() }),
+                    cost_picodollars: 0,
+                },
+                false,
+            );
+        }
+    };
+
+    let empty_mcp = McpCatalogSnapshot::default();
+    let mut final_text = String::new();
+    let mut stop_reason = "end_turn".to_string();
+    let mut interrupted = false;
+    let mut total_cost_pico = 0u64;
+    let mut error_msg: Option<String> = None;
+
+    for step in 0..child_budget.max_steps as usize {
+        if *cancel_rx.borrow() {
+            interrupted = true;
+            stop_reason = "interrupted".to_string();
+            break;
+        }
+        let history = build_turn_history(&child_thread_id, &child_events);
+        let episode = reconstruct_episode(
+            format!("sub_{child_thread_id}"),
+            child_epoch,
+            child_shield,
+            child_budget,
+            &history,
+        );
+        if episode.terminal || episode.budget.is_exhausted() {
+            break;
+        }
+
+        // Single-level delegation guard (`depth = 1`): empty delegation_tools!
+        let belief = project_belief(
+            &child_thread_id,
+            0,
+            &child_events,
+            &compaction_policy,
+            &episode,
+            &empty_mcp,
+            memory_store_id.as_deref(),
+            &[],
+        );
+
+        let turn_res = tokio::select! {
+            biased;
+            _ = wait_cancel_flag(cancel_rx) => {
+                interrupted = true;
+                stop_reason = "interrupted".to_string();
+                break;
+            }
+            res = model_port.select_next(&descriptor, &belief, step) => res,
+        };
+
+        let turn_out = match turn_res {
+            Ok(out) => out,
+            Err(err) => {
+                error_msg = Some(err);
+                stop_reason = "error".to_string();
+                break;
+            }
+        };
+
+        let step_cost = estimate_turn_cost_picodollars(
+            &descriptor.provider,
+            &descriptor.model,
+            turn_out.input_tokens,
+            turn_out.output_tokens,
+            turn_out.cache_read_input_tokens,
+            turn_out.cache_creation_input_tokens,
+        );
+        total_cost_pico = total_cost_pico.saturating_add(step_cost);
+        if turn_out.input_tokens > 0 || turn_out.output_tokens > 0 || step_cost > 0 {
+            let _ = storage
+                .record_usage_event(UsageEventRecord {
+                    workspace_id: child_key.workspace_id.clone(),
+                    usage_event_id: next_id("use"),
+                    session_id: child_key.session_id.clone(),
+                    thread_id: child_key.thread_id.clone(),
+                    provider: descriptor.provider.clone(),
+                    model: descriptor.model.clone(),
+                    input_tokens: turn_out.input_tokens,
+                    output_tokens: turn_out.output_tokens,
+                    cost_picodollars: step_cost,
+                    created_at_ms: now_ms_raw(),
+                })
+                .await;
+        }
+
+        let transition = reduce_stateless_step(
+            format!("sub_{child_thread_id}"),
+            child_epoch,
+            child_shield,
+            child_budget,
+            &history,
+            &Priors::default(),
+            turn_out.proposal,
+        );
+
+        match transition {
+            StatelessTransition::DispatchAction { action, .. } => {
+                if is_delegation_action_kind(&action.kind) {
+                    error_msg = Some(
+                        "INV-S15: recursive sub-agent delegation forbidden at depth=1".to_string(),
+                    );
+                    stop_reason = "error".to_string();
+                    break;
+                }
+                let t_u = now_ms_raw();
+                let use_ev = NewEventInput {
+                    event_id: next_id("ctu"),
+                    event_type: "agent.tool_use".to_string(),
+                    dedupe_key: None,
+                    payload: serde_json::json!({
+                        "call_id": action.id,
+                        "name": action.kind,
+                        "effect_class": action.effect_class,
+                        "input": action.params,
+                        "parent_thread_id": parent_key.thread_id,
+                    }),
+                    is_user_input: false,
+                    created_at_ms: t_u,
+                };
+                if let Ok((h, committed)) = storage
+                    .commit_runner_events(
+                        &child_key,
+                        &owner_id,
+                        child_epoch,
+                        &[use_ev],
+                        &ThreadHeadPatch {
+                            expected_applied_seq: child_applied,
+                            next_settled_seq: None,
+                            next_calls_settled_seq: None,
+                            next_consumed_input_seq: Some(child_input_seq),
+                            next_phase: "running".to_string(),
+                            next_ready_kind: "none".to_string(),
+                            next_wake_at_ms: None,
+                            next_open_calls_count: 1,
+                            next_active_turn_id: Some(format!("sub_{child_thread_id}")),
+                            now_ms: t_u,
+                        },
+                    )
+                    .await
+                {
+                    child_applied = h.applied_seq;
+                    child_events.extend(committed.clone());
+                    doorbell.publish(&committed).await;
+                }
+
+                let obs = tokio::select! {
+                    biased;
+                    _ = wait_cancel_flag(cancel_rx) => {
+                        interrupted = true;
+                        stop_reason = "interrupted".to_string();
+                        break;
+                    }
+                    obs = execute_env_action_with_prefetch_shared(
+                        &child_key,
+                        &env_bond,
+                        &prefetch,
+                        &action,
+                        command_timeout,
+                        enable_prefetch,
+                    ) => obs,
+                };
+                let t_r = now_ms_raw();
+                let res_ev = NewEventInput {
+                    event_id: next_id("ctr"),
+                    event_type: "agent.tool_result".to_string(),
+                    dedupe_key: Some(format!("res:{}", action.id)),
+                    payload: serde_json::json!({
+                        "call_id": action.id,
+                        "name": action.kind,
+                        "observation": serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null),
+                    }),
+                    is_user_input: false,
+                    created_at_ms: t_r,
+                };
+                if let Ok((h, committed)) = storage
+                    .commit_runner_events(
+                        &child_key,
+                        &owner_id,
+                        child_epoch,
+                        &[res_ev],
+                        &ThreadHeadPatch {
+                            expected_applied_seq: child_applied,
+                            next_settled_seq: None,
+                            next_calls_settled_seq: Some(child_applied + 1),
+                            next_consumed_input_seq: Some(child_input_seq),
+                            next_phase: "running".to_string(),
+                            next_ready_kind: "none".to_string(),
+                            next_wake_at_ms: None,
+                            next_open_calls_count: 0,
+                            next_active_turn_id: Some(format!("sub_{child_thread_id}")),
+                            now_ms: t_r,
+                        },
+                    )
+                    .await
+                {
+                    child_applied = h.applied_seq;
+                    child_events.extend(committed.clone());
+                    doorbell.publish(&committed).await;
+                }
+                if matches!(obs, Observation::Ambiguous { .. }) {
+                    break;
+                }
+            }
+            StatelessTransition::Complete { output, .. } => {
+                final_text = output
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| output.to_string());
+                let t_msg = now_ms_raw();
+                let msg_ev = NewEventInput {
+                    event_id: next_id("cmsg"),
+                    event_type: "agent.message".to_string(),
+                    dedupe_key: None,
+                    payload: serde_json::json!({
+                        "content": output,
+                        "parent_thread_id": parent_key.thread_id,
+                        "agent_id": agent_id,
+                        "agent_name": agent_name,
+                    }),
+                    is_user_input: false,
+                    created_at_ms: t_msg,
+                };
+                if let Ok((h, committed)) = storage
+                    .commit_runner_events(
+                        &child_key,
+                        &owner_id,
+                        child_epoch,
+                        &[msg_ev],
+                        &ThreadHeadPatch {
+                            expected_applied_seq: child_applied,
+                            next_settled_seq: None,
+                            next_calls_settled_seq: Some(child_applied + 1),
+                            next_consumed_input_seq: Some(child_input_seq),
+                            next_phase: "running".to_string(),
+                            next_ready_kind: "none".to_string(),
+                            next_wake_at_ms: None,
+                            next_open_calls_count: 0,
+                            next_active_turn_id: Some(format!("sub_{child_thread_id}")),
+                            now_ms: t_msg,
+                        },
+                    )
+                    .await
+                {
+                    child_applied = h.applied_seq;
+                    child_events.extend(committed.clone());
+                    doorbell.publish(&committed).await;
+                }
+                break;
+            }
+            StatelessTransition::Halt { violation, .. } => {
+                error_msg = Some(violation.to_string());
+                stop_reason = "error".to_string();
+                let t_err = now_ms_raw();
+                let err_ev = NewEventInput {
+                    event_id: next_id("cerr"),
+                    event_type: "session.error".to_string(),
+                    dedupe_key: None,
+                    payload: serde_json::json!({
+                        "message": violation.to_string(),
+                        "parent_thread_id": parent_key.thread_id,
+                    }),
+                    is_user_input: false,
+                    created_at_ms: t_err,
+                };
+                if let Ok((h, committed)) = storage
+                    .commit_runner_events(
+                        &child_key,
+                        &owner_id,
+                        child_epoch,
+                        &[err_ev],
+                        &ThreadHeadPatch {
+                            expected_applied_seq: child_applied,
+                            next_settled_seq: None,
+                            next_calls_settled_seq: Some(child_applied + 1),
+                            next_consumed_input_seq: Some(child_input_seq),
+                            next_phase: "running".to_string(),
+                            next_ready_kind: "none".to_string(),
+                            next_wake_at_ms: None,
+                            next_open_calls_count: 0,
+                            next_active_turn_id: None,
+                            now_ms: t_err,
+                        },
+                    )
+                    .await
+                {
+                    child_applied = h.applied_seq;
+                    child_events.extend(committed.clone());
+                    doorbell.publish(&committed).await;
+                }
+                break;
+            }
+            StatelessTransition::DispatchBundle { .. }
+            | StatelessTransition::Suspend { .. }
+            | StatelessTransition::ActivateOption { .. } => {
+                break;
+            }
+        }
+    }
+
+    // Emit AMA `session.thread_status_idle` (with explicit `interrupted` boolean for #777!)
+    // and release child thread lease cleanly.
+    let t_idle = now_ms_raw();
+    let idle_ev = NewEventInput {
+        event_id: next_id("cidle"),
+        event_type: "session.thread_status_idle".to_string(),
+        dedupe_key: None,
+        payload: serde_json::json!({
+            "thread_id": child_thread_id,
+            "parent_thread_id": parent_key.thread_id,
+            "parent_call_id": parent_call_id,
+            "agent_id": agent_id,
+            "agent_name": agent_name,
+            "stop_reason": stop_reason,
+            "interrupted": interrupted,
+            "output_text": final_text,
+            "error": error_msg,
+        }),
+        is_user_input: false,
+        created_at_ms: t_idle,
+    };
+    if let Ok((h, committed)) = storage
+        .commit_runner_events(
+            &child_key,
+            &owner_id,
+            child_epoch,
+            &[idle_ev],
+            &ThreadHeadPatch {
+                expected_applied_seq: child_applied,
+                next_settled_seq: None,
+                next_calls_settled_seq: Some(child_applied + 1),
+                next_consumed_input_seq: Some(child_input_seq),
+                next_phase: "running".to_string(),
+                next_ready_kind: "none".to_string(),
+                next_wake_at_ms: None,
+                next_open_calls_count: 0,
+                next_active_turn_id: None,
+                now_ms: t_idle,
+            },
+        )
+        .await
+    {
+        child_applied = h.applied_seq;
+        doorbell.publish(&committed).await;
+    }
+    let _ = storage
+        .settle_thread(
+            &child_key,
+            &owner_id,
+            child_epoch,
+            child_applied,
+            child_input_seq,
+            t_idle + 1,
+        )
+        .await;
+
+    let obs = if interrupted {
+        Observation::Ambiguous {
+            action_id: parent_call_id,
+            reason: format!("sub-agent thread `{child_thread_id}` cancelled by parent user.interrupt"),
+        }
+    } else if let Some(err) = error_msg {
+        Observation::Deterministic {
+            action_id: parent_call_id,
+            payload: serde_json::json!({
+                "ok": false,
+                "child_thread_id": child_thread_id,
+                "agent_id": agent_id,
+                "error": err,
+            }),
+            cost_picodollars: total_cost_pico,
+        }
+    } else {
+        Observation::Deterministic {
+            action_id: parent_call_id,
+            payload: serde_json::json!({
+                "ok": true,
+                "child_thread_id": child_thread_id,
+                "agent_id": agent_id,
+                "agent_name": agent_name,
+                "text": final_text,
+            }),
+            cost_picodollars: total_cost_pico,
+        }
+    };
+    (obs, interrupted)
 }
 
 async fn execute_env_action_with_prefetch_shared(
@@ -3741,6 +4798,7 @@ fn project_belief(
     episode: &Episode,
     mcp_ctx: &McpCatalogSnapshot,
     memory_store_id: Option<&str>,
+    delegation_tools: &[serde_json::Value],
 ) -> Belief {
     let (compaction_summary, active_events) = slice_events_for_active_window(events, base_seq);
     let micro_compacted = micro_compact_events(
@@ -3787,6 +4845,9 @@ fn project_belief(
     }
     if !mcp_ctx.is_empty() {
         projected["mcp_catalog"] = mcp_ctx.to_context_json();
+    }
+    if !delegation_tools.is_empty() {
+        projected["delegation_tools"] = serde_json::Value::Array(delegation_tools.to_vec());
     }
 
     Belief {

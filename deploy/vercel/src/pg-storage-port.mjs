@@ -689,10 +689,32 @@ export function createPgStoragePort(pool) {
         },
         async listSessionHeads() {
           const headRes = await pool.query(
-            "SELECT thread_id, applied_seq, base_seq, archived_seq, archive_manifest_key FROM session_threads WHERE workspace_id = $1 AND session_id = $2 ORDER BY thread_id ASC",
+            "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms FROM session_threads WHERE workspace_id = $1 AND session_id = $2 ORDER BY thread_id ASC",
             [workspaceId, sessionId],
           );
           return headRes.rows ?? [];
+        },
+        async archiveThread(threadId, nowMs) {
+          const head = await readThreadHead(pool, workspaceId, sessionId, threadId);
+          if (!head) throw new KernelHttpError(404, "not_found", `thread '${threadId}' not found`);
+          if (head.phase === "archived") return head;
+          if (head.phase === "running" || Number(head.open_calls_count ?? 0) > 0) {
+            throw new KernelHttpError(
+              409,
+              "cas_conflict",
+              `cannot archive active thread '${threadId}' (phase=${head.phase})`,
+            );
+          }
+          const upd = await pool.query(
+            "UPDATE session_threads SET phase = 'archived', ready_kind = 'none', wake_at_ms = NULL, active_turn_id = NULL, updated_at_ms = $4 WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 AND phase != 'running' AND open_calls_count = 0",
+            [workspaceId, sessionId, threadId, nowMs],
+          );
+          if (!upd.rowCount) {
+            const fresh = await readThreadHead(pool, workspaceId, sessionId, threadId);
+            if (fresh?.phase === "archived") return fresh;
+            throw new KernelHttpError(409, "cas_conflict", "thread became active during archive");
+          }
+          return readThreadHead(pool, workspaceId, sessionId, threadId);
         },
         async listAllSessionEventsFallback() {
           const res = await pool.query(

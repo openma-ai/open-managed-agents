@@ -1151,6 +1151,62 @@ macro_rules! impl_sqlx_storage {
                     .collect()
             }
 
+            async fn archive_thread(
+                &self,
+                key: &ThreadKey,
+                now_ms: i64,
+            ) -> Result<SessionThreadHead, StorageError> {
+                if let Err(msg) = openma_core::pomdp::validate_thread_archive(&key.thread_id) {
+                    return Err(StorageError::CasConflict {
+                        entity: "session_threads",
+                        detail: msg.to_string(),
+                    });
+                }
+                let head = Self::select_head_with(&self.pool, key).await?;
+                if head.phase == "archived" {
+                    return Ok(head);
+                }
+                if head.phase == "running" || head.open_calls_count > 0 {
+                    return Err(StorageError::CasConflict {
+                        entity: "session_threads",
+                        detail: format!(
+                            "cannot archive active thread `{}` (phase={}, open_calls={})",
+                            key.thread_id, head.phase, head.open_calls_count
+                        ),
+                    });
+                }
+                let d = $dialect;
+                let sql = format!(
+                    "UPDATE session_threads \
+                     SET phase = 'archived', ready_kind = 'none', wake_at_ms = NULL, active_turn_id = NULL, updated_at_ms = {p1} \
+                     WHERE workspace_id = {p2} AND session_id = {p3} AND thread_id = {p4} \
+                       AND phase != 'running' AND open_calls_count = 0",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                );
+                let res = sqlx::query(&sql)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                if res.rows_affected() == 0 {
+                    let fresh = Self::select_head_with(&self.pool, key).await?;
+                    if fresh.phase == "archived" {
+                        return Ok(fresh);
+                    }
+                    return Err(StorageError::CasConflict {
+                        entity: "session_threads",
+                        detail: "thread became active during archive".to_string(),
+                    });
+                }
+                Self::select_head_with(&self.pool, key).await
+            }
+
             async fn list_dormant_freeze_candidates(
                 &self,
                 idle_before_ms: i64,

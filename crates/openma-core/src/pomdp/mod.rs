@@ -7,6 +7,7 @@
 
 pub mod channel_belief;
 pub mod compaction;
+pub mod delegation;
 pub mod scheduler;
 pub mod tiering;
 
@@ -22,6 +23,13 @@ pub use compaction::{
     estimate_window_chars, extract_blob_ref, extract_latest_compaction_checkpoint,
     find_safe_compaction_cut_seq, has_unreconciled_ambiguous_in_events, make_blob_ref_payload,
     micro_compact_events, slice_events_for_active_window, verify_compaction_cutover_rv,
+};
+pub use delegation::{
+    AdmittedDelegation, CALL_AGENT_TOOL_PREFIX, CallableAgentConfig, DEFAULT_SUBAGENT_MAX_STEPS,
+    DelegationConfig, DelegationTarget, GENERAL_SUBAGENT_AGENT_ID, GENERAL_SUBAGENT_TOOL_NAME,
+    PRIMARY_THREAD_ID, admit_subagent_delegation, callable_agent_tool_name,
+    is_delegation_action_kind, parse_shield_level, shield_level_label, shield_level_rank,
+    validate_thread_archive,
 };
 pub use scheduler::{
     ActionScope, BuildScope, FsScope, MAX_SCOREBOARD_CHUNK, NetScope, ScoreboardDag,

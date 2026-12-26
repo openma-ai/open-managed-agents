@@ -302,6 +302,36 @@ impl DynamicToolRegistry {
             });
         }
 
+        if let Some(delegation_tools) = belief
+            .projected_context
+            .get("delegation_tools")
+            .and_then(|v| v.as_array())
+        {
+            for tool in delegation_tools {
+                let Some(wire_name) = tool
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let description = tool
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Delegate a focused sub-task to a child sub-agent thread.")
+                    .to_string();
+                let parameters = tool
+                    .get("input_schema")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": { "task": { "type": "string" } }, "required": ["task"] }));
+                specs.push(DynamicToolSpec {
+                    wire_name: wire_name.to_string(),
+                    description,
+                    parameters,
+                });
+            }
+        }
+
         if let Some(catalog) = belief.projected_context.get("mcp_catalog") {
             specs.push(DynamicToolSpec {
                 wire_name: "tool_search".to_string(),
