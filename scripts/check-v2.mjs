@@ -94,6 +94,16 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/kernel/subagent_delegation.ilvm",
+    emitArgs: ["--emit", "rust"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/subagent_delegation_v1.rs",
+        generatedFile: "subagent_delegation_v1.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/environment_bond_lease.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -323,6 +333,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/bonds/environment_bond_lease.ilvm",
       300000,
       "((a.phase == Terminated) => (a.lease == Free && a.open_calls == 0)) && ((b.token_state == Bound) => (b.instance_state == Active && b.lease_clock == Valid)) && !(a.ambiguous_pending && a.lease == Held)",
+    );
+    runComposeProof(
+      "Cross-Ring: Kernel SubagentDelegation x EnvironmentBond",
+      "spec/protocols/kernel/subagent_delegation.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      150000,
+      "((a.child_phase == Running) => (a.child_shield <= a.parent_shield && a.child_depth == 1)) && !a.primary_archived && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
     );
     runComposeProof(
       "Cross-Ring: Kernel SpeculativePrefetch x EnvironmentBond",

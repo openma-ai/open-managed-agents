@@ -27,13 +27,20 @@ function formatTurnClock(ms?: number): string | null {
 }
 
 function ToolCallCard({ tool }: { readonly tool: ProjectedToolCall }) {
-  const [open, setOpen] = useState(tool.status === "running" || tool.status === "pending");
+  const [open, setOpen] = useState(
+    tool.status === "running" || tool.status === "pending" || Boolean(tool.childThread),
+  );
 
   const statusBadge =
     tool.status === "failed" ? (
       <span className="inline-flex items-center gap-1 rounded-full bg-danger-subtle px-1.5 py-0.5 text-[11px] font-normal text-danger">
         <XCircleIcon className="size-3.5" />
         Error
+      </span>
+    ) : tool.status === "interrupted" ? (
+      <span className="inline-flex items-center gap-1 rounded-full bg-warning-subtle px-1.5 py-0.5 text-[11px] font-normal text-warning">
+        <SquareIcon className="size-3" />
+        Interrupted
       </span>
     ) : tool.status === "running" || tool.status === "pending" ? (
       <span className="inline-flex items-center gap-1 rounded-full bg-bg-surface px-1.5 py-0.5 text-[11px] font-normal text-fg-muted">
@@ -47,7 +54,11 @@ function ToolCallCard({ tool }: { readonly tool: ProjectedToolCall }) {
       </span>
     );
 
-  const label = tool.serverName ? `${tool.serverName} / ${tool.name}` : tool.name;
+  const label = tool.serverName
+    ? `${tool.serverName} / ${tool.name}`
+    : tool.childThread?.agentName
+      ? `${tool.childThread.agentName} (${tool.name})`
+      : tool.name;
 
   return (
     <div className="w-full max-w-2xl rounded-md border border-border bg-bg-surface/70 transition-colors hover:bg-bg-surface">
@@ -60,6 +71,11 @@ function ToolCallCard({ tool }: { readonly tool: ProjectedToolCall }) {
         <div className="flex min-w-0 items-center gap-2">
           <WrenchIcon className="size-3.5 shrink-0 text-fg-subtle" />
           <span className="truncate font-mono text-xs font-medium text-fg">{label}</span>
+          {tool.childThread && (
+            <span className="rounded bg-bg px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle">
+              {tool.childThread.threadId}
+            </span>
+          )}
           {statusBadge}
         </div>
         <ChevronRightIcon
@@ -71,7 +87,46 @@ function ToolCallCard({ tool }: { readonly tool: ProjectedToolCall }) {
 
       {open && (
         <div className="space-y-2 border-t border-border/60 px-3 py-2.5 text-xs">
-          {tool.input !== undefined && (
+          {tool.childThread && (
+            <div className="space-y-2 rounded-md border border-border/70 bg-bg/70 p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-muted">
+                <span className="font-medium text-fg">
+                  Sub-Agent Thread · {tool.childThread.agentName ?? tool.childThread.threadId}
+                </span>
+                <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                  {tool.childThread.shieldLevel && (
+                    <span className="rounded bg-bg-surface px-1.5 py-0.5 text-fg-subtle">
+                      shield:{tool.childThread.shieldLevel}
+                    </span>
+                  )}
+                  <span className="rounded bg-bg-surface px-1.5 py-0.5 text-fg-muted">
+                    {tool.childThread.status}
+                  </span>
+                </div>
+              </div>
+              {tool.childThread.task && (
+                <p className="text-[11px] leading-5 text-fg-muted">{tool.childThread.task}</p>
+              )}
+              {tool.childThread.tools.length > 0 && (
+                <div className="space-y-1.5 border-l border-border pl-2.5">
+                  {tool.childThread.tools.map((subTool) => (
+                    <ToolCallCard key={`${tool.childThread!.threadId}:${subTool.id}`} tool={subTool} />
+                  ))}
+                </div>
+              )}
+              {tool.childThread.assistantText && (
+                <p className="whitespace-pre-wrap break-words rounded bg-bg-surface/80 px-2.5 py-1.5 text-[12px] leading-5 text-fg">
+                  {tool.childThread.assistantText}
+                </p>
+              )}
+              {tool.childThread.errorMessage && (
+                <p className="rounded bg-danger-subtle px-2.5 py-1.5 text-[11px] text-danger">
+                  {tool.childThread.errorMessage}
+                </p>
+              )}
+            </div>
+          )}
+          {tool.input !== undefined && !tool.childThread && (
             <div className="overflow-x-auto rounded-md bg-bg px-3 py-2 font-mono text-[11px] text-fg-muted">
               <pre className="whitespace-pre-wrap break-words">
                 {typeof tool.input === "string"
@@ -80,7 +135,7 @@ function ToolCallCard({ tool }: { readonly tool: ProjectedToolCall }) {
               </pre>
             </div>
           )}
-          {tool.output !== undefined && (
+          {tool.output !== undefined && !tool.childThread && (
             <div
               className={`max-h-60 overflow-auto rounded-md px-3 py-2 font-mono text-[11px] ${
                 tool.isError ? "bg-danger-subtle text-danger" : "bg-bg text-fg"
@@ -196,6 +251,15 @@ function TurnView({ turn }: { readonly turn: ProjectedTurn }) {
             role="status"
           >
             Needs action · waiting on external tool result or confirmation
+          </p>
+        )}
+
+        {turn.status === "interrupted" && (
+          <p
+            className="rounded-md bg-warning-subtle px-3 py-2 text-sm text-warning"
+            role="status"
+          >
+            Turn interrupted by user
           </p>
         )}
 

@@ -288,7 +288,12 @@ function createEngineBridge(
       }
     }
     if (added) {
-      next.sort((a, b) => a.thread_seq - b.thread_seq || a.created_at_ms - b.created_at_ms);
+      next.sort(
+        (a, b) =>
+          a.created_at_ms - b.created_at_ms ||
+          a.thread_id.localeCompare(b.thread_id) ||
+          a.thread_seq - b.thread_seq,
+      );
       events = next;
     }
     if (added || previewChanged) {
@@ -475,6 +480,7 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const [activeRoute, setActiveRoute] = useState<string>("/sessions");
   const [activeSessionId, setActiveSessionId] = useState<string>("sess_v2_demo");
   const [sessionView, setSessionView] = useState<"chat" | "trace">("chat");
+  const [traceThreadFilter, setTraceThreadFilter] = useState<string>("all");
   const [showInspector, setShowInspector] = useState(false);
   const [newAgentName, setNewAgentName] = useState("");
   const [newAgentProvider, setNewAgentProvider] = useState("anthropic");
@@ -508,6 +514,24 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const turns = useMemo(
     () => projectEventsToTurns(events, previewState),
     [events, previewState],
+  );
+  const traceThreadIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const ev of events) {
+      ids.add(ev.thread_id || "main");
+    }
+    return Array.from(ids).sort((a, b) => (a === "main" ? -1 : b === "main" ? 1 : a.localeCompare(b)));
+  }, [events]);
+  const filteredTraceEvents = useMemo(
+    () =>
+      traceThreadFilter === "all"
+        ? events
+        : events.filter((ev) => (ev.thread_id || "main") === traceThreadFilter),
+    [events, traceThreadFilter],
+  );
+  const subThreadCount = useMemo(
+    () => traceThreadIds.filter((tid) => tid !== "main" && tid !== "sthr_primary").length,
+    [traceThreadIds],
   );
 
   const activeBond = bondPlugins.find((p) =>
@@ -858,6 +882,12 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                         label={`${events.length} Events`}
                         title={cursor ? `Opaque CMA cursor: ${cursor}` : "Server-authoritative event log"}
                       />
+                      {subThreadCount > 0 && (
+                        <Badge
+                          label={`${subThreadCount} Sub-Threads`}
+                          onClick={() => setSessionView("trace")}
+                        />
+                      )}
                     </div>
 
                     <div
@@ -941,10 +971,39 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                     }`}
                   >
                     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-xs text-fg-muted">
-                        <span className="font-mono">{events.length} events</span>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-fg-muted">
+                        <span className="font-mono">{filteredTraceEvents.length} events</span>
                         <span>·</span>
                         <span className="font-mono">cursor = (thread_id, thread_seq)</span>
+                        {traceThreadIds.length > 1 && (
+                          <div className="flex flex-wrap items-center gap-1 pl-1">
+                            <button
+                              type="button"
+                              onClick={() => setTraceThreadFilter("all")}
+                              className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[11px] transition-colors ${
+                                traceThreadFilter === "all"
+                                  ? "bg-brand-subtle font-medium text-brand"
+                                  : "bg-bg-surface text-fg-muted hover:text-fg"
+                              }`}
+                            >
+                              all ({traceThreadIds.length})
+                            </button>
+                            {traceThreadIds.map((tid) => (
+                              <button
+                                key={tid}
+                                type="button"
+                                onClick={() => setTraceThreadFilter(tid)}
+                                className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[11px] transition-colors ${
+                                  traceThreadFilter === tid
+                                    ? "bg-brand-subtle font-medium text-brand"
+                                    : "bg-bg-surface text-fg-muted hover:text-fg"
+                                }`}
+                              >
+                                {tid}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
                       <div className="flex items-center gap-2">
                         <button
@@ -976,14 +1035,14 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                           </tr>
                         </thead>
                         <tbody>
-                          {events.length === 0 ? (
+                          {filteredTraceEvents.length === 0 ? (
                             <tr className="console-data-row">
                               <td colSpan={4} className="text-center text-fg-muted">
                                 No events in EventLog yet.
                               </td>
                             </tr>
                           ) : (
-                            events.map((ev) => (
+                            filteredTraceEvents.map((ev) => (
                               <tr key={ev.event_id} className="console-data-row">
                                 <td className="font-mono text-xs font-medium text-brand">
                                   {ev.thread_id}#{ev.thread_seq}

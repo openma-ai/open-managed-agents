@@ -148,14 +148,14 @@ async fn ring4_opt_in_hs_speculative_cow_commits_disjoint_and_reruns_on_raw_conf
             kind: "bash".into(),
             effect_class: ActionEffectClass::Pragmatic,
             estimated_cost_picodollars: 0,
-            params: serde_json::json!({ "command": "sleep 0.12 && cat a.txt > out1.txt" }),
+            params: serde_json::json!({ "command": "sleep 0.30 && cat a.txt > out1.txt" }),
         },
         Action {
             id: "hs_2".into(),
             kind: "bash".into(),
             effect_class: ActionEffectClass::Pragmatic,
             estimated_cost_picodollars: 0,
-            params: serde_json::json!({ "command": "sleep 0.12 && cat b.txt > out2.txt" }),
+            params: serde_json::json!({ "command": "sleep 0.30 && cat b.txt > out2.txt" }),
         },
     ];
     let t0 = Instant::now();
@@ -173,8 +173,8 @@ async fn ring4_opt_in_hs_speculative_cow_commits_disjoint_and_reruns_on_raw_conf
     assert_eq!(rep_ok.speculative_committed, 1);
     assert_eq!(rep_ok.conflict_aborted_and_rerun, 0);
     assert!(
-        elapsed < Duration::from_millis(230),
-        "expected Ring 4 hS CoW parallel execution (<230ms vs 240ms+ serial), took {:?}",
+        elapsed < Duration::from_millis(520),
+        "expected Ring 4 hS CoW parallel execution (<520ms vs 600ms+ serial), took {:?}",
         elapsed
     );
     assert_eq!(std::fs::read_to_string(dir_ok.join("out1.txt")).unwrap(), "alpha");

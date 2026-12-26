@@ -341,6 +341,8 @@ export function createSessionHotStore(env, workspaceId, sessionId) {
         ).head,
       gcArchivedEvents: async (threadId) =>
         (await rpc("/shard/gc-archived-events", { thread_id: threadId })).gc_deleted_rows,
+      archiveThread: async (threadId, nowMs) =>
+        (await rpc("/shard/archive-thread", { thread_id: threadId, now_ms: nowMs })).head,
       runCasTest: () => rpc("/shard/cas-test", {}),
     };
   }
@@ -464,6 +466,29 @@ export function createSessionHotStore(env, workspaceId, sessionId) {
         nowMs,
       ),
     gcArchivedEvents: (threadId) => gcArchivedEvents(db, { workspaceId, sessionId, threadId }),
+    async archiveThread(threadId, nowMs) {
+      const head = await readThreadHead(db, workspaceId, sessionId, threadId);
+      if (!head) {
+        const err = new Error(`thread '${threadId}' not found`);
+        err.status = 404;
+        err.code = "not_found";
+        throw err;
+      }
+      if (head.phase === "archived") return head;
+      if (head.phase === "running" || Number(head.open_calls_count ?? 0) > 0) {
+        const err = new Error(`cannot archive active thread '${threadId}' (phase=${head.phase})`);
+        err.status = 409;
+        err.code = "cas_conflict";
+        throw err;
+      }
+      await db
+        .prepare(
+          "UPDATE session_threads SET phase = 'archived', ready_kind = 'none', wake_at_ms = NULL, active_turn_id = NULL, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND phase != 'running' AND open_calls_count = 0",
+        )
+        .bind(nowMs, workspaceId, sessionId, threadId)
+        .run();
+      return readThreadHead(db, workspaceId, sessionId, threadId);
+    },
     runCasTest: () =>
       runAdversarialCasSelfTest(db, workspaceId, sessionId, (p) => `${p}_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`),
   };

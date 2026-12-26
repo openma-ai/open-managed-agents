@@ -150,8 +150,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/sessions/{session_id}/compact", post(compact_session))
         .route("/v1/sessions/{session_id}/stream", get(stream_session))
         .route(
+            "/v1/sessions/{session_id}/threads",
+            get(list_session_threads_route),
+        )
+        .route(
             "/v1/sessions/{session_id}/threads/{thread_id}",
             get(get_thread_head),
+        )
+        .route(
+            "/v1/sessions/{session_id}/threads/{thread_id}/archive",
+            post(archive_thread_route),
         )
         .route(
             "/v1/sessions/{session_id}/threads/{thread_id}/events",
@@ -159,6 +167,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/v1/sessions/{session_id}/threads/{thread_id}/events/stream",
+            get(stream_thread_events),
+        )
+        .route(
+            "/v1/sessions/{session_id}/threads/{thread_id}/stream",
             get(stream_thread_events),
         )
         .route(
@@ -551,6 +563,15 @@ async fn append_events(
 
     let key = ThreadKey::new(&principal.workspace_id, &session_id, &req.thread_id);
     let now = state.now_ms();
+    if let Ok(existing_head) = state.storage.read_head(&key).await
+        && existing_head.phase == "archived"
+    {
+        return json_error(
+            StatusCode::CONFLICT,
+            "thread_archived",
+            format!("cannot append events to archived thread `{}`", req.thread_id),
+        );
+    }
     if let Err(e) = state.storage.ensure_thread(&key, now).await {
         return map_storage_err(e);
     }
@@ -652,6 +673,15 @@ async fn compact_session(
     });
     let key = ThreadKey::new(&principal.workspace_id, &session_id, &req.thread_id);
     let now = state.now_ms();
+    if let Ok(existing_head) = state.storage.read_head(&key).await
+        && existing_head.phase == "archived"
+    {
+        return json_error(
+            StatusCode::CONFLICT,
+            "thread_archived",
+            format!("cannot append events to archived thread `{}`", req.thread_id),
+        );
+    }
     if let Err(e) = state.storage.ensure_thread(&key, now).await {
         return map_storage_err(e);
     }
@@ -993,6 +1023,66 @@ async fn sweep_dormant_threads_route(
             }))
             .into_response()
         }
+        Err(e) => map_storage_err(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListThreadsQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+async fn list_session_threads_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(query): Query<ListThreadsQuery>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if state
+        .storage
+        .get_session(&principal.workspace_id, &session_id)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "session not found");
+    }
+    match state
+        .storage
+        .list_session_threads(&principal.workspace_id, &session_id)
+        .await
+    {
+        Ok(mut heads) => {
+            if !query.include_archived {
+                heads.retain(|h| h.phase != "archived");
+            }
+            Json(serde_json::json!({ "data": heads })).into_response()
+        }
+        Err(e) => map_storage_err(e),
+    }
+}
+
+async fn archive_thread_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, thread_id)): Path<(String, String)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if let Err(msg) = openma_core::pomdp::validate_thread_archive(&thread_id) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_request", msg);
+    }
+    let key = ThreadKey::new(&principal.workspace_id, &session_id, thread_id);
+    match state.storage.archive_thread(&key, state.now_ms()).await {
+        Ok(head) => Json(head).into_response(),
         Err(e) => map_storage_err(e),
     }
 }

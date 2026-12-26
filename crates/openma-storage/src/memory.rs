@@ -474,6 +474,42 @@ impl StoragePort for InMemoryStorage {
         Ok(heads)
     }
 
+    async fn archive_thread(
+        &self,
+        key: &ThreadKey,
+        now_ms: i64,
+    ) -> Result<SessionThreadHead, StorageError> {
+        if let Err(msg) = openma_core::pomdp::validate_thread_archive(&key.thread_id) {
+            return Err(StorageError::CasConflict {
+                entity: "session_threads",
+                detail: msg.to_string(),
+            });
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let head = guard
+            .heads
+            .get_mut(&scope(key))
+            .ok_or_else(|| StorageError::NotFound(format!("thread {}", key.thread_id)))?;
+        if head.phase == "archived" {
+            return Ok(head.clone());
+        }
+        if head.phase == "running" || head.open_calls_count > 0 {
+            return Err(StorageError::CasConflict {
+                entity: "session_threads",
+                detail: format!(
+                    "cannot archive active thread `{}` (phase={}, open_calls={})",
+                    key.thread_id, head.phase, head.open_calls_count
+                ),
+            });
+        }
+        head.phase = "archived".to_string();
+        head.ready_kind = "none".to_string();
+        head.wake_at_ms = None;
+        head.active_turn_id = None;
+        head.updated_at_ms = now_ms;
+        Ok(head.clone())
+    }
+
     async fn list_dormant_freeze_candidates(
         &self,
         idle_before_ms: i64,

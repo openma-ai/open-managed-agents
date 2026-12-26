@@ -477,6 +477,14 @@ export function createKernelApp(adapter) {
     });
 
     const hotStore = storage.forSession(principal.workspaceId, sessionId);
+    const existingHead = await hotStore.readThreadHead(threadId);
+    if (existingHead && existingHead.phase === "archived") {
+      return errorResp(
+        409,
+        "thread_archived",
+        `cannot append events to archived thread '${threadId}'`,
+      );
+    }
     let appendResult;
     try {
       appendResult = await hotStore.appendUserEvents(threadId, inputs, now, "user_events_ingress");
@@ -619,6 +627,84 @@ export function createKernelApp(adapter) {
   };
   app.get("/v1/sessions/:sessionId/events/stream", sseStreamHandler);
   app.get("/v1/sessions/:sessionId/stream", sseStreamHandler);
+
+  // 7b. Per-thread AMA SSE stream (`GET /v1/sessions/:id/threads/:tid/events/stream` & `/stream`)
+  const threadSseStreamHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sessionId = c.req.param("sessionId");
+    const threadId = c.req.param("threadId");
+    const url = new URL(c.req.url);
+    parseCmaEventDeltas(url);
+
+    let afterSeq = Number(url.searchParams.get("after_seq") || "0");
+    const rawPage = url.searchParams.get("page");
+    if (rawPage) {
+      const decoded = dispatchWasm({ op: "decode_opaque_page", page: rawPage }).parsed;
+      if (!decoded.ok) {
+        return errorResp(400, "invalid_page", decoded.error || "invalid opaque page cursor");
+      }
+      const wm = decoded.result?.threads || {};
+      afterSeq = Math.max(afterSeq, Number(wm[threadId] ?? 0));
+    }
+    const hotStore = storage.forSession(principal.workspaceId, sessionId);
+    const blobPort = getBlobPort(c);
+    const head = await hotStore.readThreadHead(threadId);
+    const bySeq = new Map();
+    let hotAfterSeq = afterSeq;
+    if (blobPort && head && Number(head.archived_seq ?? 0) > afterSeq && head.archive_manifest_key) {
+      const cold = await readColdThreadEvents({ blobPort, head, afterSeq });
+      for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
+      hotAfterSeq = Math.max(afterSeq, Number(head.archived_seq));
+    }
+    for (const ev of await hotStore.listThreadEvents(threadId, hotAfterSeq, 1000)) {
+      bySeq.set(Number(ev.thread_seq), ev);
+    }
+    const events = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
+    const sseBody = events
+      .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
+      .join("");
+    return new Response(sseBody, {
+      status: 200,
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache",
+        ...CORS_HEADERS,
+      },
+    });
+  };
+  app.get("/v1/sessions/:sessionId/threads/:threadId/events/stream", threadSseStreamHandler);
+  app.get("/v1/sessions/:sessionId/threads/:threadId/stream", threadSseStreamHandler);
+
+  // 7c. AMA Session Threads list & archive (`GET /v1/sessions/:id/threads`, `POST .../archive`)
+  app.get("/v1/sessions/:sessionId/threads", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sessionId = c.req.param("sessionId");
+    if (!(await storage.sessionExists(principal.workspaceId, sessionId))) {
+      return errorResp(404, "not_found", "session not found");
+    }
+    const inc = (new URL(c.req.url).searchParams.get("include_archived") || "").toLowerCase();
+    const includeArchived = inc === "true" || inc === "1";
+    const hotStore = storage.forSession(principal.workspaceId, sessionId);
+    const all = (await hotStore.listSessionHeads()) ?? [];
+    const data = includeArchived ? all : all.filter((h) => h.phase !== "archived");
+    return jsonResp({ data });
+  });
+
+  app.post("/v1/sessions/:sessionId/threads/:threadId/archive", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sessionId = c.req.param("sessionId");
+    const threadId = c.req.param("threadId");
+    if (!threadId || threadId === "main" || threadId === "sthr_primary") {
+      return errorResp(400, "invalid_request", "primary thread cannot be archived");
+    }
+    const hotStore = storage.forSession(principal.workspaceId, sessionId);
+    const head = await hotStore.archiveThread(threadId, Date.now());
+    const extra = hotStore.mode ? { hot_store_mode: hotStore.mode } : {};
+    return jsonResp({ ...head, ...extra });
+  });
 
   // 8. Explicit Compaction Cutover (`POST /v1/sessions/:id/compact`, INV-S11)
   app.post("/v1/sessions/:sessionId/compact", async (c) => {

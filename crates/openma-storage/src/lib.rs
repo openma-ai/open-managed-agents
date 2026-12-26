@@ -206,6 +206,14 @@ pub trait StoragePort: Send + Sync {
         session_id: &str,
     ) -> Result<Vec<SessionThreadHead>, StorageError>;
 
+    /// Soft-archives a settled child thread (`phase = 'archived'`, `INV-S15`).
+    /// Idempotent if already archived; returns `CasConflict` if `phase == 'running'` or `open_calls_count > 0`.
+    async fn archive_thread(
+        &self,
+        key: &ThreadKey,
+        now_ms: i64,
+    ) -> Result<SessionThreadHead, StorageError>;
+
     /// Poll quiescent idle threads eligible for Dormant Full Cold Freeze
     /// (`phase = 'idle' AND open_calls_count = 0 AND applied_seq > archived_seq AND settled_seq = applied_seq AND updated_at_ms <= idle_before_ms`).
     async fn list_dormant_freeze_candidates(
