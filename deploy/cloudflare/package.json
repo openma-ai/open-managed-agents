@@ -1,0 +1,18 @@
+{
+  "name": "@openma/deploy-cloudflare",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "description": "Open Managed Agents v2 — Cloudflare Workers Pareto Optimum Shell (SessionDO SQLite + D1 + R2 + Queue + Ring 1 openma_wasm.wasm)",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build:wasm": "node build-wasm.mjs",
+    "test:local": "node test-local.mjs",
+    "test:live": "node test-live.mjs"
+  },
+  "dependencies": {
+    "hono": "^4.7.10"
+  }
+}

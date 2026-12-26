@@ -122,19 +122,46 @@ impl LocalEnvironmentBond {
         Ok(())
     }
 
+    /// Sanitizes text for PostgreSQL/SQLite/D1 EventLog persistence (Issue #776):
+    /// strips literal NUL (`\0`) bytes (rejected by PostgreSQL UTF-8 TEXT / JSONB `22P05`/`22021`)
+    /// and truncates strictly on Unicode scalar (`char`) boundaries so multibyte emojis are never split.
+    fn sanitize_event_text(raw: &str, max_chars: Option<usize>) -> (String, bool, bool) {
+        let mut had_nul = false;
+        let mut out = String::with_capacity(raw.len().min(max_chars.unwrap_or(raw.len())));
+        let mut count = 0usize;
+        let mut truncated = false;
+        for ch in raw.chars() {
+            if ch == '\0' {
+                had_nul = true;
+                continue;
+            }
+            if let Some(limit) = max_chars
+                && count >= limit
+            {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            count += 1;
+        }
+        (out, truncated, had_nul)
+    }
+
     fn format_cmd_output(action_id: String, out: std::process::Output) -> Observation {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let truncated = stdout.len() > MAX_OUTPUT_CHARS || stderr.len() > MAX_OUTPUT_CHARS;
-        let out_s: String = stdout.chars().take(MAX_OUTPUT_CHARS).collect();
-        let err_s: String = stderr.chars().take(MAX_OUTPUT_CHARS).collect();
+        let stdout_raw = String::from_utf8_lossy(&out.stdout);
+        let stderr_raw = String::from_utf8_lossy(&out.stderr);
+        let (out_s, out_trunc, out_nul) =
+            Self::sanitize_event_text(&stdout_raw, Some(MAX_OUTPUT_CHARS));
+        let (err_s, err_trunc, err_nul) =
+            Self::sanitize_event_text(&stderr_raw, Some(MAX_OUTPUT_CHARS));
         Observation::Deterministic {
             action_id,
             payload: serde_json::json!({
                 "exit_code": out.status.code().unwrap_or(-1),
                 "stdout": out_s,
                 "stderr": err_s,
-                "truncated": truncated
+                "truncated": out_trunc || err_trunc,
+                "nul_sanitized": out_nul || err_nul
             }),
             cost_picodollars: 0,
         }
@@ -205,11 +232,14 @@ impl LocalEnvironmentBond {
                     }
                 };
                 match tokio::fs::read_to_string(&target).await {
-                    Ok(content) => Observation::Deterministic {
-                        action_id: action.id.clone(),
-                        payload: serde_json::json!({ "path": rel, "content": content }),
-                        cost_picodollars: 0,
-                    },
+                    Ok(content) => {
+                        let (clean, _, _) = Self::sanitize_event_text(&content, None);
+                        Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({ "path": rel, "content": clean }),
+                            cost_picodollars: 0,
+                        }
+                    }
                     Err(e) => Observation::Deterministic {
                         action_id: action.id.clone(),
                         payload: serde_json::json!({ "error": e.to_string() }),
@@ -440,11 +470,14 @@ impl Environment for LocalEnvironmentBond {
                     }
                 };
                 match std::fs::read_to_string(&target) {
-                    Ok(content) => Observation::Deterministic {
-                        action_id: action.id.clone(),
-                        payload: serde_json::json!({ "path": rel, "content": content }),
-                        cost_picodollars: 0,
-                    },
+                    Ok(content) => {
+                        let (clean, _, _) = Self::sanitize_event_text(&content, None);
+                        Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({ "path": rel, "content": clean }),
+                            cost_picodollars: 0,
+                        }
+                    }
                     Err(e) => Observation::Deterministic {
                         action_id: action.id.clone(),
                         payload: serde_json::json!({ "error": e.to_string() }),
@@ -517,5 +550,51 @@ impl Environment for LocalEnvironmentBond {
                 cost_picodollars: 0,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openma_core::pomdp::ActionEffectClass;
+
+    #[test]
+    fn issue_776_sanitizes_nul_bytes_and_truncates_on_unicode_scalar_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "openma_env_local_nul_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut bond = LocalEnvironmentBond::provision_and_claim(dir.clone()).expect("provision");
+
+        let obs = bond.step(&Action {
+            id: "act_nul".into(),
+            kind: "bash".into(),
+            effect_class: ActionEffectClass::Pragmatic,
+            estimated_cost_picodollars: 0,
+            params: serde_json::json!({ "command": "printf 'foo\\000bar😀'" }),
+        });
+        match obs {
+            Observation::Deterministic { payload, .. } => {
+                assert_eq!(payload["stdout"].as_str(), Some("foobar😀"));
+                assert_eq!(payload["nul_sanitized"].as_bool(), Some(true));
+                assert!(!payload["stdout"].as_str().unwrap().contains('\0'));
+            }
+            other => panic!("expected deterministic obs, got {other:?}"),
+        }
+
+        let boundary_input = format!("{}😀end", "a".repeat(MAX_OUTPUT_CHARS - 1));
+        let (clean, truncated, had_nul) =
+            LocalEnvironmentBond::sanitize_event_text(&boundary_input, Some(MAX_OUTPUT_CHARS));
+        assert!(truncated);
+        assert!(!had_nul);
+        assert_eq!(clean.chars().count(), MAX_OUTPUT_CHARS);
+        assert!(clean.ends_with('😀'));
+
+        let _ = bond.release_and_tombstone();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

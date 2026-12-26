@@ -31,6 +31,7 @@ import {
   readThreadHead,
   readThreadLease,
 } from "./d1-cas.mjs";
+import { createD1StoragePort } from "./d1-storage-port.mjs";
 import { createDoSqlDatabase, ensureSessionDoHotSchema } from "./do-sql-adapter.mjs";
 import {
   createSessionHotStore,
@@ -38,6 +39,7 @@ import {
   runAdversarialCasSelfTest,
 } from "./hot-store.mjs";
 import { createHttpPort } from "./http-port.mjs";
+import { createKernelApp, errorResp, jsonResp, nextId } from "./kernel-app.mjs";
 import { createCloudflareWakeupPort } from "./wakeup-port.mjs";
 import { dispatchWasm, getWasmStats } from "./wasm-bridge.mjs";
 
@@ -116,90 +118,6 @@ function buildProjectedBelief(threadId, events, promptText, budget, spec = {}) {
     ambiguous_unreconciled: false,
     projected_context: projectedContext,
     remaining_budget: budget,
-  };
-}
-
-function compareSessionEvents(a, b) {
-  if (a.created_at_ms !== b.created_at_ms) return a.created_at_ms - b.created_at_ms;
-  if (a.thread_id !== b.thread_id) return a.thread_id < b.thread_id ? -1 : 1;
-  if (a.thread_seq !== b.thread_seq) return a.thread_seq - b.thread_seq;
-  return a.event_id < b.event_id ? -1 : a.event_id > b.event_id ? 1 : 0;
-}
-
-async function readSessionEventsViaHotStore(
-  hotStore,
-  watermarks,
-  perThreadCap,
-  { blobPort = null, typeSet = null } = {},
-) {
-  const threads = await hotStore.listSessionHeads();
-  const merged = [];
-  for (const t of threads) {
-    const tid = t.thread_id;
-    const appliedSeq = Number(t.applied_seq ?? 0);
-    const archivedSeq = Number(t.archived_seq ?? 0);
-    const afterSeq = Number(watermarks[tid] ?? 0);
-    if (afterSeq >= appliedSeq) {
-      continue;
-    }
-    const bySeq = new Map();
-    let hotAfterSeq = afterSeq;
-    if (blobPort && archivedSeq > afterSeq && t.archive_manifest_key) {
-      const cold = await readColdThreadEvents({ blobPort, head: t, afterSeq, typeSet });
-      for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
-      hotAfterSeq = Math.max(afterSeq, archivedSeq);
-    }
-    if (hotAfterSeq < appliedSeq) {
-      const hotRows = await hotStore.listThreadEvents(tid, hotAfterSeq, perThreadCap);
-      for (const ev of hotRows) {
-        bySeq.set(Number(ev.thread_seq), ev);
-      }
-    }
-    for (const ev of bySeq.values()) {
-      merged.push(ev);
-    }
-  }
-  merged.sort(compareSessionEvents);
-  return merged;
-}
-
-const CORS_HEADERS = {
-  "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS",
-  "access-control-allow-headers": "content-type,x-api-key,authorization,idempotency-key",
-};
-
-function jsonResp(body, status = 200, extraHeaders = {}) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      ...CORS_HEADERS,
-      ...extraHeaders,
-    },
-  });
-}
-
-function errorResp(status, code, message) {
-  return jsonResp({ error: { code, message } }, status);
-}
-
-function nextId(prefix) {
-  return `${prefix}_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
-}
-
-function requireAuth(request, env) {
-  const configuredKey = env.OPENMA_API_KEY || "oma_dev_local";
-  const provided =
-    request.headers.get("x-api-key")?.trim() ||
-    request.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim() ||
-    "";
-  if (!provided || provided !== configuredKey) {
-    return null;
-  }
-  return {
-    workspaceId: request.headers.get("x-openma-workspace")?.trim() || "default",
-    subjectId: "cf-operator",
   };
 }
 
@@ -1135,306 +1053,45 @@ export class SessionDO {
 
 export default {
   async fetch(request, env, ctx) {
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
-    }
-
-    const url = new URL(request.url);
-    const path = url.pathname;
-
-    // 1. Public health + WASM telemetry + live ILVM parity check
-    if (request.method === "GET" && path === "/healthz") {
-      const { parsed: parity, elapsedMs: parityMs } = dispatchWasm({
-        op: "run_kernel_ilvm_parity_suite",
-      });
-      const stats = getWasmStats();
-      const hotStoreMode = resolveHotStoreMode(env);
-      const blobPort = resolveBlobPort(env);
-      return jsonResp({
-        status: "ok",
-        version: "2.0.0-alpha.0",
-        runtime: "openma-worker-cf",
-        hot_store_mode: hotStoreMode,
-        blob_backend: blobPort ? blobPort.backend : "none",
-        pareto_mode:
-          hotStoreMode === "session_do_sqlite_shard"
-            ? "session_do_sqlite_shard+cf_queue_offload+d1_meta+r2_cold+openma_wasm"
-            : "session_do_burst+cf_queue_offload+d1_batch+openma_wasm",
-        bindings: {
-          d1: Boolean(env.DB),
-          session_do: Boolean(env.SESSION_DO),
-          compute_offload_queue: Boolean(env.COMPUTE_OFFLOAD),
-          r2: Boolean(env.BLOBS),
-        },
-        wasm: {
-          ...stats,
-          ilvm_parity_ms: parityMs,
-          ilvm_parity: parity.result,
-        },
-      });
-    }
-
-    // 2. Live edge WASM overhead benchmark (answers real CPU/memory overhead on CF edge)
-    if (request.method === "GET" && path === "/internal/wasm-bench") {
-      const iters = Math.min(500, Math.max(1, Number(url.searchParams.get("iters") || "50")));
-      const historyLen = Math.min(200, Math.max(1, Number(url.searchParams.get("history") || "1")));
-      const sampleEntries = Array.from({ length: historyLen }, (_, idx) => ({
-        seq: idx + 1,
-        action: null,
-        observation: {
-          Deterministic: {
-            action_id: `evt_${idx + 1}`,
-            payload: { text: `benchmark history entry #${idx + 1} with representative metadata payload` },
-            cost_picodollars: 0,
+    const storage = createD1StoragePort(env);
+    const app = createKernelApp({
+      runtimeName: "openma-worker-cf",
+      subjectId: "cf-operator",
+      compactOwnerPrefix: "cf_compact",
+      env,
+      dispatchWasm,
+      getWasmStats,
+      blobMissingMessage:
+        "Bind R2 `BLOBS` or set OPENMA_S3_* secrets to enable cold offloading",
+      getBlobPort: () => resolveBlobPort(env),
+      getStorage: () => storage,
+      getHealth(_c, { parity, parityMs, stats }) {
+        const hotStoreMode = resolveHotStoreMode(env);
+        const blobPort = resolveBlobPort(env);
+        return {
+          status: "ok",
+          version: "2.0.0-alpha.0",
+          runtime: "openma-worker-cf",
+          hot_store_mode: hotStoreMode,
+          blob_backend: blobPort ? blobPort.backend : "none",
+          pareto_mode:
+            hotStoreMode === "session_do_sqlite_shard"
+              ? "session_do_sqlite_shard+cf_queue_offload+d1_meta+r2_cold+openma_wasm"
+              : "session_do_burst+cf_queue_offload+d1_batch+openma_wasm",
+          bindings: {
+            d1: Boolean(env.DB),
+            session_do: Boolean(env.SESSION_DO),
+            compute_offload_queue: Boolean(env.COMPUTE_OFFLOAD),
+            r2: Boolean(env.BLOBS),
           },
-        },
-      }));
-      const sampleBytes = new TextEncoder().encode(JSON.stringify(sampleEntries)).length;
-      const times = [];
-      let lastAntiVacuity = null;
-      let lastStepKind = null;
-      for (let i = 0; i < iters; i += 1) {
-        const { parsed: stepRes, elapsedMs } = dispatchWasm({
-          op: "reduce_stateless_step",
-          episode_id: `bench_${i}`,
-          lease_epoch: 1,
-          shield_level: "AskBeforeMutate",
-          budget: {
-            max_steps: 10,
-            spent_steps: 1,
-            max_cost_picodollars: 1_000_000,
-            spent_cost_picodollars: 0,
+          wasm: {
+            ...stats,
+            ilvm_parity_ms: parityMs,
+            ilvm_parity: parity.result,
           },
-          history: {
-            thread_id: "main",
-            entries: sampleEntries,
-          },
-          priors: { memory_mounts: [], available_options: [] },
-          proposal: { Terminate: { output: { text: "ok" } } },
-        });
-        if (!stepRes.ok) {
-          return errorResp(500, "wasm_bench_error", stepRes.error || "WASM step failed");
-        }
-        times.push(elapsedMs);
-        lastStepKind = Object.keys(stepRes.result || {})[0] ?? null;
-      }
-      const { parsed: parityRes, elapsedMs: parityMs } = dispatchWasm({
-        op: "run_kernel_ilvm_parity_suite",
-      });
-      lastAntiVacuity = parityRes.result?.anti_vacuity_rejected ?? null;
-
-      const sorted = [...times].sort((a, b) => a - b);
-      const sum = times.reduce((a, b) => a + b, 0);
-      const p50 = sorted[Math.floor(sorted.length * 0.5)] ?? 0;
-      const p95 = sorted[Math.floor(sorted.length * 0.95)] ?? 0;
-      const max = sorted[sorted.length - 1] ?? 0;
-
-      return jsonResp({
-        iters,
-        history_entries: historyLen,
-        history_payload_bytes: sampleBytes,
-        ...getWasmStats(),
-        avg_dispatch_ms: Number((sum / times.length).toFixed(4)),
-        p50_dispatch_ms: p50,
-        p95_dispatch_ms: p95,
-        max_dispatch_ms: max,
-        total_cpu_ms: Number(sum.toFixed(3)),
-        ilvm_parity_ms: parityMs,
-        ilvm_anti_vacuity_rejected: lastAntiVacuity,
-        last_step_kind: lastStepKind,
-      });
-    }
-
-    const principal = requireAuth(request, env);
-    if (!principal) {
-      return errorResp(401, "unauthorized", "Missing or invalid x-api-key");
-    }
-
-    // 3. Adversarial live 6-CAS + Cold Hibernation + Archive/GC verification endpoint
-    //    Executes inside per-session `SessionDO` SQLite shard (or D1 fallback)
-    if (request.method === "POST" && path === "/internal/cas-test") {
-      const testSession = nextId("sess_cas");
-      const hotStore = createSessionHotStore(env, principal.workspaceId, testSession);
-      const report = await hotStore.runCasTest();
-      return jsonResp({
-        ...report,
-        session_id: testSession,
-        hot_store_mode: hotStore.mode,
-      });
-    }
-
-    // 4. Agents CRUD
-    if (path === "/v1/agents" && request.method === "POST") {
-      const req = await request.json();
-      const now = Date.now();
-      const agentId = req.agent_id || nextId("agt");
-      const version = 1;
-      await env.DB.batch([
-        env.DB.prepare(
-          "INSERT INTO agents (workspace_id, agent_id, name, latest_version, archived_at_ms, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, NULL, ?, ?)",
-        ).bind(principal.workspaceId, agentId, req.name || "Agent", version, now, now),
-        env.DB.prepare(
-          "INSERT INTO agent_versions (workspace_id, agent_id, version, provider, model, harness, spec_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        ).bind(
-          principal.workspaceId,
-          agentId,
-          version,
-          req.provider || "local-demo",
-          req.model || "local-demo-v2",
-          req.harness || "pomdp-shielded",
-          JSON.stringify(req.spec ?? {}),
-          now,
-        ),
-      ]);
-      return jsonResp(
-        {
-          workspace_id: principal.workspaceId,
-          agent_id: agentId,
-          name: req.name || "Agent",
-          version,
-          provider: req.provider || "local-demo",
-          model: req.model || "local-demo-v2",
-          harness: req.harness || "pomdp-shielded",
-          spec: req.spec ?? {},
-          created_at_ms: now,
-          updated_at_ms: now,
-        },
-        201,
-      );
-    }
-
-    if (path === "/v1/agents" && request.method === "GET") {
-      const { results } = await env.DB.prepare(
-        "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version AS version, v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms FROM agents a JOIN agent_versions v ON a.workspace_id = v.workspace_id AND a.agent_id = v.agent_id AND a.latest_version = v.version WHERE a.workspace_id = ? ORDER BY a.created_at_ms DESC, a.agent_id DESC",
-      )
-        .bind(principal.workspaceId)
-        .all();
-      const data = (results ?? []).map((r) => ({
-        workspace_id: r.workspace_id,
-        agent_id: r.agent_id,
-        name: r.name,
-        version: Number(r.version),
-        provider: r.provider,
-        model: r.model,
-        harness: r.harness,
-        spec: JSON.parse(r.spec_json || "{}"),
-        created_at_ms: Number(r.created_at_ms),
-        updated_at_ms: Number(r.updated_at_ms),
-      }));
-      return jsonResp({ data });
-    }
-
-    // 5. Sessions CRUD
-    if (path === "/v1/sessions" && request.method === "POST") {
-      const req = await request.json();
-      const agt = await env.DB.prepare(
-        "SELECT agent_id, latest_version FROM agents WHERE workspace_id = ? AND agent_id = ?",
-      )
-        .bind(principal.workspaceId, req.agent_id)
-        .first();
-      if (!agt) {
-        return errorResp(404, "agent_not_found", `agent '${req.agent_id}' not found`);
-      }
-      const now = Date.now();
-      const sessionId = req.session_id || nextId("sess");
-      const agentVersion = req.agent_version ?? Number(agt.latest_version);
-      await env.DB.prepare(
-        "INSERT INTO sessions (workspace_id, session_id, agent_id, agent_version, config_json, status, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, 'idle', ?, ?)",
-      )
-        .bind(
-          principal.workspaceId,
-          sessionId,
-          agt.agent_id,
-          agentVersion,
-          JSON.stringify(req.config ?? {}),
-          now,
-          now,
-        )
-        .run();
-      const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
-      await hotStore.ensureThread("main", now);
-      return jsonResp(
-        {
-          workspace_id: principal.workspaceId,
-          session_id: sessionId,
-          agent_id: agt.agent_id,
-          agent_version: agentVersion,
-          config: req.config ?? {},
-          status: "idle",
-          hot_store_mode: hotStore.mode,
-          created_at_ms: now,
-          updated_at_ms: now,
-        },
-        201,
-      );
-    }
-
-    if (path === "/v1/sessions" && request.method === "GET") {
-      const { results } = await env.DB.prepare(
-        "SELECT workspace_id, session_id, agent_id, agent_version, config_json, status, created_at_ms, updated_at_ms FROM sessions WHERE workspace_id = ? ORDER BY created_at_ms DESC, session_id DESC",
-      )
-        .bind(principal.workspaceId)
-        .all();
-      const data = (results ?? []).map((r) => ({
-        workspace_id: r.workspace_id,
-        session_id: r.session_id,
-        agent_id: r.agent_id,
-        agent_version: Number(r.agent_version),
-        config: JSON.parse(r.config_json || "{}"),
-        status: r.status,
-        created_at_ms: Number(r.created_at_ms),
-        updated_at_ms: Number(r.updated_at_ms),
-      }));
-      return jsonResp({ data });
-    }
-
-    // 6. Session Events append & read
-    const eventsMatch = path.match(/^\/v1\/sessions\/([^/]+)\/events$/);
-    if (eventsMatch) {
-      const sessionId = decodeURIComponent(eventsMatch[1]);
-      if (request.method === "POST") {
-        const req = await request.json();
-        const threadId = req.thread_id || "main";
-        const rawEvents = Array.isArray(req.events) ? req.events : [];
-        if (rawEvents.length === 0) {
-          return errorResp(400, "invalid_request", "events array cannot be empty");
-        }
-
-        const sess = await env.DB.prepare(
-          "SELECT session_id FROM sessions WHERE workspace_id = ? AND session_id = ?",
-        )
-          .bind(principal.workspaceId, sessionId)
-          .first();
-        if (!sess) return errorResp(404, "not_found", "session not found");
-
-        const now = Date.now();
-        const key = { workspaceId: principal.workspaceId, sessionId, threadId };
-        const hotStore = createSessionHotStore(env, key.workspaceId, key.sessionId);
-
-        const inputs = rawEvents.map((ev) => {
-          const eventType = ev.type || ev.event_type || "user.message";
-          return {
-            event_id: ev.event_id || nextId("sevt"),
-            event_type: eventType,
-            dedupe_key: ev.dedupe_key ?? null,
-            payload: ev.payload ?? {},
-            is_user_input: eventType.startsWith("user."),
-            created_at_ms: now,
-          };
-        });
-
-        let appendResult = null;
-        try {
-          appendResult = await hotStore.appendUserEvents(
-            key.threadId,
-            inputs,
-            now,
-            "user_events_ingress",
-          );
-        } catch (err) {
-          return errorResp(409, "conflict", String(err?.message || err));
-        }
-
+        };
+      },
+      async afterUserEventsAppend({ workspaceId, sessionId, threadId, hotStore, appendResult }) {
         // In `session_do_sqlite_shard` mode, SessionDO already atomically committed the events,
         // enqueued `COMPUTE_OFFLOAD`, and armed the 5s alarm in ONE sub-ms burst!
         // Only fall back to WakeupPort when running in legacy `d1_global` mode or without Queue.
@@ -1444,9 +1101,9 @@ export default {
           if (!env.COMPUTE_OFFLOAD) {
             dispatchMode = "cf_do_shard_wait_until";
             const p = drainStatelessOffloadSteps(env, {
-              workspace_id: key.workspaceId,
-              session_id: key.sessionId,
-              thread_id: key.threadId,
+              workspace_id: workspaceId,
+              session_id: sessionId,
+              thread_id: threadId,
               reason: "user_events_ingress",
             });
             if (ctx?.waitUntil) ctx.waitUntil(p);
@@ -1460,306 +1117,23 @@ export default {
             fallbackRunStep: (target) => drainStatelessOffloadSteps(env, target),
           });
           const wakeReceipt = await wakeupPort.wake({
-            workspace_id: key.workspaceId,
-            session_id: key.sessionId,
-            thread_id: key.threadId,
+            workspace_id: workspaceId,
+            session_id: sessionId,
+            thread_id: threadId,
             events: appendResult.events,
             reason: "user_events_ingress",
           });
           dispatchMode = wakeReceipt.mode;
           doBurst = wakeReceipt.do_burst ?? null;
         }
+        return {
+          dispatch_mode: dispatchMode,
+          do_burst: doBurst,
+        };
+      },
+    });
 
-        return jsonResp(
-          {
-            head: appendResult.head,
-            events: appendResult.events,
-            hot_store_mode: hotStore.mode,
-            dispatch_mode: dispatchMode,
-            do_burst: doBurst,
-          },
-          201,
-        );
-      }
-
-      if (request.method === "GET") {
-        const threadId = url.searchParams.get("thread_id");
-        const rawLimit = Number(url.searchParams.get("limit") || "1000");
-        const limit = Number.isFinite(rawLimit) ? Math.min(1000, Math.max(1, rawLimit)) : 1000;
-        const order = (url.searchParams.get("order") || "asc").toLowerCase();
-        const rawTypes = url.searchParams.get("types") || "";
-        const typeSet = new Set(
-          rawTypes
-            .split(",")
-            .map((t) => t.trim())
-            .filter(Boolean),
-        );
-
-        let watermarks = {};
-        const rawPage = url.searchParams.get("page");
-        if (rawPage) {
-          const decoded = dispatchWasm({ op: "decode_opaque_page", page: rawPage }).parsed;
-          if (!decoded.ok) {
-            return errorResp(400, "invalid_page", decoded.error || "invalid opaque page cursor");
-          }
-          watermarks = decoded.result?.threads || {};
-        }
-
-        const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
-        const blobPort = resolveBlobPort(env);
-        let rows = [];
-        if (threadId) {
-          const afterSeq = Number(
-            url.searchParams.get("after_seq") ?? watermarks[threadId] ?? 0,
-          );
-          if (afterSeq > 0) watermarks = { ...watermarks, [threadId]: afterSeq };
-          const fetchCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
-          const head = await hotStore.readThreadHead(threadId);
-          const bySeq = new Map();
-          let hotAfterSeq = afterSeq;
-          if (blobPort && head && Number(head.archived_seq ?? 0) > afterSeq && head.archive_manifest_key) {
-            const cold = await readColdThreadEvents({ blobPort, head, afterSeq, typeSet });
-            for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
-            hotAfterSeq = Math.max(afterSeq, Number(head.archived_seq));
-          }
-          const hotRows = await hotStore.listThreadEvents(threadId, hotAfterSeq, fetchCap);
-          for (const ev of hotRows) {
-            bySeq.set(Number(ev.thread_seq), ev);
-          }
-          rows = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
-        } else {
-          const perThreadCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
-          rows = await readSessionEventsViaHotStore(hotStore, watermarks, perThreadCap, {
-            blobPort,
-            typeSet,
-          });
-        }
-
-        if (typeSet.size > 0) {
-          rows = rows.filter((ev) => typeSet.has(ev.event_type));
-        }
-        if (order === "desc") {
-          rows.reverse();
-        }
-        const hasMore = rows.length > limit;
-        const pageData = hasMore ? rows.slice(0, limit) : rows;
-        const nextWm = { ...watermarks };
-        for (const ev of pageData) {
-          nextWm[ev.thread_id] = Math.max(Number(nextWm[ev.thread_id] ?? 0), ev.thread_seq);
-        }
-        const encoded = dispatchWasm({
-          op: "encode_opaque_page",
-          watermarks: { threads: nextWm },
-        }).parsed;
-        const cursor = encoded.ok ? encoded.result.page : undefined;
-        const body = { data: pageData, has_more: hasMore, cursor };
-        if (hasMore && cursor) body.next_page = cursor;
-        return jsonResp(body);
-      }
-    }
-
-    // 7. CMA SSE Events Stream Drain (`GET /v1/sessions/:id/events/stream` & `/stream`, zero WebSocket)
-    const streamMatch = path.match(/^\/v1\/sessions\/([^/]+)\/(?:events\/)?stream$/);
-    if (streamMatch && request.method === "GET") {
-      const sessionId = decodeURIComponent(streamMatch[1]);
-      let watermarks = {};
-      const rawPage = url.searchParams.get("page");
-      if (rawPage) {
-        const decoded = dispatchWasm({ op: "decode_opaque_page", page: rawPage }).parsed;
-        if (!decoded.ok) {
-          return errorResp(400, "invalid_page", decoded.error || "invalid opaque page cursor");
-        }
-        watermarks = decoded.result?.threads || {};
-      }
-      const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
-      const blobPort = resolveBlobPort(env);
-      const events = await readSessionEventsViaHotStore(hotStore, watermarks, 1000, { blobPort });
-      const sseBody = events
-        .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
-        .join("");
-      return new Response(sseBody, {
-        status: 200,
-        headers: {
-          "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache",
-          ...CORS_HEADERS,
-        },
-      });
-    }
-
-    // 7b. Explicit Compaction Cutover (`POST /v1/sessions/:id/compact`, INV-S11)
-    const compactMatch = path.match(/^\/v1\/sessions\/([^/]+)\/compact$/);
-    if (compactMatch && request.method === "POST") {
-      const sessionId = decodeURIComponent(compactMatch[1]);
-      const req = await request.json().catch(() => ({}));
-      const threadId = req?.thread_id || "main";
-      const now = Date.now();
-      const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
-      const { head, lease } = await hotStore.readThreadHeadAndLease(threadId);
-      if (!head || !lease) return errorResp(404, "not_found", "thread not found");
-      const baseSeq = Number(head.base_seq ?? 0);
-      const settledSeq = Math.min(Number(head.settled_seq ?? 0), Number(head.calls_settled_seq ?? 0));
-      if (Number(head.open_calls_count ?? 0) > 0 || settledSeq <= baseSeq) {
-        return errorResp(
-          409,
-          "compaction_refused",
-          "thread must be settled with open_calls_count=0 and settled_seq > base_seq",
-        );
-      }
-      const ownerId = `cf_compact_${crypto.randomUUID().slice(0, 8)}`;
-      const acquired = await hotStore.acquireLease(threadId, Number(lease.epoch), ownerId, now, 15_000);
-      if (!acquired) return errorResp(409, "lease_busy", "thread lease currently held");
-
-      const blobPort = resolveBlobPort(env);
-      const bySeq = new Map();
-      let hotAfter = baseSeq;
-      if (blobPort && Number(head.archived_seq ?? 0) > baseSeq && head.archive_manifest_key) {
-        const cold = await readColdThreadEvents({ blobPort, head, afterSeq: baseSeq });
-        for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
-        hotAfter = Math.max(baseSeq, Number(head.archived_seq));
-      }
-      for (const ev of await hotStore.listThreadEvents(threadId, hotAfter, 2000)) {
-        bySeq.set(Number(ev.thread_seq), ev);
-      }
-      const slice = [...bySeq.values()]
-        .filter((e) => e.thread_seq > baseSeq && e.thread_seq <= settledSeq)
-        .sort((a, b) => a.thread_seq - b.thread_seq);
-
-      const summaryParts = [];
-      for (const ev of slice) {
-        if (ev.event_type === "user.message" && ev.payload?.text) {
-          summaryParts.push(`User: ${String(ev.payload.text).slice(0, 160)}`);
-        } else if (ev.event_type === "agent.message") {
-          const t = ev.payload?.content?.text || ev.payload?.text;
-          if (t) summaryParts.push(`Assistant: ${String(t).slice(0, 200)}`);
-        } else if (ev.event_type === "user.custom_tool_result" || ev.event_type === "user.mcp_tool_result") {
-          summaryParts.push(`ToolResult(${ev.payload?.call_id || "call"}): ${JSON.stringify(ev.payload?.output ?? ev.payload).slice(0, 160)}`);
-        }
-      }
-      const summary =
-        typeof req?.summary === "string" && req.summary.trim()
-          ? req.summary.trim()
-          : `[Compacted seq ${baseSeq + 1}..=${settledSeq} (${slice.length} events)]\n${summaryParts.join("\n")}`;
-
-      const cmpEvent = {
-        event_id: nextId("sevt"),
-        event_type: "session.compaction",
-        dedupe_key: `cmp:${baseSeq}:${settledSeq}`,
-        payload: {
-          from_base_seq: baseSeq,
-          compacted_through_seq: settledSeq,
-          compacted_events: slice.length,
-          mode: "explicit_sync_compaction",
-          summary,
-          checkpoint: {
-            cumulative_spent_steps: slice.length,
-            cumulative_spent_cost_picodollars: 0,
-            mcp_window_gen: 2,
-            active_options: [],
-          },
-        },
-        created_at_ms: now + 1,
-      };
-      try {
-        const afterCmp = await hotStore.commitCompactionBase(
-          threadId,
-          ownerId,
-          acquired.epoch,
-          Number(head.applied_seq),
-          baseSeq,
-          settledSeq,
-          cmpEvent,
-          now + 1,
-        );
-        const settledHead = await hotStore.settleThread(
-          threadId,
-          ownerId,
-          acquired.epoch,
-          Number(afterCmp.applied_seq),
-          Number(afterCmp.last_input_seq),
-          now + 2,
-        );
-        return jsonResp({
-          compacted: true,
-          from_base_seq: baseSeq,
-          compacted_through_seq: settledSeq,
-          compacted_events: slice.length,
-          summary,
-          head: settledHead,
-          hot_store_mode: hotStore.mode,
-        });
-      } catch (err) {
-        return errorResp(409, "compaction_conflict", String(err?.message || err));
-      }
-    }
-
-    // 8. Thread Head + Lease Epoch inspector & Cold-Tiering Offload (R2 / S3 SigV4)
-    const offloadMatch = path.match(/^\/v1\/sessions\/([^/]+)\/threads\/([^/]+)\/offload$/);
-    if (offloadMatch && request.method === "POST") {
-      const sessionId = decodeURIComponent(offloadMatch[1]);
-      const threadId = decodeURIComponent(offloadMatch[2]);
-      const blobPort = resolveBlobPort(env);
-      if (!blobPort) {
-        return errorResp(
-          503,
-          "blob_store_not_configured",
-          "Bind R2 `BLOBS` or set OPENMA_S3_* secrets to enable cold offloading",
-        );
-      }
-      const req = await request.json().catch(() => ({}));
-      const mode = String(req?.mode || "active").trim().toLowerCase();
-      const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
-      const head = await hotStore.readThreadHead(threadId);
-      if (!head) return errorResp(404, "not_found", "thread not found");
-      try {
-        const result = await offloadThreadEvents({
-          blobPort,
-          head,
-          mode,
-          nowMs: Date.now(),
-          loadHotEvents: (afterSeq) => hotStore.listThreadEvents(threadId, afterSeq, 2000),
-          commitArchiveWatermark: (exp, next, manifestKey, isFreeze, now) =>
-            hotStore.commitArchiveWatermark(threadId, exp, next, manifestKey, isFreeze, now),
-          gcArchivedEvents: () => hotStore.gcArchivedEvents(threadId),
-        });
-        return jsonResp({ ...result, hot_store_mode: hotStore.mode });
-      } catch (err) {
-        return errorResp(409, "offload_error", String(err?.message || err));
-      }
-    }
-
-    const threadMatch = path.match(/^\/v1\/sessions\/([^/]+)\/threads\/([^/]+)$/);
-    if (threadMatch && request.method === "GET") {
-      const sessionId = decodeURIComponent(threadMatch[1]);
-      const threadId = decodeURIComponent(threadMatch[2]);
-      const hotStore = createSessionHotStore(env, principal.workspaceId, sessionId);
-      const { head, lease } = await hotStore.readThreadHeadAndLease(threadId);
-      if (!head) return errorResp(404, "not_found", "thread not found");
-      return jsonResp({ ...head, lease, hot_store_mode: hotStore.mode });
-    }
-
-    // 9. Bonds registry
-    if (path === "/v1/bonds" && request.method === "GET") {
-      const { results } = await env.DB.prepare(
-        "SELECT workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms FROM bonds WHERE workspace_id = ? ORDER BY created_at_ms DESC, bond_id DESC",
-      )
-        .bind(principal.workspaceId)
-        .all();
-      return jsonResp({
-        data: (results ?? []).map((r) => ({
-          workspace_id: r.workspace_id,
-          bond_id: r.bond_id,
-          kind: r.kind,
-          endpoint: r.endpoint,
-          config: JSON.parse(r.config_json || "{}"),
-          status: r.status,
-          created_at_ms: Number(r.created_at_ms),
-          updated_at_ms: Number(r.updated_at_ms),
-        })),
-      });
-    }
-
-    return errorResp(404, "not_found", `route '${path}' not found`);
+    return app.fetch(request, env, ctx);
   },
 
   async queue(batch, env) {

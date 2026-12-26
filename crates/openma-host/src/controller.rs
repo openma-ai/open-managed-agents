@@ -597,6 +597,104 @@ impl EpisodeController {
         Ok(saw_ambiguous)
     }
 
+    /// Fail-closed crash recovery for Write-Ahead Logged `Pragmatic` / `ExternalMutating`
+    /// `agent.tool_use` events that never received an `agent.tool_result` because the prior
+    /// controller crashed or lost its lease mid-execution (Issue #775 / `INV-S2`).
+    /// Emits `Observation::Ambiguous` so `DeterministicShield` forbids blind side-effect replay
+    /// while permitting `Epistemic` inspection to disambiguate state.
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_orphaned_pragmatic_tool_uses(
+        &self,
+        key: &ThreadKey,
+        epoch: u64,
+        turn_id: &str,
+        applied_seq: &mut u64,
+        consumed_input_seq: &mut u64,
+        cached_events: &mut Vec<SessionEventRecord>,
+    ) -> Result<bool, StorageError> {
+        let mut closed_call_ids = BTreeSet::new();
+        let mut pragmatic_uses: Vec<(String, String)> = Vec::new();
+        for ev in cached_events.iter() {
+            if ev.event_type == "agent.tool_result" || is_external_result_event(&ev.event_type) {
+                if let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
+                    closed_call_ids.insert(cid.to_string());
+                }
+            } else if ev.event_type == "agent.tool_use" {
+                let cls = ev
+                    .payload
+                    .get("effect_class")
+                    .and_then(|v| serde_json::from_value::<ActionEffectClass>(v.clone()).ok())
+                    .unwrap_or(ActionEffectClass::Pragmatic);
+                if cls != ActionEffectClass::Epistemic
+                    && let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str())
+                {
+                    let name = ev
+                        .payload
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool")
+                        .to_string();
+                    pragmatic_uses.push((cid.to_string(), name));
+                }
+            }
+        }
+
+        let orphaned: Vec<(String, String)> = pragmatic_uses
+            .into_iter()
+            .filter(|(cid, _)| !closed_call_ids.contains(cid))
+            .collect();
+        if orphaned.is_empty() {
+            return Ok(false);
+        }
+
+        let t_now = self.now_ms();
+        let mut res_evs = Vec::with_capacity(orphaned.len());
+        for (call_id, name) in orphaned {
+            let obs = Observation::Ambiguous {
+                action_id: call_id.clone(),
+                reason: format!(
+                    "controller failover while pragmatic tool `{name}` was in-flight (INV-S2 fail-closed; do not blindly replay)"
+                ),
+            };
+            let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+            res_evs.push(NewEventInput {
+                event_id: self.next_ev_id("tr"),
+                event_type: "agent.tool_result".to_string(),
+                dedupe_key: Some(format!("res:{call_id}")),
+                payload: serde_json::json!({
+                    "call_id": call_id,
+                    "name": name,
+                    "observation": obs_json,
+                    "recovered_from_wal": true,
+                }),
+                is_user_input: false,
+                created_at_ms: t_now,
+            });
+        }
+        let res_len = res_evs.len() as u64;
+        self.commit_with_steering_refresh(
+            key,
+            epoch,
+            applied_seq,
+            cached_events,
+            &res_evs,
+            |seq| ThreadHeadPatch {
+                expected_applied_seq: seq,
+                next_settled_seq: None,
+                next_calls_settled_seq: Some(seq + res_len),
+                next_consumed_input_seq: Some(*consumed_input_seq),
+                next_phase: "running".to_string(),
+                next_ready_kind: "none".to_string(),
+                next_wake_at_ms: None,
+                next_open_calls_count: 0,
+                next_active_turn_id: Some(turn_id.to_string()),
+                now_ms: t_now,
+            },
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn execute_claimed_episode(
         &self,
         key: &ThreadKey,
@@ -739,7 +837,8 @@ impl EpisodeController {
         }
 
         // 2. Reconcile any external tool results that arrived while parked in Cold Hibernation (`RequiresAction`)
-        let resumed_ambiguous = match self
+        //    AND fail-closed any orphaned Pragmatic WAL `agent.tool_use` from a crashed previous epoch (Issue #775 / INV-S2).
+        let resumed_ext_ambiguous = match self
             .reconcile_pending_external_results(
                 key,
                 epoch,
@@ -753,6 +852,21 @@ impl EpisodeController {
             Ok(amb) => amb,
             Err(_) => return,
         };
+        let resumed_wal_ambiguous = match self
+            .reconcile_orphaned_pragmatic_tool_uses(
+                key,
+                epoch,
+                &turn_id,
+                &mut applied_seq,
+                &mut consumed_input_seq,
+                &mut cached_events,
+            )
+            .await
+        {
+            Ok(amb) => amb,
+            Err(_) => return,
+        };
+        let resumed_ambiguous = resumed_ext_ambiguous || resumed_wal_ambiguous;
 
         // Load frozen MCP catalog context (0ms when Ready; up to 3s grace window when Pending).
         let mut mcp_ctx = self.load_mcp_context(key).await;
@@ -1496,17 +1610,11 @@ impl EpisodeController {
                             "memory_list" | "memory_read" | "memory_write"
                         ) =>
                     {
-                        let obs = self
-                            .execute_memory_tool_action(
-                                key,
-                                session_memory_store_id.as_deref(),
-                                &action,
-                            )
-                            .await;
-                        let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
-                        let t_now = self.now_ms();
-                        let batch = vec![
-                            NewEventInput {
+                        let is_mutating = action.effect_class != ActionEffectClass::Epistemic;
+                        if is_mutating {
+                            // WAL-first for Pragmatic memory_write (Issue #775 / INV-S2)
+                            let t_wal = self.now_ms();
+                            let wal_use = NewEventInput {
                                 event_id: self.next_ev_id("tu"),
                                 event_type: "agent.tool_use".to_string(),
                                 dedupe_key: None,
@@ -1517,9 +1625,47 @@ impl EpisodeController {
                                     "input": action.params
                                 }),
                                 is_user_input: false,
-                                created_at_ms: t_now,
-                            },
-                            NewEventInput {
+                                created_at_ms: t_wal,
+                            };
+                            if self
+                                .commit_with_steering_refresh(
+                                    key,
+                                    epoch,
+                                    &mut applied_seq,
+                                    &mut cached_events,
+                                    &[wal_use],
+                                    |seq| ThreadHeadPatch {
+                                        expected_applied_seq: seq,
+                                        next_settled_seq: None,
+                                        next_calls_settled_seq: None,
+                                        next_consumed_input_seq: Some(consumed_input_seq),
+                                        next_phase: "running".to_string(),
+                                        next_ready_kind: "none".to_string(),
+                                        next_wake_at_ms: None,
+                                        next_open_calls_count: 1,
+                                        next_active_turn_id: Some(turn_id.clone()),
+                                        now_ms: t_wal,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                            {
+                                let _ = env_bond.release_and_tombstone();
+                                return;
+                            }
+                        }
+
+                        let obs = self
+                            .execute_memory_tool_action(
+                                key,
+                                session_memory_store_id.as_deref(),
+                                &action,
+                            )
+                            .await;
+                        let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+                        let t_now = self.now_ms();
+                        let batch = if is_mutating {
+                            vec![NewEventInput {
                                 event_id: self.next_ev_id("tr"),
                                 event_type: "agent.tool_result".to_string(),
                                 dedupe_key: Some(format!("res:{}", action.id)),
@@ -1530,8 +1676,37 @@ impl EpisodeController {
                                 }),
                                 is_user_input: false,
                                 created_at_ms: t_now,
-                            },
-                        ];
+                            }]
+                        } else {
+                            vec![
+                                NewEventInput {
+                                    event_id: self.next_ev_id("tu"),
+                                    event_type: "agent.tool_use".to_string(),
+                                    dedupe_key: None,
+                                    payload: serde_json::json!({
+                                        "call_id": action.id,
+                                        "name": action.kind,
+                                        "effect_class": action.effect_class,
+                                        "input": action.params
+                                    }),
+                                    is_user_input: false,
+                                    created_at_ms: t_now,
+                                },
+                                NewEventInput {
+                                    event_id: self.next_ev_id("tr"),
+                                    event_type: "agent.tool_result".to_string(),
+                                    dedupe_key: Some(format!("res:{}", action.id)),
+                                    payload: serde_json::json!({
+                                        "call_id": action.id,
+                                        "name": action.kind,
+                                        "observation": obs_json
+                                    }),
+                                    is_user_input: false,
+                                    created_at_ms: t_now,
+                                },
+                            ]
+                        };
+                        let batch_len = batch.len() as u64;
                         if self
                             .commit_with_steering_refresh(
                                 key,
@@ -1542,7 +1717,7 @@ impl EpisodeController {
                                 |seq| ThreadHeadPatch {
                                     expected_applied_seq: seq,
                                     next_settled_seq: None,
-                                    next_calls_settled_seq: Some(seq + 2),
+                                    next_calls_settled_seq: Some(seq + batch_len),
                                     next_consumed_input_seq: Some(consumed_input_seq),
                                     next_phase: "running".to_string(),
                                     next_ready_kind: "none".to_string(),
@@ -1865,29 +2040,13 @@ impl EpisodeController {
                         }
                     }
                     StatelessTransition::DispatchAction { action, .. } => {
-                        let obs = tokio::select! {
-                            biased;
-                            int_seq = wait_for_user_interrupt(
-                                &self.storage,
-                                key,
-                                &mut interrupt_rx,
-                                turn_interrupt_floor,
-                            ) => {
-                                consumed_input_seq = consumed_input_seq.max(int_seq);
-                                interrupted_by_seq = Some(int_seq);
-                                break 'step_loop;
-                            }
-                            _ = wait_lease_lost(&mut lease_lost_rx) => {
-                                let _ = env_bond.release_and_tombstone();
-                                return;
-                            }
-                            obs = self.execute_env_action_with_prefetch(key, &env_bond, &action) => obs,
-                        };
-                        let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
-                        let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
-                        let t_now = self.now_ms();
-                        let batch = vec![
-                            NewEventInput {
+                        let is_mutating = action.effect_class != ActionEffectClass::Epistemic;
+                        if is_mutating {
+                            // Issue #775 / INV-S2: Write-Ahead Log `agent.tool_use` BEFORE executing
+                            // any Pragmatic/ExternalMutating side effect so a crash/failover can
+                            // NEVER lose track of an already-dispatched tool and execute it twice!
+                            let t_wal = self.now_ms();
+                            let wal_use = NewEventInput {
                                 event_id: self.next_ev_id("tu"),
                                 event_type: "agent.tool_use".to_string(),
                                 dedupe_key: None,
@@ -1899,9 +2058,101 @@ impl EpisodeController {
                                     "env_lease_epoch": env_bond.lease_epoch()
                                 }),
                                 is_user_input: false,
-                                created_at_ms: t_now,
-                            },
-                            NewEventInput {
+                                created_at_ms: t_wal,
+                            };
+                            if self
+                                .commit_with_steering_refresh(
+                                    key,
+                                    epoch,
+                                    &mut applied_seq,
+                                    &mut cached_events,
+                                    &[wal_use],
+                                    |seq| ThreadHeadPatch {
+                                        expected_applied_seq: seq,
+                                        next_settled_seq: None,
+                                        next_calls_settled_seq: None,
+                                        next_consumed_input_seq: Some(consumed_input_seq),
+                                        next_phase: "running".to_string(),
+                                        next_ready_kind: "none".to_string(),
+                                        next_wake_at_ms: None,
+                                        next_open_calls_count: 1,
+                                        next_active_turn_id: Some(turn_id.clone()),
+                                        now_ms: t_wal,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                            {
+                                let _ = env_bond.release_and_tombstone();
+                                return;
+                            }
+                        }
+
+                        let obs = tokio::select! {
+                            biased;
+                            int_seq = wait_for_user_interrupt(
+                                &self.storage,
+                                key,
+                                &mut interrupt_rx,
+                                turn_interrupt_floor,
+                            ) => {
+                                consumed_input_seq = consumed_input_seq.max(int_seq);
+                                interrupted_by_seq = Some(int_seq);
+                                if is_mutating {
+                                    // Close WAL open call as Ambiguous before settling interrupted
+                                    let t_int = self.now_ms();
+                                    let obs = Observation::Ambiguous {
+                                        action_id: action.id.clone(),
+                                        reason: format!("interrupted by user.interrupt@{int_seq} while pragmatic tool was in-flight"),
+                                    };
+                                    let int_res = NewEventInput {
+                                        event_id: self.next_ev_id("tr"),
+                                        event_type: "agent.tool_result".to_string(),
+                                        dedupe_key: Some(format!("res:{}", action.id)),
+                                        payload: serde_json::json!({
+                                            "call_id": action.id,
+                                            "name": action.kind,
+                                            "observation": serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null),
+                                            "interrupted": true,
+                                        }),
+                                        is_user_input: false,
+                                        created_at_ms: t_int,
+                                    };
+                                    let _ = self
+                                        .commit_with_steering_refresh(
+                                            key,
+                                            epoch,
+                                            &mut applied_seq,
+                                            &mut cached_events,
+                                            &[int_res],
+                                            |seq| ThreadHeadPatch {
+                                                expected_applied_seq: seq,
+                                                next_settled_seq: None,
+                                                next_calls_settled_seq: Some(seq + 1),
+                                                next_consumed_input_seq: Some(consumed_input_seq),
+                                                next_phase: "running".to_string(),
+                                                next_ready_kind: "none".to_string(),
+                                                next_wake_at_ms: None,
+                                                next_open_calls_count: 0,
+                                                next_active_turn_id: Some(turn_id.clone()),
+                                                now_ms: t_int,
+                                            },
+                                        )
+                                        .await;
+                                }
+                                break 'step_loop;
+                            }
+                            _ = wait_lease_lost(&mut lease_lost_rx) => {
+                                let _ = env_bond.release_and_tombstone();
+                                return;
+                            }
+                            obs = self.execute_env_action_with_prefetch(key, &env_bond, &action) => obs,
+                        };
+                        let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
+                        let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+                        let t_now = self.now_ms();
+                        let batch = if is_mutating {
+                            vec![NewEventInput {
                                 event_id: self.next_ev_id("tr"),
                                 event_type: "agent.tool_result".to_string(),
                                 dedupe_key: Some(format!("res:{}", action.id)),
@@ -1912,8 +2163,38 @@ impl EpisodeController {
                                 }),
                                 is_user_input: false,
                                 created_at_ms: t_now,
-                            },
-                        ];
+                            }]
+                        } else {
+                            vec![
+                                NewEventInput {
+                                    event_id: self.next_ev_id("tu"),
+                                    event_type: "agent.tool_use".to_string(),
+                                    dedupe_key: None,
+                                    payload: serde_json::json!({
+                                        "call_id": action.id,
+                                        "name": action.kind,
+                                        "effect_class": action.effect_class,
+                                        "input": action.params,
+                                        "env_lease_epoch": env_bond.lease_epoch()
+                                    }),
+                                    is_user_input: false,
+                                    created_at_ms: t_now,
+                                },
+                                NewEventInput {
+                                    event_id: self.next_ev_id("tr"),
+                                    event_type: "agent.tool_result".to_string(),
+                                    dedupe_key: Some(format!("res:{}", action.id)),
+                                    payload: serde_json::json!({
+                                        "call_id": action.id,
+                                        "name": action.kind,
+                                        "observation": obs_json
+                                    }),
+                                    is_user_input: false,
+                                    created_at_ms: t_now,
+                                },
+                            ]
+                        };
+                        let batch_len = batch.len() as u64;
 
                         if self
                             .commit_with_steering_refresh(
@@ -1925,7 +2206,7 @@ impl EpisodeController {
                                 |seq| ThreadHeadPatch {
                                     expected_applied_seq: seq,
                                     next_settled_seq: None,
-                                    next_calls_settled_seq: Some(seq + 2),
+                                    next_calls_settled_seq: Some(seq + batch_len),
                                     next_consumed_input_seq: Some(consumed_input_seq),
                                     next_phase: "running".to_string(),
                                     next_ready_kind: "none".to_string(),
@@ -2221,8 +2502,65 @@ impl EpisodeController {
                             }
                         } else {
                             // Local Environment / Scoreboard DAG bundle: true critical-path concurrent
-                            // execution (`u64` Scoreboard + `PrefetchStagingPort` + opt-in Ring 4 `hS`)
-                            // followed by ONE coalesced CAS commit in canonical `call_id` order!
+                            // execution (`u64` Scoreboard + `PrefetchStagingPort` + opt-in Ring 4 `hS`).
+                            // Issue #775 / INV-S2: when any action is Pragmatic/ExternalMutating, WAL-commit
+                            // all `agent.tool_use` entries BEFORE dispatching execution!
+                            let has_mutating = actions
+                                .iter()
+                                .any(|a| a.effect_class != ActionEffectClass::Epistemic);
+                            if has_mutating && !actions.is_empty() {
+                                let t_wal = self.now_ms();
+                                let mut wal_uses = Vec::with_capacity(actions.len());
+                                for (idx, action) in actions.iter().enumerate() {
+                                    let node = &dag.nodes[idx];
+                                    wal_uses.push(NewEventInput {
+                                        event_id: self.next_ev_id("tu"),
+                                        event_type: "agent.tool_use".to_string(),
+                                        dedupe_key: None,
+                                        payload: serde_json::json!({
+                                            "call_id": action.id,
+                                            "name": action.kind,
+                                            "effect_class": action.effect_class,
+                                            "input": action.params,
+                                            "env_lease_epoch": env_bond.lease_epoch(),
+                                            "scoreboard": {
+                                                "index": node.index,
+                                                "depends_on_mask": node.depends_on_mask,
+                                            }
+                                        }),
+                                        is_user_input: false,
+                                        created_at_ms: t_wal,
+                                    });
+                                }
+                                let open_n = wal_uses.len() as u64;
+                                if self
+                                    .commit_with_steering_refresh(
+                                        key,
+                                        epoch,
+                                        &mut applied_seq,
+                                        &mut cached_events,
+                                        &wal_uses,
+                                        |seq| ThreadHeadPatch {
+                                            expected_applied_seq: seq,
+                                            next_settled_seq: None,
+                                            next_calls_settled_seq: None,
+                                            next_consumed_input_seq: Some(consumed_input_seq),
+                                            next_phase: "running".to_string(),
+                                            next_ready_kind: "none".to_string(),
+                                            next_wake_at_ms: None,
+                                            next_open_calls_count: open_n,
+                                            next_active_turn_id: Some(turn_id.clone()),
+                                            now_ms: t_wal,
+                                        },
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = env_bond.release_and_tombstone();
+                                    return;
+                                }
+                            }
+
                             let executed = tokio::select! {
                                 biased;
                                 int_seq = wait_for_user_interrupt(
@@ -2233,6 +2571,53 @@ impl EpisodeController {
                                 ) => {
                                     consumed_input_seq = consumed_input_seq.max(int_seq);
                                     interrupted_by_seq = Some(int_seq);
+                                    if has_mutating && !actions.is_empty() {
+                                        let t_int = self.now_ms();
+                                        let int_res: Vec<NewEventInput> = actions
+                                            .iter()
+                                            .map(|action| {
+                                                let obs = Observation::Ambiguous {
+                                                    action_id: action.id.clone(),
+                                                    reason: format!("interrupted by user.interrupt@{int_seq} while pragmatic bundle was in-flight"),
+                                                };
+                                                NewEventInput {
+                                                    event_id: self.next_ev_id("tr"),
+                                                    event_type: "agent.tool_result".to_string(),
+                                                    dedupe_key: Some(format!("res:{}", action.id)),
+                                                    payload: serde_json::json!({
+                                                        "call_id": action.id,
+                                                        "name": action.kind,
+                                                        "observation": serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null),
+                                                        "interrupted": true,
+                                                    }),
+                                                    is_user_input: false,
+                                                    created_at_ms: t_int,
+                                                }
+                                            })
+                                            .collect();
+                                        let int_len = int_res.len() as u64;
+                                        let _ = self
+                                            .commit_with_steering_refresh(
+                                                key,
+                                                epoch,
+                                                &mut applied_seq,
+                                                &mut cached_events,
+                                                &int_res,
+                                                |seq| ThreadHeadPatch {
+                                                    expected_applied_seq: seq,
+                                                    next_settled_seq: None,
+                                                    next_calls_settled_seq: Some(seq + int_len),
+                                                    next_consumed_input_seq: Some(consumed_input_seq),
+                                                    next_phase: "running".to_string(),
+                                                    next_ready_kind: "none".to_string(),
+                                                    next_wake_at_ms: None,
+                                                    next_open_calls_count: 0,
+                                                    next_active_turn_id: Some(turn_id.clone()),
+                                                    now_ms: t_int,
+                                                },
+                                            )
+                                            .await;
+                                    }
                                     break 'step_loop;
                                 }
                                 _ = wait_lease_lost(&mut lease_lost_rx) => {
@@ -2249,7 +2634,11 @@ impl EpisodeController {
                             };
 
                             let t_now = self.now_ms();
-                            let mut batch = Vec::with_capacity(executed.len() * 2);
+                            let mut batch = Vec::with_capacity(if has_mutating {
+                                executed.len()
+                            } else {
+                                executed.len() * 2
+                            });
                             let mut any_ambiguous = false;
                             for (idx, obs) in executed {
                                 let action = &actions[idx];
@@ -2258,25 +2647,27 @@ impl EpisodeController {
                                 }
                                 let obs_json =
                                     serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
-                                let node = &dag.nodes[idx];
-                                batch.push(NewEventInput {
-                                    event_id: self.next_ev_id("tu"),
-                                    event_type: "agent.tool_use".to_string(),
-                                    dedupe_key: None,
-                                    payload: serde_json::json!({
-                                        "call_id": action.id,
-                                        "name": action.kind,
-                                        "effect_class": action.effect_class,
-                                        "input": action.params,
-                                        "env_lease_epoch": env_bond.lease_epoch(),
-                                        "scoreboard": {
-                                            "index": node.index,
-                                            "depends_on_mask": node.depends_on_mask,
-                                        }
-                                    }),
-                                    is_user_input: false,
-                                    created_at_ms: t_now,
-                                });
+                                if !has_mutating {
+                                    let node = &dag.nodes[idx];
+                                    batch.push(NewEventInput {
+                                        event_id: self.next_ev_id("tu"),
+                                        event_type: "agent.tool_use".to_string(),
+                                        dedupe_key: None,
+                                        payload: serde_json::json!({
+                                            "call_id": action.id,
+                                            "name": action.kind,
+                                            "effect_class": action.effect_class,
+                                            "input": action.params,
+                                            "env_lease_epoch": env_bond.lease_epoch(),
+                                            "scoreboard": {
+                                                "index": node.index,
+                                                "depends_on_mask": node.depends_on_mask,
+                                            }
+                                        }),
+                                        is_user_input: false,
+                                        created_at_ms: t_now,
+                                    });
+                                }
                                 batch.push(NewEventInput {
                                     event_id: self.next_ev_id("tr"),
                                     event_type: "agent.tool_result".to_string(),

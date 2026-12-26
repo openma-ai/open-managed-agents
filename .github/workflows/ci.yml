@@ -49,6 +49,12 @@ jobs:
           node --test bonds/env-bond-ts/test/env-bond-ts.test.mjs
           node conformance/run-conformance.mjs
           node conformance/llm-oracle/run-llm-oracle.mjs --no-ilvm
+      - name: Install cloud shell Hono dependencies & run Vercel + Cloudflare local E2E suites
+        run: |
+          npm --prefix deploy/vercel ci
+          npm --prefix deploy/cloudflare ci
+          node deploy/vercel/test-local.mjs
+          node deploy/cloudflare/test-local.mjs
       - name: Run v2 architecture boundary checks
         run: node scripts/check-v2.mjs --no-ilvm --boundaries-only
 
