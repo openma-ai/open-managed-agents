@@ -1,4 +1,5 @@
 import type { LiveEventRecord } from "./http-transport.ts";
+import type { ManagedDeltaState } from "./managed-stream.ts";
 
 export type ProjectedToolStatus = "pending" | "running" | "completed" | "failed" | "awaiting";
 
@@ -92,6 +93,7 @@ function resolveToolOutput(rec: Record<string, unknown> | null, rawPayload: unkn
  */
 export function projectEventsToTurns(
   events: ReadonlyArray<LiveEventRecord>,
+  previewState?: ManagedDeltaState,
 ): ReadonlyArray<ProjectedTurn> {
   interface MutableTurn {
     id: string;
@@ -254,6 +256,22 @@ export function projectEventsToTurns(
         // Internal transport/lifecycle events (session.mcp_delivered, user.mcp_tool_result, etc.)
         // remain in the authoritative EventLog / Trace tab without cluttering human chat turns.
         break;
+    }
+  }
+
+  if (previewState && previewState.kinds.size > 0 && current) {
+    const activeTurn = current as MutableTurn;
+    for (const [id, kind] of previewState.kinds.entries()) {
+      const previewThread = previewState.threads.get(id) ?? "main";
+      if (previewThread !== activeTurn.threadId) continue;
+      if (kind === "agent.message") {
+        const liveText = previewState.text.get(id) ?? "";
+        if (liveText.length > 0) {
+          activeTurn.assistantParts.push(liveText);
+        }
+      } else if (kind === "agent.thinking" && activeTurn.thinkingParts.length === 0) {
+        activeTurn.thinkingParts.push("Thinking...");
+      }
     }
   }
 

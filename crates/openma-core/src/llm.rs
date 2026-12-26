@@ -169,6 +169,8 @@ pub struct HttpRequestSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LlmDelta {
+    /// Start-only reasoning/thinking preview signal per CMA `BetaManagedAgentsAgentThinkingPreview`.
+    ThinkingStart,
     TextDelta(String),
     ToolInputDelta {
         call_id: String,
@@ -189,6 +191,8 @@ pub struct LlmTurnOutput {
     pub cache_creation_input_tokens: u64,
     pub cost_picodollars: u64,
     pub finish_reason: Option<String>,
+    #[serde(default)]
+    pub has_thinking: bool,
 }
 
 // ---------- Prompt-Cache-Preserving Dynamic Tool Registry & Multi-Turn Message Builders ----------
@@ -1217,6 +1221,7 @@ pub struct LlmStreamSession {
     output_tokens: u64,
     cache_read_input_tokens: u64,
     cache_creation_input_tokens: u64,
+    has_thinking: bool,
     machine: msp::Machine,
 }
 
@@ -1241,6 +1246,7 @@ impl LlmStreamSession {
             output_tokens: 0,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
+            has_thinking: false,
             machine: msp::Machine::new(),
         }
     }
@@ -1267,6 +1273,14 @@ impl LlmStreamSession {
         self.output_tokens = 0;
         self.cache_read_input_tokens = 0;
         self.cache_creation_input_tokens = 0;
+        self.has_thinking = false;
+    }
+
+    fn mark_thinking_started(&mut self, deltas: &mut Vec<LlmDelta>) {
+        if !self.has_thinking {
+            self.has_thinking = true;
+            deltas.push(LlmDelta::ThinkingStart);
+        }
     }
 
     fn drive_ilvm(
@@ -1398,6 +1412,13 @@ impl LlmStreamSession {
                     self.finish_reason = Some(fr.to_string());
                 }
                 let delta = &v["choices"][0]["delta"];
+                if delta["reasoning_content"]
+                    .as_str()
+                    .or_else(|| delta["reasoning"].as_str())
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    self.mark_thinking_started(&mut deltas);
+                }
                 if let Some(s) = delta["content"].as_str()
                     && !s.is_empty()
                 {
@@ -1466,6 +1487,10 @@ impl LlmStreamSession {
             #[cfg(feature = "llm-openai")]
             LlmWireProvider::OpenAiResponses => {
                 match v["type"].as_str().unwrap_or("") {
+                    "response.reasoning_summary_text.delta"
+                    | "response.reasoning_summary_part.added" => {
+                        self.mark_thinking_started(&mut deltas);
+                    }
                     "response.output_text.delta" => {
                         if let Some(s) = v["delta"].as_str()
                             && !s.is_empty()
@@ -1609,6 +1634,11 @@ impl LlmStreamSession {
                 }
                 "content_block_start" => {
                     let cb = &v["content_block"];
+                    if cb["type"].as_str() == Some("thinking")
+                        || cb["type"].as_str() == Some("redacted_thinking")
+                    {
+                        self.mark_thinking_started(&mut deltas);
+                    }
                     if cb["type"].as_str() == Some("tool_use") {
                         let b_idx = v["index"]
                             .as_u64()
@@ -1723,6 +1753,10 @@ impl LlmStreamSession {
                 }
                 if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
                     for p in parts {
+                        if p.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+                            self.mark_thinking_started(&mut deltas);
+                            continue;
+                        }
                         if let Some(txt) = p["text"].as_str()
                             && !txt.is_empty()
                         {
@@ -2078,6 +2112,7 @@ impl LlmStreamSession {
             cache_creation_input_tokens: self.cache_creation_input_tokens,
             cost_picodollars,
             finish_reason: self.finish_reason,
+            has_thinking: self.has_thinking,
         })
     }
 }

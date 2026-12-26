@@ -18,14 +18,15 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot};
 
-use crate::client::{ClientError, OpenMaHttpClient, UsageTotals};
+use crate::client::{ClientError, OpenMaHttpClient, SseWireItem, UsageTotals};
 use crate::protocol::{
     ClientCapabilitiesState, ERR_AUTH_REQUIRED, ERR_INTERNAL, ERR_INVALID_PARAMS,
     ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, PermissionDecision,
     build_initialize_result, build_model_config_options, build_permission_request_params,
-    convert_acp_mcp_servers, extract_acp_prompt_text, extract_tool_use_details, jsonrpc_error,
-    jsonrpc_notification, jsonrpc_request, jsonrpc_result, openma_event_to_acp_updates,
-    parse_provider_model_value, session_record_to_acp_info,
+    convert_acp_mcp_servers, extract_acp_prompt_text, extract_agent_text,
+    extract_tool_use_details, jsonrpc_error, jsonrpc_notification, jsonrpc_request,
+    jsonrpc_result, openma_event_to_acp_updates, parse_provider_model_value,
+    session_record_to_acp_info,
 };
 
 #[derive(Debug, Clone)]
@@ -842,6 +843,7 @@ async fn drive_prompt_turn(
 
     let mut open_calls: BTreeMap<String, OpenToolCall> = BTreeMap::new();
     let mut completed_calls: BTreeSet<String> = BTreeSet::new();
+    let mut preview_tracker = CmaPreviewTracker::default();
     let mut backoff_ms: u64 = 150;
 
     let stop_reason: &'static str = 'turn: loop {
@@ -859,7 +861,12 @@ async fn drive_prompt_turn(
             };
 
             match recv_outcome {
-                Ok(Some(ev)) => {
+                Ok(Some(SseWireItem::Ephemeral(frame))) => {
+                    backoff_ms = 150;
+                    process_ephemeral_preview(state, session_id, &frame, &mut preview_tracker);
+                    continue;
+                }
+                Ok(Some(SseWireItem::Canonical(ev))) => {
                     backoff_ms = 150;
                     if let Some(reason) = process_turn_event(
                         state,
@@ -868,6 +875,7 @@ async fn drive_prompt_turn(
                         &mut wm,
                         &mut open_calls,
                         &mut completed_calls,
+                        &mut preview_tracker,
                     ) {
                         break 'turn reason;
                     }
@@ -902,6 +910,7 @@ async fn drive_prompt_turn(
                             &mut wm,
                             &mut open_calls,
                             &mut completed_calls,
+                            &mut preview_tracker,
                         ) {
                             settled_reason = Some(reason);
                         }
@@ -947,6 +956,7 @@ async fn drive_prompt_turn(
                                 &mut wm,
                                 &mut open_calls,
                                 &mut completed_calls,
+                                &mut preview_tracker,
                             );
                         }
                     }
@@ -979,6 +989,7 @@ async fn drive_prompt_turn(
                             &mut wm,
                             &mut open_calls,
                             &mut completed_calls,
+                            &mut preview_tracker,
                         );
                     }
                 }
@@ -1024,6 +1035,74 @@ async fn drive_prompt_turn(
     Ok(resp)
 }
 
+/// Tracks in-flight CMA `event_start` / `event_delta` previews so ACP clients receive
+/// live token-by-token `agent_message_chunk` updates without duplicating text when the
+/// authoritative `agent.message` commits with the same `event_id` (#585).
+#[derive(Debug, Default)]
+struct CmaPreviewTracker {
+    /// Open `agent.message` previews keyed by `event_id` -> `(model_request_start_id, streamed_text)`.
+    open_messages: BTreeMap<String, (Option<String>, String)>,
+    /// Closed / canonicalized event IDs — late deltas or duplicate starts can never resurrect them.
+    closed_ids: BTreeSet<String>,
+}
+
+fn process_ephemeral_preview(
+    state: &BridgeState,
+    session_id: &str,
+    frame: &Value,
+    tracker: &mut CmaPreviewTracker,
+) {
+    match frame.get("type").and_then(Value::as_str) {
+        Some("event_start") => {
+            let Some(ev) = frame.get("event") else { return };
+            let Some(id) = ev.get("id").and_then(Value::as_str) else { return };
+            let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "agent.message"
+                && !tracker.closed_ids.contains(id)
+                && !tracker.open_messages.contains_key(id)
+            {
+                let req_id = frame
+                    .get("model_request_start_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                tracker
+                    .open_messages
+                    .insert(id.to_string(), (req_id, String::new()));
+            }
+        }
+        Some("event_delta") => {
+            let Some(id) = frame.get("event_id").and_then(Value::as_str) else { return };
+            if tracker.closed_ids.contains(id) {
+                return;
+            }
+            let Some((_, streamed)) = tracker.open_messages.get_mut(id) else { return };
+            let Some(delta) = frame.get("delta") else { return };
+            if delta.get("type").and_then(Value::as_str) != Some("content_delta") {
+                return;
+            }
+            let Some(text) = delta
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            streamed.push_str(text);
+            state.send_notification(
+                "session/update",
+                json!({
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": text },
+                    }
+                }),
+            );
+        }
+        _ => {}
+    }
+}
+
 fn process_turn_event(
     state: &BridgeState,
     ev: &SessionEventRecord,
@@ -1031,6 +1110,7 @@ fn process_turn_event(
     wm: &mut SessionWatermarkVector,
     open_calls: &mut BTreeMap<String, OpenToolCall>,
     completed_calls: &mut BTreeSet<String>,
+    tracker: &mut CmaPreviewTracker,
 ) -> Option<&'static str> {
     if ev.thread_seq <= wm.seq_for(&ev.thread_id) {
         return None;
@@ -1039,6 +1119,62 @@ fn process_turn_event(
 
     if ev.thread_seq <= prompt_seq {
         return None;
+    }
+
+    if ev.event_type == "span.model_request_end" {
+        let req_id = ev
+            .payload
+            .get("model_request_start_id")
+            .and_then(Value::as_str);
+        let to_close: Vec<String> = tracker
+            .open_messages
+            .iter()
+            .filter(|(_, (bound_req, _))| match (req_id, bound_req.as_deref()) {
+                (Some(target), Some(bound)) => target == bound,
+                (None, _) => true,
+                (Some(_), None) => true,
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in to_close {
+            tracker.open_messages.remove(&id);
+            tracker.closed_ids.insert(id);
+        }
+        return None;
+    }
+
+    if ev.event_type == "agent.message" {
+        tracker.closed_ids.insert(ev.event_id.clone());
+        if let Some((_, streamed)) = tracker.open_messages.remove(&ev.event_id) {
+            if let Some(canonical_text) = extract_agent_text(&ev.payload) {
+                if let Some(suffix) = canonical_text.strip_prefix(&streamed) {
+                    if !suffix.is_empty() {
+                        state.send_notification(
+                            "session/update",
+                            json!({
+                                "sessionId": ev.session_id,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": suffix },
+                                }
+                            }),
+                        );
+                    }
+                } else if streamed.is_empty() && !canonical_text.is_empty() {
+                    state.send_notification(
+                        "session/update",
+                        json!({
+                            "sessionId": ev.session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": canonical_text },
+                            }
+                        }),
+                    );
+                }
+            }
+            return None;
+        }
     }
 
     if let Some((call_id, tool_name, raw_input)) = extract_tool_use_details(ev) {
@@ -1077,7 +1213,13 @@ fn process_turn_event(
     }
 
     match ev.event_type.as_str() {
-        "session.status_idle" => Some("end_turn"),
+        "session.status_idle" => {
+            if ev.payload.get("stop_reason").and_then(Value::as_str) == Some("interrupted") {
+                Some("cancelled")
+            } else {
+                Some("end_turn")
+            }
+        }
         "session.error" => Some("end_turn"),
         _ => None,
     }

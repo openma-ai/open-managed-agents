@@ -38,7 +38,9 @@ use openma_storage::{
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
-use crate::doorbell::SessionDoorbell;
+use crate::doorbell::{
+    CmaDeltaStreamKind, DoorbellFrame, EphemeralPreviewFrame, SessionDoorbell,
+};
 use crate::model_port::{ModelDelta, ModelPort};
 use crate::ports::{EnvironmentBondFactory, EnvironmentSession, McpBondPort, McpCatalogSnapshot};
 
@@ -413,7 +415,7 @@ impl EpisodeController {
         key: &ThreadKey,
         call_ids: &[String],
         after_seq: u64,
-        mut doorbell_rx: tokio::sync::broadcast::Receiver<SessionEventRecord>,
+        mut doorbell_rx: tokio::sync::broadcast::Receiver<DoorbellFrame>,
         lease_lost_rx: &mut watch::Receiver<bool>,
     ) -> Result<BTreeMap<String, SessionEventRecord>, ()> {
         let target: BTreeSet<&str> = call_ids.iter().map(String::as_str).collect();
@@ -441,7 +443,7 @@ impl EpisodeController {
             tokio::select! {
                 _ = wait_lease_lost(lease_lost_rx) => return Err(()),
                 res = doorbell_rx.recv() => {
-                    if let Ok(ev) = res
+                    if let Ok(DoorbellFrame::Canonical(ev)) = res
                         && ev.thread_id == key.thread_id
                         && is_external_result_event(&ev.event_type)
                         && let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str())
@@ -463,7 +465,7 @@ impl EpisodeController {
         key: &ThreadKey,
         call_id: &str,
         after_seq: u64,
-        doorbell_rx: tokio::sync::broadcast::Receiver<SessionEventRecord>,
+        doorbell_rx: tokio::sync::broadcast::Receiver<DoorbellFrame>,
         lease_lost_rx: &mut watch::Receiver<bool>,
     ) -> Result<Option<SessionEventRecord>, ()> {
         let mut map = self
@@ -774,10 +776,27 @@ impl EpisodeController {
             .rev()
             .find(|e| e.event_type == "session.status_idle")
             .map_or(0, |e| e.thread_seq);
+        let last_interrupt_seq = cached_events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == "user.interrupt")
+            .map_or(0, |e| e.thread_seq);
         let has_new_user_message = cached_events
             .iter()
             .any(|e| e.event_type == "user.message" && e.thread_seq > last_idle_seq);
+        let has_new_input_after_interrupt = cached_events.iter().any(|e| {
+            (e.event_type == "user.message" || is_external_result_event(&e.event_type))
+                && e.thread_seq > last_idle_seq.max(last_interrupt_seq)
+        });
         let is_compact_only_turn = explicit_compact_requested && !has_new_user_message;
+        let is_interrupt_only_turn = last_interrupt_seq > last_idle_seq
+            && !has_new_input_after_interrupt
+            && !is_compact_only_turn;
+        let mut interrupt_rx = self
+            .doorbell
+            .subscribe(&key.workspace_id, &key.session_id)
+            .await;
+        let turn_interrupt_floor = last_interrupt_seq;
 
         let fresh_head = self.storage.read_head(key).await.ok();
         if let Some(ref fh) = fresh_head {
@@ -1008,10 +1027,23 @@ impl EpisodeController {
             max_cost_picodollars,
         );
         let priors = Priors::default();
+        let mut interrupted_by_seq: Option<u64> = if is_interrupt_only_turn {
+            Some(last_interrupt_seq)
+        } else {
+            None
+        };
 
-        if !resumed_ambiguous && !is_compact_only_turn {
-            loop {
+        if !resumed_ambiguous && !is_compact_only_turn && !is_interrupt_only_turn {
+            'step_loop: loop {
                 if *lease_lost_rx.borrow() {
+                    break;
+                }
+                if let Some(int_seq) = self
+                    .find_pending_interrupt_seq(key, applied_seq, turn_interrupt_floor)
+                    .await
+                {
+                    consumed_input_seq = consumed_input_seq.max(int_seq);
+                    interrupted_by_seq = Some(int_seq);
                     break;
                 }
                 let latest_checkpoint = extract_latest_compaction_checkpoint(&cached_events);
@@ -1055,95 +1087,271 @@ impl EpisodeController {
                     session_memory_store_id.as_deref(),
                 );
 
-                // Stream model response while launching zero-canonical-pollution Speculative Prefetch
-                // for leading pure `Epistemic` tool calls (`INV-S9`).
+                // Official CMA `span.model_request_start` + pre-allocated stable IDs for
+                // ephemeral `event_start`/`event_delta` previews so final canonical
+                // `agent.message`/`agent.thinking` reuse the exact same `event_id` (#585).
+                let request_start_id = self.next_ev_id("mreq");
+                let preview_msg_id = self.next_ev_id("msg");
+                let preview_thinking_id = self.next_ev_id("thk");
+                let t_req_start = self.now_ms();
+                let span_start_ev = NewEventInput {
+                    event_id: request_start_id.clone(),
+                    event_type: "span.model_request_start".to_string(),
+                    dedupe_key: None,
+                    payload: serde_json::json!({
+                        "model_request_start_id": request_start_id,
+                        "provider": descriptor.provider,
+                        "model": descriptor.model,
+                        "step_index": step_index,
+                        "turn_id": turn_id,
+                        "epoch": epoch,
+                    }),
+                    is_user_input: false,
+                    created_at_ms: t_req_start,
+                };
+                if self
+                    .commit_with_steering_refresh(
+                        key,
+                        epoch,
+                        &mut applied_seq,
+                        &mut cached_events,
+                        &[span_start_ev],
+                        |seq| ThreadHeadPatch {
+                            expected_applied_seq: seq,
+                            next_settled_seq: None,
+                            next_calls_settled_seq: Some(seq + 1),
+                            next_consumed_input_seq: Some(consumed_input_seq),
+                            next_phase: "running".to_string(),
+                            next_ready_kind: "none".to_string(),
+                            next_wake_at_ms: None,
+                            next_open_calls_count: 0,
+                            next_active_turn_id: Some(turn_id.clone()),
+                            now_ms: t_req_start,
+                        },
+                    )
+                    .await
+                    .is_err()
+                {
+                    let _ = env_bond.release_and_tombstone();
+                    return;
+                }
+
+                // Stream model response while:
+                //  (a) pushing epoch-fenced CMA `event_start`/`event_delta` previews via Doorbell
+                //      (NEVER written to SQL EventLog),
+                //  (b) launching zero-canonical-pollution Speculative Prefetch for pure reads (`INV-S9`),
+                //  (c) racing against lease loss and real-time `user.interrupt` cancellation!
                 let attempt_id = format!("{turn_id}_step_{step_index}");
                 let pinned_epoch = self
                     .prefetch
                     .current_write_epoch(&key.workspace_id, &key.session_id)
                     .await;
                 let mut saw_non_epistemic = false;
+                let mut msg_preview_started = false;
+                let mut thinking_preview_started = false;
                 let mut prefetch_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
                 let turn_out = {
                     let prefetch_store = Arc::clone(&self.prefetch);
                     let env_for_pf = Arc::clone(&env_bond);
+                    let doorbell_for_delta = Arc::clone(&self.doorbell);
                     let ws_id = key.workspace_id.clone();
                     let sess_id = key.session_id.clone();
+                    let tid_for_delta = key.thread_id.clone();
+                    let req_id_for_delta = request_start_id.clone();
+                    let msg_id_for_delta = preview_msg_id.clone();
+                    let thk_id_for_delta = preview_thinking_id.clone();
                     let attempt_clone = attempt_id.clone();
                     let cmd_timeout = self.config.command_timeout;
                     let enable_pf = self.config.enable_speculative_prefetch;
                     let mut on_delta = |delta: ModelDelta| {
-                        if let ModelDelta::ToolCallReady(action) = delta {
-                            if !enable_pf || saw_non_epistemic {
-                                saw_non_epistemic = true;
-                                return;
+                        match delta {
+                            ModelDelta::ThinkingStart => {
+                                // Per CMA BetaManagedAgentsAgentThinkingPreview: start-only preview!
+                                if !thinking_preview_started {
+                                    thinking_preview_started = true;
+                                    doorbell_for_delta.publish_ephemeral(EphemeralPreviewFrame {
+                                        workspace_id: ws_id.clone(),
+                                        session_id: sess_id.clone(),
+                                        thread_id: tid_for_delta.clone(),
+                                        epoch,
+                                        stream_kind: CmaDeltaStreamKind::AgentThinking,
+                                        sse_event: "event_start",
+                                        payload: serde_json::json!({
+                                            "type": "event_start",
+                                            "session_thread_id": tid_for_delta,
+                                            "model_request_start_id": req_id_for_delta,
+                                            "event": {
+                                                "id": thk_id_for_delta,
+                                                "type": "agent.thinking",
+                                            }
+                                        }),
+                                    });
+                                }
                             }
-                            let scope = infer_action_scope(&action);
-                            let is_pure_env_read = action.effect_class
-                                == ActionEffectClass::Epistemic
-                                && !scope.is_mutating()
-                                && matches!(
-                                    action.kind.as_str(),
-                                    "read_file" | "list_dir" | "bash"
-                                );
-                            if !is_pure_env_read {
-                                saw_non_epistemic = true;
-                                return;
-                            }
-                            let pf = Arc::clone(&prefetch_store);
-                            let env_s = Arc::clone(&env_for_pf);
-                            let ws = ws_id.clone();
-                            let ss = sess_id.clone();
-                            let att = attempt_clone.clone();
-                            prefetch_handles.push(tokio::spawn(async move {
-                                let pf_key = SpeculativePrefetchKey::new(
-                                    &ws,
-                                    &ss,
-                                    pinned_epoch,
-                                    "env",
-                                    &action.kind,
-                                    &action.params,
-                                );
-                                let now = now_ms_raw();
-                                if !pf
-                                    .try_claim_pending(&pf_key, &att, now, DEFAULT_PREFETCH_TTL_MS)
-                                    .await
-                                {
+                            ModelDelta::TextDelta(chunk) => {
+                                if chunk.is_empty() {
                                     return;
                                 }
-                                let obs = env_s.step_async(&action, cmd_timeout).await;
-                                match &obs {
-                                    Observation::Deterministic { .. }
-                                    | Observation::Noisy { .. } => {
-                                        if let Ok(v) = serde_json::to_value(&obs) {
-                                            pf.mark_ready(&pf_key, &att, v, now_ms_raw()).await;
-                                        } else {
+                                if !msg_preview_started {
+                                    msg_preview_started = true;
+                                    doorbell_for_delta.publish_ephemeral(EphemeralPreviewFrame {
+                                        workspace_id: ws_id.clone(),
+                                        session_id: sess_id.clone(),
+                                        thread_id: tid_for_delta.clone(),
+                                        epoch,
+                                        stream_kind: CmaDeltaStreamKind::AgentMessage,
+                                        sse_event: "event_start",
+                                        payload: serde_json::json!({
+                                            "type": "event_start",
+                                            "session_thread_id": tid_for_delta,
+                                            "model_request_start_id": req_id_for_delta,
+                                            "event": {
+                                                "id": msg_id_for_delta,
+                                                "type": "agent.message",
+                                            }
+                                        }),
+                                    });
+                                }
+                                doorbell_for_delta.publish_ephemeral(EphemeralPreviewFrame {
+                                    workspace_id: ws_id.clone(),
+                                    session_id: sess_id.clone(),
+                                    thread_id: tid_for_delta.clone(),
+                                    epoch,
+                                    stream_kind: CmaDeltaStreamKind::AgentMessage,
+                                    sse_event: "event_delta",
+                                    payload: serde_json::json!({
+                                        "type": "event_delta",
+                                        "session_thread_id": tid_for_delta,
+                                        "event_id": msg_id_for_delta,
+                                        "delta": {
+                                            "type": "content_delta",
+                                            "index": 0,
+                                            "content": {
+                                                "type": "text",
+                                                "text": chunk,
+                                            }
+                                        }
+                                    }),
+                                });
+                            }
+                            ModelDelta::ToolInputDelta { .. } => {}
+                            ModelDelta::ToolCallReady(action) => {
+                                if !enable_pf || saw_non_epistemic {
+                                    saw_non_epistemic = true;
+                                    return;
+                                }
+                                let scope = infer_action_scope(&action);
+                                let is_pure_env_read = action.effect_class
+                                    == ActionEffectClass::Epistemic
+                                    && !scope.is_mutating()
+                                    && matches!(
+                                        action.kind.as_str(),
+                                        "read_file" | "list_dir" | "bash"
+                                    );
+                                if !is_pure_env_read {
+                                    saw_non_epistemic = true;
+                                    return;
+                                }
+                                let pf = Arc::clone(&prefetch_store);
+                                let env_s = Arc::clone(&env_for_pf);
+                                let ws = ws_id.clone();
+                                let ss = sess_id.clone();
+                                let att = attempt_clone.clone();
+                                prefetch_handles.push(tokio::spawn(async move {
+                                    let pf_key = SpeculativePrefetchKey::new(
+                                        &ws,
+                                        &ss,
+                                        pinned_epoch,
+                                        "env",
+                                        &action.kind,
+                                        &action.params,
+                                    );
+                                    let now = now_ms_raw();
+                                    if !pf
+                                        .try_claim_pending(&pf_key, &att, now, DEFAULT_PREFETCH_TTL_MS)
+                                        .await
+                                    {
+                                        return;
+                                    }
+                                    let obs = env_s.step_async(&action, cmd_timeout).await;
+                                    match &obs {
+                                        Observation::Deterministic { .. }
+                                        | Observation::Noisy { .. } => {
+                                            if let Ok(v) = serde_json::to_value(&obs) {
+                                                pf.mark_ready(&pf_key, &att, v, now_ms_raw()).await;
+                                            } else {
+                                                pf.mark_failed(&pf_key, &att, now_ms_raw()).await;
+                                            }
+                                        }
+                                        _ => {
                                             pf.mark_failed(&pf_key, &att, now_ms_raw()).await;
                                         }
                                     }
-                                    _ => {
-                                        pf.mark_failed(&pf_key, &att, now_ms_raw()).await;
-                                    }
-                                }
-                            }));
+                                }));
+                            }
                         }
                     };
 
                     tokio::select! {
-                        res = self.model_port.select_next_streaming(&descriptor, &belief, step_index, &mut on_delta) => match res {
-                            Ok(out) => out,
-                            Err(err) => {
-                                for h in prefetch_handles {
-                                    h.abort();
-                                }
-                                self.prefetch.abort_attempt(&attempt_id).await;
-                                let _ = env_bond.release_and_tombstone();
-                                self.emit_terminal_error(key, &mut applied_seq, consumed_input_seq, epoch, &err)
-                                    .await;
-                                return;
+                        biased;
+                        int_seq = wait_for_user_interrupt(
+                            &self.storage,
+                            key,
+                            &mut interrupt_rx,
+                            turn_interrupt_floor,
+                        ) => {
+                            for h in prefetch_handles {
+                                h.abort();
                             }
-                        },
+                            self.prefetch.abort_attempt(&attempt_id).await;
+                            consumed_input_seq = consumed_input_seq.max(int_seq);
+                            // Per CMA contract: interrupted model request produces NO buffered
+                            // agent.message; its terminal span.model_request_end closes previews!
+                            let t_int = self.now_ms();
+                            let span_end_ev = NewEventInput {
+                                event_id: self.next_ev_id("mreq_end"),
+                                event_type: "span.model_request_end".to_string(),
+                                dedupe_key: None,
+                                payload: serde_json::json!({
+                                    "model_request_start_id": request_start_id,
+                                    "is_error": false,
+                                    "interrupted": true,
+                                    "model_usage": {
+                                        "input_tokens": 0,
+                                        "output_tokens": 0,
+                                        "cache_read_input_tokens": 0,
+                                        "cache_creation_input_tokens": 0,
+                                    },
+                                    "epoch": epoch,
+                                }),
+                                is_user_input: false,
+                                created_at_ms: t_int,
+                            };
+                            let _ = self
+                                .commit_with_steering_refresh(
+                                    key,
+                                    epoch,
+                                    &mut applied_seq,
+                                    &mut cached_events,
+                                    &[span_end_ev],
+                                    |seq| ThreadHeadPatch {
+                                        expected_applied_seq: seq,
+                                        next_settled_seq: None,
+                                        next_calls_settled_seq: Some(seq + 1),
+                                        next_consumed_input_seq: Some(consumed_input_seq),
+                                        next_phase: "running".to_string(),
+                                        next_ready_kind: "none".to_string(),
+                                        next_wake_at_ms: None,
+                                        next_open_calls_count: 0,
+                                        next_active_turn_id: Some(turn_id.clone()),
+                                        now_ms: t_int,
+                                    },
+                                )
+                                .await;
+                            interrupted_by_seq = Some(int_seq);
+                            break 'step_loop;
+                        }
                         _ = wait_lease_lost(&mut lease_lost_rx) => {
                             for h in prefetch_handles {
                                 h.abort();
@@ -1152,6 +1360,26 @@ impl EpisodeController {
                             let _ = env_bond.release_and_tombstone();
                             return;
                         }
+                        res = self.model_port.select_next_streaming(&descriptor, &belief, step_index, &mut on_delta) => match res {
+                            Ok(out) => out,
+                            Err(err) => {
+                                for h in prefetch_handles {
+                                    h.abort();
+                                }
+                                self.prefetch.abort_attempt(&attempt_id).await;
+                                let _ = env_bond.release_and_tombstone();
+                                self.emit_terminal_error_with_span(
+                                    key,
+                                    &mut applied_seq,
+                                    consumed_input_seq,
+                                    epoch,
+                                    Some(&request_start_id),
+                                    &err,
+                                )
+                                .await;
+                                return;
+                            }
+                        },
                     }
                 };
 
@@ -1180,6 +1408,13 @@ impl EpisodeController {
                     let _ = self.storage.record_usage_event(usage_ev).await;
                 }
 
+                let model_usage_json = serde_json::json!({
+                    "input_tokens": turn_out.input_tokens,
+                    "output_tokens": turn_out.output_tokens,
+                    "cache_read_input_tokens": turn_out.cache_read_input_tokens,
+                    "cache_creation_input_tokens": turn_out.cache_creation_input_tokens,
+                });
+
                 let transition = reduce_stateless_step(
                     turn_id.clone(),
                     epoch,
@@ -1189,6 +1424,70 @@ impl EpisodeController {
                     &priors,
                     turn_out.proposal,
                 );
+
+                // For non-Complete transitions (tool dispatches / suspend), close the model
+                // request span immediately before executing actions (concluding any thinking or
+                // pre-tool preview cleanly per CMA contract).
+                if !matches!(
+                    transition,
+                    StatelessTransition::Complete { .. } | StatelessTransition::Halt { .. }
+                ) {
+                    let t_span = self.now_ms();
+                    let mut span_batch = Vec::new();
+                    if thinking_preview_started {
+                        span_batch.push(NewEventInput {
+                            event_id: preview_thinking_id.clone(),
+                            event_type: "agent.thinking".to_string(),
+                            dedupe_key: None,
+                            payload: serde_json::json!({
+                                "model_request_start_id": request_start_id,
+                                "epoch": epoch,
+                            }),
+                            is_user_input: false,
+                            created_at_ms: t_span,
+                        });
+                    }
+                    span_batch.push(NewEventInput {
+                        event_id: self.next_ev_id("mreq_end"),
+                        event_type: "span.model_request_end".to_string(),
+                        dedupe_key: None,
+                        payload: serde_json::json!({
+                            "model_request_start_id": request_start_id,
+                            "is_error": false,
+                            "model_usage": model_usage_json,
+                            "epoch": epoch,
+                        }),
+                        is_user_input: false,
+                        created_at_ms: t_span,
+                    });
+                    let batch_len = span_batch.len() as u64;
+                    if self
+                        .commit_with_steering_refresh(
+                            key,
+                            epoch,
+                            &mut applied_seq,
+                            &mut cached_events,
+                            &span_batch,
+                            |seq| ThreadHeadPatch {
+                                expected_applied_seq: seq,
+                                next_settled_seq: None,
+                                next_calls_settled_seq: Some(seq + batch_len),
+                                next_consumed_input_seq: Some(consumed_input_seq),
+                                next_phase: "running".to_string(),
+                                next_ready_kind: "none".to_string(),
+                                next_wake_at_ms: None,
+                                next_open_calls_count: 0,
+                                next_active_turn_id: Some(turn_id.clone()),
+                                now_ms: t_span,
+                            },
+                        )
+                        .await
+                        .is_err()
+                    {
+                        let _ = env_bond.release_and_tombstone();
+                        return;
+                    }
+                }
 
                 match transition {
                     StatelessTransition::DispatchAction { action, .. }
@@ -1567,11 +1866,22 @@ impl EpisodeController {
                     }
                     StatelessTransition::DispatchAction { action, .. } => {
                         let obs = tokio::select! {
-                            obs = self.execute_env_action_with_prefetch(key, &env_bond, &action) => obs,
+                            biased;
+                            int_seq = wait_for_user_interrupt(
+                                &self.storage,
+                                key,
+                                &mut interrupt_rx,
+                                turn_interrupt_floor,
+                            ) => {
+                                consumed_input_seq = consumed_input_seq.max(int_seq);
+                                interrupted_by_seq = Some(int_seq);
+                                break 'step_loop;
+                            }
                             _ = wait_lease_lost(&mut lease_lost_rx) => {
                                 let _ = env_bond.release_and_tombstone();
                                 return;
                             }
+                            obs = self.execute_env_action_with_prefetch(key, &env_bond, &action) => obs,
                         };
                         let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
                         let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
@@ -1914,6 +2224,21 @@ impl EpisodeController {
                             // execution (`u64` Scoreboard + `PrefetchStagingPort` + opt-in Ring 4 `hS`)
                             // followed by ONE coalesced CAS commit in canonical `call_id` order!
                             let executed = tokio::select! {
+                                biased;
+                                int_seq = wait_for_user_interrupt(
+                                    &self.storage,
+                                    key,
+                                    &mut interrupt_rx,
+                                    turn_interrupt_floor,
+                                ) => {
+                                    consumed_input_seq = consumed_input_seq.max(int_seq);
+                                    interrupted_by_seq = Some(int_seq);
+                                    break 'step_loop;
+                                }
+                                _ = wait_lease_lost(&mut lease_lost_rx) => {
+                                    let _ = env_bond.release_and_tombstone();
+                                    return;
+                                }
                                 res = self.execute_local_scoreboard_bundle(
                                     key,
                                     &env_bond,
@@ -1921,10 +2246,6 @@ impl EpisodeController {
                                     &actions,
                                     &dag,
                                 ) => res,
-                                _ = wait_lease_lost(&mut lease_lost_rx) => {
-                                    let _ = env_bond.release_and_tombstone();
-                                    return;
-                                }
                             };
 
                             let t_now = self.now_ms();
@@ -2009,32 +2330,64 @@ impl EpisodeController {
                         ..
                     } => {
                         let t_now = self.now_ms();
-                        let msg_ev = NewEventInput {
-                            event_id: self.next_ev_id("msg"),
+                        let mut final_batch = Vec::with_capacity(3);
+                        if thinking_preview_started {
+                            final_batch.push(NewEventInput {
+                                event_id: preview_thinking_id.clone(),
+                                event_type: "agent.thinking".to_string(),
+                                dedupe_key: None,
+                                payload: serde_json::json!({
+                                    "model_request_start_id": request_start_id,
+                                    "epoch": epoch,
+                                }),
+                                is_user_input: false,
+                                created_at_ms: t_now,
+                            });
+                        }
+                        // Exact CMA ID correlation: reuse `preview_msg_id` so clients atomically
+                        // replace & seal in-flight `event_start`/`event_delta` previews (#585).
+                        final_batch.push(NewEventInput {
+                            event_id: preview_msg_id.clone(),
                             event_type: "agent.message".to_string(),
                             dedupe_key: None,
                             payload: serde_json::json!({
                                 "content": output,
+                                "model_request_start_id": request_start_id,
                                 "sandbox_root": env_bond.root_display(),
                                 "env_lease_epoch": env_bond.lease_epoch(),
                                 "budget_spent_steps": next_episode.budget.spent_steps,
                                 "resumed_epoch": epoch,
+                                "epoch": epoch,
                                 "owner_id": self.config.owner_id
                             }),
                             is_user_input: false,
                             created_at_ms: t_now,
-                        };
+                        });
+                        final_batch.push(NewEventInput {
+                            event_id: self.next_ev_id("mreq_end"),
+                            event_type: "span.model_request_end".to_string(),
+                            dedupe_key: None,
+                            payload: serde_json::json!({
+                                "model_request_start_id": request_start_id,
+                                "is_error": false,
+                                "model_usage": model_usage_json,
+                                "epoch": epoch,
+                            }),
+                            is_user_input: false,
+                            created_at_ms: t_now,
+                        });
+                        let batch_len = final_batch.len() as u64;
                         let _ = self
                             .commit_with_steering_refresh(
                                 key,
                                 epoch,
                                 &mut applied_seq,
                                 &mut cached_events,
-                                &[msg_ev],
+                                &final_batch,
                                 |seq| ThreadHeadPatch {
                                     expected_applied_seq: seq,
                                     next_settled_seq: None,
-                                    next_calls_settled_seq: Some(seq + 1),
+                                    next_calls_settled_seq: Some(seq + batch_len),
                                     next_consumed_input_seq: Some(consumed_input_seq),
                                     next_phase: "running".to_string(),
                                     next_ready_kind: "none".to_string(),
@@ -2049,11 +2402,12 @@ impl EpisodeController {
                     }
                     StatelessTransition::Halt { violation, .. } => {
                         let _ = env_bond.release_and_tombstone();
-                        self.emit_terminal_error(
+                        self.emit_terminal_error_with_span(
                             key,
                             &mut applied_seq,
                             consumed_input_seq,
                             epoch,
+                            Some(&request_start_id),
                             &violation.to_string(),
                         )
                         .await;
@@ -2075,16 +2429,30 @@ impl EpisodeController {
         // 5. Release & Tombstone Environment Bond (verified via ILVM), emit idle, settle via CAS #5
         let _ = env_bond.release_and_tombstone();
         let t_idle = self.now_ms();
+        let idle_payload = if let Some(int_seq) = interrupted_by_seq {
+            consumed_input_seq = consumed_input_seq.max(int_seq);
+            serde_json::json!({
+                "turn_id": turn_id,
+                "epoch": epoch,
+                "owner_id": self.config.owner_id,
+                "env_state": env_bond.lease_state_label(),
+                "stop_reason": "interrupted",
+                "interrupted_by_seq": int_seq,
+            })
+        } else {
+            serde_json::json!({
+                "turn_id": turn_id,
+                "epoch": epoch,
+                "owner_id": self.config.owner_id,
+                "env_state": env_bond.lease_state_label(),
+                "stop_reason": "end_turn",
+            })
+        };
         let idle_ev = NewEventInput {
             event_id: self.next_ev_id("idle"),
             event_type: "session.status_idle".to_string(),
             dedupe_key: None,
-            payload: serde_json::json!({
-                "turn_id": turn_id,
-                "epoch": epoch,
-                "owner_id": self.config.owner_id,
-                "env_state": env_bond.lease_state_label()
-            }),
+            payload: idle_payload,
             is_user_input: false,
             created_at_ms: t_idle,
         };
@@ -2637,6 +3005,23 @@ impl EpisodeController {
         })
     }
 
+    async fn find_pending_interrupt_seq(
+        &self,
+        key: &ThreadKey,
+        after_seq: u64,
+        min_interrupt_seq: u64,
+    ) -> Option<u64> {
+        let evs = self
+            .storage
+            .list_thread_events(key, after_seq.min(min_interrupt_seq))
+            .await
+            .ok()?;
+        evs.iter()
+            .rev()
+            .find(|e| e.event_type == "user.interrupt" && e.thread_seq > min_interrupt_seq)
+            .map(|e| e.thread_seq)
+    }
+
     async fn emit_terminal_error(
         &self,
         key: &ThreadKey,
@@ -2645,39 +3030,99 @@ impl EpisodeController {
         epoch: u64,
         message: &str,
     ) {
+        self.emit_terminal_error_with_span(
+            key,
+            applied_seq,
+            consumed_input_seq,
+            epoch,
+            None,
+            message,
+        )
+        .await;
+    }
+
+    async fn emit_terminal_error_with_span(
+        &self,
+        key: &ThreadKey,
+        applied_seq: &mut u64,
+        consumed_input_seq: u64,
+        epoch: u64,
+        model_request_start_id: Option<&str>,
+        message: &str,
+    ) {
         let now = self.now_ms();
-        let err_ev = NewEventInput {
+        let mut batch = Vec::with_capacity(2);
+        if let Some(req_id) = model_request_start_id {
+            batch.push(NewEventInput {
+                event_id: self.next_ev_id("mreq_end"),
+                event_type: "span.model_request_end".to_string(),
+                dedupe_key: None,
+                payload: serde_json::json!({
+                    "model_request_start_id": req_id,
+                    "is_error": true,
+                    "model_usage": {
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    },
+                    "epoch": epoch,
+                }),
+                is_user_input: false,
+                created_at_ms: now,
+            });
+        }
+        batch.push(NewEventInput {
             event_id: self.next_ev_id("err"),
             event_type: "session.error".to_string(),
             dedupe_key: None,
-            payload: serde_json::json!({ "message": message }),
+            payload: serde_json::json!({
+                "message": message,
+                "retry_status": { "type": "terminal" },
+                "model_request_start_id": model_request_start_id,
+                "epoch": epoch,
+            }),
             is_user_input: false,
             created_at_ms: now,
-        };
-        if let Ok((next_head, committed)) = self
-            .storage
-            .commit_runner_events(
-                key,
-                &self.config.owner_id,
-                epoch,
-                &[err_ev],
-                &ThreadHeadPatch {
-                    expected_applied_seq: *applied_seq,
-                    next_settled_seq: None,
-                    next_calls_settled_seq: Some(*applied_seq + 1),
-                    next_consumed_input_seq: Some(consumed_input_seq),
-                    next_phase: "running".to_string(),
-                    next_ready_kind: "none".to_string(),
-                    next_wake_at_ms: None,
-                    next_open_calls_count: 0,
-                    next_active_turn_id: None,
-                    now_ms: now,
-                },
-            )
-            .await
-        {
-            *applied_seq = next_head.applied_seq;
-            self.doorbell.publish(&committed).await;
+        });
+        let batch_len = batch.len() as u64;
+        for _ in 0..4 {
+            match self
+                .storage
+                .commit_runner_events(
+                    key,
+                    &self.config.owner_id,
+                    epoch,
+                    &batch,
+                    &ThreadHeadPatch {
+                        expected_applied_seq: *applied_seq,
+                        next_settled_seq: None,
+                        next_calls_settled_seq: Some(*applied_seq + batch_len),
+                        next_consumed_input_seq: Some(consumed_input_seq),
+                        next_phase: "running".to_string(),
+                        next_ready_kind: "none".to_string(),
+                        next_wake_at_ms: None,
+                        next_open_calls_count: 0,
+                        next_active_turn_id: None,
+                        now_ms: now,
+                    },
+                )
+                .await
+            {
+                Ok((next_head, committed)) => {
+                    *applied_seq = next_head.applied_seq;
+                    self.doorbell.publish(&committed).await;
+                    break;
+                }
+                Err(StorageError::CasConflict { .. }) => {
+                    if let Ok(fresh) = self.storage.read_head(key).await {
+                        *applied_seq = fresh.applied_seq;
+                    } else {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
         }
         let _ = self
             .storage
@@ -2859,6 +3304,42 @@ async fn wait_lease_lost(rx: &mut watch::Receiver<bool>) {
         }
     }
     std::future::pending::<()>().await;
+}
+
+/// Resolves immediately (<1ms via Doorbell, with storage resync only on lag) when a
+/// `user.interrupt` event with `thread_seq > min_interrupt_seq` commits on `key`.
+/// Callers check `find_pending_interrupt_seq` before entering `tokio::select!` so no
+/// SQL query future is ever cancelled mid-flight inside `select!`.
+async fn wait_for_user_interrupt(
+    storage: &Arc<dyn StoragePort>,
+    key: &ThreadKey,
+    rx: &mut tokio::sync::broadcast::Receiver<DoorbellFrame>,
+    min_interrupt_seq: u64,
+) -> u64 {
+    loop {
+        match rx.recv().await {
+            Ok(DoorbellFrame::Canonical(ev))
+                if ev.thread_id == key.thread_id
+                    && ev.event_type == "user.interrupt"
+                    && ev.thread_seq > min_interrupt_seq =>
+            {
+                return ev.thread_seq;
+            }
+            Ok(_) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                if let Ok(evs) = storage.list_thread_events(key, min_interrupt_seq).await
+                    && let Some(ev) = evs.iter().rev().find(|e| {
+                        e.event_type == "user.interrupt" && e.thread_seq > min_interrupt_seq
+                    })
+                {
+                    return ev.thread_seq;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
 }
 
 fn project_belief(

@@ -5,14 +5,18 @@ import {
   type CreateAgentInput,
   type CreateSessionInput,
   type LiveEventRecord,
+  type ManagedDeltaState,
   type SessionRecordView,
   type SessionStreamEngineHandle,
+  createManagedDeltaState,
+  liveEventToManagedFrame,
   makeBondPluginRegistryLayer,
   makeConsoleApiClient,
   makeHttpSessionTransportLayer,
   makeScriptedTransportLayer,
   makeSessionStreamEngine,
   projectEventsToTurns,
+  reduceManagedDeltaFrame,
 } from "@openma/console-engine";
 import { Effect, Layer, SubscriptionRef } from "effect";
 import { type FormEvent, useMemo, useState, useSyncExternalStore } from "react";
@@ -65,6 +69,7 @@ interface EngineBridge {
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => ConsoleEngineSnapshot;
   readonly getEvents: () => ReadonlyArray<LiveEventRecord>;
+  readonly getPreviewState: () => ManagedDeltaState;
   readonly getCursor: () => string | undefined;
   readonly run: (
     action: (h: SessionStreamEngineHandle) => Effect.Effect<ConsoleEngineSnapshot, unknown>,
@@ -314,6 +319,7 @@ function createEngineBridge(
   apiBaseUrl?: string,
 ): EngineBridge {
   let events: ReadonlyArray<LiveEventRecord> = [];
+  let previewState: ManagedDeltaState = createManagedDeltaState();
   let pendingText = "Run verification check in sandbox";
   const seenEventIds = new Set<string>();
   const listeners = new Set<() => void>();
@@ -323,6 +329,7 @@ function createEngineBridge(
 
   const mergeEvents = (incoming: ReadonlyArray<LiveEventRecord>) => {
     let added = false;
+    let previewChanged = false;
     const next = [...events];
     for (const ev of incoming) {
       if (!seenEventIds.has(ev.event_id)) {
@@ -330,12 +337,31 @@ function createEngineBridge(
         next.push(ev);
         added = true;
       }
+      const reduced = reduceManagedDeltaFrame(previewState, liveEventToManagedFrame(ev));
+      if (reduced.state !== previewState) {
+        previewState = reduced.state;
+        previewChanged = true;
+      }
     }
     if (added) {
       next.sort((a, b) => a.thread_seq - b.thread_seq || a.created_at_ms - b.created_at_ms);
       events = next;
+    }
+    if (added || previewChanged) {
       notify();
     }
+  };
+
+  const applyPreviewFrames = (frames: ReadonlyArray<Record<string, unknown>>) => {
+    let changed = false;
+    for (const frame of frames) {
+      const reduced = reduceManagedDeltaFrame(previewState, frame);
+      if (reduced.state !== previewState) {
+        previewState = reduced.state;
+        changed = true;
+      }
+    }
+    if (changed) notify();
   };
 
   const apiClient = apiBaseUrl ? makeConsoleApiClient({ baseUrl: apiBaseUrl }) : null;
@@ -347,6 +373,7 @@ function createEngineBridge(
         sessionId,
         nextMessagePayload: () => ({ text: pendingText }),
         onEventsReceived: mergeEvents,
+        onPreviewFrames: applyPreviewFrames,
         onCursorChanged: (next) => {
           if (next !== lastCursor) {
             lastCursor = next;
@@ -417,6 +444,7 @@ function createEngineBridge(
     },
     getSnapshot: () => current,
     getEvents: () => events,
+    getPreviewState: () => previewState,
     getCursor: () => lastCursor,
     run: (action) => runAction(action),
     syncLiveEvents,
@@ -521,9 +549,13 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   );
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
   const events = useSyncExternalStore(bridge.subscribe, bridge.getEvents);
+  const previewState = useSyncExternalStore(bridge.subscribe, bridge.getPreviewState);
   const cursor = useSyncExternalStore(bridge.subscribe, bridge.getCursor);
   const state = snapshot.machine.state;
-  const turns = useMemo(() => projectEventsToTurns(events), [events]);
+  const turns = useMemo(
+    () => projectEventsToTurns(events, previewState),
+    [events, previewState],
+  );
 
   const activeBond = bondPlugins.find((p) =>
     p.descriptor.navItems.some((n) => n.route === activeRoute),
