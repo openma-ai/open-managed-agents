@@ -1,6 +1,6 @@
 [package]
 name = "openma-host"
-description = "Single-binary and distributed microservice host for Open Managed Agents v2 (--role=all|api|controller|mcp-bond|env-bond)."
+description = "Single-binary and distributed microservice host for Open Managed Agents v2 (--role=all|api|controller|mcp-bond|env-bond|acp)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,12 +21,14 @@ all-bonds = [
     "bond-code-mode",
     "bond-matter",
     "bond-server-tool",
+    "bond-acp",
 ]
 bond-env-local = ["dep:openma-bond-env-local"]
 bond-mcp = ["dep:openma-bond-mcp"]
 bond-code-mode = ["dep:openma-bond-code-mode"]
 bond-matter = ["dep:openma-bond-matter"]
 bond-server-tool = ["dep:openma-bond-server-tool"]
+bond-acp = ["dep:openma-bond-acp"]
 
 [dependencies]
 aes-gcm.workspace = true
@@ -35,6 +37,7 @@ axum.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+openma-bond-acp = { workspace = true, optional = true }
 openma-bond-code-mode = { workspace = true, optional = true }
 openma-bond-env-local = { workspace = true, optional = true }
 openma-bond-matter = { workspace = true, optional = true }

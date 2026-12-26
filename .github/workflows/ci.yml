@@ -28,6 +28,7 @@ jobs:
         run: |
           cargo check -p openma-wasm --target wasm32-unknown-unknown --no-default-features --features ddl-d1,llm-anthropic
           cargo check -p openma-host --no-default-features --features db-sqlite,llm-anthropic
+          cargo check -p openma-host --no-default-features --features db-sqlite,llm-anthropic,bond-acp
           cargo check -p openma-host --no-default-features --features db-postgres,llm-openai
       - name: Build universal openma-wasm binary for wasm32-unknown-unknown
         run: cargo build -p openma-wasm --target wasm32-unknown-unknown

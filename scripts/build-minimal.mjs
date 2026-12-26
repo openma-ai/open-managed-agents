@@ -14,7 +14,8 @@
  *   - nano           : `openma-host` (0 SQL drivers / inmemory, 1 LLM, 0 Bonds)
  *   - slim-sqlite    : `openma-host` (SQLite only, auto-creates `sqlite://./.openma/openma.db`, 1 LLM, 0 Bonds)
  *   - slim-postgres  : `openma-host` (PostgreSQL only, 1 LLM, 0 Bonds)
- *   - full-host      : `openma-host` (all 3 DBs, all 3 LLMs, all 5 Bonds)
+ *   - full-host      : `openma-host` (all 3 DBs, all 3 LLMs, all 6 Bonds including ACP)
+ *   - acp-client     : standalone `openma-acp` remote ACP 2.0 stdio bridge (Martty/Zed/T3 Code)
  *   - edge-cf        : `openma-wasm` (D1 DDL only, 1 LLM, wasm32-unknown-unknown)
  *   - edge-vercel    : `openma-wasm` (Postgres DDL only, 1 LLM, wasm32-unknown-unknown)
  *   - full-wasm      : `openma-wasm` (all 4 DDLs, all 3 LLMs, wasm32-unknown-unknown)
@@ -47,7 +48,7 @@ function parseArgs(argv) {
     else if (a === "--profile" && argv[i + 1]) opts.profile = argv[++i];
     else if (a === "--help" || a === "-h") {
       console.log(
-        "Usage: node scripts/build-minimal.mjs --preset <nano|slim-sqlite|slim-postgres|full-host|edge-cf|edge-vercel|full-wasm> [--llm anthropic|openai|gemini|all|none] [--model <id>] [--base-url <url>] [--db <url>] [--bonds env-local,mcp,...]",
+        "Usage: node scripts/build-minimal.mjs --preset <nano|slim-sqlite|slim-postgres|full-host|acp-client|edge-cf|edge-vercel|full-wasm> [--llm anthropic|openai|gemini|all|none] [--model <id>] [--base-url <url>] [--db <url>] [--bonds env-local,mcp,acp,...]",
       );
       process.exit(0);
     }
@@ -78,7 +79,7 @@ function llmFeatures(llm) {
 
 function bondFeatures(bondsCsv) {
   if (!bondsCsv.trim()) return [];
-  const valid = new Set(["env-local", "mcp", "code-mode", "matter", "server-tool"]);
+  const valid = new Set(["env-local", "mcp", "code-mode", "matter", "server-tool", "acp"]);
   return bondsCsv
     .split(",")
     .map((s) => s.trim())
@@ -93,7 +94,8 @@ function bondFeatures(bondsCsv) {
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const isWasm = ["edge-cf", "edge-vercel", "full-wasm"].includes(opts.preset);
-  const pkg = isWasm ? "openma-wasm" : "openma-host";
+  const isAcpClient = opts.preset === "acp-client";
+  const pkg = isWasm ? "openma-wasm" : isAcpClient ? "openma-bond-acp" : "openma-host";
   const profile = isWasm ? "wasm-release" : opts.profile;
 
   const features = [];
@@ -109,6 +111,9 @@ function main() {
       features.push("db-postgres", ...llmFeatures(opts.llm), ...bondFeatures(opts.bonds));
       break;
     case "full-host":
+      useDefault = true;
+      break;
+    case "acp-client":
       useDefault = true;
       break;
     case "edge-cf":
@@ -155,7 +160,9 @@ function main() {
   const targetDir = JSON.parse(metaRaw).target_directory;
   const artifactPath = isWasm
     ? join(targetDir, "wasm32-unknown-unknown", profile, "openma_wasm.wasm")
-    : join(targetDir, profile, "openma-host");
+    : isAcpClient
+      ? join(targetDir, profile, "openma-acp")
+      : join(targetDir, profile, "openma-host");
   const sizeBytes = statSync(artifactPath).size;
   const sizeLabel =
     sizeBytes >= 1024 * 1024

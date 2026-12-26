@@ -1,4 +1,4 @@
-//! Open Managed Agents v2 Host Binary (`--role=all|api|controller|mcp-bond|env-bond`, `--trial "<prompt>"`).
+//! Open Managed Agents v2 Host Binary (`--role=all|api|controller|mcp-bond|env-bond|acp`, `--trial "<prompt>"`).
 
 #![forbid(unsafe_code)]
 
@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+#[cfg(feature = "bond-acp")]
+use openma_bond_acp::{AcpBridgeConfig, run_stdio_acp_bridge};
 #[cfg(feature = "bond-matter")]
 use openma_bond_matter::MatterChannelStore;
 #[cfg(all(feature = "bond-matter", feature = "db-sqlite"))]
@@ -69,6 +71,7 @@ pub enum HostRole {
     Controller,
     McpBond,
     EnvBond,
+    Acp,
 }
 
 impl HostRole {
@@ -79,8 +82,9 @@ impl HostRole {
             "controller" => Ok(Self::Controller),
             "mcp-bond" => Ok(Self::McpBond),
             "env-bond" => Ok(Self::EnvBond),
+            "acp" => Ok(Self::Acp),
             other => Err(format!(
-                "invalid --role '{other}'; expected one of: all, api, controller, mcp-bond, env-bond"
+                "invalid --role '{other}'; expected one of: all, api, controller, mcp-bond, env-bond, acp"
             )),
         }
     }
@@ -465,12 +469,24 @@ async fn main() {
     let mut api_key =
         std::env::var("OPENMA_API_KEY").unwrap_or_else(|_| "oma_dev_local".into());
     let mut workdir = std::env::temp_dir().join("openma-v2-sandboxes");
+    #[allow(unused_variables, unused_assignments)]
+    let mut workdir_explicit = false;
     let mut env_bond_url = std::env::var("OPENMA_ENV_BOND_URL").ok();
+    #[allow(unused_variables, unused_assignments)]
+    let mut remote_url = std::env::var("OPENMA_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    #[allow(unused_variables, unused_assignments)]
+    let mut auto_approve = false;
     let mut hot_wait_override_ms: Option<u64> = None;
     let mut trial_prompt: Option<String> = None;
     let mut mcp_servers: Vec<String> = Vec::new();
     let mut provider = default_llm.provider.clone();
     let mut model = default_llm.model.clone();
+    #[allow(unused_variables, unused_assignments)]
+    let mut provider_explicit = false;
+    #[allow(unused_variables, unused_assignments)]
+    let mut model_explicit = false;
     let mut smoke_only = false;
 
     let mut i = 0;
@@ -497,11 +513,20 @@ async fn main() {
             }
             "--workdir" if i + 1 < args.len() => {
                 workdir = PathBuf::from(&args[i + 1]);
+                workdir_explicit = true;
                 i += 2;
             }
             "--env-bond-url" if i + 1 < args.len() => {
                 env_bond_url = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--url" if i + 1 < args.len() => {
+                remote_url = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--auto-approve" => {
+                auto_approve = true;
+                i += 1;
             }
             "--hot-wait-ms" if i + 1 < args.len() => {
                 let ms: u64 = args[i + 1].parse().unwrap_or_else(|_| {
@@ -513,10 +538,12 @@ async fn main() {
             }
             "--provider" if i + 1 < args.len() => {
                 provider = args[i + 1].clone();
+                provider_explicit = true;
                 i += 2;
             }
             "--model" if i + 1 < args.len() => {
                 model = args[i + 1].clone();
+                model_explicit = true;
                 i += 2;
             }
             "--mcp-server" if i + 1 < args.len() => {
@@ -540,7 +567,7 @@ async fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "openma-host v2\n  --role <all|api|controller|mcp-bond|env-bond>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --workdir <sandbox_root_dir>\n  --env-bond-url <http://127.0.0.1:8790>\n  --hot-wait-ms <ms> (or OPENMA_HOT_WAIT_MS; runtime hot-wait window before Cold Hibernation, default 30000; 0 parks immediately)\n  --trial <prompt> [--mcp-server openma-docs] [--provider local-demo|anthropic|openai|gemini] [--model <id>]\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
+                    "openma-host v2\n  --role <all|api|controller|mcp-bond|env-bond|acp>\n  --db <sqlite::memory:|sqlite://...|postgres://...|mysql://...>\n  --bind <127.0.0.1:8787>\n  --api-key <key>\n  --url <https://...> (remote OpenMA v2 endpoint for --role acp)\n  --auto-approve (auto-approve remote hibernated tool calls in --role acp)\n  --workdir <sandbox_root_dir>\n  --env-bond-url <http://127.0.0.1:8790>\n  --hot-wait-ms <ms> (or OPENMA_HOT_WAIT_MS; runtime hot-wait window before Cold Hibernation, default 30000; 0 parks immediately)\n  --trial <prompt> [--mcp-server openma-docs] [--provider local-demo|anthropic|openai|gemini] [--model <id>]\n  --emit-ddl <postgres|mysql|sqlite|d1>\n  --smoke"
                 );
                 return;
             }
@@ -551,6 +578,15 @@ async fn main() {
         }
     }
 
+    #[cfg(not(feature = "bond-acp"))]
+    let _ = (
+        &workdir_explicit,
+        &remote_url,
+        auto_approve,
+        provider_explicit,
+        model_explicit,
+    );
+
     if let Some(dialect) = emit_ddl {
         let stmts = try_render_v2_kernel_ddl(dialect).unwrap_or_else(|e| {
             eprintln!("error: {e}");
@@ -560,6 +596,42 @@ async fn main() {
             println!("{stmt}\n");
         }
         return;
+    }
+
+    if role == HostRole::Acp {
+        #[cfg(not(feature = "bond-acp"))]
+        {
+            eprintln!("error: --role=acp requires feature `bond-acp`");
+            std::process::exit(2);
+        }
+        #[cfg(feature = "bond-acp")]
+        {
+            if !workdir_explicit
+                && let Ok(cwd) = std::env::current_dir()
+            {
+                workdir = cwd;
+            }
+            if let Some(url) = remote_url {
+                let mut acp_cfg = AcpBridgeConfig {
+                    base_url: url,
+                    api_key: api_key.clone(),
+                    default_cwd: workdir.to_string_lossy().into_owned(),
+                    auto_approve,
+                    ..AcpBridgeConfig::default()
+                };
+                if provider_explicit {
+                    acp_cfg.provider = Some(provider.clone());
+                }
+                if model_explicit {
+                    acp_cfg.model = Some(model.clone());
+                }
+                if let Err(err) = run_stdio_acp_bridge(acp_cfg).await {
+                    eprintln!("openma-host acp bridge error: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+        }
     }
 
     let stores = connect_storage(&db_url).await.unwrap_or_else(|e| {
@@ -626,10 +698,10 @@ async fn main() {
         )));
     }
 
-    if matches!(role, HostRole::All | HostRole::Controller) {
+    if matches!(role, HostRole::All | HostRole::Controller | HostRole::Acp) {
         let env_factory: Arc<dyn EnvironmentBondFactory> = match env_bond_url {
             Some(url) => Arc::new(RemoteEnvironmentBondFactory::new(url)),
-            None => default_env_factory(workdir),
+            None => default_env_factory(workdir.clone()),
         };
         let mut controller_cfg = ControllerConfig::from_env();
         if let Some(ms) = hot_wait_override_ms {
@@ -657,7 +729,7 @@ async fn main() {
     }
 
     #[cfg(feature = "bond-mcp")]
-    if matches!(role, HostRole::All | HostRole::McpBond) {
+    if matches!(role, HostRole::All | HostRole::McpBond | HostRole::Acp) {
         if let Some(ms) = stores.mcp_store {
             let transport = Arc::new(CompositeMcpTransport::new(
                 McpTransportPolicy::from_env(),
@@ -692,6 +764,41 @@ async fn main() {
     }
 
     let app = build_router(state);
+
+    #[cfg(feature = "bond-acp")]
+    if role == HostRole::Acp {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("failed to bind embedded ACP loopback listener: {e}");
+                std::process::exit(1);
+            });
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut acp_cfg = AcpBridgeConfig {
+            base_url: format!("http://{local_addr}"),
+            api_key: api_key.clone(),
+            default_cwd: workdir.to_string_lossy().into_owned(),
+            auto_approve,
+            ..AcpBridgeConfig::default()
+        };
+        if provider_explicit {
+            acp_cfg.provider = Some(provider.clone());
+        }
+        if model_explicit {
+            acp_cfg.model = Some(model.clone());
+        }
+        let res = run_stdio_acp_bridge(acp_cfg).await;
+        server_task.abort();
+        if let Err(err) = res {
+            eprintln!("openma-host acp bridge error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let addr: SocketAddr = bind_addr.parse().unwrap_or_else(|e| {
         eprintln!("invalid --bind '{bind_addr}': {e}");
         std::process::exit(2);
@@ -767,6 +874,7 @@ mod tests {
         assert_eq!(HostRole::parse("controller").unwrap(), HostRole::Controller);
         assert_eq!(HostRole::parse("mcp-bond").unwrap(), HostRole::McpBond);
         assert_eq!(HostRole::parse("env-bond").unwrap(), HostRole::EnvBond);
+        assert_eq!(HostRole::parse("acp").unwrap(), HostRole::Acp);
         assert!(HostRole::parse("invalid").is_err());
     }
 }

@@ -12,6 +12,7 @@ members = [
     "bonds/code-mode",
     "bonds/matter",
     "bonds/server-tool",
+    "bonds/acp-bridge",
 ]
 
 [workspace.package]
@@ -41,6 +42,7 @@ openma-bond-mcp = { path = "bonds/mcp" }
 openma-bond-code-mode = { path = "bonds/code-mode" }
 openma-bond-matter = { path = "bonds/matter" }
 openma-bond-server-tool = { path = "bonds/server-tool" }
+openma-bond-acp = { path = "bonds/acp-bridge" }
 
 [profile.wasm-release]
 inherits = "release"

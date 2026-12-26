@@ -263,6 +263,8 @@ async fn healthz() -> impl IntoResponse {
     bonds.push("matter");
     #[cfg(feature = "bond-server-tool")]
     bonds.push("server-tool");
+    #[cfg(feature = "bond-acp")]
+    bonds.push("acp");
 
     Json(serde_json::json!({
         "status": "ok",

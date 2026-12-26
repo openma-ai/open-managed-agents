@@ -1,0 +1,19 @@
+[package]
+name = "openma-bond-acp"
+description = "Outer-ring Agent Client Protocol (ACP 2.0 / v1 JSON-RPC stdio) bridge for Open Managed Agents v2 — connects Martty, Zed, T3 Code, and JetBrains to local or remote OpenMA v2 hosts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "openma-acp"
+path = "src/main.rs"
+
+[dependencies]
+futures-util.workspace = true
+openma-core = { workspace = true, default-features = false }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

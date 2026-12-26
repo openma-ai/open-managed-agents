@@ -1030,6 +1030,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
+name = "openma-bond-acp"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "futures-util",
+ "openma-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "openma-bond-code-mode"
 version = "2.0.0-alpha.0"
 dependencies = [
@@ -1117,6 +1130,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "hex",
+ "openma-bond-acp",
  "openma-bond-code-mode",
  "openma-bond-env-local",
  "openma-bond-matter",
