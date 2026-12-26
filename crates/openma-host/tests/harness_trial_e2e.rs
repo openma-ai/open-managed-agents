@@ -634,13 +634,19 @@ async fn colocated_controller_and_mcp_bond_worker_complete_full_eventlog_mcp_loo
         vec![
             "user.message",
             "session.status_running",
+            "span.model_request_start",
+            "span.model_request_end",
             "agent.tool_use",        // Epistemic tool_search progressive disclosure
             "agent.tool_result",     // Full schema returned for matched tool
+            "span.model_request_start",
+            "span.model_request_end",
             "agent.mcp_tool_use",    // EpisodeController emits EventLog MCP call
             "session.mcp_delivered", // Independent McpBondWorker marks delivery
             "user.mcp_tool_result",  // Independent McpBondWorker writes result to EventLog
             "agent.mcp_tool_result", // EpisodeController consumes EventLog result
+            "span.model_request_start",
             "agent.message",         // Final answer with verified MCP observation
+            "span.model_request_end",
             "session.status_idle",
         ]
     );
@@ -935,14 +941,20 @@ async fn slow_mcp_parks_controller_1_into_cold_hibernation_and_resumes_stateless
         vec![
             "user.message",
             "session.status_running", // epoch=1 controller_hot_park_1
+            "span.model_request_start",
+            "span.model_request_end",
             "agent.tool_use",         // tool_search
             "agent.tool_result",
+            "span.model_request_start",
+            "span.model_request_end",
             "agent.mcp_tool_use",     // Controller #1 parks into requires_action & exits
             "session.mcp_delivered",  // Independent slow McpBondWorker
             "user.mcp_tool_result",   // Atomically wakes requires_action -> idle + immediate
             "session.status_running", // epoch=2 controller_cold_resume_2 resumes statelessly!
             "agent.mcp_tool_result",  // Controller #2 reconciles EventLog result
+            "span.model_request_start",
             "agent.message",          // Controller #2 completes turn cleanly
+            "span.model_request_end",
             "session.status_idle",
         ]
     );

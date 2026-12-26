@@ -52,6 +52,13 @@ pub struct UsageTotals {
     pub cost_picodollars: u64,
 }
 
+#[derive(Debug, Clone)]
+pub enum SseWireItem {
+    /// Committed canonical EventLog record (`session_events`).
+    Canonical(SessionEventRecord),
+    /// Best-effort ephemeral CMA preview frame (`event_start` / `event_delta`), never persisted.
+    Ephemeral(Value),
+}
 #[derive(Debug, Clone, Default)]
 pub struct HealthCapabilities {
     pub version: Option<String>,
@@ -317,17 +324,18 @@ impl OpenMaHttpClient {
         Ok(Self::decode_json::<Resp>(resp).await?.totals)
     }
 
-    /// Opens an SSE stream (`GET /v1/sessions/{id}/events/stream`) and feeds parsed
-    /// `SessionEventRecord` items into an mpsc receiver until the server closes the stream
+    /// Opens an SSE stream (`GET /v1/sessions/{id}/events/stream`) with official CMA
+    /// `event_deltas[]=agent.message&event_deltas[]=agent.thinking` opt-in and feeds parsed
+    /// `SseWireItem` items into an mpsc receiver until the server closes the stream
     /// (immediate EOF on Cloudflare/Vercel after drain; long-lived live tail on `openma-host`).
     pub async fn open_events_sse(
         &self,
         session_id: &str,
         page: Option<&str>,
         replay: bool,
-    ) -> Result<mpsc::Receiver<SessionEventRecord>, ClientError> {
+    ) -> Result<mpsc::Receiver<SseWireItem>, ClientError> {
         let mut url = format!(
-            "{}/v1/sessions/{session_id}/events/stream?replay={}",
+            "{}/v1/sessions/{session_id}/events/stream?replay={}&event_deltas%5B%5D=agent.message&event_deltas%5B%5D=agent.thinking",
             self.base_url,
             if replay { 1 } else { 0 }
         );
@@ -351,7 +359,7 @@ impl OpenMaHttpClient {
             });
         }
 
-        let (tx, rx) = mpsc::channel::<SessionEventRecord>(64);
+        let (tx, rx) = mpsc::channel::<SseWireItem>(256);
         let mut bytes_stream = resp.bytes_stream();
         tokio::spawn(async move {
             let mut buf = String::new();
@@ -383,7 +391,7 @@ impl OpenMaHttpClient {
     }
 }
 
-fn parse_sse_frame(frame: &str) -> Option<SessionEventRecord> {
+fn parse_sse_frame(frame: &str) -> Option<SseWireItem> {
     let mut data_lines: Vec<&str> = Vec::new();
     for line in frame.lines() {
         if let Some(rest) = line.strip_prefix("data:") {
@@ -394,7 +402,14 @@ fn parse_sse_frame(frame: &str) -> Option<SessionEventRecord> {
         return None;
     }
     let joined = data_lines.join("\n");
-    serde_json::from_str::<SessionEventRecord>(&joined).ok()
+    if let Ok(rec) = serde_json::from_str::<SessionEventRecord>(&joined) {
+        return Some(SseWireItem::Canonical(rec));
+    }
+    let val = serde_json::from_str::<Value>(&joined).ok()?;
+    match val.get("type").and_then(Value::as_str) {
+        Some("event_start" | "event_delta") => Some(SseWireItem::Ephemeral(val)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -402,11 +417,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_multiline_sse_data_frame() {
+    fn parses_multiline_sse_data_frame_and_cma_ephemeral_deltas() {
         let frame = "id: sevt_1\nevent: agent.message\ndata: {\"workspace_id\":\"w\",\"session_id\":\"s\",\"thread_id\":\"main\",\"thread_seq\":2,\"event_id\":\"sevt_1\",\"event_type\":\"agent.message\",\"payload\":{\"content\":{\"text\":\"ok\"}},\"created_at_ms\":10}";
-        let ev = parse_sse_frame(frame).expect("valid sse event");
-        assert_eq!(ev.event_id, "sevt_1");
-        assert_eq!(ev.thread_seq, 2);
-        assert_eq!(ev.event_type, "agent.message");
+        let item = parse_sse_frame(frame).expect("valid sse event");
+        match item {
+            SseWireItem::Canonical(ev) => {
+                assert_eq!(ev.event_id, "sevt_1");
+                assert_eq!(ev.thread_seq, 2);
+                assert_eq!(ev.event_type, "agent.message");
+            }
+            SseWireItem::Ephemeral(_) => panic!("expected canonical record"),
+        }
+
+        let delta_frame = "event: event_delta\ndata: {\"type\":\"event_delta\",\"event_id\":\"msg_1\",\"delta\":{\"type\":\"content_delta\",\"index\":0,\"content\":{\"type\":\"text\",\"text\":\"Hel\"}}}";
+        match parse_sse_frame(delta_frame).expect("valid cma delta") {
+            SseWireItem::Ephemeral(v) => {
+                assert_eq!(v["type"], "event_delta");
+                assert_eq!(v["event_id"], "msg_1");
+                assert_eq!(v["delta"]["content"]["text"], "Hel");
+            }
+            SseWireItem::Canonical(_) => panic!("expected ephemeral preview"),
+        }
     }
 }
