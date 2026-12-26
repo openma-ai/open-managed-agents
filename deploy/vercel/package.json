@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@vercel/functions": "^2.0.0",
+    "hono": "^4.13.28",
     "pg": "^8.13.1"
   }
 }

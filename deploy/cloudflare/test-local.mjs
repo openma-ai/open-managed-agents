@@ -470,8 +470,166 @@ async function main() {
   assert.equal(legCas.ok, true);
   assert.equal(legCas.hot_store_mode, "d1_global");
 
+  // 9. Verify full Kernel Management Plane CRUD on real D1 SQLite + R2 (via unified Hono kernel-app.mjs)
+  const jsonAuth = { ...auth, "content-type": "application/json" };
+
+  // Vault + AES-256-GCM zero-leak Credential + Delete
+  const vRes = await worker.fetch(
+    new Request("https://cf.test/v1/vaults", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ name: "CF Prod Vault" }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(vRes.status, 201);
+  const vRec = await vRes.json();
+  const cRes = await worker.fetch(
+    new Request(`https://cf.test/v1/vaults/${vRec.vault_id}/credentials`, {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ kind: "bearer", display_name: "CF Token", secret: { token: "cf_secret_val" } }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(cRes.status, 201);
+  const cRec = await cRes.json();
+  assert.equal(cRec.secret, undefined);
+  assert.equal(cRec.ciphertext, undefined);
+  const cDelRes = await worker.fetch(
+    new Request(`https://cf.test/v1/vaults/${vRec.vault_id}/credentials/${cRec.credential_id}`, {
+      method: "DELETE",
+      headers: auth,
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(cDelRes.status, 200);
+  assert.equal((await cDelRes.json()).deleted, true);
+
+  // Memory Store + CAS v1 -> stale 409 -> v2 + Audit Redaction
+  const msRes = await worker.fetch(
+    new Request("https://cf.test/v1/memory-stores", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ name: "CF Memory", description: "D1 store" }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(msRes.status, 201);
+  const msRec = await msRes.json();
+  const m1Res = await worker.fetch(
+    new Request(`https://cf.test/v1/memory-stores/${msRec.store_id}/memories`, {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ path: "/edge/note.md", content: "v1 edge" }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(m1Res.status, 201);
+  const staleRes = await worker.fetch(
+    new Request(`https://cf.test/v1/memory-stores/${msRec.store_id}/memories`, {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ path: "edge/note.md", content: "bad", expected_version: 99 }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(staleRes.status, 409);
+  const m2Res = await worker.fetch(
+    new Request(`https://cf.test/v1/memory-stores/${msRec.store_id}/memories`, {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ path: "edge/note.md", content: "v2 edge", expected_version: 1 }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(m2Res.status, 200);
+  const m2 = await m2Res.json();
+  assert.equal(m2.memory.version, 2);
+  const redRes = await worker.fetch(
+    new Request(`https://cf.test/v1/memory-stores/${msRec.store_id}/versions/${m2.version.version_id}/redact`, {
+      method: "POST",
+      headers: auth,
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(redRes.status, 200);
+  const red = await redRes.json();
+  assert.equal(red.inline_content, null);
+  assert.equal(red.content_sha256, null);
+  assert.ok(red.redacted_at_ms > 0);
+
+  // Skills v1 -> v2 + Versions (R2-backed)
+  const sk1Res = await worker.fetch(
+    new Request("https://cf.test/v1/skills", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ skill_id: "sk_cf", name: "Edge Skill", content: "# v1" }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(sk1Res.status, 201);
+  const sk2Res = await worker.fetch(
+    new Request("https://cf.test/v1/skills", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ skill_id: "sk_cf", name: "Edge Skill v2", content: "# v2" }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(sk2Res.status, 200);
+  assert.equal((await sk2Res.json()).skill.latest_version, 2);
+  const skVers = await (
+    await worker.fetch(new Request("https://cf.test/v1/skills/sk_cf/versions", { headers: auth }), env, execCtx)
+  ).json();
+  assert.equal(skVers.data.length, 2);
+
+  // Files + R2 round-trip `?include_content=true`
+  const fRes = await worker.fetch(
+    new Request("https://cf.test/v1/files", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ filename: "edge.txt", mime_type: "text/plain", content: "Hello R2!" }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(fRes.status, 201);
+  const fRec = await fRes.json();
+  const fPreview = await (
+    await worker.fetch(
+      new Request(`https://cf.test/v1/files/${fRec.file_id}?include_content=true`, { headers: auth }),
+      env,
+      execCtx,
+    )
+  ).json();
+  assert.equal(fPreview.content, "Hello R2!");
+
+  // Usage totals + CMA event_deltas[] invalid value 400 validation
+  const uRes = await worker.fetch(new Request("https://cf.test/v1/usage", { headers: auth }), env, execCtx);
+  assert.equal(uRes.status, 200);
+  const uJson = await uRes.json();
+  assert.equal(typeof uJson.totals?.cost_picodollars, "number");
+
+  const badDeltaRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_a/events/stream?event_deltas[]=invalid.type", { headers: auth }),
+    env,
+    execCtx,
+  );
+  assert.equal(badDeltaRes.status, 400);
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok`,
   );
 }
 
