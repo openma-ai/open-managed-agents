@@ -650,8 +650,344 @@ async function main() {
     [1, 2, 3],
   );
 
+  // 10. Verify full Kernel Management Plane CRUD (Vaults/Credentials zero-leak, Memory CAS + Redaction,
+  //     Skills versioning, Files + BlobPort content preview, and Usage totals)
+  const memDb = {
+    vaults: [],
+    credentials: [],
+    skills: [],
+    skill_versions: [],
+    files: [],
+    memory_stores: [],
+    memories: [],
+    memory_versions: [],
+    usage_events: [
+      {
+        workspace_id: "default",
+        usage_event_id: "use_1",
+        session_id: "sess_1",
+        thread_id: "main",
+        provider: "anthropic",
+        model: "MiniMax-M4",
+        input_tokens: 150,
+        output_tokens: 50,
+        cost_picodollars: 1_200_000_000,
+        created_at_ms: 1000,
+      },
+    ],
+  };
+  const crudQuery = async (sql, params = []) => {
+    const s = sql.replace(/\s+/g, " ").trim();
+    if (s.startsWith("BEGIN") || s.startsWith("COMMIT") || s.startsWith("ROLLBACK")) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (s.startsWith("INSERT INTO vaults")) {
+      const [workspace_id, vault_id, name, created_at_ms, updated_at_ms] = params;
+      memDb.vaults.push({ workspace_id, vault_id, name, created_at_ms, updated_at_ms });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.includes("FROM vaults WHERE workspace_id = $1 AND vault_id = $2")) {
+      const rows = memDb.vaults.filter((v) => v.workspace_id === params[0] && v.vault_id === params[1]);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.includes("FROM vaults WHERE workspace_id = $1")) {
+      return { rows: memDb.vaults.filter((v) => v.workspace_id === params[0]), rowCount: memDb.vaults.length };
+    }
+    if (s.startsWith("INSERT INTO credentials")) {
+      const [workspace_id, vault_id, credential_id, kind, display_name, ciphertext, created_at_ms, updated_at_ms] = params;
+      const idx = memDb.credentials.findIndex(
+        (c) => c.workspace_id === workspace_id && c.vault_id === vault_id && c.credential_id === credential_id,
+      );
+      const rec = { workspace_id, vault_id, credential_id, kind, display_name, ciphertext, created_at_ms, updated_at_ms };
+      if (idx >= 0) memDb.credentials[idx] = rec;
+      else memDb.credentials.push(rec);
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.includes("FROM credentials WHERE workspace_id = $1 AND vault_id = $2 AND credential_id = $3")) {
+      const rows = memDb.credentials.filter(
+        (c) => c.workspace_id === params[0] && c.vault_id === params[1] && c.credential_id === params[2],
+      );
+      return { rows, rowCount: rows.length };
+    }
+    if (s.includes("FROM credentials WHERE workspace_id = $1 AND vault_id = $2")) {
+      const rows = memDb.credentials.filter((c) => c.workspace_id === params[0] && c.vault_id === params[1]);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.startsWith("DELETE FROM credentials")) {
+      const before = memDb.credentials.length;
+      memDb.credentials = memDb.credentials.filter(
+        (c) => !(c.workspace_id === params[0] && c.vault_id === params[1] && c.credential_id === params[2]),
+      );
+      return { rows: [], rowCount: before - memDb.credentials.length };
+    }
+    if (s.startsWith("INSERT INTO skills")) {
+      const [workspace_id, skill_id, name, created_at_ms, updated_at_ms] = params;
+      memDb.skills.push({ workspace_id, skill_id, name, latest_version: 1, created_at_ms, updated_at_ms });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.startsWith("UPDATE skills SET")) {
+      const [workspace_id, skill_id, name, nextVer, updated_at_ms, curVer] = params;
+      const item = memDb.skills.find(
+        (k) => k.workspace_id === workspace_id && k.skill_id === skill_id && k.latest_version === curVer,
+      );
+      if (!item) return { rows: [], rowCount: 0 };
+      item.name = name;
+      item.latest_version = nextVer;
+      item.updated_at_ms = updated_at_ms;
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.includes("FROM skills WHERE workspace_id = $1 AND skill_id = $2")) {
+      const rows = memDb.skills.filter((k) => k.workspace_id === params[0] && k.skill_id === params[1]);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.includes("FROM skills WHERE workspace_id = $1")) {
+      return { rows: memDb.skills, rowCount: memDb.skills.length };
+    }
+    if (s.startsWith("INSERT INTO skill_versions")) {
+      const [workspace_id, skill_id, version, blob_key, sha256, created_at_ms] = params;
+      memDb.skill_versions.push({ workspace_id, skill_id, version, blob_key, sha256, created_at_ms });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.includes("FROM skill_versions")) {
+      const rows = memDb.skill_versions
+        .filter((v) => v.workspace_id === params[0] && v.skill_id === params[1])
+        .sort((a, b) => b.version - a.version);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.startsWith("INSERT INTO files")) {
+      const [workspace_id, file_id, filename, mime_type, size_bytes, blob_key, sha256, created_at_ms] = params;
+      memDb.files.push({ workspace_id, file_id, filename, mime_type, size_bytes, blob_key, sha256, created_at_ms });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.includes("FROM files WHERE workspace_id = $1 AND file_id = $2")) {
+      const rows = memDb.files.filter((f) => f.workspace_id === params[0] && f.file_id === params[1]);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.includes("FROM files WHERE workspace_id = $1")) {
+      return { rows: memDb.files, rowCount: memDb.files.length };
+    }
+    if (s.startsWith("INSERT INTO memory_stores")) {
+      const [workspace_id, store_id, name, description, created_at_ms, updated_at_ms] = params;
+      memDb.memory_stores.push({ workspace_id, store_id, name, description, created_at_ms, updated_at_ms });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.includes("FROM memory_stores WHERE workspace_id = $1 AND store_id = $2")) {
+      const rows = memDb.memory_stores.filter((m) => m.workspace_id === params[0] && m.store_id === params[1]);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.includes("FROM memory_stores WHERE workspace_id = $1")) {
+      return { rows: memDb.memory_stores, rowCount: memDb.memory_stores.length };
+    }
+    if (s.startsWith("INSERT INTO memories")) {
+      const [workspace_id, store_id, memory_id, path, content_sha256, size_bytes, updated_at_ms] = params;
+      memDb.memories.push({ workspace_id, store_id, memory_id, path, content_sha256, size_bytes, version: 1, updated_at_ms });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.startsWith("UPDATE memories SET")) {
+      const [workspace_id, store_id, memory_id, content_sha256, size_bytes, nextVer, updated_at_ms, curVer] = params;
+      const m = memDb.memories.find(
+        (x) => x.workspace_id === workspace_id && x.store_id === store_id && x.memory_id === memory_id && x.version === curVer,
+      );
+      if (!m) return { rows: [], rowCount: 0 };
+      m.content_sha256 = content_sha256;
+      m.size_bytes = size_bytes;
+      m.version = nextVer;
+      m.updated_at_ms = updated_at_ms;
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.includes("FROM memories WHERE workspace_id = $1 AND store_id = $2 AND path = $3")) {
+      const rows = memDb.memories.filter(
+        (m) => m.workspace_id === params[0] && m.store_id === params[1] && m.path === params[2],
+      );
+      return { rows, rowCount: rows.length };
+    }
+    if (s.includes("FROM memories WHERE workspace_id = $1 AND store_id = $2")) {
+      const rows = memDb.memories.filter((m) => m.workspace_id === params[0] && m.store_id === params[1]);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.startsWith("INSERT INTO memory_versions")) {
+      const [workspace_id, store_id, memory_id, version_id, version, content_sha256, inline_content, created_at_ms] = params;
+      memDb.memory_versions.push({
+        workspace_id,
+        store_id,
+        memory_id,
+        version_id,
+        version,
+        content_sha256,
+        inline_content,
+        redacted_at_ms: null,
+        created_at_ms,
+      });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.startsWith("UPDATE memory_versions SET content_sha256 = NULL")) {
+      const [workspace_id, store_id, version_id, nowMs] = params;
+      const v = memDb.memory_versions.find(
+        (x) => x.workspace_id === workspace_id && x.store_id === store_id && x.version_id === version_id,
+      );
+      if (!v) return { rows: [], rowCount: 0 };
+      v.content_sha256 = null;
+      v.inline_content = null;
+      v.redacted_at_ms = v.redacted_at_ms ?? nowMs;
+      return { rows: [v], rowCount: 1 };
+    }
+    if (s.includes("FROM memory_versions WHERE workspace_id = $1 AND store_id = $2 AND memory_id = $3")) {
+      const rows = memDb.memory_versions
+        .filter((v) => v.workspace_id === params[0] && v.store_id === params[1] && v.memory_id === params[2])
+        .sort((a, b) => b.version - a.version);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.includes("FROM usage_events")) {
+      return { rows: memDb.usage_events, rowCount: memDb.usage_events.length };
+    }
+    return { rows: [], rowCount: 0 };
+  };
+  const crudPool = {
+    connect: async () => ({ query: crudQuery, release: () => {} }),
+    query: crudQuery,
+  };
+  const crudOpts = { env: { OPENMA_VAULT_KEK: "test-kek-32b" }, pool: crudPool, blobPort: memBlobs };
+  const jsonHeaders = { ...authHeaders, "content-type": "application/json" };
+
+  // Vault + zero-leak credential CRUD
+  const vRes = await handleRequest(
+    new Request("https://local.test/v1/vaults", { method: "POST", headers: jsonHeaders, body: JSON.stringify({ name: "Prod Vault" }) }),
+    crudOpts,
+  );
+  assert.equal(vRes.status, 201);
+  const vRec = await vRes.json();
+  const cRes = await handleRequest(
+    new Request(`https://local.test/v1/vaults/${vRec.vault_id}/credentials`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ kind: "bearer", display_name: "GitHub PAT", secret: { token: "ghp_super_secret" } }),
+    }),
+    crudOpts,
+  );
+  assert.equal(cRes.status, 201);
+  const cRec = await cRes.json();
+  assert.equal(cRec.secret, undefined, "credential response must NEVER echo plaintext secret");
+  assert.equal(cRec.ciphertext, undefined, "credential response must NEVER echo ciphertext");
+  assert.ok(memDb.credentials[0].ciphertext.startsWith("v1:"), "stored credential must be AES-256-GCM sealed");
+  const cDelRes = await handleRequest(
+    new Request(`https://local.test/v1/vaults/${vRec.vault_id}/credentials/${cRec.credential_id}`, {
+      method: "DELETE",
+      headers: authHeaders,
+    }),
+    crudOpts,
+  );
+  assert.equal(cDelRes.status, 200);
+  assert.equal((await cDelRes.json()).deleted, true);
+
+  // Memory Store + CAS v1 -> v2 + stale CAS 409 + Redaction
+  const msRes = await handleRequest(
+    new Request("https://local.test/v1/memory-stores", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ name: "Runbooks", description: "Ops priors" }),
+    }),
+    crudOpts,
+  );
+  assert.equal(msRes.status, 201);
+  const msRec = await msRes.json();
+  const m1Res = await handleRequest(
+    new Request(`https://local.test/v1/memory-stores/${msRec.store_id}/memories`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path: "/ops/deploy.md", content: "step 1" }),
+    }),
+    crudOpts,
+  );
+  assert.equal(m1Res.status, 201);
+  const m1 = await m1Res.json();
+  assert.equal(m1.memory.path, "ops/deploy.md");
+  const staleCasRes = await handleRequest(
+    new Request(`https://local.test/v1/memory-stores/${msRec.store_id}/memories`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path: "ops/deploy.md", content: "stale", expected_version: 99 }),
+    }),
+    crudOpts,
+  );
+  assert.equal(staleCasRes.status, 409);
+  const m2Res = await handleRequest(
+    new Request(`https://local.test/v1/memory-stores/${msRec.store_id}/memories`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path: "ops/deploy.md", content: "step 2", expected_version: 1 }),
+    }),
+    crudOpts,
+  );
+  assert.equal(m2Res.status, 200);
+  const m2 = await m2Res.json();
+  assert.equal(m2.memory.version, 2);
+  const redRes = await handleRequest(
+    new Request(`https://local.test/v1/memory-stores/${msRec.store_id}/versions/${m2.version.version_id}/redact`, {
+      method: "POST",
+      headers: authHeaders,
+    }),
+    crudOpts,
+  );
+  assert.equal(redRes.status, 200);
+  const redRec = await redRes.json();
+  assert.equal(redRec.inline_content, null);
+  assert.equal(redRec.content_sha256, null);
+  assert.ok(redRec.redacted_at_ms > 0);
+
+  // Skill v1 -> v2 + versions list
+  const sk1Res = await handleRequest(
+    new Request("https://local.test/v1/skills", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ skill_id: "sk_deploy", name: "Deploy", content: "# v1" }),
+    }),
+    crudOpts,
+  );
+  assert.equal(sk1Res.status, 201);
+  const sk2Res = await handleRequest(
+    new Request("https://local.test/v1/skills", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ skill_id: "sk_deploy", name: "Deploy v2", content: "# v2" }),
+    }),
+    crudOpts,
+  );
+  assert.equal(sk2Res.status, 200);
+  assert.equal((await sk2Res.json()).skill.latest_version, 2);
+  const skVers = await (
+    await handleRequest(new Request("https://local.test/v1/skills/sk_deploy/versions", { headers: authHeaders }), crudOpts)
+  ).json();
+  assert.equal(skVers.data.length, 2);
+
+  // File upload + BlobPort content preview
+  const fRes = await handleRequest(
+    new Request("https://local.test/v1/files", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ filename: "hello.txt", mime_type: "text/plain", content: "Hello Blob!" }),
+    }),
+    crudOpts,
+  );
+  assert.equal(fRes.status, 201);
+  const fRec = await fRes.json();
+  const fPreview = await (
+    await handleRequest(
+      new Request(`https://local.test/v1/files/${fRec.file_id}?include_content=true`, { headers: authHeaders }),
+      crudOpts,
+    )
+  ).json();
+  assert.equal(fPreview.content, "Hello Blob!");
+
+  // Usage totals
+  const uJson = await (
+    await handleRequest(new Request("https://local.test/v1/usage", { headers: authHeaders }), crudOpts)
+  ).json();
+  assert.equal(uJson.totals.events_count, 1);
+  assert.equal(uJson.totals.input_tokens, 150);
+  assert.equal(uJson.totals.cost_picodollars, 1_200_000_000);
+
   console.log(
-    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak} | blob_tiering=ok`,
+    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak} | blob_tiering=ok | kernel_crud=ok`,
   );
 }
 
