@@ -51,6 +51,8 @@ jobs:
           node conformance/llm-oracle/run-llm-oracle.mjs --no-ilvm
       - name: Install cloud shell Hono dependencies & run Vercel + Cloudflare local E2E suites
         run: |
+          cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/vercel/src/openma_wasm.wasm
+          cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/cloudflare/src/openma_wasm.wasm
           npm --prefix deploy/vercel ci
           npm --prefix deploy/cloudflare ci
           node deploy/vercel/test-local.mjs
