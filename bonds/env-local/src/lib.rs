@@ -22,7 +22,7 @@ use openma_core::pomdp::{Action, ActionEffectClass, Environment, Observation};
 use crate::generated::environment_bond_lease_v1 as ebl;
 pub use speculative_hs::{
     HsCapabilities, SpeculativeBatchReport, SpeculativeHsMode, SpeculativeTrace,
-    execute_bash_batch_speculative,
+    execute_bash_batch_speculative, execute_readonly_staging_command,
 };
 
 const MAX_OUTPUT_CHARS: usize = 4096;
@@ -593,6 +593,54 @@ mod tests {
         assert!(!had_nul);
         assert_eq!(clean.chars().count(), MAX_OUTPUT_CHARS);
         assert!(clean.ends_with('😀'));
+
+        let _ = bond.release_and_tombstone();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn readonly_staging_verify_command_never_mutates_primary_workspace() {
+        let dir = std::env::temp_dir().join(format!(
+            "openma_grader_cow_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bond = LocalEnvironmentBond::provision_and_claim(dir.clone()).expect("provision");
+        std::fs::write(bond.root().join("keep.txt"), "original-truth").unwrap();
+
+        let obs = execute_readonly_staging_command(
+            bond.root(),
+            &Action {
+                id: "verify_1".into(),
+                kind: "verify_command".into(),
+                effect_class: ActionEffectClass::Epistemic,
+                estimated_cost_picodollars: 0,
+                params: serde_json::json!({
+                    "command": "cat keep.txt && echo hacked > keep.txt && echo junk > new_junk.txt"
+                }),
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        match obs {
+            Observation::Deterministic { payload, .. } => {
+                assert_eq!(payload["exit_code"].as_i64(), Some(0));
+                assert_eq!(payload["stdout"].as_str(), Some("original-truth"));
+                assert_eq!(payload["cow_staging_discarded"].as_bool(), Some(true));
+            }
+            other => panic!("expected deterministic obs, got {other:?}"),
+        }
+
+        // Real workspace MUST be 100% untouched (`INV-S16`)!
+        assert_eq!(
+            std::fs::read_to_string(bond.root().join("keep.txt")).unwrap(),
+            "original-truth"
+        );
+        assert!(!bond.root().join("new_junk.txt").exists());
 
         let _ = bond.release_and_tombstone();
         let _ = std::fs::remove_dir_all(&dir);

@@ -706,6 +706,62 @@ export function createKernelApp(adapter) {
     return jsonResp({ ...head, ...extra });
   });
 
+  // 7d. AMA Session Outcomes summary (`GET /v1/sessions/:id/outcomes`, event-sourced SSoT)
+  app.get("/v1/sessions/:sessionId/outcomes", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sessionId = c.req.param("sessionId");
+    if (!(await storage.sessionExists(principal.workspaceId, sessionId))) {
+      return errorResp(404, "not_found", "session not found");
+    }
+    const hotStore = storage.forSession(principal.workspaceId, sessionId);
+    const blobPort = getBlobPort(c);
+    const events = await readSessionEventsViaHotStore(hotStore, {}, 2000, { blobPort });
+    let activeOutcome = null;
+    const evaluations = [];
+    for (const ev of events) {
+      if (ev.thread_id !== "main" && ev.thread_id !== "sthr_primary") continue;
+      const p = ev.payload || {};
+      if (ev.event_type === "user.define_outcome") {
+        const oid = String(p.outcome_id || p.id || ev.event_id).trim();
+        const maxIter = Math.min(
+          20,
+          Math.max(1, Number(p.max_iterations ?? p.maxIterations ?? 3) || 3),
+        );
+        activeOutcome = {
+          outcome_id: oid,
+          outcome_seq: Number(ev.thread_seq),
+          description: String(p.description || p.text || "").trim(),
+          rubric: p.rubric ?? null,
+          max_iterations: maxIter,
+          current_iteration: 0,
+        };
+      } else if (ev.event_type === "span.outcome_evaluation_end") {
+        const oid = String(p.outcome_id || "");
+        const result = String(p.result || "failed");
+        const iteration = Number(p.iteration ?? 0);
+        evaluations.push({
+          outcome_id: oid,
+          result,
+          iteration,
+          explanation: String(p.explanation || p.feedback || ""),
+          grader_thread_id: p.grader_thread_id ?? null,
+          evidence: Array.isArray(p.evidence) ? p.evidence : [],
+          completeness: p.completeness || "complete",
+          usage: p.usage || null,
+        });
+        if (activeOutcome && (!oid || activeOutcome.outcome_id === oid)) {
+          if (result === "needs_revision") {
+            activeOutcome.current_iteration = iteration + 1;
+          } else {
+            activeOutcome = null;
+          }
+        }
+      }
+    }
+    return jsonResp({ active_outcome: activeOutcome, evaluations });
+  });
+
   // 8. Explicit Compaction Cutover (`POST /v1/sessions/:id/compact`, INV-S11)
   app.post("/v1/sessions/:sessionId/compact", async (c) => {
     const principal = c.get("principal");

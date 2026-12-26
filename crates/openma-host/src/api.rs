@@ -154,6 +154,10 @@ pub fn build_router(state: AppState) -> Router {
             get(list_session_threads_route),
         )
         .route(
+            "/v1/sessions/{session_id}/outcomes",
+            get(get_session_outcomes_route),
+        )
+        .route(
             "/v1/sessions/{session_id}/threads/{thread_id}",
             get(get_thread_head),
         )
@@ -1066,6 +1070,35 @@ async fn list_session_threads_route(
         }
         Err(e) => map_storage_err(e),
     }
+}
+
+async fn get_session_outcomes_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if state
+        .storage
+        .get_session(&principal.workspace_id, &session_id)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "session not found");
+    }
+    let key = ThreadKey::new(&principal.workspace_id, &session_id, "main");
+    let events = match state.storage.list_thread_events(&key, 0).await {
+        Ok(evs) => evs,
+        Err(StorageError::NotFound(_)) => Vec::new(),
+        Err(e) => return map_storage_err(e),
+    };
+    let summary = openma_core::pomdp::summarize_session_outcomes(&events);
+    Json(summary).into_response()
 }
 
 async fn archive_thread_route(

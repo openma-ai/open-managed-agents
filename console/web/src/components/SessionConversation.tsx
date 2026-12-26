@@ -1,4 +1,8 @@
-import type { ProjectedToolCall, ProjectedTurn } from "@openma/console-engine";
+import type {
+  ProjectedOutcomeEvaluation,
+  ProjectedToolCall,
+  ProjectedTurn,
+} from "@openma/console-engine";
 import { type FormEvent, type KeyboardEvent, useRef, useState } from "react";
 import {
   CheckCircleIcon,
@@ -154,6 +158,115 @@ function ToolCallCard({ tool }: { readonly tool: ProjectedToolCall }) {
   );
 }
 
+function OutcomeEvaluationCard({
+  outcome,
+}: {
+  readonly outcome: ProjectedOutcomeEvaluation;
+}) {
+  const [open, setOpen] = useState(
+    outcome.status === "running" || outcome.status === "needs_revision",
+  );
+
+  const badge =
+    outcome.status === "satisfied" ? (
+      <span className="inline-flex items-center gap-1 rounded-full bg-success-subtle px-2 py-0.5 text-[11px] font-medium text-success">
+        <CheckCircleIcon className="size-3.5" />
+        Satisfied
+      </span>
+    ) : outcome.status === "needs_revision" ? (
+      <span className="inline-flex items-center gap-1 rounded-full bg-warning-subtle px-2 py-0.5 text-[11px] font-medium text-warning">
+        <ClockIcon className="size-3.5" />
+        Needs Revision
+      </span>
+    ) : outcome.status === "running" ? (
+      <span className="inline-flex items-center gap-1 rounded-full bg-info-subtle px-2 py-0.5 text-[11px] font-medium text-info">
+        <ClockIcon className="size-3.5 animate-pulse" />
+        Grading…
+      </span>
+    ) : outcome.status === "interrupted" ? (
+      <span className="inline-flex items-center gap-1 rounded-full bg-warning-subtle px-2 py-0.5 text-[11px] font-medium text-warning">
+        <SquareIcon className="size-3" />
+        Interrupted
+      </span>
+    ) : (
+      <span className="inline-flex items-center gap-1 rounded-full bg-danger-subtle px-2 py-0.5 text-[11px] font-medium text-danger">
+        <XCircleIcon className="size-3.5" />
+        {outcome.status === "max_iterations_reached" ? "Max Iterations" : "Failed"}
+      </span>
+    );
+
+  return (
+    <div className="w-full max-w-2xl rounded-lg border border-border bg-bg-surface/80">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex w-full cursor-pointer items-center justify-between gap-3 px-3 py-2 text-left"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="truncate font-mono text-xs font-medium text-fg">
+            Outcome · {outcome.outcomeId}
+          </span>
+          <span className="rounded bg-bg px-1.5 py-0.5 font-mono text-[10px] text-fg-subtle">
+            iter {outcome.iteration + 1}
+            {outcome.maxIterations ? `/${outcome.maxIterations}` : ""}
+          </span>
+          {badge}
+        </div>
+        <ChevronRightIcon
+          className={`size-3.5 shrink-0 text-fg-subtle transition-transform ${
+            open ? "rotate-90" : ""
+          }`}
+        />
+      </button>
+
+      {open && (
+        <div className="space-y-2 border-t border-border/60 px-3 py-2.5 text-xs">
+          {outcome.explanation && (
+            <p className="whitespace-pre-wrap break-words leading-5 text-fg">
+              {outcome.explanation}
+            </p>
+          )}
+          {outcome.evidence.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {outcome.evidence.map((ev, idx) => (
+                <span
+                  key={`${ev.kind}:${ev.target}:${idx}`}
+                  className="inline-flex items-center gap-1 rounded bg-bg px-2 py-0.5 font-mono text-[11px] text-fg-muted"
+                  title={ev.summary}
+                >
+                  <span>{ev.kind}:</span>
+                  <span className="max-w-[200px] truncate text-fg">{ev.target}</span>
+                  {ev.exit_code !== undefined && (
+                    <span className={ev.exit_code === 0 ? "text-success" : "text-danger"}>
+                      ({ev.exit_code})
+                    </span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+          {outcome.graderThread && outcome.graderThread.tools.length > 0 && (
+            <div className="space-y-1.5 border-l border-border pl-2.5">
+              <div className="flex items-center justify-between text-[11px] text-fg-subtle">
+                <span className="font-mono">
+                  Grader Thread · {outcome.graderThread.threadId}
+                </span>
+                <span className="rounded bg-bg px-1.5 py-0.5 font-mono text-[10px]">
+                  shield:{outcome.graderThread.shieldLevel ?? "read_only"}
+                </span>
+              </div>
+              {outcome.graderThread.tools.map((tool) => (
+                <ToolCallCard key={`${outcome.graderThread!.threadId}:${tool.id}`} tool={tool} />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TurnView({ turn }: { readonly turn: ProjectedTurn }) {
   const [processOpen, setProcessOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -233,6 +346,14 @@ function TurnView({ turn }: { readonly turn: ProjectedTurn }) {
         {turn.assistantText && (
           <div className="min-w-0 text-[14px] leading-7 text-fg">
             <p className="whitespace-pre-wrap break-words">{turn.assistantText}</p>
+          </div>
+        )}
+
+        {turn.outcomes.length > 0 && (
+          <div className="space-y-2 pt-0.5">
+            {turn.outcomes.map((outcome) => (
+              <OutcomeEvaluationCard key={outcome.id} outcome={outcome} />
+            ))}
           </div>
         )}
 

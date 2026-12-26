@@ -488,4 +488,181 @@ describe("Console v2 headless turn projection", () => {
     expect(turns[0]!.status).toBe("awaiting");
     expect(turns[0]!.tools[0]!.status).toBe("running");
   });
+
+  it("projects multi-iteration outcome evaluations with nested ReadOnly grader child threads", () => {
+    const events: LiveEventRecord[] = [
+      mkEvent({
+        event_id: "u1",
+        thread_id: "main",
+        thread_seq: 1,
+        event_type: "user.message",
+        payload: { text: "Implement health check and verify tests" },
+        created_at_ms: 1000,
+      }),
+      mkEvent({
+        event_id: "u2",
+        thread_id: "main",
+        thread_seq: 2,
+        event_type: "user.define_outcome",
+        payload: { outcome_id: "out_health", description: "Health file exists with OK", max_iterations: 3 },
+        created_at_ms: 1001,
+      }),
+      mkEvent({
+        event_id: "m1",
+        thread_id: "main",
+        thread_seq: 3,
+        event_type: "agent.message",
+        payload: { content: { text: "First draft done." } },
+        created_at_ms: 1100,
+      }),
+      mkEvent({
+        event_id: "oevs_0",
+        thread_id: "main",
+        thread_seq: 4,
+        event_type: "span.outcome_evaluation_start",
+        payload: {
+          outcome_id: "out_health",
+          iteration: 0,
+          max_iterations: 3,
+          description: "Health file exists with OK",
+          grader_thread_id: "eval_out_health_i0",
+        },
+        created_at_ms: 1110,
+      }),
+      mkEvent({
+        event_id: "thrc_0",
+        thread_id: "main",
+        thread_seq: 5,
+        event_type: "session.thread_created",
+        payload: {
+          child_thread_id: "eval_out_health_i0",
+          parent_thread_id: "main",
+          call_id: "oevs_0",
+          agent_id: "outcome_grader",
+          agent_name: "Outcome Grader",
+          role: "outcome_grader",
+          shield_level: "read_only",
+          task: "Health file exists with OK",
+        },
+        created_at_ms: 1111,
+      }),
+      mkEvent({
+        event_id: "g0_1",
+        thread_id: "eval_out_health_i0",
+        thread_seq: 1,
+        event_type: "agent.tool_use",
+        payload: { call_id: "vc_0", name: "verify_command", input: { command: "cat health.txt" } },
+        created_at_ms: 1120,
+      }),
+      mkEvent({
+        event_id: "g0_2",
+        thread_id: "eval_out_health_i0",
+        thread_seq: 2,
+        event_type: "agent.tool_result",
+        payload: { call_id: "vc_0", name: "verify_command", output: { exit_code: 1 } },
+        created_at_ms: 1130,
+      }),
+      mkEvent({
+        event_id: "g0_3",
+        thread_id: "eval_out_health_i0",
+        thread_seq: 3,
+        event_type: "session.thread_status_idle",
+        payload: { thread_id: "eval_out_health_i0", stop_reason: "end_turn", interrupted: false },
+        created_at_ms: 1140,
+      }),
+      mkEvent({
+        event_id: "oeve_0",
+        thread_id: "main",
+        thread_seq: 6,
+        event_type: "span.outcome_evaluation_end",
+        payload: {
+          outcome_id: "out_health",
+          outcome_evaluation_start_id: "oevs_0",
+          result: "needs_revision",
+          iteration: 0,
+          explanation: "health.txt is missing",
+          grader_thread_id: "eval_out_health_i0",
+          evidence: [{ kind: "command", target: "cat health.txt", exit_code: 1, summary: "missing" }],
+        },
+        created_at_ms: 1150,
+      }),
+      mkEvent({
+        event_id: "orev_1",
+        thread_id: "main",
+        thread_seq: 7,
+        event_type: "user.outcome_revision",
+        payload: { outcome_id: "out_health", iteration: 1, text: "Please create health.txt" },
+        created_at_ms: 1155,
+      }),
+      mkEvent({
+        event_id: "m2",
+        thread_id: "main",
+        thread_seq: 8,
+        event_type: "agent.message",
+        payload: { content: { text: "Created health.txt with OK." } },
+        created_at_ms: 1200,
+      }),
+      mkEvent({
+        event_id: "oevs_1",
+        thread_id: "main",
+        thread_seq: 9,
+        event_type: "span.outcome_evaluation_start",
+        payload: {
+          outcome_id: "out_health",
+          iteration: 1,
+          max_iterations: 3,
+          grader_thread_id: "eval_out_health_i1",
+        },
+        created_at_ms: 1210,
+      }),
+      mkEvent({
+        event_id: "oeve_1",
+        thread_id: "main",
+        thread_seq: 10,
+        event_type: "span.outcome_evaluation_end",
+        payload: {
+          outcome_id: "out_health",
+          outcome_evaluation_start_id: "oevs_1",
+          result: "satisfied",
+          iteration: 1,
+          explanation: "Verified OK in health.txt",
+          grader_thread_id: "eval_out_health_i1",
+          evidence: [{ kind: "file", target: "health.txt", summary: "read 2 bytes" }],
+        },
+        created_at_ms: 1250,
+      }),
+      mkEvent({
+        event_id: "idle_1",
+        thread_id: "main",
+        thread_seq: 11,
+        event_type: "session.status_idle",
+        payload: { stop_reason: "end_turn" },
+        created_at_ms: 1260,
+      }),
+    ];
+
+    const turns = projectEventsToTurns(events);
+    expect(turns).toHaveLength(1);
+    const turn = turns[0]!;
+    expect(turn.outcomes).toHaveLength(2);
+    expect(turn.outcomes[0]).toMatchObject({
+      outcomeId: "out_health",
+      iteration: 0,
+      status: "needs_revision",
+      explanation: "health.txt is missing",
+      graderThreadId: "eval_out_health_i0",
+    });
+    expect(turn.outcomes[0]!.graderThread?.tools).toHaveLength(1);
+    expect(turn.outcomes[0]!.graderThread?.tools[0]).toMatchObject({
+      id: "vc_0",
+      name: "verify_command",
+      status: "completed",
+    });
+    expect(turn.outcomes[1]).toMatchObject({
+      outcomeId: "out_health",
+      iteration: 1,
+      status: "satisfied",
+      explanation: "Verified OK in health.txt",
+    });
+  });
 });

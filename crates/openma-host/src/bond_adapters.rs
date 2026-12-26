@@ -15,6 +15,7 @@ use openma_bond_code_mode::{DurableCodeExecutor, parse_code_mode_script};
 #[cfg(feature = "bond-env-local")]
 use openma_bond_env_local::{
     LocalEnvironmentBond, SpeculativeHsMode, execute_bash_batch_speculative,
+    execute_readonly_staging_command,
 };
 #[cfg(feature = "bond-matter")]
 use openma_bond_matter::{
@@ -102,6 +103,14 @@ impl EnvironmentSession for LocalEnvSessionAdapter {
         )
         .await;
         Some(obs)
+    }
+
+    async fn step_readonly_staging_async(
+        &self,
+        action: &Action,
+        default_timeout: Duration,
+    ) -> Observation {
+        execute_readonly_staging_command(self.bond.root(), action, default_timeout).await
     }
 }
 

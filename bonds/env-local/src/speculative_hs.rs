@@ -223,6 +223,125 @@ fn copy_workspace_to_staging(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+struct EphemeralStagingGuard(PathBuf);
+
+impl Drop for EphemeralStagingGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Executes a verification command inside an ephemeral CoW staging snapshot of `root`
+/// and unconditionally discards the staging directory (including on async cancel / `Drop`).
+/// Guarantees ZERO mutation of the primary workspace (`INV-S16`) while letting Outcome Graders
+/// run real verification commands (`cargo test`, `pytest`, `git diff`, shell checks).
+pub async fn execute_readonly_staging_command(
+    root: &Path,
+    action: &Action,
+    default_timeout: Duration,
+) -> Observation {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let cmd = action
+        .params
+        .get("command")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if cmd.is_empty() {
+        return Observation::Deterministic {
+            action_id: action.id.clone(),
+            payload: serde_json::json!({ "error": "verify_command requires non-empty `command`" }),
+            cost_picodollars: 0,
+        };
+    }
+
+    let timeout_ms = action
+        .params
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .map(Duration::from_millis)
+        .unwrap_or(default_timeout);
+
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging_dir = std::env::temp_dir().join(format!(
+        "openma_grader_cow_{}_{}_{}",
+        std::process::id(),
+        stamp,
+        seq
+    ));
+    let _cleanup = EphemeralStagingGuard(staging_dir.clone());
+
+    if let Err(err) = copy_workspace_to_staging(root, &staging_dir) {
+        return Observation::Deterministic {
+            action_id: action.id.clone(),
+            payload: serde_json::json!({
+                "error": format!("failed to prepare CoW verification snapshot: {err}")
+            }),
+            cost_picodollars: 0,
+        };
+    }
+
+    let child = match tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(&staging_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Observation::Ambiguous {
+                action_id: action.id.clone(),
+                reason: format!("verify_command spawn failed: {e}"),
+            };
+        }
+    };
+
+    let output = match tokio::time::timeout(timeout_ms, child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            return Observation::Ambiguous {
+                action_id: action.id.clone(),
+                reason: format!("verify_command io error: {e}"),
+            };
+        }
+        Err(_) => {
+            return Observation::Ambiguous {
+                action_id: action.id.clone(),
+                reason: format!("verify_command timed out after {}ms", timeout_ms.as_millis()),
+            };
+        }
+    };
+
+    let stdout_raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr_raw = String::from_utf8_lossy(&output.stderr).into_owned();
+    let (stdout, out_trunc, out_nul) =
+        crate::LocalEnvironmentBond::sanitize_event_text(&stdout_raw, Some(4096));
+    let (stderr, err_trunc, err_nul) =
+        crate::LocalEnvironmentBond::sanitize_event_text(&stderr_raw, Some(4096));
+
+    Observation::Deterministic {
+        action_id: action.id.clone(),
+        payload: serde_json::json!({
+            "exit_code": output.status.code().unwrap_or(-1),
+            "stdout": stdout,
+            "stderr": stderr,
+            "truncated": out_trunc || err_trunc,
+            "nul_sanitized": out_nul || err_nul,
+            "cow_staging_discarded": true,
+        }),
+        cost_picodollars: 0,
+    }
+}
+
 /// Computes exact `(modified_or_created, deleted)` relative file paths between `before` and `after`.
 fn diff_tree_changes(
     before: &BTreeMap<String, (u64, u128)>,
