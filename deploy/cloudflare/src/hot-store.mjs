@@ -190,6 +190,7 @@ export async function runAdversarialCasSelfTest(db, workspaceId, sessionId, next
       leaseAfterPark.owner_id === null &&
       woken.head.phase === "idle" &&
       woken.head.ready_kind === "immediate" &&
+      frozen.phase === "frozen" &&
       Number(frozen.archived_seq) === 2 &&
       gcDeleted === 2 &&
       Number(remainingAfterGc?.cnt) === 0,

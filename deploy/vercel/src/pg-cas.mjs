@@ -31,7 +31,7 @@ export const SQL_INSERT_EVENT =
   "INSERT INTO session_events (workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms) VALUES ($1::text, $2::text, $3::text, $4::bigint, $5::text, $6::text, $7::text, $8::text, $9::bigint)";
 
 export const SQL_ADVANCE_HEAD_ON_USER_APPEND =
-  "UPDATE session_threads SET applied_seq = $1::bigint, ready_kind = CASE WHEN (phase = 'requires_action' AND $2::integer > 0 AND open_calls_count <= $3::integer) OR (phase = 'idle' AND (CASE WHEN $4::bigint > last_input_seq THEN $5::bigint ELSE last_input_seq END) > consumed_input_seq) THEN 'immediate' ELSE ready_kind END, wake_at_ms = CASE WHEN (phase = 'requires_action' AND $6::integer > 0 AND open_calls_count <= $7::integer) OR (phase = 'idle' AND (CASE WHEN $8::bigint > last_input_seq THEN $9::bigint ELSE last_input_seq END) > consumed_input_seq) THEN $10::bigint ELSE wake_at_ms END, phase = CASE WHEN phase = 'requires_action' AND $11::integer > 0 AND open_calls_count <= $12::integer THEN 'idle' ELSE phase END, open_calls_count = CASE WHEN $13::integer > 0 AND open_calls_count > $14::integer THEN open_calls_count - $15::integer WHEN $16::integer > 0 THEN 0 ELSE open_calls_count END, last_input_seq = CASE WHEN $17::bigint > last_input_seq THEN $18::bigint ELSE last_input_seq END, updated_at_ms = $19::bigint WHERE workspace_id = $20::text AND session_id = $21::text AND thread_id = $22::text AND applied_seq = $23::bigint";
+  "UPDATE session_threads SET applied_seq = $1::bigint, ready_kind = CASE WHEN (phase = 'requires_action' AND $2::integer > 0 AND open_calls_count <= $3::integer) OR (phase IN ('idle', 'frozen') AND (CASE WHEN $4::bigint > last_input_seq THEN $5::bigint ELSE last_input_seq END) > consumed_input_seq) THEN 'immediate' ELSE ready_kind END, wake_at_ms = CASE WHEN (phase = 'requires_action' AND $6::integer > 0 AND open_calls_count <= $7::integer) OR (phase IN ('idle', 'frozen') AND (CASE WHEN $8::bigint > last_input_seq THEN $9::bigint ELSE last_input_seq END) > consumed_input_seq) THEN $10::bigint ELSE wake_at_ms END, phase = CASE WHEN (phase = 'requires_action' AND $11::integer > 0 AND open_calls_count <= $12::integer) OR phase = 'frozen' THEN 'idle' ELSE phase END, open_calls_count = CASE WHEN $13::integer > 0 AND open_calls_count > $14::integer THEN open_calls_count - $15::integer WHEN $16::integer > 0 THEN 0 ELSE open_calls_count END, last_input_seq = CASE WHEN $17::bigint > last_input_seq THEN $18::bigint ELSE last_input_seq END, updated_at_ms = $19::bigint WHERE workspace_id = $20::text AND session_id = $21::text AND thread_id = $22::text AND applied_seq = $23::bigint";
 
 export const SQL_EPOCH_GUARD_CHECK =
   "UPDATE session_thread_leases SET last_heartbeat_ms = (SELECT CASE WHEN epoch = $1::bigint AND owner_id = $2::text THEN $3::bigint ELSE NULL END) WHERE workspace_id = $4::text AND session_id = $5::text AND thread_id = $6::text";
@@ -52,7 +52,7 @@ export const SQL_COMMIT_COMPACTION_BASE =
   "UPDATE session_threads SET applied_seq = $1::bigint, base_seq = $2::bigint, settled_seq = CASE WHEN settled_seq = $3::bigint THEN $4::bigint ELSE settled_seq END, calls_settled_seq = CASE WHEN calls_settled_seq = $5::bigint THEN $6::bigint ELSE calls_settled_seq END, updated_at_ms = $7::bigint WHERE workspace_id = $8::text AND session_id = $9::text AND thread_id = $10::text AND applied_seq = $11::bigint AND base_seq = $12::bigint AND open_calls_count = 0 AND $13::bigint > base_seq AND $14::bigint <= settled_seq AND $15::bigint <= calls_settled_seq";
 
 export const SQL_COMMIT_ARCHIVE_WATERMARK =
-  "UPDATE session_threads SET archived_seq = $1::bigint, archive_manifest_key = $2::text, updated_at_ms = $3::bigint WHERE workspace_id = $4::text AND session_id = $5::text AND thread_id = $6::text AND archived_seq = $7::bigint AND open_calls_count = 0 AND $8::bigint > archived_seq AND $9::bigint <= applied_seq AND $10::bigint <= settled_seq AND $11::bigint <= calls_settled_seq AND (($12::bigint = 0 AND $13::bigint <= base_seq) OR ($14::bigint = 1 AND phase = 'idle' AND settled_seq = applied_seq AND calls_settled_seq = applied_seq AND $15::bigint = applied_seq))";
+  "UPDATE session_threads SET archived_seq = $1::bigint, archive_manifest_key = $2::text, updated_at_ms = $3::bigint, phase = CASE WHEN $4::bigint = 1 THEN 'frozen' ELSE phase END WHERE workspace_id = $5::text AND session_id = $6::text AND thread_id = $7::text AND archived_seq = $8::bigint AND open_calls_count = 0 AND $9::bigint > archived_seq AND $10::bigint <= applied_seq AND $11::bigint <= settled_seq AND $12::bigint <= calls_settled_seq AND (($13::bigint = 0 AND $14::bigint <= base_seq) OR ($15::bigint = 1 AND phase = 'idle' AND settled_seq = applied_seq AND calls_settled_seq = applied_seq AND $16::bigint = applied_seq))";
 
 export const SQL_GC_ARCHIVED_EVENTS =
   "DELETE FROM session_events WHERE workspace_id = $1::text AND session_id = $2::text AND thread_id = $3::text AND thread_seq <= COALESCE((SELECT archived_seq FROM session_threads WHERE workspace_id = $4::text AND session_id = $5::text AND thread_id = $6::text), 0)";
@@ -121,6 +121,10 @@ export async function ensureSchema(pool) {
         await client.query(
           "ALTER TABLE session_threads ADD COLUMN IF NOT EXISTS archive_manifest_key TEXT",
         );
+        // Clean up superseded write-amplifying indexes on pre-existing deployments
+        await client.query("DROP INDEX IF EXISTS idx_st_ws_ready_wake");
+        await client.query("DROP INDEX IF EXISTS idx_st_ws_phase_updated");
+        await client.query("DROP INDEX IF EXISTS idx_se_session_time");
       } finally {
         client.release();
       }
@@ -553,6 +557,7 @@ export async function casCommitArchiveWatermark(
     nextArchivedSeq,
     manifestKey,
     nowMs,
+    freezeFlag,
     key.workspaceId,
     key.sessionId,
     key.threadId,

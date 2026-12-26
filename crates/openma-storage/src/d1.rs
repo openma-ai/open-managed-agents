@@ -451,6 +451,7 @@ pub fn build_commit_archive_watermark_batch(
             D1Param::Int(next),
             D1Param::Text(manifest_key.to_string()),
             D1Param::Int(now_ms),
+            D1Param::Int(freeze_flag),
             D1Param::Text(key.workspace_id.clone()),
             D1Param::Text(key.session_id.clone()),
             D1Param::Text(key.thread_id.clone()),

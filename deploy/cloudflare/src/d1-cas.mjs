@@ -15,7 +15,7 @@ export const SQL_INSERT_EVENT =
   "INSERT INTO session_events (workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 export const SQL_ADVANCE_HEAD_ON_USER_APPEND =
-  "UPDATE session_threads SET applied_seq = ?, ready_kind = CASE WHEN (phase = 'requires_action' AND ? > 0 AND open_calls_count <= ?) OR (phase = 'idle' AND (CASE WHEN ? > last_input_seq THEN ? ELSE last_input_seq END) > consumed_input_seq) THEN 'immediate' ELSE ready_kind END, wake_at_ms = CASE WHEN (phase = 'requires_action' AND ? > 0 AND open_calls_count <= ?) OR (phase = 'idle' AND (CASE WHEN ? > last_input_seq THEN ? ELSE last_input_seq END) > consumed_input_seq) THEN ? ELSE wake_at_ms END, phase = CASE WHEN phase = 'requires_action' AND ? > 0 AND open_calls_count <= ? THEN 'idle' ELSE phase END, open_calls_count = CASE WHEN ? > 0 AND open_calls_count > ? THEN open_calls_count - ? WHEN ? > 0 THEN 0 ELSE open_calls_count END, last_input_seq = CASE WHEN ? > last_input_seq THEN ? ELSE last_input_seq END, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND applied_seq = ?";
+  "UPDATE session_threads SET applied_seq = ?, ready_kind = CASE WHEN (phase = 'requires_action' AND ? > 0 AND open_calls_count <= ?) OR (phase IN ('idle', 'frozen') AND (CASE WHEN ? > last_input_seq THEN ? ELSE last_input_seq END) > consumed_input_seq) THEN 'immediate' ELSE ready_kind END, wake_at_ms = CASE WHEN (phase = 'requires_action' AND ? > 0 AND open_calls_count <= ?) OR (phase IN ('idle', 'frozen') AND (CASE WHEN ? > last_input_seq THEN ? ELSE last_input_seq END) > consumed_input_seq) THEN ? ELSE wake_at_ms END, phase = CASE WHEN (phase = 'requires_action' AND ? > 0 AND open_calls_count <= ?) OR phase = 'frozen' THEN 'idle' ELSE phase END, open_calls_count = CASE WHEN ? > 0 AND open_calls_count > ? THEN open_calls_count - ? WHEN ? > 0 THEN 0 ELSE open_calls_count END, last_input_seq = CASE WHEN ? > last_input_seq THEN ? ELSE last_input_seq END, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND applied_seq = ?";
 
 export const SQL_EPOCH_GUARD_CHECK =
   "UPDATE session_thread_leases SET last_heartbeat_ms = (SELECT CASE WHEN epoch = ? AND owner_id = ? THEN ? ELSE NULL END) WHERE workspace_id = ? AND session_id = ? AND thread_id = ?";
@@ -36,7 +36,7 @@ export const SQL_COMMIT_COMPACTION_BASE =
   "UPDATE session_threads SET applied_seq = ?, base_seq = ?, settled_seq = CASE WHEN settled_seq = ? THEN ? ELSE settled_seq END, calls_settled_seq = CASE WHEN calls_settled_seq = ? THEN ? ELSE calls_settled_seq END, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND applied_seq = ? AND base_seq = ? AND open_calls_count = 0 AND ? > base_seq AND ? <= settled_seq AND ? <= calls_settled_seq";
 
 export const SQL_COMMIT_ARCHIVE_WATERMARK =
-  "UPDATE session_threads SET archived_seq = ?, archive_manifest_key = ?, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND archived_seq = ? AND open_calls_count = 0 AND ? > archived_seq AND ? <= applied_seq AND ? <= settled_seq AND ? <= calls_settled_seq AND ((? = 0 AND ? <= base_seq) OR (? = 1 AND phase = 'idle' AND settled_seq = applied_seq AND calls_settled_seq = applied_seq AND ? = applied_seq))";
+  "UPDATE session_threads SET archived_seq = ?, archive_manifest_key = ?, updated_at_ms = ?, phase = CASE WHEN ? = 1 THEN 'frozen' ELSE phase END WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND archived_seq = ? AND open_calls_count = 0 AND ? > archived_seq AND ? <= applied_seq AND ? <= settled_seq AND ? <= calls_settled_seq AND ((? = 0 AND ? <= base_seq) OR (? = 1 AND phase = 'idle' AND settled_seq = applied_seq AND calls_settled_seq = applied_seq AND ? = applied_seq))";
 
 export const SQL_GC_ARCHIVED_EVENTS =
   "DELETE FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq <= COALESCE((SELECT archived_seq FROM session_threads WHERE workspace_id = ? AND session_id = ? AND thread_id = ?), 0)";
@@ -408,6 +408,7 @@ export async function casCommitArchiveWatermark(
       nextArchivedSeq,
       manifestKey,
       nowMs,
+      freezeFlag,
       key.workspaceId,
       key.sessionId,
       key.threadId,

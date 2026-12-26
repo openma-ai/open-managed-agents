@@ -121,6 +121,10 @@ export function ensureSessionDoHotSchema(storage, dispatchWasm) {
   if (!colNames.has("archive_manifest_key")) {
     storage.sql.exec("ALTER TABLE session_threads ADD COLUMN archive_manifest_key TEXT");
   }
+  // Drop superseded write-amplifying indexes on pre-existing shards
+  storage.sql.exec("DROP INDEX IF EXISTS idx_st_ws_ready_wake");
+  storage.sql.exec("DROP INDEX IF EXISTS idx_st_ws_phase_updated");
+  storage.sql.exec("DROP INDEX IF EXISTS idx_se_session_time");
   // Lightweight burst telemetry log (retained for DO burst observability)
   storage.sql.exec(`
     CREATE TABLE IF NOT EXISTS do_burst_log (

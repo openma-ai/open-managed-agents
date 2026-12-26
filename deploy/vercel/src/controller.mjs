@@ -648,7 +648,7 @@ export async function tickReadyThreads(pool, runtimeOpts = {}) {
   const nowMs = Date.now();
   const limit = Math.max(1, Math.min(32, Number(runtimeOpts.limit || 16)));
   const readyRes = await pool.query(
-    "SELECT workspace_id, session_id, thread_id FROM session_threads WHERE phase = 'idle' AND (ready_kind = 'immediate' OR (ready_kind = 'delayed' AND wake_at_ms <= $1)) ORDER BY updated_at_ms ASC LIMIT $2",
+    "SELECT workspace_id, session_id, thread_id FROM session_threads WHERE phase = 'idle' AND ready_kind IN ('immediate', 'delayed') AND wake_at_ms <= $1 ORDER BY wake_at_ms ASC, thread_id ASC LIMIT $2",
     [nowMs, limit],
   );
   const processed = [];

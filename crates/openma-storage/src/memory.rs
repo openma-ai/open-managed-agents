@@ -30,7 +30,7 @@ struct InnerState {
     leases: BTreeMap<ScopeKey, SessionThreadLease>,
     events: BTreeMap<ScopeKey, Vec<SessionEventRecord>>,
     event_ids: BTreeSet<(String, String, String)>,
-    dedupe_keys: BTreeSet<(String, String, String)>,
+    dedupe_keys: BTreeSet<(String, String, String, String)>,
     agents: BTreeMap<(String, String), AgentRecord>,
     sessions: BTreeMap<(String, String), SessionRecord>,
     bonds: BTreeMap<(String, String), BondRecord>,
@@ -79,7 +79,12 @@ impl InnerState {
                 return Err(StorageError::Duplicate(format!("event_id {}", item.event_id)));
             }
             if let Some(dk) = &item.dedupe_key {
-                let d_key = (key.workspace_id.clone(), key.session_id.clone(), dk.clone());
+                let d_key = (
+                    key.workspace_id.clone(),
+                    key.session_id.clone(),
+                    key.thread_id.clone(),
+                    dk.clone(),
+                );
                 if self.dedupe_keys.contains(&d_key) || !batch_dedupes.insert(d_key) {
                     return Err(StorageError::Duplicate(format!("dedupe_key {dk}")));
                 }
@@ -108,8 +113,12 @@ impl InnerState {
                 ev.event_id.clone(),
             ));
             if let Some(dk) = &ev.dedupe_key {
-                self.dedupe_keys
-                    .insert((ev.workspace_id.clone(), ev.session_id.clone(), dk.clone()));
+                self.dedupe_keys.insert((
+                    ev.workspace_id.clone(),
+                    ev.session_id.clone(),
+                    ev.thread_id.clone(),
+                    dk.clone(),
+                ));
             }
             bucket.push(ev.clone());
         }
@@ -253,9 +262,14 @@ impl StoragePort for InMemoryStorage {
             if closed_calls > 0 {
                 next_head.open_calls_count = next_head.open_calls_count.saturating_sub(closed_calls);
             }
-            if next_head.phase == "idle" && next_head.has_unconsumed_input() {
+            if (next_head.phase == "idle" || next_head.phase == "frozen")
+                && next_head.has_unconsumed_input()
+            {
                 next_head.ready_kind = "immediate".to_string();
                 next_head.wake_at_ms = Some(now_ms);
+            }
+            if next_head.phase == "frozen" {
+                next_head.phase = "idle".to_string();
             }
         }
         next_head.updated_at_ms = now_ms;
@@ -731,7 +745,12 @@ impl StoragePort for InMemoryStorage {
             )));
         }
         if let Some(dk) = &compaction_event.dedupe_key {
-            let dkey = (key.workspace_id.clone(), key.session_id.clone(), dk.clone());
+            let dkey = (
+                key.workspace_id.clone(),
+                key.session_id.clone(),
+                key.thread_id.clone(),
+                dk.clone(),
+            );
             if guard.dedupe_keys.contains(&dkey) {
                 return Err(StorageError::Duplicate(format!("dedupe_key {dk}")));
             }
@@ -813,6 +832,9 @@ impl StoragePort for InMemoryStorage {
         }
         head.archived_seq = next_archived_seq;
         head.archive_manifest_key = Some(manifest_key.to_string());
+        if allow_dormant_freeze {
+            head.phase = "frozen".to_string();
+        }
         head.updated_at_ms = now_ms;
         Ok(head.clone())
     }

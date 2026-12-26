@@ -258,3 +258,132 @@ fn cas_sql_templates_have_no_for_update_and_no_pk_logic() {
         }
     }
 }
+
+#[tokio::test]
+async fn hot_queries_use_indexes_with_zero_full_table_scans_explain_query_plan() {
+    use sqlx::Row;
+
+    let store = SqlxSqliteStorage::connect("sqlite::memory:").await.unwrap();
+    store.migrate().await.unwrap();
+    let pool = store.pool();
+
+    let explain = |sql: String| {
+        let pool = pool.clone();
+        async move {
+            let rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            rows.into_iter()
+                .map(|r| r.get::<String, _>("detail"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        }
+    };
+
+    // 1. Single-thread event range read -> uk_se_thread_seq, zero temp B-tree sort
+    let p_events = explain(
+        "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms \
+         FROM session_events \
+         WHERE workspace_id = 'w' AND session_id = 's' AND thread_id = 'main' AND thread_seq > 0 \
+         ORDER BY thread_seq ASC"
+            .to_string(),
+    )
+    .await;
+    assert!(
+        p_events.contains("SEARCH session_events USING INDEX")
+            && !p_events.contains("SCAN session_events")
+            && !p_events.contains("USE TEMP B-TREE"),
+        "expected pure index range scan on session_events, got: {p_events}"
+    );
+
+    // 2. Cold-tiering physical GC DELETE -> uk_se_thread_seq
+    let p_gc = explain(
+        "DELETE FROM session_events \
+         WHERE workspace_id = 'w' AND session_id = 's' AND thread_id = 'main' \
+           AND thread_seq <= COALESCE((SELECT archived_seq FROM session_threads WHERE workspace_id = 'w' AND session_id = 's' AND thread_id = 'main'), 0)"
+            .to_string(),
+    )
+    .await;
+    assert!(
+        (p_gc.contains("SEARCH session_events USING INDEX")
+            || p_gc.contains("SEARCH session_events USING COVERING INDEX"))
+            && !p_gc.contains("SCAN session_events"),
+        "expected pure index delete on session_events, got: {p_gc}"
+    );
+
+    // 3. Session threads list -> UNIQUE(workspace_id, session_id, thread_id), zero sort
+    let p_threads = explain(
+        "SELECT thread_id, applied_seq FROM session_threads WHERE workspace_id = 'w' AND session_id = 's' ORDER BY thread_id ASC"
+            .to_string(),
+    )
+    .await;
+    assert!(
+        p_threads.contains("SEARCH session_threads USING")
+            && !p_threads.contains("SCAN session_threads")
+            && !p_threads.contains("USE TEMP B-TREE"),
+        "expected index scan on session_threads(ws, sess, thread), got: {p_threads}"
+    );
+
+    // 4. Ready thread scheduler -> idx_st_ready_wake
+    let p_ready = explain(
+        "SELECT t.workspace_id, t.session_id, t.thread_id \
+         FROM session_threads t \
+         JOIN session_thread_leases l \
+           ON l.workspace_id = t.workspace_id AND l.session_id = t.session_id AND l.thread_id = t.thread_id \
+         WHERE t.ready_kind IN ('immediate', 'delayed') AND t.wake_at_ms <= 999999 AND l.lease_expires_at_ms <= 999999 \
+         ORDER BY t.wake_at_ms ASC, t.thread_id ASC LIMIT 32"
+            .to_string(),
+    )
+    .await;
+    assert!(
+        p_ready.contains("idx_st_ready_wake") && !p_ready.contains("SCAN session_threads"),
+        "expected idx_st_ready_wake on list_ready_threads, got: {p_ready}"
+    );
+
+    // 5. Dormant freeze candidate sweep -> idx_st_phase_updated (ZERO full table scan!)
+    let p_freeze = explain(
+        "SELECT workspace_id, session_id, thread_id \
+         FROM session_threads \
+         WHERE phase = 'idle' AND open_calls_count = 0 AND applied_seq > archived_seq \
+           AND settled_seq = applied_seq AND calls_settled_seq = applied_seq AND updated_at_ms <= 999999 \
+         ORDER BY updated_at_ms ASC LIMIT 32"
+            .to_string(),
+    )
+    .await;
+    assert!(
+        p_freeze.contains("idx_st_phase_updated")
+            && !p_freeze.contains("SCAN session_threads")
+            && !p_freeze.contains("USE TEMP B-TREE"),
+        "expected idx_st_phase_updated with zero temp sort on list_dormant_freeze_candidates, got: {p_freeze}"
+    );
+
+    // 6. Usage events queries (per-session & workspace-wide) -> idx_ue_ws_session_time & idx_ue_ws_time, zero temp sort!
+    let p_usage_sess = explain(
+        "SELECT usage_event_id FROM usage_events \
+         WHERE workspace_id = 'w' AND session_id = 's' \
+         ORDER BY created_at_ms DESC, usage_event_id DESC LIMIT 100"
+            .to_string(),
+    )
+    .await;
+    assert!(
+        p_usage_sess.contains("idx_ue_ws_session_time")
+            && !p_usage_sess.contains("SCAN usage_events")
+            && !p_usage_sess.contains("USE TEMP B-TREE"),
+        "expected idx_ue_ws_session_time with zero temp sort, got: {p_usage_sess}"
+    );
+
+    let p_usage_ws = explain(
+        "SELECT usage_event_id FROM usage_events \
+         WHERE workspace_id = 'w' \
+         ORDER BY created_at_ms DESC, usage_event_id DESC LIMIT 100"
+            .to_string(),
+    )
+    .await;
+    assert!(
+        p_usage_ws.contains("idx_ue_ws_time")
+            && !p_usage_ws.contains("SCAN usage_events")
+            && !p_usage_ws.contains("USE TEMP B-TREE"),
+        "expected idx_ue_ws_time with zero temp sort, got: {p_usage_ws}"
+    );
+}
