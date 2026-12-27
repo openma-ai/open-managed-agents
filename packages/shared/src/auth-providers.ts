@@ -7,7 +7,7 @@ export interface SocialProviderCredentials {
 
 export type SocialProviderConfig = Record<
   "google" | "github",
-  { clientId: string; clientSecret: string; overrideUserInfoOnSignIn: true }
+  { clientId: string; clientSecret: string; overrideUserInfoOnSignIn: true; disableSignUp?: true }
 >;
 
 /**
@@ -18,17 +18,21 @@ export type SocialProviderConfig = Record<
  * The provider owns the profile, so name and picture URL (Google `picture`,
  * GitHub `avatar_url`) are refreshed on every sign-in instead of only when the
  * user is first created.
+ *
+ * `disableSignUp` keeps existing users signing in but refuses to create one.
  */
 export function buildSocialProviders(
-  credentials: SocialProviderCredentials,
+  credentials: SocialProviderCredentials & { disableSignUp?: boolean },
 ): Partial<SocialProviderConfig> {
   const providers: Partial<SocialProviderConfig> = {};
+  const signUp = credentials.disableSignUp ? { disableSignUp: true as const } : {};
 
   if (credentials.googleClientId && credentials.googleClientSecret) {
     providers.google = {
       clientId: credentials.googleClientId,
       clientSecret: credentials.googleClientSecret,
       overrideUserInfoOnSignIn: true,
+      ...signUp,
     };
   }
 
@@ -37,6 +41,7 @@ export function buildSocialProviders(
       clientId: credentials.githubClientId,
       clientSecret: credentials.githubClientSecret,
       overrideUserInfoOnSignIn: true,
+      ...signUp,
     };
   }
 

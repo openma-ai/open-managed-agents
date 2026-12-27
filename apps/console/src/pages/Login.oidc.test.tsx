@@ -12,6 +12,7 @@ const authInfo = vi.hoisted(() => ({
     providers?: string[];
     oidc?: { id: string; name: string }[];
     email_password?: boolean;
+    sign_up?: boolean;
   },
 }));
 
@@ -69,6 +70,22 @@ describe("Login with deployment OIDC providers", () => {
     const options = screen.getByRole("group", { name: "Sign in options" });
     expect(within(options).getByRole("button", { name: "Continue with Corp SSO" })).toBeTruthy();
     expect(within(options).getByRole("button", { name: "Continue with email" })).toBeTruthy();
+  });
+
+  it("hides every sign-up entry when the backend closes sign-up", async () => {
+    authInfo.current = { providers: ["email"], email_password: true, sign_up: false };
+    const user = userEvent.setup();
+    renderLogin();
+    expect(screen.queryByRole("button", { name: "Sign up" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Continue with email" }));
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Sign up" })).toBeNull();
+  });
+
+  it("offers sign-up when an older backend omits the field", () => {
+    authInfo.current = { providers: ["email"], email_password: true };
+    renderLogin();
+    expect(screen.getByRole("button", { name: "Sign up" })).toBeTruthy();
   });
 
   it("returns to the requested page after SSO", async () => {

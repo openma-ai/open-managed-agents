@@ -82,6 +82,7 @@ export function Login() {
     email_password?: boolean;
     require_email_verification?: boolean;
     password_reset?: boolean;
+    sign_up?: boolean;
     turnstile_site_key?: string | null;
   }>("/auth-info");
   const googleEnabled = !!authInfo?.providers?.includes("google");
@@ -97,6 +98,8 @@ export function Login() {
   const emailOtpEnabled = !!authInfo?.providers?.includes("email-otp");
   const emailVerifyRequired = authInfo?.require_email_verification ?? emailOtpEnabled;
   const passwordResetEnabled = authInfo?.password_reset ?? emailOtpEnabled;
+  // A deployment may close sign-up. Older backends omit the field; treat that as open.
+  const signUpEnabled = authInfo?.sign_up !== false;
   // Turnstile site key (public) is read from /auth-info; null when the
   // backend hasn't been configured yet, in which case the auth middleware
   // also soft-passes — both sides agree to skip the check.
@@ -675,7 +678,7 @@ export function Login() {
           aria-label="Account options"
           className="flex min-h-6 select-none items-center justify-center gap-1 text-center text-sm text-fg-muted"
         >
-          {mode === "chooser" && emailEnabled && (
+          {mode === "chooser" && emailEnabled && signUpEnabled && (
             <>
               <span>Don't have an account?</span>
               <Button
@@ -692,7 +695,7 @@ export function Login() {
               </Button>
             </>
           )}
-          {mode === "login" && (
+          {mode === "login" && signUpEnabled && (
             <>
               <span>New to {branding.productName}?</span>
               <Button

@@ -384,6 +384,73 @@ describe("OIDC sign-in wire point", () => {
   });
 });
 
+describe("AUTH_DISABLE_SIGN_UP", () => {
+  const post = (cp: NodeControlPlane, path: string, body: unknown) =>
+    cp.fetch(
+      new Request(`${BASE}/auth${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: BASE },
+        body: JSON.stringify(body),
+      }),
+    );
+  const existing = { email: "owner@example.com", password: "password-123456", name: "Owner" };
+  const stranger = { email: "stranger@example.com", password: "password-123456", name: "Stranger" };
+
+  it("admits existing users and refuses new ones through email, email codes, and OIDC", async () => {
+    const idp = await startMockProvider();
+    const config = testConfig();
+    const codes: string[] = [];
+    const email = { send: async (m: { text: string }) => void codes.push(m.text) };
+    const start = async (disableSignUp: boolean) => {
+      const closed = { ...config, auth: { ...config.auth, disableSignUp } };
+      const database = await openNodeDatabase(closed.database);
+      const auth = await createBetterAuthComponent({
+        config: closed,
+        database,
+        email,
+        signIn: { oidc: [provider(idp.issuer)] },
+      });
+      const cp = await createNodeControlPlane(await nodeDefaults(closed, { database, auth }));
+      created.push(cp);
+      return cp;
+    };
+
+    // Accounts made while sign-up is open: one by password, one by OIDC.
+    const open = await start(false);
+    expect(((await (await open.fetch(new Request(`${BASE}/auth-info`))).json()) as { sign_up: boolean }).sign_up).toBe(true);
+    expect((await post(open, "/sign-up/email", existing)).status).toBe(200);
+    await signInOnce(open, "good-code");
+    await open.stop("test");
+    created.splice(created.indexOf(open), 1);
+
+    const cp = await start(true);
+    expect(((await (await cp.fetch(new Request(`${BASE}/auth-info`))).json()) as { sign_up: boolean }).sign_up).toBe(false);
+
+    expect((await post(cp, "/sign-in/email", existing)).status).toBe(200);
+    await signInOnce(cp, "good-code");
+
+    expect((await post(cp, "/sign-up/email", stranger)).status).toBe(400);
+    expect(storedUser(config, stranger.email).user).toBeUndefined();
+
+    codes.length = 0;
+    await post(cp, "/email-otp/send-verification-otp", { email: stranger.email, type: "sign-in" });
+    expect(codes).toEqual([]);
+    expect(storedUser(config, stranger.email).user).toBeUndefined();
+
+    // id-token-code is a different identity that has never signed in here.
+    const begin = await post(cp, "/sign-in/oauth2", { providerId: "corp", callbackURL: "/" });
+    const cookies = cookieJar("", begin);
+    const state = new URL(((await begin.json()) as { url: string }).url).searchParams.get("state")!;
+    const callback = await cp.fetch(
+      new Request(`${BASE}/auth/oauth2/callback/corp?code=id-token-code&state=${encodeURIComponent(state)}`, {
+        headers: { cookie: cookies },
+      }),
+    );
+    expect(callback.headers.get("location")).toMatch(/error=signup_disabled/);
+    expect(storedUser(config, "grace@corp.example").user).toBeUndefined();
+  });
+});
+
 describe("OIDC provider validation", () => {
   const base = provider("https://sso.example.com");
 

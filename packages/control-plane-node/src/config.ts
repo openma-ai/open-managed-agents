@@ -126,6 +126,8 @@ export interface NodeConfig {
     secret: string | undefined;
     cookieDomain: string | undefined;
     requireEmailVerify: boolean;
+    /** AUTH_DISABLE_SIGN_UP: existing users sign in, nobody can create an account. */
+    disableSignUp?: boolean;
     google: { clientId: string | undefined; clientSecret: string | undefined };
     github: { clientId: string | undefined; clientSecret: string | undefined };
   };

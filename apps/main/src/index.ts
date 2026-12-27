@@ -11,7 +11,7 @@ import { SqlSessionRuntimeHistorySource } from "@open-managed-agents/managed-age
 import { Hono } from "hono";
 import { WorkerEntrypoint, env as workerEnv } from "cloudflare:workers";
 import type { Env } from "@open-managed-agents/shared";
-import { resolveAuthEmailPolicy } from "./auth-config";
+import { resolveAuthEmailPolicy, resolveSignUpDisabled } from "./auth-config";
 import {
   buildCfTenantDbProvider,
   resolveTenantSql,
@@ -323,6 +323,7 @@ app.get("/auth-info", (c) => {
     providers,
     require_email_verification: policy.requireEmailVerification,
     password_reset: policy.emailAvailable,
+    sign_up: !resolveSignUpDisabled(c.env),
     turnstile_site_key: c.env.TURNSTILE_SITE_KEY ?? null,
   });
 });

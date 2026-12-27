@@ -117,6 +117,9 @@ export interface Env {
   /** "1" requires email verification (needs SEND_EMAIL); "0" disables the
    * gate. Unset preserves verification with SEND_EMAIL, otherwise disables it. */
   AUTH_REQUIRE_EMAIL_VERIFY?: string;
+  /** "1" stops every sign-in method from creating users; existing users still
+   * sign in. "0" or unset keeps sign-up open. */
+  AUTH_DISABLE_SIGN_UP?: string;
   /** From header for auth emails (OTP / verification / reset) sent via
    *  SEND_EMAIL, e.g. "openma <noreply@openma.ai>". The domain must be
    *  onboarded to Cloudflare Email Sending. Defaults to

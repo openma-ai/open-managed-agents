@@ -57,6 +57,7 @@ export async function createBetterAuthComponent(
     githubClientId: config.auth.github.clientId,
     githubClientSecret: config.auth.github.clientSecret,
     requireEmailVerify: config.auth.requireEmailVerify,
+    disableSignUp: config.auth.disableSignUp,
     cookieDomain: config.auth.cookieDomain,
     oidcProviders,
     emailPassword,

@@ -151,6 +151,18 @@ v1 存储与 SQLite、Postgres 使用同一套 Port。最小权限数据库用�
 | **Google OAuth** | 团队 SSO | 在 `.env` 里设置 `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET`。Console 会自动渲染 Google 按钮。 |
 | **OpenID Connect（企业 SSO）** | Keycloak、Okta 或内部 IdP | 在你的组合根中向 `createBetterAuthComponent` 传入 `signIn.oidc`（见下文）。Console 会为每个提供商渲染一个按钮。 |
 
+### 关闭注册
+
+默认情况下，任何能访问服务器的人都可以创建账号，并获得自己的工作区。若只允许已添加的人使用：
+
+1. 启动服务器，注册所需的账号。
+2. 在 `.env` 里设置 `AUTH_DISABLE_SIGN_UP=1`，然后重启。
+
+已有用户仍可正常登录。邮箱注册、邮箱验证码、Google、GitHub 和 OpenID Connect
+都不再创建新用户，Console 也会隐藏 **Sign up**。已有账号的人仍可接受工作区邀请；
+要邀请新人，请先取消该变量，等对方注册后再设置。除 `0` 和 `1` 以外的值会让服务器
+拒绝启动。`/auth-info` 以 `sign_up` 字段报告该设置。
+
 ### OpenID Connect 提供商
 
 自行构建组合根的部署可以接入任意 OpenID Connect 提供商，并可选择关闭邮箱密码登录。用户通过授权码与 PKCE 登录。首次登录与普通注册一样，会自动创建用户和工作区。请在提供商处注册以下回调 URI：`<PUBLIC_BASE_URL>/auth/oauth2/callback/<id>`。

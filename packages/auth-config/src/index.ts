@@ -109,6 +109,9 @@ export interface BuildBetterAuthOpts {
    *  all disabled, so only the OAuth and OIDC providers can sign users in.
    *  Default: true. */
   emailPassword?: boolean;
+  /** When true, no sign-in method creates a user: email sign-up, email codes,
+   *  Google, GitHub, and OIDC only admit existing users. Default: false. */
+  disableSignUp?: boolean;
 }
 
 export type BetterAuth = ReturnType<typeof betterAuth>;
@@ -129,6 +132,7 @@ export function buildBetterAuth(opts: BuildBetterAuthOpts) {
   const sender = opts.sender;
   const requireVerify = !!opts.requireEmailVerify;
   const emailPassword = opts.emailPassword ?? true;
+  const disableSignUp = opts.disableSignUp ?? false;
   const oidcProviders = opts.oidcProviders ?? [];
   validateOidcSignInProviders(oidcProviders);
 
@@ -147,6 +151,7 @@ export function buildBetterAuth(opts: BuildBetterAuthOpts) {
           // The identity provider owns the profile: refresh name and picture
           // URL on every sign-in, not only when the user is first created.
           overrideUserInfo: true,
+          disableSignUp,
         })),
       }),
     );
@@ -157,6 +162,7 @@ export function buildBetterAuth(opts: BuildBetterAuthOpts) {
         otpLength: 6,
         expiresIn: 300,
         sendVerificationOnSignUp: requireVerify,
+        disableSignUp,
         async sendVerificationOTP({ email, otp, type }) {
           const labels: Record<string, string> = {
             "sign-in": "Your sign-in code",
@@ -208,6 +214,7 @@ export function buildBetterAuth(opts: BuildBetterAuthOpts) {
     database: opts.database as never,
     emailAndPassword: {
       enabled: emailPassword,
+      disableSignUp,
       requireEmailVerification: requireVerify,
       ...(sendResetPassword ? { sendResetPassword } : {}),
     },
