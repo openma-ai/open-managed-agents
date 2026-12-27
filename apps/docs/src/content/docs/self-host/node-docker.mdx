@@ -161,9 +161,32 @@ email + password — sign-up creates a session immediately, no OTP screen.
 |---|---|---|
 | **email + password** (default) | Single user / team / dev / demo | Just `docker compose up`, sign up via Console |
 | **AUTH_DISABLED=1** | "I'm the only user, skip auth entirely" | `echo "AUTH_DISABLED=1" >> .env`, restart. Every request becomes `tenant_id=default`. |
-| **email + OTP gate** | Real prod, you wired up SMTP | `AUTH_REQUIRE_EMAIL_VERIFY=1`, override `sendVerificationOTP` in `apps/main-node/src/auth/config.ts` to call Resend / SES / SMTP / Postmark / etc. |
+| **email + OTP gate** | Real prod, you wired up SMTP | `AUTH_REQUIRE_EMAIL_VERIFY=1` plus the `SMTP_*` settings ([below](#email-verification)). |
 | **Google OAuth** | Team SSO | `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` in `.env`. Console renders Google button automatically. |
 | **OpenID Connect (company SSO)** | Keycloak, Okta, or an internal IdP | Pass `signIn.oidc` to `createBetterAuthComponent` in your composition root (below). Console renders one button per provider. |
+
+### Email verification
+
+Verification codes go out over SMTP. Any relay works, including the SMTP
+endpoints of Resend, SES, and Postmark:
+
+```bash
+# .env
+AUTH_REQUIRE_EMAIL_VERIFY=1
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587                  # default; 465 turns on TLS from the start
+SMTP_USER=...
+SMTP_PASS=...
+SMTP_FROM="openma <noreply@example.com>"
+SANDBOX_PROVIDERS=nodemailer   # append to the list if you already set it
+```
+
+`nodemailer` is an optional peer, so the image has to be rebuilt with it:
+`docker compose build`. A native deployment runs `pnpm add -w nodemailer`.
+
+Set up SMTP before you turn verification on. Without `SMTP_HOST` the server
+still accepts sign-ups, but it sends no code and does not log one, so new users
+get `EMAIL_NOT_VERIFIED` when they sign in.
 
 ### OpenID Connect providers
 
