@@ -147,9 +147,30 @@ v1 存储与 SQLite、Postgres 使用同一套 Port。最小权限数据库用�
 |---|---|---|
 | **邮箱 + 密码**（默认） | 单用户 / 团队 / 开发 / 演示 | 直接 `docker compose up`，通过 Console 注册 |
 | **AUTH_DISABLED=1** | “只有我一个用户，完全跳过认证” | `echo "AUTH_DISABLED=1" >> .env`，然后重启。每个请求都变成 `tenant_id=default`。 |
-| **邮箱 + OTP 门槛** | 真正的生产环境，你已经接好 SMTP | `AUTH_REQUIRE_EMAIL_VERIFY=1`，在 `apps/main-node/src/auth/config.ts` 里覆盖 `sendVerificationOTP`，改为调用 Resend / SES / SMTP / Postmark 等。 |
+| **邮箱 + OTP 门槛** | 真正的生产环境，你已经接好 SMTP | `AUTH_REQUIRE_EMAIL_VERIFY=1`，并配置 `SMTP_*`（见[下文](#邮箱验证)）。 |
 | **Google OAuth** | 团队 SSO | 在 `.env` 里设置 `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET`。Console 会自动渲染 Google 按钮。 |
 | **OpenID Connect（企业 SSO）** | Keycloak、Okta 或内部 IdP | 在你的组合根中向 `createBetterAuthComponent` 传入 `signIn.oidc`（见下文）。Console 会为每个提供商渲染一个按钮。 |
+
+### 邮箱验证
+
+验证码通过 SMTP 发送。任何 SMTP 中继都可以，包括 Resend、SES 和 Postmark 的 SMTP 端点：
+
+```bash
+# .env
+AUTH_REQUIRE_EMAIL_VERIFY=1
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587                  # 默认值；465 表示一开始就使用 TLS
+SMTP_USER=...
+SMTP_PASS=...
+SMTP_FROM="openma <noreply@example.com>"
+SANDBOX_PROVIDERS=nodemailer   # 如果已设置该变量，请追加到列表中
+```
+
+`nodemailer` 是可选的 peer 依赖，因此需要带上它重新构建镜像：`docker compose build`。
+非 Docker 部署请运行 `pnpm add -w nodemailer`。
+
+请先配置好 SMTP，再开启验证。没有 `SMTP_HOST` 时服务器仍接受注册，但不会发送验证码，
+也不会写入日志，新用户登录时会收到 `EMAIL_NOT_VERIFIED`。
 
 ### OpenID Connect 提供商
 
