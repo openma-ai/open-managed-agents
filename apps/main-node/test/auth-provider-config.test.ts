@@ -20,6 +20,18 @@ describe("auth provider configuration", () => {
     });
   });
 
+  it("stops both social providers from creating users when sign-up is disabled", () => {
+    const providers = buildSocialProviders({
+      googleClientId: "google-id",
+      googleClientSecret: "google-secret",
+      githubClientId: "github-id",
+      githubClientSecret: "github-secret",
+      disableSignUp: true,
+    });
+    expect(providers.google?.disableSignUp).toBe(true);
+    expect(providers.github?.disableSignUp).toBe(true);
+  });
+
   it("advertises only providers with complete credential pairs", () => {
     expect(
       listAuthProviders({

@@ -60,6 +60,17 @@ describe("CF auth email policy (real better-auth HTTP + local D1)", () => {
     expect(shard).toEqual({ binding_name: "MAIN_DB" });
   });
 
+  it("AUTH_DISABLE_SIGN_UP=1 closes sign-up and is advertised; unset and 0 keep it open", async () => {
+    for (const [flag, open] of [[undefined, true], ["0", true], ["1", false]] as const) {
+      const bindings = { ...baseEnv(), AUTH_DISABLE_SIGN_UP: flag };
+      const info = await (await mainApp.fetch(new Request(origin + "/auth-info"), bindings)).json() as { sign_up: boolean };
+      expect(info.sign_up).toBe(open);
+      // Checked on the built options: see the APIError note in the next test.
+      expect(createAuth(bindings).options.emailAndPassword.disableSignUp).toBe(!open);
+    }
+    expect(() => createAuth({ ...baseEnv(), AUTH_DISABLE_SIGN_UP: "true" })).toThrow(/^AUTH_DISABLE_SIGN_UP must be 0 or 1$/);
+  });
+
   it("does not report successful email delivery when no sender is configured", async () => {
     const auth = createAuth(baseEnv());
     const otp = await request(auth, "/email-otp/send-verification-otp", { email: "nobody@example.test", type: "forget-password" });

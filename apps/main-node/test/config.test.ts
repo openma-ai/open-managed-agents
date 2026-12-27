@@ -9,6 +9,12 @@ import { loadNodeConfig, redactNodeConfig, type NodeConfig } from "../src/config
 const minimal = { NODE_ENV: "test", MEMORY_BLOB_DIR: "./data/memory-blobs" };
 
 describe("loadNodeConfig", () => {
+  it("reads AUTH_DISABLE_SIGN_UP and refuses to boot on a value it does not know", () => {
+    expect(loadNodeConfig({ ...minimal, AUTH_DISABLE_SIGN_UP: "1" }).auth.disableSignUp).toBe(true);
+    expect(loadNodeConfig({ ...minimal, AUTH_DISABLE_SIGN_UP: "0" }).auth.disableSignUp).toBe(false);
+    expect(loadNodeConfig({ ...minimal, AUTH_DISABLE_SIGN_UP: "" }).auth.disableSignUp).toBe(false);
+    expect(() => loadNodeConfig({ ...minimal, AUTH_DISABLE_SIGN_UP: "true" })).toThrow("AUTH_DISABLE_SIGN_UP must be 0 or 1");
+  });
   it("configures the shared execution lease TTL with a 90 second default", () => {
     expect(loadNodeConfig(minimal).execution.leaseTtlMs).toBe(90_000);
     expect(loadNodeConfig(minimal).execution.progressTimeoutMs).toBe(90_000);
@@ -22,7 +28,7 @@ describe("loadNodeConfig", () => {
 
     expect(config.processMode).toBe("standalone");
     expect(config.database).toEqual({ kind: "sqlite", path: "./data/oma.db" });
-    expect(config.auth).toMatchObject({ disabled: false, databasePath: "./data/auth.db", requireEmailVerify: false });
+    expect(config.auth).toMatchObject({ disabled: false, databasePath: "./data/auth.db", requireEmailVerify: false, disableSignUp: false });
     expect(config.auth.secret).toBeUndefined();
     expect(config.blobs.memory).toEqual({ kind: "localfs", dir: "./data/memory-blobs" });
     expect(config.blobs.files).toEqual({ kind: "localfs", dir: "./data/files-blobs" });

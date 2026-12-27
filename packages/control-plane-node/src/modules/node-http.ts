@@ -230,6 +230,7 @@ export async function mountNodeHttp(runtime: NodeRuntime, disposables: Disposabl
       // Deployment-configured OpenID Connect providers: [{ id, name }].
       oidc: authDisabled ? [] : signInMethods?.oidc ?? [],
       email_password: !authDisabled && (signInMethods?.emailPassword ?? true),
+      sign_up: !authDisabled && !config.auth.disableSignUp,
       turnstile_site_key: null,
     }),
   );

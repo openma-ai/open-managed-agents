@@ -90,6 +90,12 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
     return value;
   };
   const flag = (key: string): boolean => env[key] === "1";
+  // For switches that restrict access: a typo must stop the boot, not leave the door open.
+  const strictFlag = (key: string): boolean => {
+    const raw = env[key]?.trim();
+    if (raw && raw !== "0" && raw !== "1") problems.push(`${key} must be 0 or 1`);
+    return raw === "1";
+  };
 
   let processMode: NodeProcessMode = "standalone";
   attempt(undefined, () => {
@@ -246,6 +252,7 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
       secret: env.BETTER_AUTH_SECRET,
       cookieDomain: env.AUTH_COOKIE_DOMAIN,
       requireEmailVerify: flag("AUTH_REQUIRE_EMAIL_VERIFY"),
+      disableSignUp: strictFlag("AUTH_DISABLE_SIGN_UP"),
       google: { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET },
       github: { clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET },
     },

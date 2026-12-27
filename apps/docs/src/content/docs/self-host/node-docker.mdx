@@ -165,6 +165,21 @@ email + password — sign-up creates a session immediately, no OTP screen.
 | **Google OAuth** | Team SSO | `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` in `.env`. Console renders Google button automatically. |
 | **OpenID Connect (company SSO)** | Keycloak, Okta, or an internal IdP | Pass `signIn.oidc` to `createBetterAuthComponent` in your composition root (below). Console renders one button per provider. |
 
+### Close sign-up
+
+By default anyone who can reach the server can create an account, which comes
+with its own workspace. To admit only the people you already added:
+
+1. Start the server and sign up the accounts you need.
+2. Set `AUTH_DISABLE_SIGN_UP=1` in `.env` and restart.
+
+Existing users keep signing in. Email sign-up, email codes, Google, GitHub, and
+OpenID Connect all refuse to create a user, and the Console hides **Sign up**.
+A workspace invitation still works for someone who already has an account; to
+invite a new person, unset the variable until they have signed up. Any value
+other than `0` or `1` stops the server from starting. `/auth-info` reports the
+setting as `sign_up`.
+
 ### OpenID Connect providers
 
 A deployment that builds its own composition root can offer any OpenID Connect

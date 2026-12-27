@@ -67,7 +67,17 @@ export function resolveAuthEmailPolicy(env: Pick<Env, "SEND_EMAIL" | "AUTH_REQUI
   return { emailAvailable, requireEmailVerification };
 }
 
+/** Invalid values fail closed instead of silently leaving sign-up open. */
+export function resolveSignUpDisabled(env: Pick<Env, "AUTH_DISABLE_SIGN_UP">): boolean {
+  const flag = env.AUTH_DISABLE_SIGN_UP;
+  if (flag !== undefined && flag !== "0" && flag !== "1") {
+    throw new Error("AUTH_DISABLE_SIGN_UP must be 0 or 1");
+  }
+  return flag === "1";
+}
+
 export function createAuth(env: Env) {
+  const disableSignUp = resolveSignUpDisabled(env);
   const { emailAvailable, requireEmailVerification } = resolveAuthEmailPolicy(env);
   const db = drizzle(env.MAIN_DB, { schema });
 
@@ -76,6 +86,7 @@ export function createAuth(env: Env) {
     googleClientSecret: env.GOOGLE_CLIENT_SECRET,
     githubClientId: env.GITHUB_CLIENT_ID,
     githubClientSecret: env.GITHUB_CLIENT_SECRET,
+    disableSignUp,
   });
 
   return betterAuth({
@@ -83,6 +94,7 @@ export function createAuth(env: Env) {
     secret: env.BETTER_AUTH_SECRET,
     emailAndPassword: {
       enabled: true,
+      disableSignUp,
       requireEmailVerification,
       ...(emailAvailable ? { sendResetPassword: async ({ user, url }) => {
         await sendEmail(
@@ -112,6 +124,7 @@ export function createAuth(env: Env) {
         otpLength: 6,
         expiresIn: 300,
         sendVerificationOnSignUp: requireEmailVerification,
+        disableSignUp,
         async sendVerificationOTP({ email, otp, type }) {
           const labels: Record<string, string> = {
             "sign-in": "Your sign-in code",

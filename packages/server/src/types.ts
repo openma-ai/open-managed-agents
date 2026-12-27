@@ -353,6 +353,7 @@ export interface NodeConfig {
     secret: string | undefined;
     cookieDomain: string | undefined;
     requireEmailVerify: boolean;
+    disableSignUp?: boolean;
     google: { clientId: string | undefined; clientSecret: string | undefined };
     github: { clientId: string | undefined; clientSecret: string | undefined };
   };
