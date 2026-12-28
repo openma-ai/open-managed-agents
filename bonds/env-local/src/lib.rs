@@ -22,8 +22,9 @@ use openma_core::env_layers::{EnvLayerStackPlan, EnvPrepBackend};
 use openma_core::pomdp::{Action, ActionEffectClass, Environment, Observation};
 
 pub use build_cache::{
-    CacheOpaques, CachedLayerArtifact, DefaultLocalLayerExecutor, LayerMaterializer,
-    LocalLayerCache, ResolvedLayerStack,
+    BuildKitAndSnapshotExecutor, BuildKitCliConfig, BuildKitMode, CacheOpaques,
+    CachedLayerArtifact, DefaultLocalLayerExecutor, LayerMaterializer, LocalLayerCache,
+    ResolvedLayerStack,
 };
 use crate::generated::environment_bond_lease_v1 as ebl;
 use crate::generated::environment_bond_lease_v1_tokio as ebl_tokio;

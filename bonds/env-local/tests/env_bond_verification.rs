@@ -322,6 +322,152 @@ async fn buildkit_first_single_flight_dedups_concurrent_boots_stacks_github_and_
     let _ = std::fs::remove_dir_all(&root_base);
 }
 
+#[tokio::test]
+async fn real_buildkit_argv_and_snapshot_tar_with_real_git_repo_overlay_and_secret_scrub() {
+    use openma_bond_env_local::{BuildKitAndSnapshotExecutor, BuildKitCliConfig, BuildKitMode};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("openma-v2-real-bk-snap-{stamp}"));
+    let cache_dir = root.join("cache");
+    let repo_src = root.join("origin_repo");
+    std::fs::create_dir_all(repo_src.join("src")).unwrap();
+    std::fs::write(repo_src.join("src/hello.txt"), "hello from real git overlay!").unwrap();
+
+    // Initialize a real local git repository and commit (clearing inherited GIT_* hook vars)
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .current_dir(&repo_src)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "OpenMA Test")
+            .env("GIT_AUTHOR_EMAIL", "test@openma.dev")
+            .env("GIT_COMMITTER_NAME", "OpenMA Test")
+            .env("GIT_COMMITTER_EMAIL", "test@openma.dev")
+            .status()
+            .expect("git spawn");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial commit"]);
+    let sha_out = std::process::Command::new("git")
+        .current_dir(&repo_src)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git rev-parse");
+    let commit_sha = String::from_utf8(sha_out.stdout).unwrap().trim().to_string();
+
+    // 1. Verify secret-safe BuildKit CLI argv generation for both `buildctl` and `docker buildx`
+    let bk_cfg = BuildKitCliConfig {
+        mode: BuildKitMode::SnapshotTar,
+        buildctl_addr: Some("unix:///run/buildkit/buildkitd.sock".into()),
+        cache_dir: cache_dir.join("buildkit-cache"),
+        registry_ref_prefix: None,
+        github_secret_file: None,
+    };
+    let secret_path = root.join("ephemeral_gh_token");
+    let (prog_ctl, args_ctl) = bk_cfg.build_cli_argv(
+        BuildKitMode::Buildctl,
+        &root,
+        "l2_stage",
+        &root.join("out"),
+        Some(&secret_path),
+    );
+    assert_eq!(prog_ctl, "buildctl");
+    assert!(args_ctl.iter().any(|a| a == "--secret"));
+    assert!(args_ctl.iter().any(|a| a.starts_with("id=gh_token,src=")));
+    assert!(args_ctl.iter().any(|a| a == "target=l2_stage"));
+
+    let (prog_bx, args_bx) = bk_cfg.build_cli_argv(
+        BuildKitMode::DockerBuildx,
+        &root,
+        "l2_stage",
+        &root.join("out"),
+        Some(&secret_path),
+    );
+    assert_eq!(prog_bx, "docker");
+    assert_eq!(args_bx[0], "buildx");
+    assert!(args_bx.iter().any(|a| a == "--secret"));
+
+    // 2. SnapshotTar executor builds real layers, clones real `file://` git repo at exact commit SHA,
+    //    and seals content-addressed `.tar` snapshot archives!
+    let exec = Arc::new(BuildKitAndSnapshotExecutor::new(&cache_dir, bk_cfg));
+    let cache = LocalLayerCache::with_executor(cache_dir.clone(), false, exec.clone());
+    let plan = plan_environment_layer_stack(&EnvLayerPlanRequest {
+        workspace_id: "ws_real_git".into(),
+        provider: "local-snapshot".into(),
+        base_image: "ubuntu:24.04".into(),
+        image_alias: None,
+        arch: None,
+        strategy: EnvPrepStrategy::BuildKitFirst,
+        buildkit_available: false,
+        packages: EnvPackagesSpec {
+            apt: vec!["git".into()],
+            ..Default::default()
+        },
+        pip_index_url: None,
+        acp_install: None,
+        github_repos: vec![GithubRepoLayerInput {
+            url: format!("file://{}", repo_src.display()),
+            resolved_commit_sha: commit_sha.clone(),
+            requested_ref: Some("main".into()),
+            mount_path: "repo".into(),
+            is_private: true,
+        }],
+        setup_version: None,
+    })
+    .unwrap();
+    assert_eq!(plan.effective_backend, EnvPrepBackend::Snapshot);
+
+    let sb1 = root.join("sb1");
+    let bond1 = LocalEnvironmentBond::provision_with_layer_plan(sb1, &cache, &plan)
+        .await
+        .expect("snapshot provision with real git clone ok");
+    assert_eq!(bond1.prep_backend(), EnvPrepBackend::Snapshot);
+    let cloned_content = std::fs::read_to_string(bond1.root().join("repo/src/hello.txt")).unwrap();
+    assert_eq!(cloned_content, "hello from real git overlay!");
+    // Real content-addressed `.tar` archive exists on disk!
+    let top_tar = cache.snapshot_archive_for(&plan.top_layer_key);
+    assert!(top_tar.exists(), "snapshot .tar archive must exist on disk");
+    assert!(
+        bond1
+            .resolved_layers()
+            .unwrap()
+            .top_artifact
+            .artifact_ref
+            .starts_with("snapshot://tar/")
+    );
+
+    // Simulate extracted layer dir eviction while `.tar` snapshot archive stays intact:
+    // fresh cache instance MUST restore straight from the `.tar` archive!
+    let _ = std::fs::remove_dir_all(cache.layer_dir_for(&plan.top_layer_key));
+    let cache2 = LocalLayerCache::with_executor(cache_dir.clone(), false, exec);
+    let sb2 = root.join("sb2");
+    let bond2 = LocalEnvironmentBond::provision_with_layer_plan(sb2, &cache2, &plan)
+        .await
+        .expect("restore from snapshot tar ok");
+    assert_eq!(
+        std::fs::read_to_string(bond2.root().join("repo/src/hello.txt")).unwrap(),
+        "hello from real git overlay!"
+    );
+
+    let _ = bond1.release_and_tombstone();
+    let _ = bond2.release_and_tombstone();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn local_env_bond_forbids_path_traversal_and_absolute_escapes() {
     let stamp = SystemTime::now()

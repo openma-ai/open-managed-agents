@@ -37,7 +37,9 @@ use tower_http::cors::CorsLayer;
 use crate::auth::{AuthError, AuthShell};
 use crate::doorbell::SessionDoorbell;
 use crate::idempotency::HttpIdempotencyStore;
-use crate::ports::{CodeModeBondPort, MatterBondPort, McpBondPort, ServerToolBondPort};
+use crate::ports::{
+    CodeModeBondPort, EnvironmentBondFactory, MatterBondPort, McpBondPort, ServerToolBondPort,
+};
 use crate::vault::{VaultKeyring, VaultService};
 
 use bonds::{ingest_matter_inbound, invoke_server_tool, list_bonds, run_code_mode_step, upsert_bond};
@@ -45,9 +47,10 @@ use environments::{
     archive_environment, archive_environment_build, complete_environment_build, create_environment,
     create_environment_build, create_environment_build_for_env, delete_environment,
     delete_environment_build, get_environment, get_environment_build,
-    get_environment_build_for_env, invalidate_environment_build, list_environment_builds,
-    list_environment_builds_for_env, list_environments, plan_environment_layers,
-    update_environment, update_environment_build,
+    get_environment_build_dockerfile, get_environment_build_for_env, invalidate_environment_build,
+    list_environment_builds, list_environment_builds_for_env, list_environments,
+    materialize_environment_build, plan_environment_layers, update_environment,
+    update_environment_build,
 };
 use events::{
     append_events, archive_thread_route, compact_session, get_session_outcomes_route,
@@ -93,6 +96,7 @@ pub struct AppState {
     pub code_mode_port: Option<Arc<dyn CodeModeBondPort>>,
     pub matter_port: Option<Arc<dyn MatterBondPort>>,
     pub server_tool_port: Option<Arc<dyn ServerToolBondPort>>,
+    pub env_factory: Option<Arc<dyn EnvironmentBondFactory>>,
     pub mcp_wake: Arc<Notify>,
     pub mcp_ready_notify: Arc<Notify>,
     id_seq: Arc<AtomicU64>,
@@ -118,6 +122,7 @@ impl AppState {
             code_mode_port: None,
             matter_port: None,
             server_tool_port: None,
+            env_factory: None,
             mcp_wake: Arc::new(Notify::new()),
             mcp_ready_notify: Arc::new(Notify::new()),
             id_seq: Arc::new(AtomicU64::new(1)),
@@ -170,6 +175,11 @@ impl AppState {
 
     pub fn with_server_tool_port(mut self, server_tool_port: Arc<dyn ServerToolBondPort>) -> Self {
         self.server_tool_port = Some(server_tool_port);
+        self
+    }
+
+    pub fn with_env_factory(mut self, env_factory: Arc<dyn EnvironmentBondFactory>) -> Self {
+        self.env_factory = Some(env_factory);
         self
     }
 
@@ -232,6 +242,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/environment_builds/{build_id}/complete",
             post(complete_environment_build),
+        )
+        .route(
+            "/v1/environment_builds/{build_id}/materialize",
+            post(materialize_environment_build),
+        )
+        .route(
+            "/v1/environment_builds/{build_id}/dockerfile",
+            get(get_environment_build_dockerfile),
         )
         .route(
             "/v1/environment_builds/{build_id}/invalidate",

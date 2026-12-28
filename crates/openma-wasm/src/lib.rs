@@ -9,7 +9,7 @@ use std::alloc::{Layout, alloc, dealloc};
 
 use openma_core::env_layers::{
     EnvLayerPlanRequest, EnvironmentBuildRecord, EnvironmentBuildStatus,
-    apply_environment_build_transition, plan_environment_layer_stack,
+    apply_environment_build_transition, plan_environment_layer_stack, render_buildkit_dockerfile,
 };
 use openma_core::generated::event_log_tiering_v1 as elt;
 use openma_core::generated::model_stream_protocol_v1 as msp;
@@ -87,6 +87,9 @@ enum WasmRequest {
     },
     PlanEnvLayers {
         request: EnvLayerPlanRequest,
+    },
+    RenderEnvDockerfile {
+        plan: openma_core::env_layers::EnvLayerStackPlan,
     },
     TransitionEnvBuild {
         build: EnvironmentBuildRecord,
@@ -419,6 +422,9 @@ pub fn handle_json_request(input: &str) -> String {
             Ok(plan) => serde_json::json!({ "ok": true, "result": plan }),
             Err(err) => serde_json::json!({ "ok": false, "error": err }),
         },
+        WasmRequest::RenderEnvDockerfile { plan } => {
+            serde_json::json!({ "ok": true, "result": { "dockerfile": render_buildkit_dockerfile(&plan) } })
+        }
         WasmRequest::TransitionEnvBuild {
             mut build,
             next_status,

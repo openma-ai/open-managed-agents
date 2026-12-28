@@ -394,14 +394,21 @@ pub fn sanitize_repo_url(raw: &str) -> Result<String, String> {
         let authority_end = rest.find('/').unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         let path = &rest[authority_end..];
-        let host_only = match authority.rfind('@') {
-            Some(at_idx) => &authority[at_idx + 1..],
-            None => authority,
-        };
-        if host_only.is_empty() {
-            return Err(format!("invalid repository url `{trimmed}`: empty host"));
+        if scheme.eq_ignore_ascii_case("file://") {
+            if path.is_empty() {
+                return Err(format!("invalid file repository url `{trimmed}`: empty path"));
+            }
+            format!("file://{path}")
+        } else {
+            let host_only = match authority.rfind('@') {
+                Some(at_idx) => &authority[at_idx + 1..],
+                None => authority,
+            };
+            if host_only.is_empty() {
+                return Err(format!("invalid repository url `{trimmed}`: empty host"));
+            }
+            format!("{scheme}{host_only}{path}")
         }
-        format!("{scheme}{host_only}{path}")
     } else {
         trimmed.to_string()
     };
@@ -630,6 +637,91 @@ pub fn plan_environment_layer_stack(
         layers,
         top_layer_key: parent_key,
     })
+}
+
+/// Renders a deterministic, secret-safe BuildKit multi-stage Dockerfile (`# syntax=docker/dockerfile:1.7`)
+/// from an `EnvLayerStackPlan`. Never embeds credentials in `ENV`, `ARG`, or `RUN` lines (`INV-S19`).
+pub fn render_buildkit_dockerfile(plan: &EnvLayerStackPlan) -> String {
+    let mut lines = vec![
+        "# syntax=docker/dockerfile:1.7".to_string(),
+        format!("# openma_top_layer_key={}", plan.top_layer_key),
+        String::new(),
+    ];
+    for node in &plan.layers {
+        if let Some(ref stage) = node.buildkit_stage {
+            lines.push(stage.clone());
+            lines.push(String::new());
+        }
+    }
+    lines.join("\n")
+}
+
+/// Extracts GitHub repository overlay inputs from `session.config.resources[]` (`type == "github_repository"`).
+pub fn extract_github_repo_layers_from_session_config(
+    session_config: &serde_json::Value,
+) -> Vec<GithubRepoLayerInput> {
+    let Some(resources) = session_config.get("resources").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in resources {
+        let rtype = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if rtype != "github_repository" {
+            continue;
+        }
+        let Some(url) = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let requested_ref = item
+            .get("requested_ref")
+            .or_else(|| item.get("ref"))
+            .or_else(|| {
+                item.get("checkout")
+                    .and_then(|c| c.get("name").or_else(|| c.get("sha")))
+            })
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let resolved_commit_sha = item
+            .get("resolved_commit_sha")
+            .or_else(|| item.get("commit_sha"))
+            .or_else(|| item.get("checkout").and_then(|c| c.get("sha")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| requested_ref.clone())
+            .unwrap_or_else(|| "HEAD".to_string());
+        let mount_path = item
+            .get("mount_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("repo")
+            .to_string();
+        let is_private = item
+            .get("is_private")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        out.push(GithubRepoLayerInput {
+            url: url.to_string(),
+            resolved_commit_sha,
+            requested_ref,
+            mount_path,
+            is_private,
+        });
+    }
+    out
 }
 
 /// Zero-dependency RFC-6234 SHA-256 hex digest (100% `#![forbid(unsafe_code)]`, `wasm32`-clean).
@@ -918,5 +1010,55 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn renders_secret_safe_buildkit_dockerfile_and_extracts_session_github_resources() {
+        let session_cfg = serde_json::json!({
+            "environment_id": "env_1",
+            "resources": [
+                {
+                    "id": "res_1",
+                    "type": "github_repository",
+                    "url": "https://user:ghp_TOPSECRET@github.com/openma-ai/open-managed-agents.git",
+                    "resolved_commit_sha": "53be061e",
+                    "mount_path": "repo",
+                    "is_private": true
+                },
+                {
+                    "id": "res_2",
+                    "type": "file",
+                    "file_id": "file_1"
+                }
+            ]
+        });
+        let repos = extract_github_repo_layers_from_session_config(&session_cfg);
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].resolved_commit_sha, "53be061e");
+        assert_eq!(repos[0].mount_path, "repo");
+
+        let plan = plan_environment_layer_stack(&EnvLayerPlanRequest {
+            workspace_id: "ws_df".into(),
+            provider: "buildkit".into(),
+            base_image: "ubuntu:24.04".into(),
+            image_alias: None,
+            arch: None,
+            strategy: EnvPrepStrategy::BuildKitFirst,
+            buildkit_available: true,
+            packages: EnvPackagesSpec {
+                apt: vec!["git".into()],
+                ..Default::default()
+            },
+            pip_index_url: None,
+            acp_install: None,
+            github_repos: repos,
+            setup_version: None,
+        })
+        .unwrap();
+        let df = render_buildkit_dockerfile(&plan);
+        assert!(df.starts_with("# syntax=docker/dockerfile:1.7"));
+        assert!(df.contains("FROM ubuntu:24.04 AS l0_"));
+        assert!(df.contains("--mount=type=secret,id=gh_token"));
+        assert!(!df.contains("ghp_TOPSECRET"));
     }
 }

@@ -242,6 +242,7 @@ async fn run_local_trial(
     }
 
     let env_factory = default_env_factory(workdir.clone());
+    state = state.with_env_factory(env_factory.clone());
     let mut controller_cfg = ControllerConfig::from_env();
     controller_cfg.owner_id = "controller_trial_1".to_string();
     if let Some(ms) = hot_wait_override_ms {
@@ -698,11 +699,13 @@ async fn main() {
         )));
     }
 
+    let env_factory: Arc<dyn EnvironmentBondFactory> = match env_bond_url {
+        Some(url) => Arc::new(RemoteEnvironmentBondFactory::new(url)),
+        None => default_env_factory(workdir.clone()),
+    };
+    state = state.with_env_factory(env_factory.clone());
+
     if matches!(role, HostRole::All | HostRole::Controller | HostRole::Acp) {
-        let env_factory: Arc<dyn EnvironmentBondFactory> = match env_bond_url {
-            Some(url) => Arc::new(RemoteEnvironmentBondFactory::new(url)),
-            None => default_env_factory(workdir.clone()),
-        };
         let mut controller_cfg = ControllerConfig::from_env();
         if let Some(ms) = hot_wait_override_ms {
             controller_cfg.hot_wait_window = Duration::from_millis(ms);
