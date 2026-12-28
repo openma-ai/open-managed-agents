@@ -239,4 +239,201 @@ describe("Console v2 Engine Effect-TS API Client", () => {
     expect(out.bondList[0]?.bond_id).toBe("bond_env_1");
     expect(seenKeys.every((k) => k === "oma_client_test")).toBe(true);
   });
+
+  it("supports environments, environment_builds (including Dockerfile text), governance quota/pricing, and workflow_runs", async () => {
+    const seenMethods: string[] = [];
+
+    server = createServer(async (req, res) => {
+      seenMethods.push(`${req.method} ${req.url}`);
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+
+      if (req.method === "POST" && req.url === "/v1/environments") {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "env_1",
+            type: "environment",
+            workspace_id: "default",
+            name: body.name,
+            description: null,
+            config: body.config ?? { type: "cloud" },
+            metadata: {},
+            scope: null,
+            prep_strategy: body.prep_strategy ?? "build_kit_first",
+            status: "active",
+            archived_at: null,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/environment_builds") {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "envb_1",
+            type: "environment_build",
+            workspace_id: "default",
+            environment_id: body.environment_id,
+            parent_build_id: null,
+            strategy: "build_kit_first",
+            backend: "build_kit",
+            status: "building",
+            top_layer_key: "sha256_top",
+            parent_layer_key: "sha256_base",
+            skip_layer_cache: false,
+            layers: [
+              {
+                kind: "base_image",
+                layer_key: "sha256_base",
+                parent_layer_key: null,
+                workspace_scope: null,
+                requires_secret_scrub: false,
+                descriptor: { base_image: "openma-base:latest" },
+                buildkit_stage: "FROM openma-base:latest AS l0_base",
+              },
+            ],
+            github_repos: [],
+            artifact_ref: null,
+            secrets_scrubbed: false,
+            build_epoch: 1,
+            cache_hits: 0,
+            metadata: {},
+            created_at_ms: 200,
+            updated_at_ms: 200,
+            single_flight_deduped: false,
+          }),
+        );
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/environment_builds/envb_1/dockerfile") {
+        res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+        res.end("# syntax=docker/dockerfile:1.7\nFROM openma-base:latest AS l0_base\n");
+        return;
+      }
+      if (req.method === "PUT" && req.url === "/v1/governance/quota") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            workspace_id: "default",
+            policy: body,
+            usage: { spent_cost_picodollars: 0, total_tokens: 0, active_sessions: 0 },
+            admission: { decision: "allow", remaining_cost_picodollars: body.max_cost_picodollars },
+          }),
+        );
+        return;
+      }
+      if (req.method === "PUT" && req.url === "/v1/governance/pricing") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            workspace_id: "default",
+            unit: "picodollars_per_token",
+            overrides: body.overrides,
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/workflow_runs") {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "wfr_1",
+            type: "workflow_run",
+            workspace_id: "default",
+            workflow_id: body.workflow_id,
+            session_id: body.session_id ?? null,
+            thread_id: body.session_id ? "main" : null,
+            status: "running",
+            dispatched: true,
+            result_unread: false,
+            wakes_emitted: 0,
+            wake_event_id: null,
+            input: body.input ?? {},
+            metadata: {},
+            created_at_ms: 300,
+            updated_at_ms: 300,
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/v1/workflow_runs/wfr_1/complete") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "wfr_1",
+            type: "workflow_run",
+            workspace_id: "default",
+            workflow_id: "wf_ci",
+            session_id: "sess_1",
+            thread_id: "main",
+            status: "completed",
+            dispatched: true,
+            result_unread: false,
+            wakes_emitted: 1,
+            wake_event_id: "sevt_wake_1",
+            input: {},
+            output: body.output,
+            metadata: {},
+            created_at_ms: 300,
+            updated_at_ms: 350,
+            completed_at_ms: 350,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+
+    const client = makeConsoleApiClient({ baseUrl: `http://127.0.0.1:${port}` });
+    const authLayer = makeApiKeyAuthPluginLayer({ apiKey: "oma_wave3_test" });
+
+    const out = await Effect.runPromise(
+      Effect.gen(function* () {
+        const env = yield* client.createEnvironment({
+          name: "Rust BuildKit Sandbox",
+          prep_strategy: "build_kit_first",
+        });
+        const build = yield* client.createEnvironmentBuild({ environment_id: env.id });
+        const dockerfile = yield* client.getEnvironmentBuildDockerfile(build.id);
+        const quota = yield* client.setWorkspaceQuota({
+          max_cost_picodollars: 5_000_000_000_000,
+          soft_warning_ratio_bps: 8000,
+        });
+        const pricing = yield* client.setWhiteBoxPricing({
+          "anthropic:claude-sonnet-4-6": {
+            input_per_token: 3_000_000,
+            output_per_token: 15_000_000,
+            cache_read_per_token: 300_000,
+            cache_creation_per_token: 3_750_000,
+          },
+        });
+        const run = yield* client.createWorkflowRun({
+          workflow_id: "wf_ci",
+          session_id: "sess_1",
+          start_immediately: true,
+        });
+        const done = yield* client.completeWorkflowRun(run.id, { output: { passed: true } });
+        return { env, build, dockerfile, quota, pricing, run, done };
+      }).pipe(Effect.provide(authLayer)),
+    );
+
+    expect(out.env.id).toBe("env_1");
+    expect(out.build.backend).toBe("build_kit");
+    expect(out.dockerfile).toContain("# syntax=docker/dockerfile:1.7");
+    expect(out.quota.admission.decision).toBe("allow");
+    expect(out.pricing.overrides["anthropic:claude-sonnet-4-6"]?.input_per_token).toBe(3_000_000);
+    expect(out.done.wakes_emitted).toBe(1);
+    expect(out.done.wake_event_id).toBe("sevt_wake_1");
+    expect(seenMethods).toContain("PUT /v1/governance/quota");
+    expect(seenMethods).toContain("PUT /v1/governance/pricing");
+  });
 });

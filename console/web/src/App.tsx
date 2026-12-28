@@ -27,6 +27,7 @@ import {
   BondIcon,
   ChevronRightIcon,
   FilesIcon,
+  LayersIcon,
   MemoryIcon,
   MonitorIcon,
   MoonIcon,
@@ -40,7 +41,12 @@ import {
   SunIcon,
   UsageIcon,
   VaultIcon,
+  WorkflowIcon,
 } from "./components/Icons.tsx";
+import {
+  EnvironmentsPage,
+  WorkflowRunsPage,
+} from "./components/EnvironmentsAndWorkflowsPages.tsx";
 import {
   FilesPage,
   MemoryStoresPage,
@@ -553,11 +559,13 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
     p.descriptor.navItems.some((n) => n.route === activeRoute),
   );
   const KERNEL_ROUTE_TITLES: Readonly<Record<string, string>> = {
+    "/environments": "Environments & Builds",
+    "/workflows": "Workflow Runs",
     "/memory": "Memory Stores",
     "/vaults": "Credential Vaults",
     "/skills": "Skills",
     "/files": "Workspace Files",
-    "/usage": "Usage & Metering",
+    "/usage": "Usage & Governance",
   };
   const activeKernelTitle = KERNEL_ROUTE_TITLES[activeRoute];
 
@@ -694,6 +702,18 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
               <div className="console-sidebar-group-label">Core Kernel</div>
               {[
                 {
+                  route: "/environments",
+                  label: "Environments",
+                  Icon: LayersIcon,
+                  count: resourcesState.environments.length,
+                },
+                {
+                  route: "/workflows",
+                  label: "Workflow Runs",
+                  Icon: WorkflowIcon,
+                  count: resourcesState.workflowRuns.length,
+                },
+                {
                   route: "/memory",
                   label: "Memory Stores",
                   Icon: MemoryIcon,
@@ -719,7 +739,7 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                 },
                 {
                   route: "/usage",
-                  label: "Usage",
+                  label: "Usage & Governance",
                   Icon: UsageIcon,
                   count: resourcesState.usage.totals.events_count,
                 },
@@ -1231,6 +1251,14 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
             <main className="console-route-main">
               {activeBond ? (
                 activeBond.renderPage()
+              ) : activeRoute === "/environments" ? (
+                <EnvironmentsPage state={resourcesState} store={resourcesStore} />
+              ) : activeRoute === "/workflows" ? (
+                <WorkflowRunsPage
+                  state={resourcesState}
+                  store={resourcesStore}
+                  sessions={cpState.sessions}
+                />
               ) : activeRoute === "/vaults" ? (
                 <VaultsPage state={resourcesState} store={resourcesStore} />
               ) : activeRoute === "/memory" ? (
