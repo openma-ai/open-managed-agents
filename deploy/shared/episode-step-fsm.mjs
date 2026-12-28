@@ -738,8 +738,9 @@ export function createController                                     (
       outcome = await port.execute(effects[0], current.state, ac.signal);
     } catch (_err) {
       outcome = { kind: "Ambiguous" };
+    } finally {
+      if (inflightAbort === ac) inflightAbort = null;
     }
-    if (inflightAbort === ac) inflightAbort = null;
     if (disposed || runEpoch !== epoch || current.activeFrame === null) return;
     const resumeInput           = { kind: "Resume", outcome };
     const next = observe(current, resumeInput, policy, options.onViolation);

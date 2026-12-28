@@ -282,6 +282,7 @@ function checkSharedHostPortsZeroDrift() {
   for (const filename of [
     "http-port.mjs",
     "wakeup-port.mjs",
+    "seekable-zstd.mjs",
     "blob-port.mjs",
     "kernel-app.mjs",
     "episode-step-fsm.mjs",

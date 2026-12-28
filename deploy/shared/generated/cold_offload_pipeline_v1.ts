@@ -518,24 +518,27 @@ export function createController<O extends OpaqueTypes = OpaqueTypes>(
     const ac = new AbortController();
     inflightAbort = ac;
     if ("quorumOkMask" in current.activeFrame) {
-      await Promise.all(effects.map(async (eff, branch) => {
-        let outcome: EffectOutcome<O>;
-        try {
-          outcome = await port.execute(eff, current.state, ac.signal);
-        } catch (_err) {
-          outcome = { kind: "Ambiguous" };
-        }
-        if (disposed || runEpoch !== epoch || current.activeFrame === null) return;
-        const next = observe(current, { kind: "ResumeBranch", branch, outcome }, policy, options.onViolation);
-        if (!next.ok) return;
-        current = next.machine;
-        options.onTransition?.({ kind: "ResumeBranch", branch, outcome }, current, next.effects);
-        notify();
-        if (next.effects.length > 0) {
-          await runEffects(next.effects, runEpoch);
-        }
-      }));
-      if (inflightAbort === ac) inflightAbort = null;
+      try {
+        await Promise.all(effects.map(async (eff, branch) => {
+          let outcome: EffectOutcome<O>;
+          try {
+            outcome = await port.execute(eff, current.state, ac.signal);
+          } catch (_err) {
+            outcome = { kind: "Ambiguous" };
+          }
+          if (disposed || runEpoch !== epoch || current.activeFrame === null) return;
+          const next = observe(current, { kind: "ResumeBranch", branch, outcome }, policy, options.onViolation);
+          if (!next.ok) return;
+          current = next.machine;
+          options.onTransition?.({ kind: "ResumeBranch", branch, outcome }, current, next.effects);
+          notify();
+          if (next.effects.length > 0) {
+            await runEffects(next.effects, runEpoch);
+          }
+        }));
+      } finally {
+        if (inflightAbort === ac) inflightAbort = null;
+      }
       return;
     }
     let outcome: EffectOutcome<O>;
@@ -543,8 +546,9 @@ export function createController<O extends OpaqueTypes = OpaqueTypes>(
       outcome = await port.execute(effects[0], current.state, ac.signal);
     } catch (_err) {
       outcome = { kind: "Ambiguous" };
+    } finally {
+      if (inflightAbort === ac) inflightAbort = null;
     }
-    if (inflightAbort === ac) inflightAbort = null;
     if (disposed || runEpoch !== epoch || current.activeFrame === null) return;
     const resumeInput: Input<O> = { kind: "Resume", outcome };
     const next = observe(current, resumeInput, policy, options.onViolation);

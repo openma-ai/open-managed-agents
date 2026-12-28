@@ -4,6 +4,8 @@ import { Effect, Layer } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type LiveEventRecord,
+  SessionTransport,
+  initialState,
   makeApiKeyAuthPluginLayer,
   makeHttpSessionTransportLayer,
   makeSessionStreamEngine,
@@ -164,5 +166,39 @@ describe("Console v2 Engine real CMA HTTP + SSE Transport (openma-host & serverl
     expect(receivedOnClient.some((e) => e.event_id === "sevt_1")).toBe(true);
     expect(receivedOnClient.some((e) => e.event_id === "sevt_2_reconciled")).toBe(true);
     expect(receivedOnClient.some((e) => e.event_id === "sevt_3")).toBe(true);
+  });
+
+  it("rejects OpenSseStream fail-closed when AbortSignal fires mid-flight", async () => {
+    const ac = new AbortController();
+    const fakeFetcher: typeof fetch = async () => {
+      ac.abort();
+      return new Response(JSON.stringify({ data: [], cursor: "c1" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const layer = Layer.mergeAll(
+      makeApiKeyAuthPluginLayer({ apiKey: "oma_abort_test", workspaceId: "ws_1" }),
+      makeHttpSessionTransportLayer({
+        baseUrl: "http://127.0.0.1:9",
+        sessionId: "sess_abort",
+        fetchImpl: fakeFetcher,
+      }),
+    );
+
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const transport = yield* SessionTransport;
+        return yield* transport.execute(
+          { kind: "OpenSseStream" },
+          initialState(),
+          { "x-api-key": "oma_abort_test" },
+          ac.signal,
+        );
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(outcome).toEqual({ kind: "Rejected" });
   });
 });
