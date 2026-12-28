@@ -4,6 +4,7 @@
 //! `env.d1("DB")?.batch(stmts).await?` round-trip. Any `UNIQUE` or `NOT NULL` epoch-guard
 //! failure automatically rolls back the entire D1 batch — zero `changes()` overflow hacks.
 
+use openma_core::pomdp::encode_stored_event_payload;
 use openma_core::schema::SqlDialect;
 
 use crate::cas_sql::{CasStatementKind, render_cas_sql};
@@ -75,7 +76,10 @@ pub fn build_append_user_events_batch(
                 ev.dedupe_key
                     .as_ref()
                     .map_or(D1Param::Null, |k| D1Param::Text(k.clone())),
-                D1Param::Text(ev.payload.to_string()),
+                D1Param::Text(encode_stored_event_payload(
+                    &ev.payload,
+                    crate::inline_payload_zstd_enabled(),
+                )),
                 D1Param::Int(ev.created_at_ms),
             ],
         });
@@ -149,7 +153,10 @@ pub fn build_commit_runner_events_batch(
                 ev.dedupe_key
                     .as_ref()
                     .map_or(D1Param::Null, |k| D1Param::Text(k.clone())),
-                D1Param::Text(ev.payload.to_string()),
+                D1Param::Text(encode_stored_event_payload(
+                    &ev.payload,
+                    crate::inline_payload_zstd_enabled(),
+                )),
                 D1Param::Int(ev.created_at_ms),
             ],
         });
@@ -335,7 +342,10 @@ pub fn build_commit_compaction_cutover_batch(
                     .dedupe_key
                     .as_ref()
                     .map_or(D1Param::Null, |k| D1Param::Text(k.clone())),
-                D1Param::Text(compaction_event.payload.to_string()),
+                D1Param::Text(encode_stored_event_payload(
+                    &compaction_event.payload,
+                    crate::inline_payload_zstd_enabled(),
+                )),
                 D1Param::Int(compaction_event.created_at_ms),
             ],
         },

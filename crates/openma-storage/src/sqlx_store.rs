@@ -6,6 +6,7 @@
 #![allow(dead_code, unused_imports)]
 
 use async_trait::async_trait;
+use openma_core::pomdp::{decode_stored_event_payload, encode_stored_event_payload};
 use openma_core::protocol::{
     AgentRecord, BondRecord, CredentialRecord, FileRecord, MemoryRecord, MemoryStoreRecord,
     MemoryVersionRecord, SessionEventRecord, SessionRecord, SessionThreadHead, SessionThreadLease,
@@ -587,7 +588,10 @@ macro_rules! impl_sqlx_storage {
                     if ev.closes_open_call() {
                         closed_calls += 1;
                     }
-                    let payload_str = ev.payload.to_string();
+                    let payload_str = encode_stored_event_payload(
+                        &ev.payload,
+                        crate::inline_payload_zstd_enabled(),
+                    );
                     if let Err(err) = sqlx::query(&insert_sql)
                         .bind(&key.workspace_id)
                         .bind(&key.session_id)
@@ -719,7 +723,10 @@ macro_rules! impl_sqlx_storage {
                 let mut out_events = Vec::with_capacity(events.len());
                 for (idx, ev) in events.iter().enumerate() {
                     let seq = patch.expected_applied_seq + (idx as u64) + 1;
-                    let payload_str = ev.payload.to_string();
+                    let payload_str = encode_stored_event_payload(
+                        &ev.payload,
+                        crate::inline_payload_zstd_enabled(),
+                    );
                     if let Err(err) = sqlx::query(&insert_sql)
                         .bind(&key.workspace_id)
                         .bind(&key.session_id)
@@ -988,7 +995,7 @@ macro_rules! impl_sqlx_storage {
                 rows.into_iter()
                     .map(|row| {
                         let raw = get_text(&row, "payload_json")?;
-                        let payload = serde_json::from_str(&raw)
+                        let payload = decode_stored_event_payload(&raw)
                             .map_err(|e| StorageError::Backend(e.to_string()))?;
                         Ok(SessionEventRecord {
                             workspace_id: get_text(&row, "workspace_id")?,
@@ -1065,7 +1072,7 @@ macro_rules! impl_sqlx_storage {
                     let mut eff_ts = i64::MIN;
                     for row in rows {
                         let raw = get_text(&row, "payload_json")?;
-                        let payload = serde_json::from_str(&raw)
+                        let payload = decode_stored_event_payload(&raw)
                             .map_err(|e| StorageError::Backend(e.to_string()))?;
                         let created_at_ms: i64 = row.get("created_at_ms");
                         eff_ts = eff_ts.max(created_at_ms);
@@ -1662,7 +1669,10 @@ macro_rules! impl_sqlx_storage {
                     .bind(&compaction_event.event_id)
                     .bind(&compaction_event.event_type)
                     .bind(&compaction_event.dedupe_key)
-                    .bind(compaction_event.payload.to_string())
+                    .bind(encode_stored_event_payload(
+                        &compaction_event.payload,
+                        crate::inline_payload_zstd_enabled(),
+                    ))
                     .bind(compaction_event.created_at_ms)
                     .execute(&mut *tx)
                     .await

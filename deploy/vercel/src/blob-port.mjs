@@ -28,6 +28,81 @@ export const DEFAULT_SEEKABLE_FRAME_TARGET_BYTES = 64 * 1024;
 export const DEFAULT_SEEKABLE_FRAME_MAX_EVENTS = 64;
 export const DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES = 8 * 1024;
 export const CLAIM_CHECK_PREVIEW_MAX_CHARS = 512;
+export const INLINE_ZSTD_PAYLOAD_PREFIX = "zst1:";
+export const INLINE_ZSTD_MIN_BYTES = 256;
+export const MAX_CLOUD_PARALLEL_OSS_OPS = 4;
+export const IMMUTABLE_MANIFEST_CACHE_MAX = 256;
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const limit = Math.max(1, Math.min(Number(concurrency) || MAX_CLOUD_PARALLEL_OSS_OPS, items.length));
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workers = Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= items.length) break;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+// Immutable `manifest-{archived_seq}.json` LRU cache:
+//  - Production backends (`cloudflare_r2`, `s3_sigv4`, `vercel_blob`) share a bounded 256-entry
+//    isolate-level cache across requests (eliminating the `GET manifest.json` OSS RTT!).
+//  - In-memory test backends (`memory`, `memory_spy`) isolate cache entries per `blobPort` instance.
+const sharedManifestLru = new Map();
+const perInstanceManifestCache = new WeakMap();
+const manifestCacheStats = { hits: 0, misses: 0 };
+
+function getManifestCacheMap(blobPort) {
+  const backend = String(blobPort?.backend || "");
+  if (backend === "cloudflare_r2" || backend === "s3_sigv4" || backend === "vercel_blob") {
+    return { map: sharedManifestLru, prefix: `${backend}::` };
+  }
+  let map = perInstanceManifestCache.get(blobPort);
+  if (!map) {
+    map = new Map();
+    perInstanceManifestCache.set(blobPort, map);
+  }
+  return { map, prefix: "" };
+}
+
+function getCachedManifest(blobPort, manifestKey) {
+  if (!blobPort || !manifestKey) return null;
+  const { map, prefix } = getManifestCacheMap(blobPort);
+  const fullKey = `${prefix}${manifestKey}`;
+  if (map.has(fullKey)) {
+    const val = map.get(fullKey);
+    // Refresh LRU recency
+    map.delete(fullKey);
+    map.set(fullKey, val);
+    manifestCacheStats.hits += 1;
+    return val;
+  }
+  manifestCacheStats.misses += 1;
+  return null;
+}
+
+function putCachedManifest(blobPort, manifestKey, manifest) {
+  if (!blobPort || !manifestKey || !manifest) return;
+  const { map, prefix } = getManifestCacheMap(blobPort);
+  const fullKey = `${prefix}${manifestKey}`;
+  if (map.has(fullKey)) map.delete(fullKey);
+  while (map.size >= IMMUTABLE_MANIFEST_CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(fullKey, manifest);
+}
+
+export function getManifestCacheStats() {
+  return { ...manifestCacheStats, shared_entries: sharedManifestLru.size };
+}
 
 function sliceByteRange(bytes, offset, length) {
   const start = Number(offset);
@@ -822,6 +897,66 @@ export function createWasmZstdCodec(dispatchWasm) {
 }
 
 let cachedNodeZstdCodec;
+let defaultWasmZstdCodec = null;
+
+/**
+ * Registers the synchronous Ring 1 WASM Zstd dispatcher as a zero-async fallback for
+ * inline `zst1:` payload decoding in synchronous row parsers (`parseEventRow`).
+ */
+export function registerDefaultWasmDispatcher(dispatchWasm) {
+  if (typeof dispatchWasm === "function") {
+    defaultWasmZstdCodec = createWasmZstdCodec(dispatchWasm);
+  }
+}
+
+export function isInlinePayloadZstdEnabled(env = globalThis.process?.env || {}) {
+  const raw = env?.OPENMA_INLINE_PAYLOAD_ZSTD;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return true;
+  return !["0", "false", "no", "off", "disabled"].includes(String(raw).trim().toLowerCase());
+}
+
+/**
+ * Encodes an event payload for `session_events.payload_json` TEXT storage:
+ * compresses to `zst1:<base64>` when enabled, `raw >= 256 B`, and strictly shorter than raw JSON.
+ * Zero DDL migration; 100% backwards-compatible with plaintext JSON rows.
+ */
+export async function encodeStoredEventPayloadAsync(
+  payload,
+  { env = globalThis.process?.env || {}, dispatchWasm = null, zstdCodec = null, enabled = undefined } = {},
+) {
+  const raw = JSON.stringify(payload ?? {});
+  const allow = enabled !== undefined ? Boolean(enabled) : isInlinePayloadZstdEnabled(env);
+  if (!allow) return raw;
+  const rawBytes = TEXT_ENCODER.encode(raw);
+  if (rawBytes.byteLength < INLINE_ZSTD_MIN_BYTES) return raw;
+  const codec = await resolveZstdCodec({ dispatchWasm, zstdCodec });
+  if (!codec) return raw;
+  const compressed = toUint8Array(codec.compressFrame(rawBytes));
+  const encoded = `${INLINE_ZSTD_PAYLOAD_PREFIX}${bytesToBase64(compressed)}`;
+  return encoded.length < raw.length ? encoded : raw;
+}
+
+/**
+ * Synchronously decodes a `session_events.payload_json` TEXT cell (either inline `zst1:<base64>`
+ * or legacy plaintext JSON) back into its original JS object.
+ */
+export function decodeStoredEventPayload(rawText, { dispatchWasm = null, zstdCodec = null } = {}) {
+  if (rawText === null || rawText === undefined) return {};
+  if (typeof rawText !== "string") return rawText;
+  if (!rawText.startsWith(INLINE_ZSTD_PAYLOAD_PREFIX)) {
+    return JSON.parse(rawText);
+  }
+  const codec =
+    zstdCodec ||
+    cachedNodeZstdCodec ||
+    (typeof dispatchWasm === "function" ? createWasmZstdCodec(dispatchWasm) : defaultWasmZstdCodec);
+  if (!codec) {
+    throw new Error("cannot decode inline zst1 event payload: no Zstd codec warmed or registered");
+  }
+  const compressed = base64ToBytes(rawText.slice(INLINE_ZSTD_PAYLOAD_PREFIX.length));
+  const rawBytes = toUint8Array(codec.decompressFrame(compressed));
+  return JSON.parse(TEXT_DECODER.decode(rawBytes));
+}
 
 /**
  * Resolves the active RFC 8878 Zstd codec:
@@ -1098,19 +1233,24 @@ export async function readColdThreadEvents({
       coldBytesFetched: 0,
     };
   }
-  const manifestBytes = await blobPort.get(manifestKey);
-  if (!manifestBytes) {
-    throw new Error(`missing archive manifest '${manifestKey}'`);
+  let manifest = getCachedManifest(blobPort, manifestKey);
+  if (!manifest) {
+    const manifestBytes = await blobPort.get(manifestKey);
+    if (!manifestBytes) {
+      throw new Error(`missing archive manifest '${manifestKey}'`);
+    }
+    manifest = JSON.parse(TEXT_DECODER.decode(manifestBytes));
+    putCachedManifest(blobPort, manifestKey, manifest);
   }
-  const manifest = JSON.parse(TEXT_DECODER.decode(manifestBytes));
   const segments = Array.isArray(manifest.segments) ? manifest.segments : [];
-  const events = [];
+  const eventsBySeq = new Map();
   let coldSegmentsFetched = 0;
   let skippedSegmentsByZoneMap = 0;
   let coldFramesFetched = 0;
   let skippedFramesByZoneMap = 0;
   let coldBytesFetched = 0;
   let resolvedCodec = null;
+  const jobs = [];
 
   for (const seg of segments) {
     if (Number(seg.to_seq) <= afterSeq || !segmentMatchesTypeFilter(seg, typeSet)) {
@@ -1133,51 +1273,58 @@ export async function readColdThreadEvents({
         if (spans.length === 0) continue;
         coldSegmentsFetched += 1;
         for (const span of spans) {
-          let spanBytes;
-          if (typeof blobPort.getRange === "function") {
-            spanBytes = await blobPort.getRange(seg.blob_key, span.byte_offset, span.byte_len);
-          } else {
-            const full = await blobPort.get(seg.blob_key);
-            spanBytes = full ? sliceByteRange(full, span.byte_offset, span.byte_len) : null;
-          }
-          if (!spanBytes) {
-            throw new Error(`missing cold segment '${seg.blob_key}'`);
-          }
-          if (spanBytes.byteLength !== span.byte_len) {
-            throw new Error(
-              `short range read for '${seg.blob_key}': expected ${span.byte_len} bytes, got ${spanBytes.byteLength}`,
-            );
-          }
-          coldBytesFetched += spanBytes.byteLength;
-          for (const frame of span.frames) {
-            const relStart = Number(frame.byte_offset) - span.byte_offset;
-            const relEnd = relStart + Number(frame.compressed_size);
-            const slice = spanBytes.subarray(relStart, relEnd);
-            coldFramesFetched += 1;
-            const decoded = decodeZstdFrameJsonl(slice, {
-              zstdCodec: resolvedCodec,
-              expectedCompressedDigest: frame.compressed_digest_fnv128 || null,
-            });
-            for (const ev of decoded) {
-              if (
-                Number(ev.thread_seq) > afterSeq &&
-                (!typeSet || typeSet.size === 0 || typeSet.has(ev.event_type))
-              ) {
-                events.push(ev);
-              }
-            }
-          }
+          jobs.push({ kind: "seekable_span", seg, span });
         }
         continue;
       }
+      coldSegmentsFetched += 1;
+      jobs.push({ kind: "seekable_whole", seg });
+      continue;
+    }
 
-      // Whole-segment Seekable Zstd fallback when manifest has no frame index
-      const segBytes = await blobPort.get(seg.blob_key);
-      if (!segBytes) {
+    coldSegmentsFetched += 1;
+    jobs.push({ kind: "legacy_jsonl", seg });
+  }
+
+  // Execute all planned Range GETs / legacy segment GETs concurrently (bounded to 4 in-flight)
+  const jobOutputs = await mapWithConcurrency(jobs, MAX_CLOUD_PARALLEL_OSS_OPS, async (job) => {
+    const { seg } = job;
+    if (job.kind === "seekable_span") {
+      const { span } = job;
+      let spanBytes;
+      if (typeof blobPort.getRange === "function") {
+        spanBytes = await blobPort.getRange(seg.blob_key, span.byte_offset, span.byte_len);
+      } else {
+        const full = await blobPort.get(seg.blob_key);
+        spanBytes = full ? sliceByteRange(full, span.byte_offset, span.byte_len) : null;
+      }
+      if (!spanBytes) {
         throw new Error(`missing cold segment '${seg.blob_key}'`);
       }
-      coldSegmentsFetched += 1;
-      coldBytesFetched += segBytes.byteLength;
+      if (spanBytes.byteLength !== span.byte_len) {
+        throw new Error(
+          `short range read for '${seg.blob_key}': expected ${span.byte_len} bytes, got ${spanBytes.byteLength}`,
+        );
+      }
+      const decodedList = [];
+      for (const frame of span.frames) {
+        const relStart = Number(frame.byte_offset) - span.byte_offset;
+        const relEnd = relStart + Number(frame.compressed_size);
+        const slice = spanBytes.subarray(relStart, relEnd);
+        const decoded = decodeZstdFrameJsonl(slice, {
+          zstdCodec: resolvedCodec,
+          expectedCompressedDigest: frame.compressed_digest_fnv128 || null,
+        });
+        for (const ev of decoded) decodedList.push(ev);
+      }
+      return { events: decodedList, frames: span.frames.length, bytes: spanBytes.byteLength };
+    }
+
+    const segBytes = await blobPort.get(seg.blob_key);
+    if (!segBytes) {
+      throw new Error(`missing cold segment '${seg.blob_key}'`);
+    }
+    if (job.kind === "seekable_whole") {
       if (seg.digest_fnv128) {
         const actual = fnv128Hex(segBytes);
         if (actual !== seg.digest_fnv128) {
@@ -1187,35 +1334,28 @@ export async function readColdThreadEvents({
         }
       }
       const decompressed = toUint8Array(resolvedCodec.decompressFrame(segBytes));
-      const decoded = decodeColdSegmentJsonl(decompressed, null);
-      for (const ev of decoded) {
-        if (
-          Number(ev.thread_seq) > afterSeq &&
-          (!typeSet || typeSet.size === 0 || typeSet.has(ev.event_type))
-        ) {
-          events.push(ev);
-        }
-      }
-      continue;
+      return { events: decodeColdSegmentJsonl(decompressed, null), frames: 0, bytes: segBytes.byteLength };
     }
+    return {
+      events: decodeColdSegmentJsonl(segBytes, seg.digest_fnv128 || null),
+      frames: 0,
+      bytes: segBytes.byteLength,
+    };
+  });
 
-    // Legacy uncompressed `.jsonl` segment
-    const segBytes = await blobPort.get(seg.blob_key);
-    if (!segBytes) {
-      throw new Error(`missing cold segment '${seg.blob_key}'`);
-    }
-    coldSegmentsFetched += 1;
-    coldBytesFetched += segBytes.byteLength;
-    const decoded = decodeColdSegmentJsonl(segBytes, seg.digest_fnv128 || null);
-    for (const ev of decoded) {
+  for (const out of jobOutputs) {
+    coldFramesFetched += out.frames;
+    coldBytesFetched += out.bytes;
+    for (const ev of out.events) {
       if (
         Number(ev.thread_seq) > afterSeq &&
         (!typeSet || typeSet.size === 0 || typeSet.has(ev.event_type))
       ) {
-        events.push(ev);
+        eventsBySeq.set(Number(ev.thread_seq), ev);
       }
     }
   }
+  const events = [...eventsBySeq.values()].sort((a, b) => Number(a.thread_seq) - Number(b.thread_seq));
   return {
     events,
     coldSegmentsFetched,
@@ -1239,6 +1379,7 @@ export async function offloadThreadEvents({
   loadHotEvents,
   commitArchiveWatermark,
   gcArchivedEvents,
+  commitArchiveAndGc = null,
   mode = "active",
   nowMs = Date.now(),
   dispatchWasm = null,
@@ -1289,7 +1430,7 @@ export async function offloadThreadEvents({
     );
   }
 
-  // Step 1: Upload immutable cold segment BEFORE SQL CAS (`archived_seq <= oss_uploaded_seq`)
+  // Step 1: Build immutable cold segment & updated manifest snapshot in memory
   const codec =
     encoding === "jsonl" ? null : await resolveZstdCodec({ dispatchWasm, zstdCodec });
   const resolvedEncoding = codec ? "seekable_zstd" : "jsonl";
@@ -1309,9 +1450,8 @@ export async function offloadThreadEvents({
           maxEventsPerFrame: frameMaxEvents,
         })
       : encodeColdSegmentJsonl(slice, segKey);
-  await blobPort.put(segKey, segBytes, segDesc.digest_fnv128);
 
-  // Step 2: Load prior manifest (if any), append segment, upload new immutable manifest snapshot
+  // Load prior manifest (from immutable LRU cache if warm) and build immutable snapshot
   let manifest = {
     version: COLD_ARCHIVE_SCHEMA_VERSION,
     workspace_id: head.workspace_id,
@@ -1322,9 +1462,22 @@ export async function offloadThreadEvents({
     segments: [],
   };
   if (head.archive_manifest_key) {
-    const prevBytes = await blobPort.get(head.archive_manifest_key);
-    if (prevBytes) {
-      manifest = JSON.parse(TEXT_DECODER.decode(prevBytes));
+    const cachedPrev = getCachedManifest(blobPort, head.archive_manifest_key);
+    if (cachedPrev) {
+      manifest = {
+        ...cachedPrev,
+        segments: [...(cachedPrev.segments || [])],
+      };
+    } else {
+      const prevBytes = await blobPort.get(head.archive_manifest_key);
+      if (prevBytes) {
+        const parsed = JSON.parse(TEXT_DECODER.decode(prevBytes));
+        putCachedManifest(blobPort, head.archive_manifest_key, parsed);
+        manifest = {
+          ...parsed,
+          segments: [...(parsed.segments || [])],
+        };
+      }
     }
   }
   manifest.segments.push(segDesc);
@@ -1338,19 +1491,33 @@ export async function offloadThreadEvents({
     targetSeq,
   );
   const manifestBytes = TEXT_ENCODER.encode(JSON.stringify(manifest));
-  await blobPort.put(manifestKey, manifestBytes, fnv128Hex(manifestBytes));
 
-  // Step 3: Atomic SQL CAS advancing `archived_seq` + `archive_manifest_key`
-  const nextHead = await commitArchiveWatermark(
-    archivedSeq,
-    targetSeq,
-    manifestKey,
-    isFreeze,
-    nowMs,
-  );
+  // Step 2: Upload immutable cold segment + immutable manifest CONCURRENTLY BEFORE SQL CAS
+  // (`archived_seq <= oss_uploaded_seq`, INV-S14; cuts 1 full OSS PUT RTT!).
+  await Promise.all([
+    blobPort.put(segKey, segBytes, segDesc.digest_fnv128),
+    blobPort.put(manifestKey, manifestBytes, fnv128Hex(manifestBytes)),
+  ]);
+  putCachedManifest(blobPort, manifestKey, manifest);
 
-  // Step 4: Physical hot-table GC (`thread_seq <= session_threads.archived_seq`)
-  const gcDeletedRows = await gcArchivedEvents();
+  // Step 3 + 4: Atomic SQL CAS advancing `archived_seq` + physical hot-table GC
+  // Uses combined `commitArchiveAndGc` when provided (1 DO RPC instead of 2!).
+  let nextHead;
+  let gcDeletedRows;
+  if (typeof commitArchiveAndGc === "function") {
+    const res = await commitArchiveAndGc(archivedSeq, targetSeq, manifestKey, isFreeze, nowMs);
+    nextHead = res.head;
+    gcDeletedRows = Number(res.gc_deleted_rows ?? 0);
+  } else {
+    nextHead = await commitArchiveWatermark(
+      archivedSeq,
+      targetSeq,
+      manifestKey,
+      isFreeze,
+      nowMs,
+    );
+    gcDeletedRows = await gcArchivedEvents();
+  }
 
   return {
     offloaded: true,
@@ -1486,6 +1653,7 @@ export async function externalizeEventPayloads({
   let codec = undefined;
   let externalizedCount = 0;
   const out = [];
+  const uniqueUploads = new Map();
 
   for (const ev of events) {
     const eventType = ev?.event_type || ev?.type || "";
@@ -1507,7 +1675,9 @@ export async function externalizeEventPayloads({
     const storedBytes = codec ? toUint8Array(codec.compressFrame(rawBytes)) : rawBytes;
     const digest = fnv128Hex(storedBytes);
     const key = claimCheckBlobKey(workspaceId, sessionId, threadId, digest, encoding);
-    await blobPort.put(key, storedBytes, digest);
+    if (!uniqueUploads.has(key)) {
+      uniqueUploads.set(key, { key, storedBytes, digest });
+    }
     const blobRef = {
       key,
       sha256: digest,
@@ -1525,12 +1695,22 @@ export async function externalizeEventPayloads({
     externalizedCount += 1;
   }
 
+  if (uniqueUploads.size > 0) {
+    await mapWithConcurrency(
+      [...uniqueUploads.values()],
+      MAX_CLOUD_PARALLEL_OSS_OPS,
+      async ({ key, storedBytes, digest }) => {
+        await blobPort.put(key, storedBytes, digest);
+      },
+    );
+  }
+
   return { events: out, externalizedCount };
 }
 
 /**
  * Transparently hydrates Claim-Check `blob_ref` payloads back to their exact lossless JSON
- * values from OSS (verifying FNV-128 digest + Zstd decompression). Strictly NO-OP if `!blobPort`.
+ * values from OSS using deduplicated bounded parallel GETs (N blobs -> 1 RTT).
  */
 export async function hydrateEventPayloads({
   blobPort,
@@ -1541,42 +1721,56 @@ export async function hydrateEventPayloads({
   if (!blobPort || !Array.isArray(events) || events.length === 0) {
     return { events, hydratedCount: 0 };
   }
-  let codec = undefined;
-  let hydratedCount = 0;
-  const out = [];
-
+  const uniqueRefs = new Map();
+  let needsZstd = false;
   for (const ev of events) {
     const br = ev?.payload?.blob_ref;
-    if (!br || typeof br.key !== "string") {
-      out.push(ev);
-      continue;
+    if (br && typeof br.key === "string") {
+      if (!uniqueRefs.has(br.key)) uniqueRefs.set(br.key, br);
+      if (br.encoding === "zstd_json") needsZstd = true;
     }
-    const bytes = await blobPort.get(br.key);
-    if (!bytes) {
-      throw new Error(`missing claim-check blob '${br.key}'`);
-    }
-    if (typeof br.sha256 === "string" && /^[0-9a-fA-F]{32}$/.test(br.sha256)) {
-      const actual = fnv128Hex(bytes);
-      if (actual !== br.sha256.toLowerCase()) {
-        throw new Error(
-          `claim-check blob integrity digest mismatch for '${br.key}' (expected ${br.sha256}, got ${actual})`,
-        );
-      }
-    }
-    let rawBytes = bytes;
-    if (br.encoding === "zstd_json") {
-      if (codec === undefined) {
-        codec = await resolveZstdCodec({ dispatchWasm, zstdCodec });
-      }
-      if (!codec) {
-        throw new Error(`cannot decode zstd_json claim-check blob '${br.key}': no Zstd codec available`);
-      }
-      rawBytes = toUint8Array(codec.decompressFrame(bytes));
-    }
-    const originalPayload = JSON.parse(TEXT_DECODER.decode(rawBytes));
-    out.push({ ...ev, payload: originalPayload });
-    hydratedCount += 1;
   }
+  if (uniqueRefs.size === 0) {
+    return { events, hydratedCount: 0 };
+  }
+
+  const codec = needsZstd ? await resolveZstdCodec({ dispatchWasm, zstdCodec }) : null;
+  if (needsZstd && !codec) {
+    throw new Error("cannot decode zstd_json claim-check blob: no Zstd codec available");
+  }
+
+  const fetchedEntries = await mapWithConcurrency(
+    [...uniqueRefs.values()],
+    MAX_CLOUD_PARALLEL_OSS_OPS,
+    async (br) => {
+      const bytes = await blobPort.get(br.key);
+      if (!bytes) {
+        throw new Error(`missing claim-check blob '${br.key}'`);
+      }
+      if (typeof br.sha256 === "string" && /^[0-9a-fA-F]{32}$/.test(br.sha256)) {
+        const actual = fnv128Hex(bytes);
+        if (actual !== br.sha256.toLowerCase()) {
+          throw new Error(
+            `claim-check blob integrity digest mismatch for '${br.key}' (expected ${br.sha256}, got ${actual})`,
+          );
+        }
+      }
+      const rawBytes =
+        br.encoding === "zstd_json" ? toUint8Array(codec.decompressFrame(bytes)) : bytes;
+      return [br.key, JSON.parse(TEXT_DECODER.decode(rawBytes))];
+    },
+  );
+  const decodedByKey = new Map(fetchedEntries);
+
+  let hydratedCount = 0;
+  const out = events.map((ev) => {
+    const br = ev?.payload?.blob_ref;
+    if (!br || typeof br.key !== "string" || !decodedByKey.has(br.key)) {
+      return ev;
+    }
+    hydratedCount += 1;
+    return { ...ev, payload: decodedByKey.get(br.key) };
+  });
 
   return { events: out, hydratedCount };
 }

@@ -47,7 +47,7 @@ registerHooks({
 });
 
 const { default: worker, SessionDO } = await import("./src/worker.mjs");
-const { parseSeekableZstdFooter } = await import("./src/blob-port.mjs");
+const { decodeStoredEventPayload, parseSeekableZstdFooter } = await import("./src/blob-port.mjs");
 
 // ---------------------------------------------------------------------------
 // Real `node:sqlite` Harnesses for Global D1, Per-Session `SessionDO`, Queue & R2
@@ -843,13 +843,18 @@ async function main() {
   const bigJson = await bigRes.json();
   const bigSeq = bigJson.events[0].thread_seq;
 
-  // Inspect raw Southbound SessionDO SQLite row: MUST be compact (< 1.5 KiB) with `blob_ref` + `call_id`!
+  // Inspect raw Southbound SessionDO SQLite row: MUST be compact (< 1.5 KiB), inline Zstd-compressed
+  // (`zst1:<base64>`), and carry `blob_ref` + `call_id`!
   const shardB = env.SESSION_DO.shards.get("default:sess_b");
   const rawDoRow = shardB.sqliteDb
     .prepare("SELECT payload_json FROM session_events WHERE thread_id = 'main' AND thread_seq = ?")
     .get(bigSeq);
   assert.ok(rawDoRow.payload_json.length < 1500, "Southbound SessionDO SQLite row must stay strictly compact");
-  const parsedDoPayload = JSON.parse(rawDoRow.payload_json);
+  assert.ok(
+    rawDoRow.payload_json.startsWith("zst1:"),
+    "Southbound SessionDO SQLite row >= 256B must be inline Zstd-compressed (zst1:)",
+  );
+  const parsedDoPayload = decodeStoredEventPayload(rawDoRow.payload_json);
   assert.equal(parsedDoPayload.externalized, true);
   assert.equal(parsedDoPayload.call_id, "cf_big_call");
   assert.ok(parsedDoPayload.blob_ref.key.endsWith(".json.zst"));
@@ -905,6 +910,9 @@ async function main() {
     execCtx,
   );
   assert.equal(cmpRes.status, 200);
+  const cmpTiming = cmpRes.headers.get("server-timing") || "";
+  assert.ok(cmpTiming.includes("db;dur=") && cmpTiming.includes("oss;dur=") && cmpTiming.includes("total;dur="), "POST /compact must emit Server-Timing");
+  assert.equal(cmpRes.headers.get("access-control-expose-headers"), "server-timing");
   const cmpJson = await cmpRes.json();
   assert.equal(cmpJson.compacted, true);
   assert.equal(cmpJson.offload?.offloaded, true);
@@ -922,13 +930,21 @@ async function main() {
   );
 
   // Full Northbound GET across R2 Seekable Zstd + Claim-Check still restores exact lossless bigOutput!
-  const fullAfterCmp = await (
-    await worker.fetch(
-      new Request("https://cf.test/v1/sessions/sess_b/events?thread_id=main", { headers: auth }),
-      env,
-      execCtx,
-    )
-  ).json();
+  const fullAfterCmpRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/events?thread_id=main", { headers: auth }),
+    env,
+    execCtx,
+  );
+  assert.equal(fullAfterCmpRes.status, 200);
+  const fullTiming = fullAfterCmpRes.headers.get("server-timing") || "";
+  assert.ok(
+    fullTiming.includes("db;dur=") &&
+      fullTiming.includes("oss;dur=") &&
+      fullTiming.includes("hydrate;dur=") &&
+      fullTiming.includes("total;dur="),
+    "GET /events must emit Server-Timing breakdown",
+  );
+  const fullAfterCmp = await fullAfterCmpRes.json();
   const restoredBig = fullAfterCmp.data.find((e) => e.thread_seq === bigSeq);
   assert.equal(restoredBig?.payload?.output, bigOutput);
 

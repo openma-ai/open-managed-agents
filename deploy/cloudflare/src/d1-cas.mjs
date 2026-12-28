@@ -8,6 +8,8 @@
  *  - Stale epoch trips the NOT NULL subquery guard and rolls back the entire D1 batch.
  */
 
+import { encodeStoredEventPayloadAsync } from "./blob-port.mjs";
+
 export const SQL_ACQUIRE_LEASE =
   "UPDATE session_thread_leases SET epoch = epoch + 1, owner_id = ?, lease_expires_at_ms = ?, last_heartbeat_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND epoch = ? AND (owner_id IS NULL OR lease_expires_at_ms <= ?)";
 
@@ -99,6 +101,7 @@ export async function casAppendUserEvents(db, key, expectedAppliedSeq, events, n
     if (ev.is_user_input) nextInputSeq = seq;
     if (closesOpenCall(ev.event_type)) closedCalls += 1;
 
+    const encodedPayload = await encodeStoredEventPayloadAsync(ev.payload ?? {});
     stmts.push(
       db
         .prepare(SQL_INSERT_EVENT)
@@ -110,7 +113,7 @@ export async function casAppendUserEvents(db, key, expectedAppliedSeq, events, n
           ev.event_id,
           ev.event_type,
           ev.dedupe_key ?? null,
-          JSON.stringify(ev.payload ?? {}),
+          encodedPayload,
           ev.created_at_ms,
         ),
     );
@@ -202,6 +205,7 @@ export async function casCommitRunnerEvents(db, key, ownerId, epoch, events, pat
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
     const seq = patch.expectedAppliedSeq + i + 1;
+    const encodedPayload = await encodeStoredEventPayloadAsync(ev.payload ?? {});
     stmts.push(
       db
         .prepare(SQL_INSERT_EVENT)
@@ -213,7 +217,7 @@ export async function casCommitRunnerEvents(db, key, ownerId, epoch, events, pat
           ev.event_id,
           ev.event_type,
           ev.dedupe_key ?? null,
-          JSON.stringify(ev.payload ?? {}),
+          encodedPayload,
           ev.created_at_ms,
         ),
     );
@@ -349,6 +353,7 @@ export async function casCommitCompactionBase(
   nowMs,
 ) {
   const nextApplied = expectedAppliedSeq + 1;
+  const encodedSummaryPayload = await encodeStoredEventPayloadAsync(summaryEvent.payload ?? {});
   const results = await db.batch([
     db
       .prepare(SQL_EPOCH_GUARD_CHECK)
@@ -363,7 +368,7 @@ export async function casCommitCompactionBase(
         summaryEvent.event_id,
         summaryEvent.event_type,
         summaryEvent.dedupe_key ?? null,
-        JSON.stringify(summaryEvent.payload ?? {}),
+        encodedSummaryPayload,
         summaryEvent.created_at_ms,
       ),
     db

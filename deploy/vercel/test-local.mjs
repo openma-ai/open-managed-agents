@@ -11,8 +11,10 @@ import {
   createS3BlobPort,
   createVercelBlobPort,
   createWasmZstdCodec,
+  decodeStoredEventPayload,
   encodeColdSegmentJsonl,
   encodeColdSegmentSeekableZstd,
+  encodeStoredEventPayloadAsync,
   externalizeEventPayloads,
   fnv128Hex,
   hydrateEventPayloads,
@@ -664,6 +666,8 @@ async function main() {
     { env: {}, pool: coldPool, blobPort: memBlobs },
   );
   assert.equal(offRes.status, 200);
+  assert.ok(offRes.headers.get("server-timing")?.includes("total;dur="), "POST /offload must emit Server-Timing");
+  assert.equal(offRes.headers.get("access-control-expose-headers"), "server-timing");
   const offJson = await offRes.json();
   assert.equal(offJson.offloaded, true);
   assert.equal(offJson.encoding, "seekable_zstd");
@@ -681,6 +685,8 @@ async function main() {
     { env: {}, pool: coldPool, blobPort: memBlobs },
   );
   assert.equal(stitchedRes.status, 200);
+  const stitchedTiming = stitchedRes.headers.get("server-timing") || "";
+  assert.ok(stitchedTiming.includes("db;dur=") && stitchedTiming.includes("oss;dur=") && stitchedTiming.includes("total;dur="), "GET /events must emit Server-Timing breakdown");
   const stitched = await stitchedRes.json();
   assert.deepEqual(
     stitched.data.map((e) => e.thread_seq),
@@ -785,7 +791,7 @@ async function main() {
     typeSet: new Set(["agent.tool_result"]),
     zstdCodec: wasmCodec,
   });
-  assert.equal(fullGets, 1, "only manifest should use full get; segment must use getRange");
+  assert.equal(fullGets, 1, "first read fetches manifest once; segment uses getRange");
   assert.equal(rangeCalls, 1, "only matching Frame 1 should be Range-fetched");
   assert.equal(partialWasmRead.coldFramesFetched, 1);
   assert.equal(partialWasmRead.skippedFramesByZoneMap, 2);
@@ -794,6 +800,33 @@ async function main() {
     partialWasmRead.events.map((e) => e.thread_seq),
     [5, 6, 7, 8],
   );
+
+  // Second read hits immutable manifest LRU cache -> ZERO manifest GETs (2 hops -> 1 Range hop)!
+  await readColdThreadEvents({
+    blobPort: spyBlobs,
+    head: { archived_seq: 12, archive_manifest_key: interopManifestKey },
+    afterSeq: 0,
+    typeSet: new Set(["agent.tool_result"]),
+    zstdCodec: wasmCodec,
+  });
+  assert.equal(fullGets, 1, "immutable manifest LRU cache must serve second read with 0 manifest GETs");
+  assert.equal(rangeCalls, 2);
+
+  // Inline `zst1:<base64>` storage payload codec: small stays plaintext, medium compresses strictly smaller,
+  // and decodes identically across Node zlib & Rust WASM!
+  const smallPayload = { epoch: 1, owner_id: "c1" };
+  const smallEncoded = await encodeStoredEventPayloadAsync(smallPayload, { dispatchWasm });
+  assert.equal(smallEncoded.startsWith("zst1:"), false);
+  assert.deepEqual(decodeStoredEventPayload(smallEncoded), smallPayload);
+
+  const medPayload = {
+    call_id: "c_inline",
+    text: "inline zst1 stored payload compression test across PG/D1/SQLite ".repeat(40),
+  };
+  const medEncoded = await encodeStoredEventPayloadAsync(medPayload, { dispatchWasm });
+  assert.equal(medEncoded.startsWith("zst1:"), true);
+  assert.ok(medEncoded.length * 4 < JSON.stringify(medPayload).length);
+  assert.deepEqual(decodeStoredEventPayload(medEncoded, { zstdCodec: wasmCodec }), medPayload);
 
   // Legacy `.jsonl` backwards compatibility: manifest without `encoding`/`frames` still decodes cleanly!
   const legacyEnc = encodeColdSegmentJsonl(

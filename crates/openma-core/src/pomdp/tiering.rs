@@ -40,6 +40,15 @@ pub const DEFAULT_SEEKABLE_FRAME_MAX_EVENTS: usize = 64;
 /// Hard decompressed byte ceiling per decode call (64 MiB anti-zip-bomb safety guard).
 pub const MAX_ZSTD_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
+/// Self-describing wire prefix for inline Zstd-compressed `session_events.payload_json` TEXT rows.
+/// Valid JSON values can never begin with `"zst1:"`, guaranteeing 100% zero-migration compatibility
+/// across PostgreSQL, MySQL, SQLite, Cloudflare D1, and SessionDO SQLite.
+pub const INLINE_ZSTD_PAYLOAD_PREFIX: &str = "zst1:";
+
+/// Minimum UTF-8 JSON payload length before attempting inline Zstd compression (smaller payloads
+/// rarely beat Zstd + base64 framing overhead and stay plaintext JSON).
+pub const INLINE_ZSTD_MIN_BYTES: usize = 256;
+
 /// Returns `true` iff the pure-Rust `cold-zstd` codec feature is compiled in.
 pub const fn cold_zstd_enabled() -> bool {
     cfg!(feature = "cold-zstd")
@@ -910,6 +919,111 @@ pub fn verify_event_log_tiering_rv(
     Ok(())
 }
 
+/// Pure RFC 4648 standard base64 encoder (`no_std`/`wasm32`-clean, zero external crates).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Pure RFC 4648 standard/URL-safe base64 decoder (`no_std`/`wasm32`-clean, zero external crates).
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            vals.push(0u8);
+            continue;
+        }
+        if pad > 0 {
+            return Err("invalid base64 padding");
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("invalid base64 character"),
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 != 0 || pad > 2 {
+        return Err("invalid base64 length");
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for (idx, chunk) in vals.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == vals.len();
+        let n = ((chunk[0] as u32) << 18)
+            | ((chunk[1] as u32) << 12)
+            | ((chunk[2] as u32) << 6)
+            | (chunk[3] as u32);
+        out.push(((n >> 16) & 0xff) as u8);
+        if !is_last || pad < 2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !is_last || pad == 0 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes an event payload for `session_events.payload_json` TEXT storage:
+/// - When `compress_inline == true`, `cold-zstd` is compiled in, and `raw.len() >= INLINE_ZSTD_MIN_BYTES`,
+///   compresses to `zst1:<base64>` and emits it **only if strictly shorter than raw JSON** (zero bloat!).
+/// - Otherwise returns raw compact JSON text.
+pub fn encode_stored_event_payload(payload: &serde_json::Value, compress_inline: bool) -> String {
+    let raw = payload.to_string();
+    if !compress_inline || !cold_zstd_enabled() || raw.len() < INLINE_ZSTD_MIN_BYTES {
+        return raw;
+    }
+    if let Ok(compressed) = zstd_compress_frame(raw.as_bytes()) {
+        let b64 = base64_encode(&compressed);
+        if INLINE_ZSTD_PAYLOAD_PREFIX.len() + b64.len() < raw.len() {
+            let mut out = String::with_capacity(INLINE_ZSTD_PAYLOAD_PREFIX.len() + b64.len());
+            out.push_str(INLINE_ZSTD_PAYLOAD_PREFIX);
+            out.push_str(&b64);
+            return out;
+        }
+    }
+    raw
+}
+
+/// Decodes a `session_events.payload_json` TEXT cell back into its original `serde_json::Value`:
+/// - Transparently handles both inline `zst1:<base64>` Zstd rows and legacy plaintext JSON rows.
+pub fn decode_stored_event_payload(raw: &str) -> Result<serde_json::Value, &'static str> {
+    if let Some(b64) = raw.strip_prefix(INLINE_ZSTD_PAYLOAD_PREFIX) {
+        let compressed = base64_decode(b64)?;
+        let decompressed = zstd_decompress_all(&compressed)?;
+        return serde_json::from_slice(&decompressed)
+            .map_err(|_| "corrupt JSON inside zst1 inline event payload");
+    }
+    serde_json::from_str(raw).map_err(|_| "corrupt JSON in stored event payload")
+}
+
 /// Deterministic 128-bit FNV-1a hex digest (`wasm32`-clean, zero external crates).
 pub fn fnv128_hex(bytes: &[u8]) -> String {
     const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
@@ -1252,5 +1366,45 @@ mod tests {
         let legacy_desc: ColdSegmentDescriptor = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(legacy_desc.encoding, ColdSegmentEncoding::Jsonl);
         assert!(legacy_desc.frames.is_empty());
+    }
+
+    #[test]
+    fn inline_zst1_stored_payload_compresses_strictly_smaller_and_keeps_legacy_json_compat() {
+        // 1. Small control payload stays readable plaintext JSON (zero expansion!)
+        let small = serde_json::json!({ "epoch": 1, "owner_id": "ctrl_1" });
+        let small_enc = encode_stored_event_payload(&small, true);
+        assert!(!small_enc.starts_with(INLINE_ZSTD_PAYLOAD_PREFIX));
+        assert_eq!(decode_stored_event_payload(&small_enc).unwrap(), small);
+
+        // 2. Medium/large payload compresses with `zst1:<base64>` strictly smaller than raw JSON
+        let medium = serde_json::json!({
+            "call_id": "c_42",
+            "tool_name": "read_file",
+            "text": "fn pure_sans_io_kernel_step() { /* deterministic transition */ }\n".repeat(40)
+        });
+        let raw_len = medium.to_string().len();
+        let med_enc = encode_stored_event_payload(&medium, true);
+        #[cfg(feature = "cold-zstd")]
+        {
+            assert!(med_enc.starts_with(INLINE_ZSTD_PAYLOAD_PREFIX));
+            assert!(
+                med_enc.len() * 4 < raw_len,
+                "expected >4x inline zst1 reduction ({} vs raw {})",
+                med_enc.len(),
+                raw_len
+            );
+        }
+        assert_eq!(decode_stored_event_payload(&med_enc).unwrap(), medium);
+
+        // 3. Explicit opt-out (`compress_inline = false`) produces plaintext JSON
+        let plain_enc = encode_stored_event_payload(&medium, false);
+        assert!(!plain_enc.starts_with(INLINE_ZSTD_PAYLOAD_PREFIX));
+        assert_eq!(decode_stored_event_payload(&plain_enc).unwrap(), medium);
+
+        // 4. Legacy plaintext JSON decodes identically
+        assert_eq!(
+            decode_stored_event_payload(r#"{"legacy":true,"n":7}"#).unwrap(),
+            serde_json::json!({ "legacy": true, "n": 7 })
+        );
     }
 }

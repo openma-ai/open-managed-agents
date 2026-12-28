@@ -35,7 +35,18 @@ export const CORS_HEADERS = {
   "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS",
   "access-control-allow-headers":
     "content-type,x-api-key,authorization,idempotency-key,x-openma-workspace",
+  "access-control-expose-headers": "server-timing",
 };
+
+function formatServerTiming(metrics) {
+  const parts = [];
+  for (const [name, dur] of Object.entries(metrics)) {
+    if (typeof dur === "number" && Number.isFinite(dur)) {
+      parts.push(`${name};dur=${dur.toFixed(1)}`);
+    }
+  }
+  return parts.join(", ");
+}
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -181,46 +192,94 @@ function parseCmaEventDeltas(url) {
 
 /**
  * Head-table-driven O(K * limit) cross-thread session event reader with transparent cold-tiering:
- * reads the compact `session_threads` head index first, skips quiescent threads
- * (`after_seq >= applied_seq`) with ZERO queries, performs ZERO object reads when
- * `after_seq >= archived_seq`, and stitches Zone-Map-filtered cold segments + hot SQL otherwise.
+ * - Uses single-RPC `hotStore.readSessionHotSnapshot` when available (1 DO RPC for ALL heads + hot tails!)
+ * - Runs cold Seekable Zstd Range reads concurrently across threads (and concurrently with hot SQL on PG/D1)
+ * - Performs ZERO object reads when `after_seq >= archived_seq` and ZERO hot SQL reads when frozen.
  */
 async function readSessionEventsViaHotStore(
   hotStore,
   watermarks,
   perThreadCap,
-  { blobPort = null, typeSet = null, dispatchWasm = null } = {},
+  { blobPort = null, typeSet = null, dispatchWasm = null, onlyThreadId = null, timings = null } = {},
 ) {
-  const threads = await hotStore.listSessionHeads();
-  if ((!threads || threads.length === 0) && hotStore.listAllSessionEventsFallback) {
+  let threads;
+  let preloadedHotByThread = null;
+
+  const tDb0 = performance.now();
+  if (typeof hotStore.readSessionHotSnapshot === "function") {
+    const snap = await hotStore.readSessionHotSnapshot(watermarks, perThreadCap, onlyThreadId);
+    threads = snap?.heads ?? [];
+    preloadedHotByThread = snap?.hot_events_by_thread ?? {};
+  } else if (onlyThreadId) {
+    const h = await hotStore.readThreadHead(onlyThreadId);
+    threads = h ? [h] : [];
+  } else {
+    threads = await hotStore.listSessionHeads();
+  }
+  if (timings) timings.dbMs = (timings.dbMs || 0) + (performance.now() - tDb0);
+
+  if ((!threads || threads.length === 0) && !onlyThreadId && hotStore.listAllSessionEventsFallback) {
+    const tFb0 = performance.now();
     const all = await hotStore.listAllSessionEventsFallback();
+    if (timings) timings.dbMs = (timings.dbMs || 0) + (performance.now() - tFb0);
     return all.filter((ev) => ev.thread_seq > Number(watermarks[ev.thread_id] ?? 0));
   }
   if (!threads || threads.length === 0) return [];
 
-  const merged = [];
-  for (const t of threads) {
-    const tid = t.thread_id;
-    const appliedSeq = Number(t.applied_seq ?? 0);
-    const archivedSeq = Number(t.archived_seq ?? 0);
-    const afterSeq = Number(watermarks[tid] ?? 0);
-    if (afterSeq >= appliedSeq) {
-      continue;
-    }
-    const bySeq = new Map();
-    let hotAfterSeq = afterSeq;
-    if (blobPort && archivedSeq > afterSeq && t.archive_manifest_key) {
-      const cold = await readColdThreadEvents({ blobPort, head: t, afterSeq, typeSet, dispatchWasm });
-      for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
-      hotAfterSeq = Math.max(afterSeq, archivedSeq);
-    }
-    if (hotAfterSeq < appliedSeq) {
-      const hotRows = await hotStore.listThreadEvents(tid, hotAfterSeq, perThreadCap);
+  const threadChunks = await Promise.all(
+    threads.map(async (t) => {
+      const tid = t.thread_id;
+      const appliedSeq = Number(t.applied_seq ?? 0);
+      const archivedSeq = Number(t.archived_seq ?? 0);
+      const afterSeq = Number(watermarks[tid] ?? 0);
+      if (afterSeq >= appliedSeq) {
+        return [];
+      }
+      const needsCold = Boolean(blobPort && archivedSeq > afterSeq && t.archive_manifest_key);
+      const hotAfterSeq = needsCold ? Math.max(afterSeq, archivedSeq) : afterSeq;
+      const needsHotFetch = preloadedHotByThread === null && hotAfterSeq < appliedSeq;
+
+      const coldPromise = needsCold
+        ? (async () => {
+            const tOss0 = performance.now();
+            const cold = await readColdThreadEvents({
+              blobPort,
+              head: t,
+              afterSeq,
+              typeSet,
+              dispatchWasm,
+            });
+            if (timings) timings.ossMs = (timings.ossMs || 0) + (performance.now() - tOss0);
+            return cold.events;
+          })()
+        : Promise.resolve([]);
+
+      const hotPromise = needsHotFetch
+        ? (async () => {
+            const tH0 = performance.now();
+            const rows = await hotStore.listThreadEvents(tid, hotAfterSeq, perThreadCap);
+            if (timings) timings.dbMs = (timings.dbMs || 0) + (performance.now() - tH0);
+            return rows;
+          })()
+        : Promise.resolve(preloadedHotByThread ? (preloadedHotByThread[tid] ?? []) : []);
+
+      const [coldEvents, hotRows] = await Promise.all([coldPromise, hotPromise]);
+      const bySeq = new Map();
+      for (const ev of coldEvents) bySeq.set(Number(ev.thread_seq), ev);
       for (const ev of hotRows) bySeq.set(Number(ev.thread_seq), ev);
-    }
-    for (const ev of bySeq.values()) merged.push(ev);
+      return [...bySeq.values()];
+    }),
+  );
+
+  const merged = [];
+  for (const chunk of threadChunks) {
+    for (const ev of chunk) merged.push(ev);
   }
-  merged.sort(compareSessionEvents);
+  if (onlyThreadId) {
+    merged.sort((a, b) => a.thread_seq - b.thread_seq);
+  } else {
+    merged.sort(compareSessionEvents);
+  }
   return merged;
 }
 
@@ -458,6 +517,7 @@ export function createKernelApp(adapter) {
 
   // 6. Session Events append & read
   app.post("/v1/sessions/:sessionId/events", async (c) => {
+    const tTotal0 = performance.now();
     const principal = c.get("principal");
     const storage = getStorage(c);
     const sessionId = c.req.param("sessionId");
@@ -467,8 +527,6 @@ export function createKernelApp(adapter) {
     if (rawEvents.length === 0) {
       return errorResp(400, "invalid_request", "events array cannot be empty");
     }
-    const exists = await storage.sessionExists(principal.workspaceId, sessionId);
-    if (!exists) return errorResp(404, "not_found", "session not found");
 
     const now = Date.now();
     const inputs = rawEvents.map((ev) => {
@@ -483,44 +541,58 @@ export function createKernelApp(adapter) {
       };
     });
 
-    const hotStore = storage.forSession(principal.workspaceId, sessionId);
-    const existingHead = await hotStore.readThreadHead(threadId);
-    if (existingHead && existingHead.phase === "archived") {
-      return errorResp(
-        409,
-        "thread_archived",
-        `cannot append events to archived thread '${threadId}'`,
-      );
-    }
-
-    // Optional Northbound OSS-First Zstd Claim-Check: when a BlobPort is attached, offload
-    // oversized payloads directly to OSS BEFORE the Southbound SQL CAS transaction so hot DB
-    // rows strictly store compact envelopes + `blob_ref` pointers. NO-OP when BlobPort is null.
+    // Overlap session existence check (D1/PG) with optional Northbound OSS-First Zstd Claim-Check
+    // upload (R2/Blob) in parallel — eliminates 1 full RTT on oversized payloads, and archived-thread
+    // validation runs directly inside `appendUserEvents` (eliminating a separate `readThreadHead` hop!).
     const blobPort = getBlobPort(c);
     const claimCheckBytes = blobPort ? getClaimCheckThreshold(c) : null;
-    const { events: southboundInputs } = blobPort && claimCheckBytes
-      ? await externalizeEventPayloads({
-          blobPort,
-          workspaceId: principal.workspaceId,
-          sessionId,
-          threadId,
-          events: inputs,
-          thresholdBytes: claimCheckBytes,
-          dispatchWasm,
-        })
-      : { events: inputs };
+    let dbMs = 0;
+    let ossMs = 0;
+
+    const [exists, extResult] = await Promise.all([
+      (async () => {
+        const t0 = performance.now();
+        const ok = await storage.sessionExists(principal.workspaceId, sessionId);
+        dbMs += performance.now() - t0;
+        return ok;
+      })(),
+      blobPort && claimCheckBytes
+        ? (async () => {
+            const t0 = performance.now();
+            const r = await externalizeEventPayloads({
+              blobPort,
+              workspaceId: principal.workspaceId,
+              sessionId,
+              threadId,
+              events: inputs,
+              thresholdBytes: claimCheckBytes,
+              dispatchWasm,
+            });
+            ossMs += performance.now() - t0;
+            return r;
+          })()
+        : Promise.resolve({ events: inputs, externalizedCount: 0 }),
+    ]);
+    if (!exists) return errorResp(404, "not_found", "session not found");
+
+    const hotStore = storage.forSession(principal.workspaceId, sessionId);
+    const southboundInputs = extResult.events;
 
     let appendResult;
     try {
+      const tApp0 = performance.now();
       appendResult = await hotStore.appendUserEvents(
         threadId,
         southboundInputs,
         now,
         "user_events_ingress",
       );
+      dbMs += performance.now() - tApp0;
     } catch (err) {
       if (err instanceof KernelHttpError) throw err;
-      return errorResp(409, "conflict", String(err?.message || err));
+      const status = Number(err?.status) || 409;
+      const code = err?.code || "conflict";
+      return errorResp(status, code, String(err?.message || err));
     }
 
     const wakeupMeta = afterUserEventsAppend
@@ -536,6 +608,11 @@ export function createKernelApp(adapter) {
       : {};
 
     const modeMeta = hotStore.mode ? { hot_store_mode: hotStore.mode } : {};
+    const timingHeader = formatServerTiming({
+      db: dbMs,
+      oss: ossMs,
+      total: performance.now() - tTotal0,
+    });
     return jsonResp(
       {
         head: appendResult.head,
@@ -544,10 +621,12 @@ export function createKernelApp(adapter) {
         ...wakeupMeta,
       },
       201,
+      { "server-timing": timingHeader },
     );
   });
 
   app.get("/v1/sessions/:sessionId/events", async (c) => {
+    const tTotal0 = performance.now();
     const principal = c.get("principal");
     const storage = getStorage(c);
     const sessionId = c.req.param("sessionId");
@@ -564,48 +643,36 @@ export function createKernelApp(adapter) {
         .filter(Boolean),
     );
 
+    let wasmMs = 0;
     let watermarks = {};
     const rawPage = url.searchParams.get("page");
     if (rawPage) {
-      const decoded = dispatchWasm({ op: "decode_opaque_page", page: rawPage }).parsed;
-      if (!decoded.ok) {
-        return errorResp(400, "invalid_page", decoded.error || "invalid opaque page cursor");
+      const decOut = dispatchWasm({ op: "decode_opaque_page", page: rawPage });
+      wasmMs += Number(decOut.elapsedMs || 0);
+      if (!decOut.parsed.ok) {
+        return errorResp(400, "invalid_page", decOut.parsed.error || "invalid opaque page cursor");
       }
-      watermarks = decoded.result?.threads || {};
+      watermarks = decOut.parsed.result?.threads || {};
     }
 
     const hotStore = storage.forSession(principal.workspaceId, sessionId);
     const blobPort = getBlobPort(c);
     const rawHydrate = (url.searchParams.get("hydrate_blobs") || "true").trim().toLowerCase();
     const hydrateBlobs = !["0", "false", "no", "off"].includes(rawHydrate);
-    let rows = [];
+    const timings = { dbMs: 0, ossMs: 0 };
+
     if (threadId) {
       const afterSeq = Number(url.searchParams.get("after_seq") ?? watermarks[threadId] ?? 0);
       if (afterSeq > 0) watermarks = { ...watermarks, [threadId]: afterSeq };
-      const fetchCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
-      const head = await hotStore.readThreadHead(threadId);
-      const bySeq = new Map();
-      let hotAfterSeq = afterSeq;
-      if (blobPort && head && Number(head.archived_seq ?? 0) > afterSeq && head.archive_manifest_key) {
-        const cold = await readColdThreadEvents({ blobPort, head, afterSeq, typeSet, dispatchWasm });
-        for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
-        hotAfterSeq = Math.max(afterSeq, Number(head.archived_seq));
-      }
-      // Northbound OSS-First fast path: skip hot SQL completely when thread is fully archived/frozen!
-      if (!head || hotAfterSeq < Number(head.applied_seq ?? 0)) {
-        for (const ev of await hotStore.listThreadEvents(threadId, hotAfterSeq, fetchCap)) {
-          bySeq.set(Number(ev.thread_seq), ev);
-        }
-      }
-      rows = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
-    } else {
-      const perThreadCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
-      rows = await readSessionEventsViaHotStore(hotStore, watermarks, perThreadCap, {
-        blobPort,
-        typeSet,
-        dispatchWasm,
-      });
     }
+    const perThreadCap = typeSet.size === 0 && order === "asc" ? limit + 1 : 2000;
+    let rows = await readSessionEventsViaHotStore(hotStore, watermarks, perThreadCap, {
+      blobPort,
+      typeSet,
+      dispatchWasm,
+      onlyThreadId: threadId || null,
+      timings,
+    });
 
     if (typeSet.size > 0) {
       rows = rows.filter((ev) => typeSet.has(ev.event_type));
@@ -615,23 +682,35 @@ export function createKernelApp(adapter) {
     }
     const hasMore = rows.length > limit;
     let pageData = hasMore ? rows.slice(0, limit) : rows;
+    let hydrateMs = 0;
     if (blobPort && hydrateBlobs) {
+      const tHyd0 = performance.now();
       pageData = (
         await hydrateEventPayloads({ blobPort, events: pageData, dispatchWasm })
       ).events;
+      hydrateMs = performance.now() - tHyd0;
     }
     const nextWm = { ...watermarks };
     for (const ev of pageData) {
       nextWm[ev.thread_id] = Math.max(Number(nextWm[ev.thread_id] ?? 0), ev.thread_seq);
     }
-    const encoded = dispatchWasm({
+    const encOut = dispatchWasm({
       op: "encode_opaque_page",
       watermarks: { threads: nextWm },
-    }).parsed;
+    });
+    wasmMs += Number(encOut.elapsedMs || 0);
+    const encoded = encOut.parsed;
     const cursor = encoded.ok ? encoded.result.page : undefined;
     const body = { data: pageData, has_more: hasMore, cursor };
     if (hasMore && cursor) body.next_page = cursor;
-    return jsonResp(body);
+    const timingHeader = formatServerTiming({
+      db: timings.dbMs,
+      oss: timings.ossMs,
+      hydrate: hydrateMs,
+      wasm: wasmMs,
+      total: performance.now() - tTotal0,
+    });
+    return jsonResp(body, 200, { "server-timing": timingHeader });
   });
 
   // 7. CMA SSE Events Stream Drain (`GET /v1/sessions/:id/events/stream` & `/stream`, zero WebSocket)
@@ -819,6 +898,9 @@ export function createKernelApp(adapter) {
 
   // 8. Explicit Compaction Cutover (`POST /v1/sessions/:id/compact`, INV-S11)
   app.post("/v1/sessions/:sessionId/compact", async (c) => {
+    const tTotal0 = performance.now();
+    let dbMs = 0;
+    let ossMs = 0;
     const principal = c.get("principal");
     const storage = getStorage(c);
     const sessionId = c.req.param("sessionId");
@@ -826,34 +908,77 @@ export function createKernelApp(adapter) {
     const threadId = req?.thread_id || "main";
     const now = Date.now();
     const hotStore = storage.forSession(principal.workspaceId, sessionId);
-    const { head, lease } = await hotStore.readThreadHeadAndLease(threadId);
-    if (!head || !lease) return errorResp(404, "not_found", "thread not found");
+    const ownerId = `${compactOwnerPrefix}_${globalThis.crypto.randomUUID().slice(0, 8)}`;
+
+    let head;
+    let acquired;
+    let preloadedHotEvents = null;
+
+    // Collapsed 1-RPC compaction preparation on SessionDO (head + lease + acquire + hot window!)
+    if (typeof hotStore.prepareCompaction === "function") {
+      try {
+        const tPrep0 = performance.now();
+        const prep = await hotStore.prepareCompaction(threadId, ownerId, now, 15_000);
+        dbMs += performance.now() - tPrep0;
+        head = prep.head;
+        acquired = prep.lease;
+        preloadedHotEvents = prep.hot_events ?? [];
+      } catch (err) {
+        const status = Number(err?.status) || 409;
+        const code = err?.code || "compaction_conflict";
+        return errorResp(status, code, String(err?.message || err));
+      }
+    } else {
+      const tHead0 = performance.now();
+      const { head: h, lease } = await hotStore.readThreadHeadAndLease(threadId);
+      dbMs += performance.now() - tHead0;
+      if (!h || !lease) return errorResp(404, "not_found", "thread not found");
+      head = h;
+      const baseSeqCheck = Number(head.base_seq ?? 0);
+      const settledSeqCheck = Math.min(Number(head.settled_seq ?? 0), Number(head.calls_settled_seq ?? 0));
+      if (Number(head.open_calls_count ?? 0) > 0 || settledSeqCheck <= baseSeqCheck) {
+        return errorResp(
+          409,
+          "compaction_refused",
+          "thread must be settled with open_calls_count=0 and settled_seq > base_seq",
+        );
+      }
+      const tAcq0 = performance.now();
+      acquired = await hotStore.acquireLease(threadId, Number(lease.epoch), ownerId, now, 15_000);
+      dbMs += performance.now() - tAcq0;
+      if (!acquired) return errorResp(409, "lease_busy", "thread lease currently held");
+    }
 
     const baseSeq = Number(head.base_seq ?? 0);
     const settledSeq = Math.min(Number(head.settled_seq ?? 0), Number(head.calls_settled_seq ?? 0));
-    if (Number(head.open_calls_count ?? 0) > 0 || settledSeq <= baseSeq) {
-      return errorResp(
-        409,
-        "compaction_refused",
-        "thread must be settled with open_calls_count=0 and settled_seq > base_seq",
-      );
-    }
-
-    const ownerId = `${compactOwnerPrefix}_${globalThis.crypto.randomUUID().slice(0, 8)}`;
-    const acquired = await hotStore.acquireLease(threadId, Number(lease.epoch), ownerId, now, 15_000);
-    if (!acquired) return errorResp(409, "lease_busy", "thread lease currently held");
+    const archivedSeqBefore = Number(head.archived_seq ?? 0);
 
     const blobPort = getBlobPort(c);
     const bySeq = new Map();
-    let hotAfter = baseSeq;
-    if (blobPort && Number(head.archived_seq ?? 0) > baseSeq && head.archive_manifest_key) {
-      const cold = await readColdThreadEvents({ blobPort, head, afterSeq: baseSeq, dispatchWasm });
-      for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
-      hotAfter = Math.max(baseSeq, Number(head.archived_seq));
-    }
-    for (const ev of await hotStore.listThreadEvents(threadId, hotAfter, 2000)) {
-      bySeq.set(Number(ev.thread_seq), ev);
-    }
+    const needsCold = Boolean(blobPort && archivedSeqBefore > baseSeq && head.archive_manifest_key);
+    const hotAfter = Math.max(baseSeq, archivedSeqBefore);
+
+    const [coldEvents, hotEvents] = await Promise.all([
+      needsCold
+        ? (async () => {
+            const tOss0 = performance.now();
+            const cold = await readColdThreadEvents({ blobPort, head, afterSeq: baseSeq, dispatchWasm });
+            ossMs += performance.now() - tOss0;
+            return cold.events;
+          })()
+        : Promise.resolve([]),
+      preloadedHotEvents !== null
+        ? Promise.resolve(preloadedHotEvents)
+        : (async () => {
+            const tList0 = performance.now();
+            const rows = await hotStore.listThreadEvents(threadId, hotAfter, 2000);
+            dbMs += performance.now() - tList0;
+            return rows;
+          })(),
+    ]);
+    for (const ev of coldEvents) bySeq.set(Number(ev.thread_seq), ev);
+    for (const ev of hotEvents) bySeq.set(Number(ev.thread_seq), ev);
+
     const slice = [...bySeq.values()]
       .filter((e) => e.thread_seq > baseSeq && e.thread_seq <= settledSeq)
       .sort((a, b) => a.thread_seq - b.thread_seq);
@@ -900,42 +1025,111 @@ export function createKernelApp(adapter) {
     };
 
     try {
-      const afterCmp = await hotStore.commitCompactionBase(
-        threadId,
-        ownerId,
-        acquired.epoch,
-        Number(head.applied_seq),
-        baseSeq,
-        settledSeq,
-        cmpEvent,
-        now + 1,
-      );
-      const settledHead = await hotStore.settleThread(
-        threadId,
-        ownerId,
-        acquired.epoch,
-        Number(afterCmp.applied_seq),
-        Number(afterCmp.last_input_seq),
-        now + 2,
-      );
+      let settledHead;
+      const tCommit0 = performance.now();
+      if (typeof hotStore.commitCompactionAndSettle === "function") {
+        settledHead = await hotStore.commitCompactionAndSettle(
+          threadId,
+          ownerId,
+          acquired.epoch,
+          Number(head.applied_seq),
+          baseSeq,
+          settledSeq,
+          cmpEvent,
+          now + 1,
+        );
+      } else {
+        const afterCmp = await hotStore.commitCompactionBase(
+          threadId,
+          ownerId,
+          acquired.epoch,
+          Number(head.applied_seq),
+          baseSeq,
+          settledSeq,
+          cmpEvent,
+          now + 1,
+        );
+        settledHead = await hotStore.settleThread(
+          threadId,
+          ownerId,
+          acquired.epoch,
+          Number(afterCmp.applied_seq),
+          Number(afterCmp.last_input_seq),
+          now + 2,
+        );
+      }
+      dbMs += performance.now() - tCommit0;
+
       // Optional Northbound OSS-First post-compaction offload: whenever a BlobPort is attached
       // (and `auto_offload !== false`), immediately flush `<= base_seq` to Seekable Zstd in OSS
-      // and GC hot SQL so Southbound DB strictly retains ONLY the compact active window!
+      // reusing in-memory `hotEvents` (0 redundant DB reads!) and combined `commitArchiveAndGc`!
       let finalHead = settledHead;
       let offload = null;
-      if (blobPort && req?.auto_offload !== false && Number(settledHead.base_seq ?? 0) > Number(settledHead.archived_seq ?? 0)) {
+      if (
+        blobPort &&
+        req?.auto_offload !== false &&
+        Number(settledHead.base_seq ?? 0) > Number(settledHead.archived_seq ?? 0)
+      ) {
         try {
+          const tOff0 = performance.now();
           const offRes = await offloadThreadEvents({
             blobPort,
             head: settledHead,
             mode: "active",
             nowMs: now + 3,
             dispatchWasm,
-            loadHotEvents: (afterSeq) => hotStore.listThreadEvents(threadId, afterSeq, 2000),
-            commitArchiveWatermark: (exp, next, manifestKey, isFreeze, ts) =>
-              hotStore.commitArchiveWatermark(threadId, exp, next, manifestKey, isFreeze, ts),
-            gcArchivedEvents: () => hotStore.gcArchivedEvents(threadId),
+            loadHotEvents: async (afterSeq) => {
+              // Reuse already-fetched in-memory hot events when they contiguously cover (afterSeq..=settledSeq]!
+              if (
+                afterSeq >= hotAfter &&
+                hotEvents.length > 0 &&
+                Number(hotEvents[0].thread_seq) === afterSeq + 1 &&
+                Number(hotEvents[hotEvents.length - 1].thread_seq) >= settledSeq
+              ) {
+                return hotEvents;
+              }
+              const tL0 = performance.now();
+              const rows = await hotStore.listThreadEvents(threadId, afterSeq, 2000);
+              dbMs += performance.now() - tL0;
+              return rows;
+            },
+            commitArchiveAndGc:
+              typeof hotStore.commitArchiveAndGc === "function"
+                ? async (exp, next, manifestKey, isFreeze, ts) => {
+                    const tA0 = performance.now();
+                    const res = await hotStore.commitArchiveAndGc(
+                      threadId,
+                      exp,
+                      next,
+                      manifestKey,
+                      isFreeze,
+                      ts,
+                    );
+                    dbMs += performance.now() - tA0;
+                    return res;
+                  }
+                : null,
+            commitArchiveWatermark: async (exp, next, manifestKey, isFreeze, ts) => {
+              const tA0 = performance.now();
+              const hOut = await hotStore.commitArchiveWatermark(
+                threadId,
+                exp,
+                next,
+                manifestKey,
+                isFreeze,
+                ts,
+              );
+              dbMs += performance.now() - tA0;
+              return hOut;
+            },
+            gcArchivedEvents: async () => {
+              const tG0 = performance.now();
+              const deleted = await hotStore.gcArchivedEvents(threadId);
+              dbMs += performance.now() - tG0;
+              return deleted;
+            },
           });
+          ossMs += Math.max(0, performance.now() - tOff0);
           if (offRes?.offloaded) {
             offload = offRes;
             finalHead = offRes.head || settledHead;
@@ -945,16 +1139,25 @@ export function createKernelApp(adapter) {
         }
       }
       const extra = hotStore.mode ? { hot_store_mode: hotStore.mode } : {};
-      return jsonResp({
-        compacted: true,
-        from_base_seq: baseSeq,
-        compacted_through_seq: settledSeq,
-        compacted_events: slice.length,
-        summary,
-        head: finalHead,
-        offload,
-        ...extra,
+      const timingHeader = formatServerTiming({
+        db: dbMs,
+        oss: ossMs,
+        total: performance.now() - tTotal0,
       });
+      return jsonResp(
+        {
+          compacted: true,
+          from_base_seq: baseSeq,
+          compacted_through_seq: settledSeq,
+          compacted_events: slice.length,
+          summary,
+          head: finalHead,
+          offload,
+          ...extra,
+        },
+        200,
+        { "server-timing": timingHeader },
+      );
     } catch (err) {
       return errorResp(409, "compaction_conflict", String(err?.message || err));
     }
@@ -962,6 +1165,7 @@ export function createKernelApp(adapter) {
 
   // 9. Thread Head + Lease Epoch inspector & Cold-Tiering Offload (`INV-S14`)
   app.post("/v1/sessions/:sessionId/threads/:threadId/offload", async (c) => {
+    const tTotal0 = performance.now();
     const principal = c.get("principal");
     const storage = getStorage(c);
     const sessionId = c.req.param("sessionId");
@@ -983,12 +1187,21 @@ export function createKernelApp(adapter) {
         nowMs: Date.now(),
         dispatchWasm,
         loadHotEvents: (afterSeq) => hotStore.listThreadEvents(threadId, afterSeq, 2000),
+        commitArchiveAndGc:
+          typeof hotStore.commitArchiveAndGc === "function"
+            ? (exp, next, manifestKey, isFreeze, now) =>
+                hotStore.commitArchiveAndGc(threadId, exp, next, manifestKey, isFreeze, now)
+            : null,
         commitArchiveWatermark: (exp, next, manifestKey, isFreeze, now) =>
           hotStore.commitArchiveWatermark(threadId, exp, next, manifestKey, isFreeze, now),
         gcArchivedEvents: () => hotStore.gcArchivedEvents(threadId),
       });
       const extra = hotStore.mode ? { hot_store_mode: hotStore.mode } : {};
-      return jsonResp({ ...result, ...extra });
+      return jsonResp(
+        { ...result, ...extra },
+        200,
+        { "server-timing": formatServerTiming({ total: performance.now() - tTotal0 }) },
+      );
     } catch (err) {
       return errorResp(409, "offload_error", String(err?.message || err));
     }

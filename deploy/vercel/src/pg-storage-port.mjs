@@ -5,6 +5,7 @@
  * Iron rules: zero foreign keys, zero `FOR UPDATE`, zero physical `pk` in domain logic or ordering.
  */
 
+import { decodeStoredEventPayload } from "./blob-port.mjs";
 import { KernelHttpError, nextId } from "./kernel-app.mjs";
 import {
   casAcquireLease,
@@ -27,7 +28,7 @@ const KERNEL_BLOB_KV_TTL_MS = 315_360_000_000;
 function parseEventRow(row) {
   let payload = {};
   try {
-    payload = JSON.parse(row.payload_json);
+    payload = decodeStoredEventPayload(row.payload_json);
   } catch {
     payload = { raw: row.payload_json };
   }
@@ -727,8 +728,10 @@ export function createPgStoragePort(pool) {
           return readThreadHead(pool, workspaceId, sessionId, threadId);
         },
         async readThreadHeadAndLease(threadId) {
-          const head = await readThreadHead(pool, workspaceId, sessionId, threadId);
-          const lease = await readThreadLease(pool, workspaceId, sessionId, threadId);
+          const [head, lease] = await Promise.all([
+            readThreadHead(pool, workspaceId, sessionId, threadId),
+            readThreadLease(pool, workspaceId, sessionId, threadId),
+          ]);
           return { head, lease };
         },
         async listThreadEvents(threadId, afterSeq, limit) {
@@ -740,9 +743,29 @@ export function createPgStoragePort(pool) {
         },
         async appendUserEvents(threadId, inputs, nowMs) {
           const key = { workspaceId, sessionId, threadId };
-          await ensureThread(pool, workspaceId, sessionId, threadId, nowMs);
+          const preHead = await readThreadHead(pool, workspaceId, sessionId, threadId);
+          if (preHead && preHead.phase === "archived") {
+            throw new KernelHttpError(
+              409,
+              "thread_archived",
+              `cannot append events to archived thread '${threadId}'`,
+            );
+          }
+          if (!preHead) {
+            await ensureThread(pool, workspaceId, sessionId, threadId, nowMs);
+          }
           for (let attempt = 0; attempt < 4; attempt += 1) {
-            const head = await readThreadHead(pool, workspaceId, sessionId, threadId);
+            const head =
+              attempt === 0 && preHead
+                ? preHead
+                : await readThreadHead(pool, workspaceId, sessionId, threadId);
+            if (head?.phase === "archived") {
+              throw new KernelHttpError(
+                409,
+                "thread_archived",
+                `cannot append events to archived thread '${threadId}'`,
+              );
+            }
             try {
               return await casAppendUserEvents(pool, key, head.applied_seq, inputs, nowMs);
             } catch (err) {

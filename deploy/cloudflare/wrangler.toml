@@ -14,6 +14,9 @@ main = "src/worker.mjs"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
 
+[placement]
+mode = "smart"
+
 [build]
 command = "node build-wasm.mjs"
 watch_dir = ["src", "../../crates/openma-wasm/src", "../../crates/openma-core/src"]

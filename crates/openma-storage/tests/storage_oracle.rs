@@ -387,3 +387,60 @@ async fn hot_queries_use_indexes_with_zero_full_table_scans_explain_query_plan()
         "expected idx_ue_ws_time with zero temp sort, got: {p_usage_ws}"
     );
 }
+
+#[cfg(feature = "cold-zstd")]
+#[tokio::test]
+async fn sqlx_sqlite_persists_inline_zst1_compressed_payload_cells_transparently() {
+    use openma_core::pomdp::INLINE_ZSTD_PAYLOAD_PREFIX;
+
+    let sqlite = SqlxSqliteStorage::connect("sqlite::memory:")
+        .await
+        .expect("connect sqlite");
+    let key = ThreadKey::new("ws_inline", "sess_inline", "main");
+    sqlite.ensure_thread(&key, 1_000).await.unwrap();
+
+    let payload = serde_json::json!({
+        "tool_name": "read_file",
+        "text": "inline zst1 sqlite compression verification row ".repeat(60),
+    });
+    let raw_len = payload.to_string().len();
+    sqlite
+        .append_user_events(
+            &key,
+            0,
+            &[NewEventInput {
+                event_id: "ev_inline_1".into(),
+                event_type: "user.message".into(),
+                dedupe_key: None,
+                payload: payload.clone(),
+                is_user_input: true,
+                created_at_ms: 1_010,
+            }],
+            1_010,
+        )
+        .await
+        .unwrap();
+
+    let raw_cell: String = sqlx::query_scalar(
+        "SELECT payload_json FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq = 1",
+    )
+    .bind("ws_inline")
+    .bind("sess_inline")
+    .bind("main")
+    .fetch_one(sqlite.pool())
+    .await
+    .unwrap();
+    assert!(
+        raw_cell.starts_with(INLINE_ZSTD_PAYLOAD_PREFIX),
+        "expected zst1: prefix in raw SQLite cell"
+    );
+    assert!(
+        raw_cell.len() * 4 < raw_len,
+        "expected >4x inline zst1 reduction in SQLite cell ({} vs raw {})",
+        raw_cell.len(),
+        raw_len
+    );
+
+    let decoded = sqlite.list_thread_events(&key, 0).await.unwrap();
+    assert_eq!(decoded[0].payload, payload);
+}

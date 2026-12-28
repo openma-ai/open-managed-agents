@@ -39,8 +39,8 @@ use openma_storage::prefetch::{
     DEFAULT_PREFETCH_TTL_MS, InMemoryPrefetchStore, PrefetchStagingPort,
 };
 use openma_storage::{
-    BlobStorePort, EventLogTieringService, NewEventInput, OffloadOutcome, StorageError,
-    StoragePort, ThreadHeadPatch, ThreadKey,
+    BlobStorePort, EventLogTieringService, ImmutableManifestCache, NewEventInput, OffloadOutcome,
+    StorageError, StoragePort, ThreadHeadPatch, ThreadKey,
 };
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -197,6 +197,7 @@ impl Drop for AbortOnDrop {
 pub struct EpisodeController {
     storage: Arc<dyn StoragePort>,
     blob_store: Option<Arc<dyn BlobStorePort>>,
+    manifest_cache: Arc<ImmutableManifestCache>,
     doorbell: Arc<SessionDoorbell>,
     wake_notify: Arc<Notify>,
     model_port: Arc<dyn ModelPort>,
@@ -225,6 +226,7 @@ impl EpisodeController {
         Self {
             storage,
             blob_store: None,
+            manifest_cache: Arc::new(ImmutableManifestCache::new(256)),
             doorbell,
             wake_notify,
             model_port,
@@ -282,6 +284,7 @@ impl EpisodeController {
         self.blob_store.as_ref().map(|b| {
             EventLogTieringService::new(self.storage.clone(), b.clone())
                 .with_claim_check_threshold(self.config.claim_check_threshold_bytes)
+                .with_manifest_cache(self.manifest_cache.clone())
         })
     }
 
