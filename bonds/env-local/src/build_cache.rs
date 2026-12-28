@@ -524,6 +524,12 @@ impl LayerMaterializer for DefaultLocalLayerExecutor {
                 let mount_dir = target_dir.join(mount_path);
                 if url.starts_with("file://") {
                     let status = tokio::process::Command::new("git")
+                        .env_remove("GIT_DIR")
+                        .env_remove("GIT_WORK_TREE")
+                        .env_remove("GIT_INDEX_FILE")
+                        .env_remove("GIT_COMMON_DIR")
+                        .env_remove("GIT_OBJECT_DIRECTORY")
+                        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
                         .args(["clone", "--no-checkout", url])
                         .arg(&mount_dir)
                         .status()
@@ -533,6 +539,12 @@ impl LayerMaterializer for DefaultLocalLayerExecutor {
                         return Err(format!("git clone failed for {url}"));
                     }
                     let co = tokio::process::Command::new("git")
+                        .env_remove("GIT_DIR")
+                        .env_remove("GIT_WORK_TREE")
+                        .env_remove("GIT_INDEX_FILE")
+                        .env_remove("GIT_COMMON_DIR")
+                        .env_remove("GIT_OBJECT_DIRECTORY")
+                        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
                         .arg("-C")
                         .arg(&mount_dir)
                         .args(["checkout", sha])

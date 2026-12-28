@@ -93,10 +93,16 @@ async fn session_autobuilds_single_flight_environment_build_and_reads_real_git_o
     std::fs::create_dir_all(repo_src.join("src")).unwrap();
     std::fs::write(repo_src.join("src/hello.txt"), "AUTOBUILD_GIT_LAYER_42").unwrap();
 
-    // Real local git repo commit
+    // Real local git repo commit (clearing inherited GIT_* hook vars)
     let run_git = |args: &[&str]| {
         let st = std::process::Command::new("git")
             .current_dir(&repo_src)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .args(args)
             .env("GIT_AUTHOR_NAME", "OpenMA E2E")
             .env("GIT_AUTHOR_EMAIL", "e2e@openma.dev")
@@ -112,6 +118,10 @@ async fn session_autobuilds_single_flight_environment_build_and_reads_real_git_o
     let commit_sha = String::from_utf8(
         std::process::Command::new("git")
             .current_dir(&repo_src)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
             .args(["rev-parse", "HEAD"])
             .output()
             .unwrap()

@@ -336,10 +336,16 @@ async fn real_buildkit_argv_and_snapshot_tar_with_real_git_repo_overlay_and_secr
     std::fs::create_dir_all(repo_src.join("src")).unwrap();
     std::fs::write(repo_src.join("src/hello.txt"), "hello from real git overlay!").unwrap();
 
-    // Initialize a real local git repository and commit
+    // Initialize a real local git repository and commit (clearing inherited GIT_* hook vars)
     let run_git = |args: &[&str]| {
         let st = std::process::Command::new("git")
             .current_dir(&repo_src)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .args(args)
             .env("GIT_AUTHOR_NAME", "OpenMA Test")
             .env("GIT_AUTHOR_EMAIL", "test@openma.dev")
@@ -354,6 +360,10 @@ async fn real_buildkit_argv_and_snapshot_tar_with_real_git_repo_overlay_and_secr
     run_git(&["commit", "-q", "-m", "initial commit"]);
     let sha_out = std::process::Command::new("git")
         .current_dir(&repo_src)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
         .args(["rev-parse", "HEAD"])
         .output()
         .expect("git rev-parse");
