@@ -3,7 +3,7 @@ import type {
   ProjectedToolCall,
   ProjectedTurn,
 } from "@openma/console-engine";
-import { type FormEvent, type KeyboardEvent, useRef, useState } from "react";
+import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 import {
   CheckCircleIcon,
   CheckIcon,
@@ -270,6 +270,16 @@ function OutcomeEvaluationCard({
 function TurnView({ turn }: { readonly turn: ProjectedTurn }) {
   const [processOpen, setProcessOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const hasProcess = turn.tools.length > 0 || turn.thinkingText.length > 0;
   const toolSummary =
@@ -288,7 +298,13 @@ function TurnView({ turn }: { readonly turn: ProjectedTurn }) {
     if (!turn.assistantText) return;
     void navigator.clipboard?.writeText(turn.assistantText).then(() => {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1200);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1200);
     });
   };
 

@@ -186,6 +186,10 @@ export const makeHttpSessionTransportLayer = (
           const streamAbort = new AbortController();
           activeSseAbort = streamAbort;
           if (signal) {
+            if (signal.aborted) {
+              streamAbort.abort();
+              return { kind: "Rejected" };
+            }
             signal.addEventListener("abort", () => streamAbort.abort(), { once: true });
           }
 
@@ -202,6 +206,9 @@ export const makeHttpSessionTransportLayer = (
               signal: streamAbort.signal,
             },
           );
+          if (streamAbort.signal.aborted || activeSseAbort !== streamAbort) {
+            return { kind: "Rejected" };
+          }
           if (!res.ok) return { kind: "Rejected" };
 
           const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
@@ -209,20 +216,35 @@ export const makeHttpSessionTransportLayer = (
             const pump = pumpSseBody(res.body);
             // Allow drain-and-close Serverless SSE (Vercel/CF) to flush immediately while
             // never blocking long-lived `openma-host` SSE streams from entering Live state.
-            await Promise.race([
-              pump,
-              new Promise<void>((resolve) => setTimeout(resolve, 25)),
-            ]);
+            let flushTimer: ReturnType<typeof setTimeout> | null = null;
+            try {
+              await Promise.race([
+                pump,
+                new Promise<void>((resolve) => {
+                  flushTimer = setTimeout(resolve, 25);
+                }),
+              ]);
+            } finally {
+              if (flushTimer !== null) {
+                clearTimeout(flushTimer);
+              }
+            }
           } else {
             const json = (await res.json()) as {
               data?: LiveEventRecord[];
               cursor?: string;
               next_page?: string;
             };
+            if (streamAbort.signal.aborted || activeSseAbort !== streamAbort) {
+              return { kind: "Rejected" };
+            }
             if (json.data && json.data.length > 0) {
               config.onEventsReceived?.(json.data);
             }
             updateCursor(json.cursor ?? json.next_page);
+          }
+          if (streamAbort.signal.aborted || activeSseAbort !== streamAbort) {
+            return { kind: "Rejected" };
           }
           return { kind: "OpenSseStreamOk", value: true };
         }

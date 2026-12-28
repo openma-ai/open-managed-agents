@@ -267,6 +267,15 @@ function createEngineBridge(
   let pendingText = "Run verification check in sandbox";
   const seenEventIds = new Set<string>();
   const listeners = new Set<() => void>();
+  const pendingSyncTimers = new Set<number>();
+  const scheduleSyncLiveEvents = (delayMs: number) => {
+    const timerId = window.setTimeout(() => {
+      pendingSyncTimers.delete(timerId);
+      if (listeners.size === 0) return;
+      syncLiveEvents();
+    }, delayMs);
+    pendingSyncTimers.add(timerId);
+  };
   const notify = () => {
     for (const l of listeners) l();
   };
@@ -389,6 +398,12 @@ function createEngineBridge(
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+        if (listeners.size === 0) {
+          for (const timerId of pendingSyncTimers) {
+            window.clearTimeout(timerId);
+          }
+          pendingSyncTimers.clear();
+        }
       };
     },
     getSnapshot: () => current,
@@ -419,8 +434,8 @@ function createEngineBridge(
               },
             ]);
           } else {
-            window.setTimeout(syncLiveEvents, 400);
-            window.setTimeout(syncLiveEvents, 1100);
+            scheduleSyncLiveEvents(400);
+            scheduleSyncLiveEvents(1100);
           }
         },
       );
