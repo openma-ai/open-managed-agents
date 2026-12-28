@@ -44,26 +44,29 @@ if (!existsSync(dstWasm) || !readFileSync(dstWasm).equals(wasmBytes)) {
   writeFileSync(dstWasm, wasmBytes);
 }
 
-// Strip ILVM-generated TypeScript FSM -> zero-dependency ESM (`deploy/shared/episode-step-fsm.mjs`)
-const episodeStepTs = readFileSync(
-  resolve(ROOT, "deploy/shared/generated/episode_step_v1.ts"),
-  "utf8",
-);
-const episodeStepMjs =
-  "// @generated via Node `stripTypeScriptTypes` from `deploy/shared/generated/episode_step_v1.ts` (ILVM zero-drift).\n" +
-  stripTypeScriptTypes(episodeStepTs, { mode: "strip" });
-const sharedFsmPath = resolve(ROOT, "deploy/shared/episode-step-fsm.mjs");
-if (!existsSync(sharedFsmPath) || readFileSync(sharedFsmPath, "utf8") !== episodeStepMjs) {
-  writeFileSync(sharedFsmPath, episodeStepMjs, "utf8");
+// Strip ILVM-generated TypeScript FSMs -> zero-dependency ESM (`deploy/shared/*-fsm.mjs`)
+for (const [tsRel, mjsName] of [
+  ["deploy/shared/generated/episode_step_v1.ts", "episode-step-fsm.mjs"],
+  ["deploy/shared/generated/cold_offload_pipeline_v1.ts", "cold-offload-fsm.mjs"],
+]) {
+  const tsSrc = readFileSync(resolve(ROOT, tsRel), "utf8");
+  const mjsSrc =
+    `// @generated via Node \`stripTypeScriptTypes\` from \`${tsRel}\` (ILVM zero-drift).\n` +
+    stripTypeScriptTypes(tsSrc, { mode: "strip" });
+  const sharedPath = resolve(ROOT, "deploy/shared", mjsName);
+  if (!existsSync(sharedPath) || readFileSync(sharedPath, "utf8") !== mjsSrc) {
+    writeFileSync(sharedPath, mjsSrc, "utf8");
+  }
 }
 
-// Sync generic Ring 3 Host Ports + Hono HTTP Server Port + ILVM Controller Loop from single source of truth (`deploy/shared/*.mjs`)
+// Sync generic Ring 3 Host Ports + Hono HTTP Server Port + ILVM Controller & Offload FSMs from `deploy/shared/*.mjs`
 for (const filename of [
   "http-port.mjs",
   "wakeup-port.mjs",
   "blob-port.mjs",
   "kernel-app.mjs",
   "episode-step-fsm.mjs",
+  "cold-offload-fsm.mjs",
   "controller-loop.mjs",
 ]) {
   const sharedSrc = readFileSync(resolve(ROOT, "deploy/shared", filename), "utf8");

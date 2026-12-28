@@ -164,7 +164,8 @@ export async function executeIlvmEpisodeStep({
 
   const port = {
     async execute(effect) {
-      switch (effect.kind) {
+      try {
+        switch (effect.kind) {
         case "AcquireFencedLease": {
           const nowMs = Date.now();
           await backend.ensureThread(nowMs);
@@ -671,6 +672,10 @@ export async function executeIlvmEpisodeStep({
 
         default:
           return { kind: "Ambiguous" };
+        }
+      } catch (err) {
+        hardError ||= err;
+        return { kind: "Ambiguous" };
       }
     },
   };

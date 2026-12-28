@@ -9,6 +9,7 @@ pub mod api;
 pub mod auth;
 pub mod blob_s3;
 pub mod bond_adapters;
+pub mod cold_offload_driver;
 pub mod controller;
 pub mod doorbell;
 pub mod episode_driver;

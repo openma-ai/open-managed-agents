@@ -1,6 +1,7 @@
 //! Zero-drift Ring 1 kernel Rust state machines compiled directly from `spec/protocols/kernel/*.ilvm`.
 //! Do NOT edit files in this directory manually; regenerate via `ilvm build`.
 
+pub mod cold_offload_pipeline_v1;
 pub mod episode_step_v1;
 pub mod event_log_tiering_v1;
 pub mod memory_version_audit_v1;

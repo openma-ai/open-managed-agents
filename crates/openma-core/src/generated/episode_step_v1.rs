@@ -310,7 +310,7 @@ pub struct Machine<O: OpaqueTypes = UnitOpaques> {
 }
 
 impl<O: OpaqueTypes> Default for Machine<O> {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self { Self::with_opaques() }
 }
 
 fn outcome_matches_frame<O: OpaqueTypes>(frame: &CheckpointFrame<O>, outcome: &EffectOutcome<O>) -> bool {
@@ -327,8 +327,14 @@ fn outcome_matches_frame<O: OpaqueTypes>(frame: &CheckpointFrame<O>, outcome: &E
     }
 }
 
-impl<O: OpaqueTypes> Machine<O> {
+impl Machine<UnitOpaques> {
     pub fn new() -> Self {
+        Self::with_opaques()
+    }
+}
+
+impl<O: OpaqueTypes> Machine<O> {
+    pub fn with_opaques() -> Self {
         Self {
             state: EpisodeStep::initial(),
             active_frame: None,
@@ -701,11 +707,15 @@ pub struct InMemoryPort<O: OpaqueTypes = UnitOpaques> {
 }
 
 impl<O: OpaqueTypes> Default for InMemoryPort<O> {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self { Self::with_opaques() }
+}
+
+impl InMemoryPort<UnitOpaques> {
+    pub fn new() -> Self { Self::with_opaques() }
 }
 
 impl<O: OpaqueTypes> InMemoryPort<O> {
-    pub fn new() -> Self { Self { scripted: Vec::new(), cursor: 0, executed: Vec::new() } }
+    pub fn with_opaques() -> Self { Self { scripted: Vec::new(), cursor: 0, executed: Vec::new() } }
     pub fn with_outcomes(scripted: Vec<EffectOutcome<O>>) -> Self { Self { scripted, cursor: 0, executed: Vec::new() } }
 }
 
