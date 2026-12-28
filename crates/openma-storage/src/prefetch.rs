@@ -159,7 +159,7 @@ impl PrefetchStagingPort for InMemoryPrefetchStore {
                 && k.env_write_epoch < next)
         });
         #[cfg(feature = "sqlx-backend")]
-        {
+        let to_wake: Vec<std::sync::Arc<tokio::sync::Notify>> = {
             let stale_keys: Vec<SpeculativePrefetchKey> = guard
                 .waiters
                 .keys()
@@ -170,11 +170,15 @@ impl PrefetchStagingPort for InMemoryPrefetchStore {
                 })
                 .cloned()
                 .collect();
-            for sk in stale_keys {
-                if let Some(n) = guard.waiters.remove(&sk) {
-                    n.notify_waiters();
-                }
-            }
+            stale_keys
+                .into_iter()
+                .filter_map(|sk| guard.waiters.remove(&sk))
+                .collect()
+        };
+        drop(guard);
+        #[cfg(feature = "sqlx-backend")]
+        for n in to_wake {
+            n.notify_waiters();
         }
         next
     }
@@ -244,7 +248,10 @@ impl PrefetchStagingPort for InMemoryPrefetchStore {
             entry.updated_at_ms = now_ms;
         }
         #[cfg(feature = "sqlx-backend")]
-        if let Some(n) = guard.waiters.remove(key) {
+        let waiter = guard.waiters.remove(key);
+        drop(guard);
+        #[cfg(feature = "sqlx-backend")]
+        if let Some(n) = waiter {
             n.notify_waiters();
         }
     }
@@ -258,7 +265,10 @@ impl PrefetchStagingPort for InMemoryPrefetchStore {
             entry.updated_at_ms = now_ms;
         }
         #[cfg(feature = "sqlx-backend")]
-        if let Some(n) = guard.waiters.remove(key) {
+        let waiter = guard.waiters.remove(key);
+        drop(guard);
+        #[cfg(feature = "sqlx-backend")]
+        if let Some(n) = waiter {
             n.notify_waiters();
         }
     }
@@ -332,12 +342,19 @@ impl PrefetchStagingPort for InMemoryPrefetchStore {
             .filter(|(_, v)| v.attempt_id == attempt_id && v.status == PrefetchSlotStatus::Pending)
             .map(|(k, _)| k.clone())
             .collect();
+        #[cfg(feature = "sqlx-backend")]
+        let mut to_wake = Vec::new();
         for k in aborted_keys {
             guard.entries.remove(&k);
             #[cfg(feature = "sqlx-backend")]
             if let Some(n) = guard.waiters.remove(&k) {
-                n.notify_waiters();
+                to_wake.push(n);
             }
+        }
+        drop(guard);
+        #[cfg(feature = "sqlx-backend")]
+        for n in to_wake {
+            n.notify_waiters();
         }
     }
 }

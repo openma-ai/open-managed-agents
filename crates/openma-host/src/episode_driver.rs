@@ -697,7 +697,7 @@ pub async fn execute_ilvm_episode_step(
     port: &HostEpisodeStepPort,
     interrupt_rx: &mut tokio::sync::mpsc::Receiver<InterruptSignal>,
 ) -> Result<EpisodeStepExecution, &'static str> {
-    let mut machine = Machine::<HostEpisodeOpaques>::new();
+    let mut machine = Machine::<HostEpisodeOpaques>::with_opaques();
     let drive_outcome = drive_tokio_interruptible(
         &mut machine,
         Input::StartExecuteStep,

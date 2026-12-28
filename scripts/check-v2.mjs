@@ -95,21 +95,29 @@ const PROTOCOLS = [
   },
   {
     spec: "spec/protocols/kernel/subagent_delegation.ilvm",
-    emitArgs: ["--emit", "rust"],
+    emitArgs: ["--emit", "rust", "--adapter", "tokio", "--core-import", "openma_core::generated::subagent_delegation_v1"],
     files: [
       {
         committed: "crates/openma-core/src/generated/subagent_delegation_v1.rs",
         generatedFile: "subagent_delegation_v1.rs",
       },
+      {
+        committed: "crates/openma-host/src/generated/subagent_delegation_v1_tokio.rs",
+        generatedFile: "subagent_delegation_v1_tokio.rs",
+      },
     ],
   },
   {
     spec: "spec/protocols/kernel/outcome_evaluation.ilvm",
-    emitArgs: ["--emit", "rust"],
+    emitArgs: ["--emit", "rust", "--adapter", "tokio", "--core-import", "openma_core::generated::outcome_evaluation_v1"],
     files: [
       {
         committed: "crates/openma-core/src/generated/outcome_evaluation_v1.rs",
         generatedFile: "outcome_evaluation_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/outcome_evaluation_v1_tokio.rs",
+        generatedFile: "outcome_evaluation_v1_tokio.rs",
       },
     ],
   },
@@ -128,6 +136,24 @@ const PROTOCOLS = [
       {
         committed: "deploy/shared/generated/episode_step_v1.ts",
         generatedFile: "episode_step_v1.ts",
+      },
+    ],
+  },
+  {
+    spec: "spec/protocols/kernel/cold_offload_pipeline.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::cold_offload_pipeline_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/cold_offload_pipeline_v1.rs",
+        generatedFile: "cold_offload_pipeline_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/cold_offload_pipeline_v1_tokio.rs",
+        generatedFile: "cold_offload_pipeline_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/cold_offload_pipeline_v1.ts",
+        generatedFile: "cold_offload_pipeline_v1.ts",
       },
     ],
   },
@@ -247,6 +273,7 @@ function checkSharedHostPortsZeroDrift() {
     "blob-port.mjs",
     "kernel-app.mjs",
     "episode-step-fsm.mjs",
+    "cold-offload-fsm.mjs",
     "controller-loop.mjs",
   ]) {
     const expected = readFileSync(join(ROOT, "deploy/shared", filename), "utf8");
@@ -433,6 +460,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/thread_event_log.ilvm",
       250000,
       "(!(a.ambiguous_pending && a.lease == Held)) && ((a.phase == Settled || a.phase == ParkedForCalls || a.phase == SuspendedForAuth || a.phase == Interrupted) => (a.lease == Free)) && ((b.phase == Terminated) => (b.lease == Free && b.open_calls == 0))",
+    );
+    runComposeProof(
+      "Cross-Module: Kernel ColdOffloadPipeline x EventLogTiering",
+      "spec/protocols/kernel/cold_offload_pipeline.ilvm",
+      "spec/protocols/kernel/event_log_tiering.ilvm",
+      250000,
+      "((a.phase == CommittingCasAndGc || a.phase == Completed || a.watermark_advanced || a.cas_commits >= 1) => (a.uploaded_artifacts.contains(ColdSegment) && a.uploaded_artifacts.contains(ArchiveManifest))) && (a.ambiguous_pending => a.phase == NeedsHeal) && (b.hot_floor_seq <= b.archived_seq && b.archived_seq <= b.oss_uploaded_seq)",
     );
     runStrictAgNegativeProof();
 

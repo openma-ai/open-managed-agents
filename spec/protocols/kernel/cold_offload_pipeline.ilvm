@@ -1,0 +1,136 @@
+// Open Managed Agents v2 — Unified Parallel Cold Offload Pipeline Protocol (Ring 0 SSoT)
+//
+// Formally models and executes the `quorum(2 of 2)` concurrent Segment + Manifest OSS upload
+// BEFORE Southbound SQL CAS (`INV-S14`, `INV-S18`, `INV-L16`):
+//   1. Prepare contiguous hot slice + Seekable Zstd segment + immutable Manifest snapshot
+//   2. `quorum(2 of 2)` parallel PUT of `ColdSegment` + `ArchiveManifest` (zero partial-upload CAS!)
+//   3. Atomic Southbound SQL CAS advancing `archived_seq` + hot-table GC (`<= archived_seq`)
+//
+// Compiled simultaneously to:
+//   - Ring 1 Rust pure core (`crates/openma-core/src/generated/cold_offload_pipeline_v1.rs`)
+//   - Ring 3 Rust Tokio async driver (`crates/openma-host/src/generated/cold_offload_pipeline_v1_tokio.rs`)
+//   - Cloud TS -> zero-dep ESM (`deploy/shared/generated/cold_offload_pipeline_v1.ts` -> `cold-offload-fsm.mjs`)
+
+module cold_offload_pipeline version 1
+
+type SegmentArtifact = opaque
+type ArchiveReceipt  = opaque
+
+type OffloadPhase = enum {
+  Idle,
+  Preparing,
+  UploadingArtifacts,
+  CommittingCasAndGc,
+  Completed,
+  Noop,
+  NeedsHeal,
+}
+
+type ArtifactSlot = enum { ColdSegment, ArchiveManifest }
+type PrepareErr   = enum { NothingToOffload, OpenCallsActive, NotQuiescent }
+
+state ColdOffloadPipeline {
+  phase: OffloadPhase = Idle,
+  uploaded_artifacts: set<ArtifactSlot> = {},
+  monotonic cas_commits: u64 = 0,
+  watermark_advanced: bool = false,
+  ambiguous_pending: bool = false,
+  artifact: option<SegmentArtifact> = None,
+  receipt: option<ArchiveReceipt> = None,
+}
+
+effects {
+  readonly prepare_offload_artifact() -> SegmentArtifact rejects PrepareErr;
+  mutating put_cold_artifact(slot: ArtifactSlot, art: SegmentArtifact) -> ()
+    apply { uploaded_artifacts.insert(slot); };
+  mutating commit_archive_and_gc(art: SegmentArtifact) -> ArchiveReceipt;
+}
+
+invariant INV_COP_QUORUM_BEFORE_SQL_CAS
+  "Southbound SQL archive watermark CAS and GC never execute until BOTH ColdSegment and ArchiveManifest uploads succeed" {
+  (phase == CommittingCasAndGc || phase == Completed || watermark_advanced || cas_commits >= 1)
+    => (uploaded_artifacts.contains(ColdSegment) && uploaded_artifacts.contains(ArchiveManifest) && artifact != None)
+}
+
+invariant INV_COP_UPLOAD_REQUIRES_ARTIFACT
+  "UploadingArtifacts and CommittingCasAndGc always carry a prepared SegmentArtifact" {
+  (phase == UploadingArtifacts || phase == CommittingCasAndGc || phase == Completed)
+    => (artifact != None && !ambiguous_pending)
+}
+
+invariant INV_COP_COMPLETED_HAS_RECEIPT
+  "Completed offloads always hold an ArchiveReceipt after advancing watermark; non-completed terminals hold no receipt" {
+  (phase == Completed => (watermark_advanced && cas_commits >= 1 && receipt != None && !ambiguous_pending))
+    && ((phase == Idle || phase == Noop || phase == NeedsHeal) => (receipt == None))
+}
+
+invariant INV_COP_NOOP_IS_CLEAN
+  "Noop short-circuits leave zero uploaded artifacts, zero SQL commits, and zero ambiguity" {
+  (phase == Noop) => (uploaded_artifacts.len() == 0 && cas_commits == 0 && !watermark_advanced && !ambiguous_pending && artifact == None)
+}
+
+invariant INV_COP_AMBIGUOUS_FAIL_CLOSED
+  "Any Ambiguous upload quorum or SQL CAS failure converges fail-closed to NeedsHeal without advancing completion" {
+  ambiguous_pending => (phase == NeedsHeal && receipt == None)
+}
+
+eventually weak_fair INV_COP_L_CONVERGES
+  "Every started cold offload pipeline eventually reaches Completed, Noop, or NeedsHeal" {
+  (phase != Idle) ~> (phase == Completed || phase == Noop || phase == NeedsHeal)
+}
+
+flow run_offload() requires phase == Idle && !ambiguous_pending && cas_commits < 2 {
+  phase = Preparing;
+
+  @prepare_artifact
+  let art = perform prepare_offload_artifact() on {
+    Rejected(_reason) => {
+      phase = Noop;
+      return Ok();
+    }
+    Ambiguous => {
+      ambiguous_pending = true;
+      phase = NeedsHeal;
+      return Err("prepare_ambiguous");
+    }
+  };
+  artifact = Some(art);
+  phase = UploadingArtifacts;
+
+  @upload_quorum
+  quorum(2 of 2) {
+    perform put_cold_artifact(ColdSegment, art);
+    perform put_cold_artifact(ArchiveManifest, art);
+  } on {
+    QuorumMet => {
+      phase = CommittingCasAndGc;
+    }
+    QuorumFailed => {
+      phase = NeedsHeal;
+      return Err("upload_quorum_failed");
+    }
+    Ambiguous => {
+      ambiguous_pending = true;
+      phase = NeedsHeal;
+      return Err("upload_quorum_ambiguous");
+    }
+  };
+
+  @commit_cas_gc
+  let rcpt = perform commit_archive_and_gc(art) on {
+    Rejected => {
+      phase = NeedsHeal;
+      return Err("archive_cas_rejected");
+    }
+    Ambiguous => {
+      ambiguous_pending = true;
+      phase = NeedsHeal;
+      return Err("archive_cas_ambiguous");
+    }
+  };
+  receipt = Some(rcpt);
+  cas_commits = cas_commits + 1;
+  watermark_advanced = true;
+  phase = Completed;
+  return Ok();
+}

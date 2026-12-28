@@ -34,6 +34,7 @@ use tokio::sync::{Notify, broadcast};
 use tower_http::cors::CorsLayer;
 
 use crate::auth::{AuthError, AuthShell};
+use crate::cold_offload_driver::{offload_thread_via_ilvm, sweep_dormant_threads_via_ilvm};
 use crate::doorbell::{CmaDeltaStreamKind, DoorbellFrame, SessionDoorbell};
 use crate::idempotency::{HttpIdempotencyStore, IdemLookup};
 use crate::ports::{CodeModeBondPort, MatterBondPort, McpBondPort, ServerToolBondPort};
@@ -1017,10 +1018,13 @@ async fn offload_thread_route(
         .to_ascii_lowercase();
     let key = ThreadKey::new(&principal.workspace_id, &session_id, &thread_id);
     let now = state.now_ms();
-    let tiering = state.tiering_service();
-    let outcome = match mode.as_str() {
-        "freeze" | "dormant" | "dormant_freeze" => tiering.freeze_dormant_thread(&key, now).await,
-        "active" | "prefix" | "" => tiering.offload_active_prefix(&key, now).await,
+    let operation = match mode.as_str() {
+        "freeze" | "dormant" | "dormant_freeze" => {
+            openma_core::pomdp::tiering::TieringOperation::DormantFullFreeze
+        }
+        "active" | "prefix" | "" => {
+            openma_core::pomdp::tiering::TieringOperation::ActivePrefixOffload
+        }
         other => {
             return json_error(
                 StatusCode::BAD_REQUEST,
@@ -1029,6 +1033,15 @@ async fn offload_thread_route(
             );
         }
     };
+    let outcome = offload_thread_via_ilvm(
+        state.storage.clone(),
+        state.blob_store.clone(),
+        state.manifest_cache.clone(),
+        key.clone(),
+        operation,
+        now,
+    )
+    .await;
     match outcome {
         Ok(Some(out)) => Json(serde_json::json!({
             "offloaded": true,
@@ -1079,10 +1092,15 @@ async fn sweep_dormant_threads_route(
     let idle_after_ms = req.idle_after_ms.unwrap_or(3_600_000).max(0);
     let limit = req.limit.unwrap_or(32).clamp(1, 256);
     let now = state.now_ms();
-    match state
-        .tiering_service()
-        .sweep_dormant_threads(now.saturating_sub(idle_after_ms), now, limit)
-        .await
+    match sweep_dormant_threads_via_ilvm(
+        state.storage.clone(),
+        state.blob_store.clone(),
+        state.manifest_cache.clone(),
+        now.saturating_sub(idle_after_ms),
+        now,
+        limit,
+    )
+    .await
     {
         Ok(outcomes) => {
             let items: Vec<serde_json::Value> = outcomes

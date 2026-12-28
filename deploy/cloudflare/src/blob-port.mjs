@@ -15,6 +15,8 @@
  * (`ThreadArchiveManifest` v1, Zone Map `type_counts`, and 128-bit FNV-1a hex digests).
  */
 
+import { driveAsync as driveColdOffloadAsync, initialMachine as initialColdOffloadMachine } from "./cold-offload-fsm.mjs";
+
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 const EMPTY_PAYLOAD_SHA256 =
@@ -1399,143 +1401,217 @@ export async function offloadThreadEvents({
   const archivedSeq = Number(head.archived_seq ?? 0);
   const openCalls = Number(head.open_calls_count ?? 0);
 
-  if (openCalls > 0) {
-    return { offloaded: false, reason: "open_calls_active", head };
-  }
-  let targetSeq = 0;
-  if (isFreeze) {
-    if (head.phase !== "idle" || settledSeq !== appliedSeq || callsSettledSeq !== appliedSeq) {
-      return { offloaded: false, reason: "thread_not_quiescent", head };
-    }
-    targetSeq = appliedSeq;
-  } else {
-    targetSeq = Math.min(baseSeq, settledSeq, callsSettledSeq);
-  }
-  if (targetSeq <= archivedSeq) {
-    return { offloaded: false, reason: "nothing_to_offload", head };
-  }
+  let noopReason = null;
+  let hardError = null;
 
-  const hotAll = await loadHotEvents(archivedSeq);
-  const slice = hotAll.filter(
-    (ev) => Number(ev.thread_seq) > archivedSeq && Number(ev.thread_seq) <= targetSeq,
-  );
-  if (slice.length === 0) {
-    return { offloaded: false, reason: "no_hot_rows_in_range", head };
-  }
-  const fromSeq = Number(slice[0].thread_seq);
-  const toSeq = Number(slice[slice.length - 1].thread_seq);
-  if (fromSeq !== archivedSeq + 1 || toSeq !== targetSeq) {
-    throw new Error(
-      `non-contiguous hot event range [${fromSeq}..=${toSeq}] for expected (${archivedSeq}..=${targetSeq}]`,
-    );
-  }
+  const port = {
+    async execute(effect) {
+      try {
+        switch (effect.kind) {
+        case "PrepareOffloadArtifact": {
+          if (openCalls > 0) {
+            noopReason = "open_calls_active";
+            return { kind: "PrepareOffloadArtifactRejected", error: "OpenCallsActive" };
+          }
+          let targetSeq = 0;
+          if (isFreeze) {
+            if (head.phase !== "idle" || settledSeq !== appliedSeq || callsSettledSeq !== appliedSeq) {
+              noopReason = "thread_not_quiescent";
+              return { kind: "PrepareOffloadArtifactRejected", error: "NotQuiescent" };
+            }
+            targetSeq = appliedSeq;
+          } else {
+            targetSeq = Math.min(baseSeq, settledSeq, callsSettledSeq);
+          }
+          if (targetSeq <= archivedSeq) {
+            noopReason = "nothing_to_offload";
+            return { kind: "PrepareOffloadArtifactRejected", error: "NothingToOffload" };
+          }
 
-  // Step 1: Build immutable cold segment & updated manifest snapshot in memory
-  const codec =
-    encoding === "jsonl" ? null : await resolveZstdCodec({ dispatchWasm, zstdCodec });
-  const resolvedEncoding = codec ? "seekable_zstd" : "jsonl";
-  const segKey = coldSegmentBlobKey(
-    head.workspace_id,
-    head.session_id,
-    head.thread_id,
-    fromSeq,
-    toSeq,
-    resolvedEncoding,
-  );
-  const { bytes: segBytes, descriptor: segDesc } =
-    resolvedEncoding === "seekable_zstd"
-      ? encodeColdSegmentSeekableZstd(slice, segKey, {
-          zstdCodec: codec,
-          targetFrameBytes: frameTargetBytes,
-          maxEventsPerFrame: frameMaxEvents,
-        })
-      : encodeColdSegmentJsonl(slice, segKey);
+          const hotAll = await loadHotEvents(archivedSeq);
+          const slice = hotAll.filter(
+            (ev) => Number(ev.thread_seq) > archivedSeq && Number(ev.thread_seq) <= targetSeq,
+          );
+          if (slice.length === 0) {
+            noopReason = "no_hot_rows_in_range";
+            return { kind: "PrepareOffloadArtifactRejected", error: "NothingToOffload" };
+          }
+          const fromSeq = Number(slice[0].thread_seq);
+          const toSeq = Number(slice[slice.length - 1].thread_seq);
+          if (fromSeq !== archivedSeq + 1 || toSeq !== targetSeq) {
+            hardError = new Error(
+              `non-contiguous hot event range [${fromSeq}..=${toSeq}] for expected (${archivedSeq}..=${targetSeq}]`,
+            );
+            return { kind: "Ambiguous" };
+          }
 
-  // Load prior manifest (from immutable LRU cache if warm) and build immutable snapshot
-  let manifest = {
-    version: COLD_ARCHIVE_SCHEMA_VERSION,
-    workspace_id: head.workspace_id,
-    session_id: head.session_id,
-    thread_id: head.thread_id,
-    archived_seq: 0,
-    updated_at_ms: nowMs,
-    segments: [],
-  };
-  if (head.archive_manifest_key) {
-    const cachedPrev = getCachedManifest(blobPort, head.archive_manifest_key);
-    if (cachedPrev) {
-      manifest = {
-        ...cachedPrev,
-        segments: [...(cachedPrev.segments || [])],
-      };
-    } else {
-      const prevBytes = await blobPort.get(head.archive_manifest_key);
-      if (prevBytes) {
-        const parsed = JSON.parse(TEXT_DECODER.decode(prevBytes));
-        putCachedManifest(blobPort, head.archive_manifest_key, parsed);
-        manifest = {
-          ...parsed,
-          segments: [...(parsed.segments || [])],
-        };
+          const codec =
+            encoding === "jsonl" ? null : await resolveZstdCodec({ dispatchWasm, zstdCodec });
+          const resolvedEncoding = codec ? "seekable_zstd" : "jsonl";
+          const segKey = coldSegmentBlobKey(
+            head.workspace_id,
+            head.session_id,
+            head.thread_id,
+            fromSeq,
+            toSeq,
+            resolvedEncoding,
+          );
+          const { bytes: segBytes, descriptor: segDesc } =
+            resolvedEncoding === "seekable_zstd"
+              ? encodeColdSegmentSeekableZstd(slice, segKey, {
+                  zstdCodec: codec,
+                  targetFrameBytes: frameTargetBytes,
+                  maxEventsPerFrame: frameMaxEvents,
+                })
+              : encodeColdSegmentJsonl(slice, segKey);
+
+          let manifest = {
+            version: COLD_ARCHIVE_SCHEMA_VERSION,
+            workspace_id: head.workspace_id,
+            session_id: head.session_id,
+            thread_id: head.thread_id,
+            archived_seq: 0,
+            updated_at_ms: nowMs,
+            segments: [],
+          };
+          if (head.archive_manifest_key) {
+            const cachedPrev = getCachedManifest(blobPort, head.archive_manifest_key);
+            if (cachedPrev) {
+              manifest = {
+                ...cachedPrev,
+                segments: [...(cachedPrev.segments || [])],
+              };
+            } else {
+              const prevBytes = await blobPort.get(head.archive_manifest_key);
+              if (prevBytes) {
+                const parsed = JSON.parse(TEXT_DECODER.decode(prevBytes));
+                putCachedManifest(blobPort, head.archive_manifest_key, parsed);
+                manifest = {
+                  ...parsed,
+                  segments: [...(parsed.segments || [])],
+                };
+              }
+            }
+          }
+          manifest.segments.push(segDesc);
+          manifest.archived_seq = toSeq;
+          manifest.updated_at_ms = nowMs;
+
+          const manifestKey = archiveManifestBlobKey(
+            head.workspace_id,
+            head.session_id,
+            head.thread_id,
+            targetSeq,
+          );
+          const manifestBytes = TEXT_ENCODER.encode(JSON.stringify(manifest));
+
+          return {
+            kind: "PrepareOffloadArtifactOk",
+            value: {
+              fromSeq,
+              toSeq,
+              targetSeq,
+              sliceLen: slice.length,
+              codecName: codec?.name || "plain_jsonl",
+              resolvedEncoding,
+              segKey,
+              segBytes,
+              segDesc,
+              manifestKey,
+              manifestBytes,
+              manifest,
+            },
+          };
+        }
+
+        // Executed concurrently via ILVM `quorum(2 of 2)` BEFORE SQL CAS (INV-S14 / INV-S18)!
+        case "PutColdArtifact": {
+          const { slot, art } = effect;
+          if (slot === "ColdSegment") {
+            await blobPort.put(art.segKey, art.segBytes, art.segDesc.digest_fnv128);
+          } else {
+            await blobPort.put(art.manifestKey, art.manifestBytes, fnv128Hex(art.manifestBytes));
+            putCachedManifest(blobPort, art.manifestKey, art.manifest);
+          }
+          return { kind: "PutColdArtifactOk" };
+        }
+
+        case "CommitArchiveAndGc": {
+          const art = effect.art;
+          let nextHead;
+          let gcDeletedRows;
+          if (typeof commitArchiveAndGc === "function") {
+            const res = await commitArchiveAndGc(
+              archivedSeq,
+              art.targetSeq,
+              art.manifestKey,
+              isFreeze,
+              nowMs,
+            );
+            nextHead = res.head;
+            gcDeletedRows = Number(res.gc_deleted_rows ?? 0);
+          } else {
+            nextHead = await commitArchiveWatermark(
+              archivedSeq,
+              art.targetSeq,
+              art.manifestKey,
+              isFreeze,
+              nowMs,
+            );
+            gcDeletedRows = await gcArchivedEvents();
+          }
+          return {
+            kind: "CommitArchiveAndGcOk",
+            value: {
+              offloaded: true,
+              operation: isFreeze ? "dormant_full_freeze" : "active_prefix_offload",
+              backend: blobPort.backend,
+              encoding: art.resolvedEncoding,
+              codec: art.codecName,
+              compressed_size_bytes: art.segDesc.size_bytes,
+              uncompressed_size_bytes: art.segDesc.uncompressed_size_bytes ?? art.segDesc.size_bytes,
+              frame_count: Array.isArray(art.segDesc.frames) ? art.segDesc.frames.length : 0,
+              archived_from_seq: art.fromSeq,
+              archived_to_seq: art.toSeq,
+              archived_events: art.sliceLen,
+              segment_blob_key: art.segKey,
+              manifest_blob_key: art.manifestKey,
+              gc_deleted_rows: gcDeletedRows,
+              head: nextHead,
+              ilvm_protocol: "cold_offload_pipeline_v1",
+            },
+          };
+        }
+
+        default:
+          return { kind: "Ambiguous" };
+        }
+      } catch (err) {
+        hardError ||= err;
+        return { kind: "Ambiguous" };
       }
-    }
-  }
-  manifest.segments.push(segDesc);
-  manifest.archived_seq = toSeq;
-  manifest.updated_at_ms = nowMs;
-
-  const manifestKey = archiveManifestBlobKey(
-    head.workspace_id,
-    head.session_id,
-    head.thread_id,
-    targetSeq,
-  );
-  const manifestBytes = TEXT_ENCODER.encode(JSON.stringify(manifest));
-
-  // Step 2: Upload immutable cold segment + immutable manifest CONCURRENTLY BEFORE SQL CAS
-  // (`archived_seq <= oss_uploaded_seq`, INV-S14; cuts 1 full OSS PUT RTT!).
-  await Promise.all([
-    blobPort.put(segKey, segBytes, segDesc.digest_fnv128),
-    blobPort.put(manifestKey, manifestBytes, fnv128Hex(manifestBytes)),
-  ]);
-  putCachedManifest(blobPort, manifestKey, manifest);
-
-  // Step 3 + 4: Atomic SQL CAS advancing `archived_seq` + physical hot-table GC
-  // Uses combined `commitArchiveAndGc` when provided (1 DO RPC instead of 2!).
-  let nextHead;
-  let gcDeletedRows;
-  if (typeof commitArchiveAndGc === "function") {
-    const res = await commitArchiveAndGc(archivedSeq, targetSeq, manifestKey, isFreeze, nowMs);
-    nextHead = res.head;
-    gcDeletedRows = Number(res.gc_deleted_rows ?? 0);
-  } else {
-    nextHead = await commitArchiveWatermark(
-      archivedSeq,
-      targetSeq,
-      manifestKey,
-      isFreeze,
-      nowMs,
-    );
-    gcDeletedRows = await gcArchivedEvents();
-  }
-
-  return {
-    offloaded: true,
-    operation: isFreeze ? "dormant_full_freeze" : "active_prefix_offload",
-    backend: blobPort.backend,
-    encoding: resolvedEncoding,
-    codec: codec?.name || "plain_jsonl",
-    compressed_size_bytes: segDesc.size_bytes,
-    uncompressed_size_bytes: segDesc.uncompressed_size_bytes ?? segDesc.size_bytes,
-    frame_count: Array.isArray(segDesc.frames) ? segDesc.frames.length : 0,
-    archived_from_seq: fromSeq,
-    archived_to_seq: toSeq,
-    archived_events: slice.length,
-    segment_blob_key: segKey,
-    manifest_blob_key: manifestKey,
-    gc_deleted_rows: gcDeletedRows,
-    head: nextHead,
+    },
   };
+
+  const { machine, finished } = await driveColdOffloadAsync(
+    initialColdOffloadMachine(),
+    { kind: "StartRunOffload" },
+    port,
+    { policy: "FailFast", maxSteps: 16 },
+  );
+
+  if (hardError) {
+    throw hardError;
+  }
+  if (machine.state.phase === "Noop") {
+    return { offloaded: false, reason: noopReason || "nothing_to_offload", head };
+  }
+  if (machine.state.phase === "Completed" && machine.state.receipt) {
+    return machine.state.receipt;
+  }
+  throw new Error(
+    `ILVM cold_offload_pipeline_v1 ended in ${machine.state.phase} (${finished && !finished.ok ? finished.error : "needs_heal"})`,
+  );
 }
 
 // ---------------------------------------------------------------------------
