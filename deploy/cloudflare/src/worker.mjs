@@ -735,12 +735,79 @@ export class SessionDO {
           return jsonResp({ events: (results ?? []).map(parseEventRow) });
         }
 
+        if (url.pathname === "/shard/read-session-snapshot") {
+          const onlyThreadId = body.thread_id || null;
+          const watermarks = body.watermarks && typeof body.watermarks === "object" ? body.watermarks : {};
+          const perThreadCap = Math.min(2000, Math.max(1, Number(body.limit ?? 2000)));
+          const heads = onlyThreadId
+            ? (() => {
+                const h = this.doDb
+                  .prepare(
+                    "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms FROM session_threads WHERE workspace_id = ? AND session_id = ? AND thread_id = ?",
+                  )
+                  .bind(wsId, sessId, onlyThreadId)
+                  .first();
+                return h;
+              })()
+            : null;
+          let headList;
+          if (onlyThreadId) {
+            const single = await heads;
+            headList = single ? [single] : [];
+          } else {
+            const { results } = await this.doDb
+              .prepare(
+                "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, outcome_seq, outcome_iteration, interrupt_seq, active_turn_id, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms FROM session_threads WHERE workspace_id = ? AND session_id = ? ORDER BY thread_id ASC",
+              )
+              .bind(wsId, sessId)
+              .all();
+            headList = results ?? [];
+          }
+          const hotEventsByThread = {};
+          for (const h of headList) {
+            const tid = String(h.thread_id);
+            const afterSeq = Number(watermarks[tid] ?? 0);
+            const appliedSeq = Number(h.applied_seq ?? 0);
+            const archivedSeq = Number(h.archived_seq ?? 0);
+            const hotAfter = Math.max(afterSeq, archivedSeq);
+            if (hotAfter < appliedSeq) {
+              const { results } = await this.doDb
+                .prepare(
+                  "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC LIMIT ?",
+                )
+                .bind(wsId, sessId, tid, hotAfter, perThreadCap)
+                .all();
+              hotEventsByThread[tid] = (results ?? []).map(parseEventRow);
+            } else {
+              hotEventsByThread[tid] = [];
+            }
+          }
+          return jsonResp({ heads: headList, hot_events_by_thread: hotEventsByThread });
+        }
+
         if (url.pathname === "/shard/append-user-events") {
           const events = Array.isArray(body.events) ? body.events : [];
-          await ensureThread(this.doDb, wsId, sessId, threadId, nowMs);
+          const preHead = await readThreadHead(this.doDb, wsId, sessId, threadId);
+          if (preHead && preHead.phase === "archived") {
+            return errorResp(
+              409,
+              "thread_archived",
+              `cannot append events to archived thread '${threadId}'`,
+            );
+          }
+          if (!preHead) {
+            await ensureThread(this.doDb, wsId, sessId, threadId, nowMs);
+          }
           let appended = null;
           for (let attempt = 0; attempt < 4; attempt += 1) {
-            const head = await readThreadHead(this.doDb, wsId, sessId, threadId);
+            const head = attempt === 0 && preHead ? preHead : await readThreadHead(this.doDb, wsId, sessId, threadId);
+            if (head?.phase === "archived") {
+              return errorResp(
+                409,
+                "thread_archived",
+                `cannot append events to archived thread '${threadId}'`,
+              );
+            }
             try {
               appended = await casAppendUserEvents(
                 this.doDb,
@@ -845,6 +912,91 @@ export class SessionDO {
             nowMs,
           );
           return jsonResp({ head });
+        }
+
+        if (url.pathname === "/shard/prepare-compaction") {
+          const head = await readThreadHead(this.doDb, wsId, sessId, threadId);
+          const lease = await readThreadLease(this.doDb, wsId, sessId, threadId);
+          if (!head || !lease) {
+            return errorResp(404, "not_found", "thread not found");
+          }
+          const baseSeq = Number(head.base_seq ?? 0);
+          const settledSeq = Math.min(Number(head.settled_seq ?? 0), Number(head.calls_settled_seq ?? 0));
+          if (Number(head.open_calls_count ?? 0) > 0 || settledSeq <= baseSeq) {
+            return errorResp(
+              409,
+              "compaction_refused",
+              "thread must be settled with open_calls_count=0 and settled_seq > base_seq",
+            );
+          }
+          const ownerId = String(body.owner_id || "cf_compact");
+          const ttlMs = Number(body.ttl_ms ?? 15_000);
+          const acquired = await casAcquireLease(
+            this.doDb,
+            key,
+            Number(lease.epoch),
+            ownerId,
+            nowMs,
+            ttlMs,
+          );
+          if (!acquired) {
+            return errorResp(409, "lease_busy", "thread lease currently held");
+          }
+          const hotAfter = Math.max(baseSeq, Number(head.archived_seq ?? 0));
+          let hotEvents = [];
+          if (hotAfter < Number(head.applied_seq ?? 0)) {
+            const { results } = await this.doDb
+              .prepare(
+                "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC LIMIT 2000",
+              )
+              .bind(wsId, sessId, threadId, hotAfter)
+              .all();
+            hotEvents = (results ?? []).map(parseEventRow);
+          }
+          return jsonResp({ head, lease: acquired, hot_events: hotEvents });
+        }
+
+        if (url.pathname === "/shard/commit-compaction-and-settle") {
+          const ownerId = String(body.owner_id);
+          const epoch = Number(body.epoch);
+          const afterCmp = await casCommitCompactionBase(
+            this.doDb,
+            key,
+            ownerId,
+            epoch,
+            Number(body.expected_applied_seq),
+            Number(body.expected_base_seq),
+            Number(body.next_base_seq),
+            body.summary_event,
+            nowMs,
+          );
+          const settledHead = await casSettleThread(
+            this.doDb,
+            key,
+            ownerId,
+            epoch,
+            Number(afterCmp.applied_seq),
+            Number(afterCmp.last_input_seq),
+            nowMs + 1,
+          );
+          if (settledHead?.ready_kind === "none") {
+            await this.scheduleDormantFreezeAlarmIfConfigured(nowMs + 1);
+          }
+          return jsonResp({ head: settledHead });
+        }
+
+        if (url.pathname === "/shard/commit-archive-and-gc") {
+          const head = await casCommitArchiveWatermark(
+            this.doDb,
+            key,
+            Number(body.expected_archived_seq),
+            Number(body.next_archived_seq),
+            String(body.manifest_key),
+            Boolean(body.allow_dormant_freeze),
+            nowMs,
+          );
+          const gcDeleted = await gcArchivedEvents(this.doDb, key);
+          return jsonResp({ head, gc_deleted_rows: gcDeleted });
         }
 
         if (url.pathname === "/shard/commit-compaction") {

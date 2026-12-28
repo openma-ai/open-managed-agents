@@ -1379,6 +1379,7 @@ export async function offloadThreadEvents({
   loadHotEvents,
   commitArchiveWatermark,
   gcArchivedEvents,
+  commitArchiveAndGc = null,
   mode = "active",
   nowMs = Date.now(),
   dispatchWasm = null,
@@ -1499,17 +1500,24 @@ export async function offloadThreadEvents({
   ]);
   putCachedManifest(blobPort, manifestKey, manifest);
 
-  // Step 3: Atomic SQL CAS advancing `archived_seq` + `archive_manifest_key`
-  const nextHead = await commitArchiveWatermark(
-    archivedSeq,
-    targetSeq,
-    manifestKey,
-    isFreeze,
-    nowMs,
-  );
-
-  // Step 4: Physical hot-table GC (`thread_seq <= session_threads.archived_seq`)
-  const gcDeletedRows = await gcArchivedEvents();
+  // Step 3 + 4: Atomic SQL CAS advancing `archived_seq` + physical hot-table GC
+  // Uses combined `commitArchiveAndGc` when provided (1 DO RPC instead of 2!).
+  let nextHead;
+  let gcDeletedRows;
+  if (typeof commitArchiveAndGc === "function") {
+    const res = await commitArchiveAndGc(archivedSeq, targetSeq, manifestKey, isFreeze, nowMs);
+    nextHead = res.head;
+    gcDeletedRows = Number(res.gc_deleted_rows ?? 0);
+  } else {
+    nextHead = await commitArchiveWatermark(
+      archivedSeq,
+      targetSeq,
+      manifestKey,
+      isFreeze,
+      nowMs,
+    );
+    gcDeletedRows = await gcArchivedEvents();
+  }
 
   return {
     offloaded: true,

@@ -910,6 +910,9 @@ async function main() {
     execCtx,
   );
   assert.equal(cmpRes.status, 200);
+  const cmpTiming = cmpRes.headers.get("server-timing") || "";
+  assert.ok(cmpTiming.includes("db;dur=") && cmpTiming.includes("oss;dur=") && cmpTiming.includes("total;dur="), "POST /compact must emit Server-Timing");
+  assert.equal(cmpRes.headers.get("access-control-expose-headers"), "server-timing");
   const cmpJson = await cmpRes.json();
   assert.equal(cmpJson.compacted, true);
   assert.equal(cmpJson.offload?.offloaded, true);
@@ -927,13 +930,21 @@ async function main() {
   );
 
   // Full Northbound GET across R2 Seekable Zstd + Claim-Check still restores exact lossless bigOutput!
-  const fullAfterCmp = await (
-    await worker.fetch(
-      new Request("https://cf.test/v1/sessions/sess_b/events?thread_id=main", { headers: auth }),
-      env,
-      execCtx,
-    )
-  ).json();
+  const fullAfterCmpRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/events?thread_id=main", { headers: auth }),
+    env,
+    execCtx,
+  );
+  assert.equal(fullAfterCmpRes.status, 200);
+  const fullTiming = fullAfterCmpRes.headers.get("server-timing") || "";
+  assert.ok(
+    fullTiming.includes("db;dur=") &&
+      fullTiming.includes("oss;dur=") &&
+      fullTiming.includes("hydrate;dur=") &&
+      fullTiming.includes("total;dur="),
+    "GET /events must emit Server-Timing breakdown",
+  );
+  const fullAfterCmp = await fullAfterCmpRes.json();
   const restoredBig = fullAfterCmp.data.find((e) => e.thread_seq === bigSeq);
   assert.equal(restoredBig?.payload?.output, bigOutput);
 

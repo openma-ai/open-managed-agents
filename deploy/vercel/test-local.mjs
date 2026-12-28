@@ -666,6 +666,8 @@ async function main() {
     { env: {}, pool: coldPool, blobPort: memBlobs },
   );
   assert.equal(offRes.status, 200);
+  assert.ok(offRes.headers.get("server-timing")?.includes("total;dur="), "POST /offload must emit Server-Timing");
+  assert.equal(offRes.headers.get("access-control-expose-headers"), "server-timing");
   const offJson = await offRes.json();
   assert.equal(offJson.offloaded, true);
   assert.equal(offJson.encoding, "seekable_zstd");
@@ -683,6 +685,8 @@ async function main() {
     { env: {}, pool: coldPool, blobPort: memBlobs },
   );
   assert.equal(stitchedRes.status, 200);
+  const stitchedTiming = stitchedRes.headers.get("server-timing") || "";
+  assert.ok(stitchedTiming.includes("db;dur=") && stitchedTiming.includes("oss;dur=") && stitchedTiming.includes("total;dur="), "GET /events must emit Server-Timing breakdown");
   const stitched = await stitchedRes.json();
   assert.deepEqual(
     stitched.data.map((e) => e.thread_seq),

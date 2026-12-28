@@ -248,6 +248,12 @@ export function createSessionHotStore(env, workspaceId, sessionId) {
       readThreadLease: async (threadId) => (await rpc("/shard/read-head", { thread_id: threadId })).lease,
       readThreadHeadAndLease: (threadId) => rpc("/shard/read-head", { thread_id: threadId }),
       listSessionHeads: async () => (await rpc("/shard/list-session-heads", {})).heads,
+      readSessionHotSnapshot: (watermarks = {}, limit = 2000, threadId = null) =>
+        rpc("/shard/read-session-snapshot", {
+          watermarks,
+          limit,
+          thread_id: threadId,
+        }),
       listThreadEvents: async (threadId, afterSeq, limit = 2000) =>
         (await rpc("/shard/list-thread-events", { thread_id: threadId, after_seq: afterSeq, limit })).events,
       appendUserEvents: (threadId, events, nowMs, reason = "user_events_ingress") =>
@@ -323,6 +329,51 @@ export function createSessionHotStore(env, workspaceId, sessionId) {
             now_ms: nowMs,
           })
         ).head,
+      prepareCompaction: (threadId, ownerId, nowMs, ttlMs = 15_000) =>
+        rpc("/shard/prepare-compaction", {
+          thread_id: threadId,
+          owner_id: ownerId,
+          now_ms: nowMs,
+          ttl_ms: ttlMs,
+        }),
+      commitCompactionAndSettle: async (
+        threadId,
+        ownerId,
+        epoch,
+        expectedAppliedSeq,
+        expectedBaseSeq,
+        nextBaseSeq,
+        summaryEvent,
+        nowMs,
+      ) =>
+        (
+          await rpc("/shard/commit-compaction-and-settle", {
+            thread_id: threadId,
+            owner_id: ownerId,
+            epoch,
+            expected_applied_seq: expectedAppliedSeq,
+            expected_base_seq: expectedBaseSeq,
+            next_base_seq: nextBaseSeq,
+            summary_event: summaryEvent,
+            now_ms: nowMs,
+          })
+        ).head,
+      commitArchiveAndGc: (
+        threadId,
+        expectedArchivedSeq,
+        nextArchivedSeq,
+        manifestKey,
+        allowDormantFreeze,
+        nowMs,
+      ) =>
+        rpc("/shard/commit-archive-and-gc", {
+          thread_id: threadId,
+          expected_archived_seq: expectedArchivedSeq,
+          next_archived_seq: nextArchivedSeq,
+          manifest_key: manifestKey,
+          allow_dormant_freeze: allowDormantFreeze,
+          now_ms: nowMs,
+        }),
       commitArchiveWatermark: async (
         threadId,
         expectedArchivedSeq,
@@ -383,9 +434,27 @@ export function createSessionHotStore(env, workspaceId, sessionId) {
     },
     async appendUserEvents(threadId, events, nowMs) {
       const key = { workspaceId, sessionId, threadId };
-      await ensureThread(db, workspaceId, sessionId, threadId, nowMs);
+      const preHead = await readThreadHead(db, workspaceId, sessionId, threadId);
+      if (preHead && preHead.phase === "archived") {
+        const err = new Error(`cannot append events to archived thread '${threadId}'`);
+        err.status = 409;
+        err.code = "thread_archived";
+        throw err;
+      }
+      if (!preHead) {
+        await ensureThread(db, workspaceId, sessionId, threadId, nowMs);
+      }
       for (let attempt = 0; attempt < 4; attempt += 1) {
-        const head = await readThreadHead(db, workspaceId, sessionId, threadId);
+        const head =
+          attempt === 0 && preHead
+            ? preHead
+            : await readThreadHead(db, workspaceId, sessionId, threadId);
+        if (head?.phase === "archived") {
+          const err = new Error(`cannot append events to archived thread '${threadId}'`);
+          err.status = 409;
+          err.code = "thread_archived";
+          throw err;
+        }
         try {
           const res = await casAppendUserEvents(db, key, Number(head.applied_seq), events, nowMs);
           return { ...res, do_burst: null };
