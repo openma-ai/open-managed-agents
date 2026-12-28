@@ -256,7 +256,8 @@ async fn run_local_trial(
         Arc::new(DefaultModelPort::new()),
         env_factory,
         controller_cfg,
-    );
+    )
+    .with_admission_hook(state.admission.clone());
     #[cfg(feature = "bond-mcp")]
     if let Some(ref mp) = mcp_port {
         controller_runner = controller_runner.with_mcp_port(
@@ -719,6 +720,7 @@ async fn main() {
             env_factory,
             controller_cfg,
         )
+        .with_admission_hook(state.admission.clone())
         .with_blob_store(blob_store);
         #[cfg(feature = "bond-mcp")]
         if let Some(ref mp) = mcp_port {

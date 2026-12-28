@@ -1628,8 +1628,83 @@ async function main() {
   assert.equal(atifJson.schema_version, "ATIF-v1.6");
   assert.equal(atifJson.steps.length, 2);
 
+  // 13. Wave 1 Governance (White-Box Pricing + Workspace Quota 402 budget_reached) & CMA workflow_runs
+  const prSet = await handleRequest(
+    new Request("https://local.test/v1/governance/pricing", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        overrides: {
+          "anthropic:claude-sonnet-4-6": {
+            input_per_token: 2_000_000,
+            output_per_token: 10_000_000,
+            cache_read_per_token: 200_000,
+            cache_creation_per_token: 2_500_000,
+          },
+        },
+      }),
+    }),
+    crudOpts,
+  );
+  assert.equal(prSet.status, 200);
+  // Existing mock usage_events already spent 1_200_000_000 pd -> setting max_cost to 1_000_000_000 triggers 402 budget_reached!
+  const qSet = await handleRequest(
+    new Request("https://local.test/v1/governance/quota", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ max_cost_picodollars: 1_000_000_000 }),
+    }),
+    crudOpts,
+  );
+  assert.equal(qSet.status, 200);
+  assert.equal((await qSet.json()).admission.code, "budget_reached");
+  const overBudgetSess = await handleRequest(
+    new Request("https://local.test/v1/sessions", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ agent_id: agtCreate.agent_id }),
+    }),
+    crudOpts,
+  );
+  assert.equal(overBudgetSess.status, 402);
+
+  // Detached CMA workflow_run create -> complete -> ack (`INV-S20`)
+  const wfRes = await handleRequest(
+    new Request("https://local.test/v1/workflow_runs", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ workflow_id: "wf_vercel_ci", start_immediately: true }),
+    }),
+    crudOpts,
+  );
+  assert.equal(wfRes.status, 201);
+  const wfObj = await wfRes.json();
+  assert.equal(wfObj.status, "running");
+  const wfComp = await (
+    await handleRequest(
+      new Request(`https://local.test/v1/workflow_runs/${wfObj.id}/complete`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ output: { ok: true } }),
+      }),
+      crudOpts,
+    )
+  ).json();
+  assert.equal(wfComp.status, "completed");
+  assert.equal(wfComp.result_unread, true);
+  const wfAck = await (
+    await handleRequest(
+      new Request(`https://local.test/v1/workflow_runs/${wfObj.id}/ack`, {
+        method: "POST",
+        headers: authHeaders,
+      }),
+      crudOpts,
+    )
+  ).json();
+  assert.equal(wfAck.result_unread, false);
+
   console.log(
-    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak} | blob_tiering=ok | oss_first_claim_check=ok | kernel_crud=ok | cma_v1_parity=ok`,
+    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak} | blob_tiering=ok | oss_first_claim_check=ok | kernel_crud=ok | cma_v1_parity=ok | gov_and_workflows=ok`,
   );
 }
 

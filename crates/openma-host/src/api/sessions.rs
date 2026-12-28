@@ -225,6 +225,32 @@ pub(super) async fn create_session(
             serde_json::Value::Array(merged_mcp_servers.clone()),
         );
     }
+    match state
+        .admission
+        .check_admission(&crate::ports::AdmissionCheckContext {
+            workspace_id: principal.workspace_id.clone(),
+            session_id: None,
+            action: crate::ports::AdmissionAction::CreateSession,
+            projected_cost_picodollars: 0,
+        })
+        .await
+    {
+        openma_core::metering::AdmissionDecision::Allow { .. } => {}
+        openma_core::metering::AdmissionDecision::Deny {
+            code,
+            reason,
+            retry_after_ms,
+        } => {
+            let status = if code == "budget_reached" {
+                StatusCode::PAYMENT_REQUIRED
+            } else if retry_after_ms.is_some() {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            return json_error(status, &code, reason);
+        }
+    }
     let session = SessionRecord {
         workspace_id: principal.workspace_id.clone(),
         session_id: session_id.clone(),

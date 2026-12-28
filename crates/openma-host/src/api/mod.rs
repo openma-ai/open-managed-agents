@@ -11,10 +11,12 @@
 mod bonds;
 mod environments;
 mod events;
+mod governance;
 mod resources;
 mod sessions;
 mod stream;
 mod vault;
+mod workflows;
 
 pub use events::resolve_claim_check_threshold_from_env;
 
@@ -34,11 +36,13 @@ use openma_storage::{
 use tokio::sync::Notify;
 use tower_http::cors::CorsLayer;
 
+use crate::admission::CompositeAdmissionHook;
 use crate::auth::{AuthError, AuthShell};
 use crate::doorbell::SessionDoorbell;
 use crate::idempotency::HttpIdempotencyStore;
 use crate::ports::{
-    CodeModeBondPort, EnvironmentBondFactory, MatterBondPort, McpBondPort, ServerToolBondPort,
+    AdmissionHookPort, CodeModeBondPort, EnvironmentBondFactory, MatterBondPort, McpBondPort,
+    ServerToolBondPort,
 };
 use crate::vault::{VaultKeyring, VaultService};
 
@@ -56,6 +60,9 @@ use events::{
     append_events, archive_thread_route, compact_session, get_session_outcomes_route,
     get_thread_head, list_events, list_session_threads_route, list_thread_events_route,
     offload_thread_route, sweep_dormant_threads_route,
+};
+use governance::{
+    get_whitebox_pricing, get_workspace_quota, set_whitebox_pricing, set_workspace_quota,
 };
 use resources::{
     create_file, create_memory_store, create_skill_version, delete_file, delete_memory,
@@ -77,6 +84,11 @@ use vault::{
     get_credential, get_vault, list_credentials, list_vaults, update_credential, update_vault,
     upsert_credential,
 };
+use workflows::{
+    ack_workflow_run, cancel_workflow_run, complete_workflow_run, create_session_workflow_run,
+    create_workflow_run, delete_workflow_run, get_workflow_run, list_session_workflow_runs,
+    list_workflow_runs,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -97,6 +109,7 @@ pub struct AppState {
     pub matter_port: Option<Arc<dyn MatterBondPort>>,
     pub server_tool_port: Option<Arc<dyn ServerToolBondPort>>,
     pub env_factory: Option<Arc<dyn EnvironmentBondFactory>>,
+    pub admission: Arc<dyn AdmissionHookPort>,
     pub mcp_wake: Arc<Notify>,
     pub mcp_ready_notify: Arc<Notify>,
     id_seq: Arc<AtomicU64>,
@@ -108,6 +121,8 @@ impl AppState {
             storage.clone(),
             Arc::new(VaultKeyring::from_env()),
         ));
+        let admission: Arc<dyn AdmissionHookPort> =
+            Arc::new(CompositeAdmissionHook::from_env(storage.clone()));
         Self {
             storage,
             blob_store: Arc::new(InMemoryBlobStore::new()),
@@ -123,6 +138,7 @@ impl AppState {
             matter_port: None,
             server_tool_port: None,
             env_factory: None,
+            admission,
             mcp_wake: Arc::new(Notify::new()),
             mcp_ready_notify: Arc::new(Notify::new()),
             id_seq: Arc::new(AtomicU64::new(1)),
@@ -183,6 +199,11 @@ impl AppState {
         self
     }
 
+    pub fn with_admission_hook(mut self, admission: Arc<dyn AdmissionHookPort>) -> Self {
+        self.admission = admission;
+        self
+    }
+
     fn now_ms(&self) -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -199,6 +220,39 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route(
+            "/v1/governance/quota",
+            get(get_workspace_quota)
+                .post(set_workspace_quota)
+                .put(set_workspace_quota),
+        )
+        .route(
+            "/v1/governance/pricing",
+            get(get_whitebox_pricing)
+                .post(set_whitebox_pricing)
+                .put(set_whitebox_pricing),
+        )
+        .route(
+            "/v1/workflow_runs",
+            post(create_workflow_run).get(list_workflow_runs),
+        )
+        .route(
+            "/v1/workflow_runs/{run_id}",
+            get(get_workflow_run).delete(delete_workflow_run),
+        )
+        .route(
+            "/v1/workflow_runs/{run_id}/complete",
+            post(complete_workflow_run),
+        )
+        .route(
+            "/v1/workflow_runs/{run_id}/cancel",
+            post(cancel_workflow_run),
+        )
+        .route("/v1/workflow_runs/{run_id}/ack", post(ack_workflow_run))
+        .route(
+            "/v1/sessions/{session_id}/workflow_runs",
+            post(create_session_workflow_run).get(list_session_workflow_runs),
+        )
         .route("/v1/models", get(list_models))
         .route("/v1/models/{model_id}", get(get_model))
         .route(

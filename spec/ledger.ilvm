@@ -178,6 +178,15 @@ obligation INV-S19 {
   anti_vacuity: "environment_build_cache_anti_vacuity_catches_unscrubbed_ready_and_double_builder",
 }
 
+obligation INV-S20 {
+  category: Safety,
+  description: "CMA workflow_runs absorbing terminal states, dispatched-before-completed guard, and exact-once unread-result session wake conservation",
+  formal: "`(status == Completed || status == Failed || status == Cancelled) <=> (terminal_rank == 1)`; `(status == Running || status == Completed) => dispatched`; `(result_delivery != Pending) => (terminal_rank == 1)`; `wakes_emitted <= 1 && ((result_delivery == Delivered && session_bound) => wakes_emitted == 1)`; `PROVED_UNBOUNDED` via Z3 k-induction",
+  modules: ["crates/openma-core/src/generated/workflow_run_v1.rs", "crates/openma-host/src/generated/workflow_run_v1_tokio.rs", "crates/openma-core/src/workflows.rs", "deploy/shared/generated/workflow_run_v1.ts"],
+  gate: "Slot 2 (ILVM BFS 83 states, 163 edges + Mutate 8/8 + Z3 k-Induction PROVED_UNBOUNDED + Cross-Module Compose 3,486 states) + Workflow Auto-Wake E2E",
+  anti_vacuity: "workflow_run_ilvm_anti_vacuity_catches_double_wake_and_undispatched_complete",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -329,6 +338,15 @@ obligation INV-L17 {
   modules: ["bonds/env-local/src/generated/environment_build_cache_v1.rs", "bonds/env-local/src/generated/environment_build_cache_v1_tokio.rs", "bonds/env-bond-ts/src/generated/environment_build_cache_v1.ts"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 400 states, 904 edges, untruncated)",
   anti_vacuity: "buildkit_first_single_flight_dedups_concurrent_boots_stacks_github_and_falls_back_to_snapshot",
+}
+
+obligation INV-L18 {
+  category: Liveness,
+  description: "CMA workflow_runs reconcile Ambiguous operations, settle Queued/Running runs to terminal status, and deliver every Unread result to wake the bound session",
+  formal: "Weak fairness: `ambiguous_op ~> !ambiguous_op` and `(status == Queued || status == Running) ~> (status == Completed || status == Failed || status == Cancelled)`; strong fairness: `(result_delivery == Unread) ~> (result_delivery == Delivered)`",
+  modules: ["crates/openma-core/src/generated/workflow_run_v1.rs", "crates/openma-host/src/generated/workflow_run_v1_tokio.rs", "deploy/shared/generated/workflow_run_v1.ts"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 83 states, 163 edges, untruncated)",
+  anti_vacuity: "governance_quota_pricing_admission_webhook_and_workflow_run_auto_wake_e2e",
 }
 
 obligation INV-SEC1 {

@@ -947,6 +947,435 @@ export function createKernelApp(adapter) {
     return jsonResp({ id: buildId, type: "environment_build_deleted", deleted: true });
   });
 
+  // 3c. Open-Source White-Box Governance (`/v1/governance/quota`, `/v1/governance/pricing`)
+  //     + Pluggable Admission Hook (`budget_reached` guardrail)
+  const WORKSPACE_QUOTA_BOND_KIND = "workspace_quota";
+  const WORKSPACE_QUOTA_BOND_ID = "quota_policy";
+  const WHITEBOX_PRICING_BOND_KIND = "whitebox_pricing";
+  const WHITEBOX_PRICING_BOND_ID = "pricing_table";
+
+  const loadWorkspaceQuota = async (storage, workspaceId) => {
+    const b = await storage.getBond(workspaceId, WORKSPACE_QUOTA_BOND_ID);
+    return b && b.kind === WORKSPACE_QUOTA_BOND_KIND && b.config ? b.config : {};
+  };
+
+  const loadWorkspacePricing = async (storage, workspaceId) => {
+    const b = await storage.getBond(workspaceId, WHITEBOX_PRICING_BOND_ID);
+    return b && b.kind === WHITEBOX_PRICING_BOND_KIND && b.config ? b.config : { overrides: {} };
+  };
+
+  const summarizeWorkspaceUsage = async (storage, workspaceId) => {
+    const [usage, sessions] = await Promise.all([
+      storage.listUsageEvents(workspaceId, null),
+      storage.listSessions(workspaceId),
+    ]);
+    const activeSessions = sessions.filter((s) => s.status !== "archived").length;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let spentCost = 0;
+    for (const u of usage) {
+      inputTokens += Number(u.input_tokens || 0);
+      outputTokens += Number(u.output_tokens || 0);
+      spentCost += Number(u.cost_picodollars || 0);
+    }
+    return {
+      events_count: usage.length,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      total_tokens: inputTokens + outputTokens,
+      spent_cost_picodollars: spentCost,
+      active_sessions: activeSessions,
+    };
+  };
+
+  const evaluateCloudAdmission = async (storage, workspaceId, sessionId, action) => {
+    const policy = await loadWorkspaceQuota(storage, workspaceId);
+    if (
+      policy.max_cost_picodollars != null ||
+      policy.max_total_tokens != null ||
+      policy.max_active_sessions != null
+    ) {
+      const usage = await summarizeWorkspaceUsage(storage, workspaceId);
+      const { parsed } = dispatchWasm({
+        op: "evaluate_workspace_quota",
+        policy,
+        spent_cost_picodollars: usage.spent_cost_picodollars,
+        spent_total_tokens: usage.total_tokens,
+        active_sessions: action === "create_session" ? usage.active_sessions : 0,
+        projected_additional_cost_picodollars: 0,
+      });
+      if (parsed.ok && parsed.result?.decision === "deny") {
+        return parsed.result;
+      }
+    }
+    const webhookUrl = String(env?.OPENMA_ADMISSION_WEBHOOK_URL || "").trim();
+    if (webhookUrl) {
+      const failClosed = !["0", "false", "no"].includes(
+        String(env?.OPENMA_ADMISSION_FAIL_CLOSED ?? "true").toLowerCase(),
+      );
+      try {
+        const headers = { "content-type": "application/json" };
+        if (env?.OPENMA_ADMISSION_WEBHOOK_SECRET) {
+          headers["x-openma-admission-secret"] = String(env.OPENMA_ADMISSION_WEBHOOK_SECRET);
+        }
+        const resp = await fetch(webhookUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            workspace_id: workspaceId,
+            session_id: sessionId,
+            action,
+            projected_cost_picodollars: 0,
+          }),
+        });
+        const body = await resp.json().catch(() => null);
+        if (!resp.ok) {
+          return (
+            body?.decision === "deny"
+              ? body
+              : {
+                  decision: "deny",
+                  code: resp.status === 402 ? "budget_reached" : "admission_denied",
+                  reason: `external admission webhook rejected request (HTTP ${resp.status})`,
+                }
+          );
+        }
+        if (body?.decision === "deny") return body;
+      } catch (err) {
+        if (failClosed) {
+          return {
+            decision: "deny",
+            code: "admission_unavailable",
+            reason: `external admission webhook unreachable: ${String(err?.message || err)}`,
+            retry_after_ms: 1000,
+          };
+        }
+      }
+    }
+    return { decision: "allow" };
+  };
+
+  app.get("/v1/governance/quota", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const policy = await loadWorkspaceQuota(storage, principal.workspaceId);
+    const usage = await summarizeWorkspaceUsage(storage, principal.workspaceId);
+    const { parsed } = dispatchWasm({
+      op: "evaluate_workspace_quota",
+      policy,
+      spent_cost_picodollars: usage.spent_cost_picodollars,
+      spent_total_tokens: usage.total_tokens,
+      active_sessions: usage.active_sessions,
+      projected_additional_cost_picodollars: 0,
+    });
+    return jsonResp({
+      workspace_id: principal.workspaceId,
+      policy,
+      usage,
+      admission: parsed.ok ? parsed.result : { decision: "allow" },
+    });
+  });
+
+  const setQuotaHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const policy = await c.req.json().catch(() => ({}));
+    const now = Date.now();
+    await storage.upsertBond({
+      workspace_id: principal.workspaceId,
+      bond_id: WORKSPACE_QUOTA_BOND_ID,
+      kind: WORKSPACE_QUOTA_BOND_KIND,
+      endpoint: "local://quota",
+      config: policy,
+      status: "active",
+      created_at_ms: now,
+      updated_at_ms: now,
+    });
+    const usage = await summarizeWorkspaceUsage(storage, principal.workspaceId);
+    const { parsed } = dispatchWasm({
+      op: "evaluate_workspace_quota",
+      policy,
+      spent_cost_picodollars: usage.spent_cost_picodollars,
+      spent_total_tokens: usage.total_tokens,
+      active_sessions: usage.active_sessions,
+      projected_additional_cost_picodollars: 0,
+    });
+    return jsonResp({
+      workspace_id: principal.workspaceId,
+      policy,
+      usage,
+      admission: parsed.ok ? parsed.result : { decision: "allow" },
+    });
+  };
+  app.post("/v1/governance/quota", setQuotaHandler);
+  app.put("/v1/governance/quota", setQuotaHandler);
+
+  app.get("/v1/governance/pricing", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const table = await loadWorkspacePricing(storage, principal.workspaceId);
+    return jsonResp({
+      workspace_id: principal.workspaceId,
+      unit: "picodollars_per_token",
+      picodollars_per_dollar: 1_000_000_000_000,
+      overrides: table.overrides || {},
+    });
+  });
+
+  const setPricingHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const body = await c.req.json().catch(() => ({}));
+    const table = { overrides: body?.overrides && typeof body.overrides === "object" ? body.overrides : {} };
+    const now = Date.now();
+    await storage.upsertBond({
+      workspace_id: principal.workspaceId,
+      bond_id: WHITEBOX_PRICING_BOND_ID,
+      kind: WHITEBOX_PRICING_BOND_KIND,
+      endpoint: "local://pricing",
+      config: table,
+      status: "active",
+      created_at_ms: now,
+      updated_at_ms: now,
+    });
+    return jsonResp({
+      workspace_id: principal.workspaceId,
+      unit: "picodollars_per_token",
+      overrides: table.overrides,
+    });
+  };
+  app.post("/v1/governance/pricing", setPricingHandler);
+  app.put("/v1/governance/pricing", setPricingHandler);
+
+  // 3d. Official CMA `workflow_runs` (Open Issue #400, `INV-S20`, `INV-L18`)
+  const WORKFLOW_RUN_BOND_KIND = "workflow_run";
+  const formatWorkflowRunJson = (rec) => ({
+    ...rec,
+    created_at: new Date(rec.created_at_ms).toISOString(),
+    updated_at: new Date(rec.updated_at_ms).toISOString(),
+    completed_at: rec.completed_at_ms != null ? new Date(rec.completed_at_ms).toISOString() : null,
+    cancelled_at: rec.cancelled_at_ms != null ? new Date(rec.cancelled_at_ms).toISOString() : null,
+  });
+  const bondToWorkflowRun = (b) =>
+    b && b.kind === WORKFLOW_RUN_BOND_KIND && b.config ? b.config : null;
+  const workflowRunToBond = (rec) => ({
+    workspace_id: rec.workspace_id,
+    bond_id: rec.id,
+    kind: WORKFLOW_RUN_BOND_KIND,
+    endpoint: rec.workflow_id,
+    config: rec,
+    status: rec.status,
+    created_at_ms: rec.created_at_ms,
+    updated_at_ms: rec.updated_at_ms,
+  });
+
+  const maybeWakeBoundSession = async (c, storage, rec) => {
+    if (!rec.result_unread || Number(rec.wakes_emitted || 0) >= 1 || !rec.session_id) {
+      return rec;
+    }
+    const threadId = rec.thread_id || "main";
+    const hotStore = storage.forSession(rec.workspace_id, rec.session_id);
+    const now = Date.now();
+    await hotStore.ensureThread(threadId, now);
+    const wakeEvId = nextId("sevt");
+    const wakeRes = await hotStore.appendUserEvents(
+      threadId,
+      [
+        {
+          event_id: wakeEvId,
+          event_type: "user.workflow_run_result",
+          dedupe_key: `wfr_result:${rec.id}`,
+          payload: {
+            workflow_run_id: rec.id,
+            workflow_id: rec.workflow_id,
+            status: rec.status,
+            output: rec.output ?? null,
+            error: rec.error ?? null,
+          },
+          is_user_input: true,
+          created_at_ms: now,
+        },
+      ],
+      now,
+      "workflow_run_result",
+    );
+    const recordedId = wakeRes?.events?.[0]?.event_id || wakeEvId;
+    const { parsed } = dispatchWasm({
+      op: "transition_workflow_run",
+      run: rec,
+      transition: { action: "mark_result_delivered", wake_event_id: recordedId },
+      now_ms: now,
+    });
+    const nextRec = parsed.ok ? parsed.result : rec;
+    if (afterUserEventsAppend) {
+      await afterUserEventsAppend({
+        c,
+        url: new URL(c.req.url),
+        workspaceId: rec.workspace_id,
+        sessionId: rec.session_id,
+        threadId,
+        hotStore,
+        appendResult: wakeRes,
+      }).catch(() => {});
+    }
+    return nextRec;
+  };
+
+  const createWorkflowRunInner = async (c, sessionOverride) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const req = await c.req.json().catch(() => ({}));
+    const wfId = String(req?.workflow_id ?? "").trim();
+    if (!wfId) return errorResp(400, "invalid_request", "workflow_id cannot be empty");
+    const sessionId = sessionOverride || (req?.session_id ? String(req.session_id).trim() : null) || null;
+    if (sessionId && !(await storage.sessionExists(principal.workspaceId, sessionId))) {
+      return errorResp(404, "not_found", "session not found");
+    }
+    const now = Date.now();
+    let rec = {
+      id: req?.run_id || nextId("wfr"),
+      type: "workflow_run",
+      workspace_id: principal.workspaceId,
+      workflow_id: wfId,
+      session_id: sessionId,
+      thread_id: sessionId ? String(req?.thread_id || "main").trim() || "main" : null,
+      status: "queued",
+      dispatched: false,
+      result_unread: false,
+      wakes_emitted: 0,
+      wake_event_id: null,
+      input: req?.input ?? {},
+      output: null,
+      error: null,
+      metadata: req?.metadata && typeof req.metadata === "object" ? req.metadata : {},
+      created_at_ms: now,
+      updated_at_ms: now,
+      completed_at_ms: null,
+      cancelled_at_ms: null,
+    };
+    if (req?.start_immediately) {
+      const { parsed } = dispatchWasm({
+        op: "transition_workflow_run",
+        run: rec,
+        transition: { action: "start" },
+        now_ms: now,
+      });
+      if (!parsed.ok) return errorResp(400, "invalid_transition", parsed.error || "invalid start");
+      rec = parsed.result;
+    }
+    await storage.upsertBond(workflowRunToBond(rec));
+    return jsonResp(formatWorkflowRunJson(rec), 201);
+  };
+  app.post("/v1/workflow_runs", (c) => createWorkflowRunInner(c, null));
+  app.post("/v1/sessions/:sessionId/workflow_runs", (c) =>
+    createWorkflowRunInner(c, c.req.param("sessionId")),
+  );
+
+  const listWorkflowRunsInner = async (c, sessionOverride) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const qp = new URL(c.req.url).searchParams;
+    const sessFilter = sessionOverride || qp.get("session_id");
+    const wfFilter = qp.get("workflow_id");
+    const stFilter = qp.get("status");
+    const unreadOnly = ["true", "1"].includes((qp.get("unread_only") || "").toLowerCase());
+    const bonds = await storage.listBonds(principal.workspaceId);
+    const data = bonds
+      .map(bondToWorkflowRun)
+      .filter(Boolean)
+      .filter((r) => !sessFilter || r.session_id === sessFilter)
+      .filter((r) => !wfFilter || r.workflow_id === wfFilter)
+      .filter((r) => !stFilter || r.status === stFilter)
+      .filter((r) => !unreadOnly || r.result_unread)
+      .map(formatWorkflowRunJson);
+    return jsonResp({ data, next_page: null });
+  };
+  app.get("/v1/workflow_runs", (c) => listWorkflowRunsInner(c, null));
+  app.get("/v1/sessions/:sessionId/workflow_runs", (c) =>
+    listWorkflowRunsInner(c, c.req.param("sessionId")),
+  );
+
+  app.get("/v1/workflow_runs/:runId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToWorkflowRun(await storage.getBond(principal.workspaceId, c.req.param("runId")));
+    if (!rec) return errorResp(404, "not_found", "workflow_run not found");
+    return jsonResp(formatWorkflowRunJson(rec));
+  });
+
+  app.post("/v1/workflow_runs/:runId/complete", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    let rec = bondToWorkflowRun(await storage.getBond(principal.workspaceId, c.req.param("runId")));
+    if (!rec) return errorResp(404, "not_found", "workflow_run not found");
+    const req = await c.req.json().catch(() => ({}));
+    const isFail =
+      String(req?.status || "").toLowerCase() === "failed" ||
+      (req?.error !== undefined && req?.error !== null);
+    const transition = isFail
+      ? { action: "fail", error: String(req?.error || "workflow_failed") }
+      : { action: "complete", output: req?.output ?? {} };
+    const { parsed } = dispatchWasm({
+      op: "transition_workflow_run",
+      run: rec,
+      transition,
+      now_ms: Date.now(),
+    });
+    if (!parsed.ok) return errorResp(409, "invalid_transition", parsed.error || "invalid transition");
+    rec = await maybeWakeBoundSession(c, storage, parsed.result);
+    await storage.upsertBond(workflowRunToBond(rec));
+    return jsonResp(formatWorkflowRunJson(rec));
+  });
+
+  app.post("/v1/workflow_runs/:runId/cancel", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    let rec = bondToWorkflowRun(await storage.getBond(principal.workspaceId, c.req.param("runId")));
+    if (!rec) return errorResp(404, "not_found", "workflow_run not found");
+    const { parsed } = dispatchWasm({
+      op: "transition_workflow_run",
+      run: rec,
+      transition: { action: "cancel" },
+      now_ms: Date.now(),
+    });
+    if (!parsed.ok) return errorResp(409, "invalid_transition", parsed.error || "invalid transition");
+    rec = await maybeWakeBoundSession(c, storage, parsed.result);
+    await storage.upsertBond(workflowRunToBond(rec));
+    return jsonResp(formatWorkflowRunJson(rec));
+  });
+
+  app.post("/v1/workflow_runs/:runId/ack", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    let rec = bondToWorkflowRun(await storage.getBond(principal.workspaceId, c.req.param("runId")));
+    if (!rec) return errorResp(404, "not_found", "workflow_run not found");
+    if (rec.session_id) {
+      rec = await maybeWakeBoundSession(c, storage, rec);
+    } else {
+      const { parsed } = dispatchWasm({
+        op: "transition_workflow_run",
+        run: rec,
+        transition: { action: "mark_result_delivered", wake_event_id: null },
+        now_ms: Date.now(),
+      });
+      if (!parsed.ok) return errorResp(409, "invalid_transition", parsed.error || "invalid ack");
+      rec = parsed.result;
+    }
+    await storage.upsertBond(workflowRunToBond(rec));
+    return jsonResp(formatWorkflowRunJson(rec));
+  });
+
+  app.delete("/v1/workflow_runs/:runId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const runId = c.req.param("runId");
+    if (!bondToWorkflowRun(await storage.getBond(principal.workspaceId, runId))) {
+      return errorResp(404, "not_found", "workflow_run not found");
+    }
+    await storage.deleteBond(principal.workspaceId, runId);
+    return jsonResp({ id: runId, type: "workflow_run_deleted", deleted: true });
+  });
+
   // 4. Agents CRUD + Versions + Archive
   app.post("/v1/agents", async (c) => {
     const principal = c.get("principal");
@@ -1020,6 +1449,11 @@ export function createKernelApp(adapter) {
   app.post("/v1/sessions", async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
+    const adm = await evaluateCloudAdmission(storage, principal.workspaceId, null, "create_session");
+    if (adm.decision === "deny") {
+      const status = adm.code === "budget_reached" ? 402 : adm.retry_after_ms ? 429 : 403;
+      return errorResp(status, adm.code || "admission_denied", adm.reason || "quota exceeded");
+    }
     const req = await c.req.json();
     const now = Date.now();
     const sessionId = req.session_id || nextId("sess");
@@ -1205,6 +1639,22 @@ export function createKernelApp(adapter) {
     const rawEvents = Array.isArray(req.events) ? req.events : [];
     if (rawEvents.length === 0) {
       return errorResp(400, "invalid_request", "events array cannot be empty");
+    }
+    const hasBillableInput = rawEvents.some((ev) => {
+      const et = String(ev?.type || ev?.event_type || "");
+      return et.startsWith("user.") && et !== "user.interrupt";
+    });
+    if (hasBillableInput) {
+      const adm = await evaluateCloudAdmission(
+        storage,
+        principal.workspaceId,
+        sessionId,
+        "submit_user_input",
+      );
+      if (adm.decision === "deny") {
+        const status = adm.code === "budget_reached" ? 402 : adm.retry_after_ms ? 429 : 403;
+        return errorResp(status, adm.code || "admission_denied", adm.reason || "quota exceeded");
+      }
     }
 
     const now = Date.now();

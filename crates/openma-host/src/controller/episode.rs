@@ -14,7 +14,7 @@ use openma_core::env_layers::{
     apply_environment_build_transition, extract_github_repo_layers_from_session_config,
     normalize_mount_path, plan_environment_layer_stack, sanitize_repo_url, validate_commit_sha,
 };
-use openma_core::metering::estimate_turn_cost_picodollars;
+use openma_core::metering::AdmissionDecision;
 use openma_core::pomdp::{
     ActionEffectClass, Budget, COMPACTION_DRAFT_KV_NAMESPACE, CompactionCutDecision,
     CompactionDraft, CompactionMode, CompactionPolicy, DelegationConfig, Observation, Priors,
@@ -568,6 +568,29 @@ impl EpisodeController {
                     break;
                 }
 
+                // Governance / Billing Admission Hook check right before every LLM inference step
+                if let AdmissionDecision::Deny { code, reason, .. } = self
+                    .admission
+                    .check_admission(&crate::ports::AdmissionCheckContext {
+                        workspace_id: key.workspace_id.clone(),
+                        session_id: Some(key.session_id.clone()),
+                        action: crate::ports::AdmissionAction::ModelInferenceStep,
+                        projected_cost_picodollars: 0,
+                    })
+                    .await
+                {
+                    let _ = env_bond.release_and_tombstone();
+                    self.emit_terminal_error(
+                        key,
+                        &mut applied_seq,
+                        consumed_input_seq,
+                        epoch,
+                        &format!("{code}: {reason}"),
+                    )
+                    .await;
+                    return;
+                }
+
                 let belief = project_belief(
                     &key.thread_id,
                     base_seq,
@@ -876,8 +899,14 @@ impl EpisodeController {
                 };
 
                 // Record immutable fixed-point token & picodollar metering ledger (`usage_events`, table #16)
+                // honoring per-workspace white-box pricing overrides (`WhiteBoxPricingTable`).
                 if turn_out.input_tokens > 0 || turn_out.output_tokens > 0 {
-                    let cost_picodollars = estimate_turn_cost_picodollars(
+                    let pricing = crate::admission::load_workspace_pricing(
+                        self.storage.as_ref(),
+                        &key.workspace_id,
+                    )
+                    .await;
+                    let cost_picodollars = pricing.estimate_turn_cost_picodollars(
                         &descriptor.provider,
                         &descriptor.model,
                         turn_out.input_tokens,

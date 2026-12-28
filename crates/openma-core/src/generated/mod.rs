@@ -12,3 +12,4 @@ pub mod subagent_delegation_v1;
 pub mod thread_compaction_v1;
 pub mod thread_event_log_v1;
 pub mod vault_credential_rotation_v1;
+pub mod workflow_run_v1;

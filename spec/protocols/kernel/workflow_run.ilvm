@@ -1,0 +1,243 @@
+// Open Managed Agents v2 — CMA Workflow Runs Lifecycle & Unread-Result Auto-Wake Protocol
+//
+// Formally models Open Issue #400 (`workflow_runs`):
+//   - Lifecycle: Queued -> Running -> (Completed | Failed | Cancelled)
+//   - Unread result wake-on-complete: when a session-bound workflow_run settles,
+//     it emits AT MOST ONE idempotent `user.workflow_run_result` event (deduped by run_id)
+//     to wake a new turn on the parent session (`INV-S20`, `INV-L18`).
+//   - Absorbing terminal states (`terminal_rank == 1`) prevent zombie resurrection.
+//   - Fail-closed `Ambiguous` handling on dispatch, completion, and wake-append.
+
+module workflow_run version 1
+
+type RunStatus      = enum { Queued, Running, Completed, Failed, Cancelled }
+type ResultDelivery = enum { Pending, Unread, Delivered }
+
+state WorkflowRun {
+  status: RunStatus = Queued,
+  session_bound: bool = true,
+  dispatched: bool = false,
+  result_delivery: ResultDelivery = Pending,
+  monotonic terminal_rank: u64 = 0,
+  monotonic wakes_emitted: u64 = 0,
+  ambiguous_op: bool = false,
+  saw_ambiguous: bool = false,
+  reconciled_any: bool = false,
+}
+
+effects {
+  mutating dispatch_workflow() -> bool;
+  mutating persist_terminal_outcome() -> bool;
+  mutating append_session_wake_event() -> bool;
+  mutating cancel_remote_workflow() -> bool;
+  readonly probe_workflow_status() -> bool;
+}
+
+invariant INV_WFR_TERMINAL_ABSORBING
+  "Completed, Failed, and Cancelled strictly match CALM terminal_rank == 1 and never resurrect Queued or Running" {
+  ((status == Completed || status == Failed || status == Cancelled) => (terminal_rank == 1))
+    && ((terminal_rank == 1) => (status == Completed || status == Failed || status == Cancelled))
+    && ((status == Queued || status == Running) => (terminal_rank == 0 && result_delivery == Pending && wakes_emitted == 0))
+}
+
+invariant INV_WFR_RESULT_REQUIRES_TERMINAL
+  "ResultDelivery leaves Pending only after the workflow_run reaches a terminal status" {
+  (result_delivery != Pending) => (terminal_rank == 1)
+}
+
+invariant INV_WFR_EXACTLY_ONCE_WAKE
+  "At most one wake event is emitted per workflow_run, and Delivered implies wake emitted or detached run" {
+  (wakes_emitted <= 1)
+    && ((wakes_emitted == 1) => (terminal_rank == 1 && session_bound && result_delivery == Delivered && !ambiguous_op))
+    && ((result_delivery == Delivered && session_bound) => (wakes_emitted == 1))
+}
+
+invariant INV_WFR_COMPLETED_REQUIRES_DISPATCH
+  "A workflow_run can only reach Running or Completed after dispatch has been initiated" {
+  (status == Running || status == Completed) => dispatched
+}
+
+invariant INV_WFR_AMBIGUOUS_BLOCKS_DELIVERY
+  "Pending Ambiguous operation prevents marking result Delivered until reconciled, and reconciliation only runs after an Ambiguous fault" {
+  (ambiguous_op => (result_delivery != Delivered && saw_ambiguous))
+    && (reconciled_any => saw_ambiguous)
+}
+
+eventually weak_fair INV_WFR_L_AMBIGUOUS_RECONCILES
+  "Every Ambiguous workflow operation eventually reconciles cleanly" {
+  ambiguous_op ~> !ambiguous_op
+}
+
+eventually weak_fair INV_WFR_L_RUN_SETTLES
+  "Every Queued or Running workflow_run eventually reaches Completed, Failed, or Cancelled" {
+  (status == Queued || status == Running) ~> (status == Completed || status == Failed || status == Cancelled)
+}
+
+eventually strong_fair INV_WFR_L_UNREAD_DELIVERS
+  "Every Unread workflow_run result eventually delivers under strong fairness over transient EventLog retries" {
+  (result_delivery == Unread) ~> (result_delivery == Delivered)
+}
+
+flow configure_detached()
+  requires status == Queued && session_bound && terminal_rank == 0 && !ambiguous_op {
+  session_bound = false;
+  return Ok();
+}
+
+flow start_execution()
+  requires status == Queued && terminal_rank == 0 && !ambiguous_op {
+  dispatched = true;
+  @dispatch_wfr let started = perform dispatch_workflow() on {
+    Rejected => {
+      status = Failed;
+      terminal_rank = 1;
+      result_delivery = Unread;
+      return Err("workflow_dispatch_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      saw_ambiguous = true;
+      return Err("workflow_dispatch_ambiguous");
+    }
+  };
+  if started {
+    status = Running;
+  } else {
+    status = Failed;
+    terminal_rank = 1;
+    result_delivery = Unread;
+  }
+  return Ok();
+}
+
+flow settle_completed()
+  requires status == Running && terminal_rank == 0 && !ambiguous_op {
+  @complete_wfr let _ok = perform persist_terminal_outcome() on {
+    Rejected => {
+      status = Failed;
+      terminal_rank = 1;
+      result_delivery = Unread;
+      return Err("persist_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      saw_ambiguous = true;
+      return Err("complete_ambiguous");
+    }
+  };
+  status = Completed;
+  terminal_rank = 1;
+  result_delivery = Unread;
+  return Ok();
+}
+
+flow settle_failed()
+  requires status == Running && terminal_rank == 0 && !ambiguous_op {
+  @fail_wfr let _ok = perform persist_terminal_outcome() on {
+    Rejected => {
+      status = Failed;
+      terminal_rank = 1;
+      result_delivery = Unread;
+      return Err("fail_persist_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      saw_ambiguous = true;
+      return Err("fail_ambiguous");
+    }
+  };
+  status = Failed;
+  terminal_rank = 1;
+  result_delivery = Unread;
+  return Ok();
+}
+
+flow cancel_run()
+  requires (status == Queued || status == Running) && terminal_rank == 0 && !ambiguous_op {
+  @cancel_wfr let _ok = perform cancel_remote_workflow() on {
+    Rejected => {
+      status = Cancelled;
+      terminal_rank = 1;
+      result_delivery = Unread;
+      return Err("cancel_rejected_but_cancelled");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      saw_ambiguous = true;
+      return Err("cancel_ambiguous");
+    }
+  };
+  status = Cancelled;
+  terminal_rank = 1;
+  result_delivery = Unread;
+  return Ok();
+}
+
+flow deliver_unread_to_session()
+  requires terminal_rank == 1 && result_delivery == Unread && session_bound && !ambiguous_op {
+  @wake_session let _ok = perform append_session_wake_event() on {
+    Rejected => { return Err("wake_append_rejected"); }
+    Ambiguous => {
+      ambiguous_op = true;
+      saw_ambiguous = true;
+      return Err("wake_append_ambiguous");
+    }
+  };
+  wakes_emitted = wakes_emitted + 1;
+  result_delivery = Delivered;
+  return Ok();
+}
+
+flow ack_unread_detached()
+  requires terminal_rank == 1 && result_delivery == Unread && !session_bound && !ambiguous_op {
+  result_delivery = Delivered;
+  return Ok();
+}
+
+flow reconcile_ambiguous()
+  requires ambiguous_op {
+  reconciled_any = true;
+  @probe_wfr let done = perform probe_workflow_status() on {
+    Rejected => {
+      ambiguous_op = false;
+      if terminal_rank == 0 {
+        status = Failed;
+        terminal_rank = 1;
+        result_delivery = Unread;
+      }
+      return Err("probe_failed_closed");
+    }
+    Ambiguous => {
+      ambiguous_op = false;
+      if terminal_rank == 0 {
+        status = Failed;
+        terminal_rank = 1;
+        result_delivery = Unread;
+      }
+      return Err("probe_ambiguous_closed");
+    }
+  };
+  ambiguous_op = false;
+  if terminal_rank == 0 {
+    if done && dispatched {
+      status = Completed;
+      terminal_rank = 1;
+      result_delivery = Unread;
+    } else {
+      if !dispatched {
+        status = Cancelled;
+      } else {
+        status = Failed;
+      }
+      terminal_rank = 1;
+      result_delivery = Unread;
+    }
+  } else {
+    if done && session_bound && result_delivery == Unread && wakes_emitted == 0 {
+      // Idempotent EventLog dedupe_key check confirmed the wake event already committed!
+      wakes_emitted = 1;
+      result_delivery = Delivered;
+    }
+  }
+  return Ok();
+}
