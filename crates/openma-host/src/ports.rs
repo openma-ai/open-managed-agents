@@ -51,13 +51,74 @@ pub trait EnvironmentSession: Send + Sync {
     }
 }
 
+/// Result of provisioning an Environment Bond session, including optional BuildKit/Snapshot
+/// Single-Flight cache metrics and immutable scrubbed artifact reference.
+pub struct ProvisionedEnvironmentSession {
+    pub session: Arc<dyn EnvironmentSession>,
+    pub backend: openma_core::env_layers::EnvPrepBackend,
+    pub artifact_ref: Option<String>,
+    pub layers_built: usize,
+    pub layers_hit: usize,
+    pub single_flight_joins: usize,
+}
+
+/// Summary of eager BuildKit / Snapshot layer materialization without booting a sandbox yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedLayerSummary {
+    pub backend: openma_core::env_layers::EnvPrepBackend,
+    pub artifact_ref: String,
+    pub layers_built: usize,
+    pub layers_hit: usize,
+    pub single_flight_joins: usize,
+}
+
 /// Factory port for provisioning & claiming an Environment Bond session.
+#[async_trait]
 pub trait EnvironmentBondFactory: Send + Sync {
     fn provision_and_claim(
         &self,
         session_id: &str,
         thread_id: &str,
     ) -> Result<Arc<dyn EnvironmentSession>, String>;
+
+    /// Reports whether this factory currently has a live BuildKit backend available
+    /// (`BuildKitFirst` falls back transparently to `Snapshot` when `false`).
+    fn buildkit_available(&self) -> bool {
+        false
+    }
+
+    /// Provisions & claims a sandbox session using an optional strategy-driven BuildKit/Snapshot
+    /// layer stack plan (`BuildKitFirst -> Snapshot fallback -> DirectLiveSetup`).
+    async fn provision_and_claim_with_plan(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        _plan: Option<&openma_core::env_layers::EnvLayerStackPlan>,
+    ) -> Result<ProvisionedEnvironmentSession, String> {
+        let session = self.provision_and_claim(session_id, thread_id)?;
+        Ok(ProvisionedEnvironmentSession {
+            session,
+            backend: openma_core::env_layers::EnvPrepBackend::DirectLive,
+            artifact_ref: None,
+            layers_built: 0,
+            layers_hit: 0,
+            single_flight_joins: 0,
+        })
+    }
+
+    /// Eagerly materializes an `EnvLayerStackPlan` into the factory's Single-Flight layer cache
+    /// (backing `POST /v1/environment_builds/:build_id/materialize`).
+    async fn materialize_layer_plan(
+        &self,
+        _plan: &openma_core::env_layers::EnvLayerStackPlan,
+    ) -> Result<MaterializedLayerSummary, String> {
+        Err("environment bond factory does not support eager layer materialization".to_string())
+    }
+
+    /// Evicts a `gone` layer key from the factory's live Single-Flight cache.
+    fn invalidate_layer(&self, _layer_key: &str) -> bool {
+        false
+    }
 }
 
 /// Zero-dependency fallback Environment Bond session used by minimal 0-Bond builds:

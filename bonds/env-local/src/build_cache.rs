@@ -26,8 +26,368 @@ use crate::generated::environment_build_cache_v1_tokio as ebc_tokio;
 pub struct CachedLayerArtifact {
     pub layer_key: String,
     pub layer_dir: PathBuf,
+    /// Immutable content-addressed artifact reference (`buildkit://...`, `snapshot://tar/...`, `oci://...`).
+    pub artifact_ref: String,
     pub backend: EnvPrepBackend,
     pub secrets_scrubbed: bool,
+}
+
+/// Execution mode for `BuildKitAndSnapshotExecutor` (Outer-Ring Builder Bond).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildKitMode {
+    /// Auto-probe `buildctl` / `docker buildx`; use BuildKit CLI when daemon is reachable,
+    /// otherwise fall back cleanly to Snapshot tar archives (`SnapshotTar`).
+    Auto,
+    /// Force real `buildctl build` CLI invocation against `buildctl_addr`.
+    Buildctl,
+    /// Force real `docker buildx build --output type=local` invocation.
+    DockerBuildx,
+    /// Materialize real local rootfs + content-addressed `.tar` Snapshot archives (`tar`).
+    SnapshotTar,
+    /// Pure local directory copy + `file://` git clone materialization (zero external tools).
+    LocalFs,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildKitCliConfig {
+    pub mode: BuildKitMode,
+    pub buildctl_addr: Option<String>,
+    pub cache_dir: PathBuf,
+    pub registry_ref_prefix: Option<String>,
+    /// Optional ephemeral secret file path (e.g. GitHub PAT for private repos) mounted strictly
+    /// via `--secret id=gh_token,src=...` and NEVER baked into layer outputs (`INV-S19`).
+    pub github_secret_file: Option<PathBuf>,
+}
+
+impl BuildKitCliConfig {
+    pub fn from_env(cache_root: &Path) -> Self {
+        let mode = match std::env::var("OPENMA_BUILDKIT_MODE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "buildctl" => BuildKitMode::Buildctl,
+            "buildx" | "docker_buildx" | "docker-buildx" => BuildKitMode::DockerBuildx,
+            "snapshot" | "snapshot_tar" | "tar" => BuildKitMode::SnapshotTar,
+            "local" | "local_fs" => BuildKitMode::LocalFs,
+            _ => BuildKitMode::Auto,
+        };
+        let buildctl_addr = std::env::var("OPENMA_BUILDKIT_ADDR")
+            .or_else(|_| std::env::var("BUILDKIT_HOST"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let registry_ref_prefix = std::env::var("OPENMA_BUILDKIT_REGISTRY_PREFIX")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            mode,
+            buildctl_addr,
+            cache_dir: cache_root.join("buildkit-cache"),
+            registry_ref_prefix,
+            github_secret_file: None,
+        }
+    }
+
+    /// Probes whether a live BuildKit daemon (`buildctl` or `docker buildx`) is currently usable.
+    pub fn probe_buildkit_daemon(&self) -> Option<BuildKitMode> {
+        match self.mode {
+            BuildKitMode::SnapshotTar | BuildKitMode::LocalFs => None,
+            BuildKitMode::Buildctl => {
+                let mut cmd = std::process::Command::new("buildctl");
+                if let Some(ref addr) = self.buildctl_addr {
+                    cmd.args(["--addr", addr]);
+                }
+                cmd.args(["debug", "workers"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .ok()
+                    .filter(|s| s.success())
+                    .map(|_| BuildKitMode::Buildctl)
+            }
+            BuildKitMode::DockerBuildx => std::process::Command::new("docker")
+                .args(["buildx", "inspect"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .ok()
+                .filter(|s| s.success())
+                .map(|_| BuildKitMode::DockerBuildx),
+            BuildKitMode::Auto => {
+                // Prefer `buildctl` if BUILDKIT_HOST/OPENMA_BUILDKIT_ADDR is configured & healthy,
+                // then try `docker buildx inspect` only if explicitly opted in (`OPENMA_BUILDKIT_AUTO_DOCKER=1`).
+                if self.buildctl_addr.is_some() {
+                    let mut cmd = std::process::Command::new("buildctl");
+                    if let Some(ref addr) = self.buildctl_addr {
+                        cmd.args(["--addr", addr]);
+                    }
+                    if cmd
+                        .args(["debug", "workers"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                    {
+                        return Some(BuildKitMode::Buildctl);
+                    }
+                }
+                if std::env::var("OPENMA_BUILDKIT_AUTO_DOCKER")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+                    && std::process::Command::new("docker")
+                        .args(["buildx", "inspect"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                {
+                    return Some(BuildKitMode::DockerBuildx);
+                }
+                None
+            }
+        }
+    }
+
+    /// Pure deterministic argv builder for `buildctl` or `docker buildx` (secret-safe `--secret` mount,
+    /// content-addressed cache-from/cache-to, and local rootfs export).
+    pub fn build_cli_argv(
+        &self,
+        cli_mode: BuildKitMode,
+        dockerfile_dir: &Path,
+        target_stage: &str,
+        output_dir: &Path,
+        secret_file: Option<&Path>,
+    ) -> (String, Vec<String>) {
+        let cache_str = self.cache_dir.display().to_string();
+        let df_str = dockerfile_dir.display().to_string();
+        let out_str = output_dir.display().to_string();
+        match cli_mode {
+            BuildKitMode::Buildctl => {
+                let mut args = Vec::new();
+                if let Some(ref addr) = self.buildctl_addr {
+                    args.push("--addr".to_string());
+                    args.push(addr.clone());
+                }
+                args.extend([
+                    "build".to_string(),
+                    "--frontend".to_string(),
+                    "dockerfile.v0".to_string(),
+                    "--local".to_string(),
+                    format!("context={df_str}"),
+                    "--local".to_string(),
+                    format!("dockerfile={df_str}"),
+                    "--opt".to_string(),
+                    format!("target={target_stage}"),
+                    "--import-cache".to_string(),
+                    format!("type=local,src={cache_str}"),
+                    "--export-cache".to_string(),
+                    format!("type=local,dest={cache_str},mode=max"),
+                    "--output".to_string(),
+                    format!("type=local,dest={out_str}"),
+                ]);
+                if let Some(sec) = secret_file {
+                    args.push("--secret".to_string());
+                    args.push(format!("id=gh_token,src={}", sec.display()));
+                }
+                ("buildctl".to_string(), args)
+            }
+            _ => {
+                let mut args = vec![
+                    "buildx".to_string(),
+                    "build".to_string(),
+                    "--target".to_string(),
+                    target_stage.to_string(),
+                    "--cache-from".to_string(),
+                    format!("type=local,src={cache_str}"),
+                    "--cache-to".to_string(),
+                    format!("type=local,dest={cache_str},mode=max"),
+                    "--output".to_string(),
+                    format!("type=local,dest={out_str}"),
+                ];
+                if let Some(sec) = secret_file {
+                    args.push("--secret".to_string());
+                    args.push(format!("id=gh_token,src={}", sec.display()));
+                }
+                args.push(df_str);
+                ("docker".to_string(), args)
+            }
+        }
+    }
+}
+
+/// Real Outer-Ring BuildKit + Snapshot `.tar` Layer Executor (`INV-S19`):
+/// - When `backend == BuildKit` and a real BuildKit CLI (`buildctl` / `docker buildx`) is active,
+///   writes a secret-safe `Dockerfile` (`--mount=type=secret,id=gh_token`) and runs BuildKit with
+///   local/registry layer caching.
+/// - When `backend == Snapshot` (or BuildKit daemon unavailable), materializes the layer rootfs
+///   (including real `git clone` + `checkout <sha>` + `remote set-url` credential scrubbing) and
+///   seals a content-addressed `.tar` snapshot archive at `<cache_root>/snapshots/<layer_key>.tar`
+///   for fast deterministic restore!
+pub struct BuildKitAndSnapshotExecutor {
+    config: BuildKitCliConfig,
+    snapshots_dir: PathBuf,
+    active_buildkit_cli: Option<BuildKitMode>,
+}
+
+impl BuildKitAndSnapshotExecutor {
+    pub fn new(cache_root: &Path, config: BuildKitCliConfig) -> Self {
+        let active_buildkit_cli = config.probe_buildkit_daemon();
+        Self {
+            snapshots_dir: cache_root.join("snapshots"),
+            config,
+            active_buildkit_cli,
+        }
+    }
+
+    pub fn from_env(cache_root: &Path) -> Self {
+        let cfg = BuildKitCliConfig::from_env(cache_root);
+        Self::new(cache_root, cfg)
+    }
+
+    pub fn has_live_buildkit_daemon(&self) -> bool {
+        self.active_buildkit_cli.is_some()
+    }
+
+    pub fn snapshot_archive_path(&self, layer_key: &str) -> PathBuf {
+        self.snapshots_dir.join(format!("{layer_key}.tar"))
+    }
+
+    async fn seal_snapshot_tar(&self, layer_key: &str, layer_dir: &Path) -> Result<PathBuf, String> {
+        tokio::fs::create_dir_all(&self.snapshots_dir)
+            .await
+            .map_err(|e| format!("create snapshots dir failed: {e}"))?;
+        let archive = self.snapshot_archive_path(layer_key);
+        let tmp_archive = self.snapshots_dir.join(format!("{layer_key}.tar.tmp"));
+        let status = tokio::process::Command::new("tar")
+            .arg("-cf")
+            .arg(&tmp_archive)
+            .arg("-C")
+            .arg(layer_dir)
+            .arg(".")
+            .status()
+            .await
+            .map_err(|e| format!("tar snapshot spawn failed: {e}"))?;
+        if !status.success() {
+            let _ = tokio::fs::remove_file(&tmp_archive).await;
+            return Err(format!("tar snapshot archive failed for {layer_key}"));
+        }
+        tokio::fs::rename(&tmp_archive, &archive)
+            .await
+            .map_err(|e| format!("atomic snapshot publish failed: {e}"))?;
+        Ok(archive)
+    }
+
+    async fn restore_snapshot_tar(&self, archive: &Path, target_dir: &Path) -> Result<(), String> {
+        tokio::fs::create_dir_all(target_dir)
+            .await
+            .map_err(|e| format!("create restore dir failed: {e}"))?;
+        let status = tokio::process::Command::new("tar")
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(target_dir)
+            .status()
+            .await
+            .map_err(|e| format!("tar extract spawn failed: {e}"))?;
+        if !status.success() {
+            return Err(format!("tar extract failed for {}", archive.display()));
+        }
+        Ok(())
+    }
+}
+
+impl LayerMaterializer for BuildKitAndSnapshotExecutor {
+    fn materialize_layer<'a>(
+        &'a self,
+        node: &'a EnvLayerNode,
+        parent_dir: Option<&'a Path>,
+        target_dir: &'a Path,
+        backend: EnvPrepBackend,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            // Fast Snapshot tar restore if an immutable content-addressed snapshot already exists on disk!
+            if backend == EnvPrepBackend::Snapshot {
+                let archive = self.snapshot_archive_path(&node.layer_key);
+                if archive.exists() {
+                    self.restore_snapshot_tar(&archive, target_dir).await?;
+                    let scrub_dir = target_dir.to_path_buf();
+                    tokio::task::spawn_blocking(move || {
+                        DefaultLocalLayerExecutor::scrub_layer_secrets(&scrub_dir)
+                    })
+                    .await
+                    .map_err(|e| format!("scrub join error: {e}"))?;
+                    return Ok(());
+                }
+            }
+
+            // Real BuildKit CLI execution when `backend == BuildKit` and daemon is live!
+            if backend == EnvPrepBackend::BuildKit
+                && let Some(cli_mode) = self.active_buildkit_cli
+                && let Some(ref stage_snippet) = node.buildkit_stage
+            {
+                let df_dir = target_dir
+                    .parent()
+                    .unwrap_or(target_dir)
+                    .join(format!(".openma_df_{}", node.layer_key));
+                tokio::fs::create_dir_all(&df_dir)
+                    .await
+                    .map_err(|e| format!("create dockerfile dir failed: {e}"))?;
+                tokio::fs::create_dir_all(&self.config.cache_dir)
+                    .await
+                    .map_err(|e| format!("create buildkit cache dir failed: {e}"))?;
+                let df_body = format!("# syntax=docker/dockerfile:1.7\n{stage_snippet}\n");
+                tokio::fs::write(df_dir.join("Dockerfile"), df_body)
+                    .await
+                    .map_err(|e| format!("write Dockerfile failed: {e}"))?;
+                let (prog, args) = self.config.build_cli_argv(
+                    cli_mode,
+                    &df_dir,
+                    &node.layer_key,
+                    target_dir,
+                    self.config.github_secret_file.as_deref(),
+                );
+                let out = tokio::process::Command::new(&prog)
+                    .args(&args)
+                    .output()
+                    .await;
+                let _ = tokio::fs::remove_dir_all(&df_dir).await;
+                match out {
+                    Ok(o) if o.status.success() => {
+                        let scrub_dir = target_dir.to_path_buf();
+                        tokio::task::spawn_blocking(move || {
+                            DefaultLocalLayerExecutor::scrub_layer_secrets(&scrub_dir)
+                        })
+                        .await
+                        .map_err(|e| format!("scrub join error: {e}"))?;
+                        return Ok(());
+                    }
+                    Ok(o) => {
+                        let stderr = String::from_utf8_lossy(&o.stderr);
+                        return Err(format!(
+                            "BuildKit ({prog}) failed with {}: {}",
+                            o.status,
+                            stderr.trim()
+                        ));
+                    }
+                    Err(e) => return Err(format!("BuildKit ({prog}) spawn failed: {e}")),
+                }
+            }
+
+            // Local/Snapshot materialization + real `file://` git clone + checkout + secret scrub
+            DefaultLocalLayerExecutor
+                .materialize_layer(node, parent_dir, target_dir, backend)
+                .await?;
+
+            // When Snapshot backend is active (and not LocalFs-only), seal immutable `.tar` archive!
+            if backend == EnvPrepBackend::Snapshot && self.config.mode != BuildKitMode::LocalFs {
+                let _ = self.seal_snapshot_tar(&node.layer_key, target_dir).await?;
+            }
+            Ok(())
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -248,12 +608,24 @@ impl LocalLayerCache {
         }
     }
 
+    pub fn from_env(cache_root: PathBuf) -> Self {
+        let exec = BuildKitAndSnapshotExecutor::from_env(&cache_root);
+        let has_bk = exec.has_live_buildkit_daemon();
+        Self::with_executor(cache_root, has_bk, Arc::new(exec))
+    }
+
     pub fn buildkit_available(&self) -> bool {
         self.buildkit_available
     }
 
     pub fn layer_dir_for(&self, layer_key: &str) -> PathBuf {
         self.cache_root.join("layers").join(layer_key)
+    }
+
+    pub fn snapshot_archive_for(&self, layer_key: &str) -> PathBuf {
+        self.cache_root
+            .join("snapshots")
+            .join(format!("{layer_key}.tar"))
     }
 
     /// Evicts a Ready layer (`gone` / expired) via `StartInvalidateGone`, forcing clean rebuild.
@@ -275,6 +647,7 @@ impl LocalLayerCache {
             );
             let _ = entry.tx.send(InflightResolution::Pending);
             let _ = std::fs::remove_dir_all(self.layer_dir_for(layer_key));
+            let _ = std::fs::remove_file(self.snapshot_archive_for(layer_key));
             return true;
         }
         false
@@ -601,12 +974,26 @@ impl LocalBuildCachePort {
                     )
                     .await
                 {
-                    Ok(()) => ebc::EffectOutcome::BuildLayerArtifactOk(CachedLayerArtifact {
-                        layer_key: self.node.layer_key.clone(),
-                        layer_dir: self.target_dir.clone(),
-                        backend: resolved_backend,
-                        secrets_scrubbed: true,
-                    }),
+                    Ok(()) => {
+                        let artifact_ref = match resolved_backend {
+                            EnvPrepBackend::BuildKit => {
+                                format!("buildkit://layer/{}", self.node.layer_key)
+                            }
+                            EnvPrepBackend::Snapshot => {
+                                format!("snapshot://tar/{}.tar", self.node.layer_key)
+                            }
+                            EnvPrepBackend::DirectLive => {
+                                format!("direct://{}", self.target_dir.display())
+                            }
+                        };
+                        ebc::EffectOutcome::BuildLayerArtifactOk(CachedLayerArtifact {
+                            layer_key: self.node.layer_key.clone(),
+                            layer_dir: self.target_dir.clone(),
+                            artifact_ref,
+                            backend: resolved_backend,
+                            secrets_scrubbed: true,
+                        })
+                    }
                     Err(err) => {
                         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                         ebc::EffectOutcome::Rejected

@@ -870,6 +870,30 @@ export function createKernelApp(adapter) {
     return jsonResp(formatEnvBuildJson(rec));
   });
 
+  app.get("/v1/environment_builds/:buildId/dockerfile", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const b = await storage.getBond(principal.workspaceId, c.req.param("buildId"));
+    const rec = bondToEnvBuild(b);
+    if (!rec) return errorResp(404, "not_found", "environment_build not found");
+    const { parsed } = dispatchWasm({
+      op: "render_env_dockerfile",
+      plan: {
+        strategy: rec.strategy,
+        buildkit_available: rec.backend === "build_kit",
+        effective_backend: rec.backend,
+        skip_layer_cache: Boolean(rec.skip_layer_cache),
+        layers: rec.layers || [],
+        top_layer_key: rec.top_layer_key,
+      },
+    });
+    if (!parsed.ok) return errorResp(400, "invalid_layer_plan", parsed.error || "dockerfile render failed");
+    return new Response(parsed.result.dockerfile, {
+      status: 200,
+      headers: { "content-type": "text/plain; charset=utf-8", ...CORS_HEADERS },
+    });
+  });
+
   const transitionEnvBuildHandler = (forcedStatus = null) => async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);

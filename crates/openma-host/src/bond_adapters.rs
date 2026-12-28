@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use openma_bond_code_mode::{DurableCodeExecutor, parse_code_mode_script};
 #[cfg(feature = "bond-env-local")]
 use openma_bond_env_local::{
-    LocalEnvironmentBond, SpeculativeHsMode, execute_bash_batch_speculative,
+    LocalEnvironmentBond, LocalLayerCache, SpeculativeHsMode, execute_bash_batch_speculative,
     execute_readonly_staging_command,
 };
 #[cfg(feature = "bond-matter")]
@@ -43,7 +43,10 @@ use openma_storage::StoragePort;
 #[cfg(feature = "bond-mcp")]
 use tokio::sync::Notify;
 
-use crate::ports::{EnvironmentBondFactory, EnvironmentSession};
+use crate::ports::{
+    EnvironmentBondFactory, EnvironmentSession, MaterializedLayerSummary,
+    ProvisionedEnvironmentSession,
+};
 #[cfg(feature = "bond-code-mode")]
 use crate::ports::CodeModeBondPort;
 #[cfg(feature = "bond-matter")]
@@ -114,19 +117,45 @@ impl EnvironmentSession for LocalEnvSessionAdapter {
     }
 }
 
-/// Adapts `bonds/env-local` (`LocalEnvironmentBond`) to `EnvironmentBondFactory`.
-#[derive(Debug, Clone)]
+/// Adapts `bonds/env-local` (`LocalEnvironmentBond` + Single-Flight `LocalLayerCache`)
+/// to `EnvironmentBondFactory`.
+#[derive(Clone)]
 pub struct LocalEnvironmentBondFactory {
     workdir_root: PathBuf,
     speculative_hs: SpeculativeHsMode,
+    layer_cache: Arc<LocalLayerCache>,
+}
+
+impl std::fmt::Debug for LocalEnvironmentBondFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalEnvironmentBondFactory")
+            .field("workdir_root", &self.workdir_root)
+            .field("speculative_hs", &self.speculative_hs)
+            .field("buildkit_available", &self.layer_cache.buildkit_available())
+            .finish()
+    }
 }
 
 impl LocalEnvironmentBondFactory {
     pub fn new(workdir_root: PathBuf) -> Self {
+        let cache_root = workdir_root.join(".openma_layer_cache");
+        let layer_cache = Arc::new(LocalLayerCache::from_env(cache_root));
         Self {
             workdir_root,
             speculative_hs: SpeculativeHsMode::Disabled,
+            layer_cache,
         }
+    }
+
+    /// Overrides the shared Single-Flight `LocalLayerCache` (e.g. to inject a custom
+    /// `BuildKitAndSnapshotExecutor` or deterministic test `LayerMaterializer`).
+    pub fn with_layer_cache(mut self, layer_cache: Arc<LocalLayerCache>) -> Self {
+        self.layer_cache = layer_cache;
+        self
+    }
+
+    pub fn layer_cache(&self) -> &Arc<LocalLayerCache> {
+        &self.layer_cache
     }
 
     /// Opt-in Ring 4 `hS` speculative CoW bash execution mode (default: `Disabled`).
@@ -136,6 +165,7 @@ impl LocalEnvironmentBondFactory {
     }
 }
 
+#[async_trait]
 impl EnvironmentBondFactory for LocalEnvironmentBondFactory {
     fn provision_and_claim(
         &self,
@@ -148,6 +178,92 @@ impl EnvironmentBondFactory for LocalEnvironmentBondFactory {
             bond,
             speculative_hs: self.speculative_hs,
         }))
+    }
+
+    fn buildkit_available(&self) -> bool {
+        self.layer_cache.buildkit_available()
+    }
+
+    async fn provision_and_claim_with_plan(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        plan: Option<&openma_core::env_layers::EnvLayerStackPlan>,
+    ) -> Result<ProvisionedEnvironmentSession, String> {
+        let dir = self.workdir_root.join(format!("{session_id}_{thread_id}"));
+        match plan {
+            Some(p) => {
+                let bond = LocalEnvironmentBond::provision_with_layer_plan(
+                    dir,
+                    &self.layer_cache,
+                    p,
+                )
+                .await?;
+                let backend = bond.prep_backend();
+                let (artifact_ref, layers_built, layers_hit, single_flight_joins) =
+                    match bond.resolved_layers() {
+                        Some(rl) => (
+                            Some(rl.top_artifact.artifact_ref.clone()),
+                            rl.layers_built,
+                            rl.layers_hit,
+                            rl.single_flight_joins,
+                        ),
+                        None => (None, 0, 0, 0),
+                    };
+                Ok(ProvisionedEnvironmentSession {
+                    session: Arc::new(LocalEnvSessionAdapter {
+                        bond,
+                        speculative_hs: self.speculative_hs,
+                    }),
+                    backend,
+                    artifact_ref,
+                    layers_built,
+                    layers_hit,
+                    single_flight_joins,
+                })
+            }
+            None => {
+                let bond = LocalEnvironmentBond::provision_and_claim(dir)?;
+                Ok(ProvisionedEnvironmentSession {
+                    session: Arc::new(LocalEnvSessionAdapter {
+                        bond,
+                        speculative_hs: self.speculative_hs,
+                    }),
+                    backend: openma_core::env_layers::EnvPrepBackend::DirectLive,
+                    artifact_ref: None,
+                    layers_built: 0,
+                    layers_hit: 0,
+                    single_flight_joins: 0,
+                })
+            }
+        }
+    }
+
+    async fn materialize_layer_plan(
+        &self,
+        plan: &openma_core::env_layers::EnvLayerStackPlan,
+    ) -> Result<MaterializedLayerSummary, String> {
+        if plan.skip_layer_cache {
+            return Ok(MaterializedLayerSummary {
+                backend: openma_core::env_layers::EnvPrepBackend::DirectLive,
+                artifact_ref: format!("direct://{}", plan.top_layer_key),
+                layers_built: 0,
+                layers_hit: 0,
+                single_flight_joins: 0,
+            });
+        }
+        let resolved = self.layer_cache.resolve_layer_stack(plan).await?;
+        Ok(MaterializedLayerSummary {
+            backend: resolved.backend_used,
+            artifact_ref: resolved.top_artifact.artifact_ref,
+            layers_built: resolved.layers_built,
+            layers_hit: resolved.layers_hit,
+            single_flight_joins: resolved.single_flight_joins,
+        })
+    }
+
+    fn invalidate_layer(&self, layer_key: &str) -> bool {
+        self.layer_cache.invalidate_gone(layer_key)
     }
 }
 }
@@ -1150,6 +1266,7 @@ impl RemoteEnvironmentBondFactory {
     }
 }
 
+#[async_trait]
 impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
     fn provision_and_claim(
         &self,
@@ -1167,6 +1284,45 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
             lease_state: Mutex::new(RemoteLeaseState::default()),
             provision_gate: tokio::sync::Mutex::new(()),
         }))
+    }
+
+    fn buildkit_available(&self) -> bool {
+        true
+    }
+
+    async fn provision_and_claim_with_plan(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        plan: Option<&openma_core::env_layers::EnvLayerStackPlan>,
+    ) -> Result<ProvisionedEnvironmentSession, String> {
+        let effective_plan = plan.cloned().or_else(|| self.layer_plan.clone());
+        let backend = effective_plan
+            .as_ref()
+            .map(|p| p.effective_backend)
+            .unwrap_or(openma_core::env_layers::EnvPrepBackend::DirectLive);
+        let artifact_ref = effective_plan
+            .as_ref()
+            .map(|p| format!("remote://layer/{}", p.top_layer_key));
+        let session: Arc<dyn EnvironmentSession> = Arc::new(RemoteEnvironmentSession {
+            http: reqwest::Client::new(),
+            endpoint_url: self.endpoint_url.clone(),
+            template_id: self.template_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            session_id: session_id.to_string(),
+            owner_id: format!("host_{session_id}_{thread_id}"),
+            layer_plan: effective_plan,
+            lease_state: Mutex::new(RemoteLeaseState::default()),
+            provision_gate: tokio::sync::Mutex::new(()),
+        });
+        Ok(ProvisionedEnvironmentSession {
+            session,
+            backend,
+            artifact_ref,
+            layers_built: 0,
+            layers_hit: 0,
+            single_flight_joins: 0,
+        })
     }
 }
 

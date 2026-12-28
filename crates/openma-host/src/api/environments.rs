@@ -17,10 +17,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use openma_core::env_layers::{
-    EnvLayerPlanRequest, EnvPackagesSpec, EnvPrepStrategy, EnvironmentBuildRecord,
-    EnvironmentBuildStatus, GithubRepoLayerInput, SanitizedGithubRepoRef,
+    EnvLayerPlanRequest, EnvLayerStackPlan, EnvPackagesSpec, EnvPrepBackend, EnvPrepStrategy,
+    EnvironmentBuildRecord, EnvironmentBuildStatus, GithubRepoLayerInput, SanitizedGithubRepoRef,
     apply_environment_build_transition, normalize_mount_path, plan_environment_layer_stack,
-    sanitize_repo_url, validate_commit_sha,
+    render_buildkit_dockerfile, sanitize_repo_url, validate_commit_sha,
 };
 use openma_core::pomdp::format_iso8601_ms;
 use openma_core::protocol::{
@@ -1028,10 +1028,199 @@ pub(super) async fn invalidate_environment_build(
     ) {
         return json_error(StatusCode::BAD_REQUEST, "invalid_build_transition", msg);
     }
+    if let Some(ref factory) = state.env_factory {
+        let _ = factory.invalidate_layer(&rec.top_layer_key);
+    }
     match state.storage.upsert_bond(env_build_to_bond(&rec)).await {
         Ok(_) => Json(env_build_to_json(&rec, None)).into_response(),
         Err(e) => map_storage_err(e),
     }
+}
+
+/// Eagerly materializes an `environment_build` via the attached `EnvironmentBondFactory`
+/// (BuildKit CLI / Snapshot `.tar` Single-Flight cache), transitioning `building -> ready`
+/// with a scrubbed `artifact_ref` (or `failed` on error) under `INV-S19`.
+pub(super) async fn materialize_environment_build(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(build_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(ref factory) = state.env_factory else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "env_factory_unconfigured",
+            "no environment bond factory attached for eager build materialization",
+        );
+    };
+    let mut rec = match state
+        .storage
+        .get_bond(&principal.workspace_id, &build_id)
+        .await
+    {
+        Ok(Some(b)) => match bond_to_env_build(&b) {
+            Some(r) => r,
+            None => {
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "environment_build not found",
+                );
+            }
+        },
+        Ok(None) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "environment_build not found",
+            );
+        }
+        Err(e) => return map_storage_err(e),
+    };
+    if rec.status == EnvironmentBuildStatus::Archived {
+        return json_error(
+            StatusCode::CONFLICT,
+            "build_archived",
+            "cannot materialize an archived environment_build",
+        );
+    }
+    let now = state.now_ms();
+    if matches!(
+        rec.status,
+        EnvironmentBuildStatus::Pending
+            | EnvironmentBuildStatus::Failed
+            | EnvironmentBuildStatus::Gone
+    ) {
+        if let Err(msg) = apply_environment_build_transition(
+            &mut rec,
+            EnvironmentBuildStatus::Building,
+            None,
+            None,
+            None,
+            now,
+        ) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_build_transition", msg);
+        }
+    }
+    let buildkit_avail = factory.buildkit_available();
+    let effective_backend = rec.strategy.resolve_backend(buildkit_avail);
+    let plan = EnvLayerStackPlan {
+        strategy: rec.strategy,
+        buildkit_available: buildkit_avail,
+        effective_backend,
+        skip_layer_cache: rec.skip_layer_cache,
+        layers: rec.layers.clone(),
+        top_layer_key: rec.top_layer_key.clone(),
+    };
+    match factory.materialize_layer_plan(&plan).await {
+        Ok(summary) => {
+            rec.backend = summary.backend;
+            if summary.layers_hit > 0 && summary.layers_built == 0 {
+                rec.cache_hits = rec.cache_hits.saturating_add(1);
+            }
+            if let Err(msg) = apply_environment_build_transition(
+                &mut rec,
+                EnvironmentBuildStatus::Ready,
+                Some(summary.artifact_ref),
+                Some(true),
+                None,
+                state.now_ms(),
+            ) {
+                return json_error(StatusCode::BAD_REQUEST, "invalid_build_transition", msg);
+            }
+            if let Err(e) = state.storage.upsert_bond(env_build_to_bond(&rec)).await {
+                return map_storage_err(e);
+            }
+            let mut body = env_build_to_json(&rec, None);
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "materialization".to_string(),
+                    serde_json::json!({
+                        "backend": summary.backend,
+                        "layers_built": summary.layers_built,
+                        "layers_hit": summary.layers_hit,
+                        "single_flight_joins": summary.single_flight_joins,
+                    }),
+                );
+            }
+            Json(body).into_response()
+        }
+        Err(err_msg) => {
+            let _ = apply_environment_build_transition(
+                &mut rec,
+                EnvironmentBuildStatus::Failed,
+                None,
+                None,
+                Some(err_msg.clone()),
+                state.now_ms(),
+            );
+            let _ = state.storage.upsert_bond(env_build_to_bond(&rec)).await;
+            let _ = EnvPrepBackend::DirectLive; // ensure import used across configs
+            json_error(
+                StatusCode::BAD_GATEWAY,
+                "build_materialization_failed",
+                err_msg,
+            )
+        }
+    }
+}
+
+/// Renders the deterministic, secret-safe multi-stage BuildKit `Dockerfile` (`# syntax=docker/dockerfile:1.7`)
+/// for an existing `environment_build` (`envb_*`).
+pub(super) async fn get_environment_build_dockerfile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(build_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let rec = match state
+        .storage
+        .get_bond(&principal.workspace_id, &build_id)
+        .await
+    {
+        Ok(Some(b)) => match bond_to_env_build(&b) {
+            Some(r) => r,
+            None => {
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "environment_build not found",
+                );
+            }
+        },
+        Ok(None) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "environment_build not found",
+            );
+        }
+        Err(e) => return map_storage_err(e),
+    };
+    let plan = EnvLayerStackPlan {
+        strategy: rec.strategy,
+        buildkit_available: rec.backend == EnvPrepBackend::BuildKit,
+        effective_backend: rec.backend,
+        skip_layer_cache: rec.skip_layer_cache,
+        layers: rec.layers,
+        top_layer_key: rec.top_layer_key,
+    };
+    let df = render_buildkit_dockerfile(&plan);
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        df,
+    )
+        .into_response()
 }
 
 pub(super) async fn archive_environment_build(
