@@ -19,6 +19,9 @@ use openma_core::llm::{
     LlmRequestConfig, LlmWireProvider, build_llm_http_request, compile_time_llm_preset,
     get_compiled_model, parse_llm_http_response, query_compiled_models,
 };
+use openma_core::metering::{
+    WhiteBoxPricingTable, WorkspaceQuotaPolicy, evaluate_workspace_quota,
+};
 use openma_core::pomdp::{
     Action, Belief, Budget, History, Priors, Proposal, ScoreboardDag, ShieldLevel,
     TrajectoryFormat, classify_action_effect_and_scope, cold_zstd_enabled,
@@ -28,6 +31,9 @@ use openma_core::protocol::{
     AgentRecord, SessionEventRecord, SessionRecord, SessionWatermarkVector, UsageEventRecord,
 };
 use openma_core::schema::{SqlDialect, try_render_v2_kernel_ddl};
+use openma_core::workflows::{
+    WorkflowRunRecord, WorkflowRunTransition, apply_workflow_run_transition,
+};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -100,6 +106,31 @@ enum WasmRequest {
         secrets_scrubbed: Option<bool>,
         #[serde(default)]
         error_message: Option<String>,
+        now_ms: i64,
+    },
+    EvaluateWorkspaceQuota {
+        policy: WorkspaceQuotaPolicy,
+        spent_cost_picodollars: u64,
+        spent_total_tokens: u64,
+        active_sessions: u64,
+        #[serde(default)]
+        projected_additional_cost_picodollars: u64,
+    },
+    EstimateTurnCost {
+        #[serde(default)]
+        pricing: WhiteBoxPricingTable,
+        provider: String,
+        model: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        cache_read_input_tokens: u64,
+        #[serde(default)]
+        cache_creation_input_tokens: u64,
+    },
+    TransitionWorkflowRun {
+        run: WorkflowRunRecord,
+        transition: WorkflowRunTransition,
         now_ms: i64,
     },
     ListModels {
@@ -444,6 +475,56 @@ pub fn handle_json_request(input: &str) -> String {
                 Ok(()) => serde_json::json!({ "ok": true, "result": build }),
                 Err(err) => serde_json::json!({ "ok": false, "error": err }),
             },
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        },
+        WasmRequest::EvaluateWorkspaceQuota {
+            policy,
+            spent_cost_picodollars,
+            spent_total_tokens,
+            active_sessions,
+            projected_additional_cost_picodollars,
+        } => {
+            let decision = evaluate_workspace_quota(
+                &policy,
+                spent_cost_picodollars,
+                spent_total_tokens,
+                active_sessions,
+                projected_additional_cost_picodollars,
+            );
+            serde_json::json!({ "ok": true, "result": decision })
+        }
+        WasmRequest::EstimateTurnCost {
+            pricing,
+            provider,
+            model,
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+        } => {
+            let rate_card = pricing.resolve_rate_card(&provider, &model);
+            let cost_picodollars = pricing.estimate_turn_cost_picodollars(
+                &provider,
+                &model,
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            );
+            serde_json::json!({
+                "ok": true,
+                "result": {
+                    "cost_picodollars": cost_picodollars,
+                    "rate_card": rate_card,
+                }
+            })
+        }
+        WasmRequest::TransitionWorkflowRun {
+            mut run,
+            transition,
+            now_ms,
+        } => match apply_workflow_run_transition(&mut run, transition, now_ms) {
+            Ok(()) => serde_json::json!({ "ok": true, "result": run }),
             Err(err) => serde_json::json!({ "ok": false, "error": err }),
         },
         WasmRequest::ListModels {

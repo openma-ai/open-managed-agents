@@ -82,6 +82,38 @@ pub(super) async fn append_events(
         return json_error(StatusCode::NOT_FOUND, "not_found", "session not found");
     }
 
+    // Check pluggable Governance / Billing Admission Hook on billable user inputs
+    // (never block `user.interrupt` so operators can always stop running turns!).
+    let has_billable_input = req
+        .events
+        .iter()
+        .any(|ev| ev.event_type.starts_with("user.") && ev.event_type != "user.interrupt");
+    if has_billable_input {
+        if let openma_core::metering::AdmissionDecision::Deny {
+            code,
+            reason,
+            retry_after_ms,
+        } = state
+            .admission
+            .check_admission(&crate::ports::AdmissionCheckContext {
+                workspace_id: principal.workspace_id.clone(),
+                session_id: Some(session_id.clone()),
+                action: crate::ports::AdmissionAction::SubmitUserInput,
+                projected_cost_picodollars: 0,
+            })
+            .await
+        {
+            let status = if code == "budget_reached" {
+                StatusCode::PAYMENT_REQUIRED
+            } else if retry_after_ms.is_some() {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            return json_error(status, &code, reason);
+        }
+    }
+
     let key = ThreadKey::new(&principal.workspace_id, &session_id, &req.thread_id);
     let now = state.now_ms();
     if let Ok(existing_head) = state.storage.read_head(&key).await

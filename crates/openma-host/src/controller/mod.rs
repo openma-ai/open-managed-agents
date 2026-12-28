@@ -35,9 +35,10 @@ use openma_storage::{
 };
 use tokio::sync::{Notify, Semaphore};
 
+use crate::admission::CompositeAdmissionHook;
 use crate::doorbell::SessionDoorbell;
 use crate::model_port::ModelPort;
-use crate::ports::{EnvironmentBondFactory, McpBondPort};
+use crate::ports::{AdmissionHookPort, EnvironmentBondFactory, McpBondPort};
 use helpers::now_ms_raw;
 
 pub struct ControllerConfig {
@@ -158,6 +159,7 @@ pub struct EpisodeController {
     wake_notify: Arc<Notify>,
     model_port: Arc<dyn ModelPort>,
     env_factory: Arc<dyn EnvironmentBondFactory>,
+    admission: Arc<dyn AdmissionHookPort>,
     mcp_port: Option<Arc<dyn McpBondPort>>,
     mcp_wake: Arc<Notify>,
     mcp_ready_notify: Arc<Notify>,
@@ -179,6 +181,8 @@ impl EpisodeController {
         config: ControllerConfig,
     ) -> Self {
         let concurrency = config.max_concurrent_episodes.max(1);
+        let admission: Arc<dyn AdmissionHookPort> =
+            Arc::new(CompositeAdmissionHook::from_env(storage.clone()));
         Self {
             storage,
             blob_store: None,
@@ -187,6 +191,7 @@ impl EpisodeController {
             wake_notify,
             model_port,
             env_factory,
+            admission,
             mcp_port: None,
             mcp_wake: Arc::new(Notify::new()),
             mcp_ready_notify: Arc::new(Notify::new()),
@@ -216,6 +221,12 @@ impl EpisodeController {
         summarizer: Arc<dyn CompactionSummarizer>,
     ) -> Self {
         self.compaction_summarizer = summarizer;
+        self
+    }
+
+    /// Overrides the pluggable Governance / Billing Admission Hook evaluated before each LLM turn.
+    pub fn with_admission_hook(mut self, admission: Arc<dyn AdmissionHookPort>) -> Self {
+        self.admission = admission;
         self
     }
 

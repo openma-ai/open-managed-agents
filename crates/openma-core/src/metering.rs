@@ -1,18 +1,182 @@
-//! Pure Sans-I/O Fixed-Point Picodollar Metering, Memory Path Normalization,
-//! and Strong-Consistent Memory Audit Online RV (`INV-S12`, `INV-L10`).
+//! Pure Sans-I/O Fixed-Point Picodollar Metering, White-Box Pricing, Workspace Quota Policy,
+//! Memory Path Normalization, and Strong-Consistent Memory Audit Online RV (`INV-S12`, `INV-L10`).
 //!
 //! Zero floating-point non-determinism, zero I/O, `#![forbid(unsafe_code)]`, `wasm32`-clean.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 
 /// 1 USD = 10^12 picodollars ($1.00 / 1_000_000 tokens = 1_000_000 picodollars / token).
 pub const PICODOLLARS_PER_DOLLAR: u64 = 1_000_000_000_000;
 
 /// Deterministic fixed-point per-token rates (picodollars per token).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRateCard {
     pub input_per_token: u64,
     pub output_per_token: u64,
     pub cache_read_per_token: u64,
     pub cache_creation_per_token: u64,
+}
+
+/// Open-source white-box pricing override table (zero opaque commercial billing formulas).
+/// Keys match in order: `"provider:model"` (lowercased), `"model"`, `"provider:*"`, `"*"`,
+/// falling back to the built-in `resolve_model_rate_card(provider, model)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhiteBoxPricingTable {
+    #[serde(default)]
+    pub overrides: BTreeMap<String, ModelRateCard>,
+}
+
+impl WhiteBoxPricingTable {
+    pub fn resolve_rate_card(&self, provider: &str, model: &str) -> ModelRateCard {
+        let p = provider.trim().to_ascii_lowercase();
+        let m = model.trim().to_ascii_lowercase();
+        let exact = format!("{p}:{m}");
+        let prov_wild = format!("{p}:*");
+        if let Some(&card) = self
+            .overrides
+            .get(&exact)
+            .or_else(|| self.overrides.get(&m))
+            .or_else(|| self.overrides.get(&prov_wild))
+            .or_else(|| self.overrides.get("*"))
+        {
+            return card;
+        }
+        resolve_model_rate_card(provider, model)
+    }
+
+    pub fn estimate_turn_cost_picodollars(
+        &self,
+        provider: &str,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_input_tokens: u64,
+        cache_creation_input_tokens: u64,
+    ) -> u64 {
+        let rates = self.resolve_rate_card(provider, model);
+        let p = provider.trim().to_ascii_lowercase();
+        let non_cached_input = if p == "anthropic" {
+            input_tokens
+        } else {
+            input_tokens
+                .saturating_sub(cache_read_input_tokens)
+                .saturating_sub(cache_creation_input_tokens)
+        };
+        non_cached_input
+            .saturating_mul(rates.input_per_token)
+            .saturating_add(output_tokens.saturating_mul(rates.output_per_token))
+            .saturating_add(cache_read_input_tokens.saturating_mul(rates.cache_read_per_token))
+            .saturating_add(
+                cache_creation_input_tokens.saturating_mul(rates.cache_creation_per_token),
+            )
+    }
+}
+
+/// Optional per-workspace open-source governance quota policy (`budget_reached` guardrail).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceQuotaPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_picodollars: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_sessions: Option<u64>,
+    /// Optional soft-warning threshold in basis points (e.g. `8000` = 80%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_warning_ratio_bps: Option<u64>,
+}
+
+/// Deterministic Admission Hook outcome (`Allow` vs `Deny` with canonical `budget_reached` code).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum AdmissionDecision {
+    Allow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining_cost_picodollars: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
+    Deny {
+        code: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_ms: Option<u64>,
+    },
+}
+
+impl AdmissionDecision {
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allow { .. })
+    }
+}
+
+/// Pure deterministic Workspace Quota evaluator (zero floats, zero I/O, `wasm32`-clean).
+pub fn evaluate_workspace_quota(
+    policy: &WorkspaceQuotaPolicy,
+    spent_cost_picodollars: u64,
+    spent_total_tokens: u64,
+    active_sessions: u64,
+    projected_additional_cost_picodollars: u64,
+) -> AdmissionDecision {
+    let projected_cost = spent_cost_picodollars.saturating_add(projected_additional_cost_picodollars);
+    if let Some(max_cost) = policy.max_cost_picodollars
+        && projected_cost >= max_cost
+    {
+        return AdmissionDecision::Deny {
+            code: "budget_reached".to_string(),
+            reason: format!(
+                "workspace cost quota exceeded (spent={spent_cost_picodollars} pd, projected={projected_cost} pd, limit={max_cost} pd)"
+            ),
+            retry_after_ms: None,
+        };
+    }
+    if let Some(max_tokens) = policy.max_total_tokens
+        && spent_total_tokens >= max_tokens
+    {
+        return AdmissionDecision::Deny {
+            code: "budget_reached".to_string(),
+            reason: format!(
+                "workspace token quota exceeded (spent={spent_total_tokens} tokens, limit={max_tokens} tokens)"
+            ),
+            retry_after_ms: None,
+        };
+    }
+    if let Some(max_sessions) = policy.max_active_sessions
+        && active_sessions >= max_sessions
+    {
+        return AdmissionDecision::Deny {
+            code: "quota_sessions_exceeded".to_string(),
+            reason: format!(
+                "workspace active session limit reached (active={active_sessions}, limit={max_sessions})"
+            ),
+            retry_after_ms: Some(5_000),
+        };
+    }
+
+    let remaining = policy
+        .max_cost_picodollars
+        .map(|limit| limit.saturating_sub(spent_cost_picodollars));
+    let mut warning = None;
+    if let (Some(max_cost), Some(warn_bps)) = (
+        policy.max_cost_picodollars,
+        policy.soft_warning_ratio_bps,
+    ) && max_cost > 0
+    {
+        let ratio_bps = ((spent_cost_picodollars as u128).saturating_mul(10_000))
+            / (max_cost as u128);
+        if ratio_bps >= (warn_bps as u128) {
+            warning = Some(format!(
+                "workspace cost reached {}% of quota ({spent_cost_picodollars}/{max_cost} pd)",
+                ratio_bps / 100
+            ));
+        }
+    }
+    AdmissionDecision::Allow {
+        remaining_cost_picodollars: remaining,
+        warning,
+    }
 }
 
 /// Resolves deterministic fixed-point picodollar rates for `(provider, model)`.
@@ -247,5 +411,47 @@ mod tests {
         verify_memory_audit_rv(MemoryAuditOp::WriteVersion).unwrap();
         verify_memory_audit_rv(MemoryAuditOp::RedactHead).unwrap();
         verify_memory_audit_rv(MemoryAuditOp::RedactHistorical).unwrap();
+    }
+
+    #[test]
+    fn white_box_pricing_and_workspace_quota_enforce_budget_reached_deterministically() {
+        let mut pricing = WhiteBoxPricingTable::default();
+        pricing.overrides.insert(
+            "anthropic:claude-sonnet-4-6".to_string(),
+            ModelRateCard {
+                input_per_token: 2_000_000,
+                output_per_token: 10_000_000,
+                cache_read_per_token: 200_000,
+                cache_creation_per_token: 2_500_000,
+            },
+        );
+        assert_eq!(
+            pricing.estimate_turn_cost_picodollars("anthropic", "claude-sonnet-4-6", 10, 5, 0, 0),
+            10 * 2_000_000 + 5 * 10_000_000
+        );
+
+        let policy = WorkspaceQuotaPolicy {
+            max_cost_picodollars: Some(1_000_000),
+            max_total_tokens: Some(10_000),
+            max_active_sessions: Some(5),
+            soft_warning_ratio_bps: Some(8_000),
+        };
+        let warn = evaluate_workspace_quota(&policy, 850_000, 1_000, 1, 0);
+        match warn {
+            AdmissionDecision::Allow {
+                remaining_cost_picodollars,
+                warning,
+            } => {
+                assert_eq!(remaining_cost_picodollars, Some(150_000));
+                assert!(warning.is_some());
+            }
+            other => panic!("expected Allow with warning, got {other:?}"),
+        }
+
+        let denied = evaluate_workspace_quota(&policy, 1_000_000, 1_000, 1, 0);
+        match denied {
+            AdmissionDecision::Deny { code, .. } => assert_eq!(code, "budget_reached"),
+            other => panic!("expected Deny(budget_reached), got {other:?}"),
+        }
     }
 }

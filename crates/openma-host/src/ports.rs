@@ -317,3 +317,31 @@ pub trait ServerToolBondPort: Send + Sync {
         req: openma_core::bonds::ServerToolRequest,
     ) -> openma_core::bonds::ServerToolResponse;
 }
+
+/// Governance / Billing Admission Hook trigger point (decouples commercial wallets & custom policy
+/// engines from the open-source kernel; Issue #451 / PR #746).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionAction {
+    CreateSession,
+    SubmitUserInput,
+    ModelInferenceStep,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AdmissionCheckContext {
+    pub workspace_id: String,
+    pub session_id: Option<String>,
+    pub action: AdmissionAction,
+    pub projected_cost_picodollars: u64,
+}
+
+/// Pluggable Ring 3 Admission Hook port evaluated before session creation, user input admission,
+/// and LLM inference steps (`budget_reached` guardrail).
+#[async_trait]
+pub trait AdmissionHookPort: Send + Sync {
+    async fn check_admission(
+        &self,
+        ctx: &AdmissionCheckContext,
+    ) -> openma_core::metering::AdmissionDecision;
+}

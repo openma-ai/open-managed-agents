@@ -171,6 +171,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/kernel/workflow_run.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::workflow_run_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/workflow_run_v1.rs",
+        generatedFile: "workflow_run_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/workflow_run_v1_tokio.rs",
+        generatedFile: "workflow_run_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/workflow_run_v1.ts",
+        generatedFile: "workflow_run_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/environment_build_cache.ilvm",
     emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "crate::generated::environment_build_cache_v1"],
     files: [
@@ -542,6 +560,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/event_log_tiering.ilvm",
       250000,
       "((a.phase == CommittingCasAndGc || a.phase == Completed || a.watermark_advanced || a.cas_commits >= 1) => (a.uploaded_artifacts.contains(ColdSegment) && a.uploaded_artifacts.contains(ArchiveManifest))) && (a.ambiguous_pending => a.phase == NeedsHeal) && (b.hot_floor_seq <= b.archived_seq && b.archived_seq <= b.oss_uploaded_seq)",
+    );
+    runComposeProof(
+      "Cross-Module: Kernel WorkflowRun x EpisodeStep",
+      "spec/protocols/kernel/workflow_run.ilvm",
+      "spec/protocols/kernel/episode_step.ilvm",
+      50000,
+      "(a.wakes_emitted <= 1 && ((a.status == Completed) => a.dispatched) && ((a.result_delivery != Pending) => (a.terminal_rank == 1))) && (!(b.ambiguous_pending && b.lease == Held))",
     );
     runStrictAgNegativeProof();
 

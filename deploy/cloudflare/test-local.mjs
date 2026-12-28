@@ -1175,8 +1175,63 @@ async function main() {
   );
   assert.equal(resDel.status, 200);
 
+  // 13. Wave 1 Governance (Pricing + Quota 402 budget_reached) & CMA workflow_runs auto-wake on Cloudflare!
+  const cfWfRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_a/workflow_runs", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ workflow_id: "wf_cf_edge", start_immediately: true }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(cfWfRes.status, 201);
+  const cfWf = await cfWfRes.json();
+  const cfWfComp = await (
+    await worker.fetch(
+      new Request(`https://cf.test/v1/workflow_runs/${cfWf.id}/complete`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ output: { edge: "ok" } }),
+      }),
+      env,
+      execCtx,
+    )
+  ).json();
+  assert.equal(cfWfComp.status, "completed");
+  assert.equal(cfWfComp.result_unread, false);
+  assert.equal(cfWfComp.wakes_emitted, 1);
+  assert.ok(cfWfComp.wake_event_id);
+
+  // Verify `user.workflow_run_result` landed inside sess_a's SessionDO SQLite shard!
+  const sessAEvs = await (
+    await worker.fetch(new Request("https://cf.test/v1/sessions/sess_a/events", { headers: auth }), env, execCtx)
+  ).json();
+  assert.ok(sessAEvs.data.some((e) => e.event_type === "user.workflow_run_result"));
+
+  // Workspace quota `max_active_sessions: 1` blocks creating another session with 429!
+  await worker.fetch(
+    new Request("https://cf.test/v1/governance/quota", {
+      method: "PUT",
+      headers: jsonAuth,
+      body: JSON.stringify({ max_active_sessions: 1 }),
+    }),
+    env,
+    execCtx,
+  );
+  const blockedSess = await worker.fetch(
+    new Request("https://cf.test/v1/sessions", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ agent_id: agt.agent_id }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(blockedSess.status, 429);
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok`,
   );
 }
 
