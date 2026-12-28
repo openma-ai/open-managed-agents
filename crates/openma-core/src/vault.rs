@@ -162,7 +162,7 @@ impl CredentialSecret {
                 .map_err(|e| VaultCryptoError::InvalidSecret(e.to_string()));
         }
         match kind.trim().to_ascii_lowercase().as_str() {
-            "bearer" | "api_key" => {
+            "bearer" | "static_bearer" | "api_key" => {
                 let token = raw
                     .get("token")
                     .or_else(|| raw.get("api_key"))
@@ -198,7 +198,7 @@ impl CredentialSecret {
                 }
                 Ok(Self::StaticHeaders { headers })
             }
-            "oauth2" | "oauth" => {
+            "oauth2" | "oauth" | "mcp_oauth" => {
                 let access_token = raw
                     .get("access_token")
                     .and_then(|v| v.as_str())

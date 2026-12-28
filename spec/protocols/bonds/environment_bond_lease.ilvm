@@ -1,19 +1,40 @@
-// Open Managed Agents v2 — Isomorphic Environment Bond Lease Protocol
+// Open Managed Agents v2 — Strategy-Driven BuildKit-First Environment Bond Lease Protocol
 //
-// Models Cloud === Self-Hosted Environment Bond private state (`env_instances`,
-// `env_leases`) with:
+// Models Cloud === Self-Hosted Environment Bond lifecycle (`env_instances`, `env_leases`) with:
+//   - Pluggable pre-boot preparation strategies (composed with `environment_build_cache.ilvm`):
+//       * `LayeredCache`: BuildKit-first (or Snapshot fallback) Single-Flight layered stack
+//                         (`Base -> EnvPackages -> GitHub Repo Overlays`) BEFORE sandbox boot
+//       * `DirectLive`:   explicit opt-out live setup strategy skipping the layer cache
+//       * `Booted`:       pre-boot rootfs materialized and consumed by the running sandbox
 //   - CALM `tombstoned_rank` absorbing tombstone preventing zombie resurrection
-//   - Monotonic `epoch` lease fence and zero-grace `token_epoch` binding
-//   - Explicit TrueTime clock uncertainty (`Valid | Uncertain | Expired`)
-//   - Fail-closed `Ambiguous` handling on provisioning, snapshotting, probing, and destruction
+//   - Monotonic `epoch` lease fence, `renew_lease` heartbeat, and zero-grace `token_epoch` binding
+//   - Explicit TrueTime clock uncertainty (`Valid | Uncertain | Expired`) with fail-closed revocation
+//   - Cold Hibernation (`Ready -> Snapshotting -> Hibernated -> Hydrating -> Ready`)
+//   - Fail-closed `Ambiguous` handling across layer prep, provision, lease, renew, hibernate & destroy
 
 module environment_bond_lease version 1
 
-type InstanceState = enum { Absent, Provisioning, Ready, Active, Snapshotting, Destroying, Tombstoned }
-type TokenState    = enum { Revoked, Bound }
-type LeaseClock    = enum { Valid, Uncertain, Expired }
+type PrepMode         = enum { Unselected, LayeredCache, DirectLive, Booted }
+type InstanceState    = enum {
+  Absent,
+  PreparingLayers,
+  LayersReady,
+  Provisioning,
+  Ready,
+  Active,
+  Snapshotting,
+  Hibernated,
+  Hydrating,
+  Destroying,
+  Tombstoned,
+}
+type TokenState       = enum { Revoked, Bound }
+type LeaseClock       = enum { Valid, Uncertain, Expired }
+type ResolvedArtifact = opaque
 
 state EnvironmentBondLease {
+  prep_mode: PrepMode = Unselected,
+  resolved_artifact: option<ResolvedArtifact> = None,
   instance_state: InstanceState = Absent,
   monotonic epoch: u64 = 0,
   monotonic token_epoch: u64 = 0,
@@ -25,15 +46,19 @@ state EnvironmentBondLease {
 }
 
 effects {
-  mutating provision_instance() -> bool;
+  mutating resolve_layer_stack() -> ResolvedArtifact;
+  mutating provision_instance(artifact: option<ResolvedArtifact>) -> bool;
   mutating cas_claim_env_lease() -> bool;
+  mutating cas_renew_env_lease() -> bool;
   mutating rotate_token_revoked() -> bool;
   mutating snapshot_workspace() -> bool;
+  mutating hydrate_workspace() -> bool;
   mutating destroy_instance() -> bool;
   readonly probe_instance_health() -> bool;
 }
 
-invariant INV_EBL_TOKEN_BOUND_ONLY_WHEN_ACTIVE "Bound sandbox token exists only for an Active valid lease at current epoch" {
+invariant INV_EBL_TOKEN_BOUND_ONLY_WHEN_ACTIVE
+  "Bound sandbox token exists only for an Active valid lease at current epoch" {
   (token_state == Bound) => (
     instance_state == Active
       && lease_clock == Valid
@@ -45,7 +70,8 @@ invariant INV_EBL_TOKEN_BOUND_ONLY_WHEN_ACTIVE "Bound sandbox token exists only 
   )
 }
 
-invariant INV_EBL_ACTIVE_REQUIRES_BOUND_TOKEN "Active instance always has a valid lease and current-epoch bound token" {
+invariant INV_EBL_ACTIVE_REQUIRES_BOUND_TOKEN
+  "Active instance always has a valid lease and current-epoch bound token" {
   (instance_state == Active) => (
     token_state == Bound
       && lease_clock == Valid
@@ -57,48 +83,115 @@ invariant INV_EBL_ACTIVE_REQUIRES_BOUND_TOKEN "Active instance always has a vali
   )
 }
 
-invariant INV_EBL_PROVISION_MONOTONIC "Ready, Active, and Snapshotting require provisioned_rank == 1 and never resurrect Absent" {
-  ((instance_state == Absent) => (provisioned_rank == 0 && epoch == 0 && !ambiguous_op))
-    && ((instance_state == Ready || instance_state == Active || instance_state == Snapshotting) => (provisioned_rank == 1))
+invariant INV_EBL_STRATEGY_BEFORE_PROVISION
+  "LayeredCache strategy must resolve a Single-Flight BuildKit/Snapshot artifact before Provisioning; DirectLive explicitly carries no cached artifact; Booted consumes artifact cleanly" {
+  ((instance_state == Absent) => (prep_mode == Unselected && resolved_artifact == None))
+    && ((instance_state == LayersReady) => (
+      prep_mode == LayeredCache
+        && resolved_artifact != None
+        && provisioned_rank == 0
+        && tombstoned_rank == 0
+        && !ambiguous_op
+    ))
+    && ((instance_state == Provisioning) => (
+      (prep_mode == DirectLive && resolved_artifact == None)
+        || (prep_mode == LayeredCache && resolved_artifact != None)
+    ))
+    && ((instance_state == Ready || instance_state == Active || instance_state == Snapshotting || instance_state == Hibernated || instance_state == Hydrating) => (
+      prep_mode == Booted && resolved_artifact == None
+    ))
 }
 
-invariant INV_EBL_TOKEN_EPOCH_BOUNDED "Token epoch never exceeds lease epoch" {
+invariant INV_EBL_PROVISION_MONOTONIC
+  "Warm, Active, and Hibernated states require provisioned_rank == 1 and never resurrect Absent" {
+  ((instance_state == Absent) => (provisioned_rank == 0 && epoch == 0 && !ambiguous_op && tombstoned_rank == 0))
+    && ((instance_state == PreparingLayers) => (provisioned_rank == 0 && epoch == 0 && tombstoned_rank == 0))
+    && ((instance_state == Provisioning || instance_state == Ready || instance_state == Active || instance_state == Snapshotting || instance_state == Hibernated || instance_state == Hydrating) => (
+      provisioned_rank == 1 && tombstoned_rank == 0
+    ))
+}
+
+invariant INV_EBL_TOKEN_EPOCH_BOUNDED
+  "Token epoch never exceeds lease epoch" {
   token_epoch <= epoch
 }
 
-invariant INV_EBL_TOMBSTONED_ABSORBING "Tombstoned matches CALM tombstoned_rank == 1 and holds no live token, valid lease, or ambiguity" {
+invariant INV_EBL_TOMBSTONED_ABSORBING
+  "Tombstoned matches CALM tombstoned_rank == 1 and holds no live token, valid lease, artifact, or ambiguity" {
   ((instance_state == Tombstoned) => (
     tombstoned_rank == 1
       && token_state == Revoked
       && lease_clock == Expired
+      && resolved_artifact == None
       && !ambiguous_op
   )) && ((tombstoned_rank == 1) => (instance_state == Tombstoned))
 }
 
-invariant INV_EBL_AMBIGUOUS_REVOKES_TOKEN "Pending Ambiguous operation always revokes token and excludes Active, Absent, and Tombstoned" {
+invariant INV_EBL_AMBIGUOUS_REVOKES_TOKEN
+  "Pending Ambiguous operation always revokes token and excludes Active, Absent, LayersReady, and Tombstoned" {
   ambiguous_op => (
     token_state == Revoked
-      && lease_clock == Expired
+      && lease_clock != Valid
       && instance_state != Active
       && instance_state != Absent
+      && instance_state != LayersReady
       && instance_state != Tombstoned
   )
 }
 
-eventually weak_fair INV_EBL_L_AMBIGUOUS_RECONCILES "Ambiguous environment operations eventually reconcile or tombstone" {
+eventually weak_fair INV_EBL_L_AMBIGUOUS_RECONCILES
+  "Ambiguous environment operations eventually reconcile or tombstone" {
   ambiguous_op ~> (!ambiguous_op || instance_state == Tombstoned)
 }
 
-eventually weak_fair INV_EBL_L_TRANSITIONAL_SETTLES "Provisioning, Snapshotting, and Destroying eventually reach Ready, Active, or Tombstoned" {
-  (instance_state == Provisioning || instance_state == Snapshotting || instance_state == Destroying)
-    ~> (instance_state == Ready || instance_state == Active || instance_state == Tombstoned)
+eventually weak_fair INV_EBL_L_TRANSITIONAL_SETTLES
+  "PreparingLayers, Provisioning, Snapshotting, Hydrating, and Destroying eventually reach LayersReady, Ready, Active, Hibernated, or Tombstoned" {
+  (instance_state == PreparingLayers
+    || instance_state == Provisioning
+    || instance_state == Snapshotting
+    || instance_state == Hydrating
+    || instance_state == Destroying)
+    ~> (instance_state == LayersReady
+      || instance_state == Ready
+      || instance_state == Active
+      || instance_state == Hibernated
+      || instance_state == Tombstoned)
 }
 
-flow begin_provision() requires instance_state == Absent && provisioned_rank == 0 && tombstoned_rank == 0 && !ambiguous_op {
+flow prepare_layers()
+  requires instance_state == Absent && provisioned_rank == 0 && tombstoned_rank == 0 && !ambiguous_op {
+  instance_state = PreparingLayers;
+  @resolve_layers let art = perform resolve_layer_stack() on {
+    Rejected => {
+      resolved_artifact = None;
+      prep_mode = Unselected;
+      instance_state = Tombstoned;
+      tombstoned_rank = 1;
+      token_state = Revoked;
+      lease_clock = Expired;
+      return Err("layer_prep_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      token_state = Revoked;
+      lease_clock = Expired;
+      return Err("layer_prep_ambiguous");
+    }
+  };
+  resolved_artifact = Some(art);
+  prep_mode = LayeredCache;
+  instance_state = LayersReady;
+  return Ok();
+}
+
+flow begin_provision_layered()
+  requires instance_state == LayersReady && resolved_artifact != None && provisioned_rank == 0 && tombstoned_rank == 0 && !ambiguous_op {
   instance_state = Provisioning;
   provisioned_rank = 1;
-  @provision_env let _ok = perform provision_instance() on {
+  @provision_layered let _ok = perform provision_instance(resolved_artifact) on {
     Rejected => {
+      resolved_artifact = None;
+      prep_mode = Unselected;
       instance_state = Tombstoned;
       tombstoned_rank = 1;
       token_state = Revoked;
@@ -112,17 +205,48 @@ flow begin_provision() requires instance_state == Absent && provisioned_rank == 
       return Err("provision_ambiguous");
     }
   };
+  resolved_artifact = None;
+  prep_mode = Booted;
   instance_state = Ready;
   return Ok();
 }
 
-flow claim_lease() requires instance_state == Ready && provisioned_rank == 1 && tombstoned_rank == 0 && !ambiguous_op && epoch < 3 {
+flow begin_provision_direct()
+  requires instance_state == Absent && prep_mode == Unselected && provisioned_rank == 0 && tombstoned_rank == 0 && !ambiguous_op {
+  prep_mode = DirectLive;
+  instance_state = Provisioning;
+  provisioned_rank = 1;
+  @provision_direct let _ok = perform provision_instance(None) on {
+    Rejected => {
+      resolved_artifact = None;
+      prep_mode = Unselected;
+      instance_state = Tombstoned;
+      tombstoned_rank = 1;
+      token_state = Revoked;
+      lease_clock = Expired;
+      return Err("provision_direct_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      token_state = Revoked;
+      lease_clock = Expired;
+      return Err("provision_direct_ambiguous");
+    }
+  };
+  resolved_artifact = None;
+  prep_mode = Booted;
+  instance_state = Ready;
+  return Ok();
+}
+
+flow claim_lease()
+  requires instance_state == Ready && provisioned_rank == 1 && tombstoned_rank == 0 && !ambiguous_op && epoch < 2 {
   @claim_env_lease let _ok = perform cas_claim_env_lease() on {
     Rejected => { return Err("env_lease_contended"); }
     Ambiguous => {
       ambiguous_op = true;
       token_state = Revoked;
-      lease_clock = Expired;
+      lease_clock = Uncertain;
       return Err("claim_ambiguous");
     }
   };
@@ -134,15 +258,46 @@ flow claim_lease() requires instance_state == Ready && provisioned_rank == 1 && 
   return Ok();
 }
 
-flow drift_or_expire_lease() requires instance_state == Active && lease_clock == Valid {
-  // TrueTime fail-closed fence: Uncertain or Expired immediately revokes zero-grace token
+flow renew_lease()
+  requires instance_state == Active && token_state == Bound && lease_clock == Valid && !ambiguous_op {
+  @renew_env_lease let _ok = perform cas_renew_env_lease() on {
+    Rejected => {
+      token_state = Revoked;
+      lease_clock = Expired;
+      instance_state = Ready;
+      return Err("renew_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      token_state = Revoked;
+      lease_clock = Uncertain;
+      instance_state = Ready;
+      return Err("renew_ambiguous");
+    }
+  };
+  return Ok();
+}
+
+flow mark_clock_uncertain()
+  requires instance_state == Active && lease_clock == Valid {
+  // TrueTime uncertainty fail-closed fence: immediately revokes zero-grace token
+  lease_clock = Uncertain;
+  token_state = Revoked;
+  instance_state = Ready;
+  return Ok();
+}
+
+flow drift_or_expire_lease()
+  requires instance_state == Active && lease_clock == Valid {
+  // Lease TTL expiry fail-closed fence: immediately revokes zero-grace token
   lease_clock = Expired;
   token_state = Revoked;
   instance_state = Ready;
   return Ok();
 }
 
-flow release_lease() requires instance_state == Active && token_state == Bound && !ambiguous_op {
+flow release_lease()
+  requires instance_state == Active && token_state == Bound && !ambiguous_op {
   @release_env_lease let _ok = perform rotate_token_revoked() on {
     Rejected => {
       token_state = Revoked;
@@ -153,7 +308,7 @@ flow release_lease() requires instance_state == Active && token_state == Bound &
     Ambiguous => {
       ambiguous_op = true;
       token_state = Revoked;
-      lease_clock = Expired;
+      lease_clock = Uncertain;
       instance_state = Ready;
       return Err("release_ambiguous");
     }
@@ -164,7 +319,9 @@ flow release_lease() requires instance_state == Active && token_state == Bound &
   return Ok();
 }
 
-flow begin_snapshot() requires instance_state == Ready && provisioned_rank == 1 && tombstoned_rank == 0 && !ambiguous_op {
+flow begin_snapshot()
+  requires instance_state == Ready && provisioned_rank == 1 && tombstoned_rank == 0 && !ambiguous_op {
+  lease_clock = Expired;
   instance_state = Snapshotting;
   @snapshot_env let _ok = perform snapshot_workspace() on {
     Rejected => {
@@ -178,14 +335,41 @@ flow begin_snapshot() requires instance_state == Ready && provisioned_rank == 1 
       return Err("snapshot_ambiguous");
     }
   };
+  instance_state = Hibernated;
+  return Ok();
+}
+
+flow hydrate_from_snapshot()
+  requires instance_state == Hibernated && provisioned_rank == 1 && tombstoned_rank == 0 && !ambiguous_op {
+  instance_state = Hydrating;
+  @hydrate_env let _ok = perform hydrate_workspace() on {
+    Rejected => {
+      resolved_artifact = None;
+      prep_mode = Unselected;
+      instance_state = Tombstoned;
+      tombstoned_rank = 1;
+      token_state = Revoked;
+      lease_clock = Expired;
+      return Err("hydrate_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      token_state = Revoked;
+      lease_clock = Expired;
+      return Err("hydrate_ambiguous");
+    }
+  };
   instance_state = Ready;
   return Ok();
 }
 
-flow reconcile_probe() requires ambiguous_op && tombstoned_rank == 0 {
+flow reconcile_probe()
+  requires ambiguous_op && tombstoned_rank == 0 {
   @probe_env let healthy = perform probe_instance_health() on {
     Rejected => {
       ambiguous_op = false;
+      resolved_artifact = None;
+      prep_mode = Unselected;
       token_state = Revoked;
       lease_clock = Expired;
       instance_state = Tombstoned;
@@ -195,6 +379,8 @@ flow reconcile_probe() requires ambiguous_op && tombstoned_rank == 0 {
     Ambiguous => {
       // Fail-closed: ambiguous probe cannot prove sandbox isolation, so tombstone irreversibly
       ambiguous_op = false;
+      resolved_artifact = None;
+      prep_mode = Unselected;
       token_state = Revoked;
       lease_clock = Expired;
       instance_state = Tombstoned;
@@ -203,18 +389,24 @@ flow reconcile_probe() requires ambiguous_op && tombstoned_rank == 0 {
     }
   };
   ambiguous_op = false;
+  resolved_artifact = None;
   token_state = Revoked;
   lease_clock = Expired;
-  if healthy {
+  if healthy && provisioned_rank == 1 {
+    prep_mode = Booted;
     instance_state = Ready;
   } else {
+    prep_mode = Unselected;
     instance_state = Tombstoned;
     tombstoned_rank = 1;
   }
   return Ok();
 }
 
-flow tombstone() requires provisioned_rank == 1 && instance_state != Destroying && tombstoned_rank == 0 {
+flow tombstone()
+  requires (provisioned_rank == 1 || instance_state == PreparingLayers || instance_state == LayersReady) && instance_state != Destroying && tombstoned_rank == 0 {
+  resolved_artifact = None;
+  prep_mode = Unselected;
   instance_state = Destroying;
   token_state = Revoked;
   lease_clock = Expired;

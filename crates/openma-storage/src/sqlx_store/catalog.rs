@@ -61,7 +61,7 @@ macro_rules! impl_sqlx_catalog_methods {
             ) -> Result<Option<AgentRecord>, StorageError> {
                 let d = $dialect;
                 let sql = format!(
-                    "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version, \
+                    "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version, a.archived_at_ms, \
                             v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms \
                      FROM agents a \
                      JOIN agent_versions v ON v.workspace_id = a.workspace_id AND v.agent_id = a.agent_id AND v.version = a.latest_version \
@@ -88,6 +88,7 @@ macro_rules! impl_sqlx_catalog_methods {
                         model: get_text(&row, "model")?,
                         harness: get_text(&row, "harness")?,
                         spec,
+                        archived_at_ms: row.try_get("archived_at_ms").map_err(map_db_err)?,
                         created_at_ms: row.get("created_at_ms"),
                         updated_at_ms: row.get("updated_at_ms"),
                     })
@@ -101,7 +102,7 @@ macro_rules! impl_sqlx_catalog_methods {
             ) -> Result<Vec<AgentRecord>, StorageError> {
                 let d = $dialect;
                 let sql = format!(
-                    "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version, \
+                    "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version, a.archived_at_ms, \
                             v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms \
                      FROM agents a \
                      JOIN agent_versions v ON v.workspace_id = a.workspace_id AND v.agent_id = a.agent_id AND v.version = a.latest_version \
@@ -128,11 +129,165 @@ macro_rules! impl_sqlx_catalog_methods {
                             model: get_text(&row, "model")?,
                             harness: get_text(&row, "harness")?,
                             spec,
+                            archived_at_ms: row.try_get("archived_at_ms").map_err(map_db_err)?,
                             created_at_ms: row.get("created_at_ms"),
                             updated_at_ms: row.get("updated_at_ms"),
                         })
                     })
                     .collect()
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub(super) async fn c_update_agent(
+                &self,
+                workspace_id: &str,
+                agent_id: &str,
+                name: Option<&str>,
+                provider: Option<&str>,
+                model: Option<&str>,
+                harness: Option<&str>,
+                spec: Option<serde_json::Value>,
+                now_ms: i64,
+            ) -> Result<Option<AgentRecord>, StorageError> {
+                let Some(cur) = self.c_get_agent(workspace_id, agent_id).await? else {
+                    return Ok(None);
+                };
+                let d = $dialect;
+                let next_ver = cur.version + 1;
+                let next_name = name.unwrap_or(&cur.name).to_string();
+                let next_provider = provider.unwrap_or(&cur.provider).to_string();
+                let next_model = model.unwrap_or(&cur.model).to_string();
+                let next_harness = harness.unwrap_or(&cur.harness).to_string();
+                let next_spec = spec.unwrap_or(cur.spec);
+                let upd_sql = format!(
+                    "UPDATE agents SET name = {p1}, latest_version = {p2}, updated_at_ms = {p3} \
+                     WHERE workspace_id = {p4} AND agent_id = {p5} AND latest_version = {p6}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                    p5 = p(d, 5),
+                    p6 = p(d, 6),
+                );
+                let ins_v_sql = format!(
+                    "INSERT INTO agent_versions (workspace_id, agent_id, version, provider, model, harness, spec_json, created_at_ms) \
+                     VALUES ({p1}, {p2}, {p3}, {p4}, {p5}, {p6}, {p7}, {p8})",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                    p5 = p(d, 5),
+                    p6 = p(d, 6),
+                    p7 = p(d, 7),
+                    p8 = p(d, 8),
+                );
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+                let res = sqlx::query(&upd_sql)
+                    .bind(&next_name)
+                    .bind(next_ver as i64)
+                    .bind(now_ms)
+                    .bind(workspace_id)
+                    .bind(agent_id)
+                    .bind(cur.version as i64)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                if res.rows_affected() != 1 {
+                    tx.rollback().await.map_err(map_db_err)?;
+                    return Err(StorageError::CasConflict {
+                        entity: "agents",
+                        detail: format!("concurrent agent version update on {agent_id}"),
+                    });
+                }
+                sqlx::query(&ins_v_sql)
+                    .bind(workspace_id)
+                    .bind(agent_id)
+                    .bind(next_ver as i64)
+                    .bind(&next_provider)
+                    .bind(&next_model)
+                    .bind(&next_harness)
+                    .bind(next_spec.to_string())
+                    .bind(now_ms)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(Some(AgentRecord {
+                    workspace_id: workspace_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    name: next_name,
+                    version: next_ver,
+                    provider: next_provider,
+                    model: next_model,
+                    harness: next_harness,
+                    spec: next_spec,
+                    archived_at_ms: cur.archived_at_ms,
+                    created_at_ms: cur.created_at_ms,
+                    updated_at_ms: now_ms,
+                }))
+            }
+
+            pub(super) async fn c_list_agent_versions(
+                &self,
+                workspace_id: &str,
+                agent_id: &str,
+            ) -> Result<Vec<AgentVersionRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, agent_id, version, provider, model, harness, spec_json, created_at_ms \
+                     FROM agent_versions WHERE workspace_id = {p1} AND agent_id = {p2} ORDER BY version ASC",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let rows = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(agent_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                rows.into_iter()
+                    .map(|row| {
+                        let raw = get_text(&row, "spec_json")?;
+                        let spec = serde_json::from_str(&raw)
+                            .map_err(|e| StorageError::Backend(e.to_string()))?;
+                        Ok(AgentVersionRecord {
+                            workspace_id: get_text(&row, "workspace_id")?,
+                            agent_id: get_text(&row, "agent_id")?,
+                            version: row.get::<i64, _>("version") as u64,
+                            provider: get_text(&row, "provider")?,
+                            model: get_text(&row, "model")?,
+                            harness: get_text(&row, "harness")?,
+                            spec,
+                            created_at_ms: row.get("created_at_ms"),
+                        })
+                    })
+                    .collect()
+            }
+
+            pub(super) async fn c_archive_agent(
+                &self,
+                workspace_id: &str,
+                agent_id: &str,
+                now_ms: i64,
+            ) -> Result<Option<AgentRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "UPDATE agents SET archived_at_ms = {p1}, updated_at_ms = {p2} \
+                     WHERE workspace_id = {p3} AND agent_id = {p4} AND archived_at_ms IS NULL",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                );
+                sqlx::query(&sql)
+                    .bind(now_ms)
+                    .bind(now_ms)
+                    .bind(workspace_id)
+                    .bind(agent_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                self.c_get_agent(workspace_id, agent_id).await
             }
 
             pub(super) async fn c_create_session(
@@ -238,6 +393,98 @@ macro_rules! impl_sqlx_catalog_methods {
                     .collect()
             }
 
+            pub(super) async fn c_update_session(
+                &self,
+                workspace_id: &str,
+                session_id: &str,
+                config: serde_json::Value,
+                now_ms: i64,
+            ) -> Result<Option<SessionRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "UPDATE sessions SET config_json = {p1}, updated_at_ms = {p2} \
+                     WHERE workspace_id = {p3} AND session_id = {p4}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                );
+                let res = sqlx::query(&sql)
+                    .bind(config.to_string())
+                    .bind(now_ms)
+                    .bind(workspace_id)
+                    .bind(session_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                if res.rows_affected() == 0 {
+                    return Ok(None);
+                }
+                self.c_get_session(workspace_id, session_id).await
+            }
+
+            pub(super) async fn c_archive_session(
+                &self,
+                workspace_id: &str,
+                session_id: &str,
+                now_ms: i64,
+            ) -> Result<Option<SessionRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "UPDATE sessions SET status = 'archived', updated_at_ms = {p1} \
+                     WHERE workspace_id = {p2} AND session_id = {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let res = sqlx::query(&sql)
+                    .bind(now_ms)
+                    .bind(workspace_id)
+                    .bind(session_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                if res.rows_affected() == 0 {
+                    return Ok(None);
+                }
+                self.c_get_session(workspace_id, session_id).await
+            }
+
+            pub(super) async fn c_delete_session(
+                &self,
+                workspace_id: &str,
+                session_id: &str,
+            ) -> Result<bool, StorageError> {
+                let d = $dialect;
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+                for tbl in ["session_events", "session_thread_leases", "session_threads"] {
+                    let sql = format!(
+                        "DELETE FROM {tbl} WHERE workspace_id = {p1} AND session_id = {p2}",
+                        p1 = p(d, 1),
+                        p2 = p(d, 2),
+                    );
+                    sqlx::query(&sql)
+                        .bind(workspace_id)
+                        .bind(session_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_db_err)?;
+                }
+                let del_s = format!(
+                    "DELETE FROM sessions WHERE workspace_id = {p1} AND session_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let res = sqlx::query(&del_s)
+                    .bind(workspace_id)
+                    .bind(session_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(res.rows_affected() > 0)
+            }
+
             pub(super) async fn c_upsert_bond(&self, bond: BondRecord) -> Result<BondRecord, StorageError> {
                 let sql = upsert_bond_sql($dialect);
                 sqlx::query(&sql)
@@ -253,6 +500,42 @@ macro_rules! impl_sqlx_catalog_methods {
                     .await
                     .map_err(map_db_err)?;
                 Ok(bond)
+            }
+
+            pub(super) async fn c_get_bond(
+                &self,
+                workspace_id: &str,
+                bond_id: &str,
+            ) -> Result<Option<BondRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms \
+                     FROM bonds WHERE workspace_id = {p1} AND bond_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let opt = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(bond_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                opt.map(|row| {
+                    let raw = get_text(&row, "config_json")?;
+                    let config = serde_json::from_str(&raw)
+                        .map_err(|e| StorageError::Backend(e.to_string()))?;
+                    Ok(BondRecord {
+                        workspace_id: get_text(&row, "workspace_id")?,
+                        bond_id: get_text(&row, "bond_id")?,
+                        kind: get_text(&row, "kind")?,
+                        endpoint: get_text(&row, "endpoint")?,
+                        config,
+                        status: get_text(&row, "status")?,
+                        created_at_ms: row.get("created_at_ms"),
+                        updated_at_ms: row.get("updated_at_ms"),
+                    })
+                })
+                .transpose()
             }
 
             pub(super) async fn c_list_bonds(&self, workspace_id: &str) -> Result<Vec<BondRecord>, StorageError> {
@@ -285,6 +568,26 @@ macro_rules! impl_sqlx_catalog_methods {
                         })
                     })
                     .collect()
+            }
+
+            pub(super) async fn c_delete_bond(
+                &self,
+                workspace_id: &str,
+                bond_id: &str,
+            ) -> Result<bool, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "DELETE FROM bonds WHERE workspace_id = {p1} AND bond_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let res = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(bond_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(res.rows_affected() > 0)
             }
 
 
@@ -436,6 +739,69 @@ macro_rules! impl_sqlx_catalog_methods {
                     });
                 }
                 Ok(out)
+            }
+
+            pub(super) async fn c_update_vault(
+                &self,
+                workspace_id: &str,
+                vault_id: &str,
+                name: &str,
+                now_ms: i64,
+            ) -> Result<Option<VaultRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "UPDATE vaults SET name = {p1}, updated_at_ms = {p2} \
+                     WHERE workspace_id = {p3} AND vault_id = {p4}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                );
+                let res = sqlx::query(&sql)
+                    .bind(name)
+                    .bind(now_ms)
+                    .bind(workspace_id)
+                    .bind(vault_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                if res.rows_affected() == 0 {
+                    return Ok(None);
+                }
+                self.c_get_vault(workspace_id, vault_id).await
+            }
+
+            pub(super) async fn c_delete_vault(
+                &self,
+                workspace_id: &str,
+                vault_id: &str,
+            ) -> Result<bool, StorageError> {
+                let d = $dialect;
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+                let del_c = format!(
+                    "DELETE FROM credentials WHERE workspace_id = {p1} AND vault_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                sqlx::query(&del_c)
+                    .bind(workspace_id)
+                    .bind(vault_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                let del_v = format!(
+                    "DELETE FROM vaults WHERE workspace_id = {p1} AND vault_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let res = sqlx::query(&del_v)
+                    .bind(workspace_id)
+                    .bind(vault_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(res.rows_affected() > 0)
             }
 
             pub(super) async fn c_upsert_credential(

@@ -1,28 +1,86 @@
 /**
- * Built-in zero-dep InMemory SandboxAdapterPort implementing the exact v1/v2 TS
+ * Built-in zero-dep InMemory SandboxAdapterPort implementing the exact v2 TS
  * cloud sandbox bridge contract (reference oracle & local sidecar test provider).
  *
- * Real cloud SDKs (E2B / Modal / Daytona / Cloudflare Sandbox / OpenSandbox) plug into
- * `EnvironmentBondBridge` by implementing the exact same 6 async methods.
+ * Supports:
+ * - Strategy-driven BuildKit / Snapshot layered materialization (`buildLayer`, `buildkitAvailable`)
+ * - Starting instances directly from a resolved BuildKit/Snapshot layer artifact (`artifactRef`)
+ * - Snapshot / Hibernate / Hydrate lifecycle
+ * - Real cloud SDKs (E2B / Modal / Daytona / Cloudflare Sandbox / OpenSandbox / Docker BuildKit)
+ *   plug into `EnvironmentBondBridge` by implementing the exact same async methods.
  */
 export class InMemorySandboxAdapter {
-  constructor(providerName = "memory-ts-bridge") {
+  constructor(providerName = "memory-ts-bridge", { buildkitAvailable = true } = {}) {
     this.providerName = providerName;
-    /** @type {Map<string, { files: Map<string, string>, meta: Record<string, unknown>, snapshots: number }>} */
+    this.buildkitAvailable = Boolean(buildkitAvailable);
+    this.layerBuilds = 0;
+    /** @type {Map<string, { files: Map<string, string>, meta: Record<string, unknown>, snapshots: number, hibernatedSnapshotId: string | null }>} */
     this.instances = new Map();
+    /** @type {Map<string, { artifactRef: string, backend: string, files: Map<string, string>, layerKey: string }>} */
+    this.layers = new Map();
   }
 
-  async createInstance({ instanceId, templateId, workspaceId, sessionId, mountMemoryStores }) {
+  async buildLayer({ layer, parentArtifactRef, backend }) {
+    this.layerBuilds += 1;
+    const files = new Map();
+    if (parentArtifactRef) {
+      const parent = this.layers.get(parentArtifactRef);
+      if (parent) {
+        for (const [k, v] of parent.files.entries()) files.set(k, v);
+      }
+    }
+    files.set(
+      `.openma_layer_${layer.kind}.json`,
+      JSON.stringify({
+        layer_key: layer.layer_key,
+        parent_layer_key: layer.parent_layer_key ?? null,
+        kind: layer.kind,
+        backend,
+        descriptor: layer.descriptor ?? {},
+      }),
+    );
+    if (layer.kind === "github_repo_overlay") {
+      const mount = layer.descriptor?.mount_path || "repo";
+      files.set(
+        `${mount}/.openma_repo_overlay.json`,
+        JSON.stringify({
+          url: layer.descriptor?.url,
+          resolved_commit_sha: layer.descriptor?.resolved_commit_sha,
+          secrets_scrubbed: true,
+        }),
+      );
+    }
+    const artifactRef = `${backend}://${layer.layer_key}`;
+    this.layers.set(artifactRef, { artifactRef, backend, files, layerKey: layer.layer_key });
+    return { artifactRef, backend, secretsScrubbed: true };
+  }
+
+  async createInstance({
+    instanceId,
+    templateId,
+    workspaceId,
+    sessionId,
+    mountMemoryStores,
+    resolvedArtifactRef = null,
+  }) {
+    const files = new Map();
+    if (resolvedArtifactRef && this.layers.has(resolvedArtifactRef)) {
+      for (const [k, v] of this.layers.get(resolvedArtifactRef).files.entries()) {
+        files.set(k, v);
+      }
+    }
     this.instances.set(instanceId, {
-      files: new Map(),
+      files,
       meta: {
         provider: this.providerName,
         templateId,
         workspaceId,
         sessionId,
         mountMemoryStores: [...mountMemoryStores],
+        resolvedArtifactRef,
       },
       snapshots: 0,
+      hibernatedSnapshotId: null,
     });
     return { metadata: this.instances.get(instanceId).meta };
   }
@@ -84,7 +142,16 @@ export class InMemorySandboxAdapter {
     const inst = this.instances.get(instanceId);
     if (!inst) throw new Error(`unknown instance ${instanceId}`);
     inst.snapshots += 1;
-    return { snapshotId: `snap_${instanceId}_${inst.snapshots}` };
+    const snapshotId = `snap_${instanceId}_${inst.snapshots}`;
+    inst.hibernatedSnapshotId = snapshotId;
+    return { snapshotId };
+  }
+
+  async hydrate(instanceId) {
+    const inst = this.instances.get(instanceId);
+    if (!inst) throw new Error(`unknown instance ${instanceId}`);
+    inst.hibernatedSnapshotId = null;
+    return { hydrated: true };
   }
 
   async destroy(instanceId) {

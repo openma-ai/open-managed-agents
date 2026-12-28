@@ -4,14 +4,35 @@
 
 pub const MODULE_VERSION: u64 = 1;
 
+/// Data-independent host payload carrier (`type ResolvedArtifact = opaque`; erased in BFS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ResolvedArtifact;
+
+/// Associated host payload types for data-independent `opaque` declarations (Wolper erasure).
+pub trait OpaqueTypes: Sized + Clone + core::fmt::Debug {
+    type ResolvedArtifact: Clone + core::fmt::Debug;
+}
+
+/// Default zero-sized opaque carrier matching the formal BFS abstraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct UnitOpaques;
+
+impl OpaqueTypes for UnitOpaques {
+    type ResolvedArtifact = ResolvedArtifact;
+}
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InstanceState {
     Absent,
+    PreparingLayers,
+    LayersReady,
     Provisioning,
     Ready,
     Active,
     Snapshotting,
+    Hibernated,
+    Hydrating,
     Destroying,
     Tombstoned,
 }
@@ -26,13 +47,24 @@ pub enum LeaseClock {
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrepMode {
+    Unselected,
+    LayeredCache,
+    DirectLive,
+    Booted,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TokenState {
     Revoked,
     Bound,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EnvironmentBondLease {
+#[derive(Debug, Clone)]
+pub struct EnvironmentBondLease<O: OpaqueTypes = UnitOpaques> {
+    pub prep_mode: PrepMode,
+    pub resolved_artifact: Option<O::ResolvedArtifact>,
     pub instance_state: InstanceState,
     /// [monotonic]
     pub epoch: u64,
@@ -47,9 +79,11 @@ pub struct EnvironmentBondLease {
     pub ambiguous_op: bool,
 }
 
-impl EnvironmentBondLease {
+impl<O: OpaqueTypes> EnvironmentBondLease<O> {
     pub fn initial() -> Self {
         Self {
+            prep_mode: PrepMode::Unselected,
+            resolved_artifact: None,
             instance_state: InstanceState::Absent,
             epoch: 0u64,
             token_epoch: 0u64,
@@ -65,79 +99,99 @@ impl EnvironmentBondLease {
 /// Explicit durable suspension checkpoints (v1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CheckpointFrame {
-    V1_ProvisionEnv,
+    V1_ResolveLayers,
+    V1_ProvisionLayered,
+    V1_ProvisionDirect,
     V1_ClaimEnvLease,
+    V1_RenewEnvLease,
     V1_ReleaseEnvLease,
     V1_SnapshotEnv,
+    V1_HydrateEnv,
     V1_ProbeEnv,
     V1_DestroyEnv,
 }
 
-pub fn check_state_invariants(state: &EnvironmentBondLease) -> Result<(), (&'static str, &'static str)> {
+pub fn check_state_invariants<O: OpaqueTypes>(state: &EnvironmentBondLease<O>) -> Result<(), (&'static str, &'static str)> {
     if !((!((state.token_state == TokenState::Bound)) || ((((((((state.instance_state == InstanceState::Active) && (state.lease_clock == LeaseClock::Valid)) && (state.epoch >= 1u64)) && (state.token_epoch == state.epoch)) && (state.provisioned_rank == 1u64)) && (state.tombstoned_rank == 0u64)) && !(state.ambiguous_op))))) {
         return Err(("INV_EBL_TOKEN_BOUND_ONLY_WHEN_ACTIVE", "Bound sandbox token exists only for an Active valid lease at current epoch"));
     }
     if !((!((state.instance_state == InstanceState::Active)) || ((((((((state.token_state == TokenState::Bound) && (state.lease_clock == LeaseClock::Valid)) && (state.epoch >= 1u64)) && (state.token_epoch == state.epoch)) && (state.provisioned_rank == 1u64)) && (state.tombstoned_rank == 0u64)) && !(state.ambiguous_op))))) {
         return Err(("INV_EBL_ACTIVE_REQUIRES_BOUND_TOKEN", "Active instance always has a valid lease and current-epoch bound token"));
     }
-    if !(((!((state.instance_state == InstanceState::Absent)) || ((((state.provisioned_rank == 0u64) && (state.epoch == 0u64)) && !(state.ambiguous_op)))) && (!((((state.instance_state == InstanceState::Ready) || (state.instance_state == InstanceState::Active)) || (state.instance_state == InstanceState::Snapshotting))) || ((state.provisioned_rank == 1u64))))) {
-        return Err(("INV_EBL_PROVISION_MONOTONIC", "Ready, Active, and Snapshotting require provisioned_rank == 1 and never resurrect Absent"));
+    if !(((((!((state.instance_state == InstanceState::Absent)) || (((state.prep_mode == PrepMode::Unselected) && (state.resolved_artifact.is_none())))) && (!((state.instance_state == InstanceState::LayersReady)) || ((((((state.prep_mode == PrepMode::LayeredCache) && (state.resolved_artifact.is_some())) && (state.provisioned_rank == 0u64)) && (state.tombstoned_rank == 0u64)) && !(state.ambiguous_op))))) && (!((state.instance_state == InstanceState::Provisioning)) || ((((state.prep_mode == PrepMode::DirectLive) && (state.resolved_artifact.is_none())) || ((state.prep_mode == PrepMode::LayeredCache) && (state.resolved_artifact.is_some())))))) && (!((((((state.instance_state == InstanceState::Ready) || (state.instance_state == InstanceState::Active)) || (state.instance_state == InstanceState::Snapshotting)) || (state.instance_state == InstanceState::Hibernated)) || (state.instance_state == InstanceState::Hydrating))) || (((state.prep_mode == PrepMode::Booted) && (state.resolved_artifact.is_none())))))) {
+        return Err(("INV_EBL_STRATEGY_BEFORE_PROVISION", "LayeredCache strategy must resolve a Single-Flight BuildKit/Snapshot artifact before Provisioning; DirectLive explicitly carries no cached artifact; Booted consumes artifact cleanly"));
+    }
+    if !((((!((state.instance_state == InstanceState::Absent)) || (((((state.provisioned_rank == 0u64) && (state.epoch == 0u64)) && !(state.ambiguous_op)) && (state.tombstoned_rank == 0u64)))) && (!((state.instance_state == InstanceState::PreparingLayers)) || ((((state.provisioned_rank == 0u64) && (state.epoch == 0u64)) && (state.tombstoned_rank == 0u64))))) && (!(((((((state.instance_state == InstanceState::Provisioning) || (state.instance_state == InstanceState::Ready)) || (state.instance_state == InstanceState::Active)) || (state.instance_state == InstanceState::Snapshotting)) || (state.instance_state == InstanceState::Hibernated)) || (state.instance_state == InstanceState::Hydrating))) || (((state.provisioned_rank == 1u64) && (state.tombstoned_rank == 0u64)))))) {
+        return Err(("INV_EBL_PROVISION_MONOTONIC", "Warm, Active, and Hibernated states require provisioned_rank == 1 and never resurrect Absent"));
     }
     if !((state.token_epoch <= state.epoch)) {
         return Err(("INV_EBL_TOKEN_EPOCH_BOUNDED", "Token epoch never exceeds lease epoch"));
     }
-    if !(((!((state.instance_state == InstanceState::Tombstoned)) || (((((state.tombstoned_rank == 1u64) && (state.token_state == TokenState::Revoked)) && (state.lease_clock == LeaseClock::Expired)) && !(state.ambiguous_op)))) && (!((state.tombstoned_rank == 1u64)) || ((state.instance_state == InstanceState::Tombstoned))))) {
-        return Err(("INV_EBL_TOMBSTONED_ABSORBING", "Tombstoned matches CALM tombstoned_rank == 1 and holds no live token, valid lease, or ambiguity"));
+    if !(((!((state.instance_state == InstanceState::Tombstoned)) || ((((((state.tombstoned_rank == 1u64) && (state.token_state == TokenState::Revoked)) && (state.lease_clock == LeaseClock::Expired)) && (state.resolved_artifact.is_none())) && !(state.ambiguous_op)))) && (!((state.tombstoned_rank == 1u64)) || ((state.instance_state == InstanceState::Tombstoned))))) {
+        return Err(("INV_EBL_TOMBSTONED_ABSORBING", "Tombstoned matches CALM tombstoned_rank == 1 and holds no live token, valid lease, artifact, or ambiguity"));
     }
-    if !((!(state.ambiguous_op) || ((((((state.token_state == TokenState::Revoked) && (state.lease_clock == LeaseClock::Expired)) && (state.instance_state != InstanceState::Active)) && (state.instance_state != InstanceState::Absent)) && (state.instance_state != InstanceState::Tombstoned))))) {
-        return Err(("INV_EBL_AMBIGUOUS_REVOKES_TOKEN", "Pending Ambiguous operation always revokes token and excludes Active, Absent, and Tombstoned"));
+    if !((!(state.ambiguous_op) || (((((((state.token_state == TokenState::Revoked) && (state.lease_clock != LeaseClock::Valid)) && (state.instance_state != InstanceState::Active)) && (state.instance_state != InstanceState::Absent)) && (state.instance_state != InstanceState::LayersReady)) && (state.instance_state != InstanceState::Tombstoned))))) {
+        return Err(("INV_EBL_AMBIGUOUS_REVOKES_TOKEN", "Pending Ambiguous operation always revokes token and excludes Active, Absent, LayersReady, and Tombstoned"));
     }
     Ok(())
 }
 
-impl EnvironmentBondLease {
+impl<O: OpaqueTypes> EnvironmentBondLease<O> {
     pub fn check_invariants(&self) -> Result<(), (&'static str, &'static str)> {
         check_state_invariants(self)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Effect {
+#[derive(Debug, Clone)]
+pub enum Effect<O: OpaqueTypes = UnitOpaques> {
     CasClaimEnvLease,
+    CasRenewEnvLease,
     DestroyInstance,
+    HydrateWorkspace,
     ProbeInstanceHealth,
-    ProvisionInstance,
+    ProvisionInstance {
+        artifact: Option<O::ResolvedArtifact>,
+    },
+    ResolveLayerStack,
     RotateTokenRevoked,
     SnapshotWorkspace,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum EffectOutcome {
+#[derive(Debug, Clone)]
+pub enum EffectOutcome<O: OpaqueTypes = UnitOpaques> {
     CasClaimEnvLeaseOk(bool),
+    CasRenewEnvLeaseOk(bool),
     DestroyInstanceOk(bool),
+    HydrateWorkspaceOk(bool),
     ProbeInstanceHealthOk(bool),
     ProvisionInstanceOk(bool),
+    ResolveLayerStackOk(O::ResolvedArtifact),
     RotateTokenRevokedOk(bool),
     SnapshotWorkspaceOk(bool),
     Rejected,
     Ambiguous,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Input {
-    StartBeginProvision,
+#[derive(Debug, Clone)]
+pub enum Input<O: OpaqueTypes = UnitOpaques> {
+    StartPrepareLayers,
+    StartBeginProvisionLayered,
+    StartBeginProvisionDirect,
     StartClaimLease,
+    StartRenewLease,
+    StartMarkClockUncertain,
     StartDriftOrExpireLease,
     StartReleaseLease,
     StartBeginSnapshot,
+    StartHydrateFromSnapshot,
     StartReconcileProbe,
     StartTombstone,
-    Resume(EffectOutcome),
+    Resume(EffectOutcome<O>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StepOutput {
-    pub effects: Vec<Effect>,
+#[derive(Debug, Clone)]
+pub struct StepOutput<O: OpaqueTypes = UnitOpaques> {
+    pub effects: Vec<Effect<O>>,
     pub finished: Option<Result<(), &'static str>>,
 }
 
@@ -154,32 +208,49 @@ pub struct ViolationEvent {
     pub description: &'static str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Machine {
-    pub state: EnvironmentBondLease,
+#[derive(Debug, Clone)]
+pub struct Machine<O: OpaqueTypes = UnitOpaques> {
+    pub state: EnvironmentBondLease<O>,
     pub active_frame: Option<CheckpointFrame>,
 }
 
-impl Default for Machine {
-    fn default() -> Self { Self::new() }
+impl<O: OpaqueTypes> Default for Machine<O> {
+    fn default() -> Self { Self::with_opaques() }
 }
 
-fn outcome_matches_frame(frame: &CheckpointFrame, outcome: &EffectOutcome) -> bool {
+fn outcome_matches_frame<O: OpaqueTypes>(frame: &CheckpointFrame, outcome: &EffectOutcome<O>) -> bool {
     match (frame, outcome) {
-        (CheckpointFrame::V1_ProvisionEnv, EffectOutcome::ProvisionInstanceOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
+        (CheckpointFrame::V1_ResolveLayers, EffectOutcome::ResolveLayerStackOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
+        (CheckpointFrame::V1_ProvisionLayered, EffectOutcome::ProvisionInstanceOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
+        (CheckpointFrame::V1_ProvisionDirect, EffectOutcome::ProvisionInstanceOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
         (CheckpointFrame::V1_ClaimEnvLease, EffectOutcome::CasClaimEnvLeaseOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
+        (CheckpointFrame::V1_RenewEnvLease, EffectOutcome::CasRenewEnvLeaseOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
         (CheckpointFrame::V1_ReleaseEnvLease, EffectOutcome::RotateTokenRevokedOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
         (CheckpointFrame::V1_SnapshotEnv, EffectOutcome::SnapshotWorkspaceOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
+        (CheckpointFrame::V1_HydrateEnv, EffectOutcome::HydrateWorkspaceOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
         (CheckpointFrame::V1_ProbeEnv, EffectOutcome::ProbeInstanceHealthOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
         (CheckpointFrame::V1_DestroyEnv, EffectOutcome::DestroyInstanceOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
         _ => false,
     }
 }
 
-impl Machine {
+impl Machine<UnitOpaques> {
     pub fn new() -> Self {
+        Self::with_opaques()
+    }
+}
+
+impl<O: OpaqueTypes> Machine<O> {
+    pub fn with_opaques() -> Self {
         Self {
             state: EnvironmentBondLease::initial(),
+            active_frame: None,
+        }
+    }
+
+    pub fn from_state(state: EnvironmentBondLease<O>) -> Self {
+        Self {
+            state,
             active_frame: None,
         }
     }
@@ -190,34 +261,80 @@ impl Machine {
 
     /// Zero-allocation in-place `&mut self` transition step.
     /// Emits effects directly to stack callback `emit` (0 heap allocations on bitmask/scalar cores).
-    pub fn step_into<F: FnMut(Effect)>(&mut self, input: Input, mut emit: F) -> Result<Option<Result<(), &'static str>>, &'static str> {
+    pub fn step_into<F: FnMut(Effect<O>)>(&mut self, input: Input<O>, mut emit: F) -> Result<Option<Result<(), &'static str>>, &'static str> {
         let __prev_epoch = self.state.epoch;
         let __prev_token_epoch = self.state.token_epoch;
         let __prev_provisioned_rank = self.state.provisioned_rank;
         let __prev_tombstoned_rank = self.state.tombstoned_rank;
         let mut finished: Option<Result<(), &'static str>> = None;
         match input {
-            Input::StartBeginProvision => {
+            Input::StartPrepareLayers => {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
                 if !(((((self.state.instance_state == InstanceState::Absent) && (self.state.provisioned_rank == 0u64)) && (self.state.tombstoned_rank == 0u64)) && !(self.state.ambiguous_op))) {
                     return Err("precondition not satisfied");
                 }
+                self.state.instance_state = InstanceState::PreparingLayers;
+                emit(Effect::ResolveLayerStack);
+                self.active_frame = Some(CheckpointFrame::V1_ResolveLayers);
+            }
+            Input::StartBeginProvisionLayered => {
+                if self.active_frame.is_some() {
+                    return Err("flow already in progress");
+                }
+                if !((((((self.state.instance_state == InstanceState::LayersReady) && (self.state.resolved_artifact.is_some())) && (self.state.provisioned_rank == 0u64)) && (self.state.tombstoned_rank == 0u64)) && !(self.state.ambiguous_op))) {
+                    return Err("precondition not satisfied");
+                }
                 self.state.instance_state = InstanceState::Provisioning;
                 self.state.provisioned_rank = 1u64;
-                emit(Effect::ProvisionInstance);
-                self.active_frame = Some(CheckpointFrame::V1_ProvisionEnv);
+                emit(Effect::ProvisionInstance { artifact: self.state.resolved_artifact.clone() });
+                self.active_frame = Some(CheckpointFrame::V1_ProvisionLayered);
+            }
+            Input::StartBeginProvisionDirect => {
+                if self.active_frame.is_some() {
+                    return Err("flow already in progress");
+                }
+                if !((((((self.state.instance_state == InstanceState::Absent) && (self.state.prep_mode == PrepMode::Unselected)) && (self.state.provisioned_rank == 0u64)) && (self.state.tombstoned_rank == 0u64)) && !(self.state.ambiguous_op))) {
+                    return Err("precondition not satisfied");
+                }
+                self.state.prep_mode = PrepMode::DirectLive;
+                self.state.instance_state = InstanceState::Provisioning;
+                self.state.provisioned_rank = 1u64;
+                emit(Effect::ProvisionInstance { artifact: None });
+                self.active_frame = Some(CheckpointFrame::V1_ProvisionDirect);
             }
             Input::StartClaimLease => {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !((((((self.state.instance_state == InstanceState::Ready) && (self.state.provisioned_rank == 1u64)) && (self.state.tombstoned_rank == 0u64)) && !(self.state.ambiguous_op)) && (self.state.epoch < 3u64))) {
+                if !((((((self.state.instance_state == InstanceState::Ready) && (self.state.provisioned_rank == 1u64)) && (self.state.tombstoned_rank == 0u64)) && !(self.state.ambiguous_op)) && (self.state.epoch < 2u64))) {
                     return Err("precondition not satisfied");
                 }
                 emit(Effect::CasClaimEnvLease);
                 self.active_frame = Some(CheckpointFrame::V1_ClaimEnvLease);
+            }
+            Input::StartRenewLease => {
+                if self.active_frame.is_some() {
+                    return Err("flow already in progress");
+                }
+                if !(((((self.state.instance_state == InstanceState::Active) && (self.state.token_state == TokenState::Bound)) && (self.state.lease_clock == LeaseClock::Valid)) && !(self.state.ambiguous_op))) {
+                    return Err("precondition not satisfied");
+                }
+                emit(Effect::CasRenewEnvLease);
+                self.active_frame = Some(CheckpointFrame::V1_RenewEnvLease);
+            }
+            Input::StartMarkClockUncertain => {
+                if self.active_frame.is_some() {
+                    return Err("flow already in progress");
+                }
+                if !(((self.state.instance_state == InstanceState::Active) && (self.state.lease_clock == LeaseClock::Valid))) {
+                    return Err("precondition not satisfied");
+                }
+                self.state.lease_clock = LeaseClock::Uncertain;
+                self.state.token_state = TokenState::Revoked;
+                self.state.instance_state = InstanceState::Ready;
+                finished = Some(Ok(()));
             }
             Input::StartDriftOrExpireLease => {
                 if self.active_frame.is_some() {
@@ -248,9 +365,21 @@ impl Machine {
                 if !(((((self.state.instance_state == InstanceState::Ready) && (self.state.provisioned_rank == 1u64)) && (self.state.tombstoned_rank == 0u64)) && !(self.state.ambiguous_op))) {
                     return Err("precondition not satisfied");
                 }
+                self.state.lease_clock = LeaseClock::Expired;
                 self.state.instance_state = InstanceState::Snapshotting;
                 emit(Effect::SnapshotWorkspace);
                 self.active_frame = Some(CheckpointFrame::V1_SnapshotEnv);
+            }
+            Input::StartHydrateFromSnapshot => {
+                if self.active_frame.is_some() {
+                    return Err("flow already in progress");
+                }
+                if !(((((self.state.instance_state == InstanceState::Hibernated) && (self.state.provisioned_rank == 1u64)) && (self.state.tombstoned_rank == 0u64)) && !(self.state.ambiguous_op))) {
+                    return Err("precondition not satisfied");
+                }
+                self.state.instance_state = InstanceState::Hydrating;
+                emit(Effect::HydrateWorkspace);
+                self.active_frame = Some(CheckpointFrame::V1_HydrateEnv);
             }
             Input::StartReconcileProbe => {
                 if self.active_frame.is_some() {
@@ -266,9 +395,11 @@ impl Machine {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
-                if !((((self.state.provisioned_rank == 1u64) && (self.state.instance_state != InstanceState::Destroying)) && (self.state.tombstoned_rank == 0u64))) {
+                if !((((((self.state.provisioned_rank == 1u64) || (self.state.instance_state == InstanceState::PreparingLayers)) || (self.state.instance_state == InstanceState::LayersReady)) && (self.state.instance_state != InstanceState::Destroying)) && (self.state.tombstoned_rank == 0u64))) {
                     return Err("precondition not satisfied");
                 }
+                self.state.resolved_artifact = None;
+                self.state.prep_mode = PrepMode::Unselected;
                 self.state.instance_state = InstanceState::Destroying;
                 self.state.token_state = TokenState::Revoked;
                 self.state.lease_clock = LeaseClock::Expired;
@@ -283,13 +414,43 @@ impl Machine {
                 }
                 let frame = self.active_frame.take().unwrap();
                 match frame {
-                    CheckpointFrame::V1_ProvisionEnv => {
+                    CheckpointFrame::V1_ResolveLayers => {
+                        match outcome {
+                            EffectOutcome::ResolveLayerStackOk(art) => {
+                                self.state.resolved_artifact = Some(art.clone());
+                                self.state.prep_mode = PrepMode::LayeredCache;
+                                self.state.instance_state = InstanceState::LayersReady;
+                                finished = Some(Ok(()));
+                            }
+                            EffectOutcome::Rejected => {
+                                self.state.resolved_artifact = None;
+                                self.state.prep_mode = PrepMode::Unselected;
+                                self.state.instance_state = InstanceState::Tombstoned;
+                                self.state.tombstoned_rank = 1u64;
+                                self.state.token_state = TokenState::Revoked;
+                                self.state.lease_clock = LeaseClock::Expired;
+                                finished = Some(Err("layer_prep_rejected"));
+                            }
+                            EffectOutcome::Ambiguous => {
+                                self.state.ambiguous_op = true;
+                                self.state.token_state = TokenState::Revoked;
+                                self.state.lease_clock = LeaseClock::Expired;
+                                finished = Some(Err("layer_prep_ambiguous"));
+                            }
+                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        }
+                    }
+                    CheckpointFrame::V1_ProvisionLayered => {
                         match outcome {
                             EffectOutcome::ProvisionInstanceOk(_ok) => {
+                                self.state.resolved_artifact = None;
+                                self.state.prep_mode = PrepMode::Booted;
                                 self.state.instance_state = InstanceState::Ready;
                                 finished = Some(Ok(()));
                             }
                             EffectOutcome::Rejected => {
+                                self.state.resolved_artifact = None;
+                                self.state.prep_mode = PrepMode::Unselected;
                                 self.state.instance_state = InstanceState::Tombstoned;
                                 self.state.tombstoned_rank = 1u64;
                                 self.state.token_state = TokenState::Revoked;
@@ -301,6 +462,32 @@ impl Machine {
                                 self.state.token_state = TokenState::Revoked;
                                 self.state.lease_clock = LeaseClock::Expired;
                                 finished = Some(Err("provision_ambiguous"));
+                            }
+                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        }
+                    }
+                    CheckpointFrame::V1_ProvisionDirect => {
+                        match outcome {
+                            EffectOutcome::ProvisionInstanceOk(_ok) => {
+                                self.state.resolved_artifact = None;
+                                self.state.prep_mode = PrepMode::Booted;
+                                self.state.instance_state = InstanceState::Ready;
+                                finished = Some(Ok(()));
+                            }
+                            EffectOutcome::Rejected => {
+                                self.state.resolved_artifact = None;
+                                self.state.prep_mode = PrepMode::Unselected;
+                                self.state.instance_state = InstanceState::Tombstoned;
+                                self.state.tombstoned_rank = 1u64;
+                                self.state.token_state = TokenState::Revoked;
+                                self.state.lease_clock = LeaseClock::Expired;
+                                finished = Some(Err("provision_direct_rejected"));
+                            }
+                            EffectOutcome::Ambiguous => {
+                                self.state.ambiguous_op = true;
+                                self.state.token_state = TokenState::Revoked;
+                                self.state.lease_clock = LeaseClock::Expired;
+                                finished = Some(Err("provision_direct_ambiguous"));
                             }
                             _ => return Err("mismatched effect outcome for checkpoint"),
                         }
@@ -321,8 +508,29 @@ impl Machine {
                             EffectOutcome::Ambiguous => {
                                 self.state.ambiguous_op = true;
                                 self.state.token_state = TokenState::Revoked;
-                                self.state.lease_clock = LeaseClock::Expired;
+                                self.state.lease_clock = LeaseClock::Uncertain;
                                 finished = Some(Err("claim_ambiguous"));
+                            }
+                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        }
+                    }
+                    CheckpointFrame::V1_RenewEnvLease => {
+                        match outcome {
+                            EffectOutcome::CasRenewEnvLeaseOk(_ok) => {
+                                finished = Some(Ok(()));
+                            }
+                            EffectOutcome::Rejected => {
+                                self.state.token_state = TokenState::Revoked;
+                                self.state.lease_clock = LeaseClock::Expired;
+                                self.state.instance_state = InstanceState::Ready;
+                                finished = Some(Err("renew_rejected"));
+                            }
+                            EffectOutcome::Ambiguous => {
+                                self.state.ambiguous_op = true;
+                                self.state.token_state = TokenState::Revoked;
+                                self.state.lease_clock = LeaseClock::Uncertain;
+                                self.state.instance_state = InstanceState::Ready;
+                                finished = Some(Err("renew_ambiguous"));
                             }
                             _ => return Err("mismatched effect outcome for checkpoint"),
                         }
@@ -344,7 +552,7 @@ impl Machine {
                             EffectOutcome::Ambiguous => {
                                 self.state.ambiguous_op = true;
                                 self.state.token_state = TokenState::Revoked;
-                                self.state.lease_clock = LeaseClock::Expired;
+                                self.state.lease_clock = LeaseClock::Uncertain;
                                 self.state.instance_state = InstanceState::Ready;
                                 finished = Some(Err("release_ambiguous"));
                             }
@@ -354,7 +562,7 @@ impl Machine {
                     CheckpointFrame::V1_SnapshotEnv => {
                         match outcome {
                             EffectOutcome::SnapshotWorkspaceOk(_ok) => {
-                                self.state.instance_state = InstanceState::Ready;
+                                self.state.instance_state = InstanceState::Hibernated;
                                 finished = Some(Ok(()));
                             }
                             EffectOutcome::Rejected => {
@@ -370,15 +578,42 @@ impl Machine {
                             _ => return Err("mismatched effect outcome for checkpoint"),
                         }
                     }
+                    CheckpointFrame::V1_HydrateEnv => {
+                        match outcome {
+                            EffectOutcome::HydrateWorkspaceOk(_ok) => {
+                                self.state.instance_state = InstanceState::Ready;
+                                finished = Some(Ok(()));
+                            }
+                            EffectOutcome::Rejected => {
+                                self.state.resolved_artifact = None;
+                                self.state.prep_mode = PrepMode::Unselected;
+                                self.state.instance_state = InstanceState::Tombstoned;
+                                self.state.tombstoned_rank = 1u64;
+                                self.state.token_state = TokenState::Revoked;
+                                self.state.lease_clock = LeaseClock::Expired;
+                                finished = Some(Err("hydrate_rejected"));
+                            }
+                            EffectOutcome::Ambiguous => {
+                                self.state.ambiguous_op = true;
+                                self.state.token_state = TokenState::Revoked;
+                                self.state.lease_clock = LeaseClock::Expired;
+                                finished = Some(Err("hydrate_ambiguous"));
+                            }
+                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        }
+                    }
                     CheckpointFrame::V1_ProbeEnv => {
                         match outcome {
                             EffectOutcome::ProbeInstanceHealthOk(healthy) => {
                                 self.state.ambiguous_op = false;
+                                self.state.resolved_artifact = None;
                                 self.state.token_state = TokenState::Revoked;
                                 self.state.lease_clock = LeaseClock::Expired;
-                                if healthy {
+                                if (healthy && (self.state.provisioned_rank == 1u64)) {
+                                    self.state.prep_mode = PrepMode::Booted;
                                     self.state.instance_state = InstanceState::Ready;
                                 } else {
+                                    self.state.prep_mode = PrepMode::Unselected;
                                     self.state.instance_state = InstanceState::Tombstoned;
                                     self.state.tombstoned_rank = 1u64;
                                 }
@@ -386,6 +621,8 @@ impl Machine {
                             }
                             EffectOutcome::Rejected => {
                                 self.state.ambiguous_op = false;
+                                self.state.resolved_artifact = None;
+                                self.state.prep_mode = PrepMode::Unselected;
                                 self.state.token_state = TokenState::Revoked;
                                 self.state.lease_clock = LeaseClock::Expired;
                                 self.state.instance_state = InstanceState::Tombstoned;
@@ -394,6 +631,8 @@ impl Machine {
                             }
                             EffectOutcome::Ambiguous => {
                                 self.state.ambiguous_op = false;
+                                self.state.resolved_artifact = None;
+                                self.state.prep_mode = PrepMode::Unselected;
                                 self.state.token_state = TokenState::Revoked;
                                 self.state.lease_clock = LeaseClock::Expired;
                                 self.state.instance_state = InstanceState::Tombstoned;
@@ -449,7 +688,7 @@ impl Machine {
     }
 
     /// Cache-hot Batched-WAL loop helper: executes a batch of inputs with zero heap allocation.
-    pub fn step_batch<I: IntoIterator<Item = Input>, F: FnMut(Effect)>(&mut self, inputs: I, mut emit: F) -> Result<usize, &'static str> {
+    pub fn step_batch<I: IntoIterator<Item = Input<O>>, F: FnMut(Effect<O>)>(&mut self, inputs: I, mut emit: F) -> Result<usize, &'static str> {
         let mut count = 0usize;
         for input in inputs {
             let _ = self.step_into(input, &mut emit)?;
@@ -460,7 +699,7 @@ impl Machine {
 
     /// Unified Online Runtime Verification (RV) monitor: steps the machine and verifies all
     /// O(1) invariants under `OnViolation::Log` (non-blocking) or `OnViolation::FailFast`.
-    pub fn observe<FE: FnMut(Effect), FV: FnMut(ViolationEvent)>(&mut self, input: Input, policy: OnViolation, mut emit: FE, mut on_violation: FV) -> Result<Option<Result<(), &'static str>>, &'static str> {
+    pub fn observe<FE: FnMut(Effect<O>), FV: FnMut(ViolationEvent)>(&mut self, input: Input<O>, policy: OnViolation, mut emit: FE, mut on_violation: FV) -> Result<Option<Result<(), &'static str>>, &'static str> {
         let fin = self.step_into(input, &mut emit)?;
         if let Err((id, desc)) = self.check_invariants() {
             on_violation(ViolationEvent { invariant_id: id, description: desc });
@@ -472,7 +711,7 @@ impl Machine {
     }
 
     /// Convenience `std` wrapper over `step_into` returning `StepOutput`.
-    pub fn step(&mut self, input: Input) -> Result<StepOutput, &'static str> {
+    pub fn step(&mut self, input: Input<O>) -> Result<StepOutput<O>, &'static str> {
         let mut effects = Vec::new();
         let finished = self.step_into(input, |e| effects.push(e))?;
         Ok(StepOutput { effects, finished })
@@ -480,13 +719,13 @@ impl Machine {
 }
 
 /// Thin Port trait isolating impure host I/O from the verified pure core.
-pub trait EnvironmentBondLeasePort {
-    fn execute(&mut self, effect: Effect, state: &mut EnvironmentBondLease) -> EffectOutcome;
+pub trait EnvironmentBondLeasePort<O: OpaqueTypes = UnitOpaques> {
+    fn execute(&mut self, effect: Effect<O>, state: &mut EnvironmentBondLease<O>) -> EffectOutcome<O>;
 }
 
 /// Drive a single flow to quiescence (or error) against any `EnvironmentBondLeasePort` implementation.
-pub fn drive_with_port<P: EnvironmentBondLeasePort>(machine: &mut Machine, start: Input, port: &mut P, max_steps: usize) -> Result<Option<Result<(), &'static str>>, &'static str> {
-    let mut pending: Option<Effect> = None;
+pub fn drive_with_port<O: OpaqueTypes, P: EnvironmentBondLeasePort<O>>(machine: &mut Machine<O>, start: Input<O>, port: &mut P, max_steps: usize) -> Result<Option<Result<(), &'static str>>, &'static str> {
+    let mut pending: Option<Effect<O>> = None;
     let mut fin = machine.step_into(start, |e| pending = Some(e))?;
     let mut steps = 0usize;
     while let Some(eff) = pending.take() {
@@ -498,32 +737,43 @@ pub fn drive_with_port<P: EnvironmentBondLeasePort>(machine: &mut Machine, start
     Ok(fin)
 }
 
-fn default_happy_outcome(effect: &Effect) -> EffectOutcome {
+fn default_happy_outcome<O: OpaqueTypes>(effect: &Effect<O>) -> EffectOutcome<O> where O::ResolvedArtifact: Default {
     match effect {
         Effect::CasClaimEnvLease => EffectOutcome::CasClaimEnvLeaseOk(true),
+        Effect::CasRenewEnvLease => EffectOutcome::CasRenewEnvLeaseOk(true),
         Effect::DestroyInstance => EffectOutcome::DestroyInstanceOk(true),
+        Effect::HydrateWorkspace => EffectOutcome::HydrateWorkspaceOk(true),
         Effect::ProbeInstanceHealth => EffectOutcome::ProbeInstanceHealthOk(true),
-        Effect::ProvisionInstance => EffectOutcome::ProvisionInstanceOk(true),
+        Effect::ProvisionInstance { .. } => EffectOutcome::ProvisionInstanceOk(true),
+        Effect::ResolveLayerStack => EffectOutcome::ResolveLayerStackOk(<O::ResolvedArtifact as Default>::default()),
         Effect::RotateTokenRevoked => EffectOutcome::RotateTokenRevokedOk(true),
         Effect::SnapshotWorkspace => EffectOutcome::SnapshotWorkspaceOk(true),
     }
 }
 
 /// Reference In-Memory Port (Differential Oracle TCK + deterministic fault injection).
-#[derive(Debug, Default)]
-pub struct InMemoryPort {
-    pub scripted: Vec<EffectOutcome>,
+#[derive(Debug)]
+pub struct InMemoryPort<O: OpaqueTypes = UnitOpaques> {
+    pub scripted: Vec<EffectOutcome<O>>,
     pub cursor: usize,
-    pub executed: Vec<Effect>,
+    pub executed: Vec<Effect<O>>,
 }
 
-impl InMemoryPort {
-    pub fn new() -> Self { Self { scripted: Vec::new(), cursor: 0, executed: Vec::new() } }
-    pub fn with_outcomes(scripted: Vec<EffectOutcome>) -> Self { Self { scripted, cursor: 0, executed: Vec::new() } }
+impl<O: OpaqueTypes> Default for InMemoryPort<O> {
+    fn default() -> Self { Self::with_opaques() }
 }
 
-impl EnvironmentBondLeasePort for InMemoryPort {
-    fn execute(&mut self, effect: Effect, state: &mut EnvironmentBondLease) -> EffectOutcome {
+impl InMemoryPort<UnitOpaques> {
+    pub fn new() -> Self { Self::with_opaques() }
+}
+
+impl<O: OpaqueTypes> InMemoryPort<O> {
+    pub fn with_opaques() -> Self { Self { scripted: Vec::new(), cursor: 0, executed: Vec::new() } }
+    pub fn with_outcomes(scripted: Vec<EffectOutcome<O>>) -> Self { Self { scripted, cursor: 0, executed: Vec::new() } }
+}
+
+impl<O: OpaqueTypes> EnvironmentBondLeasePort<O> for InMemoryPort<O> where O::ResolvedArtifact: Default {
+    fn execute(&mut self, effect: Effect<O>, state: &mut EnvironmentBondLease<O>) -> EffectOutcome<O> {
         let outcome = if self.cursor < self.scripted.len() { let o = self.scripted[self.cursor].clone(); self.cursor += 1; o } else { default_happy_outcome(&effect) };
         self.executed.push(effect);
         outcome

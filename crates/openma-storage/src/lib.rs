@@ -36,9 +36,10 @@ pub fn inline_payload_zstd_enabled() -> bool {
 
 use async_trait::async_trait;
 use openma_core::protocol::{
-    AgentRecord, BondRecord, CredentialRecord, FileRecord, MemoryRecord, MemoryStoreRecord,
-    MemoryVersionRecord, SessionEventRecord, SessionRecord, SessionThreadHead, SessionThreadLease,
-    SessionWatermarkVector, SkillRecord, SkillVersionRecord, UsageEventRecord, VaultRecord,
+    AgentRecord, AgentVersionRecord, BondRecord, CredentialRecord, FileRecord, MemoryRecord,
+    MemoryStoreRecord, MemoryVersionRecord, SessionEventRecord, SessionRecord, SessionThreadHead,
+    SessionThreadLease, SessionWatermarkVector, SkillRecord, SkillVersionRecord, UsageEventRecord,
+    VaultRecord,
 };
 use thiserror::Error;
 
@@ -252,6 +253,29 @@ pub trait StoragePort: Send + Sync {
         agent_id: &str,
     ) -> Result<Option<AgentRecord>, StorageError>;
     async fn list_agents(&self, workspace_id: &str) -> Result<Vec<AgentRecord>, StorageError>;
+    #[allow(clippy::too_many_arguments)]
+    async fn update_agent(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        name: Option<&str>,
+        provider: Option<&str>,
+        model: Option<&str>,
+        harness: Option<&str>,
+        spec: Option<serde_json::Value>,
+        now_ms: i64,
+    ) -> Result<Option<AgentRecord>, StorageError>;
+    async fn list_agent_versions(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+    ) -> Result<Vec<AgentVersionRecord>, StorageError>;
+    async fn archive_agent(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<AgentRecord>, StorageError>;
 
     async fn create_session(&self, session: SessionRecord) -> Result<SessionRecord, StorageError>;
     async fn get_session(
@@ -260,9 +284,37 @@ pub trait StoragePort: Send + Sync {
         session_id: &str,
     ) -> Result<Option<SessionRecord>, StorageError>;
     async fn list_sessions(&self, workspace_id: &str) -> Result<Vec<SessionRecord>, StorageError>;
+    async fn update_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        config: serde_json::Value,
+        now_ms: i64,
+    ) -> Result<Option<SessionRecord>, StorageError>;
+    async fn archive_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<SessionRecord>, StorageError>;
+    async fn delete_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<bool, StorageError>;
 
     async fn upsert_bond(&self, bond: BondRecord) -> Result<BondRecord, StorageError>;
+    async fn get_bond(
+        &self,
+        workspace_id: &str,
+        bond_id: &str,
+    ) -> Result<Option<BondRecord>, StorageError>;
     async fn list_bonds(&self, workspace_id: &str) -> Result<Vec<BondRecord>, StorageError>;
+    async fn delete_bond(
+        &self,
+        workspace_id: &str,
+        bond_id: &str,
+    ) -> Result<bool, StorageError>;
 
     /// Atomic epoch-fenced compaction cutover (`INV-S11`): appends `session.compaction` and
     /// monotonically advances `base_seq` iff `base_seq == expected_base_seq`, `open_calls_count == 0`,
@@ -327,6 +379,18 @@ pub trait StoragePort: Send + Sync {
         vault_id: &str,
     ) -> Result<Option<VaultRecord>, StorageError>;
     async fn list_vaults(&self, workspace_id: &str) -> Result<Vec<VaultRecord>, StorageError>;
+    async fn update_vault(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+        name: &str,
+        now_ms: i64,
+    ) -> Result<Option<VaultRecord>, StorageError>;
+    async fn delete_vault(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+    ) -> Result<bool, StorageError>;
 
     async fn upsert_credential(
         &self,
@@ -362,12 +426,34 @@ pub trait StoragePort: Send + Sync {
         sha256: &str,
         now_ms: i64,
     ) -> Result<(SkillRecord, SkillVersionRecord), StorageError>;
+    async fn get_skill(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+    ) -> Result<Option<SkillRecord>, StorageError>;
     async fn list_skills(&self, workspace_id: &str) -> Result<Vec<SkillRecord>, StorageError>;
+    async fn delete_skill(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+    ) -> Result<bool, StorageError>;
     async fn list_skill_versions(
         &self,
         workspace_id: &str,
         skill_id: &str,
     ) -> Result<Vec<SkillVersionRecord>, StorageError>;
+    async fn get_skill_version(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+        version: u64,
+    ) -> Result<Option<SkillVersionRecord>, StorageError>;
+    async fn delete_skill_version(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+        version: u64,
+    ) -> Result<bool, StorageError>;
 
     // --- Pure Kernel Table #11 (`files`) ---
 
@@ -378,6 +464,11 @@ pub trait StoragePort: Send + Sync {
         file_id: &str,
     ) -> Result<Option<FileRecord>, StorageError>;
     async fn list_files(&self, workspace_id: &str) -> Result<Vec<FileRecord>, StorageError>;
+    async fn delete_file(
+        &self,
+        workspace_id: &str,
+        file_id: &str,
+    ) -> Result<bool, StorageError>;
 
     // --- Pure Kernel Tables #12-#14 (`memory_stores`, `memories`, `memory_versions`, INV-S12) ---
 
@@ -394,6 +485,19 @@ pub trait StoragePort: Send + Sync {
         &self,
         workspace_id: &str,
     ) -> Result<Vec<MemoryStoreRecord>, StorageError>;
+    async fn update_memory_store(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        name: Option<&str>,
+        description: Option<Option<&str>>,
+        now_ms: i64,
+    ) -> Result<Option<MemoryStoreRecord>, StorageError>;
+    async fn delete_memory_store(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+    ) -> Result<bool, StorageError>;
 
     #[allow(clippy::too_many_arguments)]
     async fn write_memory_cas(
@@ -415,6 +519,20 @@ pub trait StoragePort: Send + Sync {
         store_id: &str,
         path: &str,
     ) -> Result<Option<(MemoryRecord, Option<MemoryVersionRecord>)>, StorageError>;
+
+    async fn get_memory_by_id(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        memory_id: &str,
+    ) -> Result<Option<(MemoryRecord, Option<MemoryVersionRecord>)>, StorageError>;
+
+    async fn delete_memory(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        memory_id: &str,
+    ) -> Result<bool, StorageError>;
 
     async fn list_memories(
         &self,

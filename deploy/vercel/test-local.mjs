@@ -861,6 +861,12 @@ async function main() {
   // 10. Verify full Kernel Management Plane CRUD (Vaults/Credentials zero-leak, Memory CAS + Redaction,
   //     Skills versioning, Files + BlobPort content preview, and Usage totals)
   const memDb = {
+    agents: [],
+    agent_versions: [],
+    sessions: [],
+    bonds: [],
+    session_threads: [],
+    session_events: [],
     vaults: [],
     credentials: [],
     skills: [],
@@ -888,6 +894,100 @@ async function main() {
     const s = sql.replace(/\s+/g, " ").trim();
     if (s.startsWith("BEGIN") || s.startsWith("COMMIT") || s.startsWith("ROLLBACK")) {
       return { rows: [], rowCount: 0 };
+    }
+    if (s.startsWith("INSERT INTO agents")) {
+      const [workspace_id, agent_id, name, latest_version, created_at_ms, updated_at_ms] = params;
+      memDb.agents.push({ workspace_id, agent_id, name, latest_version, archived_at_ms: null, created_at_ms, updated_at_ms });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.startsWith("INSERT INTO agent_versions")) {
+      const [workspace_id, agent_id, version, provider, model, harness, spec_json, created_at_ms] = params;
+      memDb.agent_versions.push({ workspace_id, agent_id, version, provider, model, harness, spec_json, created_at_ms });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.startsWith("UPDATE agents SET name =")) {
+      const [workspace_id, agent_id, name, nextVer, updated_at_ms, curVer] = params;
+      const a = memDb.agents.find((x) => x.workspace_id === workspace_id && x.agent_id === agent_id && x.latest_version === curVer);
+      if (!a) return { rows: [], rowCount: 0 };
+      a.name = name;
+      a.latest_version = nextVer;
+      a.updated_at_ms = updated_at_ms;
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.startsWith("UPDATE agents SET archived_at_ms")) {
+      const [workspace_id, agent_id, nowMs] = params;
+      const a = memDb.agents.find((x) => x.workspace_id === workspace_id && x.agent_id === agent_id);
+      if (!a) return { rows: [], rowCount: 0 };
+      a.archived_at_ms = a.archived_at_ms ?? nowMs;
+      a.updated_at_ms = nowMs;
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.includes("FROM agents a JOIN agent_versions v")) {
+      const rows = memDb.agents
+        .filter((a) => a.workspace_id === params[0] && (params.length < 2 || a.agent_id === params[1]))
+        .map((a) => {
+          const v = memDb.agent_versions.find((x) => x.workspace_id === a.workspace_id && x.agent_id === a.agent_id && x.version === a.latest_version);
+          return { ...a, version: a.latest_version, provider: v.provider, model: v.model, harness: v.harness, spec_json: v.spec_json };
+        });
+      return { rows, rowCount: rows.length };
+    }
+    if (s.includes("FROM agents WHERE workspace_id = $1 AND agent_id = $2")) {
+      const rows = memDb.agents.filter((a) => a.workspace_id === params[0] && a.agent_id === params[1]);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.includes("FROM agent_versions WHERE workspace_id = $1 AND agent_id = $2")) {
+      const rows = memDb.agent_versions
+        .filter((v) => v.workspace_id === params[0] && v.agent_id === params[1])
+        .sort((a, b) => a.version - b.version);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.startsWith("INSERT INTO sessions")) {
+      const [workspace_id, session_id, agent_id, agent_version, config_json, created_at_ms, updated_at_ms] = params;
+      memDb.sessions.push({ workspace_id, session_id, agent_id, agent_version, config_json, status: "idle", created_at_ms, updated_at_ms });
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.startsWith("UPDATE sessions SET config_json")) {
+      const [workspace_id, session_id, config_json, updated_at_ms] = params;
+      const sess = memDb.sessions.find((x) => x.workspace_id === workspace_id && x.session_id === session_id);
+      if (!sess) return { rows: [], rowCount: 0 };
+      sess.config_json = config_json;
+      sess.updated_at_ms = updated_at_ms;
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.includes("FROM sessions WHERE workspace_id = $1 AND session_id = $2")) {
+      const rows = memDb.sessions.filter((x) => x.workspace_id === params[0] && x.session_id === params[1]);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.startsWith("INSERT INTO bonds")) {
+      const [workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms] = params;
+      const idx = memDb.bonds.findIndex((b) => b.workspace_id === workspace_id && b.bond_id === bond_id);
+      const rec = { workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms };
+      if (idx >= 0) memDb.bonds[idx] = rec;
+      else memDb.bonds.push(rec);
+      return { rows: [], rowCount: 1 };
+    }
+    if (s.includes("FROM bonds WHERE workspace_id = $1 AND bond_id = $2")) {
+      const rows = memDb.bonds.filter((b) => b.workspace_id === params[0] && b.bond_id === params[1]);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.includes("FROM bonds WHERE workspace_id = $1")) {
+      const rows = memDb.bonds.filter((b) => b.workspace_id === params[0]);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.startsWith("DELETE FROM bonds")) {
+      const before = memDb.bonds.length;
+      memDb.bonds = memDb.bonds.filter((b) => !(b.workspace_id === params[0] && b.bond_id === params[1]));
+      return { rows: [], rowCount: before - memDb.bonds.length };
+    }
+    if (s.includes("FROM session_threads") && s.includes("ORDER BY thread_id")) {
+      const rows = memDb.session_threads.filter((t) => t.workspace_id === params[0] && t.session_id === params[1]);
+      return { rows, rowCount: rows.length };
+    }
+    if (s.includes("FROM session_events")) {
+      const rows = memDb.session_events.filter(
+        (e) => e.workspace_id === params[0] && e.session_id === params[1] && (!params[2] || e.thread_id === params[2]),
+      );
+      return { rows, rowCount: rows.length };
     }
     if (s.startsWith("INSERT INTO vaults")) {
       const [workspace_id, vault_id, name, created_at_ms, updated_at_ms] = params;
@@ -1246,8 +1346,290 @@ async function main() {
   assert.equal(ccDisabledCnt, 0);
   assert.equal(ccInline[0].payload.output, hugeToolOutput);
 
+  // 12. Verify CMA v1 Parity on Vercel (Models, Environments + BuildKit/Snapshot Plan Layers,
+  //     Agent Update/Versions/Archive, Session Resources + ATIF-v1.6 Trajectory over Ring 1 WASM)
+  const modelsRes = await handleRequest(
+    new Request("https://local.test/v1/models?limit=2", { headers: authHeaders }),
+    crudOpts,
+  );
+  assert.equal(modelsRes.status, 200);
+  const modelsJson = await modelsRes.json();
+  assert.equal(modelsJson.data.length, 2);
+  const modelOne = await handleRequest(
+    new Request(`https://local.test/v1/models/${modelsJson.data[0].id}`, { headers: authHeaders }),
+    crudOpts,
+  );
+  assert.equal(modelOne.status, 200);
+  assert.equal((await modelOne.json()).type, "model");
+
+  const envCreateRes = await handleRequest(
+    new Request("https://local.test/v1/environments", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        name: "Vercel Dev Env",
+        prep_strategy: "build_kit_first",
+        config: { type: "cloud", packages: { apt: ["git"] } },
+        _oma: { sandbox_image: "ubuntu:24.04" },
+      }),
+    }),
+    crudOpts,
+  );
+  assert.equal(envCreateRes.status, 201);
+  const envObj = await envCreateRes.json();
+  const planBk = await (
+    await handleRequest(
+      new Request(`https://local.test/v1/environments/${envObj.id}/plan-layers`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          buildkit_available: true,
+          github_repos: [
+            {
+              url: "https://tok:secret@github.com/openma-ai/open-managed-agents.git",
+              resolved_commit_sha: "29ce6992",
+              mount_path: "repo",
+            },
+          ],
+        }),
+      }),
+      crudOpts,
+    )
+  ).json();
+  assert.equal(planBk.effective_backend, "build_kit");
+  assert.equal(planBk.layers.length, 3);
+  assert.ok(!JSON.stringify(planBk).includes("tok:secret"));
+
+  const planSnap = await (
+    await handleRequest(
+      new Request(`https://local.test/v1/environments/${envObj.id}/plan-layers`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          buildkit_available: false,
+          github_repos: [
+            {
+              url: "https://github.com/openma-ai/open-managed-agents",
+              resolved_commit_sha: "29ce6992",
+              mount_path: "repo",
+            },
+          ],
+        }),
+      }),
+      crudOpts,
+    )
+  ).json();
+  assert.equal(planSnap.effective_backend, "snapshot");
+  assert.equal(planSnap.top_layer_key, planBk.top_layer_key);
+
+  // First-class `environment_build` entity on Vercel: Base -> Stacked GitHub Overlay -> Single-Flight Hit -> Invalidate
+  const baseBuildRes = await handleRequest(
+    new Request(`https://local.test/v1/environments/${envObj.id}/builds`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        buildkit_available: true,
+        artifact_ref: "oci://vercel/base@sha256:111",
+        secrets_scrubbed: true,
+      }),
+    }),
+    crudOpts,
+  );
+  assert.equal(baseBuildRes.status, 201);
+  const baseBuild = await baseBuildRes.json();
+  assert.equal(baseBuild.type, "environment_build");
+  assert.equal(baseBuild.status, "ready");
+
+  const ghBuildRes = await handleRequest(
+    new Request("https://local.test/v1/environment_builds", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        environment_id: envObj.id,
+        buildkit_available: true,
+        github_repos: [
+          {
+            url: "https://tok:secret@github.com/openma-ai/open-managed-agents.git",
+            resolved_commit_sha: "29ce6992",
+            mount_path: "repo",
+          },
+        ],
+      }),
+    }),
+    crudOpts,
+  );
+  assert.equal(ghBuildRes.status, 201);
+  const ghBuild = await ghBuildRes.json();
+  assert.equal(ghBuild.parent_build_id, baseBuild.id);
+  assert.ok(!JSON.stringify(ghBuild).includes("tok:secret"));
+
+  // INV-S19: unscrubbed complete MUST reject with 400
+  const badComplete = await handleRequest(
+    new Request(`https://local.test/v1/environment_builds/${ghBuild.id}/complete`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ artifact_ref: "oci://vercel/gh@sha256:222", secrets_scrubbed: false }),
+    }),
+    crudOpts,
+  );
+  assert.equal(badComplete.status, 400);
+
+  const okComplete = await handleRequest(
+    new Request(`https://local.test/v1/environment_builds/${ghBuild.id}/complete`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ artifact_ref: "oci://vercel/gh@sha256:222", secrets_scrubbed: true }),
+    }),
+    crudOpts,
+  );
+  assert.equal(okComplete.status, 200);
+  assert.equal((await okComplete.json()).status, "ready");
+
+  // Single-Flight cache hit returns 200 with same build ID and cache_hits == 1
+  const sfHitRes = await handleRequest(
+    new Request(`https://local.test/v1/environments/${envObj.id}/builds`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        buildkit_available: true,
+        github_repos: [
+          {
+            url: "https://github.com/openma-ai/open-managed-agents",
+            resolved_commit_sha: "29ce6992",
+            mount_path: "repo",
+          },
+        ],
+      }),
+    }),
+    crudOpts,
+  );
+  assert.equal(sfHitRes.status, 200);
+  const sfHit = await sfHitRes.json();
+  assert.equal(sfHit.id, ghBuild.id);
+  assert.equal(sfHit.single_flight_deduped, true);
+  assert.equal(sfHit.cache_hits, 1);
+
+  const invRes = await handleRequest(
+    new Request(`https://local.test/v1/environment_builds/${ghBuild.id}/invalidate`, {
+      method: "POST",
+      headers: authHeaders,
+    }),
+    crudOpts,
+  );
+  assert.equal(invRes.status, 200);
+  assert.equal((await invRes.json()).status, "gone");
+
+  const envDel = await (
+    await handleRequest(
+      new Request(`https://local.test/v1/environments/${envObj.id}`, {
+        method: "DELETE",
+        headers: authHeaders,
+      }),
+      crudOpts,
+    )
+  ).json();
+  assert.equal(envDel.deleted, true);
+
+  const agtCreate = await (
+    await handleRequest(
+      new Request("https://local.test/v1/agents", {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ name: "Vercel Agent", provider: "anthropic", model: "claude-sonnet-4-6" }),
+      }),
+      crudOpts,
+    )
+  ).json();
+  const agtUpd = await (
+    await handleRequest(
+      new Request(`https://local.test/v1/agents/${agtCreate.agent_id}`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ name: "Vercel Agent v2", model: "claude-opus-4-6" }),
+      }),
+      crudOpts,
+    )
+  ).json();
+  assert.equal(agtUpd.version, 2);
+  const agtVers = await (
+    await handleRequest(
+      new Request(`https://local.test/v1/agents/${agtCreate.agent_id}/versions`, { headers: authHeaders }),
+      crudOpts,
+    )
+  ).json();
+  assert.equal(agtVers.data.length, 2);
+
+  const sessCreate = await (
+    await handleRequest(
+      new Request("https://local.test/v1/sessions", {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ agent_id: agtCreate.agent_id }),
+      }),
+      crudOpts,
+    )
+  ).json();
+  const resAdd = await handleRequest(
+    new Request(`https://local.test/v1/sessions/${sessCreate.session_id}/resources`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        type: "github_repository",
+        url: "https://u:p@github.com/openma-ai/open-managed-agents.git",
+        mount_path: "repo",
+      }),
+    }),
+    crudOpts,
+  );
+  assert.equal(resAdd.status, 201);
+  assert.equal((await resAdd.json()).url, "https://github.com/openma-ai/open-managed-agents");
+
+  memDb.session_threads.push({
+    workspace_id: "default",
+    session_id: sessCreate.session_id,
+    thread_id: "main",
+    applied_seq: 2,
+    base_seq: 0,
+    archived_seq: 0,
+    archive_manifest_key: null,
+  });
+  memDb.session_events.push(
+    {
+      workspace_id: "default",
+      session_id: sessCreate.session_id,
+      thread_id: "main",
+      thread_seq: 1,
+      event_id: "ev_t1",
+      event_type: "user.message",
+      dedupe_key: null,
+      payload_json: JSON.stringify({ text: "hello atif" }),
+      created_at_ms: 1700000000000,
+    },
+    {
+      workspace_id: "default",
+      session_id: sessCreate.session_id,
+      thread_id: "main",
+      thread_seq: 2,
+      event_id: "ev_t2",
+      event_type: "agent.message",
+      dedupe_key: null,
+      payload_json: JSON.stringify({ text: "hi from wasm" }),
+      created_at_ms: 1700000001000,
+    },
+  );
+  const atifRes = await handleRequest(
+    new Request(`https://local.test/v1/sessions/${sessCreate.session_id}/trajectory?format=atif`, {
+      headers: authHeaders,
+    }),
+    crudOpts,
+  );
+  assert.equal(atifRes.status, 200);
+  const atifJson = await atifRes.json();
+  assert.equal(atifJson.schema_version, "ATIF-v1.6");
+  assert.equal(atifJson.steps.length, 2);
+
   console.log(
-    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak} | blob_tiering=ok | oss_first_claim_check=ok | kernel_crud=ok`,
+    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak} | blob_tiering=ok | oss_first_claim_check=ok | kernel_crud=ok | cma_v1_parity=ok`,
   );
 }
 

@@ -9,6 +9,7 @@
 //! - `resources`: `/v1/skills`, `/v1/files`, `/v1/memory_stores`, `/v1/usage`
 
 mod bonds;
+mod environments;
 mod events;
 mod resources;
 mod sessions;
@@ -23,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use openma_core::bonds::AuthPrincipal;
 use openma_storage::{
@@ -40,19 +41,39 @@ use crate::ports::{CodeModeBondPort, MatterBondPort, McpBondPort, ServerToolBond
 use crate::vault::{VaultKeyring, VaultService};
 
 use bonds::{ingest_matter_inbound, invoke_server_tool, list_bonds, run_code_mode_step, upsert_bond};
+use environments::{
+    archive_environment, archive_environment_build, complete_environment_build, create_environment,
+    create_environment_build, create_environment_build_for_env, delete_environment,
+    delete_environment_build, get_environment, get_environment_build,
+    get_environment_build_for_env, invalidate_environment_build, list_environment_builds,
+    list_environment_builds_for_env, list_environments, plan_environment_layers,
+    update_environment, update_environment_build,
+};
 use events::{
     append_events, archive_thread_route, compact_session, get_session_outcomes_route,
     get_thread_head, list_events, list_session_threads_route, list_thread_events_route,
     offload_thread_route, sweep_dormant_threads_route,
 };
 use resources::{
-    create_file, create_memory_store, get_file, get_usage, list_files, list_memory_stores,
-    list_memory_versions, list_or_get_memories, list_skill_versions, list_skills,
-    redact_memory_version, upsert_skill, write_memory,
+    create_file, create_memory_store, create_skill_version, delete_file, delete_memory,
+    delete_memory_store, delete_skill, delete_skill_version, get_file, get_file_content,
+    get_memory, get_memory_store, get_skill, get_skill_version, get_skill_version_content,
+    get_usage, list_files, list_memory_stores, list_memory_versions, list_or_get_memories,
+    list_skill_versions, list_skills, redact_memory_version, update_memory_store, upsert_skill,
+    write_memory,
 };
-use sessions::{create_agent, create_session, get_agent, get_session, list_agents, list_sessions};
+use sessions::{
+    add_session_resource, archive_agent, archive_session, create_agent, create_session,
+    delete_session, delete_session_resource, get_agent, get_model, get_session,
+    get_session_resource, get_session_trajectory, list_agent_versions, list_agents, list_models,
+    list_session_resources, list_sessions, update_agent, update_session,
+};
 use stream::{stream_session, stream_thread_events};
-use vault::{create_vault, delete_credential, list_credentials, list_vaults, upsert_credential};
+use vault::{
+    archive_credential, archive_vault, create_vault, delete_credential, delete_vault,
+    get_credential, get_vault, list_credentials, list_vaults, update_credential, update_vault,
+    upsert_credential,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -168,10 +189,86 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/models", get(list_models))
+        .route("/v1/models/{model_id}", get(get_model))
+        .route(
+            "/v1/environments",
+            post(create_environment).get(list_environments),
+        )
+        .route(
+            "/v1/environments/{env_id}",
+            get(get_environment)
+                .post(update_environment)
+                .patch(update_environment)
+                .delete(delete_environment),
+        )
+        .route(
+            "/v1/environments/{env_id}/archive",
+            post(archive_environment),
+        )
+        .route(
+            "/v1/environments/{env_id}/plan-layers",
+            post(plan_environment_layers),
+        )
+        .route(
+            "/v1/environments/{env_id}/builds",
+            post(create_environment_build_for_env).get(list_environment_builds_for_env),
+        )
+        .route(
+            "/v1/environments/{env_id}/builds/{build_id}",
+            get(get_environment_build_for_env),
+        )
+        .route(
+            "/v1/environment_builds",
+            post(create_environment_build).get(list_environment_builds),
+        )
+        .route(
+            "/v1/environment_builds/{build_id}",
+            get(get_environment_build)
+                .post(update_environment_build)
+                .patch(update_environment_build)
+                .delete(delete_environment_build),
+        )
+        .route(
+            "/v1/environment_builds/{build_id}/complete",
+            post(complete_environment_build),
+        )
+        .route(
+            "/v1/environment_builds/{build_id}/invalidate",
+            post(invalidate_environment_build),
+        )
+        .route(
+            "/v1/environment_builds/{build_id}/archive",
+            post(archive_environment_build),
+        )
         .route("/v1/agents", post(create_agent).get(list_agents))
-        .route("/v1/agents/{agent_id}", get(get_agent))
+        .route(
+            "/v1/agents/{agent_id}",
+            get(get_agent).post(update_agent).patch(update_agent),
+        )
+        .route("/v1/agents/{agent_id}/versions", get(list_agent_versions))
+        .route("/v1/agents/{agent_id}/archive", post(archive_agent))
         .route("/v1/sessions", post(create_session).get(list_sessions))
-        .route("/v1/sessions/{session_id}", get(get_session))
+        .route(
+            "/v1/sessions/{session_id}",
+            get(get_session)
+                .post(update_session)
+                .patch(update_session)
+                .delete(delete_session),
+        )
+        .route("/v1/sessions/{session_id}/archive", post(archive_session))
+        .route(
+            "/v1/sessions/{session_id}/resources",
+            get(list_session_resources).post(add_session_resource),
+        )
+        .route(
+            "/v1/sessions/{session_id}/resources/{resource_id}",
+            get(get_session_resource).delete(delete_session_resource),
+        )
+        .route(
+            "/v1/sessions/{session_id}/trajectory",
+            get(get_session_trajectory),
+        )
         .route(
             "/v1/sessions/{session_id}/events",
             post(append_events).get(list_events),
@@ -218,31 +315,100 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/bonds", post(upsert_bond).get(list_bonds))
         .route("/v1/vaults", post(create_vault).get(list_vaults))
         .route(
+            "/v1/vaults/{vault_id}",
+            get(get_vault)
+                .post(update_vault)
+                .patch(update_vault)
+                .delete(delete_vault),
+        )
+        .route("/v1/vaults/{vault_id}/archive", post(archive_vault))
+        .route(
             "/v1/vaults/{vault_id}/credentials",
             post(upsert_credential).get(list_credentials),
         )
         .route(
             "/v1/vaults/{vault_id}/credentials/{credential_id}",
-            delete(delete_credential),
+            get(get_credential)
+                .post(update_credential)
+                .patch(update_credential)
+                .delete(delete_credential),
+        )
+        .route(
+            "/v1/vaults/{vault_id}/credentials/{credential_id}/archive",
+            post(archive_credential),
         )
         .route("/v1/skills", post(upsert_skill).get(list_skills))
-        .route("/v1/skills/{skill_id}/versions", get(list_skill_versions))
+        .route(
+            "/v1/skills/{skill_id}",
+            get(get_skill).delete(delete_skill),
+        )
+        .route(
+            "/v1/skills/{skill_id}/versions",
+            get(list_skill_versions).post(create_skill_version),
+        )
+        .route(
+            "/v1/skills/{skill_id}/versions/{version}",
+            get(get_skill_version).delete(delete_skill_version),
+        )
+        .route(
+            "/v1/skills/{skill_id}/versions/{version}/content",
+            get(get_skill_version_content),
+        )
         .route("/v1/files", post(create_file).get(list_files))
-        .route("/v1/files/{file_id}", get(get_file))
+        .route("/v1/files/{file_id}", get(get_file).delete(delete_file))
+        .route("/v1/files/{file_id}/content", get(get_file_content))
         .route(
             "/v1/memory-stores",
             post(create_memory_store).get(list_memory_stores),
+        )
+        .route(
+            "/v1/memory_stores",
+            post(create_memory_store).get(list_memory_stores),
+        )
+        .route(
+            "/v1/memory-stores/{store_id}",
+            get(get_memory_store)
+                .post(update_memory_store)
+                .patch(update_memory_store)
+                .delete(delete_memory_store),
+        )
+        .route(
+            "/v1/memory_stores/{store_id}",
+            get(get_memory_store)
+                .post(update_memory_store)
+                .patch(update_memory_store)
+                .delete(delete_memory_store),
         )
         .route(
             "/v1/memory-stores/{store_id}/memories",
             post(write_memory).get(list_or_get_memories),
         )
         .route(
+            "/v1/memory_stores/{store_id}/memories",
+            post(write_memory).get(list_or_get_memories),
+        )
+        .route(
+            "/v1/memory-stores/{store_id}/memories/{memory_id}",
+            get(get_memory).delete(delete_memory),
+        )
+        .route(
+            "/v1/memory_stores/{store_id}/memories/{memory_id}",
+            get(get_memory).delete(delete_memory),
+        )
+        .route(
             "/v1/memory-stores/{store_id}/memories/{memory_id}/versions",
             get(list_memory_versions),
         )
         .route(
+            "/v1/memory_stores/{store_id}/memories/{memory_id}/versions",
+            get(list_memory_versions),
+        )
+        .route(
             "/v1/memory-stores/{store_id}/versions/{version_id}/redact",
+            post(redact_memory_version),
+        )
+        .route(
+            "/v1/memory_stores/{store_id}/versions/{version_id}/redact",
             post(redact_memory_version),
         )
         .route("/v1/usage", get(get_usage))

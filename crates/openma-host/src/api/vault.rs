@@ -4,8 +4,10 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use openma_core::pomdp::format_iso8601_ms;
 use openma_core::protocol::{
-    CreateVaultRequest, CredentialSummary, UpsertCredentialRequest, VaultRecord,
+    CreateVaultRequest, CredentialSummary, UpdateVaultRequest, UpsertCredentialRequest,
+    VaultRecord,
 };
 use openma_core::vault::{VaultLifecycleOp, verify_vault_lifecycle_rv};
 
@@ -53,6 +55,237 @@ pub(super) async fn list_vaults(State(state): State<AppState>, headers: HeaderMa
         Ok(items) => Json(serde_json::json!({ "data": items })).into_response(),
         Err(e) => map_storage_err(e),
     }
+}
+
+pub(super) async fn get_vault(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(vault_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .get_vault(&principal.workspace_id, &vault_id)
+        .await
+    {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "vault_not_found", "vault not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn update_vault(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(vault_id): Path<String>,
+    Json(req): Json<UpdateVaultRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let name = req.name.as_deref().unwrap_or("").trim();
+    if name.is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "vault name cannot be empty",
+        );
+    }
+    match state
+        .storage
+        .update_vault(&principal.workspace_id, &vault_id, name, state.now_ms())
+        .await
+    {
+        Ok(Some(updated)) => Json(updated).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "vault_not_found", "vault not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn delete_vault(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(vault_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let creds = state
+        .storage
+        .list_credentials(&principal.workspace_id, &vault_id)
+        .await
+        .unwrap_or_default();
+    match state
+        .storage
+        .delete_vault(&principal.workspace_id, &vault_id)
+        .await
+    {
+        Ok(true) => {
+            let now = state.now_ms();
+            let mut invalidated = 0usize;
+            for c in creds {
+                invalidated += invalidate_bound_mcp_servers(
+                    &state,
+                    &principal.workspace_id,
+                    &vault_id,
+                    &c.credential_id,
+                    now,
+                )
+                .await;
+            }
+            Json(serde_json::json!({
+                "id": vault_id,
+                "type": "vault_deleted",
+                "deleted": true,
+                "mcp_servers_invalidated": invalidated
+            }))
+            .into_response()
+        }
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "vault_not_found", "vault not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn archive_vault(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(vault_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(vault) = (match state
+        .storage
+        .get_vault(&principal.workspace_id, &vault_id)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return map_storage_err(e),
+    }) else {
+        return json_error(StatusCode::NOT_FOUND, "vault_not_found", "vault not found");
+    };
+    // Fail-closed secret revocation (`INV-SEC3`): archiving a vault revokes & purges its secrets.
+    let creds = state
+        .storage
+        .list_credentials(&principal.workspace_id, &vault_id)
+        .await
+        .unwrap_or_default();
+    let now = state.now_ms();
+    for c in creds {
+        let _ = state
+            .storage
+            .delete_credential(&principal.workspace_id, &vault_id, &c.credential_id)
+            .await;
+        let _ = invalidate_bound_mcp_servers(
+            &state,
+            &principal.workspace_id,
+            &vault_id,
+            &c.credential_id,
+            now,
+        )
+        .await;
+    }
+    Json(serde_json::json!({
+        "vault_id": vault.vault_id,
+        "workspace_id": vault.workspace_id,
+        "name": vault.name,
+        "archived_at": format_iso8601_ms(now),
+        "archived_at_ms": now,
+        "created_at_ms": vault.created_at_ms,
+        "updated_at_ms": now,
+    }))
+    .into_response()
+}
+
+pub(super) async fn get_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((vault_id, credential_id)): Path<(String, String)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .get_credential(&principal.workspace_id, &vault_id, &credential_id)
+        .await
+    {
+        Ok(Some(rec)) => Json(CredentialSummary::from(rec)).into_response(),
+        Ok(None) => json_error(
+            StatusCode::NOT_FOUND,
+            "credential_not_found",
+            "credential not found",
+        ),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn update_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((vault_id, credential_id)): Path<(String, String)>,
+    Json(mut req): Json<UpsertCredentialRequest>,
+) -> Response {
+    req.credential_id = Some(credential_id);
+    upsert_credential(State(state), headers, Path(vault_id), Json(req)).await
+}
+
+pub(super) async fn archive_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((vault_id, credential_id)): Path<(String, String)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(existing) = (match state
+        .storage
+        .get_credential(&principal.workspace_id, &vault_id, &credential_id)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => return map_storage_err(e),
+    }) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "credential_not_found",
+            "credential not found",
+        );
+    };
+    let _ = verify_vault_lifecycle_rv(VaultLifecycleOp::RevokeAndInvalidate);
+    let _ = state
+        .storage
+        .delete_credential(&principal.workspace_id, &vault_id, &credential_id)
+        .await;
+    let now = state.now_ms();
+    let invalidated = invalidate_bound_mcp_servers(
+        &state,
+        &principal.workspace_id,
+        &vault_id,
+        &credential_id,
+        now,
+    )
+    .await;
+    let summary = CredentialSummary::from(existing);
+    Json(serde_json::json!({
+        "credential_id": summary.credential_id,
+        "vault_id": summary.vault_id,
+        "workspace_id": summary.workspace_id,
+        "kind": summary.kind,
+        "display_name": summary.display_name,
+        "archived_at": format_iso8601_ms(now),
+        "archived_at_ms": now,
+        "mcp_servers_invalidated": invalidated,
+    }))
+    .into_response()
 }
 
 pub(super) async fn upsert_credential(

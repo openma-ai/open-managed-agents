@@ -74,9 +74,31 @@ export function createPgStoragePort(pool) {
       return rec;
     },
 
+    async getAgent(workspaceId, agentId) {
+      const res = await pool.query(
+        "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version AS version, a.archived_at_ms, v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms FROM agents a JOIN agent_versions v ON a.workspace_id = v.workspace_id AND a.agent_id = v.agent_id AND a.latest_version = v.version WHERE a.workspace_id = $1 AND a.agent_id = $2",
+        [workspaceId, agentId],
+      );
+      const r = res.rows?.[0];
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        agent_id: r.agent_id,
+        name: r.name,
+        version: Number(r.version),
+        provider: r.provider,
+        model: r.model,
+        harness: r.harness,
+        spec: JSON.parse(r.spec_json || "{}"),
+        archived_at_ms: r.archived_at_ms != null ? Number(r.archived_at_ms) : null,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
+    },
+
     async listAgents(workspaceId) {
       const res = await pool.query(
-        "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version AS version, v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms FROM agents a JOIN agent_versions v ON a.workspace_id = v.workspace_id AND a.agent_id = v.agent_id AND a.latest_version = v.version WHERE a.workspace_id = $1 ORDER BY a.created_at_ms DESC, a.agent_id DESC",
+        "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version AS version, a.archived_at_ms, v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms FROM agents a JOIN agent_versions v ON a.workspace_id = v.workspace_id AND a.agent_id = v.agent_id AND a.latest_version = v.version WHERE a.workspace_id = $1 ORDER BY a.created_at_ms DESC, a.agent_id DESC",
         [workspaceId],
       );
       return (res.rows ?? []).map((r) => ({
@@ -88,9 +110,69 @@ export function createPgStoragePort(pool) {
         model: r.model,
         harness: r.harness,
         spec: JSON.parse(r.spec_json || "{}"),
+        archived_at_ms: r.archived_at_ms != null ? Number(r.archived_at_ms) : null,
         created_at_ms: Number(r.created_at_ms),
         updated_at_ms: Number(r.updated_at_ms),
       }));
+    },
+
+    async updateAgent(workspaceId, agentId, patch, nowMs) {
+      const cur = await this.getAgent(workspaceId, agentId);
+      if (!cur) return null;
+      const nextVer = cur.version + 1;
+      const nextName = patch.name ?? cur.name;
+      const nextProvider = patch.provider ?? cur.provider;
+      const nextModel = patch.model ?? cur.model;
+      const nextHarness = patch.harness ?? cur.harness;
+      const nextSpec = patch.spec !== undefined ? patch.spec : cur.spec;
+      await withTx(pool, async (client) => {
+        const upd = await client.query(
+          "UPDATE agents SET name = $3, latest_version = $4, updated_at_ms = $5 WHERE workspace_id = $1 AND agent_id = $2 AND latest_version = $6",
+          [workspaceId, agentId, nextName, nextVer, nowMs, cur.version],
+        );
+        if (!upd.rowCount) {
+          throw new KernelHttpError(409, "cas_conflict", "concurrent agent version update");
+        }
+        await client.query(
+          "INSERT INTO agent_versions (workspace_id, agent_id, version, provider, model, harness, spec_json, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+          [workspaceId, agentId, nextVer, nextProvider, nextModel, nextHarness, JSON.stringify(nextSpec ?? {}), nowMs],
+        );
+      });
+      return {
+        ...cur,
+        name: nextName,
+        version: nextVer,
+        provider: nextProvider,
+        model: nextModel,
+        harness: nextHarness,
+        spec: nextSpec ?? {},
+        updated_at_ms: nowMs,
+      };
+    },
+
+    async listAgentVersions(workspaceId, agentId) {
+      const res = await pool.query(
+        "SELECT workspace_id, agent_id, version, provider, model, harness, spec_json, created_at_ms FROM agent_versions WHERE workspace_id = $1 AND agent_id = $2 ORDER BY version ASC",
+        [workspaceId, agentId],
+      );
+      return (res.rows ?? []).map((r) => ({
+        workspace_id: r.workspace_id,
+        agent_id: r.agent_id,
+        version: Number(r.version),
+        provider: r.provider,
+        model: r.model,
+        harness: r.harness,
+        spec: JSON.parse(r.spec_json || "{}"),
+        created_at_ms: Number(r.created_at_ms),
+      }));
+    },
+
+    async archiveAgent(workspaceId, agentId, nowMs) {
+      await pool.query(
+        "UPDATE agents SET archived_at_ms = COALESCE(archived_at_ms, $3), updated_at_ms = $3 WHERE workspace_id = $1 AND agent_id = $2",
+        [workspaceId, agentId, nowMs],
+      );
+      return this.getAgent(workspaceId, agentId);
     },
 
     async createSession({ workspace_id, session_id, agent_id, agent_version, config, now_ms }) {
@@ -136,12 +218,93 @@ export function createPgStoragePort(pool) {
       }));
     },
 
+    async getSession(workspaceId, sessionId) {
+      const res = await pool.query(
+        "SELECT workspace_id, session_id, agent_id, agent_version, config_json, status, created_at_ms, updated_at_ms FROM sessions WHERE workspace_id = $1 AND session_id = $2",
+        [workspaceId, sessionId],
+      );
+      const r = res.rows?.[0];
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        session_id: r.session_id,
+        agent_id: r.agent_id,
+        agent_version: Number(r.agent_version),
+        config: JSON.parse(r.config_json || "{}"),
+        status: r.status,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
+    },
+
+    async updateSession(workspaceId, sessionId, config, nowMs) {
+      const upd = await pool.query(
+        "UPDATE sessions SET config_json = $3, updated_at_ms = $4 WHERE workspace_id = $1 AND session_id = $2",
+        [workspaceId, sessionId, JSON.stringify(config ?? {}), nowMs],
+      );
+      if (!upd.rowCount) return null;
+      return this.getSession(workspaceId, sessionId);
+    },
+
+    async archiveSession(workspaceId, sessionId, nowMs) {
+      const upd = await pool.query(
+        "UPDATE sessions SET status = 'archived', updated_at_ms = $3 WHERE workspace_id = $1 AND session_id = $2",
+        [workspaceId, sessionId, nowMs],
+      );
+      if (!upd.rowCount) return null;
+      return this.getSession(workspaceId, sessionId);
+    },
+
+    async deleteSession(workspaceId, sessionId) {
+      return withTx(pool, async (client) => {
+        await client.query("DELETE FROM session_events WHERE workspace_id = $1 AND session_id = $2", [workspaceId, sessionId]);
+        await client.query("DELETE FROM session_thread_leases WHERE workspace_id = $1 AND session_id = $2", [workspaceId, sessionId]);
+        await client.query("DELETE FROM session_threads WHERE workspace_id = $1 AND session_id = $2", [workspaceId, sessionId]);
+        const res = await client.query("DELETE FROM sessions WHERE workspace_id = $1 AND session_id = $2", [workspaceId, sessionId]);
+        return Boolean(res.rowCount);
+      });
+    },
+
     async sessionExists(workspaceId, sessionId) {
       const res = await pool.query(
         "SELECT session_id FROM sessions WHERE workspace_id = $1 AND session_id = $2",
         [workspaceId, sessionId],
       );
       return Boolean(res.rows?.[0]);
+    },
+
+    async upsertBond(rec) {
+      await pool.query(
+        `INSERT INTO bonds (workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (workspace_id, bond_id) DO UPDATE
+           SET kind = EXCLUDED.kind,
+               endpoint = EXCLUDED.endpoint,
+               config_json = EXCLUDED.config_json,
+               status = EXCLUDED.status,
+               updated_at_ms = EXCLUDED.updated_at_ms`,
+        [rec.workspace_id, rec.bond_id, rec.kind, rec.endpoint, JSON.stringify(rec.config ?? {}), rec.status, rec.created_at_ms, rec.updated_at_ms],
+      );
+      return rec;
+    },
+
+    async getBond(workspaceId, bondId) {
+      const res = await pool.query(
+        "SELECT workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms FROM bonds WHERE workspace_id = $1 AND bond_id = $2",
+        [workspaceId, bondId],
+      );
+      const r = res.rows?.[0];
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        bond_id: r.bond_id,
+        kind: r.kind,
+        endpoint: r.endpoint,
+        config: JSON.parse(r.config_json || "{}"),
+        status: r.status,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
     },
 
     async listBonds(workspaceId) {
@@ -159,6 +322,14 @@ export function createPgStoragePort(pool) {
         created_at_ms: Number(r.created_at_ms),
         updated_at_ms: Number(r.updated_at_ms),
       }));
+    },
+
+    async deleteBond(workspaceId, bondId) {
+      const res = await pool.query(
+        "DELETE FROM bonds WHERE workspace_id = $1 AND bond_id = $2",
+        [workspaceId, bondId],
+      );
+      return Boolean(res.rowCount);
     },
 
     async listUsageEvents(workspaceId, sessionId) {
@@ -214,12 +385,63 @@ export function createPgStoragePort(pool) {
       }));
     },
 
+    async getVault(workspaceId, vaultId) {
+      const res = await pool.query(
+        "SELECT workspace_id, vault_id, name, created_at_ms, updated_at_ms FROM vaults WHERE workspace_id = $1 AND vault_id = $2",
+        [workspaceId, vaultId],
+      );
+      const r = res.rows?.[0];
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        vault_id: r.vault_id,
+        name: r.name,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
+    },
+
+    async updateVault(workspaceId, vaultId, name, nowMs) {
+      const upd = await pool.query(
+        "UPDATE vaults SET name = $3, updated_at_ms = $4 WHERE workspace_id = $1 AND vault_id = $2",
+        [workspaceId, vaultId, name, nowMs],
+      );
+      if (!upd.rowCount) return null;
+      return this.getVault(workspaceId, vaultId);
+    },
+
+    async deleteVault(workspaceId, vaultId) {
+      return withTx(pool, async (client) => {
+        await client.query("DELETE FROM credentials WHERE workspace_id = $1 AND vault_id = $2", [workspaceId, vaultId]);
+        const res = await client.query("DELETE FROM vaults WHERE workspace_id = $1 AND vault_id = $2", [workspaceId, vaultId]);
+        return Boolean(res.rowCount);
+      });
+    },
+
     async vaultExists(workspaceId, vaultId) {
       const res = await pool.query(
         "SELECT vault_id FROM vaults WHERE workspace_id = $1 AND vault_id = $2",
         [workspaceId, vaultId],
       );
       return Boolean(res.rows?.[0]);
+    },
+
+    async getCredential(workspaceId, vaultId, credentialId) {
+      const res = await pool.query(
+        "SELECT workspace_id, vault_id, credential_id, kind, display_name, created_at_ms, updated_at_ms FROM credentials WHERE workspace_id = $1 AND vault_id = $2 AND credential_id = $3",
+        [workspaceId, vaultId, credentialId],
+      );
+      const r = res.rows?.[0];
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        vault_id: r.vault_id,
+        credential_id: r.credential_id,
+        kind: r.kind,
+        display_name: r.display_name,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
     },
 
     async listCredentials(workspaceId, vaultId) {
@@ -345,6 +567,31 @@ export function createPgStoragePort(pool) {
       }));
     },
 
+    async getSkill(workspaceId, skillId) {
+      const res = await pool.query(
+        "SELECT workspace_id, skill_id, name, latest_version, created_at_ms, updated_at_ms FROM skills WHERE workspace_id = $1 AND skill_id = $2",
+        [workspaceId, skillId],
+      );
+      const r = res.rows?.[0];
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        skill_id: r.skill_id,
+        name: r.name,
+        latest_version: Number(r.latest_version),
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
+    },
+
+    async deleteSkill(workspaceId, skillId) {
+      return withTx(pool, async (client) => {
+        await client.query("DELETE FROM skill_versions WHERE workspace_id = $1 AND skill_id = $2", [workspaceId, skillId]);
+        const res = await client.query("DELETE FROM skills WHERE workspace_id = $1 AND skill_id = $2", [workspaceId, skillId]);
+        return Boolean(res.rowCount);
+      });
+    },
+
     async listSkillVersions(workspaceId, skillId) {
       const res = await pool.query(
         "SELECT workspace_id, skill_id, version, blob_key, sha256, created_at_ms FROM skill_versions WHERE workspace_id = $1 AND skill_id = $2 ORDER BY version DESC",
@@ -358,6 +605,31 @@ export function createPgStoragePort(pool) {
         sha256: r.sha256,
         created_at_ms: Number(r.created_at_ms),
       }));
+    },
+
+    async getSkillVersion(workspaceId, skillId, version) {
+      const res = await pool.query(
+        "SELECT workspace_id, skill_id, version, blob_key, sha256, created_at_ms FROM skill_versions WHERE workspace_id = $1 AND skill_id = $2 AND version = $3",
+        [workspaceId, skillId, Number(version)],
+      );
+      const r = res.rows?.[0];
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        skill_id: r.skill_id,
+        version: Number(r.version),
+        blob_key: r.blob_key,
+        sha256: r.sha256,
+        created_at_ms: Number(r.created_at_ms),
+      };
+    },
+
+    async deleteSkillVersion(workspaceId, skillId, version) {
+      const res = await pool.query(
+        "DELETE FROM skill_versions WHERE workspace_id = $1 AND skill_id = $2 AND version = $3",
+        [workspaceId, skillId, Number(version)],
+      );
+      return Boolean(res.rowCount);
     },
 
     async createFile(rec) {
@@ -420,6 +692,14 @@ export function createPgStoragePort(pool) {
       };
     },
 
+    async deleteFile(workspaceId, fileId) {
+      const res = await pool.query(
+        "DELETE FROM files WHERE workspace_id = $1 AND file_id = $2",
+        [workspaceId, fileId],
+      );
+      return Boolean(res.rowCount);
+    },
+
     async createMemoryStore(rec) {
       try {
         await pool.query(
@@ -455,6 +735,44 @@ export function createPgStoragePort(pool) {
         created_at_ms: Number(r.created_at_ms),
         updated_at_ms: Number(r.updated_at_ms),
       }));
+    },
+
+    async getMemoryStore(workspaceId, storeId) {
+      const res = await pool.query(
+        "SELECT workspace_id, store_id, name, description, created_at_ms, updated_at_ms FROM memory_stores WHERE workspace_id = $1 AND store_id = $2",
+        [workspaceId, storeId],
+      );
+      const r = res.rows?.[0];
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        store_id: r.store_id,
+        name: r.name,
+        description: r.description ?? null,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
+    },
+
+    async updateMemoryStore(workspaceId, storeId, patch, nowMs) {
+      const cur = await this.getMemoryStore(workspaceId, storeId);
+      if (!cur) return null;
+      const nextName = patch.name ?? cur.name;
+      const nextDesc = patch.description !== undefined ? patch.description : cur.description;
+      await pool.query(
+        "UPDATE memory_stores SET name = $3, description = $4, updated_at_ms = $5 WHERE workspace_id = $1 AND store_id = $2",
+        [workspaceId, storeId, nextName, nextDesc, nowMs],
+      );
+      return { ...cur, name: nextName, description: nextDesc, updated_at_ms: nowMs };
+    },
+
+    async deleteMemoryStore(workspaceId, storeId) {
+      return withTx(pool, async (client) => {
+        await client.query("DELETE FROM memory_versions WHERE workspace_id = $1 AND store_id = $2", [workspaceId, storeId]);
+        await client.query("DELETE FROM memories WHERE workspace_id = $1 AND store_id = $2", [workspaceId, storeId]);
+        const res = await client.query("DELETE FROM memory_stores WHERE workspace_id = $1 AND store_id = $2", [workspaceId, storeId]);
+        return Boolean(res.rowCount);
+      });
     },
 
     async memoryStoreExists(workspaceId, storeId) {
@@ -586,6 +904,53 @@ export function createPgStoragePort(pool) {
             }
           : null,
       };
+    },
+
+    async getMemoryById(workspaceId, storeId, memoryId) {
+      const mRes = await pool.query(
+        "SELECT workspace_id, store_id, memory_id, path, content_sha256, size_bytes, version, updated_at_ms FROM memories WHERE workspace_id = $1 AND store_id = $2 AND memory_id = $3",
+        [workspaceId, storeId, memoryId],
+      );
+      const m = mRes.rows?.[0];
+      if (!m) return null;
+      const vRes = await pool.query(
+        "SELECT workspace_id, store_id, memory_id, version_id, version, content_sha256, inline_content, redacted_at_ms, created_at_ms FROM memory_versions WHERE workspace_id = $1 AND store_id = $2 AND memory_id = $3 AND version = $4",
+        [workspaceId, storeId, m.memory_id, Number(m.version)],
+      );
+      const v = vRes.rows?.[0];
+      return {
+        memory: {
+          workspace_id: m.workspace_id,
+          store_id: m.store_id,
+          memory_id: m.memory_id,
+          path: m.path,
+          content_sha256: m.content_sha256,
+          size_bytes: Number(m.size_bytes),
+          version: Number(m.version),
+          updated_at_ms: Number(m.updated_at_ms),
+        },
+        head_version: v
+          ? {
+              workspace_id: v.workspace_id,
+              store_id: v.store_id,
+              memory_id: v.memory_id,
+              version_id: v.version_id,
+              version: Number(v.version),
+              content_sha256: v.content_sha256 ?? null,
+              inline_content: v.inline_content ?? null,
+              redacted_at_ms: v.redacted_at_ms != null ? Number(v.redacted_at_ms) : null,
+              created_at_ms: Number(v.created_at_ms),
+            }
+          : null,
+      };
+    },
+
+    async deleteMemory(workspaceId, storeId, memoryId) {
+      return withTx(pool, async (client) => {
+        await client.query("DELETE FROM memory_versions WHERE workspace_id = $1 AND store_id = $2 AND memory_id = $3", [workspaceId, storeId, memoryId]);
+        const res = await client.query("DELETE FROM memories WHERE workspace_id = $1 AND store_id = $2 AND memory_id = $3", [workspaceId, storeId, memoryId]);
+        return Boolean(res.rowCount);
+      });
     },
 
     async listMemories(workspaceId, storeId) {

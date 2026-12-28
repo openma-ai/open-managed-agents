@@ -156,6 +156,7 @@ async fn issue_775_pragmatic_tool_wal_prevents_duplicate_side_effect_on_failover
             model: "mock-v1".into(),
             harness: "pomdp-shielded".into(),
             spec: json!({}),
+            archived_at_ms: None,
             created_at_ms: now,
             updated_at_ms: now,
         })

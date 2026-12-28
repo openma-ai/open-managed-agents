@@ -948,8 +948,235 @@ async function main() {
   const restoredBig = fullAfterCmp.data.find((e) => e.thread_seq === bigSeq);
   assert.equal(restoredBig?.payload?.output, bigOutput);
 
+  // 12. Full CMA v1 Parity on Cloudflare (Models, Environments + BuildKit/Snapshot Plan Layers,
+  //     Agent Update/Versions/Archive, Session Resources + ATIF Trajectory, Skills/Files/MemoryStores CRUD)
+  const modelsRes = await worker.fetch(new Request("https://cf.test/v1/models?limit=2", { headers: auth }), env, execCtx);
+  assert.equal(modelsRes.status, 200);
+  const modelsJson = await modelsRes.json();
+  assert.equal(modelsJson.data.length, 2);
+  const modelGet = await worker.fetch(
+    new Request(`https://cf.test/v1/models/${modelsJson.data[0].id}`, { headers: auth }),
+    env,
+    execCtx,
+  );
+  assert.equal(modelGet.status, 200);
+  assert.equal((await modelGet.json()).type, "model");
+
+  const envCreate = await worker.fetch(
+    new Request("https://cf.test/v1/environments", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({
+        name: "CF Dev Env",
+        prep_strategy: "build_kit_first",
+        config: { type: "cloud", packages: { apt: ["git"] } },
+        _oma: { sandbox_image: "ubuntu:24.04" },
+      }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(envCreate.status, 201);
+  const envObj = await envCreate.json();
+  const planBk = await (
+    await worker.fetch(
+      new Request(`https://cf.test/v1/environments/${envObj.id}/plan-layers`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({
+          buildkit_available: true,
+          github_repos: [{ url: "https://tok:secret@github.com/openma-ai/open-managed-agents.git", resolved_commit_sha: "29ce6992", mount_path: "repo" }],
+        }),
+      }),
+      env,
+      execCtx,
+    )
+  ).json();
+  assert.equal(planBk.effective_backend, "build_kit");
+  assert.equal(planBk.layers.length, 3);
+  assert.ok(!JSON.stringify(planBk).includes("tok:secret"));
+  const planSnap = await (
+    await worker.fetch(
+      new Request(`https://cf.test/v1/environments/${envObj.id}/plan-layers`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({
+          buildkit_available: false,
+          github_repos: [{ url: "https://github.com/openma-ai/open-managed-agents", resolved_commit_sha: "29ce6992", mount_path: "repo" }],
+        }),
+      }),
+      env,
+      execCtx,
+    )
+  ).json();
+  assert.equal(planSnap.effective_backend, "snapshot");
+  assert.equal(planSnap.top_layer_key, planBk.top_layer_key);
+
+  // First-class `environment_build` entity on Cloudflare: Base -> Stacked GitHub Overlay -> Single-Flight Hit -> Invalidate
+  const cfBaseRes = await worker.fetch(
+    new Request(`https://cf.test/v1/environments/${envObj.id}/builds`, {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({
+        buildkit_available: true,
+        artifact_ref: "oci://cf/base@sha256:111",
+        secrets_scrubbed: true,
+      }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(cfBaseRes.status, 201);
+  const cfBase = await cfBaseRes.json();
+  assert.equal(cfBase.type, "environment_build");
+  assert.equal(cfBase.status, "ready");
+
+  const cfGhRes = await worker.fetch(
+    new Request("https://cf.test/v1/environment_builds", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({
+        environment_id: envObj.id,
+        buildkit_available: true,
+        github_repos: [
+          {
+            url: "https://tok:secret@github.com/openma-ai/open-managed-agents.git",
+            resolved_commit_sha: "29ce6992",
+            mount_path: "repo",
+          },
+        ],
+      }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(cfGhRes.status, 201);
+  const cfGh = await cfGhRes.json();
+  assert.equal(cfGh.parent_build_id, cfBase.id);
+  assert.ok(!JSON.stringify(cfGh).includes("tok:secret"));
+
+  const cfBadComplete = await worker.fetch(
+    new Request(`https://cf.test/v1/environment_builds/${cfGh.id}/complete`, {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ artifact_ref: "oci://cf/gh@sha256:222", secrets_scrubbed: false }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(cfBadComplete.status, 400);
+
+  const cfOkComplete = await worker.fetch(
+    new Request(`https://cf.test/v1/environment_builds/${cfGh.id}/complete`, {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ artifact_ref: "oci://cf/gh@sha256:222", secrets_scrubbed: true }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(cfOkComplete.status, 200);
+  assert.equal((await cfOkComplete.json()).status, "ready");
+
+  const cfSfHitRes = await worker.fetch(
+    new Request(`https://cf.test/v1/environments/${envObj.id}/builds`, {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({
+        buildkit_available: true,
+        github_repos: [
+          {
+            url: "https://github.com/openma-ai/open-managed-agents",
+            resolved_commit_sha: "29ce6992",
+            mount_path: "repo",
+          },
+        ],
+      }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(cfSfHitRes.status, 200);
+  const cfSfHit = await cfSfHitRes.json();
+  assert.equal(cfSfHit.id, cfGh.id);
+  assert.equal(cfSfHit.single_flight_deduped, true);
+  assert.equal(cfSfHit.cache_hits, 1);
+
+  const cfInv = await worker.fetch(
+    new Request(`https://cf.test/v1/environment_builds/${cfGh.id}/invalidate`, {
+      method: "POST",
+      headers: auth,
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(cfInv.status, 200);
+  assert.equal((await cfInv.json()).status, "gone");
+
+  const envArch = await (
+    await worker.fetch(new Request(`https://cf.test/v1/environments/${envObj.id}/archive`, { method: "POST", headers: auth }), env, execCtx)
+  ).json();
+  assert.equal(envArch.status, "archived");
+  const envDel = await (
+    await worker.fetch(new Request(`https://cf.test/v1/environments/${envObj.id}`, { method: "DELETE", headers: auth }), env, execCtx)
+  ).json();
+  assert.equal(envDel.deleted, true);
+
+  // Agent version update + versions list
+  const agtUpd = await (
+    await worker.fetch(
+      new Request(`https://cf.test/v1/agents/${agt.agent_id}`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ name: "CF Sharded Agent v2", model: "claude-opus-4-6" }),
+      }),
+      env,
+      execCtx,
+    )
+  ).json();
+  assert.equal(agtUpd.version, 2);
+  const agtVers = await (
+    await worker.fetch(new Request(`https://cf.test/v1/agents/${agt.agent_id}/versions`, { headers: auth }), env, execCtx)
+  ).json();
+  assert.equal(agtVers.data.length, 2);
+
+  // Session resources + ATIF-v1.6 trajectory projection over Ring 1 WASM
+  const resAdd = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_a/resources", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({
+        type: "github_repository",
+        url: "https://u:p@github.com/openma-ai/open-managed-agents.git",
+        mount_path: "repo",
+      }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(resAdd.status, 201);
+  const resItem = await resAdd.json();
+  assert.equal(resItem.url, "https://github.com/openma-ai/open-managed-agents");
+
+  const atifRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_a/trajectory?format=atif", { headers: auth }),
+    env,
+    execCtx,
+  );
+  assert.equal(atifRes.status, 200);
+  const atifJson = await atifRes.json();
+  assert.equal(atifJson.schema_version, "ATIF-v1.6");
+  assert.ok(atifJson.steps.length >= 2);
+
+  const resDel = await worker.fetch(
+    new Request(`https://cf.test/v1/sessions/sess_a/resources/${resItem.id}`, { method: "DELETE", headers: auth }),
+    env,
+    execCtx,
+  );
+  assert.equal(resDel.status, 200);
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok`,
   );
 }
 

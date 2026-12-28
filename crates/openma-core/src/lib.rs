@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bonds;
+pub mod env_layers;
 pub mod generated;
 pub mod llm;
 pub mod metering;

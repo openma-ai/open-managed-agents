@@ -32,7 +32,7 @@ import {
 
 export const CORS_HEADERS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS",
+  "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
   "access-control-allow-headers":
     "content-type,x-api-key,authorization,idempotency-key,x-openma-workspace",
   "access-control-expose-headers": "server-timing",
@@ -459,7 +459,471 @@ export function createKernelApp(adapter) {
     return jsonResp({ ...report, session_id: testSession, ...extra });
   });
 
-  // 4. Agents CRUD
+  // 3b. Models catalog (`/v1/models`, `/v1/models/:modelId`) — 100% Ring 1 WASM parity
+  app.get("/v1/models", (c) => {
+    const url = new URL(c.req.url);
+    const limitRaw = url.searchParams.get("limit");
+    const limit = limitRaw !== null ? Number(limitRaw) : undefined;
+    const lifecycle = url.searchParams.getAll("lifecycle[]");
+    const { parsed } = dispatchWasm({
+      op: "list_models",
+      after_id: url.searchParams.get("after_id") || null,
+      before_id: url.searchParams.get("before_id") || null,
+      limit: Number.isFinite(limit) ? limit : null,
+      lifecycle: lifecycle.length > 0 ? lifecycle : null,
+    });
+    if (!parsed.ok) return errorResp(500, "wasm_error", parsed.error || "list_models failed");
+    return jsonResp(parsed.result, 200);
+  });
+
+  app.get("/v1/models/:modelId", (c) => {
+    const modelId = c.req.param("modelId");
+    const { parsed } = dispatchWasm({ op: "get_model", model_id: modelId });
+    if (!parsed.ok) return errorResp(404, "not_found", `model '${modelId}' was not found`);
+    return jsonResp(parsed.result, 200);
+  });
+
+  // 3c. Environments Control Plane (`/v1/environments` backed by generic `bonds` table, zero new kernel tables)
+  const ENV_TEMPLATE_BOND_KIND = "environment_template";
+  const bondToEnvJson = (b) => {
+    const cfg = b.config || {};
+    const archivedAt =
+      b.status === "archived"
+        ? new Date(Number(cfg.archived_at_ms ?? b.updated_at_ms)).toISOString()
+        : null;
+    const out = {
+      id: b.bond_id,
+      type: "environment",
+      workspace_id: b.workspace_id,
+      name: cfg.name || b.bond_id,
+      description: cfg.description ?? null,
+      config: cfg.config ?? { type: "cloud" },
+      metadata: cfg.metadata ?? {},
+      scope: cfg.scope ?? null,
+      prep_strategy: cfg.prep_strategy ?? "build_kit_first",
+      status: b.status,
+      archived_at: archivedAt,
+      created_at: new Date(b.created_at_ms).toISOString(),
+      updated_at: new Date(b.updated_at_ms).toISOString(),
+      created_at_ms: b.created_at_ms,
+      updated_at_ms: b.updated_at_ms,
+    };
+    if (cfg._oma != null) out._oma = cfg._oma;
+    return out;
+  };
+
+  app.post("/v1/environments", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const req = await c.req.json().catch(() => ({}));
+    const name = String(req?.name ?? "").trim();
+    if (!name) return errorResp(400, "invalid_request", "environment name cannot be empty");
+    const now = Date.now();
+    const envConfig = req.config ?? {
+      type: "cloud",
+      networking: { type: "unrestricted" },
+      packages: { apt: [], cargo: [], gem: [], go: [], npm: [], pip: [] },
+    };
+    const storedCfg = {
+      name,
+      description: req.description ?? null,
+      config: envConfig,
+      metadata: req.metadata && typeof req.metadata === "object" ? req.metadata : {},
+      scope: req.scope ?? null,
+      prep_strategy: req.prep_strategy || "build_kit_first",
+    };
+    if (req._oma !== undefined) storedCfg._oma = req._oma;
+    const saved = await storage.upsertBond({
+      workspace_id: principal.workspaceId,
+      bond_id: req.environment_id || nextId("env"),
+      kind: ENV_TEMPLATE_BOND_KIND,
+      endpoint: envConfig?.type || "cloud",
+      config: storedCfg,
+      status: "active",
+      created_at_ms: now,
+      updated_at_ms: now,
+    });
+    return jsonResp(bondToEnvJson(saved), 201);
+  });
+
+  app.get("/v1/environments", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const inc = (new URL(c.req.url).searchParams.get("include_archived") || "").toLowerCase();
+    const includeArchived = inc === "true" || inc === "1";
+    const bonds = await storage.listBonds(principal.workspaceId);
+    const data = bonds
+      .filter((b) => b.kind === ENV_TEMPLATE_BOND_KIND)
+      .filter((b) => includeArchived || b.status !== "archived")
+      .map(bondToEnvJson);
+    return jsonResp({ data, next_page: null });
+  });
+
+  app.get("/v1/environments/:envId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const b = await storage.getBond(principal.workspaceId, c.req.param("envId"));
+    if (!b || b.kind !== ENV_TEMPLATE_BOND_KIND) {
+      return errorResp(404, "not_found", "environment not found");
+    }
+    return jsonResp(bondToEnvJson(b));
+  });
+
+  const updateEnvironmentHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const b = await storage.getBond(principal.workspaceId, c.req.param("envId"));
+    if (!b || b.kind !== ENV_TEMPLATE_BOND_KIND) {
+      return errorResp(404, "not_found", "environment not found");
+    }
+    const req = await c.req.json().catch(() => ({}));
+    const nextCfg = { ...(b.config || {}) };
+    let endpoint = b.endpoint;
+    if (req.name !== undefined) {
+      const n = String(req.name ?? "").trim();
+      if (!n) return errorResp(400, "invalid_request", "environment name cannot be empty");
+      nextCfg.name = n;
+    }
+    if (req.description !== undefined) nextCfg.description = req.description;
+    if (req.config !== undefined) {
+      nextCfg.config = req.config;
+      if (req.config?.type) endpoint = req.config.type;
+    }
+    if (req.metadata !== undefined) nextCfg.metadata = req.metadata;
+    if (req.scope !== undefined) nextCfg.scope = req.scope;
+    if (req.prep_strategy !== undefined) nextCfg.prep_strategy = req.prep_strategy;
+    if (req._oma !== undefined) nextCfg._oma = req._oma;
+    const saved = await storage.upsertBond({
+      ...b,
+      endpoint,
+      config: nextCfg,
+      updated_at_ms: Date.now(),
+    });
+    return jsonResp(bondToEnvJson(saved));
+  };
+  app.post("/v1/environments/:envId", updateEnvironmentHandler);
+  app.patch("/v1/environments/:envId", updateEnvironmentHandler);
+
+  app.post("/v1/environments/:envId/archive", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const b = await storage.getBond(principal.workspaceId, c.req.param("envId"));
+    if (!b || b.kind !== ENV_TEMPLATE_BOND_KIND) {
+      return errorResp(404, "not_found", "environment not found");
+    }
+    const now = Date.now();
+    const nextCfg = { ...(b.config || {}) };
+    if (b.status !== "archived") nextCfg.archived_at_ms = now;
+    const saved = await storage.upsertBond({
+      ...b,
+      status: "archived",
+      config: nextCfg,
+      updated_at_ms: now,
+    });
+    return jsonResp(bondToEnvJson(saved));
+  });
+
+  app.delete("/v1/environments/:envId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const envId = c.req.param("envId");
+    const b = await storage.getBond(principal.workspaceId, envId);
+    if (!b || b.kind !== ENV_TEMPLATE_BOND_KIND) {
+      return errorResp(404, "not_found", "environment not found");
+    }
+    await storage.deleteBond(principal.workspaceId, envId);
+    return jsonResp({ id: envId, type: "environment_deleted", deleted: true });
+  });
+
+  app.post("/v1/environments/:envId/plan-layers", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const b = await storage.getBond(principal.workspaceId, c.req.param("envId"));
+    if (!b || b.kind !== ENV_TEMPLATE_BOND_KIND) {
+      return errorResp(404, "not_found", "environment not found");
+    }
+    const req = await c.req.json().catch(() => ({}));
+    const storedCfg = b.config || {};
+    const imageAlias = storedCfg._oma?.sandbox_image || null;
+    const { parsed } = dispatchWasm({
+      op: "plan_env_layers",
+      request: {
+        workspace_id: principal.workspaceId,
+        provider: req.provider || b.endpoint || "cloud",
+        base_image: req.base_image || imageAlias || "openma-base:latest",
+        image_alias: imageAlias,
+        arch: req.arch || null,
+        strategy: req.strategy || storedCfg.prep_strategy || "build_kit_first",
+        buildkit_available: req.buildkit_available ?? true,
+        packages: storedCfg.config?.packages || {},
+        github_repos: Array.isArray(req.github_repos) ? req.github_repos : [],
+      },
+    });
+    if (!parsed.ok) return errorResp(400, "invalid_layer_plan", parsed.error || "invalid layer plan");
+    return jsonResp(parsed.result, 200);
+  });
+
+  // 3b. First-Class `environment_build` (`envb_*`) Entity — Single-Flight BuildKit / Snapshot
+  //     Materialization & Parent-Child Layer Stacking (`INV-S19`, `INV-L17`)
+  const ENV_BUILD_BOND_KIND = "environment_build";
+  const formatEnvBuildJson = (rec, singleFlightDeduped = undefined) => {
+    const out = {
+      ...rec,
+      created_at: new Date(rec.created_at_ms).toISOString(),
+      updated_at: new Date(rec.updated_at_ms).toISOString(),
+      completed_at: rec.completed_at_ms != null ? new Date(rec.completed_at_ms).toISOString() : null,
+      archived_at: rec.archived_at_ms != null ? new Date(rec.archived_at_ms).toISOString() : null,
+    };
+    if (singleFlightDeduped !== undefined) {
+      out.single_flight_deduped = singleFlightDeduped;
+    }
+    return out;
+  };
+  const bondToEnvBuild = (b) => (b && b.kind === ENV_BUILD_BOND_KIND && b.config ? b.config : null);
+  const envBuildToBond = (rec) => ({
+    workspace_id: rec.workspace_id,
+    bond_id: rec.id,
+    kind: ENV_BUILD_BOND_KIND,
+    endpoint: rec.top_layer_key,
+    config: rec,
+    status: rec.status,
+    created_at_ms: rec.created_at_ms,
+    updated_at_ms: rec.updated_at_ms,
+  });
+
+  const createEnvBuildInner = async (c, envId, req) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const envBond = await storage.getBond(principal.workspaceId, envId);
+    if (!envBond || envBond.kind !== ENV_TEMPLATE_BOND_KIND) {
+      return errorResp(404, "not_found", "environment not found");
+    }
+    if (envBond.status === "archived") {
+      return errorResp(409, "environment_archived", "cannot build an archived environment");
+    }
+    const storedCfg = envBond.config || {};
+    const imageAlias = storedCfg._oma?.sandbox_image || null;
+    const rawRepos = Array.isArray(req?.github_repos) ? req.github_repos : [];
+    const { parsed: planParsed } = dispatchWasm({
+      op: "plan_env_layers",
+      request: {
+        workspace_id: principal.workspaceId,
+        provider: req?.provider || envBond.endpoint || "cloud",
+        base_image: req?.base_image || imageAlias || "openma-base:latest",
+        image_alias: imageAlias,
+        arch: req?.arch || null,
+        strategy: req?.strategy || storedCfg.prep_strategy || "build_kit_first",
+        buildkit_available: req?.buildkit_available ?? true,
+        packages: storedCfg.config?.packages || {},
+        github_repos: rawRepos,
+      },
+    });
+    if (!planParsed.ok) {
+      return errorResp(400, "invalid_layer_plan", planParsed.error || "invalid layer plan");
+    }
+    const plan = planParsed.result;
+    const lastLayer = plan.layers[plan.layers.length - 1];
+    const parentLayerKey = lastLayer?.parent_layer_key ?? null;
+    const sanitizedRepos = plan.layers
+      .filter((l) => l.kind === "github_repo_overlay")
+      .map((l) => ({
+        url: l.descriptor?.url,
+        resolved_commit_sha: l.descriptor?.resolved_commit_sha,
+        requested_ref: l.descriptor?.requested_ref ?? null,
+        mount_path: l.descriptor?.mount_path,
+        is_private: Boolean(l.descriptor?.is_private ?? true),
+      }));
+
+    const allBonds = await storage.listBonds(principal.workspaceId);
+    const existingBuilds = allBonds.map(bondToEnvBuild).filter(Boolean);
+    const now = Date.now();
+
+    if (!plan.skip_layer_cache && !req?.force_rebuild) {
+      const hit = existingBuilds.find(
+        (b) =>
+          b.environment_id === envId &&
+          b.top_layer_key === plan.top_layer_key &&
+          b.backend === plan.effective_backend &&
+          (b.status === "building" || b.status === "ready"),
+      );
+      if (hit) {
+        const updated = {
+          ...hit,
+          cache_hits: Number(hit.cache_hits || 0) + 1,
+          updated_at_ms: now,
+        };
+        await storage.upsertBond(envBuildToBond(updated));
+        return jsonResp(formatEnvBuildJson(updated, true), 200);
+      }
+    }
+
+    const parentBuildId =
+      req?.parent_build_id ||
+      (parentLayerKey
+        ? existingBuilds.find(
+            (b) =>
+              b.environment_id === envId &&
+              b.top_layer_key === parentLayerKey &&
+              (b.status === "building" || b.status === "ready"),
+          )?.id || null
+        : null);
+
+    let rec = {
+      id: req?.build_id || nextId("envb"),
+      type: "environment_build",
+      workspace_id: principal.workspaceId,
+      environment_id: envId,
+      parent_build_id: parentBuildId,
+      strategy: plan.strategy,
+      backend: plan.effective_backend,
+      status: "building",
+      top_layer_key: plan.top_layer_key,
+      parent_layer_key: parentLayerKey,
+      skip_layer_cache: Boolean(plan.skip_layer_cache),
+      layers: plan.layers,
+      github_repos: sanitizedRepos,
+      artifact_ref: null,
+      secrets_scrubbed: false,
+      build_epoch: 1,
+      cache_hits: 0,
+      error_message: null,
+      metadata: req?.metadata && typeof req.metadata === "object" ? req.metadata : {},
+      created_at_ms: now,
+      updated_at_ms: now,
+      completed_at_ms: null,
+      archived_at_ms: null,
+    };
+
+    if (req?.artifact_ref !== undefined && req?.artifact_ref !== null) {
+      const { parsed: tr } = dispatchWasm({
+        op: "transition_env_build",
+        build: rec,
+        next_status: "ready",
+        artifact_ref: String(req.artifact_ref),
+        secrets_scrubbed: req.secrets_scrubbed ?? true,
+        now_ms: now,
+      });
+      if (!tr.ok) {
+        return errorResp(400, "invalid_build_transition", tr.error || "invalid build transition");
+      }
+      rec = tr.result;
+    }
+
+    await storage.upsertBond(envBuildToBond(rec));
+    return jsonResp(formatEnvBuildJson(rec, false), 201);
+  };
+
+  app.post("/v1/environments/:envId/builds", async (c) => {
+    const req = await c.req.json().catch(() => ({}));
+    return createEnvBuildInner(c, c.req.param("envId"), req);
+  });
+
+  app.post("/v1/environment_builds", async (c) => {
+    const req = await c.req.json().catch(() => ({}));
+    const envId = String(req?.environment_id ?? "").trim();
+    if (!envId) return errorResp(400, "invalid_request", "environment_id is required");
+    return createEnvBuildInner(c, envId, req);
+  });
+
+  const listEnvBuildsInner = async (c, envFilter) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const qp = new URL(c.req.url).searchParams;
+    const targetEnv = envFilter || qp.get("environment_id");
+    const statusFilter = qp.get("status");
+    const backendFilter = qp.get("backend");
+    const keyFilter = qp.get("top_layer_key");
+    const inc = (qp.get("include_archived") || "").toLowerCase();
+    const includeArchived = inc === "true" || inc === "1";
+    const bonds = await storage.listBonds(principal.workspaceId);
+    const data = bonds
+      .map(bondToEnvBuild)
+      .filter(Boolean)
+      .filter((b) => !targetEnv || b.environment_id === targetEnv)
+      .filter((b) => includeArchived || b.status !== "archived")
+      .filter((b) => !statusFilter || b.status === statusFilter)
+      .filter((b) => !backendFilter || b.backend === backendFilter)
+      .filter((b) => !keyFilter || b.top_layer_key === keyFilter)
+      .map((b) => formatEnvBuildJson(b));
+    return jsonResp({ data, next_page: null });
+  };
+  app.get("/v1/environments/:envId/builds", (c) => listEnvBuildsInner(c, c.req.param("envId")));
+  app.get("/v1/environment_builds", (c) => listEnvBuildsInner(c, null));
+
+  app.get("/v1/environments/:envId/builds/:buildId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const b = await storage.getBond(principal.workspaceId, c.req.param("buildId"));
+    const rec = bondToEnvBuild(b);
+    if (!rec || rec.environment_id !== c.req.param("envId")) {
+      return errorResp(404, "not_found", "environment_build not found");
+    }
+    return jsonResp(formatEnvBuildJson(rec));
+  });
+
+  app.get("/v1/environment_builds/:buildId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const b = await storage.getBond(principal.workspaceId, c.req.param("buildId"));
+    const rec = bondToEnvBuild(b);
+    if (!rec) return errorResp(404, "not_found", "environment_build not found");
+    return jsonResp(formatEnvBuildJson(rec));
+  });
+
+  const transitionEnvBuildHandler = (forcedStatus = null) => async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const b = await storage.getBond(principal.workspaceId, c.req.param("buildId"));
+    let rec = bondToEnvBuild(b);
+    if (!rec) return errorResp(404, "not_found", "environment_build not found");
+    const req = await c.req.json().catch(() => ({}));
+    const now = Date.now();
+    if (req?.metadata !== undefined) {
+      rec = { ...rec, metadata: req.metadata, updated_at_ms: now };
+    }
+    const nextStatus =
+      forcedStatus ||
+      req?.status ||
+      (c.req.path.endsWith("/complete")
+        ? req?.error_message
+          ? "failed"
+          : "ready"
+        : null);
+    if (nextStatus) {
+      const { parsed: tr } = dispatchWasm({
+        op: "transition_env_build",
+        build: rec,
+        next_status: String(nextStatus),
+        artifact_ref: req?.artifact_ref ?? null,
+        secrets_scrubbed: req?.secrets_scrubbed ?? null,
+        error_message: req?.error_message ?? null,
+        now_ms: now,
+      });
+      if (!tr.ok) {
+        return errorResp(400, "invalid_build_transition", tr.error || "invalid build transition");
+      }
+      rec = tr.result;
+    }
+    await storage.upsertBond(envBuildToBond(rec));
+    return jsonResp(formatEnvBuildJson(rec));
+  };
+  app.post("/v1/environment_builds/:buildId", transitionEnvBuildHandler(null));
+  app.patch("/v1/environment_builds/:buildId", transitionEnvBuildHandler(null));
+  app.post("/v1/environment_builds/:buildId/complete", transitionEnvBuildHandler(null));
+  app.post("/v1/environment_builds/:buildId/invalidate", transitionEnvBuildHandler("gone"));
+  app.post("/v1/environment_builds/:buildId/archive", transitionEnvBuildHandler("archived"));
+
+  app.delete("/v1/environment_builds/:buildId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const buildId = c.req.param("buildId");
+    const b = await storage.getBond(principal.workspaceId, buildId);
+    if (!bondToEnvBuild(b)) return errorResp(404, "not_found", "environment_build not found");
+    await storage.deleteBond(principal.workspaceId, buildId);
+    return jsonResp({ id: buildId, type: "environment_build_deleted", deleted: true });
+  });
+
+  // 4. Agents CRUD + Versions + Archive
   app.post("/v1/agents", async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
@@ -474,6 +938,7 @@ export function createKernelApp(adapter) {
       model: req.model || "local-demo-v2",
       harness: req.harness || "pomdp-shielded",
       spec: req.spec ?? {},
+      archived_at_ms: null,
       created_at_ms: now,
       updated_at_ms: now,
     });
@@ -483,11 +948,51 @@ export function createKernelApp(adapter) {
   app.get("/v1/agents", async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
-    const data = await storage.listAgents(principal.workspaceId);
+    const inc = (new URL(c.req.url).searchParams.get("include_archived") || "").toLowerCase();
+    const includeArchived = inc === "true" || inc === "1";
+    const all = await storage.listAgents(principal.workspaceId);
+    const data = includeArchived ? all : all.filter((a) => a.archived_at_ms == null);
     return jsonResp({ data });
   });
 
-  // 5. Sessions CRUD
+  app.get("/v1/agents/:agentId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const agt = await storage.getAgent(principal.workspaceId, c.req.param("agentId"));
+    if (!agt) return errorResp(404, "not_found", "agent not found");
+    return jsonResp(agt);
+  });
+
+  const updateAgentHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const req = await c.req.json().catch(() => ({}));
+    const updated = await storage.updateAgent(principal.workspaceId, c.req.param("agentId"), req, Date.now());
+    if (!updated) return errorResp(404, "not_found", "agent not found");
+    return jsonResp(updated);
+  };
+  app.post("/v1/agents/:agentId", updateAgentHandler);
+  app.patch("/v1/agents/:agentId", updateAgentHandler);
+
+  app.get("/v1/agents/:agentId/versions", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const agentId = c.req.param("agentId");
+    const agt = await storage.getAgent(principal.workspaceId, agentId);
+    if (!agt) return errorResp(404, "not_found", "agent not found");
+    const data = await storage.listAgentVersions(principal.workspaceId, agentId);
+    return jsonResp({ data });
+  });
+
+  app.post("/v1/agents/:agentId/archive", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const archived = await storage.archiveAgent(principal.workspaceId, c.req.param("agentId"), Date.now());
+    if (!archived) return errorResp(404, "not_found", "agent not found");
+    return jsonResp(archived);
+  });
+
+  // 5. Sessions CRUD + Archive + Delete + Resources + ATIF/OMA/Anthropic Trajectory
   app.post("/v1/sessions", async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
@@ -511,8 +1016,158 @@ export function createKernelApp(adapter) {
   app.get("/v1/sessions", async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
-    const data = await storage.listSessions(principal.workspaceId);
+    const inc = (new URL(c.req.url).searchParams.get("include_archived") || "").toLowerCase();
+    const includeArchived = inc === "true" || inc === "1";
+    const all = await storage.listSessions(principal.workspaceId);
+    const data = includeArchived ? all : all.filter((s) => s.status !== "archived");
     return jsonResp({ data });
+  });
+
+  app.get("/v1/sessions/:sessionId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sess = await storage.getSession(principal.workspaceId, c.req.param("sessionId"));
+    if (!sess) return errorResp(404, "not_found", "session not found");
+    return jsonResp(sess);
+  });
+
+  const updateSessionHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sessionId = c.req.param("sessionId");
+    const sess = await storage.getSession(principal.workspaceId, sessionId);
+    if (!sess) return errorResp(404, "not_found", "session not found");
+    const req = await c.req.json().catch(() => ({}));
+    const nextCfg = { ...(sess.config || {}) };
+    if (req.config && typeof req.config === "object") Object.assign(nextCfg, req.config);
+    if (req.title !== undefined) nextCfg.title = req.title;
+    if (req.metadata !== undefined) nextCfg.metadata = req.metadata;
+    const updated = await storage.updateSession(principal.workspaceId, sessionId, nextCfg, Date.now());
+    return jsonResp(updated);
+  };
+  app.post("/v1/sessions/:sessionId", updateSessionHandler);
+  app.patch("/v1/sessions/:sessionId", updateSessionHandler);
+
+  app.post("/v1/sessions/:sessionId/archive", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const archived = await storage.archiveSession(principal.workspaceId, c.req.param("sessionId"), Date.now());
+    if (!archived) return errorResp(404, "not_found", "session not found");
+    return jsonResp(archived);
+  });
+
+  app.delete("/v1/sessions/:sessionId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sessionId = c.req.param("sessionId");
+    const deleted = await storage.deleteSession(principal.workspaceId, sessionId);
+    if (!deleted) return errorResp(404, "not_found", "session not found");
+    return jsonResp({ id: sessionId, type: "session_deleted", deleted: true });
+  });
+
+  app.get("/v1/sessions/:sessionId/resources", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sess = await storage.getSession(principal.workspaceId, c.req.param("sessionId"));
+    if (!sess) return errorResp(404, "not_found", "session not found");
+    const data = Array.isArray(sess.config?.resources) ? sess.config.resources : [];
+    return jsonResp({ data, next_page: null });
+  });
+
+  app.post("/v1/sessions/:sessionId/resources", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sessionId = c.req.param("sessionId");
+    const sess = await storage.getSession(principal.workspaceId, sessionId);
+    if (!sess) return errorResp(404, "not_found", "session not found");
+    const req = await c.req.json().catch(() => ({}));
+    const rtype = String(req?.type ?? "").trim();
+    if (!["file", "github_repository", "memory_store"].includes(rtype)) {
+      return errorResp(400, "invalid_request", `unsupported session resource type '${rtype}'`);
+    }
+    let cleanUrl = req.url ?? undefined;
+    if (rtype === "github_repository") {
+      if (!req.url || !String(req.url).trim()) {
+        return errorResp(400, "invalid_request", "github_repository resource requires url");
+      }
+      // Strip any embedded credentials (`user:token@`) and trailing `.git` / `/`
+      cleanUrl = String(req.url)
+        .trim()
+        .replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@]+@/, "$1")
+        .replace(/\/+$/, "")
+        .replace(/\.git$/, "");
+    }
+    const now = Date.now();
+    const rec = {
+      id: req.id || nextId("sres"),
+      type: rtype,
+      ...(req.file_id ? { file_id: req.file_id } : {}),
+      ...(cleanUrl ? { url: cleanUrl } : {}),
+      ...(req.checkout ? { checkout: req.checkout } : {}),
+      ...(req.mount_path ? { mount_path: req.mount_path } : {}),
+      ...(req.memory_store_id ? { memory_store_id: req.memory_store_id } : {}),
+      ...(req.access ? { access: req.access } : {}),
+      ...(req.instructions ? { instructions: req.instructions } : {}),
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    const list = Array.isArray(sess.config?.resources) ? [...sess.config.resources, rec] : [rec];
+    await storage.updateSession(principal.workspaceId, sessionId, { ...(sess.config || {}), resources: list }, now);
+    return jsonResp(rec, 201);
+  });
+
+  app.get("/v1/sessions/:sessionId/resources/:resourceId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sess = await storage.getSession(principal.workspaceId, c.req.param("sessionId"));
+    if (!sess) return errorResp(404, "not_found", "session not found");
+    const list = Array.isArray(sess.config?.resources) ? sess.config.resources : [];
+    const found = list.find((r) => r.id === c.req.param("resourceId"));
+    if (!found) return errorResp(404, "not_found", "session resource not found");
+    return jsonResp(found);
+  });
+
+  app.delete("/v1/sessions/:sessionId/resources/:resourceId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sessionId = c.req.param("sessionId");
+    const resourceId = c.req.param("resourceId");
+    const sess = await storage.getSession(principal.workspaceId, sessionId);
+    if (!sess) return errorResp(404, "not_found", "session not found");
+    const list = Array.isArray(sess.config?.resources) ? sess.config.resources : [];
+    const nextList = list.filter((r) => r.id !== resourceId);
+    if (nextList.length === list.length) {
+      return errorResp(404, "not_found", "session resource not found");
+    }
+    await storage.updateSession(principal.workspaceId, sessionId, { ...(sess.config || {}), resources: nextList }, Date.now());
+    return jsonResp({ id: resourceId, type: "session_resource_deleted", deleted: true });
+  });
+
+  app.get("/v1/sessions/:sessionId/trajectory", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sessionId = c.req.param("sessionId");
+    const rawFormat = new URL(c.req.url).searchParams.get("format");
+    const sess = await storage.getSession(principal.workspaceId, sessionId);
+    if (!sess) return errorResp(404, "not_found", "session not found");
+    const agent = await storage.getAgent(principal.workspaceId, sess.agent_id);
+    const hotStore = storage.forSession(principal.workspaceId, sessionId);
+    const blobPort = getBlobPort(c);
+    let events = await readSessionEventsViaHotStore(hotStore, {}, 2000, { blobPort, dispatchWasm });
+    if (blobPort) {
+      events = (await hydrateEventPayloads({ blobPort, events, dispatchWasm })).events;
+    }
+    const usageEvents = await storage.listUsageEvents(principal.workspaceId, sessionId);
+    const { parsed } = dispatchWasm({
+      op: "project_trajectory",
+      session: sess,
+      agent: agent || null,
+      events,
+      usage_events: usageEvents,
+      format: rawFormat || null,
+    });
+    if (!parsed.ok) return errorResp(400, "invalid_request", parsed.error || "invalid trajectory format");
+    return jsonResp(parsed.result, 200);
   });
 
   // 6. Session Events append & read
@@ -1270,6 +1925,113 @@ export function createKernelApp(adapter) {
     return jsonResp({ data });
   });
 
+  app.get("/v1/vaults/:vaultId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const v = await storage.getVault(principal.workspaceId, c.req.param("vaultId"));
+    if (!v) return errorResp(404, "vault_not_found", "vault not found");
+    return jsonResp(v);
+  });
+
+  const updateVaultHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const req = await c.req.json().catch(() => ({}));
+    const name = String(req?.name ?? "").trim();
+    if (!name) return errorResp(400, "invalid_request", "vault name cannot be empty");
+    const updated = await storage.updateVault(principal.workspaceId, c.req.param("vaultId"), name, Date.now());
+    if (!updated) return errorResp(404, "vault_not_found", "vault not found");
+    return jsonResp(updated);
+  };
+  app.post("/v1/vaults/:vaultId", updateVaultHandler);
+  app.patch("/v1/vaults/:vaultId", updateVaultHandler);
+
+  app.delete("/v1/vaults/:vaultId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const vaultId = c.req.param("vaultId");
+    const deleted = await storage.deleteVault(principal.workspaceId, vaultId);
+    if (!deleted) return errorResp(404, "vault_not_found", "vault not found");
+    return jsonResp({ id: vaultId, type: "vault_deleted", deleted: true, mcp_servers_invalidated: 0 });
+  });
+
+  app.post("/v1/vaults/:vaultId/archive", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const vaultId = c.req.param("vaultId");
+    const vault = await storage.getVault(principal.workspaceId, vaultId);
+    if (!vault) return errorResp(404, "vault_not_found", "vault not found");
+    const creds = await storage.listCredentials(principal.workspaceId, vaultId);
+    for (const cr of creds) {
+      await storage.deleteCredential(principal.workspaceId, vaultId, cr.credential_id);
+    }
+    const now = Date.now();
+    return jsonResp({
+      ...vault,
+      archived_at: new Date(now).toISOString(),
+      archived_at_ms: now,
+      updated_at_ms: now,
+    });
+  });
+
+  app.get("/v1/vaults/:vaultId/credentials/:credentialId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = await storage.getCredential(
+      principal.workspaceId,
+      c.req.param("vaultId"),
+      c.req.param("credentialId"),
+    );
+    if (!rec) return errorResp(404, "credential_not_found", "credential not found");
+    return jsonResp(rec);
+  });
+
+  const updateCredentialHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const vaultId = c.req.param("vaultId");
+    const credentialId = c.req.param("credentialId");
+    if (!(await storage.vaultExists(principal.workspaceId, vaultId))) {
+      return errorResp(404, "vault_not_found", `vault '${vaultId}' not found`);
+    }
+    const req = await c.req.json().catch(() => ({}));
+    const kind = String(req?.kind ?? "").trim();
+    const displayName = String(req?.display_name ?? "").trim();
+    if (!kind || !displayName || req?.secret === undefined || req?.secret === null || req?.secret === "") {
+      return errorResp(400, "invalid_credential", "kind, display_name, and secret are required");
+    }
+    const ciphertext = await sealCredentialSecret(req.secret, env);
+    const { summary } = await storage.upsertCredential({
+      workspace_id: principal.workspaceId,
+      vault_id: vaultId,
+      credential_id: credentialId,
+      kind,
+      display_name: displayName,
+      ciphertext,
+      now_ms: Date.now(),
+    });
+    return jsonResp(summary, 200);
+  };
+  app.post("/v1/vaults/:vaultId/credentials/:credentialId", updateCredentialHandler);
+  app.patch("/v1/vaults/:vaultId/credentials/:credentialId", updateCredentialHandler);
+
+  app.post("/v1/vaults/:vaultId/credentials/:credentialId/archive", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const vaultId = c.req.param("vaultId");
+    const credentialId = c.req.param("credentialId");
+    const existing = await storage.getCredential(principal.workspaceId, vaultId, credentialId);
+    if (!existing) return errorResp(404, "credential_not_found", "credential not found");
+    await storage.deleteCredential(principal.workspaceId, vaultId, credentialId);
+    const now = Date.now();
+    return jsonResp({
+      ...existing,
+      archived_at: new Date(now).toISOString(),
+      archived_at_ms: now,
+      mcp_servers_invalidated: 0,
+    });
+  });
+
   app.get("/v1/vaults/:vaultId/credentials", async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
@@ -1357,11 +2119,98 @@ export function createKernelApp(adapter) {
     return jsonResp({ data });
   });
 
+  app.get("/v1/skills/:skillId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const sk = await storage.getSkill(principal.workspaceId, c.req.param("skillId"));
+    if (!sk) return errorResp(404, "not_found", "skill not found");
+    return jsonResp(sk);
+  });
+
+  app.delete("/v1/skills/:skillId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const skillId = c.req.param("skillId");
+    const deleted = await storage.deleteSkill(principal.workspaceId, skillId);
+    if (!deleted) return errorResp(404, "not_found", "skill not found");
+    return jsonResp({ id: skillId, type: "skill_deleted", deleted: true });
+  });
+
   app.get("/v1/skills/:skillId/versions", async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
     const data = await storage.listSkillVersions(principal.workspaceId, c.req.param("skillId"));
     return jsonResp({ data });
+  });
+
+  app.post("/v1/skills/:skillId/versions", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const skillId = c.req.param("skillId");
+    const existing = await storage.getSkill(principal.workspaceId, skillId);
+    if (!existing) return errorResp(404, "not_found", "skill not found");
+    const req = await c.req.json().catch(() => ({}));
+    const content = String(req?.content ?? "");
+    const name = String(req?.name || existing.name).trim() || existing.name;
+    const now = Date.now();
+    const sha = await sha256Hex(content);
+    const blobKey = `${principal.workspaceId}/skills/${sha}`;
+    await putKernelBlob(storage, getBlobPort(c), principal.workspaceId, "skill", blobKey, sha, content, now);
+    const saved = await storage.upsertSkillVersion({
+      workspace_id: principal.workspaceId,
+      skill_id: skillId,
+      name,
+      blob_key: blobKey,
+      sha256: sha,
+      now_ms: now,
+    });
+    return jsonResp(saved, 201);
+  });
+
+  app.get("/v1/skills/:skillId/versions/:version", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const ver = await storage.getSkillVersion(
+      principal.workspaceId,
+      c.req.param("skillId"),
+      Number(c.req.param("version")),
+    );
+    if (!ver) return errorResp(404, "not_found", "skill version not found");
+    return jsonResp(ver);
+  });
+
+  app.get("/v1/skills/:skillId/versions/:version/content", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const ver = await storage.getSkillVersion(
+      principal.workspaceId,
+      c.req.param("skillId"),
+      Number(c.req.param("version")),
+    );
+    if (!ver) return errorResp(404, "not_found", "skill version not found");
+    const content = await getKernelBlobUtf8(
+      storage,
+      getBlobPort(c),
+      principal.workspaceId,
+      "skill",
+      ver.blob_key,
+      ver.sha256,
+    );
+    if (content === null) return errorResp(404, "blob_not_found", "skill version content not found");
+    return new Response(content, {
+      status: 200,
+      headers: { "content-type": "text/plain; charset=utf-8", ...CORS_HEADERS },
+    });
+  });
+
+  app.delete("/v1/skills/:skillId/versions/:version", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const skillId = c.req.param("skillId");
+    const version = Number(c.req.param("version"));
+    const deleted = await storage.deleteSkillVersion(principal.workspaceId, skillId, version);
+    if (!deleted) return errorResp(404, "not_found", "skill version not found");
+    return jsonResp({ skill_id: skillId, version, type: "skill_version_deleted", deleted: true });
   });
 
   // 14. Pure Kernel Files & Content-Addressed Blob Preview
@@ -1427,8 +2276,37 @@ export function createKernelApp(adapter) {
     return jsonResp({ file, content });
   });
 
+  app.get("/v1/files/:fileId/content", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const file = await storage.getFile(principal.workspaceId, c.req.param("fileId"));
+    if (!file) return errorResp(404, "not_found", "file not found");
+    const content = await getKernelBlobUtf8(
+      storage,
+      getBlobPort(c),
+      principal.workspaceId,
+      "file",
+      file.blob_key,
+      file.sha256,
+    );
+    if (content === null) return errorResp(404, "blob_not_found", "file content not found");
+    return new Response(content, {
+      status: 200,
+      headers: { "content-type": file.mime_type || "application/octet-stream", ...CORS_HEADERS },
+    });
+  });
+
+  app.delete("/v1/files/:fileId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const fileId = c.req.param("fileId");
+    const deleted = await storage.deleteFile(principal.workspaceId, fileId);
+    if (!deleted) return errorResp(404, "not_found", "file not found");
+    return jsonResp({ id: fileId, type: "file_deleted", deleted: true });
+  });
+
   // 15. Pure Kernel Memory Stores, Optimistic CAS Writes & Audit Redaction (`INV-S12`)
-  app.post("/v1/memory-stores", async (c) => {
+  const createMemoryStoreHandler = async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
     const req = await c.req.json().catch(() => ({}));
@@ -1448,16 +2326,57 @@ export function createKernelApp(adapter) {
       updated_at_ms: now,
     });
     return jsonResp(record, 201);
-  });
-
-  app.get("/v1/memory-stores", async (c) => {
+  };
+  const listMemoryStoresHandler = async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
     const data = await storage.listMemoryStores(principal.workspaceId);
     return jsonResp({ data });
-  });
-
-  app.post("/v1/memory-stores/:storeId/memories", async (c) => {
+  };
+  const getMemoryStoreHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const st = await storage.getMemoryStore(principal.workspaceId, c.req.param("storeId"));
+    if (!st) return errorResp(404, "memory_store_not_found", "memory store not found");
+    return jsonResp(st);
+  };
+  const updateMemoryStoreHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const req = await c.req.json().catch(() => ({}));
+    const updated = await storage.updateMemoryStore(principal.workspaceId, c.req.param("storeId"), req, Date.now());
+    if (!updated) return errorResp(404, "memory_store_not_found", "memory store not found");
+    return jsonResp(updated);
+  };
+  const deleteMemoryStoreHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const storeId = c.req.param("storeId");
+    const deleted = await storage.deleteMemoryStore(principal.workspaceId, storeId);
+    if (!deleted) return errorResp(404, "memory_store_not_found", "memory store not found");
+    return jsonResp({ id: storeId, type: "memory_store_deleted", deleted: true });
+  };
+  const getMemoryByIdHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const found = await storage.getMemoryById(
+      principal.workspaceId,
+      c.req.param("storeId"),
+      c.req.param("memoryId"),
+    );
+    if (!found) return errorResp(404, "not_found", "memory not found");
+    return jsonResp(found);
+  };
+  const deleteMemoryHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const storeId = c.req.param("storeId");
+    const memoryId = c.req.param("memoryId");
+    const deleted = await storage.deleteMemory(principal.workspaceId, storeId, memoryId);
+    if (!deleted) return errorResp(404, "not_found", "memory not found");
+    return jsonResp({ id: memoryId, store_id: storeId, type: "memory_deleted", deleted: true });
+  };
+  const writeMemoryHandler = async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
     const storeId = c.req.param("storeId");
@@ -1491,9 +2410,8 @@ export function createKernelApp(adapter) {
       now_ms: Date.now(),
     });
     return jsonResp(written, written.memory.version === 1 ? 201 : 200);
-  });
-
-  app.get("/v1/memory-stores/:storeId/memories", async (c) => {
+  };
+  const listOrGetMemoriesHandler = async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
     const storeId = c.req.param("storeId");
@@ -1511,9 +2429,8 @@ export function createKernelApp(adapter) {
     }
     const data = await storage.listMemories(principal.workspaceId, storeId);
     return jsonResp({ data });
-  });
-
-  app.get("/v1/memory-stores/:storeId/memories/:memoryId/versions", async (c) => {
+  };
+  const listMemoryVersionsHandler = async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
     const data = await storage.listMemoryVersions(
@@ -1522,9 +2439,8 @@ export function createKernelApp(adapter) {
       c.req.param("memoryId"),
     );
     return jsonResp({ data });
-  });
-
-  app.post("/v1/memory-stores/:storeId/versions/:versionId/redact", async (c) => {
+  };
+  const redactMemoryVersionHandler = async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
     const redacted = await storage.redactMemoryVersion(
@@ -1535,7 +2451,22 @@ export function createKernelApp(adapter) {
     );
     if (!redacted) return errorResp(404, "not_found", "memory version not found");
     return jsonResp(redacted);
-  });
+  };
+
+  for (const base of ["/v1/memory-stores", "/v1/memory_stores"]) {
+    app.post(base, createMemoryStoreHandler);
+    app.get(base, listMemoryStoresHandler);
+    app.get(`${base}/:storeId`, getMemoryStoreHandler);
+    app.post(`${base}/:storeId`, updateMemoryStoreHandler);
+    app.patch(`${base}/:storeId`, updateMemoryStoreHandler);
+    app.delete(`${base}/:storeId`, deleteMemoryStoreHandler);
+    app.post(`${base}/:storeId/memories`, writeMemoryHandler);
+    app.get(`${base}/:storeId/memories`, listOrGetMemoriesHandler);
+    app.get(`${base}/:storeId/memories/:memoryId`, getMemoryByIdHandler);
+    app.delete(`${base}/:storeId/memories/:memoryId`, deleteMemoryHandler);
+    app.get(`${base}/:storeId/memories/:memoryId/versions`, listMemoryVersionsHandler);
+    app.post(`${base}/:storeId/versions/:versionId/redact`, redactMemoryVersionHandler);
+  }
 
   app.notFound((c) => {
     const path = new URL(c.req.url).pathname;

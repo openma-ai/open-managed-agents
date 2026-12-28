@@ -1,13 +1,13 @@
 //! Pure Kernel Skills, Content-Addressed Files, Versioned Memory Stores & Usage Metering routes.
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use openma_core::metering::{MemoryAuditOp, normalize_memory_path, verify_memory_audit_rv};
 use openma_core::protocol::{
     CreateFileRequest, CreateMemoryStoreRequest, FileRecord, MemoryStoreRecord,
-    UpsertSkillRequest, UsageTotals, WriteMemoryRequest,
+    UpdateMemoryStoreRequest, UpsertSkillRequest, UsageTotals, WriteMemoryRequest,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -90,6 +90,107 @@ pub(super) async fn list_skills(State(state): State<AppState>, headers: HeaderMa
     }
 }
 
+pub(super) async fn get_skill(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(skill_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .get_skill(&principal.workspace_id, &skill_id)
+        .await
+    {
+        Ok(Some(sk)) => Json(sk).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "skill not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn delete_skill(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(skill_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .delete_skill(&principal.workspace_id, &skill_id)
+        .await
+    {
+        Ok(true) => Json(serde_json::json!({
+            "id": skill_id,
+            "type": "skill_deleted",
+            "deleted": true
+        }))
+        .into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "skill not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateSkillVersionRequest {
+    #[serde(default)]
+    name: Option<String>,
+    content: String,
+}
+
+pub(super) async fn create_skill_version(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(skill_id): Path<String>,
+    Json(req): Json<CreateSkillVersionRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let existing = match state
+        .storage
+        .get_skill(&principal.workspace_id, &skill_id)
+        .await
+    {
+        Ok(Some(sk)) => sk,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "not_found", "skill not found"),
+        Err(e) => return map_storage_err(e),
+    };
+    let name = req.name.unwrap_or(existing.name);
+    let sha = sha256_hex_bytes(req.content.as_bytes());
+    let blob_key = format!("{}/skills/{sha}", principal.workspace_id);
+    if let Err(e) = state
+        .blob_store
+        .put_blob(&blob_key, req.content.as_bytes().to_vec(), &sha)
+        .await
+    {
+        return map_storage_err(e);
+    }
+    match state
+        .storage
+        .upsert_skill_version(
+            &principal.workspace_id,
+            &skill_id,
+            &name,
+            &blob_key,
+            &sha,
+            state.now_ms(),
+        )
+        .await
+    {
+        Ok((skill, version)) => {
+            (StatusCode::CREATED, Json(serde_json::json!({ "skill": skill, "version": version })))
+                .into_response()
+        }
+        Err(e) => map_storage_err(e),
+    }
+}
+
 pub(super) async fn list_skill_versions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -105,6 +206,89 @@ pub(super) async fn list_skill_versions(
         .await
     {
         Ok(items) => Json(serde_json::json!({ "data": items })).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn get_skill_version(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((skill_id, version)): Path<(String, u64)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .get_skill_version(&principal.workspace_id, &skill_id, version)
+        .await
+    {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "skill version not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn get_skill_version_content(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((skill_id, version)): Path<(String, u64)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(v) = (match state
+        .storage
+        .get_skill_version(&principal.workspace_id, &skill_id, version)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return map_storage_err(e),
+    }) else {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "skill version not found");
+    };
+    match state.blob_store.get_blob(&v.blob_key).await {
+        Ok(Some(bytes)) => {
+            let mut resp = Response::new(axum::body::Body::from(bytes));
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            resp
+        }
+        Ok(None) => json_error(
+            StatusCode::NOT_FOUND,
+            "blob_not_found",
+            "skill version content blob not found",
+        ),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn delete_skill_version(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((skill_id, version)): Path<(String, u64)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .delete_skill_version(&principal.workspace_id, &skill_id, version)
+        .await
+    {
+        Ok(true) => Json(serde_json::json!({
+            "skill_id": skill_id,
+            "version": version,
+            "type": "skill_version_deleted",
+            "deleted": true
+        }))
+        .into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "skill version not found"),
         Err(e) => map_storage_err(e),
     }
 }
@@ -212,6 +396,77 @@ pub(super) async fn get_file(
     }
 }
 
+pub(super) async fn get_file_content(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(file_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(file) = (match state
+        .storage
+        .get_file(&principal.workspace_id, &file_id)
+        .await
+    {
+        Ok(f) => f,
+        Err(e) => return map_storage_err(e),
+    }) else {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "file not found");
+    };
+    let bytes = match state.blob_store.get_blob(&file.blob_key).await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            let kv_key = format!("{}:file:{}", principal.workspace_id, file.sha256);
+            match state
+                .storage
+                .get_kv(KERNEL_BLOB_KV_NAMESPACE, &kv_key, state.now_ms())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.get("content").and_then(|c| c.as_str()).map(|s| s.as_bytes().to_vec()))
+            {
+                Some(b) => b,
+                None => {
+                    return json_error(StatusCode::NOT_FOUND, "blob_not_found", "file content not found");
+                }
+            }
+        }
+        Err(e) => return map_storage_err(e),
+    };
+    let mut resp = Response::new(axum::body::Body::from(bytes));
+    let ct = HeaderValue::from_str(&file.mime_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+    resp
+}
+
+pub(super) async fn delete_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(file_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .delete_file(&principal.workspace_id, &file_id)
+        .await
+    {
+        Ok(true) => Json(serde_json::json!({
+            "id": file_id,
+            "type": "file_deleted",
+            "deleted": true
+        }))
+        .into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "file not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
 // --- Pure Kernel Tables #12-#14 (`memory_stores`, `memories`, `memory_versions`, INV-S12) ---
 
 pub(super) async fn create_memory_store(
@@ -256,6 +511,140 @@ pub(super) async fn list_memory_stores(State(state): State<AppState>, headers: H
         .await
     {
         Ok(items) => Json(serde_json::json!({ "data": items })).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn get_memory_store(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(store_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .get_memory_store(&principal.workspace_id, &store_id)
+        .await
+    {
+        Ok(Some(st)) => Json(st).into_response(),
+        Ok(None) => json_error(
+            StatusCode::NOT_FOUND,
+            "memory_store_not_found",
+            "memory store not found",
+        ),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn update_memory_store(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(store_id): Path<String>,
+    Json(req): Json<UpdateMemoryStoreRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let desc_patch = req.description.as_deref().map(Some);
+    match state
+        .storage
+        .update_memory_store(
+            &principal.workspace_id,
+            &store_id,
+            req.name.as_deref(),
+            desc_patch,
+            state.now_ms(),
+        )
+        .await
+    {
+        Ok(Some(st)) => Json(st).into_response(),
+        Ok(None) => json_error(
+            StatusCode::NOT_FOUND,
+            "memory_store_not_found",
+            "memory store not found",
+        ),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn delete_memory_store(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(store_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .delete_memory_store(&principal.workspace_id, &store_id)
+        .await
+    {
+        Ok(true) => Json(serde_json::json!({
+            "id": store_id,
+            "type": "memory_store_deleted",
+            "deleted": true
+        }))
+        .into_response(),
+        Ok(false) => json_error(
+            StatusCode::NOT_FOUND,
+            "memory_store_not_found",
+            "memory store not found",
+        ),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn get_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((store_id, memory_id)): Path<(String, String)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .get_memory_by_id(&principal.workspace_id, &store_id, &memory_id)
+        .await
+    {
+        Ok(Some((memory, head_version))) => {
+            Json(serde_json::json!({ "memory": memory, "head_version": head_version }))
+                .into_response()
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "memory not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn delete_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((store_id, memory_id)): Path<(String, String)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .delete_memory(&principal.workspace_id, &store_id, &memory_id)
+        .await
+    {
+        Ok(true) => Json(serde_json::json!({
+            "id": memory_id,
+            "store_id": store_id,
+            "type": "memory_deleted",
+            "deleted": true
+        }))
+        .into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "memory not found"),
         Err(e) => map_storage_err(e),
     }
 }

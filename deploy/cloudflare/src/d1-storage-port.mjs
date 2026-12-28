@@ -52,10 +52,33 @@ export function createD1StoragePort(env) {
       return rec;
     },
 
+    async getAgent(workspaceId, agentId) {
+      const r = await db
+        .prepare(
+          "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version AS version, a.archived_at_ms, v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms FROM agents a JOIN agent_versions v ON a.workspace_id = v.workspace_id AND a.agent_id = v.agent_id AND a.latest_version = v.version WHERE a.workspace_id = ? AND a.agent_id = ?",
+        )
+        .bind(workspaceId, agentId)
+        .first();
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        agent_id: r.agent_id,
+        name: r.name,
+        version: Number(r.version),
+        provider: r.provider,
+        model: r.model,
+        harness: r.harness,
+        spec: JSON.parse(r.spec_json || "{}"),
+        archived_at_ms: r.archived_at_ms != null ? Number(r.archived_at_ms) : null,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
+    },
+
     async listAgents(workspaceId) {
       const { results } = await db
         .prepare(
-          "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version AS version, v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms FROM agents a JOIN agent_versions v ON a.workspace_id = v.workspace_id AND a.agent_id = v.agent_id AND a.latest_version = v.version WHERE a.workspace_id = ? ORDER BY a.created_at_ms DESC, a.agent_id DESC",
+          "SELECT a.workspace_id, a.agent_id, a.name, a.latest_version AS version, a.archived_at_ms, v.provider, v.model, v.harness, v.spec_json, a.created_at_ms, a.updated_at_ms FROM agents a JOIN agent_versions v ON a.workspace_id = v.workspace_id AND a.agent_id = v.agent_id AND a.latest_version = v.version WHERE a.workspace_id = ? ORDER BY a.created_at_ms DESC, a.agent_id DESC",
         )
         .bind(workspaceId)
         .all();
@@ -68,9 +91,79 @@ export function createD1StoragePort(env) {
         model: r.model,
         harness: r.harness,
         spec: JSON.parse(r.spec_json || "{}"),
+        archived_at_ms: r.archived_at_ms != null ? Number(r.archived_at_ms) : null,
         created_at_ms: Number(r.created_at_ms),
         updated_at_ms: Number(r.updated_at_ms),
       }));
+    },
+
+    async updateAgent(workspaceId, agentId, patch, nowMs) {
+      const cur = await this.getAgent(workspaceId, agentId);
+      if (!cur) return null;
+      const nextVer = cur.version + 1;
+      const nextName = patch.name ?? cur.name;
+      const nextProvider = patch.provider ?? cur.provider;
+      const nextModel = patch.model ?? cur.model;
+      const nextHarness = patch.harness ?? cur.harness;
+      const nextSpec = patch.spec !== undefined ? patch.spec : cur.spec;
+      try {
+        await db.batch([
+          db
+            .prepare(
+              "UPDATE agents SET name = ?, latest_version = ?, updated_at_ms = ? WHERE workspace_id = ? AND agent_id = ? AND latest_version = ?",
+            )
+            .bind(nextName, nextVer, nowMs, workspaceId, agentId, cur.version),
+          db
+            .prepare(
+              "INSERT INTO agent_versions (workspace_id, agent_id, version, provider, model, harness, spec_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(workspaceId, agentId, nextVer, nextProvider, nextModel, nextHarness, JSON.stringify(nextSpec ?? {}), nowMs),
+        ]);
+      } catch (err) {
+        if (isSqliteUniqueViolation(err)) {
+          throw new KernelHttpError(409, "cas_conflict", "concurrent agent version update");
+        }
+        throw err;
+      }
+      return {
+        ...cur,
+        name: nextName,
+        version: nextVer,
+        provider: nextProvider,
+        model: nextModel,
+        harness: nextHarness,
+        spec: nextSpec ?? {},
+        updated_at_ms: nowMs,
+      };
+    },
+
+    async listAgentVersions(workspaceId, agentId) {
+      const { results } = await db
+        .prepare(
+          "SELECT workspace_id, agent_id, version, provider, model, harness, spec_json, created_at_ms FROM agent_versions WHERE workspace_id = ? AND agent_id = ? ORDER BY version ASC",
+        )
+        .bind(workspaceId, agentId)
+        .all();
+      return (results ?? []).map((r) => ({
+        workspace_id: r.workspace_id,
+        agent_id: r.agent_id,
+        version: Number(r.version),
+        provider: r.provider,
+        model: r.model,
+        harness: r.harness,
+        spec: JSON.parse(r.spec_json || "{}"),
+        created_at_ms: Number(r.created_at_ms),
+      }));
+    },
+
+    async archiveAgent(workspaceId, agentId, nowMs) {
+      await db
+        .prepare(
+          "UPDATE agents SET archived_at_ms = COALESCE(archived_at_ms, ?), updated_at_ms = ? WHERE workspace_id = ? AND agent_id = ?",
+        )
+        .bind(nowMs, nowMs, workspaceId, agentId)
+        .run();
+      return this.getAgent(workspaceId, agentId);
     },
 
     async createSession({ workspace_id, session_id, agent_id, agent_version, config, now_ms }) {
@@ -119,12 +212,97 @@ export function createD1StoragePort(env) {
       }));
     },
 
+    async getSession(workspaceId, sessionId) {
+      const r = await db
+        .prepare(
+          "SELECT workspace_id, session_id, agent_id, agent_version, config_json, status, created_at_ms, updated_at_ms FROM sessions WHERE workspace_id = ? AND session_id = ?",
+        )
+        .bind(workspaceId, sessionId)
+        .first();
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        session_id: r.session_id,
+        agent_id: r.agent_id,
+        agent_version: Number(r.agent_version),
+        config: JSON.parse(r.config_json || "{}"),
+        status: r.status,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
+    },
+
+    async updateSession(workspaceId, sessionId, config, nowMs) {
+      const res = await db
+        .prepare("UPDATE sessions SET config_json = ?, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ?")
+        .bind(JSON.stringify(config ?? {}), nowMs, workspaceId, sessionId)
+        .run();
+      if (Number(res?.meta?.changes ?? 0) === 0) return null;
+      return this.getSession(workspaceId, sessionId);
+    },
+
+    async archiveSession(workspaceId, sessionId, nowMs) {
+      const res = await db
+        .prepare("UPDATE sessions SET status = 'archived', updated_at_ms = ? WHERE workspace_id = ? AND session_id = ?")
+        .bind(nowMs, workspaceId, sessionId)
+        .run();
+      if (Number(res?.meta?.changes ?? 0) === 0) return null;
+      return this.getSession(workspaceId, sessionId);
+    },
+
+    async deleteSession(workspaceId, sessionId) {
+      const results = await db.batch([
+        db.prepare("DELETE FROM session_events WHERE workspace_id = ? AND session_id = ?").bind(workspaceId, sessionId),
+        db.prepare("DELETE FROM session_thread_leases WHERE workspace_id = ? AND session_id = ?").bind(workspaceId, sessionId),
+        db.prepare("DELETE FROM session_threads WHERE workspace_id = ? AND session_id = ?").bind(workspaceId, sessionId),
+        db.prepare("DELETE FROM sessions WHERE workspace_id = ? AND session_id = ?").bind(workspaceId, sessionId),
+      ]);
+      return Number(results[3]?.meta?.changes ?? 0) > 0;
+    },
+
     async sessionExists(workspaceId, sessionId) {
       const row = await db
         .prepare("SELECT session_id FROM sessions WHERE workspace_id = ? AND session_id = ?")
         .bind(workspaceId, sessionId)
         .first();
       return Boolean(row);
+    },
+
+    async upsertBond(rec) {
+      await db
+        .prepare(
+          `INSERT INTO bonds (workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (workspace_id, bond_id) DO UPDATE
+             SET kind = excluded.kind,
+                 endpoint = excluded.endpoint,
+                 config_json = excluded.config_json,
+                 status = excluded.status,
+                 updated_at_ms = excluded.updated_at_ms`,
+        )
+        .bind(rec.workspace_id, rec.bond_id, rec.kind, rec.endpoint, JSON.stringify(rec.config ?? {}), rec.status, rec.created_at_ms, rec.updated_at_ms)
+        .run();
+      return rec;
+    },
+
+    async getBond(workspaceId, bondId) {
+      const r = await db
+        .prepare(
+          "SELECT workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms FROM bonds WHERE workspace_id = ? AND bond_id = ?",
+        )
+        .bind(workspaceId, bondId)
+        .first();
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        bond_id: r.bond_id,
+        kind: r.kind,
+        endpoint: r.endpoint,
+        config: JSON.parse(r.config_json || "{}"),
+        status: r.status,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
     },
 
     async listBonds(workspaceId) {
@@ -144,6 +322,14 @@ export function createD1StoragePort(env) {
         created_at_ms: Number(r.created_at_ms),
         updated_at_ms: Number(r.updated_at_ms),
       }));
+    },
+
+    async deleteBond(workspaceId, bondId) {
+      const res = await db
+        .prepare("DELETE FROM bonds WHERE workspace_id = ? AND bond_id = ?")
+        .bind(workspaceId, bondId)
+        .run();
+      return Number(res?.meta?.changes ?? 0) > 0;
     },
 
     async listUsageEvents(workspaceId, sessionId) {
@@ -207,12 +393,61 @@ export function createD1StoragePort(env) {
       }));
     },
 
+    async getVault(workspaceId, vaultId) {
+      const r = await db
+        .prepare("SELECT workspace_id, vault_id, name, created_at_ms, updated_at_ms FROM vaults WHERE workspace_id = ? AND vault_id = ?")
+        .bind(workspaceId, vaultId)
+        .first();
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        vault_id: r.vault_id,
+        name: r.name,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
+    },
+
+    async updateVault(workspaceId, vaultId, name, nowMs) {
+      const res = await db
+        .prepare("UPDATE vaults SET name = ?, updated_at_ms = ? WHERE workspace_id = ? AND vault_id = ?")
+        .bind(name, nowMs, workspaceId, vaultId)
+        .run();
+      if (Number(res?.meta?.changes ?? 0) === 0) return null;
+      return this.getVault(workspaceId, vaultId);
+    },
+
+    async deleteVault(workspaceId, vaultId) {
+      const results = await db.batch([
+        db.prepare("DELETE FROM credentials WHERE workspace_id = ? AND vault_id = ?").bind(workspaceId, vaultId),
+        db.prepare("DELETE FROM vaults WHERE workspace_id = ? AND vault_id = ?").bind(workspaceId, vaultId),
+      ]);
+      return Number(results[1]?.meta?.changes ?? 0) > 0;
+    },
+
     async vaultExists(workspaceId, vaultId) {
       const row = await db
         .prepare("SELECT vault_id FROM vaults WHERE workspace_id = ? AND vault_id = ?")
         .bind(workspaceId, vaultId)
         .first();
       return Boolean(row);
+    },
+
+    async getCredential(workspaceId, vaultId, credentialId) {
+      const r = await db
+        .prepare("SELECT workspace_id, vault_id, credential_id, kind, display_name, created_at_ms, updated_at_ms FROM credentials WHERE workspace_id = ? AND vault_id = ? AND credential_id = ?")
+        .bind(workspaceId, vaultId, credentialId)
+        .first();
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        vault_id: r.vault_id,
+        credential_id: r.credential_id,
+        kind: r.kind,
+        display_name: r.display_name,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
     },
 
     async listCredentials(workspaceId, vaultId) {
@@ -371,6 +606,30 @@ export function createD1StoragePort(env) {
       }));
     },
 
+    async getSkill(workspaceId, skillId) {
+      const r = await db
+        .prepare("SELECT workspace_id, skill_id, name, latest_version, created_at_ms, updated_at_ms FROM skills WHERE workspace_id = ? AND skill_id = ?")
+        .bind(workspaceId, skillId)
+        .first();
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        skill_id: r.skill_id,
+        name: r.name,
+        latest_version: Number(r.latest_version),
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
+    },
+
+    async deleteSkill(workspaceId, skillId) {
+      const results = await db.batch([
+        db.prepare("DELETE FROM skill_versions WHERE workspace_id = ? AND skill_id = ?").bind(workspaceId, skillId),
+        db.prepare("DELETE FROM skills WHERE workspace_id = ? AND skill_id = ?").bind(workspaceId, skillId),
+      ]);
+      return Number(results[1]?.meta?.changes ?? 0) > 0;
+    },
+
     async listSkillVersions(workspaceId, skillId) {
       const { results } = await db
         .prepare(
@@ -386,6 +645,30 @@ export function createD1StoragePort(env) {
         sha256: r.sha256,
         created_at_ms: Number(r.created_at_ms),
       }));
+    },
+
+    async getSkillVersion(workspaceId, skillId, version) {
+      const r = await db
+        .prepare("SELECT workspace_id, skill_id, version, blob_key, sha256, created_at_ms FROM skill_versions WHERE workspace_id = ? AND skill_id = ? AND version = ?")
+        .bind(workspaceId, skillId, Number(version))
+        .first();
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        skill_id: r.skill_id,
+        version: Number(r.version),
+        blob_key: r.blob_key,
+        sha256: r.sha256,
+        created_at_ms: Number(r.created_at_ms),
+      };
+    },
+
+    async deleteSkillVersion(workspaceId, skillId, version) {
+      const res = await db
+        .prepare("DELETE FROM skill_versions WHERE workspace_id = ? AND skill_id = ? AND version = ?")
+        .bind(workspaceId, skillId, Number(version))
+        .run();
+      return Number(res?.meta?.changes ?? 0) > 0;
     },
 
     async createFile(rec) {
@@ -453,6 +736,14 @@ export function createD1StoragePort(env) {
       };
     },
 
+    async deleteFile(workspaceId, fileId) {
+      const res = await db
+        .prepare("DELETE FROM files WHERE workspace_id = ? AND file_id = ?")
+        .bind(workspaceId, fileId)
+        .run();
+      return Number(res?.meta?.changes ?? 0) > 0;
+    },
+
     async createMemoryStore(rec) {
       try {
         await db
@@ -492,6 +783,43 @@ export function createD1StoragePort(env) {
         created_at_ms: Number(r.created_at_ms),
         updated_at_ms: Number(r.updated_at_ms),
       }));
+    },
+
+    async getMemoryStore(workspaceId, storeId) {
+      const r = await db
+        .prepare("SELECT workspace_id, store_id, name, description, created_at_ms, updated_at_ms FROM memory_stores WHERE workspace_id = ? AND store_id = ?")
+        .bind(workspaceId, storeId)
+        .first();
+      if (!r) return null;
+      return {
+        workspace_id: r.workspace_id,
+        store_id: r.store_id,
+        name: r.name,
+        description: r.description ?? null,
+        created_at_ms: Number(r.created_at_ms),
+        updated_at_ms: Number(r.updated_at_ms),
+      };
+    },
+
+    async updateMemoryStore(workspaceId, storeId, patch, nowMs) {
+      const cur = await this.getMemoryStore(workspaceId, storeId);
+      if (!cur) return null;
+      const nextName = patch.name ?? cur.name;
+      const nextDesc = patch.description !== undefined ? patch.description : cur.description;
+      await db
+        .prepare("UPDATE memory_stores SET name = ?, description = ?, updated_at_ms = ? WHERE workspace_id = ? AND store_id = ?")
+        .bind(nextName, nextDesc, nowMs, workspaceId, storeId)
+        .run();
+      return { ...cur, name: nextName, description: nextDesc, updated_at_ms: nowMs };
+    },
+
+    async deleteMemoryStore(workspaceId, storeId) {
+      const results = await db.batch([
+        db.prepare("DELETE FROM memory_versions WHERE workspace_id = ? AND store_id = ?").bind(workspaceId, storeId),
+        db.prepare("DELETE FROM memories WHERE workspace_id = ? AND store_id = ?").bind(workspaceId, storeId),
+        db.prepare("DELETE FROM memory_stores WHERE workspace_id = ? AND store_id = ?").bind(workspaceId, storeId),
+      ]);
+      return Number(results[2]?.meta?.changes ?? 0) > 0;
     },
 
     async memoryStoreExists(workspaceId, storeId) {
@@ -652,6 +980,51 @@ export function createD1StoragePort(env) {
             }
           : null,
       };
+    },
+
+    async getMemoryById(workspaceId, storeId, memoryId) {
+      const m = await db
+        .prepare("SELECT workspace_id, store_id, memory_id, path, content_sha256, size_bytes, version, updated_at_ms FROM memories WHERE workspace_id = ? AND store_id = ? AND memory_id = ?")
+        .bind(workspaceId, storeId, memoryId)
+        .first();
+      if (!m) return null;
+      const v = await db
+        .prepare("SELECT workspace_id, store_id, memory_id, version_id, version, content_sha256, inline_content, redacted_at_ms, created_at_ms FROM memory_versions WHERE workspace_id = ? AND store_id = ? AND memory_id = ? AND version = ?")
+        .bind(workspaceId, storeId, m.memory_id, Number(m.version))
+        .first();
+      return {
+        memory: {
+          workspace_id: m.workspace_id,
+          store_id: m.store_id,
+          memory_id: m.memory_id,
+          path: m.path,
+          content_sha256: m.content_sha256,
+          size_bytes: Number(m.size_bytes),
+          version: Number(m.version),
+          updated_at_ms: Number(m.updated_at_ms),
+        },
+        head_version: v
+          ? {
+              workspace_id: v.workspace_id,
+              store_id: v.store_id,
+              memory_id: v.memory_id,
+              version_id: v.version_id,
+              version: Number(v.version),
+              content_sha256: v.content_sha256 ?? null,
+              inline_content: v.inline_content ?? null,
+              redacted_at_ms: v.redacted_at_ms != null ? Number(v.redacted_at_ms) : null,
+              created_at_ms: Number(v.created_at_ms),
+            }
+          : null,
+      };
+    },
+
+    async deleteMemory(workspaceId, storeId, memoryId) {
+      const results = await db.batch([
+        db.prepare("DELETE FROM memory_versions WHERE workspace_id = ? AND store_id = ? AND memory_id = ?").bind(workspaceId, storeId, memoryId),
+        db.prepare("DELETE FROM memories WHERE workspace_id = ? AND store_id = ? AND memory_id = ?").bind(workspaceId, storeId, memoryId),
+      ]);
+      return Number(results[1]?.meta?.changes ?? 0) > 0;
     },
 
     async listMemories(workspaceId, storeId) {
