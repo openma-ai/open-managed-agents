@@ -18,8 +18,21 @@ pub use blob::{BlobMeta, BlobStorePort, InMemoryBlobStore, slice_blob_range, val
 #[cfg(not(target_arch = "wasm32"))]
 pub use blob::LocalFsBlobStore;
 pub use tiering::{
-    EventLogTieringService, HydratedInferenceWindow, OffloadOutcome, TieredReadOutcome,
+    EventLogTieringService, HydratedInferenceWindow, ImmutableManifestCache, OffloadOutcome,
+    TieredReadOutcome,
 };
+
+/// Returns `true` iff inline Zstd compression (`zst1:<base64>`) is enabled for
+/// `session_events.payload_json` TEXT cells (default `true`; `OPENMA_INLINE_PAYLOAD_ZSTD=0` disables).
+pub fn inline_payload_zstd_enabled() -> bool {
+    match std::env::var("OPENMA_INLINE_PAYLOAD_ZSTD") {
+        Ok(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            !matches!(norm.as_str(), "0" | "false" | "no" | "off" | "disabled")
+        }
+        Err(_) => true,
+    }
+}
 
 use async_trait::async_trait;
 use openma_core::protocol::{

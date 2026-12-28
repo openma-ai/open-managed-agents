@@ -12,21 +12,91 @@
 //!   `after_seq >= archived_seq`, prunes non-matching cold segments via range + `type_counts`
 //!   Zone Maps, and lazily hydrates dormant threads upon wake-on-write without blocking ingress.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
+use futures_util::future::try_join;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use openma_core::pomdp::{
-    ArchiveReadPlan, ColdSegmentEncoding, CompactionCheckpoint, DEFAULT_SEEKABLE_FRAME_MAX_EVENTS,
-    DEFAULT_SEEKABLE_FRAME_TARGET_BYTES, ThreadArchiveManifest, TieringOperation,
-    archive_manifest_blob_key, cold_segment_blob_key_with_encoding, cold_zstd_enabled,
-    decode_claim_check_payload, decode_cold_segment, decode_zstd_frame_jsonl,
-    encode_claim_check_payload, encode_cold_segment_jsonl, encode_cold_segment_seekable_zstd,
-    extract_blob_ref, extract_latest_compaction_checkpoint, fnv128_hex, plan_archive_read,
+    ArchiveReadPlan, BlobRef, ColdSegmentEncoding, CompactionCheckpoint,
+    DEFAULT_SEEKABLE_FRAME_MAX_EVENTS, DEFAULT_SEEKABLE_FRAME_TARGET_BYTES,
+    ThreadArchiveManifest, TieringOperation, archive_manifest_blob_key,
+    cold_segment_blob_key_with_encoding, cold_zstd_enabled, decode_claim_check_payload,
+    decode_cold_segment, decode_zstd_frame_jsonl, encode_claim_check_payload,
+    encode_cold_segment_jsonl, encode_cold_segment_seekable_zstd, extract_blob_ref,
+    extract_latest_compaction_checkpoint, fnv128_hex, plan_archive_read,
     plan_segment_frame_ranges, slice_events_for_active_window, verify_event_log_tiering_rv,
 };
 use openma_core::protocol::{SessionEventRecord, SessionThreadHead, SessionWatermarkVector};
 
 use crate::{BlobStorePort, NewEventInput, StorageError, StoragePort, ThreadKey};
+
+const MAX_PARALLEL_OSS_OPS: usize = 8;
+
+/// Bounded in-memory LRU cache for immutable `manifest-{archived_seq}.json` objects.
+/// Because archive manifests are content-pinned to a monotonic `archived_seq` and never mutated,
+/// caching them eliminates the `GET manifest.json` OSS RTT completely (2 hops -> 1 Range hop).
+#[derive(Debug)]
+pub struct ImmutableManifestCache {
+    capacity: usize,
+    inner: RwLock<(BTreeMap<String, Arc<ThreadArchiveManifest>>, VecDeque<String>)>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl Default for ImmutableManifestCache {
+    fn default() -> Self {
+        Self::new(256)
+    }
+}
+
+impl ImmutableManifestCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            inner: RwLock::new((BTreeMap::new(), VecDeque::new())),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<Arc<ThreadArchiveManifest>> {
+        let guard = self.inner.read().ok()?;
+        if let Some(m) = guard.0.get(key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(Arc::clone(m));
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    pub fn insert(&self, key: String, manifest: Arc<ThreadArchiveManifest>) {
+        if let Ok(mut guard) = self.inner.write() {
+            if guard.0.contains_key(&key) {
+                guard.0.insert(key, manifest);
+                return;
+            }
+            while guard.0.len() >= self.capacity {
+                if let Some(evicted) = guard.1.pop_front() {
+                    guard.0.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            guard.1.push_back(key.clone());
+            guard.0.insert(key, manifest);
+        }
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffloadOutcome {
@@ -70,6 +140,7 @@ pub struct HydratedInferenceWindow {
 pub struct EventLogTieringService {
     storage: Arc<dyn StoragePort>,
     blobs: Arc<dyn BlobStorePort>,
+    manifest_cache: Arc<ImmutableManifestCache>,
     frame_target_bytes: usize,
     frame_max_events: usize,
     claim_check_threshold_bytes: Option<usize>,
@@ -80,10 +151,17 @@ impl EventLogTieringService {
         Self {
             storage,
             blobs,
+            manifest_cache: Arc::new(ImmutableManifestCache::default()),
             frame_target_bytes: DEFAULT_SEEKABLE_FRAME_TARGET_BYTES,
             frame_max_events: DEFAULT_SEEKABLE_FRAME_MAX_EVENTS,
             claim_check_threshold_bytes: None,
         }
+    }
+
+    /// Injects a shared bounded immutable manifest cache so cold reads skip `GET manifest.json`.
+    pub fn with_manifest_cache(mut self, cache: Arc<ImmutableManifestCache>) -> Self {
+        self.manifest_cache = cache;
+        self
     }
 
     /// Overrides the Seekable Zstd independent frame sizing policy (`target_bytes`, `max_events`).
@@ -104,10 +182,10 @@ impl EventLogTieringService {
         self
     }
 
-    /// Optional Northbound OSS-First write-path Claim-Check:
+    /// Optional Northbound OSS-First write-path Claim-Check (deduplicated & bounded parallel):
     /// Compresses oversized payloads (> `claim_check_threshold_bytes`) into OSS (`BlobStorePort`)
-    /// BEFORE Southbound SQL CAS persistence, returning compact envelopes carrying `blob_ref` +
-    /// bounded preview + control metadata so Southbound DB rows stay strictly small.
+    /// concurrently BEFORE Southbound SQL CAS persistence, returning compact envelopes carrying
+    /// `blob_ref` + bounded preview + control metadata so Southbound DB rows stay strictly small.
     pub async fn externalize_new_events(
         &self,
         key: &ThreadKey,
@@ -117,7 +195,9 @@ impl EventLogTieringService {
             return Ok((events.to_vec(), 0));
         };
         let mut out = Vec::with_capacity(events.len());
+        let mut unique_uploads: BTreeMap<String, (Vec<u8>, String)> = BTreeMap::new();
         let mut externalized = 0usize;
+
         for ev in events {
             if let Some((blob_key, blob_bytes, blob_ref, compact_payload)) =
                 encode_claim_check_payload(
@@ -130,9 +210,9 @@ impl EventLogTieringService {
                 )
                 .map_err(|e| StorageError::Backend(e.to_string()))?
             {
-                self.blobs
-                    .put_blob(&blob_key, blob_bytes, &blob_ref.sha256)
-                    .await?;
+                unique_uploads
+                    .entry(blob_key)
+                    .or_insert((blob_bytes, blob_ref.sha256));
                 let mut compact_ev = ev.clone();
                 compact_ev.payload = compact_payload;
                 out.push(compact_ev);
@@ -141,29 +221,65 @@ impl EventLogTieringService {
                 out.push(ev.clone());
             }
         }
+
+        if !unique_uploads.is_empty() {
+            let blobs = Arc::clone(&self.blobs);
+            stream::iter(unique_uploads.into_iter())
+                .map(|(blob_key, (blob_bytes, sha))| {
+                    let blobs = Arc::clone(&blobs);
+                    async move {
+                        blobs.put_blob(&blob_key, blob_bytes, &sha).await?;
+                        Ok::<(), StorageError>(())
+                    }
+                })
+                .buffer_unordered(MAX_PARALLEL_OSS_OPS)
+                .try_collect::<Vec<()>>()
+                .await?;
+        }
         Ok((out, externalized))
     }
 
-    /// Transparently hydrates any Claim-Check `blob_ref` payloads back to their exact lossless
-    /// JSON values from `BlobStorePort` (with fail-closed digest verification + Zstd decoding).
+    /// Transparently hydrates Claim-Check `blob_ref` payloads back to their exact lossless JSON
+    /// values from `BlobStorePort` using deduplicated bounded parallel fetches (N blobs -> 1 RTT).
     pub async fn hydrate_event_payloads(
         &self,
         events: &mut [SessionEventRecord],
     ) -> Result<usize, StorageError> {
-        let mut hydrated = 0usize;
-        for ev in events.iter_mut() {
-            let Some(br) = extract_blob_ref(&ev.payload) else {
-                continue;
-            };
-            let bytes = self
-                .blobs
-                .get_blob(&br.key)
-                .await?
-                .ok_or_else(|| StorageError::NotFound(format!("claim-check blob {}", br.key)))?;
-            let original = decode_claim_check_payload(&br, &bytes)
-                .map_err(|e| StorageError::Backend(e.to_string()))?;
-            ev.payload = original;
-            hydrated += 1;
+        let mut refs_by_idx: Vec<(usize, BlobRef)> = Vec::new();
+        let mut unique_refs: BTreeMap<String, BlobRef> = BTreeMap::new();
+        for (idx, ev) in events.iter().enumerate() {
+            if let Some(br) = extract_blob_ref(&ev.payload) {
+                unique_refs.entry(br.key.clone()).or_insert_with(|| br.clone());
+                refs_by_idx.push((idx, br));
+            }
+        }
+        if refs_by_idx.is_empty() {
+            return Ok(0);
+        }
+
+        let blobs = Arc::clone(&self.blobs);
+        let decoded_pairs: Vec<(String, serde_json::Value)> = stream::iter(unique_refs.into_iter())
+            .map(|(blob_key, br)| {
+                let blobs = Arc::clone(&blobs);
+                async move {
+                    let bytes = blobs.get_blob(&blob_key).await?.ok_or_else(|| {
+                        StorageError::NotFound(format!("claim-check blob {blob_key}"))
+                    })?;
+                    let original = decode_claim_check_payload(&br, &bytes)
+                        .map_err(|e| StorageError::Backend(e.to_string()))?;
+                    Ok::<(String, serde_json::Value), StorageError>((blob_key, original))
+                }
+            })
+            .buffer_unordered(MAX_PARALLEL_OSS_OPS)
+            .try_collect()
+            .await?;
+
+        let decoded_map: BTreeMap<String, serde_json::Value> = decoded_pairs.into_iter().collect();
+        let hydrated = refs_by_idx.len();
+        for (idx, br) in refs_by_idx {
+            if let Some(val) = decoded_map.get(&br.key) {
+                events[idx].payload = val.clone();
+            }
         }
         Ok(hydrated)
     }
@@ -266,7 +382,12 @@ impl EventLogTieringService {
         }
 
         let manifest = self.load_manifest_for_head(&head).await?;
-        let plan = plan_archive_read(head.archived_seq, manifest.as_ref(), after_seq, filter_types);
+        let plan = plan_archive_read(
+            head.archived_seq,
+            manifest.as_deref(),
+            after_seq,
+            filter_types,
+        );
 
         match plan {
             ArchiveReadPlan::HotSqlOnly { hot_after_seq } => {
@@ -304,6 +425,17 @@ impl EventLogTieringService {
                 let mut skipped_frames_by_zone_map = 0usize;
                 let mut cold_bytes_fetched = 0u64;
 
+                enum ColdFetchJob {
+                    SeekableSpan {
+                        blob_key: String,
+                        span: openma_core::pomdp::ByteRangeFetch,
+                    },
+                    WholeSegment {
+                        seg: openma_core::pomdp::ColdSegmentDescriptor,
+                    },
+                }
+
+                let mut jobs: Vec<ColdFetchJob> = Vec::new();
                 for seg in &segments_to_fetch {
                     if seg.encoding == ColdSegmentEncoding::SeekableZstd && !seg.frames.is_empty() {
                         let (spans, skipped_frames) =
@@ -314,69 +446,100 @@ impl EventLogTieringService {
                         }
                         cold_segments_fetched += 1;
                         for span in spans {
-                            let span_bytes = self
-                                .blobs
-                                .get_blob_range(&seg.blob_key, span.byte_offset, span.byte_len)
-                                .await?
-                                .ok_or_else(|| {
-                                    StorageError::NotFound(format!(
-                                        "cold segment {}",
-                                        seg.blob_key
-                                    ))
-                                })?;
-                            if span_bytes.len() as u64 != span.byte_len {
-                                return Err(StorageError::Backend(format!(
-                                    "short range read for {}: expected {} bytes, got {}",
-                                    seg.blob_key,
-                                    span.byte_len,
-                                    span_bytes.len()
-                                )));
-                            }
-                            cold_bytes_fetched =
-                                cold_bytes_fetched.saturating_add(span_bytes.len() as u64);
-                            for frame in &span.frames {
-                                let rel_start =
-                                    (frame.byte_offset - span.byte_offset) as usize;
-                                let rel_end = rel_start + (frame.compressed_size as usize);
-                                let slice = span_bytes.get(rel_start..rel_end).ok_or_else(|| {
-                                    StorageError::Backend(format!(
-                                        "frame {} bounds out of range in {}",
-                                        frame.frame_index, seg.blob_key
-                                    ))
-                                })?;
-                                cold_frames_fetched += 1;
-                                let decoded = decode_zstd_frame_jsonl(
-                                    slice,
-                                    Some(&frame.compressed_digest_fnv128),
-                                )
-                                .map_err(|e| StorageError::Backend(e.to_string()))?;
-                                for ev in decoded {
-                                    if ev.thread_seq > after_seq
-                                        && matches_filter(&ev.event_type, filter_types)
-                                    {
-                                        merged.insert(ev.thread_seq, ev);
+                            jobs.push(ColdFetchJob::SeekableSpan {
+                                blob_key: seg.blob_key.clone(),
+                                span,
+                            });
+                        }
+                    } else {
+                        cold_segments_fetched += 1;
+                        jobs.push(ColdFetchJob::WholeSegment { seg: seg.clone() });
+                    }
+                }
+
+                // Execute all planned Range GETs / segment GETs concurrently (eliminates multi-segment RTT waterfall)
+                let blobs = Arc::clone(&self.blobs);
+                let job_results: Vec<(Vec<SessionEventRecord>, usize, u64)> =
+                    stream::iter(jobs.into_iter())
+                        .map(|job| {
+                            let blobs = Arc::clone(&blobs);
+                            async move {
+                                match job {
+                                    ColdFetchJob::SeekableSpan { blob_key, span } => {
+                                        let span_bytes = blobs
+                                            .get_blob_range(
+                                                &blob_key,
+                                                span.byte_offset,
+                                                span.byte_len,
+                                            )
+                                            .await?
+                                            .ok_or_else(|| {
+                                                StorageError::NotFound(format!(
+                                                    "cold segment {blob_key}"
+                                                ))
+                                            })?;
+                                        if span_bytes.len() as u64 != span.byte_len {
+                                            return Err(StorageError::Backend(format!(
+                                                "short range read for {blob_key}: expected {} bytes, got {}",
+                                                span.byte_len,
+                                                span_bytes.len()
+                                            )));
+                                        }
+                                        let bytes_len = span_bytes.len() as u64;
+                                        let mut out_evs = Vec::new();
+                                        let mut frames_decoded = 0usize;
+                                        for frame in &span.frames {
+                                            let rel_start =
+                                                (frame.byte_offset - span.byte_offset) as usize;
+                                            let rel_end =
+                                                rel_start + (frame.compressed_size as usize);
+                                            let slice = span_bytes
+                                                .get(rel_start..rel_end)
+                                                .ok_or_else(|| {
+                                                    StorageError::Backend(format!(
+                                                        "frame {} bounds out of range in {blob_key}",
+                                                        frame.frame_index
+                                                    ))
+                                                })?;
+                                            frames_decoded += 1;
+                                            let decoded = decode_zstd_frame_jsonl(
+                                                slice,
+                                                Some(&frame.compressed_digest_fnv128),
+                                            )
+                                            .map_err(|e| StorageError::Backend(e.to_string()))?;
+                                            out_evs.extend(decoded);
+                                        }
+                                        Ok::<_, StorageError>((out_evs, frames_decoded, bytes_len))
+                                    }
+                                    ColdFetchJob::WholeSegment { seg } => {
+                                        let bytes = blobs
+                                            .get_blob(&seg.blob_key)
+                                            .await?
+                                            .ok_or_else(|| {
+                                                StorageError::NotFound(format!(
+                                                    "cold segment {}",
+                                                    seg.blob_key
+                                                ))
+                                            })?;
+                                        let bytes_len = bytes.len() as u64;
+                                        let decoded = decode_cold_segment(&bytes, &seg)
+                                            .map_err(|e| StorageError::Backend(e.to_string()))?;
+                                        Ok((decoded, 0usize, bytes_len))
                                     }
                                 }
                             }
-                        }
-                    } else {
-                        let bytes = self
-                            .blobs
-                            .get_blob(&seg.blob_key)
-                            .await?
-                            .ok_or_else(|| {
-                                StorageError::NotFound(format!("cold segment {}", seg.blob_key))
-                            })?;
-                        cold_segments_fetched += 1;
-                        cold_bytes_fetched = cold_bytes_fetched.saturating_add(bytes.len() as u64);
-                        let decoded = decode_cold_segment(&bytes, seg)
-                            .map_err(|e| StorageError::Backend(e.to_string()))?;
-                        for ev in decoded {
-                            if ev.thread_seq > after_seq
-                                && matches_filter(&ev.event_type, filter_types)
-                            {
-                                merged.insert(ev.thread_seq, ev);
-                            }
+                        })
+                        .buffer_unordered(MAX_PARALLEL_OSS_OPS)
+                        .try_collect()
+                        .await?;
+
+                for (decoded, frames_cnt, bytes_len) in job_results {
+                    cold_frames_fetched += frames_cnt;
+                    cold_bytes_fetched = cold_bytes_fetched.saturating_add(bytes_len);
+                    for ev in decoded {
+                        if ev.thread_seq > after_seq && matches_filter(&ev.event_type, filter_types)
+                        {
+                            merged.insert(ev.thread_seq, ev);
                         }
                     }
                 }
@@ -552,10 +715,13 @@ impl EventLogTieringService {
     async fn load_manifest_for_head(
         &self,
         head: &SessionThreadHead,
-    ) -> Result<Option<ThreadArchiveManifest>, StorageError> {
+    ) -> Result<Option<Arc<ThreadArchiveManifest>>, StorageError> {
         let Some(manifest_key) = head.archive_manifest_key.as_deref() else {
             return Ok(None);
         };
+        if let Some(cached) = self.manifest_cache.get(manifest_key) {
+            return Ok(Some(cached));
+        }
         let bytes = self
             .blobs
             .get_blob(manifest_key)
@@ -566,7 +732,10 @@ impl EventLogTieringService {
         manifest
             .validate()
             .map_err(|e| StorageError::Backend(format!("invalid archive manifest: {e}")))?;
-        Ok(Some(manifest))
+        let arc = Arc::new(manifest);
+        self.manifest_cache
+            .insert(manifest_key.to_string(), Arc::clone(&arc));
+        Ok(Some(arc))
     }
 
     async fn execute_offload(
@@ -651,13 +820,11 @@ impl EventLogTieringService {
         let compressed_size_bytes = seg_desc.size_bytes;
         let uncompressed_size_bytes = seg_desc.uncompressed_size_bytes;
         let frame_count = seg_desc.frames.len();
-        self.blobs
-            .put_blob(&seg_key, seg_bytes, &seg_desc.digest_fnv128)
-            .await?;
+        let seg_digest = seg_desc.digest_fnv128.clone();
 
-        // Step 2: Upload immutable Zone-Map manifest snapshot pinned to `target_seq`
+        // Build updated immutable Zone-Map manifest snapshot pinned to `target_seq`
         let mut manifest = match self.load_manifest_for_head(head).await? {
-            Some(m) => m,
+            Some(m) => (*m).clone(),
             None => ThreadArchiveManifest::empty(
                 &key.workspace_id,
                 &key.session_id,
@@ -677,9 +844,17 @@ impl EventLogTieringService {
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|e| StorageError::Backend(format!("serialize manifest failed: {e}")))?;
         let manifest_digest = fnv128_hex(&manifest_bytes);
-        self.blobs
-            .put_blob(&manifest_key, manifest_bytes, &manifest_digest)
-            .await?;
+
+        // Upload immutable cold segment + immutable manifest CONCURRENTLY BEFORE touching SQL
+        // (`archived_seq <= oss_uploaded_seq`, INV-S14; if either PUT fails, SQL CAS never runs!).
+        try_join(
+            self.blobs.put_blob(&seg_key, seg_bytes, &seg_digest),
+            self.blobs
+                .put_blob(&manifest_key, manifest_bytes, &manifest_digest),
+        )
+        .await?;
+        self.manifest_cache
+            .insert(manifest_key.clone(), Arc::new(manifest));
 
         // Step 3: Atomic SQL CAS advancing `archived_seq` + `archive_manifest_key`
         let allow_dormant_freeze = operation == TieringOperation::DormantFullFreeze;

@@ -24,6 +24,8 @@ export const DB_ENV_KEYS = [
   "STORAGE_POSTGRES_URL",
 ];
 
+import { encodeStoredEventPayloadAsync } from "./blob-port.mjs";
+
 export const SQL_ACQUIRE_LEASE =
   "UPDATE session_thread_leases SET epoch = epoch + 1, owner_id = $1::text, lease_expires_at_ms = $2::bigint, last_heartbeat_ms = $3::bigint WHERE workspace_id = $4::text AND session_id = $5::text AND thread_id = $6::text AND epoch = $7::bigint AND (owner_id IS NULL OR lease_expires_at_ms <= $8::bigint)";
 
@@ -244,6 +246,7 @@ export async function casAppendUserEvents(pool, key, expectedAppliedSeq, events,
       if (ev.is_user_input) nextInputSeq = seq;
       if (closesOpenCall(ev.event_type)) closedCalls += 1;
 
+      const encodedPayload = await encodeStoredEventPayloadAsync(ev.payload ?? {});
       await client.query(SQL_INSERT_EVENT, [
         key.workspaceId,
         key.sessionId,
@@ -252,7 +255,7 @@ export async function casAppendUserEvents(pool, key, expectedAppliedSeq, events,
         ev.event_id,
         ev.event_type,
         ev.dedupe_key ?? null,
-        JSON.stringify(ev.payload ?? {}),
+        encodedPayload,
         ev.created_at_ms,
       ]);
       committed.push({
@@ -343,6 +346,7 @@ export async function casCommitRunnerEvents(pool, key, ownerId, epoch, events, p
     for (let i = 0; i < events.length; i += 1) {
       const ev = events[i];
       const seq = patch.expectedAppliedSeq + i + 1;
+      const encodedPayload = await encodeStoredEventPayloadAsync(ev.payload ?? {});
       await client.query(SQL_INSERT_EVENT, [
         key.workspaceId,
         key.sessionId,
@@ -351,7 +355,7 @@ export async function casCommitRunnerEvents(pool, key, ownerId, epoch, events, p
         ev.event_id,
         ev.event_type,
         ev.dedupe_key ?? null,
-        JSON.stringify(ev.payload ?? {}),
+        encodedPayload,
         ev.created_at_ms,
       ]);
       committed.push({
@@ -508,6 +512,7 @@ export async function casCommitCompactionBase(
       key.sessionId,
       key.threadId,
     ]);
+    const encodedSummaryPayload = await encodeStoredEventPayloadAsync(summaryEvent.payload ?? {});
     await client.query(SQL_INSERT_EVENT, [
       key.workspaceId,
       key.sessionId,
@@ -516,7 +521,7 @@ export async function casCommitCompactionBase(
       summaryEvent.event_id,
       summaryEvent.event_type,
       summaryEvent.dedupe_key ?? null,
-      JSON.stringify(summaryEvent.payload ?? {}),
+      encodedSummaryPayload,
       summaryEvent.created_at_ms,
     ]);
     const upd = await client.query(SQL_COMMIT_COMPACTION_BASE, [

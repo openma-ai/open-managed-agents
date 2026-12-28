@@ -5,6 +5,7 @@
  * Iron rules: zero foreign keys, zero `FOR UPDATE`, zero physical `pk` in domain logic or ordering.
  */
 
+import { decodeStoredEventPayload } from "./blob-port.mjs";
 import { KernelHttpError, nextId } from "./kernel-app.mjs";
 import {
   casAcquireLease,
@@ -27,7 +28,7 @@ const KERNEL_BLOB_KV_TTL_MS = 315_360_000_000;
 function parseEventRow(row) {
   let payload = {};
   try {
-    payload = JSON.parse(row.payload_json);
+    payload = decodeStoredEventPayload(row.payload_json);
   } catch {
     payload = { raw: row.payload_json };
   }

@@ -47,7 +47,7 @@ registerHooks({
 });
 
 const { default: worker, SessionDO } = await import("./src/worker.mjs");
-const { parseSeekableZstdFooter } = await import("./src/blob-port.mjs");
+const { decodeStoredEventPayload, parseSeekableZstdFooter } = await import("./src/blob-port.mjs");
 
 // ---------------------------------------------------------------------------
 // Real `node:sqlite` Harnesses for Global D1, Per-Session `SessionDO`, Queue & R2
@@ -843,13 +843,18 @@ async function main() {
   const bigJson = await bigRes.json();
   const bigSeq = bigJson.events[0].thread_seq;
 
-  // Inspect raw Southbound SessionDO SQLite row: MUST be compact (< 1.5 KiB) with `blob_ref` + `call_id`!
+  // Inspect raw Southbound SessionDO SQLite row: MUST be compact (< 1.5 KiB), inline Zstd-compressed
+  // (`zst1:<base64>`), and carry `blob_ref` + `call_id`!
   const shardB = env.SESSION_DO.shards.get("default:sess_b");
   const rawDoRow = shardB.sqliteDb
     .prepare("SELECT payload_json FROM session_events WHERE thread_id = 'main' AND thread_seq = ?")
     .get(bigSeq);
   assert.ok(rawDoRow.payload_json.length < 1500, "Southbound SessionDO SQLite row must stay strictly compact");
-  const parsedDoPayload = JSON.parse(rawDoRow.payload_json);
+  assert.ok(
+    rawDoRow.payload_json.startsWith("zst1:"),
+    "Southbound SessionDO SQLite row >= 256B must be inline Zstd-compressed (zst1:)",
+  );
+  const parsedDoPayload = decodeStoredEventPayload(rawDoRow.payload_json);
   assert.equal(parsedDoPayload.externalized, true);
   assert.equal(parsedDoPayload.call_id, "cf_big_call");
   assert.ok(parsedDoPayload.blob_ref.key.endsWith(".json.zst"));

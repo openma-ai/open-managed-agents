@@ -9,6 +9,7 @@
  *    executes identical `d1-cas.mjs` queries against global `env.DB`.
  */
 
+import { decodeStoredEventPayload } from "./blob-port.mjs";
 import {
   casAcquireLease,
   casAppendUserEvents,
@@ -37,7 +38,7 @@ export function resolveHotStoreMode(env = {}) {
 function parseRow(row) {
   let payload = {};
   try {
-    payload = JSON.parse(row.payload_json);
+    payload = decodeStoredEventPayload(row.payload_json);
   } catch {
     payload = { raw: row.payload_json };
   }

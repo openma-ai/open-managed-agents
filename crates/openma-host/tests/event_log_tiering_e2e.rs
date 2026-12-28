@@ -1019,3 +1019,57 @@ async fn northbound_oss_first_claim_check_keeps_southbound_db_compact_and_option
 
     srv2.abort();
 }
+
+#[tokio::test]
+async fn inline_zst1_sqlite_storage_and_immutable_manifest_cache_cut_bytes_and_rtts() {
+    use openma_storage::ImmutableManifestCache;
+
+    // 1. Verify transparent inline zst1: roundtrip in real SQLite + ImmutableManifestCache hit!
+    let sqlite = SqlxSqliteStorage::connect("sqlite::memory:").await.unwrap();
+    let key = ThreadKey::new("ws_z1", "sess_z1", "main");
+    sqlite.ensure_thread(&key, 1_000).await.unwrap();
+    let medium_text = "inline zstd event payload in sqlite without OSS ".repeat(60);
+    let orig_payload = serde_json::json!({ "text": medium_text, "tag": "inline_zst1" });
+
+    sqlite
+        .append_user_events(
+            &key,
+            0,
+            &[NewEventInput {
+                event_id: "ev_z1_1".into(),
+                event_type: "user.message".into(),
+                dedupe_key: None,
+                payload: orig_payload.clone(),
+                is_user_input: true,
+                created_at_ms: 1_010,
+            }],
+            1_010,
+        )
+        .await
+        .unwrap();
+
+    let read_back = sqlite.list_thread_events(&key, 0).await.unwrap();
+    assert_eq!(read_back[0].payload, orig_payload);
+
+    // 2. Verify ImmutableManifestCache serves cold reads with 0 manifest GETs after offload!
+    let lease = sqlite
+        .acquire_lease(&key, 0, "ctrl_z1", 1_020, 10_000)
+        .await
+        .unwrap();
+    sqlite
+        .settle_thread(&key, "ctrl_z1", lease.epoch, 1, 1, 1_030)
+        .await
+        .unwrap();
+
+    let storage: Arc<dyn StoragePort> = Arc::new(sqlite);
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(InMemoryBlobStore::new());
+    let cache = Arc::new(ImmutableManifestCache::new(64));
+    let tiering = EventLogTieringService::new(storage, blobs).with_manifest_cache(cache.clone());
+    tiering.freeze_dormant_thread(&key, 2_000).await.unwrap();
+
+    // Cold read immediately hits warm manifest cache populated by concurrent offload PUT!
+    let r1 = tiering.read_thread_events_tiered(&key, 0, None).await.unwrap();
+    assert_eq!(r1.events[0].payload, orig_payload);
+    assert_eq!(cache.hits(), 1);
+    assert_eq!(cache.misses(), 0);
+}

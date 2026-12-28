@@ -13,8 +13,10 @@
 
 import crypto from "node:crypto";
 import {
+  decodeStoredEventPayload,
   externalizeEventPayloads,
   readColdThreadEvents,
+  registerDefaultWasmDispatcher,
   resolveBlobPort,
   resolveClaimCheckThreshold,
 } from "./blob-port.mjs";
@@ -31,6 +33,8 @@ import {
   readThreadLease,
 } from "./pg-cas.mjs";
 import { dispatchWasm } from "./wasm-bridge.mjs";
+
+registerDefaultWasmDispatcher(dispatchWasm);
 
 export const controllerHttpPort = createHttpPort({
   maxAttempts: 3,
@@ -54,7 +58,7 @@ function nextId(prefix) {
 function parseEventRow(row) {
   let payload = {};
   try {
-    payload = JSON.parse(row.payload_json);
+    payload = decodeStoredEventPayload(row.payload_json, { dispatchWasm });
   } catch {
     payload = { raw: row.payload_json };
   }

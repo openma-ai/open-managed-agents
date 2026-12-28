@@ -25,8 +25,8 @@ use openma_core::protocol::{
 };
 use openma_core::vault::{VaultLifecycleOp, verify_vault_lifecycle_rv};
 use openma_storage::{
-    BlobStorePort, EventLogTieringService, InMemoryBlobStore, NewEventInput, StorageError,
-    StoragePort, ThreadKey,
+    BlobStorePort, EventLogTieringService, ImmutableManifestCache, InMemoryBlobStore,
+    NewEventInput, StorageError, StoragePort, ThreadKey,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -43,6 +43,8 @@ use crate::vault::{VaultKeyring, VaultService, VaultServiceError};
 pub struct AppState {
     pub storage: Arc<dyn StoragePort>,
     pub blob_store: Arc<dyn BlobStorePort>,
+    /// Shared immutable manifest LRU cache eliminating redundant `manifest.json` OSS GET RTTs.
+    pub manifest_cache: Arc<ImmutableManifestCache>,
     /// Optional Northbound OSS-First Zstd Claim-Check threshold (`None` when no external blob store
     /// is attached, or `OPENMA_CLAIM_CHECK_BYTES=0`). Keeps Southbound DB rows strictly compact.
     pub claim_check_threshold_bytes: Option<usize>,
@@ -69,6 +71,7 @@ impl AppState {
         Self {
             storage,
             blob_store: Arc::new(InMemoryBlobStore::new()),
+            manifest_cache: Arc::new(ImmutableManifestCache::new(256)),
             claim_check_threshold_bytes: None,
             auth,
             vault,
@@ -106,6 +109,7 @@ impl AppState {
     pub fn tiering_service(&self) -> EventLogTieringService {
         EventLogTieringService::new(self.storage.clone(), self.blob_store.clone())
             .with_claim_check_threshold(self.claim_check_threshold_bytes)
+            .with_manifest_cache(self.manifest_cache.clone())
     }
 
     pub fn with_vault_service(mut self, vault: Arc<VaultService>) -> Self {

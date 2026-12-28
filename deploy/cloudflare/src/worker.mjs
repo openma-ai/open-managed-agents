@@ -14,9 +14,11 @@
  */
 
 import {
+  decodeStoredEventPayload,
   externalizeEventPayloads,
   offloadThreadEvents,
   readColdThreadEvents,
+  registerDefaultWasmDispatcher,
   resolveBlobPort,
   resolveClaimCheckThreshold,
 } from "./blob-port.mjs";
@@ -44,6 +46,8 @@ import { createHttpPort } from "./http-port.mjs";
 import { createKernelApp, errorResp, jsonResp, nextId } from "./kernel-app.mjs";
 import { createCloudflareWakeupPort } from "./wakeup-port.mjs";
 import { dispatchWasm, getWasmStats } from "./wasm-bridge.mjs";
+
+registerDefaultWasmDispatcher(dispatchWasm);
 
 // Cloudflare Workers allows up to 6 concurrent outbound subrequests per request;
 // cap isolate HttpPort concurrency at 5 to leave headroom for D1/DO coordination.
@@ -126,7 +130,7 @@ function buildProjectedBelief(threadId, events, promptText, budget, spec = {}) {
 function parseEventRow(row) {
   let payload = {};
   try {
-    payload = JSON.parse(row.payload_json);
+    payload = decodeStoredEventPayload(row.payload_json, { dispatchWasm });
   } catch {
     payload = { raw: row.payload_json };
   }

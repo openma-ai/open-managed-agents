@@ -6,7 +6,11 @@
  * Ring 3 `WakeupPort` (`wakeup-port.mjs`), and Ring 1 `openma_wasm.wasm`.
  */
 
-import { resolveBlobPort, resolveClaimCheckThreshold } from "./blob-port.mjs";
+import {
+  registerDefaultWasmDispatcher,
+  resolveBlobPort,
+  resolveClaimCheckThreshold,
+} from "./blob-port.mjs";
 import {
   controllerHttpPort,
   drainStatelessControllerSteps,
@@ -23,6 +27,8 @@ import {
   createNoopWakeupPort,
 } from "./wakeup-port.mjs";
 import { dispatchWasm, getWasmStats } from "./wasm-bridge.mjs";
+
+registerDefaultWasmDispatcher(dispatchWasm);
 
 export { drainStatelessControllerSteps, executeStatelessControllerStep, handleControllerRequest };
 
