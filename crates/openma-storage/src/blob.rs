@@ -55,9 +55,44 @@ pub trait BlobStorePort: Send + Sync {
 
     async fn get_blob(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError>;
 
+    /// Reads an exact half-open byte range `[offset, offset + length)` from an immutable blob
+    /// (backing O(1) HTTP `Range` frame reads for Seekable Zstd cold EventLog segments).
+    async fn get_blob_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let Some(bytes) = self.get_blob(key).await? else {
+            return Ok(None);
+        };
+        slice_blob_range(&bytes, offset, length).map(Some)
+    }
+
     async fn head_blob(&self, key: &str) -> Result<Option<BlobMeta>, StorageError>;
 
     async fn delete_blob(&self, key: &str) -> Result<bool, StorageError>;
+}
+
+/// Bounds-checked helper slicing `[offset, offset + length)` from an in-memory blob buffer.
+pub fn slice_blob_range(bytes: &[u8], offset: u64, length: u64) -> Result<Vec<u8>, StorageError> {
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    let start = usize::try_from(offset)
+        .map_err(|_| StorageError::Backend("blob range offset overflow".into()))?;
+    let len = usize::try_from(length)
+        .map_err(|_| StorageError::Backend("blob range length overflow".into()))?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| StorageError::Backend("blob range end overflow".into()))?;
+    if end > bytes.len() {
+        return Err(StorageError::Backend(format!(
+            "blob range [{start}..{end}) out of bounds (blob size {})",
+            bytes.len()
+        )));
+    }
+    Ok(bytes[start..end].to_vec())
 }
 
 /// Deterministic In-Memory `BlobStorePort` oracle (`wasm32`-clean, zero I/O).
@@ -101,6 +136,23 @@ impl BlobStorePort for InMemoryBlobStore {
             .read()
             .map_err(|_| StorageError::Backend("blob lock poisoned".into()))?;
         Ok(guard.get(&norm).map(|(b, _)| b.clone()))
+    }
+
+    async fn get_blob_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let norm = validate_blob_key(key)?;
+        let guard = self
+            .blobs
+            .read()
+            .map_err(|_| StorageError::Backend("blob lock poisoned".into()))?;
+        match guard.get(&norm) {
+            Some((b, _)) => slice_blob_range(b, offset, length).map(Some),
+            None => Ok(None),
+        }
     }
 
     async fn head_blob(&self, key: &str) -> Result<Option<BlobMeta>, StorageError> {
@@ -196,6 +248,33 @@ impl BlobStorePort for LocalFsBlobStore {
         }
     }
 
+    async fn get_blob_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let (_norm, path) = self.resolve_path(key)?;
+        let mut file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StorageError::Backend(format!("blob open failed: {e}"))),
+        };
+        if length == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let len = usize::try_from(length)
+            .map_err(|_| StorageError::Backend("blob range length overflow".into()))?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| StorageError::Backend(format!("blob range seek failed: {e}")))?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf)
+            .map_err(|e| StorageError::Backend(format!("blob range read failed: {e}")))?;
+        Ok(Some(buf))
+    }
+
     async fn head_blob(&self, key: &str) -> Result<Option<BlobMeta>, StorageError> {
         let (norm, path) = self.resolve_path(key)?;
         match std::fs::metadata(&path) {
@@ -243,6 +322,14 @@ mod tests {
             mem.get_blob("ws_1/files/abc").await.unwrap().as_deref(),
             Some(b"hello blob".as_slice())
         );
+        assert_eq!(
+            mem.get_blob_range("ws_1/files/abc", 6, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"blob".as_slice())
+        );
+        assert!(mem.get_blob_range("ws_1/files/abc", 8, 5).await.is_err());
         assert!(mem.delete_blob("ws_1/files/abc").await.unwrap());
         assert!(mem.get_blob("ws_1/files/abc").await.unwrap().is_none());
 
@@ -266,6 +353,14 @@ mod tests {
                     .unwrap()
                     .as_deref(),
                 Some(b"{\"ok\":true}\n".as_slice())
+            );
+            assert_eq!(
+                fs_store
+                    .get_blob_range("ws_1/events/1-42.jsonl", 6, 4)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(b"true".as_slice())
             );
             assert!(fs_store.delete_blob("ws_1/events/1-42.jsonl").await.unwrap());
             let _ = std::fs::remove_dir_all(&dir);

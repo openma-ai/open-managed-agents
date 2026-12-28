@@ -21,6 +21,51 @@ const EMPTY_PAYLOAD_SHA256 =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 export const COLD_ARCHIVE_SCHEMA_VERSION = 1;
+export const ZSTD_FRAME_MAGIC = 0xfd2fb528;
+export const ZSTD_SEEKABLE_SKIPPABLE_MAGIC = 0x184d2a5e;
+export const ZSTD_SEEKABLE_FOOTER_MAGIC = 0x8f92eab1;
+export const DEFAULT_SEEKABLE_FRAME_TARGET_BYTES = 64 * 1024;
+export const DEFAULT_SEEKABLE_FRAME_MAX_EVENTS = 64;
+
+function sliceByteRange(bytes, offset, length) {
+  const start = Number(offset);
+  const len = Number(length);
+  if (!Number.isInteger(start) || start < 0 || !Number.isInteger(len) || len < 0) {
+    throw new Error(`invalid byte range offset=${offset} length=${length}`);
+  }
+  if (len === 0) return new Uint8Array(0);
+  const end = start + len;
+  if (end > bytes.byteLength) {
+    throw new Error(`byte range [${start}..${end}) out of bounds (blob size ${bytes.byteLength})`);
+  }
+  return bytes.slice(start, end);
+}
+
+function bytesToBase64(bytes) {
+  const u8 = toUint8Array(bytes);
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString("base64");
+  }
+  let bin = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < u8.length; i += CHUNK) {
+    bin += String.fromCharCode(...u8.subarray(i, Math.min(i + CHUNK, u8.length)));
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+  if (typeof Buffer !== "undefined") {
+    const buf = Buffer.from(String(b64), "base64");
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  const bin = atob(String(b64));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
 
 function toUint8Array(data) {
   if (data instanceof Uint8Array) return data;
@@ -69,8 +114,16 @@ function padSeq20(seq) {
   return String(Math.max(0, Math.trunc(Number(seq) || 0))).padStart(20, "0");
 }
 
-export function coldSegmentBlobKey(workspaceId, sessionId, threadId, fromSeq, toSeq) {
-  return `${threadArchivePrefix(workspaceId, sessionId, threadId)}/seg-${padSeq20(fromSeq)}-${padSeq20(toSeq)}.jsonl`;
+export function coldSegmentBlobKey(
+  workspaceId,
+  sessionId,
+  threadId,
+  fromSeq,
+  toSeq,
+  encoding = "jsonl",
+) {
+  const ext = encoding === "seekable_zstd" ? "jsonl.zst" : "jsonl";
+  return `${threadArchivePrefix(workspaceId, sessionId, threadId)}/seg-${padSeq20(fromSeq)}-${padSeq20(toSeq)}.${ext}`;
 }
 
 export function archiveManifestBlobKey(workspaceId, sessionId, threadId, archivedSeq) {
@@ -223,6 +276,11 @@ export function createMemoryBlobPort() {
       const entry = store.get(norm);
       return entry ? new Uint8Array(entry.bytes) : null;
     },
+    async getRange(key, offset, length) {
+      const norm = validateBlobKey(key);
+      const entry = store.get(norm);
+      return entry ? sliceByteRange(entry.bytes, offset, length) : null;
+    },
     async head(key) {
       const norm = validateBlobKey(key);
       const entry = store.get(norm);
@@ -253,6 +311,15 @@ export function createR2BlobPort(r2Bucket) {
       const obj = await r2Bucket.get(norm);
       if (!obj) return null;
       return new Uint8Array(await obj.arrayBuffer());
+    },
+    async getRange(key, offset, length) {
+      const norm = validateBlobKey(key);
+      if (length === 0) return new Uint8Array(0);
+      const obj = await r2Bucket.get(norm, { range: { offset, length } });
+      if (!obj) return null;
+      const bytes = new Uint8Array(await obj.arrayBuffer());
+      if (bytes.byteLength === length) return bytes;
+      return sliceByteRange(bytes, offset, length);
     },
     async head(key) {
       const norm = validateBlobKey(key);
@@ -367,6 +434,19 @@ export function createS3BlobPort({
       }
       return new Uint8Array(await resp.arrayBuffer());
     },
+    async getRange(key, offset, length) {
+      if (length === 0) return new Uint8Array(0);
+      const end = Number(offset) + Number(length) - 1;
+      const rangeHeader = `bytes=${offset}-${end}`;
+      const { norm, resp } = await exec("GET", key, null, { range: rangeHeader });
+      if (resp.status === 404) return null;
+      if (resp.status !== 206 && !resp.ok) {
+        const text = await resp.text().catch(() => "");
+        throw new Error(`S3 Range GET '${norm}' (${rangeHeader}) failed (${resp.status}): ${text}`);
+      }
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      return resp.status === 206 ? bytes : sliceByteRange(bytes, offset, length);
+    },
     async head(key) {
       const { norm, resp } = await exec("HEAD", key, null);
       if (resp.status === 404) return null;
@@ -476,6 +556,27 @@ export function createVercelBlobPort({
         throw new Error(`Vercel Blob GET '${norm}' failed (${res.status})`);
       }
       return new Uint8Array(await res.arrayBuffer());
+    },
+    async getRange(key, offset, length) {
+      const norm = validateBlobKey(key);
+      if (length === 0) return new Uint8Array(0);
+      const targetUrl = await resolveBlobUrl(norm);
+      if (!targetUrl) return null;
+      const end = Number(offset) + Number(length) - 1;
+      const rangeHeader = `bytes=${offset}-${end}`;
+      const res = await fetchImpl(targetUrl, {
+        method: "GET",
+        headers: {
+          authorization: `Bearer ${token}`,
+          range: rangeHeader,
+        },
+      });
+      if (res.status === 404) return null;
+      if (res.status !== 206 && !res.ok) {
+        throw new Error(`Vercel Blob Range GET '${norm}' (${rangeHeader}) failed (${res.status})`);
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      return res.status === 206 ? bytes : sliceByteRange(bytes, offset, length);
     },
     async head(key) {
       const norm = validateBlobKey(key);
@@ -601,8 +702,344 @@ export function encodeColdSegmentJsonl(events, blobKey) {
       digest_fnv128: digest,
       size_bytes: bytes.byteLength,
       type_counts: typeCounts,
+      encoding: "jsonl",
+      uncompressed_size_bytes: bytes.byteLength,
     },
   };
+}
+
+/**
+ * Encodes an official RFC 8878 Zstd Seekable Format trailing Skippable Seek Table Frame
+ * (`0x184D2A5E`, `Checksum_Flag = 0`, 8 bytes/frame + 9-byte footer `0x8F92EAB1`).
+ * Byte-for-byte identical to Ring 1 Rust `build_seekable_zstd_table_frame`.
+ */
+export function buildSeekableZstdTableFrame(entries) {
+  const numFrames = entries.length;
+  const frameSize = numFrames * 8 + 9;
+  const buf = new ArrayBuffer(8 + frameSize);
+  const view = new DataView(buf);
+  view.setUint32(0, ZSTD_SEEKABLE_SKIPPABLE_MAGIC, true);
+  view.setUint32(4, frameSize, true);
+  let pos = 8;
+  for (let i = 0; i < numFrames; i += 1) {
+    view.setUint32(pos, entries[i].compressed_size, true);
+    view.setUint32(pos + 4, entries[i].decompressed_size, true);
+    pos += 8;
+  }
+  view.setUint32(pos, numFrames, true);
+  view.setUint8(pos + 4, 0x00);
+  view.setUint32(pos + 5, ZSTD_SEEKABLE_FOOTER_MAGIC, true);
+  return new Uint8Array(buf);
+}
+
+/**
+ * Parses and validates the trailing official Zstd Seekable Format Seek Table Frame.
+ */
+export function parseSeekableZstdFooter(archiveBytes) {
+  const bytes = toUint8Array(archiveBytes);
+  if (bytes.byteLength < 17) {
+    throw new Error("seekable zstd archive too small for seek table footer");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const footerStart = bytes.byteLength - 9;
+  if (view.getUint32(footerStart + 5, true) !== ZSTD_SEEKABLE_FOOTER_MAGIC) {
+    throw new Error("invalid zstd seekable footer magic");
+  }
+  const descriptor = view.getUint8(footerStart + 4);
+  if ((descriptor & 0x7c) !== 0) {
+    throw new Error("unsupported reserved bits in zstd seek table descriptor");
+  }
+  const entrySize = (descriptor & 0x80) !== 0 ? 12 : 8;
+  const numFrames = view.getUint32(footerStart, true);
+  const tablePayloadLen = numFrames * entrySize + 9;
+  const totalSkippableLen = tablePayloadLen + 8;
+  if (totalSkippableLen > bytes.byteLength) {
+    throw new Error("zstd seek table frame exceeds archive length");
+  }
+  const tableStart = bytes.byteLength - totalSkippableLen;
+  if (view.getUint32(tableStart, true) !== ZSTD_SEEKABLE_SKIPPABLE_MAGIC) {
+    throw new Error("invalid zstd seekable skippable frame magic");
+  }
+  if (view.getUint32(tableStart + 4, true) !== tablePayloadLen) {
+    throw new Error("zstd seek table skippable frame size mismatch");
+  }
+  const entries = [];
+  let byteOffset = 0;
+  let decompressedOffset = 0;
+  let cursor = tableStart + 8;
+  for (let i = 0; i < numFrames; i += 1) {
+    const compressedSize = view.getUint32(cursor, true);
+    const decompressedSize = view.getUint32(cursor + 4, true);
+    entries.push({
+      compressed_size: compressedSize,
+      decompressed_size: decompressedSize,
+      byte_offset: byteOffset,
+      decompressed_offset: decompressedOffset,
+    });
+    byteOffset += compressedSize;
+    decompressedOffset += decompressedSize;
+    cursor += entrySize;
+  }
+  if (byteOffset !== tableStart) {
+    throw new Error("zstd seek table compressed offsets do not match archive data section");
+  }
+  return entries;
+}
+
+/**
+ * Wraps the pure Ring 1 Rust WASM Zstd codec (`zstd_compress_frame` / `zstd_decompress_frame`).
+ * Executes identically on Cloudflare Workers, Deno, Browser, and Node.
+ */
+export function createWasmZstdCodec(dispatchWasm) {
+  if (typeof dispatchWasm !== "function") {
+    throw new Error("dispatchWasm function is required for WASM Zstd codec");
+  }
+  return {
+    name: "openma_wasm_ruzstd",
+    compressFrame(rawBytes) {
+      const { parsed } = dispatchWasm({
+        op: "zstd_compress_frame",
+        data_b64: bytesToBase64(rawBytes),
+      });
+      if (!parsed?.ok) {
+        throw new Error(parsed?.error || "WASM zstd_compress_frame failed");
+      }
+      return base64ToBytes(parsed.result.compressed_b64);
+    },
+    decompressFrame(compressedBytes) {
+      const { parsed } = dispatchWasm({
+        op: "zstd_decompress_frame",
+        compressed_b64: bytesToBase64(compressedBytes),
+      });
+      if (!parsed?.ok) {
+        throw new Error(parsed?.error || "WASM zstd_decompress_frame failed");
+      }
+      return base64ToBytes(parsed.result.data_b64);
+    },
+  };
+}
+
+let cachedNodeZstdCodec;
+
+/**
+ * Resolves the active RFC 8878 Zstd codec:
+ * 1. Explicit `zstdCodec` override
+ * 2. Native Node `node:zlib` (`zstdCompressSync`/`zstdDecompressSync` on Node 22.15+/24/26, Vercel)
+ * 3. Ring 1 Rust WASM (`openma_wasm.wasm`, Cloudflare Workers / Browser / Edge)
+ */
+export async function resolveZstdCodec({ dispatchWasm = null, zstdCodec = null } = {}) {
+  if (zstdCodec) return zstdCodec;
+  if (cachedNodeZstdCodec === undefined) {
+    cachedNodeZstdCodec = null;
+    if (globalThis.process?.versions?.node) {
+      try {
+        // Dynamic specifier keeps edge bundlers (Wrangler/esbuild) from statically resolving node:zlib.
+        const modName = `node:${"zlib"}`;
+        const zlib = await import(/* @vite-ignore */ modName);
+        if (
+          typeof zlib.zstdCompressSync === "function" &&
+          typeof zlib.zstdDecompressSync === "function"
+        ) {
+          cachedNodeZstdCodec = {
+            name: "node_zlib",
+            compressFrame(rawBytes) {
+              const out = zlib.zstdCompressSync(toUint8Array(rawBytes));
+              return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+            },
+            decompressFrame(compressedBytes) {
+              const out = zlib.zstdDecompressSync(toUint8Array(compressedBytes));
+              return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+            },
+          };
+        }
+      } catch {
+        cachedNodeZstdCodec = null;
+      }
+    }
+  }
+  if (cachedNodeZstdCodec) return cachedNodeZstdCodec;
+  if (typeof dispatchWasm === "function") {
+    return createWasmZstdCodec(dispatchWasm);
+  }
+  return null;
+}
+
+/**
+ * Plans minimal coalesced HTTP `Range` spans over a Seekable Zstd segment using per-frame
+ * sequence bounds and `type_counts` Zone Maps.
+ */
+export function planSegmentFrameRanges(seg, afterSeq = 0, typeSet = null) {
+  const spans = [];
+  let skippedFrames = 0;
+  const frames = Array.isArray(seg?.frames) ? seg.frames : [];
+  for (const frame of frames) {
+    if (Number(frame.to_seq) <= afterSeq || !segmentMatchesTypeFilter(frame, typeSet)) {
+      skippedFrames += 1;
+      continue;
+    }
+    const byteOffset = Number(frame.byte_offset);
+    const compressedSize = Number(frame.compressed_size);
+    const last = spans[spans.length - 1];
+    if (last && last.byte_offset + last.byte_len === byteOffset) {
+      last.byte_len += compressedSize;
+      last.frames.push(frame);
+      continue;
+    }
+    spans.push({
+      byte_offset: byteOffset,
+      byte_len: compressedSize,
+      frames: [frame],
+    });
+  }
+  return { spans, skippedFrames };
+}
+
+/**
+ * Encodes contiguous events into an official RFC 8878 Seekable Zstd archive (`.jsonl.zst`)
+ * with frame-level Parquet-style Zone Maps & trailing Skippable Seek Table Frame.
+ */
+export function encodeColdSegmentSeekableZstd(
+  events,
+  blobKey,
+  {
+    zstdCodec,
+    targetFrameBytes = DEFAULT_SEEKABLE_FRAME_TARGET_BYTES,
+    maxEventsPerFrame = DEFAULT_SEEKABLE_FRAME_MAX_EVENTS,
+  },
+) {
+  if (!Array.isArray(events) || events.length === 0) {
+    throw new Error("cannot encode empty cold event segment");
+  }
+  if (!zstdCodec || typeof zstdCodec.compressFrame !== "function") {
+    throw new Error("zstdCodec is required for seekable_zstd encoding");
+  }
+  const targetBytes = Math.max(1, Number(targetFrameBytes) || DEFAULT_SEEKABLE_FRAME_TARGET_BYTES);
+  const maxEvents = Math.max(1, Number(maxEventsPerFrame) || DEFAULT_SEEKABLE_FRAME_MAX_EVENTS);
+
+  const fromSeq = Number(events[0].thread_seq);
+  let prevSeq = 0;
+  let minTs = Number.POSITIVE_INFINITY;
+  let maxTs = Number.NEGATIVE_INFINITY;
+  const segTypeCounts = {};
+  let totalUncompressed = 0;
+
+  const chunks = [];
+  let archiveOffset = 0;
+  const seekEntries = [];
+  const frames = [];
+
+  let frameJsonl = "";
+  let frameFromSeq = fromSeq;
+  let frameToSeq = fromSeq;
+  let frameEventCount = 0;
+  let frameTypeCounts = {};
+
+  function flushFrame() {
+    if (frameEventCount === 0) return;
+    const raw = TEXT_ENCODER.encode(frameJsonl);
+    const compressed = toUint8Array(zstdCodec.compressFrame(raw));
+    const byteOffset = archiveOffset;
+    const compressedDigest = fnv128Hex(compressed);
+    chunks.push(compressed);
+    archiveOffset += compressed.byteLength;
+    seekEntries.push({
+      compressed_size: compressed.byteLength,
+      decompressed_size: raw.byteLength,
+    });
+    frames.push({
+      frame_index: frames.length,
+      from_seq: frameFromSeq,
+      to_seq: frameToSeq,
+      event_count: frameEventCount,
+      byte_offset: byteOffset,
+      compressed_size: compressed.byteLength,
+      decompressed_size: raw.byteLength,
+      compressed_digest_fnv128: compressedDigest,
+      type_counts: frameTypeCounts,
+    });
+    totalUncompressed += raw.byteLength;
+    frameJsonl = "";
+    frameEventCount = 0;
+    frameTypeCounts = {};
+  }
+
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i];
+    const seq = Number(ev.thread_seq);
+    if (i > 0 && seq !== prevSeq + 1) {
+      throw new Error("cold segment events must have strictly contiguous thread_seq");
+    }
+    prevSeq = seq;
+    const ts = Number(ev.created_at_ms);
+    if (ts < minTs) minTs = ts;
+    if (ts > maxTs) maxTs = ts;
+    segTypeCounts[ev.event_type] = (segTypeCounts[ev.event_type] || 0) + 1;
+
+    const line = `${JSON.stringify(ev)}\n`;
+    if (
+      frameEventCount > 0 &&
+      (frameJsonl.length + line.length > targetBytes || frameEventCount >= maxEvents)
+    ) {
+      flushFrame();
+      frameFromSeq = seq;
+    }
+    if (frameEventCount === 0) frameFromSeq = seq;
+    frameToSeq = seq;
+    frameEventCount += 1;
+    frameTypeCounts[ev.event_type] = (frameTypeCounts[ev.event_type] || 0) + 1;
+    frameJsonl += line;
+  }
+  flushFrame();
+
+  const seekTable = buildSeekableZstdTableFrame(seekEntries);
+  chunks.push(seekTable);
+  archiveOffset += seekTable.byteLength;
+
+  const archive = new Uint8Array(archiveOffset);
+  let pos = 0;
+  for (const ch of chunks) {
+    archive.set(ch, pos);
+    pos += ch.byteLength;
+  }
+
+  const digest = fnv128Hex(archive);
+  return {
+    bytes: archive,
+    descriptor: {
+      from_seq: fromSeq,
+      to_seq: prevSeq,
+      event_count: events.length,
+      min_created_at_ms: minTs,
+      max_created_at_ms: maxTs,
+      blob_key: blobKey,
+      digest_fnv128: digest,
+      size_bytes: archive.byteLength,
+      type_counts: segTypeCounts,
+      encoding: "seekable_zstd",
+      uncompressed_size_bytes: totalUncompressed,
+      frames,
+    },
+  };
+}
+
+/**
+ * Verifies one Seekable Zstd frame's compressed FNV-128 digest, decompresses it, and parses JSONL.
+ */
+export function decodeZstdFrameJsonl(
+  frameBytes,
+  { zstdCodec, expectedCompressedDigest = null },
+) {
+  const rawFrame = toUint8Array(frameBytes);
+  if (expectedCompressedDigest) {
+    const actual = fnv128Hex(rawFrame);
+    if (actual !== expectedCompressedDigest) {
+      throw new Error(
+        `cold zstd frame integrity digest mismatch (expected ${expectedCompressedDigest}, got ${actual})`,
+      );
+    }
+  }
+  const decompressed = toUint8Array(zstdCodec.decompressFrame(rawFrame));
+  return decodeColdSegmentJsonl(decompressed, null);
 }
 
 export function decodeColdSegmentJsonl(bytes, expectedDigest = null) {
@@ -633,14 +1070,31 @@ function segmentMatchesTypeFilter(seg, typeSet) {
 }
 
 /**
- * Reads archived cold events for one thread using Parquet-style range & `type_counts` Zone-Map
- * pruning. Performs **0 blob reads** when `archived_seq === 0 || afterSeq >= archived_seq`.
+ * Reads archived cold events for one thread using Parquet-style segment & frame Zone-Map pruning:
+ * - **0 blob reads** when `archived_seq === 0 || afterSeq >= archived_seq`
+ * - **O(1) HTTP `Range` frame reads** for `seekable_zstd` segments (`.jsonl.zst`), skipping
+ *   non-matching frames without downloading or decompressing the rest of the segment
+ * - Transparent backwards compatibility with legacy uncompressed `.jsonl` segments.
  */
-export async function readColdThreadEvents({ blobPort, head, afterSeq = 0, typeSet = null }) {
+export async function readColdThreadEvents({
+  blobPort,
+  head,
+  afterSeq = 0,
+  typeSet = null,
+  dispatchWasm = null,
+  zstdCodec = null,
+}) {
   const archivedSeq = Number(head?.archived_seq ?? 0);
   const manifestKey = head?.archive_manifest_key || null;
   if (!blobPort || archivedSeq === 0 || afterSeq >= archivedSeq || !manifestKey) {
-    return { events: [], coldSegmentsFetched: 0, skippedSegmentsByZoneMap: 0 };
+    return {
+      events: [],
+      coldSegmentsFetched: 0,
+      skippedSegmentsByZoneMap: 0,
+      coldFramesFetched: 0,
+      skippedFramesByZoneMap: 0,
+      coldBytesFetched: 0,
+    };
   }
   const manifestBytes = await blobPort.get(manifestKey);
   if (!manifestBytes) {
@@ -651,31 +1105,131 @@ export async function readColdThreadEvents({ blobPort, head, afterSeq = 0, typeS
   const events = [];
   let coldSegmentsFetched = 0;
   let skippedSegmentsByZoneMap = 0;
+  let coldFramesFetched = 0;
+  let skippedFramesByZoneMap = 0;
+  let coldBytesFetched = 0;
+  let resolvedCodec = null;
 
   for (const seg of segments) {
     if (Number(seg.to_seq) <= afterSeq || !segmentMatchesTypeFilter(seg, typeSet)) {
       skippedSegmentsByZoneMap += 1;
       continue;
     }
+
+    if (seg.encoding === "seekable_zstd") {
+      if (!resolvedCodec) {
+        resolvedCodec = await resolveZstdCodec({ dispatchWasm, zstdCodec });
+      }
+      if (!resolvedCodec) {
+        throw new Error(
+          `cannot decode seekable_zstd segment '${seg.blob_key}': no Zstd codec (Node zlib or dispatchWasm) available`,
+        );
+      }
+      if (Array.isArray(seg.frames) && seg.frames.length > 0) {
+        const { spans, skippedFrames } = planSegmentFrameRanges(seg, afterSeq, typeSet);
+        skippedFramesByZoneMap += skippedFrames;
+        if (spans.length === 0) continue;
+        coldSegmentsFetched += 1;
+        for (const span of spans) {
+          let spanBytes;
+          if (typeof blobPort.getRange === "function") {
+            spanBytes = await blobPort.getRange(seg.blob_key, span.byte_offset, span.byte_len);
+          } else {
+            const full = await blobPort.get(seg.blob_key);
+            spanBytes = full ? sliceByteRange(full, span.byte_offset, span.byte_len) : null;
+          }
+          if (!spanBytes) {
+            throw new Error(`missing cold segment '${seg.blob_key}'`);
+          }
+          if (spanBytes.byteLength !== span.byte_len) {
+            throw new Error(
+              `short range read for '${seg.blob_key}': expected ${span.byte_len} bytes, got ${spanBytes.byteLength}`,
+            );
+          }
+          coldBytesFetched += spanBytes.byteLength;
+          for (const frame of span.frames) {
+            const relStart = Number(frame.byte_offset) - span.byte_offset;
+            const relEnd = relStart + Number(frame.compressed_size);
+            const slice = spanBytes.subarray(relStart, relEnd);
+            coldFramesFetched += 1;
+            const decoded = decodeZstdFrameJsonl(slice, {
+              zstdCodec: resolvedCodec,
+              expectedCompressedDigest: frame.compressed_digest_fnv128 || null,
+            });
+            for (const ev of decoded) {
+              if (
+                Number(ev.thread_seq) > afterSeq &&
+                (!typeSet || typeSet.size === 0 || typeSet.has(ev.event_type))
+              ) {
+                events.push(ev);
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      // Whole-segment Seekable Zstd fallback when manifest has no frame index
+      const segBytes = await blobPort.get(seg.blob_key);
+      if (!segBytes) {
+        throw new Error(`missing cold segment '${seg.blob_key}'`);
+      }
+      coldSegmentsFetched += 1;
+      coldBytesFetched += segBytes.byteLength;
+      if (seg.digest_fnv128) {
+        const actual = fnv128Hex(segBytes);
+        if (actual !== seg.digest_fnv128) {
+          throw new Error(
+            `cold segment integrity digest mismatch (expected ${seg.digest_fnv128}, got ${actual})`,
+          );
+        }
+      }
+      const decompressed = toUint8Array(resolvedCodec.decompressFrame(segBytes));
+      const decoded = decodeColdSegmentJsonl(decompressed, null);
+      for (const ev of decoded) {
+        if (
+          Number(ev.thread_seq) > afterSeq &&
+          (!typeSet || typeSet.size === 0 || typeSet.has(ev.event_type))
+        ) {
+          events.push(ev);
+        }
+      }
+      continue;
+    }
+
+    // Legacy uncompressed `.jsonl` segment
     const segBytes = await blobPort.get(seg.blob_key);
     if (!segBytes) {
       throw new Error(`missing cold segment '${seg.blob_key}'`);
     }
     coldSegmentsFetched += 1;
+    coldBytesFetched += segBytes.byteLength;
     const decoded = decodeColdSegmentJsonl(segBytes, seg.digest_fnv128 || null);
     for (const ev of decoded) {
-      if (Number(ev.thread_seq) > afterSeq && (!typeSet || typeSet.size === 0 || typeSet.has(ev.event_type))) {
+      if (
+        Number(ev.thread_seq) > afterSeq &&
+        (!typeSet || typeSet.size === 0 || typeSet.has(ev.event_type))
+      ) {
         events.push(ev);
       }
     }
   }
-  return { events, coldSegmentsFetched, skippedSegmentsByZoneMap };
+  return {
+    events,
+    coldSegmentsFetched,
+    skippedSegmentsByZoneMap,
+    coldFramesFetched,
+    skippedFramesByZoneMap,
+    coldBytesFetched,
+  };
 }
 
 /**
  * Executes upload-before-CAS-before-GC cold offloading (`INV-S14`) on any cloud shell (PG or D1):
  * - `mode === "active"`: uploads `(archived_seq, base_seq]` while keeping active window 100% hot
  * - `mode === "freeze"`: uploads `(archived_seq, applied_seq]` on quiescent idle thread -> 0 hot rows!
+ * - Encodes as RFC 8878 Seekable Zstd (`.jsonl.zst`) whenever a Zstd codec (`node:zlib` or
+ *   `openma_wasm.wasm`) is available, gracefully falling back to `.jsonl` otherwise.
  */
 export async function offloadThreadEvents({
   blobPort,
@@ -685,6 +1239,11 @@ export async function offloadThreadEvents({
   gcArchivedEvents,
   mode = "active",
   nowMs = Date.now(),
+  dispatchWasm = null,
+  zstdCodec = null,
+  encoding = "auto",
+  frameTargetBytes = DEFAULT_SEEKABLE_FRAME_TARGET_BYTES,
+  frameMaxEvents = DEFAULT_SEEKABLE_FRAME_MAX_EVENTS,
 }) {
   if (!blobPort) {
     throw new Error("no cloud BlobPort configured (bind R2 BLOBS, S3 SigV4, or BLOB_READ_WRITE_TOKEN)");
@@ -728,15 +1287,26 @@ export async function offloadThreadEvents({
     );
   }
 
-  // Step 1: Upload immutable cold JSONL segment BEFORE SQL CAS (`archived_seq <= oss_uploaded_seq`)
+  // Step 1: Upload immutable cold segment BEFORE SQL CAS (`archived_seq <= oss_uploaded_seq`)
+  const codec =
+    encoding === "jsonl" ? null : await resolveZstdCodec({ dispatchWasm, zstdCodec });
+  const resolvedEncoding = codec ? "seekable_zstd" : "jsonl";
   const segKey = coldSegmentBlobKey(
     head.workspace_id,
     head.session_id,
     head.thread_id,
     fromSeq,
     toSeq,
+    resolvedEncoding,
   );
-  const { bytes: segBytes, descriptor: segDesc } = encodeColdSegmentJsonl(slice, segKey);
+  const { bytes: segBytes, descriptor: segDesc } =
+    resolvedEncoding === "seekable_zstd"
+      ? encodeColdSegmentSeekableZstd(slice, segKey, {
+          zstdCodec: codec,
+          targetFrameBytes: frameTargetBytes,
+          maxEventsPerFrame: frameMaxEvents,
+        })
+      : encodeColdSegmentJsonl(slice, segKey);
   await blobPort.put(segKey, segBytes, segDesc.digest_fnv128);
 
   // Step 2: Load prior manifest (if any), append segment, upload new immutable manifest snapshot
@@ -784,6 +1354,11 @@ export async function offloadThreadEvents({
     offloaded: true,
     operation: isFreeze ? "dormant_full_freeze" : "active_prefix_offload",
     backend: blobPort.backend,
+    encoding: resolvedEncoding,
+    codec: codec?.name || "plain_jsonl",
+    compressed_size_bytes: segDesc.size_bytes,
+    uncompressed_size_bytes: segDesc.uncompressed_size_bytes ?? segDesc.size_bytes,
+    frame_count: Array.isArray(segDesc.frames) ? segDesc.frames.length : 0,
     archived_from_seq: fromSeq,
     archived_to_seq: toSeq,
     archived_events: slice.length,

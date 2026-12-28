@@ -204,7 +204,12 @@ export async function executeStatelessControllerStep(pool, target, runtimeOpts =
   let coldHydratedSegments = 0;
   let hotAfterSeq = head.base_seq;
   if (blobPort && head.archived_seq > head.base_seq && head.archive_manifest_key) {
-    const cold = await readColdThreadEvents({ blobPort, head, afterSeq: head.base_seq });
+    const cold = await readColdThreadEvents({
+      blobPort,
+      head,
+      afterSeq: head.base_seq,
+      dispatchWasm,
+    });
     coldHydratedSegments = cold.coldSegmentsFetched;
     for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
     hotAfterSeq = Math.max(head.base_seq, head.archived_seq);

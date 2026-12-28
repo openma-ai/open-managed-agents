@@ -4,12 +4,19 @@
  */
 
 import assert from "node:assert/strict";
+import * as zlib from "node:zlib";
 import {
   createMemoryBlobPort,
   createR2BlobPort,
   createS3BlobPort,
   createVercelBlobPort,
+  createWasmZstdCodec,
+  encodeColdSegmentJsonl,
+  encodeColdSegmentSeekableZstd,
   fnv128Hex,
+  parseSeekableZstdFooter,
+  readColdThreadEvents,
+  resolveZstdCodec,
   signAwsSigV4,
 } from "./src/blob-port.mjs";
 import { handleControllerRequest } from "./src/controller.mjs";
@@ -482,7 +489,13 @@ async function main() {
       }
       if (init.method === "GET") {
         const b = fakeS3Objects.get(u);
-        return b ? new Response(b, { status: 200 }) : new Response("", { status: 404 });
+        if (!b) return new Response("", { status: 404 });
+        const range = init.headers?.range;
+        if (range && range.startsWith("bytes=")) {
+          const [a, z] = range.slice(6).split("-").map(Number);
+          return new Response(b.slice(a, z + 1), { status: 206 });
+        }
+        return new Response(b, { status: 200 });
       }
       if (init.method === "HEAD") {
         const b = fakeS3Objects.get(u);
@@ -498,19 +511,29 @@ async function main() {
   });
   await s3Port.put("events/default/s1/main/seg.jsonl", "{\"ok\":1}\n", fnv128Hex("{\"ok\":1}\n"));
   assert.equal(new TextDecoder().decode(await s3Port.get("events/default/s1/main/seg.jsonl")), "{\"ok\":1}\n");
+  assert.equal(new TextDecoder().decode(await s3Port.getRange("events/default/s1/main/seg.jsonl", 2, 4)), "ok\":");
   assert.equal((await s3Port.head("events/default/s1/main/seg.jsonl")).size_bytes, 9);
   assert.equal(await s3Port.delete("events/default/s1/main/seg.jsonl"), true);
 
   const r2Map = new Map();
   const r2Port = createR2BlobPort({
     put: async (k, v, opts) => r2Map.set(k, { bytes: new Uint8Array(v), meta: opts?.customMetadata }),
-    get: async (k) => (r2Map.has(k) ? { arrayBuffer: async () => r2Map.get(k).bytes.buffer } : null),
+    get: async (k, opts) => {
+      if (!r2Map.has(k)) return null;
+      const b = r2Map.get(k).bytes;
+      if (opts?.range) {
+        const slice = b.slice(opts.range.offset, opts.range.offset + opts.range.length);
+        return { arrayBuffer: async () => slice.buffer };
+      }
+      return { arrayBuffer: async () => b.buffer };
+    },
     head: async (k) =>
       r2Map.has(k) ? { size: r2Map.get(k).bytes.byteLength, customMetadata: r2Map.get(k).meta } : null,
     delete: async (k) => r2Map.delete(k),
   });
   await r2Port.put("events/r2/a.jsonl", "r2data", "sha_r2");
   assert.equal(new TextDecoder().decode(await r2Port.get("events/r2/a.jsonl")), "r2data");
+  assert.equal(new TextDecoder().decode(await r2Port.getRange("events/r2/a.jsonl", 2, 4)), "data");
 
   const vercelBlobMap = new Map();
   const vBlobPort = createVercelBlobPort({
@@ -528,13 +551,20 @@ async function main() {
       }
       if (init.method === "GET") {
         const b = vercelBlobMap.get(u);
-        return b ? new Response(b, { status: 200 }) : new Response("", { status: 404 });
+        if (!b) return new Response("", { status: 404 });
+        const range = init.headers?.range;
+        if (range && range.startsWith("bytes=")) {
+          const [a, z] = range.slice(6).split("-").map(Number);
+          return new Response(b.slice(a, z + 1), { status: 206 });
+        }
+        return new Response(b, { status: 200 });
       }
       return new Response("{}", { status: 200 });
     },
   });
   await vBlobPort.put("events/vb/a.jsonl", "vbdata", "sha_vb");
   assert.equal(new TextDecoder().decode(await vBlobPort.get("events/vb/a.jsonl")), "vbdata");
+  assert.equal(new TextDecoder().decode(await vBlobPort.getRange("events/vb/a.jsonl", 2, 4)), "data");
 
   //    (c) Live Vercel handler cold offload + Zone-Map transparent cold+hot stitched read!
   const memBlobs = createMemoryBlobPort();
@@ -634,11 +664,16 @@ async function main() {
   assert.equal(offRes.status, 200);
   const offJson = await offRes.json();
   assert.equal(offJson.offloaded, true);
+  assert.equal(offJson.encoding, "seekable_zstd");
+  assert.ok(offJson.segment_blob_key.endsWith(".jsonl.zst"));
+  assert.equal(offJson.frame_count, 1);
   assert.equal(offJson.archived_to_seq, 2);
   assert.equal(offJson.gc_deleted_rows, 2);
   assert.equal(hotSqlRows.length, 1, "only seq=3 must remain hot in SQL after active offload");
+  const zstRaw = await memBlobs.get(offJson.segment_blob_key);
+  assert.equal(parseSeekableZstdFooter(zstRaw).length, 1);
 
-  // Full session read transparently stitches cold [1, 2] from BlobPort + hot [3] from SQL!
+  // Full session read transparently stitches cold [1, 2] from Seekable Zstd BlobPort + hot [3] from SQL!
   const stitchedRes = await handleRequest(
     new Request("https://local.test/v1/sessions/sess_cold/events", { headers: authHeaders }),
     { env: {}, pool: coldPool, blobPort: memBlobs },
@@ -648,6 +683,144 @@ async function main() {
   assert.deepEqual(
     stitched.data.map((e) => e.thread_seq),
     [1, 2, 3],
+  );
+
+  //    (d) Byte-for-byte Tri-Runtime Cross-Interop (Rust/WASM ruzstd <-> Node C libzstd) +
+  //        Multi-frame Zone-Map HTTP Range Pruning + Legacy `.jsonl` Backwards Compatibility!
+  const wasmCodec = createWasmZstdCodec(dispatchWasm);
+  const nodeCodec = await resolveZstdCodec({ dispatchWasm });
+  assert.equal(nodeCodec.name, "node_zlib");
+
+  const interopEvents = Array.from({ length: 12 }, (_, idx) => {
+    const seq = idx + 1;
+    const event_type =
+      seq <= 4 ? "user.message" : seq <= 8 ? "agent.tool_result" : "agent.message";
+    return {
+      workspace_id: "default",
+      session_id: "sess_interop",
+      thread_id: "main",
+      thread_seq: seq,
+      event_id: `ev_i_${seq}`,
+      event_type,
+      dedupe_key: null,
+      payload: {
+        seq,
+        text: "cross-runtime seekable zstd payload repeated for compression ".repeat(8),
+      },
+      created_at_ms: 5000 + seq * 10,
+    };
+  });
+
+  // Direction A: Rust/WASM (`ruzstd`) encodes 3-frame Seekable Zstd -> Node native `zlib.zstdDecompressSync`
+  // decodes the ENTIRE archive directly (automatically skipping Skippable Seek Table Frame!)
+  const wasmEncoded = encodeColdSegmentSeekableZstd(
+    interopEvents,
+    "events/default/sess_interop/main/seg-wasm.jsonl.zst",
+    { zstdCodec: wasmCodec, targetFrameBytes: 1024 * 1024, maxEventsPerFrame: 4 },
+  );
+  assert.equal(wasmEncoded.descriptor.frames.length, 3);
+  assert.ok(
+    wasmEncoded.bytes.byteLength * 3 < wasmEncoded.descriptor.uncompressed_size_bytes,
+    "WASM Seekable Zstd must achieve >3x compression on repetitive JSONL",
+  );
+  const seekEntries = parseSeekableZstdFooter(wasmEncoded.bytes);
+  assert.equal(seekEntries.length, 3);
+  const nodeFullDecompressed = new TextDecoder().decode(zlib.zstdDecompressSync(wasmEncoded.bytes));
+  const nodeParsedEvents = nodeFullDecompressed
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  assert.equal(nodeParsedEvents.length, 12);
+  assert.equal(nodeParsedEvents[11].thread_seq, 12);
+
+  // Direction B: Node `node:zlib` encodes 3-frame Seekable Zstd -> Rust/WASM (`ruzstd`) reads
+  // ONLY Frame 1 via HTTP Range pruning (skipping Frames 0 & 2 completely)!
+  const nodeEncoded = encodeColdSegmentSeekableZstd(
+    interopEvents,
+    "events/default/sess_interop/main/seg-node.jsonl.zst",
+    { zstdCodec: nodeCodec, targetFrameBytes: 1024 * 1024, maxEventsPerFrame: 4 },
+  );
+  const spyBase = createMemoryBlobPort();
+  let rangeCalls = 0;
+  let fullGets = 0;
+  const spyBlobs = {
+    backend: "memory_spy",
+    put: (k, d, s) => spyBase.put(k, d, s),
+    head: (k) => spyBase.head(k),
+    delete: (k) => spyBase.delete(k),
+    get: async (k) => {
+      fullGets += 1;
+      return spyBase.get(k);
+    },
+    getRange: async (k, off, len) => {
+      rangeCalls += 1;
+      return spyBase.getRange(k, off, len);
+    },
+  };
+  await spyBlobs.put(
+    nodeEncoded.descriptor.blob_key,
+    nodeEncoded.bytes,
+    nodeEncoded.descriptor.digest_fnv128,
+  );
+  const interopManifestKey = "events/default/sess_interop/main/manifest-00000000000000000012.json";
+  await spyBlobs.put(
+    interopManifestKey,
+    JSON.stringify({
+      version: 1,
+      workspace_id: "default",
+      session_id: "sess_interop",
+      thread_id: "main",
+      archived_seq: 12,
+      updated_at_ms: 9999,
+      segments: [nodeEncoded.descriptor],
+    }),
+  );
+
+  const partialWasmRead = await readColdThreadEvents({
+    blobPort: spyBlobs,
+    head: { archived_seq: 12, archive_manifest_key: interopManifestKey },
+    afterSeq: 0,
+    typeSet: new Set(["agent.tool_result"]),
+    zstdCodec: wasmCodec,
+  });
+  assert.equal(fullGets, 1, "only manifest should use full get; segment must use getRange");
+  assert.equal(rangeCalls, 1, "only matching Frame 1 should be Range-fetched");
+  assert.equal(partialWasmRead.coldFramesFetched, 1);
+  assert.equal(partialWasmRead.skippedFramesByZoneMap, 2);
+  assert.ok(partialWasmRead.coldBytesFetched < nodeEncoded.bytes.byteLength);
+  assert.deepEqual(
+    partialWasmRead.events.map((e) => e.thread_seq),
+    [5, 6, 7, 8],
+  );
+
+  // Legacy `.jsonl` backwards compatibility: manifest without `encoding`/`frames` still decodes cleanly!
+  const legacyEnc = encodeColdSegmentJsonl(
+    interopEvents.slice(0, 2),
+    "events/default/sess_legacy/main/seg-00000000000000000001-00000000000000000002.jsonl",
+  );
+  const { encoding: _e, frames: _f, uncompressed_size_bytes: _u, ...legacyDesc } = legacyEnc.descriptor;
+  await spyBlobs.put(legacyDesc.blob_key, legacyEnc.bytes, legacyDesc.digest_fnv128);
+  const legacyManifestKey = "events/default/sess_legacy/main/manifest-00000000000000000002.json";
+  await spyBlobs.put(
+    legacyManifestKey,
+    JSON.stringify({
+      version: 1,
+      workspace_id: "default",
+      session_id: "sess_legacy",
+      thread_id: "main",
+      archived_seq: 2,
+      updated_at_ms: 9999,
+      segments: [legacyDesc],
+    }),
+  );
+  const legacyRead = await readColdThreadEvents({
+    blobPort: spyBlobs,
+    head: { archived_seq: 2, archive_manifest_key: legacyManifestKey },
+    afterSeq: 0,
+  });
+  assert.deepEqual(
+    legacyRead.events.map((e) => e.thread_seq),
+    [1, 2],
   );
 
   // 10. Verify full Kernel Management Plane CRUD (Vaults/Credentials zero-leak, Memory CAS + Redaction,

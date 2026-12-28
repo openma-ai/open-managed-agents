@@ -960,6 +960,10 @@ async fn offload_thread_route(
         Ok(Some(out)) => Json(serde_json::json!({
             "offloaded": true,
             "operation": out.operation,
+            "encoding": out.encoding,
+            "compressed_size_bytes": out.compressed_size_bytes,
+            "uncompressed_size_bytes": out.uncompressed_size_bytes,
+            "frame_count": out.frame_count,
             "archived_from_seq": out.archived_from_seq,
             "archived_to_seq": out.archived_to_seq,
             "archived_events": out.archived_events,

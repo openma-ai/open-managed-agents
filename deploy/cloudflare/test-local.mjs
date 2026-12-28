@@ -47,6 +47,7 @@ registerHooks({
 });
 
 const { default: worker, SessionDO } = await import("./src/worker.mjs");
+const { parseSeekableZstdFooter } = await import("./src/blob-port.mjs");
 
 // ---------------------------------------------------------------------------
 // Real `node:sqlite` Harnesses for Global D1, Per-Session `SessionDO`, Queue & R2
@@ -199,15 +200,32 @@ function createSessionDoNamespaceShim(getEnv) {
 
 function createR2Mock() {
   const map = new Map();
+  const stats = { rangeGets: 0, fullGets: 0, bytesRead: 0 };
   return {
     map,
+    stats,
     async put(key, data, opts = {}) {
       const bytes = data instanceof Uint8Array ? new Uint8Array(data) : new Uint8Array(data);
       map.set(key, { bytes, customMetadata: opts.customMetadata || {} });
     },
-    async get(key) {
+    async get(key, opts = {}) {
       const entry = map.get(key);
       if (!entry) return null;
+      if (opts?.range && Number.isInteger(opts.range.offset) && Number.isInteger(opts.range.length)) {
+        stats.rangeGets += 1;
+        const slice = entry.bytes.slice(
+          opts.range.offset,
+          opts.range.offset + opts.range.length,
+        );
+        stats.bytesRead += slice.byteLength;
+        return {
+          async arrayBuffer() {
+            return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+          },
+        };
+      }
+      stats.fullGets += 1;
+      stats.bytesRead += entry.bytes.byteLength;
       return {
         async arrayBuffer() {
           return entry.bytes.buffer.slice(
@@ -390,8 +408,16 @@ async function main() {
     "Once fully frozen, SessionDO alarm MUST disarm completely ($0 idle DO cost)!",
   );
   assert.ok(r2.map.size >= 2, "R2 BLOBS must contain immutable cold segment + Zone-Map manifest");
+  const zstKey = [...r2.map.keys()].find((k) => k.endsWith(".jsonl.zst"));
+  assert.ok(zstKey, "Dormant freeze MUST archive cold segment as RFC 8878 Seekable Zstd (.jsonl.zst)");
+  assert.equal(
+    parseSeekableZstdFooter(r2.map.get(zstKey).bytes).length,
+    1,
+    "R2 Seekable Zstd archive must carry a valid RFC 8878 Seek Table footer",
+  );
 
   // 6. Transparent cold read (`GET /v1/sessions/sess_a/events` + `?types=agent.message` + SSE)
+  const rangeGetsBefore = r2.stats.rangeGets;
   const coldReadRes = await worker.fetch(
     new Request("https://cf.test/v1/sessions/sess_a/events", { headers: auth }),
     env,
@@ -402,6 +428,10 @@ async function main() {
   assert.deepEqual(
     coldRead.data.map((e) => e.thread_seq),
     [1, 2, 3, 4],
+  );
+  assert.ok(
+    r2.stats.rangeGets > rangeGetsBefore,
+    "Cold read of Seekable Zstd segment MUST issue R2 Range GET!",
   );
 
   const filteredRes = await worker.fetch(

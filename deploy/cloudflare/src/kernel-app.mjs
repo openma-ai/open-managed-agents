@@ -183,7 +183,7 @@ async function readSessionEventsViaHotStore(
   hotStore,
   watermarks,
   perThreadCap,
-  { blobPort = null, typeSet = null } = {},
+  { blobPort = null, typeSet = null, dispatchWasm = null } = {},
 ) {
   const threads = await hotStore.listSessionHeads();
   if ((!threads || threads.length === 0) && hotStore.listAllSessionEventsFallback) {
@@ -204,7 +204,7 @@ async function readSessionEventsViaHotStore(
     const bySeq = new Map();
     let hotAfterSeq = afterSeq;
     if (blobPort && archivedSeq > afterSeq && t.archive_manifest_key) {
-      const cold = await readColdThreadEvents({ blobPort, head: t, afterSeq, typeSet });
+      const cold = await readColdThreadEvents({ blobPort, head: t, afterSeq, typeSet, dispatchWasm });
       for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
       hotAfterSeq = Math.max(afterSeq, archivedSeq);
     }
@@ -555,7 +555,7 @@ export function createKernelApp(adapter) {
       const bySeq = new Map();
       let hotAfterSeq = afterSeq;
       if (blobPort && head && Number(head.archived_seq ?? 0) > afterSeq && head.archive_manifest_key) {
-        const cold = await readColdThreadEvents({ blobPort, head, afterSeq, typeSet });
+        const cold = await readColdThreadEvents({ blobPort, head, afterSeq, typeSet, dispatchWasm });
         for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
         hotAfterSeq = Math.max(afterSeq, Number(head.archived_seq));
       }
@@ -568,6 +568,7 @@ export function createKernelApp(adapter) {
       rows = await readSessionEventsViaHotStore(hotStore, watermarks, perThreadCap, {
         blobPort,
         typeSet,
+        dispatchWasm,
       });
     }
 
@@ -612,7 +613,10 @@ export function createKernelApp(adapter) {
     }
     const hotStore = storage.forSession(principal.workspaceId, sessionId);
     const blobPort = getBlobPort(c);
-    const events = await readSessionEventsViaHotStore(hotStore, watermarks, 1000, { blobPort });
+    const events = await readSessionEventsViaHotStore(hotStore, watermarks, 1000, {
+      blobPort,
+      dispatchWasm,
+    });
     const sseBody = events
       .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
       .join("");
@@ -653,7 +657,7 @@ export function createKernelApp(adapter) {
     const bySeq = new Map();
     let hotAfterSeq = afterSeq;
     if (blobPort && head && Number(head.archived_seq ?? 0) > afterSeq && head.archive_manifest_key) {
-      const cold = await readColdThreadEvents({ blobPort, head, afterSeq });
+      const cold = await readColdThreadEvents({ blobPort, head, afterSeq, dispatchWasm });
       for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
       hotAfterSeq = Math.max(afterSeq, Number(head.archived_seq));
     }
@@ -716,7 +720,10 @@ export function createKernelApp(adapter) {
     }
     const hotStore = storage.forSession(principal.workspaceId, sessionId);
     const blobPort = getBlobPort(c);
-    const events = await readSessionEventsViaHotStore(hotStore, {}, 2000, { blobPort });
+    const events = await readSessionEventsViaHotStore(hotStore, {}, 2000, {
+      blobPort,
+      dispatchWasm,
+    });
     let activeOutcome = null;
     const evaluations = [];
     for (const ev of events) {
@@ -792,7 +799,7 @@ export function createKernelApp(adapter) {
     const bySeq = new Map();
     let hotAfter = baseSeq;
     if (blobPort && Number(head.archived_seq ?? 0) > baseSeq && head.archive_manifest_key) {
-      const cold = await readColdThreadEvents({ blobPort, head, afterSeq: baseSeq });
+      const cold = await readColdThreadEvents({ blobPort, head, afterSeq: baseSeq, dispatchWasm });
       for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
       hotAfter = Math.max(baseSeq, Number(head.archived_seq));
     }
@@ -899,6 +906,7 @@ export function createKernelApp(adapter) {
         head,
         mode,
         nowMs: Date.now(),
+        dispatchWasm,
         loadHotEvents: (afterSeq) => hotStore.listThreadEvents(threadId, afterSeq, 2000),
         commitArchiveWatermark: (exp, next, manifestKey, isFreeze, now) =>
           hotStore.commitArchiveWatermark(threadId, exp, next, manifestKey, isFreeze, now),

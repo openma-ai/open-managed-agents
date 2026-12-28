@@ -9,7 +9,8 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["all-llm", "all-ddl"]
+default = ["all-llm", "all-ddl", "cold-zstd"]
+cold-zstd = ["openma-core/cold-zstd"]
 all-llm = ["llm-anthropic", "llm-openai", "llm-gemini"]
 llm-anthropic = ["openma-core/llm-anthropic"]
 llm-openai = ["openma-core/llm-openai"]
