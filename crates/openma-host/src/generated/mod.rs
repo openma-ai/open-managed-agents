@@ -4,5 +4,8 @@
 
 pub mod cold_offload_pipeline_v1_tokio;
 pub mod episode_step_v1_tokio;
+pub mod memory_version_audit_v1_tokio;
 pub mod outcome_evaluation_v1_tokio;
 pub mod subagent_delegation_v1_tokio;
+pub mod thread_compaction_v1_tokio;
+pub mod vault_credential_rotation_v1_tokio;

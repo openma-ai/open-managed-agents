@@ -1,16 +1,31 @@
 //! Live Tokio runtime verification for ILVM-generated Ring 3 adapters:
 //!   - `subagent_delegation_v1_tokio::drive_tokio_with_hooks` (`INV-S15`, `INV-L13`)
 //!   - `outcome_evaluation_v1_tokio::drive_tokio_with_hooks` (`INV-S16`, `INV-L14`)
+//!   - `thread_compaction_v1_tokio::drive_tokio_with_hooks` (`INV-S10`, `INV-L8`)
+//!   - `vault_credential_rotation_v1_tokio::drive_tokio_with_hooks` (`INV-SEC3`, `INV-L9`)
+//!   - `memory_version_audit_v1_tokio::drive_tokio_with_hooks` (`INV-S11`, `INV-L10`)
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use openma_core::generated::memory_version_audit_v1 as mem_core;
 use openma_core::generated::outcome_evaluation_v1 as out_core;
 use openma_core::generated::subagent_delegation_v1 as sub_core;
+use openma_core::generated::thread_compaction_v1 as cmp_core;
+use openma_core::generated::vault_credential_rotation_v1 as vault_core;
+use openma_host::generated::memory_version_audit_v1_tokio::{
+    MemoryVersionAuditAsyncPort, drive_tokio_with_hooks as drive_memory_hooks,
+};
 use openma_host::generated::outcome_evaluation_v1_tokio::{
     OutcomeEvaluationAsyncPort, drive_tokio_with_hooks as drive_outcome_hooks,
 };
 use openma_host::generated::subagent_delegation_v1_tokio::{
     SubagentDelegationAsyncPort, drive_tokio_with_hooks as drive_subagent_hooks,
+};
+use openma_host::generated::thread_compaction_v1_tokio::{
+    ThreadCompactionAsyncPort, drive_tokio_with_hooks as drive_compaction_hooks,
+};
+use openma_host::generated::vault_credential_rotation_v1_tokio::{
+    VaultCredentialRotationAsyncPort, drive_tokio_with_hooks as drive_vault_hooks,
 };
 
 struct MockSubagentPort {
@@ -256,4 +271,194 @@ async fn outcome_evaluation_tokio_adapter_handles_revision_and_ambiguous_reconci
     assert_eq!(amb_machine.state.last_verdict, out_core::VerdictKind::Failed);
     assert!(!amb_machine.state.active_outcome);
     assert_eq!(port.reconciles.load(Ordering::SeqCst), 1);
+}
+
+struct MockCompactionPort {
+    async_summaries: AtomicUsize,
+    cas_advances: AtomicUsize,
+}
+
+impl ThreadCompactionAsyncPort for MockCompactionPort {
+    async fn execute<'a>(
+        &'a self,
+        effect: cmp_core::Effect,
+        _state: &'a cmp_core::ThreadCompaction,
+    ) -> cmp_core::EffectOutcome {
+        tokio::task::yield_now().await;
+        match effect {
+            cmp_core::Effect::SummarizeAsync => {
+                self.async_summaries.fetch_add(1, Ordering::SeqCst);
+                cmp_core::EffectOutcome::SummarizeAsyncOk(true)
+            }
+            cmp_core::Effect::SummarizeSync => cmp_core::EffectOutcome::SummarizeSyncOk(true),
+            cmp_core::Effect::CasAdvanceBaseAndMcpWindow => {
+                self.cas_advances.fetch_add(1, Ordering::SeqCst);
+                cmp_core::EffectOutcome::CasAdvanceBaseAndMcpWindowOk(true)
+            }
+            cmp_core::Effect::ReconcileBaseHead => {
+                cmp_core::EffectOutcome::ReconcileBaseHeadOk(true)
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn thread_compaction_tokio_adapter_drives_hybrid_async_and_mcp_window_advance() {
+    let port = MockCompactionPort {
+        async_summaries: AtomicUsize::new(0),
+        cas_advances: AtomicUsize::new(0),
+    };
+    let mut machine = cmp_core::Machine::new();
+
+    for start in [
+        cmp_core::Input::StartAppendAndSettleTurn,
+        cmp_core::Input::StartAppendAndSettleTurn,
+        cmp_core::Input::StartBeginAsyncDraft,
+        cmp_core::Input::StartFinishAsyncDraft,
+        cmp_core::Input::StartPromoteAsyncDraft,
+    ] {
+        let out = drive_compaction_hooks(
+            &mut machine,
+            start,
+            &port,
+            |_, _| async { Ok(()) },
+            8,
+            cmp_core::OnViolation::FailFast,
+        )
+        .await
+        .expect("compaction transition must satisfy FailFast invariants");
+        assert_eq!(out.finished, Some(Ok(())));
+    }
+    assert_eq!(machine.state.base_seq, 2);
+    assert_eq!(machine.state.mcp_window_gen, 2);
+    assert_eq!(machine.state.compactions, 1);
+    assert_eq!(port.async_summaries.load(Ordering::SeqCst), 1);
+    assert_eq!(port.cas_advances.load(Ordering::SeqCst), 1);
+}
+
+struct MockVaultPort {
+    seals: AtomicUsize,
+    invalidations: AtomicUsize,
+}
+
+impl VaultCredentialRotationAsyncPort for MockVaultPort {
+    async fn execute<'a>(
+        &'a self,
+        effect: vault_core::Effect,
+        _state: &'a vault_core::VaultCredentialRotation,
+    ) -> vault_core::EffectOutcome {
+        tokio::task::yield_now().await;
+        match effect {
+            vault_core::Effect::SealAndUpsertCredential => {
+                self.seals.fetch_add(1, Ordering::SeqCst);
+                vault_core::EffectOutcome::SealAndUpsertCredentialOk(true)
+            }
+            vault_core::Effect::InvalidateMcpCache => {
+                self.invalidations.fetch_add(1, Ordering::SeqCst);
+                vault_core::EffectOutcome::InvalidateMcpCacheOk(true)
+            }
+            vault_core::Effect::RevokeAndInvalidate => {
+                self.invalidations.fetch_add(1, Ordering::SeqCst);
+                vault_core::EffectOutcome::RevokeAndInvalidateOk(true)
+            }
+            vault_core::Effect::ReconcileVaultState => {
+                vault_core::EffectOutcome::ReconcileVaultStateOk(true)
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn vault_rotation_tokio_adapter_enforces_sealed_dek_and_mcp_invalidation() {
+    let port = MockVaultPort {
+        seals: AtomicUsize::new(0),
+        invalidations: AtomicUsize::new(0),
+    };
+    let mut machine = vault_core::Machine::new();
+
+    for start in [
+        vault_core::Input::StartCreateCredential,
+        vault_core::Input::StartRotateKek,
+        vault_core::Input::StartRotateCredential,
+        vault_core::Input::StartPropagateMcpInvalidation,
+        vault_core::Input::StartRevokeCredential,
+    ] {
+        let out = drive_vault_hooks(
+            &mut machine,
+            start,
+            &port,
+            |_, _| async { Ok(()) },
+            8,
+            vault_core::OnViolation::FailFast,
+        )
+        .await
+        .expect("vault rotation must pass FailFast invariants");
+        assert_eq!(out.finished, Some(Ok(())));
+    }
+    assert!(!machine.state.plaintext_exposed);
+    assert!(!machine.state.dek_sealed);
+    assert_eq!(machine.state.status, vault_core::CredStatus::Revoked);
+    assert_eq!(port.seals.load(Ordering::SeqCst), 2);
+    assert_eq!(port.invalidations.load(Ordering::SeqCst), 2);
+}
+
+struct MockMemoryAuditPort {
+    writes: AtomicUsize,
+    redactions: AtomicUsize,
+}
+
+impl MemoryVersionAuditAsyncPort for MockMemoryAuditPort {
+    async fn execute<'a>(
+        &'a self,
+        effect: mem_core::Effect,
+        _state: &'a mem_core::MemoryVersionAudit,
+    ) -> mem_core::EffectOutcome {
+        tokio::task::yield_now().await;
+        match effect {
+            mem_core::Effect::CasWriteMemoryVersion => {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                mem_core::EffectOutcome::CasWriteMemoryVersionOk(true)
+            }
+            mem_core::Effect::RedactAuditVersion => {
+                self.redactions.fetch_add(1, Ordering::SeqCst);
+                mem_core::EffectOutcome::RedactAuditVersionOk(true)
+            }
+            mem_core::Effect::ReconcileMemoryHead => {
+                mem_core::EffectOutcome::ReconcileMemoryHeadOk(true)
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_version_audit_tokio_adapter_enforces_cas_versions_and_absorbing_redaction() {
+    let port = MockMemoryAuditPort {
+        writes: AtomicUsize::new(0),
+        redactions: AtomicUsize::new(0),
+    };
+    let mut machine = mem_core::Machine::new();
+
+    for start in [
+        mem_core::Input::StartWriteVersionCas,
+        mem_core::Input::StartWriteVersionCas,
+        mem_core::Input::StartRedactHistoricalVersion,
+        mem_core::Input::StartRedactHeadVersion,
+    ] {
+        let out = drive_memory_hooks(
+            &mut machine,
+            start,
+            &port,
+            |_, _| async { Ok(()) },
+            8,
+            mem_core::OnViolation::FailFast,
+        )
+        .await
+        .expect("memory audit transition must pass FailFast invariants");
+        assert_eq!(out.finished, Some(Ok(())));
+    }
+    assert_eq!(machine.state.head_version, 2);
+    assert_eq!(machine.state.version_rows, 2);
+    assert_eq!(machine.state.redacted_rows, 2);
+    assert_eq!(port.writes.load(Ordering::SeqCst), 2);
+    assert_eq!(port.redactions.load(Ordering::SeqCst), 2);
 }
