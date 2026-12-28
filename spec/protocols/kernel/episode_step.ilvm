@@ -1,0 +1,323 @@
+// Open Managed Agents v2 — Unified Stateless POMDP Episode Step Protocol (Ring 0 SSoT)
+//
+// Single ILVM specification compiled simultaneously to:
+//   1. Ring 1 Rust pure core (`crates/openma-core/src/generated/episode_step_v1.rs`)
+//   2. Ring 3 Rust Tokio async driver (`crates/openma-host/src/generated/episode_step_v1_tokio.rs`)
+//   3. Cloud TS -> zero-dep ESM (`deploy/shared/generated/episode_step_v1.ts` -> `episode-step-fsm.mjs`)
+//      driving BOTH Vercel Serverless (Neon PG) and Cloudflare Workers (SessionDO SQLite / Queue).
+//
+// Guarantees (`INV-S17`, `INV-L15`):
+//   - Lease-before-work: window loading, LLM inference, shield evaluation, and commit NEVER run
+//     without an active fenced lease (`lease == Held && lease_epoch >= 1 && context != None`).
+//   - Zero leaked leases: every terminal outcome (`Settled`, `ParkedForCalls`, `SuspendedForAuth`,
+//     `Interrupted`, `Skipped`, `NeedsReconcile`) guarantees `lease == Free`.
+//   - Fail-closed `Ambiguous`: any unknown mutating CAS outcome drops the lease and routes to
+//     `NeedsReconcile` without advancing to subsequent side effects.
+//   - Interrupt safety: mid-LLM `on user_interrupt while @propose_llm` cancels inference cleanly
+//     with zero committed events and `lease == Free`.
+
+module episode_step version 1
+
+type ThreadContext = opaque
+type BeliefWindow  = opaque
+type LlmTurn       = opaque
+type ShieldVerdict = opaque
+type CommitBundle  = opaque
+type StepReceipt   = opaque
+
+type StepPhase = enum {
+  Idle,
+  AcquiringLease,
+  LoadingWindow,
+  ProposingLlm,
+  EvaluatingShield,
+  CommittingTurn,
+  Finalizing,
+  Settled,
+  ParkedForCalls,
+  SuspendedForAuth,
+  Interrupted,
+  Skipped,
+  NeedsReconcile,
+}
+
+type LeaseStatus = enum { Free, Held }
+type ShieldRoute = enum { Unrouted, Complete, DispatchActions, Suspend, Halt }
+type AcquireErr  = enum { Quiescent, LeaseBusy }
+
+type StepOutcome = enum {
+  Pending,
+  SkippedQuiescent,
+  SkippedLeaseBusy,
+  SettledIdle,
+  HaltedByShield,
+  ParkedTools,
+  SuspendedAuth,
+  InterruptedByUser,
+  NeedsReconcile,
+}
+
+state EpisodeStep {
+  phase: StepPhase = Idle,
+  lease: LeaseStatus = Free,
+  route: ShieldRoute = Unrouted,
+  outcome: StepOutcome = Pending,
+  monotonic lease_epoch: u64 = 0,
+  monotonic steps_committed: u64 = 0,
+  window_loaded: bool = false,
+  proposal_ready: bool = false,
+  events_committed: bool = false,
+  ambiguous_pending: bool = false,
+  context: option<ThreadContext> = None,
+  window: option<BeliefWindow> = None,
+  llm_turn: option<LlmTurn> = None,
+  verdict: option<ShieldVerdict> = None,
+  committed: option<CommitBundle> = None,
+  receipt: option<StepReceipt> = None,
+}
+
+effects {
+  mutating acquire_fenced_lease() -> ThreadContext rejects AcquireErr;
+  readonly load_belief_window(ctx: ThreadContext) -> BeliefWindow;
+  readonly propose_llm_turn(ctx: ThreadContext, win: BeliefWindow) -> LlmTurn;
+  readonly evaluate_shield(ctx: ThreadContext, win: BeliefWindow, turn: LlmTurn) -> ShieldVerdict;
+  readonly classify_shield_route(verdict: ShieldVerdict) -> ShieldRoute;
+  mutating commit_runner_turn(ctx: ThreadContext, win: BeliefWindow, turn: LlmTurn, verdict: ShieldVerdict, route: ShieldRoute) -> CommitBundle;
+  mutating finalize_settle(ctx: ThreadContext, bundle: CommitBundle) -> StepReceipt;
+  mutating finalize_park(ctx: ThreadContext, bundle: CommitBundle) -> StepReceipt;
+}
+
+invariant INV_ES_LEASE_BEFORE_WORK
+  "Active execution stages always hold a fenced lease with bound ThreadContext" {
+  (phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == CommittingTurn || phase == Finalizing)
+    => (lease == Held && lease_epoch >= 1 && context != None && !ambiguous_pending)
+}
+
+invariant INV_ES_TERMINAL_RELEASES_LEASE
+  "Idle, AcquiringLease, and all terminal phases never retain an active lease" {
+  (phase == Idle || phase == AcquiringLease || phase == Settled || phase == ParkedForCalls || phase == SuspendedForAuth || phase == Interrupted || phase == Skipped || phase == NeedsReconcile)
+    => (lease == Free)
+}
+
+invariant INV_ES_STAGE_MONOTONIC_PREREQS
+  "Each execution stage requires all prior data-plane artifacts (window, proposal, shield route, commit plan)" {
+  (window_loaded => (context != None && window != None))
+    && (proposal_ready => (window_loaded && llm_turn != None))
+    && ((route != Unrouted) => (proposal_ready && verdict != None))
+    && (events_committed => (route != Unrouted && committed != None && steps_committed >= 1))
+    && ((phase == ProposingLlm) => window_loaded)
+    && ((phase == EvaluatingShield) => proposal_ready)
+    && ((phase == CommittingTurn) => (route != Unrouted))
+    && ((phase == Finalizing) => events_committed)
+}
+
+invariant INV_ES_RECEIPT_ONLY_ON_COMMITTED_TERMINAL
+  "Committed terminals require receipt and committed events; non-committed terminals hold no receipt" {
+  ((phase == Settled || phase == ParkedForCalls || phase == SuspendedForAuth) => (events_committed && receipt != None && !ambiguous_pending))
+    && ((phase == Interrupted || phase == Skipped || phase == NeedsReconcile) => (receipt == None))
+    && ((phase == Interrupted) => !events_committed)
+}
+
+invariant INV_ES_AMBIGUOUS_FAIL_CLOSED
+  "Ambiguous mutating CAS outcomes always drop the lease and converge to NeedsReconcile" {
+  ambiguous_pending => (phase == NeedsReconcile && outcome == NeedsReconcile && lease == Free && receipt == None)
+}
+
+invariant INV_ES_OUTCOME_PHASE_BIJECTION
+  "StepOutcome strictly matches StepPhase and ShieldRoute" {
+  ((outcome == Pending) => (phase == Idle || phase == AcquiringLease || phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == CommittingTurn || phase == Finalizing))
+    && ((phase == Idle || phase == AcquiringLease || phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == CommittingTurn || phase == Finalizing) => (outcome == Pending))
+    && ((outcome == SkippedQuiescent || outcome == SkippedLeaseBusy) => (phase == Skipped))
+    && ((phase == Skipped) => (outcome == SkippedQuiescent || outcome == SkippedLeaseBusy))
+    && ((outcome == SettledIdle) => (phase == Settled && route == Complete))
+    && ((phase == Settled && route == Complete) => (outcome == SettledIdle))
+    && ((outcome == HaltedByShield) => (phase == Settled && route == Halt))
+    && ((phase == Settled && route == Halt) => (outcome == HaltedByShield))
+    && ((outcome == ParkedTools) => (phase == ParkedForCalls && route == DispatchActions))
+    && ((phase == ParkedForCalls) => (outcome == ParkedTools && route == DispatchActions))
+    && ((outcome == SuspendedAuth) => (phase == SuspendedForAuth && route == Suspend))
+    && ((phase == SuspendedForAuth) => (outcome == SuspendedAuth && route == Suspend))
+    && ((outcome == InterruptedByUser) => (phase == Interrupted))
+    && ((phase == Interrupted) => (outcome == InterruptedByUser))
+    && ((outcome == NeedsReconcile) => (phase == NeedsReconcile))
+    && ((phase == NeedsReconcile) => (outcome == NeedsReconcile))
+}
+
+eventually weak_fair INV_ES_L_CONVERGES
+  "Every started episode step eventually reaches a lease-free terminal state" {
+  (phase != Idle) ~> (
+    phase == Settled
+      || phase == ParkedForCalls
+      || phase == SuspendedForAuth
+      || phase == Interrupted
+      || phase == Skipped
+      || phase == NeedsReconcile
+  )
+}
+
+flow execute_step() requires phase == Idle && lease == Free && !ambiguous_pending && lease_epoch < 2 {
+  phase = AcquiringLease;
+
+  @acquire_lease
+  let ctx = perform acquire_fenced_lease() on {
+    Rejected(err) => {
+      phase = Skipped;
+      if err == LeaseBusy {
+        outcome = SkippedLeaseBusy;
+        return Err("lease_busy");
+      } else {
+        outcome = SkippedQuiescent;
+        return Err("quiescent");
+      }
+    }
+    Ambiguous => {
+      ambiguous_pending = true;
+      lease = Free;
+      phase = NeedsReconcile;
+      outcome = NeedsReconcile;
+      return Err("ambiguous_acquire_lease");
+    }
+  };
+  lease_epoch = lease_epoch + 1;
+  lease = Held;
+  context = Some(ctx);
+  phase = LoadingWindow;
+
+  @load_window
+  let win = perform load_belief_window(ctx) on {
+    Rejected | Ambiguous => {
+      lease = Free;
+      phase = NeedsReconcile;
+      outcome = NeedsReconcile;
+      return Err("load_window_failed");
+    }
+  };
+  window = Some(win);
+  window_loaded = true;
+  phase = ProposingLlm;
+
+  @propose_llm
+  let turn = perform propose_llm_turn(ctx, win) on {
+    Rejected | Ambiguous => {
+      lease = Free;
+      phase = NeedsReconcile;
+      outcome = NeedsReconcile;
+      return Err("propose_llm_failed");
+    }
+  };
+  llm_turn = Some(turn);
+  proposal_ready = true;
+  phase = EvaluatingShield;
+
+  @eval_shield
+  let v = perform evaluate_shield(ctx, win, turn) on {
+    Rejected | Ambiguous => {
+      lease = Free;
+      phase = NeedsReconcile;
+      outcome = NeedsReconcile;
+      return Err("evaluate_shield_failed");
+    }
+  };
+  verdict = Some(v);
+
+  @classify_route
+  let chosen = perform classify_shield_route(v) on {
+    Rejected | Ambiguous => {
+      lease = Free;
+      phase = NeedsReconcile;
+      outcome = NeedsReconcile;
+      return Err("classify_route_failed");
+    }
+  };
+  if chosen == Unrouted {
+    lease = Free;
+    phase = NeedsReconcile;
+    outcome = NeedsReconcile;
+    return Err("invalid_shield_route");
+  }
+  route = chosen;
+  phase = CommittingTurn;
+
+  @commit_turn
+  let bundle = perform commit_runner_turn(ctx, win, turn, v, chosen) on {
+    Rejected => {
+      lease = Free;
+      phase = NeedsReconcile;
+      outcome = NeedsReconcile;
+      return Err("commit_fence_lost");
+    }
+    Ambiguous => {
+      ambiguous_pending = true;
+      lease = Free;
+      phase = NeedsReconcile;
+      outcome = NeedsReconcile;
+      return Err("ambiguous_commit_turn");
+    }
+  };
+  committed = Some(bundle);
+  steps_committed = steps_committed + 1;
+  events_committed = true;
+  phase = Finalizing;
+
+  if chosen == DispatchActions || chosen == Suspend {
+    @park_calls
+    let park_rcpt = perform finalize_park(ctx, bundle) on {
+      Rejected => {
+        lease = Free;
+        phase = NeedsReconcile;
+        outcome = NeedsReconcile;
+        return Err("park_fence_lost");
+      }
+      Ambiguous => {
+        ambiguous_pending = true;
+        lease = Free;
+        phase = NeedsReconcile;
+        outcome = NeedsReconcile;
+        return Err("ambiguous_park");
+      }
+    };
+    receipt = Some(park_rcpt);
+    lease = Free;
+    if chosen == DispatchActions {
+      phase = ParkedForCalls;
+      outcome = ParkedTools;
+    } else {
+      phase = SuspendedForAuth;
+      outcome = SuspendedAuth;
+    }
+    return Ok();
+  } else {
+    @settle_turn
+    let settle_rcpt = perform finalize_settle(ctx, bundle) on {
+      Rejected => {
+        lease = Free;
+        phase = NeedsReconcile;
+        outcome = NeedsReconcile;
+        return Err("settle_fence_lost");
+      }
+      Ambiguous => {
+        ambiguous_pending = true;
+        lease = Free;
+        phase = NeedsReconcile;
+        outcome = NeedsReconcile;
+        return Err("ambiguous_settle");
+      }
+    };
+    receipt = Some(settle_rcpt);
+    lease = Free;
+    phase = Settled;
+    if chosen == Halt {
+      outcome = HaltedByShield;
+    } else {
+      outcome = SettledIdle;
+    }
+    return Ok();
+  }
+}
+
+on user_interrupt while @propose_llm {
+  lease = Free;
+  phase = Interrupted;
+  outcome = InterruptedByUser;
+  return Err("interrupted_by_user");
+}

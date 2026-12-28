@@ -151,6 +151,15 @@ obligation INV-S16 {
   anti_vacuity: "outcome_evaluation_ilvm_anti_vacuity_catches_stale_authority_and_grader_mutation",
 }
 
+obligation INV-S17 {
+  category: Safety,
+  description: "Unified ILVM stateless EpisodeStep protocol enforces lease-before-work, zero leaked leases across all terminals, fail-closed Ambiguous reconciliation, and zero-commit mid-LLM user.interrupt across Rust Tokio, Vercel, and Cloudflare",
+  formal: "Active phases imply `lease == Held && lease_epoch >= 1 && context != None`; every terminal (`Settled | ParkedForCalls | SuspendedForAuth | Interrupted | Skipped | NeedsReconcile`) implies `lease == Free`; `ambiguous_pending => (phase == NeedsReconcile && lease == Free && receipt == None)`; `(phase == Interrupted) => !events_committed`",
+  modules: ["crates/openma-core/src/generated/episode_step_v1.rs", "crates/openma-host/src/generated/episode_step_v1_tokio.rs", "crates/openma-host/src/episode_driver.rs", "deploy/shared/generated/episode_step_v1.ts", "deploy/shared/controller-loop.mjs"],
+  gate: "Slot 2 (ILVM BFS 42 states, 8/8 checkpoints + Mutate 100% + Cross-Module Compose EpisodeStep x ThreadEventLog) + Rust Tokio E2E + Dual-Cloud Vercel/Cloudflare E2E",
+  anti_vacuity: "ilvm_episode_step_tokio_skips_quiescent_and_fail_closes_ambiguous_commit",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -275,6 +284,15 @@ obligation INV-L14 {
   modules: ["crates/openma-core/src/generated/outcome_evaluation_v1.rs", "crates/openma-host/src/controller.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 57 states, 160 edges, untruncated)",
   anti_vacuity: "independent_outcome_evaluator_revision_cow_and_interrupt_e2e",
+}
+
+obligation INV-L15 {
+  category: Liveness,
+  description: "Every started ILVM EpisodeStep eventually converges to a lease-free terminal state under weak fairness across Rust Tokio, Vercel, and Cloudflare",
+  formal: "Weak fairness: `(phase != Idle) ~> (phase == Settled || phase == ParkedForCalls || phase == SuspendedForAuth || phase == Interrupted || phase == Skipped || phase == NeedsReconcile)`",
+  modules: ["crates/openma-core/src/generated/episode_step_v1.rs", "crates/openma-host/src/generated/episode_step_v1_tokio.rs", "deploy/shared/generated/episode_step_v1.ts"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 42 states, 46 edges, untruncated)",
+  anti_vacuity: "ilvm_episode_step_tokio_real_async_user_interrupt_cancels_mid_llm",
 }
 
 obligation INV-SEC1 {

@@ -114,6 +114,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/kernel/episode_step.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::episode_step_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/episode_step_v1.rs",
+        generatedFile: "episode_step_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/episode_step_v1_tokio.rs",
+        generatedFile: "episode_step_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/episode_step_v1.ts",
+        generatedFile: "episode_step_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/environment_bond_lease.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -220,8 +238,17 @@ function checkPureCoreSourceBoundary() {
 }
 
 function checkSharedHostPortsZeroDrift() {
-  console.log("\n==> Checking zero-drift generic Host Ports & Hono HTTP Server Port (http-port + wakeup-port + blob-port + kernel-app) across deploy/{shared,vercel,cloudflare}");
-  for (const filename of ["http-port.mjs", "wakeup-port.mjs", "blob-port.mjs", "kernel-app.mjs"]) {
+  console.log(
+    "\n==> Checking zero-drift generic Host Ports, Hono HTTP Server Port & ILVM Controller Loop across deploy/{shared,vercel,cloudflare}",
+  );
+  for (const filename of [
+    "http-port.mjs",
+    "wakeup-port.mjs",
+    "blob-port.mjs",
+    "kernel-app.mjs",
+    "episode-step-fsm.mjs",
+    "controller-loop.mjs",
+  ]) {
     const expected = readFileSync(join(ROOT, "deploy/shared", filename), "utf8");
     for (const rel of [
       `deploy/vercel/src/${filename}`,
@@ -399,6 +426,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/subagent_delegation.ilvm",
       250000,
       "(a.grader_shield == 0 && !a.workspace_mutated_by_grader && !a.double_billed && a.grader_depth <= 1 && a.ends_emitted + a.stale_aborts <= a.starts_emitted) && (b.child_shield <= b.parent_shield && b.child_depth <= 1 && !b.primary_archived)",
+    );
+    runComposeProof(
+      "Cross-Module: Kernel EpisodeStep x ThreadEventLog",
+      "spec/protocols/kernel/episode_step.ilvm",
+      "spec/protocols/kernel/thread_event_log.ilvm",
+      250000,
+      "(!(a.ambiguous_pending && a.lease == Held)) && ((a.phase == Settled || a.phase == ParkedForCalls || a.phase == SuspendedForAuth || a.phase == Interrupted) => (a.lease == Free)) && ((b.phase == Terminated) => (b.lease == Free && b.open_calls == 0))",
     );
     runStrictAgNegativeProof();
 

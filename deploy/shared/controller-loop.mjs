@@ -1,0 +1,741 @@
+/**
+ * Open Managed Agents v2 — Unified Cloud ILVM Episode Step Controller (`deploy/shared/controller-loop.mjs`).
+ *
+ * Single Ring 3 Cloud Execution Plane driven online by the formally verified ILVM
+ * `episode_step_v1` state machine (`spec/protocols/kernel/episode_step.ilvm`,
+ * `episode-step-fsm.mjs`, `driveAsync(..., { policy: "FailFast" })`).
+ *
+ * Shared byte-for-byte between:
+ *  - Vercel Serverless (`deploy/vercel/src/controller.mjs` -> Neon PG + Vercel Blob)
+ *  - Cloudflare Workers (`deploy/cloudflare/src/worker.mjs` -> SessionDO SQLite / D1 + R2)
+ *
+ * Zero handwritten control-flow transitions: every stage ordering, lease fence,
+ * Fail-Closed `Ambiguous` fallback, and Cold-Hibernation branch is enforced by ILVM.
+ */
+
+import {
+  decodeStoredEventPayload,
+  externalizeEventPayloads,
+  readColdThreadEvents,
+  resolveBlobPort,
+  resolveClaimCheckThreshold,
+} from "./blob-port.mjs";
+import { driveAsync, initialMachine } from "./episode-step-fsm.mjs";
+
+const SUPPORTED_WIRE_PROVIDERS = new Set([
+  "anthropic",
+  "openai",
+  "openai-compat",
+  "openai-responses",
+  "gemini",
+  "google",
+]);
+
+function nextId(prefix) {
+  return `${prefix}_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+}
+
+export function parseStoredEventRow(row, dispatchWasm) {
+  let payload = {};
+  try {
+    payload = decodeStoredEventPayload(row.payload_json, { dispatchWasm });
+  } catch {
+    payload = { raw: row.payload_json };
+  }
+  return {
+    workspace_id: row.workspace_id,
+    session_id: row.session_id,
+    thread_id: row.thread_id,
+    thread_seq: Number(row.thread_seq),
+    event_id: row.event_id,
+    event_type: row.event_type,
+    dedupe_key: row.dedupe_key ?? null,
+    payload,
+    created_at_ms: Number(row.created_at_ms),
+  };
+}
+
+export function resolveProviderCredentials(provider, env = {}, spec = {}) {
+  const norm = String(provider || "local-demo").trim().toLowerCase();
+  if (!SUPPORTED_WIRE_PROVIDERS.has(norm)) return null;
+  if (norm === "anthropic") {
+    const apiKey = env.ANTHROPIC_API_KEY?.trim();
+    return apiKey
+      ? {
+          provider: "anthropic",
+          apiKey,
+          baseUrl: spec?.base_url || env.ANTHROPIC_BASE_URL?.trim() || null,
+        }
+      : null;
+  }
+  if (norm === "openai" || norm === "openai-responses") {
+    const apiKey = env.OPENAI_API_KEY?.trim();
+    return apiKey
+      ? {
+          provider: norm,
+          apiKey,
+          baseUrl: spec?.base_url || env.OPENAI_BASE_URL?.trim() || null,
+        }
+      : null;
+  }
+  if (norm === "openai-compat") {
+    const apiKey = (env.OPENAI_COMPAT_API_KEY || env.OPENAI_API_KEY)?.trim();
+    return apiKey
+      ? {
+          provider: "openai-compat",
+          apiKey,
+          baseUrl:
+            spec?.base_url ||
+            env.OPENAI_COMPAT_BASE_URL?.trim() ||
+            env.OPENAI_BASE_URL?.trim() ||
+            null,
+        }
+      : null;
+  }
+  const apiKey = (env.GEMINI_API_KEY || env.GOOGLE_API_KEY)?.trim();
+  return apiKey
+    ? {
+        provider: "gemini",
+        apiKey,
+        baseUrl: spec?.base_url || env.GEMINI_BASE_URL?.trim() || null,
+      }
+    : null;
+}
+
+export function buildProjectedBelief(threadId, events, promptText, budget, spec = {}) {
+  const latestCompaction = [...events].reverse().find((e) => e.event_type === "session.compaction");
+  const activeEvents = events.filter((e) => e.event_type !== "session.compaction");
+  const projectedContext = {
+    last_user_prompt: promptText,
+    events: activeEvents.slice(-64).map((e) => ({ type: e.event_type, payload: e.payload })),
+  };
+  if (typeof latestCompaction?.payload?.summary === "string" && latestCompaction.payload.summary) {
+    projectedContext.compaction_summary = latestCompaction.payload.summary;
+  }
+  if (latestCompaction?.payload?.checkpoint) {
+    projectedContext.compaction_checkpoint = latestCompaction.payload.checkpoint;
+  }
+  if (typeof spec?.system_prompt === "string" && spec.system_prompt.trim()) {
+    projectedContext.system_prompt = spec.system_prompt;
+  }
+  return {
+    thread_id: threadId,
+    history_watermark: events.length > 0 ? events[events.length - 1].thread_seq : 0,
+    active_options: [],
+    ambiguous_unreconciled: false,
+    projected_context: projectedContext,
+    remaining_budget: budget,
+  };
+}
+
+function classifyTransitionRoute(transition) {
+  if (!transition || typeof transition !== "object") return "Complete";
+  if (transition.kind === "dispatch_action" || transition.kind === "dispatch_bundle") {
+    return "DispatchActions";
+  }
+  if (transition.kind === "suspend") return "Suspend";
+  if (transition.kind === "halt") return "Halt";
+  return "Complete";
+}
+
+/**
+ * Executes ONE stateless POMDP episode step driven strictly by ILVM `episode_step_v1::driveAsync`
+ * (`OnViolation = "FailFast"`). Every stage transition and opaque payload flows through the
+ * formally verified ILVM state machine; the `backend` object contains ONLY thin I/O primitives.
+ */
+export async function executeIlvmEpisodeStep({
+  key,
+  backend,
+  dispatchWasm,
+  httpPort,
+  fetchImpl = globalThis.fetch,
+  env = {},
+  runtimeOpts = {},
+  runtimeLabel = "openma-cloud-controller",
+  ownerPrefix = "cloud_ctrl",
+  demoLabel = "OpenMA Cloud",
+  hotStoreMode = null,
+  signal,
+  onTransition,
+}) {
+  let skipReason = null;
+  let skipPhase = null;
+  let hardError = null;
+
+  const port = {
+    async execute(effect) {
+      switch (effect.kind) {
+        case "AcquireFencedLease": {
+          const nowMs = Date.now();
+          await backend.ensureThread(nowMs);
+          const { head, lease } = await backend.readThreadHeadAndLease();
+          if (!head || !lease) {
+            skipReason = "missing_thread";
+            return { kind: "AcquireFencedLeaseRejected", error: "Quiescent" };
+          }
+          if (
+            head.phase !== "idle" ||
+            (head.ready_kind === "none" &&
+              Number(head.last_input_seq) <= Number(head.consumed_input_seq))
+          ) {
+            skipReason = "quiescent";
+            skipPhase = head.phase;
+            return { kind: "AcquireFencedLeaseRejected", error: "Quiescent" };
+          }
+          const ownerId = `${ownerPrefix}_${crypto.randomUUID().slice(0, 8)}`;
+          const acquired = await backend.acquireLease(Number(lease.epoch), ownerId, nowMs, 30_000);
+          if (!acquired) {
+            skipReason = "lease_busy";
+            return { kind: "AcquireFencedLeaseRejected", error: "LeaseBusy" };
+          }
+          const metaRow = await backend.readSessionMeta();
+          const agentProvider = metaRow?.provider || "local-demo";
+          const agentModel = metaRow?.model || "local-demo-v2";
+          let agentSpec = {};
+          let sessionConfig = {};
+          try {
+            agentSpec = JSON.parse(metaRow?.spec_json || "{}");
+          } catch {
+            agentSpec = {};
+          }
+          try {
+            sessionConfig = JSON.parse(metaRow?.config_json || "{}");
+          } catch {
+            sessionConfig = {};
+          }
+          const shieldLevel = ["ReadOnly", "AskBeforeMutate", "Standard"].includes(
+            sessionConfig.shield_level,
+          )
+            ? sessionConfig.shield_level
+            : "AskBeforeMutate";
+          return {
+            kind: "AcquireFencedLeaseOk",
+            value: {
+              head,
+              acquired,
+              ownerId,
+              agentProvider,
+              agentModel,
+              agentSpec,
+              sessionConfig,
+              shieldLevel,
+            },
+          };
+        }
+
+        case "LoadBeliefWindow": {
+          const ctx = effect.ctx;
+          const baseSeq = Number(ctx.head.base_seq || 0);
+          const archivedSeq = Number(ctx.head.archived_seq || 0);
+          const blobPort = resolveBlobPort(env, runtimeOpts);
+          const bySeq = new Map();
+          let coldHydratedSegments = 0;
+          let hotAfterSeq = baseSeq;
+          if (blobPort && archivedSeq > baseSeq && ctx.head.archive_manifest_key) {
+            const cold = await readColdThreadEvents({
+              blobPort,
+              head: ctx.head,
+              afterSeq: baseSeq,
+              dispatchWasm,
+            });
+            coldHydratedSegments = cold.coldSegmentsFetched;
+            for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
+            hotAfterSeq = Math.max(baseSeq, archivedSeq);
+          }
+          const hotEvents = await backend.listHotEvents(hotAfterSeq, 2000);
+          for (const ev of hotEvents) bySeq.set(Number(ev.thread_seq), ev);
+          const events = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
+          const lastUserMsg = [...events].reverse().find((e) => e.event_type === "user.message");
+          const promptText =
+            typeof lastUserMsg?.payload?.text === "string"
+              ? lastUserMsg.payload.text
+              : JSON.stringify(lastUserMsg?.payload ?? {});
+          const budget = {
+            max_steps: Number(ctx.sessionConfig.max_steps || 16),
+            spent_steps: 0,
+            max_cost_picodollars: Number(ctx.sessionConfig.max_cost_picodollars || 5_000_000_000),
+            spent_cost_picodollars: 0,
+          };
+          const belief = buildProjectedBelief(
+            key.threadId,
+            events,
+            promptText,
+            budget,
+            ctx.agentSpec,
+          );
+          return {
+            kind: "LoadBeliefWindowOk",
+            value: {
+              blobPort,
+              events,
+              promptText,
+              budget,
+              belief,
+              coldHydratedSegments,
+            },
+          };
+        }
+
+        case "ProposeLlmTurn": {
+          const { ctx, win } = effect;
+          const creds = resolveProviderCredentials(ctx.agentProvider, env, ctx.agentSpec);
+          let proposal;
+          let usageProvider = ctx.agentProvider;
+          let usageModel = ctx.agentModel;
+          let inputTokens = Math.max(1, Math.ceil(win.promptText.length / 4));
+          let outputTokens = 16;
+          let cacheReadTokens = 0;
+          let cacheCreationTokens = 0;
+          let costPicodollars = 0;
+          let llmMode = "local_demo_fallback";
+          let wasmCodecMs = 0;
+
+          if (creds) {
+            const turn = await httpPort.executeWasmHttpCall({
+              dispatchWasm,
+              fetchImpl,
+              buildRequest: {
+                op: "build_llm_request",
+                config: {
+                  provider: creds.provider,
+                  model: ctx.agentModel,
+                  api_key: creds.apiKey,
+                  base_url: creds.baseUrl,
+                  stream: ctx.agentSpec.stream !== false,
+                  max_tokens: Number(ctx.agentSpec.max_tokens || 2048),
+                },
+                belief: win.belief,
+              },
+              parseRequest: ({ contentType, body }) => ({
+                op: "parse_llm_response",
+                provider: creds.provider,
+                model: ctx.agentModel,
+                step_index: 0,
+                belief: win.belief,
+                content_type: contentType,
+                body,
+              }),
+            });
+            proposal = turn.proposal;
+            usageProvider = creds.provider;
+            usageModel = ctx.agentModel;
+            inputTokens = Number(turn.input_tokens || 0);
+            outputTokens = Number(turn.output_tokens || 0);
+            cacheReadTokens = Number(turn.cache_read_input_tokens || 0);
+            cacheCreationTokens = Number(turn.cache_creation_input_tokens || 0);
+            costPicodollars = Number(turn.cost_picodollars || 0);
+            wasmCodecMs = Number(turn.wasm_codec_ms || 0);
+            llmMode = "wasm_wire_provider";
+          } else {
+            const demoText = `${demoLabel} (openma_wasm.wasm, epoch=${ctx.acquired.epoch}) processed: ${win.promptText}`;
+            outputTokens = Math.max(1, Math.ceil(demoText.length / 4));
+            proposal = {
+              Terminate: {
+                output: { text: demoText },
+              },
+            };
+          }
+
+          return {
+            kind: "ProposeLlmTurnOk",
+            value: {
+              proposal,
+              usageProvider,
+              usageModel,
+              inputTokens,
+              outputTokens,
+              cacheReadTokens,
+              cacheCreationTokens,
+              costPicodollars,
+              llmMode,
+              wasmCodecMs,
+            },
+          };
+        }
+
+        case "EvaluateShield": {
+          const { ctx, win, turn } = effect;
+          const { parsed: wasmStep, elapsedMs: wasmStepMs } = dispatchWasm({
+            op: "reduce_stateless_step",
+            episode_id: `${key.sessionId}:${key.threadId}`,
+            lease_epoch: ctx.acquired.epoch,
+            shield_level: ctx.shieldLevel,
+            budget: win.budget,
+            history: {
+              thread_id: key.threadId,
+              entries: win.events.slice(-16).map((e) => ({
+                seq: e.thread_seq,
+                action: null,
+                observation: {
+                  Deterministic: {
+                    action_id: e.event_id,
+                    payload: e.payload,
+                    cost_picodollars: 0,
+                  },
+                },
+              })),
+            },
+            priors: {
+              memory_mounts: [],
+              available_options: [],
+            },
+            proposal: turn.proposal,
+          });
+          if (!wasmStep.ok) {
+            hardError = new Error(`WASM reduce_stateless_step failed: ${wasmStep.error}`);
+            return { kind: "Rejected" };
+          }
+          return {
+            kind: "EvaluateShieldOk",
+            value: {
+              transition: wasmStep.result || {},
+              wasmStepMs,
+            },
+          };
+        }
+
+        case "ClassifyShieldRoute": {
+          return {
+            kind: "ClassifyShieldRouteOk",
+            value: classifyTransitionRoute(effect.verdict?.transition),
+          };
+        }
+
+        case "CommitRunnerTurn": {
+          const { ctx, win, turn, verdict, route } = effect;
+          const transition = verdict.transition || {};
+          const wasmStepMs = verdict.wasmStepMs;
+          const turnId = nextId("turn");
+          const commitNow = Date.now();
+
+          await backend.insertUsageEvent({
+            usage_event_id: nextId("uevt"),
+            provider: turn.usageProvider,
+            model: turn.usageModel,
+            input_tokens: turn.inputTokens,
+            output_tokens: turn.outputTokens,
+            cost_picodollars: turn.costPicodollars,
+            created_at_ms: commitNow + 1,
+          });
+
+          const usageBlock = {
+            input_tokens: turn.inputTokens,
+            output_tokens: turn.outputTokens,
+            cache_read_input_tokens: turn.cacheReadTokens,
+            cache_creation_input_tokens: turn.cacheCreationTokens,
+            cost_picodollars: turn.costPicodollars,
+          };
+
+          let runnerEvents;
+          let openCallsCount = 0;
+          let commitTs = commitNow + 2;
+
+          if (route === "DispatchActions") {
+            const actions =
+              transition.kind === "dispatch_action"
+                ? [transition.action]
+                : transition.actions || [];
+            openCallsCount = actions.length;
+            commitTs = commitNow + actions.length + 1;
+            runnerEvents = [
+              {
+                event_id: nextId("sevt"),
+                event_type: "session.status_running",
+                payload: {
+                  epoch: ctx.acquired.epoch,
+                  owner_id: ctx.ownerId,
+                  runtime: runtimeLabel,
+                  llm_mode: turn.llmMode,
+                  provider: turn.usageProvider,
+                  model: turn.usageModel,
+                  turn_id: turnId,
+                },
+                created_at_ms: commitNow,
+              },
+              ...actions.map((act, idx) => ({
+                event_id: nextId("sevt"),
+                event_type: act.kind === "mcp_call" ? "agent.mcp_tool_use" : "agent.tool_use",
+                payload: {
+                  call_id: act.id,
+                  name: act.kind,
+                  tool_name: act.kind,
+                  effect_class: act.effect_class,
+                  input: act.params,
+                  params: act.params,
+                  llm_mode: turn.llmMode,
+                  provider: turn.usageProvider,
+                  model: turn.usageModel,
+                  cold_hydrated_segments: win.coldHydratedSegments,
+                  usage: usageBlock,
+                  turn_id: turnId,
+                  lease_epoch: ctx.acquired.epoch,
+                  owner_id: ctx.ownerId,
+                },
+                created_at_ms: commitNow + 1 + idx,
+              })),
+            ];
+          } else if (route === "Suspend") {
+            openCallsCount = 1;
+            commitTs = commitNow + 2;
+            runnerEvents = [
+              {
+                event_id: nextId("sevt"),
+                event_type: "session.status_running",
+                payload: {
+                  epoch: ctx.acquired.epoch,
+                  owner_id: ctx.ownerId,
+                  runtime: runtimeLabel,
+                  llm_mode: turn.llmMode,
+                  turn_id: turnId,
+                },
+                created_at_ms: commitNow,
+              },
+              {
+                event_id: nextId("sevt"),
+                event_type: "agent.tool_confirmation_requested",
+                payload: {
+                  reason: transition.reason,
+                  proposal: turn.proposal,
+                  turn_id: turnId,
+                  lease_epoch: ctx.acquired.epoch,
+                },
+                created_at_ms: commitNow + 1,
+              },
+            ];
+          } else {
+            const completedText =
+              route === "Halt"
+                ? `Shield halted step: ${JSON.stringify(transition.violation)}`
+                : transition.output?.text ||
+                  transition.Completed?.output?.text ||
+                  `${demoLabel} WASM processed: ${win.promptText}`;
+            const renderedText =
+              turn.llmMode === "wasm_wire_provider"
+                ? completedText
+                : `${completedText} [wasm=${wasmStepMs}ms]`;
+            runnerEvents = [
+              {
+                event_id: nextId("sevt"),
+                event_type: "session.status_running",
+                payload: {
+                  epoch: ctx.acquired.epoch,
+                  owner_id: ctx.ownerId,
+                  runtime: runtimeLabel,
+                  llm_mode: turn.llmMode,
+                  provider: turn.usageProvider,
+                  model: turn.usageModel,
+                  turn_id: turnId,
+                },
+                created_at_ms: commitNow,
+              },
+              {
+                event_id: nextId("sevt"),
+                event_type: "agent.message",
+                payload: {
+                  content: { text: renderedText },
+                  llm_mode: turn.llmMode,
+                  provider: turn.usageProvider,
+                  model: turn.usageModel,
+                  cold_hydrated_segments: win.coldHydratedSegments,
+                  usage: usageBlock,
+                  wasm_codec_ms: turn.wasmCodecMs,
+                  wasm_dispatch_ms: wasmStepMs,
+                  wasm_verdict: transition,
+                  lease_epoch: ctx.acquired.epoch,
+                  owner_id: ctx.ownerId,
+                },
+                created_at_ms: commitNow + 1,
+              },
+              {
+                event_id: nextId("sevt"),
+                event_type: "session.status_idle",
+                payload: {
+                  epoch: ctx.acquired.epoch,
+                  owner_id: ctx.ownerId,
+                  turn_id: turnId,
+                },
+                created_at_ms: commitNow + 2,
+              },
+            ];
+            const claimCheckBytes = win.blobPort
+              ? resolveClaimCheckThreshold(env, runtimeOpts.claimCheckThresholdBytes)
+              : null;
+            if (win.blobPort && claimCheckBytes) {
+              const ext = await externalizeEventPayloads({
+                blobPort: win.blobPort,
+                workspaceId: key.workspaceId,
+                sessionId: key.sessionId,
+                threadId: key.threadId,
+                events: runnerEvents,
+                thresholdBytes: claimCheckBytes,
+                dispatchWasm,
+              });
+              runnerEvents = ext.events;
+            }
+          }
+
+          const { head: afterCommit, events: committedEvents } = await backend.commitRunnerEvents(
+            ctx.ownerId,
+            ctx.acquired.epoch,
+            runnerEvents,
+            {
+              expectedAppliedSeq: Number(ctx.head.applied_seq),
+              nextConsumedInputSeq: Number(ctx.head.last_input_seq),
+              nextPhase: "running",
+              nextReadyKind: "none",
+              nextWakeAtMs: null,
+              nextOpenCallsCount: openCallsCount,
+              nextActiveTurnId: turnId,
+              nowMs: commitTs,
+            },
+          );
+
+          return {
+            kind: "CommitRunnerTurnOk",
+            value: {
+              afterCommit,
+              committedCount: committedEvents.length,
+              openCallsCount,
+              finalizeTs: commitTs + 1,
+              route,
+              transition,
+              turn,
+              win,
+              wasmStepMs,
+            },
+          };
+        }
+
+        case "FinalizePark": {
+          const { ctx, bundle } = effect;
+          const parked = await backend.parkThreadForCalls(
+            ctx.ownerId,
+            ctx.acquired.epoch,
+            Number(bundle.afterCommit.applied_seq),
+            Number(ctx.head.last_input_seq),
+            bundle.openCallsCount,
+            bundle.finalizeTs,
+          );
+          return {
+            kind: "FinalizeParkOk",
+            value: {
+              committed: bundle.committedCount,
+              epoch: ctx.acquired.epoch,
+              ...(hotStoreMode ? { hot_store_mode: hotStoreMode } : {}),
+              cold_hydrated_segments: bundle.win.coldHydratedSegments,
+              llm_mode: bundle.turn.llmMode,
+              provider: bundle.turn.usageProvider,
+              model: bundle.turn.usageModel,
+              ...(bundle.route === "Suspend" ? { suspended: bundle.transition.reason } : {}),
+              parked_for_calls: bundle.openCallsCount,
+              phase: parked.phase,
+              ready_kind: parked.ready_kind,
+              cost_picodollars: bundle.turn.costPicodollars,
+              wasm_codec_ms: bundle.turn.wasmCodecMs,
+              wasm_dispatch_ms: bundle.wasmStepMs,
+              applied_seq: Number(parked.applied_seq),
+              ilvm_protocol: "episode_step_v1",
+            },
+          };
+        }
+
+        case "FinalizeSettle": {
+          const { ctx, bundle } = effect;
+          const settled = await backend.settleThread(
+            ctx.ownerId,
+            ctx.acquired.epoch,
+            Number(bundle.afterCommit.applied_seq),
+            Number(ctx.head.last_input_seq),
+            bundle.finalizeTs,
+          );
+          return {
+            kind: "FinalizeSettleOk",
+            value: {
+              committed: bundle.committedCount,
+              epoch: ctx.acquired.epoch,
+              ...(hotStoreMode ? { hot_store_mode: hotStoreMode } : {}),
+              cold_hydrated_segments: bundle.win.coldHydratedSegments,
+              llm_mode: bundle.turn.llmMode,
+              provider: bundle.turn.usageProvider,
+              model: bundle.turn.usageModel,
+              phase: settled.phase,
+              ready_kind: settled.ready_kind,
+              cost_picodollars: bundle.turn.costPicodollars,
+              wasm_codec_ms: bundle.turn.wasmCodecMs,
+              wasm_dispatch_ms: bundle.wasmStepMs,
+              applied_seq: Number(settled.applied_seq),
+              ilvm_protocol: "episode_step_v1",
+            },
+          };
+        }
+
+        default:
+          return { kind: "Ambiguous" };
+      }
+    },
+  };
+
+  const { machine, finished } = await driveAsync(
+    initialMachine(),
+    { kind: "StartExecuteStep" },
+    port,
+    { policy: "FailFast", maxSteps: 16, signal, onTransition },
+  );
+
+  if (hardError) {
+    throw hardError;
+  }
+
+  const st = machine.state;
+  if (st.phase === "Skipped") {
+    if (st.outcome === "SkippedLeaseBusy") {
+      return { skipped: "lease_busy", ilvm_protocol: "episode_step_v1" };
+    }
+    return {
+      skipped: skipReason || "quiescent",
+      ...(skipPhase ? { phase: skipPhase } : {}),
+      ilvm_protocol: "episode_step_v1",
+    };
+  }
+  if (st.receipt) {
+    return st.receipt;
+  }
+  if (st.phase === "Interrupted") {
+    return {
+      interrupted: true,
+      phase: "interrupted",
+      ilvm_protocol: "episode_step_v1",
+    };
+  }
+  throw new Error(
+    `ILVM episode_step_v1 ended in ${st.phase} (${finished && !finished.ok ? finished.error : st.outcome})`,
+  );
+}
+
+/**
+ * Bounded self-draining steering loop shared across Vercel & Cloudflare:
+ * if concurrent user inputs arrive while a step executes, `casSettleThread` preserves
+ * `ready_kind === "immediate"` (INV-S1), so we drain follow-up turns immediately.
+ */
+export async function drainIlvmControllerSteps(stepFn, maxSteps = 4) {
+  const cap = Math.max(1, Math.min(8, Number(maxSteps || 4)));
+  let lastOutcome = null;
+  let stepsExecuted = 0;
+
+  for (let i = 0; i < cap; i += 1) {
+    const outcome = await stepFn();
+    lastOutcome = outcome;
+    if (outcome?.skipped) {
+      break;
+    }
+    stepsExecuted += 1;
+    if (outcome?.phase !== "idle" || outcome?.ready_kind !== "immediate") {
+      break;
+    }
+  }
+
+  return {
+    ...(lastOutcome || { skipped: "no_steps" }),
+    steps_executed: stepsExecuted,
+  };
+}
