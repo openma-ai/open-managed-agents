@@ -13,7 +13,9 @@ import {
   createWasmZstdCodec,
   encodeColdSegmentJsonl,
   encodeColdSegmentSeekableZstd,
+  externalizeEventPayloads,
   fnv128Hex,
+  hydrateEventPayloads,
   parseSeekableZstdFooter,
   readColdThreadEvents,
   resolveZstdCodec,
@@ -1159,8 +1161,60 @@ async function main() {
   assert.equal(uJson.totals.input_tokens, 150);
   assert.equal(uJson.totals.cost_picodollars, 1_200_000_000);
 
+  // 11. Verify Optional Northbound OSS-First Zstd Claim-Check (compact Southbound DB + lossless hydration + optional null fallback)
+  const ccBlobs = createMemoryBlobPort();
+  const hugeToolOutput = "Northbound OSS-First Claim-Check huge tool output line\n".repeat(350);
+  const ccInputs = [
+    {
+      event_id: "ev_cc_1",
+      event_type: "user.custom_tool_result",
+      payload: { call_id: "c_big_vercel", tool_name: "read_file", output: hugeToolOutput },
+    },
+    {
+      event_id: "ev_cc_2",
+      event_type: "session.compaction",
+      payload: { summary: "x".repeat(12_000), checkpoint: { cumulative_spent_steps: 2 } },
+    },
+  ];
+  const { events: ccCompact, externalizedCount } = await externalizeEventPayloads({
+    blobPort: ccBlobs,
+    workspaceId: "default",
+    sessionId: "sess_cc",
+    threadId: "main",
+    events: ccInputs,
+    thresholdBytes: 1024,
+    dispatchWasm,
+  });
+  assert.equal(externalizedCount, 1, "only data event externalizes; session.compaction stays inline");
+  assert.equal(ccCompact[0].payload.externalized, true);
+  assert.equal(ccCompact[0].payload.call_id, "c_big_vercel");
+  assert.ok(ccCompact[0].payload.blob_ref.key.endsWith(".json.zst"));
+  assert.ok(
+    ccCompact[0].payload.blob_ref.size_bytes * 5 < ccCompact[0].payload.blob_ref.uncompressed_size_bytes,
+  );
+  assert.equal(ccCompact[1].payload.externalized, undefined, "control-plane compaction never externalizes");
+  const { events: ccHydrated, hydratedCount } = await hydrateEventPayloads({
+    blobPort: ccBlobs,
+    events: ccCompact,
+    zstdCodec: wasmCodec, // prove Rust WASM decodes Node-compressed Claim-Check blob!
+  });
+  assert.equal(hydratedCount, 1);
+  assert.equal(ccHydrated[0].payload.output, hugeToolOutput);
+
+  // Optional OSS disabled (`blobPort: null`): zero errors, payload stays untouched inline
+  const { events: ccInline, externalizedCount: ccDisabledCnt } = await externalizeEventPayloads({
+    blobPort: null,
+    workspaceId: "default",
+    sessionId: "sess_cc",
+    threadId: "main",
+    events: ccInputs,
+    thresholdBytes: 1024,
+  });
+  assert.equal(ccDisabledCnt, 0);
+  assert.equal(ccInline[0].payload.output, hugeToolOutput);
+
   console.log(
-    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak} | blob_tiering=ok | kernel_crud=ok`,
+    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak} | blob_tiering=ok | oss_first_claim_check=ok | kernel_crud=ok`,
   );
 }
 

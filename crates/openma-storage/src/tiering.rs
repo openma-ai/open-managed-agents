@@ -19,14 +19,14 @@ use openma_core::pomdp::{
     ArchiveReadPlan, ColdSegmentEncoding, CompactionCheckpoint, DEFAULT_SEEKABLE_FRAME_MAX_EVENTS,
     DEFAULT_SEEKABLE_FRAME_TARGET_BYTES, ThreadArchiveManifest, TieringOperation,
     archive_manifest_blob_key, cold_segment_blob_key_with_encoding, cold_zstd_enabled,
-    decode_cold_segment, decode_zstd_frame_jsonl, encode_cold_segment_jsonl,
-    encode_cold_segment_seekable_zstd, extract_latest_compaction_checkpoint, fnv128_hex,
-    plan_archive_read, plan_segment_frame_ranges, slice_events_for_active_window,
-    verify_event_log_tiering_rv,
+    decode_claim_check_payload, decode_cold_segment, decode_zstd_frame_jsonl,
+    encode_claim_check_payload, encode_cold_segment_jsonl, encode_cold_segment_seekable_zstd,
+    extract_blob_ref, extract_latest_compaction_checkpoint, fnv128_hex, plan_archive_read,
+    plan_segment_frame_ranges, slice_events_for_active_window, verify_event_log_tiering_rv,
 };
 use openma_core::protocol::{SessionEventRecord, SessionThreadHead, SessionWatermarkVector};
 
-use crate::{BlobStorePort, StorageError, StoragePort, ThreadKey};
+use crate::{BlobStorePort, NewEventInput, StorageError, StoragePort, ThreadKey};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffloadOutcome {
@@ -52,6 +52,7 @@ pub struct TieredReadOutcome {
     pub cold_frames_fetched: usize,
     pub skipped_frames_by_zone_map: usize,
     pub cold_bytes_fetched: u64,
+    pub hydrated_blobs: usize,
     pub hot_events_read: usize,
 }
 
@@ -64,13 +65,14 @@ pub struct HydratedInferenceWindow {
     pub cold_segments_fetched: usize,
 }
 
-/// Composable EventLog cold-tiering orchestrator shared by local hosts, cloud shells, and tests.
+/// Composable EventLog cold-tiering & Northbound OSS-First Claim-Check orchestrator.
 #[derive(Clone)]
 pub struct EventLogTieringService {
     storage: Arc<dyn StoragePort>,
     blobs: Arc<dyn BlobStorePort>,
     frame_target_bytes: usize,
     frame_max_events: usize,
+    claim_check_threshold_bytes: Option<usize>,
 }
 
 impl EventLogTieringService {
@@ -80,6 +82,7 @@ impl EventLogTieringService {
             blobs,
             frame_target_bytes: DEFAULT_SEEKABLE_FRAME_TARGET_BYTES,
             frame_max_events: DEFAULT_SEEKABLE_FRAME_MAX_EVENTS,
+            claim_check_threshold_bytes: None,
         }
     }
 
@@ -92,6 +95,77 @@ impl EventLogTieringService {
         self.frame_target_bytes = target_bytes.max(1);
         self.frame_max_events = max_events.max(1);
         self
+    }
+
+    /// Configures optional Northbound OSS-First Zstd Claim-Check payload externalization.
+    /// `None` (or `Some(0)`) disables Claim-Check so all payloads remain inline in Southbound DB.
+    pub fn with_claim_check_threshold(mut self, threshold_bytes: Option<usize>) -> Self {
+        self.claim_check_threshold_bytes = threshold_bytes.filter(|&b| b > 0);
+        self
+    }
+
+    /// Optional Northbound OSS-First write-path Claim-Check:
+    /// Compresses oversized payloads (> `claim_check_threshold_bytes`) into OSS (`BlobStorePort`)
+    /// BEFORE Southbound SQL CAS persistence, returning compact envelopes carrying `blob_ref` +
+    /// bounded preview + control metadata so Southbound DB rows stay strictly small.
+    pub async fn externalize_new_events(
+        &self,
+        key: &ThreadKey,
+        events: &[NewEventInput],
+    ) -> Result<(Vec<NewEventInput>, usize), StorageError> {
+        let Some(threshold) = self.claim_check_threshold_bytes else {
+            return Ok((events.to_vec(), 0));
+        };
+        let mut out = Vec::with_capacity(events.len());
+        let mut externalized = 0usize;
+        for ev in events {
+            if let Some((blob_key, blob_bytes, blob_ref, compact_payload)) =
+                encode_claim_check_payload(
+                    &key.workspace_id,
+                    &key.session_id,
+                    &key.thread_id,
+                    &ev.event_type,
+                    &ev.payload,
+                    threshold,
+                )
+                .map_err(|e| StorageError::Backend(e.to_string()))?
+            {
+                self.blobs
+                    .put_blob(&blob_key, blob_bytes, &blob_ref.sha256)
+                    .await?;
+                let mut compact_ev = ev.clone();
+                compact_ev.payload = compact_payload;
+                out.push(compact_ev);
+                externalized += 1;
+            } else {
+                out.push(ev.clone());
+            }
+        }
+        Ok((out, externalized))
+    }
+
+    /// Transparently hydrates any Claim-Check `blob_ref` payloads back to their exact lossless
+    /// JSON values from `BlobStorePort` (with fail-closed digest verification + Zstd decoding).
+    pub async fn hydrate_event_payloads(
+        &self,
+        events: &mut [SessionEventRecord],
+    ) -> Result<usize, StorageError> {
+        let mut hydrated = 0usize;
+        for ev in events.iter_mut() {
+            let Some(br) = extract_blob_ref(&ev.payload) else {
+                continue;
+            };
+            let bytes = self
+                .blobs
+                .get_blob(&br.key)
+                .await?
+                .ok_or_else(|| StorageError::NotFound(format!("claim-check blob {}", br.key)))?;
+            let original = decode_claim_check_payload(&br, &bytes)
+                .map_err(|e| StorageError::Backend(e.to_string()))?;
+            ev.payload = original;
+            hydrated += 1;
+        }
+        Ok(hydrated)
     }
 
     /// Active partial offload: uploads compacted, settled prefix `(archived_seq, base_seq]`
@@ -143,21 +217,42 @@ impl EventLogTieringService {
         .map(Some)
     }
 
-    /// Tiered single-thread read with Parquet-style Zone-Map predicate pushdown:
-    /// - **0 object reads** when `after_seq >= head.archived_seq`;
-    /// - Fetches ONLY Zone-Map-matching cold segments when reading across `archived_seq`,
-    ///   verifies FNV-128 integrity digests, and merges cleanly with hot SQL rows.
+    /// Tiered single-thread read with Parquet-style Zone-Map predicate pushdown and transparent
+    /// Claim-Check hydration (lossless Northbound default).
     pub async fn read_thread_events_tiered(
         &self,
         key: &ThreadKey,
         after_seq: u64,
         filter_types: Option<&[String]>,
     ) -> Result<TieredReadOutcome, StorageError> {
+        self.read_thread_events_tiered_with_options(key, after_seq, filter_types, true)
+            .await
+    }
+
+    /// Tiered single-thread read allowing callers to opt into compact Claim-Check previews
+    /// (`hydrate_blobs = false`) or full lossless OSS hydration (`hydrate_blobs = true`).
+    /// Skips hot SQL completely (`0` hot queries) when `archived_seq >= applied_seq` (e.g. `frozen`).
+    pub async fn read_thread_events_tiered_with_options(
+        &self,
+        key: &ThreadKey,
+        after_seq: u64,
+        filter_types: Option<&[String]>,
+        hydrate_blobs: bool,
+    ) -> Result<TieredReadOutcome, StorageError> {
         let head = self.storage.read_head(key).await?;
         if head.archived_seq == 0 || after_seq >= head.archived_seq {
-            let hot = self.storage.list_thread_events(key, after_seq).await?;
+            let hot = if after_seq >= head.applied_seq {
+                Vec::new()
+            } else {
+                self.storage.list_thread_events(key, after_seq).await?
+            };
             let hot_events_read = hot.len();
-            let filtered = apply_type_filter(hot, filter_types);
+            let mut filtered = apply_type_filter(hot, filter_types);
+            let hydrated_blobs = if hydrate_blobs {
+                self.hydrate_event_payloads(&mut filtered).await?
+            } else {
+                0
+            };
             return Ok(TieredReadOutcome {
                 events: filtered,
                 cold_segments_fetched: 0,
@@ -165,6 +260,7 @@ impl EventLogTieringService {
                 cold_frames_fetched: 0,
                 skipped_frames_by_zone_map: 0,
                 cold_bytes_fetched: 0,
+                hydrated_blobs,
                 hot_events_read,
             });
         }
@@ -174,15 +270,26 @@ impl EventLogTieringService {
 
         match plan {
             ArchiveReadPlan::HotSqlOnly { hot_after_seq } => {
-                let hot = self.storage.list_thread_events(key, hot_after_seq).await?;
+                let hot = if hot_after_seq >= head.applied_seq {
+                    Vec::new()
+                } else {
+                    self.storage.list_thread_events(key, hot_after_seq).await?
+                };
                 let hot_events_read = hot.len();
+                let mut filtered = apply_type_filter(hot, filter_types);
+                let hydrated_blobs = if hydrate_blobs {
+                    self.hydrate_event_payloads(&mut filtered).await?
+                } else {
+                    0
+                };
                 Ok(TieredReadOutcome {
-                    events: apply_type_filter(hot, filter_types),
+                    events: filtered,
                     cold_segments_fetched: 0,
                     skipped_segments_by_zone_map: 0,
                     cold_frames_fetched: 0,
                     skipped_frames_by_zone_map: 0,
                     cold_bytes_fetched: 0,
+                    hydrated_blobs,
                     hot_events_read,
                 })
             }
@@ -274,7 +381,13 @@ impl EventLogTieringService {
                     }
                 }
 
-                let hot = self.storage.list_thread_events(key, hot_after_seq).await?;
+                // Northbound OSS-First fast path: if thread is fully archived/frozen
+                // (`hot_after_seq >= head.applied_seq`), perform ZERO hot SQL event queries!
+                let hot = if hot_after_seq >= head.applied_seq {
+                    Vec::new()
+                } else {
+                    self.storage.list_thread_events(key, hot_after_seq).await?
+                };
                 let hot_events_read = hot.len();
                 for ev in hot {
                     if ev.thread_seq > after_seq && matches_filter(&ev.event_type, filter_types) {
@@ -282,22 +395,32 @@ impl EventLogTieringService {
                     }
                 }
 
+                let mut events: Vec<SessionEventRecord> = merged.into_values().collect();
+                let hydrated_blobs = if hydrate_blobs {
+                    self.hydrate_event_payloads(&mut events).await?
+                } else {
+                    0
+                };
+
                 Ok(TieredReadOutcome {
-                    events: merged.into_values().collect(),
+                    events,
                     cold_segments_fetched,
                     skipped_segments_by_zone_map,
                     cold_frames_fetched,
                     skipped_frames_by_zone_map,
                     cold_bytes_fetched,
+                    hydrated_blobs,
                     hot_events_read,
                 })
             }
         }
     }
 
-    /// Reconstructs the exact active inference window `(base_seq, applied_seq]`, latest compaction
-    /// summary, and deterministic `CompactionCheckpoint`:
+    /// Reconstructs the Southbound compact active inference window `(base_seq, applied_seq]`,
+    /// latest compaction summary, and deterministic `CompactionCheckpoint`:
     /// - Active hot thread (`archived_seq <= base_seq`): **0 cold object reads**!
+    /// - Keeps oversized Claim-Check payloads compact (`hydrate_blobs = false`) so Southbound
+    ///   inference strictly operates on bounded compacted window data.
     /// - Dormant frozen thread after wake-on-write (`archived_seq > base_seq`): lazily hydrates
     ///   ONLY the cold segment(s) covering `(base_seq, archived_seq]` + hot SQL tail.
     pub async fn hydrate_window_for_inference(
@@ -306,7 +429,7 @@ impl EventLogTieringService {
     ) -> Result<HydratedInferenceWindow, StorageError> {
         let head = self.storage.read_head(key).await?;
         let read = self
-            .read_thread_events_tiered(key, head.base_seq, None)
+            .read_thread_events_tiered_with_options(key, head.base_seq, None, false)
             .await?;
         let checkpoint = extract_latest_compaction_checkpoint(&read.events);
         let (summary, active_events) = slice_events_for_active_window(&read.events, head.base_seq);
@@ -319,17 +442,33 @@ impl EventLogTieringService {
         })
     }
 
-    /// Transparent multi-thread cross-session delta reader stitching cold segments + hot SQL:
-    /// - Queries lean `session_threads` head rows first;
-    /// - Skips quiescent threads (`after_seq >= applied_seq`) with **0 queries**;
-    /// - Skips cold storage (`0` blob reads) for threads whose cursor is already `>= archived_seq`;
-    /// - Applies Parquet-style Zone-Map predicate pushdown when `filter_types` is supplied.
+    /// Transparent multi-thread cross-session delta reader stitching cold segments + hot SQL
+    /// (with lossless Claim-Check hydration enabled by default).
     pub async fn read_session_delta_tiered(
         &self,
         workspace_id: &str,
         session_id: &str,
         watermarks: &SessionWatermarkVector,
         filter_types: Option<&[String]>,
+    ) -> Result<TieredReadOutcome, StorageError> {
+        self.read_session_delta_tiered_with_options(
+            workspace_id,
+            session_id,
+            watermarks,
+            filter_types,
+            true,
+        )
+        .await
+    }
+
+    /// Multi-thread cross-session delta reader with explicit `hydrate_blobs` control.
+    pub async fn read_session_delta_tiered_with_options(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        watermarks: &SessionWatermarkVector,
+        filter_types: Option<&[String]>,
+        hydrate_blobs: bool,
     ) -> Result<TieredReadOutcome, StorageError> {
         let heads = self
             .storage
@@ -341,6 +480,7 @@ impl EventLogTieringService {
         let mut cold_frames_fetched = 0usize;
         let mut skipped_frames_by_zone_map = 0usize;
         let mut cold_bytes_fetched = 0u64;
+        let mut hydrated_blobs = 0usize;
         let mut hot_events_read = 0usize;
 
         for head in heads {
@@ -350,13 +490,14 @@ impl EventLogTieringService {
             }
             let key = ThreadKey::new(workspace_id, session_id, &head.thread_id);
             let res = self
-                .read_thread_events_tiered(&key, after_seq, filter_types)
+                .read_thread_events_tiered_with_options(&key, after_seq, filter_types, hydrate_blobs)
                 .await?;
             cold_segments_fetched += res.cold_segments_fetched;
             skipped_segments_by_zone_map += res.skipped_segments_by_zone_map;
             cold_frames_fetched += res.cold_frames_fetched;
             skipped_frames_by_zone_map += res.skipped_frames_by_zone_map;
             cold_bytes_fetched = cold_bytes_fetched.saturating_add(res.cold_bytes_fetched);
+            hydrated_blobs += res.hydrated_blobs;
             hot_events_read += res.hot_events_read;
             let mut eff_ts = i64::MIN;
             for ev in res.events {
@@ -377,6 +518,7 @@ impl EventLogTieringService {
             cold_frames_fetched,
             skipped_frames_by_zone_map,
             cold_bytes_fetched,
+            hydrated_blobs,
             hot_events_read,
         })
     }

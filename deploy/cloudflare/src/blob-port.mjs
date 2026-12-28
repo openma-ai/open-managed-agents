@@ -26,6 +26,8 @@ export const ZSTD_SEEKABLE_SKIPPABLE_MAGIC = 0x184d2a5e;
 export const ZSTD_SEEKABLE_FOOTER_MAGIC = 0x8f92eab1;
 export const DEFAULT_SEEKABLE_FRAME_TARGET_BYTES = 64 * 1024;
 export const DEFAULT_SEEKABLE_FRAME_MAX_EVENTS = 64;
+export const DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES = 8 * 1024;
+export const CLAIM_CHECK_PREVIEW_MAX_CHARS = 512;
 
 function sliceByteRange(bytes, offset, length) {
   const start = Number(offset);
@@ -1367,4 +1369,214 @@ export async function offloadThreadEvents({
     gc_deleted_rows: gcDeletedRows,
     head: nextHead,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Optional Northbound OSS-First Zstd Claim-Check (`BlobRef` Externalization & Hydration)
+// ---------------------------------------------------------------------------
+
+const CLAIM_CHECK_CONTROL_KEYS = [
+  "call_id",
+  "tool_use_id",
+  "tool_name",
+  "name",
+  "is_error",
+  "ok",
+  "status",
+  "epoch",
+  "owner_id",
+  "turn_id",
+  "outcome_id",
+  "iteration",
+  "child_thread_id",
+  "parent_thread_id",
+  "thread_id",
+];
+
+/**
+ * Resolves the optional Northbound OSS-First Claim-Check byte threshold from env (`OPENMA_CLAIM_CHECK_BYTES`).
+ * Returns `null` when explicitly disabled (`0`/`false`/`off`), otherwise positive integer (default 8 KiB).
+ */
+export function resolveClaimCheckThreshold(env = {}, explicitThreshold = undefined) {
+  if (explicitThreshold !== undefined) {
+    if (explicitThreshold === null || explicitThreshold === false) return null;
+    const n = Number(explicitThreshold);
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+  }
+  const raw = env?.OPENMA_CLAIM_CHECK_BYTES;
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES;
+  }
+  const norm = String(raw).trim().toLowerCase();
+  if (["0", "false", "no", "off", "disabled"].includes(norm)) return null;
+  const parsed = Number(norm);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES;
+}
+
+/**
+ * Returns `true` iff `eventType` is eligible for Claim-Check externalization.
+ * Control-plane, compaction checkpoint, status, and outcome-verdict events ALWAYS stay inline.
+ */
+export function isClaimCheckEligibleEventType(eventType) {
+  const t = String(eventType || "");
+  if (
+    t === "session.compaction" ||
+    t.startsWith("session.status_") ||
+    t.startsWith("session.thread_") ||
+    t === "user.compact" ||
+    t === "user.interrupt" ||
+    t === "user.define_outcome" ||
+    t.startsWith("span.")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function claimCheckBlobKey(workspaceId, sessionId, threadId, digestHex, encoding = "zstd_json") {
+  const ext = encoding === "zstd_json" ? "json.zst" : "json";
+  return `payloads/${sanitizeKeyComponent(workspaceId)}/${sanitizeKeyComponent(sessionId)}/${sanitizeKeyComponent(threadId)}/${sanitizeKeyComponent(digestHex)}.${ext}`;
+}
+
+export function extractClaimCheckControlMeta(payload) {
+  const out = {};
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    for (const k of CLAIM_CHECK_CONTROL_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(payload, k) && payload[k] !== undefined) {
+        out[k] = payload[k];
+      }
+    }
+  }
+  return out;
+}
+
+export function buildClaimCheckPreview(payload, maxChars = CLAIM_CHECK_PREVIEW_MAX_CHARS) {
+  let raw = "";
+  if (typeof payload?.text === "string") raw = payload.text;
+  else if (typeof payload?.content?.text === "string") raw = payload.content.text;
+  else if (typeof payload?.output === "string") raw = payload.output;
+  else if (typeof payload?.result === "string") raw = payload.result;
+  else raw = JSON.stringify(payload ?? {});
+  const limit = Math.max(16, Number(maxChars) || CLAIM_CHECK_PREVIEW_MAX_CHARS);
+  const chars = [...raw];
+  if (chars.length <= limit) return raw;
+  return `${chars.slice(0, Math.max(1, limit - 3)).join("")}...`;
+}
+
+/**
+ * Optional Northbound OSS-First write-path Claim-Check:
+ * When `blobPort` is configured and a data event payload exceeds `thresholdBytes`, compresses
+ * the lossless JSON directly to OSS (`payloads/...json.zst`) BEFORE the Southbound SQL CAS
+ * commit and replaces `ev.payload` with a compact envelope + `blob_ref` + preview + control meta.
+ * Strictly NO-OP when `!blobPort` or `!thresholdBytes` (OSS optional).
+ */
+export async function externalizeEventPayloads({
+  blobPort,
+  workspaceId,
+  sessionId,
+  threadId,
+  events,
+  thresholdBytes = DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES,
+  dispatchWasm = null,
+  zstdCodec = null,
+}) {
+  if (!blobPort || !thresholdBytes || thresholdBytes <= 0 || !Array.isArray(events) || events.length === 0) {
+    return { events, externalizedCount: 0 };
+  }
+  let codec = undefined;
+  let externalizedCount = 0;
+  const out = [];
+
+  for (const ev of events) {
+    const eventType = ev?.event_type || ev?.type || "";
+    const payload = ev?.payload ?? {};
+    if (!isClaimCheckEligibleEventType(eventType) || payload?.blob_ref) {
+      out.push(ev);
+      continue;
+    }
+    const rawJson = JSON.stringify(payload);
+    const rawBytes = TEXT_ENCODER.encode(rawJson);
+    if (rawBytes.byteLength <= thresholdBytes) {
+      out.push(ev);
+      continue;
+    }
+    if (codec === undefined) {
+      codec = await resolveZstdCodec({ dispatchWasm, zstdCodec });
+    }
+    const encoding = codec ? "zstd_json" : "json";
+    const storedBytes = codec ? toUint8Array(codec.compressFrame(rawBytes)) : rawBytes;
+    const digest = fnv128Hex(storedBytes);
+    const key = claimCheckBlobKey(workspaceId, sessionId, threadId, digest, encoding);
+    await blobPort.put(key, storedBytes, digest);
+    const blobRef = {
+      key,
+      sha256: digest,
+      size_bytes: storedBytes.byteLength,
+      preview: buildClaimCheckPreview(payload, CLAIM_CHECK_PREVIEW_MAX_CHARS),
+      encoding,
+      uncompressed_size_bytes: rawBytes.byteLength,
+    };
+    const compactPayload = {
+      ...extractClaimCheckControlMeta(payload),
+      externalized: true,
+      blob_ref: blobRef,
+    };
+    out.push({ ...ev, payload: compactPayload });
+    externalizedCount += 1;
+  }
+
+  return { events: out, externalizedCount };
+}
+
+/**
+ * Transparently hydrates Claim-Check `blob_ref` payloads back to their exact lossless JSON
+ * values from OSS (verifying FNV-128 digest + Zstd decompression). Strictly NO-OP if `!blobPort`.
+ */
+export async function hydrateEventPayloads({
+  blobPort,
+  events,
+  dispatchWasm = null,
+  zstdCodec = null,
+}) {
+  if (!blobPort || !Array.isArray(events) || events.length === 0) {
+    return { events, hydratedCount: 0 };
+  }
+  let codec = undefined;
+  let hydratedCount = 0;
+  const out = [];
+
+  for (const ev of events) {
+    const br = ev?.payload?.blob_ref;
+    if (!br || typeof br.key !== "string") {
+      out.push(ev);
+      continue;
+    }
+    const bytes = await blobPort.get(br.key);
+    if (!bytes) {
+      throw new Error(`missing claim-check blob '${br.key}'`);
+    }
+    if (typeof br.sha256 === "string" && /^[0-9a-fA-F]{32}$/.test(br.sha256)) {
+      const actual = fnv128Hex(bytes);
+      if (actual !== br.sha256.toLowerCase()) {
+        throw new Error(
+          `claim-check blob integrity digest mismatch for '${br.key}' (expected ${br.sha256}, got ${actual})`,
+        );
+      }
+    }
+    let rawBytes = bytes;
+    if (br.encoding === "zstd_json") {
+      if (codec === undefined) {
+        codec = await resolveZstdCodec({ dispatchWasm, zstdCodec });
+      }
+      if (!codec) {
+        throw new Error(`cannot decode zstd_json claim-check blob '${br.key}': no Zstd codec available`);
+      }
+      rawBytes = toUint8Array(codec.decompressFrame(bytes));
+    }
+    const originalPayload = JSON.parse(TEXT_DECODER.decode(rawBytes));
+    out.push({ ...ev, payload: originalPayload });
+    hydratedCount += 1;
+  }
+
+  return { events: out, hydratedCount };
 }

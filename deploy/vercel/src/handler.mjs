@@ -6,7 +6,7 @@
  * Ring 3 `WakeupPort` (`wakeup-port.mjs`), and Ring 1 `openma_wasm.wasm`.
  */
 
-import { resolveBlobPort } from "./blob-port.mjs";
+import { resolveBlobPort, resolveClaimCheckThreshold } from "./blob-port.mjs";
 import {
   controllerHttpPort,
   drainStatelessControllerSteps,
@@ -94,6 +94,7 @@ export async function handleRequest(request, options = {}) {
       "Set OPENMA_S3_BUCKET + OPENMA_S3_ENDPOINT + credentials or BLOB_READ_WRITE_TOKEN to enable cold offloading",
     getBenchMeta: () => ({ vercel_region: env.VERCEL_REGION || "local" }),
     getBlobPort: () => resolveBlobPort(env, options),
+    getClaimCheckThreshold: () => resolveClaimCheckThreshold(env, options.claimCheckThresholdBytes),
     ensureReady: ensureDbReady,
     getStorage: () => storagePort,
     async getHealth(_c, { parity, parityMs, stats }) {

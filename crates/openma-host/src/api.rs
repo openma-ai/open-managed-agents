@@ -15,6 +15,7 @@ use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use openma_core::bonds::AuthPrincipal;
 use openma_core::metering::{MemoryAuditOp, normalize_memory_path, verify_memory_audit_rv};
+use openma_core::pomdp::DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES;
 use openma_core::protocol::{
     AgentRecord, AppendEventsRequest, AppendEventsResponse, BondRecord, CreateAgentRequest,
     CreateBondRequest, CreateFileRequest, CreateMemoryStoreRequest, CreateSessionRequest,
@@ -42,6 +43,9 @@ use crate::vault::{VaultKeyring, VaultService, VaultServiceError};
 pub struct AppState {
     pub storage: Arc<dyn StoragePort>,
     pub blob_store: Arc<dyn BlobStorePort>,
+    /// Optional Northbound OSS-First Zstd Claim-Check threshold (`None` when no external blob store
+    /// is attached, or `OPENMA_CLAIM_CHECK_BYTES=0`). Keeps Southbound DB rows strictly compact.
+    pub claim_check_threshold_bytes: Option<usize>,
     pub auth: Arc<dyn AuthShell>,
     pub vault: Arc<VaultService>,
     pub idempotency: Arc<HttpIdempotencyStore>,
@@ -65,6 +69,7 @@ impl AppState {
         Self {
             storage,
             blob_store: Arc::new(InMemoryBlobStore::new()),
+            claim_check_threshold_bytes: None,
             auth,
             vault,
             idempotency: Arc::new(HttpIdempotencyStore::new()),
@@ -87,11 +92,20 @@ impl AppState {
 
     pub fn with_blob_store(mut self, blob_store: Arc<dyn BlobStorePort>) -> Self {
         self.blob_store = blob_store;
+        if self.claim_check_threshold_bytes.is_none() {
+            self.claim_check_threshold_bytes = resolve_claim_check_threshold_from_env();
+        }
+        self
+    }
+
+    pub fn with_claim_check_threshold(mut self, threshold_bytes: Option<usize>) -> Self {
+        self.claim_check_threshold_bytes = threshold_bytes.filter(|&b| b > 0);
         self
     }
 
     pub fn tiering_service(&self) -> EventLogTieringService {
         EventLogTieringService::new(self.storage.clone(), self.blob_store.clone())
+            .with_claim_check_threshold(self.claim_check_threshold_bytes)
     }
 
     pub fn with_vault_service(mut self, vault: Arc<VaultService>) -> Self {
@@ -580,7 +594,7 @@ async fn append_events(
         return map_storage_err(e);
     }
 
-    let inputs: Vec<NewEventInput> = req
+    let raw_inputs: Vec<NewEventInput> = req
         .events
         .into_iter()
         .map(|ev| {
@@ -596,6 +610,21 @@ async fn append_events(
         })
         .collect();
 
+    // Optional Northbound OSS-First Claim-Check: offload oversized payloads to OSS (Zstd) BEFORE
+    // Southbound DB CAS so hot SQL strictly stores compact envelopes + `blob_ref` pointers.
+    let inputs = if state.claim_check_threshold_bytes.is_some() {
+        match state
+            .tiering_service()
+            .externalize_new_events(&key, &raw_inputs)
+            .await
+        {
+            Ok((compact, _)) => compact,
+            Err(e) => return map_storage_err(e),
+        }
+    } else {
+        raw_inputs.clone()
+    };
+
     // CAS retry loop (up to 4 attempts on concurrent thread_seq race)
     for _ in 0..4 {
         let head = match state.storage.read_head(&key).await {
@@ -608,7 +637,14 @@ async fn append_events(
             .await
         {
             Ok((next_head, committed)) => {
-                state.doorbell.publish(&committed).await;
+                // Live SSE doorbell receives lossless payloads straight from RAM (0 extra OSS GETs).
+                let mut live_events = committed.clone();
+                for ev in &mut live_events {
+                    if let Some(orig) = raw_inputs.iter().find(|r| r.event_id == ev.event_id) {
+                        ev.payload = orig.payload.clone();
+                    }
+                }
+                state.doorbell.publish(&live_events).await;
                 state.controller_wake.notify_one();
                 let resp = AppendEventsResponse {
                     head: next_head,
@@ -746,6 +782,26 @@ struct ListEventsQuery {
     /// Single-thread convenience filter (`thread_id` + `after_seq`).
     thread_id: Option<String>,
     after_seq: Option<u64>,
+    /// Northbound Claim-Check hydration toggle (default `true` = lossless; `false` = compact preview + `blob_ref`).
+    hydrate_blobs: Option<bool>,
+}
+
+/// Resolves the optional Northbound OSS-First Claim-Check byte threshold from `OPENMA_CLAIM_CHECK_BYTES`.
+/// Defaults to `Some(DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES)` (8 KiB); `0`/`false`/`off` disables it.
+pub fn resolve_claim_check_threshold_from_env() -> Option<usize> {
+    match std::env::var("OPENMA_CLAIM_CHECK_BYTES") {
+        Ok(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "0" | "false" | "no" | "off" | "disabled") {
+                return None;
+            }
+            norm.parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .or(Some(DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES))
+        }
+        Err(_) => Some(DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES),
+    }
 }
 
 fn parse_opaque_page(page: Option<&str>) -> Result<SessionWatermarkVector, Response> {
@@ -825,6 +881,7 @@ async fn list_events(
     };
     let filter_vec: Option<Vec<String>> =
         parse_type_filter(query.types.as_deref()).map(|set| set.into_iter().collect());
+    let hydrate_blobs = query.hydrate_blobs.unwrap_or(true);
     let tiering = state.tiering_service();
 
     if let Some(thread_id) = query.thread_id {
@@ -835,7 +892,12 @@ async fn list_events(
             let _ = base_wm.advance(&thread_id, after_seq);
         }
         return match tiering
-            .read_thread_events_tiered(&key, after_seq, filter_vec.as_deref())
+            .read_thread_events_tiered_with_options(
+                &key,
+                after_seq,
+                filter_vec.as_deref(),
+                hydrate_blobs,
+            )
             .await
         {
             Ok(out) => format_cma_events_page(
@@ -860,11 +922,12 @@ async fn list_events(
         Err(r) => return r,
     };
     match tiering
-        .read_session_delta_tiered(
+        .read_session_delta_tiered_with_options(
             &principal.workspace_id,
             &session_id,
             &wm,
             filter_vec.as_deref(),
+            hydrate_blobs,
         )
         .await
     {
@@ -897,9 +960,15 @@ async fn list_thread_events_route(
     let key = ThreadKey::new(&principal.workspace_id, &session_id, &thread_id);
     let filter_vec: Option<Vec<String>> =
         parse_type_filter(query.types.as_deref()).map(|set| set.into_iter().collect());
+    let hydrate_blobs = query.hydrate_blobs.unwrap_or(true);
     match state
         .tiering_service()
-        .read_thread_events_tiered(&key, after_seq, filter_vec.as_deref())
+        .read_thread_events_tiered_with_options(
+            &key,
+            after_seq,
+            filter_vec.as_deref(),
+            hydrate_blobs,
+        )
         .await
     {
         Ok(out) => format_cma_events_page(

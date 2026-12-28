@@ -12,7 +12,12 @@
  */
 
 import crypto from "node:crypto";
-import { readColdThreadEvents, resolveBlobPort } from "./blob-port.mjs";
+import {
+  externalizeEventPayloads,
+  readColdThreadEvents,
+  resolveBlobPort,
+  resolveClaimCheckThreshold,
+} from "./blob-port.mjs";
 import { createHttpPort } from "./http-port.mjs";
 import {
   casAcquireLease,
@@ -574,12 +579,28 @@ export async function executeStatelessControllerStep(pool, target, runtimeOpts =
     },
   ];
 
+  const claimCheckBytes = blobPort
+    ? resolveClaimCheckThreshold(env, runtimeOpts.claimCheckThresholdBytes)
+    : null;
+  const { events: compactRunnerEvents } =
+    blobPort && claimCheckBytes
+      ? await externalizeEventPayloads({
+          blobPort,
+          workspaceId: key.workspaceId,
+          sessionId: key.sessionId,
+          threadId: key.threadId,
+          events: runnerEvents,
+          thresholdBytes: claimCheckBytes,
+          dispatchWasm,
+        })
+      : { events: runnerEvents };
+
   const { head: afterCommit, events: committedEvents } = await casCommitRunnerEvents(
     pool,
     key,
     ownerId,
     acquired.epoch,
-    runnerEvents,
+    compactRunnerEvents,
     {
       expectedAppliedSeq: head.applied_seq,
       nextConsumedInputSeq: head.last_input_seq,

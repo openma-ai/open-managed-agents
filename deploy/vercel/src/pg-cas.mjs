@@ -25,7 +25,7 @@ export const DB_ENV_KEYS = [
 ];
 
 export const SQL_ACQUIRE_LEASE =
-  "UPDATE session_thread_leases SET epoch = epoch + 1, owner_id = $1::text, lease_expires_at_ms = $2::bigint, last_heartbeat_ms = $3::bigint WHERE workspace_id = $4::text AND session_id = $5::text AND thread_id = $6::text AND epoch = $7::bigint AND lease_expires_at_ms <= $8::bigint";
+  "UPDATE session_thread_leases SET epoch = epoch + 1, owner_id = $1::text, lease_expires_at_ms = $2::bigint, last_heartbeat_ms = $3::bigint WHERE workspace_id = $4::text AND session_id = $5::text AND thread_id = $6::text AND epoch = $7::bigint AND (owner_id IS NULL OR lease_expires_at_ms <= $8::bigint)";
 
 export const SQL_INSERT_EVENT =
   "INSERT INTO session_events (workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms) VALUES ($1::text, $2::text, $3::text, $4::bigint, $5::text, $6::text, $7::text, $8::text, $9::bigint)";

@@ -14,9 +14,11 @@
  */
 
 import {
+  externalizeEventPayloads,
   offloadThreadEvents,
   readColdThreadEvents,
   resolveBlobPort,
+  resolveClaimCheckThreshold,
 } from "./blob-port.mjs";
 import {
   casAcquireLease,
@@ -575,11 +577,25 @@ async function executeStatelessOffloadStep(env, msg) {
     },
   ];
 
+  const claimCheckBytes = blobPort ? resolveClaimCheckThreshold(env) : null;
+  const { events: compactRunnerEvents } =
+    blobPort && claimCheckBytes
+      ? await externalizeEventPayloads({
+          blobPort,
+          workspaceId: key.workspaceId,
+          sessionId: key.sessionId,
+          threadId: key.threadId,
+          events: runnerEvents,
+          thresholdBytes: claimCheckBytes,
+          dispatchWasm,
+        })
+      : { events: runnerEvents };
+
   const { head: afterCommit, events: committedEvents } = await hotStore.commitRunnerEvents(
     key.threadId,
     ownerId,
     acquired.epoch,
-    runnerEvents,
+    compactRunnerEvents,
     {
       expectedAppliedSeq: Number(head.applied_seq),
       nextConsumedInputSeq: Number(head.last_input_seq),
@@ -1096,6 +1112,7 @@ export default {
       blobMissingMessage:
         "Bind R2 `BLOBS` or set OPENMA_S3_* secrets to enable cold offloading",
       getBlobPort: () => resolveBlobPort(env),
+      getClaimCheckThreshold: () => resolveClaimCheckThreshold(env),
       getStorage: () => storage,
       getHealth(_c, { parity, parityMs, stats }) {
         const hotStoreMode = resolveHotStoreMode(env);
