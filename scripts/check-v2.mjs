@@ -45,31 +45,43 @@ const PROTOCOLS = [
   },
   {
     spec: "spec/protocols/kernel/thread_compaction.ilvm",
-    emitArgs: ["--emit", "rust"],
+    emitArgs: ["--emit", "rust", "--adapter", "tokio", "--core-import", "openma_core::generated::thread_compaction_v1"],
     files: [
       {
         committed: "crates/openma-core/src/generated/thread_compaction_v1.rs",
         generatedFile: "thread_compaction_v1.rs",
       },
+      {
+        committed: "crates/openma-host/src/generated/thread_compaction_v1_tokio.rs",
+        generatedFile: "thread_compaction_v1_tokio.rs",
+      },
     ],
   },
   {
     spec: "spec/protocols/kernel/vault_credential_rotation.ilvm",
-    emitArgs: ["--emit", "rust"],
+    emitArgs: ["--emit", "rust", "--adapter", "tokio", "--core-import", "openma_core::generated::vault_credential_rotation_v1"],
     files: [
       {
         committed: "crates/openma-core/src/generated/vault_credential_rotation_v1.rs",
         generatedFile: "vault_credential_rotation_v1.rs",
       },
+      {
+        committed: "crates/openma-host/src/generated/vault_credential_rotation_v1_tokio.rs",
+        generatedFile: "vault_credential_rotation_v1_tokio.rs",
+      },
     ],
   },
   {
     spec: "spec/protocols/kernel/memory_version_audit.ilvm",
-    emitArgs: ["--emit", "rust"],
+    emitArgs: ["--emit", "rust", "--adapter", "tokio", "--core-import", "openma_core::generated::memory_version_audit_v1"],
     files: [
       {
         committed: "crates/openma-core/src/generated/memory_version_audit_v1.rs",
         generatedFile: "memory_version_audit_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/memory_version_audit_v1_tokio.rs",
+        generatedFile: "memory_version_audit_v1_tokio.rs",
       },
     ],
   },
