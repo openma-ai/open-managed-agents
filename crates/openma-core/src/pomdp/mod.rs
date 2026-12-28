@@ -48,10 +48,17 @@ pub use scheduler::{
     classify_shell_command, infer_action_scope, normalize_scope_path,
 };
 pub use tiering::{
-    ArchiveReadPlan, COLD_ARCHIVE_SCHEMA_VERSION, ColdSegmentDescriptor, ThreadArchiveManifest,
-    TieringOperation, archive_manifest_blob_key, cold_segment_blob_key, decode_cold_segment_jsonl,
-    encode_cold_segment_jsonl, fnv128_hex, plan_archive_read, sanitize_key_component,
-    thread_archive_prefix, verify_event_log_tiering_rv,
+    ArchiveReadPlan, ByteRangeFetch, COLD_ARCHIVE_SCHEMA_VERSION, ColdFrameDescriptor,
+    ColdSegmentDescriptor, ColdSegmentEncoding, DEFAULT_SEEKABLE_FRAME_MAX_EVENTS,
+    DEFAULT_SEEKABLE_FRAME_TARGET_BYTES, MAX_ZSTD_DECOMPRESSED_BYTES, SeekTableEntry,
+    ThreadArchiveManifest, TieringOperation, ZSTD_FRAME_MAGIC, ZSTD_SEEKABLE_FOOTER_MAGIC,
+    ZSTD_SEEKABLE_SKIPPABLE_MAGIC, archive_manifest_blob_key, build_seekable_zstd_table_frame,
+    cold_segment_blob_key, cold_segment_blob_key_with_encoding, cold_zstd_enabled,
+    decode_cold_segment, decode_cold_segment_jsonl, decode_zstd_frame_jsonl,
+    encode_cold_segment_jsonl, encode_cold_segment_seekable_zstd, fnv128_hex,
+    parse_seekable_zstd_footer, plan_archive_read, plan_segment_frame_ranges,
+    sanitize_key_component, thread_archive_prefix, verify_event_log_tiering_rv,
+    zstd_compress_frame, zstd_decompress_all,
 };
 
 use std::collections::BTreeMap;

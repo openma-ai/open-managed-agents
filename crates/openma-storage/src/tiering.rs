@@ -16,10 +16,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use openma_core::pomdp::{
-    ArchiveReadPlan, CompactionCheckpoint, ThreadArchiveManifest, TieringOperation,
-    archive_manifest_blob_key, cold_segment_blob_key, decode_cold_segment_jsonl,
-    encode_cold_segment_jsonl, extract_latest_compaction_checkpoint, fnv128_hex,
-    plan_archive_read, slice_events_for_active_window, verify_event_log_tiering_rv,
+    ArchiveReadPlan, ColdSegmentEncoding, CompactionCheckpoint, DEFAULT_SEEKABLE_FRAME_MAX_EVENTS,
+    DEFAULT_SEEKABLE_FRAME_TARGET_BYTES, ThreadArchiveManifest, TieringOperation,
+    archive_manifest_blob_key, cold_segment_blob_key_with_encoding, cold_zstd_enabled,
+    decode_cold_segment, decode_zstd_frame_jsonl, encode_cold_segment_jsonl,
+    encode_cold_segment_seekable_zstd, extract_latest_compaction_checkpoint, fnv128_hex,
+    plan_archive_read, plan_segment_frame_ranges, slice_events_for_active_window,
+    verify_event_log_tiering_rv,
 };
 use openma_core::protocol::{SessionEventRecord, SessionThreadHead, SessionWatermarkVector};
 
@@ -34,6 +37,10 @@ pub struct OffloadOutcome {
     pub segment_blob_key: String,
     pub manifest_blob_key: String,
     pub gc_deleted_rows: u64,
+    pub encoding: ColdSegmentEncoding,
+    pub compressed_size_bytes: u64,
+    pub uncompressed_size_bytes: u64,
+    pub frame_count: usize,
     pub head: SessionThreadHead,
 }
 
@@ -42,6 +49,9 @@ pub struct TieredReadOutcome {
     pub events: Vec<SessionEventRecord>,
     pub cold_segments_fetched: usize,
     pub skipped_segments_by_zone_map: usize,
+    pub cold_frames_fetched: usize,
+    pub skipped_frames_by_zone_map: usize,
+    pub cold_bytes_fetched: u64,
     pub hot_events_read: usize,
 }
 
@@ -59,11 +69,29 @@ pub struct HydratedInferenceWindow {
 pub struct EventLogTieringService {
     storage: Arc<dyn StoragePort>,
     blobs: Arc<dyn BlobStorePort>,
+    frame_target_bytes: usize,
+    frame_max_events: usize,
 }
 
 impl EventLogTieringService {
     pub fn new(storage: Arc<dyn StoragePort>, blobs: Arc<dyn BlobStorePort>) -> Self {
-        Self { storage, blobs }
+        Self {
+            storage,
+            blobs,
+            frame_target_bytes: DEFAULT_SEEKABLE_FRAME_TARGET_BYTES,
+            frame_max_events: DEFAULT_SEEKABLE_FRAME_MAX_EVENTS,
+        }
+    }
+
+    /// Overrides the Seekable Zstd independent frame sizing policy (`target_bytes`, `max_events`).
+    pub fn with_seekable_frame_policy(
+        mut self,
+        target_bytes: usize,
+        max_events: usize,
+    ) -> Self {
+        self.frame_target_bytes = target_bytes.max(1);
+        self.frame_max_events = max_events.max(1);
+        self
     }
 
     /// Active partial offload: uploads compacted, settled prefix `(archived_seq, base_seq]`
@@ -134,6 +162,9 @@ impl EventLogTieringService {
                 events: filtered,
                 cold_segments_fetched: 0,
                 skipped_segments_by_zone_map: 0,
+                cold_frames_fetched: 0,
+                skipped_frames_by_zone_map: 0,
+                cold_bytes_fetched: 0,
                 hot_events_read,
             });
         }
@@ -149,6 +180,9 @@ impl EventLogTieringService {
                     events: apply_type_filter(hot, filter_types),
                     cold_segments_fetched: 0,
                     skipped_segments_by_zone_map: 0,
+                    cold_frames_fetched: 0,
+                    skipped_frames_by_zone_map: 0,
+                    cold_bytes_fetched: 0,
                     hot_events_read,
                 })
             }
@@ -159,21 +193,83 @@ impl EventLogTieringService {
             } => {
                 let mut merged: BTreeMap<u64, SessionEventRecord> = BTreeMap::new();
                 let mut cold_segments_fetched = 0usize;
+                let mut cold_frames_fetched = 0usize;
+                let mut skipped_frames_by_zone_map = 0usize;
+                let mut cold_bytes_fetched = 0u64;
 
                 for seg in &segments_to_fetch {
-                    let bytes = self
-                        .blobs
-                        .get_blob(&seg.blob_key)
-                        .await?
-                        .ok_or_else(|| {
-                            StorageError::NotFound(format!("cold segment {}", seg.blob_key))
-                        })?;
-                    cold_segments_fetched += 1;
-                    let decoded = decode_cold_segment_jsonl(&bytes, Some(&seg.digest_fnv128))
-                        .map_err(|e| StorageError::Backend(e.to_string()))?;
-                    for ev in decoded {
-                        if ev.thread_seq > after_seq && matches_filter(&ev.event_type, filter_types) {
-                            merged.insert(ev.thread_seq, ev);
+                    if seg.encoding == ColdSegmentEncoding::SeekableZstd && !seg.frames.is_empty() {
+                        let (spans, skipped_frames) =
+                            plan_segment_frame_ranges(seg, after_seq, filter_types);
+                        skipped_frames_by_zone_map += skipped_frames;
+                        if spans.is_empty() {
+                            continue;
+                        }
+                        cold_segments_fetched += 1;
+                        for span in spans {
+                            let span_bytes = self
+                                .blobs
+                                .get_blob_range(&seg.blob_key, span.byte_offset, span.byte_len)
+                                .await?
+                                .ok_or_else(|| {
+                                    StorageError::NotFound(format!(
+                                        "cold segment {}",
+                                        seg.blob_key
+                                    ))
+                                })?;
+                            if span_bytes.len() as u64 != span.byte_len {
+                                return Err(StorageError::Backend(format!(
+                                    "short range read for {}: expected {} bytes, got {}",
+                                    seg.blob_key,
+                                    span.byte_len,
+                                    span_bytes.len()
+                                )));
+                            }
+                            cold_bytes_fetched =
+                                cold_bytes_fetched.saturating_add(span_bytes.len() as u64);
+                            for frame in &span.frames {
+                                let rel_start =
+                                    (frame.byte_offset - span.byte_offset) as usize;
+                                let rel_end = rel_start + (frame.compressed_size as usize);
+                                let slice = span_bytes.get(rel_start..rel_end).ok_or_else(|| {
+                                    StorageError::Backend(format!(
+                                        "frame {} bounds out of range in {}",
+                                        frame.frame_index, seg.blob_key
+                                    ))
+                                })?;
+                                cold_frames_fetched += 1;
+                                let decoded = decode_zstd_frame_jsonl(
+                                    slice,
+                                    Some(&frame.compressed_digest_fnv128),
+                                )
+                                .map_err(|e| StorageError::Backend(e.to_string()))?;
+                                for ev in decoded {
+                                    if ev.thread_seq > after_seq
+                                        && matches_filter(&ev.event_type, filter_types)
+                                    {
+                                        merged.insert(ev.thread_seq, ev);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let bytes = self
+                            .blobs
+                            .get_blob(&seg.blob_key)
+                            .await?
+                            .ok_or_else(|| {
+                                StorageError::NotFound(format!("cold segment {}", seg.blob_key))
+                            })?;
+                        cold_segments_fetched += 1;
+                        cold_bytes_fetched = cold_bytes_fetched.saturating_add(bytes.len() as u64);
+                        let decoded = decode_cold_segment(&bytes, seg)
+                            .map_err(|e| StorageError::Backend(e.to_string()))?;
+                        for ev in decoded {
+                            if ev.thread_seq > after_seq
+                                && matches_filter(&ev.event_type, filter_types)
+                            {
+                                merged.insert(ev.thread_seq, ev);
+                            }
                         }
                     }
                 }
@@ -190,6 +286,9 @@ impl EventLogTieringService {
                     events: merged.into_values().collect(),
                     cold_segments_fetched,
                     skipped_segments_by_zone_map,
+                    cold_frames_fetched,
+                    skipped_frames_by_zone_map,
+                    cold_bytes_fetched,
                     hot_events_read,
                 })
             }
@@ -239,6 +338,9 @@ impl EventLogTieringService {
         let mut tagged: Vec<(i64, SessionEventRecord)> = Vec::new();
         let mut cold_segments_fetched = 0usize;
         let mut skipped_segments_by_zone_map = 0usize;
+        let mut cold_frames_fetched = 0usize;
+        let mut skipped_frames_by_zone_map = 0usize;
+        let mut cold_bytes_fetched = 0u64;
         let mut hot_events_read = 0usize;
 
         for head in heads {
@@ -252,6 +354,9 @@ impl EventLogTieringService {
                 .await?;
             cold_segments_fetched += res.cold_segments_fetched;
             skipped_segments_by_zone_map += res.skipped_segments_by_zone_map;
+            cold_frames_fetched += res.cold_frames_fetched;
+            skipped_frames_by_zone_map += res.skipped_frames_by_zone_map;
+            cold_bytes_fetched = cold_bytes_fetched.saturating_add(res.cold_bytes_fetched);
             hot_events_read += res.hot_events_read;
             let mut eff_ts = i64::MIN;
             for ev in res.events {
@@ -269,6 +374,9 @@ impl EventLogTieringService {
             events: tagged.into_iter().map(|(_, ev)| ev).collect(),
             cold_segments_fetched,
             skipped_segments_by_zone_map,
+            cold_frames_fetched,
+            skipped_frames_by_zone_map,
+            cold_bytes_fetched,
             hot_events_read,
         })
     }
@@ -372,16 +480,35 @@ impl EventLogTieringService {
             });
         }
 
-        // Step 1: Upload immutable cold JSONL segment BEFORE touching SQL (`archived_seq <= oss_uploaded_seq`)
-        let seg_key = cold_segment_blob_key(
+        // Step 1: Upload immutable cold segment BEFORE touching SQL (`archived_seq <= oss_uploaded_seq`).
+        // Uses standard RFC 8878 Seekable Zstd (`.jsonl.zst`) when `cold-zstd` is enabled, with
+        // automatic fallback to uncompressed `.jsonl` for ultra-slim builds.
+        let encoding = if cold_zstd_enabled() {
+            ColdSegmentEncoding::SeekableZstd
+        } else {
+            ColdSegmentEncoding::Jsonl
+        };
+        let seg_key = cold_segment_blob_key_with_encoding(
             &key.workspace_id,
             &key.session_id,
             &key.thread_id,
             from_seq,
             to_seq,
+            encoding,
         );
-        let (seg_bytes, seg_desc) = encode_cold_segment_jsonl(&slice, &seg_key)
-            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        let (seg_bytes, seg_desc) = match encoding {
+            ColdSegmentEncoding::SeekableZstd => encode_cold_segment_seekable_zstd(
+                &slice,
+                &seg_key,
+                self.frame_target_bytes,
+                self.frame_max_events,
+            ),
+            ColdSegmentEncoding::Jsonl => encode_cold_segment_jsonl(&slice, &seg_key),
+        }
+        .map_err(|e| StorageError::Backend(e.to_string()))?;
+        let compressed_size_bytes = seg_desc.size_bytes;
+        let uncompressed_size_bytes = seg_desc.uncompressed_size_bytes;
+        let frame_count = seg_desc.frames.len();
         self.blobs
             .put_blob(&seg_key, seg_bytes, &seg_desc.digest_fnv128)
             .await?;
@@ -437,6 +564,10 @@ impl EventLogTieringService {
             segment_blob_key: seg_key,
             manifest_blob_key: manifest_key,
             gc_deleted_rows,
+            encoding,
+            compressed_size_bytes,
+            uncompressed_size_bytes,
+            frame_count,
             head: next_head,
         })
     }

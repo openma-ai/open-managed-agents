@@ -14,7 +14,7 @@ pub mod sqlx_store;
 pub mod tck;
 pub mod tiering;
 
-pub use blob::{BlobMeta, BlobStorePort, InMemoryBlobStore, validate_blob_key};
+pub use blob::{BlobMeta, BlobStorePort, InMemoryBlobStore, slice_blob_range, validate_blob_key};
 #[cfg(not(target_arch = "wasm32"))]
 pub use blob::LocalFsBlobStore;
 pub use tiering::{

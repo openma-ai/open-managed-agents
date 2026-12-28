@@ -17,7 +17,8 @@ use openma_core::llm::{
 };
 use openma_core::pomdp::{
     Action, Belief, Budget, History, Priors, Proposal, ScoreboardDag, ShieldLevel,
-    classify_action_effect_and_scope, reduce_stateless_step,
+    classify_action_effect_and_scope, cold_zstd_enabled, reduce_stateless_step,
+    zstd_compress_frame, zstd_decompress_all,
 };
 use openma_core::protocol::SessionWatermarkVector;
 use openma_core::schema::{SqlDialect, try_render_v2_kernel_ddl};
@@ -72,8 +73,84 @@ enum WasmRequest {
         #[serde(default = "default_true")]
         trust_readonly_mcp_hint: bool,
     },
+    ZstdCompressFrame {
+        data_b64: String,
+    },
+    ZstdDecompressFrame {
+        compressed_b64: String,
+    },
     BuildCapabilities,
     RunKernelIlvmParitySuite,
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            vals.push(0u8);
+            continue;
+        }
+        if pad > 0 {
+            return Err("invalid base64 padding".to_string());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("invalid base64 character".to_string()),
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 != 0 || pad > 2 {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for (idx, chunk) in vals.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == vals.len();
+        let n = ((chunk[0] as u32) << 18)
+            | ((chunk[1] as u32) << 12)
+            | ((chunk[2] as u32) << 6)
+            | (chunk[3] as u32);
+        out.push(((n >> 16) & 0xff) as u8);
+        if !is_last || pad < 2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !is_last || pad == 0 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 fn default_true() -> bool {
@@ -162,6 +239,7 @@ fn run_kernel_ilvm_parity_suite() -> serde_json::Value {
         "event_log_tiering_anti_vacuity_rejected": elt_rejected,
         "enabled_llm_providers": LlmWireProvider::enabled_providers(),
         "enabled_ddl_dialects": SqlDialect::enabled_dialects(),
+        "cold_zstd": cold_zstd_enabled(),
         "preset_llm": compile_time_llm_preset(),
     })
 }
@@ -266,11 +344,39 @@ pub fn handle_json_request(input: &str) -> String {
                 }
             })
         }
+        WasmRequest::ZstdCompressFrame { data_b64 } => match b64_decode(&data_b64) {
+            Ok(raw) => match zstd_compress_frame(&raw) {
+                Ok(compressed) => serde_json::json!({
+                    "ok": true,
+                    "result": {
+                        "compressed_b64": b64_encode(&compressed),
+                        "compressed_bytes": compressed.len(),
+                        "decompressed_bytes": raw.len(),
+                    }
+                }),
+                Err(err) => serde_json::json!({ "ok": false, "error": err }),
+            },
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        },
+        WasmRequest::ZstdDecompressFrame { compressed_b64 } => match b64_decode(&compressed_b64) {
+            Ok(compressed) => match zstd_decompress_all(&compressed) {
+                Ok(raw) => serde_json::json!({
+                    "ok": true,
+                    "result": {
+                        "data_b64": b64_encode(&raw),
+                        "decompressed_bytes": raw.len(),
+                    }
+                }),
+                Err(err) => serde_json::json!({ "ok": false, "error": err }),
+            },
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        },
         WasmRequest::BuildCapabilities => serde_json::json!({
             "ok": true,
             "result": {
                 "enabled_llm_providers": LlmWireProvider::enabled_providers(),
                 "enabled_ddl_dialects": SqlDialect::enabled_dialects(),
+                "cold_zstd": cold_zstd_enabled(),
                 "preset_llm": compile_time_llm_preset(),
             }
         }),
@@ -501,5 +607,33 @@ mod tests {
             serde_json::from_str(&handle_json_request(&trunc_req.to_string())).unwrap();
         assert_eq!(trunc_res["ok"], false);
         assert!(trunc_res["error"].as_str().unwrap().contains("INV-S13"));
+
+        // 6. Pure Ring 1 Zstd frame compress/decompress over WASM ABI (RFC 8878)
+        let sample = "seekable zstd cold eventlog frame payload ".repeat(16);
+        let enc_b64 = super::b64_encode(sample.as_bytes());
+        let z_comp: serde_json::Value = serde_json::from_str(&handle_json_request(
+            &serde_json::json!({
+                "op": "zstd_compress_frame",
+                "data_b64": enc_b64
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(z_comp["ok"], true);
+        assert!(
+            z_comp["result"]["compressed_bytes"].as_u64().unwrap() * 3
+                < z_comp["result"]["decompressed_bytes"].as_u64().unwrap()
+        );
+        let z_decomp: serde_json::Value = serde_json::from_str(&handle_json_request(
+            &serde_json::json!({
+                "op": "zstd_decompress_frame",
+                "compressed_b64": z_comp["result"]["compressed_b64"]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(z_decomp["ok"], true);
+        let decoded_bytes = super::b64_decode(z_decomp["result"]["data_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded_bytes, sample.as_bytes());
     }
 }

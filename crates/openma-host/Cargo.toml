@@ -6,7 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["all-db", "all-llm", "all-bonds"]
+default = ["all-db", "all-llm", "all-bonds", "cold-zstd"]
+cold-zstd = ["openma-core/cold-zstd", "openma-storage/cold-zstd"]
 all-db = ["db-sqlite", "db-postgres", "db-mysql"]
 db-sqlite = ["openma-storage/db-sqlite"]
 db-postgres = ["openma-storage/db-postgres"]

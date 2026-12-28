@@ -6,7 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["all-llm", "all-ddl"]
+default = ["all-llm", "all-ddl", "cold-zstd"]
+cold-zstd = ["dep:ruzstd"]
 all-llm = ["llm-anthropic", "llm-openai", "llm-gemini"]
 llm-anthropic = []
 llm-openai = []
@@ -18,6 +19,7 @@ ddl-sqlite = []
 ddl-d1 = []
 
 [dependencies]
+ruzstd = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

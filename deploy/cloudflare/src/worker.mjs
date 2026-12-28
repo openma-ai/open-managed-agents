@@ -217,7 +217,12 @@ async function executeStatelessOffloadStep(env, msg) {
   let coldHydratedSegments = 0;
   let hotAfterSeq = baseSeq;
   if (blobPort && archivedSeq > baseSeq && head.archive_manifest_key) {
-    const cold = await readColdThreadEvents({ blobPort, head, afterSeq: baseSeq });
+    const cold = await readColdThreadEvents({
+      blobPort,
+      head,
+      afterSeq: baseSeq,
+      dispatchWasm,
+    });
     coldHydratedSegments = cold.coldSegmentsFetched;
     for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
     hotAfterSeq = Math.max(baseSeq, archivedSeq);
@@ -1020,6 +1025,7 @@ export class SessionDO {
                 head: t,
                 mode: "freeze",
                 nowMs,
+                dispatchWasm,
                 loadHotEvents: async (afterSeq) => {
                   const { results } = await this.doDb
                     .prepare(

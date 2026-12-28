@@ -393,7 +393,21 @@ async fn full_stack_s3_sigv4_auto_offload_dormant_freeze_and_lazy_hydrate_contro
                     }
                     *st.sigv4_requests.write().unwrap() += 1;
                     match st.objects.read().unwrap().get(&format!("{bucket}/{key}")) {
-                        Some(bytes) => (StatusCode::OK, bytes.clone()),
+                        Some(bytes) => {
+                            if let Some(range) = headers
+                                .get("range")
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.strip_prefix("bytes="))
+                                && let Some((a, b)) = range.split_once('-')
+                                && let (Ok(start), Ok(end)) =
+                                    (a.parse::<usize>(), b.parse::<usize>())
+                                && end < bytes.len()
+                                && start <= end
+                            {
+                                return (StatusCode::PARTIAL_CONTENT, bytes[start..=end].to_vec());
+                            }
+                            (StatusCode::OK, bytes.clone())
+                        }
                         None => (StatusCode::NOT_FOUND, Vec::new()),
                     }
                 },
@@ -701,4 +715,119 @@ async fn full_stack_s3_sigv4_auto_offload_dormant_freeze_and_lazy_hydrate_contro
     srv_task.abort();
     s3_srv.abort();
     let _ = std::fs::remove_dir_all(&workdir);
+}
+
+#[tokio::test]
+async fn seekable_zstd_multi_frame_range_pruning_on_local_fs_fetches_strictly_matching_frame() {
+    use openma_core::pomdp::{ColdSegmentEncoding, parse_seekable_zstd_footer};
+
+    let dir = std::env::temp_dir().join(format!(
+        "openma-v2-zstd-range-e2e-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let storage: Arc<dyn StoragePort> = Arc::new(
+        SqlxSqliteStorage::connect("sqlite::memory:")
+            .await
+            .expect("sqlite memory"),
+    );
+    let blobs: Arc<dyn BlobStorePort> =
+        Arc::new(LocalFsBlobStore::new(&dir).expect("local fs blobs"));
+    // Force 4 events per independent Seekable Zstd frame so 12 events pack into 3 frames.
+    let tiering = EventLogTieringService::new(storage.clone(), blobs.clone())
+        .with_seekable_frame_policy(1024 * 1024, 4);
+
+    let key = ThreadKey::new("ws_zstd", "sess_zstd", "main");
+    storage.ensure_thread(&key, 1_000).await.unwrap();
+
+    let mut inputs = Vec::new();
+    for seq in 1..=12u64 {
+        let etype = match seq {
+            1..=4 => "user.message",
+            5..=8 => "agent.tool_result",
+            _ => "agent.message",
+        };
+        inputs.push(NewEventInput {
+            event_id: format!("ev_z_{seq}"),
+            event_type: etype.to_string(),
+            dedupe_key: None,
+            payload: serde_json::json!({
+                "seq": seq,
+                "text": "structured repetitive tool observation payload ".repeat(12),
+            }),
+            is_user_input: seq == 1,
+            created_at_ms: 1_000 + (seq as i64) * 10,
+        });
+    }
+    storage
+        .append_user_events(&key, 0, &inputs, 2_000)
+        .await
+        .unwrap();
+    let lease = storage
+        .acquire_lease(&key, 0, "ctrl_z", 2_010, 10_000)
+        .await
+        .unwrap();
+    storage
+        .settle_thread(&key, "ctrl_z", lease.epoch, 12, 1, 2_020)
+        .await
+        .unwrap();
+
+    // Freeze dormant thread into a single 3-frame `.jsonl.zst` Seekable Zstd object
+    let frozen = tiering
+        .freeze_dormant_thread(&key, 3_000)
+        .await
+        .unwrap()
+        .expect("freeze must produce seekable zstd archive");
+    assert_eq!(frozen.encoding, ColdSegmentEncoding::SeekableZstd);
+    assert!(frozen.segment_blob_key.ends_with(".jsonl.zst"));
+    assert_eq!(frozen.frame_count, 3);
+    assert!(
+        frozen.compressed_size_bytes * 3 < frozen.uncompressed_size_bytes,
+        "expected >3x compression ratio (compressed={}, uncompressed={})",
+        frozen.compressed_size_bytes,
+        frozen.uncompressed_size_bytes
+    );
+
+    // Raw blob on LocalFs carries a standard RFC 8878 Zstd Seekable Format footer (`0x8F92EAB1`)
+    let raw_archive = blobs
+        .get_blob(&frozen.segment_blob_key)
+        .await
+        .unwrap()
+        .expect("archive exists");
+    let seek_table = parse_seekable_zstd_footer(&raw_archive).unwrap();
+    assert_eq!(seek_table.len(), 3);
+
+    // Filtered read for `agent.tool_result` reads ONLY Frame 1 via LocalFs `get_blob_range`,
+    // skipping Frames 0 & 2 completely and fetching strictly fewer bytes than the whole object!
+    let filter = vec!["agent.tool_result".to_string()];
+    let filtered = tiering
+        .read_thread_events_tiered(&key, 0, Some(&filter))
+        .await
+        .unwrap();
+    assert_eq!(filtered.cold_segments_fetched, 1);
+    assert_eq!(filtered.cold_frames_fetched, 1);
+    assert_eq!(filtered.skipped_frames_by_zone_map, 2);
+    assert!(filtered.cold_bytes_fetched > 0);
+    assert!(
+        filtered.cold_bytes_fetched < frozen.compressed_size_bytes,
+        "Range read must transfer strictly fewer bytes than whole segment ({} < {})",
+        filtered.cold_bytes_fetched,
+        frozen.compressed_size_bytes
+    );
+    let seqs: Vec<u64> = filtered.events.iter().map(|e| e.thread_seq).collect();
+    assert_eq!(seqs, vec![5, 6, 7, 8]);
+
+    // Tail read (`after_seq = 8`) skips Frames 0 & 1 and fetches ONLY Frame 2!
+    let tail = tiering
+        .read_thread_events_tiered(&key, 8, None)
+        .await
+        .unwrap();
+    assert_eq!(tail.cold_frames_fetched, 1);
+    assert_eq!(tail.skipped_frames_by_zone_map, 2);
+    assert_eq!(
+        tail.events.iter().map(|e| e.thread_seq).collect::<Vec<_>>(),
+        vec![9, 10, 11, 12]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

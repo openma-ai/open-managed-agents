@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use openma_storage::{
-    BlobMeta, BlobStorePort, InMemoryBlobStore, LocalFsBlobStore, StorageError, validate_blob_key,
+    BlobMeta, BlobStorePort, InMemoryBlobStore, LocalFsBlobStore, StorageError, slice_blob_range,
+    validate_blob_key,
 };
 use reqwest::Method;
 use sha2::{Digest, Sha256};
@@ -317,6 +318,46 @@ impl BlobStorePort for S3CompatibleBlobStore {
         Ok(Some(data.to_vec()))
     }
 
+    async fn get_blob_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let norm = validate_blob_key(key)?;
+        if length == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let end = offset
+            .checked_add(length)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| StorageError::Backend("S3 Range end overflow".into()))?;
+        let range_header = format!("bytes={offset}-{end}");
+        let resp = self
+            .send_signed(Method::GET, &norm, None, &[("range", &range_header)])
+            .await?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if status.as_u16() != 206 && !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(StorageError::Backend(format!(
+                "S3 Range GET `{norm}` ({range_header}) failed with HTTP {status}: {text}"
+            )));
+        }
+        let data = resp
+            .bytes()
+            .await
+            .map_err(|e| StorageError::Backend(format!("S3 Range GET body read failed: {e}")))?;
+        if status.as_u16() == 206 {
+            Ok(Some(data.to_vec()))
+        } else {
+            // Fallback when a proxy/origin ignores Range and returns full 200 OK body
+            slice_blob_range(&data, offset, length).map(Some)
+        }
+    }
+
     async fn head_blob(&self, key: &str) -> Result<Option<BlobMeta>, StorageError> {
         let norm = validate_blob_key(key)?;
         let resp = self.send_signed(Method::HEAD, &norm, None, &[]).await?;
@@ -573,7 +614,24 @@ mod tests {
                         }
                         let full = format!("{bucket}/{key}");
                         match st.objects.read().unwrap().get(&full) {
-                            Some(bytes) => (StatusCode::OK, bytes.clone()),
+                            Some(bytes) => {
+                                if let Some(range) = headers
+                                    .get("range")
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.strip_prefix("bytes="))
+                                    && let Some((a, b)) = range.split_once('-')
+                                    && let (Ok(start), Ok(end)) =
+                                        (a.parse::<usize>(), b.parse::<usize>())
+                                    && end < bytes.len()
+                                    && start <= end
+                                {
+                                    return (
+                                        StatusCode::PARTIAL_CONTENT,
+                                        bytes[start..=end].to_vec(),
+                                    );
+                                }
+                                (StatusCode::OK, bytes.clone())
+                            }
                             None => (StatusCode::NOT_FOUND, Vec::new()),
                         }
                     },
@@ -665,13 +723,20 @@ mod tests {
             .unwrap();
         assert_eq!(meta.size_bytes, 10);
 
-        // GET & HEAD roundtrip
+        // GET, Range GET & HEAD roundtrip
         let fetched = store
             .get_blob("events/ws/s/main/seg-1-4.jsonl")
             .await
             .unwrap()
             .expect("object exists");
         assert_eq!(fetched, b"{\"seq\":1}\n");
+
+        let partial = store
+            .get_blob_range("events/ws/s/main/seg-1-4.jsonl", 2, 5)
+            .await
+            .unwrap()
+            .expect("range exists");
+        assert_eq!(partial, b"seq\":");
 
         let head = store
             .head_blob("events/ws/s/main/seg-1-4.jsonl")
