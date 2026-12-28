@@ -22,7 +22,13 @@
  */
 
 import { Hono } from "hono";
-import { offloadThreadEvents, readColdThreadEvents } from "./blob-port.mjs";
+import {
+  externalizeEventPayloads,
+  hydrateEventPayloads,
+  offloadThreadEvents,
+  readColdThreadEvents,
+  resolveClaimCheckThreshold,
+} from "./blob-port.mjs";
 
 export const CORS_HEADERS = {
   "access-control-allow-origin": "*",
@@ -257,6 +263,7 @@ export function createKernelApp(adapter) {
     ensureReady = null,
     getStorage,
     getBlobPort = () => null,
+    getClaimCheckThreshold = () => resolveClaimCheckThreshold(env),
     afterUserEventsAppend = null,
     healthAliases = [],
     blobMissingMessage = "Configure a BlobPort backend (R2 / S3 / Vercel Blob) to enable cold offloading",
@@ -485,9 +492,32 @@ export function createKernelApp(adapter) {
         `cannot append events to archived thread '${threadId}'`,
       );
     }
+
+    // Optional Northbound OSS-First Zstd Claim-Check: when a BlobPort is attached, offload
+    // oversized payloads directly to OSS BEFORE the Southbound SQL CAS transaction so hot DB
+    // rows strictly store compact envelopes + `blob_ref` pointers. NO-OP when BlobPort is null.
+    const blobPort = getBlobPort(c);
+    const claimCheckBytes = blobPort ? getClaimCheckThreshold(c) : null;
+    const { events: southboundInputs } = blobPort && claimCheckBytes
+      ? await externalizeEventPayloads({
+          blobPort,
+          workspaceId: principal.workspaceId,
+          sessionId,
+          threadId,
+          events: inputs,
+          thresholdBytes: claimCheckBytes,
+          dispatchWasm,
+        })
+      : { events: inputs };
+
     let appendResult;
     try {
-      appendResult = await hotStore.appendUserEvents(threadId, inputs, now, "user_events_ingress");
+      appendResult = await hotStore.appendUserEvents(
+        threadId,
+        southboundInputs,
+        now,
+        "user_events_ingress",
+      );
     } catch (err) {
       if (err instanceof KernelHttpError) throw err;
       return errorResp(409, "conflict", String(err?.message || err));
@@ -546,6 +576,8 @@ export function createKernelApp(adapter) {
 
     const hotStore = storage.forSession(principal.workspaceId, sessionId);
     const blobPort = getBlobPort(c);
+    const rawHydrate = (url.searchParams.get("hydrate_blobs") || "true").trim().toLowerCase();
+    const hydrateBlobs = !["0", "false", "no", "off"].includes(rawHydrate);
     let rows = [];
     if (threadId) {
       const afterSeq = Number(url.searchParams.get("after_seq") ?? watermarks[threadId] ?? 0);
@@ -559,8 +591,11 @@ export function createKernelApp(adapter) {
         for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
         hotAfterSeq = Math.max(afterSeq, Number(head.archived_seq));
       }
-      for (const ev of await hotStore.listThreadEvents(threadId, hotAfterSeq, fetchCap)) {
-        bySeq.set(Number(ev.thread_seq), ev);
+      // Northbound OSS-First fast path: skip hot SQL completely when thread is fully archived/frozen!
+      if (!head || hotAfterSeq < Number(head.applied_seq ?? 0)) {
+        for (const ev of await hotStore.listThreadEvents(threadId, hotAfterSeq, fetchCap)) {
+          bySeq.set(Number(ev.thread_seq), ev);
+        }
       }
       rows = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
     } else {
@@ -579,7 +614,12 @@ export function createKernelApp(adapter) {
       rows.reverse();
     }
     const hasMore = rows.length > limit;
-    const pageData = hasMore ? rows.slice(0, limit) : rows;
+    let pageData = hasMore ? rows.slice(0, limit) : rows;
+    if (blobPort && hydrateBlobs) {
+      pageData = (
+        await hydrateEventPayloads({ blobPort, events: pageData, dispatchWasm })
+      ).events;
+    }
     const nextWm = { ...watermarks };
     for (const ev of pageData) {
       nextWm[ev.thread_id] = Math.max(Number(nextWm[ev.thread_id] ?? 0), ev.thread_seq);
@@ -613,10 +653,13 @@ export function createKernelApp(adapter) {
     }
     const hotStore = storage.forSession(principal.workspaceId, sessionId);
     const blobPort = getBlobPort(c);
-    const events = await readSessionEventsViaHotStore(hotStore, watermarks, 1000, {
+    let events = await readSessionEventsViaHotStore(hotStore, watermarks, 1000, {
       blobPort,
       dispatchWasm,
     });
+    if (blobPort) {
+      events = (await hydrateEventPayloads({ blobPort, events, dispatchWasm })).events;
+    }
     const sseBody = events
       .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
       .join("");
@@ -661,10 +704,15 @@ export function createKernelApp(adapter) {
       for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
       hotAfterSeq = Math.max(afterSeq, Number(head.archived_seq));
     }
-    for (const ev of await hotStore.listThreadEvents(threadId, hotAfterSeq, 1000)) {
-      bySeq.set(Number(ev.thread_seq), ev);
+    if (!head || hotAfterSeq < Number(head.applied_seq ?? 0)) {
+      for (const ev of await hotStore.listThreadEvents(threadId, hotAfterSeq, 1000)) {
+        bySeq.set(Number(ev.thread_seq), ev);
+      }
     }
-    const events = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
+    let events = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
+    if (blobPort) {
+      events = (await hydrateEventPayloads({ blobPort, events, dispatchWasm })).events;
+    }
     const sseBody = events
       .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
       .join("");
@@ -870,6 +918,32 @@ export function createKernelApp(adapter) {
         Number(afterCmp.last_input_seq),
         now + 2,
       );
+      // Optional Northbound OSS-First post-compaction offload: whenever a BlobPort is attached
+      // (and `auto_offload !== false`), immediately flush `<= base_seq` to Seekable Zstd in OSS
+      // and GC hot SQL so Southbound DB strictly retains ONLY the compact active window!
+      let finalHead = settledHead;
+      let offload = null;
+      if (blobPort && req?.auto_offload !== false && Number(settledHead.base_seq ?? 0) > Number(settledHead.archived_seq ?? 0)) {
+        try {
+          const offRes = await offloadThreadEvents({
+            blobPort,
+            head: settledHead,
+            mode: "active",
+            nowMs: now + 3,
+            dispatchWasm,
+            loadHotEvents: (afterSeq) => hotStore.listThreadEvents(threadId, afterSeq, 2000),
+            commitArchiveWatermark: (exp, next, manifestKey, isFreeze, ts) =>
+              hotStore.commitArchiveWatermark(threadId, exp, next, manifestKey, isFreeze, ts),
+            gcArchivedEvents: () => hotStore.gcArchivedEvents(threadId),
+          });
+          if (offRes?.offloaded) {
+            offload = offRes;
+            finalHead = offRes.head || settledHead;
+          }
+        } catch {
+          // Best-effort offload; compacted history remains safely in Southbound DB (INV-S14).
+        }
+      }
       const extra = hotStore.mode ? { hot_store_mode: hotStore.mode } : {};
       return jsonResp({
         compacted: true,
@@ -877,7 +951,8 @@ export function createKernelApp(adapter) {
         compacted_through_seq: settledSeq,
         compacted_events: slice.length,
         summary,
-        head: settledHead,
+        head: finalHead,
+        offload,
         ...extra,
       });
     } catch (err) {

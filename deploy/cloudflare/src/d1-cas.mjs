@@ -9,7 +9,7 @@
  */
 
 export const SQL_ACQUIRE_LEASE =
-  "UPDATE session_thread_leases SET epoch = epoch + 1, owner_id = ?, lease_expires_at_ms = ?, last_heartbeat_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND epoch = ? AND lease_expires_at_ms <= ?";
+  "UPDATE session_thread_leases SET epoch = epoch + 1, owner_id = ?, lease_expires_at_ms = ?, last_heartbeat_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND epoch = ? AND (owner_id IS NULL OR lease_expires_at_ms <= ?)";
 
 export const SQL_INSERT_EVENT =
   "INSERT INTO session_events (workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";

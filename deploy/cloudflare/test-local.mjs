@@ -819,8 +819,121 @@ async function main() {
   assert.equal(outSummary.active_outcome?.outcome_id, "out_cf_smoke");
   assert.equal(outSummary.active_outcome?.max_iterations, 2);
 
+  // 12. Verify Northbound OSS-First Zstd Claim-Check + Post-Compaction Auto-Offload on SessionDO SQLite + R2
+  const bigOutput = "Cloudflare R2 Northbound OSS-First tool result payload ".repeat(300);
+  assert.ok(bigOutput.length > 15_000);
+  const bigRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/events", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({
+        thread_id: "main",
+        events: [
+          {
+            type: "user.custom_tool_result",
+            payload: { call_id: "cf_big_call", tool_name: "read_file", output: bigOutput },
+          },
+        ],
+      }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(bigRes.status, 201);
+  const bigJson = await bigRes.json();
+  const bigSeq = bigJson.events[0].thread_seq;
+
+  // Inspect raw Southbound SessionDO SQLite row: MUST be compact (< 1.5 KiB) with `blob_ref` + `call_id`!
+  const shardB = env.SESSION_DO.shards.get("default:sess_b");
+  const rawDoRow = shardB.sqliteDb
+    .prepare("SELECT payload_json FROM session_events WHERE thread_id = 'main' AND thread_seq = ?")
+    .get(bigSeq);
+  assert.ok(rawDoRow.payload_json.length < 1500, "Southbound SessionDO SQLite row must stay strictly compact");
+  const parsedDoPayload = JSON.parse(rawDoRow.payload_json);
+  assert.equal(parsedDoPayload.externalized, true);
+  assert.equal(parsedDoPayload.call_id, "cf_big_call");
+  assert.ok(parsedDoPayload.blob_ref.key.endsWith(".json.zst"));
+  assert.ok(r2.map.has(parsedDoPayload.blob_ref.key), "Claim-Check .json.zst payload must live in R2");
+
+  // Northbound default GET restores exact lossless 16 KiB payload; `?hydrate_blobs=false` returns compact preview!
+  const hydratedB = await (
+    await worker.fetch(
+      new Request(`https://cf.test/v1/sessions/sess_b/events?thread_id=main&after_seq=${bigSeq - 1}`, {
+        headers: auth,
+      }),
+      env,
+      execCtx,
+    )
+  ).json();
+  assert.equal(hydratedB.data[0].payload.output, bigOutput);
+  const compactB = await (
+    await worker.fetch(
+      new Request(
+        `https://cf.test/v1/sessions/sess_b/events?thread_id=main&after_seq=${bigSeq - 1}&hydrate_blobs=false`,
+        { headers: auth },
+      ),
+      env,
+      execCtx,
+    )
+  ).json();
+  assert.equal(compactB.data[0].payload.externalized, true);
+  assert.ok(typeof compactB.data[0].payload.blob_ref.preview === "string");
+
+  // Settle sess_b via Queue, then `POST /compact` -> auto-offloads `<= base_seq` to R2 Seekable Zstd
+  // leaving ONLY the compact `session.compaction` row (1 hot row!) inside Southbound SessionDO SQLite!
+  if (queueMessages.length > 0) {
+    await worker.queue(
+      {
+        messages: queueMessages.splice(0).map((body) => ({
+          body,
+          ack: () => {},
+          retry: () => {
+            throw new Error("queue retry unexpected");
+          },
+        })),
+      },
+      env,
+    );
+  }
+  const cmpRes = await worker.fetch(
+    new Request("https://cf.test/v1/sessions/sess_b/compact", {
+      method: "POST",
+      headers: jsonAuth,
+      body: JSON.stringify({ thread_id: "main" }),
+    }),
+    env,
+    execCtx,
+  );
+  assert.equal(cmpRes.status, 200);
+  const cmpJson = await cmpRes.json();
+  assert.equal(cmpJson.compacted, true);
+  assert.equal(cmpJson.offload?.offloaded, true);
+  assert.equal(cmpJson.offload?.encoding, "seekable_zstd");
+  assert.equal(cmpJson.head.archived_seq, cmpJson.head.base_seq);
+  const remainingHotB = Number(
+    shardB.sqliteDb
+      .prepare("SELECT COUNT(*) AS cnt FROM session_events WHERE thread_id = 'main'")
+      .get().cnt,
+  );
+  assert.equal(
+    remainingHotB,
+    1,
+    "After compaction + auto-offload, Southbound SessionDO SQLite MUST keep ONLY the 1 compact session.compaction row!",
+  );
+
+  // Full Northbound GET across R2 Seekable Zstd + Claim-Check still restores exact lossless bigOutput!
+  const fullAfterCmp = await (
+    await worker.fetch(
+      new Request("https://cf.test/v1/sessions/sess_b/events?thread_id=main", { headers: auth }),
+      env,
+      execCtx,
+    )
+  ).json();
+  const restoredBig = fullAfterCmp.data.find((e) => e.thread_seq === bigSeq);
+  assert.equal(restoredBig?.payload?.output, bigOutput);
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok`,
   );
 }
 

@@ -133,6 +133,33 @@ impl CompactionPolicy {
 /// offloaded via Claim-Check (`BlobRef`) to `BlobStorePort` before SQL persistence.
 pub const EXTERNAL_PAYLOAD_THRESHOLD_BYTES: usize = 32_768;
 
+/// Default Northbound OSS-First Claim-Check threshold (8 KiB) when an optional `BlobStorePort`
+/// is attached, keeping Southbound DB rows strictly small & bounded.
+pub const DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES: usize = 8_192;
+
+/// Maximum UTF-8 characters stored inline in `BlobRef::preview` for compact Southbound reads.
+pub const CLAIM_CHECK_PREVIEW_MAX_CHARS: usize = 512;
+
+/// Encoding of an externalized Claim-Check event payload stored in `BlobStorePort`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlobRefEncoding {
+    /// Legacy uncompressed JSON UTF-8 bytes (`.json`).
+    #[default]
+    Json,
+    /// RFC 8878 Zstandard-compressed JSON bytes (`.json.zst`).
+    ZstdJson,
+}
+
+impl BlobRefEncoding {
+    pub const fn file_extension(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::ZstdJson => "json.zst",
+        }
+    }
+}
+
 /// Deterministic control-plane snapshot embedded inside `session.compaction` payloads.
 ///
 /// Guarantees that when historical events `<= base_seq` are compacted or physically offloaded
@@ -152,13 +179,177 @@ fn default_window_gen() -> u64 {
     1
 }
 
-/// Content-addressed Claim-Check pointer replacing oversized inline event payloads (`> 32 KiB`).
+/// Content-addressed Claim-Check pointer replacing oversized inline event payloads.
+/// Stored in Southbound DB so hot SQL rows remain compact while lossless payloads live in OSS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobRef {
     pub key: String,
     pub sha256: String,
     pub size_bytes: u64,
     pub preview: String,
+    #[serde(default)]
+    pub encoding: BlobRefEncoding,
+    #[serde(default)]
+    pub uncompressed_size_bytes: u64,
+}
+
+/// Returns `true` iff `event_type` is eligible for Northbound OSS-First Claim-Check externalization.
+/// Control-plane, checkpoint, status, and outcome-verdict events ALWAYS stay inline in Southbound DB.
+pub fn is_claim_check_eligible_event_type(event_type: &str) -> bool {
+    if event_type == "session.compaction"
+        || event_type.starts_with("session.status_")
+        || event_type.starts_with("session.thread_")
+        || event_type == "user.compact"
+        || event_type == "user.interrupt"
+        || event_type == "user.define_outcome"
+        || event_type.starts_with("span.")
+    {
+        return false;
+    }
+    true
+}
+
+/// Deterministic content-addressed object key for an externalized Claim-Check payload under the
+/// session/thread prefix (`payloads/{ws}/{sess}/{thread}/{digest}.{ext}`).
+pub fn claim_check_blob_key(
+    workspace_id: &str,
+    session_id: &str,
+    thread_id: &str,
+    digest_hex: &str,
+    encoding: BlobRefEncoding,
+) -> String {
+    use crate::pomdp::tiering::sanitize_key_component;
+    format!(
+        "payloads/{}/{}/{}/{}.{}",
+        sanitize_key_component(workspace_id),
+        sanitize_key_component(session_id),
+        sanitize_key_component(thread_id),
+        sanitize_key_component(digest_hex),
+        encoding.file_extension(),
+    )
+}
+
+/// Preserves essential Southbound control-plane fields on the compact Claim-Check envelope so
+/// tool correlation, shields, epochs, and delegation work without hydrating oversized blobs.
+pub fn extract_claim_check_control_meta(payload: &serde_json::Value) -> serde_json::Value {
+    const CONTROL_KEYS: &[&str] = &[
+        "call_id",
+        "tool_use_id",
+        "tool_name",
+        "name",
+        "is_error",
+        "ok",
+        "status",
+        "epoch",
+        "owner_id",
+        "turn_id",
+        "outcome_id",
+        "iteration",
+        "child_thread_id",
+        "parent_thread_id",
+        "thread_id",
+    ];
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = payload.as_object() {
+        for &k in CONTROL_KEYS {
+            if let Some(v) = obj.get(k) {
+                out.insert(k.to_string(), v.clone());
+            }
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
+/// Extracts a bounded UTF-8-safe human preview for Southbound compact envelopes & lightweight reads.
+pub fn build_claim_check_preview(payload: &serde_json::Value, max_chars: usize) -> String {
+    let raw = payload
+        .get("text")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            payload
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| payload.get("output").and_then(|v| v.as_str()))
+        .or_else(|| payload.get("result").and_then(|v| v.as_str()))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| serde_json::to_string(payload).unwrap_or_default());
+    let limit = max_chars.max(16);
+    if raw.chars().count() <= limit {
+        return raw;
+    }
+    let mut out: String = raw.chars().take(limit.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+/// Pure Ring 1 Northbound OSS-First Claim-Check encoder:
+/// Returns `Ok(None)` if the event is control-plane, already externalized, or `<= threshold_bytes`.
+/// Otherwise encodes the lossless JSON payload (Zstd-compressed when `cold-zstd` is enabled) and
+/// returns `(blob_key, blob_bytes, blob_ref, compact_southbound_payload)`.
+pub fn encode_claim_check_payload(
+    workspace_id: &str,
+    session_id: &str,
+    thread_id: &str,
+    event_type: &str,
+    payload: &serde_json::Value,
+    threshold_bytes: usize,
+) -> Result<Option<(String, Vec<u8>, BlobRef, serde_json::Value)>, &'static str> {
+    use crate::pomdp::tiering::{cold_zstd_enabled, fnv128_hex, zstd_compress_frame};
+
+    if threshold_bytes == 0
+        || !is_claim_check_eligible_event_type(event_type)
+        || extract_blob_ref(payload).is_some()
+    {
+        return Ok(None);
+    }
+    let raw = serde_json::to_vec(payload).map_err(|_| "failed to serialize event payload")?;
+    if raw.len() <= threshold_bytes {
+        return Ok(None);
+    }
+
+    let uncompressed_size_bytes = raw.len() as u64;
+    let (encoding, stored_bytes) = if cold_zstd_enabled() {
+        (BlobRefEncoding::ZstdJson, zstd_compress_frame(&raw)?)
+    } else {
+        (BlobRefEncoding::Json, raw)
+    };
+    let digest = fnv128_hex(&stored_bytes);
+    let key = claim_check_blob_key(workspace_id, session_id, thread_id, &digest, encoding);
+    let blob_ref = BlobRef {
+        key: key.clone(),
+        sha256: digest,
+        size_bytes: stored_bytes.len() as u64,
+        preview: build_claim_check_preview(payload, CLAIM_CHECK_PREVIEW_MAX_CHARS),
+        encoding,
+        uncompressed_size_bytes,
+    };
+    let compact_payload =
+        make_blob_ref_payload(&blob_ref, extract_claim_check_control_meta(payload));
+    Ok(Some((key, stored_bytes, blob_ref, compact_payload)))
+}
+
+/// Pure Ring 1 Northbound Claim-Check decoder:
+/// Verifies fail-closed FNV-128 integrity digest (when 32-char FNV-128 hex), decompresses Zstd if
+/// `BlobRefEncoding::ZstdJson`, and restores the exact lossless JSON `Value`.
+pub fn decode_claim_check_payload(
+    blob_ref: &BlobRef,
+    bytes: &[u8],
+) -> Result<serde_json::Value, &'static str> {
+    use crate::pomdp::tiering::{fnv128_hex, zstd_decompress_all};
+
+    if blob_ref.sha256.len() == 32 && blob_ref.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let actual = fnv128_hex(bytes);
+        if actual != blob_ref.sha256 {
+            return Err("claim-check blob integrity digest mismatch");
+        }
+    }
+    let raw = match blob_ref.encoding {
+        BlobRefEncoding::Json => bytes.to_vec(),
+        BlobRefEncoding::ZstdJson => zstd_decompress_all(bytes)?,
+    };
+    serde_json::from_slice(&raw).map_err(|_| "corrupt JSON in claim-check blob payload")
 }
 
 /// Extracts the latest structured `CompactionCheckpoint` from durable `session.compaction` events.
@@ -799,16 +990,76 @@ mod tests {
         assert_eq!(ep.budget.spent_steps, 15);
         assert_eq!(ep.budget.spent_cost_picodollars, 4_000_000_000);
 
-        // Claim-Check BlobRef helper round-trip
+        // Claim-Check BlobRef helper round-trip (legacy JSON compat + Zstd Claim-Check codec)
         let br = BlobRef {
             key: "ws_1/blobs/sha256/abc123".into(),
             sha256: "abc123".into(),
             size_bytes: 65_536,
             preview: "head preview...".into(),
+            encoding: BlobRefEncoding::Json,
+            uncompressed_size_bytes: 65_536,
         };
         let wrapped = make_blob_ref_payload(&br, serde_json::json!({ "call_id": "c_big" }));
         assert_eq!(wrapped["externalized"], true);
         assert_eq!(wrapped["call_id"], "c_big");
         assert_eq!(extract_blob_ref(&wrapped), Some(br));
+
+        // Oversized tool_result externalizes to Zstd Claim-Check while keeping control fields inline
+        let big_payload = serde_json::json!({
+            "call_id": "call_99",
+            "tool_name": "read_file",
+            "is_error": false,
+            "output": "line of source code for zstd claim-check compression\n".repeat(300)
+        });
+        let ext = encode_claim_check_payload(
+            "ws_1",
+            "sess_1",
+            "main",
+            "agent.tool_result",
+            &big_payload,
+            1024,
+        )
+        .unwrap()
+        .expect("oversized tool_result must externalize");
+        let (blob_key, blob_bytes, blob_ref, compact_env) = ext;
+        assert!(blob_key.starts_with("payloads/ws_1/sess_1/main/"));
+        assert_eq!(compact_env["externalized"], true);
+        assert_eq!(compact_env["call_id"], "call_99");
+        assert_eq!(compact_env["tool_name"], "read_file");
+        assert!(
+            serde_json::to_vec(&compact_env).unwrap().len() < 1200,
+            "Southbound DB envelope must stay strictly compact"
+        );
+        #[cfg(feature = "cold-zstd")]
+        {
+            assert_eq!(blob_ref.encoding, BlobRefEncoding::ZstdJson);
+            assert!(blob_key.ends_with(".json.zst"));
+            assert!(blob_bytes.len() * 5 < blob_ref.uncompressed_size_bytes as usize);
+        }
+        let restored = decode_claim_check_payload(&blob_ref, &blob_bytes).unwrap();
+        assert_eq!(restored, big_payload);
+
+        // Tamper detection fails closed
+        let mut tampered = blob_bytes.clone();
+        tampered[0] ^= 0xFF;
+        assert!(decode_claim_check_payload(&blob_ref, &tampered).is_err());
+
+        // Control-plane `session.compaction` is NEVER externalized even if huge
+        let huge_cmp = serde_json::json!({
+            "summary": "x".repeat(20_000),
+            "checkpoint": cp
+        });
+        assert!(
+            encode_claim_check_payload(
+                "ws_1",
+                "sess_1",
+                "main",
+                "session.compaction",
+                &huge_cmp,
+                1024,
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }

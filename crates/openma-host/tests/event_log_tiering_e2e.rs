@@ -831,3 +831,191 @@ async fn seekable_zstd_multi_frame_range_pruning_on_local_fs_fetches_strictly_ma
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn northbound_oss_first_claim_check_keeps_southbound_db_compact_and_optional_when_disabled() {
+    use openma_core::pomdp::extract_blob_ref;
+    use openma_host::api::{AppState, build_router};
+    use openma_host::auth::ApiKeyAuthShell;
+
+    // 1. With optional BlobStore attached (OSS-First ON): oversized payload goes straight to OSS
+    //    (Zstd Claim-Check), Southbound SQL stores ONLY the compact envelope + control metadata,
+    //    while Northbound API transparently hydrates lossless full payload by default!
+    let storage: Arc<dyn StoragePort> = Arc::new(
+        SqlxSqliteStorage::connect("sqlite::memory:")
+            .await
+            .expect("sqlite memory"),
+    );
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(InMemoryBlobStore::new());
+    let api_key = "oma_oss_first";
+    let auth = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_of", "op"));
+    let state = AppState::new(storage.clone(), auth)
+        .with_blob_store(blobs.clone())
+        .with_claim_check_threshold(Some(1024));
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+    let agt: serde_json::Value = http
+        .post(format!("{base}/v1/agents"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "name": "OSS First Agent",
+            "provider": "local-demo",
+            "model": "local-demo-v2"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sess: serde_json::Value = http
+        .post(format!("{base}/v1/sessions"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({ "agent_id": agt["agent_id"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["session_id"].as_str().unwrap().to_string();
+    let huge_text = "Northbound OSS-First lossless document payload ".repeat(400);
+    assert!(huge_text.len() > 15_000);
+
+    let post_res = http
+        .post(format!("{base}/v1/sessions/{sid}/events"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "thread_id": "main",
+            "events": [{
+                "type": "user.custom_tool_result",
+                "payload": {
+                    "call_id": "call_big_1",
+                    "tool_name": "read_file",
+                    "output": huge_text
+                }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_res.status(), 201);
+
+    // Direct Southbound DB check: SQLite row MUST be compact (< 1.5 KiB) with `blob_ref` + `call_id`!
+    let key = ThreadKey::new("ws_of", &sid, "main");
+    let raw_sql_events = storage.list_thread_events(&key, 0).await.unwrap();
+    assert_eq!(raw_sql_events.len(), 1);
+    let sql_payload_bytes = serde_json::to_vec(&raw_sql_events[0].payload).unwrap();
+    assert!(
+        sql_payload_bytes.len() < 1500,
+        "Southbound SQL must hold only compact Claim-Check envelope, got {} bytes",
+        sql_payload_bytes.len()
+    );
+    assert_eq!(raw_sql_events[0].payload["externalized"], true);
+    assert_eq!(raw_sql_events[0].payload["call_id"], "call_big_1");
+    let br = extract_blob_ref(&raw_sql_events[0].payload).expect("blob_ref present in SQL");
+    assert!(br.key.ends_with(".json.zst"));
+    assert!(br.size_bytes * 5 < br.uncompressed_size_bytes);
+
+    // Southbound `hydrate_window_for_inference` keeps the window compact (does NOT pull raw 18 KiB blob)!
+    let tiering = EventLogTieringService::new(storage.clone(), blobs.clone());
+    let win = tiering.hydrate_window_for_inference(&key).await.unwrap();
+    assert_eq!(win.active_events.len(), 1);
+    assert_eq!(win.active_events[0].payload["externalized"], true);
+
+    // Northbound default GET (`hydrate_blobs=true`): 100% lossless restoration from OSS!
+    let full_get: serde_json::Value = http
+        .get(format!("{base}/v1/sessions/{sid}/events"))
+        .header("x-api-key", api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(full_get["data"][0]["payload"]["call_id"], "call_big_1");
+    assert_eq!(full_get["data"][0]["payload"]["output"], huge_text);
+
+    // Northbound lightweight GET (`?hydrate_blobs=false`): compact preview + blob_ref without blob fetch!
+    let compact_get: serde_json::Value = http
+        .get(format!("{base}/v1/sessions/{sid}/events?hydrate_blobs=false"))
+        .header("x-api-key", api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compact_get["data"][0]["payload"]["externalized"], true);
+    assert!(compact_get["data"][0]["payload"]["blob_ref"]["preview"].is_string());
+
+    srv.abort();
+
+    // 2. Optional OSS OFF (`AppState::new` without `with_blob_store`): 100% graceful DB-First fallback!
+    let storage2: Arc<dyn StoragePort> = Arc::new(
+        SqlxSqliteStorage::connect("sqlite::memory:")
+            .await
+            .expect("sqlite memory"),
+    );
+    let auth2 = Arc::new(ApiKeyAuthShell::new().with_key(api_key, "ws_db", "op"));
+    let state2 = AppState::new(storage2.clone(), auth2);
+    assert!(state2.claim_check_threshold_bytes.is_none());
+    let app2 = build_router(state2);
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let srv2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, app2).await;
+    });
+    let base2 = format!("http://{addr2}");
+    let agt2: serde_json::Value = http
+        .post(format!("{base2}/v1/agents"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "name": "DB Only Agent",
+            "provider": "local-demo",
+            "model": "local-demo-v2"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sess2: serde_json::Value = http
+        .post(format!("{base2}/v1/sessions"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({ "agent_id": agt2["agent_id"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid2 = sess2["session_id"].as_str().unwrap().to_string();
+    let post2 = http
+        .post(format!("{base2}/v1/sessions/{sid2}/events"))
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "thread_id": "main",
+            "events": [{ "type": "user.message", "payload": { "text": huge_text } }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post2.status(), 201);
+    let raw_sql2 = storage2
+        .list_thread_events(&ThreadKey::new("ws_db", &sid2, "main"), 0)
+        .await
+        .unwrap();
+    assert_eq!(raw_sql2[0].payload["text"], huge_text);
+    assert!(extract_blob_ref(&raw_sql2[0].payload).is_none());
+
+    srv2.abort();
+}

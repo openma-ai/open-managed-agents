@@ -103,6 +103,10 @@ pub struct ControllerConfig {
     /// When set and a `BlobStorePort` is attached, quiescent idle threads older than this threshold
     /// are periodically frozen to 0 hot SQL rows.
     pub dormant_freeze_after: Option<Duration>,
+    /// Optional Northbound OSS-First Zstd Claim-Check byte threshold (`OPENMA_CLAIM_CHECK_BYTES`).
+    /// Active ONLY when a `BlobStorePort` is attached (`with_blob_store`); defaults to 8 KiB when
+    /// attached, `None` when OSS is unconfigured or explicitly disabled (`0`).
+    pub claim_check_threshold_bytes: Option<usize>,
 }
 
 /// Default in-memory hot-wait duration for resident `openma-host` controllers before
@@ -126,6 +130,7 @@ impl Default for ControllerConfig {
             compaction: CompactionPolicy::default(),
             auto_offload_on_compaction: true,
             dormant_freeze_after: None,
+            claim_check_threshold_bytes: None,
         }
     }
 }
@@ -176,6 +181,7 @@ impl ControllerConfig {
         {
             cfg.dormant_freeze_after = Some(Duration::from_millis(ms));
         }
+        cfg.claim_check_threshold_bytes = crate::api::resolve_claim_check_threshold_from_env();
         cfg
     }
 }
@@ -260,13 +266,23 @@ impl EpisodeController {
     /// and transparent lazy hydration upon wake-on-write.
     pub fn with_blob_store(mut self, blob_store: Arc<dyn BlobStorePort>) -> Self {
         self.blob_store = Some(blob_store);
+        if self.config.claim_check_threshold_bytes.is_none() {
+            self.config.claim_check_threshold_bytes =
+                crate::api::resolve_claim_check_threshold_from_env();
+        }
+        self
+    }
+
+    pub fn with_claim_check_threshold(mut self, threshold_bytes: Option<usize>) -> Self {
+        self.config.claim_check_threshold_bytes = threshold_bytes.filter(|&b| b > 0);
         self
     }
 
     pub fn tiering_service(&self) -> Option<EventLogTieringService> {
-        self.blob_store
-            .as_ref()
-            .map(|b| EventLogTieringService::new(self.storage.clone(), b.clone()))
+        self.blob_store.as_ref().map(|b| {
+            EventLogTieringService::new(self.storage.clone(), b.clone())
+                .with_claim_check_threshold(self.config.claim_check_threshold_bytes)
+        })
     }
 
     /// Runs a single dormant-thread cold-freeze sweep (`updated_at_ms <= now - idle_after_ms`).
@@ -3525,17 +3541,34 @@ impl EpisodeController {
     where
         F: Fn(u64) -> ThreadHeadPatch,
     {
+        // Optional Northbound OSS-First Claim-Check: offload oversized tool results / messages to
+        // OSS (Zstd) BEFORE Southbound DB CAS so hot SQL strictly holds compact window envelopes.
+        let compact_events = if self.config.claim_check_threshold_bytes.is_some()
+            && let Some(tiering) = self.tiering_service()
+        {
+            tiering.externalize_new_events(key, events).await?.0
+        } else {
+            events.to_vec()
+        };
+
         for _ in 0..3 {
             let patch = build_patch(*applied_seq);
             match self
                 .storage
-                .commit_runner_events(key, &self.config.owner_id, epoch, events, &patch)
+                .commit_runner_events(key, &self.config.owner_id, epoch, &compact_events, &patch)
                 .await
             {
                 Ok((next_head, committed)) => {
                     *applied_seq = next_head.applied_seq;
                     cached_events.extend(committed.iter().cloned());
-                    self.doorbell.publish(&committed).await;
+                    // Live SSE doorbell receives lossless payloads straight from RAM (0 extra OSS GETs).
+                    let mut live_events = committed;
+                    for ev in &mut live_events {
+                        if let Some(orig) = events.iter().find(|r| r.event_id == ev.event_id) {
+                            ev.payload = orig.payload.clone();
+                        }
+                    }
+                    self.doorbell.publish(&live_events).await;
                     return Ok(());
                 }
                 Err(StorageError::CasConflict { .. }) => {

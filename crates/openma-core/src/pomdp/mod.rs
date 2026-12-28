@@ -18,12 +18,16 @@ pub use channel_belief::{
     update_channel_belief,
 };
 pub use compaction::{
-    BlobRef, COMPACTION_DRAFT_KV_NAMESPACE, CompactionCheckpoint, CompactionCutDecision,
-    CompactionDraft, CompactionMode, CompactionPolicy, EXTERNAL_PAYLOAD_THRESHOLD_BYTES,
-    build_deterministic_compaction_summary, compaction_draft_kv_key, decide_compaction_cutover,
-    estimate_window_chars, extract_blob_ref, extract_latest_compaction_checkpoint,
-    find_safe_compaction_cut_seq, has_unreconciled_ambiguous_in_events, make_blob_ref_payload,
-    micro_compact_events, slice_events_for_active_window, verify_compaction_cutover_rv,
+    BlobRef, BlobRefEncoding, CLAIM_CHECK_PREVIEW_MAX_CHARS, COMPACTION_DRAFT_KV_NAMESPACE,
+    CompactionCheckpoint, CompactionCutDecision, CompactionDraft, CompactionMode,
+    CompactionPolicy, DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES, EXTERNAL_PAYLOAD_THRESHOLD_BYTES,
+    build_claim_check_preview, build_deterministic_compaction_summary, claim_check_blob_key,
+    compaction_draft_kv_key, decide_compaction_cutover, decode_claim_check_payload,
+    encode_claim_check_payload, estimate_window_chars, extract_blob_ref,
+    extract_claim_check_control_meta, extract_latest_compaction_checkpoint,
+    find_safe_compaction_cut_seq, has_unreconciled_ambiguous_in_events,
+    is_claim_check_eligible_event_type, make_blob_ref_payload, micro_compact_events,
+    slice_events_for_active_window, verify_compaction_cutover_rv,
 };
 pub use delegation::{
     AdmittedDelegation, CALL_AGENT_TOOL_PREFIX, CallableAgentConfig, DEFAULT_SUBAGENT_MAX_STEPS,
