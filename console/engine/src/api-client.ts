@@ -181,6 +181,244 @@ export interface UsageSummaryResponse {
   };
 }
 
+export type EnvPrepStrategy = "build_kit_first" | "snapshot_first" | "direct_live_setup";
+export type EnvPrepBackend = "build_kit" | "snapshot" | "direct_live";
+export type EnvLayerKind = "base_image" | "env_packages" | "github_repo_overlay";
+export type EnvironmentBuildStatus =
+  | "pending"
+  | "building"
+  | "ready"
+  | "failed"
+  | "gone"
+  | "archived";
+
+export interface EnvPackagesSpec {
+  readonly apt?: ReadonlyArray<string>;
+  readonly pip?: ReadonlyArray<string>;
+  readonly npm?: ReadonlyArray<string>;
+  readonly cargo?: ReadonlyArray<string>;
+  readonly go?: ReadonlyArray<string>;
+  readonly gem?: ReadonlyArray<string>;
+}
+
+export interface GithubRepoLayerInput {
+  readonly url: string;
+  readonly resolved_commit_sha: string;
+  readonly requested_ref?: string;
+  readonly mount_path?: string;
+  readonly is_private?: boolean;
+}
+
+export interface SanitizedGithubRepoRef {
+  readonly url: string;
+  readonly resolved_commit_sha: string;
+  readonly requested_ref?: string;
+  readonly mount_path: string;
+  readonly is_private: boolean;
+}
+
+export interface EnvLayerNodeView {
+  readonly kind: EnvLayerKind;
+  readonly layer_key: string;
+  readonly parent_layer_key: string | null;
+  readonly workspace_scope: string | null;
+  readonly requires_secret_scrub: boolean;
+  readonly descriptor: unknown;
+  readonly buildkit_stage: string | null;
+}
+
+export interface EnvLayerStackPlanView {
+  readonly strategy: EnvPrepStrategy;
+  readonly buildkit_available: boolean;
+  readonly effective_backend: EnvPrepBackend;
+  readonly skip_layer_cache: boolean;
+  readonly layers: ReadonlyArray<EnvLayerNodeView>;
+  readonly top_layer_key: string;
+}
+
+export interface EnvironmentRecordView {
+  readonly id: string;
+  readonly type: string;
+  readonly workspace_id: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly config: {
+    readonly type?: string;
+    readonly networking?: { readonly type?: string };
+    readonly packages?: EnvPackagesSpec;
+    readonly [key: string]: unknown;
+  };
+  readonly metadata: Record<string, unknown>;
+  readonly scope: string | null;
+  readonly prep_strategy: EnvPrepStrategy;
+  readonly status: string;
+  readonly archived_at: string | null;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+  readonly _oma?: { readonly sandbox_image?: string; readonly [key: string]: unknown };
+}
+
+export interface CreateEnvironmentInput {
+  readonly environment_id?: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly prep_strategy?: EnvPrepStrategy;
+  readonly config?: {
+    readonly type?: string;
+    readonly networking?: { readonly type?: string };
+    readonly packages?: EnvPackagesSpec;
+  };
+  readonly _oma?: { readonly sandbox_image?: string };
+}
+
+export interface EnvironmentBuildMaterializationView {
+  readonly backend: EnvPrepBackend;
+  readonly layers_built: number;
+  readonly layers_hit: number;
+  readonly single_flight_joins: number;
+}
+
+export interface EnvironmentBuildRecordView {
+  readonly id: string;
+  readonly type: string;
+  readonly workspace_id: string;
+  readonly environment_id: string;
+  readonly parent_build_id?: string | null;
+  readonly strategy: EnvPrepStrategy;
+  readonly backend: EnvPrepBackend;
+  readonly status: EnvironmentBuildStatus;
+  readonly top_layer_key: string;
+  readonly parent_layer_key?: string | null;
+  readonly skip_layer_cache: boolean;
+  readonly layers: ReadonlyArray<EnvLayerNodeView>;
+  readonly github_repos: ReadonlyArray<SanitizedGithubRepoRef>;
+  readonly artifact_ref?: string | null;
+  readonly secrets_scrubbed: boolean;
+  readonly build_epoch: number;
+  readonly cache_hits: number;
+  readonly error_message?: string | null;
+  readonly metadata: Record<string, unknown>;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+  readonly completed_at_ms?: number | null;
+  readonly archived_at_ms?: number | null;
+  readonly single_flight_deduped?: boolean;
+  readonly materialization?: EnvironmentBuildMaterializationView;
+}
+
+export interface CreateEnvironmentBuildInput {
+  readonly environment_id: string;
+  readonly build_id?: string;
+  readonly strategy?: EnvPrepStrategy;
+  readonly buildkit_available?: boolean;
+  readonly base_image?: string;
+  readonly github_repos?: ReadonlyArray<GithubRepoLayerInput>;
+  readonly force_rebuild?: boolean;
+  readonly metadata?: Record<string, unknown>;
+}
+
+export interface CompleteEnvironmentBuildInput {
+  readonly status?: EnvironmentBuildStatus;
+  readonly artifact_ref?: string;
+  readonly secrets_scrubbed?: boolean;
+  readonly error_message?: string;
+}
+
+export interface ModelRateCardView {
+  readonly input_per_token: number;
+  readonly output_per_token: number;
+  readonly cache_read_per_token: number;
+  readonly cache_creation_per_token: number;
+}
+
+export interface WorkspaceQuotaPolicyView {
+  readonly max_cost_picodollars?: number | null;
+  readonly max_total_tokens?: number | null;
+  readonly max_active_sessions?: number | null;
+  readonly soft_warning_ratio_bps?: number | null;
+}
+
+export interface WorkspaceUsageSummaryView {
+  readonly spent_cost_picodollars: number;
+  readonly total_tokens: number;
+  readonly active_sessions: number;
+}
+
+export type AdmissionDecisionView =
+  | {
+      readonly decision: "allow";
+      readonly remaining_cost_picodollars?: number | null;
+      readonly warning?: string | null;
+    }
+  | {
+      readonly decision: "deny";
+      readonly code: string;
+      readonly reason: string;
+      readonly retry_after_ms?: number | null;
+    };
+
+export interface WorkspaceQuotaResponseView {
+  readonly workspace_id: string;
+  readonly policy: WorkspaceQuotaPolicyView;
+  readonly usage: WorkspaceUsageSummaryView;
+  readonly admission: AdmissionDecisionView;
+}
+
+export interface WhiteBoxPricingResponseView {
+  readonly workspace_id: string;
+  readonly unit: string;
+  readonly picodollars_per_dollar?: number;
+  readonly overrides: Readonly<Record<string, ModelRateCardView>>;
+  readonly defaults?: Readonly<Record<string, ModelRateCardView>>;
+}
+
+export type WorkflowRunStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+export interface WorkflowRunRecordView {
+  readonly id: string;
+  readonly type: string;
+  readonly workspace_id: string;
+  readonly workflow_id: string;
+  readonly session_id?: string | null;
+  readonly thread_id?: string | null;
+  readonly status: WorkflowRunStatus;
+  readonly dispatched: boolean;
+  readonly result_unread: boolean;
+  readonly wakes_emitted: number;
+  readonly wake_event_id?: string | null;
+  readonly input: unknown;
+  readonly output?: unknown;
+  readonly error?: string | null;
+  readonly metadata: Record<string, unknown>;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+  readonly completed_at_ms?: number | null;
+  readonly cancelled_at_ms?: number | null;
+}
+
+export interface CreateWorkflowRunInput {
+  readonly workflow_id: string;
+  readonly run_id?: string;
+  readonly session_id?: string;
+  readonly thread_id?: string;
+  readonly input?: unknown;
+  readonly metadata?: Record<string, unknown>;
+  readonly start_immediately?: boolean;
+}
+
+export interface CompleteWorkflowRunInput {
+  readonly status?: "completed" | "failed";
+  readonly output?: unknown;
+  readonly error?: string;
+}
+
+export interface ListWorkflowRunsQuery {
+  readonly session_id?: string;
+  readonly workflow_id?: string;
+  readonly status?: string;
+  readonly unread_only?: boolean;
+}
+
 export interface CreateAgentInput {
   readonly agent_id?: string;
   readonly name: string;
@@ -377,6 +615,86 @@ export interface ConsoleApiClient {
   readonly getUsage: (
     sessionId?: string,
   ) => Effect.Effect<UsageSummaryResponse, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly listEnvironments: (
+    includeArchived?: boolean,
+  ) => Effect.Effect<ReadonlyArray<EnvironmentRecordView>, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly createEnvironment: (
+    input: CreateEnvironmentInput,
+  ) => Effect.Effect<EnvironmentRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly archiveEnvironment: (
+    envId: string,
+  ) => Effect.Effect<EnvironmentRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly deleteEnvironment: (
+    envId: string,
+  ) => Effect.Effect<{ readonly id: string; readonly deleted: boolean }, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly planEnvironmentLayers: (
+    envId: string,
+    input?: {
+      readonly strategy?: EnvPrepStrategy;
+      readonly buildkit_available?: boolean;
+      readonly base_image?: string;
+      readonly github_repos?: ReadonlyArray<GithubRepoLayerInput>;
+    },
+  ) => Effect.Effect<EnvLayerStackPlanView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly listEnvironmentBuilds: (opts?: {
+    readonly environment_id?: string;
+    readonly status?: string;
+    readonly include_archived?: boolean;
+  }) => Effect.Effect<ReadonlyArray<EnvironmentBuildRecordView>, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly createEnvironmentBuild: (
+    input: CreateEnvironmentBuildInput,
+  ) => Effect.Effect<EnvironmentBuildRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly completeEnvironmentBuild: (
+    buildId: string,
+    input: CompleteEnvironmentBuildInput,
+  ) => Effect.Effect<EnvironmentBuildRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly materializeEnvironmentBuild: (
+    buildId: string,
+  ) => Effect.Effect<EnvironmentBuildRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly invalidateEnvironmentBuild: (
+    buildId: string,
+  ) => Effect.Effect<EnvironmentBuildRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly getEnvironmentBuildDockerfile: (
+    buildId: string,
+  ) => Effect.Effect<string, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly deleteEnvironmentBuild: (
+    buildId: string,
+  ) => Effect.Effect<{ readonly id: string; readonly deleted: boolean }, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly getWorkspaceQuota: Effect.Effect<
+    WorkspaceQuotaResponseView,
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
+  readonly setWorkspaceQuota: (
+    policy: WorkspaceQuotaPolicyView,
+  ) => Effect.Effect<WorkspaceQuotaResponseView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly getWhiteBoxPricing: Effect.Effect<
+    WhiteBoxPricingResponseView,
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
+  readonly setWhiteBoxPricing: (
+    overrides: Readonly<Record<string, ModelRateCardView>>,
+  ) => Effect.Effect<WhiteBoxPricingResponseView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly listWorkflowRuns: (
+    query?: ListWorkflowRunsQuery,
+  ) => Effect.Effect<ReadonlyArray<WorkflowRunRecordView>, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly createWorkflowRun: (
+    input: CreateWorkflowRunInput,
+  ) => Effect.Effect<WorkflowRunRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly completeWorkflowRun: (
+    runId: string,
+    input: CompleteWorkflowRunInput,
+  ) => Effect.Effect<WorkflowRunRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly cancelWorkflowRun: (
+    runId: string,
+  ) => Effect.Effect<WorkflowRunRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly ackWorkflowRun: (
+    runId: string,
+  ) => Effect.Effect<WorkflowRunRecordView, AuthPluginError | ConsoleApiError, AuthPlugin>;
+  readonly deleteWorkflowRun: (
+    runId: string,
+  ) => Effect.Effect<{ readonly id: string; readonly deleted: boolean }, AuthPluginError | ConsoleApiError, AuthPlugin>;
 }
 
 /**
@@ -388,7 +706,7 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
   const fetcher = config.fetchImpl ?? globalThis.fetch;
 
   const requestJson = <T>(
-    method: "GET" | "POST" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
     body?: unknown,
   ): Effect.Effect<T, AuthPluginError | ConsoleApiError, AuthPlugin> =>
@@ -426,6 +744,41 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
             });
           }
           return parsed as T;
+        },
+        catch: (err) => {
+          if (err instanceof ConsoleApiError) return err;
+          return new ConsoleApiError({
+            status: 0,
+            code: "network_error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        },
+      });
+    });
+
+  const requestText = (
+    path: string,
+  ): Effect.Effect<string, AuthPluginError | ConsoleApiError, AuthPlugin> =>
+    Effect.gen(function* () {
+      const auth = yield* AuthPlugin;
+      const headers = yield* auth.getHeaders;
+      return yield* Effect.tryPromise({
+        try: async () => {
+          const res = await fetcher(`${base}${path}`, { method: "GET", headers });
+          const text = await res.text();
+          if (!res.ok) {
+            let errCode = `http_${res.status}`;
+            let errMsg = text || `HTTP ${res.status}`;
+            try {
+              const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+              if (parsed.error?.code) errCode = parsed.error.code;
+              if (parsed.error?.message) errMsg = parsed.error.message;
+            } catch {
+              // plain-text error body
+            }
+            throw new ConsoleApiError({ status: res.status, code: errCode, message: errMsg });
+          }
+          return text;
         },
         catch: (err) => {
           if (err instanceof ConsoleApiError) return err;
@@ -648,6 +1001,107 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
             },
           };
         }),
+      ),
+    listEnvironments: (includeArchived = false) => {
+      const qs = includeArchived ? "?include_archived=true" : "";
+      return requestJson<{ data?: EnvironmentRecordView[] }>("GET", `/v1/environments${qs}`).pipe(
+        Effect.map((r) => r.data ?? []),
+      );
+    },
+    createEnvironment: (input) =>
+      requestJson<EnvironmentRecordView>("POST", "/v1/environments", input),
+    archiveEnvironment: (envId) =>
+      requestJson<EnvironmentRecordView>(
+        "POST",
+        `/v1/environments/${encodeURIComponent(envId)}/archive`,
+      ),
+    deleteEnvironment: (envId) =>
+      requestJson<{ id: string; deleted: boolean }>(
+        "DELETE",
+        `/v1/environments/${encodeURIComponent(envId)}`,
+      ),
+    planEnvironmentLayers: (envId, input) =>
+      requestJson<EnvLayerStackPlanView>(
+        "POST",
+        `/v1/environments/${encodeURIComponent(envId)}/plan_layers`,
+        input ?? {},
+      ),
+    listEnvironmentBuilds: (opts) => {
+      const qs = new URLSearchParams();
+      if (opts?.environment_id) qs.set("environment_id", opts.environment_id);
+      if (opts?.status) qs.set("status", opts.status);
+      if (opts?.include_archived) qs.set("include_archived", "true");
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return requestJson<{ data?: EnvironmentBuildRecordView[] }>(
+        "GET",
+        `/v1/environment_builds${suffix}`,
+      ).pipe(Effect.map((r) => r.data ?? []));
+    },
+    createEnvironmentBuild: (input) =>
+      requestJson<EnvironmentBuildRecordView>("POST", "/v1/environment_builds", input),
+    completeEnvironmentBuild: (buildId, input) =>
+      requestJson<EnvironmentBuildRecordView>(
+        "POST",
+        `/v1/environment_builds/${encodeURIComponent(buildId)}/complete`,
+        input,
+      ),
+    materializeEnvironmentBuild: (buildId) =>
+      requestJson<EnvironmentBuildRecordView>(
+        "POST",
+        `/v1/environment_builds/${encodeURIComponent(buildId)}/materialize`,
+      ),
+    invalidateEnvironmentBuild: (buildId) =>
+      requestJson<EnvironmentBuildRecordView>(
+        "POST",
+        `/v1/environment_builds/${encodeURIComponent(buildId)}/invalidate`,
+      ),
+    getEnvironmentBuildDockerfile: (buildId) =>
+      requestText(`/v1/environment_builds/${encodeURIComponent(buildId)}/dockerfile`),
+    deleteEnvironmentBuild: (buildId) =>
+      requestJson<{ id: string; deleted: boolean }>(
+        "DELETE",
+        `/v1/environment_builds/${encodeURIComponent(buildId)}`,
+      ),
+    getWorkspaceQuota: requestJson<WorkspaceQuotaResponseView>("GET", "/v1/governance/quota"),
+    setWorkspaceQuota: (policy) =>
+      requestJson<WorkspaceQuotaResponseView>("PUT", "/v1/governance/quota", policy),
+    getWhiteBoxPricing: requestJson<WhiteBoxPricingResponseView>("GET", "/v1/governance/pricing"),
+    setWhiteBoxPricing: (overrides) =>
+      requestJson<WhiteBoxPricingResponseView>("PUT", "/v1/governance/pricing", { overrides }),
+    listWorkflowRuns: (query) => {
+      const qs = new URLSearchParams();
+      if (query?.session_id) qs.set("session_id", query.session_id);
+      if (query?.workflow_id) qs.set("workflow_id", query.workflow_id);
+      if (query?.status) qs.set("status", query.status);
+      if (query?.unread_only) qs.set("unread_only", "true");
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return requestJson<{ data?: WorkflowRunRecordView[] }>(
+        "GET",
+        `/v1/workflow_runs${suffix}`,
+      ).pipe(Effect.map((r) => r.data ?? []));
+    },
+    createWorkflowRun: (input) =>
+      requestJson<WorkflowRunRecordView>("POST", "/v1/workflow_runs", input),
+    completeWorkflowRun: (runId, input) =>
+      requestJson<WorkflowRunRecordView>(
+        "POST",
+        `/v1/workflow_runs/${encodeURIComponent(runId)}/complete`,
+        input,
+      ),
+    cancelWorkflowRun: (runId) =>
+      requestJson<WorkflowRunRecordView>(
+        "POST",
+        `/v1/workflow_runs/${encodeURIComponent(runId)}/cancel`,
+      ),
+    ackWorkflowRun: (runId) =>
+      requestJson<WorkflowRunRecordView>(
+        "POST",
+        `/v1/workflow_runs/${encodeURIComponent(runId)}/ack`,
+      ),
+    deleteWorkflowRun: (runId) =>
+      requestJson<{ id: string; deleted: boolean }>(
+        "DELETE",
+        `/v1/workflow_runs/${encodeURIComponent(runId)}`,
       ),
   };
 };

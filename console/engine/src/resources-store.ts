@@ -1,12 +1,22 @@
 import { Effect, type Layer } from "effect";
 import {
+  type CompleteEnvironmentBuildInput,
+  type CompleteWorkflowRunInput,
   type ConsoleApiClient,
+  type CreateEnvironmentBuildInput,
+  type CreateEnvironmentInput,
   type CreateFileInput,
+  type CreateWorkflowRunInput,
   type CredentialSummaryView,
+  type EnvPrepBackend,
+  type EnvironmentBuildRecordView,
+  type EnvironmentRecordView,
   type FileRecordView,
+  type ListWorkflowRunsQuery,
   type MemoryRecordView,
   type MemoryStoreRecordView,
   type MemoryVersionRecordView,
+  type ModelRateCardView,
   type OffloadOutcomeView,
   type SkillRecordView,
   type SkillVersionRecordView,
@@ -14,6 +24,10 @@ import {
   type UpsertSkillInput,
   type UsageSummaryResponse,
   type VaultRecordView,
+  type WhiteBoxPricingResponseView,
+  type WorkflowRunRecordView,
+  type WorkspaceQuotaPolicyView,
+  type WorkspaceQuotaResponseView,
   makeConsoleApiClient,
 } from "./api-client.ts";
 import type { AuthPlugin } from "./plugins/auth.ts";
@@ -30,6 +44,12 @@ export interface KernelResourcesState {
   readonly fileContentsById: Readonly<Record<string, string | null>>;
   readonly usage: UsageSummaryResponse;
   readonly usageSessionFilter: string;
+  readonly environments: ReadonlyArray<EnvironmentRecordView>;
+  readonly environmentBuilds: ReadonlyArray<EnvironmentBuildRecordView>;
+  readonly buildDockerfilesById: Readonly<Record<string, string>>;
+  readonly quota: WorkspaceQuotaResponseView | null;
+  readonly pricing: WhiteBoxPricingResponseView | null;
+  readonly workflowRuns: ReadonlyArray<WorkflowRunRecordView>;
   readonly busy: boolean;
   readonly error: string | null;
   readonly notice: string | null;
@@ -77,6 +97,48 @@ export interface KernelResourcesStore {
     sessionId: string,
     opts?: { readonly thread_id?: string; readonly mode?: "active" | "freeze" },
   ) => Promise<OffloadOutcomeView | null>;
+  readonly refreshEnvironments: (includeArchived?: boolean) => Promise<void>;
+  readonly createEnvironment: (input: CreateEnvironmentInput) => Promise<EnvironmentRecordView | null>;
+  readonly archiveEnvironment: (envId: string) => Promise<EnvironmentRecordView | null>;
+  readonly deleteEnvironment: (envId: string) => Promise<boolean>;
+  readonly refreshEnvironmentBuilds: (opts?: {
+    readonly environment_id?: string;
+    readonly status?: string;
+    readonly include_archived?: boolean;
+  }) => Promise<void>;
+  readonly createEnvironmentBuild: (
+    input: CreateEnvironmentBuildInput,
+  ) => Promise<EnvironmentBuildRecordView | null>;
+  readonly completeEnvironmentBuild: (
+    buildId: string,
+    input: CompleteEnvironmentBuildInput,
+  ) => Promise<EnvironmentBuildRecordView | null>;
+  readonly materializeEnvironmentBuild: (
+    buildId: string,
+  ) => Promise<EnvironmentBuildRecordView | null>;
+  readonly invalidateEnvironmentBuild: (
+    buildId: string,
+  ) => Promise<EnvironmentBuildRecordView | null>;
+  readonly loadBuildDockerfile: (buildId: string) => Promise<string | null>;
+  readonly deleteEnvironmentBuild: (buildId: string) => Promise<boolean>;
+  readonly refreshGovernance: () => Promise<void>;
+  readonly saveWorkspaceQuota: (
+    policy: WorkspaceQuotaPolicyView,
+  ) => Promise<WorkspaceQuotaResponseView | null>;
+  readonly saveWhiteBoxPricing: (
+    overrides: Readonly<Record<string, ModelRateCardView>>,
+  ) => Promise<WhiteBoxPricingResponseView | null>;
+  readonly refreshWorkflowRuns: (query?: ListWorkflowRunsQuery) => Promise<void>;
+  readonly createWorkflowRun: (
+    input: CreateWorkflowRunInput,
+  ) => Promise<WorkflowRunRecordView | null>;
+  readonly completeWorkflowRun: (
+    runId: string,
+    input: CompleteWorkflowRunInput,
+  ) => Promise<WorkflowRunRecordView | null>;
+  readonly cancelWorkflowRun: (runId: string) => Promise<WorkflowRunRecordView | null>;
+  readonly ackWorkflowRun: (runId: string) => Promise<WorkflowRunRecordView | null>;
+  readonly deleteWorkflowRun: (runId: string) => Promise<boolean>;
 }
 
 export interface KernelResourcesStoreConfig {
@@ -134,6 +196,12 @@ export function createKernelResourcesStore(
     fileContentsById: {},
     usage: EMPTY_USAGE,
     usageSessionFilter: "",
+    environments: [],
+    environmentBuilds: [],
+    buildDockerfilesById: {},
+    quota: null,
+    pricing: null,
+    workflowRuns: [],
     busy: false,
     error: null,
     notice: null,
@@ -168,6 +236,21 @@ export function createKernelResourcesStore(
           usage: client
             .getUsage(state.usageSessionFilter || undefined)
             .pipe(Effect.orElseSucceed(() => EMPTY_USAGE)),
+          environments: client
+            .listEnvironments(true)
+            .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<EnvironmentRecordView>)),
+          environmentBuilds: client
+            .listEnvironmentBuilds({ include_archived: true })
+            .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<EnvironmentBuildRecordView>)),
+          quota: client.getWorkspaceQuota.pipe(
+            Effect.orElseSucceed(() => null as WorkspaceQuotaResponseView | null),
+          ),
+          pricing: client.getWhiteBoxPricing.pipe(
+            Effect.orElseSucceed(() => null as WhiteBoxPricingResponseView | null),
+          ),
+          workflowRuns: client
+            .listWorkflowRuns()
+            .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<WorkflowRunRecordView>)),
         }),
       );
       patch({
@@ -176,6 +259,11 @@ export function createKernelResourcesStore(
         skills: results.skills,
         files: results.files,
         usage: results.usage,
+        environments: results.environments,
+        environmentBuilds: results.environmentBuilds,
+        quota: results.quota,
+        pricing: results.pricing,
+        workflowRuns: results.workflowRuns,
         busy: false,
         error: null,
         loadedOnce: true,
@@ -646,6 +734,665 @@ export function createKernelResourcesStore(
     }
   };
 
+  const refreshEnvironments: KernelResourcesStore["refreshEnvironments"] = async (
+    includeArchived = true,
+  ) => {
+    if (!client) return;
+    patch({ busy: true, error: null });
+    try {
+      const environments = await runApi(client.listEnvironments(includeArchived));
+      patch({ environments, busy: false });
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+    }
+  };
+
+  const createEnvironment: KernelResourcesStore["createEnvironment"] = async (input) => {
+    const now = Date.now();
+    if (!client) {
+      const local: EnvironmentRecordView = {
+        id: input.environment_id ?? `env_local_${now}`,
+        type: "environment",
+        workspace_id: "default",
+        name: input.name,
+        description: input.description ?? null,
+        config: input.config ?? { type: "cloud", networking: { type: "unrestricted" }, packages: {} },
+        metadata: {},
+        scope: null,
+        prep_strategy: input.prep_strategy ?? "build_kit_first",
+        status: "active",
+        archived_at: null,
+        created_at_ms: now,
+        updated_at_ms: now,
+        _oma: input._oma,
+      };
+      patch({
+        environments: [local, ...state.environments],
+        notice: `Created local environment ${local.name} (${local.id})`,
+        error: null,
+      });
+      return local;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const created = await runApi(client.createEnvironment(input));
+      patch({
+        environments: [created, ...state.environments.filter((e) => e.id !== created.id)],
+        busy: false,
+        notice: `Created environment ${created.name} (${created.id})`,
+      });
+      return created;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const archiveEnvironment: KernelResourcesStore["archiveEnvironment"] = async (envId) => {
+    if (!client) {
+      let updated: EnvironmentRecordView | null = null;
+      const next = state.environments.map((e) => {
+        if (e.id !== envId) return e;
+        updated = { ...e, status: "archived", archived_at: new Date().toISOString() };
+        return updated;
+      });
+      patch({ environments: next, notice: `Archived environment ${envId}`, error: null });
+      return updated;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const archived = await runApi(client.archiveEnvironment(envId));
+      patch({
+        environments: state.environments.map((e) => (e.id === envId ? archived : e)),
+        busy: false,
+        notice: `Archived environment ${archived.name}`,
+      });
+      return archived;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const deleteEnvironment: KernelResourcesStore["deleteEnvironment"] = async (envId) => {
+    if (!client) {
+      patch({
+        environments: state.environments.filter((e) => e.id !== envId),
+        notice: `Deleted environment ${envId}`,
+        error: null,
+      });
+      return true;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const res = await runApi(client.deleteEnvironment(envId));
+      patch({
+        environments: state.environments.filter((e) => e.id !== envId),
+        busy: false,
+        notice: `Deleted environment ${envId}`,
+      });
+      return res.deleted;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return false;
+    }
+  };
+
+  const refreshEnvironmentBuilds: KernelResourcesStore["refreshEnvironmentBuilds"] = async (
+    opts,
+  ) => {
+    if (!client) return;
+    patch({ busy: true, error: null });
+    try {
+      const environmentBuilds = await runApi(
+        client.listEnvironmentBuilds({ include_archived: true, ...opts }),
+      );
+      patch({ environmentBuilds, busy: false });
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+    }
+  };
+
+  const createEnvironmentBuild: KernelResourcesStore["createEnvironmentBuild"] = async (input) => {
+    const now = Date.now();
+    if (!client) {
+      const strat = input.strategy ?? "build_kit_first";
+      const bkAvail = input.buildkit_available ?? true;
+      const backend: EnvPrepBackend =
+        strat === "direct_live_setup"
+          ? "direct_live"
+          : strat === "build_kit_first" && bkAvail
+            ? "build_kit"
+            : "snapshot";
+      const baseKey = `local_base_${input.base_image ?? "openma-base"}`;
+      const layers: Array<EnvironmentBuildRecordView["layers"][number]> = [
+        {
+          kind: "base_image",
+          layer_key: baseKey,
+          parent_layer_key: null,
+          workspace_scope: null,
+          requires_secret_scrub: false,
+          descriptor: { base_image: input.base_image ?? "openma-base:latest" },
+          buildkit_stage: `FROM ${input.base_image ?? "openma-base:latest"} AS l0_base`,
+        },
+      ];
+      let parentKey = baseKey;
+      for (const [idx, repo] of (input.github_repos ?? []).entries()) {
+        const key = `local_repo_${idx}_${repo.resolved_commit_sha.slice(0, 8)}`;
+        layers.push({
+          kind: "github_repo_overlay",
+          layer_key: key,
+          parent_layer_key: parentKey,
+          workspace_scope: repo.is_private !== false ? "default" : null,
+          requires_secret_scrub: repo.is_private !== false,
+          descriptor: {
+            url: repo.url,
+            resolved_commit_sha: repo.resolved_commit_sha,
+            mount_path: repo.mount_path ?? "repo",
+          },
+          buildkit_stage: `FROM l${idx}_prev AS l${idx + 1}_repo`,
+        });
+        parentKey = key;
+      }
+      const existing = !input.force_rebuild
+        ? state.environmentBuilds.find(
+            (b) =>
+              b.environment_id === input.environment_id &&
+              b.top_layer_key === parentKey &&
+              (b.status === "building" || b.status === "ready"),
+          )
+        : undefined;
+      if (existing) {
+        const hit: EnvironmentBuildRecordView = {
+          ...existing,
+          cache_hits: existing.cache_hits + 1,
+          single_flight_deduped: true,
+          updated_at_ms: now,
+        };
+        patch({
+          environmentBuilds: state.environmentBuilds.map((b) => (b.id === hit.id ? hit : b)),
+          notice: `Single-Flight cache hit on ${hit.id} (hits=${hit.cache_hits})`,
+          error: null,
+        });
+        return hit;
+      }
+      const local: EnvironmentBuildRecordView = {
+        id: input.build_id ?? `envb_local_${now}`,
+        type: "environment_build",
+        workspace_id: "default",
+        environment_id: input.environment_id,
+        parent_build_id: null,
+        strategy: strat,
+        backend,
+        status: "building",
+        top_layer_key: parentKey,
+        parent_layer_key: layers.length > 1 ? layers[layers.length - 2]!.layer_key : null,
+        skip_layer_cache: strat === "direct_live_setup",
+        layers,
+        github_repos: (input.github_repos ?? []).map((r) => ({
+          url: r.url,
+          resolved_commit_sha: r.resolved_commit_sha,
+          requested_ref: r.requested_ref,
+          mount_path: r.mount_path ?? "repo",
+          is_private: r.is_private !== false,
+        })),
+        artifact_ref: null,
+        secrets_scrubbed: false,
+        build_epoch: 1,
+        cache_hits: 0,
+        error_message: null,
+        metadata: input.metadata ?? {},
+        created_at_ms: now,
+        updated_at_ms: now,
+        single_flight_deduped: false,
+      };
+      patch({
+        environmentBuilds: [local, ...state.environmentBuilds],
+        notice: `Created build ${local.id} (${local.backend}, ${local.layers.length} layer(s))`,
+        error: null,
+      });
+      return local;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const created = await runApi(client.createEnvironmentBuild(input));
+      patch({
+        environmentBuilds: [
+          created,
+          ...state.environmentBuilds.filter((b) => b.id !== created.id),
+        ],
+        busy: false,
+        notice: created.single_flight_deduped
+          ? `Single-Flight dedup hit: reused ${created.id} (cache_hits=${created.cache_hits})`
+          : `Queued ${created.backend} build ${created.id} (${created.layers.length} layers)`,
+      });
+      return created;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const completeEnvironmentBuild: KernelResourcesStore["completeEnvironmentBuild"] = async (
+    buildId,
+    input,
+  ) => {
+    const now = Date.now();
+    if (!client) {
+      let updated: EnvironmentBuildRecordView | null = null;
+      const next = state.environmentBuilds.map((b) => {
+        if (b.id !== buildId) return b;
+        updated = {
+          ...b,
+          status: input.status ?? (input.error_message ? "failed" : "ready"),
+          artifact_ref: input.artifact_ref ?? b.artifact_ref ?? `oci://local/${b.top_layer_key}`,
+          secrets_scrubbed: input.secrets_scrubbed ?? true,
+          error_message: input.error_message ?? null,
+          updated_at_ms: now,
+          completed_at_ms: now,
+        };
+        return updated;
+      });
+      patch({ environmentBuilds: next, notice: `Completed build ${buildId}`, error: null });
+      return updated;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const updated = await runApi(client.completeEnvironmentBuild(buildId, input));
+      patch({
+        environmentBuilds: state.environmentBuilds.map((b) => (b.id === buildId ? updated : b)),
+        busy: false,
+        notice: `Build ${updated.id} transitioned to ${updated.status}`,
+      });
+      return updated;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const materializeEnvironmentBuild: KernelResourcesStore["materializeEnvironmentBuild"] = async (
+    buildId,
+  ) => {
+    if (!client) {
+      return completeEnvironmentBuild(buildId, {
+        status: "ready",
+        artifact_ref: `snapshot://local/${buildId}.tar`,
+        secrets_scrubbed: true,
+      });
+    }
+    patch({ busy: true, error: null });
+    try {
+      const updated = await runApi(client.materializeEnvironmentBuild(buildId));
+      const mat = updated.materialization;
+      patch({
+        environmentBuilds: state.environmentBuilds.map((b) => (b.id === buildId ? updated : b)),
+        busy: false,
+        notice: mat
+          ? `Materialized ${updated.id} via ${mat.backend} (built=${mat.layers_built}, hit=${mat.layers_hit})`
+          : `Materialized ${updated.id} -> ${updated.status}`,
+      });
+      return updated;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const invalidateEnvironmentBuild: KernelResourcesStore["invalidateEnvironmentBuild"] = async (
+    buildId,
+  ) => {
+    if (!client) {
+      let updated: EnvironmentBuildRecordView | null = null;
+      const next = state.environmentBuilds.map((b) => {
+        if (b.id !== buildId) return b;
+        updated = { ...b, status: "gone", updated_at_ms: Date.now() };
+        return updated;
+      });
+      patch({ environmentBuilds: next, notice: `Invalidated build ${buildId} -> gone`, error: null });
+      return updated;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const updated = await runApi(client.invalidateEnvironmentBuild(buildId));
+      patch({
+        environmentBuilds: state.environmentBuilds.map((b) => (b.id === buildId ? updated : b)),
+        busy: false,
+        notice: `Invalidated build ${updated.id} -> gone (INV-S19 cache evicted)`,
+      });
+      return updated;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const loadBuildDockerfile: KernelResourcesStore["loadBuildDockerfile"] = async (buildId) => {
+    if (!client) {
+      const build = state.environmentBuilds.find((b) => b.id === buildId);
+      const rendered = build
+        ? [
+            "# syntax=docker/dockerfile:1.7",
+            ...build.layers.map((l) => l.buildkit_stage ?? `# ${l.kind} (${l.layer_key})`),
+          ].join("\n\n")
+        : "# (build not found)";
+      patch({ buildDockerfilesById: { ...state.buildDockerfilesById, [buildId]: rendered } });
+      return rendered;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const df = await runApi(client.getEnvironmentBuildDockerfile(buildId));
+      patch({
+        buildDockerfilesById: { ...state.buildDockerfilesById, [buildId]: df },
+        busy: false,
+      });
+      return df;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const deleteEnvironmentBuild: KernelResourcesStore["deleteEnvironmentBuild"] = async (
+    buildId,
+  ) => {
+    if (!client) {
+      patch({
+        environmentBuilds: state.environmentBuilds.filter((b) => b.id !== buildId),
+        notice: `Deleted build ${buildId}`,
+        error: null,
+      });
+      return true;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const res = await runApi(client.deleteEnvironmentBuild(buildId));
+      patch({
+        environmentBuilds: state.environmentBuilds.filter((b) => b.id !== buildId),
+        busy: false,
+        notice: `Deleted environment build ${buildId}`,
+      });
+      return res.deleted;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return false;
+    }
+  };
+
+  const refreshGovernance: KernelResourcesStore["refreshGovernance"] = async () => {
+    if (!client) return;
+    patch({ busy: true, error: null });
+    try {
+      const { quota, pricing } = await runApi(
+        Effect.all({
+          quota: client.getWorkspaceQuota,
+          pricing: client.getWhiteBoxPricing,
+        }),
+      );
+      patch({ quota, pricing, busy: false });
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+    }
+  };
+
+  const saveWorkspaceQuota: KernelResourcesStore["saveWorkspaceQuota"] = async (policy) => {
+    if (!client) {
+      const spentCost = state.usage.totals.cost_picodollars;
+      const spentTokens = state.usage.totals.input_tokens + state.usage.totals.output_tokens;
+      const denied =
+        (policy.max_cost_picodollars != null && spentCost >= policy.max_cost_picodollars) ||
+        (policy.max_total_tokens != null && spentTokens >= policy.max_total_tokens);
+      const local: WorkspaceQuotaResponseView = {
+        workspace_id: "default",
+        policy,
+        usage: {
+          spent_cost_picodollars: spentCost,
+          total_tokens: spentTokens,
+          active_sessions: 0,
+        },
+        admission: denied
+          ? { decision: "deny", code: "budget_reached", reason: "local quota exceeded" }
+          : {
+              decision: "allow",
+              remaining_cost_picodollars:
+                policy.max_cost_picodollars != null
+                  ? Math.max(0, policy.max_cost_picodollars - spentCost)
+                  : null,
+            },
+      };
+      patch({ quota: local, notice: "Updated local workspace quota policy", error: null });
+      return local;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const saved = await runApi(client.setWorkspaceQuota(policy));
+      patch({
+        quota: saved,
+        busy: false,
+        notice:
+          saved.admission.decision === "deny"
+            ? `Quota saved — admission currently DENIED (${saved.admission.code})`
+            : "Workspace quota policy updated",
+      });
+      return saved;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const saveWhiteBoxPricing: KernelResourcesStore["saveWhiteBoxPricing"] = async (overrides) => {
+    if (!client) {
+      const local: WhiteBoxPricingResponseView = {
+        workspace_id: "default",
+        unit: "picodollars_per_token",
+        picodollars_per_dollar: 1_000_000_000_000,
+        overrides,
+        defaults: state.pricing?.defaults,
+      };
+      patch({ pricing: local, notice: "Updated local white-box pricing overrides", error: null });
+      return local;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const saved = await runApi(client.setWhiteBoxPricing(overrides));
+      patch({
+        pricing: {
+          ...saved,
+          defaults: saved.defaults ?? state.pricing?.defaults,
+          picodollars_per_dollar: saved.picodollars_per_dollar ?? state.pricing?.picodollars_per_dollar,
+        },
+        busy: false,
+        notice: `Saved ${Object.keys(saved.overrides).length} white-box pricing override(s)`,
+      });
+      return saved;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const refreshWorkflowRuns: KernelResourcesStore["refreshWorkflowRuns"] = async (query) => {
+    if (!client) return;
+    patch({ busy: true, error: null });
+    try {
+      const workflowRuns = await runApi(client.listWorkflowRuns(query));
+      patch({ workflowRuns, busy: false });
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+    }
+  };
+
+  const createWorkflowRun: KernelResourcesStore["createWorkflowRun"] = async (input) => {
+    const now = Date.now();
+    if (!client) {
+      const local: WorkflowRunRecordView = {
+        id: input.run_id ?? `wfr_local_${now}`,
+        type: "workflow_run",
+        workspace_id: "default",
+        workflow_id: input.workflow_id,
+        session_id: input.session_id ?? null,
+        thread_id: input.session_id ? (input.thread_id ?? "main") : null,
+        status: input.start_immediately ? "running" : "queued",
+        dispatched: Boolean(input.start_immediately),
+        result_unread: false,
+        wakes_emitted: 0,
+        wake_event_id: null,
+        input: input.input ?? {},
+        output: null,
+        error: null,
+        metadata: input.metadata ?? {},
+        created_at_ms: now,
+        updated_at_ms: now,
+      };
+      patch({
+        workflowRuns: [local, ...state.workflowRuns],
+        notice: `Created workflow run ${local.id} (${local.status})`,
+        error: null,
+      });
+      return local;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const created = await runApi(client.createWorkflowRun(input));
+      patch({
+        workflowRuns: [created, ...state.workflowRuns.filter((r) => r.id !== created.id)],
+        busy: false,
+        notice: `Created workflow run ${created.id} (${created.status})`,
+      });
+      return created;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const completeWorkflowRun: KernelResourcesStore["completeWorkflowRun"] = async (runId, input) => {
+    const now = Date.now();
+    if (!client) {
+      let updated: WorkflowRunRecordView | null = null;
+      const next = state.workflowRuns.map((r) => {
+        if (r.id !== runId) return r;
+        const isFail = input.status === "failed" || Boolean(input.error);
+        const woke = Boolean(r.session_id);
+        updated = {
+          ...r,
+          status: isFail ? "failed" : "completed",
+          dispatched: true,
+          output: isFail ? null : (input.output ?? { ok: true }),
+          error: isFail ? (input.error ?? "workflow_failed") : null,
+          result_unread: !woke,
+          wakes_emitted: woke ? 1 : 0,
+          wake_event_id: woke ? `sevt_wake_${now}` : null,
+          updated_at_ms: now,
+          completed_at_ms: now,
+        };
+        return updated;
+      });
+      patch({ workflowRuns: next, notice: `Settled workflow run ${runId}`, error: null });
+      return updated;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const updated = await runApi(client.completeWorkflowRun(runId, input));
+      patch({
+        workflowRuns: state.workflowRuns.map((r) => (r.id === runId ? updated : r)),
+        busy: false,
+        notice: updated.wake_event_id
+          ? `Workflow run ${updated.id} -> ${updated.status} (auto-woke session via ${updated.wake_event_id})`
+          : `Workflow run ${updated.id} -> ${updated.status}`,
+      });
+      return updated;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const cancelWorkflowRun: KernelResourcesStore["cancelWorkflowRun"] = async (runId) => {
+    const now = Date.now();
+    if (!client) {
+      let updated: WorkflowRunRecordView | null = null;
+      const next = state.workflowRuns.map((r) => {
+        if (r.id !== runId) return r;
+        updated = {
+          ...r,
+          status: "cancelled",
+          result_unread: !r.session_id,
+          wakes_emitted: r.session_id ? 1 : 0,
+          updated_at_ms: now,
+          cancelled_at_ms: now,
+        };
+        return updated;
+      });
+      patch({ workflowRuns: next, notice: `Cancelled workflow run ${runId}`, error: null });
+      return updated;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const updated = await runApi(client.cancelWorkflowRun(runId));
+      patch({
+        workflowRuns: state.workflowRuns.map((r) => (r.id === runId ? updated : r)),
+        busy: false,
+        notice: `Cancelled workflow run ${updated.id}`,
+      });
+      return updated;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const ackWorkflowRun: KernelResourcesStore["ackWorkflowRun"] = async (runId) => {
+    if (!client) {
+      let updated: WorkflowRunRecordView | null = null;
+      const next = state.workflowRuns.map((r) => {
+        if (r.id !== runId) return r;
+        updated = { ...r, result_unread: false, updated_at_ms: Date.now() };
+        return updated;
+      });
+      patch({ workflowRuns: next, notice: `Acknowledged workflow run ${runId}`, error: null });
+      return updated;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const updated = await runApi(client.ackWorkflowRun(runId));
+      patch({
+        workflowRuns: state.workflowRuns.map((r) => (r.id === runId ? updated : r)),
+        busy: false,
+        notice: `Acknowledged workflow run ${updated.id} (result delivered)`,
+      });
+      return updated;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return null;
+    }
+  };
+
+  const deleteWorkflowRun: KernelResourcesStore["deleteWorkflowRun"] = async (runId) => {
+    if (!client) {
+      patch({
+        workflowRuns: state.workflowRuns.filter((r) => r.id !== runId),
+        notice: `Deleted workflow run ${runId}`,
+        error: null,
+      });
+      return true;
+    }
+    patch({ busy: true, error: null });
+    try {
+      const res = await runApi(client.deleteWorkflowRun(runId));
+      patch({
+        workflowRuns: state.workflowRuns.filter((r) => r.id !== runId),
+        busy: false,
+        notice: `Deleted workflow run ${runId}`,
+      });
+      return res.deleted;
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+      return false;
+    }
+  };
+
   return {
     subscribe: (listener) => {
       listeners.add(listener);
@@ -672,5 +1419,25 @@ export function createKernelResourcesStore(
     refreshUsage,
     compactSession,
     offloadThread,
+    refreshEnvironments,
+    createEnvironment,
+    archiveEnvironment,
+    deleteEnvironment,
+    refreshEnvironmentBuilds,
+    createEnvironmentBuild,
+    completeEnvironmentBuild,
+    materializeEnvironmentBuild,
+    invalidateEnvironmentBuild,
+    loadBuildDockerfile,
+    deleteEnvironmentBuild,
+    refreshGovernance,
+    saveWorkspaceQuota,
+    saveWhiteBoxPricing,
+    refreshWorkflowRuns,
+    createWorkflowRun,
+    completeWorkflowRun,
+    cancelWorkflowRun,
+    ackWorkflowRun,
+    deleteWorkflowRun,
   };
 }

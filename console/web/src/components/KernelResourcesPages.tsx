@@ -5,6 +5,7 @@ import {
 } from "@openma/console-engine";
 import { type ChangeEvent, type FormEvent, useState } from "react";
 import { PlusIcon, RefreshIcon } from "./Icons.tsx";
+import { GovernanceSection } from "./EnvironmentsAndWorkflowsPages.tsx";
 
 interface ResourcePageProps {
   readonly state: KernelResourcesState;
@@ -1252,6 +1253,8 @@ export function UsagePage({ state, store }: ResourcePageProps) {
             </div>
           </div>
         </div>
+
+        <GovernanceSection state={state} store={store} />
 
         <div className="console-data-table-wrap">
           <table className="console-data-table">

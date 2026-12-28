@@ -261,3 +261,26 @@ export function UsageIcon({ className }: IconProps) {
   );
 }
 
+export function LayersIcon({ className }: IconProps) {
+  return (
+    <svg {...base(className)}>
+      <polygon points="12 2 2 7 12 12 22 7 12 2" />
+      <polyline points="2 17 12 22 22 17" />
+      <polyline points="2 12 12 17 22 12" />
+    </svg>
+  );
+}
+
+export function WorkflowIcon({ className }: IconProps) {
+  return (
+    <svg {...base(className)}>
+      <rect x="3" y="3" width="6" height="6" rx="1" />
+      <rect x="15" y="3" width="6" height="6" rx="1" />
+      <rect x="9" y="15" width="6" height="6" rx="1" />
+      <path d="M6 9v3a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9" />
+      <line x1="12" y1="14" x2="12" y2="15" />
+    </svg>
+  );
+}
+
+
