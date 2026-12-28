@@ -137,6 +137,37 @@ macro_rules! impl_sqlx_resource_methods {
                 Ok((skill, ver))
             }
 
+            pub(super) async fn r_get_skill(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+            ) -> Result<Option<SkillRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, skill_id, name, latest_version, created_at_ms, updated_at_ms \
+                     FROM skills WHERE workspace_id = {p1} AND skill_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let opt = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(skill_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                match opt {
+                    Some(row) => Ok(Some(SkillRecord {
+                        workspace_id: get_text(&row, "workspace_id")?,
+                        skill_id: get_text(&row, "skill_id")?,
+                        name: get_text(&row, "name")?,
+                        latest_version: row.try_get::<i64, _>("latest_version").map_err(map_db_err)? as u64,
+                        created_at_ms: row.try_get("created_at_ms").map_err(map_db_err)?,
+                        updated_at_ms: row.try_get("updated_at_ms").map_err(map_db_err)?,
+                    })),
+                    None => Ok(None),
+                }
+            }
+
             pub(super) async fn r_list_skills(&self, workspace_id: &str) -> Result<Vec<SkillRecord>, StorageError> {
                 let d = $dialect;
                 let sql = format!(
@@ -161,6 +192,39 @@ macro_rules! impl_sqlx_resource_methods {
                     });
                 }
                 Ok(out)
+            }
+
+            pub(super) async fn r_delete_skill(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+            ) -> Result<bool, StorageError> {
+                let d = $dialect;
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+                let del_v = format!(
+                    "DELETE FROM skill_versions WHERE workspace_id = {p1} AND skill_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                sqlx::query(&del_v)
+                    .bind(workspace_id)
+                    .bind(skill_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                let del_s = format!(
+                    "DELETE FROM skills WHERE workspace_id = {p1} AND skill_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let res = sqlx::query(&del_s)
+                    .bind(workspace_id)
+                    .bind(skill_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(res.rows_affected() > 0)
             }
 
             pub(super) async fn r_list_skill_versions(
@@ -193,6 +257,63 @@ macro_rules! impl_sqlx_resource_methods {
                     });
                 }
                 Ok(out)
+            }
+
+            pub(super) async fn r_get_skill_version(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+                version: u64,
+            ) -> Result<Option<SkillVersionRecord>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, skill_id, version, blob_key, sha256, created_at_ms \
+                     FROM skill_versions WHERE workspace_id = {p1} AND skill_id = {p2} AND version = {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let opt = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(skill_id)
+                    .bind(version as i64)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                match opt {
+                    Some(row) => Ok(Some(SkillVersionRecord {
+                        workspace_id: get_text(&row, "workspace_id")?,
+                        skill_id: get_text(&row, "skill_id")?,
+                        version: row.try_get::<i64, _>("version").map_err(map_db_err)? as u64,
+                        blob_key: get_text(&row, "blob_key")?,
+                        sha256: get_text(&row, "sha256")?,
+                        created_at_ms: row.try_get("created_at_ms").map_err(map_db_err)?,
+                    })),
+                    None => Ok(None),
+                }
+            }
+
+            pub(super) async fn r_delete_skill_version(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+                version: u64,
+            ) -> Result<bool, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "DELETE FROM skill_versions WHERE workspace_id = {p1} AND skill_id = {p2} AND version = {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let res = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(skill_id)
+                    .bind(version as i64)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(res.rows_affected() > 0)
             }
 
             pub(super) async fn r_create_file(&self, file: FileRecord) -> Result<FileRecord, StorageError> {
@@ -285,6 +406,26 @@ macro_rules! impl_sqlx_resource_methods {
                 Ok(out)
             }
 
+            pub(super) async fn r_delete_file(
+                &self,
+                workspace_id: &str,
+                file_id: &str,
+            ) -> Result<bool, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "DELETE FROM files WHERE workspace_id = {p1} AND file_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let res = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(file_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(res.rows_affected() > 0)
+            }
+
             pub(super) async fn r_create_memory_store(
                 &self,
                 store: MemoryStoreRecord,
@@ -371,6 +512,86 @@ macro_rules! impl_sqlx_resource_methods {
                     });
                 }
                 Ok(out)
+            }
+
+            pub(super) async fn r_update_memory_store(
+                &self,
+                workspace_id: &str,
+                store_id: &str,
+                name: Option<&str>,
+                description: Option<Option<&str>>,
+                now_ms: i64,
+            ) -> Result<Option<MemoryStoreRecord>, StorageError> {
+                let Some(cur) = self.r_get_memory_store(workspace_id, store_id).await? else {
+                    return Ok(None);
+                };
+                let d = $dialect;
+                let next_name = name.unwrap_or(&cur.name).to_string();
+                let next_desc = match description {
+                    Some(opt) => opt.map(str::to_string),
+                    None => cur.description,
+                };
+                let sql = format!(
+                    "UPDATE memory_stores SET name = {p1}, description = {p2}, updated_at_ms = {p3} \
+                     WHERE workspace_id = {p4} AND store_id = {p5}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                    p5 = p(d, 5),
+                );
+                sqlx::query(&sql)
+                    .bind(&next_name)
+                    .bind(&next_desc)
+                    .bind(now_ms)
+                    .bind(workspace_id)
+                    .bind(store_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(Some(MemoryStoreRecord {
+                    workspace_id: cur.workspace_id,
+                    store_id: cur.store_id,
+                    name: next_name,
+                    description: next_desc,
+                    created_at_ms: cur.created_at_ms,
+                    updated_at_ms: now_ms,
+                }))
+            }
+
+            pub(super) async fn r_delete_memory_store(
+                &self,
+                workspace_id: &str,
+                store_id: &str,
+            ) -> Result<bool, StorageError> {
+                let d = $dialect;
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+                for tbl in ["memory_versions", "memories"] {
+                    let sql = format!(
+                        "DELETE FROM {tbl} WHERE workspace_id = {p1} AND store_id = {p2}",
+                        p1 = p(d, 1),
+                        p2 = p(d, 2),
+                    );
+                    sqlx::query(&sql)
+                        .bind(workspace_id)
+                        .bind(store_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_db_err)?;
+                }
+                let del_s = format!(
+                    "DELETE FROM memory_stores WHERE workspace_id = {p1} AND store_id = {p2}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                );
+                let res = sqlx::query(&del_s)
+                    .bind(workspace_id)
+                    .bind(store_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(res.rows_affected() > 0)
             }
 
             pub(super) async fn r_write_memory_cas(
@@ -614,6 +835,112 @@ macro_rules! impl_sqlx_resource_methods {
                     None => None,
                 };
                 Ok(Some((mem, head_ver)))
+            }
+
+            pub(super) async fn r_get_memory_by_id(
+                &self,
+                workspace_id: &str,
+                store_id: &str,
+                memory_id: &str,
+            ) -> Result<Option<(MemoryRecord, Option<MemoryVersionRecord>)>, StorageError> {
+                let d = $dialect;
+                let sql = format!(
+                    "SELECT workspace_id, store_id, memory_id, path, content_sha256, size_bytes, version, updated_at_ms \
+                     FROM memories WHERE workspace_id = {p1} AND store_id = {p2} AND memory_id = {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let Some(row) = sqlx::query(&sql)
+                    .bind(workspace_id)
+                    .bind(store_id)
+                    .bind(memory_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(map_db_err)?
+                else {
+                    return Ok(None);
+                };
+                let mem = MemoryRecord {
+                    workspace_id: get_text(&row, "workspace_id")?,
+                    store_id: get_text(&row, "store_id")?,
+                    memory_id: get_text(&row, "memory_id")?,
+                    path: get_text(&row, "path")?,
+                    content_sha256: get_text(&row, "content_sha256")?,
+                    size_bytes: row.try_get::<i64, _>("size_bytes").map_err(map_db_err)? as u64,
+                    version: row.try_get::<i64, _>("version").map_err(map_db_err)? as u64,
+                    updated_at_ms: row.try_get("updated_at_ms").map_err(map_db_err)?,
+                };
+                let vsql = format!(
+                    "SELECT workspace_id, store_id, memory_id, version_id, version, content_sha256, inline_content, redacted_at_ms, created_at_ms \
+                     FROM memory_versions \
+                     WHERE workspace_id = {p1} AND store_id = {p2} AND memory_id = {p3} AND version = {p4}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                    p4 = p(d, 4),
+                );
+                let vopt = sqlx::query(&vsql)
+                    .bind(workspace_id)
+                    .bind(store_id)
+                    .bind(&mem.memory_id)
+                    .bind(mem.version as i64)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                let head_ver = match vopt {
+                    Some(vr) => Some(MemoryVersionRecord {
+                        workspace_id: get_text(&vr, "workspace_id")?,
+                        store_id: get_text(&vr, "store_id")?,
+                        memory_id: get_text(&vr, "memory_id")?,
+                        version_id: get_text(&vr, "version_id")?,
+                        version: vr.try_get::<i64, _>("version").map_err(map_db_err)? as u64,
+                        content_sha256: get_opt_text(&vr, "content_sha256")?,
+                        inline_content: get_opt_text(&vr, "inline_content")?,
+                        redacted_at_ms: vr.try_get("redacted_at_ms").map_err(map_db_err)?,
+                        created_at_ms: vr.try_get("created_at_ms").map_err(map_db_err)?,
+                    }),
+                    None => None,
+                };
+                Ok(Some((mem, head_ver)))
+            }
+
+            pub(super) async fn r_delete_memory(
+                &self,
+                workspace_id: &str,
+                store_id: &str,
+                memory_id: &str,
+            ) -> Result<bool, StorageError> {
+                let d = $dialect;
+                let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+                let del_v = format!(
+                    "DELETE FROM memory_versions WHERE workspace_id = {p1} AND store_id = {p2} AND memory_id = {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                sqlx::query(&del_v)
+                    .bind(workspace_id)
+                    .bind(store_id)
+                    .bind(memory_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                let del_m = format!(
+                    "DELETE FROM memories WHERE workspace_id = {p1} AND store_id = {p2} AND memory_id = {p3}",
+                    p1 = p(d, 1),
+                    p2 = p(d, 2),
+                    p3 = p(d, 3),
+                );
+                let res = sqlx::query(&del_m)
+                    .bind(workspace_id)
+                    .bind(store_id)
+                    .bind(memory_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_db_err)?;
+                tx.commit().await.map_err(map_db_err)?;
+                Ok(res.rows_affected() > 0)
             }
 
             pub(super) async fn r_list_memories(

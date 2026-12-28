@@ -32,9 +32,10 @@ pub use dialects::SqlxSqliteStorage;
 use async_trait::async_trait;
 use openma_core::pomdp::{decode_stored_event_payload, encode_stored_event_payload};
 use openma_core::protocol::{
-    AgentRecord, BondRecord, CredentialRecord, FileRecord, MemoryRecord, MemoryStoreRecord,
-    MemoryVersionRecord, SessionEventRecord, SessionRecord, SessionThreadHead, SessionThreadLease,
-    SessionWatermarkVector, SkillRecord, SkillVersionRecord, UsageEventRecord, VaultRecord,
+    AgentRecord, AgentVersionRecord, BondRecord, CredentialRecord, FileRecord, MemoryRecord,
+    MemoryStoreRecord, MemoryVersionRecord, SessionEventRecord, SessionRecord, SessionThreadHead,
+    SessionThreadLease, SessionWatermarkVector, SkillRecord, SkillVersionRecord, UsageEventRecord,
+    VaultRecord,
 };
 use openma_core::schema::SqlDialect;
 use sqlx::Row;
@@ -203,6 +204,37 @@ macro_rules! impl_sqlx_storage {
                 self.c_list_agents(workspace_id).await
             }
 
+            async fn update_agent(
+                &self,
+                workspace_id: &str,
+                agent_id: &str,
+                name: Option<&str>,
+                provider: Option<&str>,
+                model: Option<&str>,
+                harness: Option<&str>,
+                spec: Option<serde_json::Value>,
+                now_ms: i64,
+            ) -> Result<Option<AgentRecord>, StorageError> {
+                self.c_update_agent(workspace_id, agent_id, name, provider, model, harness, spec, now_ms).await
+            }
+
+            async fn list_agent_versions(
+                &self,
+                workspace_id: &str,
+                agent_id: &str,
+            ) -> Result<Vec<AgentVersionRecord>, StorageError> {
+                self.c_list_agent_versions(workspace_id, agent_id).await
+            }
+
+            async fn archive_agent(
+                &self,
+                workspace_id: &str,
+                agent_id: &str,
+                now_ms: i64,
+            ) -> Result<Option<AgentRecord>, StorageError> {
+                self.c_archive_agent(workspace_id, agent_id, now_ms).await
+            }
+
             async fn create_session(
                 &self,
                 session: SessionRecord,
@@ -225,12 +257,55 @@ macro_rules! impl_sqlx_storage {
                 self.c_list_sessions(workspace_id).await
             }
 
+            async fn update_session(
+                &self,
+                workspace_id: &str,
+                session_id: &str,
+                config: serde_json::Value,
+                now_ms: i64,
+            ) -> Result<Option<SessionRecord>, StorageError> {
+                self.c_update_session(workspace_id, session_id, config, now_ms).await
+            }
+
+            async fn archive_session(
+                &self,
+                workspace_id: &str,
+                session_id: &str,
+                now_ms: i64,
+            ) -> Result<Option<SessionRecord>, StorageError> {
+                self.c_archive_session(workspace_id, session_id, now_ms).await
+            }
+
+            async fn delete_session(
+                &self,
+                workspace_id: &str,
+                session_id: &str,
+            ) -> Result<bool, StorageError> {
+                self.c_delete_session(workspace_id, session_id).await
+            }
+
             async fn upsert_bond(&self, bond: BondRecord) -> Result<BondRecord, StorageError> {
                 self.c_upsert_bond(bond).await
             }
 
+            async fn get_bond(
+                &self,
+                workspace_id: &str,
+                bond_id: &str,
+            ) -> Result<Option<BondRecord>, StorageError> {
+                self.c_get_bond(workspace_id, bond_id).await
+            }
+
             async fn list_bonds(&self, workspace_id: &str) -> Result<Vec<BondRecord>, StorageError> {
                 self.c_list_bonds(workspace_id).await
+            }
+
+            async fn delete_bond(
+                &self,
+                workspace_id: &str,
+                bond_id: &str,
+            ) -> Result<bool, StorageError> {
+                self.c_delete_bond(workspace_id, bond_id).await
             }
 
             async fn commit_compaction_cutover(
@@ -306,6 +381,24 @@ macro_rules! impl_sqlx_storage {
                 self.c_list_vaults(workspace_id).await
             }
 
+            async fn update_vault(
+                &self,
+                workspace_id: &str,
+                vault_id: &str,
+                name: &str,
+                now_ms: i64,
+            ) -> Result<Option<VaultRecord>, StorageError> {
+                self.c_update_vault(workspace_id, vault_id, name, now_ms).await
+            }
+
+            async fn delete_vault(
+                &self,
+                workspace_id: &str,
+                vault_id: &str,
+            ) -> Result<bool, StorageError> {
+                self.c_delete_vault(workspace_id, vault_id).await
+            }
+
             async fn upsert_credential(
                 &self,
                 credential: CredentialRecord,
@@ -351,8 +444,24 @@ macro_rules! impl_sqlx_storage {
                 self.r_upsert_skill_version(workspace_id, skill_id, name, blob_key, sha256, now_ms).await
             }
 
+            async fn get_skill(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+            ) -> Result<Option<SkillRecord>, StorageError> {
+                self.r_get_skill(workspace_id, skill_id).await
+            }
+
             async fn list_skills(&self, workspace_id: &str) -> Result<Vec<SkillRecord>, StorageError> {
                 self.r_list_skills(workspace_id).await
+            }
+
+            async fn delete_skill(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+            ) -> Result<bool, StorageError> {
+                self.r_delete_skill(workspace_id, skill_id).await
             }
 
             async fn list_skill_versions(
@@ -361,6 +470,24 @@ macro_rules! impl_sqlx_storage {
                 skill_id: &str,
             ) -> Result<Vec<SkillVersionRecord>, StorageError> {
                 self.r_list_skill_versions(workspace_id, skill_id).await
+            }
+
+            async fn get_skill_version(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+                version: u64,
+            ) -> Result<Option<SkillVersionRecord>, StorageError> {
+                self.r_get_skill_version(workspace_id, skill_id, version).await
+            }
+
+            async fn delete_skill_version(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+                version: u64,
+            ) -> Result<bool, StorageError> {
+                self.r_delete_skill_version(workspace_id, skill_id, version).await
             }
 
             async fn create_file(&self, file: FileRecord) -> Result<FileRecord, StorageError> {
@@ -377,6 +504,14 @@ macro_rules! impl_sqlx_storage {
 
             async fn list_files(&self, workspace_id: &str) -> Result<Vec<FileRecord>, StorageError> {
                 self.r_list_files(workspace_id).await
+            }
+
+            async fn delete_file(
+                &self,
+                workspace_id: &str,
+                file_id: &str,
+            ) -> Result<bool, StorageError> {
+                self.r_delete_file(workspace_id, file_id).await
             }
 
             async fn create_memory_store(
@@ -401,6 +536,25 @@ macro_rules! impl_sqlx_storage {
                 self.r_list_memory_stores(workspace_id).await
             }
 
+            async fn update_memory_store(
+                &self,
+                workspace_id: &str,
+                store_id: &str,
+                name: Option<&str>,
+                description: Option<Option<&str>>,
+                now_ms: i64,
+            ) -> Result<Option<MemoryStoreRecord>, StorageError> {
+                self.r_update_memory_store(workspace_id, store_id, name, description, now_ms).await
+            }
+
+            async fn delete_memory_store(
+                &self,
+                workspace_id: &str,
+                store_id: &str,
+            ) -> Result<bool, StorageError> {
+                self.r_delete_memory_store(workspace_id, store_id).await
+            }
+
             async fn write_memory_cas(
                 &self,
                 workspace_id: &str,
@@ -423,6 +577,24 @@ macro_rules! impl_sqlx_storage {
                 path: &str,
             ) -> Result<Option<(MemoryRecord, Option<MemoryVersionRecord>)>, StorageError> {
                 self.r_get_memory_by_path(workspace_id, store_id, path).await
+            }
+
+            async fn get_memory_by_id(
+                &self,
+                workspace_id: &str,
+                store_id: &str,
+                memory_id: &str,
+            ) -> Result<Option<(MemoryRecord, Option<MemoryVersionRecord>)>, StorageError> {
+                self.r_get_memory_by_id(workspace_id, store_id, memory_id).await
+            }
+
+            async fn delete_memory(
+                &self,
+                workspace_id: &str,
+                store_id: &str,
+                memory_id: &str,
+            ) -> Result<bool, StorageError> {
+                self.r_delete_memory(workspace_id, store_id, memory_id).await
             }
 
             async fn list_memories(

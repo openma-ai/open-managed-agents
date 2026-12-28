@@ -27,10 +27,10 @@ obligation INV-S2 {
 
 obligation INV-S3 {
   category: Safety,
-  description: "Environment Bond absorbing tombstone and zero-grace token epoch fencing",
-  formal: "`token_state == Bound <=> instance_state == Active && lease_clock == Valid && epoch >= 1 && token_epoch == epoch && tombstoned_rank == 0`; `tombstoned_rank == 1 <=> instance_state == Tombstoned`",
-  modules: ["bonds/env-local/src/generated/environment_bond_lease_v1.rs"],
-  gate: "Slot 2 (ILVM BFS + Mutate 7/7) + Core Rust RV Verification",
+  description: "Environment Bond strategy-driven BuildKit/Snapshot pre-boot gate, absorbing tombstone, TrueTime clock fence, and zero-grace token epoch fencing",
+  formal: "`token_state == Bound <=> instance_state == Active && lease_clock == Valid && epoch >= 1 && token_epoch == epoch && provisioned_rank == 1 && tombstoned_rank == 0 && !ambiguous_op`; `LayeredCache` requires `resolved_artifact != None` before `Provisioning`; `tombstoned_rank == 1 <=> instance_state == Tombstoned`; `PROVED_UNBOUNDED` via Z3 k-induction",
+  modules: ["bonds/env-local/src/generated/environment_bond_lease_v1.rs", "bonds/env-local/src/generated/environment_bond_lease_v1_tokio.rs", "crates/openma-host/src/generated/environment_bond_lease_v1_tokio.rs", "bonds/env-bond-ts/src/generated/environment_bond_lease_v1.ts"],
+  gate: "Slot 2 (ILVM BFS 64 states + Mutate 12/12 + Z3 k-Induction PROVED_UNBOUNDED + Cross-Ring Compose) + Rust & TS Runtime Drivers",
   anti_vacuity: "environment_bond_lease_anti_vacuity_catches_stale_token",
 }
 
@@ -169,6 +169,15 @@ obligation INV-S18 {
   anti_vacuity: "ilvm_cold_offload_tokio_partial_quorum_failure_refuses_sql_cas_and_gc",
 }
 
+obligation INV-S19 {
+  category: Safety,
+  description: "Environment BuildKit-first + Snapshot-fallback Single-Flight content-addressed layer cache enforces exclusive builders, parent-before-child GitHub overlay stacking, strategy fidelity, and zero secret bake-in",
+  formal: "`active_builders <= 1 && ((state == ResolvingParent || state == Building || state == Committing) => (active_builders == 1 && build_epoch >= 1 && !ambiguous_op))`; `(state == Building || state == Committing || state == Ready) => (parent_ready && backend_used != Unselected)`; `((strategy == BuildKitFirst && buildkit_available) => backend_used == BuildKit) && (((strategy == BuildKitFirst && !buildkit_available) || strategy == SnapshotFirst) => backend_used == Snapshot)`; `(state == Committing || state == Ready) => (secrets_scrubbed && artifact != None)`; `PROVED_UNBOUNDED` via Z3 k-induction",
+  modules: ["bonds/env-local/src/generated/environment_build_cache_v1.rs", "bonds/env-local/src/generated/environment_build_cache_v1_tokio.rs", "bonds/env-local/src/build_cache.rs", "crates/openma-core/src/env_layers.rs", "bonds/env-bond-ts/src/generated/environment_build_cache_v1.ts"],
+  gate: "Slot 2 (ILVM BFS 400 states, 904 edges + Mutate 8/8 + Z3 k-Induction PROVED_UNBOUNDED + Cross-Module Compose 25,600 states) + Concurrent Single-Flight & GitHub Overlay E2E",
+  anti_vacuity: "environment_build_cache_anti_vacuity_catches_unscrubbed_ready_and_double_builder",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -180,10 +189,10 @@ obligation INV-L1 {
 
 obligation INV-L2 {
   category: Liveness,
-  description: "Environment Bond transitional and ambiguous states always settle or tombstone",
-  formal: "Weak fairness: `ambiguous_op ~> (!ambiguous_op || instance_state == Tombstoned)` and `(Provisioning | Snapshotting | Destroying) ~> (Ready | Active | Tombstoned)`",
-  modules: ["bonds/env-local/src/generated/environment_bond_lease_v1.rs"],
-  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 49 states, 151 edges, untruncated)",
+  description: "Environment Bond pre-boot, transitional, hibernation, and ambiguous states always settle or tombstone",
+  formal: "Weak fairness: `ambiguous_op ~> (!ambiguous_op || instance_state == Tombstoned)` and `(PreparingLayers | Provisioning | Snapshotting | Hydrating | Destroying) ~> (LayersReady | Ready | Active | Hibernated | Tombstoned)`",
+  modules: ["bonds/env-local/src/generated/environment_bond_lease_v1.rs", "bonds/env-bond-ts/src/generated/environment_bond_lease_v1.ts"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 64 states, 200 edges, untruncated)",
   anti_vacuity: "environment_bond_lease_ilvm_zero_grace_token_and_absorbing_tombstone",
 }
 
@@ -311,6 +320,15 @@ obligation INV-L16 {
   modules: ["crates/openma-core/src/generated/cold_offload_pipeline_v1.rs", "crates/openma-host/src/generated/cold_offload_pipeline_v1_tokio.rs", "deploy/shared/generated/cold_offload_pipeline_v1.ts"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 22 states, 63 edges, untruncated)",
   anti_vacuity: "ilvm_cold_offload_tokio_quorum_dormant_freeze_and_lossless_readback",
+}
+
+obligation INV-L17 {
+  category: Liveness,
+  description: "Environment BuildKit/Snapshot Single-Flight layer cache reconciles Ambiguous builds and settles every active build to Ready or Failed, waking all waiters",
+  formal: "Weak fairness: `ambiguous_op ~> !ambiguous_op` and `(state == ResolvingParent || state == Building || state == Committing) ~> (state == Ready || state == Failed)`",
+  modules: ["bonds/env-local/src/generated/environment_build_cache_v1.rs", "bonds/env-local/src/generated/environment_build_cache_v1_tokio.rs", "bonds/env-bond-ts/src/generated/environment_build_cache_v1.ts"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 400 states, 904 edges, untruncated)",
+  anti_vacuity: "buildkit_first_single_flight_dedups_concurrent_boots_stacks_github_and_falls_back_to_snapshot",
 }
 
 obligation INV-SEC1 {

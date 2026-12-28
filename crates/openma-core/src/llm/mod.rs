@@ -21,6 +21,7 @@
 //! - `stream`: ILVM `model_stream_protocol_v1`-driven incremental SSE/JSON decoder (`LlmStreamSession`)
 
 mod messages;
+mod models;
 mod registry;
 mod stream;
 
@@ -33,6 +34,10 @@ mod stream;
 mod tests;
 
 pub use messages::{build_llm_http_request, build_system_prompt};
+pub use models::{
+    ModelCardRecord, ModelListPage, get_compiled_model, list_compiled_models,
+    query_compiled_models,
+};
 pub use registry::{DynamicToolRegistry, DynamicToolSpec, make_mcp_wire_tool_name};
 pub use stream::{LlmStreamSession, parse_llm_http_response, verify_model_stream_rv};
 

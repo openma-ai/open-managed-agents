@@ -16,6 +16,7 @@
 
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { verifyAllDependencyAxioms } from "./verify-deps.mjs";
@@ -170,12 +171,46 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/environment_build_cache.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "crate::generated::environment_build_cache_v1"],
+    files: [
+      {
+        committed: "bonds/env-local/src/generated/environment_build_cache_v1.rs",
+        generatedFile: "environment_build_cache_v1.rs",
+      },
+      {
+        committed: "bonds/env-local/src/generated/environment_build_cache_v1_tokio.rs",
+        generatedFile: "environment_build_cache_v1_tokio.rs",
+      },
+      {
+        committed: "bonds/env-bond-ts/src/generated/environment_build_cache_v1.ts",
+        generatedFile: "environment_build_cache_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/environment_bond_lease.ilvm",
-    emitArgs: ["--emit", "rust"],
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "crate::generated::environment_bond_lease_v1"],
     files: [
       {
         committed: "bonds/env-local/src/generated/environment_bond_lease_v1.rs",
         generatedFile: "environment_bond_lease_v1.rs",
+      },
+      {
+        committed: "bonds/env-local/src/generated/environment_bond_lease_v1_tokio.rs",
+        generatedFile: "environment_bond_lease_v1_tokio.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/environment_bond_lease_v1.rs",
+        generatedFile: "environment_bond_lease_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/environment_bond_lease_v1_tokio.rs",
+        generatedFile: "environment_bond_lease_v1_tokio.rs",
+      },
+      {
+        committed: "bonds/env-bond-ts/src/generated/environment_bond_lease_v1.ts",
+        generatedFile: "environment_bond_lease_v1.ts",
       },
     ],
   },
@@ -303,6 +338,26 @@ function checkSharedHostPortsZeroDrift() {
       console.log(`OK zero-drift: ${rel}`);
     }
   }
+  for (const [tsRel, mjsRel] of [
+    [
+      "bonds/env-bond-ts/src/generated/environment_build_cache_v1.ts",
+      "bonds/env-bond-ts/src/generated/environment-build-cache-fsm.mjs",
+    ],
+    [
+      "bonds/env-bond-ts/src/generated/environment_bond_lease_v1.ts",
+      "bonds/env-bond-ts/src/generated/environment-bond-lease-fsm.mjs",
+    ],
+  ]) {
+    const tsSrc = readFileSync(join(ROOT, tsRel), "utf8");
+    const expected =
+      `// @generated via Node stripTypeScriptTypes from ${tsRel} (ILVM zero-drift).\n` +
+      stripTypeScriptTypes(tsSrc, { mode: "strip" });
+    const actual = readFileSync(join(ROOT, mjsRel), "utf8");
+    if (actual !== expected) {
+      throw new Error(`Zero-drift mismatch for ${mjsRel}; regenerate via stripTypeScriptTypes from ${tsRel}`);
+    }
+    console.log(`OK zero-drift: ${mjsRel}`);
+  }
 }
 
 function runComposeProof(label, specA, specB, maxStates, jointInvariant) {
@@ -384,10 +439,17 @@ function checkIlvmZeroDrift() {
 
     // Untruncated cross-ring ILVM product compose verification
     runComposeProof(
+      "OuterBond: EnvironmentBuildCache x EnvironmentBondLease",
+      "spec/protocols/bonds/environment_build_cache.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      50000,
+      "(a.active_builders <= 1 && ((a.state == Ready) => (a.secrets_scrubbed && a.parent_ready && a.backend_used != Unselected))) && (((b.instance_state == LayersReady) => (b.prep_mode == LayeredCache && !b.ambiguous_op)) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked)))",
+    );
+    runComposeProof(
       "OuterBond Isolation: EnvironmentBond x McpBond",
       "spec/protocols/bonds/environment_bond_lease.ilvm",
       "spec/protocols/bonds/mcp_bond_discovery.ilvm",
-      100000,
+      120000,
       "((a.instance_state == Tombstoned) => (a.token_state == Revoked)) && ((b.call_state == InFlight) => (b.lease == Active && b.discovery == Ready)) && ((b.discovery == AuthFailed) => !b.cooldown_active)",
     );
     runComposeProof(
@@ -408,7 +470,7 @@ function checkIlvmZeroDrift() {
       "Cross-Ring: Kernel ThreadEventLog x EnvironmentBond",
       "spec/protocols/kernel/thread_event_log.ilvm",
       "spec/protocols/bonds/environment_bond_lease.ilvm",
-      300000,
+      400000,
       "((a.phase == Terminated) => (a.lease == Free && a.open_calls == 0)) && ((b.token_state == Bound) => (b.instance_state == Active && b.lease_clock == Valid)) && !(a.ambiguous_pending && a.lease == Held)",
     );
     runComposeProof(
@@ -429,7 +491,7 @@ function checkIlvmZeroDrift() {
       "Cross-Ring: Kernel ThreadCompaction x EnvironmentBond",
       "spec/protocols/kernel/thread_compaction.ilvm",
       "spec/protocols/bonds/environment_bond_lease.ilvm",
-      200000,
+      220000,
       "(a.base_seq <= a.settled_seq && a.mcp_window_gen == a.compactions + 1) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
     );
     runComposeProof(
@@ -457,7 +519,7 @@ function checkIlvmZeroDrift() {
       "Cross-Ring: Kernel EventLogTiering x EnvironmentBond",
       "spec/protocols/kernel/event_log_tiering.ilvm",
       "spec/protocols/bonds/environment_bond_lease.ilvm",
-      250000,
+      300000,
       "(a.hot_floor_seq <= a.archived_seq && a.archived_seq <= a.oss_uploaded_seq && ((a.tier_mode == ActiveHot) => (a.archived_seq <= a.base_seq))) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
     );
     runComposeProof(

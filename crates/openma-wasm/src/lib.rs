@@ -7,20 +7,26 @@
 
 use std::alloc::{Layout, alloc, dealloc};
 
+use openma_core::env_layers::{
+    EnvLayerPlanRequest, EnvironmentBuildRecord, EnvironmentBuildStatus,
+    apply_environment_build_transition, plan_environment_layer_stack,
+};
 use openma_core::generated::event_log_tiering_v1 as elt;
 use openma_core::generated::model_stream_protocol_v1 as msp;
 use openma_core::generated::speculative_prefetch_v1 as sp;
 use openma_core::generated::thread_event_log_v1 as tel;
 use openma_core::llm::{
     LlmRequestConfig, LlmWireProvider, build_llm_http_request, compile_time_llm_preset,
-    parse_llm_http_response,
+    get_compiled_model, parse_llm_http_response, query_compiled_models,
 };
 use openma_core::pomdp::{
     Action, Belief, Budget, History, Priors, Proposal, ScoreboardDag, ShieldLevel,
-    classify_action_effect_and_scope, cold_zstd_enabled, reduce_stateless_step,
-    zstd_compress_frame, zstd_decompress_all,
+    TrajectoryFormat, classify_action_effect_and_scope, cold_zstd_enabled,
+    project_session_trajectory, reduce_stateless_step, zstd_compress_frame, zstd_decompress_all,
 };
-use openma_core::protocol::SessionWatermarkVector;
+use openma_core::protocol::{
+    AgentRecord, SessionEventRecord, SessionRecord, SessionWatermarkVector, UsageEventRecord,
+};
 use openma_core::schema::{SqlDialect, try_render_v2_kernel_ddl};
 use serde::Deserialize;
 
@@ -78,6 +84,44 @@ enum WasmRequest {
     },
     ZstdDecompressFrame {
         compressed_b64: String,
+    },
+    PlanEnvLayers {
+        request: EnvLayerPlanRequest,
+    },
+    TransitionEnvBuild {
+        build: EnvironmentBuildRecord,
+        next_status: String,
+        #[serde(default)]
+        artifact_ref: Option<String>,
+        #[serde(default)]
+        secrets_scrubbed: Option<bool>,
+        #[serde(default)]
+        error_message: Option<String>,
+        now_ms: i64,
+    },
+    ListModels {
+        #[serde(default)]
+        after_id: Option<String>,
+        #[serde(default)]
+        before_id: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        lifecycle: Option<Vec<String>>,
+    },
+    GetModel {
+        model_id: String,
+    },
+    ProjectTrajectory {
+        session: SessionRecord,
+        #[serde(default)]
+        agent: Option<AgentRecord>,
+        #[serde(default)]
+        events: Vec<SessionEventRecord>,
+        #[serde(default)]
+        usage_events: Vec<UsageEventRecord>,
+        #[serde(default)]
+        format: Option<String>,
     },
     BuildCapabilities,
     RunKernelIlvmParitySuite,
@@ -369,6 +413,68 @@ pub fn handle_json_request(input: &str) -> String {
                 }),
                 Err(err) => serde_json::json!({ "ok": false, "error": err }),
             },
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        },
+        WasmRequest::PlanEnvLayers { request } => match plan_environment_layer_stack(&request) {
+            Ok(plan) => serde_json::json!({ "ok": true, "result": plan }),
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        },
+        WasmRequest::TransitionEnvBuild {
+            mut build,
+            next_status,
+            artifact_ref,
+            secrets_scrubbed,
+            error_message,
+            now_ms,
+        } => match EnvironmentBuildStatus::parse(&next_status) {
+            Ok(parsed_status) => match apply_environment_build_transition(
+                &mut build,
+                parsed_status,
+                artifact_ref,
+                secrets_scrubbed,
+                error_message,
+                now_ms,
+            ) {
+                Ok(()) => serde_json::json!({ "ok": true, "result": build }),
+                Err(err) => serde_json::json!({ "ok": false, "error": err }),
+            },
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        },
+        WasmRequest::ListModels {
+            after_id,
+            before_id,
+            limit,
+            lifecycle,
+        } => {
+            let page = query_compiled_models(
+                after_id.as_deref(),
+                before_id.as_deref(),
+                limit,
+                lifecycle.as_deref(),
+            );
+            serde_json::json!({ "ok": true, "result": page })
+        }
+        WasmRequest::GetModel { model_id } => match get_compiled_model(&model_id) {
+            Some(card) => serde_json::json!({ "ok": true, "result": card }),
+            None => serde_json::json!({ "ok": false, "error": "model_not_found" }),
+        },
+        WasmRequest::ProjectTrajectory {
+            session,
+            agent,
+            events,
+            usage_events,
+            format,
+        } => match TrajectoryFormat::parse(format.as_deref()) {
+            Ok(fmt) => {
+                let projected = project_session_trajectory(
+                    &session,
+                    agent.as_ref(),
+                    &events,
+                    &usage_events,
+                    fmt,
+                );
+                serde_json::json!({ "ok": true, "result": projected })
+            }
             Err(err) => serde_json::json!({ "ok": false, "error": err }),
         },
         WasmRequest::BuildCapabilities => serde_json::json!({

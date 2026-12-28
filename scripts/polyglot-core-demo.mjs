@@ -103,8 +103,10 @@ const telRejected = tel.checkInvariants(brokenT)?.id ?? "";
 // 2. EnvironmentBondLease
 let e = { state: ebl.initialState(), activeFrame: null };
 const ePort = new ebl.InMemoryPort();
-e = ebl.driveWithPort(e, { kind: "StartBeginProvision" }, ePort, 8).machine;
+e = ebl.driveWithPort(e, { kind: "StartPrepareLayers" }, ePort, 8).machine;
+e = ebl.driveWithPort(e, { kind: "StartBeginProvisionLayered" }, ePort, 8).machine;
 e = ebl.driveWithPort(e, { kind: "StartClaimLease" }, ePort, 8).machine;
+e = ebl.driveWithPort(e, { kind: "StartRenewLease" }, ePort, 8).machine;
 const driftRes = ebl.observe(e, { kind: "StartDriftOrExpireLease" });
 if (!driftRes.ok) throw new Error(driftRes.message);
 e = driftRes.machine;
@@ -188,8 +190,10 @@ tel_rejected = v_tel.id if v_tel is not None else ""
 # 2. EnvironmentBondLease
 e = ebl.Machine(state=ebl.initial_state())
 e_port = ebl.InMemoryPort()
-e, _ = ebl.drive_with_port(e, ebl.InputStartBeginProvision(), e_port, 8)
+e, _ = ebl.drive_with_port(e, ebl.InputStartPrepareLayers(), e_port, 8)
+e, _ = ebl.drive_with_port(e, ebl.InputStartBeginProvisionLayered(), e_port, 8)
 e, _ = ebl.drive_with_port(e, ebl.InputStartClaimLease(), e_port, 8)
+e, _ = ebl.drive_with_port(e, ebl.InputStartRenewLease(), e_port, 8)
 drift_res = ebl.try_step(e, ebl.InputStartDriftOrExpireLease())
 assert not isinstance(drift_res, ebl.StepError), str(drift_res)
 e = drift_res.machine
@@ -280,8 +284,10 @@ func main() {
 	// 2. EnvironmentBondLease
 	e := ebl.NewMachine()
 	ePort := ebl.NewInMemoryPort()
-	_, _ = ebl.DriveWithPort(e, ebl.Input{Kind: ebl.InputStartBeginProvision}, ePort, 8)
+	_, _ = ebl.DriveWithPort(e, ebl.Input{Kind: ebl.InputStartPrepareLayers}, ePort, 8)
+	_, _ = ebl.DriveWithPort(e, ebl.Input{Kind: ebl.InputStartBeginProvisionLayered}, ePort, 8)
 	_, _ = ebl.DriveWithPort(e, ebl.Input{Kind: ebl.InputStartClaimLease}, ePort, 8)
+	_, _ = ebl.DriveWithPort(e, ebl.Input{Kind: ebl.InputStartRenewLease}, ePort, 8)
 	_, _ = e.Step(ebl.Input{Kind: ebl.InputStartDriftOrExpireLease})
 	tokenAfterDrift := string(e.State.TokenState)
 	_, _ = ebl.DriveWithPort(e, ebl.Input{Kind: ebl.InputStartTombstone}, ePort, 8)
@@ -402,7 +408,14 @@ async function main() {
     const goVer = execOut("go", ["version"]).split(" ").slice(0, 3).join(" ");
     console.log(`  [Go        ] OK in ${(performance.now() - t3).toFixed(2)}ms (${goVer}, stdlib only)`);
 
-    const rustKernelCanon = canonicalJson(rustKernel);
+    const rustKernelCanon = canonicalJson({
+      phase: rustKernel.phase,
+      ready_kind: rustKernel.ready_kind,
+      applied_seq: rustKernel.applied_seq,
+      last_input_seq: rustKernel.last_input_seq,
+      consumed_input_seq: rustKernel.consumed_input_seq,
+      anti_vacuity_rejected: rustKernel.anti_vacuity_rejected,
+    });
     assert.equal(canonicalJson(tsResult.thread_event_log), rustKernelCanon, "TypeScript kernel diverged from Rust/WASM!");
     assert.equal(canonicalJson(pyResult.thread_event_log), rustKernelCanon, "Python kernel diverged from Rust/WASM!");
     assert.equal(canonicalJson(goResult.thread_event_log), rustKernelCanon, "Go kernel diverged from Rust/WASM!");

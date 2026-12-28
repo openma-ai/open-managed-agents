@@ -1,7 +1,16 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use openma_bond_env_local::LocalEnvironmentBond;
+use openma_bond_env_local::{
+    LayerMaterializer, LocalEnvironmentBond, LocalLayerCache,
+};
 use openma_bond_env_local::generated::environment_bond_lease_v1 as ebl;
+use openma_bond_env_local::generated::environment_build_cache_v1 as ebc;
+use openma_core::env_layers::{
+    EnvLayerNode, EnvLayerPlanRequest, EnvPackagesSpec, EnvPrepBackend, EnvPrepStrategy,
+    GithubRepoLayerInput, plan_environment_layer_stack,
+};
 use openma_core::pomdp::{Action, ActionEffectClass, Environment, Observation};
 
 #[test]
@@ -9,10 +18,21 @@ fn environment_bond_lease_ilvm_zero_grace_token_and_absorbing_tombstone() {
     let mut m = ebl::Machine::new();
     let mut port = ebl::InMemoryPort::new();
 
-    ebl::drive_with_port(&mut m, ebl::Input::StartBeginProvision, &mut port, 8)
+    // Layered startup: PreparingLayers -> LayersReady -> Provisioning -> Ready -> Active
+    ebl::drive_with_port(&mut m, ebl::Input::StartPrepareLayers, &mut port, 8)
         .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(m.state.instance_state, ebl::InstanceState::LayersReady);
+    assert_eq!(m.state.prep_mode, ebl::PrepMode::LayeredCache);
+
+    ebl::drive_with_port(&mut m, ebl::Input::StartBeginProvisionLayered, &mut port, 8)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.state.instance_state, ebl::InstanceState::Ready);
+    assert_eq!(m.state.prep_mode, ebl::PrepMode::Booted);
+
     ebl::drive_with_port(&mut m, ebl::Input::StartClaimLease, &mut port, 8)
         .unwrap()
         .unwrap()
@@ -21,7 +41,44 @@ fn environment_bond_lease_ilvm_zero_grace_token_and_absorbing_tombstone() {
     assert_eq!(m.state.token_state, ebl::TokenState::Bound);
     assert_eq!(m.state.token_epoch, 1);
 
-    // TrueTime drift/expiry immediately revokes token with zero grace period
+    // Heartbeat renew stays Active with valid token
+    ebl::drive_with_port(&mut m, ebl::Input::StartRenewLease, &mut port, 8)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.state.instance_state, ebl::InstanceState::Active);
+    assert_eq!(m.state.token_state, ebl::TokenState::Bound);
+
+    // TrueTime clock uncertainty immediately revokes token with zero grace period
+    m.observe(
+        ebl::Input::StartMarkClockUncertain,
+        ebl::OnViolation::FailFast,
+        |_| {},
+        |_| panic!("unexpected invariant violation"),
+    )
+    .expect("clock uncertain ok");
+    assert_eq!(m.state.token_state, ebl::TokenState::Revoked);
+    assert_eq!(m.state.lease_clock, ebl::LeaseClock::Uncertain);
+    assert_eq!(m.state.instance_state, ebl::InstanceState::Ready);
+
+    // Cold Hibernation (Ready -> Snapshotting -> Hibernated -> Hydrating -> Ready)
+    ebl::drive_with_port(&mut m, ebl::Input::StartBeginSnapshot, &mut port, 8)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.state.instance_state, ebl::InstanceState::Hibernated);
+    ebl::drive_with_port(&mut m, ebl::Input::StartHydrateFromSnapshot, &mut port, 8)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.state.instance_state, ebl::InstanceState::Ready);
+
+    // Reclaim epoch 2 then expire lease
+    ebl::drive_with_port(&mut m, ebl::Input::StartClaimLease, &mut port, 8)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.state.token_epoch, 2);
     m.observe(
         ebl::Input::StartDriftOrExpireLease,
         ebl::OnViolation::FailFast,
@@ -40,13 +97,15 @@ fn environment_bond_lease_ilvm_zero_grace_token_and_absorbing_tombstone() {
     assert_eq!(m.state.instance_state, ebl::InstanceState::Tombstoned);
     assert_eq!(m.state.tombstoned_rank, 1);
     assert!(m.step(ebl::Input::StartClaimLease).is_err());
-    assert!(m.step(ebl::Input::StartBeginProvision).is_err());
+    assert!(m.step(ebl::Input::StartPrepareLayers).is_err());
+    assert!(m.step(ebl::Input::StartBeginProvisionDirect).is_err());
 }
 
 #[test]
 fn environment_bond_lease_anti_vacuity_catches_stale_token() {
-    let mut broken = ebl::EnvironmentBondLease::initial();
+    let mut broken = ebl::EnvironmentBondLease::<ebl::UnitOpaques>::initial();
     broken.instance_state = ebl::InstanceState::Active;
+    broken.prep_mode = ebl::PrepMode::Booted;
     broken.provisioned_rank = 1;
     broken.epoch = 2;
     broken.token_epoch = 1; // Stale token epoch!
@@ -55,6 +114,212 @@ fn environment_bond_lease_anti_vacuity_catches_stale_token() {
 
     let err = ebl::check_state_invariants(&broken).expect_err("must reject stale token epoch");
     assert_eq!(err.0, "INV_EBL_TOKEN_BOUND_ONLY_WHEN_ACTIVE");
+
+    // Also catch booting LayeredCache without resolved artifact!
+    let mut unprepped = ebl::EnvironmentBondLease::<ebl::UnitOpaques>::initial();
+    unprepped.instance_state = ebl::InstanceState::Provisioning;
+    unprepped.prep_mode = ebl::PrepMode::LayeredCache;
+    unprepped.provisioned_rank = 1;
+    unprepped.resolved_artifact = None;
+    let err2 = ebl::check_state_invariants(&unprepped)
+        .expect_err("must reject layered provision without resolved artifact");
+    assert_eq!(err2.0, "INV_EBL_STRATEGY_BEFORE_PROVISION");
+}
+
+#[test]
+fn environment_build_cache_anti_vacuity_catches_unscrubbed_ready_and_double_builder() {
+    // 1. Unscrubbed artifact marked Ready -> MUST fail INV_EBC_SECRETS_SCRUBBED_BEFORE_READY
+    let mut unscrubbed = ebc::EnvironmentBuildCache::<ebc::UnitOpaques>::initial();
+    unscrubbed.state = ebc::LayerState::Ready;
+    unscrubbed.parent_ready = true;
+    unscrubbed.backend_used = ebc::BuildBackend::BuildKit;
+    unscrubbed.artifact = Some(ebc::LayerArtifact);
+    unscrubbed.secrets_scrubbed = false;
+    let err1 = ebc::check_state_invariants(&unscrubbed)
+        .expect_err("must reject Ready layer with unscrubbed secrets");
+    assert_eq!(err1.0, "INV_EBC_SECRETS_SCRUBBED_BEFORE_READY");
+
+    // 2. Concurrent double builder (`active_builders = 2`) -> MUST fail INV_EBC_SINGLE_FLIGHT
+    let mut double_build = ebc::EnvironmentBuildCache::<ebc::UnitOpaques>::initial();
+    double_build.state = ebc::LayerState::Building;
+    double_build.parent_ready = true;
+    double_build.backend_used = ebc::BuildBackend::BuildKit;
+    double_build.build_epoch = 1;
+    double_build.active_builders = 2;
+    let err2 = ebc::check_state_invariants(&double_build)
+        .expect_err("must reject concurrent duplicate layer builders");
+    assert_eq!(err2.0, "INV_EBC_SINGLE_FLIGHT");
+
+    // 3. BuildKit used when buildkit_available == false -> MUST fail INV_EBC_STRATEGY_RESPECTED
+    let mut wrong_backend = ebc::EnvironmentBuildCache::<ebc::UnitOpaques>::initial();
+    wrong_backend.strategy = ebc::BuildStrategy::BuildKitFirst;
+    wrong_backend.buildkit_available = false;
+    wrong_backend.state = ebc::LayerState::Building;
+    wrong_backend.parent_ready = true;
+    wrong_backend.backend_used = ebc::BuildBackend::BuildKit;
+    wrong_backend.build_epoch = 1;
+    wrong_backend.active_builders = 1;
+    let err3 = ebc::check_state_invariants(&wrong_backend)
+        .expect_err("must reject BuildKit backend when buildkit_available == false");
+    assert_eq!(err3.0, "INV_EBC_STRATEGY_RESPECTED");
+}
+
+#[tokio::test]
+async fn buildkit_first_single_flight_dedups_concurrent_boots_stacks_github_and_falls_back_to_snapshot() {
+    struct CountingSlowMaterializer {
+        build_calls: Arc<AtomicUsize>,
+    }
+
+    impl LayerMaterializer for CountingSlowMaterializer {
+        fn materialize_layer<'a>(
+            &'a self,
+            node: &'a EnvLayerNode,
+            parent_dir: Option<&'a std::path::Path>,
+            target_dir: &'a std::path::Path,
+            backend: EnvPrepBackend,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async move {
+                self.build_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                openma_bond_env_local::DefaultLocalLayerExecutor
+                    .materialize_layer(node, parent_dir, target_dir, backend)
+                    .await
+            })
+        }
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root_base = std::env::temp_dir().join(format!("openma-v2-buildkit-sf-{stamp}"));
+    let cache_dir = root_base.join("cache");
+    let build_calls = Arc::new(AtomicUsize::new(0));
+    let cache = Arc::new(LocalLayerCache::with_executor(
+        cache_dir.clone(),
+        true,
+        Arc::new(CountingSlowMaterializer {
+            build_calls: Arc::clone(&build_calls),
+        }),
+    ));
+
+    let plan = plan_environment_layer_stack(&EnvLayerPlanRequest {
+        workspace_id: "ws_sf".into(),
+        provider: "local-buildkit".into(),
+        base_image: "ubuntu:24.04".into(),
+        image_alias: Some("default".into()),
+        arch: Some("linux/arm64".into()),
+        strategy: EnvPrepStrategy::BuildKitFirst,
+        buildkit_available: true,
+        packages: EnvPackagesSpec {
+            apt: vec!["git".into()],
+            ..Default::default()
+        },
+        pip_index_url: None,
+        acp_install: None,
+        github_repos: vec![GithubRepoLayerInput {
+            url: "https://token:ghp_SECRET123@github.com/openma-ai/open-managed-agents.git".into(),
+            resolved_commit_sha: "29ce6992deadbeef".into(),
+            requested_ref: Some("v2".into()),
+            mount_path: "repo".into(),
+            is_private: true,
+        }],
+        setup_version: None,
+    })
+    .expect("plan ok");
+    assert_eq!(plan.layers.len(), 3);
+
+    // Launch 5 concurrent environment boots for the SAME (env, github@sha) stack:
+    // Single-Flight MUST build each of the 3 layers EXACTLY ONCE (total build_calls == 3)!
+    let mut handles = Vec::new();
+    for idx in 0..5usize {
+        let cache_c = Arc::clone(&cache);
+        let plan_c = plan.clone();
+        let sb_dir = root_base.join(format!("sb_{idx}"));
+        handles.push(tokio::spawn(async move {
+            LocalEnvironmentBond::provision_with_layer_plan(sb_dir, &cache_c, &plan_c).await
+        }));
+    }
+    let mut total_joins = 0usize;
+    let mut total_hits = 0usize;
+    let mut bonds = Vec::new();
+    for h in handles {
+        let bond = h.await.unwrap().expect("provision_with_layer_plan ok");
+        assert_eq!(bond.prep_backend(), EnvPrepBackend::BuildKit);
+        let rl = bond.resolved_layers().expect("resolved layers present");
+        total_joins += rl.single_flight_joins;
+        total_hits += rl.layers_hit;
+        assert!(bond.root().join(".openma_layer_l0_base.json").exists());
+        assert!(bond.root().join(".openma_layer_l1_packages.json").exists());
+        assert!(bond.root().join(".openma_layer_github.json").exists());
+        assert!(bond.root().join("repo/.openma_repo_overlay.json").exists());
+        assert!(!bond.root().join(".git-credentials").exists());
+        bonds.push(bond);
+    }
+    assert_eq!(
+        build_calls.load(Ordering::SeqCst),
+        3,
+        "Single-Flight MUST materialize each of the 3 layers (Base -> Packages -> GitHub) exactly once across 5 concurrent sessions"
+    );
+    assert!(
+        total_joins + total_hits >= 12,
+        "4 concurrent followers must hit or join Single-Flight (joins={total_joins}, hits={total_hits})"
+    );
+
+    // 6th sequential boot hits all 3 layers from cache (0 new builds!)
+    let sb_hit = root_base.join("sb_hit");
+    let hit_bond = LocalEnvironmentBond::provision_with_layer_plan(sb_hit, &cache, &plan)
+        .await
+        .expect("cached boot ok");
+    assert_eq!(build_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(hit_bond.resolved_layers().unwrap().layers_hit, 3);
+    hit_bond.renew_lease().expect("renew ok");
+    hit_bond.hibernate_and_wake_cycle().expect("hibernate+hydrate ok");
+
+    // Invalidate top GitHub layer (`gone`) -> rebuilds ONLY top layer (total builds 3 -> 4)!
+    assert!(cache.invalidate_gone(&plan.top_layer_key));
+    let sb_rebuilt = root_base.join("sb_rebuilt");
+    let rebuilt = LocalEnvironmentBond::provision_with_layer_plan(sb_rebuilt, &cache, &plan)
+        .await
+        .expect("rebuilt ok");
+    assert_eq!(build_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(rebuilt.resolved_layers().unwrap().layers_hit, 2);
+    assert_eq!(rebuilt.resolved_layers().unwrap().layers_built, 1);
+
+    // When BuildKit is unavailable -> BuildKitFirst transparently falls back to Snapshot!
+    let snap_cache = LocalLayerCache::new(root_base.join("snap_cache"), false);
+    let snap_bond = LocalEnvironmentBond::provision_with_layer_plan(
+        root_base.join("sb_snap"),
+        &snap_cache,
+        &plan,
+    )
+    .await
+    .expect("snapshot fallback ok");
+    assert_eq!(snap_bond.prep_backend(), EnvPrepBackend::Snapshot);
+
+    // Explicit DirectLiveSetup strategy skips layer cache completely!
+    let mut direct_plan = plan.clone();
+    direct_plan.strategy = EnvPrepStrategy::DirectLiveSetup;
+    direct_plan.effective_backend = EnvPrepBackend::DirectLive;
+    direct_plan.skip_layer_cache = true;
+    let direct_bond = LocalEnvironmentBond::provision_with_layer_plan(
+        root_base.join("sb_direct"),
+        &cache,
+        &direct_plan,
+    )
+    .await
+    .expect("direct live ok");
+    assert_eq!(direct_bond.prep_backend(), EnvPrepBackend::DirectLive);
+    assert!(direct_bond.resolved_layers().is_none());
+
+    for b in bonds {
+        let _ = b.release_and_tombstone();
+    }
+    let _ = hit_bond.release_and_tombstone();
+    let _ = rebuilt.release_and_tombstone();
+    let _ = snap_bond.release_and_tombstone();
+    let _ = direct_bond.release_and_tombstone();
+    let _ = std::fs::remove_dir_all(&root_base);
 }
 
 #[test]

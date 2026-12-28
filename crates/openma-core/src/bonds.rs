@@ -61,23 +61,52 @@ pub struct BondDescriptor {
     pub capabilities: Vec<String>,
 }
 
+use crate::env_layers::{EnvLayerStackPlan, EnvPrepStrategy};
+
 /// Language-agnostic Environment Bond wire request (CRI/CSI for Agent Sandboxes).
 /// Shared identically across Rust native (`local`/`docker`/`oma worker`), TS cloud sandbox
 /// bridge (`bonds/env-bond-ts`), Python GPU/Ray adapters, and Go Kata/Firecracker adapters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum EnvironmentBondRequest {
+    /// Phase 1: Resolve a BuildKit-first (or Snapshot-fallback) Single-Flight layer stack
+    /// (`Base -> EnvPackages -> GitHub Repo Overlays`) BEFORE sandbox provisioning (`INV-S19`).
+    ResolveLayerStack {
+        workspace_id: String,
+        #[serde(default)]
+        strategy: EnvPrepStrategy,
+        #[serde(default)]
+        buildkit_available: Option<bool>,
+        plan: EnvLayerStackPlan,
+    },
     Provision {
         template_id: String,
         workspace_id: String,
         session_id: String,
         mount_memory_stores: Vec<String>,
+        #[serde(default)]
+        prep_strategy: Option<EnvPrepStrategy>,
+        #[serde(default)]
+        layer_plan: Option<EnvLayerStackPlan>,
+        #[serde(default)]
+        resolved_artifact_ref: Option<String>,
     },
     ClaimLease {
         instance_id: String,
         expected_epoch: u64,
         owner_id: String,
         ttl_ms: u64,
+    },
+    RenewLease {
+        instance_id: String,
+        lease_epoch: u64,
+        owner_id: String,
+        ttl_ms: u64,
+    },
+    ReleaseLease {
+        instance_id: String,
+        lease_epoch: u64,
+        owner_id: String,
     },
     ExecCommand {
         instance_id: String,
@@ -99,6 +128,15 @@ pub enum EnvironmentBondRequest {
     Snapshot {
         instance_id: String,
         lease_epoch: u64,
+    },
+    Hibernate {
+        instance_id: String,
+    },
+    Hydrate {
+        instance_id: String,
+    },
+    ReconcileProbe {
+        instance_id: String,
     },
     Tombstone {
         instance_id: String,

@@ -177,6 +177,7 @@ async fn setup_session(storage: &Arc<InMemoryStorage>, session_id: &str) -> Thre
             model: "local-demo".into(),
             harness: "default".into(),
             spec: serde_json::json!({}),
+            archived_at_ms: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         })

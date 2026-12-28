@@ -1,13 +1,18 @@
 //! Agent & Session CRUD routes (`/v1/agents`, `/v1/sessions`).
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use openma_core::env_layers::{normalize_mount_path, sanitize_repo_url};
+use openma_core::llm::{get_compiled_model, query_compiled_models};
+use openma_core::pomdp::{TrajectoryFormat, project_session_trajectory};
 use openma_core::protocol::{
-    AgentRecord, CreateAgentRequest, CreateSessionRequest, SessionRecord,
+    AgentRecord, CreateAgentRequest, CreateSessionRequest, CreateSessionResourceRequest,
+    SessionRecord, SessionResourceRecord, UpdateAgentRequest, UpdateSessionRequest,
 };
 use openma_storage::ThreadKey;
+use serde::Deserialize;
 
 use super::{AppState, json_error, map_storage_err, require_auth};
 
@@ -41,6 +46,7 @@ pub(super) async fn create_agent(
         model,
         harness: req.harness,
         spec: req.spec,
+        archived_at_ms: None,
         created_at_ms: now,
         updated_at_ms: now,
     };
@@ -50,13 +56,29 @@ pub(super) async fn create_agent(
     }
 }
 
-pub(super) async fn list_agents(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct IncludeArchivedQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+pub(super) async fn list_agents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<IncludeArchivedQuery>,
+) -> Response {
     let principal = match require_auth(&state, &headers) {
         Ok(p) => p,
         Err(r) => return r,
     };
     match state.storage.list_agents(&principal.workspace_id).await {
-        Ok(items) => Json(serde_json::json!({ "data": items })).into_response(),
+        Ok(items) => {
+            let filtered: Vec<AgentRecord> = items
+                .into_iter()
+                .filter(|a| query.include_archived || a.archived_at_ms.is_none())
+                .collect();
+            Json(serde_json::json!({ "data": filtered })).into_response()
+        }
         Err(e) => map_storage_err(e),
     }
 }
@@ -76,6 +98,84 @@ pub(super) async fn get_agent(
         .await
     {
         Ok(Some(a)) => Json(a).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "agent not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn update_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+    Json(req): Json<UpdateAgentRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .update_agent(
+            &principal.workspace_id,
+            &agent_id,
+            req.name.as_deref(),
+            req.provider.as_deref(),
+            req.model.as_deref(),
+            req.harness.as_deref(),
+            req.spec,
+            state.now_ms(),
+        )
+        .await
+    {
+        Ok(Some(updated)) => Json(updated).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "agent not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn list_agent_versions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .get_agent(&principal.workspace_id, &agent_id)
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "not_found", "agent not found"),
+        Err(e) => return map_storage_err(e),
+    }
+    match state
+        .storage
+        .list_agent_versions(&principal.workspace_id, &agent_id)
+        .await
+    {
+        Ok(items) => Json(serde_json::json!({ "data": items })).into_response(),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn archive_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .archive_agent(&principal.workspace_id, &agent_id, state.now_ms())
+        .await
+    {
+        Ok(Some(archived)) => Json(archived).into_response(),
         Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "agent not found"),
         Err(e) => map_storage_err(e),
     }
@@ -189,13 +289,23 @@ fn merge_mcp_server_configs(
     merged
 }
 
-pub(super) async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub(super) async fn list_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<IncludeArchivedQuery>,
+) -> Response {
     let principal = match require_auth(&state, &headers) {
         Ok(p) => p,
         Err(r) => return r,
     };
     match state.storage.list_sessions(&principal.workspace_id).await {
-        Ok(items) => Json(serde_json::json!({ "data": items })).into_response(),
+        Ok(items) => {
+            let filtered: Vec<SessionRecord> = items
+                .into_iter()
+                .filter(|s| query.include_archived || s.status != "archived")
+                .collect();
+            Json(serde_json::json!({ "data": filtered })).into_response()
+        }
         Err(e) => map_storage_err(e),
     }
 }
@@ -217,6 +327,402 @@ pub(super) async fn get_session(
         Ok(Some(s)) => Json(s).into_response(),
         Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "session not found"),
         Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn update_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(req): Json<UpdateSessionRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(mut sess) = (match state
+        .storage
+        .get_session(&principal.workspace_id, &session_id)
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return map_storage_err(e),
+    }) else {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "session not found");
+    };
+    if !sess.config.is_object() {
+        sess.config = serde_json::json!({});
+    }
+    if let Some(obj) = sess.config.as_object_mut() {
+        if let Some(patch_cfg) = req.config
+            && let Some(patch_obj) = patch_cfg.as_object()
+        {
+            for (k, v) in patch_obj {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(title) = req.title {
+            obj.insert("title".to_string(), serde_json::json!(title));
+        }
+        if let Some(metadata) = req.metadata {
+            obj.insert("metadata".to_string(), metadata);
+        }
+    }
+    match state
+        .storage
+        .update_session(&principal.workspace_id, &session_id, sess.config, state.now_ms())
+        .await
+    {
+        Ok(Some(updated)) => Json(updated).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "session not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn archive_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .archive_session(&principal.workspace_id, &session_id, state.now_ms())
+        .await
+    {
+        Ok(Some(archived)) => Json(archived).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "session not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn delete_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .delete_session(&principal.workspace_id, &session_id)
+        .await
+    {
+        Ok(true) => Json(serde_json::json!({
+            "id": session_id,
+            "type": "session_deleted",
+            "deleted": true
+        }))
+        .into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "not_found", "session not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+fn extract_session_resources(config: &serde_json::Value) -> Vec<SessionResourceRecord> {
+    config
+        .get("resources")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| serde_json::from_value::<SessionResourceRecord>(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) async fn list_session_resources(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .get_session(&principal.workspace_id, &session_id)
+        .await
+    {
+        Ok(Some(sess)) => {
+            let resources = extract_session_resources(&sess.config);
+            Json(serde_json::json!({ "data": resources, "next_page": null })).into_response()
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "session not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn add_session_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(req): Json<CreateSessionResourceRequest>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(mut sess) = (match state
+        .storage
+        .get_session(&principal.workspace_id, &session_id)
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return map_storage_err(e),
+    }) else {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "session not found");
+    };
+    let rtype = req.resource_type.trim();
+    if !matches!(rtype, "file" | "github_repository" | "memory_store") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("unsupported session resource type `{rtype}` (expected file|github_repository|memory_store)"),
+        );
+    }
+    let clean_url = match (rtype, req.url.as_deref()) {
+        ("github_repository", Some(u)) => match sanitize_repo_url(u) {
+            Ok(c) => Some(c),
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_request", msg),
+        },
+        ("github_repository", None) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "github_repository resource requires url",
+            );
+        }
+        _ => req.url,
+    };
+    let clean_mount = match req.mount_path.as_deref() {
+        Some(mp) => match normalize_mount_path(mp) {
+            Ok(m) => Some(m),
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_request", msg),
+        },
+        None => None,
+    };
+    if rtype == "file" && req.file_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_request", "file resource requires file_id");
+    }
+    if rtype == "memory_store"
+        && req.memory_store_id.as_deref().is_none_or(|s| s.trim().is_empty())
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "memory_store resource requires memory_store_id",
+        );
+    }
+    let now = state.now_ms();
+    let rec = SessionResourceRecord {
+        id: req.id.unwrap_or_else(|| state.next_id("sres")),
+        resource_type: rtype.to_string(),
+        file_id: req.file_id,
+        url: clean_url,
+        checkout: req.checkout,
+        mount_path: clean_mount,
+        memory_store_id: req.memory_store_id,
+        access: req.access,
+        instructions: req.instructions,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let mut list = extract_session_resources(&sess.config);
+    list.push(rec.clone());
+    if !sess.config.is_object() {
+        sess.config = serde_json::json!({});
+    }
+    if let Some(obj) = sess.config.as_object_mut() {
+        obj.insert("resources".to_string(), serde_json::to_value(&list).unwrap_or_default());
+    }
+    match state
+        .storage
+        .update_session(&principal.workspace_id, &session_id, sess.config, now)
+        .await
+    {
+        Ok(Some(_)) => (StatusCode::CREATED, Json(rec)).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "session not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn get_session_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, resource_id)): Path<(String, String)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match state
+        .storage
+        .get_session(&principal.workspace_id, &session_id)
+        .await
+    {
+        Ok(Some(sess)) => {
+            if let Some(found) = extract_session_resources(&sess.config)
+                .into_iter()
+                .find(|r| r.id == resource_id)
+            {
+                Json(found).into_response()
+            } else {
+                json_error(StatusCode::NOT_FOUND, "not_found", "session resource not found")
+            }
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "session not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+pub(super) async fn delete_session_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, resource_id)): Path<(String, String)>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(mut sess) = (match state
+        .storage
+        .get_session(&principal.workspace_id, &session_id)
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return map_storage_err(e),
+    }) else {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "session not found");
+    };
+    let mut list = extract_session_resources(&sess.config);
+    let before = list.len();
+    list.retain(|r| r.id != resource_id);
+    if list.len() == before {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "session resource not found");
+    }
+    if let Some(obj) = sess.config.as_object_mut() {
+        obj.insert("resources".to_string(), serde_json::to_value(&list).unwrap_or_default());
+    }
+    match state
+        .storage
+        .update_session(&principal.workspace_id, &session_id, sess.config, state.now_ms())
+        .await
+    {
+        Ok(Some(_)) => Json(serde_json::json!({
+            "id": resource_id,
+            "type": "session_resource_deleted",
+            "deleted": true
+        }))
+        .into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "session not found"),
+        Err(e) => map_storage_err(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct TrajectoryQuery {
+    format: Option<String>,
+}
+
+pub(super) async fn get_session_trajectory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(query): Query<TrajectoryQuery>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let fmt = match TrajectoryFormat::parse(query.format.as_deref()) {
+        Ok(f) => f,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_request", msg),
+    };
+    let Some(session) = (match state
+        .storage
+        .get_session(&principal.workspace_id, &session_id)
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return map_storage_err(e),
+    }) else {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "session not found");
+    };
+    let agent = state
+        .storage
+        .get_agent(&principal.workspace_id, &session.agent_id)
+        .await
+        .ok()
+        .flatten();
+    let threads = state
+        .storage
+        .list_session_threads(&principal.workspace_id, &session_id)
+        .await
+        .unwrap_or_default();
+    let tiering = state.tiering_service();
+    let mut all_events = Vec::new();
+    for th in threads {
+        let key = ThreadKey::new(&principal.workspace_id, &session_id, &th.thread_id);
+        if let Ok(read) = tiering.read_thread_events_tiered(&key, 0, None).await {
+            all_events.extend(read.events);
+        }
+    }
+    let usage = state
+        .storage
+        .list_usage_events(&principal.workspace_id, Some(&session_id))
+        .await
+        .unwrap_or_default();
+    let projected =
+        project_session_trajectory(&session, agent.as_ref(), &all_events, &usage, fmt);
+    Json(projected).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ListModelsQuery {
+    after_id: Option<String>,
+    before_id: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(super) async fn list_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListModelsQuery>,
+) -> Response {
+    if let Err(r) = require_auth(&state, &headers) {
+        return r;
+    }
+    let page = query_compiled_models(
+        query.after_id.as_deref(),
+        query.before_id.as_deref(),
+        query.limit,
+        None,
+    );
+    Json(page).into_response()
+}
+
+pub(super) async fn get_model(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(model_id): Path<String>,
+) -> Response {
+    if let Err(r) = require_auth(&state, &headers) {
+        return r;
+    }
+    match get_compiled_model(&model_id) {
+        Some(card) => Json(card).into_response(),
+        None => json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("model `{model_id}` was not found"),
+        ),
     }
 }
 

@@ -255,6 +255,7 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
             model: "claude-sonnet-4".to_string(),
             harness: "default".to_string(),
             spec: serde_json::json!({}),
+            archived_at_ms: None,
             created_at_ms: 5000,
             updated_at_ms: 5000,
         })
@@ -270,6 +271,7 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
             model: "gpt-5".to_string(),
             harness: "default".to_string(),
             spec: serde_json::json!({}),
+            archived_at_ms: None,
             created_at_ms: 5000, // Exact same ms as agt_b -> id tie-break puts agt_a first!
             updated_at_ms: 5000,
         })
@@ -285,6 +287,7 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
             model: "gemini-2.5-pro".to_string(),
             harness: "default".to_string(),
             spec: serde_json::json!({}),
+            archived_at_ms: None,
             created_at_ms: 4999, // Same Unix second? No, earlier ms -> must come first!
             updated_at_ms: 4999,
         })
@@ -853,4 +856,149 @@ pub async fn run_storage_conformance_tck<S: StoragePort>(store: &S, ns: &str) {
         .expect("same dedupe_key on distinct thread must succeed");
     assert_eq!(sub_head.applied_seq, 1);
     assert_eq!(sub_evs.len(), 1);
+
+    // 13. Full CMA v1 Lifecycle CRUD parity across InMemory + SQLite + PostgreSQL + MySQL
+    let upd_agt = store
+        .update_agent(
+            &ws,
+            "agt_a",
+            Some("Agent A v2"),
+            None,
+            Some("gpt-5.4"),
+            None,
+            Some(serde_json::json!({"updated": true})),
+            60_000,
+        )
+        .await
+        .unwrap()
+        .expect("update_agent ok");
+    assert_eq!(upd_agt.version, 2);
+    assert_eq!(upd_agt.name, "Agent A v2");
+    assert_eq!(upd_agt.model, "gpt-5.4");
+    let agt_vers = store.list_agent_versions(&ws, "agt_a").await.unwrap();
+    assert_eq!(agt_vers.len(), 2);
+    assert_eq!(agt_vers[0].version, 1);
+    assert_eq!(agt_vers[1].version, 2);
+    let arch_agt = store
+        .archive_agent(&ws, "agt_a", 60_001)
+        .await
+        .unwrap()
+        .expect("archive_agent ok");
+    assert_eq!(arch_agt.archived_at_ms, Some(60_001));
+
+    let upd_sess = store
+        .update_session(&ws, &sess, serde_json::json!({"title": "Updated", "resources": []}), 60_002)
+        .await
+        .unwrap()
+        .expect("update_session ok");
+    assert_eq!(upd_sess.config["title"], "Updated");
+    let arch_sess = store
+        .archive_session(&ws, &sess, 60_003)
+        .await
+        .unwrap()
+        .expect("archive_session ok");
+    assert_eq!(arch_sess.status, "archived");
+    assert!(store.delete_session(&ws, &sess).await.unwrap());
+    assert!(store.get_session(&ws, &sess).await.unwrap().is_none());
+
+    // Bonds get & delete (powers /v1/environments)
+    let env_bond = BondRecord {
+        workspace_id: ws.clone(),
+        bond_id: "env_tck_1".into(),
+        kind: "environment_template".into(),
+        endpoint: "local".into(),
+        config: serde_json::json!({"name": "Default", "prep_strategy": "build_kit_first"}),
+        status: "active".into(),
+        created_at_ms: 60_010,
+        updated_at_ms: 60_010,
+    };
+    store.upsert_bond(env_bond).await.unwrap();
+    assert!(store.get_bond(&ws, "env_tck_1").await.unwrap().is_some());
+    assert!(store.delete_bond(&ws, "env_tck_1").await.unwrap());
+    assert!(store.get_bond(&ws, "env_tck_1").await.unwrap().is_none());
+
+    // Vault update + cascading delete
+    store
+        .create_vault(VaultRecord {
+            workspace_id: ws.clone(),
+            vault_id: "vlt_del".into(),
+            name: "V1".into(),
+            created_at_ms: 60_020,
+            updated_at_ms: 60_020,
+        })
+        .await
+        .unwrap();
+    let v_upd = store
+        .update_vault(&ws, "vlt_del", "V2", 60_021)
+        .await
+        .unwrap()
+        .expect("update_vault ok");
+    assert_eq!(v_upd.name, "V2");
+    assert!(store.delete_vault(&ws, "vlt_del").await.unwrap());
+    assert!(store.get_vault(&ws, "vlt_del").await.unwrap().is_none());
+
+    // Skill get / get_version / delete_version / delete
+    let (_sk, skv1) = store
+        .upsert_skill_version(&ws, "sk_del", "Sk1", "k1", "sha1", 60_030)
+        .await
+        .unwrap();
+    let (_sk2, _skv2) = store
+        .upsert_skill_version(&ws, "sk_del", "Sk1", "k2", "sha2", 60_031)
+        .await
+        .unwrap();
+    assert!(store.get_skill(&ws, "sk_del").await.unwrap().is_some());
+    assert_eq!(
+        store.get_skill_version(&ws, "sk_del", skv1.version).await.unwrap().unwrap().sha256,
+        "sha1"
+    );
+    assert!(store.delete_skill_version(&ws, "sk_del", 1).await.unwrap());
+    assert!(store.get_skill_version(&ws, "sk_del", 1).await.unwrap().is_none());
+    assert!(store.delete_skill(&ws, "sk_del").await.unwrap());
+    assert!(store.get_skill(&ws, "sk_del").await.unwrap().is_none());
+
+    // File delete
+    store
+        .create_file(FileRecord {
+            workspace_id: ws.clone(),
+            file_id: "file_del".into(),
+            filename: "tmp.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 3,
+            blob_key: "b".into(),
+            sha256: "s".into(),
+            created_at_ms: 60_040,
+        })
+        .await
+        .unwrap();
+    assert!(store.delete_file(&ws, "file_del").await.unwrap());
+    assert!(store.get_file(&ws, "file_del").await.unwrap().is_none());
+
+    // Memory Store update + Memory get_by_id + delete + Store cascading delete
+    store
+        .create_memory_store(MemoryStoreRecord {
+            workspace_id: ws.clone(),
+            store_id: "ms_del".into(),
+            name: "MS1".into(),
+            description: None,
+            created_at_ms: 60_050,
+            updated_at_ms: 60_050,
+        })
+        .await
+        .unwrap();
+    let ms_upd = store
+        .update_memory_store(&ws, "ms_del", Some("MS2"), Some(Some("Desc")), 60_051)
+        .await
+        .unwrap()
+        .expect("update_memory_store ok");
+    assert_eq!(ms_upd.name, "MS2");
+    assert_eq!(ms_upd.description.as_deref(), Some("Desc"));
+    let (mem_del, _) = store
+        .write_memory_cas(&ws, "ms_del", "mem_del_1", "notes/a.md", None, "mv_1", "hi", "sha", 60_052)
+        .await
+        .unwrap();
+    assert!(store.get_memory_by_id(&ws, "ms_del", &mem_del.memory_id).await.unwrap().is_some());
+    assert!(store.delete_memory(&ws, "ms_del", &mem_del.memory_id).await.unwrap());
+    assert!(store.get_memory_by_id(&ws, "ms_del", &mem_del.memory_id).await.unwrap().is_none());
+    assert!(store.delete_memory_store(&ws, "ms_del").await.unwrap());
+    assert!(store.get_memory_store(&ws, "ms_del").await.unwrap().is_none());
 }

@@ -7,9 +7,10 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use openma_core::protocol::{
-    AgentRecord, BondRecord, CredentialRecord, FileRecord, MemoryRecord, MemoryStoreRecord,
-    MemoryVersionRecord, SessionEventRecord, SessionRecord, SessionThreadHead, SessionThreadLease,
-    SessionWatermarkVector, SkillRecord, SkillVersionRecord, UsageEventRecord, VaultRecord,
+    AgentRecord, AgentVersionRecord, BondRecord, CredentialRecord, FileRecord, MemoryRecord,
+    MemoryStoreRecord, MemoryVersionRecord, SessionEventRecord, SessionRecord, SessionThreadHead,
+    SessionThreadLease, SessionWatermarkVector, SkillRecord, SkillVersionRecord, UsageEventRecord,
+    VaultRecord,
 };
 
 use crate::{NewEventInput, StorageError, StoragePort, ThreadHeadPatch, ThreadKey};
@@ -32,6 +33,7 @@ struct InnerState {
     event_ids: BTreeSet<(String, String, String)>,
     dedupe_keys: BTreeSet<(String, String, String, String)>,
     agents: BTreeMap<(String, String), AgentRecord>,
+    agent_versions: BTreeMap<(String, String, u64), AgentVersionRecord>,
     sessions: BTreeMap<(String, String), SessionRecord>,
     bonds: BTreeMap<(String, String), BondRecord>,
     kv_entries: BTreeMap<(String, String), (serde_json::Value, i64)>,
@@ -595,6 +597,19 @@ impl StoragePort for InMemoryStorage {
             return Err(StorageError::Duplicate(format!("agent {}", agent.agent_id)));
         }
         guard.agents.insert(key, agent.clone());
+        guard.agent_versions.insert(
+            (agent.workspace_id.clone(), agent.agent_id.clone(), agent.version),
+            AgentVersionRecord {
+                workspace_id: agent.workspace_id.clone(),
+                agent_id: agent.agent_id.clone(),
+                version: agent.version,
+                provider: agent.provider.clone(),
+                model: agent.model.clone(),
+                harness: agent.harness.clone(),
+                spec: agent.spec.clone(),
+                created_at_ms: agent.created_at_ms,
+            },
+        );
         Ok(agent)
     }
 
@@ -624,6 +639,92 @@ impl StoragePort for InMemoryStorage {
                 .then_with(|| a.agent_id.cmp(&b.agent_id))
         });
         Ok(items)
+    }
+
+    async fn update_agent(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        name: Option<&str>,
+        provider: Option<&str>,
+        model: Option<&str>,
+        harness: Option<&str>,
+        spec: Option<serde_json::Value>,
+        now_ms: i64,
+    ) -> Result<Option<AgentRecord>, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let key = (workspace_id.to_string(), agent_id.to_string());
+        let Some(existing) = guard.agents.get_mut(&key) else {
+            return Ok(None);
+        };
+        if let Some(n) = name {
+            existing.name = n.to_string();
+        }
+        if let Some(p) = provider {
+            existing.provider = p.to_string();
+        }
+        if let Some(m) = model {
+            existing.model = m.to_string();
+        }
+        if let Some(h) = harness {
+            existing.harness = h.to_string();
+        }
+        if let Some(s) = spec {
+            existing.spec = s;
+        }
+        existing.version += 1;
+        existing.updated_at_ms = now_ms;
+        let updated = existing.clone();
+        guard.agent_versions.insert(
+            (workspace_id.to_string(), agent_id.to_string(), updated.version),
+            AgentVersionRecord {
+                workspace_id: updated.workspace_id.clone(),
+                agent_id: updated.agent_id.clone(),
+                version: updated.version,
+                provider: updated.provider.clone(),
+                model: updated.model.clone(),
+                harness: updated.harness.clone(),
+                spec: updated.spec.clone(),
+                created_at_ms: now_ms,
+            },
+        );
+        Ok(Some(updated))
+    }
+
+    async fn list_agent_versions(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+    ) -> Result<Vec<AgentVersionRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<AgentVersionRecord> = guard
+            .agent_versions
+            .values()
+            .filter(|v| v.workspace_id == workspace_id && v.agent_id == agent_id)
+            .cloned()
+            .collect();
+        items.sort_by_key(|v| v.version);
+        Ok(items)
+    }
+
+    async fn archive_agent(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<AgentRecord>, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(existing) = guard
+            .agents
+            .get_mut(&(workspace_id.to_string(), agent_id.to_string()))
+        else {
+            return Ok(None);
+        };
+        if existing.archived_at_ms.is_none() {
+            existing.archived_at_ms = Some(now_ms);
+            existing.updated_at_ms = now_ms;
+        }
+        Ok(Some(existing.clone()))
     }
 
     async fn create_session(&self, session: SessionRecord) -> Result<SessionRecord, StorageError> {
@@ -667,12 +768,81 @@ impl StoragePort for InMemoryStorage {
         Ok(items)
     }
 
+    async fn update_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        config: serde_json::Value,
+        now_ms: i64,
+    ) -> Result<Option<SessionRecord>, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(existing) = guard
+            .sessions
+            .get_mut(&(workspace_id.to_string(), session_id.to_string()))
+        else {
+            return Ok(None);
+        };
+        existing.config = config;
+        existing.updated_at_ms = now_ms;
+        Ok(Some(existing.clone()))
+    }
+
+    async fn archive_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<SessionRecord>, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(existing) = guard
+            .sessions
+            .get_mut(&(workspace_id.to_string(), session_id.to_string()))
+        else {
+            return Ok(None);
+        };
+        existing.status = "archived".to_string();
+        existing.updated_at_ms = now_ms;
+        Ok(Some(existing.clone()))
+    }
+
+    async fn delete_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let removed = guard
+            .sessions
+            .remove(&(workspace_id.to_string(), session_id.to_string()))
+            .is_some();
+        if removed {
+            guard.heads.retain(|(ws, sid, _), _| !(ws == workspace_id && sid == session_id));
+            guard.leases.retain(|(ws, sid, _), _| !(ws == workspace_id && sid == session_id));
+            guard.events.retain(|(ws, sid, _), _| !(ws == workspace_id && sid == session_id));
+            guard.event_ids.retain(|(ws, sid, _)| !(ws == workspace_id && sid == session_id));
+            guard.dedupe_keys.retain(|(ws, sid, _, _)| !(ws == workspace_id && sid == session_id));
+        }
+        Ok(removed)
+    }
+
     async fn upsert_bond(&self, bond: BondRecord) -> Result<BondRecord, StorageError> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard
             .bonds
             .insert((bond.workspace_id.clone(), bond.bond_id.clone()), bond.clone());
         Ok(bond)
+    }
+
+    async fn get_bond(
+        &self,
+        workspace_id: &str,
+        bond_id: &str,
+    ) -> Result<Option<BondRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .bonds
+            .get(&(workspace_id.to_string(), bond_id.to_string()))
+            .cloned())
     }
 
     async fn list_bonds(&self, workspace_id: &str) -> Result<Vec<BondRecord>, StorageError> {
@@ -689,6 +859,18 @@ impl StoragePort for InMemoryStorage {
                 .then_with(|| a.bond_id.cmp(&b.bond_id))
         });
         Ok(items)
+    }
+
+    async fn delete_bond(
+        &self,
+        workspace_id: &str,
+        bond_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .bonds
+            .remove(&(workspace_id.to_string(), bond_id.to_string()))
+            .is_some())
     }
 
     async fn commit_compaction_cutover(
@@ -932,6 +1114,43 @@ impl StoragePort for InMemoryStorage {
         Ok(items)
     }
 
+    async fn update_vault(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+        name: &str,
+        now_ms: i64,
+    ) -> Result<Option<VaultRecord>, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(existing) = guard
+            .vaults
+            .get_mut(&(workspace_id.to_string(), vault_id.to_string()))
+        else {
+            return Ok(None);
+        };
+        existing.name = name.to_string();
+        existing.updated_at_ms = now_ms;
+        Ok(Some(existing.clone()))
+    }
+
+    async fn delete_vault(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let removed = guard
+            .vaults
+            .remove(&(workspace_id.to_string(), vault_id.to_string()))
+            .is_some();
+        if removed {
+            guard
+                .credentials
+                .retain(|(ws, vid, _), _| !(ws == workspace_id && vid == vault_id));
+        }
+        Ok(removed)
+    }
+
     async fn upsert_credential(
         &self,
         mut credential: CredentialRecord,
@@ -1049,6 +1268,18 @@ impl StoragePort for InMemoryStorage {
         Ok((skill, ver))
     }
 
+    async fn get_skill(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+    ) -> Result<Option<SkillRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .skills
+            .get(&(workspace_id.to_string(), skill_id.to_string()))
+            .cloned())
+    }
+
     async fn list_skills(&self, workspace_id: &str) -> Result<Vec<SkillRecord>, StorageError> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut items: Vec<SkillRecord> = guard
@@ -1065,6 +1296,24 @@ impl StoragePort for InMemoryStorage {
         Ok(items)
     }
 
+    async fn delete_skill(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let removed = guard
+            .skills
+            .remove(&(workspace_id.to_string(), skill_id.to_string()))
+            .is_some();
+        if removed {
+            guard
+                .skill_versions
+                .retain(|(ws, sid, _), _| !(ws == workspace_id && sid == skill_id));
+        }
+        Ok(removed)
+    }
+
     async fn list_skill_versions(
         &self,
         workspace_id: &str,
@@ -1079,6 +1328,32 @@ impl StoragePort for InMemoryStorage {
             .collect();
         items.sort_by_key(|v| v.version);
         Ok(items)
+    }
+
+    async fn get_skill_version(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+        version: u64,
+    ) -> Result<Option<SkillVersionRecord>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .skill_versions
+            .get(&(workspace_id.to_string(), skill_id.to_string(), version))
+            .cloned())
+    }
+
+    async fn delete_skill_version(
+        &self,
+        workspace_id: &str,
+        skill_id: &str,
+        version: u64,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .skill_versions
+            .remove(&(workspace_id.to_string(), skill_id.to_string(), version))
+            .is_some())
     }
 
     async fn create_file(&self, file: FileRecord) -> Result<FileRecord, StorageError> {
@@ -1117,6 +1392,18 @@ impl StoragePort for InMemoryStorage {
                 .then_with(|| a.file_id.cmp(&b.file_id))
         });
         Ok(items)
+    }
+
+    async fn delete_file(
+        &self,
+        workspace_id: &str,
+        file_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .files
+            .remove(&(workspace_id.to_string(), file_id.to_string()))
+            .is_some())
     }
 
     async fn create_memory_store(
@@ -1164,6 +1451,52 @@ impl StoragePort for InMemoryStorage {
                 .then_with(|| a.store_id.cmp(&b.store_id))
         });
         Ok(items)
+    }
+
+    async fn update_memory_store(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        name: Option<&str>,
+        description: Option<Option<&str>>,
+        now_ms: i64,
+    ) -> Result<Option<MemoryStoreRecord>, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(existing) = guard
+            .memory_stores
+            .get_mut(&(workspace_id.to_string(), store_id.to_string()))
+        else {
+            return Ok(None);
+        };
+        if let Some(n) = name {
+            existing.name = n.to_string();
+        }
+        if let Some(d) = description {
+            existing.description = d.map(str::to_string);
+        }
+        existing.updated_at_ms = now_ms;
+        Ok(Some(existing.clone()))
+    }
+
+    async fn delete_memory_store(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let removed = guard
+            .memory_stores
+            .remove(&(workspace_id.to_string(), store_id.to_string()))
+            .is_some();
+        if removed {
+            guard
+                .memories
+                .retain(|(ws, st, _), _| !(ws == workspace_id && st == store_id));
+            guard
+                .memory_versions
+                .retain(|(ws, st, _), _| !(ws == workspace_id && st == store_id));
+        }
+        Ok(removed)
     }
 
     async fn write_memory_cas(
@@ -1288,6 +1621,62 @@ impl StoragePort for InMemoryStorage {
             })
             .cloned();
         Ok(Some((mem, head_ver)))
+    }
+
+    async fn get_memory_by_id(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        memory_id: &str,
+    ) -> Result<Option<(MemoryRecord, Option<MemoryVersionRecord>)>, StorageError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Some(mem) = guard
+            .memories
+            .get(&(
+                workspace_id.to_string(),
+                store_id.to_string(),
+                memory_id.to_string(),
+            ))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let head_ver = guard
+            .memory_versions
+            .values()
+            .find(|v| {
+                v.workspace_id == workspace_id
+                    && v.store_id == store_id
+                    && v.memory_id == mem.memory_id
+                    && v.version == mem.version
+            })
+            .cloned();
+        Ok(Some((mem, head_ver)))
+    }
+
+    async fn delete_memory(
+        &self,
+        workspace_id: &str,
+        store_id: &str,
+        memory_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let removed = guard
+            .memories
+            .remove(&(
+                workspace_id.to_string(),
+                store_id.to_string(),
+                memory_id.to_string(),
+            ))
+            .is_some();
+        if removed {
+            guard.memory_versions.retain(|_, v| {
+                !(v.workspace_id == workspace_id
+                    && v.store_id == store_id
+                    && v.memory_id == memory_id)
+            });
+        }
+        Ok(removed)
     }
 
     async fn list_memories(

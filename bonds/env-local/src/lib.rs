@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod build_cache;
 pub mod generated;
 pub mod speculative_hs;
 
@@ -17,9 +18,15 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use openma_core::env_layers::{EnvLayerStackPlan, EnvPrepBackend};
 use openma_core::pomdp::{Action, ActionEffectClass, Environment, Observation};
 
+pub use build_cache::{
+    CacheOpaques, CachedLayerArtifact, DefaultLocalLayerExecutor, LayerMaterializer,
+    LocalLayerCache, ResolvedLayerStack,
+};
 use crate::generated::environment_bond_lease_v1 as ebl;
+use crate::generated::environment_bond_lease_v1_tokio as ebl_tokio;
 pub use speculative_hs::{
     HsCapabilities, SpeculativeBatchReport, SpeculativeHsMode, SpeculativeTrace,
     execute_bash_batch_speculative, execute_readonly_staging_command,
@@ -27,12 +34,118 @@ pub use speculative_hs::{
 
 const MAX_OUTPUT_CHARS: usize = 4096;
 
+#[derive(Debug, Clone, Default)]
+pub struct LocalLeaseOpaques;
+
+impl ebl::OpaqueTypes for LocalLeaseOpaques {
+    type ResolvedArtifact = ResolvedLayerStack;
+}
+
 pub struct LocalEnvironmentBond {
     root: PathBuf,
-    lease: Mutex<(ebl::Machine, ebl::InMemoryPort)>,
+    prep_backend: EnvPrepBackend,
+    resolved_layers: Option<ResolvedLayerStack>,
+    lease: Mutex<ebl::Machine<LocalLeaseOpaques>>,
+}
+
+struct SyncLocalLeasePort;
+
+impl ebl::EnvironmentBondLeasePort<LocalLeaseOpaques> for SyncLocalLeasePort {
+    fn execute(
+        &mut self,
+        effect: ebl::Effect<LocalLeaseOpaques>,
+        _state: &mut ebl::EnvironmentBondLease<LocalLeaseOpaques>,
+    ) -> ebl::EffectOutcome<LocalLeaseOpaques> {
+        match effect {
+            ebl::Effect::ResolveLayerStack => ebl::EffectOutcome::Rejected,
+            ebl::Effect::ProvisionInstance { .. } => ebl::EffectOutcome::ProvisionInstanceOk(true),
+            ebl::Effect::CasClaimEnvLease => ebl::EffectOutcome::CasClaimEnvLeaseOk(true),
+            ebl::Effect::CasRenewEnvLease => ebl::EffectOutcome::CasRenewEnvLeaseOk(true),
+            ebl::Effect::RotateTokenRevoked => ebl::EffectOutcome::RotateTokenRevokedOk(true),
+            ebl::Effect::SnapshotWorkspace => ebl::EffectOutcome::SnapshotWorkspaceOk(true),
+            ebl::Effect::HydrateWorkspace => ebl::EffectOutcome::HydrateWorkspaceOk(true),
+            ebl::Effect::DestroyInstance => ebl::EffectOutcome::DestroyInstanceOk(true),
+            ebl::Effect::ProbeInstanceHealth => ebl::EffectOutcome::ProbeInstanceHealthOk(true),
+        }
+    }
+}
+
+struct AsyncLocalLeasePort<'a> {
+    root: PathBuf,
+    cache: Option<&'a LocalLayerCache>,
+    plan: Option<&'a EnvLayerStackPlan>,
+    last_resolved: Mutex<Option<ResolvedLayerStack>>,
+    last_error: Mutex<Option<String>>,
+}
+
+impl<'a> ebl_tokio::EnvironmentBondLeaseAsyncPort<LocalLeaseOpaques> for AsyncLocalLeasePort<'a> {
+    fn execute<'b>(
+        &'b self,
+        effect: ebl::Effect<LocalLeaseOpaques>,
+        _state: &'b ebl::EnvironmentBondLease<LocalLeaseOpaques>,
+    ) -> impl core::future::Future<Output = ebl::EffectOutcome<LocalLeaseOpaques>> + Send + 'b {
+        async move {
+            match effect {
+                ebl::Effect::ResolveLayerStack => {
+                    let (Some(cache), Some(plan)) = (self.cache, self.plan) else {
+                        return ebl::EffectOutcome::Rejected;
+                    };
+                    match cache.resolve_layer_stack(plan).await {
+                        Ok(resolved) => {
+                            *self.last_resolved.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(resolved.clone());
+                            ebl::EffectOutcome::ResolveLayerStackOk(resolved)
+                        }
+                        Err(err) => {
+                            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                            ebl::EffectOutcome::Rejected
+                        }
+                    }
+                }
+                ebl::Effect::ProvisionInstance { artifact } => {
+                    if let Err(e) = tokio::fs::create_dir_all(&self.root).await {
+                        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("create_dir_all failed: {e}"));
+                        return ebl::EffectOutcome::Rejected;
+                    }
+                    if let Some(resolved) = artifact {
+                        let src = resolved.top_artifact.layer_dir;
+                        let dst = self.root.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            DefaultLocalLayerExecutor::copy_dir_recursive(&src, &dst)
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => ebl::EffectOutcome::ProvisionInstanceOk(true),
+                            Ok(Err(err)) => {
+                                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(err);
+                                ebl::EffectOutcome::Rejected
+                            }
+                            Err(e) => {
+                                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(format!("provision copy join error: {e}"));
+                                ebl::EffectOutcome::Rejected
+                            }
+                        }
+                    } else {
+                        ebl::EffectOutcome::ProvisionInstanceOk(true)
+                    }
+                }
+                ebl::Effect::CasClaimEnvLease => ebl::EffectOutcome::CasClaimEnvLeaseOk(true),
+                ebl::Effect::CasRenewEnvLease => ebl::EffectOutcome::CasRenewEnvLeaseOk(true),
+                ebl::Effect::RotateTokenRevoked => ebl::EffectOutcome::RotateTokenRevokedOk(true),
+                ebl::Effect::SnapshotWorkspace => ebl::EffectOutcome::SnapshotWorkspaceOk(true),
+                ebl::Effect::HydrateWorkspace => ebl::EffectOutcome::HydrateWorkspaceOk(true),
+                ebl::Effect::DestroyInstance => ebl::EffectOutcome::DestroyInstanceOk(true),
+                ebl::Effect::ProbeInstanceHealth => ebl::EffectOutcome::ProbeInstanceHealthOk(true),
+            }
+        }
+    }
 }
 
 impl LocalEnvironmentBond {
+    /// DirectLive zero-cache startup (preserves existing synchronous single-call API).
     pub fn provision_and_claim(root: PathBuf) -> Result<Self, String> {
         std::fs::create_dir_all(&root)
             .map_err(|e| format!("failed to create sandbox root {}: {e}", root.display()))?;
@@ -40,12 +153,17 @@ impl LocalEnvironmentBond {
             .canonicalize()
             .map_err(|e| format!("failed to canonicalize {}: {e}", root.display()))?;
 
-        let mut lease_fsm = ebl::Machine::new();
-        let mut port = ebl::InMemoryPort::new();
-        ebl::drive_with_port(&mut lease_fsm, ebl::Input::StartBeginProvision, &mut port, 8)
-            .map_err(|e| format!("ILVM provision error: {e}"))?
-            .ok_or_else(|| "ILVM provision unfinished".to_string())?
-            .map_err(|e| format!("ILVM provision failed: {e}"))?;
+        let mut lease_fsm = ebl::Machine::<LocalLeaseOpaques>::with_opaques();
+        let mut port = SyncLocalLeasePort;
+        ebl::drive_with_port(
+            &mut lease_fsm,
+            ebl::Input::StartBeginProvisionDirect,
+            &mut port,
+            8,
+        )
+        .map_err(|e| format!("ILVM provision error: {e}"))?
+        .ok_or_else(|| "ILVM provision unfinished".to_string())?
+        .map_err(|e| format!("ILVM provision failed: {e}"))?;
         ebl::drive_with_port(&mut lease_fsm, ebl::Input::StartClaimLease, &mut port, 8)
             .map_err(|e| format!("ILVM claim_lease error: {e}"))?
             .ok_or_else(|| "ILVM claim_lease unfinished".to_string())?
@@ -53,7 +171,114 @@ impl LocalEnvironmentBond {
 
         Ok(Self {
             root: canonical,
-            lease: Mutex::new((lease_fsm, port)),
+            prep_backend: EnvPrepBackend::DirectLive,
+            resolved_layers: None,
+            lease: Mutex::new(lease_fsm),
+        })
+    }
+
+    /// Strategy-driven BuildKit-first / Snapshot-fallback / DirectLive startup driven end-to-end
+    /// by ILVM `environment_build_cache_v1_tokio` + `environment_bond_lease_v1_tokio` (`INV-S3`, `INV-S19`).
+    pub async fn provision_with_layer_plan(
+        root: PathBuf,
+        cache: &LocalLayerCache,
+        plan: &EnvLayerStackPlan,
+    ) -> Result<Self, String> {
+        let mut lease_fsm = ebl::Machine::<LocalLeaseOpaques>::with_opaques();
+        let port = AsyncLocalLeasePort {
+            root: root.clone(),
+            cache: Some(cache),
+            plan: Some(plan),
+            last_resolved: Mutex::new(None),
+            last_error: Mutex::new(None),
+        };
+
+        if plan.skip_layer_cache {
+            let prov = ebl_tokio::drive_tokio(
+                &mut lease_fsm,
+                ebl::Input::StartBeginProvisionDirect,
+                &port,
+                8,
+                ebl::OnViolation::FailFast,
+            )
+            .await
+            .map_err(|e| format!("ILVM direct provision error: {e}"))?;
+            if let Some(Err(code)) = prov.finished {
+                return Err(port
+                    .last_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| format!("direct provision failed: {code}")));
+            }
+        } else {
+            let prep = ebl_tokio::drive_tokio(
+                &mut lease_fsm,
+                ebl::Input::StartPrepareLayers,
+                &port,
+                8,
+                ebl::OnViolation::FailFast,
+            )
+            .await
+            .map_err(|e| format!("ILVM prepare_layers error: {e}"))?;
+            if let Some(Err(code)) = prep.finished {
+                return Err(port
+                    .last_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| format!("layer preparation failed: {code}")));
+            }
+            let prov = ebl_tokio::drive_tokio(
+                &mut lease_fsm,
+                ebl::Input::StartBeginProvisionLayered,
+                &port,
+                8,
+                ebl::OnViolation::FailFast,
+            )
+            .await
+            .map_err(|e| format!("ILVM layered provision error: {e}"))?;
+            if let Some(Err(code)) = prov.finished {
+                return Err(port
+                    .last_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| format!("layered provision failed: {code}")));
+            }
+        }
+
+        let claim = ebl_tokio::drive_tokio(
+            &mut lease_fsm,
+            ebl::Input::StartClaimLease,
+            &port,
+            8,
+            ebl::OnViolation::FailFast,
+        )
+        .await
+        .map_err(|e| format!("ILVM claim_lease error: {e}"))?;
+        if let Some(Err(code)) = claim.finished {
+            return Err(format!("claim_lease failed: {code}"));
+        }
+
+        let canonical = root
+            .canonicalize()
+            .map_err(|e| format!("failed to canonicalize {}: {e}", root.display()))?;
+        let resolved_layers = port
+            .last_resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let prep_backend = resolved_layers
+            .as_ref()
+            .map(|r| r.backend_used)
+            .unwrap_or(EnvPrepBackend::DirectLive);
+
+        Ok(Self {
+            root: canonical,
+            prep_backend,
+            resolved_layers,
+            lease: Mutex::new(lease_fsm),
         })
     }
 
@@ -61,33 +286,67 @@ impl LocalEnvironmentBond {
         &self.root
     }
 
+    pub fn prep_backend(&self) -> EnvPrepBackend {
+        self.prep_backend
+    }
+
+    pub fn resolved_layers(&self) -> Option<&ResolvedLayerStack> {
+        self.resolved_layers.as_ref()
+    }
+
     pub fn lease_epoch(&self) -> u64 {
         self.lease
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .0
             .state
             .epoch
     }
 
-    pub fn lease_state(&self) -> ebl::EnvironmentBondLease {
+    pub fn lease_state(&self) -> ebl::EnvironmentBondLease<LocalLeaseOpaques> {
         self.lease
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .0
             .state
             .clone()
     }
 
-    pub fn release_and_tombstone(&self) -> Result<(), String> {
-        let mut guard = self.lease.lock().unwrap_or_else(|e| e.into_inner());
-        let (lease_fsm, port) = &mut *guard;
+    pub fn renew_lease(&self) -> Result<(), String> {
+        let mut lease_fsm = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        let mut port = SyncLocalLeasePort;
+        ebl::drive_with_port(&mut lease_fsm, ebl::Input::StartRenewLease, &mut port, 8)
+            .map_err(|e| format!("ILVM renew_lease error: {e}"))?
+            .ok_or_else(|| "ILVM renew_lease unfinished".to_string())?
+            .map_err(|e| format!("ILVM renew_lease failed: {e}"))
+    }
+
+    pub fn hibernate_and_wake_cycle(&self) -> Result<(), String> {
+        let mut lease_fsm = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        let mut port = SyncLocalLeasePort;
         if lease_fsm.state.instance_state == ebl::InstanceState::Active {
-            ebl::drive_with_port(lease_fsm, ebl::Input::StartReleaseLease, port, 8)
+            ebl::drive_with_port(&mut lease_fsm, ebl::Input::StartReleaseLease, &mut port, 8)
+                .map_err(|e| format!("ILVM release error: {e}"))?;
+        }
+        ebl::drive_with_port(&mut lease_fsm, ebl::Input::StartBeginSnapshot, &mut port, 8)
+            .map_err(|e| format!("ILVM hibernate snapshot error: {e}"))?;
+        ebl::drive_with_port(
+            &mut lease_fsm,
+            ebl::Input::StartHydrateFromSnapshot,
+            &mut port,
+            8,
+        )
+        .map_err(|e| format!("ILVM hydrate error: {e}"))?;
+        Ok(())
+    }
+
+    pub fn release_and_tombstone(&self) -> Result<(), String> {
+        let mut lease_fsm = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        let mut port = SyncLocalLeasePort;
+        if lease_fsm.state.instance_state == ebl::InstanceState::Active {
+            ebl::drive_with_port(&mut lease_fsm, ebl::Input::StartReleaseLease, &mut port, 8)
                 .map_err(|e| format!("ILVM release error: {e}"))?;
         }
         if lease_fsm.state.instance_state != ebl::InstanceState::Tombstoned {
-            ebl::drive_with_port(lease_fsm, ebl::Input::StartTombstone, port, 8)
+            ebl::drive_with_port(&mut lease_fsm, ebl::Input::StartTombstone, &mut port, 8)
                 .map_err(|e| format!("ILVM tombstone error: {e}"))?;
         }
         Ok(())
@@ -112,11 +371,11 @@ impl LocalEnvironmentBond {
     }
 
     fn check_active_token(&self) -> Result<(), String> {
-        let guard = self.lease.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err((id, desc)) = guard.0.check_invariants() {
+        let lease_fsm = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err((id, desc)) = lease_fsm.check_invariants() {
             return Err(format!("ILVM invariant violation {id}: {desc}"));
         }
-        if guard.0.state.token_state != ebl::TokenState::Bound {
+        if lease_fsm.state.token_state != ebl::TokenState::Bound {
             return Err("environment lease token is not Bound".to_string());
         }
         Ok(())

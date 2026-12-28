@@ -597,14 +597,32 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+use crate::generated::environment_bond_lease_v1 as remote_ebl;
+use crate::generated::environment_bond_lease_v1_tokio as remote_ebl_tokio;
+
+#[derive(Debug, Clone, Default)]
+struct RemoteLeaseOpaques;
+
+impl remote_ebl::OpaqueTypes for RemoteLeaseOpaques {
+    type ResolvedArtifact = String;
+}
+
 /// Remote HTTP/CRI Environment Bond session speaking OpenMA v2's language-agnostic
-/// `POST /v1/env-bond` protocol (drives `bonds/env-bond-ts`, Docker/Kata/Firecracker workers,
-/// or Cloudflare Service Binding adapters transparently).
-#[derive(Debug, Default)]
+/// `POST /v1/env-bond` protocol, formally driven by ILVM `environment_bond_lease_v1_tokio`.
 struct RemoteLeaseState {
+    machine: remote_ebl::Machine<RemoteLeaseOpaques>,
     instance_id: Option<String>,
-    epoch: u64,
-    tombstoned: bool,
+    runtime_epoch: u64,
+}
+
+impl Default for RemoteLeaseState {
+    fn default() -> Self {
+        Self {
+            machine: remote_ebl::Machine::<RemoteLeaseOpaques>::with_opaques(),
+            instance_id: None,
+            runtime_epoch: 0,
+        }
+    }
 }
 
 pub struct RemoteEnvironmentSession {
@@ -614,8 +632,154 @@ pub struct RemoteEnvironmentSession {
     workspace_id: String,
     session_id: String,
     owner_id: String,
+    layer_plan: Option<openma_core::env_layers::EnvLayerStackPlan>,
     lease_state: Mutex<RemoteLeaseState>,
     provision_gate: tokio::sync::Mutex<()>,
+}
+
+struct RemoteLeaseAsyncPort<'a> {
+    session: &'a RemoteEnvironmentSession,
+    instance_id: Mutex<Option<String>>,
+    runtime_epoch: std::sync::atomic::AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+impl<'a> remote_ebl_tokio::EnvironmentBondLeaseAsyncPort<RemoteLeaseOpaques>
+    for RemoteLeaseAsyncPort<'a>
+{
+    fn execute<'b>(
+        &'b self,
+        effect: remote_ebl::Effect<RemoteLeaseOpaques>,
+        _state: &'b remote_ebl::EnvironmentBondLease<RemoteLeaseOpaques>,
+    ) -> impl core::future::Future<Output = remote_ebl::EffectOutcome<RemoteLeaseOpaques>> + Send + 'b
+    {
+        async move {
+            match effect {
+                remote_ebl::Effect::ResolveLayerStack => {
+                    let Some(ref plan) = self.session.layer_plan else {
+                        return remote_ebl::EffectOutcome::Rejected;
+                    };
+                    let req = EnvironmentBondRequest::ResolveLayerStack {
+                        workspace_id: self.session.workspace_id.clone(),
+                        strategy: plan.strategy,
+                        buildkit_available: Some(plan.buildkit_available),
+                        plan: plan.clone(),
+                    };
+                    match self.session.post_op(&req).await {
+                        Ok(EnvironmentBondResponse::Ok { payload, .. }) => {
+                            let art = payload
+                                .get("artifact_ref")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&plan.top_layer_key)
+                                .to_string();
+                            remote_ebl::EffectOutcome::ResolveLayerStackOk(art)
+                        }
+                        Ok(EnvironmentBondResponse::Rejected { code, message }) => {
+                            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(format!("resolve_layer_stack rejected ({code}): {message}"));
+                            remote_ebl::EffectOutcome::Rejected
+                        }
+                        Ok(EnvironmentBondResponse::Ambiguous { reason }) => {
+                            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(format!("resolve_layer_stack ambiguous: {reason}"));
+                            remote_ebl::EffectOutcome::Ambiguous
+                        }
+                        Err(err) => {
+                            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                            remote_ebl::EffectOutcome::Ambiguous
+                        }
+                    }
+                }
+                remote_ebl::Effect::ProvisionInstance { artifact } => {
+                    let req = EnvironmentBondRequest::Provision {
+                        template_id: self.session.template_id.clone(),
+                        workspace_id: self.session.workspace_id.clone(),
+                        session_id: self.session.session_id.clone(),
+                        mount_memory_stores: Vec::new(),
+                        prep_strategy: self.session.layer_plan.as_ref().map(|p| p.strategy),
+                        layer_plan: None,
+                        resolved_artifact_ref: artifact,
+                    };
+                    match self.session.post_op(&req).await {
+                        Ok(EnvironmentBondResponse::Ok { instance_id, .. }) => {
+                            *self.instance_id.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(instance_id);
+                            remote_ebl::EffectOutcome::ProvisionInstanceOk(true)
+                        }
+                        Ok(EnvironmentBondResponse::Rejected { code, message }) => {
+                            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(format!("provision rejected ({code}): {message}"));
+                            remote_ebl::EffectOutcome::Rejected
+                        }
+                        Ok(EnvironmentBondResponse::Ambiguous { reason }) => {
+                            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(format!("provision ambiguous: {reason}"));
+                            remote_ebl::EffectOutcome::Ambiguous
+                        }
+                        Err(err) => {
+                            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                            remote_ebl::EffectOutcome::Ambiguous
+                        }
+                    }
+                }
+                remote_ebl::Effect::CasClaimEnvLease => {
+                    let Some(instance_id) =
+                        self.instance_id.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    else {
+                        return remote_ebl::EffectOutcome::Rejected;
+                    };
+                    let expected_epoch = self
+                        .runtime_epoch
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let req = EnvironmentBondRequest::ClaimLease {
+                        instance_id,
+                        expected_epoch,
+                        owner_id: self.session.owner_id.clone(),
+                        ttl_ms: 60_000,
+                    };
+                    match self.session.post_op(&req).await {
+                        Ok(EnvironmentBondResponse::Ok { epoch, .. }) => {
+                            self.runtime_epoch
+                                .store(epoch, std::sync::atomic::Ordering::SeqCst);
+                            remote_ebl::EffectOutcome::CasClaimEnvLeaseOk(true)
+                        }
+                        Ok(EnvironmentBondResponse::Rejected { code, message }) => {
+                            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(format!("claim_lease rejected ({code}): {message}"));
+                            remote_ebl::EffectOutcome::Rejected
+                        }
+                        Ok(EnvironmentBondResponse::Ambiguous { reason }) => {
+                            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(format!("claim_lease ambiguous: {reason}"));
+                            remote_ebl::EffectOutcome::Ambiguous
+                        }
+                        Err(err) => {
+                            *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                            remote_ebl::EffectOutcome::Ambiguous
+                        }
+                    }
+                }
+                remote_ebl::Effect::CasRenewEnvLease => {
+                    remote_ebl::EffectOutcome::CasRenewEnvLeaseOk(true)
+                }
+                remote_ebl::Effect::RotateTokenRevoked => {
+                    remote_ebl::EffectOutcome::RotateTokenRevokedOk(true)
+                }
+                remote_ebl::Effect::SnapshotWorkspace => {
+                    remote_ebl::EffectOutcome::SnapshotWorkspaceOk(true)
+                }
+                remote_ebl::Effect::HydrateWorkspace => {
+                    remote_ebl::EffectOutcome::HydrateWorkspaceOk(true)
+                }
+                remote_ebl::Effect::DestroyInstance => {
+                    remote_ebl::EffectOutcome::DestroyInstanceOk(true)
+                }
+                remote_ebl::Effect::ProbeInstanceHealth => {
+                    remote_ebl::EffectOutcome::ProbeInstanceHealthOk(true)
+                }
+            }
+        }
+    }
 }
 
 impl RemoteEnvironmentSession {
@@ -638,70 +802,135 @@ impl RemoteEnvironmentSession {
     async fn ensure_leased(&self) -> Result<(String, u64), String> {
         {
             let st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.tombstoned {
+            if st.machine.state.instance_state == remote_ebl::InstanceState::Tombstoned {
                 return Err("remote environment instance already tombstoned".to_string());
             }
-            if let Some(ref id) = st.instance_id
-                && st.epoch >= 1
+            if st.machine.state.instance_state == remote_ebl::InstanceState::Active
+                && let Some(ref id) = st.instance_id
+                && st.runtime_epoch >= 1
             {
-                return Ok((id.clone(), st.epoch));
+                return Ok((id.clone(), st.runtime_epoch));
             }
         }
 
-        // Single-flight initial Provision + ClaimLease so concurrent first-wave calls share 1 lease.
+        // Single-flight initial PrepareLayers/Provision + ClaimLease driven by ILVM Tokio adapter!
         let _gate = self.provision_gate.lock().await;
-        {
+        let (mut machine, cur_id, cur_epoch) = {
             let st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.tombstoned {
+            if st.machine.state.instance_state == remote_ebl::InstanceState::Tombstoned {
                 return Err("remote environment instance already tombstoned".to_string());
             }
-            if let Some(ref id) = st.instance_id
-                && st.epoch >= 1
+            if st.machine.state.instance_state == remote_ebl::InstanceState::Active
+                && let Some(ref id) = st.instance_id
+                && st.runtime_epoch >= 1
             {
-                return Ok((id.clone(), st.epoch));
+                return Ok((id.clone(), st.runtime_epoch));
             }
-        }
-
-        let prov = self
-            .post_op(&EnvironmentBondRequest::Provision {
-                template_id: self.template_id.clone(),
-                workspace_id: self.workspace_id.clone(),
-                session_id: self.session_id.clone(),
-                mount_memory_stores: Vec::new(),
-            })
-            .await?;
-        let instance_id = match prov {
-            EnvironmentBondResponse::Ok { instance_id, .. } => instance_id,
-            EnvironmentBondResponse::Rejected { code, message } => {
-                return Err(format!("provision rejected ({code}): {message}"));
-            }
-            EnvironmentBondResponse::Ambiguous { reason } => {
-                return Err(format!("provision ambiguous: {reason}"));
-            }
+            (st.machine.clone(), st.instance_id.clone(), st.runtime_epoch)
         };
 
-        let claim = self
-            .post_op(&EnvironmentBondRequest::ClaimLease {
-                instance_id: instance_id.clone(),
-                expected_epoch: 0,
-                owner_id: self.owner_id.clone(),
-                ttl_ms: 60_000,
-            })
-            .await?;
-        match claim {
-            EnvironmentBondResponse::Ok { epoch, .. } => {
-                let mut st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
-                st.instance_id = Some(instance_id.clone());
-                st.epoch = epoch;
-                Ok((instance_id, epoch))
-            }
-            EnvironmentBondResponse::Rejected { code, message } => {
-                Err(format!("claim_lease rejected ({code}): {message}"))
-            }
-            EnvironmentBondResponse::Ambiguous { reason } => {
-                Err(format!("claim_lease ambiguous: {reason}"))
+        let port = RemoteLeaseAsyncPort {
+            session: self,
+            instance_id: Mutex::new(cur_id),
+            runtime_epoch: std::sync::atomic::AtomicU64::new(cur_epoch),
+            last_error: Mutex::new(None),
+        };
+
+        let use_layered = self
+            .layer_plan
+            .as_ref()
+            .is_some_and(|p| !p.skip_layer_cache && !p.layers.is_empty());
+
+        if machine.state.instance_state == remote_ebl::InstanceState::Absent {
+            if use_layered {
+                let prep = remote_ebl_tokio::drive_tokio(
+                    &mut machine,
+                    remote_ebl::Input::StartPrepareLayers,
+                    &port,
+                    8,
+                    remote_ebl::OnViolation::FailFast,
+                )
+                .await
+                .map_err(|e| format!("ILVM remote prepare_layers error: {e}"))?;
+                if let Some(Err(code)) = prep.finished {
+                    let mut st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.machine = machine;
+                    return Err(port
+                        .last_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| format!("remote prepare_layers failed: {code}")));
+                }
+                let prov = remote_ebl_tokio::drive_tokio(
+                    &mut machine,
+                    remote_ebl::Input::StartBeginProvisionLayered,
+                    &port,
+                    8,
+                    remote_ebl::OnViolation::FailFast,
+                )
+                .await
+                .map_err(|e| format!("ILVM remote provision error: {e}"))?;
+                if let Some(Err(code)) = prov.finished {
+                    let mut st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.machine = machine;
+                    return Err(port
+                        .last_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| format!("remote provision failed: {code}")));
+                }
+            } else {
+                let prov = remote_ebl_tokio::drive_tokio(
+                    &mut machine,
+                    remote_ebl::Input::StartBeginProvisionDirect,
+                    &port,
+                    8,
+                    remote_ebl::OnViolation::FailFast,
+                )
+                .await
+                .map_err(|e| format!("ILVM remote direct provision error: {e}"))?;
+                if let Some(Err(code)) = prov.finished {
+                    let mut st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.machine = machine;
+                    return Err(port
+                        .last_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .unwrap_or_else(|| format!("remote provision failed: {code}")));
+                }
             }
         }
+
+        let claimed = remote_ebl_tokio::drive_tokio(
+            &mut machine,
+            remote_ebl::Input::StartClaimLease,
+            &port,
+            8,
+            remote_ebl::OnViolation::FailFast,
+        )
+        .await
+        .map_err(|e| format!("ILVM remote claim_lease error: {e}"))?;
+        let final_id = port.instance_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let final_epoch = port.runtime_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.machine = machine;
+            st.instance_id = final_id.clone();
+            st.runtime_epoch = final_epoch;
+        }
+        if let Some(Err(code)) = claimed.finished {
+            return Err(port
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| format!("remote claim_lease failed: {code}")));
+        }
+        let instance_id = final_id.ok_or_else(|| "remote provision returned no instance_id".to_string())?;
+        Ok((instance_id, final_epoch))
     }
 }
 
@@ -719,18 +948,12 @@ impl EnvironmentSession for RemoteEnvironmentSession {
         self.lease_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .epoch
+            .runtime_epoch
     }
 
     fn lease_state_label(&self) -> String {
         let st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.tombstoned {
-            "Tombstoned".to_string()
-        } else if st.epoch >= 1 {
-            "Active".to_string()
-        } else {
-            "Uninitialized".to_string()
-        }
+        format!("{:?}", st.machine.state.instance_state)
     }
 
     async fn step_async(&self, action: &Action, default_timeout: Duration) -> Observation {
@@ -843,7 +1066,37 @@ impl EnvironmentSession for RemoteEnvironmentSession {
     fn release_and_tombstone(&self) -> Result<(), String> {
         let taken = {
             let mut st = self.lease_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.tombstoned = true;
+            if st.machine.state.instance_state == remote_ebl::InstanceState::Active {
+                let _ = st.machine.observe(
+                    remote_ebl::Input::StartDriftOrExpireLease,
+                    remote_ebl::OnViolation::FailFast,
+                    |_| {},
+                    |_| {},
+                );
+            }
+            if st.machine.state.instance_state != remote_ebl::InstanceState::Tombstoned
+                && (st.machine.state.provisioned_rank == 1
+                    || st.machine.state.instance_state == remote_ebl::InstanceState::PreparingLayers
+                    || st.machine.state.instance_state == remote_ebl::InstanceState::LayersReady)
+            {
+                struct TombstonePort;
+                impl remote_ebl::EnvironmentBondLeasePort<RemoteLeaseOpaques> for TombstonePort {
+                    fn execute(
+                        &mut self,
+                        _effect: remote_ebl::Effect<RemoteLeaseOpaques>,
+                        _state: &mut remote_ebl::EnvironmentBondLease<RemoteLeaseOpaques>,
+                    ) -> remote_ebl::EffectOutcome<RemoteLeaseOpaques> {
+                        remote_ebl::EffectOutcome::DestroyInstanceOk(true)
+                    }
+                }
+                let mut port = TombstonePort;
+                let _ = remote_ebl::drive_with_port(
+                    &mut st.machine,
+                    remote_ebl::Input::StartTombstone,
+                    &mut port,
+                    4,
+                );
+            }
             st.instance_id.take()
         };
         if let Some(instance_id) = taken {
@@ -869,6 +1122,7 @@ pub struct RemoteEnvironmentBondFactory {
     endpoint_url: String,
     template_id: String,
     workspace_id: String,
+    layer_plan: Option<openma_core::env_layers::EnvLayerStackPlan>,
 }
 
 impl RemoteEnvironmentBondFactory {
@@ -883,7 +1137,16 @@ impl RemoteEnvironmentBondFactory {
             endpoint_url,
             template_id: "default".to_string(),
             workspace_id: "default".to_string(),
+            layer_plan: None,
         }
+    }
+
+    pub fn with_layer_plan(
+        mut self,
+        plan: openma_core::env_layers::EnvLayerStackPlan,
+    ) -> Self {
+        self.layer_plan = Some(plan);
+        self
     }
 }
 
@@ -900,6 +1163,7 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
             workspace_id: self.workspace_id.clone(),
             session_id: session_id.to_string(),
             owner_id: format!("host_{session_id}_{thread_id}"),
+            layer_plan: self.layer_plan.clone(),
             lease_state: Mutex::new(RemoteLeaseState::default()),
             provision_gate: tokio::sync::Mutex::new(()),
         }))

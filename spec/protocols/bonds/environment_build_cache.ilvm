@@ -1,0 +1,259 @@
+// Open Managed Agents v2 — Strategy-Driven BuildKit / Snapshot Single-Flight Layer Cache Protocol
+//
+// Formally models content-addressed layered environment materialization:
+//   L0 (BaseImage) -> L1 (EnvPackages + Toolchain) -> L2..Lk (Stacked GitHub Repo Overlays)
+//
+// Guarantees (`INV-S19`, `INV-L17`):
+//   1. Single-Flight Exclusivity: at most 1 active builder per `(workspace_id, layer_key)`;
+//      concurrent sessions/subagents join as followers (`waiters`) with zero duplicate builds/clones.
+//   2. Strict Topological Stacking: child layers (e.g., GitHub overlay) NEVER build before parent is Ready.
+//   3. Strategy & Fallback Fidelity: `BuildKitFirst` uses BuildKit when available and falls back
+//      cleanly to `Snapshot` when BuildKit is unavailable; `SnapshotFirst` always uses `Snapshot`.
+//   4. Zero Secret Bake-In: credentials (`authorization_token` / Vault egress creds) are strictly
+//      scrubbed BEFORE any layer artifact is committed or marked Ready.
+//   5. Fail-Closed Ambiguous Commit/Build & Eviction (`gone`) Invalidation.
+
+module environment_build_cache version 1
+
+type BuildStrategy = enum { BuildKitFirst, SnapshotFirst }
+type BuildBackend  = enum { Unselected, BuildKit, Snapshot }
+type LayerState    = enum { Absent, ResolvingParent, Building, Committing, Ready, Failed }
+type LayerArtifact = opaque
+
+state EnvironmentBuildCache {
+  strategy: BuildStrategy = BuildKitFirst,
+  buildkit_available: bool = true,
+  backend_used: BuildBackend = Unselected,
+  state: LayerState = Absent,
+  parent_ready: bool = false,
+  secrets_scrubbed: bool = false,
+  active_builders: u64 = 0,
+  waiters: u64 = 0,
+  monotonic build_epoch: u64 = 0,
+  monotonic builds_completed: u64 = 0,
+  monotonic cache_hits: u64 = 0,
+  ambiguous_op: bool = false,
+  artifact: option<LayerArtifact> = None,
+}
+
+effects {
+  readonly ensure_parent_layer() -> bool;
+  mutating build_layer_artifact(backend: BuildBackend) -> LayerArtifact;
+  mutating cas_publish_layer(art: LayerArtifact) -> bool;
+  readonly probe_and_cleanup_layer() -> bool;
+}
+
+invariant INV_EBC_SINGLE_FLIGHT
+  "At most one Single-Flight builder runs per layer key; active_builders == 1 iff ResolvingParent, Building, or Committing" {
+  active_builders <= 1
+    && ((state == ResolvingParent || state == Building || state == Committing) => (active_builders == 1 && build_epoch >= 1 && !ambiguous_op))
+    && ((state == Absent || state == Ready || state == Failed) => (active_builders == 0 && waiters == 0))
+}
+
+invariant INV_EBC_PARENT_BEFORE_BUILD
+  "A layer never enters Building, Committing, or Ready before its parent layer is Ready and a concrete backend is bound" {
+  (state == Building || state == Committing || state == Ready) => (
+    parent_ready && backend_used != Unselected
+  )
+}
+
+invariant INV_EBC_STRATEGY_RESPECTED
+  "BuildKitFirst uses BuildKit iff available and falls back to Snapshot otherwise; SnapshotFirst always uses Snapshot" {
+  (state == Building || state == Committing || state == Ready) => (
+    ((strategy == BuildKitFirst && buildkit_available) => (backend_used == BuildKit))
+      && (((strategy == BuildKitFirst && !buildkit_available) || strategy == SnapshotFirst) => (backend_used == Snapshot))
+  )
+}
+
+invariant INV_EBC_SECRETS_SCRUBBED_BEFORE_READY
+  "Committing and Ready layers always hold a scrubbed immutable artifact with zero pending ambiguity" {
+  ((state == Committing || state == Ready) => (secrets_scrubbed && artifact != None && !ambiguous_op))
+    && ((state == Absent || state == ResolvingParent || state == Building || state == Failed) => (artifact == None && !secrets_scrubbed))
+}
+
+invariant INV_EBC_AMBIGUOUS_FAIL_CLOSED
+  "Ambiguous build or commit halts fail-closed in Failed with zero active builders, zero waiters, and no published artifact" {
+  ambiguous_op => (
+    state == Failed
+      && active_builders == 0
+      && waiters == 0
+      && artifact == None
+      && !secrets_scrubbed
+  )
+}
+
+invariant INV_EBC_WAITERS_BOUNDED_BY_LEADER
+  "Single-Flight followers only wait while a leader holds active_builders == 1" {
+  (waiters > 0) => (active_builders == 1 && !ambiguous_op)
+}
+
+invariant INV_EBC_CACHE_HIT_REQUIRES_READY_BUILD
+  "Cache hits require at least one completed build and a Ready scrubbed artifact" {
+  (cache_hits > 0) => (builds_completed >= 1)
+}
+
+eventually weak_fair INV_EBC_L_AMBIGUOUS_RECONCILES
+  "Every Ambiguous build or publish operation eventually reconciles cleanly" {
+  ambiguous_op ~> !ambiguous_op
+}
+
+eventually weak_fair INV_EBC_L_SINGLE_FLIGHT_SETTLES
+  "Every active Single-Flight layer build eventually settles to Ready or Failed, waking all waiters" {
+  (state == ResolvingParent || state == Building || state == Committing)
+    ~> (state == Ready || state == Failed)
+}
+
+flow configure_build_policy(strat: BuildStrategy, has_buildkit: bool)
+  requires state == Absent && build_epoch == 0 && cache_hits == 0 && !ambiguous_op {
+  strategy = strat;
+  buildkit_available = has_buildkit;
+  return Ok();
+}
+
+flow start_single_flight_build()
+  requires state == Absent && active_builders == 0 && !ambiguous_op && build_epoch < 2 {
+  build_epoch = build_epoch + 1;
+  active_builders = 1;
+  parent_ready = false;
+  backend_used = Unselected;
+  state = ResolvingParent;
+
+  @resolve_parent let parent_ok = perform ensure_parent_layer() on {
+    Rejected => {
+      active_builders = 0;
+      waiters = 0;
+      state = Failed;
+      return Err("parent_layer_failed");
+    }
+    Ambiguous => {
+      active_builders = 0;
+      waiters = 0;
+      ambiguous_op = true;
+      state = Failed;
+      return Err("parent_layer_ambiguous");
+    }
+  };
+  if !parent_ok {
+    active_builders = 0;
+    waiters = 0;
+    state = Failed;
+    return Err("parent_layer_not_ready");
+  }
+  parent_ready = true;
+  if strategy == BuildKitFirst && buildkit_available {
+    backend_used = BuildKit;
+  } else {
+    backend_used = Snapshot;
+  }
+  state = Building;
+  return Ok();
+}
+
+flow join_single_flight()
+  requires (state == ResolvingParent || state == Building || state == Committing)
+    && active_builders == 1
+    && waiters < 2
+    && !ambiguous_op {
+  waiters = waiters + 1;
+  return Ok();
+}
+
+flow execute_and_commit_layer()
+  requires state == Building && active_builders == 1 && parent_ready && !ambiguous_op {
+  @build_layer let art = perform build_layer_artifact(backend_used) on {
+    Rejected => {
+      active_builders = 0;
+      waiters = 0;
+      secrets_scrubbed = false;
+      artifact = None;
+      state = Failed;
+      return Err("layer_build_failed");
+    }
+    Ambiguous => {
+      active_builders = 0;
+      waiters = 0;
+      secrets_scrubbed = false;
+      artifact = None;
+      ambiguous_op = true;
+      state = Failed;
+      return Err("layer_build_ambiguous");
+    }
+  };
+  artifact = Some(art);
+  secrets_scrubbed = true;
+  state = Committing;
+
+  @publish_layer let _ok = perform cas_publish_layer(art) on {
+    Rejected => {
+      active_builders = 0;
+      waiters = 0;
+      secrets_scrubbed = false;
+      artifact = None;
+      state = Failed;
+      return Err("layer_publish_rejected");
+    }
+    Ambiguous => {
+      active_builders = 0;
+      waiters = 0;
+      secrets_scrubbed = false;
+      artifact = None;
+      ambiguous_op = true;
+      state = Failed;
+      return Err("layer_publish_ambiguous");
+    }
+  };
+  active_builders = 0;
+  waiters = 0;
+  builds_completed = builds_completed + 1;
+  state = Ready;
+  return Ok();
+}
+
+flow record_cache_hit()
+  requires state == Ready && artifact != None && secrets_scrubbed && !ambiguous_op && cache_hits < 2 {
+  cache_hits = cache_hits + 1;
+  return Ok();
+}
+
+flow invalidate_gone()
+  requires state == Ready && !ambiguous_op {
+  artifact = None;
+  secrets_scrubbed = false;
+  parent_ready = false;
+  backend_used = Unselected;
+  state = Absent;
+  return Ok();
+}
+
+flow reset_failed_for_retry()
+  requires state == Failed && !ambiguous_op && active_builders == 0 && build_epoch < 2 {
+  parent_ready = false;
+  backend_used = Unselected;
+  state = Absent;
+  return Ok();
+}
+
+flow reconcile_ambiguous()
+  requires ambiguous_op && active_builders == 0 {
+  @reconcile_layer let _cleaned = perform probe_and_cleanup_layer() on {
+    Rejected => {
+      ambiguous_op = false;
+      parent_ready = false;
+      backend_used = Unselected;
+      state = Failed;
+      return Err("reconcile_cleanup_failed");
+    }
+    Ambiguous => {
+      ambiguous_op = false;
+      parent_ready = false;
+      backend_used = Unselected;
+      state = Failed;
+      return Err("reconcile_cleanup_ambiguous");
+    }
+  };
+  ambiguous_op = false;
+  parent_ready = false;
+  backend_used = Unselected;
+  state = Failed;
+  return Ok();
+}

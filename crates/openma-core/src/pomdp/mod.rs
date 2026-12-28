@@ -11,6 +11,7 @@ pub mod delegation;
 pub mod outcome;
 pub mod scheduler;
 pub mod tiering;
+pub mod trajectory;
 
 pub use channel_belief::{
     CapabilityChannelBelief, ChannelObservation, ChannelReachability, ChannelShieldDecision,
@@ -64,6 +65,10 @@ pub use tiering::{
     encode_stored_event_payload, fnv128_hex, parse_seekable_zstd_footer, plan_archive_read,
     plan_segment_frame_ranges, sanitize_key_component, thread_archive_prefix,
     verify_event_log_tiering_rv, zstd_compress_frame, zstd_decompress_all,
+};
+pub use trajectory::{
+    ATIF_SCHEMA_VERSION, OMA_TRAJECTORY_SCHEMA_VERSION, TrajectoryFormat, format_iso8601_ms,
+    project_session_trajectory,
 };
 
 use std::collections::BTreeMap;
