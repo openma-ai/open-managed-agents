@@ -452,6 +452,50 @@ export function driveWithPort(
   return { machine: cur, finished };
 }
 
+export interface DriveAsyncOptions {
+  maxSteps?: number;
+  policy?: OnViolation;
+  signal?: AbortSignal;
+  onViolation?: (ev: ViolationEvent) => void;
+  onTransition?: (input: Input, next: Machine, effects: Effect[]) => void | Promise<void>;
+}
+
+export async function driveAsync(
+  initial: Machine,
+  input: Input,
+  port: ConsoleSessionStreamAsyncPort,
+  options: DriveAsyncOptions = {},
+): Promise<{ machine: Machine; finished?: FinishedResult; steps: number }> {
+  const maxSteps = options.maxSteps ?? 32;
+  const policy: OnViolation = options.policy ?? "FailFast";
+  const startRes = observe(initial, input, policy, options.onViolation);
+  if (!startRes.ok) throw new Error(`${startRes.code}: ${startRes.message}`);
+  let cur = startRes.machine;
+  let effects = startRes.effects;
+  let finished = startRes.finished;
+  await options.onTransition?.(input, cur, effects);
+  let steps = 0;
+  while (effects.length > 0 && cur.activeFrame !== null) {
+    if (steps >= maxSteps) throw new Error("maxSteps exceeded");
+    steps += 1;
+    const eff = effects[0];
+    let outcome: EffectOutcome;
+    try {
+      outcome = await port.execute(eff, cur.state, options.signal);
+    } catch (_err) {
+      outcome = { kind: "Ambiguous" };
+    }
+    const resumeInput: Input = { kind: "Resume", outcome };
+    const next = observe(cur, resumeInput, policy, options.onViolation);
+    if (!next.ok) throw new Error(`${next.code}: ${next.message}`);
+    cur = next.machine;
+    effects = next.effects;
+    finished = next.finished;
+    await options.onTransition?.(resumeInput, cur, effects);
+  }
+  return { machine: cur, finished, steps };
+}
+
 export interface ControllerOptions {
   initial?: Machine;
   policy?: OnViolation;

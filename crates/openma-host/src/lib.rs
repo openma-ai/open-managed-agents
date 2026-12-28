@@ -11,6 +11,8 @@ pub mod blob_s3;
 pub mod bond_adapters;
 pub mod controller;
 pub mod doorbell;
+pub mod episode_driver;
+pub mod generated;
 pub mod idempotency;
 pub mod model_port;
 pub mod ports;

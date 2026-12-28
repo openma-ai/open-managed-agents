@@ -8,6 +8,7 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import { resolve } from "node:path";
 
 const VERCEL_DIR = import.meta.dirname;
@@ -43,8 +44,28 @@ if (!existsSync(dstWasm) || !readFileSync(dstWasm).equals(wasmBytes)) {
   writeFileSync(dstWasm, wasmBytes);
 }
 
-// Sync generic Ring 3 Host Ports + Hono HTTP Server Port from single source of truth (`deploy/shared/*.mjs`)
-for (const filename of ["http-port.mjs", "wakeup-port.mjs", "blob-port.mjs", "kernel-app.mjs"]) {
+// Strip ILVM-generated TypeScript FSM -> zero-dependency ESM (`deploy/shared/episode-step-fsm.mjs`)
+const episodeStepTs = readFileSync(
+  resolve(ROOT, "deploy/shared/generated/episode_step_v1.ts"),
+  "utf8",
+);
+const episodeStepMjs =
+  "// @generated via Node `stripTypeScriptTypes` from `deploy/shared/generated/episode_step_v1.ts` (ILVM zero-drift).\n" +
+  stripTypeScriptTypes(episodeStepTs, { mode: "strip" });
+const sharedFsmPath = resolve(ROOT, "deploy/shared/episode-step-fsm.mjs");
+if (!existsSync(sharedFsmPath) || readFileSync(sharedFsmPath, "utf8") !== episodeStepMjs) {
+  writeFileSync(sharedFsmPath, episodeStepMjs, "utf8");
+}
+
+// Sync generic Ring 3 Host Ports + Hono HTTP Server Port + ILVM Controller Loop from single source of truth (`deploy/shared/*.mjs`)
+for (const filename of [
+  "http-port.mjs",
+  "wakeup-port.mjs",
+  "blob-port.mjs",
+  "kernel-app.mjs",
+  "episode-step-fsm.mjs",
+  "controller-loop.mjs",
+]) {
   const sharedSrc = readFileSync(resolve(ROOT, "deploy/shared", filename), "utf8");
   const dstFile = resolve(dstDir, filename);
   if (!existsSync(dstFile) || readFileSync(dstFile, "utf8") !== sharedSrc) {

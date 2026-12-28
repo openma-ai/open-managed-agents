@@ -13,8 +13,8 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -457,6 +457,95 @@ function checkConsoleGraphAxioms() {
   );
 }
 
+function checkDeployGraphAxioms() {
+  const importRe = /(?:from|import)\s+["']([^"']+)["']/g;
+  const extractImports = (file) => {
+    const src = readFileSync(file, "utf8");
+    const out = [];
+    for (const m of src.matchAll(importRe)) out.push(m[1]);
+    return out;
+  };
+
+  // 1. deploy/shared must never import platform-specific cloud shells (vercel / cloudflare)
+  const sharedFiles = walkFiles(join(ROOT, "deploy/shared"), [".mjs", ".ts"]);
+  for (const file of sharedFiles) {
+    const rel = relative(ROOT, file).replaceAll("\\", "/");
+    for (const spec of extractImports(file)) {
+      if (spec.includes("/vercel/") || spec.includes("/cloudflare/")) {
+        throw new Error(
+          `[AX-8_DEPLOY_SHARED_ISOLATION] '${rel}' imports cloud-specific module '${spec}'`,
+        );
+      }
+    }
+  }
+
+  // 2. Peer cloud shells (deploy/vercel vs deploy/cloudflare) must never cross-import AND
+  //    every .mjs module under src/ must be reachable from its declared entrypoints (0 dead orphans)
+  const cloudShells = [
+    {
+      name: "vercel",
+      srcDir: join(ROOT, "deploy/vercel/src"),
+      forbidToken: "cloudflare",
+      entrypoints: [
+        join(ROOT, "deploy/vercel/api/openma.mjs"),
+        join(ROOT, "deploy/vercel/api/controller.mjs"),
+        join(ROOT, "deploy/vercel/test-local.mjs"),
+      ],
+    },
+    {
+      name: "cloudflare",
+      srcDir: join(ROOT, "deploy/cloudflare/src"),
+      forbidToken: "vercel",
+      entrypoints: [
+        join(ROOT, "deploy/cloudflare/src/worker.mjs"),
+        join(ROOT, "deploy/cloudflare/test-local.mjs"),
+      ],
+    },
+  ];
+
+  let totalChecked = sharedFiles.length;
+  for (const shell of cloudShells) {
+    const srcFiles = walkFiles(shell.srcDir, [".mjs"]);
+    totalChecked += srcFiles.length;
+    for (const file of srcFiles) {
+      const rel = relative(ROOT, file).replaceAll("\\", "/");
+      for (const spec of extractImports(file)) {
+        if (spec.includes(`/${shell.forbidToken}/`)) {
+          throw new Error(
+            `[AX-8_DEPLOY_PEER_ISOLATION] '${rel}' cross-imports sibling cloud '${spec}'`,
+          );
+        }
+      }
+    }
+    const reachable = new Set();
+    const queue = shell.entrypoints.filter((ep) => existsSync(ep));
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      if (reachable.has(cur)) continue;
+      reachable.add(cur);
+      for (const spec of extractImports(cur)) {
+        if (!spec.startsWith(".")) continue;
+        const resolved = resolve(dirname(cur), spec);
+        if (existsSync(resolved) && resolved.endsWith(".mjs")) {
+          queue.push(resolved);
+        }
+      }
+    }
+    for (const file of srcFiles) {
+      if (!reachable.has(file)) {
+        const rel = relative(ROOT, file).replaceAll("\\", "/");
+        throw new Error(
+          `[AX-8_DEPLOY_NO_ORPHANS] '${rel}' is an unreachable dead module in deploy/${shell.name}/src (not imported by any entrypoint or test)`,
+        );
+      }
+    }
+  }
+
+  console.log(
+    `OK [AX-8_DEPLOY_GRAPH]: ${totalChecked} deploy/{shared,vercel,cloudflare} files verified (0 cross-cloud leaks, 0 orphan modules).`,
+  );
+}
+
 export function verifyAllDependencyAxioms() {
   console.log("\n==> Running Formal Five-Ring Architecture Dependency Graph Verifier (INV-SEC2)");
   runAntiVacuitySelfTests();
@@ -483,6 +572,7 @@ export function verifyAllDependencyAxioms() {
 
   checkHostAllowlistAxiom(nodes);
   checkConsoleGraphAxioms();
+  checkDeployGraphAxioms();
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
