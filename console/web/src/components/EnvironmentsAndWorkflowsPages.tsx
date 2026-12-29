@@ -142,7 +142,8 @@ export function EnvironmentsPage({ state, store }: ResourcePageProps) {
   const [showNewBuild, setShowNewBuild] = useState(false);
   const [buildEnvId, setBuildEnvId] = useState("");
   const [buildStrategy, setBuildStrategy] = useState<"" | EnvPrepStrategy>("");
-  const [buildkitAvailable, setBuildkitAvailable] = useState(true);
+  const [sandboxNativeAvailable, setSandboxNativeAvailable] = useState(true);
+  const [buildkitAvailable, setBuildkitAvailable] = useState(false);
   const [forceRebuild, setForceRebuild] = useState(false);
   const [repoUrl, setRepoUrl] = useState("");
   const [repoSha, setRepoSha] = useState("");
@@ -160,6 +161,7 @@ export function EnvironmentsPage({ state, store }: ResourcePageProps) {
 
   const readyBuildsCount = state.environmentBuilds.filter((b) => b.status === "ready").length;
   const totalCacheHits = state.environmentBuilds.reduce((acc, b) => acc + (b.cache_hits || 0), 0);
+  const nativeBuildsCount = state.environmentBuilds.filter((b) => b.backend === "sandbox_native").length;
   const buildkitBuildsCount = state.environmentBuilds.filter((b) => b.backend === "build_kit").length;
   const snapshotBuildsCount = state.environmentBuilds.filter((b) => b.backend === "snapshot").length;
 
@@ -212,6 +214,7 @@ export function EnvironmentsPage({ state, store }: ResourcePageProps) {
     const created = await store.createEnvironmentBuild({
       environment_id: defaultBuildEnvId,
       strategy: buildStrategy || undefined,
+      sandbox_native_available: sandboxNativeAvailable,
       buildkit_available: buildkitAvailable,
       github_repos: repos,
       force_rebuild: forceRebuild,
@@ -301,9 +304,11 @@ export function EnvironmentsPage({ state, store }: ResourcePageProps) {
           <div className="console-kpi-card">
             <div className="text-xs font-medium text-fg-subtle">Layer Backends</div>
             <div className="mt-1 font-display text-2xl font-semibold text-fg">
-              {buildkitBuildsCount} / {snapshotBuildsCount}
+              {nativeBuildsCount} / {buildkitBuildsCount} / {snapshotBuildsCount}
             </div>
-            <div className="mt-1 font-mono text-[11px] text-fg-muted">BuildKit / Snapshot</div>
+            <div className="mt-1 font-mono text-[11px] text-fg-muted">
+              Native / BuildKit / Snapshot
+            </div>
           </div>
         </div>
 
@@ -339,8 +344,13 @@ export function EnvironmentsPage({ state, store }: ResourcePageProps) {
                   onChange={(e) => setEnvStrategy(e.target.value as EnvPrepStrategy)}
                   className="w-full rounded-md border border-border bg-bg px-2.5 py-1.5 font-mono text-xs text-fg"
                 >
-                  <option value="build_kit_first">build_kit_first (BuildKit -&gt; Snapshot)</option>
-                  <option value="snapshot_first">snapshot_first (Snapshot Cache)</option>
+                  <option value="sandbox_native_first">
+                    sandbox_native_first (Native Baker -&gt; BuildKit -&gt; Snapshot)
+                  </option>
+                  <option value="build_kit_first">
+                    build_kit_first (BuildKit OCI -&gt; Native -&gt; Snapshot)
+                  </option>
+                  <option value="snapshot_first">snapshot_first (Runtime Snapshot Cache)</option>
                   <option value="direct_live_setup">direct_live_setup (No Layer Cache)</option>
                 </select>
               </label>
@@ -427,19 +437,28 @@ export function EnvironmentsPage({ state, store }: ResourcePageProps) {
                   className="w-full rounded-md border border-border bg-bg px-2.5 py-1.5 font-mono text-xs text-fg"
                 >
                   <option value="">(inherit from environment)</option>
+                  <option value="sandbox_native_first">sandbox_native_first</option>
                   <option value="build_kit_first">build_kit_first</option>
                   <option value="snapshot_first">snapshot_first</option>
                   <option value="direct_live_setup">direct_live_setup</option>
                 </select>
               </label>
-              <div className="flex flex-wrap items-end gap-4 pb-1 text-xs text-fg-muted">
+              <div className="flex flex-wrap items-end gap-3 pb-1 text-xs text-fg-muted">
+                <label className="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={sandboxNativeAvailable}
+                    onChange={(e) => setSandboxNativeAvailable(e.target.checked)}
+                  />
+                  <span>Sandbox native bake</span>
+                </label>
                 <label className="inline-flex cursor-pointer items-center gap-1.5">
                   <input
                     type="checkbox"
                     checked={buildkitAvailable}
                     onChange={(e) => setBuildkitAvailable(e.target.checked)}
                   />
-                  <span>BuildKit available</span>
+                  <span>BuildKit + OCI</span>
                 </label>
                 <label className="inline-flex cursor-pointer items-center gap-1.5">
                   <input
@@ -447,7 +466,7 @@ export function EnvironmentsPage({ state, store }: ResourcePageProps) {
                     checked={forceRebuild}
                     onChange={(e) => setForceRebuild(e.target.checked)}
                   />
-                  <span>Force rebuild</span>
+                  <span>Force</span>
                 </label>
               </div>
             </div>

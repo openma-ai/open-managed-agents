@@ -10,14 +10,27 @@
  *   plug into `EnvironmentBondBridge` by implementing the exact same async methods.
  */
 export class InMemorySandboxAdapter {
-  constructor(providerName = "memory-ts-bridge", { buildkitAvailable = true } = {}) {
+  constructor(
+    providerName = "memory-ts-bridge",
+    { buildkitAvailable = true, sandboxNativeAvailable = false } = {},
+  ) {
     this.providerName = providerName;
     this.buildkitAvailable = Boolean(buildkitAvailable);
+    this.sandboxNativeAvailable = Boolean(sandboxNativeAvailable);
+    this.capabilities = {
+      sandboxNativeBake: this.sandboxNativeAvailable,
+      buildkit: this.buildkitAvailable,
+      nativeSnapshot: true,
+    };
     this.layerBuilds = 0;
     /** @type {Map<string, { files: Map<string, string>, meta: Record<string, unknown>, snapshots: number, hibernatedSnapshotId: string | null }>} */
     this.instances = new Map();
     /** @type {Map<string, { artifactRef: string, backend: string, files: Map<string, string>, layerKey: string }>} */
     this.layers = new Map();
+  }
+
+  async bakeNativeLayer({ layer, parentArtifactRef }) {
+    return this.buildLayer({ layer, parentArtifactRef, backend: "sandbox_native" });
   }
 
   async buildLayer({ layer, parentArtifactRef, backend }) {

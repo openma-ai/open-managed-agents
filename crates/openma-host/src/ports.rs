@@ -81,8 +81,14 @@ pub trait EnvironmentBondFactory: Send + Sync {
         thread_id: &str,
     ) -> Result<Arc<dyn EnvironmentSession>, String>;
 
-    /// Reports whether this factory currently has a live BuildKit backend available
-    /// (`BuildKitFirst` falls back transparently to `Snapshot` when `false`).
+    /// Reports whether this factory's sandbox provider exposes native image baking & storage
+    /// (e.g. E2B Template.build, Daytona Image/Snapshot Builder, Modal Image — zero OCI registry needed).
+    fn sandbox_native_available(&self) -> bool {
+        false
+    }
+
+    /// Reports whether this factory currently has a live BuildKit backend + image store available
+    /// (`BuildKitFirst` falls back transparently to `SandboxNative` / `Snapshot` when `false`).
     fn buildkit_available(&self) -> bool {
         false
     }

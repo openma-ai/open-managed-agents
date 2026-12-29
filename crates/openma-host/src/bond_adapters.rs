@@ -180,6 +180,10 @@ impl EnvironmentBondFactory for LocalEnvironmentBondFactory {
         }))
     }
 
+    fn sandbox_native_available(&self) -> bool {
+        self.layer_cache.sandbox_native_available()
+    }
+
     fn buildkit_available(&self) -> bool {
         self.layer_cache.buildkit_available()
     }
@@ -778,6 +782,7 @@ impl<'a> remote_ebl_tokio::EnvironmentBondLeaseAsyncPort<RemoteLeaseOpaques>
                     let req = EnvironmentBondRequest::ResolveLayerStack {
                         workspace_id: self.session.workspace_id.clone(),
                         strategy: plan.strategy,
+                        sandbox_native_available: Some(plan.sandbox_native_available),
                         buildkit_available: Some(plan.buildkit_available),
                         plan: plan.clone(),
                     };
@@ -1284,6 +1289,10 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
             lease_state: Mutex::new(RemoteLeaseState::default()),
             provision_gate: tokio::sync::Mutex::new(()),
         }))
+    }
+
+    fn sandbox_native_available(&self) -> bool {
+        true
     }
 
     fn buildkit_available(&self) -> bool {

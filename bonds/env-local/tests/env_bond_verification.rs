@@ -210,6 +210,7 @@ async fn buildkit_first_single_flight_dedups_concurrent_boots_stacks_github_and_
         image_alias: Some("default".into()),
         arch: Some("linux/arm64".into()),
         strategy: EnvPrepStrategy::BuildKitFirst,
+        sandbox_native_available: false,
         buildkit_available: true,
         packages: EnvPackagesSpec {
             apt: vec!["git".into()],
@@ -297,6 +298,33 @@ async fn buildkit_first_single_flight_dedups_concurrent_boots_stacks_github_and_
     .expect("snapshot fallback ok");
     assert_eq!(snap_bond.prep_backend(), EnvPrepBackend::Snapshot);
 
+    // When SandboxNative image baking IS available (zero OCI registry needed!):
+    // both SandboxNativeFirst and BuildKitFirst (without BuildKit) resolve cleanly to SandboxNative!
+    let native_cache =
+        LocalLayerCache::new(root_base.join("native_cache"), false).with_sandbox_native_available(true);
+    let mut native_plan = plan.clone();
+    native_plan.strategy = EnvPrepStrategy::SandboxNativeFirst;
+    native_plan.sandbox_native_available = true;
+    native_plan.buildkit_available = false;
+    native_plan.effective_backend = EnvPrepBackend::SandboxNative;
+    let native_bond = LocalEnvironmentBond::provision_with_layer_plan(
+        root_base.join("sb_native"),
+        &native_cache,
+        &native_plan,
+    )
+    .await
+    .expect("sandbox native ok");
+    assert_eq!(native_bond.prep_backend(), EnvPrepBackend::SandboxNative);
+    assert!(
+        native_bond
+            .resolved_layers()
+            .unwrap()
+            .top_artifact
+            .artifact_ref
+            .starts_with("sandbox-native://")
+    );
+    let _ = native_bond.release_and_tombstone();
+
     // Explicit DirectLiveSetup strategy skips layer cache completely!
     let mut direct_plan = plan.clone();
     direct_plan.strategy = EnvPrepStrategy::DirectLiveSetup;
@@ -324,7 +352,9 @@ async fn buildkit_first_single_flight_dedups_concurrent_boots_stacks_github_and_
 
 #[tokio::test]
 async fn real_buildkit_argv_and_snapshot_tar_with_real_git_repo_overlay_and_secret_scrub() {
-    use openma_bond_env_local::{BuildKitAndSnapshotExecutor, BuildKitCliConfig, BuildKitMode};
+    use openma_bond_env_local::{
+        BuildKitAndSnapshotExecutor, BuildKitCliConfig, BuildKitImageStore, BuildKitMode,
+    };
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -369,12 +399,13 @@ async fn real_buildkit_argv_and_snapshot_tar_with_real_git_repo_overlay_and_secr
         .expect("git rev-parse");
     let commit_sha = String::from_utf8(sha_out.stdout).unwrap().trim().to_string();
 
-    // 1. Verify secret-safe BuildKit CLI argv generation for both `buildctl` and `docker buildx`
+    // 1. Verify secret-safe BuildKit CLI argv generation for local, Docker daemon, and OCI Registry stores
     let bk_cfg = BuildKitCliConfig {
         mode: BuildKitMode::SnapshotTar,
         buildctl_addr: Some("unix:///run/buildkit/buildkitd.sock".into()),
         cache_dir: cache_dir.join("buildkit-cache"),
         registry_ref_prefix: None,
+        image_store: BuildKitImageStore::LocalRootfsDir,
         github_secret_file: None,
     };
     let secret_path = root.join("ephemeral_gh_token");
@@ -389,6 +420,54 @@ async fn real_buildkit_argv_and_snapshot_tar_with_real_git_repo_overlay_and_secr
     assert!(args_ctl.iter().any(|a| a == "--secret"));
     assert!(args_ctl.iter().any(|a| a.starts_with("id=gh_token,src=")));
     assert!(args_ctl.iter().any(|a| a == "target=l2_stage"));
+
+    let oci_cfg = BuildKitCliConfig {
+        mode: BuildKitMode::Buildctl,
+        buildctl_addr: Some("tcp://buildkit:1234".into()),
+        cache_dir: cache_dir.join("buildkit-cache"),
+        registry_ref_prefix: Some("ghcr.io/openma-ai/env-layers".into()),
+        image_store: BuildKitImageStore::OciRegistry {
+            ref_prefix: "ghcr.io/openma-ai/env-layers".into(),
+        },
+        github_secret_file: None,
+    };
+    let (_, oci_args) = oci_cfg.build_cli_argv(
+        BuildKitMode::Buildctl,
+        &root,
+        "l2_stage",
+        &root.join("out"),
+        Some(&secret_path),
+    );
+    assert!(
+        oci_args
+            .iter()
+            .any(|a| a == "type=image,name=ghcr.io/openma-ai/env-layers:l2_stage,push=true"),
+        "OCI Registry BuildKit store must emit --output type=image,...,push=true"
+    );
+    assert!(
+        oci_args
+            .iter()
+            .any(|a| a == "type=registry,ref=ghcr.io/openma-ai/env-layers:cache-l2_stage,mode=max")
+    );
+
+    let docker_cfg = BuildKitCliConfig {
+        mode: BuildKitMode::DockerBuildx,
+        buildctl_addr: None,
+        cache_dir: cache_dir.join("buildkit-cache"),
+        registry_ref_prefix: None,
+        image_store: BuildKitImageStore::LocalDockerDaemon {
+            repo_prefix: "openma-layers".into(),
+        },
+        github_secret_file: None,
+    };
+    let (_, docker_args) = docker_cfg.build_cli_argv(
+        BuildKitMode::DockerBuildx,
+        &root,
+        "l2_stage",
+        &root.join("out"),
+        None,
+    );
+    assert!(docker_args.iter().any(|a| a == "type=docker,name=openma-layers:l2_stage"));
 
     let (prog_bx, args_bx) = bk_cfg.build_cli_argv(
         BuildKitMode::DockerBuildx,
@@ -412,6 +491,7 @@ async fn real_buildkit_argv_and_snapshot_tar_with_real_git_repo_overlay_and_secr
         image_alias: None,
         arch: None,
         strategy: EnvPrepStrategy::BuildKitFirst,
+        sandbox_native_available: false,
         buildkit_available: false,
         packages: EnvPackagesSpec {
             apt: vec!["git".into()],

@@ -69,12 +69,14 @@ use crate::env_layers::{EnvLayerStackPlan, EnvPrepStrategy};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum EnvironmentBondRequest {
-    /// Phase 1: Resolve a BuildKit-first (or Snapshot-fallback) Single-Flight layer stack
+    /// Phase 1: Resolve a SandboxNative / BuildKit / Snapshot Single-Flight layer stack
     /// (`Base -> EnvPackages -> GitHub Repo Overlays`) BEFORE sandbox provisioning (`INV-S19`).
     ResolveLayerStack {
         workspace_id: String,
         #[serde(default)]
         strategy: EnvPrepStrategy,
+        #[serde(default)]
+        sandbox_native_available: Option<bool>,
         #[serde(default)]
         buildkit_available: Option<bool>,
         plan: EnvLayerStackPlan,

@@ -460,7 +460,7 @@ function checkIlvmZeroDrift() {
       "OuterBond: EnvironmentBuildCache x EnvironmentBondLease",
       "spec/protocols/bonds/environment_build_cache.ilvm",
       "spec/protocols/bonds/environment_bond_lease.ilvm",
-      50000,
+      120000,
       "(a.active_builders <= 1 && ((a.state == Ready) => (a.secrets_scrubbed && a.parent_ready && a.backend_used != Unselected))) && (((b.instance_state == LayersReady) => (b.prep_mode == LayeredCache && !b.ambiguous_op)) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked)))",
     );
     runComposeProof(

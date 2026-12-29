@@ -857,13 +857,18 @@ export function createKernelResourcesStore(
     const now = Date.now();
     if (!client) {
       const strat = input.strategy ?? "build_kit_first";
+      const nativeAvail = input.sandbox_native_available ?? false;
       const bkAvail = input.buildkit_available ?? true;
       const backend: EnvPrepBackend =
         strat === "direct_live_setup"
           ? "direct_live"
-          : strat === "build_kit_first" && bkAvail
-            ? "build_kit"
-            : "snapshot";
+          : (strat === "sandbox_native_first" && nativeAvail) ||
+              (strat === "build_kit_first" && !bkAvail && nativeAvail)
+            ? "sandbox_native"
+            : (strat === "build_kit_first" && bkAvail) ||
+                (strat === "sandbox_native_first" && !nativeAvail && bkAvail)
+              ? "build_kit"
+              : "snapshot";
       const baseKey = `local_base_${input.base_image ?? "openma-base"}`;
       const layers: Array<EnvironmentBuildRecordView["layers"][number]> = [
         {

@@ -7,21 +7,27 @@
 //   1. Single-Flight Exclusivity: at most 1 active builder per `(workspace_id, layer_key)`;
 //      concurrent sessions/subagents join as followers (`waiters`) with zero duplicate builds/clones.
 //   2. Strict Topological Stacking: child layers (e.g., GitHub overlay) NEVER build before parent is Ready.
-//   3. Strategy & Fallback Fidelity: `BuildKitFirst` uses BuildKit when available and falls back
-//      cleanly to `Snapshot` when BuildKit is unavailable; `SnapshotFirst` always uses `Snapshot`.
+//   3. Strategy & Capability Fallback Fidelity:
+//      - `SandboxNativeFirst`: uses sandbox provider's native image baker (e.g. E2B Template,
+//        Daytona Image/Snapshot Builder, Modal Image — zero external OCI registry required) when
+//        available, falling back to `BuildKit` (OCI registry/local) and then `Snapshot`.
+//      - `BuildKitFirst`: uses `BuildKit` when daemon+image-store is available, falling back
+//        cleanly to `SandboxNative` when available and then `Snapshot`.
+//      - `SnapshotFirst`: always uses runtime `Snapshot` (provider disk checkpoint/fork or `.tar`).
 //   4. Zero Secret Bake-In: credentials (`authorization_token` / Vault egress creds) are strictly
 //      scrubbed BEFORE any layer artifact is committed or marked Ready.
 //   5. Fail-Closed Ambiguous Commit/Build & Eviction (`gone`) Invalidation.
 
 module environment_build_cache version 1
 
-type BuildStrategy = enum { BuildKitFirst, SnapshotFirst }
-type BuildBackend  = enum { Unselected, BuildKit, Snapshot }
+type BuildStrategy = enum { SandboxNativeFirst, BuildKitFirst, SnapshotFirst }
+type BuildBackend  = enum { Unselected, SandboxNative, BuildKit, Snapshot }
 type LayerState    = enum { Absent, ResolvingParent, Building, Committing, Ready, Failed }
 type LayerArtifact = opaque
 
 state EnvironmentBuildCache {
-  strategy: BuildStrategy = BuildKitFirst,
+  strategy: BuildStrategy = SandboxNativeFirst,
+  sandbox_native_available: bool = false,
   buildkit_available: bool = true,
   backend_used: BuildBackend = Unselected,
   state: LayerState = Absent,
@@ -58,10 +64,17 @@ invariant INV_EBC_PARENT_BEFORE_BUILD
 }
 
 invariant INV_EBC_STRATEGY_RESPECTED
-  "BuildKitFirst uses BuildKit iff available and falls back to Snapshot otherwise; SnapshotFirst always uses Snapshot" {
+  "Strategy and provider capability flags deterministically select SandboxNative, BuildKit, or Snapshot" {
   (state == Building || state == Committing || state == Ready) => (
-    ((strategy == BuildKitFirst && buildkit_available) => (backend_used == BuildKit))
-      && (((strategy == BuildKitFirst && !buildkit_available) || strategy == SnapshotFirst) => (backend_used == Snapshot))
+    (((strategy == SandboxNativeFirst && sandbox_native_available)
+        || (strategy == BuildKitFirst && !buildkit_available && sandbox_native_available))
+      => (backend_used == SandboxNative))
+      && (((strategy == BuildKitFirst && buildkit_available)
+          || (strategy == SandboxNativeFirst && !sandbox_native_available && buildkit_available))
+        => (backend_used == BuildKit))
+      && ((strategy == SnapshotFirst
+          || (!sandbox_native_available && !buildkit_available))
+        => (backend_used == Snapshot))
   )
 }
 
@@ -103,9 +116,10 @@ eventually weak_fair INV_EBC_L_SINGLE_FLIGHT_SETTLES
     ~> (state == Ready || state == Failed)
 }
 
-flow configure_build_policy(strat: BuildStrategy, has_buildkit: bool)
+flow configure_build_policy(strat: BuildStrategy, has_sandbox_native: bool, has_buildkit: bool)
   requires state == Absent && build_epoch == 0 && cache_hits == 0 && !ambiguous_op {
   strategy = strat;
+  sandbox_native_available = has_sandbox_native;
   buildkit_available = has_buildkit;
   return Ok();
 }
@@ -140,10 +154,16 @@ flow start_single_flight_build()
     return Err("parent_layer_not_ready");
   }
   parent_ready = true;
-  if strategy == BuildKitFirst && buildkit_available {
-    backend_used = BuildKit;
+  if (strategy == SandboxNativeFirst && sandbox_native_available)
+    || (strategy == BuildKitFirst && !buildkit_available && sandbox_native_available) {
+    backend_used = SandboxNative;
   } else {
-    backend_used = Snapshot;
+    if (strategy == BuildKitFirst && buildkit_available)
+      || (strategy == SandboxNativeFirst && !sandbox_native_available && buildkit_available) {
+      backend_used = BuildKit;
+    } else {
+      backend_used = Snapshot;
+    }
   }
   state = Building;
   return Ok();

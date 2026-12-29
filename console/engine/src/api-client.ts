@@ -181,8 +181,12 @@ export interface UsageSummaryResponse {
   };
 }
 
-export type EnvPrepStrategy = "build_kit_first" | "snapshot_first" | "direct_live_setup";
-export type EnvPrepBackend = "build_kit" | "snapshot" | "direct_live";
+export type EnvPrepStrategy =
+  | "sandbox_native_first"
+  | "build_kit_first"
+  | "snapshot_first"
+  | "direct_live_setup";
+export type EnvPrepBackend = "sandbox_native" | "build_kit" | "snapshot" | "direct_live";
 export type EnvLayerKind = "base_image" | "env_packages" | "github_repo_overlay";
 export type EnvironmentBuildStatus =
   | "pending"
@@ -229,6 +233,7 @@ export interface EnvLayerNodeView {
 
 export interface EnvLayerStackPlanView {
   readonly strategy: EnvPrepStrategy;
+  readonly sandbox_native_available?: boolean;
   readonly buildkit_available: boolean;
   readonly effective_backend: EnvPrepBackend;
   readonly skip_layer_cache: boolean;
@@ -310,6 +315,7 @@ export interface CreateEnvironmentBuildInput {
   readonly environment_id: string;
   readonly build_id?: string;
   readonly strategy?: EnvPrepStrategy;
+  readonly sandbox_native_available?: boolean;
   readonly buildkit_available?: boolean;
   readonly base_image?: string;
   readonly github_repos?: ReadonlyArray<GithubRepoLayerInput>;
@@ -631,6 +637,7 @@ export interface ConsoleApiClient {
     envId: string,
     input?: {
       readonly strategy?: EnvPrepStrategy;
+      readonly sandbox_native_available?: boolean;
       readonly buildkit_available?: boolean;
       readonly base_image?: string;
       readonly github_repos?: ReadonlyArray<GithubRepoLayerInput>;
