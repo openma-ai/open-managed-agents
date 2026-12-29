@@ -50,4 +50,14 @@ node scripts/migrate-v1-to-v2.mjs --from /path/to/v1.sqlite --emit-sql /tmp/v2-p
 
 # Live Headless Chrome CDP E2E (Console Web <-> Rust openma-host)
 node console/web/test/browser-cdp-e2e.mjs
+
+# Official @anthropic-ai/sdk black-box drop-in conformance (Rust Host + Cloud Hono/WASM)
+node conformance/anthropic-sdk-blackbox.mjs
+
+# Real-LLM Harbor benchmark runner (or offline --self-test)
+node scripts/run-harbor-real-llm.mjs --self-test
+# ANTHROPIC_API_KEY=... node scripts/run-harbor-real-llm.mjs --provider anthropic --model claude-sonnet-4-6 --task bonds/harbor/fixtures/fix-calc-bug
+
+# One-command Self-Hosted Production Stack (PostgreSQL 16 + env-bond + openma-host + Console Web)
+OPENMA_API_KEY=oma_dev_local docker compose up -d --build
 ```

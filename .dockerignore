@@ -1,0 +1,14 @@
+.git
+.github
+target
+node_modules
+**/node_modules
+console/web/dist
+deploy/cloudflare/wrangler.live.toml
+deploy/cloudflare/.wrangler
+deploy/vercel/.vercel
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
