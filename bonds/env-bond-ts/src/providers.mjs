@@ -752,7 +752,7 @@ export class DockerSandboxAdapter {
         args.push("-e", `${k}=${val}`);
       }
     }
-    args.push(image, "sh", "-c", "mkdir -p /workspace && sleep infinity");
+    args.push(image, "sh", "-c", "mkdir -p /workspace && exec tail -f /dev/null");
     return args;
   }
 
