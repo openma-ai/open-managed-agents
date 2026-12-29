@@ -349,6 +349,15 @@ obligation INV-L18 {
   anti_vacuity: "governance_quota_pricing_admission_webhook_and_workflow_run_auto_wake_e2e",
 }
 
+obligation INV-L19 {
+  category: Liveness,
+  description: "Sandbox Egress Gateway reconciles Ambiguous upstream failures cleanly and settles every PolicyApproved/CredReady/UpstreamInFlight request",
+  formal: "Weak fairness: `ambiguous_op ~> !ambiguous_op` and `(proxy_phase == PolicyApproved || proxy_phase == CredReady || proxy_phase == UpstreamInFlight) ~> (proxy_phase == Completed || proxy_phase == Denied || proxy_phase == FailedAmbiguous)`",
+  modules: ["crates/openma-core/src/generated/sandbox_egress_gateway_v1.rs", "crates/openma-host/src/generated/sandbox_egress_gateway_v1_tokio.rs", "crates/openma-host/src/egress_proxy.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 330 states, 1008 edges, untruncated)",
+  anti_vacuity: "egress_proxy_enforces_limited_allowlist_blocks_ssrf_and_injects_vault_secret_host_side_e2e",
+}
+
 obligation INV-SEC1 {
   category: Security,
   description: "Pure kernel Sans-I/O isolation and pluggable outer Auth/Bond boundaries",
@@ -374,4 +383,13 @@ obligation INV-SEC3 {
   modules: ["crates/openma-core/src/generated/vault_credential_rotation_v1.rs", "crates/openma-host/src/generated/vault_credential_rotation_v1_tokio.rs", "crates/openma-core/src/vault.rs"],
   gate: "Slot 2 (ILVM BFS + Mutate 6/6 + Z3 k-Induction PROVED_UNBOUNDED + Cross-Ring Compose) + AES-256-GCM AAD Crypto Tests",
   anti_vacuity: "envelope_encryption_roundtrips_supports_kek_rotation_and_blocks_cross_tenant_aad_transplant",
+}
+
+obligation INV-SEC4 {
+  category: Security,
+  description: "Host-side Sandbox Egress Firewall & Vault Credential Forwarding guarantees zero raw secrets in sandbox, fail-closed SSRF/metadata/offline blocking, and host-bound non-revoked credential injection",
+  formal: "`!sandbox_saw_raw_secret && !forwarded_to_wrong_host && !connected_private_ip`; `(proxy_phase == PolicyApproved | CredReady | UpstreamInFlight | Completed) => (network_mode != Offline && host_class == AllowedHost && !ambiguous_op)`; `(proxy_phase == CredReady) => (cred_binding == BoundActive)`; `PROVED_UNBOUNDED` via Z3 k-induction + untruncated cross-ring composes (`70,290` & `21,120` states)",
+  modules: ["crates/openma-core/src/generated/sandbox_egress_gateway_v1.rs", "crates/openma-host/src/generated/sandbox_egress_gateway_v1_tokio.rs", "crates/openma-core/src/egress.rs", "crates/openma-host/src/egress_proxy.rs"],
+  gate: "Slot 2 (ILVM BFS 330 states, 1008 edges + Mutate 5/5 + Z3 PROVED_UNBOUNDED + Cross-Ring Compose 70,290 & 21,120 states) + Live Host Proxy & Vault Injection E2E",
+  anti_vacuity: "egress_proxy_enforces_limited_allowlist_blocks_ssrf_and_injects_vault_secret_host_side_e2e",
 }

@@ -4,6 +4,8 @@
 
 #[cfg(feature = "bond-env-local")]
 use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(any(feature = "bond-env-local", feature = "bond-mcp"))]
 use std::time::Instant;
@@ -45,7 +47,7 @@ use tokio::sync::Notify;
 
 use crate::ports::{
     EnvironmentBondFactory, EnvironmentSession, MaterializedLayerSummary,
-    ProvisionedEnvironmentSession,
+    ProvisionedEnvironmentSession, SandboxEgressAttachment,
 };
 #[cfg(feature = "bond-code-mode")]
 use crate::ports::CodeModeBondPort;
@@ -194,7 +196,19 @@ impl EnvironmentBondFactory for LocalEnvironmentBondFactory {
         thread_id: &str,
         plan: Option<&openma_core::env_layers::EnvLayerStackPlan>,
     ) -> Result<ProvisionedEnvironmentSession, String> {
+        self.provision_and_claim_with_egress(session_id, thread_id, plan, None)
+            .await
+    }
+
+    async fn provision_and_claim_with_egress(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        plan: Option<&openma_core::env_layers::EnvLayerStackPlan>,
+        egress: Option<SandboxEgressAttachment>,
+    ) -> Result<ProvisionedEnvironmentSession, String> {
         let dir = self.workdir_root.join(format!("{session_id}_{thread_id}"));
+        let egress_env = egress.map(|e| e.egress_env).unwrap_or_default();
         match plan {
             Some(p) => {
                 let bond = LocalEnvironmentBond::provision_with_layer_plan(
@@ -202,7 +216,8 @@ impl EnvironmentBondFactory for LocalEnvironmentBondFactory {
                     &self.layer_cache,
                     p,
                 )
-                .await?;
+                .await?
+                .with_egress_env(egress_env);
                 let backend = bond.prep_backend();
                 let (artifact_ref, layers_built, layers_hit, single_flight_joins) =
                     match bond.resolved_layers() {
@@ -227,7 +242,8 @@ impl EnvironmentBondFactory for LocalEnvironmentBondFactory {
                 })
             }
             None => {
-                let bond = LocalEnvironmentBond::provision_and_claim(dir)?;
+                let bond = LocalEnvironmentBond::provision_and_claim(dir)?
+                    .with_egress_env(egress_env);
                 Ok(ProvisionedEnvironmentSession {
                     session: Arc::new(LocalEnvSessionAdapter {
                         bond,
@@ -753,6 +769,8 @@ pub struct RemoteEnvironmentSession {
     session_id: String,
     owner_id: String,
     layer_plan: Option<openma_core::env_layers::EnvLayerStackPlan>,
+    network_policy: Option<openma_core::egress::EnvironmentNetworkPolicy>,
+    egress_env: BTreeMap<String, String>,
     lease_state: Mutex<RemoteLeaseState>,
     provision_gate: tokio::sync::Mutex<()>,
 }
@@ -820,6 +838,8 @@ impl<'a> remote_ebl_tokio::EnvironmentBondLeaseAsyncPort<RemoteLeaseOpaques>
                         prep_strategy: self.session.layer_plan.as_ref().map(|p| p.strategy),
                         layer_plan: None,
                         resolved_artifact_ref: artifact,
+                        network_policy: self.session.network_policy.clone(),
+                        egress_env: self.session.egress_env.clone(),
                     };
                     match self.session.post_op(&req).await {
                         Ok(EnvironmentBondResponse::Ok { instance_id, .. }) => {
@@ -1237,29 +1257,44 @@ impl EnvironmentSession for RemoteEnvironmentSession {
     }
 }
 
-/// Factory wiring a remote HTTP Environment Bond (e.g., `bonds/env-bond-ts`) into `EpisodeController`.
+/// Factory wiring a remote HTTP Environment Bond (e.g., `bonds/env-bond-ts` for E2B / Daytona /
+/// Mabox / Docker) into `EpisodeController` and `POST /v1/environment_builds/:id/materialize`.
 #[derive(Debug, Clone)]
 pub struct RemoteEnvironmentBondFactory {
     endpoint_url: String,
+    health_url: String,
     template_id: String,
     workspace_id: String,
     layer_plan: Option<openma_core::env_layers::EnvLayerStackPlan>,
+    sandbox_native_available: Arc<AtomicBool>,
+    buildkit_available: Arc<AtomicBool>,
 }
 
 impl RemoteEnvironmentBondFactory {
     pub fn new(base_url: impl Into<String>) -> Self {
         let raw = base_url.into();
-        let endpoint_url = if raw.ends_with("/v1/env-bond") {
-            raw
+        let trimmed = raw.trim_end_matches('/');
+        let (endpoint_url, health_url) = if let Some(prefix) = trimmed.strip_suffix("/v1/env-bond") {
+            (trimmed.to_string(), format!("{prefix}/healthz"))
         } else {
-            format!("{}/v1/env-bond", raw.trim_end_matches('/'))
+            (format!("{trimmed}/v1/env-bond"), format!("{trimmed}/healthz"))
         };
         Self {
             endpoint_url,
+            health_url,
             template_id: "default".to_string(),
             workspace_id: "default".to_string(),
             layer_plan: None,
+            sandbox_native_available: Arc::new(AtomicBool::new(false)),
+            buildkit_available: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn with_capabilities(self, sandbox_native: bool, buildkit: bool) -> Self {
+        self.sandbox_native_available
+            .store(sandbox_native, Ordering::Relaxed);
+        self.buildkit_available.store(buildkit, Ordering::Relaxed);
+        self
     }
 
     pub fn with_layer_plan(
@@ -1268,6 +1303,40 @@ impl RemoteEnvironmentBondFactory {
     ) -> Self {
         self.layer_plan = Some(plan);
         self
+    }
+
+    /// Probes the remote Environment Bond's `GET /healthz` endpoint to discover its live
+    /// `(sandbox_native_bake, buildkit)` capabilities instead of relying on static guesses.
+    pub async fn probe_capabilities(&self) -> Result<(bool, bool), String> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| format!("probe client build error: {e}"))?;
+        let resp = client
+            .get(&self.health_url)
+            .send()
+            .await
+            .map_err(|e| format!("probe {} failed: {e}", self.health_url))?;
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("probe {} JSON decode failed: {e}", self.health_url))?;
+        let native = body
+            .get("capabilities")
+            .and_then(|c| c.get("sandbox_native_bake"))
+            .and_then(|v| v.as_bool())
+            .or_else(|| body.get("sandbox_native_available").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        let bk = body
+            .get("capabilities")
+            .and_then(|c| c.get("buildkit"))
+            .and_then(|v| v.as_bool())
+            .or_else(|| body.get("buildkit_available").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        self.sandbox_native_available.store(native, Ordering::Relaxed);
+        self.buildkit_available.store(bk, Ordering::Relaxed);
+        Ok((native, bk))
     }
 }
 
@@ -1279,24 +1348,26 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
         thread_id: &str,
     ) -> Result<Arc<dyn EnvironmentSession>, String> {
         Ok(Arc::new(RemoteEnvironmentSession {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap_or_default(),
             endpoint_url: self.endpoint_url.clone(),
             template_id: self.template_id.clone(),
             workspace_id: self.workspace_id.clone(),
             session_id: session_id.to_string(),
             owner_id: format!("host_{session_id}_{thread_id}"),
             layer_plan: self.layer_plan.clone(),
+            network_policy: None,
+            egress_env: BTreeMap::new(),
             lease_state: Mutex::new(RemoteLeaseState::default()),
             provision_gate: tokio::sync::Mutex::new(()),
         }))
     }
 
     fn sandbox_native_available(&self) -> bool {
-        true
+        self.sandbox_native_available.load(Ordering::Relaxed)
     }
 
     fn buildkit_available(&self) -> bool {
-        true
+        self.buildkit_available.load(Ordering::Relaxed)
     }
 
     async fn provision_and_claim_with_plan(
@@ -1304,6 +1375,17 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
         session_id: &str,
         thread_id: &str,
         plan: Option<&openma_core::env_layers::EnvLayerStackPlan>,
+    ) -> Result<ProvisionedEnvironmentSession, String> {
+        self.provision_and_claim_with_egress(session_id, thread_id, plan, None)
+            .await
+    }
+
+    async fn provision_and_claim_with_egress(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        plan: Option<&openma_core::env_layers::EnvLayerStackPlan>,
+        egress: Option<SandboxEgressAttachment>,
     ) -> Result<ProvisionedEnvironmentSession, String> {
         let effective_plan = plan.cloned().or_else(|| self.layer_plan.clone());
         let backend = effective_plan
@@ -1313,14 +1395,20 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
         let artifact_ref = effective_plan
             .as_ref()
             .map(|p| format!("remote://layer/{}", p.top_layer_key));
+        let (network_policy, egress_env) = match egress {
+            Some(att) => (att.network_policy, att.egress_env),
+            None => (None, BTreeMap::new()),
+        };
         let session: Arc<dyn EnvironmentSession> = Arc::new(RemoteEnvironmentSession {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap_or_default(),
             endpoint_url: self.endpoint_url.clone(),
             template_id: self.template_id.clone(),
             workspace_id: self.workspace_id.clone(),
             session_id: session_id.to_string(),
             owner_id: format!("host_{session_id}_{thread_id}"),
             layer_plan: effective_plan,
+            network_policy,
+            egress_env,
             lease_state: Mutex::new(RemoteLeaseState::default()),
             provision_gate: tokio::sync::Mutex::new(()),
         });
@@ -1332,6 +1420,88 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
             layers_hit: 0,
             single_flight_joins: 0,
         })
+    }
+
+    async fn materialize_layer_plan(
+        &self,
+        plan: &openma_core::env_layers::EnvLayerStackPlan,
+    ) -> Result<MaterializedLayerSummary, String> {
+        if plan.skip_layer_cache {
+            return Ok(MaterializedLayerSummary {
+                backend: openma_core::env_layers::EnvPrepBackend::DirectLive,
+                artifact_ref: format!("direct://{}", plan.top_layer_key),
+                layers_built: 0,
+                layers_hit: 0,
+                single_flight_joins: 0,
+            });
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| format!("remote materialize client error: {e}"))?;
+        let req = EnvironmentBondRequest::ResolveLayerStack {
+            workspace_id: self.workspace_id.clone(),
+            strategy: plan.strategy,
+            sandbox_native_available: Some(self.sandbox_native_available()),
+            buildkit_available: Some(self.buildkit_available()),
+            plan: plan.clone(),
+        };
+        let resp = client
+            .post(&self.endpoint_url)
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| format!("remote resolve_layer_stack request failed: {e}"))?;
+        let parsed: EnvironmentBondResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("remote resolve_layer_stack decode failed: {e}"))?;
+        match parsed {
+            EnvironmentBondResponse::Ok { payload, .. } => {
+                let backend = match payload
+                    .get("backend_used")
+                    .or_else(|| payload.get("backend"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                {
+                    "sandbox_native" => openma_core::env_layers::EnvPrepBackend::SandboxNative,
+                    "build_kit" | "buildkit" => openma_core::env_layers::EnvPrepBackend::BuildKit,
+                    "direct_live" => openma_core::env_layers::EnvPrepBackend::DirectLive,
+                    _ => openma_core::env_layers::EnvPrepBackend::Snapshot,
+                };
+                let artifact_ref = payload
+                    .get("artifact_ref")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&plan.top_layer_key)
+                    .to_string();
+                let layers_built = payload
+                    .get("layers_built")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let layers_hit = payload
+                    .get("layers_hit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let single_flight_joins = payload
+                    .get("single_flight_joins")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                Ok(MaterializedLayerSummary {
+                    backend,
+                    artifact_ref,
+                    layers_built,
+                    layers_hit,
+                    single_flight_joins,
+                })
+            }
+            EnvironmentBondResponse::Rejected { code, message } => {
+                Err(format!("remote materialize rejected ({code}): {message}"))
+            }
+            EnvironmentBondResponse::Ambiguous { reason } => {
+                Err(format!("remote materialize ambiguous: {reason}"))
+            }
+        }
     }
 }
 

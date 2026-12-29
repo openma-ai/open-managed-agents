@@ -354,6 +354,8 @@ export class EnvironmentBondBridge {
             sessionId: req.session_id ?? "default",
             mountMemoryStores: Array.isArray(req.mount_memory_stores) ? req.mount_memory_stores : [],
             resolvedArtifactRef: art ?? resolvedArtifactRef,
+            networkPolicy: req.network_policy ?? null,
+            egressEnv: req.egress_env && typeof req.egress_env === "object" ? req.egress_env : {},
           });
           createdMeta = created?.metadata ?? {};
         };

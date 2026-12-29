@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openma_core::bonds::ModelDescriptor;
+use openma_core::egress::{EnvironmentNetworkPolicy, extract_vault_forward_rules};
 use openma_core::env_layers::{
     EnvLayerPlanRequest, EnvLayerStackPlan, EnvPackagesSpec, EnvPrepStrategy,
     EnvironmentBuildRecord, EnvironmentBuildStatus, SanitizedGithubRepoRef,
@@ -38,8 +39,57 @@ use super::helpers::{
 };
 use super::outcome::OutcomeEvalFlow;
 use crate::doorbell::{CmaDeltaStreamKind, EphemeralPreviewFrame};
+use crate::egress_proxy::{EgressProxyConfig, HostEgressProxy};
 use crate::model_port::ModelDelta;
-use crate::ports::EnvironmentSession;
+use crate::ports::{EnvironmentSession, SandboxEgressAttachment};
+
+/// Wraps an `EnvironmentSession` with a per-session host-side `HostEgressProxy` (`INV-SEC4`)
+/// so the proxy shuts down automatically when the sandbox session is released/dropped.
+struct EgressBoundEnvironmentSession {
+    inner: Arc<dyn EnvironmentSession>,
+    _egress_proxy: Arc<HostEgressProxy>,
+}
+
+#[async_trait::async_trait]
+impl EnvironmentSession for EgressBoundEnvironmentSession {
+    fn root_display(&self) -> String {
+        self.inner.root_display()
+    }
+    fn lease_epoch(&self) -> u64 {
+        self.inner.lease_epoch()
+    }
+    fn lease_state_label(&self) -> String {
+        self.inner.lease_state_label()
+    }
+    async fn step_async(
+        &self,
+        action: &openma_core::pomdp::Action,
+        default_timeout: Duration,
+    ) -> Observation {
+        self.inner.step_async(action, default_timeout).await
+    }
+    fn release_and_tombstone(&self) -> Result<(), String> {
+        self.inner.release_and_tombstone()
+    }
+    async fn try_execute_speculative_bash_batch(
+        &self,
+        actions: &[openma_core::pomdp::Action],
+        default_timeout: Duration,
+    ) -> Option<Vec<Observation>> {
+        self.inner
+            .try_execute_speculative_bash_batch(actions, default_timeout)
+            .await
+    }
+    async fn step_readonly_staging_async(
+        &self,
+        action: &openma_core::pomdp::Action,
+        default_timeout: Duration,
+    ) -> Observation {
+        self.inner
+            .step_readonly_staging_async(action, default_timeout)
+            .await
+    }
+}
 
 impl EpisodeController {
     pub(super) async fn execute_claimed_episode(
@@ -2567,6 +2617,30 @@ impl EpisodeController {
             .and_then(|c| c.get("packages"))
             .and_then(|p| serde_json::from_value(p.clone()).ok())
             .unwrap_or_default();
+        let net_policy = env_bond
+            .config
+            .get("config")
+            .map(EnvironmentNetworkPolicy::from_environment_config)
+            .unwrap_or_default();
+        let mut vault_rules = extract_vault_forward_rules(&env_bond.config);
+        vault_rules.extend(extract_vault_forward_rules(session_config));
+        let needs_egress_proxy =
+            !matches!(net_policy, EnvironmentNetworkPolicy::Unrestricted) || !vault_rules.is_empty();
+        let (egress_proxy, egress_attachment) = if needs_egress_proxy {
+            let mut proxy_cfg = EgressProxyConfig::new(&key.workspace_id, net_policy.clone())
+                .with_vault_forward_rules(vault_rules);
+            if let Some(ref vault) = self.vault {
+                proxy_cfg = proxy_cfg.with_vault(Arc::clone(vault));
+            }
+            let proxy = Arc::new(HostEgressProxy::start(proxy_cfg).await?);
+            let attachment = SandboxEgressAttachment {
+                network_policy: Some(net_policy),
+                egress_env: proxy.sandbox_env_vars(),
+            };
+            (Some(proxy), Some(attachment))
+        } else {
+            (None, None)
+        };
         let image_alias = env_bond
             .config
             .get("_oma")
@@ -2687,17 +2761,33 @@ impl EpisodeController {
             }
         } else {
             // DirectLiveSetup skips layer cache completely
-            return self
+            let provisioned = self
                 .env_factory
-                .provision_and_claim_with_plan(&key.session_id, &key.thread_id, Some(&plan))
-                .await
-                .map(|p| p.session);
+                .provision_and_claim_with_egress(
+                    &key.session_id,
+                    &key.thread_id,
+                    Some(&plan),
+                    egress_attachment,
+                )
+                .await?;
+            return Ok(match egress_proxy {
+                Some(proxy) => Arc::new(EgressBoundEnvironmentSession {
+                    inner: provisioned.session,
+                    _egress_proxy: proxy,
+                }),
+                None => provisioned.session,
+            });
         };
 
         // Materialize layers (Single-Flight deduplicated in LocalLayerCache / Remote Bridge) and boot!
         match self
             .env_factory
-            .provision_and_claim_with_plan(&key.session_id, &key.thread_id, Some(&plan))
+            .provision_and_claim_with_egress(
+                &key.session_id,
+                &key.thread_id,
+                Some(&plan),
+                egress_attachment,
+            )
             .await
         {
             Ok(provisioned) => {
@@ -2738,7 +2828,13 @@ impl EpisodeController {
                         updated_at_ms: build_rec.updated_at_ms,
                     })
                     .await;
-                Ok(provisioned.session)
+                Ok(match egress_proxy {
+                    Some(proxy) => Arc::new(EgressBoundEnvironmentSession {
+                        inner: provisioned.session,
+                        _egress_proxy: proxy,
+                    }),
+                    None => provisioned.session,
+                })
             }
             Err(err) => {
                 let _ = apply_environment_build_transition(

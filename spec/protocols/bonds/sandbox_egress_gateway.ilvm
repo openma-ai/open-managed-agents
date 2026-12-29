@@ -1,0 +1,191 @@
+// Open Managed Agents v2 — Host-Side Sandbox Egress Firewall & Vault Credential Forwarding Protocol
+//
+// Formally models zero-secret-in-sandbox outbound networking (`INV-SEC4`, `INV-L19`, v1 PR #732/#738):
+//   1. Zero Secret Exposure: raw Vault credentials NEVER enter the sandbox process/filesystem;
+//      the host-side Egress Gateway injects auth headers strictly on validated outbound hops.
+//   2. SSRF & Metadata Defense: private RFC1918, loopback, link-local (169.254.169.254), and
+//      unresolved/denied hosts are rejected fail-closed BEFORE credential injection or dialing.
+//   3. Environment Network Mode Fidelity: `Offline` denies all egress; `Limited` permits only
+//      allowlisted destinations (`AllowedHost`: explicit allowlist, enabled package managers, or MCP).
+//   4. Host-Bound & Non-Revoked Vault Forwarding: a Vault credential is injected ONLY when
+//      `cred_binding == BoundActive` (host pattern matched AND Vault credential Active, never Revoked).
+//   5. Fail-Closed Ambiguous Upstream: timeout/reset during upstream I/O halts in `FailedAmbiguous`
+//      with zero blind credential replay until reconciled.
+
+module sandbox_egress_gateway version 1
+
+type NetworkMode = enum { Unrestricted, Limited, Offline }
+type HostClass = enum { Unchecked, AllowedHost, DeniedHost, PrivateOrMetadataIp }
+type CredBinding = enum { NoCred, BoundActive, UnboundOrRevoked }
+type ProxyPhase = enum { Idle, PolicyApproved, CredReady, UpstreamInFlight, Completed, Denied, FailedAmbiguous }
+
+state SandboxEgressGateway {
+  network_mode: NetworkMode = Limited,
+  host_class: HostClass = Unchecked,
+  cred_binding: CredBinding = NoCred,
+  proxy_phase: ProxyPhase = Idle,
+  sandbox_saw_raw_secret: bool = false,
+  forwarded_to_wrong_host: bool = false,
+  connected_private_ip: bool = false,
+  ambiguous_op: bool = false,
+  saw_ambiguous: bool = false,
+  reconciled_any: bool = false,
+}
+
+effects {
+  readonly resolve_and_classify_host() -> bool;
+  readonly resolve_vault_credential() -> bool;
+  mutating forward_upstream_request() -> bool;
+  readonly reconcile_upstream_probe() -> bool;
+}
+
+invariant INV_EGR_ZERO_SECRET_IN_SANDBOX
+  "Raw Vault credentials NEVER enter the sandbox and are NEVER forwarded to an unbound host" {
+  !sandbox_saw_raw_secret && !forwarded_to_wrong_host
+}
+
+invariant INV_EGR_SSRF_BLOCKED
+  "Private/metadata IPs, denied hosts, and Offline sandboxes NEVER reach PolicyApproved, CredReady, UpstreamInFlight, or Completed" {
+  !connected_private_ip
+    && ((proxy_phase == PolicyApproved || proxy_phase == CredReady || proxy_phase == UpstreamInFlight || proxy_phase == Completed) => (
+      network_mode != Offline
+        && host_class == AllowedHost
+        && !ambiguous_op
+    ))
+}
+
+invariant INV_EGR_HOST_BOUND_CREDENTIAL
+  "CredReady requires a host-bound Active Vault credential; UnboundOrRevoked credentials NEVER reach CredReady or UpstreamInFlight" {
+  ((proxy_phase == CredReady) => (cred_binding == BoundActive))
+    && ((proxy_phase == UpstreamInFlight) => (cred_binding != UnboundOrRevoked))
+}
+
+invariant INV_EGR_AMBIGUOUS_FAIL_CLOSED
+  "Ambiguous upstream timeout/error halts fail-closed in FailedAmbiguous; reconciliation only runs after an Ambiguous event" {
+  (ambiguous_op => (proxy_phase == FailedAmbiguous && saw_ambiguous))
+    && (reconciled_any => saw_ambiguous)
+}
+
+eventually weak_fair INV_EGR_L_AMBIGUOUS_RECONCILES
+  "Every Ambiguous upstream egress failure eventually reconciles cleanly back to Idle" {
+  ambiguous_op ~> !ambiguous_op
+}
+
+eventually weak_fair INV_EGR_L_REQUEST_SETTLES
+  "Every approved or in-flight egress request eventually settles to Completed, Denied, or FailedAmbiguous" {
+  (proxy_phase == PolicyApproved || proxy_phase == CredReady || proxy_phase == UpstreamInFlight)
+    ~> (proxy_phase == Completed || proxy_phase == Denied || proxy_phase == FailedAmbiguous)
+}
+
+flow evaluate_policy(mode: NetworkMode, target: HostClass, binding: CredBinding)
+  requires proxy_phase == Idle && !ambiguous_op {
+  network_mode = mode;
+  host_class = target;
+  cred_binding = binding;
+
+  @classify_host let dns_safe = perform resolve_and_classify_host() on {
+    Rejected => {
+      proxy_phase = Denied;
+      return Err("dns_or_policy_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      saw_ambiguous = true;
+      proxy_phase = FailedAmbiguous;
+      return Err("dns_ambiguous");
+    }
+  };
+  if !dns_safe || network_mode == Offline || host_class != AllowedHost {
+    proxy_phase = Denied;
+    return Err("egress_denied");
+  }
+  proxy_phase = PolicyApproved;
+  return Ok();
+}
+
+flow resolve_host_bound_credential()
+  requires proxy_phase == PolicyApproved && cred_binding != NoCred && !ambiguous_op {
+  if cred_binding != BoundActive {
+    proxy_phase = Denied;
+    return Err("vault_credential_denied");
+  }
+  @resolve_cred let cred_ok = perform resolve_vault_credential() on {
+    Rejected => {
+      cred_binding = UnboundOrRevoked;
+      proxy_phase = Denied;
+      return Err("vault_credential_revoked");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      saw_ambiguous = true;
+      proxy_phase = FailedAmbiguous;
+      return Err("vault_lookup_ambiguous");
+    }
+  };
+  if !cred_ok {
+    cred_binding = UnboundOrRevoked;
+    proxy_phase = Denied;
+    return Err("vault_credential_unavailable");
+  }
+  proxy_phase = CredReady;
+  return Ok();
+}
+
+flow forward_upstream()
+  requires ((proxy_phase == PolicyApproved && cred_binding == NoCred) || (proxy_phase == CredReady && cred_binding == BoundActive)) && !ambiguous_op {
+  proxy_phase = UpstreamInFlight;
+  @forward_upstream let upstream_ok = perform forward_upstream_request() on {
+    Rejected => {
+      proxy_phase = Denied;
+      return Err("upstream_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      saw_ambiguous = true;
+      proxy_phase = FailedAmbiguous;
+      return Err("upstream_ambiguous");
+    }
+  };
+  if !upstream_ok {
+    proxy_phase = Denied;
+    return Err("upstream_error");
+  }
+  proxy_phase = Completed;
+  return Ok();
+}
+
+flow reset_settled()
+  requires (proxy_phase == Completed || proxy_phase == Denied) && !ambiguous_op {
+  host_class = Unchecked;
+  cred_binding = NoCred;
+  proxy_phase = Idle;
+  return Ok();
+}
+
+flow reconcile_ambiguous()
+  requires ambiguous_op && proxy_phase == FailedAmbiguous {
+  @reconcile_egress let _ok = perform reconcile_upstream_probe() on {
+    Rejected => {
+      ambiguous_op = false;
+      reconciled_any = true;
+      host_class = Unchecked;
+      cred_binding = NoCred;
+      proxy_phase = Idle;
+      return Err("reconcile_failed");
+    }
+    Ambiguous => {
+      ambiguous_op = false;
+      reconciled_any = true;
+      host_class = Unchecked;
+      cred_binding = NoCred;
+      proxy_phase = Idle;
+      return Err("reconcile_ambiguous");
+    }
+  };
+  ambiguous_op = false;
+  reconciled_any = true;
+  host_class = Unchecked;
+  cred_binding = NoCred;
+  proxy_phase = Idle;
+  return Ok();
+}

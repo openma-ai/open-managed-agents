@@ -100,6 +100,14 @@ enum WasmRequest {
     RenderSandboxNativeRecipe {
         plan: openma_core::env_layers::EnvLayerStackPlan,
     },
+    EvaluateEgressPolicy {
+        policy: openma_core::egress::EnvironmentNetworkPolicy,
+        #[serde(default)]
+        mcp_hosts: Vec<String>,
+        #[serde(default)]
+        forward_rules: Vec<openma_core::egress::VaultForwardRule>,
+        target: String,
+    },
     TransitionEnvBuild {
         build: EnvironmentBuildRecord,
         next_status: String,
@@ -464,6 +472,21 @@ pub fn handle_json_request(input: &str) -> String {
                 "ok": true,
                 "result": openma_core::env_layers::render_sandbox_native_recipe(&plan)
             })
+        }
+        WasmRequest::EvaluateEgressPolicy {
+            policy,
+            mcp_hosts,
+            forward_rules,
+            target,
+        } => {
+            let res = openma_core::egress::evaluate_egress_policy(
+                &policy,
+                &mcp_hosts,
+                &forward_rules,
+                &target,
+                false,
+            );
+            serde_json::json!({ "ok": true, "result": res })
         }
         WasmRequest::TransitionEnvBuild {
             mut build,

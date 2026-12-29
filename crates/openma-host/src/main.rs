@@ -701,7 +701,11 @@ async fn main() {
     }
 
     let env_factory: Arc<dyn EnvironmentBondFactory> = match env_bond_url {
-        Some(url) => Arc::new(RemoteEnvironmentBondFactory::new(url)),
+        Some(url) => {
+            let remote = RemoteEnvironmentBondFactory::new(url);
+            let _ = remote.probe_capabilities().await;
+            Arc::new(remote)
+        }
         None => default_env_factory(workdir.clone()),
     };
     state = state.with_env_factory(env_factory.clone());
@@ -721,6 +725,7 @@ async fn main() {
             controller_cfg,
         )
         .with_admission_hook(state.admission.clone())
+        .with_vault(state.vault.clone())
         .with_blob_store(blob_store);
         #[cfg(feature = "bond-mcp")]
         if let Some(ref mp) = mcp_port {

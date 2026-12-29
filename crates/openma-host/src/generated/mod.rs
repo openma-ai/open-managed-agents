@@ -8,6 +8,7 @@ pub mod environment_bond_lease_v1_tokio;
 pub mod episode_step_v1_tokio;
 pub mod memory_version_audit_v1_tokio;
 pub mod outcome_evaluation_v1_tokio;
+pub mod sandbox_egress_gateway_v1_tokio;
 pub mod subagent_delegation_v1_tokio;
 pub mod thread_compaction_v1_tokio;
 pub mod vault_credential_rotation_v1_tokio;
