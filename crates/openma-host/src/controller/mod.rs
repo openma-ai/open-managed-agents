@@ -38,7 +38,9 @@ use tokio::sync::{Notify, Semaphore};
 use crate::admission::CompositeAdmissionHook;
 use crate::doorbell::SessionDoorbell;
 use crate::model_port::ModelPort;
-use crate::ports::{AdmissionHookPort, EnvironmentBondFactory, McpBondPort};
+use crate::ports::{
+    AdmissionHookPort, CodeModeBondPort, EnvironmentBondFactory, McpBondPort, ServerToolBondPort,
+};
 use crate::vault::VaultService;
 use helpers::now_ms_raw;
 
@@ -163,6 +165,8 @@ pub struct EpisodeController {
     admission: Arc<dyn AdmissionHookPort>,
     vault: Option<Arc<VaultService>>,
     mcp_port: Option<Arc<dyn McpBondPort>>,
+    server_tool_port: Option<Arc<dyn ServerToolBondPort>>,
+    code_mode_port: Option<Arc<dyn CodeModeBondPort>>,
     mcp_wake: Arc<Notify>,
     mcp_ready_notify: Arc<Notify>,
     prefetch: Arc<dyn PrefetchStagingPort>,
@@ -196,6 +200,8 @@ impl EpisodeController {
             admission,
             vault: None,
             mcp_port: None,
+            server_tool_port: None,
+            code_mode_port: None,
             mcp_wake: Arc::new(Notify::new()),
             mcp_ready_notify: Arc::new(Notify::new()),
             prefetch: Arc::new(InMemoryPrefetchStore::new()),
@@ -297,6 +303,20 @@ impl EpisodeController {
         self.mcp_port = Some(mcp_port);
         self.mcp_wake = mcp_wake;
         self.mcp_ready_notify = mcp_ready_notify;
+        self
+    }
+
+    /// Attaches a shielded Ring 3 `ServerToolBondPort` (`web_fetch`, `web_search`) so
+    /// `EpisodeController` dispatches server tools directly inside the turn & ScoreboardDag.
+    pub fn with_server_tool_port(mut self, port: Arc<dyn ServerToolBondPort>) -> Self {
+        self.server_tool_port = Some(port);
+        self
+    }
+
+    /// Attaches a durable Ring 3 `CodeModeBondPort` (`code_mode` / `code_mode_exec`) so
+    /// `EpisodeController` executes EventLog-replayed durable code-mode steps inline.
+    pub fn with_code_mode_port(mut self, port: Arc<dyn CodeModeBondPort>) -> Self {
+        self.code_mode_port = Some(port);
         self
     }
 

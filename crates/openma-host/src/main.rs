@@ -43,6 +43,7 @@ use openma_host::bond_adapters::RemoteEnvironmentBondFactory;
 #[cfg(feature = "bond-server-tool")]
 use openma_host::bond_adapters::ServerToolBondPortAdapter;
 use openma_host::controller::{ControllerConfig, EpisodeController};
+use openma_host::env_bond_server::{EnvBondServerState, build_env_bond_router};
 use openma_host::model_port::{DefaultModelPort, resolve_default_llm_preset};
 use openma_host::ports::EnvironmentBondFactory;
 #[cfg(not(feature = "bond-env-local"))]
@@ -258,6 +259,18 @@ async fn run_local_trial(
         controller_cfg,
     )
     .with_admission_hook(state.admission.clone());
+    #[cfg(feature = "bond-server-tool")]
+    {
+        let st = Arc::new(ServerToolBondPortAdapter::new(ServerToolPolicy::default()));
+        state = state.with_server_tool_port(st.clone());
+        controller_runner = controller_runner.with_server_tool_port(st);
+    }
+    #[cfg(feature = "bond-code-mode")]
+    {
+        let cm = Arc::new(CodeModeBondPortAdapter::new(storage.clone()));
+        state = state.with_code_mode_port(cm.clone());
+        controller_runner = controller_runner.with_code_mode_port(cm);
+    }
     #[cfg(feature = "bond-mcp")]
     if let Some(ref mp) = mcp_port {
         controller_runner = controller_runner.with_mcp_port(
@@ -636,6 +649,34 @@ async fn main() {
         }
     }
 
+    if role == HostRole::EnvBond {
+        let env_factory = default_env_factory(workdir.clone());
+        let provider_name = if cfg!(feature = "bond-env-local") {
+            "rust-env-local"
+        } else {
+            "noop"
+        };
+        let app = build_env_bond_router(EnvBondServerState::new(provider_name, env_factory));
+        let addr: SocketAddr = bind_addr.parse().unwrap_or_else(|e| {
+            eprintln!("invalid --bind '{bind_addr}': {e}");
+            std::process::exit(2);
+        });
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("failed to bind {addr}: {e}");
+                std::process::exit(1);
+            });
+        println!("openma-host v2 Environment Bond CRI/CSI server listening on http://{addr} (provider={provider_name}, workdir={})", workdir.display());
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .expect("axum serve env-bond");
+        return;
+    }
+
     let stores = connect_storage(&db_url).await.unwrap_or_else(|e| {
         eprintln!("failed to connect storage: {e}");
         std::process::exit(1);
@@ -673,14 +714,19 @@ async fn main() {
     let mut state = AppState::new(storage.clone(), auth).with_blob_store(blob_store.clone());
 
     #[cfg(feature = "bond-code-mode")]
+    let code_mode_port: Arc<dyn openma_host::ports::CodeModeBondPort> =
+        Arc::new(CodeModeBondPortAdapter::new(storage.clone()));
+    #[cfg(feature = "bond-code-mode")]
     {
-        state = state.with_code_mode_port(Arc::new(CodeModeBondPortAdapter::new(storage.clone())));
+        state = state.with_code_mode_port(code_mode_port.clone());
     }
     #[cfg(feature = "bond-server-tool")]
+    let server_tool_port: Arc<dyn openma_host::ports::ServerToolBondPort> = Arc::new(
+        ServerToolBondPortAdapter::new(ServerToolPolicy::default()),
+    );
+    #[cfg(feature = "bond-server-tool")]
     {
-        state = state.with_server_tool_port(Arc::new(ServerToolBondPortAdapter::new(
-            ServerToolPolicy::default(),
-        )));
+        state = state.with_server_tool_port(server_tool_port.clone());
     }
     #[cfg(feature = "bond-mcp")]
     let mcp_port = stores
@@ -727,6 +773,14 @@ async fn main() {
         .with_admission_hook(state.admission.clone())
         .with_vault(state.vault.clone())
         .with_blob_store(blob_store);
+        #[cfg(feature = "bond-server-tool")]
+        {
+            controller = controller.with_server_tool_port(server_tool_port);
+        }
+        #[cfg(feature = "bond-code-mode")]
+        {
+            controller = controller.with_code_mode_port(code_mode_port);
+        }
         #[cfg(feature = "bond-mcp")]
         if let Some(ref mp) = mcp_port {
             controller = controller.with_mcp_port(

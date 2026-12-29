@@ -128,14 +128,293 @@ export function buildProjectedBelief(threadId, events, promptText, budget, spec 
   };
 }
 
-function classifyTransitionRoute(transition) {
+function utf8ToBase64(str) {
+  const bytes = new TextEncoder().encode(String(str ?? ""));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function isSsrfBlockedUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    if (u.protocol !== "http:" && u.protocol !== "https:") return true;
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (
+      h === "localhost" ||
+      h.endsWith(".localhost") ||
+      h.endsWith(".local") ||
+      h.endsWith(".internal") ||
+      h === "::1" ||
+      h === "0.0.0.0" ||
+      h.startsWith("127.") ||
+      h.startsWith("10.") ||
+      h.startsWith("169.254.") ||
+      h.startsWith("192.168.") ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
+      h.startsWith("fc") ||
+      h.startsWith("fd") ||
+      h.startsWith("fe80:")
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function resolveEnvBondOpUrl(env = {}, runtimeOpts = {}) {
+  const raw = (
+    runtimeOpts.envBondUrl ||
+    env.OPENMA_ENV_BOND_URL ||
+    env.ENV_BOND_URL ||
+    ""
+  ).trim();
+  if (!raw) return null;
+  if (raw.endsWith("/v1/env-bond")) return raw;
+  return `${raw.replace(/\/+$/, "")}/v1/env-bond`;
+}
+
+function extractTransitionActions(transition) {
+  if (!transition || typeof transition !== "object") return [];
+  if (transition.kind === "dispatch_action" && transition.action) return [transition.action];
+  if (transition.kind === "dispatch_bundle" && Array.isArray(transition.actions)) {
+    return transition.actions;
+  }
+  return [];
+}
+
+function canExecuteActionInline(action, env, runtimeOpts, backend) {
+  if (!action || typeof action.kind !== "string") return false;
+  const k = action.kind;
+  if (k === "bash" || k === "read_file" || k === "write_file" || k === "list_dir") {
+    return Boolean(resolveEnvBondOpUrl(env, runtimeOpts));
+  }
+  if (k === "web_fetch") {
+    return env.OPENMA_CLOUD_SERVER_TOOLS !== "0" && runtimeOpts.enableCloudServerTools !== false;
+  }
+  if (k === "memory_list" || k === "memory_read" || k === "memory_write") {
+    return typeof backend.execMemoryAction === "function";
+  }
+  return false;
+}
+
+function classifyTransitionRoute(transition, env, runtimeOpts, backend) {
   if (!transition || typeof transition !== "object") return "Complete";
   if (transition.kind === "dispatch_action" || transition.kind === "dispatch_bundle") {
+    const actions = extractTransitionActions(transition);
+    if (
+      actions.length > 0 &&
+      actions.every((a) => canExecuteActionInline(a, env, runtimeOpts, backend))
+    ) {
+      return "DispatchInlineTools";
+    }
     return "DispatchActions";
   }
   if (transition.kind === "suspend") return "Suspend";
   if (transition.kind === "halt") return "Halt";
   return "Complete";
+}
+
+async function postCloudEnvOp(fetchImpl, opUrl, body, signal) {
+  const resp = await fetchImpl(opUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  const text = await resp.text();
+  let parsed = {};
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = { status: "rejected", code: "BAD_JSON", message: text.slice(0, 256) };
+  }
+  return { httpStatus: resp.status, body: parsed };
+}
+
+async function executeCloudInlineTools({
+  key,
+  ctx,
+  actions,
+  backend,
+  fetchImpl,
+  env,
+  runtimeOpts,
+  signal,
+}) {
+  const opUrl = resolveEnvBondOpUrl(env, runtimeOpts);
+  let envInstanceId = null;
+  let envLeaseEpoch = 0;
+  const executed = [];
+
+  const ensureEnv = async () => {
+    if (envInstanceId) return { instanceId: envInstanceId, epoch: envLeaseEpoch };
+    const prov = await postCloudEnvOp(
+      fetchImpl,
+      opUrl,
+      {
+        op: "provision",
+        template_id: ctx.sessionConfig?.environment_id || "default",
+        workspace_id: key.workspaceId,
+        session_id: key.sessionId,
+        mount_memory_stores: [],
+      },
+      signal,
+    );
+    if (prov.body?.status !== "ok" || !prov.body?.instance_id) {
+      throw new Error(`env provision failed: ${JSON.stringify(prov.body)}`);
+    }
+    const provisionedId = prov.body.instance_id;
+    const claim = await postCloudEnvOp(
+      fetchImpl,
+      opUrl,
+      {
+        op: "claim_lease",
+        instance_id: provisionedId,
+        expected_epoch: Number(prov.body.epoch ?? 0),
+        owner_id: ctx.ownerId,
+        ttl_ms: 30_000,
+      },
+      signal,
+    );
+    if (claim.body?.status !== "ok") {
+      await postCloudEnvOp(
+        fetchImpl,
+        opUrl,
+        { op: "tombstone", instance_id: provisionedId },
+        undefined,
+      ).catch(() => {});
+      throw new Error(`env claim_lease failed: ${JSON.stringify(claim.body)}`);
+    }
+    envInstanceId = provisionedId;
+    envLeaseEpoch = Number(claim.body.epoch ?? 1);
+    return { instanceId: envInstanceId, epoch: envLeaseEpoch };
+  };
+
+  try {
+    for (const action of actions) {
+      const k = action.kind;
+      let observation;
+
+      if (k === "memory_list" || k === "memory_read" || k === "memory_write") {
+        const res = await backend.execMemoryAction(action);
+        observation = {
+          Deterministic: {
+            action_id: action.id,
+            payload: res,
+            cost_picodollars: 0,
+          },
+        };
+      } else if (k === "web_fetch") {
+        const targetUrl = String(action.params?.url || "");
+        if (!runtimeOpts.allowLoopbackWebFetch && isSsrfBlockedUrl(targetUrl)) {
+          observation = {
+            Deterministic: {
+              action_id: action.id,
+              payload: { ok: false, code: "ssrf_blocked", error: `Blocked URL: ${targetUrl}` },
+              cost_picodollars: 0,
+            },
+          };
+        } else {
+          const resp = await fetchImpl(targetUrl, {
+            method: "GET",
+            headers: { accept: "text/markdown, text/plain, text/html, application/json;q=0.9" },
+            signal,
+          });
+          const bodyText = (await resp.text()).slice(0, 65536);
+          observation = {
+            Deterministic: {
+              action_id: action.id,
+              payload: {
+                ok: resp.ok,
+                status: resp.status,
+                url: targetUrl,
+                content: bodyText,
+              },
+              cost_picodollars: 0,
+            },
+          };
+        }
+      } else if (k === "bash" || k === "read_file" || k === "write_file" || k === "list_dir") {
+        const { instanceId, epoch } = await ensureEnv();
+        let reqBody;
+        if (k === "bash") {
+          reqBody = {
+            op: "exec_command",
+            instance_id: instanceId,
+            lease_epoch: epoch,
+            command: String(action.params?.command || ""),
+            timeout_ms: Number(action.params?.timeout_ms || 30_000),
+          };
+        } else if (k === "list_dir") {
+          const dir = String(action.params?.path || ".");
+          reqBody = {
+            op: "exec_command",
+            instance_id: instanceId,
+            lease_epoch: epoch,
+            command: `ls -la -- ${JSON.stringify(dir)}`,
+            timeout_ms: 10_000,
+          };
+        } else if (k === "read_file") {
+          reqBody = {
+            op: "read_file",
+            instance_id: instanceId,
+            lease_epoch: epoch,
+            path: String(action.params?.path || ""),
+          };
+        } else {
+          reqBody = {
+            op: "write_file",
+            instance_id: instanceId,
+            lease_epoch: epoch,
+            path: String(action.params?.path || ""),
+            content_base64: utf8ToBase64(action.params?.content ?? ""),
+          };
+        }
+        const opRes = await postCloudEnvOp(fetchImpl, opUrl, reqBody, signal);
+        if (opRes.body?.status === "ambiguous") {
+          return { ambiguous: true, reason: opRes.body.reason || "env_bond_ambiguous" };
+        }
+        if (opRes.body?.status !== "ok") {
+          observation = {
+            Deterministic: {
+              action_id: action.id,
+              payload: {
+                ok: false,
+                code: opRes.body?.code || "env_error",
+                error: opRes.body?.message || "env bond error",
+              },
+              cost_picodollars: 0,
+            },
+          };
+        } else {
+          observation = {
+            Deterministic: {
+              action_id: action.id,
+              payload: opRes.body.payload ?? { ok: true },
+              cost_picodollars: 0,
+            },
+          };
+        }
+      } else {
+        throw new Error(`unsupported inline cloud tool: ${k}`);
+      }
+
+      executed.push({ action, observation });
+    }
+    return { ambiguous: false, executed };
+  } finally {
+    if (envInstanceId && opUrl) {
+      await postCloudEnvOp(
+        fetchImpl,
+        opUrl,
+        { op: "tombstone", instance_id: envInstanceId },
+        undefined,
+      ).catch(() => {});
+    }
+  }
 }
 
 /**
@@ -398,7 +677,158 @@ export async function executeIlvmEpisodeStep({
         case "ClassifyShieldRoute": {
           return {
             kind: "ClassifyShieldRouteOk",
-            value: classifyTransitionRoute(effect.verdict?.transition),
+            value: classifyTransitionRoute(effect.verdict?.transition, env, runtimeOpts, backend),
+          };
+        }
+
+        case "ExecuteInlineTools": {
+          const { ctx, verdict } = effect;
+          const actions = extractTransitionActions(verdict?.transition);
+          if (actions.length === 0) return { kind: "Rejected" };
+          const res = await executeCloudInlineTools({
+            key,
+            ctx,
+            actions,
+            backend,
+            fetchImpl,
+            env,
+            runtimeOpts,
+            signal,
+          });
+          if (res.ambiguous) {
+            return { kind: "Ambiguous" };
+          }
+          return {
+            kind: "ExecuteInlineToolsOk",
+            value: { executed: res.executed },
+          };
+        }
+
+        case "CommitInlineToolTurn": {
+          const { ctx, win, turn, verdict, results } = effect;
+          const transition = verdict.transition || {};
+          const wasmStepMs = verdict.wasmStepMs;
+          const turnId = nextId("turn");
+          const commitNow = Date.now();
+
+          await backend.insertUsageEvent({
+            usage_event_id: nextId("uevt"),
+            provider: turn.usageProvider,
+            model: turn.usageModel,
+            input_tokens: turn.inputTokens,
+            output_tokens: turn.outputTokens,
+            cost_picodollars: turn.costPicodollars,
+            created_at_ms: commitNow,
+          });
+
+          const usageBlock = {
+            input_tokens: turn.inputTokens,
+            output_tokens: turn.outputTokens,
+            cache_read_input_tokens: turn.cacheReadTokens,
+            cache_creation_input_tokens: turn.cacheCreationTokens,
+            cost_picodollars: turn.costPicodollars,
+          };
+
+          let runnerEvents = [
+            {
+              event_id: nextId("sevt"),
+              event_type: "session.status_running",
+              payload: {
+                epoch: ctx.acquired.epoch,
+                owner_id: ctx.ownerId,
+                runtime: runtimeLabel,
+                llm_mode: turn.llmMode,
+                provider: turn.usageProvider,
+                model: turn.usageModel,
+                turn_id: turnId,
+              },
+              created_at_ms: commitNow,
+            },
+          ];
+
+          for (const { action, observation } of results.executed || []) {
+            runnerEvents.push({
+              event_id: nextId("tu"),
+              event_type: "agent.tool_use",
+              payload: {
+                call_id: action.id,
+                name: action.kind,
+                tool_name: action.kind,
+                effect_class: action.effect_class,
+                input: action.params,
+                params: action.params,
+                llm_mode: turn.llmMode,
+                provider: turn.usageProvider,
+                model: turn.usageModel,
+                usage: usageBlock,
+                turn_id: turnId,
+                lease_epoch: ctx.acquired.epoch,
+                owner_id: ctx.ownerId,
+              },
+              created_at_ms: commitNow,
+            });
+            runnerEvents.push({
+              event_id: nextId("tr"),
+              event_type: "agent.tool_result",
+              dedupe_key: `res:${action.id}`,
+              payload: {
+                call_id: action.id,
+                name: action.kind,
+                observation,
+                turn_id: turnId,
+                lease_epoch: ctx.acquired.epoch,
+                owner_id: ctx.ownerId,
+              },
+              created_at_ms: commitNow,
+            });
+          }
+
+          const claimCheckBytes = win.blobPort
+            ? resolveClaimCheckThreshold(env, runtimeOpts.claimCheckThresholdBytes)
+            : null;
+          if (win.blobPort && claimCheckBytes) {
+            const ext = await externalizeEventPayloads({
+              blobPort: win.blobPort,
+              workspaceId: key.workspaceId,
+              sessionId: key.sessionId,
+              threadId: key.threadId,
+              events: runnerEvents,
+              thresholdBytes: claimCheckBytes,
+              dispatchWasm,
+            });
+            runnerEvents = ext.events;
+          }
+
+          const { head: afterCommit, events: committedEvents } = await backend.commitRunnerEvents(
+            ctx.ownerId,
+            ctx.acquired.epoch,
+            runnerEvents,
+            {
+              expectedAppliedSeq: Number(ctx.head.applied_seq),
+              nextConsumedInputSeq: Number(ctx.head.consumed_input_seq),
+              nextPhase: "running",
+              nextReadyKind: "none",
+              nextWakeAtMs: null,
+              nextOpenCallsCount: 0,
+              nextActiveTurnId: turnId,
+              nowMs: commitNow,
+            },
+          );
+
+          return {
+            kind: "CommitInlineToolTurnOk",
+            value: {
+              afterCommit,
+              committedCount: committedEvents.length,
+              openCallsCount: 0,
+              inlineToolsExecuted: (results.executed || []).length,
+              finalizeTs: Date.now(),
+              route: "DispatchInlineTools",
+              transition,
+              turn,
+              win,
+              wasmStepMs,
+            },
           };
         }
 
@@ -642,12 +1072,16 @@ export async function executeIlvmEpisodeStep({
 
         case "FinalizeSettle": {
           const { ctx, bundle } = effect;
+          const nextConsumedInputSeq =
+            bundle.route === "DispatchInlineTools"
+              ? Number(ctx.head.consumed_input_seq)
+              : Number(ctx.head.last_input_seq);
           const settled = await backend.settleThread(
             ctx.ownerId,
             ctx.acquired.epoch,
             Number(bundle.afterCommit.applied_seq),
-            Number(ctx.head.last_input_seq),
-            bundle.finalizeTs,
+            nextConsumedInputSeq,
+            Date.now(),
           );
           return {
             kind: "FinalizeSettleOk",
@@ -659,6 +1093,7 @@ export async function executeIlvmEpisodeStep({
               llm_mode: bundle.turn.llmMode,
               provider: bundle.turn.usageProvider,
               model: bundle.turn.usageModel,
+              ...(bundle.inlineToolsExecuted ? { inline_tools_executed: bundle.inlineToolsExecuted } : {}),
               phase: settled.phase,
               ready_kind: settled.ready_kind,
               cost_picodollars: bundle.turn.costPicodollars,

@@ -14,6 +14,7 @@ pub mod cold_offload_driver;
 pub mod controller;
 pub mod doorbell;
 pub mod egress_proxy;
+pub mod env_bond_server;
 pub mod episode_driver;
 pub mod generated;
 pub mod idempotency;

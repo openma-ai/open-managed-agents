@@ -289,7 +289,9 @@ async fn ilvm_episode_step_tokio_skips_quiescent_and_fail_closes_ambiguous_commi
                 Effect::ClassifyShieldRoute { .. } => {
                     EffectOutcome::ClassifyShieldRouteOk(openma_core::generated::episode_step_v1::ShieldRoute::Complete)
                 }
-                Effect::CommitRunnerTurn { .. } => EffectOutcome::Ambiguous,
+                Effect::CommitRunnerTurn { .. }
+                | Effect::ExecuteInlineTools { .. }
+                | Effect::CommitInlineToolTurn { .. } => EffectOutcome::Ambiguous,
                 Effect::FinalizeSettle { .. } | Effect::FinalizePark { .. } => {
                     self.finalize_calls.fetch_add(1, Ordering::SeqCst);
                     EffectOutcome::Rejected
@@ -309,4 +311,265 @@ async fn ilvm_episode_step_tokio_skips_quiescent_and_fail_closes_ambiguous_commi
     assert_eq!(m.state.phase, StepPhase::NeedsReconcile);
     assert_eq!(m.state.outcome, StepOutcome::NeedsReconcile);
     assert_eq!(amb_port.finalize_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn ilvm_episode_step_executes_inline_tools_and_chains_follow_up_turn() {
+    use openma_core::bonds::{ServerToolRequest, ServerToolResponse};
+    use openma_host::ports::ServerToolBondPort;
+    use std::collections::BTreeMap;
+
+    struct StubServerTool;
+    #[async_trait]
+    impl ServerToolBondPort for StubServerTool {
+        async fn invoke(&self, req: ServerToolRequest) -> ServerToolResponse {
+            let mut meta = BTreeMap::new();
+            meta.insert("tool".to_string(), req.tool_name);
+            ServerToolResponse::Ok {
+                output: json!({ "markdown": "# Live Fetch Result" }),
+                metadata: meta,
+            }
+        }
+    }
+
+    struct TwoTurnModel {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl ModelPort for TwoTurnModel {
+        async fn select_next(
+            &self,
+            _descriptor: &ModelDescriptor,
+            belief: &Belief,
+            _step_index: usize,
+        ) -> Result<ModelTurnOutput, String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(ModelTurnOutput {
+                    proposal: Proposal::InvokeAction(Action {
+                        id: "call_wf_1".to_string(),
+                        kind: "web_fetch".to_string(),
+                        effect_class: ActionEffectClass::Epistemic,
+                        estimated_cost_picodollars: 0,
+                        params: json!({ "url": "https://example.com" }),
+                    }),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                })
+            } else {
+                let saw_res = belief
+                    .projected_context
+                    .to_string()
+                    .contains("Live Fetch Result");
+                assert!(saw_res, "second LLM turn must observe inline tool result");
+                Ok(ModelTurnOutput {
+                    proposal: Proposal::Terminate {
+                        output: json!({ "text": "Fetched and summarized!" }),
+                    },
+                    input_tokens: 12,
+                    output_tokens: 6,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                })
+            }
+        }
+    }
+
+    let storage: Arc<dyn StoragePort> = Arc::new(InMemoryStorage::new());
+    let key = ThreadKey::new("default", "sess_inline_1", "main");
+    seed_user_message(&storage, &key, "fetch example.com").await;
+    let model = Arc::new(TwoTurnModel {
+        calls: AtomicUsize::new(0),
+    });
+
+    // Step 1: executes inline `web_fetch`, commits tool_use + tool_result, settles with `ready_kind=immediate`!
+    let port1 = HostEpisodeStepPort::new(
+        Arc::clone(&storage),
+        Arc::clone(&model) as Arc<dyn ModelPort>,
+        None,
+        Arc::new(ImmutableManifestCache::new(64)),
+        default_cfg(key.clone(), 0, ShieldLevel::Standard),
+    )
+    .with_server_tool_port(Arc::new(StubServerTool));
+    let (_tx1, mut rx1) = tokio::sync::mpsc::channel(4);
+    let exec1 = execute_ilvm_episode_step(&port1, &mut rx1).await.unwrap();
+    assert_eq!(exec1.phase, StepPhase::Settled);
+    assert_eq!(exec1.outcome, StepOutcome::SettledInlineTools);
+    assert_eq!(exec1.receipt.as_ref().unwrap().ready_kind, "immediate");
+
+    // Step 2: immediately runs follow-up LLM turn with epoch=1 and settles idle (`ready_kind=none`)!
+    let port2 = HostEpisodeStepPort::new(
+        Arc::clone(&storage),
+        model,
+        None,
+        Arc::new(ImmutableManifestCache::new(64)),
+        default_cfg(key, 1, ShieldLevel::Standard),
+    )
+    .with_server_tool_port(Arc::new(StubServerTool));
+    let (_tx2, mut rx2) = tokio::sync::mpsc::channel(4);
+    let exec2 = execute_ilvm_episode_step(&port2, &mut rx2).await.unwrap();
+    assert_eq!(exec2.phase, StepPhase::Settled);
+    assert_eq!(exec2.outcome, StepOutcome::SettledIdle);
+    assert_eq!(exec2.receipt.as_ref().unwrap().ready_kind, "none");
+}
+
+#[tokio::test]
+async fn native_rust_env_bond_http_server_enforces_ilvm_cri_csi_and_epoch_fencing() {
+    use openma_core::bonds::{EnvironmentBondRequest, EnvironmentBondResponse};
+    use openma_host::bond_adapters::LocalEnvironmentBondFactory;
+    use openma_host::env_bond_server::{EnvBondServerState, build_env_bond_router};
+    use openma_host::ports::EnvironmentBondFactory;
+
+    let workdir = std::env::temp_dir().join(format!(
+        "openma-env-bond-srv-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&workdir);
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    let factory: Arc<dyn EnvironmentBondFactory> =
+        Arc::new(LocalEnvironmentBondFactory::new(workdir.clone()));
+    let app = build_env_bond_router(EnvBondServerState::new("rust-env-local", factory));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{addr}");
+
+    let health: serde_json::Value = client
+        .get(format!("{base}/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["ilvm_protocol"], "environment_bond_lease_v1");
+
+    let prov: EnvironmentBondResponse = client
+        .post(format!("{base}/v1/env-bond"))
+        .json(&EnvironmentBondRequest::Provision {
+            template_id: "local".to_string(),
+            workspace_id: "ws_1".to_string(),
+            session_id: "sess_1".to_string(),
+            mount_memory_stores: vec![],
+            prep_strategy: None,
+            layer_plan: None,
+            resolved_artifact_ref: None,
+            network_policy: None,
+            egress_env: Default::default(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let instance_id = match prov {
+        EnvironmentBondResponse::Ok { instance_id, .. } => instance_id,
+        other => panic!("unexpected provision response: {other:?}"),
+    };
+
+    let claim: EnvironmentBondResponse = client
+        .post(format!("{base}/v1/env-bond"))
+        .json(&EnvironmentBondRequest::ClaimLease {
+            instance_id: instance_id.clone(),
+            expected_epoch: 0,
+            owner_id: "ctl_1".to_string(),
+            ttl_ms: 30_000,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(claim, EnvironmentBondResponse::Ok { epoch: 1, .. }));
+
+    // Stale epoch 0 must be fenced (409 STALE_LEASE_EPOCH)
+    let stale = client
+        .post(format!("{base}/v1/env-bond"))
+        .json(&EnvironmentBondRequest::ExecCommand {
+            instance_id: instance_id.clone(),
+            lease_epoch: 0,
+            command: "echo nope".to_string(),
+            timeout_ms: 5000,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
+
+    // Write + Read + Exec under valid epoch 1
+    let wr: EnvironmentBondResponse = client
+        .post(format!("{base}/v1/env-bond"))
+        .json(&EnvironmentBondRequest::WriteFile {
+            instance_id: instance_id.clone(),
+            lease_epoch: 1,
+            path: "hello.txt".to_string(),
+            content_base64: openma_host::auth::base64url_encode(b"rust-env-bond-ok"),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(wr, EnvironmentBondResponse::Ok { .. }));
+
+    let rd: EnvironmentBondResponse = client
+        .post(format!("{base}/v1/env-bond"))
+        .json(&EnvironmentBondRequest::ReadFile {
+            instance_id: instance_id.clone(),
+            lease_epoch: 1,
+            path: "hello.txt".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    match rd {
+        EnvironmentBondResponse::Ok { payload, .. } => {
+            assert_eq!(payload["content"], "rust-env-bond-ok");
+        }
+        other => panic!("unexpected read response: {other:?}"),
+    }
+
+    let tomb: EnvironmentBondResponse = client
+        .post(format!("{base}/v1/env-bond"))
+        .json(&EnvironmentBondRequest::Tombstone {
+            instance_id: instance_id.clone(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(tomb, EnvironmentBondResponse::Ok { .. }));
+
+    // Absorbing tombstone -> 410 GONE
+    let after = client
+        .post(format!("{base}/v1/env-bond"))
+        .json(&EnvironmentBondRequest::ClaimLease {
+            instance_id,
+            expected_epoch: 1,
+            owner_id: "ctl_2".to_string(),
+            ttl_ms: 30_000,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after.status(), reqwest::StatusCode::GONE);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&workdir);
 }

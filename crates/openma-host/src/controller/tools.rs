@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use openma_core::bonds::{ServerToolRequest, ServerToolResponse};
 use openma_core::metering::{MemoryAuditOp, normalize_memory_path, verify_memory_audit_rv};
 use openma_core::pomdp::{
     Action, ActionEffectClass, Observation, ScoreboardDag, SpeculativePrefetchKey,
@@ -428,6 +429,116 @@ impl EpisodeController {
         }
     }
 
+    pub(super) async fn execute_server_tool_action(
+        &self,
+        key: &ThreadKey,
+        action: &Action,
+    ) -> Observation {
+        let Some(port) = &self.server_tool_port else {
+            return Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({
+                    "ok": false,
+                    "code": "server_tool_bond_unavailable",
+                    "error": format!("server tool '{}' requires ServerToolBondPort", action.kind),
+                }),
+                cost_picodollars: 0,
+            };
+        };
+        let allowed_hosts = action
+            .params
+            .get("allowed_hosts")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let req = ServerToolRequest {
+            call_id: action.id.clone(),
+            tool_name: action.kind.clone(),
+            workspace_id: key.workspace_id.clone(),
+            session_id: key.session_id.clone(),
+            allowed_hosts,
+            input: action.params.clone(),
+        };
+        match port.invoke(req).await {
+            ServerToolResponse::Ok { output, metadata } => Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({ "ok": true, "output": output, "metadata": metadata }),
+                cost_picodollars: 0,
+            },
+            ServerToolResponse::Denied { reason } => Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({ "ok": false, "code": "denied", "error": reason }),
+                cost_picodollars: 0,
+            },
+            ServerToolResponse::Failed { message, retryable } => Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({ "ok": false, "code": "failed", "retryable": retryable, "error": message }),
+                cost_picodollars: 0,
+            },
+            ServerToolResponse::Ambiguous { reason } => Observation::Ambiguous {
+                action_id: action.id.clone(),
+                reason,
+            },
+        }
+    }
+
+    pub(super) async fn execute_code_mode_action(
+        &self,
+        key: &ThreadKey,
+        epoch: u64,
+        action: &Action,
+    ) -> Observation {
+        let Some(port) = &self.code_mode_port else {
+            return Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({
+                    "ok": false,
+                    "code": "code_mode_bond_unavailable",
+                    "error": "code_mode requires CodeModeBondPort",
+                }),
+                cost_picodollars: 0,
+            };
+        };
+        let run_id = action
+            .params
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&action.id);
+        let script_source = action
+            .params
+            .get("script")
+            .or_else(|| action.params.get("code"))
+            .or_else(|| action.params.get("source"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match port
+            .run_script_step(
+                key,
+                run_id,
+                script_source,
+                &self.config.owner_id,
+                epoch,
+                self.now_ms(),
+            )
+            .await
+        {
+            Ok(val) => Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({ "ok": true, "result": val }),
+                cost_picodollars: 0,
+            },
+            Err(err) => Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({ "ok": false, "error": err }),
+                cost_picodollars: 0,
+            },
+        }
+    }
+
     pub(super) async fn execute_env_action_with_prefetch(
         &self,
         key: &ThreadKey,
@@ -513,6 +624,68 @@ impl EpisodeController {
                         };
                         results.insert(idx, obs);
                         completed_mask |= 1u64 << local_bit;
+                        continue;
+                    }
+                    if matches!(action.kind.as_str(), "web_fetch" | "web_search") {
+                        if join_set.len() >= max_conc {
+                            break;
+                        }
+                        in_flight_mask |= 1u64 << local_bit;
+                        let key_c = key.clone();
+                        let st_port = self.server_tool_port.clone();
+                        let act_c = action.clone();
+                        join_set.spawn(async move {
+                            let obs = if let Some(port) = st_port {
+                                let req = ServerToolRequest {
+                                    call_id: act_c.id.clone(),
+                                    tool_name: act_c.kind.clone(),
+                                    workspace_id: key_c.workspace_id.clone(),
+                                    session_id: key_c.session_id.clone(),
+                                    allowed_hosts: Vec::new(),
+                                    input: act_c.params.clone(),
+                                };
+                                match port.invoke(req).await {
+                                    ServerToolResponse::Ok { output, metadata } => {
+                                        Observation::Deterministic {
+                                            action_id: act_c.id.clone(),
+                                            payload: serde_json::json!({ "ok": true, "output": output, "metadata": metadata }),
+                                            cost_picodollars: 0,
+                                        }
+                                    }
+                                    ServerToolResponse::Denied { reason } => {
+                                        Observation::Deterministic {
+                                            action_id: act_c.id.clone(),
+                                            payload: serde_json::json!({ "ok": false, "code": "denied", "error": reason }),
+                                            cost_picodollars: 0,
+                                        }
+                                    }
+                                    ServerToolResponse::Failed { message, retryable } => {
+                                        Observation::Deterministic {
+                                            action_id: act_c.id.clone(),
+                                            payload: serde_json::json!({ "ok": false, "code": "failed", "retryable": retryable, "error": message }),
+                                            cost_picodollars: 0,
+                                        }
+                                    }
+                                    ServerToolResponse::Ambiguous { reason } => {
+                                        Observation::Ambiguous {
+                                            action_id: act_c.id.clone(),
+                                            reason,
+                                        }
+                                    }
+                                }
+                            } else {
+                                Observation::Deterministic {
+                                    action_id: act_c.id.clone(),
+                                    payload: serde_json::json!({
+                                        "ok": false,
+                                        "code": "server_tool_bond_unavailable",
+                                        "error": format!("server tool '{}' requires ServerToolBondPort", act_c.kind),
+                                    }),
+                                    cost_picodollars: 0,
+                                }
+                            };
+                            (idx, local_bit, obs)
+                        });
                         continue;
                     }
                     if join_set.len() >= max_conc {
