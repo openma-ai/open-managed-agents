@@ -1140,6 +1140,7 @@ dependencies = [
  "openma-core",
  "openma-storage",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

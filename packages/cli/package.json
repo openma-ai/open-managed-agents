@@ -1,0 +1,14 @@
+{
+  "name": "@open-managed-agents/cli",
+  "version": "2.0.0-alpha.0",
+  "description": "Zero-dependency CLI (`oma`) for Open Managed Agents v2 (control plane, Harbor evals, and v1->v2 migration).",
+  "type": "module",
+  "bin": {
+    "oma": "./src/oma.mjs"
+  },
+  "files": ["src"],
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "Apache-2.0"
+}

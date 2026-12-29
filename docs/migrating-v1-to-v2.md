@@ -3,7 +3,7 @@
 Open Managed Agents **v2** replaces v1's 160+ TypeScript monorepo packages and multi-DB Drizzle sprawl with a formally verified Five-Ring Onion architecture:
 
 - **12 Rust crates** (`openma-core` `#![forbid(unsafe_code)]`, `wasm32`-clean + `openma-storage` + `openma-host` / `openma-vercel` / `openma-worker-cf` + 6 peer Outer Bonds)
-- **21 formally verified `.ilvm` protocols** (47 compiled ledger obligations in `spec/ledger.ilvm`, 100% mutation kill rate, Z3 `PROVED_UNBOUNDED`, untruncated cross-ring composes)
+- **23 formally verified `.ilvm` protocols** (51 compiled ledger obligations in `spec/ledger.ilvm`, 100% mutation kill rate, Z3 `PROVED_UNBOUNDED`, untruncated cross-ring composes)
 - **16 + 2 Pure Kernel SQL tables** with identical lock-free 6-CAS semantics across **PostgreSQL, MySQL, SQLite, and Cloudflare D1 / SessionDO SQLite** (zero `FOREIGN KEY`, zero `FOR UPDATE`, zero WebSockets)
 - **3-runtime HTTP + SSE parity**: Rust `openma-host` ≡ Vercel Serverless ≡ Cloudflare Workers (`deploy/shared/kernel-app.mjs` + `openma_wasm.wasm`)
 - **Plugin-first Console v2**: Headless ILVM + Effect-TS (`console/engine`) strictly separated from a thin React 19 presentation shell (`console/web`)
@@ -28,7 +28,9 @@ Open Managed Agents **v2** replaces v1's 160+ TypeScript monorepo packages and m
 | **MCP Discovery & Execution** | `packages/mcp`, `mcp-access-loss` | EventLog-decoupled `bonds/mcp` (3 private tables, prompt-cache prefix freeze, 401 instant recovery, `INV-S8`) | **Upgraded + Formally Proved** |
 | **Durable Code Mode & Server Tools** | Built-in tools | Peer `bonds/code-mode` (`INV-S9`) + SSRF-shielded `bonds/server-tool` | **Upgraded + Formally Proved** |
 | **Governance, Usage & CMA Workflow Runs** | `quotas`, `usage_events`, Open Issue #400 | Fixed-point picodollar `usage_events`, white-box pricing, workspace quota (`402`/`429`), pluggable `AdmissionHookPort`, Z3-proved `workflow_runs` (`INV-S20`) | **Upgraded (closes #400)** |
-| **Auth & Console** | Better Auth coupled into app + React `useEffect` state | Pluggable `CompositeAuthShell` (API Key + HS256 OIDC JWT + HttpOnly Cookie + Trusted BFF Proxy HMAC) + Headless ILVM Effect-TS `console/engine` + thin React 19 `console/web` | **Upgraded + Z3 Proved** |
+| **Auth & Console** | Better Auth coupled into app + React `useEffect` state | Pluggable `CompositeAuthShell` (API Key + **OIDC JWKS `RS256`/`ES256` (`INV-SEC5`)** + HS256 JWT + HttpOnly Cookie + Trusted BFF Proxy HMAC) + Headless ILVM Effect-TS `console/engine` + thin React 19 `console/web` | **Upgraded + Z3 Proved** |
+| **Harbor Benchmarks & Evals** | `harbor-tasks`, `eval-core`, `evals-runner`, `evals-store` | Z3-proved `harbor_eval_trial.ilvm` (`INV-S23`) + zero-dep `bonds/harbor` (`oracle` & `agent` modes, live Docker + `ATIF-v1.6` + `eval_run` persistence) | **Upgraded + Z3 Proved** |
+| **SDK & CLI** | `packages/sdk`, `packages/cli` | Zero-dep `@open-managed-agents/sdk` (HTTP + SSE async generator) & `oma` CLI (`packages/cli`) | **100% Parity** |
 | **Channel Bridges (Feishu/Slack/GitHub)** | `packages/feishu`, `slack`, `github` (5-hop bridge) | Lightweight 1-table `bonds/matter` (`POST /v1/bonds/matter/inbound`) | **Simplified Outer Bond** |
 | **Legacy / Deferred v1 Optional Modules** | `managed_deployments`, `managed_dreams`, `managed_tunnels`, `openai-agents-compat`, `browser-harness` | Intentionally kept outside Pure Kernel; deployable as optional Outer Bonds or separate sidecars | **Optional / Out-of-Kernel** |
 
@@ -64,10 +66,19 @@ Review row counts, any skipped legacy non-kernel tables (`managed_dreams`, `mana
 
 ### Step 2: Execute Migration + Post-Migration Invariant Verification
 ```bash
+# SQLite target (with automatic invariant verification)
 node scripts/migrate-v1-to-v2.mjs \
   --from /var/lib/openma/v1.sqlite \
   --to /var/lib/openma/v2.sqlite \
   --verify
+
+# PostgreSQL / MySQL target (emits verified idempotent transactional SQL script)
+openma-host --emit-ddl postgres > v2-schema-pg.sql
+node scripts/migrate-v1-to-v2.mjs \
+  --from /var/lib/openma/v1.sqlite \
+  --emit-sql v2-data-pg.sql \
+  --dialect postgres
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f v2-schema-pg.sql -f v2-data-pg.sql
 ```
 `--verify` asserts all 18 v2 tables exist, zero foreign keys exist, every migrated thread has gap-free `1..applied_seq` sequences in `session_events`, and zero redacted `memory_versions` retain plaintext or SHA-256 digests.
 
