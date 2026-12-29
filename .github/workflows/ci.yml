@@ -49,6 +49,12 @@ jobs:
           node --test bonds/env-bond-ts/test/env-bond-ts.test.mjs
           node conformance/run-conformance.mjs
           node conformance/llm-oracle/run-llm-oracle.mjs --no-ilvm
+      - name: Run v1 -> v2 SQLite migration E2E & live Docker/Host stress benchmark
+        run: |
+          cargo build -p openma-host
+          node scripts/test-migrate-v1-to-v2.mjs
+          docker pull alpine:3.20
+          node scripts/bench-sandbox-and-host.mjs --require-docker
       - name: Install cloud shell Hono dependencies & run Vercel + Cloudflare local E2E suites
         run: |
           cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/vercel/src/openma_wasm.wasm
