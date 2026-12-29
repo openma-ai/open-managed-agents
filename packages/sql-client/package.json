@@ -22,7 +22,7 @@
   },
   "peerDependencies": {
     "better-sqlite3": "^13.0.3",
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.27.0",
     "postgres": "^3.4.0"
   },
   "peerDependenciesMeta": {
@@ -41,7 +41,7 @@
     "@testcontainers/postgresql": "^12.2.1",
     "@types/node": "26.6.12",
     "better-sqlite3": "^13.0.3",
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.27.0",
     "postgres": "^3.4.0",
     "vitest": "^5.0.5"
   }

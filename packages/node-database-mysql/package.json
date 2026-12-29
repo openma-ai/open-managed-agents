@@ -17,7 +17,7 @@
   },
   "peerDependencies": {
     "drizzle-orm": "^0.45.2",
-    "mysql2": "^3.24.6"
+    "mysql2": "^3.27.0"
   },
   "peerDependenciesMeta": {
     "drizzle-orm": {
@@ -30,7 +30,7 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "drizzle-orm": "^0.45.2",
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.27.0",
     "vitest": "^5.0.5"
   }
 }
