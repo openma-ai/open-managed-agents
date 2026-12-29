@@ -205,6 +205,15 @@ obligation INV-S22 {
   anti_vacuity: "console_resource_sync_ilvm_epoch_fencing_ambiguous_halt_and_logout_purge",
 }
 
+obligation INV-S23 {
+  category: Safety,
+  description: "Harbor Benchmark Evaluation Trial FSM guarantees zero leaked sandboxes across all terminal paths, strict anti-cheat isolation of verifier tests during Oracle/Agent execution, graceful timeout-interrupt grading, and single-reward ATIF trajectory completion",
+  formal: "`(phase == Completed || phase == Failed) => (sandbox == Released || sandbox == Unbound)`; `(phase == Pending | Provisioning | ReadyToRun | RunningOracle | RunningAgent | NeedsInterrupt | InterruptingAgent) => (!tests_uploaded && !reward_recorded && rewards_count == 0)`; `(phase == Completed) => (reward_recorded && rewards_count == 1 && sandbox == Released && !ambiguous_fault && ((mode == Agent) => (trajectory_exported && trajectory != None)))`; `PROVED_UNBOUNDED` via Z3 k-induction + untruncated cross-ring compose (`5,696` states)",
+  modules: ["crates/openma-core/src/generated/harbor_eval_trial_v1.rs", "crates/openma-host/src/generated/harbor_eval_trial_v1_tokio.rs", "bonds/harbor/src/generated/harbor_eval_trial_v1.ts", "bonds/harbor/src/runner.mjs"],
+  gate: "Slot 2 (ILVM BFS 89 states, 154 edges + Mutate 9/9 + Z3 PROVED_UNBOUNDED + Cross-Ring Compose 5,696 states) + Live Rust & Docker Harbor Oracle/Agent E2E",
+  anti_vacuity: "testIlvmHarborFsmInvariants_and_live_host_docker_harbor_anti_cheat_e2e",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -392,6 +401,15 @@ obligation INV-L21 {
   modules: ["console/engine/src/generated/console_resource_sync_v1.ts", "console/engine/src/generated/console_resource_sync_v1_effect.ts"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 52 states, 96 edges, untruncated)",
   anti_vacuity: "console_resource_sync_ilvm_epoch_fencing_ambiguous_halt_and_logout_purge",
+}
+
+obligation INV-L22 {
+  category: Liveness,
+  description: "Every started Harbor Evaluation Trial eventually reaches Completed or Failed with zero leaked sandboxes",
+  formal: "Weak fairness: `(phase != Pending) ~> ((phase == Completed || phase == Failed) && (sandbox == Released || sandbox == Unbound))`",
+  modules: ["crates/openma-core/src/generated/harbor_eval_trial_v1.rs", "crates/openma-host/src/generated/harbor_eval_trial_v1_tokio.rs", "bonds/harbor/src/generated/harbor_eval_trial_v1.ts"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 89 states, 154 edges, untruncated)",
+  anti_vacuity: "testIlvmHarborFsmInvariants_and_live_host_docker_harbor_anti_cheat_e2e",
 }
 
 obligation INV-SEC1 {

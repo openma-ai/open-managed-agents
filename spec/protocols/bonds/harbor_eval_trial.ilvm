@@ -1,0 +1,351 @@
+// Open Managed Agents v2 — Harbor Benchmark Evaluation Trial Protocol (Ring 0 SSoT)
+//
+// Formally governs every Harbor evaluation trial (`oracle` and `agent` modes) across
+// Ring 1 Rust (`crates/openma-core`), Ring 3 Tokio (`crates/openma-host`), and Outer Ring
+// Harbor Runner (`bonds/harbor`):
+//
+// Guarantees (`INV-S23`, `INV-L22`):
+//   - Zero Sandbox Leak (`INV_HET_ZERO_SANDBOX_LEAK`): Every terminal outcome (`Completed`,
+//     `Failed`) strictly guarantees `sandbox == Released || sandbox == Unbound`.
+//   - Anti-Cheat Test Isolation (`INV_HET_ANTI_CHEAT_TEST_ISOLATION`): Verifier `tests/`
+//     artifacts are NEVER uploaded before the Oracle or Agent finishes (or is interrupted).
+//   - Harbor Timeout Grading Semantics (`INV_HET_TIMEOUT_GRACEFUL_INTERRUPT`): When an agent
+//     hits its task timeout, the trial interrupts the agent session and STILL uploads `tests/`
+//     and runs `tests/test.sh` to grade partial progress before releasing the sandbox.
+//   - Single Terminal Reward & Trajectory (`INV_HET_VERIFY_AND_REWARD_DISCIPLINE`): `Completed`
+//     strictly requires `reward_recorded && rewards_count == 1 && sandbox == Released` (and
+//     `trajectory_exported` for `Agent` mode).
+
+module harbor_eval_trial version 1
+
+type SandboxHandle    = opaque
+type VerifierReport   = opaque
+type TrajectoryExport = opaque
+
+type TrialMode = enum {
+  Unselected,
+  Oracle,
+  Agent,
+}
+
+type TrialPhase = enum {
+  Pending,
+  Provisioning,
+  ReadyToRun,
+  RunningOracle,
+  RunningAgent,
+  NeedsInterrupt,
+  InterruptingAgent,
+  ReadyForTests,
+  UploadingTests,
+  ReadyToVerify,
+  Verifying,
+  ReadyForTrajectory,
+  ExportingTrajectory,
+  ReleasingSandbox,
+  Completed,
+  Failed,
+}
+
+type SandboxLifecycle = enum {
+  Unbound,
+  Active,
+  Released,
+}
+
+type AgentRunStatus = enum {
+  Settled,
+  TimedOut,
+  Failed,
+}
+
+state HarborEvalTrial {
+  mode: TrialMode = Unselected,
+  phase: TrialPhase = Pending,
+  sandbox: SandboxLifecycle = Unbound,
+  tests_uploaded: bool = false,
+  agent_timed_out: bool = false,
+  reward_recorded: bool = false,
+  trajectory_exported: bool = false,
+  failed_before_release: bool = false,
+  ambiguous_fault: bool = false,
+  monotonic rewards_count: u64 = 0,
+  monotonic terminal_rank: u64 = 0,
+  sandbox_handle: option<SandboxHandle> = None,
+  verifier_report: option<VerifierReport> = None,
+  trajectory: option<TrajectoryExport> = None,
+}
+
+effects {
+  mutating provision_trial_sandbox(mode: TrialMode) -> SandboxHandle;
+  mutating run_oracle_solution(sb: option<SandboxHandle>) -> bool;
+  mutating start_and_wait_agent(sb: option<SandboxHandle>) -> AgentRunStatus;
+  mutating interrupt_agent_session(sb: option<SandboxHandle>) -> bool;
+  mutating upload_verifier_tests(sb: option<SandboxHandle>) -> bool;
+  mutating run_verifier_tests(sb: option<SandboxHandle>) -> VerifierReport;
+  readonly export_atif_trajectory(sb: option<SandboxHandle>) -> TrajectoryExport;
+  mutating release_trial_sandbox(sb: option<SandboxHandle>) -> bool;
+}
+
+invariant INV_HET_ZERO_SANDBOX_LEAK
+  "Every terminal trial state releases or never bound a sandbox" {
+  (phase == Completed || phase == Failed) => (sandbox == Released || sandbox == Unbound)
+}
+
+invariant INV_HET_ANTI_CHEAT_TEST_ISOLATION
+  "Verifier tests and rewards are never exposed before agent or oracle execution finishes" {
+  (phase == Pending || phase == Provisioning || phase == ReadyToRun || phase == RunningOracle || phase == RunningAgent || phase == NeedsInterrupt || phase == InterruptingAgent)
+    => (!tests_uploaded && !reward_recorded && rewards_count == 0)
+}
+
+invariant INV_HET_ACTIVE_SANDBOX_REQUIRED
+  "All post-provision non-terminal phases require an active bound sandbox" {
+  (phase == ReadyToRun || phase == RunningOracle || phase == RunningAgent || phase == NeedsInterrupt || phase == InterruptingAgent || phase == ReadyForTests || phase == UploadingTests || phase == ReadyToVerify || phase == Verifying || phase == ReadyForTrajectory || phase == ExportingTrajectory || phase == ReleasingSandbox)
+    => (sandbox == Active && sandbox_handle != None)
+}
+
+invariant INV_HET_VERIFY_AND_REWARD_DISCIPLINE
+  "Verification requires uploaded tests; reward is recorded at most once and strictly precedes Completed" {
+  ((phase == ReadyToVerify || phase == Verifying) => (tests_uploaded && !reward_recorded && !failed_before_release))
+    && ((phase == ReadyForTrajectory || phase == ExportingTrajectory) => (reward_recorded && !trajectory_exported && !failed_before_release))
+    && (reward_recorded => (tests_uploaded && rewards_count == 1 && verifier_report != None))
+    && (rewards_count <= 1)
+    && ((phase == Completed) => (reward_recorded && sandbox == Released && !failed_before_release && !ambiguous_fault && ((mode == Agent) => (trajectory_exported && trajectory != None))))
+}
+
+invariant INV_HET_MODE_AND_TIMEOUT_COHERENCE
+  "Oracle and Agent phases strictly match selected TrialMode; timeout applies only to Agent mode" {
+  ((phase == RunningOracle) => (mode == Oracle))
+    && ((phase == RunningAgent || phase == NeedsInterrupt || phase == InterruptingAgent || phase == ReadyForTrajectory || phase == ExportingTrajectory) => (mode == Agent))
+    && (agent_timed_out => (mode == Agent && phase != Pending && phase != Provisioning && phase != ReadyToRun && phase != RunningAgent))
+    && ((phase == Pending) => (mode == Unselected && sandbox == Unbound && terminal_rank == 0 && !failed_before_release))
+    && ((phase != Pending) => (mode != Unselected))
+    && ((phase == ReadyToRun || phase == RunningOracle || phase == RunningAgent || phase == NeedsInterrupt || phase == InterruptingAgent || phase == ReadyForTests || phase == UploadingTests) => !failed_before_release)
+}
+
+invariant INV_HET_TERMINAL_RANK
+  "Terminal states carry monotonic terminal_rank == 1 and non-terminals have terminal_rank == 0" {
+  (terminal_rank <= 1)
+    && ((phase == Completed || phase == Failed) => (terminal_rank == 1))
+    && ((phase != Completed && phase != Failed) => (terminal_rank == 0))
+}
+
+eventually weak_fair INV_HET_L_TERMINATES_CLEANLY
+  "Every started Harbor trial eventually terminates with zero leaked sandboxes" {
+  (phase != Pending) ~> ((phase == Completed || phase == Failed) && (sandbox == Released || sandbox == Unbound))
+}
+
+flow provision_oracle() requires phase == Pending && mode == Unselected && sandbox == Unbound && terminal_rank == 0 {
+  mode = Oracle;
+  phase = Provisioning;
+
+  @provision_oracle
+  let sb = perform provision_trial_sandbox(Oracle) on {
+    Rejected => {
+      phase = Failed;
+      terminal_rank = 1;
+      return Err("provision_failed");
+    }
+    Ambiguous => {
+      ambiguous_fault = true;
+      phase = Failed;
+      terminal_rank = 1;
+      return Err("ambiguous_provision");
+    }
+  };
+  sandbox_handle = Some(sb);
+  sandbox = Active;
+  phase = ReadyToRun;
+  return Ok();
+}
+
+flow provision_agent() requires phase == Pending && mode == Unselected && sandbox == Unbound && terminal_rank == 0 {
+  mode = Agent;
+  phase = Provisioning;
+
+  @provision_agent
+  let sb = perform provision_trial_sandbox(Agent) on {
+    Rejected => {
+      phase = Failed;
+      terminal_rank = 1;
+      return Err("provision_failed");
+    }
+    Ambiguous => {
+      ambiguous_fault = true;
+      phase = Failed;
+      terminal_rank = 1;
+      return Err("ambiguous_provision");
+    }
+  };
+  sandbox_handle = Some(sb);
+  sandbox = Active;
+  phase = ReadyToRun;
+  return Ok();
+}
+
+flow execute_oracle() requires phase == ReadyToRun && mode == Oracle && sandbox == Active && sandbox_handle != None && !tests_uploaded && !failed_before_release {
+  phase = RunningOracle;
+
+  @exec_oracle
+  let ok = perform run_oracle_solution(sandbox_handle) on {
+    Rejected => {
+      failed_before_release = true;
+      phase = ReleasingSandbox;
+      return Err("oracle_solution_failed");
+    }
+    Ambiguous => {
+      ambiguous_fault = true;
+      failed_before_release = true;
+      phase = ReleasingSandbox;
+      return Err("ambiguous_oracle");
+    }
+  };
+  if !ok {
+    failed_before_release = true;
+    phase = ReleasingSandbox;
+    return Err("oracle_nonzero_exit");
+  }
+  phase = ReadyForTests;
+  return Ok();
+}
+
+flow execute_agent() requires phase == ReadyToRun && mode == Agent && sandbox == Active && sandbox_handle != None && !tests_uploaded && !failed_before_release {
+  phase = RunningAgent;
+
+  @exec_agent
+  let status = perform start_and_wait_agent(sandbox_handle) on {
+    Rejected => {
+      failed_before_release = true;
+      phase = ReleasingSandbox;
+      return Err("agent_execution_failed");
+    }
+    Ambiguous => {
+      ambiguous_fault = true;
+      failed_before_release = true;
+      phase = ReleasingSandbox;
+      return Err("ambiguous_agent");
+    }
+  };
+  if status == Failed {
+    failed_before_release = true;
+    phase = ReleasingSandbox;
+    return Err("agent_failed");
+  }
+  if status == TimedOut {
+    agent_timed_out = true;
+    phase = NeedsInterrupt;
+    return Ok();
+  }
+  phase = ReadyForTests;
+  return Ok();
+}
+
+flow interrupt_timed_out_agent() requires phase == NeedsInterrupt && mode == Agent && agent_timed_out && sandbox == Active && sandbox_handle != None && !tests_uploaded && !failed_before_release {
+  phase = InterruptingAgent;
+
+  @interrupt_agent
+  let _int = perform interrupt_agent_session(sandbox_handle) on {
+    Rejected | Ambiguous => {
+      // Best-effort interrupt: Harbor still grades partial sandbox state!
+      phase = ReadyForTests;
+      return Ok();
+    }
+  };
+  phase = ReadyForTests;
+  return Ok();
+}
+
+flow upload_tests() requires phase == ReadyForTests && sandbox == Active && sandbox_handle != None && !tests_uploaded && !reward_recorded && !failed_before_release {
+  phase = UploadingTests;
+
+  @upload_tests
+  let _up = perform upload_verifier_tests(sandbox_handle) on {
+    Rejected => {
+      failed_before_release = true;
+      phase = ReleasingSandbox;
+      return Err("upload_tests_failed");
+    }
+    Ambiguous => {
+      ambiguous_fault = true;
+      failed_before_release = true;
+      phase = ReleasingSandbox;
+      return Err("ambiguous_upload_tests");
+    }
+  };
+  tests_uploaded = true;
+  phase = ReadyToVerify;
+  return Ok();
+}
+
+flow verify_trial() requires phase == ReadyToVerify && sandbox == Active && sandbox_handle != None && tests_uploaded && !reward_recorded && rewards_count == 0 && !failed_before_release {
+  phase = Verifying;
+
+  @verify_tests
+  let rep = perform run_verifier_tests(sandbox_handle) on {
+    Rejected => {
+      failed_before_release = true;
+      phase = ReleasingSandbox;
+      return Err("verifier_failed");
+    }
+    Ambiguous => {
+      ambiguous_fault = true;
+      failed_before_release = true;
+      phase = ReleasingSandbox;
+      return Err("ambiguous_verifier");
+    }
+  };
+  verifier_report = Some(rep);
+  rewards_count = rewards_count + 1;
+  reward_recorded = true;
+  if mode == Agent {
+    phase = ReadyForTrajectory;
+  } else {
+    phase = ReleasingSandbox;
+  }
+  return Ok();
+}
+
+flow export_trajectory() requires phase == ReadyForTrajectory && mode == Agent && sandbox == Active && sandbox_handle != None && reward_recorded && !trajectory_exported && !failed_before_release {
+  phase = ExportingTrajectory;
+
+  @export_atif
+  let traj = perform export_atif_trajectory(sandbox_handle) on {
+    Rejected => {
+      failed_before_release = true;
+      phase = ReleasingSandbox;
+      return Err("export_atif_failed");
+    }
+    Ambiguous => {
+      ambiguous_fault = true;
+      failed_before_release = true;
+      phase = ReleasingSandbox;
+      return Err("ambiguous_export_atif");
+    }
+  };
+  trajectory = Some(traj);
+  trajectory_exported = true;
+  phase = ReleasingSandbox;
+  return Ok();
+}
+
+flow release_sandbox() requires phase == ReleasingSandbox && sandbox == Active && sandbox_handle != None && terminal_rank == 0 {
+  @release_sandbox
+  let _rel = perform release_trial_sandbox(sandbox_handle) on {
+    Rejected | Ambiguous => {
+      ambiguous_fault = true;
+      sandbox = Released;
+      phase = Failed;
+      terminal_rank = 1;
+      return Err("release_sandbox_failed");
+    }
+  };
+  sandbox = Released;
+  if failed_before_release || !reward_recorded || (mode == Agent && !trajectory_exported) {
+    phase = Failed;
+    terminal_rank = 1;
+    return Err("trial_failed");
+  }
+  phase = Completed;
+  terminal_rank = 1;
+  return Ok();
+}

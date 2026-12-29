@@ -247,6 +247,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/harbor_eval_trial.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::harbor_eval_trial_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/harbor_eval_trial_v1.rs",
+        generatedFile: "harbor_eval_trial_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/harbor_eval_trial_v1_tokio.rs",
+        generatedFile: "harbor_eval_trial_v1_tokio.rs",
+      },
+      {
+        committed: "bonds/harbor/src/generated/harbor_eval_trial_v1.ts",
+        generatedFile: "harbor_eval_trial_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/speculative_cow_exec.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -406,6 +424,10 @@ function checkSharedHostPortsZeroDrift() {
     [
       "bonds/env-bond-ts/src/generated/environment_bond_lease_v1.ts",
       "bonds/env-bond-ts/src/generated/environment-bond-lease-fsm.mjs",
+    ],
+    [
+      "bonds/harbor/src/generated/harbor_eval_trial_v1.ts",
+      "bonds/harbor/src/generated/harbor-eval-trial-fsm.mjs",
     ],
   ]) {
     const tsSrc = readFileSync(join(ROOT, tsRel), "utf8");
@@ -637,6 +659,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/episode_step.ilvm",
       50000,
       "(a.wakes_emitted <= 1 && ((a.status == Completed) => a.dispatched) && ((a.result_delivery != Pending) => (a.terminal_rank == 1))) && (!(b.ambiguous_pending && b.lease == Held))",
+    );
+    runComposeProof(
+      "OuterBond: HarborEvalTrial x EnvironmentBondLease",
+      "spec/protocols/bonds/harbor_eval_trial.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      50000,
+      "(((a.phase == Completed || a.phase == Failed) => (a.sandbox == Released || a.sandbox == Unbound)) && ((a.phase == RunningOracle || a.phase == RunningAgent || a.phase == InterruptingAgent) => (!a.tests_uploaded && !a.reward_recorded))) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
     );
     runStrictAgNegativeProof();
 
