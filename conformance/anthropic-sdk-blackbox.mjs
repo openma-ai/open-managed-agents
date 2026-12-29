@@ -608,9 +608,11 @@ async function runAnthropicSdkSuite(label, baseURL, apiKey, { verifyLiveTurn = f
 
 async function main() {
   const apiKey = "oma_anthropic_sdk_blackbox_key";
-  const rustHost = await spawnRustHost(apiKey);
-  const cloudHost = await startCloudKernelHttpServer(apiKey);
+  let rustHost = null;
+  let cloudHost = null;
   try {
+    rustHost = await spawnRustHost(apiKey);
+    cloudHost = await startCloudKernelHttpServer(apiKey);
     await runAnthropicSdkSuite("Rust openma-host (SQLite)", rustHost.url, apiKey, {
       verifyLiveTurn: true,
     });
@@ -621,8 +623,8 @@ async function main() {
       "\nALL OFFICIAL @anthropic-ai/sdk BLACK-BOX CONFORMANCE CHECKS PASSED (Rust Host + Cloud WASM/Hono).",
     );
   } finally {
-    rustHost.proc.kill("SIGTERM");
-    cloudHost.server.close();
+    if (rustHost) rustHost.proc.kill("SIGTERM");
+    if (cloudHost) cloudHost.server.close();
   }
 }
 
