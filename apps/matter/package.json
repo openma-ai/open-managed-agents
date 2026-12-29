@@ -27,7 +27,7 @@
     "@slack/socket-mode": "3.2.0",
     "cron-parser": "5.10.2",
     "effect": "3.22.1",
-    "mysql2": "3.24.6",
+    "mysql2": "3.27.0",
     "qrcode": "^1.5.4",
     "tsx": "^4.19.0"
   },
