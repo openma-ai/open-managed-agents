@@ -5,6 +5,7 @@ import "./index.css";
 import {
   CodeModeBondPluginUi,
   EnvironmentBondPluginUi,
+  HarborEvalsBondPluginUi,
   McpBondPluginUi,
   OpenMatterBondPluginUi,
   ServerToolBondPluginUi,
@@ -71,6 +72,7 @@ const bondPlugins = [
   McpBondPluginUi,
   CodeModeBondPluginUi,
   ServerToolBondPluginUi,
+  HarborEvalsBondPluginUi,
 ];
 
 createRoot(document.getElementById("root")!).render(

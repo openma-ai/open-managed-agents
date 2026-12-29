@@ -2,6 +2,7 @@ import {
   type AuthPluginApi,
   CodeModeBondPluginDescriptor,
   EnvironmentBondPluginDescriptor,
+  HarborEvalsBondPluginDescriptor,
   McpBondPluginDescriptor,
   OpenMatterBondPluginDescriptor,
   ServerToolBondPluginDescriptor,
@@ -15,7 +16,7 @@ import {
 import { Effect } from "effect";
 import { type FormEvent, useState, useSyncExternalStore } from "react";
 import { Badge, StatusPill } from "../components/Badge.tsx";
-import type { AuthPluginUi, BondPluginUi } from "./types.ts";
+import type { AuthPluginUi, BondPluginPageContext, BondPluginUi } from "./types.ts";
 
 function BondPageShell({
   title,
@@ -799,6 +800,186 @@ export const ServerToolBondPluginUi: BondPluginUi = {
       statusLabel="Shield Active"
       summary={`Session ${sessionId} blocks private/metadata IPs and cross-host redirects fail-closed.`}
       meta="bond:server_tool"
+    />
+  ),
+};
+
+function HarborEvalsPage({ ctx }: { readonly ctx?: BondPluginPageContext }) {
+  const runs = ctx?.resourcesState.harborEvalRuns ?? [];
+  const busy = ctx?.resourcesState.busy ?? false;
+  const passed = runs.filter((r) => r.status === "completed" && (r.reward ?? 0) >= 1).length;
+  const meanReward =
+    runs.length > 0
+      ? runs.reduce((acc, r) => acc + (r.reward ?? 0), 0) / runs.length
+      : null;
+
+  return (
+    <div className="console-detail-layout">
+      <div className="console-detail-stack max-w-5xl">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="console-detail-title-block">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1>Harbor Benchmark Evals</h1>
+              <StatusPill status="completed" label="Z3 Proved · INV-S23" />
+            </div>
+            <p>
+              Hermetic task evaluation runs persisted as{" "}
+              <span className="font-mono">eval_run</span> bonds under ILVM{" "}
+              <span className="font-mono">harbor_eval_trial_v1</span> anti-cheat isolation with{" "}
+              <span className="font-mono">ATIF-v1.6</span> trajectory inspection.
+            </p>
+          </div>
+          {ctx && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void ctx.resourcesStore.refreshHarborEvals()}
+              className="console-pill-btn"
+            >
+              {busy ? "Refreshing…" : "Refresh Evals"}
+            </button>
+          )}
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-3">
+          <section className="console-property-group">
+            <h2 className="console-property-group-title">Total Trials</h2>
+            <div className="font-display text-2xl font-semibold text-fg">{runs.length}</div>
+          </section>
+          <section className="console-property-group">
+            <h2 className="console-property-group-title">Pass Rate (reward &gt;= 1.0)</h2>
+            <div className="font-display text-2xl font-semibold text-fg">
+              {runs.length > 0 ? `${passed}/${runs.length}` : "—"}
+            </div>
+          </section>
+          <section className="console-property-group">
+            <h2 className="console-property-group-title">Mean Reward</h2>
+            <div className="font-mono text-2xl font-semibold text-fg">
+              {meanReward !== null ? meanReward.toFixed(2) : "—"}
+            </div>
+          </section>
+        </div>
+
+        <div className="console-data-table-wrap">
+          <table className="console-data-table">
+            <thead className="console-data-head">
+              <tr>
+                <th className="w-[24%]">Task</th>
+                <th className="w-[12%]">Mode</th>
+                <th className="w-[14%]">Reward</th>
+                <th className="w-[14%]">Trajectory</th>
+                <th className="w-[12%]">Elapsed</th>
+                <th className="w-[24%] text-right">Session Inspector</th>
+              </tr>
+            </thead>
+            <tbody>
+              {runs.length === 0 ? (
+                <tr className="console-data-row">
+                  <td colSpan={6} className="text-center text-fg-muted">
+                    No Harbor <span className="font-mono">eval_run</span> bonds recorded yet. Run{" "}
+                    <span className="font-mono">
+                      node scripts/run-harbor-real-llm.mjs --task bonds/harbor/fixtures/fix-calc-bug
+                    </span>{" "}
+                    to publish live benchmark trials.
+                  </td>
+                </tr>
+              ) : (
+                runs.map((run) => {
+                  const rewardOk = run.reward !== null && run.reward >= 1;
+                  const tone =
+                    run.status === "failed"
+                      ? "errored"
+                      : rewardOk
+                        ? "completed"
+                        : "awaiting";
+                  return (
+                    <tr key={run.bond_id} className="console-data-row is-interactive">
+                      <td className="truncate font-mono text-xs font-medium text-fg">
+                        <div>{run.task_id}</div>
+                        <div className="text-[10px] text-fg-subtle">{run.bond_id}</div>
+                      </td>
+                      <td>
+                        <Badge label={run.mode} />
+                      </td>
+                      <td>
+                        <StatusPill
+                          status={tone}
+                          label={run.reward !== null ? `reward=${run.reward.toFixed(2)}` : run.status}
+                        />
+                      </td>
+                      <td className="font-mono text-xs text-fg-muted">
+                        {run.trajectory_schema_version ?? "—"}
+                      </td>
+                      <td className="font-mono text-xs text-fg-muted">
+                        {run.elapsed_ms > 0 ? `${Math.round(run.elapsed_ms)}ms` : "—"}
+                      </td>
+                      <td className="text-right">
+                        {run.session_id && ctx ? (
+                          <button
+                            type="button"
+                            onClick={() => ctx.onOpenSession(run.session_id!)}
+                            className="console-pill-btn text-xs"
+                          >
+                            Inspect {run.session_id.slice(0, 14)}…
+                          </button>
+                        ) : (
+                          <span className="font-mono text-[11px] text-fg-subtle">
+                            {run.session_id ?? "oracle-only"}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <section className="console-property-group">
+          <h2 className="console-property-group-title">Bond Isolation Contract</h2>
+          <dl className="console-property-list">
+            <div className="console-property-row">
+              <dt>Formal Spec</dt>
+              <dd className="font-mono text-xs">
+                harbor_eval_trial.ilvm (89 states · 9/9 mutants · Z3 PROVED_UNBOUNDED)
+              </dd>
+            </div>
+            <div className="console-property-row">
+              <dt>Anti-Cheat</dt>
+              <dd className="font-mono text-xs">
+                tests/ uploaded strictly AFTER agent settlement or timeout interrupt (INV-S23)
+              </dd>
+            </div>
+            <div className="console-property-row">
+              <dt>Persistence</dt>
+              <dd className="font-mono text-xs">
+                Generic bonds table (kind=eval_run; zero new kernel tables, INV-S5)
+              </dd>
+            </div>
+            <div className="console-property-row">
+              <dt>Trajectory</dt>
+              <dd className="font-mono text-xs">
+                GET /v1/sessions/:id/trajectory?format=atif (ATIF-v1.6)
+              </dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+export const HarborEvalsBondPluginUi: BondPluginUi = {
+  descriptor: HarborEvalsBondPluginDescriptor,
+  renderPage: (ctx) => <HarborEvalsPage ctx={ctx} />,
+  renderSessionPanel: (sessionId) => (
+    <BondSessionCard
+      title="Harbor Benchmark Trial"
+      status="completed"
+      statusLabel="Anti-Cheat Armed"
+      summary={`Session ${sessionId} exports ATIF-v1.6 trajectories and enforces INV-S23 post-settlement test upload isolation.`}
+      meta="bond:harbor_eval"
     />
   ),
 };

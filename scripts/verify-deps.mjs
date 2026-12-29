@@ -434,6 +434,7 @@ function checkConsoleGraphAxioms() {
     /\bMcpBondPlugin\b/,
     /\bCodeModeBondPlugin\b/,
     /\bServerToolBondPlugin\b/,
+    /\bHarborEvalsBondPlugin\b/,
     /\bcreateApiKeyAuthPlugin\b/,
     /\bApiKeyAuthPluginUi\b/,
     /\bcreateOidcCookieAuthPlugin\b/,

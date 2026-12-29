@@ -1,5 +1,7 @@
 import { Effect, type Layer } from "effect";
 import {
+  type AuthSessionIntrospectionView,
+  type BondRecordView,
   type CompleteEnvironmentBuildInput,
   type CompleteWorkflowRunInput,
   type ConsoleApiClient,
@@ -12,6 +14,7 @@ import {
   type EnvironmentBuildRecordView,
   type EnvironmentRecordView,
   type FileRecordView,
+  type HarborEvalRunView,
   type ListWorkflowRunsQuery,
   type MemoryRecordView,
   type MemoryStoreRecordView,
@@ -29,6 +32,7 @@ import {
   type WorkspaceQuotaPolicyView,
   type WorkspaceQuotaResponseView,
   makeConsoleApiClient,
+  parseHarborEvalRuns,
 } from "./api-client.ts";
 import type { SyncPhase } from "./generated/console_resource_sync_v1.ts";
 import type { AuthPlugin } from "./plugins/auth.ts";
@@ -52,6 +56,9 @@ export interface KernelResourcesState {
   readonly quota: WorkspaceQuotaResponseView | null;
   readonly pricing: WhiteBoxPricingResponseView | null;
   readonly workflowRuns: ReadonlyArray<WorkflowRunRecordView>;
+  readonly bonds: ReadonlyArray<BondRecordView>;
+  readonly harborEvalRuns: ReadonlyArray<HarborEvalRunView>;
+  readonly authDiagnostics: AuthSessionIntrospectionView | null;
   readonly syncPhase: SyncPhase;
   readonly syncEpoch: number;
   readonly ambiguousMutation: boolean;
@@ -146,6 +153,7 @@ export interface KernelResourcesStore {
   readonly cancelWorkflowRun: (runId: string) => Promise<WorkflowRunRecordView | null>;
   readonly ackWorkflowRun: (runId: string) => Promise<WorkflowRunRecordView | null>;
   readonly deleteWorkflowRun: (runId: string) => Promise<boolean>;
+  readonly refreshHarborEvals: () => Promise<void>;
 }
 
 export interface KernelResourcesStoreConfig {
@@ -215,6 +223,9 @@ export function createKernelResourcesStore(
     quota: null,
     pricing: null,
     workflowRuns: [],
+    bonds: [],
+    harborEvalRuns: [],
+    authDiagnostics: null,
   });
 
   let state: KernelResourcesState = {
@@ -325,6 +336,12 @@ export function createKernelResourcesStore(
       workflowRuns: client
         .listWorkflowRuns()
         .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<WorkflowRunRecordView>)),
+      bonds: client.listBonds.pipe(
+        Effect.orElseSucceed(() => [] as ReadonlyArray<BondRecordView>),
+      ),
+      authDiagnostics: client.getAuthSession.pipe(
+        Effect.orElseSucceed(() => null as AuthSessionIntrospectionView | null),
+      ),
     }).pipe(
       Effect.map((results) => {
         patch({
@@ -338,6 +355,9 @@ export function createKernelResourcesStore(
           quota: results.quota,
           pricing: results.pricing,
           workflowRuns: results.workflowRuns,
+          bonds: results.bonds,
+          harborEvalRuns: parseHarborEvalRuns(results.bonds),
+          authDiagnostics: results.authDiagnostics,
         });
       }),
     );
@@ -1489,6 +1509,21 @@ export function createKernelResourcesStore(
     }
   };
 
+  const refreshHarborEvals = async (): Promise<void> => {
+    if (!client) return;
+    patch({ busy: true, error: null });
+    try {
+      const bonds = await runApi(client.listBonds, "read");
+      patch({
+        bonds,
+        harborEvalRuns: parseHarborEvalRuns(bonds),
+        busy: false,
+      });
+    } catch (err) {
+      patch({ busy: false, error: formatError(err) });
+    }
+  };
+
   return {
     subscribe: (listener) => {
       listeners.add(listener);
@@ -1540,5 +1575,6 @@ export function createKernelResourcesStore(
     cancelWorkflowRun,
     ackWorkflowRun,
     deleteWorkflowRun,
+    refreshHarborEvals,
   };
 }

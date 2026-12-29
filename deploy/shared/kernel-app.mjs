@@ -337,6 +337,13 @@ export function createKernelApp(adapter) {
         workspace_id: principal.workspaceId,
         subject_id: principal.subjectId,
         scopes: principal.scopes ?? ["*"],
+        auth_kind: principal.authKind ?? "api_key",
+        diagnostics: {
+          oidc_jwks_configured: Boolean(env.OPENMA_AUTH_JWKS_URL || env.OPENMA_AUTH_JWKS_JSON),
+          jwt_hs256_configured: Boolean(env.OPENMA_AUTH_JWT_SECRET),
+          trusted_proxy_configured: Boolean(env.OPENMA_AUTH_PROXY_SECRET),
+          jwks_fsm: "jwks_key_cache_v1",
+        },
       },
       200,
     );
@@ -361,21 +368,37 @@ export function createKernelApp(adapter) {
     afterUserEventsAppend,
   });
 
-  // 4. Agents CRUD + Versions + Archive
+  // 4. Agents CRUD + Versions + Archive (accepts OpenMA & official Anthropic CMA shapes)
   app.post("/v1/agents", async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
     const req = await c.req.json();
     const now = Date.now();
+    const rawModel = req.model;
+    const modelStr =
+      typeof rawModel === "string"
+        ? rawModel
+        : rawModel && typeof rawModel === "object" && typeof rawModel.id === "string"
+          ? rawModel.id
+          : "local-demo-v2";
+    const spec = req.spec && typeof req.spec === "object" ? { ...req.spec } : {};
+    if (rawModel && typeof rawModel === "object" && spec.model_config === undefined) {
+      spec.model_config = rawModel;
+    }
+    for (const field of ["system", "description", "tools", "mcp_servers", "skills", "metadata"]) {
+      if (req[field] !== undefined && spec[field] === undefined) {
+        spec[field] = req[field];
+      }
+    }
     const record = await storage.createAgent({
       workspace_id: principal.workspaceId,
       agent_id: req.agent_id || nextId("agt"),
       name: req.name || "Agent",
       version: 1,
       provider: req.provider || "local-demo",
-      model: req.model || "local-demo-v2",
+      model: modelStr || "local-demo-v2",
       harness: req.harness || "pomdp-shielded",
-      spec: req.spec ?? {},
+      spec,
       archived_at_ms: null,
       created_at_ms: now,
       updated_at_ms: now,
@@ -440,14 +463,39 @@ export function createKernelApp(adapter) {
       return errorResp(status, adm.code || "admission_denied", adm.reason || "quota exceeded");
     }
     const req = await c.req.json();
+    const agentId =
+      (typeof req.agent_id === "string" && req.agent_id.trim()) ||
+      (typeof req.agent === "string" && req.agent.trim()) ||
+      (req.agent && typeof req.agent === "object" && typeof req.agent.id === "string"
+        ? req.agent.id.trim()
+        : "");
+    if (!agentId) {
+      return errorResp(400, "invalid_request", "agent_id (or official CMA agent) is required");
+    }
+    const agentVersion =
+      req.agent_version ??
+      (req.agent && typeof req.agent === "object" ? req.agent.version : undefined);
+    const cfg = req.config && typeof req.config === "object" ? { ...req.config } : {};
+    for (const field of [
+      "environment_id",
+      "environment_build_id",
+      "vault_ids",
+      "title",
+      "metadata",
+      "resources",
+    ]) {
+      if (req[field] !== undefined && cfg[field] === undefined) {
+        cfg[field] = req[field];
+      }
+    }
     const now = Date.now();
     const sessionId = req.session_id || nextId("sess");
     const created = await storage.createSession({
       workspace_id: principal.workspaceId,
       session_id: sessionId,
-      agent_id: req.agent_id,
-      agent_version: req.agent_version,
-      config: req.config ?? {},
+      agent_id: agentId,
+      agent_version: agentVersion,
+      config: cfg,
       now_ms: now,
     });
     const hotStore = storage.forSession(principal.workspaceId, sessionId);
@@ -645,11 +693,25 @@ export function createKernelApp(adapter) {
     const now = Date.now();
     const inputs = rawEvents.map((ev) => {
       const eventType = ev.type || ev.event_type || "user.message";
+      let payload = ev.payload && typeof ev.payload === "object" ? { ...ev.payload } : {};
+      if (ev.content !== undefined) {
+        if (payload.content === undefined) payload.content = ev.content;
+        if (payload.text === undefined) {
+          if (typeof ev.content === "string") {
+            payload.text = ev.content;
+          } else if (Array.isArray(ev.content)) {
+            const parts = ev.content
+              .map((b) => (typeof b === "string" ? b : typeof b?.text === "string" ? b.text : null))
+              .filter(Boolean);
+            if (parts.length > 0) payload.text = parts.join("\n");
+          }
+        }
+      }
       return {
         event_id: ev.event_id || nextId("sevt"),
         event_type: eventType,
         dedupe_key: ev.dedupe_key ?? null,
-        payload: ev.payload ?? {},
+        payload,
         is_user_input: eventType.startsWith("user."),
         created_at_ms: now,
       };
