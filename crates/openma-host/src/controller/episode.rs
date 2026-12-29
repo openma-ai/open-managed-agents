@@ -1230,6 +1230,159 @@ impl EpisodeController {
                         }
                     }
                     StatelessTransition::DispatchAction { action, .. }
+                        if matches!(action.kind.as_str(), "web_fetch" | "web_search") =>
+                    {
+                        let obs = self.execute_server_tool_action(key, &action).await;
+                        let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
+                        let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+                        let t_now = self.now_ms();
+                        let batch = vec![
+                            NewEventInput {
+                                event_id: self.next_ev_id("tu"),
+                                event_type: "agent.tool_use".to_string(),
+                                dedupe_key: None,
+                                payload: serde_json::json!({
+                                    "call_id": action.id,
+                                    "name": action.kind,
+                                    "effect_class": action.effect_class,
+                                    "input": action.params
+                                }),
+                                is_user_input: false,
+                                created_at_ms: t_now,
+                            },
+                            NewEventInput {
+                                event_id: self.next_ev_id("tr"),
+                                event_type: "agent.tool_result".to_string(),
+                                dedupe_key: Some(format!("res:{}", action.id)),
+                                payload: serde_json::json!({
+                                    "call_id": action.id,
+                                    "name": action.kind,
+                                    "observation": obs_json
+                                }),
+                                is_user_input: false,
+                                created_at_ms: t_now,
+                            },
+                        ];
+                        if self
+                            .commit_with_steering_refresh(
+                                key,
+                                epoch,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                &batch,
+                                |seq| ThreadHeadPatch {
+                                    expected_applied_seq: seq,
+                                    next_settled_seq: None,
+                                    next_calls_settled_seq: Some(seq + 2),
+                                    next_consumed_input_seq: Some(consumed_input_seq),
+                                    next_phase: "running".to_string(),
+                                    next_ready_kind: "none".to_string(),
+                                    next_wake_at_ms: None,
+                                    next_open_calls_count: 0,
+                                    next_active_turn_id: Some(turn_id.clone()),
+                                    now_ms: t_now + 1,
+                                },
+                            )
+                            .await
+                            .is_err()
+                        {
+                            let _ = env_bond.release_and_tombstone();
+                            return;
+                        }
+                        if is_ambiguous {
+                            break;
+                        }
+                    }
+                    StatelessTransition::DispatchAction { action, .. }
+                        if matches!(action.kind.as_str(), "code_mode" | "code_mode_exec") =>
+                    {
+                        let t_wal = self.now_ms();
+                        let wal_use = NewEventInput {
+                            event_id: self.next_ev_id("tu"),
+                            event_type: "agent.tool_use".to_string(),
+                            dedupe_key: None,
+                            payload: serde_json::json!({
+                                "call_id": action.id,
+                                "name": action.kind,
+                                "effect_class": action.effect_class,
+                                "input": action.params
+                            }),
+                            is_user_input: false,
+                            created_at_ms: t_wal,
+                        };
+                        if self
+                            .commit_with_steering_refresh(
+                                key,
+                                epoch,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                &[wal_use],
+                                |seq| ThreadHeadPatch {
+                                    expected_applied_seq: seq,
+                                    next_settled_seq: None,
+                                    next_calls_settled_seq: None,
+                                    next_consumed_input_seq: Some(consumed_input_seq),
+                                    next_phase: "running".to_string(),
+                                    next_ready_kind: "none".to_string(),
+                                    next_wake_at_ms: None,
+                                    next_open_calls_count: 1,
+                                    next_active_turn_id: Some(turn_id.clone()),
+                                    now_ms: t_wal,
+                                },
+                            )
+                            .await
+                            .is_err()
+                        {
+                            let _ = env_bond.release_and_tombstone();
+                            return;
+                        }
+                        let obs = self.execute_code_mode_action(key, epoch, &action).await;
+                        let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
+                        let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+                        let t_now = self.now_ms();
+                        let res_ev = NewEventInput {
+                            event_id: self.next_ev_id("tr"),
+                            event_type: "agent.tool_result".to_string(),
+                            dedupe_key: Some(format!("res:{}", action.id)),
+                            payload: serde_json::json!({
+                                "call_id": action.id,
+                                "name": action.kind,
+                                "observation": obs_json
+                            }),
+                            is_user_input: false,
+                            created_at_ms: t_now,
+                        };
+                        if self
+                            .commit_with_steering_refresh(
+                                key,
+                                epoch,
+                                &mut applied_seq,
+                                &mut cached_events,
+                                &[res_ev],
+                                |seq| ThreadHeadPatch {
+                                    expected_applied_seq: seq,
+                                    next_settled_seq: None,
+                                    next_calls_settled_seq: Some(seq + 1),
+                                    next_consumed_input_seq: Some(consumed_input_seq),
+                                    next_phase: "running".to_string(),
+                                    next_ready_kind: "none".to_string(),
+                                    next_wake_at_ms: None,
+                                    next_open_calls_count: 0,
+                                    next_active_turn_id: Some(turn_id.clone()),
+                                    now_ms: t_now + 1,
+                                },
+                            )
+                            .await
+                            .is_err()
+                        {
+                            let _ = env_bond.release_and_tombstone();
+                            return;
+                        }
+                        if is_ambiguous {
+                            break;
+                        }
+                    }
+                    StatelessTransition::DispatchAction { action, .. }
                         if action.kind == "tool_search" =>
                     {
                         let query = action

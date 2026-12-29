@@ -60,7 +60,8 @@ where
     O::LlmTurn: Send + Sync,
     O::ShieldVerdict: Send + Sync,
     O::StepReceipt: Send + Sync,
-    O::ThreadContext: Send + Sync, {
+    O::ThreadContext: Send + Sync,
+    O::ToolResults: Send + Sync, {
     drive_tokio_with_hooks(machine, start, port, |_, _| async { Ok(()) }, max_steps, policy).await
 }
 
@@ -82,6 +83,7 @@ where
     O::ShieldVerdict: Send + Sync,
     O::StepReceipt: Send + Sync,
     O::ThreadContext: Send + Sync,
+    O::ToolResults: Send + Sync,
     FH: FnMut(&Machine<O>, &[Effect<O>]) -> HFut,
     HFut: core::future::Future<Output = Result<(), &'static str>> + Send, {
     let mut effects: Vec<Effect<O>> = Vec::new();
@@ -120,6 +122,7 @@ where
     O::ShieldVerdict: Send + Sync,
     O::StepReceipt: Send + Sync,
     O::ThreadContext: Send + Sync,
+    O::ToolResults: Send + Sync,
     FH: FnMut(&Machine<O>, &[Effect<O>]) -> HFut,
     HFut: core::future::Future<Output = Result<(), &'static str>> + Send, {
     let mut effects: Vec<Effect<O>> = Vec::new();

@@ -28,6 +28,10 @@ pub struct StepReceipt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ThreadContext;
 
+/// Data-independent host payload carrier (`type ToolResults = opaque`; erased in BFS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ToolResults;
+
 /// Associated host payload types for data-independent `opaque` declarations (Wolper erasure).
 pub trait OpaqueTypes: Sized + Clone + core::fmt::Debug {
     type BeliefWindow: Clone + core::fmt::Debug;
@@ -36,6 +40,7 @@ pub trait OpaqueTypes: Sized + Clone + core::fmt::Debug {
     type ShieldVerdict: Clone + core::fmt::Debug;
     type StepReceipt: Clone + core::fmt::Debug;
     type ThreadContext: Clone + core::fmt::Debug;
+    type ToolResults: Clone + core::fmt::Debug;
 }
 
 /// Default zero-sized opaque carrier matching the formal BFS abstraction.
@@ -49,6 +54,7 @@ impl OpaqueTypes for UnitOpaques {
     type ShieldVerdict = ShieldVerdict;
     type StepReceipt = StepReceipt;
     type ThreadContext = ThreadContext;
+    type ToolResults = ToolResults;
 }
 
 #[repr(u8)]
@@ -70,6 +76,7 @@ pub enum LeaseStatus {
 pub enum ShieldRoute {
     Unrouted,
     Complete,
+    DispatchInlineTools,
     DispatchActions,
     Suspend,
     Halt,
@@ -82,6 +89,7 @@ pub enum StepOutcome {
     SkippedQuiescent,
     SkippedLeaseBusy,
     SettledIdle,
+    SettledInlineTools,
     HaltedByShield,
     ParkedTools,
     SuspendedAuth,
@@ -97,6 +105,7 @@ pub enum StepPhase {
     LoadingWindow,
     ProposingLlm,
     EvaluatingShield,
+    ExecutingInlineTools,
     CommittingTurn,
     Finalizing,
     Settled,
@@ -119,12 +128,14 @@ pub struct EpisodeStep<O: OpaqueTypes = UnitOpaques> {
     pub steps_committed: u64,
     pub window_loaded: bool,
     pub proposal_ready: bool,
+    pub inline_tools_executed: bool,
     pub events_committed: bool,
     pub ambiguous_pending: bool,
     pub context: Option<O::ThreadContext>,
     pub window: Option<O::BeliefWindow>,
     pub llm_turn: Option<O::LlmTurn>,
     pub verdict: Option<O::ShieldVerdict>,
+    pub tool_results: Option<O::ToolResults>,
     pub committed: Option<O::CommitBundle>,
     pub receipt: Option<O::StepReceipt>,
 }
@@ -140,12 +151,14 @@ impl<O: OpaqueTypes> EpisodeStep<O> {
             steps_committed: 0u64,
             window_loaded: false,
             proposal_ready: false,
+            inline_tools_executed: false,
             events_committed: false,
             ambiguous_pending: false,
             context: None,
             window: None,
             llm_turn: None,
             verdict: None,
+            tool_results: None,
             committed: None,
             receipt: None,
         }
@@ -170,6 +183,30 @@ pub enum CheckpointFrame<O: OpaqueTypes = UnitOpaques> {
     },
     V1_ClassifyRoute {
         ctx: O::ThreadContext,
+        turn: O::LlmTurn,
+        v: O::ShieldVerdict,
+        win: O::BeliefWindow,
+    },
+    V1_ExecInlineTools {
+        chosen: ShieldRoute,
+        ctx: O::ThreadContext,
+        turn: O::LlmTurn,
+        v: O::ShieldVerdict,
+        win: O::BeliefWindow,
+    },
+    V1_CommitInlineTurn {
+        chosen: ShieldRoute,
+        ctx: O::ThreadContext,
+        results: O::ToolResults,
+        turn: O::LlmTurn,
+        v: O::ShieldVerdict,
+        win: O::BeliefWindow,
+    },
+    V1_SettleInlineTurn {
+        chosen: ShieldRoute,
+        ctx: O::ThreadContext,
+        inline_bundle: O::CommitBundle,
+        results: O::ToolResults,
         turn: O::LlmTurn,
         v: O::ShieldVerdict,
         win: O::BeliefWindow,
@@ -200,22 +237,22 @@ pub enum CheckpointFrame<O: OpaqueTypes = UnitOpaques> {
 }
 
 pub fn check_state_invariants<O: OpaqueTypes>(state: &EpisodeStep<O>) -> Result<(), (&'static str, &'static str)> {
-    if !((!((((((state.phase == StepPhase::LoadingWindow) || (state.phase == StepPhase::ProposingLlm)) || (state.phase == StepPhase::EvaluatingShield)) || (state.phase == StepPhase::CommittingTurn)) || (state.phase == StepPhase::Finalizing))) || (((((state.lease == LeaseStatus::Held) && (state.lease_epoch >= 1u64)) && (state.context.is_some())) && !(state.ambiguous_pending))))) {
+    if !((!(((((((state.phase == StepPhase::LoadingWindow) || (state.phase == StepPhase::ProposingLlm)) || (state.phase == StepPhase::EvaluatingShield)) || (state.phase == StepPhase::ExecutingInlineTools)) || (state.phase == StepPhase::CommittingTurn)) || (state.phase == StepPhase::Finalizing))) || (((((state.lease == LeaseStatus::Held) && (state.lease_epoch >= 1u64)) && (state.context.is_some())) && !(state.ambiguous_pending))))) {
         return Err(("INV_ES_LEASE_BEFORE_WORK", "Active execution stages always hold a fenced lease with bound ThreadContext"));
     }
     if !((!(((((((((state.phase == StepPhase::Idle) || (state.phase == StepPhase::AcquiringLease)) || (state.phase == StepPhase::Settled)) || (state.phase == StepPhase::ParkedForCalls)) || (state.phase == StepPhase::SuspendedForAuth)) || (state.phase == StepPhase::Interrupted)) || (state.phase == StepPhase::Skipped)) || (state.phase == StepPhase::NeedsReconcile))) || ((state.lease == LeaseStatus::Free)))) {
         return Err(("INV_ES_TERMINAL_RELEASES_LEASE", "Idle, AcquiringLease, and all terminal phases never retain an active lease"));
     }
-    if !(((((((((!(state.window_loaded) || (((state.context.is_some()) && (state.window.is_some())))) && (!(state.proposal_ready) || ((state.window_loaded && (state.llm_turn.is_some()))))) && (!((state.route != ShieldRoute::Unrouted)) || ((state.proposal_ready && (state.verdict.is_some()))))) && (!(state.events_committed) || ((((state.route != ShieldRoute::Unrouted) && (state.committed.is_some())) && (state.steps_committed >= 1u64))))) && (!((state.phase == StepPhase::ProposingLlm)) || (state.window_loaded))) && (!((state.phase == StepPhase::EvaluatingShield)) || (state.proposal_ready))) && (!((state.phase == StepPhase::CommittingTurn)) || ((state.route != ShieldRoute::Unrouted)))) && (!((state.phase == StepPhase::Finalizing)) || (state.events_committed)))) {
-        return Err(("INV_ES_STAGE_MONOTONIC_PREREQS", "Each execution stage requires all prior data-plane artifacts (window, proposal, shield route, commit plan)"));
+    if !(((((((((((!(state.window_loaded) || (((state.context.is_some()) && (state.window.is_some())))) && (!(state.proposal_ready) || ((state.window_loaded && (state.llm_turn.is_some()))))) && (!((state.route != ShieldRoute::Unrouted)) || ((state.proposal_ready && (state.verdict.is_some()))))) && (!(state.inline_tools_executed) || (((state.route == ShieldRoute::DispatchInlineTools) && (state.tool_results.is_some()))))) && (!(state.events_committed) || (((((state.route != ShieldRoute::Unrouted) && (state.committed.is_some())) && (state.steps_committed >= 1u64)) && (!((state.route == ShieldRoute::DispatchInlineTools)) || (state.inline_tools_executed)))))) && (!((state.phase == StepPhase::ProposingLlm)) || (state.window_loaded))) && (!((state.phase == StepPhase::EvaluatingShield)) || (state.proposal_ready))) && (!((state.phase == StepPhase::ExecutingInlineTools)) || ((state.route == ShieldRoute::DispatchInlineTools)))) && (!((state.phase == StepPhase::CommittingTurn)) || (((state.route != ShieldRoute::Unrouted) && (!((state.route == ShieldRoute::DispatchInlineTools)) || (state.inline_tools_executed)))))) && (!((state.phase == StepPhase::Finalizing)) || (state.events_committed)))) {
+        return Err(("INV_ES_STAGE_MONOTONIC_PREREQS", "Each execution stage requires all prior data-plane artifacts (window, proposal, shield route, inline tools, commit plan)"));
     }
     if !((((!((((state.phase == StepPhase::Settled) || (state.phase == StepPhase::ParkedForCalls)) || (state.phase == StepPhase::SuspendedForAuth))) || (((state.events_committed && (state.receipt.is_some())) && !(state.ambiguous_pending)))) && (!((((state.phase == StepPhase::Interrupted) || (state.phase == StepPhase::Skipped)) || (state.phase == StepPhase::NeedsReconcile))) || ((state.receipt.is_none())))) && (!((state.phase == StepPhase::Interrupted)) || (!(state.events_committed))))) {
         return Err(("INV_ES_RECEIPT_ONLY_ON_COMMITTED_TERMINAL", "Committed terminals require receipt and committed events; non-committed terminals hold no receipt"));
     }
     if !((!(state.ambiguous_pending) || (((((state.phase == StepPhase::NeedsReconcile) && (state.outcome == StepOutcome::NeedsReconcile)) && (state.lease == LeaseStatus::Free)) && (state.receipt.is_none()))))) {
-        return Err(("INV_ES_AMBIGUOUS_FAIL_CLOSED", "Ambiguous mutating CAS outcomes always drop the lease and converge to NeedsReconcile"));
+        return Err(("INV_ES_AMBIGUOUS_FAIL_CLOSED", "Ambiguous mutating CAS or inline-tool outcomes always drop the lease and converge to NeedsReconcile"));
     }
-    if !(((((((((((((((((!((state.outcome == StepOutcome::Pending)) || ((((((((state.phase == StepPhase::Idle) || (state.phase == StepPhase::AcquiringLease)) || (state.phase == StepPhase::LoadingWindow)) || (state.phase == StepPhase::ProposingLlm)) || (state.phase == StepPhase::EvaluatingShield)) || (state.phase == StepPhase::CommittingTurn)) || (state.phase == StepPhase::Finalizing)))) && (!((((((((state.phase == StepPhase::Idle) || (state.phase == StepPhase::AcquiringLease)) || (state.phase == StepPhase::LoadingWindow)) || (state.phase == StepPhase::ProposingLlm)) || (state.phase == StepPhase::EvaluatingShield)) || (state.phase == StepPhase::CommittingTurn)) || (state.phase == StepPhase::Finalizing))) || ((state.outcome == StepOutcome::Pending)))) && (!(((state.outcome == StepOutcome::SkippedQuiescent) || (state.outcome == StepOutcome::SkippedLeaseBusy))) || ((state.phase == StepPhase::Skipped)))) && (!((state.phase == StepPhase::Skipped)) || (((state.outcome == StepOutcome::SkippedQuiescent) || (state.outcome == StepOutcome::SkippedLeaseBusy))))) && (!((state.outcome == StepOutcome::SettledIdle)) || (((state.phase == StepPhase::Settled) && (state.route == ShieldRoute::Complete))))) && (!(((state.phase == StepPhase::Settled) && (state.route == ShieldRoute::Complete))) || ((state.outcome == StepOutcome::SettledIdle)))) && (!((state.outcome == StepOutcome::HaltedByShield)) || (((state.phase == StepPhase::Settled) && (state.route == ShieldRoute::Halt))))) && (!(((state.phase == StepPhase::Settled) && (state.route == ShieldRoute::Halt))) || ((state.outcome == StepOutcome::HaltedByShield)))) && (!((state.outcome == StepOutcome::ParkedTools)) || (((state.phase == StepPhase::ParkedForCalls) && (state.route == ShieldRoute::DispatchActions))))) && (!((state.phase == StepPhase::ParkedForCalls)) || (((state.outcome == StepOutcome::ParkedTools) && (state.route == ShieldRoute::DispatchActions))))) && (!((state.outcome == StepOutcome::SuspendedAuth)) || (((state.phase == StepPhase::SuspendedForAuth) && (state.route == ShieldRoute::Suspend))))) && (!((state.phase == StepPhase::SuspendedForAuth)) || (((state.outcome == StepOutcome::SuspendedAuth) && (state.route == ShieldRoute::Suspend))))) && (!((state.outcome == StepOutcome::InterruptedByUser)) || ((state.phase == StepPhase::Interrupted)))) && (!((state.phase == StepPhase::Interrupted)) || ((state.outcome == StepOutcome::InterruptedByUser)))) && (!((state.outcome == StepOutcome::NeedsReconcile)) || ((state.phase == StepPhase::NeedsReconcile)))) && (!((state.phase == StepPhase::NeedsReconcile)) || ((state.outcome == StepOutcome::NeedsReconcile))))) {
+    if !(((((((((((((((((((!((state.outcome == StepOutcome::Pending)) || (((((((((state.phase == StepPhase::Idle) || (state.phase == StepPhase::AcquiringLease)) || (state.phase == StepPhase::LoadingWindow)) || (state.phase == StepPhase::ProposingLlm)) || (state.phase == StepPhase::EvaluatingShield)) || (state.phase == StepPhase::ExecutingInlineTools)) || (state.phase == StepPhase::CommittingTurn)) || (state.phase == StepPhase::Finalizing)))) && (!(((((((((state.phase == StepPhase::Idle) || (state.phase == StepPhase::AcquiringLease)) || (state.phase == StepPhase::LoadingWindow)) || (state.phase == StepPhase::ProposingLlm)) || (state.phase == StepPhase::EvaluatingShield)) || (state.phase == StepPhase::ExecutingInlineTools)) || (state.phase == StepPhase::CommittingTurn)) || (state.phase == StepPhase::Finalizing))) || ((state.outcome == StepOutcome::Pending)))) && (!(((state.outcome == StepOutcome::SkippedQuiescent) || (state.outcome == StepOutcome::SkippedLeaseBusy))) || ((state.phase == StepPhase::Skipped)))) && (!((state.phase == StepPhase::Skipped)) || (((state.outcome == StepOutcome::SkippedQuiescent) || (state.outcome == StepOutcome::SkippedLeaseBusy))))) && (!((state.outcome == StepOutcome::SettledIdle)) || (((state.phase == StepPhase::Settled) && (state.route == ShieldRoute::Complete))))) && (!(((state.phase == StepPhase::Settled) && (state.route == ShieldRoute::Complete))) || ((state.outcome == StepOutcome::SettledIdle)))) && (!((state.outcome == StepOutcome::SettledInlineTools)) || ((((state.phase == StepPhase::Settled) && (state.route == ShieldRoute::DispatchInlineTools)) && state.inline_tools_executed)))) && (!(((state.phase == StepPhase::Settled) && (state.route == ShieldRoute::DispatchInlineTools))) || ((state.outcome == StepOutcome::SettledInlineTools)))) && (!((state.outcome == StepOutcome::HaltedByShield)) || (((state.phase == StepPhase::Settled) && (state.route == ShieldRoute::Halt))))) && (!(((state.phase == StepPhase::Settled) && (state.route == ShieldRoute::Halt))) || ((state.outcome == StepOutcome::HaltedByShield)))) && (!((state.outcome == StepOutcome::ParkedTools)) || (((state.phase == StepPhase::ParkedForCalls) && (state.route == ShieldRoute::DispatchActions))))) && (!((state.phase == StepPhase::ParkedForCalls)) || (((state.outcome == StepOutcome::ParkedTools) && (state.route == ShieldRoute::DispatchActions))))) && (!((state.outcome == StepOutcome::SuspendedAuth)) || (((state.phase == StepPhase::SuspendedForAuth) && (state.route == ShieldRoute::Suspend))))) && (!((state.phase == StepPhase::SuspendedForAuth)) || (((state.outcome == StepOutcome::SuspendedAuth) && (state.route == ShieldRoute::Suspend))))) && (!((state.outcome == StepOutcome::InterruptedByUser)) || ((state.phase == StepPhase::Interrupted)))) && (!((state.phase == StepPhase::Interrupted)) || ((state.outcome == StepOutcome::InterruptedByUser)))) && (!((state.outcome == StepOutcome::NeedsReconcile)) || ((state.phase == StepPhase::NeedsReconcile)))) && (!((state.phase == StepPhase::NeedsReconcile)) || ((state.outcome == StepOutcome::NeedsReconcile))))) {
         return Err(("INV_ES_OUTCOME_PHASE_BIJECTION", "StepOutcome strictly matches StepPhase and ShieldRoute"));
     }
     Ok(())
@@ -233,6 +270,13 @@ pub enum Effect<O: OpaqueTypes = UnitOpaques> {
     ClassifyShieldRoute {
         verdict: O::ShieldVerdict,
     },
+    CommitInlineToolTurn {
+        ctx: O::ThreadContext,
+        win: O::BeliefWindow,
+        turn: O::LlmTurn,
+        verdict: O::ShieldVerdict,
+        results: O::ToolResults,
+    },
     CommitRunnerTurn {
         ctx: O::ThreadContext,
         win: O::BeliefWindow,
@@ -244,6 +288,11 @@ pub enum Effect<O: OpaqueTypes = UnitOpaques> {
         ctx: O::ThreadContext,
         win: O::BeliefWindow,
         turn: O::LlmTurn,
+    },
+    ExecuteInlineTools {
+        ctx: O::ThreadContext,
+        win: O::BeliefWindow,
+        verdict: O::ShieldVerdict,
     },
     FinalizePark {
         ctx: O::ThreadContext,
@@ -267,8 +316,10 @@ pub enum EffectOutcome<O: OpaqueTypes = UnitOpaques> {
     AcquireFencedLeaseOk(O::ThreadContext),
     AcquireFencedLeaseRejected(AcquireErr),
     ClassifyShieldRouteOk(ShieldRoute),
+    CommitInlineToolTurnOk(O::CommitBundle),
     CommitRunnerTurnOk(O::CommitBundle),
     EvaluateShieldOk(O::ShieldVerdict),
+    ExecuteInlineToolsOk(O::ToolResults),
     FinalizeParkOk(O::StepReceipt),
     FinalizeSettleOk(O::StepReceipt),
     LoadBeliefWindowOk(O::BeliefWindow),
@@ -320,6 +371,9 @@ fn outcome_matches_frame<O: OpaqueTypes>(frame: &CheckpointFrame<O>, outcome: &E
         (CheckpointFrame::V1_ProposeLlm { .. }, EffectOutcome::ProposeLlmTurnOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
         (CheckpointFrame::V1_EvalShield { .. }, EffectOutcome::EvaluateShieldOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
         (CheckpointFrame::V1_ClassifyRoute { .. }, EffectOutcome::ClassifyShieldRouteOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
+        (CheckpointFrame::V1_ExecInlineTools { .. }, EffectOutcome::ExecuteInlineToolsOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
+        (CheckpointFrame::V1_CommitInlineTurn { .. }, EffectOutcome::CommitInlineToolTurnOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
+        (CheckpointFrame::V1_SettleInlineTurn { .. }, EffectOutcome::FinalizeSettleOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
         (CheckpointFrame::V1_CommitTurn { .. }, EffectOutcome::CommitRunnerTurnOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
         (CheckpointFrame::V1_ParkCalls { .. }, EffectOutcome::FinalizeParkOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
         (CheckpointFrame::V1_SettleTurn { .. }, EffectOutcome::FinalizeSettleOk(_) | EffectOutcome::Rejected | EffectOutcome::Ambiguous) => true,
@@ -499,9 +553,15 @@ impl<O: OpaqueTypes> Machine<O> {
                                     finished = Some(Err("invalid_shield_route"));
                                 } else {
                                     self.state.route = chosen;
-                                    self.state.phase = StepPhase::CommittingTurn;
-                                    emit(Effect::CommitRunnerTurn { ctx: ctx.clone(), win: win.clone(), turn: turn.clone(), verdict: v.clone(), route: chosen });
-                                    self.active_frame = Some(CheckpointFrame::V1_CommitTurn { chosen, ctx: ctx.clone(), turn: turn.clone(), v: v.clone(), win: win.clone() });
+                                    if (chosen == ShieldRoute::DispatchInlineTools) {
+                                        self.state.phase = StepPhase::ExecutingInlineTools;
+                                        emit(Effect::ExecuteInlineTools { ctx: ctx.clone(), win: win.clone(), verdict: v.clone() });
+                                        self.active_frame = Some(CheckpointFrame::V1_ExecInlineTools { chosen, ctx: ctx.clone(), turn: turn.clone(), v: v.clone(), win: win.clone() });
+                                    } else {
+                                        self.state.phase = StepPhase::CommittingTurn;
+                                        emit(Effect::CommitRunnerTurn { ctx: ctx.clone(), win: win.clone(), turn: turn.clone(), verdict: v.clone(), route: chosen });
+                                        self.active_frame = Some(CheckpointFrame::V1_CommitTurn { chosen, ctx: ctx.clone(), turn: turn.clone(), v: v.clone(), win: win.clone() });
+                                    }
                                 }
                             }
                             EffectOutcome::Rejected => {
@@ -515,6 +575,82 @@ impl<O: OpaqueTypes> Machine<O> {
                                 self.state.phase = StepPhase::NeedsReconcile;
                                 self.state.outcome = StepOutcome::NeedsReconcile;
                                 finished = Some(Err("classify_route_failed"));
+                            }
+                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        }
+                    }
+                    CheckpointFrame::V1_ExecInlineTools { chosen, ctx, turn, v, win } => {
+                        match outcome {
+                            EffectOutcome::ExecuteInlineToolsOk(results) => {
+                                self.state.tool_results = Some(results.clone());
+                                self.state.inline_tools_executed = true;
+                                self.state.phase = StepPhase::CommittingTurn;
+                                emit(Effect::CommitInlineToolTurn { ctx: ctx.clone(), win: win.clone(), turn: turn.clone(), verdict: v.clone(), results: results.clone() });
+                                self.active_frame = Some(CheckpointFrame::V1_CommitInlineTurn { chosen, ctx: ctx.clone(), results: results.clone(), turn: turn.clone(), v: v.clone(), win: win.clone() });
+                            }
+                            EffectOutcome::Rejected => {
+                                self.state.lease = LeaseStatus::Free;
+                                self.state.phase = StepPhase::NeedsReconcile;
+                                self.state.outcome = StepOutcome::NeedsReconcile;
+                                finished = Some(Err("inline_tools_failed"));
+                            }
+                            EffectOutcome::Ambiguous => {
+                                self.state.ambiguous_pending = true;
+                                self.state.lease = LeaseStatus::Free;
+                                self.state.phase = StepPhase::NeedsReconcile;
+                                self.state.outcome = StepOutcome::NeedsReconcile;
+                                finished = Some(Err("ambiguous_inline_tools"));
+                            }
+                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        }
+                    }
+                    CheckpointFrame::V1_CommitInlineTurn { chosen, ctx, results, turn, v, win } => {
+                        match outcome {
+                            EffectOutcome::CommitInlineToolTurnOk(inline_bundle) => {
+                                self.state.committed = Some(inline_bundle.clone());
+                                self.state.steps_committed = (self.state.steps_committed.saturating_add(1u64));
+                                self.state.events_committed = true;
+                                self.state.phase = StepPhase::Finalizing;
+                                emit(Effect::FinalizeSettle { ctx: ctx.clone(), bundle: inline_bundle.clone() });
+                                self.active_frame = Some(CheckpointFrame::V1_SettleInlineTurn { chosen, ctx: ctx.clone(), inline_bundle: inline_bundle.clone(), results: results.clone(), turn: turn.clone(), v: v.clone(), win: win.clone() });
+                            }
+                            EffectOutcome::Rejected => {
+                                self.state.lease = LeaseStatus::Free;
+                                self.state.phase = StepPhase::NeedsReconcile;
+                                self.state.outcome = StepOutcome::NeedsReconcile;
+                                finished = Some(Err("commit_inline_fence_lost"));
+                            }
+                            EffectOutcome::Ambiguous => {
+                                self.state.ambiguous_pending = true;
+                                self.state.lease = LeaseStatus::Free;
+                                self.state.phase = StepPhase::NeedsReconcile;
+                                self.state.outcome = StepOutcome::NeedsReconcile;
+                                finished = Some(Err("ambiguous_commit_inline"));
+                            }
+                            _ => return Err("mismatched effect outcome for checkpoint"),
+                        }
+                    }
+                    CheckpointFrame::V1_SettleInlineTurn { chosen, ctx, inline_bundle, results, turn, v, win } => {
+                        match outcome {
+                            EffectOutcome::FinalizeSettleOk(inline_rcpt) => {
+                                self.state.receipt = Some(inline_rcpt.clone());
+                                self.state.lease = LeaseStatus::Free;
+                                self.state.phase = StepPhase::Settled;
+                                self.state.outcome = StepOutcome::SettledInlineTools;
+                                finished = Some(Ok(()));
+                            }
+                            EffectOutcome::Rejected => {
+                                self.state.lease = LeaseStatus::Free;
+                                self.state.phase = StepPhase::NeedsReconcile;
+                                self.state.outcome = StepOutcome::NeedsReconcile;
+                                finished = Some(Err("settle_inline_fence_lost"));
+                            }
+                            EffectOutcome::Ambiguous => {
+                                self.state.ambiguous_pending = true;
+                                self.state.lease = LeaseStatus::Free;
+                                self.state.phase = StepPhase::NeedsReconcile;
+                                self.state.outcome = StepOutcome::NeedsReconcile;
+                                finished = Some(Err("ambiguous_settle_inline"));
                             }
                             _ => return Err("mismatched effect outcome for checkpoint"),
                         }
@@ -685,12 +821,14 @@ pub fn drive_with_port<O: OpaqueTypes, P: EpisodeStepPort<O>>(machine: &mut Mach
     Ok(fin)
 }
 
-fn default_happy_outcome<O: OpaqueTypes>(effect: &Effect<O>) -> EffectOutcome<O> where O::BeliefWindow: Default, O::CommitBundle: Default, O::LlmTurn: Default, O::ShieldVerdict: Default, O::StepReceipt: Default, O::ThreadContext: Default {
+fn default_happy_outcome<O: OpaqueTypes>(effect: &Effect<O>) -> EffectOutcome<O> where O::BeliefWindow: Default, O::CommitBundle: Default, O::LlmTurn: Default, O::ShieldVerdict: Default, O::StepReceipt: Default, O::ThreadContext: Default, O::ToolResults: Default {
     match effect {
         Effect::AcquireFencedLease => EffectOutcome::AcquireFencedLeaseOk(<O::ThreadContext as Default>::default()),
         Effect::ClassifyShieldRoute { .. } => EffectOutcome::ClassifyShieldRouteOk(ShieldRoute::Unrouted),
+        Effect::CommitInlineToolTurn { .. } => EffectOutcome::CommitInlineToolTurnOk(<O::CommitBundle as Default>::default()),
         Effect::CommitRunnerTurn { .. } => EffectOutcome::CommitRunnerTurnOk(<O::CommitBundle as Default>::default()),
         Effect::EvaluateShield { .. } => EffectOutcome::EvaluateShieldOk(<O::ShieldVerdict as Default>::default()),
+        Effect::ExecuteInlineTools { .. } => EffectOutcome::ExecuteInlineToolsOk(<O::ToolResults as Default>::default()),
         Effect::FinalizePark { .. } => EffectOutcome::FinalizeParkOk(<O::StepReceipt as Default>::default()),
         Effect::FinalizeSettle { .. } => EffectOutcome::FinalizeSettleOk(<O::StepReceipt as Default>::default()),
         Effect::LoadBeliefWindow { .. } => EffectOutcome::LoadBeliefWindowOk(<O::BeliefWindow as Default>::default()),
@@ -719,7 +857,7 @@ impl<O: OpaqueTypes> InMemoryPort<O> {
     pub fn with_outcomes(scripted: Vec<EffectOutcome<O>>) -> Self { Self { scripted, cursor: 0, executed: Vec::new() } }
 }
 
-impl<O: OpaqueTypes> EpisodeStepPort<O> for InMemoryPort<O> where O::BeliefWindow: Default, O::CommitBundle: Default, O::LlmTurn: Default, O::ShieldVerdict: Default, O::StepReceipt: Default, O::ThreadContext: Default {
+impl<O: OpaqueTypes> EpisodeStepPort<O> for InMemoryPort<O> where O::BeliefWindow: Default, O::CommitBundle: Default, O::LlmTurn: Default, O::ShieldVerdict: Default, O::StepReceipt: Default, O::ThreadContext: Default, O::ToolResults: Default {
     fn execute(&mut self, effect: Effect<O>, state: &mut EpisodeStep<O>) -> EffectOutcome<O> {
         let outcome = if self.cursor < self.scripted.len() { let o = self.scripted[self.cursor].clone(); self.cursor += 1; o } else { default_happy_outcome(&effect) };
         self.executed.push(effect);

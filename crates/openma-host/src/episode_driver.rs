@@ -9,14 +9,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use openma_core::bonds::ModelDescriptor;
+use openma_core::bonds::{ModelDescriptor, ServerToolRequest, ServerToolResponse};
 use openma_core::generated::episode_step_v1::{
     AcquireErr, Effect, EffectOutcome, EpisodeStep, Input, Machine, OnViolation, OpaqueTypes,
     ShieldRoute, StepOutcome, StepPhase,
 };
 use openma_core::metering::estimate_turn_cost_picodollars;
 use openma_core::pomdp::{
-    Belief, Budget, History, HistoryEntry, Observation, Priors, Proposal, ShieldLevel,
+    Action, Belief, Budget, History, HistoryEntry, Observation, Priors, Proposal, ShieldLevel,
     StatelessTransition, reduce_stateless_step,
 };
 use openma_core::protocol::{SessionEventRecord, SessionThreadHead, UsageEventRecord};
@@ -29,6 +29,7 @@ use crate::generated::episode_step_v1_tokio::{
     DriveTokioOutcome, EpisodeStepAsyncPort, InterruptSignal, drive_tokio_interruptible,
 };
 use crate::model_port::ModelPort;
+use crate::ports::{EnvironmentBondFactory, ServerToolBondPort};
 
 /// Strongly-typed Ring 3 opaque payload bindings for `episode_step_v1::Machine<HostEpisodeOpaques>`.
 #[derive(Debug, Clone)]
@@ -90,11 +91,17 @@ pub struct EpisodeStepReceipt {
     pub outcome: StepOutcome,
 }
 
+#[derive(Debug, Clone)]
+pub struct HostInlineToolResults {
+    pub executed: Vec<(Action, Observation)>,
+}
+
 impl OpaqueTypes for HostEpisodeOpaques {
     type ThreadContext = HostThreadContext;
     type BeliefWindow = HostBeliefWindow;
     type LlmTurn = HostLlmTurn;
     type ShieldVerdict = StatelessTransition;
+    type ToolResults = HostInlineToolResults;
     type CommitBundle = HostCommitBundle;
     type StepReceipt = EpisodeStepReceipt;
 }
@@ -129,6 +136,8 @@ pub struct HostEpisodeStepPort {
     model_port: Arc<dyn ModelPort>,
     blob_store: Option<Arc<dyn BlobStorePort>>,
     manifest_cache: Arc<ImmutableManifestCache>,
+    env_factory: Option<Arc<dyn EnvironmentBondFactory>>,
+    server_tool_port: Option<Arc<dyn ServerToolBondPort>>,
     cfg: HostEpisodeStepConfig,
     id_seq: AtomicU64,
 }
@@ -146,8 +155,53 @@ impl HostEpisodeStepPort {
             model_port,
             blob_store,
             manifest_cache,
+            env_factory: None,
+            server_tool_port: None,
             cfg,
             id_seq: AtomicU64::new(1),
+        }
+    }
+
+    pub fn with_env_factory(mut self, env_factory: Arc<dyn EnvironmentBondFactory>) -> Self {
+        self.env_factory = Some(env_factory);
+        self
+    }
+
+    pub fn with_server_tool_port(mut self, server_tool_port: Arc<dyn ServerToolBondPort>) -> Self {
+        self.server_tool_port = Some(server_tool_port);
+        self
+    }
+
+    fn is_action_executable_inline(&self, action: &Action) -> bool {
+        match action.kind.as_str() {
+            "web_fetch" | "web_search" => self.server_tool_port.is_some(),
+            "bash" | "read_file" | "write_file" | "list_dir" => self.env_factory.is_some(),
+            _ => false,
+        }
+    }
+
+    fn classify_transition(&self, t: &StatelessTransition) -> ShieldRoute {
+        match t {
+            StatelessTransition::DispatchAction { action, .. } => {
+                if self.is_action_executable_inline(action) {
+                    ShieldRoute::DispatchInlineTools
+                } else {
+                    ShieldRoute::DispatchActions
+                }
+            }
+            StatelessTransition::DispatchBundle { actions, .. } => {
+                if !actions.is_empty()
+                    && actions.iter().all(|a| self.is_action_executable_inline(a))
+                {
+                    ShieldRoute::DispatchInlineTools
+                } else {
+                    ShieldRoute::DispatchActions
+                }
+            }
+            StatelessTransition::ActivateOption { .. } => ShieldRoute::DispatchActions,
+            StatelessTransition::Suspend { .. } => ShieldRoute::Suspend,
+            StatelessTransition::Halt { .. } => ShieldRoute::Halt,
+            StatelessTransition::Complete { .. } => ShieldRoute::Complete,
         }
     }
 
@@ -162,17 +216,6 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn classify_stateless_transition(t: &StatelessTransition) -> ShieldRoute {
-    match t {
-        StatelessTransition::DispatchAction { .. }
-        | StatelessTransition::DispatchBundle { .. }
-        | StatelessTransition::ActivateOption { .. } => ShieldRoute::DispatchActions,
-        StatelessTransition::Suspend { .. } => ShieldRoute::Suspend,
-        StatelessTransition::Halt { .. } => ShieldRoute::Halt,
-        StatelessTransition::Complete { .. } => ShieldRoute::Complete,
-    }
 }
 
 impl EpisodeStepAsyncPort<HostEpisodeOpaques> for HostEpisodeStepPort {
@@ -405,7 +448,208 @@ impl EpisodeStepAsyncPort<HostEpisodeOpaques> for HostEpisodeStepPort {
             }
 
             Effect::ClassifyShieldRoute { verdict } => {
-                EffectOutcome::ClassifyShieldRouteOk(classify_stateless_transition(&verdict))
+                EffectOutcome::ClassifyShieldRouteOk(self.classify_transition(&verdict))
+            }
+
+            Effect::ExecuteInlineTools { ctx: _, win: _, verdict } => {
+                let actions: Vec<Action> = match &verdict {
+                    StatelessTransition::DispatchAction { action, .. } => vec![action.clone()],
+                    StatelessTransition::DispatchBundle { actions, .. } => actions.clone(),
+                    _ => Vec::new(),
+                };
+                if actions.is_empty() {
+                    return EffectOutcome::Rejected;
+                }
+                let mut env_session: Option<Arc<dyn crate::ports::EnvironmentSession>> = None;
+                let mut executed = Vec::with_capacity(actions.len());
+                for action in actions {
+                    let obs = match action.kind.as_str() {
+                        "web_fetch" | "web_search" => {
+                            let Some(st) = &self.server_tool_port else {
+                                return EffectOutcome::Rejected;
+                            };
+                            let req = ServerToolRequest {
+                                call_id: action.id.clone(),
+                                tool_name: action.kind.clone(),
+                                workspace_id: self.cfg.key.workspace_id.clone(),
+                                session_id: self.cfg.key.session_id.clone(),
+                                allowed_hosts: Vec::new(),
+                                input: action.params.clone(),
+                            };
+                            match st.invoke(req).await {
+                                ServerToolResponse::Ok { output, metadata } => {
+                                    Observation::Deterministic {
+                                        action_id: action.id.clone(),
+                                        payload: json!({ "ok": true, "output": output, "metadata": metadata }),
+                                        cost_picodollars: 0,
+                                    }
+                                }
+                                ServerToolResponse::Denied { reason } => {
+                                    Observation::Deterministic {
+                                        action_id: action.id.clone(),
+                                        payload: json!({ "ok": false, "code": "denied", "error": reason }),
+                                        cost_picodollars: 0,
+                                    }
+                                }
+                                ServerToolResponse::Failed { message, retryable } => {
+                                    Observation::Deterministic {
+                                        action_id: action.id.clone(),
+                                        payload: json!({ "ok": false, "code": "failed", "retryable": retryable, "error": message }),
+                                        cost_picodollars: 0,
+                                    }
+                                }
+                                ServerToolResponse::Ambiguous { reason } => {
+                                    Observation::Ambiguous {
+                                        action_id: action.id.clone(),
+                                        reason,
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            if env_session.is_none() {
+                                let Some(factory) = &self.env_factory else {
+                                    return EffectOutcome::Rejected;
+                                };
+                                match factory.provision_and_claim(
+                                    &self.cfg.key.session_id,
+                                    &self.cfg.key.thread_id,
+                                ) {
+                                    Ok(s) => env_session = Some(s),
+                                    Err(_) => return EffectOutcome::Rejected,
+                                }
+                            }
+                            let sess = env_session.as_ref().unwrap();
+                            sess.step_async(&action, std::time::Duration::from_secs(30))
+                                .await
+                        }
+                    };
+                    if matches!(obs, Observation::Ambiguous { .. }) {
+                        if let Some(sess) = env_session.take() {
+                            let _ = sess.release_and_tombstone();
+                        }
+                        return EffectOutcome::Ambiguous;
+                    }
+                    executed.push((action, obs));
+                }
+                if let Some(sess) = env_session.take() {
+                    let _ = sess.release_and_tombstone();
+                }
+                EffectOutcome::ExecuteInlineToolsOk(HostInlineToolResults { executed })
+            }
+
+            Effect::CommitInlineToolTurn {
+                ctx,
+                win,
+                turn,
+                verdict,
+                results,
+            } => {
+                let commit_now = now_ms();
+                let turn_id = self.next_id("turn");
+                let _ = self
+                    .storage
+                    .record_usage_event(UsageEventRecord {
+                        workspace_id: self.cfg.key.workspace_id.clone(),
+                        usage_event_id: self.next_id("uevt"),
+                        session_id: self.cfg.key.session_id.clone(),
+                        thread_id: self.cfg.key.thread_id.clone(),
+                        provider: ctx.descriptor.provider.clone(),
+                        model: ctx.descriptor.model.clone(),
+                        input_tokens: turn.input_tokens,
+                        output_tokens: turn.output_tokens,
+                        cost_picodollars: turn.cost_picodollars,
+                        created_at_ms: commit_now + 1,
+                    })
+                    .await;
+
+                let mut runner_events = Vec::with_capacity(1 + results.executed.len() * 2);
+                runner_events.push(NewEventInput {
+                    event_id: self.next_id("sevt"),
+                    event_type: "session.status_running".to_string(),
+                    dedupe_key: None,
+                    payload: json!({
+                        "epoch": ctx.lease_epoch,
+                        "owner_id": ctx.owner_id,
+                        "runtime": "openma-host-ilvm-tokio",
+                        "provider": ctx.descriptor.provider,
+                        "model": ctx.descriptor.model,
+                        "turn_id": turn_id,
+                    }),
+                    is_user_input: false,
+                    created_at_ms: commit_now,
+                });
+                for (action, obs) in &results.executed {
+                    runner_events.push(NewEventInput {
+                        event_id: self.next_id("tu"),
+                        event_type: "agent.tool_use".to_string(),
+                        dedupe_key: None,
+                        payload: json!({
+                            "call_id": action.id,
+                            "name": action.kind,
+                            "tool_name": action.kind,
+                            "effect_class": action.effect_class,
+                            "input": action.params,
+                            "turn_id": turn_id,
+                            "lease_epoch": ctx.lease_epoch,
+                        }),
+                        is_user_input: false,
+                        created_at_ms: commit_now,
+                    });
+                    runner_events.push(NewEventInput {
+                        event_id: self.next_id("tr"),
+                        event_type: "agent.tool_result".to_string(),
+                        dedupe_key: Some(format!("res:{}", action.id)),
+                        payload: json!({
+                            "call_id": action.id,
+                            "name": action.kind,
+                            "observation": obs,
+                            "turn_id": turn_id,
+                            "lease_epoch": ctx.lease_epoch,
+                        }),
+                        is_user_input: false,
+                        created_at_ms: commit_now,
+                    });
+                }
+                let patch = ThreadHeadPatch {
+                    expected_applied_seq: ctx.head.applied_seq,
+                    next_settled_seq: None,
+                    next_calls_settled_seq: Some(ctx.head.applied_seq + runner_events.len() as u64),
+                    next_consumed_input_seq: Some(ctx.head.consumed_input_seq),
+                    next_phase: "running".to_string(),
+                    next_ready_kind: "none".to_string(),
+                    next_wake_at_ms: None,
+                    next_open_calls_count: 0,
+                    next_active_turn_id: Some(turn_id.clone()),
+                    now_ms: commit_now,
+                };
+                match self
+                    .storage
+                    .commit_runner_events(
+                        &self.cfg.key,
+                        &ctx.owner_id,
+                        ctx.lease_epoch,
+                        &runner_events,
+                        &patch,
+                    )
+                    .await
+                {
+                    Ok((after_commit, committed_evs)) => {
+                        EffectOutcome::CommitInlineToolTurnOk(HostCommitBundle {
+                            after_commit_seq: after_commit.applied_seq,
+                            committed_count: committed_evs.len(),
+                            open_calls_count: 0,
+                            turn_id,
+                            finalize_ts_ms: now_ms(),
+                            route: ShieldRoute::DispatchInlineTools,
+                            transition: verdict,
+                            llm_turn: turn,
+                            cold_hydrated_segments: win.cold_hydrated_segments,
+                        })
+                    }
+                    Err(StorageError::CasConflict { .. }) => EffectOutcome::Rejected,
+                    Err(_) => EffectOutcome::Ambiguous,
+                }
             }
 
             Effect::CommitRunnerTurn {
@@ -656,6 +900,12 @@ impl EpisodeStepAsyncPort<HostEpisodeOpaques> for HostEpisodeStepPort {
             }
 
             Effect::FinalizeSettle { ctx, bundle } => {
+                let next_consumed = if bundle.route == ShieldRoute::DispatchInlineTools {
+                    ctx.head.consumed_input_seq
+                } else {
+                    ctx.head.last_input_seq
+                };
+                let settle_ts = now_ms();
                 match self
                     .storage
                     .settle_thread(
@@ -663,8 +913,8 @@ impl EpisodeStepAsyncPort<HostEpisodeOpaques> for HostEpisodeStepPort {
                         &ctx.owner_id,
                         ctx.lease_epoch,
                         bundle.after_commit_seq,
-                        ctx.head.last_input_seq,
-                        bundle.finalize_ts_ms,
+                        next_consumed,
+                        settle_ts,
                     )
                     .await
                 {
@@ -679,6 +929,8 @@ impl EpisodeStepAsyncPort<HostEpisodeOpaques> for HostEpisodeStepPort {
                         cold_hydrated_segments: bundle.cold_hydrated_segments,
                         outcome: if bundle.route == ShieldRoute::Halt {
                             StepOutcome::HaltedByShield
+                        } else if bundle.route == ShieldRoute::DispatchInlineTools {
+                            StepOutcome::SettledInlineTools
                         } else {
                             StepOutcome::SettledIdle
                         },

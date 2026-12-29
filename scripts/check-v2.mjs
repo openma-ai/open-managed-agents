@@ -621,7 +621,7 @@ function checkIlvmZeroDrift() {
       "Cross-Module: Kernel EpisodeStep x ThreadEventLog",
       "spec/protocols/kernel/episode_step.ilvm",
       "spec/protocols/kernel/thread_event_log.ilvm",
-      250000,
+      400000,
       "(!(a.ambiguous_pending && a.lease == Held)) && ((a.phase == Settled || a.phase == ParkedForCalls || a.phase == SuspendedForAuth || a.phase == Interrupted) => (a.lease == Free)) && ((b.phase == Terminated) => (b.lease == Free && b.open_calls == 0))",
     );
     runComposeProof(

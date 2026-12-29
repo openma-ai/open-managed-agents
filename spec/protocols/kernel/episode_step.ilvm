@@ -22,6 +22,7 @@ type ThreadContext = opaque
 type BeliefWindow  = opaque
 type LlmTurn       = opaque
 type ShieldVerdict = opaque
+type ToolResults   = opaque
 type CommitBundle  = opaque
 type StepReceipt   = opaque
 
@@ -31,6 +32,7 @@ type StepPhase = enum {
   LoadingWindow,
   ProposingLlm,
   EvaluatingShield,
+  ExecutingInlineTools,
   CommittingTurn,
   Finalizing,
   Settled,
@@ -42,7 +44,7 @@ type StepPhase = enum {
 }
 
 type LeaseStatus = enum { Free, Held }
-type ShieldRoute = enum { Unrouted, Complete, DispatchActions, Suspend, Halt }
+type ShieldRoute = enum { Unrouted, Complete, DispatchInlineTools, DispatchActions, Suspend, Halt }
 type AcquireErr  = enum { Quiescent, LeaseBusy }
 
 type StepOutcome = enum {
@@ -50,6 +52,7 @@ type StepOutcome = enum {
   SkippedQuiescent,
   SkippedLeaseBusy,
   SettledIdle,
+  SettledInlineTools,
   HaltedByShield,
   ParkedTools,
   SuspendedAuth,
@@ -66,12 +69,14 @@ state EpisodeStep {
   monotonic steps_committed: u64 = 0,
   window_loaded: bool = false,
   proposal_ready: bool = false,
+  inline_tools_executed: bool = false,
   events_committed: bool = false,
   ambiguous_pending: bool = false,
   context: option<ThreadContext> = None,
   window: option<BeliefWindow> = None,
   llm_turn: option<LlmTurn> = None,
   verdict: option<ShieldVerdict> = None,
+  tool_results: option<ToolResults> = None,
   committed: option<CommitBundle> = None,
   receipt: option<StepReceipt> = None,
 }
@@ -82,6 +87,8 @@ effects {
   readonly propose_llm_turn(ctx: ThreadContext, win: BeliefWindow) -> LlmTurn;
   readonly evaluate_shield(ctx: ThreadContext, win: BeliefWindow, turn: LlmTurn) -> ShieldVerdict;
   readonly classify_shield_route(verdict: ShieldVerdict) -> ShieldRoute;
+  mutating execute_inline_tools(ctx: ThreadContext, win: BeliefWindow, verdict: ShieldVerdict) -> ToolResults;
+  mutating commit_inline_tool_turn(ctx: ThreadContext, win: BeliefWindow, turn: LlmTurn, verdict: ShieldVerdict, results: ToolResults) -> CommitBundle;
   mutating commit_runner_turn(ctx: ThreadContext, win: BeliefWindow, turn: LlmTurn, verdict: ShieldVerdict, route: ShieldRoute) -> CommitBundle;
   mutating finalize_settle(ctx: ThreadContext, bundle: CommitBundle) -> StepReceipt;
   mutating finalize_park(ctx: ThreadContext, bundle: CommitBundle) -> StepReceipt;
@@ -89,7 +96,7 @@ effects {
 
 invariant INV_ES_LEASE_BEFORE_WORK
   "Active execution stages always hold a fenced lease with bound ThreadContext" {
-  (phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == CommittingTurn || phase == Finalizing)
+  (phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == ExecutingInlineTools || phase == CommittingTurn || phase == Finalizing)
     => (lease == Held && lease_epoch >= 1 && context != None && !ambiguous_pending)
 }
 
@@ -100,14 +107,16 @@ invariant INV_ES_TERMINAL_RELEASES_LEASE
 }
 
 invariant INV_ES_STAGE_MONOTONIC_PREREQS
-  "Each execution stage requires all prior data-plane artifacts (window, proposal, shield route, commit plan)" {
+  "Each execution stage requires all prior data-plane artifacts (window, proposal, shield route, inline tools, commit plan)" {
   (window_loaded => (context != None && window != None))
     && (proposal_ready => (window_loaded && llm_turn != None))
     && ((route != Unrouted) => (proposal_ready && verdict != None))
-    && (events_committed => (route != Unrouted && committed != None && steps_committed >= 1))
+    && (inline_tools_executed => (route == DispatchInlineTools && tool_results != None))
+    && (events_committed => (route != Unrouted && committed != None && steps_committed >= 1 && ((route == DispatchInlineTools) => inline_tools_executed)))
     && ((phase == ProposingLlm) => window_loaded)
     && ((phase == EvaluatingShield) => proposal_ready)
-    && ((phase == CommittingTurn) => (route != Unrouted))
+    && ((phase == ExecutingInlineTools) => (route == DispatchInlineTools))
+    && ((phase == CommittingTurn) => (route != Unrouted && ((route == DispatchInlineTools) => inline_tools_executed)))
     && ((phase == Finalizing) => events_committed)
 }
 
@@ -119,18 +128,20 @@ invariant INV_ES_RECEIPT_ONLY_ON_COMMITTED_TERMINAL
 }
 
 invariant INV_ES_AMBIGUOUS_FAIL_CLOSED
-  "Ambiguous mutating CAS outcomes always drop the lease and converge to NeedsReconcile" {
+  "Ambiguous mutating CAS or inline-tool outcomes always drop the lease and converge to NeedsReconcile" {
   ambiguous_pending => (phase == NeedsReconcile && outcome == NeedsReconcile && lease == Free && receipt == None)
 }
 
 invariant INV_ES_OUTCOME_PHASE_BIJECTION
   "StepOutcome strictly matches StepPhase and ShieldRoute" {
-  ((outcome == Pending) => (phase == Idle || phase == AcquiringLease || phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == CommittingTurn || phase == Finalizing))
-    && ((phase == Idle || phase == AcquiringLease || phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == CommittingTurn || phase == Finalizing) => (outcome == Pending))
+  ((outcome == Pending) => (phase == Idle || phase == AcquiringLease || phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == ExecutingInlineTools || phase == CommittingTurn || phase == Finalizing))
+    && ((phase == Idle || phase == AcquiringLease || phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == ExecutingInlineTools || phase == CommittingTurn || phase == Finalizing) => (outcome == Pending))
     && ((outcome == SkippedQuiescent || outcome == SkippedLeaseBusy) => (phase == Skipped))
     && ((phase == Skipped) => (outcome == SkippedQuiescent || outcome == SkippedLeaseBusy))
     && ((outcome == SettledIdle) => (phase == Settled && route == Complete))
     && ((phase == Settled && route == Complete) => (outcome == SettledIdle))
+    && ((outcome == SettledInlineTools) => (phase == Settled && route == DispatchInlineTools && inline_tools_executed))
+    && ((phase == Settled && route == DispatchInlineTools) => (outcome == SettledInlineTools))
     && ((outcome == HaltedByShield) => (phase == Settled && route == Halt))
     && ((phase == Settled && route == Halt) => (outcome == HaltedByShield))
     && ((outcome == ParkedTools) => (phase == ParkedForCalls && route == DispatchActions))
@@ -236,6 +247,74 @@ flow execute_step() requires phase == Idle && lease == Free && !ambiguous_pendin
     return Err("invalid_shield_route");
   }
   route = chosen;
+
+  if chosen == DispatchInlineTools {
+    phase = ExecutingInlineTools;
+
+    @exec_inline_tools
+    let results = perform execute_inline_tools(ctx, win, v) on {
+      Rejected => {
+        lease = Free;
+        phase = NeedsReconcile;
+        outcome = NeedsReconcile;
+        return Err("inline_tools_failed");
+      }
+      Ambiguous => {
+        ambiguous_pending = true;
+        lease = Free;
+        phase = NeedsReconcile;
+        outcome = NeedsReconcile;
+        return Err("ambiguous_inline_tools");
+      }
+    };
+    tool_results = Some(results);
+    inline_tools_executed = true;
+    phase = CommittingTurn;
+
+    @commit_inline_turn
+    let inline_bundle = perform commit_inline_tool_turn(ctx, win, turn, v, results) on {
+      Rejected => {
+        lease = Free;
+        phase = NeedsReconcile;
+        outcome = NeedsReconcile;
+        return Err("commit_inline_fence_lost");
+      }
+      Ambiguous => {
+        ambiguous_pending = true;
+        lease = Free;
+        phase = NeedsReconcile;
+        outcome = NeedsReconcile;
+        return Err("ambiguous_commit_inline");
+      }
+    };
+    committed = Some(inline_bundle);
+    steps_committed = steps_committed + 1;
+    events_committed = true;
+    phase = Finalizing;
+
+    @settle_inline_turn
+    let inline_rcpt = perform finalize_settle(ctx, inline_bundle) on {
+      Rejected => {
+        lease = Free;
+        phase = NeedsReconcile;
+        outcome = NeedsReconcile;
+        return Err("settle_inline_fence_lost");
+      }
+      Ambiguous => {
+        ambiguous_pending = true;
+        lease = Free;
+        phase = NeedsReconcile;
+        outcome = NeedsReconcile;
+        return Err("ambiguous_settle_inline");
+      }
+    };
+    receipt = Some(inline_rcpt);
+    lease = Free;
+    phase = Settled;
+    outcome = SettledInlineTools;
+    return Ok();
+  }
+
   phase = CommittingTurn;
 
   @commit_turn

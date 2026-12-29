@@ -1309,8 +1309,162 @@ async function main() {
   assert.equal(cfProxyBody.subject_id, "cf_bff_user");
   assert.equal(cfProxyBody.workspace_id, "ws_cf_bff");
 
+  // 15. Verify Cloud ILVM `episode_step_v1` Multi-Turn Inline Tool Execution (live env-bond-ts + SSRF web_fetch!)
+  const { drainIlvmControllerSteps, executeIlvmEpisodeStep } = await import("./src/controller-loop.mjs");
+  const { createHttpPort } = await import("./src/http-port.mjs");
+  const { dispatchWasm } = await import("./src/wasm-bridge.mjs");
+  const { InMemorySandboxAdapter, startNodeEnvBondServer } = await import(
+    "../../bonds/env-bond-ts/src/index.mjs"
+  );
+  const {
+    casAcquireLease,
+    casAppendUserEvents,
+    casCommitRunnerEvents,
+    casParkThreadForCalls,
+    casSettleThread,
+    ensureThread,
+    readThreadHead,
+    readThreadLease,
+  } = await import("./src/d1-cas.mjs");
+
+  const sidecar = await startNodeEnvBondServer({
+    adapter: new InMemorySandboxAdapter("cf-inline-sim"),
+  });
+  try {
+    const toolDb = env.DB;
+    const toolKey = { workspaceId: "default", sessionId: "sess_cf_inline_tools", threadId: "main" };
+    await ensureThread(toolDb, toolKey.workspaceId, toolKey.sessionId, toolKey.threadId, Date.now());
+    await casAppendUserEvents(
+      toolDb,
+      toolKey,
+      0,
+      [
+        {
+          event_id: "ev_cf_inline_u1",
+          event_type: "user.message",
+          is_user_input: true,
+          payload: { text: "Run bash and check metadata SSRF" },
+          created_at_ms: Date.now(),
+        },
+      ],
+      Date.now(),
+    );
+
+    let llmCalls = 0;
+    const stubFetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith(sidecar.url)) {
+        return fetch(urlStr, init);
+      }
+      llmCalls += 1;
+      if (llmCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            id: "msg_cf_t1",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            stop_reason: "tool_use",
+            usage: { input_tokens: 20, output_tokens: 15 },
+            content: [
+              {
+                type: "tool_use",
+                id: "call_cf_bash_1",
+                name: "bash",
+                input: { command: "echo hello-from-cloud-sandbox" },
+              },
+              {
+                type: "tool_use",
+                id: "call_cf_ssrf_1",
+                name: "web_fetch",
+                input: { url: "http://169.254.169.254/latest/meta-data/" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      const reqBody = String(init?.body || "");
+      assert.ok(
+        reqBody.includes("ssrf_blocked"),
+        "turn 2 LLM request must observe SSRF block result from turn 1",
+      );
+      return new Response(
+        JSON.stringify({
+          id: "msg_cf_t2",
+          type: "message",
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          stop_reason: "end_turn",
+          usage: { input_tokens: 35, output_tokens: 12 },
+          content: [{ type: "text", text: "Cloud inline tool loop completed!" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const inlineBackend = {
+      ensureThread: (ts) => ensureThread(toolDb, toolKey.workspaceId, toolKey.sessionId, toolKey.threadId, ts),
+      readThreadHeadAndLease: async () => ({
+        head: await readThreadHead(toolDb, toolKey.workspaceId, toolKey.sessionId, toolKey.threadId),
+        lease: await readThreadLease(toolDb, toolKey.workspaceId, toolKey.sessionId, toolKey.threadId),
+      }),
+      acquireLease: (exp, owner, ts, ttl) => casAcquireLease(toolDb, toolKey, exp, owner, ts, ttl),
+      readSessionMeta: async () => ({
+        config_json: JSON.stringify({ shield_level: "Standard" }),
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        spec_json: JSON.stringify({ stream: false }),
+      }),
+      listHotEvents: async (afterSeq) => {
+        const { results } = await toolDb
+          .prepare(
+            "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
+          )
+          .bind(toolKey.workspaceId, toolKey.sessionId, toolKey.threadId, afterSeq)
+          .all();
+        return (results ?? []).map((r) => ({
+          ...r,
+          thread_seq: Number(r.thread_seq),
+          payload: decodeStoredEventPayload(r.payload_json),
+        }));
+      },
+      insertUsageEvent: async () => {},
+      commitRunnerEvents: (owner, epoch, evs, opts) =>
+        casCommitRunnerEvents(toolDb, toolKey, owner, epoch, evs, opts),
+      parkThreadForCalls: (owner, epoch, app, cons, open, ts) =>
+        casParkThreadForCalls(toolDb, toolKey, owner, epoch, app, cons, open, ts),
+      settleThread: (owner, epoch, app, cons, ts) =>
+        casSettleThread(toolDb, toolKey, owner, epoch, app, cons, ts),
+    };
+
+    const httpPort = createHttpPort({ maxAttempts: 1, defaultTimeoutMs: 5000, maxInFlight: 4 });
+    const drain = await drainIlvmControllerSteps(
+      () =>
+        executeIlvmEpisodeStep({
+          key: toolKey,
+          backend: inlineBackend,
+          dispatchWasm,
+          httpPort,
+          fetchImpl: stubFetch,
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test-inline",
+            OPENMA_ENV_BOND_URL: sidecar.url,
+          },
+          runtimeLabel: "cf-inline-tool-test",
+        }),
+      4,
+    );
+    assert.equal(drain.steps_executed, 2, "must execute inline tools in step 1 and settle LLM answer in step 2");
+    assert.equal(drain.phase, "idle");
+    assert.equal(drain.ready_kind, "none");
+    assert.equal(llmCalls, 2);
+  } finally {
+    await sidecar.close();
+  }
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok`,
   );
 }
 
