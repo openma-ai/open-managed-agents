@@ -56,7 +56,7 @@ jobs:
           docker pull alpine:3.20
           node scripts/bench-sandbox-and-host.mjs --require-docker
           node bonds/harbor/test/harbor-e2e.test.mjs --require-docker
-      - name: Install cloud shell Hono dependencies & run Vercel + Cloudflare local E2E suites
+      - name: Install cloud shell Hono dependencies & run Vercel + Cloudflare + SDK/CLI/JWKS E2E suites
         run: |
           cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/vercel/src/openma_wasm.wasm
           cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/cloudflare/src/openma_wasm.wasm
@@ -64,6 +64,7 @@ jobs:
           npm --prefix deploy/cloudflare ci
           node deploy/vercel/test-local.mjs
           node deploy/cloudflare/test-local.mjs
+          node packages/sdk/test/sdk-cli-jwks-e2e.test.mjs
       - name: Run v2 architecture boundary checks
         run: node scripts/check-v2.mjs --no-ilvm --boundaries-only
 

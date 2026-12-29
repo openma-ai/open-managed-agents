@@ -28,8 +28,9 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
@@ -53,6 +54,8 @@ function parseArgs(argv) {
   const opts = {
     from: "",
     to: "",
+    emitSql: "",
+    dialect: "sqlite",
     dryRun: false,
     verify: false,
     overwrite: false,
@@ -62,13 +65,15 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--from" && argv[i + 1]) opts.from = resolve(argv[++i]);
     else if (a === "--to" && argv[i + 1]) opts.to = resolve(argv[++i]);
+    else if (a === "--emit-sql" && argv[i + 1]) opts.emitSql = resolve(argv[++i]);
+    else if (a === "--dialect" && argv[i + 1]) opts.dialect = String(argv[++i]).toLowerCase();
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--verify") opts.verify = true;
     else if (a === "--overwrite") opts.overwrite = true;
     else if (a === "--json") opts.json = true;
     else if (a === "--help" || a === "-h") {
       console.log(
-        "Usage: node scripts/migrate-v1-to-v2.mjs --from <v1.db> [--to <v2.db>] [--dry-run] [--verify] [--overwrite] [--json]",
+        "Usage: node scripts/migrate-v1-to-v2.mjs --from <v1.db> [--to <v2.db>] [--emit-sql <out.sql> --dialect <postgres|mysql|sqlite>] [--dry-run] [--verify] [--overwrite] [--json]",
       );
       process.exit(0);
     }
@@ -815,19 +820,128 @@ export function verifyMigratedV2Database(db) {
   };
 }
 
+function sqlLiteral(val, dialect) {
+  if (val === null || val === undefined) return "NULL";
+  if (typeof val === "number" || typeof val === "bigint") return String(val);
+  const s = String(val);
+  if (dialect === "mysql") {
+    return `'${s.replaceAll("\\", "\\\\").replaceAll("'", "''").replaceAll("\n", "\\n").replaceAll("\r", "\\r")}'`;
+  }
+  return `'${s.replaceAll("'", "''")}'`;
+}
+
+const V2_DATA_TABLES = [
+  "agents",
+  "agent_versions",
+  "sessions",
+  "session_threads",
+  "session_thread_leases",
+  "session_events",
+  "vaults",
+  "credentials",
+  "skills",
+  "skill_versions",
+  "files",
+  "memory_stores",
+  "memories",
+  "memory_versions",
+  "bonds",
+  "usage_events",
+];
+
+/**
+ * Migrates a v1 SQLite database through the verified v2 invariant pipeline and emits a
+ * transactional, idempotent SQL migration script for PostgreSQL (`ON CONFLICT DO NOTHING`)
+ * or MySQL (`INSERT IGNORE`) — zero external DB driver required.
+ */
+export function emitV2SqlFromV1Sqlite({ fromPath, emitSqlPath, dialect = "postgres" }) {
+  if (!["postgres", "mysql", "sqlite"].includes(dialect)) {
+    throw new Error(`Unsupported --dialect '${dialect}'; expected postgres, mysql, or sqlite`);
+  }
+  const tmpDir = mkdtempSync(join(tmpdir(), "openma-emit-sql-"));
+  const stagingDb = join(tmpDir, "v2-staging.sqlite");
+  try {
+    const report = migrateV1SqliteToV2({
+      fromPath,
+      toPath: stagingDb,
+      verify: true,
+      overwrite: true,
+    });
+    const db = new DatabaseSync(stagingDb, { readOnly: true });
+    try {
+      const lines = [
+        `-- Open Managed Agents v1 -> v2 Verified Data Migration (${dialect})`,
+        `-- Generated from: ${fromPath}`,
+        `-- Verified: 18 v2 tables, ${report.verification.gap_free_events_checked} gap-free events, INV-S12 redaction clean.`,
+        `-- Prerequisite: apply canonical v2 DDL first (\`openma-host --emit-ddl ${dialect}\`).`,
+        "",
+        dialect === "mysql" ? "START TRANSACTION;" : "BEGIN;",
+        "",
+      ];
+      let statements = 0;
+      for (const table of V2_DATA_TABLES) {
+        const cols = db
+          .prepare(`PRAGMA table_info("${table}")`)
+          .all()
+          .map((c) => String(c.name))
+          .filter((name) => name !== "pk");
+        const rows = db.prepare(`SELECT ${cols.join(", ")} FROM "${table}" ORDER BY pk ASC`).all();
+        if (rows.length === 0) continue;
+        lines.push(`-- Table: ${table} (${rows.length} row(s))`);
+        for (const row of rows) {
+          const vals = cols.map((c) => sqlLiteral(row[c], dialect)).join(", ");
+          if (dialect === "mysql") {
+            lines.push(`INSERT IGNORE INTO ${table} (${cols.join(", ")}) VALUES (${vals});`);
+          } else if (dialect === "postgres") {
+            lines.push(
+              `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${vals}) ON CONFLICT DO NOTHING;`,
+            );
+          } else {
+            lines.push(
+              `INSERT OR IGNORE INTO ${table} (${cols.join(", ")}) VALUES (${vals});`,
+            );
+          }
+          statements += 1;
+        }
+        lines.push("");
+      }
+      lines.push("COMMIT;");
+      lines.push("");
+      writeFileSync(emitSqlPath, lines.join("\n"), "utf8");
+      return {
+        ...report,
+        mode: "emit_sql",
+        dialect,
+        emit_sql_path: emitSqlPath,
+        insert_statements: statements,
+      };
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts.from) {
     console.error("Error: --from <v1.db> is required. Run with --help for usage.");
     process.exit(2);
   }
-  const report = migrateV1SqliteToV2({
-    fromPath: opts.from,
-    toPath: opts.to,
-    dryRun: opts.dryRun,
-    verify: opts.verify,
-    overwrite: opts.overwrite,
-  });
+  const report = opts.emitSql
+    ? emitV2SqlFromV1Sqlite({
+        fromPath: opts.from,
+        emitSqlPath: opts.emitSql,
+        dialect: opts.dialect,
+      })
+    : migrateV1SqliteToV2({
+        fromPath: opts.from,
+        toPath: opts.to,
+        dryRun: opts.dryRun,
+        verify: opts.verify,
+        overwrite: opts.overwrite,
+      });
   if (opts.json) {
     console.log(JSON.stringify(report, null, 2));
   } else {

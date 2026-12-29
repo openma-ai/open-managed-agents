@@ -265,6 +265,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/jwks_key_cache.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::jwks_key_cache_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/jwks_key_cache_v1.rs",
+        generatedFile: "jwks_key_cache_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/jwks_key_cache_v1_tokio.rs",
+        generatedFile: "jwks_key_cache_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/jwks_key_cache_v1.ts",
+        generatedFile: "jwks_key_cache_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/speculative_cow_exec.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -400,6 +418,7 @@ function checkSharedHostPortsZeroDrift() {
     "kernel-app.mjs",
     "episode-step-fsm.mjs",
     "cold-offload-fsm.mjs",
+    "jwks-cache-fsm.mjs",
     "controller-loop.mjs",
   ]) {
     const expected = readFileSync(join(ROOT, "deploy/shared", filename), "utf8");
@@ -428,6 +447,10 @@ function checkSharedHostPortsZeroDrift() {
     [
       "bonds/harbor/src/generated/harbor_eval_trial_v1.ts",
       "bonds/harbor/src/generated/harbor-eval-trial-fsm.mjs",
+    ],
+    [
+      "deploy/shared/generated/jwks_key_cache_v1.ts",
+      "deploy/shared/jwks-cache-fsm.mjs",
     ],
   ]) {
     const tsSrc = readFileSync(join(ROOT, tsRel), "utf8");
@@ -666,6 +689,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/bonds/environment_bond_lease.ilvm",
       50000,
       "(((a.phase == Completed || a.phase == Failed) => (a.sandbox == Released || a.sandbox == Unbound)) && ((a.phase == RunningOracle || a.phase == RunningAgent || a.phase == InterruptingAgent) => (!a.tests_uploaded && !a.reward_recorded))) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
+    );
+    runComposeProof(
+      "Auth: JwksKeyCache x ConsoleAuthSession",
+      "spec/protocols/bonds/jwks_key_cache.ilvm",
+      "spec/protocols/console/console_auth_session.ilvm",
+      50000,
+      "(((a.phase == Ready || a.phase == Refreshing) => (a.has_keys && a.cache_epoch >= 1)) && ((a.phase == Fetching || a.phase == Refreshing) == a.fetch_in_flight)) && ((b.phase == SignedOut || b.phase == Expired) => (!b.has_credentials && !b.refresh_inflight))",
     );
     runStrictAgNegativeProof();
 

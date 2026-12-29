@@ -708,6 +708,7 @@ async fn main() {
 
     let storage = stores.storage;
     let auth = Arc::new(CompositeAuthShell::from_env(&api_key, "default"));
+    auth.warmup_and_spawn_jwks().await;
     let fallback_blob_dir = workdir.join(".openma-blobs");
     let blob_store = resolve_blob_store_from_env(Some(&fallback_blob_dir));
     #[allow(unused_mut)]

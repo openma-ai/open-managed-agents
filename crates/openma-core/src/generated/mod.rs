@@ -5,6 +5,7 @@ pub mod cold_offload_pipeline_v1;
 pub mod episode_step_v1;
 pub mod event_log_tiering_v1;
 pub mod harbor_eval_trial_v1;
+pub mod jwks_key_cache_v1;
 pub mod memory_version_audit_v1;
 pub mod model_stream_protocol_v1;
 pub mod outcome_evaluation_v1;

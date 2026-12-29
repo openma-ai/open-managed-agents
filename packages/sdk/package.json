@@ -1,0 +1,17 @@
+{
+  "name": "@open-managed-agents/sdk",
+  "version": "2.0.0-alpha.0",
+  "description": "Zero-dependency TypeScript/ESM client SDK for Open Managed Agents v2 (CMA HTTP + SSE + Harbor Evals).",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": ["src"],
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "Apache-2.0"
+}
