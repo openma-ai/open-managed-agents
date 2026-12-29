@@ -51,7 +51,7 @@
     "url": "https://github.com/openma-ai/open-managed-agents/issues"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "4.0.120",
+    "@ai-sdk/anthropic": "4.0.128",
     "@earendil-works/pi-agent-core": "1.1.0",
     "@earendil-works/pi-ai": "1.1.0",
     "@earendil-works/pi-codemode": "1.5.0",
@@ -59,7 +59,7 @@
     "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/sdk": "1.29.0",
     "@openma/common": "^0.14.0",
-    "ai": "^7.1.5",
+    "ai": "^7.1.20",
     "aws4fetch": "1.0.20",
     "better-auth": "^1.6.3",
     "chokidar": "^4.0.0",
