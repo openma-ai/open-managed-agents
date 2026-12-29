@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DaytonaSandboxAdapter,
+  DockerSandboxAdapter,
   E2BSandboxAdapter,
   InMemorySandboxAdapter,
+  MaboxHttpClient,
   MaboxSandboxAdapter,
   startNodeEnvBondServer,
 } from "../src/index.mjs";
@@ -479,4 +481,213 @@ test("Sandbox-Native Image Baking (E2B Template.build + Daytona snapshot.create 
   } finally {
     await maboxSrv.close();
   }
+});
+
+test("DockerSandboxAdapter enforces --network none for offline, host.docker.internal proxy rewrite for limited, native bake, and docker commit snapshots", async () => {
+  const calls = [];
+  const adapter = new DockerSandboxAdapter({
+    dockerBin: "docker",
+    defaultImage: "ubuntu:24.04",
+    repoPrefix: "openma-test",
+    useBuildx: true,
+    runner: async (bin, args) => {
+      calls.push([bin, args]);
+      if (args[0] === "run") return { stdout: "cid_abc123\n", stderr: "" };
+      if (args[0] === "exec" && args.includes("cat")) return { stdout: "from-docker-file", stderr: "" };
+      if (args[0] === "exec") return { stdout: "docker-ok\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+  });
+
+  const srv = await startNodeEnvBondServer({ adapter });
+  try {
+    // 1. /healthz exposes sandbox_native_bake + buildkit capabilities cleanly
+    const health = await fetch(`${srv.url}/healthz`).then((r) => r.json());
+    assert.equal(health.provider, "docker");
+    assert.equal(health.capabilities.sandbox_native_bake, true);
+    assert.equal(health.capabilities.buildkit, true);
+
+    // 2. Provision with Limited network_policy + host loopback egress_env -> rewrites 127.0.0.1 to host.docker.internal
+    const limitedProv = await postOp(srv.url, {
+      op: "provision",
+      template_id: "node:24-slim",
+      workspace_id: "ws_doc",
+      session_id: "s_limited",
+      mount_memory_stores: [],
+      network_policy: {
+        type: "limited",
+        allowed_hosts: ["api.github.com"],
+        allow_mcp_servers: true,
+        allow_package_managers: false,
+      },
+      egress_env: {
+        HTTP_PROXY: "http://127.0.0.1:49999",
+        OPENMA_EGRESS_GATEWAY_URL: "http://127.0.0.1:49999/_openma_egress/forward",
+        OPENMA_EGRESS_TOKEN: "oma_egress_demo",
+      },
+    });
+    assert.equal(limitedProv.status, 200);
+    const runLimited = calls.find(([, a]) => a[0] === "run");
+    assert.ok(runLimited, "docker run must be invoked");
+    assert.ok(runLimited[1].includes("--add-host"));
+    assert.ok(runLimited[1].includes("host.docker.internal:host-gateway"));
+    assert.ok(runLimited[1].includes("HTTP_PROXY=http://host.docker.internal:49999"));
+    assert.ok(
+      runLimited[1].includes(
+        "OPENMA_EGRESS_GATEWAY_URL=http://host.docker.internal:49999/_openma_egress/forward",
+      ),
+    );
+    assert.ok(!runLimited[1].includes("--network"));
+
+    // Claim + writeFile + readFile + exec + snapshot + destroy
+    const instId = limitedProv.body.instance_id;
+    const c1 = await postOp(srv.url, {
+      op: "claim_lease",
+      instance_id: instId,
+      expected_epoch: 0,
+      owner_id: "ctl",
+      ttl_ms: 30_000,
+    });
+    assert.equal(c1.status, 200);
+    const wr = await postOp(srv.url, {
+      op: "write_file",
+      instance_id: instId,
+      lease_epoch: 1,
+      path: "src/app.txt",
+      content_base64: Buffer.from("hello-docker", "utf8").toString("base64"),
+    });
+    assert.equal(wr.status, 200);
+    const rd = await postOp(srv.url, {
+      op: "read_file",
+      instance_id: instId,
+      lease_epoch: 1,
+      path: "src/app.txt",
+    });
+    assert.equal(rd.body.payload.content, "from-docker-file");
+    const ex = await postOp(srv.url, {
+      op: "exec_command",
+      instance_id: instId,
+      lease_epoch: 1,
+      command: "uname -a",
+      timeout_ms: 5000,
+    });
+    assert.equal(ex.body.payload.stdout, "docker-ok\n");
+    const snap = await postOp(srv.url, { op: "snapshot", instance_id: instId, lease_epoch: 1 });
+    assert.match(snap.body.payload.snapshot_id, /^docker:\/\/openma-test:/);
+
+    // 3. Provision with Offline network_policy -> enforces `--network none` with ZERO egress env vars!
+    calls.length = 0;
+    const offlineProv = await postOp(srv.url, {
+      op: "provision",
+      template_id: "ubuntu:24.04",
+      workspace_id: "ws_doc",
+      session_id: "s_offline",
+      mount_memory_stores: [],
+      network_policy: { type: "offline" },
+      egress_env: { HTTP_PROXY: "http://127.0.0.1:49999" },
+    });
+    assert.equal(offlineProv.status, 200);
+    const runOffline = calls.find(([, a]) => a[0] === "run");
+    const netIdx = runOffline[1].indexOf("--network");
+    assert.ok(netIdx >= 0 && runOffline[1][netIdx + 1] === "none");
+    assert.ok(!runOffline[1].includes("--add-host"));
+    assert.ok(!runOffline[1].some((arg) => arg.startsWith("HTTP_PROXY=")));
+
+    // 4. ResolveLayerStack drives native `docker buildx build --load`!
+    calls.length = 0;
+    const mat = await postOp(srv.url, {
+      op: "resolve_layer_stack",
+      workspace_id: "ws_doc",
+      strategy: "sandbox_native_first",
+      plan: {
+        strategy: "sandbox_native_first",
+        sandbox_native_available: true,
+        buildkit_available: true,
+        top_layer_key: "l0_base",
+        layers: [
+          {
+            kind: "base_image",
+            layer_key: "l0_base",
+            parent_layer_key: null,
+            descriptor: { image: "ubuntu:24.04" },
+          },
+        ],
+      },
+    });
+    assert.equal(mat.status, 200);
+    assert.equal(mat.body.payload.backend_used, "sandbox_native");
+    assert.match(mat.body.payload.artifact_ref, /^docker:\/\/openma-test:oma-l0_base/);
+    assert.ok(calls.some(([, a]) => a[0] === "buildx" && a.includes("--load")));
+
+    // 5. Snapshot backend uses `docker commit` + cleans up builder container
+    calls.length = 0;
+    const snapLayer = await adapter.buildLayer({
+      layer: { kind: "env_packages", layer_key: "l1_git", descriptor: { packages: { apt: ["git"] } } },
+      parentArtifactRef: "docker://openma-test:oma-l0_base",
+      backend: "snapshot",
+    });
+    assert.equal(snapLayer.backend, "snapshot");
+    assert.match(snapLayer.artifactRef, /^docker:\/\/openma-test:snap-l1_git/);
+    assert.ok(calls.some(([, a]) => a[0] === "commit"));
+    assert.ok(calls.some(([, a]) => a[0] === "rm" && a[1] === "-f"));
+  } finally {
+    await srv.close();
+  }
+});
+
+test("MaboxHttpClient speaks native /v1/sandboxes, /fork, /checkpoints, /exec, /files REST wire protocol", async () => {
+  const requests = [];
+  const client = new MaboxHttpClient({
+    baseUrl: "https://mabox.internal/",
+    apiKey: "mb_live_key",
+    tenant: "t_prod",
+    fetchImpl: async (url, init) => {
+      requests.push({
+        url,
+        method: init.method,
+        auth: init.headers.authorization,
+        body: init.body ? JSON.parse(init.body) : undefined,
+      });
+      if (url.endsWith("/v1/sandboxes")) {
+        return new Response(JSON.stringify({ sandboxId: "sb_1" }), { status: 200 });
+      }
+      if (url.endsWith("/checkpoints")) {
+        return new Response(JSON.stringify({ checkpointId: "cp_1" }), { status: 200 });
+      }
+      if (url.endsWith("/v1/sandboxes/fork")) {
+        return new Response(JSON.stringify({ sandboxId: "sb_2" }), { status: 200 });
+      }
+      if (url.endsWith("/exec")) {
+        return new Response(JSON.stringify({ exitCode: 0, stdout: "ok", stderr: "" }), { status: 200 });
+      }
+      if (url.includes("/files?path=")) {
+        return new Response(JSON.stringify({ content: "file-body" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+
+  const sb = await client.create({ image: "openma-base:latest" });
+  assert.equal(sb.sandboxId, "sb_1");
+  const cp = await client.checkpoint("sb_1", { name: "base" });
+  assert.equal(cp.checkpointId, "cp_1");
+  const forked = await client.fork({ sourceSandboxId: "sb_1", checkpointId: "cp_1", restore_mode: "disk" });
+  assert.equal(forked.sandboxId, "sb_2");
+  const execRes = await client.exec("sb_2", "echo hi", 5000);
+  assert.equal(execRes.stdout, "ok");
+  await client.writeFile("sb_2", "hello.txt", "world");
+  const content = await client.readFile("sb_2", "hello.txt");
+  assert.equal(content, "file-body");
+  await client.destroy("sb_2");
+
+  assert.equal(requests.length, 7);
+  for (const r of requests) {
+    assert.equal(r.auth, "Bearer mb_live_key");
+  }
+  assert.equal(requests[0].url, "https://mabox.internal/v1/sandboxes");
+  assert.equal(requests[0].body.tenant, "t_prod");
+  assert.equal(requests[2].url, "https://mabox.internal/v1/sandboxes/fork");
+  assert.equal(requests[2].body.restore_mode, "disk");
+  assert.equal(requests[6].method, "DELETE");
+  assert.equal(requests[6].url, "https://mabox.internal/v1/sandboxes/sb_2");
 });

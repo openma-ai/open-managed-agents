@@ -233,6 +233,20 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/sandbox_egress_gateway.ilvm",
+    emitArgs: ["--emit", "rust", "--adapter", "tokio", "--core-import", "openma_core::generated::sandbox_egress_gateway_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/sandbox_egress_gateway_v1.rs",
+        generatedFile: "sandbox_egress_gateway_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/sandbox_egress_gateway_v1_tokio.rs",
+        generatedFile: "sandbox_egress_gateway_v1_tokio.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/speculative_cow_exec.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -456,6 +470,20 @@ function checkIlvmZeroDrift() {
     run("ilvm", ["check", "crates/openma-core/src", "--purity-check"]);
 
     // Untruncated cross-ring ILVM product compose verification
+    runComposeProof(
+      "OuterBond: SandboxEgressGateway x VaultCredentialRotation",
+      "spec/protocols/bonds/sandbox_egress_gateway.ilvm",
+      "spec/protocols/kernel/vault_credential_rotation.ilvm",
+      120000,
+      "(!a.sandbox_saw_raw_secret && !a.forwarded_to_wrong_host && !a.connected_private_ip) && (!b.plaintext_exposed && ((b.status == Revoked) => !b.dek_sealed))",
+    );
+    runComposeProof(
+      "OuterBond: SandboxEgressGateway x EnvironmentBondLease",
+      "spec/protocols/bonds/sandbox_egress_gateway.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      50000,
+      "(!a.sandbox_saw_raw_secret && !a.connected_private_ip) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
+    );
     runComposeProof(
       "OuterBond: EnvironmentBuildCache x EnvironmentBondLease",
       "spec/protocols/bonds/environment_build_cache.ilvm",

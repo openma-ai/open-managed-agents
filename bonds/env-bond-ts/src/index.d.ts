@@ -240,6 +240,43 @@ export class GenericSandboxAdapter implements SandboxAdapter {
   destroy(instanceId: string): Promise<void>;
 }
 
+export class MaboxHttpClient {
+  constructor(opts: { baseUrl: string; apiKey?: string; tenant?: string; fetchImpl?: typeof fetch });
+  create(opts: Record<string, unknown>): Promise<Record<string, unknown>>;
+  fork(opts: Record<string, unknown>): Promise<Record<string, unknown>>;
+  checkpoint(sandboxId: string, opts?: Record<string, unknown>): Promise<{ checkpointId: string }>;
+  exec(sandboxId: string, command: string, timeoutMs?: number): Promise<SandboxExecResult>;
+  readFile(sandboxId: string, path: string): Promise<string>;
+  writeFile(sandboxId: string, path: string, content: string): Promise<void>;
+  destroy(sandboxId: string): Promise<void>;
+}
+
+export class DockerSandboxAdapter implements SandboxAdapter {
+  readonly providerName: string;
+  readonly capabilities: SandboxCapabilities;
+  constructor(opts?: {
+    dockerBin?: string;
+    defaultImage?: string;
+    repoPrefix?: string;
+    useBuildx?: boolean;
+    runner?: (bin: string, args: string[], opts?: Record<string, unknown>) => Promise<{ stdout: string; stderr: string }>;
+  });
+  buildRunArgs(opts: {
+    containerName: string;
+    image: string;
+    networkPolicy?: Record<string, unknown> | null;
+    egressEnv?: Record<string, string>;
+  }): string[];
+  bakeNativeLayer(opts: Record<string, unknown>): Promise<LayerBuildResult>;
+  buildLayer(opts: Record<string, unknown>): Promise<LayerBuildResult>;
+  createInstance(opts: Record<string, unknown>): Promise<{ metadata?: Record<string, unknown> }>;
+  execCommand(instanceId: string, command: string, timeoutMs: number): Promise<SandboxExecResult>;
+  readFile(instanceId: string, path: string): Promise<string>;
+  writeFile(instanceId: string, path: string, contentUtf8: string): Promise<{ bytesWritten: number }>;
+  snapshot(instanceId: string): Promise<{ snapshotId: string }>;
+  destroy(instanceId: string): Promise<void>;
+}
+
 export function renderDockerfileFromPlan(plan: Record<string, unknown>): string;
 
 export class EnvironmentBondBridge {

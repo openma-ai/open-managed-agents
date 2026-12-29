@@ -13,6 +13,7 @@ pub mod build_cache;
 pub mod generated;
 pub mod speculative_hs;
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -46,6 +47,7 @@ pub struct LocalEnvironmentBond {
     root: PathBuf,
     prep_backend: EnvPrepBackend,
     resolved_layers: Option<ResolvedLayerStack>,
+    egress_env: BTreeMap<String, String>,
     lease: Mutex<ebl::Machine<LocalLeaseOpaques>>,
 }
 
@@ -174,6 +176,7 @@ impl LocalEnvironmentBond {
             root: canonical,
             prep_backend: EnvPrepBackend::DirectLive,
             resolved_layers: None,
+            egress_env: BTreeMap::new(),
             lease: Mutex::new(lease_fsm),
         })
     }
@@ -279,8 +282,21 @@ impl LocalEnvironmentBond {
             root: canonical,
             prep_backend,
             resolved_layers,
+            egress_env: BTreeMap::new(),
             lease: Mutex::new(lease_fsm),
         })
+    }
+
+    /// Attaches zero-secret host-side Egress Proxy environment variables (`HTTP_PROXY`,
+    /// `HTTPS_PROXY`, `OPENMA_EGRESS_GATEWAY_URL`, `OPENMA_EGRESS_TOKEN`) injected into
+    /// sandbox shell commands (`INV-SEC4`).
+    pub fn with_egress_env(mut self, egress_env: BTreeMap<String, String>) -> Self {
+        self.egress_env = egress_env;
+        self
+    }
+
+    pub fn egress_env(&self) -> &BTreeMap<String, String> {
+        &self.egress_env
     }
 
     pub fn root(&self) -> &Path {
@@ -626,6 +642,7 @@ impl LocalEnvironmentBond {
                     .arg("-c")
                     .arg(cmd)
                     .current_dir(&self.root)
+                    .envs(&self.egress_env)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
@@ -795,6 +812,7 @@ impl Environment for LocalEnvironmentBond {
                     .arg("-c")
                     .arg(cmd)
                     .current_dir(&self.root)
+                    .envs(&self.egress_env)
                     .output()
                 {
                     Ok(out) => Self::format_cmd_output(action.id.clone(), out),

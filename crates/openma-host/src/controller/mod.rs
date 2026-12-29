@@ -39,6 +39,7 @@ use crate::admission::CompositeAdmissionHook;
 use crate::doorbell::SessionDoorbell;
 use crate::model_port::ModelPort;
 use crate::ports::{AdmissionHookPort, EnvironmentBondFactory, McpBondPort};
+use crate::vault::VaultService;
 use helpers::now_ms_raw;
 
 pub struct ControllerConfig {
@@ -160,6 +161,7 @@ pub struct EpisodeController {
     model_port: Arc<dyn ModelPort>,
     env_factory: Arc<dyn EnvironmentBondFactory>,
     admission: Arc<dyn AdmissionHookPort>,
+    vault: Option<Arc<VaultService>>,
     mcp_port: Option<Arc<dyn McpBondPort>>,
     mcp_wake: Arc<Notify>,
     mcp_ready_notify: Arc<Notify>,
@@ -192,6 +194,7 @@ impl EpisodeController {
             model_port,
             env_factory,
             admission,
+            vault: None,
             mcp_port: None,
             mcp_wake: Arc::new(Notify::new()),
             mcp_ready_notify: Arc::new(Notify::new()),
@@ -227,6 +230,13 @@ impl EpisodeController {
     /// Overrides the pluggable Governance / Billing Admission Hook evaluated before each LLM turn.
     pub fn with_admission_hook(mut self, admission: Arc<dyn AdmissionHookPort>) -> Self {
         self.admission = admission;
+        self
+    }
+
+    /// Attaches `VaultService` so per-session Host Egress Proxies can resolve host-bound
+    /// Vault credentials strictly on the host side (`INV-SEC4`).
+    pub fn with_vault(mut self, vault: Arc<VaultService>) -> Self {
+        self.vault = Some(vault);
         self
     }
 

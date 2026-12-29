@@ -72,6 +72,13 @@ pub struct MaterializedLayerSummary {
     pub single_flight_joins: usize,
 }
 
+/// Optional zero-secret Egress networking & proxy environment attached to a provisioned sandbox (`INV-SEC4`).
+#[derive(Debug, Clone, Default)]
+pub struct SandboxEgressAttachment {
+    pub network_policy: Option<openma_core::egress::EnvironmentNetworkPolicy>,
+    pub egress_env: BTreeMap<String, String>,
+}
+
 /// Factory port for provisioning & claiming an Environment Bond session.
 #[async_trait]
 pub trait EnvironmentBondFactory: Send + Sync {
@@ -110,6 +117,19 @@ pub trait EnvironmentBondFactory: Send + Sync {
             layers_hit: 0,
             single_flight_joins: 0,
         })
+    }
+
+    /// Provisions & claims a sandbox session with optional layer plan AND zero-secret Host Egress
+    /// Proxy attachment (`HTTP_PROXY`/`HTTPS_PROXY`/`OPENMA_EGRESS_GATEWAY_URL`, `INV-SEC4`).
+    async fn provision_and_claim_with_egress(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        plan: Option<&openma_core::env_layers::EnvLayerStackPlan>,
+        _egress: Option<SandboxEgressAttachment>,
+    ) -> Result<ProvisionedEnvironmentSession, String> {
+        self.provision_and_claim_with_plan(session_id, thread_id, plan)
+            .await
     }
 
     /// Eagerly materializes an `EnvLayerStackPlan` into the factory's Single-Flight layer cache

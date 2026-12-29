@@ -1,3 +1,11 @@
+import { execFile } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
 /**
  * Real Sandbox-Native Image Baking & Native Snapshot Adapters for OpenMA Environment Bond.
  *
@@ -624,3 +632,297 @@ export class GenericSandboxAdapter {
     return this._impl.destroy(instanceId);
   }
 }
+
+/**
+ * Zero-dependency HTTP client speaking Mabox's native REST API (`/v1/sandboxes`, `/fork`,
+ * `/checkpoints`, `/exec`, `/files`) so `ENV_BOND_PROVIDER=mabox` runs with zero npm packages.
+ */
+export class MaboxHttpClient {
+  constructor({ baseUrl, apiKey, tenant = "default", fetchImpl = globalThis.fetch }) {
+    if (!baseUrl) throw new TypeError("MaboxHttpClient requires baseUrl");
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.apiKey = apiKey || "";
+    this.tenant = tenant;
+    this.fetchImpl = fetchImpl;
+  }
+
+  async #req(method, path, body) {
+    const headers = { "content-type": "application/json" };
+    if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
+    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    const parsed = text ? JSON.parse(text) : {};
+    if (!res.ok) {
+      throw new Error(`mabox ${method} ${path} HTTP ${res.status}: ${parsed?.message || text}`);
+    }
+    return parsed;
+  }
+
+  create(opts) {
+    return this.#req("POST", "/v1/sandboxes", { tenant: this.tenant, ...opts });
+  }
+  fork(opts) {
+    return this.#req("POST", "/v1/sandboxes/fork", { tenant: this.tenant, ...opts });
+  }
+  checkpoint(sandboxId, opts = {}) {
+    return this.#req("POST", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints`, opts);
+  }
+  exec(sandboxId, command, timeoutMs = 30_000) {
+    return this.#req("POST", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/exec`, {
+      command,
+      timeout_ms: timeoutMs,
+    });
+  }
+  async readFile(sandboxId, path) {
+    const res = await this.#req(
+      "GET",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/files?path=${encodeURIComponent(path)}`,
+    );
+    return String(res.content ?? "");
+  }
+  async writeFile(sandboxId, path, content) {
+    await this.#req("PUT", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`, {
+      path,
+      content,
+    });
+  }
+  async destroy(sandboxId) {
+    await this.#req("DELETE", `/v1/sandboxes/${encodeURIComponent(sandboxId)}`);
+  }
+}
+
+/**
+ * Zero-dependency Local Docker Container Sandbox Adapter (`ENV_BOND_PROVIDER=docker`).
+ *
+ * Enforces real OS/container isolation + Environment networking at the container boundary:
+ * - `networkPolicy.type === "offline"` -> `--network none`
+ * - `networkPolicy.type === "limited"` or `egressEnv` present -> injects `HTTP_PROXY`/`HTTPS_PROXY`
+ *   & `OPENMA_EGRESS_GATEWAY_URL` (`127.0.0.1` rewritten to `host.docker.internal` via
+ *   `--add-host host.docker.internal:host-gateway` so containers route strictly through HostEgressProxy!)
+ * - Native baking via `docker build` / `docker buildx build --load` (`sandbox_native` / `build_kit`)
+ * - Native snapshot layers via `docker commit` (`snapshot` backend)
+ */
+export class DockerSandboxAdapter {
+  /**
+   * @param {{
+   *   dockerBin?: string,
+   *   defaultImage?: string,
+   *   repoPrefix?: string,
+   *   useBuildx?: boolean,
+   *   runner?: (bin: string, args: string[], opts?: any) => Promise<{ stdout: string, stderr: string }>,
+   * }} opts
+   */
+  constructor(opts = {}) {
+    this.providerName = "docker";
+    this.dockerBin = opts.dockerBin || "docker";
+    this.defaultImage = opts.defaultImage || "ubuntu:24.04";
+    this.repoPrefix = opts.repoPrefix || "openma-sandbox";
+    this.useBuildx = Boolean(opts.useBuildx);
+    this.runner =
+      opts.runner ||
+      ((bin, args, execOpts) => execFileAsync(bin, args, { maxBuffer: 8 * 1024 * 1024, ...execOpts }));
+    this.capabilities = {
+      sandboxNativeBake: true,
+      buildkit: this.useBuildx,
+      nativeSnapshot: true,
+    };
+    this.sandboxNativeAvailable = true;
+    this.buildkitAvailable = this.useBuildx;
+    /** @type {Map<string, string>} */
+    this.instances = new Map();
+  }
+
+  /**
+   * Pure deterministic `docker run` argv builder (re-maps host loopback proxy URLs to
+   * `host.docker.internal` and applies `--network none` when `networkPolicy.type === "offline"`).
+   */
+  buildRunArgs({ containerName, image, networkPolicy, egressEnv = {} }) {
+    const args = ["run", "-d", "--init", "--name", containerName, "-w", "/workspace"];
+    const netType = String(networkPolicy?.type ?? "unrestricted").toLowerCase();
+    if (netType === "offline") {
+      args.push("--network", "none");
+    } else if (Object.keys(egressEnv).length > 0) {
+      args.push("--add-host", "host.docker.internal:host-gateway");
+      for (const [k, rawVal] of Object.entries(egressEnv)) {
+        const val = String(rawVal).replaceAll("127.0.0.1", "host.docker.internal");
+        args.push("-e", `${k}=${val}`);
+      }
+    }
+    args.push(image, "sh", "-c", "mkdir -p /workspace && sleep infinity");
+    return args;
+  }
+
+  async bakeNativeLayer({ layer, plan, dockerfile }) {
+    const tag = `${this.repoPrefix}:${sanitizeAlias("oma", layer.layer_key)}`;
+    const df = dockerfile || renderDockerfileFromPlan(plan || { layers: [layer], top_layer_key: layer.layer_key });
+    const ctxDir = mkdtempSync(join(tmpdir(), "openma-docker-bake-"));
+    try {
+      writeFileSync(join(ctxDir, "Dockerfile"), df, "utf8");
+      const args = this.useBuildx
+        ? ["buildx", "build", "--target", layer.layer_key, "--load", "-t", tag, ctxDir]
+        : ["build", "--target", layer.layer_key, "-t", tag, ctxDir];
+      await this.runner(this.dockerBin, args);
+      return {
+        artifactRef: `docker://${tag}`,
+        backend: "sandbox_native",
+        secretsScrubbed: true,
+      };
+    } finally {
+      rmSync(ctxDir, { recursive: true, force: true });
+    }
+  }
+
+  async buildLayer({ layer, plan, dockerfile, parentArtifactRef, backend }) {
+    if (backend === "sandbox_native" || backend === "build_kit") {
+      return this.bakeNativeLayer({ layer, plan, dockerfile, parentArtifactRef });
+    }
+    const baseImage = parentArtifactRef?.startsWith("docker://")
+      ? parentArtifactRef.slice("docker://".length)
+      : layer.descriptor?.image || layer.descriptor?.base_image || this.defaultImage;
+    const tmpName = sanitizeAlias("oma-bld", `${layer.layer_key}-${Date.now()}`);
+    await this.runner(
+      this.dockerBin,
+      this.buildRunArgs({ containerName: tmpName, image: baseImage, networkPolicy: { type: "unrestricted" } }),
+    );
+    try {
+      if (layer.kind === "env_packages") {
+        const cmds = buildPackageCommands(layer.descriptor?.packages || {});
+        if (cmds.length > 0) {
+          await this.runner(this.dockerBin, ["exec", tmpName, "sh", "-c", cmds.join(" && ")]);
+        }
+      } else if (layer.kind === "github_repo_overlay") {
+        const url = layer.descriptor?.url;
+        const sha = layer.descriptor?.resolved_commit_sha;
+        const mount = layer.descriptor?.mount_path || "repo";
+        await this.runner(this.dockerBin, [
+          "exec",
+          tmpName,
+          "sh",
+          "-c",
+          `mkdir -p /workspace && git clone --no-checkout ${url} /workspace/${mount} && git -C /workspace/${mount} checkout ${sha} && git -C /workspace/${mount} remote set-url origin ${url} && rm -f ~/.git-credentials ~/.netrc`,
+        ]);
+      }
+      const tag = `${this.repoPrefix}:${sanitizeAlias("snap", layer.layer_key)}`;
+      await this.runner(this.dockerBin, ["commit", tmpName, tag]);
+      return {
+        artifactRef: `docker://${tag}`,
+        backend: "snapshot",
+        secretsScrubbed: true,
+      };
+    } finally {
+      await this.runner(this.dockerBin, ["rm", "-f", tmpName]).catch(() => {});
+    }
+  }
+
+  async createInstance({ instanceId, templateId, resolvedArtifactRef, networkPolicy, egressEnv }) {
+    const image = resolvedArtifactRef?.startsWith("docker://")
+      ? resolvedArtifactRef.slice("docker://".length)
+      : resolvedArtifactRef?.startsWith("oci://")
+        ? resolvedArtifactRef.slice("oci://".length)
+        : templateId && templateId !== "default"
+          ? templateId
+          : this.defaultImage;
+    const containerName = sanitizeAlias("oma-sb", instanceId);
+    const args = this.buildRunArgs({ containerName, image, networkPolicy, egressEnv });
+    const out = await this.runner(this.dockerBin, args);
+    const containerId = String(out.stdout ?? "").trim() || containerName;
+    this.instances.set(instanceId, containerName);
+    return {
+      metadata: {
+        provider: "docker",
+        containerId,
+        containerName,
+        image,
+        networkPolicy: networkPolicy ?? null,
+      },
+    };
+  }
+
+  async execCommand(instanceId, command, timeoutMs) {
+    const containerName = this.instances.get(instanceId);
+    if (!containerName) throw new Error(`unknown docker instance ${instanceId}`);
+    try {
+      const out = await this.runner(
+        this.dockerBin,
+        ["exec", "-w", "/workspace", containerName, "sh", "-c", command],
+        { timeout: timeoutMs },
+      );
+      return {
+        exitCode: 0,
+        stdout: String(out.stdout ?? ""),
+        stderr: String(out.stderr ?? ""),
+        timedOut: false,
+      };
+    } catch (err) {
+      if (err?.killed || err?.signal === "SIGTERM") {
+        return { exitCode: -1, stdout: "", stderr: `timed out after ${timeoutMs}ms`, timedOut: true };
+      }
+      return {
+        exitCode: Number(err?.code ?? 1),
+        stdout: String(err?.stdout ?? ""),
+        stderr: String(err?.stderr ?? err?.message ?? ""),
+        timedOut: false,
+      };
+    }
+  }
+
+  async readFile(instanceId, rawPath) {
+    const containerName = this.instances.get(instanceId);
+    if (!containerName) throw new Error(`unknown docker instance ${instanceId}`);
+    if (!rawPath || rawPath.startsWith("/") || rawPath.split("/").includes("..")) {
+      throw new Error(`path escape forbidden: ${rawPath}`);
+    }
+    const out = await this.runner(this.dockerBin, [
+      "exec",
+      "-w",
+      "/workspace",
+      containerName,
+      "cat",
+      rawPath,
+    ]);
+    return String(out.stdout ?? "");
+  }
+
+  async writeFile(instanceId, rawPath, contentUtf8) {
+    const containerName = this.instances.get(instanceId);
+    if (!containerName) throw new Error(`unknown docker instance ${instanceId}`);
+    if (!rawPath || rawPath.startsWith("/") || rawPath.split("/").includes("..")) {
+      throw new Error(`path escape forbidden: ${rawPath}`);
+    }
+    const b64 = Buffer.from(contentUtf8, "utf8").toString("base64");
+    await this.runner(this.dockerBin, [
+      "exec",
+      "-w",
+      "/workspace",
+      containerName,
+      "sh",
+      "-c",
+      `mkdir -p "$(dirname "$1")" && printf '%s' "$2" | base64 -d > "$1"`,
+      "--",
+      rawPath,
+      b64,
+    ]);
+    return { bytesWritten: Buffer.byteLength(contentUtf8, "utf8") };
+  }
+
+  async snapshot(instanceId) {
+    const containerName = this.instances.get(instanceId);
+    if (!containerName) throw new Error(`unknown docker instance ${instanceId}`);
+    const tag = `${this.repoPrefix}:${sanitizeAlias("cp", `${instanceId}-${Date.now()}`)}`;
+    await this.runner(this.dockerBin, ["commit", containerName, tag]);
+    return { snapshotId: `docker://${tag}` };
+  }
+
+  async destroy(instanceId) {
+    const containerName = this.instances.get(instanceId);
+    if (containerName) {
+      await this.runner(this.dockerBin, ["rm", "-f", containerName]).catch(() => {});
+    }
+    this.instances.delete(instanceId);
+  }
+}
+

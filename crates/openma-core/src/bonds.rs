@@ -92,6 +92,10 @@ pub enum EnvironmentBondRequest {
         layer_plan: Option<EnvLayerStackPlan>,
         #[serde(default)]
         resolved_artifact_ref: Option<String>,
+        #[serde(default)]
+        network_policy: Option<crate::egress::EnvironmentNetworkPolicy>,
+        #[serde(default)]
+        egress_env: BTreeMap<String, String>,
     },
     ClaimLease {
         instance_id: String,
