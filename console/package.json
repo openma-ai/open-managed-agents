@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "pnpm --filter @openma/console-engine test",
+    "test": "pnpm --filter @openma/console-engine test && node web/test/console-web-e2e.mjs",
     "typecheck": "pnpm -r typecheck",
     "build": "pnpm --filter @openma/console-web build"
   }

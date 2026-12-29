@@ -9,15 +9,24 @@ import {
   OpenMatterBondPluginUi,
   ServerToolBondPluginUi,
   createApiKeyAuthPluginUi,
+  createBffCookieAuthPluginUi,
+  createOidcCookieAuthPluginUi,
 } from "./plugins/builtin.tsx";
+import type { AuthPluginUi } from "./plugins/types.ts";
+
+function envVar(key: string): string | undefined {
+  return (import.meta as { env?: Record<string, string | undefined> }).env?.[key]?.trim() || undefined;
+}
+
+function queryParam(key: string): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  return new URLSearchParams(window.location.search).get(key)?.trim() || undefined;
+}
 
 function resolveApiBaseUrl(): string | undefined {
-  const envUrl = (import.meta as { env?: Record<string, string | undefined> }).env
-    ?.VITE_OPENMA_API_URL?.trim();
-  if (typeof window !== "undefined") {
-    const queryApi = new URLSearchParams(window.location.search).get("api")?.trim();
-    if (queryApi) return queryApi;
-  }
+  const queryApi = queryParam("api");
+  if (queryApi) return queryApi;
+  const envUrl = envVar("VITE_OPENMA_API_URL");
   if (!envUrl) return undefined;
   if (envUrl === "same-origin") {
     return typeof window !== "undefined" ? window.location.origin : "";
@@ -25,17 +34,37 @@ function resolveApiBaseUrl(): string | undefined {
   return envUrl;
 }
 
-function resolveApiKey(): string | undefined {
-  if (typeof window !== "undefined") {
-    const queryKey = new URLSearchParams(window.location.search).get("apiKey")?.trim();
-    if (queryKey) return queryKey;
+function resolveAuthPlugin(apiBaseUrl?: string): AuthPluginUi {
+  const mode = (queryParam("auth") ?? envVar("VITE_OPENMA_AUTH_MODE") ?? "apikey").toLowerCase();
+  const workspaceId = queryParam("workspace") ?? envVar("VITE_OPENMA_WORKSPACE") ?? "default";
+
+  if (mode === "oidc") {
+    return createOidcCookieAuthPluginUi(
+      queryParam("oidcIssuer") ?? envVar("VITE_OPENMA_OIDC_ISSUER") ?? "https://auth.example.com",
+      queryParam("oidcClientId") ?? envVar("VITE_OPENMA_OIDC_CLIENT_ID") ?? "openma-console",
+      {
+        initialToken: queryParam("token") ?? envVar("VITE_OPENMA_OIDC_TOKEN"),
+        workspaceId,
+      },
+    );
   }
-  const envKey = (import.meta as { env?: Record<string, string | undefined> }).env
-    ?.VITE_OPENMA_API_KEY?.trim();
-  return envKey || undefined;
+
+  if (mode === "bff" || mode === "cookie") {
+    return createBffCookieAuthPluginUi({
+      baseUrl: queryParam("bff") ?? envVar("VITE_OPENMA_BFF_URL") ?? apiBaseUrl ?? "",
+      sessionPath: envVar("VITE_OPENMA_BFF_SESSION_PATH"),
+      signInPath: envVar("VITE_OPENMA_BFF_SIGNIN_PATH"),
+      signOutPath: envVar("VITE_OPENMA_BFF_SIGNOUT_PATH"),
+      workspaceId,
+    });
+  }
+
+  const apiKey = queryParam("apiKey") ?? envVar("VITE_OPENMA_API_KEY") ?? "oma_dev_local";
+  return createApiKeyAuthPluginUi(apiKey, workspaceId);
 }
 
-const authPlugin = createApiKeyAuthPluginUi(resolveApiKey());
+const apiBaseUrl = resolveApiBaseUrl();
+const authPlugin = resolveAuthPlugin(apiBaseUrl);
 const bondPlugins = [
   OpenMatterBondPluginUi,
   EnvironmentBondPluginUi,
@@ -43,7 +72,6 @@ const bondPlugins = [
   CodeModeBondPluginUi,
   ServerToolBondPluginUi,
 ];
-const apiBaseUrl = resolveApiBaseUrl();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

@@ -220,6 +220,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/auth/session", get(get_auth_session))
         .route(
             "/v1/governance/quota",
             get(get_workspace_quota)
@@ -525,6 +526,26 @@ pub(super) fn map_storage_err(err: StorageError) -> Response {
 
 pub(super) fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthPrincipal, Response> {
     state.auth.authenticate(headers).map_err(map_auth_err)
+}
+
+async fn get_auth_session(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "authenticated": true,
+            "workspace_id": principal.workspace_id,
+            "subject_id": principal.subject_id,
+            "scopes": principal.scopes,
+        })),
+    )
+        .into_response()
 }
 
 async fn healthz() -> impl IntoResponse {

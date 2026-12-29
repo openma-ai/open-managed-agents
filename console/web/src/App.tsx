@@ -335,6 +335,7 @@ function createEngineBridge(
     ? makeHttpSessionTransportLayer({
         baseUrl: apiBaseUrl,
         sessionId,
+        credentials: authPlugin.credentials,
         nextMessagePayload: () => ({ text: pendingText }),
         onEventsReceived: mergeEvents,
         onPreviewFrames: applyPreviewFrames,
@@ -512,7 +513,11 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
     () => createControlPlaneStore(authPlugin, apiBaseUrl),
     [authPlugin, apiBaseUrl],
   );
-  const cpState = useSyncExternalStore(controlPlane.subscribe, controlPlane.getState);
+  const cpState = useSyncExternalStore(
+    controlPlane.subscribe,
+    controlPlane.getState,
+    controlPlane.getState,
+  );
 
   const resourcesStore = useMemo(
     () => createKernelResourcesStore({ authLayer: authPlugin.layer, apiBaseUrl }),
@@ -521,16 +526,21 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const resourcesState = useSyncExternalStore(
     resourcesStore.subscribe,
     resourcesStore.getState,
+    resourcesStore.getState,
   );
 
   const bridge = useMemo(
     () => createEngineBridge(activeSessionId, authPlugin, bondPlugins, apiBaseUrl),
     [activeSessionId, authPlugin, bondPlugins, apiBaseUrl],
   );
-  const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot);
-  const events = useSyncExternalStore(bridge.subscribe, bridge.getEvents);
-  const previewState = useSyncExternalStore(bridge.subscribe, bridge.getPreviewState);
-  const cursor = useSyncExternalStore(bridge.subscribe, bridge.getCursor);
+  const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot, bridge.getSnapshot);
+  const events = useSyncExternalStore(bridge.subscribe, bridge.getEvents, bridge.getEvents);
+  const previewState = useSyncExternalStore(
+    bridge.subscribe,
+    bridge.getPreviewState,
+    bridge.getPreviewState,
+  );
+  const cursor = useSyncExternalStore(bridge.subscribe, bridge.getCursor, bridge.getCursor);
   const state = snapshot.machine.state;
   const turns = useMemo(
     () => projectEventsToTurns(events, previewState),
@@ -587,6 +597,10 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
     bridge.run((h) => h.authenticateFromPlugin);
     controlPlane.refresh();
     void resourcesStore.refreshAll();
+  };
+
+  const handleSignOut = () => {
+    bridge.run((h) => h.expireAuth);
   };
 
   const handleConnect = () => {
@@ -857,7 +871,7 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                 status={streamStatusTone(state.stream)}
                 label={`Stream · ${state.stream}`}
               />
-              {authPlugin.renderBadge(handleAuthenticate, state.auth)}
+              {authPlugin.renderBadge(handleAuthenticate, state.auth, handleSignOut)}
             </div>
           </header>
 

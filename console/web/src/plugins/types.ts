@@ -6,7 +6,13 @@ export interface AuthPluginUi {
   readonly id: string;
   readonly label: string;
   readonly layer: Layer.Layer<AuthPlugin>;
-  readonly renderBadge: (onAuthenticate: () => void, status: string) => ReactNode;
+  /** Optional Fetch credentials mode (e.g. `"include"` for HttpOnly Cookie BFF plugins). */
+  readonly credentials?: RequestCredentials;
+  readonly renderBadge: (
+    onAuthenticate: () => void,
+    status: string,
+    onSignOut?: () => void,
+  ) => ReactNode;
 }
 
 export interface BondPluginUi {

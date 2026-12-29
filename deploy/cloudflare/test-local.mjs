@@ -1230,8 +1230,87 @@ async function main() {
   );
   assert.equal(blockedSess.status, 429);
 
+  // Production multi-shell auth parity: HS256 JWT Bearer + HttpOnly Cookie + TrustedProxy HMAC + `/v1/auth/session`
+  const { createHmac } = await import("node:crypto");
+  const signHs256 = (secret, claims) => {
+    const b64u = (v) =>
+      Buffer.from(JSON.stringify(v), "utf8").toString("base64url");
+    const head = b64u({ alg: "HS256", typ: "JWT" });
+    const body = b64u(claims);
+    const sig = createHmac("sha256", secret).update(`${head}.${body}`).digest("base64url");
+    return `${head}.${body}.${sig}`;
+  };
+  const cfJwtSecret = "cf-jwt-test-secret";
+  const cfProxySecret = "cf-bff-proxy-secret";
+  const cfAuthEnv = {
+    ...env,
+    OPENMA_AUTH_JWT_SECRET: cfJwtSecret,
+    OPENMA_AUTH_JWT_ISSUER: "https://sso.openma.ai",
+    OPENMA_AUTH_JWT_AUDIENCE: "openma-console",
+    OPENMA_AUTH_PROXY_SECRET: cfProxySecret,
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cfJwt = signHs256(cfJwtSecret, {
+    sub: "oidc_cf_user",
+    iss: "https://sso.openma.ai",
+    aud: "openma-console",
+    org_id: "ws_oidc_cf",
+    exp: nowSec + 300,
+  });
+  const cfJwtRes = await worker.fetch(
+    new Request("https://cf.test/v1/auth/session", {
+      headers: { authorization: `Bearer ${cfJwt}` },
+    }),
+    cfAuthEnv,
+    execCtx,
+  );
+  assert.equal(cfJwtRes.status, 200);
+  const cfJwtBody = await cfJwtRes.json();
+  assert.equal(cfJwtBody.subject_id, "oidc_cf_user");
+  assert.equal(cfJwtBody.workspace_id, "ws_oidc_cf");
+
+  const cfCookieRes = await worker.fetch(
+    new Request("https://cf.test/v1/auth/session", {
+      headers: { cookie: `better-auth.session_token=${cfJwt}` },
+    }),
+    cfAuthEnv,
+    execCtx,
+  );
+  assert.equal(cfCookieRes.status, 200);
+
+  const cfBadJwtRes = await worker.fetch(
+    new Request("https://cf.test/v1/auth/session", {
+      headers: { authorization: `Bearer ${signHs256("wrong", { sub: "x", exp: nowSec + 300 })}` },
+    }),
+    cfAuthEnv,
+    execCtx,
+  );
+  assert.equal(cfBadJwtRes.status, 401);
+
+  const cfProxyExp = nowSec + 120;
+  const cfProxySig = createHmac("sha256", cfProxySecret)
+    .update(`cf_bff_user|ws_cf_bff|${cfProxyExp}|*`)
+    .digest("hex");
+  const cfProxyRes = await worker.fetch(
+    new Request("https://cf.test/v1/auth/session", {
+      headers: {
+        "x-openma-proxy-subject": "cf_bff_user",
+        "x-openma-proxy-workspace": "ws_cf_bff",
+        "x-openma-proxy-exp": String(cfProxyExp),
+        "x-openma-proxy-scopes": "*",
+        "x-openma-proxy-signature": cfProxySig,
+      },
+    }),
+    cfAuthEnv,
+    execCtx,
+  );
+  assert.equal(cfProxyRes.status, 200);
+  const cfProxyBody = await cfProxyRes.json();
+  assert.equal(cfProxyBody.subject_id, "cf_bff_user");
+  assert.equal(cfProxyBody.workspace_id, "ws_cf_bff");
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok`,
   );
 }
 

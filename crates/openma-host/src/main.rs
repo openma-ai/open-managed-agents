@@ -29,7 +29,7 @@ use openma_bond_server_tool::ServerToolPolicy;
 use openma_core::llm::LlmWireProvider;
 use openma_core::schema::{SqlDialect, try_render_v2_kernel_ddl};
 use openma_host::api::{AppState, build_router};
-use openma_host::auth::ApiKeyAuthShell;
+use openma_host::auth::{ApiKeyAuthShell, CompositeAuthShell};
 use openma_host::blob_s3::resolve_blob_store_from_env;
 #[cfg(feature = "bond-code-mode")]
 use openma_host::bond_adapters::CodeModeBondPortAdapter;
@@ -666,7 +666,7 @@ async fn main() {
     }
 
     let storage = stores.storage;
-    let auth = Arc::new(ApiKeyAuthShell::new().with_key(&api_key, "default", "operator"));
+    let auth = Arc::new(CompositeAuthShell::from_env(&api_key, "default"));
     let fallback_blob_dir = workdir.join(".openma-blobs");
     let blob_store = resolve_blob_store_from_env(Some(&fallback_blob_dir));
     #[allow(unused_mut)]
