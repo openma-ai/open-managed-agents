@@ -1,0 +1,107 @@
+# Open Managed Agents v2 — One-Command Self-Hosted Production Stack
+#
+# Quickstart:
+#   OPENMA_API_KEY=oma_prod_change_me ANTHROPIC_API_KEY=sk-ant-... docker compose up -d --build
+#   # API + SSE:   http://127.0.0.1:8787/healthz
+#   # Console Web: http://127.0.0.1:8080/
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-openma}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-openma_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-openma_v2}
+    volumes:
+      - openma_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-openma} -d ${POSTGRES_DB:-openma_v2}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  env-bond:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.env-bond
+    restart: unless-stopped
+    environment:
+      ENV_BOND_HOST: "0.0.0.0"
+      ENV_BOND_PORT: "4100"
+      ENV_BOND_PROVIDER: "${ENV_BOND_PROVIDER:-local}"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4100/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  openma-host:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      env-bond:
+        condition: service_healthy
+    command:
+      - "--role"
+      - "all"
+      - "--bind"
+      - "0.0.0.0:8787"
+      - "--db"
+      - "postgres://${POSTGRES_USER:-openma}:${POSTGRES_PASSWORD:-openma_dev_password}@postgres:5432/${POSTGRES_DB:-openma_v2}"
+      - "--api-key"
+      - "${OPENMA_API_KEY:-oma_dev_local}"
+      - "--env-bond-url"
+      - "http://env-bond:4100"
+      - "--workdir"
+      - "/var/lib/openma/workdirs"
+    environment:
+      OPENMA_LLM_PROVIDER: "${OPENMA_LLM_PROVIDER:-local-demo}"
+      OPENMA_LLM_MODEL: "${OPENMA_LLM_MODEL:-local-demo-v2}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      OPENMA_VAULT_KEK: "${OPENMA_VAULT_KEK:-}"
+      OPENMA_AUTH_JWKS_URL: "${OPENMA_AUTH_JWKS_URL:-}"
+      OPENMA_AUTH_JWT_ISSUER: "${OPENMA_AUTH_JWT_ISSUER:-}"
+      OPENMA_AUTH_JWT_AUDIENCE: "${OPENMA_AUTH_JWT_AUDIENCE:-}"
+      OPENMA_AUTH_JWT_SECRET: "${OPENMA_AUTH_JWT_SECRET:-}"
+      OPENMA_AUTH_PROXY_SECRET: "${OPENMA_AUTH_PROXY_SECRET:-}"
+      OPENMA_S3_ENDPOINT: "${OPENMA_S3_ENDPOINT:-}"
+      OPENMA_S3_BUCKET: "${OPENMA_S3_BUCKET:-}"
+      OPENMA_S3_REGION: "${OPENMA_S3_REGION:-auto}"
+      OPENMA_S3_ACCESS_KEY_ID: "${OPENMA_S3_ACCESS_KEY_ID:-}"
+      OPENMA_S3_SECRET_ACCESS_KEY: "${OPENMA_S3_SECRET_ACCESS_KEY:-}"
+    ports:
+      - "${OPENMA_PORT:-8787}:8787"
+    volumes:
+      - openma_workdirs:/var/lib/openma/workdirs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  console-web:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.console
+    restart: unless-stopped
+    depends_on:
+      openma-host:
+        condition: service_healthy
+    ports:
+      - "${OPENMA_CONSOLE_PORT:-8080}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/healthz >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 6
+
+volumes:
+  openma_pgdata:
+  openma_workdirs:

@@ -1,0 +1,142 @@
+name: OpenMA v2 Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run release tag label (does not publish GitHub Release or push GHCR)"
+        required: false
+        default: "v2.0.0-dryrun"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  verify-and-pack-npm:
+    name: Pack & Verify @open-managed-agents/{sdk,cli}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify zero-dependency package manifests and tarballs
+        run: |
+          mkdir -p dist/npm
+          (cd packages/sdk && npm pack --pack-destination ../../dist/npm)
+          (cd packages/cli && npm pack --pack-destination ../../dist/npm)
+          ls -lh dist/npm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarballs
+          path: dist/npm/*.tgz
+
+  build-binaries:
+    name: Build openma-host (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release openma-host binary
+        run: cargo build --release --locked -p openma-host --target ${{ matrix.target }}
+      - name: Package release archive & SHA-256
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-${{ inputs.tag || 'v2.0.0-dryrun' }}}"
+          mkdir -p dist/bin
+          ARCHIVE="openma-host-${TAG}-${{ matrix.target }}.tar.gz"
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/bin/${ARCHIVE}" openma-host
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist/bin && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          else
+            (cd dist/bin && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openma-host-${{ matrix.target }}
+          path: dist/bin/*
+
+  build-docker:
+    name: Build & Push GHCR Container Images
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: openma-host
+            dockerfile: Dockerfile
+          - name: openma-env-bond
+            dockerfile: deploy/docker/Dockerfile.env-bond
+          - name: openma-console
+            dockerfile: deploy/docker/Dockerfile.console
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      - name: Build (and push on v* tag) container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  github-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-and-pack-npm, build-binaries, build-docker]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum *.tar.gz *.tgz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.tar.gz.sha256
+            release-assets/*.tgz
+            release-assets/SHA256SUMS.txt
