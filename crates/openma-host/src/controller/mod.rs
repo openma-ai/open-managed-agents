@@ -8,6 +8,10 @@
 //!
 //! Modularized cleanly across focused sub-modules:
 //! - `episode`: main leased episode execution loop (`execute_claimed_episode`)
+//! - `step_monitor`: online ILVM `episode_step_v1::Machine` RV guard (`OnViolation::FailFast`)
+//! - `dispatch`: single-action & `ScoreboardDag` bundle dispatch arms
+//! - `egress_env`: Single-Flight `environment_build` provisioning & `HostEgressProxy` RAII binding
+//! - `settle`: pre-inference compaction cutover (`INV-S11`) & post-loop CAS #5 settlement
 //! - `compaction`: dual-mode compaction (`SyncOnly` / `HybridAsync`) + ILVM `cold_offload_pipeline_v1` auto-offload
 //! - `tools`: MCP catalog warmup, external result hot-wait/reconcile, memory/env execution, `ScoreboardDag`
 //! - `delegation`: Multi-Thread Sub-Agent delegation + unified isolated child-thread runtime (`depth=1`)
@@ -16,9 +20,13 @@
 
 mod compaction;
 mod delegation;
+mod dispatch;
+mod egress_env;
 mod episode;
 mod helpers;
 mod outcome;
+mod settle;
+mod step_monitor;
 mod tools;
 
 pub use compaction::{CompactionSummarizer, DeterministicCompactionSummarizer};

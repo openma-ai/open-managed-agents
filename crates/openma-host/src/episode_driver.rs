@@ -206,7 +206,9 @@ impl HostEpisodeStepPort {
     }
 
     fn next_id(&self, prefix: &str) -> String {
-        let n = self.id_seq.fetch_add(1, Ordering::Relaxed);
+        static GLOBAL_STEP_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+        let _ = self.id_seq.fetch_add(1, Ordering::Relaxed);
+        let n = GLOBAL_STEP_ID_SEQ.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}_{}_{}", now_ms(), n)
     }
 }

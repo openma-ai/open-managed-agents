@@ -62,9 +62,13 @@ for (const filename of [
   "wakeup-port.mjs",
   "seekable-zstd.mjs",
   "blob-port.mjs",
+  "auth-shell.mjs",
+  "routes-control-plane.mjs",
+  "routes-resources.mjs",
   "kernel-app.mjs",
   "episode-step-fsm.mjs",
   "cold-offload-fsm.mjs",
+  "jwks-cache-fsm.mjs",
   "controller-loop.mjs",
 ]) {
   const sharedSrc = readFileSync(resolve(ROOT, "deploy/shared", filename), "utf8");
