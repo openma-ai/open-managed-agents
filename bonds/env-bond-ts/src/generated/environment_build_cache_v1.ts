@@ -9,12 +9,13 @@ export interface OpaqueTypes {
   LayerArtifact: unknown;
 }
 
-export type BuildBackend = "Unselected" | "BuildKit" | "Snapshot";
-export type BuildStrategy = "BuildKitFirst" | "SnapshotFirst";
+export type BuildBackend = "Unselected" | "SandboxNative" | "BuildKit" | "Snapshot";
+export type BuildStrategy = "SandboxNativeFirst" | "BuildKitFirst" | "SnapshotFirst";
 export type LayerState = "Absent" | "ResolvingParent" | "Building" | "Committing" | "Ready" | "Failed";
 
 export interface EnvironmentBuildCache<O extends OpaqueTypes = OpaqueTypes> {
   strategy: BuildStrategy;
+  sandbox_native_available: boolean;
   buildkit_available: boolean;
   backend_used: BuildBackend;
   state: LayerState;
@@ -31,7 +32,8 @@ export interface EnvironmentBuildCache<O extends OpaqueTypes = OpaqueTypes> {
 
 export function initialState<O extends OpaqueTypes = OpaqueTypes>(): EnvironmentBuildCache<O> {
   return {
-    strategy: "BuildKitFirst",
+    strategy: "SandboxNativeFirst",
+    sandbox_native_available: false,
     buildkit_available: true,
     backend_used: "Unselected",
     state: "Absent",
@@ -59,8 +61,8 @@ export function checkInvariants<O extends OpaqueTypes = OpaqueTypes>(state: Envi
   if (!((!((((state.state === "Building") || (state.state === "Committing")) || (state.state === "Ready"))) || ((state.parent_ready && (state.backend_used !== "Unselected")))))) {
     return { id: "INV_EBC_PARENT_BEFORE_BUILD", description: "A layer never enters Building, Committing, or Ready before its parent layer is Ready and a concrete backend is bound" };
   }
-  if (!((!((((state.state === "Building") || (state.state === "Committing")) || (state.state === "Ready"))) || (((!(((state.strategy === "BuildKitFirst") && state.buildkit_available)) || ((state.backend_used === "BuildKit"))) && (!((((state.strategy === "BuildKitFirst") && !(state.buildkit_available)) || (state.strategy === "SnapshotFirst"))) || ((state.backend_used === "Snapshot")))))))) {
-    return { id: "INV_EBC_STRATEGY_RESPECTED", description: "BuildKitFirst uses BuildKit iff available and falls back to Snapshot otherwise; SnapshotFirst always uses Snapshot" };
+  if (!((!((((state.state === "Building") || (state.state === "Committing")) || (state.state === "Ready"))) || ((((!((((state.strategy === "SandboxNativeFirst") && state.sandbox_native_available) || (((state.strategy === "BuildKitFirst") && !(state.buildkit_available)) && state.sandbox_native_available))) || ((state.backend_used === "SandboxNative"))) && (!((((state.strategy === "BuildKitFirst") && state.buildkit_available) || (((state.strategy === "SandboxNativeFirst") && !(state.sandbox_native_available)) && state.buildkit_available))) || ((state.backend_used === "BuildKit")))) && (!(((state.strategy === "SnapshotFirst") || (!(state.sandbox_native_available) && !(state.buildkit_available)))) || ((state.backend_used === "Snapshot")))))))) {
+    return { id: "INV_EBC_STRATEGY_RESPECTED", description: "Strategy and provider capability flags deterministically select SandboxNative, BuildKit, or Snapshot" };
   }
   if (!(((!(((state.state === "Committing") || (state.state === "Ready"))) || (((state.secrets_scrubbed && (state.artifact !== null)) && !(state.ambiguous_op)))) && (!(((((state.state === "Absent") || (state.state === "ResolvingParent")) || (state.state === "Building")) || (state.state === "Failed"))) || (((state.artifact === null) && !(state.secrets_scrubbed))))))) {
     return { id: "INV_EBC_SECRETS_SCRUBBED_BEFORE_READY", description: "Committing and Ready layers always hold a scrubbed immutable artifact with zero pending ambiguity" };
@@ -109,7 +111,7 @@ export function initialMachine<O extends OpaqueTypes = OpaqueTypes>(): Machine<O
 }
 
 export type Input<O extends OpaqueTypes = OpaqueTypes> =
-  | { kind: "StartConfigureBuildPolicy"; strat: BuildStrategy; has_buildkit: boolean }
+  | { kind: "StartConfigureBuildPolicy"; strat: BuildStrategy; has_sandbox_native: boolean; has_buildkit: boolean }
   | { kind: "StartStartSingleFlightBuild" }
   | { kind: "StartJoinSingleFlight" }
   | { kind: "StartExecuteAndCommitLayer" }
@@ -142,6 +144,7 @@ export type TryStepResult<O extends OpaqueTypes = OpaqueTypes> =
 export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>, input: Input<O>): TryStepResult<O> {
   const state: EnvironmentBuildCache<O> = {
     strategy: machine.state.strategy,
+    sandbox_native_available: machine.state.sandbox_native_available,
     buildkit_available: machine.state.buildkit_available,
     backend_used: machine.state.backend_used,
     state: machine.state.state,
@@ -162,9 +165,11 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
     case "StartConfigureBuildPolicy": {
       if (activeFrame !== null) return { ok: false, code: "FLOW_IN_PROGRESS", message: "flow already in progress" };
       const strat = input.strat;
+      const has_sandbox_native = input.has_sandbox_native;
       const has_buildkit = input.has_buildkit;
       if (!(((((state.state === "Absent") && (state.build_epoch === 0)) && (state.cache_hits === 0)) && !(state.ambiguous_op)))) return { ok: false, code: "PRECONDITION_FAILED", message: "precondition not satisfied" };
       state.strategy = strat;
+      state.sandbox_native_available = has_sandbox_native;
       state.buildkit_available = has_buildkit;
       finished = { ok: true };
       break;
@@ -245,10 +250,14 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
                 finished = { ok: false, error: "parent_layer_not_ready" };
               } else {
                 state.parent_ready = true;
-                if (((state.strategy === "BuildKitFirst") && state.buildkit_available)) {
-                  state.backend_used = "BuildKit";
+                if ((((state.strategy === "SandboxNativeFirst") && state.sandbox_native_available) || (((state.strategy === "BuildKitFirst") && !(state.buildkit_available)) && state.sandbox_native_available))) {
+                  state.backend_used = "SandboxNative";
                 } else {
-                  state.backend_used = "Snapshot";
+                  if ((((state.strategy === "BuildKitFirst") && state.buildkit_available) || (((state.strategy === "SandboxNativeFirst") && !(state.sandbox_native_available)) && state.buildkit_available))) {
+                    state.backend_used = "BuildKit";
+                  } else {
+                    state.backend_used = "Snapshot";
+                  }
                 }
                 state.state = "Building";
                 finished = { ok: true };

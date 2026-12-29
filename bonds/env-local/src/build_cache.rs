@@ -48,12 +48,31 @@ pub enum BuildKitMode {
     LocalFs,
 }
 
+/// Explicit image storage destination when running BuildKit (`buildctl` / `docker buildx`).
+///
+/// Remote/cloud sandboxes CANNOT pull a local filesystem directory — they require either:
+/// - `OciRegistry` (`OPENMA_BUILDKIT_REGISTRY_PREFIX`, e.g. `ghcr.io/org/openma-layers`), pushing
+///   immutable OCI images + registry build cache (`--output type=image,name=...,push=true`), OR
+/// - `EnvPrepBackend::SandboxNative`, letting the sandbox provider bake & store the image natively!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildKitImageStore {
+    /// Push built OCI image & layer cache to an OCI Container Registry (`ghcr.io`, ECR, GAR, Harbor, zot).
+    /// Mandatory when BuildKit feeds remote cloud sandboxes!
+    OciRegistry { ref_prefix: String },
+    /// Load built OCI image into the local Docker daemon (`--output type=docker,name=...`).
+    LocalDockerDaemon { repo_prefix: String },
+    /// Export layer rootfs directly into the local cache directory (`--output type=local,dest=...`).
+    /// Single-host local sandboxes only.
+    LocalRootfsDir,
+}
+
 #[derive(Debug, Clone)]
 pub struct BuildKitCliConfig {
     pub mode: BuildKitMode,
     pub buildctl_addr: Option<String>,
     pub cache_dir: PathBuf,
     pub registry_ref_prefix: Option<String>,
+    pub image_store: BuildKitImageStore,
     /// Optional ephemeral secret file path (e.g. GitHub PAT for private repos) mounted strictly
     /// via `--secret id=gh_token,src=...` and NEVER baked into layer outputs (`INV-S19`).
     pub github_secret_file: Option<PathBuf>,
@@ -82,12 +101,58 @@ impl BuildKitCliConfig {
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
+        let image_store = if let Some(ref prefix) = registry_ref_prefix {
+            BuildKitImageStore::OciRegistry {
+                ref_prefix: prefix.clone(),
+            }
+        } else if std::env::var("OPENMA_BUILDKIT_STORE")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("docker"))
+        {
+            let repo_prefix = std::env::var("OPENMA_BUILDKIT_DOCKER_REPO")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "openma-layers".to_string());
+            BuildKitImageStore::LocalDockerDaemon { repo_prefix }
+        } else {
+            BuildKitImageStore::LocalRootfsDir
+        };
         Self {
             mode,
             buildctl_addr,
             cache_dir: cache_root.join("buildkit-cache"),
             registry_ref_prefix,
+            image_store,
             github_secret_file: None,
+        }
+    }
+
+    /// Computes the canonical immutable artifact reference for a BuildKit layer under the configured
+    /// `image_store`, scoping tenant-private layers by `workspace_scope` (`INV-S19`).
+    pub fn buildkit_artifact_ref(&self, node: &EnvLayerNode) -> String {
+        let tag = match &node.workspace_scope {
+            Some(ws) if !ws.is_empty() => {
+                let safe_ws: String = ws
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                format!("{safe_ws}-{}", node.layer_key)
+            }
+            _ => node.layer_key.clone(),
+        };
+        match &self.image_store {
+            BuildKitImageStore::OciRegistry { ref_prefix } => format!("oci://{ref_prefix}:{tag}"),
+            BuildKitImageStore::LocalDockerDaemon { repo_prefix } => {
+                format!("docker://{repo_prefix}:{tag}")
+            }
+            BuildKitImageStore::LocalRootfsDir => format!("buildkit://local/{}", node.layer_key),
         }
     }
 
@@ -152,7 +217,7 @@ impl BuildKitCliConfig {
     }
 
     /// Pure deterministic argv builder for `buildctl` or `docker buildx` (secret-safe `--secret` mount,
-    /// content-addressed cache-from/cache-to, and local rootfs export).
+    /// content-addressed cache-from/cache-to, and configured image store: OCI Registry / Docker / Local).
     pub fn build_cli_argv(
         &self,
         cli_mode: BuildKitMode,
@@ -164,6 +229,23 @@ impl BuildKitCliConfig {
         let cache_str = self.cache_dir.display().to_string();
         let df_str = dockerfile_dir.display().to_string();
         let out_str = output_dir.display().to_string();
+        let (import_cache, export_cache, output_spec) = match &self.image_store {
+            BuildKitImageStore::OciRegistry { ref_prefix } => (
+                format!("type=registry,ref={ref_prefix}:cache-{target_stage}"),
+                format!("type=registry,ref={ref_prefix}:cache-{target_stage},mode=max"),
+                format!("type=image,name={ref_prefix}:{target_stage},push=true"),
+            ),
+            BuildKitImageStore::LocalDockerDaemon { repo_prefix } => (
+                format!("type=local,src={cache_str}"),
+                format!("type=local,dest={cache_str},mode=max"),
+                format!("type=docker,name={repo_prefix}:{target_stage}"),
+            ),
+            BuildKitImageStore::LocalRootfsDir => (
+                format!("type=local,src={cache_str}"),
+                format!("type=local,dest={cache_str},mode=max"),
+                format!("type=local,dest={out_str}"),
+            ),
+        };
         match cli_mode {
             BuildKitMode::Buildctl => {
                 let mut args = Vec::new();
@@ -182,11 +264,11 @@ impl BuildKitCliConfig {
                     "--opt".to_string(),
                     format!("target={target_stage}"),
                     "--import-cache".to_string(),
-                    format!("type=local,src={cache_str}"),
+                    import_cache,
                     "--export-cache".to_string(),
-                    format!("type=local,dest={cache_str},mode=max"),
+                    export_cache,
                     "--output".to_string(),
-                    format!("type=local,dest={out_str}"),
+                    output_spec,
                 ]);
                 if let Some(sec) = secret_file {
                     args.push("--secret".to_string());
@@ -201,11 +283,11 @@ impl BuildKitCliConfig {
                     "--target".to_string(),
                     target_stage.to_string(),
                     "--cache-from".to_string(),
-                    format!("type=local,src={cache_str}"),
+                    import_cache,
                     "--cache-to".to_string(),
-                    format!("type=local,dest={cache_str},mode=max"),
+                    export_cache,
                     "--output".to_string(),
-                    format!("type=local,dest={out_str}"),
+                    output_spec,
                 ];
                 if let Some(sec) = secret_file {
                     args.push("--secret".to_string());
@@ -249,6 +331,14 @@ impl BuildKitAndSnapshotExecutor {
 
     pub fn has_live_buildkit_daemon(&self) -> bool {
         self.active_buildkit_cli.is_some()
+    }
+
+    pub fn image_store(&self) -> &BuildKitImageStore {
+        &self.config.image_store
+    }
+
+    pub fn buildkit_artifact_ref(&self, node: &EnvLayerNode) -> String {
+        self.config.buildkit_artifact_ref(node)
     }
 
     pub fn snapshot_archive_path(&self, layer_key: &str) -> PathBuf {
@@ -388,6 +478,13 @@ impl LayerMaterializer for BuildKitAndSnapshotExecutor {
             Ok(())
         })
     }
+
+    fn artifact_ref_for(&self, node: &EnvLayerNode, backend: EnvPrepBackend) -> Option<String> {
+        match backend {
+            EnvPrepBackend::BuildKit => Some(self.config.buildkit_artifact_ref(node)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -421,6 +518,12 @@ pub trait LayerMaterializer: Send + Sync {
         target_dir: &'a Path,
         backend: EnvPrepBackend,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
+
+    /// Optional custom artifact reference formatter (e.g. OCI registry tag for BuildKit
+    /// or provider-native template ID for SandboxNative).
+    fn artifact_ref_for(&self, _node: &EnvLayerNode, _backend: EnvPrepBackend) -> Option<String> {
+        None
+    }
 }
 
 /// Default local layer materializer:
@@ -593,6 +696,7 @@ struct LayerEntry {
 /// Content-addressed Single-Flight Environment Layer Cache driven by `environment_build_cache_v1`.
 pub struct LocalLayerCache {
     cache_root: PathBuf,
+    sandbox_native_available: bool,
     buildkit_available: bool,
     executor: Arc<dyn LayerMaterializer>,
     entries: Mutex<BTreeMap<String, Arc<Mutex<LayerEntry>>>>,
@@ -614,16 +718,26 @@ impl LocalLayerCache {
     ) -> Self {
         Self {
             cache_root,
+            sandbox_native_available: false,
             buildkit_available,
             executor,
             entries: Mutex::new(BTreeMap::new()),
         }
     }
 
+    pub fn with_sandbox_native_available(mut self, available: bool) -> Self {
+        self.sandbox_native_available = available;
+        self
+    }
+
     pub fn from_env(cache_root: PathBuf) -> Self {
         let exec = BuildKitAndSnapshotExecutor::from_env(&cache_root);
         let has_bk = exec.has_live_buildkit_daemon();
         Self::with_executor(cache_root, has_bk, Arc::new(exec))
+    }
+
+    pub fn sandbox_native_available(&self) -> bool {
+        self.sandbox_native_available
     }
 
     pub fn buildkit_available(&self) -> bool {
@@ -674,12 +788,15 @@ impl LocalLayerCache {
             return Err("layer stack plan cannot be empty".to_string());
         }
         let strategy = match plan.strategy {
+            EnvPrepStrategy::SandboxNativeFirst => ebc::BuildStrategy::SandboxNativeFirst,
             EnvPrepStrategy::BuildKitFirst => ebc::BuildStrategy::BuildKitFirst,
             EnvPrepStrategy::SnapshotFirst => ebc::BuildStrategy::SnapshotFirst,
             EnvPrepStrategy::DirectLiveSetup => {
                 return Err("DirectLiveSetup must bypass LocalLayerCache".to_string());
             }
         };
+        let effective_sandbox_native =
+            self.sandbox_native_available && plan.sandbox_native_available;
         let effective_buildkit = self.buildkit_available && plan.buildkit_available;
 
         let mut parent_artifact: Option<CachedLayerArtifact> = None;
@@ -693,6 +810,7 @@ impl LocalLayerCache {
                     node,
                     parent_artifact.as_ref().map(|a| a.layer_dir.as_path()),
                     strategy,
+                    effective_sandbox_native,
                     effective_buildkit,
                 )
                 .await?;
@@ -720,6 +838,7 @@ impl LocalLayerCache {
         node: &EnvLayerNode,
         parent_dir: Option<&Path>,
         strategy: ebc::BuildStrategy,
+        sandbox_native_available: bool,
         buildkit_available: bool,
     ) -> Result<(CachedLayerArtifact, SingleLayerOutcome), String> {
         enum ActionDecision {
@@ -804,6 +923,7 @@ impl LocalLayerCache {
                         let _ = entry.machine.observe(
                             ebc::Input::StartConfigureBuildPolicy {
                                 strat: strategy,
+                                has_sandbox_native: sandbox_native_available,
                                 has_buildkit: buildkit_available,
                             },
                             ebc::OnViolation::FailFast,
@@ -968,6 +1088,7 @@ impl LocalBuildCachePort {
             }
             ebc::Effect::BuildLayerArtifact { backend } => {
                 let resolved_backend = match backend {
+                    ebc::BuildBackend::SandboxNative => EnvPrepBackend::SandboxNative,
                     ebc::BuildBackend::BuildKit => EnvPrepBackend::BuildKit,
                     ebc::BuildBackend::Snapshot | ebc::BuildBackend::Unselected => {
                         EnvPrepBackend::Snapshot
@@ -987,17 +1108,23 @@ impl LocalBuildCachePort {
                     .await
                 {
                     Ok(()) => {
-                        let artifact_ref = match resolved_backend {
-                            EnvPrepBackend::BuildKit => {
-                                format!("buildkit://layer/{}", self.node.layer_key)
-                            }
-                            EnvPrepBackend::Snapshot => {
-                                format!("snapshot://tar/{}.tar", self.node.layer_key)
-                            }
-                            EnvPrepBackend::DirectLive => {
-                                format!("direct://{}", self.target_dir.display())
-                            }
-                        };
+                        let artifact_ref = self
+                            .executor
+                            .artifact_ref_for(&self.node, resolved_backend)
+                            .unwrap_or_else(|| match resolved_backend {
+                                EnvPrepBackend::SandboxNative => {
+                                    format!("sandbox-native://template/{}", self.node.layer_key)
+                                }
+                                EnvPrepBackend::BuildKit => {
+                                    format!("buildkit://layer/{}", self.node.layer_key)
+                                }
+                                EnvPrepBackend::Snapshot => {
+                                    format!("snapshot://tar/{}.tar", self.node.layer_key)
+                                }
+                                EnvPrepBackend::DirectLive => {
+                                    format!("direct://{}", self.target_dir.display())
+                                }
+                            });
                         ebc::EffectOutcome::BuildLayerArtifactOk(CachedLayerArtifact {
                             layer_key: self.node.layer_key.clone(),
                             layer_dir: self.target_dir.clone(),

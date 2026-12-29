@@ -318,6 +318,8 @@ pub(super) struct PlanEnvironmentLayersRequest {
     #[serde(default)]
     strategy: Option<EnvPrepStrategy>,
     #[serde(default)]
+    sandbox_native_available: Option<bool>,
+    #[serde(default)]
     buildkit_available: Option<bool>,
     #[serde(default)]
     base_image: Option<String>,
@@ -377,6 +379,7 @@ pub(super) async fn plan_environment_layers(
         image_alias,
         arch: req.arch,
         strategy: req.strategy.unwrap_or(stored_strategy),
+        sandbox_native_available: req.sandbox_native_available.unwrap_or(false),
         buildkit_available: req.buildkit_available.unwrap_or(true),
         packages,
         pip_index_url: None,
@@ -460,6 +463,8 @@ pub(super) struct CreateEnvironmentBuildRequest {
     parent_build_id: Option<String>,
     #[serde(default)]
     strategy: Option<EnvPrepStrategy>,
+    #[serde(default)]
+    sandbox_native_available: Option<bool>,
     #[serde(default)]
     buildkit_available: Option<bool>,
     #[serde(default)]
@@ -568,6 +573,12 @@ async fn create_environment_build_inner(
         });
     }
 
+    let sandbox_native_avail = req.sandbox_native_available.unwrap_or_else(|| {
+        state
+            .env_factory
+            .as_ref()
+            .is_some_and(|f| f.sandbox_native_available())
+    });
     let plan_req = EnvLayerPlanRequest {
         workspace_id: workspace_id.clone(),
         provider: req.provider.unwrap_or_else(|| env_bond.endpoint.clone()),
@@ -578,6 +589,7 @@ async fn create_environment_build_inner(
         image_alias,
         arch: req.arch,
         strategy: req.strategy.unwrap_or(stored_strategy),
+        sandbox_native_available: sandbox_native_avail,
         buildkit_available: req.buildkit_available.unwrap_or(true),
         packages,
         pip_index_url: None,
@@ -1105,10 +1117,14 @@ pub(super) async fn materialize_environment_build(
             return json_error(StatusCode::BAD_REQUEST, "invalid_build_transition", msg);
         }
     }
+    let sandbox_native_avail = factory.sandbox_native_available();
     let buildkit_avail = factory.buildkit_available();
-    let effective_backend = rec.strategy.resolve_backend(buildkit_avail);
+    let effective_backend = rec
+        .strategy
+        .resolve_backend_with_caps(sandbox_native_avail, buildkit_avail);
     let plan = EnvLayerStackPlan {
         strategy: rec.strategy,
+        sandbox_native_available: sandbox_native_avail,
         buildkit_available: buildkit_avail,
         effective_backend,
         skip_layer_cache: rec.skip_layer_cache,
@@ -1205,6 +1221,7 @@ pub(super) async fn get_environment_build_dockerfile(
     };
     let plan = EnvLayerStackPlan {
         strategy: rec.strategy,
+        sandbox_native_available: rec.backend == EnvPrepBackend::SandboxNative,
         buildkit_available: rec.backend == EnvPrepBackend::BuildKit,
         effective_backend: rec.backend,
         skip_layer_cache: rec.skip_layer_cache,

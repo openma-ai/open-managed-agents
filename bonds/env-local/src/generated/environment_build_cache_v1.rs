@@ -25,6 +25,7 @@ impl OpaqueTypes for UnitOpaques {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BuildBackend {
     Unselected,
+    SandboxNative,
     BuildKit,
     Snapshot,
 }
@@ -32,6 +33,7 @@ pub enum BuildBackend {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BuildStrategy {
+    SandboxNativeFirst,
     BuildKitFirst,
     SnapshotFirst,
 }
@@ -50,6 +52,7 @@ pub enum LayerState {
 #[derive(Debug, Clone)]
 pub struct EnvironmentBuildCache<O: OpaqueTypes = UnitOpaques> {
     pub strategy: BuildStrategy,
+    pub sandbox_native_available: bool,
     pub buildkit_available: bool,
     pub backend_used: BuildBackend,
     pub state: LayerState,
@@ -70,7 +73,8 @@ pub struct EnvironmentBuildCache<O: OpaqueTypes = UnitOpaques> {
 impl<O: OpaqueTypes> EnvironmentBuildCache<O> {
     pub fn initial() -> Self {
         Self {
-            strategy: BuildStrategy::BuildKitFirst,
+            strategy: BuildStrategy::SandboxNativeFirst,
+            sandbox_native_available: false,
             buildkit_available: true,
             backend_used: BuildBackend::Unselected,
             state: LayerState::Absent,
@@ -105,8 +109,8 @@ pub fn check_state_invariants<O: OpaqueTypes>(state: &EnvironmentBuildCache<O>) 
     if !((!((((state.state == LayerState::Building) || (state.state == LayerState::Committing)) || (state.state == LayerState::Ready))) || ((state.parent_ready && (state.backend_used != BuildBackend::Unselected))))) {
         return Err(("INV_EBC_PARENT_BEFORE_BUILD", "A layer never enters Building, Committing, or Ready before its parent layer is Ready and a concrete backend is bound"));
     }
-    if !((!((((state.state == LayerState::Building) || (state.state == LayerState::Committing)) || (state.state == LayerState::Ready))) || (((!(((state.strategy == BuildStrategy::BuildKitFirst) && state.buildkit_available)) || ((state.backend_used == BuildBackend::BuildKit))) && (!((((state.strategy == BuildStrategy::BuildKitFirst) && !(state.buildkit_available)) || (state.strategy == BuildStrategy::SnapshotFirst))) || ((state.backend_used == BuildBackend::Snapshot))))))) {
-        return Err(("INV_EBC_STRATEGY_RESPECTED", "BuildKitFirst uses BuildKit iff available and falls back to Snapshot otherwise; SnapshotFirst always uses Snapshot"));
+    if !((!((((state.state == LayerState::Building) || (state.state == LayerState::Committing)) || (state.state == LayerState::Ready))) || ((((!((((state.strategy == BuildStrategy::SandboxNativeFirst) && state.sandbox_native_available) || (((state.strategy == BuildStrategy::BuildKitFirst) && !(state.buildkit_available)) && state.sandbox_native_available))) || ((state.backend_used == BuildBackend::SandboxNative))) && (!((((state.strategy == BuildStrategy::BuildKitFirst) && state.buildkit_available) || (((state.strategy == BuildStrategy::SandboxNativeFirst) && !(state.sandbox_native_available)) && state.buildkit_available))) || ((state.backend_used == BuildBackend::BuildKit)))) && (!(((state.strategy == BuildStrategy::SnapshotFirst) || (!(state.sandbox_native_available) && !(state.buildkit_available)))) || ((state.backend_used == BuildBackend::Snapshot))))))) {
+        return Err(("INV_EBC_STRATEGY_RESPECTED", "Strategy and provider capability flags deterministically select SandboxNative, BuildKit, or Snapshot"));
     }
     if !(((!(((state.state == LayerState::Committing) || (state.state == LayerState::Ready))) || (((state.secrets_scrubbed && (state.artifact.is_some())) && !(state.ambiguous_op)))) && (!(((((state.state == LayerState::Absent) || (state.state == LayerState::ResolvingParent)) || (state.state == LayerState::Building)) || (state.state == LayerState::Failed))) || (((state.artifact.is_none()) && !(state.secrets_scrubbed)))))) {
         return Err(("INV_EBC_SECRETS_SCRUBBED_BEFORE_READY", "Committing and Ready layers always hold a scrubbed immutable artifact with zero pending ambiguity"));
@@ -155,6 +159,7 @@ pub enum EffectOutcome<O: OpaqueTypes = UnitOpaques> {
 pub enum Input<O: OpaqueTypes = UnitOpaques> {
     StartConfigureBuildPolicy {
         strat: BuildStrategy,
+        has_sandbox_native: bool,
         has_buildkit: bool,
     },
     StartStartSingleFlightBuild,
@@ -239,7 +244,7 @@ impl<O: OpaqueTypes> Machine<O> {
         let __prev_cache_hits = self.state.cache_hits;
         let mut finished: Option<Result<(), &'static str>> = None;
         match input {
-            Input::StartConfigureBuildPolicy { strat, has_buildkit } => {
+            Input::StartConfigureBuildPolicy { strat, has_sandbox_native, has_buildkit } => {
                 if self.active_frame.is_some() {
                     return Err("flow already in progress");
                 }
@@ -247,6 +252,7 @@ impl<O: OpaqueTypes> Machine<O> {
                     return Err("precondition not satisfied");
                 }
                 self.state.strategy = strat;
+                self.state.sandbox_native_available = has_sandbox_native;
                 self.state.buildkit_available = has_buildkit;
                 finished = Some(Ok(()));
             }
@@ -349,10 +355,14 @@ impl<O: OpaqueTypes> Machine<O> {
                                     finished = Some(Err("parent_layer_not_ready"));
                                 } else {
                                     self.state.parent_ready = true;
-                                    if ((self.state.strategy == BuildStrategy::BuildKitFirst) && self.state.buildkit_available) {
-                                        self.state.backend_used = BuildBackend::BuildKit;
+                                    if (((self.state.strategy == BuildStrategy::SandboxNativeFirst) && self.state.sandbox_native_available) || (((self.state.strategy == BuildStrategy::BuildKitFirst) && !(self.state.buildkit_available)) && self.state.sandbox_native_available)) {
+                                        self.state.backend_used = BuildBackend::SandboxNative;
                                     } else {
-                                        self.state.backend_used = BuildBackend::Snapshot;
+                                        if (((self.state.strategy == BuildStrategy::BuildKitFirst) && self.state.buildkit_available) || (((self.state.strategy == BuildStrategy::SandboxNativeFirst) && !(self.state.sandbox_native_available)) && self.state.buildkit_available)) {
+                                            self.state.backend_used = BuildBackend::BuildKit;
+                                        } else {
+                                            self.state.backend_used = BuildBackend::Snapshot;
+                                        }
                                     }
                                     self.state.state = LayerState::Building;
                                     finished = Some(Ok(()));

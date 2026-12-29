@@ -97,6 +97,9 @@ enum WasmRequest {
     RenderEnvDockerfile {
         plan: openma_core::env_layers::EnvLayerStackPlan,
     },
+    RenderSandboxNativeRecipe {
+        plan: openma_core::env_layers::EnvLayerStackPlan,
+    },
     TransitionEnvBuild {
         build: EnvironmentBuildRecord,
         next_status: String,
@@ -455,6 +458,12 @@ pub fn handle_json_request(input: &str) -> String {
         },
         WasmRequest::RenderEnvDockerfile { plan } => {
             serde_json::json!({ "ok": true, "result": { "dockerfile": render_buildkit_dockerfile(&plan) } })
+        }
+        WasmRequest::RenderSandboxNativeRecipe { plan } => {
+            serde_json::json!({
+                "ok": true,
+                "result": openma_core::env_layers::render_sandbox_native_recipe(&plan)
+            })
         }
         WasmRequest::TransitionEnvBuild {
             mut build,

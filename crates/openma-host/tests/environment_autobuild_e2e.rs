@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use openma_bond_env_local::{BuildKitAndSnapshotExecutor, BuildKitCliConfig, BuildKitMode, LocalLayerCache};
+use openma_bond_env_local::{
+    BuildKitAndSnapshotExecutor, BuildKitCliConfig, BuildKitImageStore, BuildKitMode,
+    LocalLayerCache,
+};
 use openma_core::bonds::ModelDescriptor;
 use openma_core::pomdp::{Action, ActionEffectClass, Belief, Proposal};
 use openma_host::api::{AppState, build_router};
@@ -159,6 +162,7 @@ async fn session_autobuilds_single_flight_environment_build_and_reads_real_git_o
                 buildctl_addr: None,
                 cache_dir: cache_dir.join("buildkit-cache"),
                 registry_ref_prefix: None,
+                image_store: BuildKitImageStore::LocalRootfsDir,
                 github_secret_file: None,
             },
         ),

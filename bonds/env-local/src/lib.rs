@@ -22,7 +22,7 @@ use openma_core::env_layers::{EnvLayerStackPlan, EnvPrepBackend};
 use openma_core::pomdp::{Action, ActionEffectClass, Environment, Observation};
 
 pub use build_cache::{
-    BuildKitAndSnapshotExecutor, BuildKitCliConfig, BuildKitMode, CacheOpaques,
+    BuildKitAndSnapshotExecutor, BuildKitCliConfig, BuildKitImageStore, BuildKitMode, CacheOpaques,
     CachedLayerArtifact, DefaultLocalLayerExecutor, LayerMaterializer, LocalLayerCache,
     ResolvedLayerStack,
 };

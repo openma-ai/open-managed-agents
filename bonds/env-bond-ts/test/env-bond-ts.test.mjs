@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { InMemorySandboxAdapter, startNodeEnvBondServer } from "../src/index.mjs";
+import {
+  DaytonaSandboxAdapter,
+  E2BSandboxAdapter,
+  InMemorySandboxAdapter,
+  MaboxSandboxAdapter,
+  startNodeEnvBondServer,
+} from "../src/index.mjs";
 
 async function postOp(baseUrl, op) {
   const res = await fetch(`${baseUrl}/v1/env-bond`, {
@@ -189,8 +195,8 @@ test("env-bond-ts runs ILVM BuildKit-first Single-Flight cache, GitHub overlay, 
     );
     for (const b of boots) {
       assert.equal(b.status, 200);
-      assert.equal(b.body.payload.prep_backend, "buildkit");
-      assert.equal(b.body.payload.resolved_artifact_ref, "buildkit://l2_gh_sha1");
+      assert.equal(b.body.payload.prep_backend, "build_kit");
+      assert.equal(b.body.payload.resolved_artifact_ref, "build_kit://l2_gh_sha1");
     }
     assert.equal(adapter.layerBuilds, 3, "Single-Flight must build each layer exactly once");
 
@@ -277,5 +283,200 @@ test("env-bond-ts runs ILVM BuildKit-first Single-Flight cache, GitHub overlay, 
     assert.equal(prov.body.payload.resolved_artifact_ref, "snapshot://l2_gh_sha1");
   } finally {
     await snapSrv.close();
+  }
+});
+
+test("Sandbox-Native Image Baking (E2B Template.build + Daytona snapshot.create + Mabox disk fork) needs ZERO external OCI registry", async () => {
+  const layerPlan = {
+    strategy: "sandbox_native_first",
+    sandbox_native_available: true,
+    buildkit_available: false,
+    top_layer_key: "l2_gh_31694de2",
+    layers: [
+      {
+        kind: "base_image",
+        layer_key: "l0_node24",
+        parent_layer_key: null,
+        descriptor: { image: "node:24-bookworm-slim" },
+      },
+      {
+        kind: "env_packages",
+        layer_key: "l1_pkgs_py",
+        parent_layer_key: "l0_node24",
+        descriptor: { packages: { apt: ["ripgrep"], pip: ["pytest"] } },
+      },
+      {
+        kind: "github_repo_overlay",
+        layer_key: "l2_gh_31694de2",
+        parent_layer_key: "l1_pkgs_py",
+        descriptor: {
+          url: "https://github.com/openma-ai/open-managed-agents",
+          resolved_commit_sha: "31694de2",
+          mount_path: "repo",
+        },
+      },
+    ],
+  };
+
+  // 1. E2B native Template.build() baker (zero external OCI registry!)
+  const e2bBuilds = [];
+  const e2bBootedTemplates = [];
+  function FakeTemplate() {
+    const ops = [];
+    const chain = {
+      ops,
+      fromImage(img) { ops.push(["fromImage", img]); return chain; },
+      fromTemplate(id) { ops.push(["fromTemplate", id]); return chain; },
+      aptInstall(pkgs) { ops.push(["aptInstall", pkgs]); return chain; },
+      pipInstall(pkgs) { ops.push(["pipInstall", pkgs]); return chain; },
+      npmInstall(pkgs) { ops.push(["npmInstall", pkgs]); return chain; },
+      runCmd(cmd) { ops.push(["runCmd", cmd]); return chain; },
+    };
+    return chain;
+  }
+  FakeTemplate.build = async (tpl, alias) => {
+    e2bBuilds.push({ alias, ops: tpl.ops });
+    return { templateId: `tpl_${alias}` };
+  };
+  const e2bSdk = {
+    Template: FakeTemplate,
+    Sandbox: {
+      create: async (templateId) => {
+        e2bBootedTemplates.push(templateId);
+        return {
+          sandboxId: `e2b_sb_${e2bBootedTemplates.length}`,
+          commands: { run: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }) },
+          files: { read: async () => "", write: async () => {} },
+          createSnapshot: async () => ({ snapshotId: "e2b_snap_1" }),
+          kill: async () => {},
+        };
+      },
+    },
+  };
+  const e2bSrv = await startNodeEnvBondServer({
+    adapter: new E2BSandboxAdapter({ sdk: e2bSdk, apiKey: "e2b_test" }),
+  });
+  try {
+    const health = await fetch(`${e2bSrv.url}/healthz`).then((r) => r.json());
+    assert.equal(health.sandbox_native_available, true);
+    assert.equal(health.buildkit_available, false);
+
+    // Concurrent boots share Single-Flight E2B Template.build() (3 builds, not 6!)
+    const [b1, b2] = await Promise.all([
+      postOp(e2bSrv.url, {
+        op: "provision",
+        template_id: "default",
+        workspace_id: "ws_e2b",
+        session_id: "s1",
+        mount_memory_stores: [],
+        prep_strategy: "sandbox_native_first",
+        layer_plan: layerPlan,
+      }),
+      postOp(e2bSrv.url, {
+        op: "provision",
+        template_id: "default",
+        workspace_id: "ws_e2b",
+        session_id: "s2",
+        mount_memory_stores: [],
+        prep_strategy: "build_kit_first", // falls back cleanly to sandbox_native when no BuildKit!
+        layer_plan: { ...layerPlan, strategy: "build_kit_first" },
+      }),
+    ]);
+    assert.equal(b1.status, 200);
+    assert.equal(b2.status, 200);
+    assert.equal(b1.body.payload.prep_backend, "sandbox_native");
+    assert.equal(b2.body.payload.prep_backend, "sandbox_native");
+    assert.match(b1.body.payload.resolved_artifact_ref, /^e2b-template:\/\/tpl_oma-l2_gh_31694de2/);
+    assert.equal(e2bBuilds.length, 3, "Single-Flight must bake each E2B template layer once");
+    assert.ok(e2bBuilds[1].ops.some(([op]) => op === "fromTemplate"));
+    assert.ok(e2bBuilds[1].ops.some(([op]) => op === "aptInstall"));
+    assert.ok(e2bBuilds[2].ops.some(([op, cmd]) => op === "runCmd" && cmd.includes("rm -f ~/.git-credentials")));
+    assert.equal(e2bBootedTemplates.length, 2);
+  } finally {
+    await e2bSrv.close();
+  }
+
+  // 2. Daytona native Dockerfile snapshot baker (`daytona.snapshot.create({ image: Image.fromDockerfile(...) })`)
+  const daytonaSnaps = [];
+  const daytonaCreates = [];
+  const daytonaSrv = await startNodeEnvBondServer({
+    adapter: new DaytonaSandboxAdapter({
+      Image: { fromDockerfile: (df) => ({ kind: "dockerfile", df }) },
+      client: {
+        snapshot: {
+          create: async ({ name, image }) => {
+            daytonaSnaps.push({ name, image });
+            return { name };
+          },
+        },
+        create: async (opts) => {
+          daytonaCreates.push(opts);
+          return {
+            id: "dt_1",
+            process: { executeCommand: async () => ({ exitCode: 0, result: "ok" }) },
+            fs: { downloadFile: async () => "", uploadFile: async () => {} },
+            delete: async () => {},
+          };
+        },
+      },
+    }),
+  });
+  try {
+    const prov = await postOp(daytonaSrv.url, {
+      op: "provision",
+      template_id: "default",
+      workspace_id: "ws_dt",
+      session_id: "s_dt",
+      mount_memory_stores: [],
+      prep_strategy: "sandbox_native_first",
+      layer_plan: layerPlan,
+    });
+    assert.equal(prov.status, 200);
+    assert.equal(prov.body.payload.prep_backend, "sandbox_native");
+    assert.match(prov.body.payload.resolved_artifact_ref, /^daytona-snapshot:\/\/oma-l2_gh_31694de2/);
+    assert.equal(daytonaSnaps.length, 3);
+    assert.equal(daytonaSnaps[2].image.kind, "dockerfile");
+    assert.match(daytonaSnaps[2].image.df, /^# syntax=docker\/dockerfile:1\.7/);
+    assert.equal(daytonaCreates[0].snapshot, "oma-l2_gh_31694de2");
+  } finally {
+    await daytonaSrv.close();
+  }
+
+  // 3. Mabox native disk checkpoint + CoW fork (`snapshot` backend, zero OCI registry!)
+  const maboxOps = [];
+  let maboxSeq = 0;
+  const maboxSrv = await startNodeEnvBondServer({
+    adapter: new MaboxSandboxAdapter({
+      tenant: "t_demo",
+      client: {
+        create: async (opts) => { maboxSeq += 1; maboxOps.push(["create", opts]); return { sandboxId: `mb_${maboxSeq}` }; },
+        fork: async (opts) => { maboxSeq += 1; maboxOps.push(["fork", opts]); return { sandboxId: `mb_${maboxSeq}` }; },
+        checkpoint: async (id) => { maboxOps.push(["checkpoint", id]); return { checkpointId: `cp_${id}` }; },
+        exec: async (id, cmd) => { maboxOps.push(["exec", id, cmd]); return { exitCode: 0, stdout: "", stderr: "" }; },
+        readFile: async () => "",
+        writeFile: async () => {},
+        destroy: async (id) => { maboxOps.push(["destroy", id]); },
+      },
+    }),
+  });
+  try {
+    const prov = await postOp(maboxSrv.url, {
+      op: "provision",
+      template_id: "default",
+      workspace_id: "ws_mb",
+      session_id: "s_mb",
+      mount_memory_stores: [],
+      prep_strategy: "sandbox_native_first", // falls back cleanly to Mabox native disk snapshot!
+      layer_plan: layerPlan,
+    });
+    assert.equal(prov.status, 200);
+    assert.equal(prov.body.payload.prep_backend, "snapshot");
+    assert.match(prov.body.payload.resolved_artifact_ref, /^mabox-checkpoint:\/\/t_demo:/);
+    // Final instance MUST instant-fork from the top checkpoint!
+    const forks = maboxOps.filter(([op]) => op === "fork");
+    assert.ok(forks.length >= 3, "child layers & session instance must disk-fork from parent checkpoint");
+    assert.equal(forks[forks.length - 1][1].restore_mode, "disk");
+  } finally {
+    await maboxSrv.close();
   }
 });

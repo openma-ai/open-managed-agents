@@ -1,5 +1,6 @@
 import http from "node:http";
 import { InMemorySandboxAdapter } from "./adapter.mjs";
+import { renderDockerfileFromPlan } from "./providers.mjs";
 import * as ebc from "./generated/environment-build-cache-fsm.mjs";
 import * as ebl from "./generated/environment-bond-lease-fsm.mjs";
 
@@ -26,23 +27,35 @@ export class EnvironmentBondBridge {
     this.layerCache = new Map();
   }
 
-  #resolveLayerStrategy(rawStrategy, reqHasBuildkit) {
+  #resolveLayerStrategy(rawStrategy, reqHasSandboxNative, reqHasBuildkit) {
     const s = String(rawStrategy ?? "build_kit_first").toLowerCase();
-    const adapterHasBk = Boolean(this.adapter.buildkitAvailable ?? true);
+    const adapterHasNative = Boolean(
+      this.adapter.capabilities?.sandboxNativeBake ?? this.adapter.sandboxNativeAvailable ?? false,
+    );
+    const adapterHasBk = Boolean(
+      this.adapter.capabilities?.buildkit ?? this.adapter.buildkitAvailable ?? true,
+    );
+    const hasSandboxNative =
+      reqHasSandboxNative === undefined || reqHasSandboxNative === null
+        ? adapterHasNative
+        : Boolean(reqHasSandboxNative) && adapterHasNative;
     const hasBuildkit =
       reqHasBuildkit === undefined || reqHasBuildkit === null
         ? adapterHasBk
         : Boolean(reqHasBuildkit) && adapterHasBk;
     if (s === "direct_live_setup" || s === "direct_live") {
-      return { strategy: "direct_live_setup", hasBuildkit, skipCache: true };
+      return { strategy: "direct_live_setup", hasSandboxNative, hasBuildkit, skipCache: true };
+    }
+    if (s === "sandbox_native_first" || s === "sandbox_native") {
+      return { strategy: "SandboxNativeFirst", hasSandboxNative, hasBuildkit, skipCache: false };
     }
     if (s === "snapshot_first" || s === "snapshot") {
-      return { strategy: "SnapshotFirst", hasBuildkit, skipCache: false };
+      return { strategy: "SnapshotFirst", hasSandboxNative, hasBuildkit, skipCache: false };
     }
-    return { strategy: "BuildKitFirst", hasBuildkit, skipCache: false };
+    return { strategy: "BuildKitFirst", hasSandboxNative, hasBuildkit, skipCache: false };
   }
 
-  async #resolveSingleLayer(layer, parentArtifactRef, strategy, hasBuildkit) {
+  async #resolveSingleLayer(layer, parentArtifactRef, strategy, hasSandboxNative, hasBuildkit, plan, dockerfile) {
     const key = layer.layer_key;
     const existing = this.layerCache.get(key);
     let entry = existing ?? { machine: ebc.initialMachine(), inflight: null, artifact: null };
@@ -84,6 +97,7 @@ export class EnvironmentBondBridge {
       const cfg = ebc.observe(nextMachine, {
         kind: "StartConfigureBuildPolicy",
         strat: strategy,
+        has_sandbox_native: hasSandboxNative,
         has_buildkit: hasBuildkit,
       });
       if (!cfg.ok) throw new Error(`ILVM configure_build_policy failed: ${cfg.message}`);
@@ -101,10 +115,25 @@ export class EnvironmentBondBridge {
           case "EnsureParentLayer":
             return { kind: "EnsureParentLayerOk", value: true };
           case "BuildLayerArtifact": {
-            const backend = effect.backend === "BuildKit" ? "buildkit" : "snapshot";
-            if (typeof this.adapter.buildLayer === "function") {
+            const backend =
+              effect.backend === "SandboxNative"
+                ? "sandbox_native"
+                : effect.backend === "BuildKit"
+                  ? "build_kit"
+                  : "snapshot";
+            if (backend === "sandbox_native" && typeof this.adapter.bakeNativeLayer === "function") {
+              builtArtifact = await this.adapter.bakeNativeLayer({
+                layer,
+                plan,
+                dockerfile,
+                parentArtifactRef,
+                backend,
+              });
+            } else if (typeof this.adapter.buildLayer === "function") {
               builtArtifact = await this.adapter.buildLayer({
                 layer,
+                plan,
+                dockerfile,
                 parentArtifactRef,
                 backend,
               });
@@ -162,10 +191,11 @@ export class EnvironmentBondBridge {
     return { artifact, outcome: "built" };
   }
 
-  async resolveLayerStack({ strategy, buildkit_available, plan }) {
+  async resolveLayerStack({ strategy, sandbox_native_available, buildkit_available, plan }) {
     const layers = Array.isArray(plan?.layers) ? plan.layers : [];
     const policy = this.#resolveLayerStrategy(
       strategy ?? plan?.strategy,
+      sandbox_native_available ?? plan?.sandbox_native_available,
       buildkit_available ?? plan?.buildkit_available,
     );
     if (policy.skipCache || layers.length === 0) {
@@ -178,6 +208,7 @@ export class EnvironmentBondBridge {
       };
     }
 
+    const dockerfile = renderDockerfileFromPlan(plan);
     let parentRef = null;
     let lastArtifact = null;
     let layersBuilt = 0;
@@ -189,7 +220,10 @@ export class EnvironmentBondBridge {
         layer,
         parentRef,
         policy.strategy,
+        policy.hasSandboxNative,
         policy.hasBuildkit,
+        plan,
+        dockerfile,
       );
       lastArtifact = res.artifact;
       parentRef = res.artifact?.artifactRef ?? null;
@@ -329,13 +363,20 @@ export class EnvironmentBondBridge {
             if (!resolvedArtifactRef && hasLayerPlan) {
               layerSummary = await this.resolveLayerStack({
                 strategy,
+                sandbox_native_available: req.layer_plan.sandbox_native_available,
                 buildkit_available: req.layer_plan.buildkit_available,
                 plan: req.layer_plan,
               });
               resolvedArtifactRef = layerSummary.artifact_ref;
               prepBackend = layerSummary.backend_used;
             } else {
-              prepBackend = this.adapter.buildkitAvailable ? "buildkit" : "snapshot";
+              const hasNative = Boolean(
+                this.adapter.capabilities?.sandboxNativeBake ?? this.adapter.sandboxNativeAvailable,
+              );
+              const hasBk = Boolean(
+                this.adapter.capabilities?.buildkit ?? this.adapter.buildkitAvailable,
+              );
+              prepBackend = hasNative ? "sandbox_native" : hasBk ? "build_kit" : "snapshot";
             }
             const port = this.#leasePort(instanceId, resolvedArtifactRef, createFn);
             const prep = await ebl.driveAsync(machine, { kind: "StartPrepareLayers" }, port, 8);
@@ -652,12 +693,25 @@ export class EnvironmentBondBridge {
   async fetch(request) {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/healthz") {
+      const sandboxNativeBake = Boolean(
+        this.adapter.capabilities?.sandboxNativeBake ?? this.adapter.sandboxNativeAvailable ?? false,
+      );
+      const buildkit = Boolean(
+        this.adapter.capabilities?.buildkit ?? this.adapter.buildkitAvailable ?? false,
+      );
+      const nativeSnapshot = Boolean(this.adapter.capabilities?.nativeSnapshot ?? true);
       return new Response(
         JSON.stringify({
           status: "ok",
           bond: "env-bond-ts",
           provider: this.adapter.providerName,
-          buildkit_available: Boolean(this.adapter.buildkitAvailable),
+          sandbox_native_available: sandboxNativeBake,
+          buildkit_available: buildkit,
+          capabilities: {
+            sandbox_native_bake: sandboxNativeBake,
+            buildkit,
+            native_snapshot: nativeSnapshot,
+          },
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );

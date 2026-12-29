@@ -27,33 +27,56 @@ pub const ENV_LAYER_SETUP_VERSION: &str = "2026-12-28.1";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvPrepStrategy {
-    /// BuildKit-first Single-Flight layered cache; automatically falls back to `Snapshot`
-    /// when the target provider does not expose BuildKit.
+    /// Prefer the sandbox provider's own native image baking & storage (e.g., E2B Template,
+    /// Daytona Declarative Image / Snapshot Builder, Modal Image — zero external OCI registry
+    /// required), falling back to `BuildKit` (OCI registry / local) and then runtime `Snapshot`.
+    SandboxNativeFirst,
+    /// BuildKit-first Single-Flight layered cache (requires OCI registry for remote clouds or
+    /// local rootfs/docker store); falls back cleanly to `SandboxNative` when available and
+    /// then runtime `Snapshot`.
     #[default]
     BuildKitFirst,
-    /// Snapshot-native Single-Flight layered cache (`Base -> Packages -> GitHub Overlays`).
+    /// Snapshot-native Single-Flight layered cache (provider disk checkpoint/fork or `.tar`).
     SnapshotFirst,
     /// Explicit opt-out: skip layer cache, boot base image directly, run live setup inside sandbox.
     DirectLiveSetup,
 }
 
-/// Concrete materialization backend selected for a given `(strategy, buildkit_available)` pair.
+/// Concrete materialization backend selected for a given `(strategy, sandbox_native_available, buildkit_available)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvPrepBackend {
+    /// Sandbox provider's own built-in image baker & image store (zero external OCI registry).
+    SandboxNative,
+    /// Self-hosted / external BuildKit (`buildctl` / `docker buildx`) pushing to OCI registry or local store.
     BuildKit,
+    /// Runtime disk snapshot / checkpoint / fork (Mabox disk fork, E2B/OpenSandbox createSnapshot, local `.tar`).
     Snapshot,
+    /// Skip layer cache and run live setup inside the running sandbox.
     DirectLive,
 }
 
 impl EnvPrepStrategy {
     /// Deterministic strategy resolution matching `INV_EBC_STRATEGY_RESPECTED`.
-    pub const fn resolve_backend(self, buildkit_available: bool) -> EnvPrepBackend {
+    pub const fn resolve_backend_with_caps(
+        self,
+        sandbox_native_available: bool,
+        buildkit_available: bool,
+    ) -> EnvPrepBackend {
         match self {
+            Self::SandboxNativeFirst if sandbox_native_available => EnvPrepBackend::SandboxNative,
+            Self::SandboxNativeFirst if buildkit_available => EnvPrepBackend::BuildKit,
+            Self::SandboxNativeFirst => EnvPrepBackend::Snapshot,
             Self::BuildKitFirst if buildkit_available => EnvPrepBackend::BuildKit,
+            Self::BuildKitFirst if sandbox_native_available => EnvPrepBackend::SandboxNative,
             Self::BuildKitFirst | Self::SnapshotFirst => EnvPrepBackend::Snapshot,
             Self::DirectLiveSetup => EnvPrepBackend::DirectLive,
         }
+    }
+
+    /// Shorthand resolver when only `buildkit_available` is known (`sandbox_native_available = false`).
+    pub const fn resolve_backend(self, buildkit_available: bool) -> EnvPrepBackend {
+        self.resolve_backend_with_caps(false, buildkit_available)
     }
 
     pub const fn uses_layer_cache(self) -> bool {
@@ -163,6 +186,10 @@ pub struct EnvLayerPlanRequest {
     pub arch: Option<String>,
     #[serde(default)]
     pub strategy: EnvPrepStrategy,
+    /// True when the target sandbox provider exposes native image baking & storage
+    /// (e.g. E2B Template.build, Daytona Image/Snapshot Builder, Modal Image — zero OCI registry needed).
+    #[serde(default)]
+    pub sandbox_native_available: bool,
     #[serde(default = "default_true")]
     pub buildkit_available: bool,
     #[serde(default)]
@@ -189,6 +216,8 @@ fn default_base_image() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvLayerStackPlan {
     pub strategy: EnvPrepStrategy,
+    #[serde(default)]
+    pub sandbox_native_available: bool,
     pub buildkit_available: bool,
     pub effective_backend: EnvPrepBackend,
     pub skip_layer_cache: bool,
@@ -487,7 +516,9 @@ pub fn plan_environment_layer_stack(
         .filter(|s| !s.is_empty())
         .unwrap_or(ENV_LAYER_SETUP_VERSION);
 
-    let effective_backend = req.strategy.resolve_backend(req.buildkit_available);
+    let effective_backend = req
+        .strategy
+        .resolve_backend_with_caps(req.sandbox_native_available, req.buildkit_available);
     let mut layers: Vec<EnvLayerNode> = Vec::new();
 
     // L0: BaseImage
@@ -631,11 +662,79 @@ pub fn plan_environment_layer_stack(
 
     Ok(EnvLayerStackPlan {
         strategy: req.strategy,
+        sandbox_native_available: req.sandbox_native_available,
         buildkit_available: req.buildkit_available,
         effective_backend,
         skip_layer_cache: !req.strategy.uses_layer_cache(),
         layers,
         top_layer_key: parent_key,
+    })
+}
+
+/// Renders a provider-agnostic declarative recipe for Sandbox-Native image bakers
+/// (E2B `Template()`, Daytona `Image` / `snapshot.create`, Modal `Image`, etc.)
+/// alongside the deterministic multi-stage Dockerfile (`INV-S19` secret-safe).
+pub fn render_sandbox_native_recipe(plan: &EnvLayerStackPlan) -> serde_json::Value {
+    let base_image = plan
+        .layers
+        .iter()
+        .find(|l| l.kind == EnvLayerKind::BaseImage)
+        .and_then(|l| {
+            l.descriptor
+                .get("image")
+                .or_else(|| l.descriptor.get("base_image"))
+        })
+        .and_then(|v| v.as_str())
+        .unwrap_or("openma-base:latest");
+    let mut steps: Vec<serde_json::Value> = Vec::new();
+    for node in &plan.layers {
+        match node.kind {
+            EnvLayerKind::BaseImage => {}
+            EnvLayerKind::EnvPackages => {
+                if let Some(pkgs) = node.descriptor.get("packages") {
+                    for mgr in ["apt", "pip", "npm", "cargo", "go", "gem"] {
+                        if let Some(arr) = pkgs.get(mgr).and_then(|v| v.as_array())
+                            && !arr.is_empty()
+                        {
+                            steps.push(serde_json::json!({
+                                "kind": mgr,
+                                "layer_key": node.layer_key,
+                                "packages": arr,
+                            }));
+                        }
+                    }
+                }
+                if let Some(acp) = node.descriptor.get("acp_install")
+                    && !acp.is_null()
+                {
+                    steps.push(serde_json::json!({
+                        "kind": "acp_install",
+                        "layer_key": node.layer_key,
+                        "spec": acp,
+                    }));
+                }
+            }
+            EnvLayerKind::GithubRepoOverlay => {
+                steps.push(serde_json::json!({
+                    "kind": "github_repo_overlay",
+                    "layer_key": node.layer_key,
+                    "url": node.descriptor.get("url"),
+                    "resolved_commit_sha": node.descriptor.get("resolved_commit_sha"),
+                    "mount_path": node.descriptor.get("mount_path"),
+                    "is_private": node.descriptor.get("is_private").and_then(|v| v.as_bool()).unwrap_or(true),
+                    "requires_secret_scrub": node.requires_secret_scrub,
+                }));
+            }
+        }
+    }
+    serde_json::json!({
+        "base_image": base_image,
+        "top_layer_key": plan.top_layer_key,
+        "strategy": plan.strategy,
+        "effective_backend": plan.effective_backend,
+        "requires_secret_scrub": plan.layers.iter().any(|l| l.requires_secret_scrub),
+        "steps": steps,
+        "dockerfile": render_buildkit_dockerfile(plan),
     })
 }
 
@@ -833,6 +932,7 @@ mod tests {
             image_alias: Some("default".into()),
             arch: Some("linux/arm64".into()),
             strategy: EnvPrepStrategy::BuildKitFirst,
+            sandbox_native_available: false,
             buildkit_available: true,
             packages: EnvPackagesSpec {
                 apt: vec!["git".into(), "ripgrep".into()],
@@ -1044,6 +1144,7 @@ mod tests {
             image_alias: None,
             arch: None,
             strategy: EnvPrepStrategy::BuildKitFirst,
+            sandbox_native_available: false,
             buildkit_available: true,
             packages: EnvPackagesSpec {
                 apt: vec!["git".into()],
@@ -1060,5 +1161,84 @@ mod tests {
         assert!(df.contains("FROM ubuntu:24.04 AS l0_"));
         assert!(df.contains("--mount=type=secret,id=gh_token"));
         assert!(!df.contains("ghp_TOPSECRET"));
+    }
+
+    #[test]
+    fn sandbox_native_first_and_buildkit_fallback_matrix_and_declarative_recipe() {
+        // Complete truth table matching INV_EBC_STRATEGY_RESPECTED:
+        assert_eq!(
+            EnvPrepStrategy::SandboxNativeFirst.resolve_backend_with_caps(true, true),
+            EnvPrepBackend::SandboxNative
+        );
+        assert_eq!(
+            EnvPrepStrategy::SandboxNativeFirst.resolve_backend_with_caps(true, false),
+            EnvPrepBackend::SandboxNative
+        );
+        assert_eq!(
+            EnvPrepStrategy::SandboxNativeFirst.resolve_backend_with_caps(false, true),
+            EnvPrepBackend::BuildKit
+        );
+        assert_eq!(
+            EnvPrepStrategy::SandboxNativeFirst.resolve_backend_with_caps(false, false),
+            EnvPrepBackend::Snapshot
+        );
+        assert_eq!(
+            EnvPrepStrategy::BuildKitFirst.resolve_backend_with_caps(true, true),
+            EnvPrepBackend::BuildKit
+        );
+        assert_eq!(
+            EnvPrepStrategy::BuildKitFirst.resolve_backend_with_caps(true, false),
+            EnvPrepBackend::SandboxNative
+        );
+        assert_eq!(
+            EnvPrepStrategy::BuildKitFirst.resolve_backend_with_caps(false, true),
+            EnvPrepBackend::BuildKit
+        );
+        assert_eq!(
+            EnvPrepStrategy::BuildKitFirst.resolve_backend_with_caps(false, false),
+            EnvPrepBackend::Snapshot
+        );
+        assert_eq!(
+            EnvPrepStrategy::SnapshotFirst.resolve_backend_with_caps(true, true),
+            EnvPrepBackend::Snapshot
+        );
+        assert_eq!(
+            EnvPrepStrategy::DirectLiveSetup.resolve_backend_with_caps(true, true),
+            EnvPrepBackend::DirectLive
+        );
+
+        let plan = plan_environment_layer_stack(&EnvLayerPlanRequest {
+            workspace_id: "ws_native".into(),
+            provider: "e2b".into(),
+            base_image: "node:24-bookworm-slim".into(),
+            image_alias: None,
+            arch: None,
+            strategy: EnvPrepStrategy::SandboxNativeFirst,
+            sandbox_native_available: true,
+            buildkit_available: false,
+            packages: EnvPackagesSpec {
+                apt: vec!["ripgrep".into()],
+                pip: vec!["pytest".into()],
+                ..Default::default()
+            },
+            pip_index_url: None,
+            acp_install: None,
+            github_repos: vec![GithubRepoLayerInput {
+                url: "https://x:ghp_SECRET@github.com/openma-ai/open-managed-agents".into(),
+                resolved_commit_sha: "31694de2".into(),
+                requested_ref: Some("v2".into()),
+                mount_path: "repo".into(),
+                is_private: true,
+            }],
+            setup_version: None,
+        })
+        .unwrap();
+        assert_eq!(plan.effective_backend, EnvPrepBackend::SandboxNative);
+        assert!(plan.sandbox_native_available);
+        let recipe = render_sandbox_native_recipe(&plan);
+        assert_eq!(recipe["base_image"], "node:24-bookworm-slim");
+        assert_eq!(recipe["effective_backend"], "sandbox_native");
+        assert_eq!(recipe["steps"].as_array().unwrap().len(), 3); // apt, pip, github_repo_overlay
+        assert!(!recipe.to_string().contains("ghp_SECRET"));
     }
 }

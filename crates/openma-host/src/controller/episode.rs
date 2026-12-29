@@ -2476,6 +2476,7 @@ impl EpisodeController {
                 .map(|p| p.session);
         }
 
+        let sandbox_native_avail = self.env_factory.sandbox_native_available();
         let buildkit_avail = self.env_factory.buildkit_available();
 
         // Case A: Session explicitly pins a specific `environment_build_id` (`envb_*`)
@@ -2492,9 +2493,12 @@ impl EpisodeController {
             if rec.status == EnvironmentBuildStatus::Archived {
                 return Err(format!("environment_build `{build_id}` is archived"));
             }
-            let effective_backend = rec.strategy.resolve_backend(buildkit_avail);
+            let effective_backend = rec
+                .strategy
+                .resolve_backend_with_caps(sandbox_native_avail, buildkit_avail);
             let plan = EnvLayerStackPlan {
                 strategy: rec.strategy,
+                sandbox_native_available: sandbox_native_avail,
                 buildkit_available: buildkit_avail,
                 effective_backend,
                 skip_layer_cache: rec.skip_layer_cache,
@@ -2590,6 +2594,7 @@ impl EpisodeController {
             image_alias,
             arch: None,
             strategy: stored_strategy,
+            sandbox_native_available: sandbox_native_avail,
             buildkit_available: buildkit_avail,
             packages,
             pip_index_url: None,

@@ -654,6 +654,7 @@ export function createKernelApp(adapter) {
         image_alias: imageAlias,
         arch: req.arch || null,
         strategy: req.strategy || storedCfg.prep_strategy || "build_kit_first",
+        sandbox_native_available: req.sandbox_native_available ?? false,
         buildkit_available: req.buildkit_available ?? true,
         packages: storedCfg.config?.packages || {},
         github_repos: Array.isArray(req.github_repos) ? req.github_repos : [],
@@ -713,6 +714,7 @@ export function createKernelApp(adapter) {
         image_alias: imageAlias,
         arch: req?.arch || null,
         strategy: req?.strategy || storedCfg.prep_strategy || "build_kit_first",
+        sandbox_native_available: req?.sandbox_native_available ?? false,
         buildkit_available: req?.buildkit_available ?? true,
         packages: storedCfg.config?.packages || {},
         github_repos: rawRepos,
@@ -880,6 +882,7 @@ export function createKernelApp(adapter) {
       op: "render_env_dockerfile",
       plan: {
         strategy: rec.strategy,
+        sandbox_native_available: rec.backend === "sandbox_native",
         buildkit_available: rec.backend === "build_kit",
         effective_backend: rec.backend,
         skip_layer_cache: Boolean(rec.skip_layer_cache),
