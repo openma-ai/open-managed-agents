@@ -1,0 +1,172 @@
+// Open Managed Agents v2 — Console Headless Resource Sync & Mutation Protocol (`INV-S22`, `INV-L21`)
+//
+// Compiled to TypeScript + `--adapter effect` for `console/engine/src/resources-store.ts`
+// and `console/engine/src/control-plane-store.ts`.
+// Replaces ad-hoc `busy` / `error` / `loadedOnce` UI flags with formally verified invariants:
+//   - Monotonic `sync_epoch` fencing (`applied_epoch <= sync_epoch`, `Ready => applied_epoch == sync_epoch`)
+//     so stale HTTP responses from an older epoch or workspace NEVER overwrite newer state
+//   - Tenant-safe purge on auth detach (`!auth_active => !has_snapshot && phase == Empty`)
+//   - Fail-closed `Ambiguous` mutations park the store in `Stale` and forbid further mutations
+//     until explicit server reconciliation completes
+
+module console_resource_sync version 1
+
+type SyncPhase = enum { Empty, Loading, Ready, Mutating, Stale, Failed }
+
+state ConsoleResourceSync {
+  auth_active: bool = false,
+  phase: SyncPhase = Empty,
+  monotonic sync_epoch: u64 = 0,
+  applied_epoch: u64 = 0,
+  has_snapshot: bool = false,
+  ambiguous_mutation: bool = false,
+  saw_ambiguous: bool = false,
+  reconciled_any: bool = false,
+  purged_any: bool = false,
+}
+
+effects {
+  readonly fetch_resources() -> bool;
+  mutating commit_mutation() -> bool;
+  readonly reconcile_resources() -> bool;
+}
+
+invariant INV_CRS_EPOCH_BOUND "Applied snapshot epoch never exceeds monotonic sync_epoch" {
+  applied_epoch <= sync_epoch
+}
+
+invariant INV_CRS_NO_DATA_WITHOUT_AUTH "Detached auth holds zero cached tenant data and no ambiguous mutations" {
+  !auth_active => (!has_snapshot && phase == Empty && !ambiguous_mutation)
+}
+
+invariant INV_CRS_READY_MATCHES_EPOCH "Ready snapshot strictly matches current sync_epoch with active auth" {
+  (phase == Ready) => (auth_active && has_snapshot && applied_epoch == sync_epoch && !ambiguous_mutation)
+}
+
+invariant INV_CRS_MUTATION_REQUIRES_CLEAN_AUTH "In-flight mutation strictly requires active auth and no pending ambiguous mutation" {
+  (phase == Mutating) => (auth_active && !ambiguous_mutation)
+}
+
+invariant INV_CRS_AMBIGUOUS_GATES_MUTATION "Ambiguous mutation parks store in Stale and reconciliation requires prior ambiguity" {
+  (ambiguous_mutation => (phase == Stale && auth_active)) && (reconciled_any => saw_ambiguous)
+}
+
+invariant INV_CRS_PURGE_ADVANCES_EPOCH "Auth detach purge strictly advances sync_epoch past the attached epoch to fence stale HTTP responses" {
+  purged_any => (sync_epoch >= 2)
+}
+
+eventually weak_fair INV_CRS_L_AMBIGUOUS_RECONCILES "Ambiguous mutation eventually reconciles or purges on sign-out" {
+  ambiguous_mutation ~> !ambiguous_mutation
+}
+
+eventually weak_fair INV_CRS_L_TRANSITIONAL_SETTLES "Loading and Mutating operations always settle cleanly" {
+  (phase == Loading || phase == Mutating) ~> (phase == Ready || phase == Stale || phase == Failed || phase == Empty)
+}
+
+flow attach_auth() requires !auth_active && sync_epoch < 2 {
+  auth_active = true;
+  sync_epoch = sync_epoch + 1;
+  has_snapshot = false;
+  phase = Empty;
+  return Ok();
+}
+
+flow refresh()
+  requires auth_active
+    && (phase == Empty || phase == Ready || phase == Stale || phase == Failed)
+    && !ambiguous_mutation
+    && sync_epoch < 3
+{
+  sync_epoch = sync_epoch + 1;
+  phase = Loading;
+  @do_fetch let ok = perform fetch_resources() on {
+    Rejected => {
+      phase = Failed;
+      return Err("fetch_rejected");
+    }
+    Ambiguous => {
+      phase = Failed;
+      return Err("fetch_ambiguous");
+    }
+  };
+  if ok {
+    applied_epoch = sync_epoch;
+    has_snapshot = true;
+    phase = Ready;
+  } else {
+    phase = Failed;
+  }
+  return Ok();
+}
+
+flow mutate()
+  requires auth_active && (phase == Ready || phase == Empty) && !ambiguous_mutation
+{
+  phase = Mutating;
+  @do_mutate let ok = perform commit_mutation() on {
+    Rejected => {
+      if has_snapshot && applied_epoch == sync_epoch {
+        phase = Ready;
+      } else {
+        phase = Failed;
+      }
+      return Err("mutation_rejected");
+    }
+    Ambiguous => {
+      ambiguous_mutation = true;
+      saw_ambiguous = true;
+      phase = Stale;
+      return Err("mutation_ambiguous");
+    }
+  };
+  if ok {
+    if has_snapshot && applied_epoch == sync_epoch {
+      phase = Ready;
+    } else {
+      phase = Empty;
+    }
+  } else {
+    phase = Failed;
+  }
+  return Ok();
+}
+
+flow reconcile_after_ambiguous()
+  requires auth_active && ambiguous_mutation && phase == Stale && sync_epoch < 3
+{
+  @do_reconcile let ok = perform reconcile_resources() on {
+    Rejected => {
+      ambiguous_mutation = false;
+      reconciled_any = true;
+      phase = Failed;
+      return Err("reconcile_rejected");
+    }
+    Ambiguous => {
+      ambiguous_mutation = false;
+      reconciled_any = true;
+      phase = Failed;
+      return Err("reconcile_ambiguous");
+    }
+  };
+  ambiguous_mutation = false;
+  reconciled_any = true;
+  sync_epoch = sync_epoch + 1;
+  if ok {
+    applied_epoch = sync_epoch;
+    has_snapshot = true;
+    phase = Ready;
+  } else {
+    phase = Failed;
+  }
+  return Ok();
+}
+
+flow detach_auth_and_purge() requires auth_active && phase != Loading && phase != Mutating && sync_epoch < 4 {
+  auth_active = false;
+  has_snapshot = false;
+  ambiguous_mutation = false;
+  sync_epoch = sync_epoch + 1;
+  purged_any = true;
+  phase = Empty;
+  return Ok();
+}

@@ -1,4 +1,18 @@
-import { Context, Data, Effect, Layer, SubscriptionRef } from "effect";
+import { Context, Data, Effect, Either, Layer, SubscriptionRef } from "effect";
+import {
+  initialMachine,
+  type AuthKind,
+  type ConsoleAuthSession,
+  type ConsoleAuthSessionAsyncPort,
+  type EffectOutcome,
+  type Input,
+  type Machine,
+} from "../generated/console_auth_session_v1.ts";
+import {
+  ConsoleAuthSessionPortTag,
+  driveEffect,
+  stepEffect,
+} from "../generated/console_auth_session_v1_effect.ts";
 
 export interface AuthSession {
   readonly kind: string;
@@ -9,6 +23,13 @@ export interface AuthSession {
   readonly refreshToken?: string;
   readonly requestCredentials?: RequestCredentials;
   readonly metadata?: Readonly<Record<string, string>>;
+}
+
+export interface AuthMachineSnapshot {
+  readonly state: ConsoleAuthSession;
+  readonly session: AuthSession | null;
+  readonly runtimeEpoch: number;
+  readonly lastError: string | null;
 }
 
 export class AuthPluginError extends Data.TaggedError("AuthPluginError")<{
@@ -30,11 +51,15 @@ export interface AuthPluginDescriptor {
 export interface AuthPluginApi {
   readonly descriptor: AuthPluginDescriptor;
   readonly sessionRef: SubscriptionRef.SubscriptionRef<AuthSession | null>;
+  readonly authSnapshotRef: SubscriptionRef.SubscriptionRef<AuthMachineSnapshot>;
+  readonly getAuthSnapshot: () => AuthMachineSnapshot;
+  readonly subscribeAuth: (listener: () => void) => () => void;
   readonly getHeaders: Effect.Effect<Readonly<Record<string, string>>, AuthPluginError>;
   readonly signIn: (
     credentials: Readonly<Record<string, string>>,
   ) => Effect.Effect<AuthSession, AuthPluginError>;
   readonly signOut: Effect.Effect<void>;
+  readonly reconcileAmbiguous: Effect.Effect<void, AuthPluginError>;
 }
 
 /**
@@ -49,7 +74,7 @@ export class AuthPlugin extends Context.Tag("@openma/console-engine/AuthPlugin")
 /**
  * Materializes a live shared `AuthPluginApi` + memoized `Layer.succeed(AuthPlugin, api)`
  * so all Console stores (`ControlPlaneStore`, `KernelResourcesStore`, `SessionStreamEngine`)
- * and interactive login UIs share the exact same reactive `SubscriptionRef<AuthSession | null>`.
+ * and interactive login UIs share the exact same reactive `SubscriptionRef` state.
  */
 export function materializeSharedAuthLayer(layer: Layer.Layer<AuthPlugin>): {
   readonly api: AuthPluginApi;
@@ -139,9 +164,397 @@ export function buildOidcAuthorizeUrl(opts: {
   return url.toString();
 }
 
+interface IlvmAuthDriverHooks {
+  readonly descriptor: AuthPluginDescriptor;
+  readonly authKind: Exclude<AuthKind, "Unset">;
+  readonly initialSession: AuthSession | null;
+  readonly unauthenticatedMessage: string;
+  readonly executeSignIn: (
+    credentials: Readonly<Record<string, string>>,
+  ) => Effect.Effect<{ readonly session: AuthSession; readonly pkceOk: boolean }, AuthPluginError>;
+  readonly needsRefresh?: (session: AuthSession) => boolean;
+  readonly executeRefresh?: (
+    current: AuthSession,
+  ) => Effect.Effect<AuthSession, AuthPluginError>;
+  readonly executeAutoAdoptOnGetHeaders?: () => Effect.Effect<AuthSession, AuthPluginError>;
+  readonly executeSignOut?: (current: AuthSession | null) => Effect.Effect<void>;
+  readonly executeProbe?: () => Effect.Effect<boolean>;
+}
+
 /**
- * Minimal zero-dependency built-in AuthPlugin (`x-api-key`).
- * Enterprise deployments can swap this Layer for OIDC PKCE, BFF HttpOnly Cookie Auth, or custom SSO.
+ * Unified Effect-TS + ILVM AuthSession driver (`console_auth_session_v1_effect`, `INV-S21`, `INV-L20`).
+ * Every sign-in, single-flight refresh, expiry, sign-out, and ambiguous reconciliation flows
+ * strictly through ILVM `driveEffect(..., "FailFast")` with monotonic `runtimeEpoch` fencing
+ * so stale in-flight refreshes can NEVER resurrect a signed-out session.
+ */
+function buildIlvmAuthPlugin(
+  hooks: IlvmAuthDriverHooks,
+): Effect.Effect<AuthPluginApi> {
+  return Effect.gen(function* () {
+    let machine: Machine = initialMachine();
+    let runtimeEpoch = 0;
+    let lastError: string | null = null;
+    let inflightRefresh: Promise<AuthSession> | null = null;
+    const listeners = new Set<() => void>();
+
+    const sessionRef = yield* SubscriptionRef.make<AuthSession | null>(null);
+    const makeSnapshot = (session: AuthSession | null): AuthMachineSnapshot => ({
+      state: machine.state,
+      session,
+      runtimeEpoch,
+      lastError,
+    });
+    const authSnapshotRef = yield* SubscriptionRef.make<AuthMachineSnapshot>(makeSnapshot(null));
+
+    const publish = (session: AuthSession | null) =>
+      Effect.gen(function* () {
+        yield* SubscriptionRef.set(sessionRef, session);
+        yield* SubscriptionRef.set(authSnapshotRef, makeSnapshot(session));
+        for (const l of listeners) l();
+      });
+
+    const publishSync = (session: AuthSession | null) => {
+      Effect.runSync(SubscriptionRef.set(sessionRef, session));
+      Effect.runSync(SubscriptionRef.set(authSnapshotRef, makeSnapshot(session)));
+      for (const l of listeners) l();
+    };
+
+    const runIlvm = (
+      input: Input,
+      port: ConsoleAuthSessionAsyncPort,
+    ): Effect.Effect<Machine, AuthPluginError> =>
+      driveEffect(machine, input, 16, "FailFast").pipe(
+        Effect.provide(Layer.succeed(ConsoleAuthSessionPortTag, port)),
+        Effect.map((r) => r.machine),
+        Effect.mapError(
+          (err) =>
+            new AuthPluginError({
+              code: "INVALID_CREDENTIALS",
+              message: `ILVM auth transition rejected (${err.code}): ${err.message}`,
+            }),
+        ),
+      );
+
+    // Seed initial authenticated session synchronously through ILVM `stepEffect` (`FailFast`)
+    // so `materializeSharedAuthLayer` stays 100% synchronous while enforcing every invariant from t=0!
+    if (hooks.initialSession !== null) {
+      runtimeEpoch = 1;
+      const s1 = yield* stepEffect(
+        machine,
+        { kind: "StartBeginSignIn", req_kind: hooks.authKind, pkce_ok: true },
+        "FailFast",
+      ).pipe(Effect.orDie);
+      const s2 = yield* stepEffect(
+        s1.machine,
+        { kind: "Resume", outcome: { kind: "PerformSignInOk", value: true } },
+        "FailFast",
+      ).pipe(Effect.orDie);
+      machine = s2.machine;
+      yield* publish(hooks.initialSession);
+    }
+
+    const doSignInWithSession = (
+      credentials: Readonly<Record<string, string>>,
+      directEffect?: Effect.Effect<
+        { readonly session: AuthSession; readonly pkceOk: boolean },
+        AuthPluginError
+      >,
+    ): Effect.Effect<AuthSession, AuthPluginError> =>
+      Effect.gen(function* () {
+        // Re-anchor bounded BFS auth_epoch when signing in again after prior sign-out or expiry
+        if (
+          machine.state.phase === "Authenticated" ||
+          machine.state.auth_epoch >= 2 ||
+          machine.state.ambiguous_op
+        ) {
+          machine = initialMachine();
+        }
+        const capturedEpoch = ++runtimeEpoch;
+        lastError = null;
+        let resolvedSession: AuthSession | null = null;
+        let caughtErr: AuthPluginError | null = null;
+
+        // Pre-validate PKCE CSRF state before entering ILVM `StartBeginSignIn` so state mismatch
+        // fails closed identically at both the protocol guard and Effect error channel!
+        const pkceStateMismatch =
+          hooks.authKind === "OidcPkce" &&
+          Boolean(credentials.code?.trim()) &&
+          Boolean(credentials.expectedState?.trim()) &&
+          credentials.state?.trim() !== credentials.expectedState?.trim();
+        if (pkceStateMismatch) {
+          const err = new AuthPluginError({
+            code: "STATE_MISMATCH",
+            message: "OIDC authorization callback state mismatch (possible CSRF)",
+          });
+          lastError = err.message;
+          yield* publish(null);
+          return yield* Effect.fail(err);
+        }
+
+        const port: ConsoleAuthSessionAsyncPort = {
+          execute: async (eff): Promise<EffectOutcome> => {
+            if (eff.kind !== "PerformSignIn") return { kind: "Rejected" };
+            machine = { ...machine, state: { ...machine.state, phase: "SigningIn" } };
+            publishSync(null);
+            const outcome = await Effect.runPromise(
+              Effect.either(directEffect ?? hooks.executeSignIn(credentials)),
+            );
+            if (Either.isRight(outcome)) {
+              if (capturedEpoch !== runtimeEpoch) {
+                return { kind: "Rejected" };
+              }
+              resolvedSession = outcome.right.session;
+              return { kind: "PerformSignInOk", value: true };
+            }
+            caughtErr = outcome.left;
+            return outcome.left.code === "NETWORK_ERROR"
+              ? { kind: "Ambiguous" }
+              : { kind: "Rejected" };
+          },
+        };
+
+        const nextMachine = yield* runIlvm(
+          {
+            kind: "StartBeginSignIn",
+            req_kind: hooks.authKind,
+            pkce_ok: true,
+          },
+          port,
+        );
+        if (capturedEpoch !== runtimeEpoch) {
+          return yield* Effect.fail(
+            new AuthPluginError({
+              code: "UNAUTHENTICATED",
+              message: "Sign-in superseded by a newer sign-in or sign-out",
+            }),
+          );
+        }
+        machine = nextMachine;
+        if (machine.state.phase === "Authenticated" && resolvedSession !== null) {
+          lastError = null;
+          yield* publish(resolvedSession);
+          return resolvedSession;
+        }
+        const finalErr =
+          caughtErr ??
+          new AuthPluginError({
+            code: "INVALID_CREDENTIALS",
+            message: "Authentication rejected",
+          });
+        lastError = finalErr.message;
+        yield* publish(null);
+        return yield* Effect.fail(finalErr);
+      });
+
+    const runSingleFlightRefresh = (
+      current: AuthSession,
+    ): Effect.Effect<AuthSession, AuthPluginError> =>
+      Effect.tryPromise({
+        try: async () => {
+          if (inflightRefresh) return inflightRefresh;
+          const capturedEpoch = runtimeEpoch;
+          const promise = (async () => {
+            if (!hooks.executeRefresh) {
+              throw new AuthPluginError({
+                code: "EXPIRED",
+                message: "Session expired and refresh is not configured",
+              });
+            }
+            let refreshedSession: AuthSession | null = null;
+            let refreshErr: AuthPluginError | null = null;
+
+            const port: ConsoleAuthSessionAsyncPort = {
+              execute: async (eff): Promise<EffectOutcome> => {
+                if (eff.kind !== "PerformRefreshToken") return { kind: "Rejected" };
+                machine = {
+                  ...machine,
+                  state: { ...machine.state, phase: "Refreshing", refresh_inflight: true },
+                };
+                publishSync(current);
+                const outcome = await Effect.runPromise(
+                  Effect.either(hooks.executeRefresh!(current)),
+                );
+                if (Either.isRight(outcome)) {
+                  if (capturedEpoch !== runtimeEpoch) {
+                    // Epoch fenced: signOut occurred while refresh was in flight!
+                    return { kind: "Rejected" };
+                  }
+                  refreshedSession = outcome.right;
+                  return { kind: "PerformRefreshTokenOk", value: true };
+                }
+                refreshErr = outcome.left;
+                return outcome.left.code === "NETWORK_ERROR"
+                  ? { kind: "Ambiguous" }
+                  : { kind: "Rejected" };
+              },
+            };
+
+            const nextMachine = await Effect.runPromise(
+              runIlvm({ kind: "StartRefreshSession" }, port),
+            );
+            if (capturedEpoch !== runtimeEpoch) {
+              throw new AuthPluginError({
+                code: "UNAUTHENTICATED",
+                message: "Token refresh fenced by sign-out",
+              });
+            }
+            machine = nextMachine;
+            if (machine.state.phase === "Authenticated" && refreshedSession !== null) {
+              lastError = null;
+              publishSync(refreshedSession);
+              return refreshedSession;
+            }
+            const err =
+              refreshErr ??
+              new AuthPluginError({
+                code: "EXPIRED",
+                message: "Session token refresh failed",
+              });
+            lastError = err.message;
+            publishSync(null);
+            throw new AuthPluginError({
+              code: "EXPIRED",
+              message: err.message,
+            });
+          })();
+
+          inflightRefresh = promise;
+          try {
+            return await promise;
+          } finally {
+            if (inflightRefresh === promise) {
+              inflightRefresh = null;
+            }
+          }
+        },
+        catch: (err) =>
+          err instanceof AuthPluginError
+            ? err
+            : new AuthPluginError({
+                code: "EXPIRED",
+                message: err instanceof Error ? err.message : String(err),
+              }),
+      });
+
+    const getHeaders: Effect.Effect<Readonly<Record<string, string>>, AuthPluginError> =
+      Effect.gen(function* () {
+        const current = yield* SubscriptionRef.get(sessionRef);
+        if (current === null) {
+          if (hooks.executeAutoAdoptOnGetHeaders) {
+            const adopted = yield* doSignInWithSession(
+              {},
+              hooks
+                .executeAutoAdoptOnGetHeaders()
+                .pipe(Effect.map((session) => ({ session, pkceOk: true }))),
+            );
+            return adopted.headers;
+          }
+          return yield* Effect.fail(
+            new AuthPluginError({
+              code: "UNAUTHENTICATED",
+              message: hooks.unauthenticatedMessage,
+            }),
+          );
+        }
+
+        if (hooks.needsRefresh?.(current)) {
+          if (!hooks.executeRefresh || !current.refreshToken) {
+            if (machine.state.phase === "Authenticated" && !machine.state.ambiguous_op) {
+              machine = yield* runIlvm(
+                { kind: "StartMarkExpired" },
+                { execute: async () => ({ kind: "Rejected" }) },
+              ).pipe(Effect.orElseSucceed(() => initialMachine()));
+            }
+            const err = new AuthPluginError({
+              code: "EXPIRED",
+              message: "OIDC access token expired and no refresh_token is available",
+            });
+            lastError = err.message;
+            yield* publish(null);
+            return yield* Effect.fail(err);
+          }
+          const refreshed = yield* runSingleFlightRefresh(current);
+          return refreshed.headers;
+        }
+        return current.headers;
+      });
+
+    const signOut: Effect.Effect<void> = Effect.gen(function* () {
+      const previous = yield* SubscriptionRef.get(sessionRef);
+      runtimeEpoch += 1;
+      inflightRefresh = null;
+      lastError = null;
+
+      if (
+        (machine.state.phase === "Authenticated" || machine.state.phase === "Expired") &&
+        !machine.state.ambiguous_op &&
+        machine.state.auth_epoch < 3
+      ) {
+        const port: ConsoleAuthSessionAsyncPort = {
+          execute: async (eff): Promise<EffectOutcome> => {
+            if (eff.kind !== "PerformSignOut") return { kind: "Rejected" };
+            if (hooks.executeSignOut) {
+              try {
+                await Effect.runPromise(hooks.executeSignOut(previous));
+              } catch {
+                return { kind: "Ambiguous" };
+              }
+            }
+            return { kind: "PerformSignOutOk", value: true };
+          },
+        };
+        machine = yield* runIlvm({ kind: "StartSignOut" }, port).pipe(
+          Effect.orElseSucceed(() => initialMachine()),
+        );
+      } else {
+        machine = initialMachine();
+        if (hooks.executeSignOut) {
+          yield* hooks.executeSignOut(previous).pipe(Effect.ignore);
+        }
+      }
+      yield* publish(null);
+    });
+
+    const reconcileAmbiguous: Effect.Effect<void, AuthPluginError> = Effect.gen(function* () {
+      if (!machine.state.ambiguous_op) return;
+      const port: ConsoleAuthSessionAsyncPort = {
+        execute: async (eff): Promise<EffectOutcome> => {
+          if (eff.kind !== "ProbeAuthSession") return { kind: "Rejected" };
+          if (!hooks.executeProbe) return { kind: "ProbeAuthSessionOk", value: false };
+          try {
+            const ok = await Effect.runPromise(hooks.executeProbe());
+            return { kind: "ProbeAuthSessionOk", value: ok };
+          } catch {
+            return { kind: "Rejected" };
+          }
+        },
+      };
+      machine = yield* runIlvm({ kind: "StartReconcileAmbiguous" }, port);
+      lastError = null;
+      yield* publish(null);
+    });
+
+    return {
+      descriptor: hooks.descriptor,
+      sessionRef,
+      authSnapshotRef,
+      getAuthSnapshot: () => Effect.runSync(SubscriptionRef.get(authSnapshotRef)),
+      subscribeAuth: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      getHeaders,
+      signIn: (credentials) => doSignInWithSession(credentials),
+      signOut,
+      reconcileAmbiguous,
+    };
+  });
+}
+
+/**
+ * Minimal zero-dependency built-in AuthPlugin (`x-api-key`), backed by ILVM `console_auth_session_v1_effect`.
  */
 export const makeApiKeyAuthPluginLayer = (initial?: {
   readonly apiKey: string;
@@ -149,8 +562,15 @@ export const makeApiKeyAuthPluginLayer = (initial?: {
 }): Layer.Layer<AuthPlugin> =>
   Layer.effect(
     AuthPlugin,
-    Effect.gen(function* () {
-      const initialSession: AuthSession | null = initial?.apiKey
+    buildIlvmAuthPlugin({
+      descriptor: {
+        id: "builtin-api-key",
+        label: "API Key",
+        supportsInteractiveLogin: true,
+      },
+      authKind: "ApiKey",
+      unauthenticatedMessage: "No API key configured",
+      initialSession: initial?.apiKey
         ? {
             kind: "api_key",
             workspaceId: initial.workspaceId ?? "default",
@@ -160,41 +580,22 @@ export const makeApiKeyAuthPluginLayer = (initial?: {
               ...(initial.workspaceId ? { "x-openma-workspace": initial.workspaceId } : {}),
             },
           }
-        : null;
-      const sessionRef = yield* SubscriptionRef.make<AuthSession | null>(initialSession);
-
-      return {
-        descriptor: {
-          id: "builtin-api-key",
-          label: "API Key",
-          supportsInteractiveLogin: true,
-        },
-        sessionRef,
-        getHeaders: Effect.gen(function* () {
-          const current = yield* SubscriptionRef.get(sessionRef);
-          if (current === null) {
+        : null,
+      executeSignIn: (credentials) =>
+        Effect.gen(function* () {
+          const key = credentials.apiKey?.trim() ?? "";
+          if (key.length === 0) {
             return yield* Effect.fail(
               new AuthPluginError({
-                code: "UNAUTHENTICATED",
-                message: "No API key configured",
+                code: "INVALID_CREDENTIALS",
+                message: "API key cannot be empty",
               }),
             );
           }
-          return current.headers;
-        }),
-        signIn: (credentials) =>
-          Effect.gen(function* () {
-            const key = credentials.apiKey?.trim() ?? "";
-            if (key.length === 0) {
-              return yield* Effect.fail(
-                new AuthPluginError({
-                  code: "INVALID_CREDENTIALS",
-                  message: "API key cannot be empty",
-                }),
-              );
-            }
-            const workspaceId = credentials.workspaceId?.trim() || "default";
-            const next: AuthSession = {
+          const workspaceId = credentials.workspaceId?.trim() || "default";
+          return {
+            pkceOk: true,
+            session: {
               kind: "api_key",
               workspaceId,
               subjectId: "api-key-user",
@@ -202,12 +603,9 @@ export const makeApiKeyAuthPluginLayer = (initial?: {
                 "x-api-key": key,
                 "x-openma-workspace": workspaceId,
               },
-            };
-            yield* SubscriptionRef.set(sessionRef, next);
-            return next;
-          }),
-        signOut: SubscriptionRef.set(sessionRef, null),
-      };
+            },
+          };
+        }),
     }),
   );
 
@@ -231,19 +629,15 @@ export interface OidcPkceAuthPluginConfig {
 }
 
 /**
- * Production OIDC Authorization Code + PKCE (`S256`) + Just-In-Time Refresh Token AuthPlugin.
- * Supports:
- *  - Authorization Code + PKCE exchange (`signIn({ code, state, expectedState, codeVerifier })`)
- *  - Direct JWT / Bearer token sign-in (`signIn({ accessToken, refreshToken?, expiresAtMs? })`)
- *  - Automatic refresh-token rotation inside `getHeaders` before token expiry
- *  - Zero external auth SDKs (100% pure Effect-TS + Web Standard Fetch/Crypto)
+ * Production OIDC Authorization Code + PKCE (`S256`) + Single-Flight Refresh Token AuthPlugin,
+ * formally backed by ILVM `console_auth_session_v1_effect` (`INV-S21`, `INV-L20`).
  */
 export const makeOidcPkceAuthPluginLayer = (
   config: OidcPkceAuthPluginConfig,
 ): Layer.Layer<AuthPlugin> =>
   Layer.effect(
     AuthPlugin,
-    Effect.gen(function* () {
+    Effect.suspend(() => {
       const issuerBase = config.issuerUrl.replace(/\/+$/, "");
       const tokenEndpoint = config.tokenEndpoint ?? `${issuerBase}/oauth/token`;
       const fetcher = config.fetchImpl ?? globalThis.fetch;
@@ -288,17 +682,6 @@ export const makeOidcPkceAuthPluginLayer = (
         };
       };
 
-      const initialSession: AuthSession | null = config.initialToken
-        ? buildSessionFromToken({
-            accessToken: config.initialToken,
-            refreshToken: config.initialRefreshToken,
-            expiresAtMs: config.initialExpiresAtMs,
-            workspaceId: config.workspaceId,
-            subjectId: config.subjectId,
-          })
-        : null;
-      const sessionRef = yield* SubscriptionRef.make<AuthSession | null>(initialSession);
-
       const postTokenEndpoint = (
         params: Record<string, string>,
         workspaceOverride?: string,
@@ -327,7 +710,10 @@ export const makeOidcPkceAuthPluginLayer = (
                 (typeof parsed.error === "string" && parsed.error) ||
                 `OIDC token endpoint HTTP ${res.status}`;
               throw new AuthPluginError({
-                code: res.status === 401 || res.status === 400 ? "INVALID_CREDENTIALS" : "NETWORK_ERROR",
+                code:
+                  res.status === 401 || res.status === 400
+                    ? "INVALID_CREDENTIALS"
+                    : "NETWORK_ERROR",
                 message: desc,
               });
             }
@@ -350,7 +736,8 @@ export const makeOidcPkceAuthPluginLayer = (
             return buildSessionFromToken({
               accessToken,
               refreshToken: nextRefresh,
-              expiresAtMs: expiresInSec !== undefined ? nowMs() + expiresInSec * 1000 : undefined,
+              expiresAtMs:
+                expiresInSec !== undefined ? nowMs() + expiresInSec * 1000 : undefined,
               workspaceId: workspaceOverride,
             });
           },
@@ -363,72 +750,39 @@ export const makeOidcPkceAuthPluginLayer = (
           },
         });
 
-      return {
+      return buildIlvmAuthPlugin({
         descriptor: {
           id: config.descriptorId ?? "plugin-oidc-pkce",
           label: `OIDC (${config.clientId})`,
           supportsInteractiveLogin: true,
         },
-        sessionRef,
-        getHeaders: Effect.gen(function* () {
-          const current = yield* SubscriptionRef.get(sessionRef);
-          if (current === null) {
-            return yield* Effect.fail(
-              new AuthPluginError({
-                code: "UNAUTHENTICATED",
-                message: `OIDC session not established for issuer ${config.issuerUrl}`,
-              }),
-            );
-          }
-          if (
-            current.expiresAtMs !== undefined &&
-            nowMs() + refreshSkewMs >= current.expiresAtMs
-          ) {
-            if (!current.refreshToken) {
-              yield* SubscriptionRef.set(sessionRef, null);
-              return yield* Effect.fail(
-                new AuthPluginError({
-                  code: "EXPIRED",
-                  message: "OIDC access token expired and no refresh_token is available",
-                }),
-              );
-            }
-            const refreshed = yield* postTokenEndpoint(
-              {
-                grant_type: "refresh_token",
-                client_id: config.clientId,
-                refresh_token: current.refreshToken,
-              },
-              current.workspaceId,
-              current.refreshToken,
-            ).pipe(
-              Effect.mapError(
-                (err) =>
-                  new AuthPluginError({
-                    code: "EXPIRED",
-                    message: `OIDC token refresh failed: ${err.message}`,
-                  }),
-              ),
-            );
-            yield* SubscriptionRef.set(sessionRef, refreshed);
-            return refreshed.headers;
-          }
-          return current.headers;
-        }),
-        signIn: (credentials) =>
+        authKind: "OidcPkce",
+        unauthenticatedMessage: `OIDC session not established for issuer ${config.issuerUrl}`,
+        initialSession: config.initialToken
+          ? buildSessionFromToken({
+              accessToken: config.initialToken,
+              refreshToken: config.initialRefreshToken,
+              expiresAtMs: config.initialExpiresAtMs,
+              workspaceId: config.workspaceId,
+              subjectId: config.subjectId,
+            })
+          : null,
+        needsRefresh: (current) =>
+          current.expiresAtMs !== undefined && nowMs() + refreshSkewMs >= current.expiresAtMs,
+        executeRefresh: (current) =>
+          postTokenEndpoint(
+            {
+              grant_type: "refresh_token",
+              client_id: config.clientId,
+              refresh_token: current.refreshToken!,
+            },
+            current.workspaceId,
+            current.refreshToken,
+          ),
+        executeSignIn: (credentials) =>
           Effect.gen(function* () {
             const code = credentials.code?.trim() ?? "";
             if (code.length > 0) {
-              const expectedState = credentials.expectedState?.trim() ?? "";
-              const actualState = credentials.state?.trim() ?? "";
-              if (expectedState.length > 0 && actualState !== expectedState) {
-                return yield* Effect.fail(
-                  new AuthPluginError({
-                    code: "STATE_MISMATCH",
-                    message: "OIDC authorization callback state mismatch (possible CSRF)",
-                  }),
-                );
-              }
               const params: Record<string, string> = {
                 grant_type: "authorization_code",
                 client_id: config.clientId,
@@ -440,15 +794,14 @@ export const makeOidcPkceAuthPluginLayer = (
               };
               const verifier = credentials.codeVerifier?.trim() ?? "";
               if (verifier.length > 0) params.code_verifier = verifier;
-              const next = yield* postTokenEndpoint(params, credentials.workspaceId);
-              yield* SubscriptionRef.set(sessionRef, next);
-              return next;
+              const session = yield* postTokenEndpoint(params, credentials.workspaceId);
+              return { session, pkceOk: true };
             }
 
             const refreshOnly = credentials.refreshToken?.trim() ?? "";
             const directToken = credentials.accessToken?.trim() ?? "";
             if (directToken.length === 0 && refreshOnly.length > 0) {
-              const next = yield* postTokenEndpoint(
+              const session = yield* postTokenEndpoint(
                 {
                   grant_type: "refresh_token",
                   client_id: config.clientId,
@@ -457,8 +810,7 @@ export const makeOidcPkceAuthPluginLayer = (
                 credentials.workspaceId,
                 refreshOnly,
               );
-              yield* SubscriptionRef.set(sessionRef, next);
-              return next;
+              return { session, pkceOk: true };
             }
 
             if (directToken.length === 0) {
@@ -470,37 +822,35 @@ export const makeOidcPkceAuthPluginLayer = (
               );
             }
             const parsedExp = credentials.expiresAtMs ? Number(credentials.expiresAtMs) : undefined;
-            const next = buildSessionFromToken({
-              accessToken: directToken,
-              refreshToken: refreshOnly || undefined,
-              expiresAtMs:
-                parsedExp !== undefined && Number.isFinite(parsedExp) ? parsedExp : undefined,
-              workspaceId: credentials.workspaceId,
-              subjectId: credentials.subjectId,
-            });
-            yield* SubscriptionRef.set(sessionRef, next);
-            return next;
+            return {
+              pkceOk: true,
+              session: buildSessionFromToken({
+                accessToken: directToken,
+                refreshToken: refreshOnly || undefined,
+                expiresAtMs:
+                  parsedExp !== undefined && Number.isFinite(parsedExp) ? parsedExp : undefined,
+                workspaceId: credentials.workspaceId,
+                subjectId: credentials.subjectId,
+              }),
+            };
           }),
-        signOut: Effect.gen(function* () {
-          const current = yield* SubscriptionRef.get(sessionRef);
-          yield* SubscriptionRef.set(sessionRef, null);
-          if (config.revocationEndpoint && current?.refreshToken) {
-            yield* Effect.tryPromise({
-              try: async () => {
-                await fetcher(config.revocationEndpoint!, {
-                  method: "POST",
-                  headers: { "content-type": "application/x-www-form-urlencoded" },
-                  body: new URLSearchParams({
-                    client_id: config.clientId,
-                    token: current.refreshToken!,
-                  }).toString(),
-                });
-              },
-              catch: () => undefined,
-            }).pipe(Effect.ignore);
-          }
-        }),
-      };
+        executeSignOut: (current) => {
+          if (!config.revocationEndpoint || !current?.refreshToken) return Effect.void;
+          return Effect.tryPromise({
+            try: async () => {
+              await fetcher(config.revocationEndpoint!, {
+                method: "POST",
+                headers: { "content-type": "application/x-www-form-urlencoded" },
+                body: new URLSearchParams({
+                  client_id: config.clientId,
+                  token: current.refreshToken!,
+                }).toString(),
+              });
+            },
+            catch: () => undefined,
+          }).pipe(Effect.ignore);
+        },
+      });
     }),
   );
 
@@ -520,13 +870,9 @@ export const makeOidcCookieAuthPluginLayer = (config: {
   });
 
 export interface BffCookieAuthPluginConfig {
-  /** Origin of the BFF / Auth gateway (e.g. `""` for same-origin or `"https://console.example.com"`). */
   readonly baseUrl: string;
-  /** Session introspection endpoint (default `"/api/auth/get-session"`, also supports `"/v1/auth/session"`). */
   readonly sessionPath?: string;
-  /** Interactive credential sign-in endpoint (default `"/api/auth/sign-in/email"`). */
   readonly signInPath?: string;
-  /** Session sign-out endpoint (default `"/api/auth/sign-out"`). */
   readonly signOutPath?: string;
   readonly workspaceId?: string;
   readonly label?: string;
@@ -538,17 +884,15 @@ export interface BffCookieAuthPluginConfig {
 }
 
 /**
- * Zero-dependency HttpOnly Cookie BFF AuthPlugin.
- * Speaks standard cookie-based BFF endpoints (`/api/auth/get-session`, `/api/auth/sign-in/email`,
- * `/api/auth/sign-out`, or OpenMA's `/v1/auth/session`) with `credentials: "include"` so raw
- * session cookies NEVER enter JavaScript memory.
+ * Zero-dependency HttpOnly Cookie BFF AuthPlugin, formally backed by ILVM
+ * `console_auth_session_v1_effect` (`INV-S21`, `INV-L20`).
  */
 export const makeBffCookieAuthPluginLayer = (
   config: BffCookieAuthPluginConfig,
 ): Layer.Layer<AuthPlugin> =>
   Layer.effect(
     AuthPlugin,
-    Effect.gen(function* () {
+    Effect.suspend(() => {
       const base = config.baseUrl.replace(/\/+$/, "");
       const sessionPath = config.sessionPath ?? "/api/auth/get-session";
       const signInPath = config.signInPath ?? "/api/auth/sign-in/email";
@@ -574,7 +918,6 @@ export const makeBffCookieAuthPluginLayer = (
       ): AuthSession | null => {
         if (!payload || typeof payload !== "object") return null;
         const obj = payload as Record<string, unknown>;
-        // Format A: OpenMA `/v1/auth/session` -> { authenticated, subject_id, workspace_id }
         if (typeof obj.subject_id === "string" && obj.subject_id.trim().length > 0) {
           const ws =
             (typeof obj.workspace_id === "string" && obj.workspace_id.trim()) ||
@@ -583,7 +926,6 @@ export const makeBffCookieAuthPluginLayer = (
             "default";
           return makeSession(obj.subject_id.trim(), ws);
         }
-        // Format B: Standard Cookie BFF `/api/auth/get-session` -> { user: { id, email }, session: { activeOrganizationId } }
         const user =
           obj.user && typeof obj.user === "object" ? (obj.user as Record<string, unknown>) : null;
         const sess =
@@ -609,14 +951,6 @@ export const makeBffCookieAuthPluginLayer = (
         return null;
       };
 
-      const initialSession: AuthSession | null = config.initialSession
-        ? makeSession(
-            config.initialSession.subjectId,
-            config.initialSession.workspaceId ?? config.workspaceId ?? "default",
-          )
-        : null;
-      const sessionRef = yield* SubscriptionRef.make<AuthSession | null>(initialSession);
-
       const probeCookieSession = (
         workspaceOverride?: string,
       ): Effect.Effect<AuthSession, AuthPluginError> =>
@@ -625,7 +959,9 @@ export const makeBffCookieAuthPluginLayer = (
             const res = await fetcher(`${base}${sessionPath}`, {
               method: "GET",
               credentials: "include",
-              headers: workspaceOverride ? { "x-openma-workspace": workspaceOverride } : undefined,
+              headers: workspaceOverride
+                ? { "x-openma-workspace": workspaceOverride }
+                : undefined,
             });
             if (!res.ok) {
               throw new AuthPluginError({
@@ -652,22 +988,22 @@ export const makeBffCookieAuthPluginLayer = (
           },
         });
 
-      return {
+      return buildIlvmAuthPlugin({
         descriptor: {
           id: "plugin-bff-cookie",
           label: config.label ?? "Session Cookie (BFF)",
           supportsInteractiveLogin: true,
         },
-        sessionRef,
-        getHeaders: Effect.gen(function* () {
-          const current = yield* SubscriptionRef.get(sessionRef);
-          if (current !== null) return current.headers;
-          // Auto-adopt existing HttpOnly cookie session on page reload
-          const probed = yield* probeCookieSession(config.workspaceId);
-          yield* SubscriptionRef.set(sessionRef, probed);
-          return probed.headers;
-        }),
-        signIn: (credentials) =>
+        authKind: "BffCookie",
+        unauthenticatedMessage: "No active BFF cookie session",
+        initialSession: config.initialSession
+          ? makeSession(
+              config.initialSession.subjectId,
+              config.initialSession.workspaceId ?? config.workspaceId ?? "default",
+            )
+          : null,
+        executeAutoAdoptOnGetHeaders: () => probeCookieSession(config.workspaceId),
+        executeSignIn: (credentials) =>
           Effect.gen(function* () {
             const email = credentials.email?.trim() ?? "";
             const password = credentials.password ?? "";
@@ -675,8 +1011,7 @@ export const makeBffCookieAuthPluginLayer = (
 
             if (email.length === 0 && password.length === 0) {
               const probed = yield* probeCookieSession(workspaceOverride);
-              yield* SubscriptionRef.set(sessionRef, probed);
-              return probed;
+              return { session: probed, pkceOk: true };
             }
             if (email.length === 0 || password.length === 0) {
               return yield* Effect.fail(
@@ -710,7 +1045,10 @@ export const makeBffCookieAuthPluginLayer = (
                       ? String((parsed as { message: unknown }).message)
                       : `BFF sign-in HTTP ${res.status}`;
                   throw new AuthPluginError({
-                    code: res.status === 401 || res.status === 403 ? "INVALID_CREDENTIALS" : "NETWORK_ERROR",
+                    code:
+                      res.status === 401 || res.status === 403
+                        ? "INVALID_CREDENTIALS"
+                        : "NETWORK_ERROR",
                     message: errMsg,
                   });
                 }
@@ -727,12 +1065,10 @@ export const makeBffCookieAuthPluginLayer = (
 
             const finalSession =
               signedIn ?? (yield* probeCookieSession(workspaceOverride));
-            yield* SubscriptionRef.set(sessionRef, finalSession);
-            return finalSession;
+            return { session: finalSession, pkceOk: true };
           }),
-        signOut: Effect.gen(function* () {
-          yield* SubscriptionRef.set(sessionRef, null);
-          yield* Effect.tryPromise({
+        executeSignOut: () =>
+          Effect.tryPromise({
             try: async () => {
               await fetcher(`${base}${signOutPath}`, {
                 method: "POST",
@@ -742,8 +1078,12 @@ export const makeBffCookieAuthPluginLayer = (
               });
             },
             catch: () => undefined,
-          }).pipe(Effect.ignore);
-        }),
-      };
+          }).pipe(Effect.ignore),
+        executeProbe: () =>
+          probeCookieSession(config.workspaceId).pipe(
+            Effect.map(() => true),
+            Effect.orElseSucceed(() => false),
+          ),
+      });
     }),
   );

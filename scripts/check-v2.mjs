@@ -290,6 +290,34 @@ const PROTOCOLS = [
       },
     ],
   },
+  {
+    spec: "spec/protocols/console/console_auth_session.ilvm",
+    emitArgs: ["--emit", "ts", "--adapter", "effect"],
+    files: [
+      {
+        committed: "console/engine/src/generated/console_auth_session_v1.ts",
+        generatedFile: "console_auth_session_v1.ts",
+      },
+      {
+        committed: "console/engine/src/generated/console_auth_session_v1_effect.ts",
+        generatedFile: "console_auth_session_v1_effect.ts",
+      },
+    ],
+  },
+  {
+    spec: "spec/protocols/console/console_resource_sync.ilvm",
+    emitArgs: ["--emit", "ts", "--adapter", "effect"],
+    files: [
+      {
+        committed: "console/engine/src/generated/console_resource_sync_v1.ts",
+        generatedFile: "console_resource_sync_v1.ts",
+      },
+      {
+        committed: "console/engine/src/generated/console_resource_sync_v1_effect.ts",
+        generatedFile: "console_resource_sync_v1_effect.ts",
+      },
+    ],
+  },
 ];
 
 function run(cmd, args, opts = {}) {
@@ -470,6 +498,20 @@ function checkIlvmZeroDrift() {
     run("ilvm", ["check", "crates/openma-core/src", "--purity-check"]);
 
     // Untruncated cross-ring ILVM product compose verification
+    runComposeProof(
+      "Console: ConsoleAuthSession x ConsoleSessionStream",
+      "spec/protocols/console/console_auth_session.ilvm",
+      "spec/protocols/console/console_session_stream.ilvm",
+      50000,
+      "((a.phase == SignedOut || a.phase == Expired) => !a.has_credentials) && ((b.stream == Live) => (b.auth == Authenticated))",
+    );
+    runComposeProof(
+      "Console: ConsoleAuthSession x ConsoleResourceSync",
+      "spec/protocols/console/console_auth_session.ilvm",
+      "spec/protocols/console/console_resource_sync.ilvm",
+      50000,
+      "((a.phase == SignedOut || a.phase == Expired) => !a.has_credentials) && ((!b.auth_active) => (!b.has_snapshot && b.phase == Empty))",
+    );
     runComposeProof(
       "OuterBond: SandboxEgressGateway x VaultCredentialRotation",
       "spec/protocols/bonds/sandbox_egress_gateway.ilvm",

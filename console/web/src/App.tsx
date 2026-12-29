@@ -1,25 +1,9 @@
 import {
-  type AgentRecordView,
-  type BondRecordView,
-  type ConsoleEngineSnapshot,
-  type CreateAgentInput,
-  type CreateSessionInput,
-  type LiveEventRecord,
-  type ManagedDeltaState,
-  type SessionRecordView,
-  type SessionStreamEngineHandle,
+  createConsoleSessionController,
+  createControlPlaneStore,
   createKernelResourcesStore,
-  createManagedDeltaState,
-  liveEventToManagedFrame,
-  makeBondPluginRegistryLayer,
-  makeConsoleApiClient,
-  makeHttpSessionTransportLayer,
-  makeScriptedTransportLayer,
-  makeSessionStreamEngine,
   projectEventsToTurns,
-  reduceManagedDeltaFrame,
 } from "@openma/console-engine";
-import { Effect, Layer, SubscriptionRef } from "effect";
 import { type FormEvent, useMemo, useState, useSyncExternalStore } from "react";
 import { Badge, StatusPill, type StatusTone } from "./components/Badge.tsx";
 import {
@@ -62,392 +46,6 @@ interface AppProps {
   readonly authPlugin: AuthPluginUi;
   readonly bondPlugins: ReadonlyArray<BondPluginUi>;
   readonly apiBaseUrl?: string;
-}
-
-interface ControlPlaneState {
-  readonly agents: ReadonlyArray<AgentRecordView>;
-  readonly sessions: ReadonlyArray<SessionRecordView>;
-  readonly bonds: ReadonlyArray<BondRecordView>;
-  readonly busy: boolean;
-  readonly error: string | null;
-  readonly loadedOnce: boolean;
-}
-
-interface ControlPlaneStore {
-  readonly subscribe: (listener: () => void) => () => void;
-  readonly getState: () => ControlPlaneState;
-  readonly refresh: () => void;
-  readonly createAgent: (input: CreateAgentInput) => Promise<AgentRecordView | null>;
-  readonly createSession: (input: CreateSessionInput) => Promise<SessionRecordView | null>;
-}
-
-interface EngineBridge {
-  readonly subscribe: (listener: () => void) => () => void;
-  readonly getSnapshot: () => ConsoleEngineSnapshot;
-  readonly getEvents: () => ReadonlyArray<LiveEventRecord>;
-  readonly getPreviewState: () => ManagedDeltaState;
-  readonly getCursor: () => string | undefined;
-  readonly run: (
-    action: (h: SessionStreamEngineHandle) => Effect.Effect<ConsoleEngineSnapshot, unknown>,
-  ) => void;
-  readonly submitText: (text: string) => void;
-  readonly syncLiveEvents: () => void;
-}
-
-const DEMO_AGENTS: ReadonlyArray<AgentRecordView> = [
-  {
-    workspace_id: "default",
-    agent_id: "agt_v2_demo",
-    name: "POMDP Shielded Engineer",
-    version: 1,
-    provider: "anthropic",
-    model: "claude-sonnet-4-6",
-    harness: "pomdp-shielded",
-    spec: { shield_level: "strict" },
-    created_at_ms: 1766500000000,
-    updated_at_ms: 1766500000000,
-  },
-];
-
-const DEMO_SESSIONS: ReadonlyArray<SessionRecordView> = [
-  {
-    workspace_id: "default",
-    session_id: "sess_v2_demo",
-    agent_id: "agt_v2_demo",
-    agent_version: 1,
-    config: {},
-    status: "idle",
-    created_at_ms: 1766500001000,
-    updated_at_ms: 1766500001000,
-  },
-];
-
-function createControlPlaneStore(
-  authPlugin: AuthPluginUi,
-  apiBaseUrl?: string,
-): ControlPlaneStore {
-  let state: ControlPlaneState = {
-    agents: apiBaseUrl ? [] : DEMO_AGENTS,
-    sessions: apiBaseUrl ? [] : DEMO_SESSIONS,
-    bonds: [],
-    busy: false,
-    error: null,
-    loadedOnce: !apiBaseUrl,
-  };
-  const listeners = new Set<() => void>();
-  const notify = () => {
-    for (const l of listeners) l();
-  };
-  const client = apiBaseUrl ? makeConsoleApiClient({ baseUrl: apiBaseUrl }) : null;
-
-  const refresh = () => {
-    if (!client) return;
-    state = { ...state, busy: true, error: null };
-    notify();
-    const prog = Effect.all({
-      agents: client.listAgents,
-      sessions: client.listSessions,
-      bonds: client.listBonds,
-    }).pipe(Effect.provide(authPlugin.layer));
-
-    void Effect.runPromise(prog).then(
-      ({ agents, sessions, bonds }) => {
-        state = {
-          agents,
-          sessions,
-          bonds,
-          busy: false,
-          error: null,
-          loadedOnce: true,
-        };
-        notify();
-      },
-      (err: unknown) => {
-        state = {
-          ...state,
-          busy: false,
-          error: err instanceof Error ? err.message : String(err),
-          loadedOnce: true,
-        };
-        notify();
-      },
-    );
-  };
-
-  if (client) {
-    queueMicrotask(refresh);
-  }
-
-  return {
-    subscribe: (listener) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    getState: () => state,
-    refresh,
-    createAgent: async (input) => {
-      if (!client) {
-        const local: AgentRecordView = {
-          workspace_id: "default",
-          agent_id: input.agent_id ?? `agt_local_${Date.now()}`,
-          name: input.name,
-          version: 1,
-          provider: input.provider,
-          model: input.model,
-          harness: input.harness ?? "pomdp-shielded",
-          spec: input.spec ?? {},
-          created_at_ms: Date.now(),
-          updated_at_ms: Date.now(),
-        };
-        state = { ...state, agents: [local, ...state.agents], error: null };
-        notify();
-        return local;
-      }
-      state = { ...state, busy: true, error: null };
-      notify();
-      try {
-        const created = await Effect.runPromise(
-          client.createAgent(input).pipe(Effect.provide(authPlugin.layer)),
-        );
-        state = { ...state, agents: [created, ...state.agents], busy: false, error: null };
-        notify();
-        return created;
-      } catch (err) {
-        state = {
-          ...state,
-          busy: false,
-          error: err instanceof Error ? err.message : String(err),
-        };
-        notify();
-        return null;
-      }
-    },
-    createSession: async (input) => {
-      if (!client) {
-        const local: SessionRecordView = {
-          workspace_id: "default",
-          session_id: input.session_id ?? `sess_local_${Date.now()}`,
-          agent_id: input.agent_id,
-          agent_version: 1,
-          config: input.config ?? {},
-          status: "idle",
-          created_at_ms: Date.now(),
-          updated_at_ms: Date.now(),
-        };
-        state = { ...state, sessions: [local, ...state.sessions], error: null };
-        notify();
-        return local;
-      }
-      state = { ...state, busy: true, error: null };
-      notify();
-      try {
-        const created = await Effect.runPromise(
-          client.createSession(input).pipe(Effect.provide(authPlugin.layer)),
-        );
-        state = { ...state, sessions: [created, ...state.sessions], busy: false, error: null };
-        notify();
-        return created;
-      } catch (err) {
-        state = {
-          ...state,
-          busy: false,
-          error: err instanceof Error ? err.message : String(err),
-        };
-        notify();
-        return null;
-      }
-    },
-  };
-}
-
-function createEngineBridge(
-  sessionId: string,
-  authPlugin: AuthPluginUi,
-  bondPlugins: ReadonlyArray<BondPluginUi>,
-  apiBaseUrl?: string,
-): EngineBridge {
-  let events: ReadonlyArray<LiveEventRecord> = [];
-  let previewState: ManagedDeltaState = createManagedDeltaState();
-  let pendingText = "Run verification check in sandbox";
-  const seenEventIds = new Set<string>();
-  const listeners = new Set<() => void>();
-  const pendingSyncTimers = new Set<number>();
-  const scheduleSyncLiveEvents = (delayMs: number) => {
-    const timerId = window.setTimeout(() => {
-      pendingSyncTimers.delete(timerId);
-      if (listeners.size === 0) return;
-      syncLiveEvents();
-    }, delayMs);
-    pendingSyncTimers.add(timerId);
-  };
-  const notify = () => {
-    for (const l of listeners) l();
-  };
-
-  const mergeEvents = (incoming: ReadonlyArray<LiveEventRecord>) => {
-    let added = false;
-    let previewChanged = false;
-    const next = [...events];
-    for (const ev of incoming) {
-      if (!seenEventIds.has(ev.event_id)) {
-        seenEventIds.add(ev.event_id);
-        next.push(ev);
-        added = true;
-      }
-      const reduced = reduceManagedDeltaFrame(previewState, liveEventToManagedFrame(ev));
-      if (reduced.state !== previewState) {
-        previewState = reduced.state;
-        previewChanged = true;
-      }
-    }
-    if (added) {
-      next.sort(
-        (a, b) =>
-          a.created_at_ms - b.created_at_ms ||
-          a.thread_id.localeCompare(b.thread_id) ||
-          a.thread_seq - b.thread_seq,
-      );
-      events = next;
-    }
-    if (added || previewChanged) {
-      notify();
-    }
-  };
-
-  const applyPreviewFrames = (frames: ReadonlyArray<Record<string, unknown>>) => {
-    let changed = false;
-    for (const frame of frames) {
-      const reduced = reduceManagedDeltaFrame(previewState, frame);
-      if (reduced.state !== previewState) {
-        previewState = reduced.state;
-        changed = true;
-      }
-    }
-    if (changed) notify();
-  };
-
-  const apiClient = apiBaseUrl ? makeConsoleApiClient({ baseUrl: apiBaseUrl }) : null;
-  let lastCursor: string | undefined;
-
-  const transportLayer = apiBaseUrl
-    ? makeHttpSessionTransportLayer({
-        baseUrl: apiBaseUrl,
-        sessionId,
-        credentials: authPlugin.credentials,
-        nextMessagePayload: () => ({ text: pendingText }),
-        onEventsReceived: mergeEvents,
-        onPreviewFrames: applyPreviewFrames,
-        onCursorChanged: (next) => {
-          if (next !== lastCursor) {
-            lastCursor = next;
-            notify();
-          }
-        },
-      })
-    : makeScriptedTransportLayer();
-
-  const layer = Layer.mergeAll(
-    authPlugin.layer,
-    transportLayer,
-    makeBondPluginRegistryLayer(bondPlugins.map((p) => p.descriptor)),
-  );
-  const handle = Effect.runSync(makeSessionStreamEngine(sessionId).pipe(Effect.provide(layer)));
-  let current = Effect.runSync(SubscriptionRef.get(handle.snapshotRef));
-
-  const runAction = (
-    action: (h: SessionStreamEngineHandle) => Effect.Effect<ConsoleEngineSnapshot, unknown>,
-    afterOk?: () => void,
-  ) => {
-    void Effect.runPromise(action(handle).pipe(Effect.provide(layer))).then(
-      (next) => {
-        current = next;
-        afterOk?.();
-        notify();
-      },
-      () => {
-        current = Effect.runSync(SubscriptionRef.get(handle.snapshotRef));
-        notify();
-      },
-    );
-  };
-
-  const syncLiveEvents = () => {
-    if (!apiClient) return;
-    const drainIncremental = Effect.gen(function* () {
-      let cursor = lastCursor;
-      for (let i = 0; i < 16; i += 1) {
-        const res = yield* apiClient.listSessionEventsPage(sessionId, {
-          page: cursor,
-          limit: 1000,
-        });
-        if (res.data.length > 0) {
-          mergeEvents(res.data);
-        }
-        const nextCur = res.cursor ?? res.next_page;
-        if (nextCur && nextCur !== lastCursor) {
-          lastCursor = nextCur;
-          notify();
-        }
-        if (!res.has_more || !res.next_page) {
-          break;
-        }
-        cursor = res.next_page;
-      }
-    }).pipe(Effect.provide(authPlugin.layer));
-
-    void Effect.runPromise(drainIncremental).catch(() => {});
-  };
-
-  return {
-    subscribe: (listener) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-        if (listeners.size === 0) {
-          for (const timerId of pendingSyncTimers) {
-            window.clearTimeout(timerId);
-          }
-          pendingSyncTimers.clear();
-        }
-      };
-    },
-    getSnapshot: () => current,
-    getEvents: () => events,
-    getPreviewState: () => previewState,
-    getCursor: () => lastCursor,
-    run: (action) => runAction(action),
-    syncLiveEvents,
-    submitText: (text) => {
-      const cleaned = text.trim();
-      if (!cleaned) return;
-      pendingText = cleaned;
-      runAction(
-        (h) => h.submitMessage,
-        () => {
-          if (!apiBaseUrl) {
-            const seq = events.length + 1;
-            mergeEvents([
-              {
-                workspace_id: "default",
-                session_id: sessionId,
-                thread_id: "main",
-                thread_seq: seq,
-                event_id: `sevt_local_${seq}`,
-                event_type: "user.message",
-                payload: { text: cleaned },
-                created_at_ms: Date.now(),
-              },
-            ]);
-          } else {
-            scheduleSyncLiveEvents(400);
-            scheduleSyncLiveEvents(1100);
-          }
-        },
-      );
-    },
-  };
 }
 
 function streamStatusTone(stream: string): StatusTone {
@@ -510,7 +108,7 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   const [showNewAgentForm, setShowNewAgentForm] = useState(false);
 
   const controlPlane = useMemo(
-    () => createControlPlaneStore(authPlugin, apiBaseUrl),
+    () => createControlPlaneStore({ authLayer: authPlugin.layer, apiBaseUrl }),
     [authPlugin, apiBaseUrl],
   );
   const cpState = useSyncExternalStore(
@@ -530,7 +128,14 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
   );
 
   const bridge = useMemo(
-    () => createEngineBridge(activeSessionId, authPlugin, bondPlugins, apiBaseUrl),
+    () =>
+      createConsoleSessionController({
+        sessionId: activeSessionId,
+        authLayer: authPlugin.layer,
+        bondDescriptors: bondPlugins.map((p) => p.descriptor),
+        apiBaseUrl,
+        credentials: authPlugin.credentials,
+      }),
     [activeSessionId, authPlugin, bondPlugins, apiBaseUrl],
   );
   const snapshot = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot, bridge.getSnapshot);
@@ -595,17 +200,19 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
 
   const handleAuthenticate = () => {
     bridge.run((h) => h.authenticateFromPlugin);
-    controlPlane.refresh();
+    void controlPlane.refresh();
     void resourcesStore.refreshAll();
   };
 
   const handleSignOut = () => {
     bridge.run((h) => h.expireAuth);
+    controlPlane.purge();
+    resourcesStore.purge();
   };
 
   const handleConnect = () => {
     bridge.run((h) => h.connect);
-    controlPlane.refresh();
+    void controlPlane.refresh();
     void resourcesStore.refreshAll();
   };
 
