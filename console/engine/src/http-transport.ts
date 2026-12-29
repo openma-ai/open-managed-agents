@@ -25,6 +25,7 @@ export interface HttpTransportConfig {
   readonly onEventsReceived?: (events: ReadonlyArray<LiveEventRecord>) => void;
   readonly onPreviewFrames?: (frames: ReadonlyArray<Record<string, unknown>>) => void;
   readonly onCursorChanged?: (cursor: string) => void;
+  readonly credentials?: RequestCredentials;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -150,7 +151,12 @@ export const makeHttpSessionTransportLayer = (
       qs.set("limit", "1000");
       const res = await fetcher(
         `${base}/v1/sessions/${encodeURIComponent(config.sessionId)}/events?${qs.toString()}`,
-        { method: "GET", headers, signal },
+        {
+          method: "GET",
+          ...(config.credentials ? { credentials: config.credentials } : {}),
+          headers,
+          signal,
+        },
       );
       if (!res.ok) return false;
       const json = (await res.json()) as {
@@ -202,6 +208,7 @@ export const makeHttpSessionTransportLayer = (
             `${base}/v1/sessions/${encodeURIComponent(config.sessionId)}/events/stream${suffix}`,
             {
               method: "GET",
+              ...(config.credentials ? { credentials: config.credentials } : {}),
               headers: { accept: "text/event-stream", ...headers },
               signal: streamAbort.signal,
             },
@@ -254,6 +261,7 @@ export const makeHttpSessionTransportLayer = (
             `${base}/v1/sessions/${encodeURIComponent(config.sessionId)}/events`,
             {
               method: "POST",
+              ...(config.credentials ? { credentials: config.credentials } : {}),
               headers: { "content-type": "application/json", ...headers },
               body: JSON.stringify({
                 thread_id: threadId,
@@ -279,6 +287,7 @@ export const makeHttpSessionTransportLayer = (
             `${base}/v1/sessions/${encodeURIComponent(config.sessionId)}/events`,
             {
               method: "POST",
+              ...(config.credentials ? { credentials: config.credentials } : {}),
               headers: { "content-type": "application/json", ...headers },
               body: JSON.stringify({
                 thread_id: threadId,

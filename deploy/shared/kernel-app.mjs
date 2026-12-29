@@ -34,7 +34,7 @@ export const CORS_HEADERS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
   "access-control-allow-headers":
-    "content-type,x-api-key,authorization,idempotency-key,x-openma-workspace",
+    "content-type,x-api-key,authorization,idempotency-key,x-openma-workspace,x-openma-proxy-subject,x-openma-proxy-workspace,x-openma-proxy-exp,x-openma-proxy-scopes,x-openma-proxy-signature",
   "access-control-expose-headers": "server-timing",
 };
 
@@ -150,6 +150,131 @@ export function compareSessionEvents(a, b) {
   return a.event_id < b.event_id ? -1 : a.event_id > b.event_id ? 1 : 0;
 }
 
+function base64UrlToBytes(input) {
+  const norm = String(input ?? "").replace(/-/g, "+").replace(/_/g, "/");
+  const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
+  const bin = globalThis.atob(norm + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function constantTimeEqualBytes(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+async function hmacSha256Bytes(secret, data) {
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    TEXT_ENCODER.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await globalThis.crypto.subtle.sign("HMAC", key, TEXT_ENCODER.encode(data));
+  return new Uint8Array(sig);
+}
+
+function extractCookieToken(request, cookieNames) {
+  const raw = request.headers.get("cookie") || "";
+  if (!raw) return null;
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (v && cookieNames.includes(k)) return v;
+  }
+  return null;
+}
+
+export async function verifyHs256Jwt(token, env = {}, requestedWorkspace = null) {
+  const secret = String(env.OPENMA_AUTH_JWT_SECRET ?? "").trim();
+  if (!secret || !token) return null;
+  const parts = String(token).split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const header = JSON.parse(TEXT_DECODER.decode(base64UrlToBytes(parts[0])));
+    if (header?.alg !== "HS256") return null;
+    const expected = await hmacSha256Bytes(secret, `${parts[0]}.${parts[1]}`);
+    const provided = base64UrlToBytes(parts[2]);
+    if (!constantTimeEqualBytes(expected, provided)) return null;
+    const claims = JSON.parse(TEXT_DECODER.decode(base64UrlToBytes(parts[1])));
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const skew = 60;
+    if (typeof claims?.exp !== "number" || nowSecs > claims.exp + skew) return null;
+    if (typeof claims?.nbf === "number" && nowSecs + skew < claims.nbf) return null;
+    const expectedIss = String(env.OPENMA_AUTH_JWT_ISSUER ?? "").trim();
+    if (expectedIss && claims.iss !== expectedIss) return null;
+    const expectedAud = String(env.OPENMA_AUTH_JWT_AUDIENCE ?? "").trim();
+    if (expectedAud) {
+      const audOk = Array.isArray(claims.aud)
+        ? claims.aud.includes(expectedAud)
+        : claims.aud === expectedAud;
+      if (!audOk) return null;
+    }
+    const sub = typeof claims.sub === "string" ? claims.sub.trim() : "";
+    if (!sub) return null;
+    const scopes = Array.isArray(claims.scopes)
+      ? claims.scopes.map((s) => String(s).trim()).filter(Boolean)
+      : typeof claims.scope === "string"
+        ? claims.scope.split(/\s+/).filter(Boolean)
+        : ["*"];
+    const tokenWs =
+      String(
+        claims.workspace_id ||
+          claims.org_id ||
+          claims.tenant_id ||
+          env.OPENMA_WORKSPACE_ID ||
+          "default",
+      ).trim() || "default";
+    let workspaceId = tokenWs;
+    const reqWs = requestedWorkspace ? String(requestedWorkspace).trim() : "";
+    if (reqWs && reqWs !== tokenWs) {
+      const allowedList = Array.isArray(claims.allowed_workspaces) ? claims.allowed_workspaces : [];
+      if (allowedList.includes(reqWs) || scopes.includes("workspace:switch")) {
+        workspaceId = reqWs;
+      } else {
+        return null;
+      }
+    }
+    return { workspaceId, subjectId: sub, scopes, authKind: "jwt" };
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyTrustedProxyHeaders(request, env = {}) {
+  const secret = String(env.OPENMA_AUTH_PROXY_SECRET ?? "").trim();
+  if (!secret) return null;
+  const sigHex = request.headers.get("x-openma-proxy-signature")?.trim() || "";
+  const subject = request.headers.get("x-openma-proxy-subject")?.trim() || "";
+  const expRaw = request.headers.get("x-openma-proxy-exp")?.trim() || "";
+  if (!sigHex || !subject || !expRaw) return null;
+  const expSecs = Number(expRaw);
+  const nowSecs = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(expSecs) || nowSecs > expSecs + 30) return null;
+  const workspaceId = request.headers.get("x-openma-proxy-workspace")?.trim() || "default";
+  const scopesCsv = request.headers.get("x-openma-proxy-scopes")?.trim() || "*";
+  const expectedBytes = await hmacSha256Bytes(
+    secret,
+    `${subject}|${workspaceId}|${expSecs}|${scopesCsv}`,
+  );
+  const expectedHex = bytesToHex(expectedBytes);
+  if (!constantTimeEqualBytes(TEXT_ENCODER.encode(expectedHex), TEXT_ENCODER.encode(sigHex.toLowerCase()))) {
+    return null;
+  }
+  return {
+    workspaceId,
+    subjectId: subject,
+    scopes: scopesCsv.split(",").map((s) => s.trim()).filter(Boolean),
+    authKind: "trusted_proxy",
+  };
+}
+
 export function requireAuth(request, env = {}, subjectId = "cloud-operator") {
   const configuredKey = env.OPENMA_API_KEY || "oma_dev_local";
   const provided =
@@ -165,7 +290,36 @@ export function requireAuth(request, env = {}, subjectId = "cloud-operator") {
       env.OPENMA_WORKSPACE_ID?.trim() ||
       "default",
     subjectId,
+    scopes: ["*"],
+    authKind: "api_key",
   };
+}
+
+export async function requireAuthAsync(request, env = {}, subjectId = "cloud-operator") {
+  const proxyPrincipal = await verifyTrustedProxyHeaders(request, env);
+  if (proxyPrincipal) return proxyPrincipal;
+
+  if (env.OPENMA_AUTH_JWT_SECRET) {
+    const authHdr = request.headers.get("authorization")?.trim() || "";
+    const bearer = /^Bearer\s+/i.test(authHdr) ? authHdr.replace(/^Bearer\s+/i, "").trim() : "";
+    const cookieNames = [
+      ...(env.OPENMA_AUTH_COOKIE_NAME ? [String(env.OPENMA_AUTH_COOKIE_NAME).trim()] : []),
+      "openma_session",
+      "better-auth.session_token",
+    ];
+    const jwtCandidate =
+      (bearer.split(".").length === 3 ? bearer : null) || extractCookieToken(request, cookieNames);
+    if (jwtCandidate) {
+      const jwtPrincipal = await verifyHs256Jwt(
+        jwtCandidate,
+        env,
+        request.headers.get("x-openma-workspace"),
+      );
+      if (jwtPrincipal) return jwtPrincipal;
+    }
+  }
+
+  return requireAuth(request, env, subjectId);
 }
 
 /**
@@ -438,15 +592,29 @@ export function createKernelApp(adapter) {
       const notReady = await ensureReady(c);
       if (notReady) return notReady;
     }
-    const principal = requireAuth(c.req.raw, env, subjectId);
+    const principal = await requireAuthAsync(c.req.raw, env, subjectId);
     if (!principal) {
-      return errorResp(401, "unauthorized", "Missing or invalid x-api-key");
+      return errorResp(401, "unauthorized", "Missing or invalid API key, JWT, session cookie, or BFF proxy signature");
     }
     c.set("principal", principal);
     return next();
   };
   app.use("/internal/cas-test", guardedMiddleware);
   app.use("/v1/*", guardedMiddleware);
+
+  // 2b. Authenticated principal introspection (`/v1/auth/session`) — 100% 3-runtime parity
+  app.get("/v1/auth/session", (c) => {
+    const principal = c.get("principal");
+    return jsonResp(
+      {
+        authenticated: true,
+        workspace_id: principal.workspaceId,
+        subject_id: principal.subjectId,
+        scopes: principal.scopes ?? ["*"],
+      },
+      200,
+    );
+  });
 
   // 3. Adversarial 6-CAS + Cold Hibernation + Compaction/Archive verification endpoint
   app.post("/internal/cas-test", async (c) => {

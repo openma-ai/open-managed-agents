@@ -1703,8 +1703,93 @@ async function main() {
   ).json();
   assert.equal(wfAck.result_unread, false);
 
+  // Production multi-shell auth parity: HS256 JWT Bearer + HttpOnly Cookie + TrustedProxy HMAC + `/v1/auth/session`
+  const { createHmac } = await import("node:crypto");
+  const signHs256 = (secret, claims) => {
+    const b64u = (v) =>
+      Buffer.from(JSON.stringify(v), "utf8").toString("base64url");
+    const head = b64u({ alg: "HS256", typ: "JWT" });
+    const body = b64u(claims);
+    const sig = createHmac("sha256", secret).update(`${head}.${body}`).digest("base64url");
+    return `${head}.${body}.${sig}`;
+  };
+  const jwtSecret = "vercel-jwt-test-secret";
+  const proxySecret = "vercel-bff-proxy-secret";
+  const authEnvOpts = {
+    ...crudOpts,
+    env: {
+      ...crudOpts.env,
+      OPENMA_AUTH_JWT_SECRET: jwtSecret,
+      OPENMA_AUTH_JWT_ISSUER: "https://sso.openma.ai",
+      OPENMA_AUTH_JWT_AUDIENCE: "openma-console",
+      OPENMA_AUTH_PROXY_SECRET: proxySecret,
+    },
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const validJwt = signHs256(jwtSecret, {
+    sub: "oidc_vercel_user",
+    iss: "https://sso.openma.ai",
+    aud: "openma-console",
+    org_id: "ws_oidc_vercel",
+    exp: nowSec + 300,
+  });
+  const jwtSessRes = await handleRequest(
+    new Request("https://local.test/v1/auth/session", {
+      headers: { authorization: `Bearer ${validJwt}` },
+    }),
+    authEnvOpts,
+  );
+  assert.equal(jwtSessRes.status, 200);
+  const jwtSess = await jwtSessRes.json();
+  assert.equal(jwtSess.authenticated, true);
+  assert.equal(jwtSess.subject_id, "oidc_vercel_user");
+  assert.equal(jwtSess.workspace_id, "ws_oidc_vercel");
+
+  const cookieSessRes = await handleRequest(
+    new Request("https://local.test/v1/auth/session", {
+      headers: { cookie: `openma_session=${validJwt}` },
+    }),
+    authEnvOpts,
+  );
+  assert.equal(cookieSessRes.status, 200);
+
+  const expiredJwt = signHs256(jwtSecret, {
+    sub: "oidc_old",
+    iss: "https://sso.openma.ai",
+    aud: "openma-console",
+    exp: nowSec - 300,
+  });
+  const expiredRes = await handleRequest(
+    new Request("https://local.test/v1/auth/session", {
+      headers: { authorization: `Bearer ${expiredJwt}` },
+    }),
+    authEnvOpts,
+  );
+  assert.equal(expiredRes.status, 401);
+
+  const proxyExp = nowSec + 120;
+  const proxySig = createHmac("sha256", proxySecret)
+    .update(`bff_user|ws_bff|${proxyExp}|*`)
+    .digest("hex");
+  const proxySessRes = await handleRequest(
+    new Request("https://local.test/v1/auth/session", {
+      headers: {
+        "x-openma-proxy-subject": "bff_user",
+        "x-openma-proxy-workspace": "ws_bff",
+        "x-openma-proxy-exp": String(proxyExp),
+        "x-openma-proxy-scopes": "*",
+        "x-openma-proxy-signature": proxySig,
+      },
+    }),
+    authEnvOpts,
+  );
+  assert.equal(proxySessRes.status, 200);
+  const proxySess = await proxySessRes.json();
+  assert.equal(proxySess.subject_id, "bff_user");
+  assert.equal(proxySess.workspace_id, "ws_bff");
+
   console.log(
-    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak} | blob_tiering=ok | oss_first_claim_check=ok | kernel_crud=ok | cma_v1_parity=ok | gov_and_workflows=ok`,
+    `OK local Vercel shell verified | ddl_stmts=${ddl.parsed.result.statements.length} | wasm_avg=${bench.avg_dispatch_ms}ms | p95=${bench.p95_dispatch_ms}ms | mem=${(bench.wasm_memory_bytes / 1024 / 1024).toFixed(2)} MiB | llm_codec_ms=${antTurn.wasm_codec_ms}ms | http_port_peak=${peak} | blob_tiering=ok | oss_first_claim_check=ok | kernel_crud=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok`,
   );
 }
 

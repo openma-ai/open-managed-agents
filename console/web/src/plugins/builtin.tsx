@@ -1,12 +1,19 @@
 import {
+  type AuthPluginApi,
   CodeModeBondPluginDescriptor,
   EnvironmentBondPluginDescriptor,
   McpBondPluginDescriptor,
   OpenMatterBondPluginDescriptor,
   ServerToolBondPluginDescriptor,
+  buildOidcAuthorizeUrl,
+  generatePkcePair,
   makeApiKeyAuthPluginLayer,
-  makeOidcCookieAuthPluginLayer,
+  makeBffCookieAuthPluginLayer,
+  makeOidcPkceAuthPluginLayer,
+  materializeSharedAuthLayer,
 } from "@openma/console-engine";
+import { Effect, SubscriptionRef } from "effect";
+import { type FormEvent, useState } from "react";
 import { Badge, StatusPill } from "../components/Badge.tsx";
 import type { AuthPluginUi, BondPluginUi } from "./types.ts";
 
@@ -75,55 +82,599 @@ function BondSessionCard({
   );
 }
 
-export const createApiKeyAuthPluginUi = (apiKey = "oma_dev_local"): AuthPluginUi => ({
-  id: "builtin-api-key",
-  label: "API Key Auth",
-  layer: makeApiKeyAuthPluginLayer({ apiKey, workspaceId: "default" }),
-  renderBadge: (onAuthenticate, status) => (
-    <div className="flex items-center gap-1.5">
+function ApiKeyAuthBadgeControl({
+  api,
+  initialKey,
+  initialWorkspace,
+  onAuthenticate,
+  onSignOut,
+  status,
+}: {
+  readonly api: AuthPluginApi;
+  readonly initialKey: string;
+  readonly initialWorkspace: string;
+  readonly onAuthenticate: () => void;
+  readonly onSignOut?: () => void;
+  readonly status: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [apiKey, setApiKey] = useState(initialKey);
+  const [workspaceId, setWorkspaceId] = useState(initialWorkspace);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await Effect.runPromise(api.signIn({ apiKey, workspaceId }));
+      setOpen(false);
+      onAuthenticate();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleLogout = async () => {
+    await Effect.runPromise(api.signOut);
+    setOpen(false);
+    onSignOut?.();
+  };
+
+  const activeSession = Effect.runSync(SubscriptionRef.get(api.sessionRef));
+
+  return (
+    <div className="relative flex items-center gap-1.5" data-testid="auth-plugin-apikey">
       {status === "Authenticated" ? (
-        <StatusPill status="completed" label="API Key" />
+        <>
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            className="cursor-pointer bg-transparent p-0"
+            title="Manage API Key session"
+            data-testid="auth-badge-authenticated"
+          >
+            <StatusPill
+              status="completed"
+              label={`API Key · ${activeSession?.workspaceId ?? workspaceId}`}
+            />
+          </button>
+        </>
       ) : (
         <button
           type="button"
-          onClick={onAuthenticate}
+          onClick={() => {
+            if (activeSession) {
+              onAuthenticate();
+            } else {
+              setOpen(true);
+            }
+          }}
           className="console-pill-btn console-pill-btn--brand"
+          data-testid="auth-btn-authenticate"
         >
           Authenticate (API Key)
         </button>
       )}
-    </div>
-  ),
-});
 
-export const createOidcCookieAuthPluginUi = (
-  issuerUrl = "https://auth.example.com",
-  clientId = "openma-console",
-): AuthPluginUi => ({
-  id: "plugin-oidc-cookie",
-  label: "OIDC / Cookie Auth",
-  layer: makeOidcCookieAuthPluginLayer({
-    issuerUrl,
-    clientId,
-    initialToken: "oidc_demo_token",
-    workspaceId: "default",
-  }),
-  renderBadge: (onAuthenticate, status) => (
-    <div className="flex items-center gap-1.5">
+      {open && (
+        <form
+          onSubmit={(e) => void handleSubmit(e)}
+          className="absolute top-9 right-0 z-50 w-72 space-y-2.5 rounded-xl border border-border bg-bg-surface p-3 shadow-card-soft"
+          data-testid="auth-popover-apikey"
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-display text-xs font-semibold text-fg">API Key Auth</span>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="text-xs text-fg-subtle hover:text-fg"
+            >
+              Close
+            </button>
+          </div>
+          <label className="block space-y-1 text-[11px] text-fg-muted">
+            <span>API Key</span>
+            <input
+              type="password"
+              required
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder="oma_dev_local"
+              className="w-full rounded-md border border-border bg-bg px-2 py-1 font-mono text-xs text-fg"
+            />
+          </label>
+          <label className="block space-y-1 text-[11px] text-fg-muted">
+            <span>Workspace</span>
+            <input
+              type="text"
+              value={workspaceId}
+              onChange={(e) => setWorkspaceId(e.target.value)}
+              placeholder="default"
+              className="w-full rounded-md border border-border bg-bg px-2 py-1 font-mono text-xs text-fg"
+            />
+          </label>
+          {error && <div className="text-[11px] text-danger">{error}</div>}
+          <div className="flex items-center justify-between gap-2 pt-1">
+            {activeSession ? (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="console-pill-btn text-xs"
+                data-testid="auth-btn-signout"
+              >
+                Sign out
+              </button>
+            ) : (
+              <span />
+            )}
+            <button type="submit" className="console-pill-btn console-pill-btn--brand text-xs">
+              Apply Key
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
+
+function OidcPkceAuthBadgeControl({
+  api,
+  issuerUrl,
+  clientId,
+  redirectUri,
+  authorizationEndpoint,
+  initialWorkspace,
+  onAuthenticate,
+  onSignOut,
+  status,
+}: {
+  readonly api: AuthPluginApi;
+  readonly issuerUrl: string;
+  readonly clientId: string;
+  readonly redirectUri: string;
+  readonly authorizationEndpoint: string;
+  readonly initialWorkspace: string;
+  readonly onAuthenticate: () => void;
+  readonly onSignOut?: () => void;
+  readonly status: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [accessToken, setAccessToken] = useState("");
+  const [workspaceId, setWorkspaceId] = useState(initialWorkspace);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const activeSession = Effect.runSync(SubscriptionRef.get(api.sessionRef));
+
+  const handleLaunchPkce = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const pkce = await generatePkcePair();
+      const state = globalThis.crypto.randomUUID();
+      if (typeof window !== "undefined" && window.sessionStorage) {
+        window.sessionStorage.setItem("openma_oidc_pkce_verifier", pkce.verifier);
+        window.sessionStorage.setItem("openma_oidc_pkce_state", state);
+      }
+      const authUrl = buildOidcAuthorizeUrl({
+        authorizationEndpoint,
+        clientId,
+        redirectUri,
+        state,
+        codeChallenge: pkce.challenge,
+      });
+      if (typeof window !== "undefined") {
+        window.location.assign(authUrl);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTokenSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await Effect.runPromise(api.signIn({ accessToken, workspaceId }));
+      setAccessToken("");
+      setOpen(false);
+      onAuthenticate();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleLogout = async () => {
+    await Effect.runPromise(api.signOut);
+    setOpen(false);
+    onSignOut?.();
+  };
+
+  return (
+    <div className="relative flex items-center gap-1.5" data-testid="auth-plugin-oidc">
       {status === "Authenticated" ? (
-        <StatusPill status="completed" label="OIDC" />
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="cursor-pointer bg-transparent p-0"
+          title="Manage OIDC PKCE session"
+          data-testid="auth-badge-authenticated"
+        >
+          <StatusPill
+            status="completed"
+            label={`OIDC · ${activeSession?.subjectId ?? clientId}`}
+          />
+        </button>
       ) : (
         <button
           type="button"
-          onClick={onAuthenticate}
+          onClick={() => {
+            if (activeSession) {
+              onAuthenticate();
+            } else {
+              setOpen(true);
+            }
+          }}
           className="console-pill-btn console-pill-btn--brand"
+          data-testid="auth-btn-authenticate"
         >
           Sign in (OIDC)
         </button>
       )}
+
+      {open && (
+        <div
+          className="absolute top-9 right-0 z-50 w-80 space-y-2.5 rounded-xl border border-border bg-bg-surface p-3 shadow-card-soft"
+          data-testid="auth-popover-oidc"
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-display text-xs font-semibold text-fg">
+              OIDC PKCE ({clientId})
+            </span>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="text-xs text-fg-subtle hover:text-fg"
+            >
+              Close
+            </button>
+          </div>
+          <div className="truncate font-mono text-[10px] text-fg-subtle">{issuerUrl}</div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleLaunchPkce()}
+            className="console-pill-btn console-pill-btn--brand w-full justify-center text-xs"
+            data-testid="auth-btn-oidc-pkce"
+          >
+            {busy ? "Preparing PKCE…" : "Continue with SSO (PKCE S256)"}
+          </button>
+          <form onSubmit={(e) => void handleTokenSubmit(e)} className="space-y-2 border-t border-border/60 pt-2">
+            <label className="block space-y-1 text-[11px] text-fg-muted">
+              <span>Or paste OIDC JWT / Bearer Token</span>
+              <input
+                type="password"
+                required
+                value={accessToken}
+                onChange={(e) => setAccessToken(e.target.value)}
+                placeholder="eyJhbGciOiJIUzI1NiIs..."
+                className="w-full rounded-md border border-border bg-bg px-2 py-1 font-mono text-xs text-fg"
+              />
+            </label>
+            <label className="block space-y-1 text-[11px] text-fg-muted">
+              <span>Workspace</span>
+              <input
+                type="text"
+                value={workspaceId}
+                onChange={(e) => setWorkspaceId(e.target.value)}
+                className="w-full rounded-md border border-border bg-bg px-2 py-1 font-mono text-xs text-fg"
+              />
+            </label>
+            {error && <div className="text-[11px] text-danger">{error}</div>}
+            <div className="flex items-center justify-between gap-2 pt-1">
+              {activeSession ? (
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="console-pill-btn text-xs"
+                  data-testid="auth-btn-signout"
+                >
+                  Sign out
+                </button>
+              ) : (
+                <span />
+              )}
+              <button type="submit" className="console-pill-btn text-xs">
+                Use Token
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
-  ),
-});
+  );
+}
+
+function BffCookieAuthBadgeControl({
+  api,
+  initialWorkspace,
+  onAuthenticate,
+  onSignOut,
+  status,
+}: {
+  readonly api: AuthPluginApi;
+  readonly initialWorkspace: string;
+  readonly onAuthenticate: () => void;
+  readonly onSignOut?: () => void;
+  readonly status: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [workspaceId, setWorkspaceId] = useState(initialWorkspace);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const activeSession = Effect.runSync(SubscriptionRef.get(api.sessionRef));
+
+  const handleProbeCookie = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await Effect.runPromise(api.signIn({ workspaceId }));
+      setOpen(false);
+      onAuthenticate();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEmailSignIn = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await Effect.runPromise(api.signIn({ email, password, workspaceId }));
+      setPassword("");
+      setOpen(false);
+      onAuthenticate();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await Effect.runPromise(api.signOut);
+    setOpen(false);
+    onSignOut?.();
+  };
+
+  return (
+    <div className="relative flex items-center gap-1.5" data-testid="auth-plugin-bff">
+      {status === "Authenticated" ? (
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="cursor-pointer bg-transparent p-0"
+          title="Manage BFF Cookie session"
+          data-testid="auth-badge-authenticated"
+        >
+          <StatusPill
+            status="completed"
+            label={`Cookie · ${activeSession?.subjectId ?? "session"}`}
+          />
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="console-pill-btn console-pill-btn--brand"
+          data-testid="auth-btn-authenticate"
+        >
+          Sign in (Cookie BFF)
+        </button>
+      )}
+
+      {open && (
+        <div
+          className="absolute top-9 right-0 z-50 w-80 space-y-2.5 rounded-xl border border-border bg-bg-surface p-3 shadow-card-soft"
+          data-testid="auth-popover-bff"
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-display text-xs font-semibold text-fg">
+              HttpOnly Cookie Session (BFF)
+            </span>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="text-xs text-fg-subtle hover:text-fg"
+            >
+              Close
+            </button>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleProbeCookie()}
+            className="console-pill-btn w-full justify-center text-xs"
+            data-testid="auth-btn-bff-probe"
+          >
+            Adopt Active Browser Cookie
+          </button>
+          <form onSubmit={(e) => void handleEmailSignIn(e)} className="space-y-2 border-t border-border/60 pt-2">
+            <label className="block space-y-1 text-[11px] text-fg-muted">
+              <span>Email</span>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="operator@openma.ai"
+                className="w-full rounded-md border border-border bg-bg px-2 py-1 text-xs text-fg"
+              />
+            </label>
+            <label className="block space-y-1 text-[11px] text-fg-muted">
+              <span>Password</span>
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full rounded-md border border-border bg-bg px-2 py-1 text-xs text-fg"
+              />
+            </label>
+            <label className="block space-y-1 text-[11px] text-fg-muted">
+              <span>Workspace</span>
+              <input
+                type="text"
+                value={workspaceId}
+                onChange={(e) => setWorkspaceId(e.target.value)}
+                className="w-full rounded-md border border-border bg-bg px-2 py-1 font-mono text-xs text-fg"
+              />
+            </label>
+            {error && <div className="text-[11px] text-danger">{error}</div>}
+            <div className="flex items-center justify-between gap-2 pt-1">
+              {activeSession ? (
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="console-pill-btn text-xs"
+                  data-testid="auth-btn-signout"
+                >
+                  Sign out
+                </button>
+              ) : (
+                <span />
+              )}
+              <button
+                type="submit"
+                disabled={busy}
+                className="console-pill-btn console-pill-btn--brand text-xs"
+              >
+                Sign in
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export const createApiKeyAuthPluginUi = (
+  apiKey = "oma_dev_local",
+  workspaceId = "default",
+): AuthPluginUi => {
+  const shared = materializeSharedAuthLayer(
+    makeApiKeyAuthPluginLayer(apiKey ? { apiKey, workspaceId } : undefined),
+  );
+  return {
+    id: "builtin-api-key",
+    label: "API Key Auth",
+    layer: shared.layer,
+    renderBadge: (onAuthenticate, status, onSignOut) => (
+      <ApiKeyAuthBadgeControl
+        api={shared.api}
+        initialKey={apiKey}
+        initialWorkspace={workspaceId}
+        onAuthenticate={onAuthenticate}
+        onSignOut={onSignOut}
+        status={status}
+      />
+    ),
+  };
+};
+
+export const createOidcCookieAuthPluginUi = (
+  issuerUrl = "https://auth.example.com",
+  clientId = "openma-console",
+  opts?: {
+    readonly initialToken?: string;
+    readonly workspaceId?: string;
+    readonly redirectUri?: string;
+    readonly authorizationEndpoint?: string;
+    readonly tokenEndpoint?: string;
+  },
+): AuthPluginUi => {
+  const workspaceId = opts?.workspaceId ?? "default";
+  const issuerBase = issuerUrl.replace(/\/+$/, "");
+  const redirectUri =
+    opts?.redirectUri ??
+    (typeof window !== "undefined" ? `${window.location.origin}/auth/callback` : `${issuerBase}/callback`);
+  const authorizationEndpoint = opts?.authorizationEndpoint ?? `${issuerBase}/authorize`;
+  const shared = materializeSharedAuthLayer(
+    makeOidcPkceAuthPluginLayer({
+      issuerUrl,
+      clientId,
+      redirectUri,
+      authorizationEndpoint,
+      tokenEndpoint: opts?.tokenEndpoint,
+      initialToken: opts?.initialToken,
+      workspaceId,
+      descriptorId: "plugin-oidc-cookie",
+    }),
+  );
+  return {
+    id: "plugin-oidc-cookie",
+    label: "OIDC PKCE Auth",
+    layer: shared.layer,
+    renderBadge: (onAuthenticate, status, onSignOut) => (
+      <OidcPkceAuthBadgeControl
+        api={shared.api}
+        issuerUrl={issuerUrl}
+        clientId={clientId}
+        redirectUri={redirectUri}
+        authorizationEndpoint={authorizationEndpoint}
+        initialWorkspace={workspaceId}
+        onAuthenticate={onAuthenticate}
+        onSignOut={onSignOut}
+        status={status}
+      />
+    ),
+  };
+};
+
+export const createBffCookieAuthPluginUi = (opts?: {
+  readonly baseUrl?: string;
+  readonly sessionPath?: string;
+  readonly signInPath?: string;
+  readonly signOutPath?: string;
+  readonly workspaceId?: string;
+  readonly label?: string;
+}): AuthPluginUi => {
+  const workspaceId = opts?.workspaceId ?? "default";
+  const shared = materializeSharedAuthLayer(
+    makeBffCookieAuthPluginLayer({
+      baseUrl: opts?.baseUrl ?? "",
+      sessionPath: opts?.sessionPath,
+      signInPath: opts?.signInPath,
+      signOutPath: opts?.signOutPath,
+      workspaceId,
+      label: opts?.label,
+    }),
+  );
+  return {
+    id: "plugin-bff-cookie",
+    label: opts?.label ?? "Cookie Session (BFF)",
+    layer: shared.layer,
+    credentials: "include",
+    renderBadge: (onAuthenticate, status, onSignOut) => (
+      <BffCookieAuthBadgeControl
+        api={shared.api}
+        initialWorkspace={workspaceId}
+        onAuthenticate={onAuthenticate}
+        onSignOut={onSignOut}
+        status={status}
+      />
+    ),
+  };
+};
 
 export const OpenMatterBondPluginUi: BondPluginUi = {
   descriptor: OpenMatterBondPluginDescriptor,

@@ -1,4 +1,4 @@
-import { Data, Effect } from "effect";
+import { Data, Effect, SubscriptionRef } from "effect";
 import type { LiveEventRecord } from "./http-transport.ts";
 import { AuthPlugin, type AuthPluginError } from "./plugins/auth.ts";
 
@@ -493,7 +493,19 @@ export interface ConsoleApiClientConfig {
   readonly fetchImpl?: typeof fetch;
 }
 
+export interface AuthSessionIntrospectionView {
+  readonly authenticated: boolean;
+  readonly workspace_id: string;
+  readonly subject_id: string;
+  readonly scopes: ReadonlyArray<string>;
+}
+
 export interface ConsoleApiClient {
+  readonly getAuthSession: Effect.Effect<
+    AuthSessionIntrospectionView,
+    AuthPluginError | ConsoleApiError,
+    AuthPlugin
+  >;
   readonly listAgents: Effect.Effect<
     ReadonlyArray<AgentRecordView>,
     AuthPluginError | ConsoleApiError,
@@ -720,10 +732,13 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
     Effect.gen(function* () {
       const auth = yield* AuthPlugin;
       const headers = yield* auth.getHeaders;
+      const activeSession = yield* SubscriptionRef.get(auth.sessionRef);
+      const credentials = activeSession?.requestCredentials;
       return yield* Effect.tryPromise({
         try: async () => {
           const res = await fetcher(`${base}${path}`, {
             method,
+            ...(credentials ? { credentials } : {}),
             headers:
               body !== undefined
                 ? { "content-type": "application/json", ...headers }
@@ -769,9 +784,15 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
     Effect.gen(function* () {
       const auth = yield* AuthPlugin;
       const headers = yield* auth.getHeaders;
+      const activeSession = yield* SubscriptionRef.get(auth.sessionRef);
+      const credentials = activeSession?.requestCredentials;
       return yield* Effect.tryPromise({
         try: async () => {
-          const res = await fetcher(`${base}${path}`, { method: "GET", headers });
+          const res = await fetcher(`${base}${path}`, {
+            method: "GET",
+            ...(credentials ? { credentials } : {}),
+            headers,
+          });
           const text = await res.text();
           if (!res.ok) {
             let errCode = `http_${res.status}`;
@@ -799,6 +820,7 @@ export const makeConsoleApiClient = (config: ConsoleApiClientConfig): ConsoleApi
     });
 
   return {
+    getAuthSession: requestJson<AuthSessionIntrospectionView>("GET", "/v1/auth/session"),
     listAgents: requestJson<{ data?: AgentRecordView[] }>("GET", "/v1/agents").pipe(
       Effect.map((r) => r.data ?? []),
     ),
