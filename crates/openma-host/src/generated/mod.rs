@@ -6,6 +6,7 @@ pub mod cold_offload_pipeline_v1_tokio;
 pub mod environment_bond_lease_v1;
 pub mod environment_bond_lease_v1_tokio;
 pub mod episode_step_v1_tokio;
+pub mod harbor_eval_trial_v1_tokio;
 pub mod memory_version_audit_v1_tokio;
 pub mod outcome_evaluation_v1_tokio;
 pub mod sandbox_egress_gateway_v1_tokio;

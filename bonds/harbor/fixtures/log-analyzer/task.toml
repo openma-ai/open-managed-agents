@@ -1,0 +1,15 @@
+version = "1.0"
+
+[metadata]
+name = "log-analyzer"
+category = "ops"
+difficulty = "easy"
+
+[verifier]
+timeout_sec = 30
+
+[agent]
+timeout_sec = 60
+
+[environment]
+docker_image = "alpine:3.20"
