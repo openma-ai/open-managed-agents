@@ -12,8 +12,8 @@ import {
   makeOidcPkceAuthPluginLayer,
   materializeSharedAuthLayer,
 } from "@openma/console-engine";
-import { Effect, SubscriptionRef } from "effect";
-import { type FormEvent, useState } from "react";
+import { Effect } from "effect";
+import { type FormEvent, useState, useSyncExternalStore } from "react";
 import { Badge, StatusPill } from "../components/Badge.tsx";
 import type { AuthPluginUi, BondPluginUi } from "./types.ts";
 
@@ -100,17 +100,23 @@ function ApiKeyAuthBadgeControl({
   const [open, setOpen] = useState(false);
   const [apiKey, setApiKey] = useState(initialKey);
   const [workspaceId, setWorkspaceId] = useState(initialWorkspace);
-  const [error, setError] = useState<string | null>(null);
+
+  const authSnap = useSyncExternalStore(
+    api.subscribeAuth,
+    api.getAuthSnapshot,
+    api.getAuthSnapshot,
+  );
+  const activeSession = authSnap.session;
+  const busy = authSnap.state.phase === "SigningIn" || authSnap.state.phase === "Refreshing";
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    setError(null);
     try {
       await Effect.runPromise(api.signIn({ apiKey, workspaceId }));
       setOpen(false);
       onAuthenticate();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+    } catch {
+      // Error state is published authoritatively by ILVM `console_auth_session_v1_effect`
     }
   };
 
@@ -120,25 +126,21 @@ function ApiKeyAuthBadgeControl({
     onSignOut?.();
   };
 
-  const activeSession = Effect.runSync(SubscriptionRef.get(api.sessionRef));
-
   return (
     <div className="relative flex items-center gap-1.5" data-testid="auth-plugin-apikey">
       {status === "Authenticated" ? (
-        <>
-          <button
-            type="button"
-            onClick={() => setOpen((v) => !v)}
-            className="cursor-pointer bg-transparent p-0"
-            title="Manage API Key session"
-            data-testid="auth-badge-authenticated"
-          >
-            <StatusPill
-              status="completed"
-              label={`API Key · ${activeSession?.workspaceId ?? workspaceId}`}
-            />
-          </button>
-        </>
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="cursor-pointer bg-transparent p-0"
+          title="Manage API Key session"
+          data-testid="auth-badge-authenticated"
+        >
+          <StatusPill
+            status="completed"
+            label={`API Key · ${activeSession?.workspaceId ?? workspaceId}`}
+          />
+        </button>
       ) : (
         <button
           type="button"
@@ -193,7 +195,7 @@ function ApiKeyAuthBadgeControl({
               className="w-full rounded-md border border-border bg-bg px-2 py-1 font-mono text-xs text-fg"
             />
           </label>
-          {error && <div className="text-[11px] text-danger">{error}</div>}
+          {authSnap.lastError && <div className="text-[11px] text-danger">{authSnap.lastError}</div>}
           <div className="flex items-center justify-between gap-2 pt-1">
             {activeSession ? (
               <button
@@ -207,8 +209,12 @@ function ApiKeyAuthBadgeControl({
             ) : (
               <span />
             )}
-            <button type="submit" className="console-pill-btn console-pill-btn--brand text-xs">
-              Apply Key
+            <button
+              type="submit"
+              disabled={busy}
+              className="console-pill-btn console-pill-btn--brand text-xs"
+            >
+              {busy ? "Applying…" : "Apply Key"}
             </button>
           </div>
         </form>
@@ -241,48 +247,43 @@ function OidcPkceAuthBadgeControl({
   const [open, setOpen] = useState(false);
   const [accessToken, setAccessToken] = useState("");
   const [workspaceId, setWorkspaceId] = useState(initialWorkspace);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
 
-  const activeSession = Effect.runSync(SubscriptionRef.get(api.sessionRef));
+  const authSnap = useSyncExternalStore(
+    api.subscribeAuth,
+    api.getAuthSnapshot,
+    api.getAuthSnapshot,
+  );
+  const activeSession = authSnap.session;
+  const busy = authSnap.state.phase === "SigningIn" || authSnap.state.phase === "Refreshing";
 
   const handleLaunchPkce = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const pkce = await generatePkcePair();
-      const state = globalThis.crypto.randomUUID();
-      if (typeof window !== "undefined" && window.sessionStorage) {
-        window.sessionStorage.setItem("openma_oidc_pkce_verifier", pkce.verifier);
-        window.sessionStorage.setItem("openma_oidc_pkce_state", state);
-      }
-      const authUrl = buildOidcAuthorizeUrl({
-        authorizationEndpoint,
-        clientId,
-        redirectUri,
-        state,
-        codeChallenge: pkce.challenge,
-      });
-      if (typeof window !== "undefined") {
-        window.location.assign(authUrl);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
+    const pkce = await generatePkcePair();
+    const state = globalThis.crypto.randomUUID();
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      window.sessionStorage.setItem("openma_oidc_pkce_verifier", pkce.verifier);
+      window.sessionStorage.setItem("openma_oidc_pkce_state", state);
+    }
+    const authUrl = buildOidcAuthorizeUrl({
+      authorizationEndpoint,
+      clientId,
+      redirectUri,
+      state,
+      codeChallenge: pkce.challenge,
+    });
+    if (typeof window !== "undefined") {
+      window.location.assign(authUrl);
     }
   };
 
   const handleTokenSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    setError(null);
     try {
       await Effect.runPromise(api.signIn({ accessToken, workspaceId }));
       setAccessToken("");
       setOpen(false);
       onAuthenticate();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+    } catch {
+      // Error state is published authoritatively by ILVM `console_auth_session_v1_effect`
     }
   };
 
@@ -349,7 +350,7 @@ function OidcPkceAuthBadgeControl({
             className="console-pill-btn console-pill-btn--brand w-full justify-center text-xs"
             data-testid="auth-btn-oidc-pkce"
           >
-            {busy ? "Preparing PKCE…" : "Continue with SSO (PKCE S256)"}
+            {busy ? "Authenticating…" : "Continue with SSO (PKCE S256)"}
           </button>
           <form onSubmit={(e) => void handleTokenSubmit(e)} className="space-y-2 border-t border-border/60 pt-2">
             <label className="block space-y-1 text-[11px] text-fg-muted">
@@ -372,7 +373,7 @@ function OidcPkceAuthBadgeControl({
                 className="w-full rounded-md border border-border bg-bg px-2 py-1 font-mono text-xs text-fg"
               />
             </label>
-            {error && <div className="text-[11px] text-danger">{error}</div>}
+            {authSnap.lastError && <div className="text-[11px] text-danger">{authSnap.lastError}</div>}
             <div className="flex items-center justify-between gap-2 pt-1">
               {activeSession ? (
                 <button
@@ -386,7 +387,7 @@ function OidcPkceAuthBadgeControl({
               ) : (
                 <span />
               )}
-              <button type="submit" className="console-pill-btn text-xs">
+              <button type="submit" disabled={busy} className="console-pill-btn text-xs">
                 Use Token
               </button>
             </div>
@@ -414,38 +415,34 @@ function BffCookieAuthBadgeControl({
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [workspaceId, setWorkspaceId] = useState(initialWorkspace);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
 
-  const activeSession = Effect.runSync(SubscriptionRef.get(api.sessionRef));
+  const authSnap = useSyncExternalStore(
+    api.subscribeAuth,
+    api.getAuthSnapshot,
+    api.getAuthSnapshot,
+  );
+  const activeSession = authSnap.session;
+  const busy = authSnap.state.phase === "SigningIn" || authSnap.state.phase === "Refreshing";
 
   const handleProbeCookie = async () => {
-    setBusy(true);
-    setError(null);
     try {
       await Effect.runPromise(api.signIn({ workspaceId }));
       setOpen(false);
       onAuthenticate();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
+    } catch {
+      // Error state is published authoritatively by ILVM `console_auth_session_v1_effect`
     }
   };
 
   const handleEmailSignIn = async (e: FormEvent) => {
     e.preventDefault();
-    setBusy(true);
-    setError(null);
     try {
       await Effect.runPromise(api.signIn({ email, password, workspaceId }));
       setPassword("");
       setOpen(false);
       onAuthenticate();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
+    } catch {
+      // Error state is published authoritatively by ILVM `console_auth_session_v1_effect`
     }
   };
 
@@ -538,7 +535,7 @@ function BffCookieAuthBadgeControl({
                 className="w-full rounded-md border border-border bg-bg px-2 py-1 font-mono text-xs text-fg"
               />
             </label>
-            {error && <div className="text-[11px] text-danger">{error}</div>}
+            {authSnap.lastError && <div className="text-[11px] text-danger">{authSnap.lastError}</div>}
             <div className="flex items-center justify-between gap-2 pt-1">
               {activeSession ? (
                 <button
@@ -557,7 +554,7 @@ function BffCookieAuthBadgeControl({
                 disabled={busy}
                 className="console-pill-btn console-pill-btn--brand text-xs"
               >
-                Sign in
+                {busy ? "Signing in…" : "Sign in"}
               </button>
             </div>
           </form>

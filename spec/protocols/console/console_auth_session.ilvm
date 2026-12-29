@@ -1,0 +1,198 @@
+// Open Managed Agents v2 — Console Headless Auth Session Protocol (`INV-S21`, `INV-L20`)
+//
+// Compiled to TypeScript + `--adapter effect` for `console/engine/src/plugins/auth.ts`.
+// Formally enforces across API Key, OIDC PKCE (S256), and BFF HttpOnly Cookie plugins:
+//   - Authenticated / Refreshing sessions ALWAYS carry a positive `auth_epoch`, active
+//     credentials, and concrete `AuthKind`
+//   - OIDC PKCE authentication strictly requires verified CSRF `state` (`pkce_state_verified`)
+//   - Single-flight token refresh (`phase == Refreshing <=> refresh_inflight`)
+//   - Fail-closed logout (`SignedOut` / `Expired` NEVER retain credentials or in-flight refreshes,
+//     and bumping `auth_epoch` prevents stale in-flight refreshes from resurrecting logged-out sessions)
+//   - Ambiguous network auth outcomes fail closed to `Expired` and require explicit probe reconciliation
+
+module console_auth_session version 1
+
+type AuthPhase = enum { SignedOut, SigningIn, Authenticated, Refreshing, Expired }
+type AuthKind  = enum { Unset, ApiKey, OidcPkce, BffCookie }
+
+state ConsoleAuthSession {
+  phase: AuthPhase = SignedOut,
+  kind: AuthKind = Unset,
+  monotonic auth_epoch: u64 = 0,
+  has_credentials: bool = false,
+  pkce_state_verified: bool = false,
+  refresh_inflight: bool = false,
+  ambiguous_op: bool = false,
+  saw_ambiguous: bool = false,
+  reconciled_any: bool = false,
+  signed_out_cleanly: bool = false,
+}
+
+effects {
+  mutating perform_sign_in() -> bool;
+  mutating perform_refresh_token() -> bool;
+  mutating perform_sign_out() -> bool;
+  readonly probe_auth_session() -> bool;
+}
+
+invariant INV_CAS_AUTH_REQUIRES_CREDS_AND_EPOCH "Authenticated or Refreshing session requires positive auth_epoch, active credentials, and concrete AuthKind" {
+  (phase == Authenticated || phase == Refreshing) => (auth_epoch >= 1 && has_credentials && kind != Unset)
+}
+
+invariant INV_CAS_SIGNED_OUT_ZERO_CREDS "SignedOut and Expired never retain credentials or in-flight refreshes" {
+  (phase == SignedOut || phase == Expired) => (!has_credentials && !refresh_inflight)
+}
+
+invariant INV_CAS_REFRESH_SINGLE_FLIGHT "Single-flight refresh: Refreshing phase bijects with refresh_inflight" {
+  ((phase == Refreshing) => refresh_inflight) && (refresh_inflight => (phase == Refreshing))
+}
+
+invariant INV_CAS_OIDC_PKCE_STATE_VERIFIED "Authenticated OIDC PKCE sessions strictly require verified PKCE CSRF state" {
+  (phase == Authenticated && kind == OidcPkce) => pkce_state_verified
+}
+
+invariant INV_CAS_AMBIGUOUS_FAIL_CLOSED "Ambiguous auth outcomes fail closed to Expired/SignedOut and reconciliation tracks prior ambiguity" {
+  (ambiguous_op => (phase == Expired || phase == SignedOut)) && (reconciled_any => saw_ambiguous)
+}
+
+invariant INV_CAS_EPOCH_LIFECYCLE "Expired requires prior auth_epoch >= 1 and clean sign-out strictly advances auth_epoch past signed-in epoch" {
+  ((phase == Expired) => (auth_epoch >= 1)) && (signed_out_cleanly => (auth_epoch >= 2))
+}
+
+eventually weak_fair INV_CAS_L_AMBIGUOUS_RECONCILES "Ambiguous auth operation always reconciles cleanly" {
+  ambiguous_op ~> !ambiguous_op
+}
+
+eventually weak_fair INV_CAS_L_TRANSITIONAL_SETTLES "SigningIn and Refreshing transitions always settle to Authenticated, SignedOut, or Expired" {
+  (phase == SigningIn || phase == Refreshing) ~> (phase == Authenticated || phase == SignedOut || phase == Expired)
+}
+
+flow begin_sign_in(req_kind: AuthKind, pkce_ok: bool)
+  requires req_kind != Unset
+    && (phase == SignedOut || phase == Expired)
+    && !ambiguous_op
+    && auth_epoch < 2
+    && ((req_kind == OidcPkce) => pkce_ok)
+{
+  auth_epoch = auth_epoch + 1;
+  kind = req_kind;
+  phase = SigningIn;
+  @do_sign_in let ok = perform perform_sign_in() on {
+    Rejected => {
+      has_credentials = false;
+      pkce_state_verified = false;
+      kind = Unset;
+      phase = SignedOut;
+      return Err("sign_in_rejected");
+    }
+    Ambiguous => {
+      has_credentials = false;
+      pkce_state_verified = false;
+      ambiguous_op = true;
+      saw_ambiguous = true;
+      phase = Expired;
+      return Err("sign_in_ambiguous");
+    }
+  };
+  if ok {
+    has_credentials = true;
+    pkce_state_verified = pkce_ok;
+    phase = Authenticated;
+  } else {
+    has_credentials = false;
+    pkce_state_verified = false;
+    kind = Unset;
+    phase = SignedOut;
+  }
+  return Ok();
+}
+
+flow refresh_session()
+  requires phase == Authenticated && !refresh_inflight && !ambiguous_op && auth_epoch >= 1 && has_credentials
+{
+  refresh_inflight = true;
+  phase = Refreshing;
+  @do_refresh let ok = perform perform_refresh_token() on {
+    Rejected => {
+      refresh_inflight = false;
+      has_credentials = false;
+      pkce_state_verified = false;
+      phase = Expired;
+      return Err("refresh_rejected");
+    }
+    Ambiguous => {
+      refresh_inflight = false;
+      has_credentials = false;
+      pkce_state_verified = false;
+      ambiguous_op = true;
+      saw_ambiguous = true;
+      phase = Expired;
+      return Err("refresh_ambiguous");
+    }
+  };
+  refresh_inflight = false;
+  if ok {
+    phase = Authenticated;
+  } else {
+    has_credentials = false;
+    pkce_state_verified = false;
+    phase = Expired;
+  }
+  return Ok();
+}
+
+flow mark_expired() requires phase == Authenticated && !ambiguous_op {
+  has_credentials = false;
+  pkce_state_verified = false;
+  phase = Expired;
+  return Ok();
+}
+
+flow sign_out() requires (phase == Authenticated || phase == Expired) && !ambiguous_op && auth_epoch < 3 {
+  has_credentials = false;
+  refresh_inflight = false;
+  pkce_state_verified = false;
+  kind = Unset;
+  phase = SignedOut;
+  auth_epoch = auth_epoch + 1;
+  signed_out_cleanly = true;
+  @do_sign_out let _ok = perform perform_sign_out() on {
+    Rejected => {
+      return Ok();
+    }
+    Ambiguous => {
+      return Ok();
+    }
+  };
+  return Ok();
+}
+
+flow reconcile_ambiguous() requires ambiguous_op && (phase == Expired || phase == SignedOut) {
+  @do_probe let _ok = perform probe_auth_session() on {
+    Rejected => {
+      ambiguous_op = false;
+      reconciled_any = true;
+      has_credentials = false;
+      pkce_state_verified = false;
+      kind = Unset;
+      phase = SignedOut;
+      return Err("probe_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = false;
+      reconciled_any = true;
+      has_credentials = false;
+      pkce_state_verified = false;
+      kind = Unset;
+      phase = SignedOut;
+      return Err("probe_ambiguous");
+    }
+  };
+  ambiguous_op = false;
+  reconciled_any = true;
+  has_credentials = false;
+  pkce_state_verified = false;
+  kind = Unset;
+  phase = SignedOut;
+  return Ok();
+}

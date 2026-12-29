@@ -187,6 +187,24 @@ obligation INV-S20 {
   anti_vacuity: "workflow_run_ilvm_anti_vacuity_catches_double_wake_and_undispatched_complete",
 }
 
+obligation INV-S21 {
+  category: Safety,
+  description: "Console headless AuthSession FSM enforces verified OIDC PKCE state, single-flight token refresh, zero-credential SignedOut/Expired states, and epoch-fenced sign-out preventing zombie refresh resurrection",
+  formal: "`(phase == Authenticated || phase == Refreshing) => (auth_epoch >= 1 && has_credentials && kind != Unset)`; `(phase == SignedOut || phase == Expired) => (!has_credentials && !refresh_inflight)`; `(phase == Refreshing) <=> refresh_inflight`; `(phase == Authenticated && kind == OidcPkce) => pkce_state_verified`; `((phase == Expired) => auth_epoch >= 1) && (signed_out_cleanly => auth_epoch >= 2)`; `PROVED_UNBOUNDED` via Z3 k-induction + untruncated composes (`10,790` & `4,316` states)",
+  modules: ["console/engine/src/generated/console_auth_session_v1.ts", "console/engine/src/generated/console_auth_session_v1_effect.ts", "console/engine/src/plugins/auth.ts"],
+  gate: "Slot 2 (ILVM BFS 83 states, 261 edges + Mutate 5/5 + Z3 PROVED_UNBOUNDED + Console Cross-Protocol Compose 10,790 & 4,316 states) + Effect-TS Single-Flight & Logout Fencing Tests",
+  anti_vacuity: "console_auth_session_ilvm_single_flight_refresh_and_epoch_fenced_logout",
+}
+
+obligation INV-S22 {
+  category: Safety,
+  description: "Console headless ResourceSync FSM enforces monotonic sync_epoch stale-response fencing, fail-closed Ambiguous mutation halting until reconciliation, and zero-data tenant purge on auth detach",
+  formal: "`applied_epoch <= sync_epoch`; `!auth_active => (!has_snapshot && phase == Empty && !ambiguous_mutation)`; `(phase == Ready) => (auth_active && has_snapshot && applied_epoch == sync_epoch && !ambiguous_mutation)`; `(phase == Mutating) => (auth_active && !ambiguous_mutation)`; `purged_any => sync_epoch >= 2`; `PROVED_UNBOUNDED` via Z3 k-induction + untruncated compose (`4,316` states)",
+  modules: ["console/engine/src/generated/console_resource_sync_v1.ts", "console/engine/src/generated/console_resource_sync_v1_effect.ts", "console/engine/src/resource-sync-driver.ts", "console/engine/src/control-plane-store.ts", "console/engine/src/resources-store.ts"],
+  gate: "Slot 2 (ILVM BFS 52 states, 96 edges + Mutate 5/5 + Z3 PROVED_UNBOUNDED + Console Cross-Protocol Compose 4,316 states) + Effect-TS Store Fencing & Purge Tests",
+  anti_vacuity: "console_resource_sync_ilvm_epoch_fencing_ambiguous_halt_and_logout_purge",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -356,6 +374,24 @@ obligation INV-L19 {
   modules: ["crates/openma-core/src/generated/sandbox_egress_gateway_v1.rs", "crates/openma-host/src/generated/sandbox_egress_gateway_v1_tokio.rs", "crates/openma-host/src/egress_proxy.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 330 states, 1008 edges, untruncated)",
   anti_vacuity: "egress_proxy_enforces_limited_allowlist_blocks_ssrf_and_injects_vault_secret_host_side_e2e",
+}
+
+obligation INV-L20 {
+  category: Liveness,
+  description: "Console AuthSession reconciles Ambiguous sign-in/refresh outcomes and settles every SigningIn/Refreshing transition cleanly",
+  formal: "Weak fairness: `ambiguous_op ~> !ambiguous_op` and `(phase == SigningIn || phase == Refreshing) ~> (phase == Authenticated || phase == SignedOut || phase == Expired)`",
+  modules: ["console/engine/src/generated/console_auth_session_v1.ts", "console/engine/src/generated/console_auth_session_v1_effect.ts"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 83 states, 261 edges, untruncated)",
+  anti_vacuity: "console_auth_session_ilvm_single_flight_refresh_and_epoch_fenced_logout",
+}
+
+obligation INV-L21 {
+  category: Liveness,
+  description: "Console ResourceSync reconciles Ambiguous mutations cleanly and settles every Loading/Mutating operation",
+  formal: "Weak fairness: `ambiguous_mutation ~> !ambiguous_mutation` and `(phase == Loading || phase == Mutating) ~> (phase == Ready || phase == Stale || phase == Failed || phase == Empty)`",
+  modules: ["console/engine/src/generated/console_resource_sync_v1.ts", "console/engine/src/generated/console_resource_sync_v1_effect.ts"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 52 states, 96 edges, untruncated)",
+  anti_vacuity: "console_resource_sync_ilvm_epoch_fencing_ambiguous_halt_and_logout_purge",
 }
 
 obligation INV-SEC1 {

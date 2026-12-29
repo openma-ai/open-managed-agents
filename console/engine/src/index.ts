@@ -1,11 +1,18 @@
 export * from "./api-client.ts";
+export * from "./control-plane-store.ts";
 export * from "./generated/console_session_stream_v1.ts";
 export * from "./generated/console_session_stream_v1_effect.ts";
+export * as ConsoleAuthSessionFsm from "./generated/console_auth_session_v1.ts";
+export * as ConsoleAuthSessionEffect from "./generated/console_auth_session_v1_effect.ts";
+export * as ConsoleResourceSyncFsm from "./generated/console_resource_sync_v1.ts";
+export * as ConsoleResourceSyncEffect from "./generated/console_resource_sync_v1_effect.ts";
 export * from "./http-transport.ts";
 export * from "./managed-stream.ts";
 export * from "./plugins/auth.ts";
 export * from "./plugins/bond.ts";
+export * from "./resource-sync-driver.ts";
 export * from "./resources-store.ts";
+export * from "./session-controller.ts";
 export * from "./session-engine.ts";
 export * from "./transport.ts";
 export * from "./turn-projection.ts";

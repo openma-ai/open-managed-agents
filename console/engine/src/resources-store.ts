@@ -30,7 +30,9 @@ import {
   type WorkspaceQuotaResponseView,
   makeConsoleApiClient,
 } from "./api-client.ts";
+import type { SyncPhase } from "./generated/console_resource_sync_v1.ts";
 import type { AuthPlugin } from "./plugins/auth.ts";
+import { createResourceSyncDriver } from "./resource-sync-driver.ts";
 
 export interface KernelResourcesState {
   readonly vaults: ReadonlyArray<VaultRecordView>;
@@ -50,6 +52,9 @@ export interface KernelResourcesState {
   readonly quota: WorkspaceQuotaResponseView | null;
   readonly pricing: WhiteBoxPricingResponseView | null;
   readonly workflowRuns: ReadonlyArray<WorkflowRunRecordView>;
+  readonly syncPhase: SyncPhase;
+  readonly syncEpoch: number;
+  readonly ambiguousMutation: boolean;
   readonly busy: boolean;
   readonly error: string | null;
   readonly notice: string | null;
@@ -61,6 +66,8 @@ export interface KernelResourcesStore {
   readonly getState: () => KernelResourcesState;
   readonly clearNotice: () => void;
   readonly refreshAll: () => Promise<void>;
+  readonly reconcile: () => Promise<boolean>;
+  readonly purge: () => void;
   readonly createVault: (input: { readonly vault_id?: string; readonly name: string }) => Promise<VaultRecordView | null>;
   readonly loadCredentials: (vaultId: string) => Promise<void>;
   readonly upsertCredential: (
@@ -184,7 +191,13 @@ export function createKernelResourcesStore(
       ? makeConsoleApiClient({ baseUrl: config.apiBaseUrl, fetchImpl: config.fetchImpl })
       : null);
 
-  let state: KernelResourcesState = {
+  const sync = createResourceSyncDriver({ initiallyReady: !client });
+  const initialSync = sync.getSnapshot();
+
+  const makeEmptyData = (): Omit<
+    KernelResourcesState,
+    "syncPhase" | "syncEpoch" | "ambiguousMutation" | "busy" | "error" | "notice" | "loadedOnce"
+  > => ({
     vaults: [],
     credentialsByVault: {},
     memoryStores: [],
@@ -202,75 +215,151 @@ export function createKernelResourcesStore(
     quota: null,
     pricing: null,
     workflowRuns: [],
-    busy: false,
-    error: null,
+  });
+
+  let state: KernelResourcesState = {
+    ...makeEmptyData(),
+    syncPhase: initialSync.phase,
+    syncEpoch: initialSync.runtimeEpoch,
+    ambiguousMutation: initialSync.ambiguousMutation,
+    busy: initialSync.busy,
+    error: initialSync.error,
     notice: null,
-    loadedOnce: !client,
+    loadedOnce: initialSync.loadedOnce,
   };
 
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const listener of listeners) listener();
   };
+  const syncMeta = () => {
+    const snap = sync.getSnapshot();
+    return {
+      syncPhase: snap.phase,
+      syncEpoch: snap.runtimeEpoch,
+      ambiguousMutation: snap.ambiguousMutation,
+      busy: snap.busy,
+      loadedOnce: snap.loadedOnce,
+    };
+  };
   const patch = (next: Partial<KernelResourcesState>) => {
-    state = { ...state, ...next };
+    const snap = sync.getSnapshot();
+    state = {
+      ...state,
+      ...next,
+      ...syncMeta(),
+      error: next.error !== undefined ? next.error : snap.error,
+    };
     notify();
   };
 
+  sync.subscribe(() => {
+    const snap = sync.getSnapshot();
+    state = {
+      ...state,
+      ...syncMeta(),
+      error: snap.error,
+    };
+    notify();
+  });
+
   const runApi = async <T>(
     eff: Effect.Effect<T, unknown, AuthPlugin>,
-  ): Promise<T> => Effect.runPromise(eff.pipe(Effect.provide(config.authLayer)));
+    mode: "read" | "mutate" = "mutate",
+  ): Promise<T> => {
+    if (mode === "read") {
+      let captured!: T;
+      let hasCaptured = false;
+      const ok = await sync.runFetch(
+        () =>
+          eff.pipe(
+            Effect.map((val) => {
+              captured = val;
+              hasCaptured = true;
+            }),
+          ),
+        config.authLayer,
+      );
+      if (!ok || !hasCaptured) {
+        throw new Error(sync.getSnapshot().error ?? "Resource fetch failed");
+      }
+      return captured;
+    }
+    const res = await sync.runMutation(() => eff, config.authLayer);
+    if (!res.ok) {
+      throw new Error(sync.getSnapshot().error ?? "Resource mutation failed");
+    }
+    return res.value as T;
+  };
+
+  const fetchAllEffect = (): Effect.Effect<void, unknown, AuthPlugin> => {
+    if (!client) return Effect.void;
+    return Effect.all({
+      vaults: client.listVaults.pipe(
+        Effect.orElseSucceed(() => [] as ReadonlyArray<VaultRecordView>),
+      ),
+      memoryStores: client.listMemoryStores.pipe(
+        Effect.orElseSucceed(() => [] as ReadonlyArray<MemoryStoreRecordView>),
+      ),
+      skills: client.listSkills.pipe(
+        Effect.orElseSucceed(() => [] as ReadonlyArray<SkillRecordView>),
+      ),
+      files: client.listFiles.pipe(
+        Effect.orElseSucceed(() => [] as ReadonlyArray<FileRecordView>),
+      ),
+      usage: client
+        .getUsage(state.usageSessionFilter || undefined)
+        .pipe(Effect.orElseSucceed(() => EMPTY_USAGE)),
+      environments: client
+        .listEnvironments(true)
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<EnvironmentRecordView>)),
+      environmentBuilds: client
+        .listEnvironmentBuilds({ include_archived: true })
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<EnvironmentBuildRecordView>)),
+      quota: client.getWorkspaceQuota.pipe(
+        Effect.orElseSucceed(() => null as WorkspaceQuotaResponseView | null),
+      ),
+      pricing: client.getWhiteBoxPricing.pipe(
+        Effect.orElseSucceed(() => null as WhiteBoxPricingResponseView | null),
+      ),
+      workflowRuns: client
+        .listWorkflowRuns()
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<WorkflowRunRecordView>)),
+    }).pipe(
+      Effect.map((results) => {
+        patch({
+          vaults: results.vaults,
+          memoryStores: results.memoryStores,
+          skills: results.skills,
+          files: results.files,
+          usage: results.usage,
+          environments: results.environments,
+          environmentBuilds: results.environmentBuilds,
+          quota: results.quota,
+          pricing: results.pricing,
+          workflowRuns: results.workflowRuns,
+        });
+      }),
+    );
+  };
 
   const refreshAll = async (): Promise<void> => {
     if (!client) return;
-    patch({ busy: true, error: null });
-    try {
-      const results = await runApi(
-        Effect.all({
-          vaults: client.listVaults.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<VaultRecordView>)),
-          memoryStores: client.listMemoryStores.pipe(
-            Effect.orElseSucceed(() => [] as ReadonlyArray<MemoryStoreRecordView>),
-          ),
-          skills: client.listSkills.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<SkillRecordView>)),
-          files: client.listFiles.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<FileRecordView>)),
-          usage: client
-            .getUsage(state.usageSessionFilter || undefined)
-            .pipe(Effect.orElseSucceed(() => EMPTY_USAGE)),
-          environments: client
-            .listEnvironments(true)
-            .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<EnvironmentRecordView>)),
-          environmentBuilds: client
-            .listEnvironmentBuilds({ include_archived: true })
-            .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<EnvironmentBuildRecordView>)),
-          quota: client.getWorkspaceQuota.pipe(
-            Effect.orElseSucceed(() => null as WorkspaceQuotaResponseView | null),
-          ),
-          pricing: client.getWhiteBoxPricing.pipe(
-            Effect.orElseSucceed(() => null as WhiteBoxPricingResponseView | null),
-          ),
-          workflowRuns: client
-            .listWorkflowRuns()
-            .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<WorkflowRunRecordView>)),
-        }),
-      );
-      patch({
-        vaults: results.vaults,
-        memoryStores: results.memoryStores,
-        skills: results.skills,
-        files: results.files,
-        usage: results.usage,
-        environments: results.environments,
-        environmentBuilds: results.environmentBuilds,
-        quota: results.quota,
-        pricing: results.pricing,
-        workflowRuns: results.workflowRuns,
-        busy: false,
-        error: null,
-        loadedOnce: true,
-      });
-    } catch (err) {
-      patch({ busy: false, error: formatError(err), loadedOnce: true });
-    }
+    await sync.runFetch(fetchAllEffect, config.authLayer);
+  };
+
+  const reconcile = async (): Promise<boolean> => {
+    if (!client) return true;
+    return sync.reconcile(fetchAllEffect, config.authLayer);
+  };
+
+  const purge = (): void => {
+    sync.purgeOnSignOut();
+    patch({
+      ...makeEmptyData(),
+      notice: null,
+      error: null,
+    });
   };
 
   const createVault: KernelResourcesStore["createVault"] = async (input) => {
@@ -309,7 +398,7 @@ export function createKernelResourcesStore(
     if (!client) return;
     patch({ busy: true, error: null });
     try {
-      const items = await runApi(client.listCredentials(vaultId));
+      const items = await runApi(client.listCredentials(vaultId), "read");
       patch({
         credentialsByVault: { ...state.credentialsByVault, [vaultId]: items },
         busy: false,
@@ -430,7 +519,7 @@ export function createKernelResourcesStore(
     if (!client) return;
     patch({ busy: true, error: null });
     try {
-      const items = await runApi(client.listMemories(storeId));
+      const items = await runApi(client.listMemories(storeId), "read");
       patch({
         memoriesByStore: { ...state.memoriesByStore, [storeId]: items },
         busy: false,
@@ -514,7 +603,7 @@ export function createKernelResourcesStore(
     if (!client) return;
     patch({ busy: true, error: null });
     try {
-      const items = await runApi(client.listMemoryVersions(storeId, memoryId));
+      const items = await runApi(client.listMemoryVersions(storeId, memoryId), "read");
       patch({
         memoryVersionsById: { ...state.memoryVersionsById, [memoryId]: items },
         busy: false,
@@ -621,7 +710,7 @@ export function createKernelResourcesStore(
     if (!client) return;
     patch({ busy: true, error: null });
     try {
-      const items = await runApi(client.listSkillVersions(skillId));
+      const items = await runApi(client.listSkillVersions(skillId), "read");
       patch({
         skillVersionsById: { ...state.skillVersionsById, [skillId]: items },
         busy: false,
@@ -672,7 +761,7 @@ export function createKernelResourcesStore(
     if (!client) return state.fileContentsById[fileId] ?? null;
     patch({ busy: true, error: null });
     try {
-      const res = await runApi(client.getFile(fileId, true));
+      const res = await runApi(client.getFile(fileId, true), "read");
       patch({
         fileContentsById: { ...state.fileContentsById, [fileId]: res.content },
         busy: false,
@@ -690,7 +779,7 @@ export function createKernelResourcesStore(
     if (!client) return;
     patch({ busy: true, error: null });
     try {
-      const usage = await runApi(client.getUsage(filter || undefined));
+      const usage = await runApi(client.getUsage(filter || undefined), "read");
       patch({ usage, busy: false });
     } catch (err) {
       patch({ busy: false, error: formatError(err) });
@@ -740,7 +829,7 @@ export function createKernelResourcesStore(
     if (!client) return;
     patch({ busy: true, error: null });
     try {
-      const environments = await runApi(client.listEnvironments(includeArchived));
+      const environments = await runApi(client.listEnvironments(includeArchived), "read");
       patch({ environments, busy: false });
     } catch (err) {
       patch({ busy: false, error: formatError(err) });
@@ -846,6 +935,7 @@ export function createKernelResourcesStore(
     try {
       const environmentBuilds = await runApi(
         client.listEnvironmentBuilds({ include_archived: true, ...opts }),
+        "read",
       );
       patch({ environmentBuilds, busy: false });
     } catch (err) {
@@ -1086,7 +1176,7 @@ export function createKernelResourcesStore(
     }
     patch({ busy: true, error: null });
     try {
-      const df = await runApi(client.getEnvironmentBuildDockerfile(buildId));
+      const df = await runApi(client.getEnvironmentBuildDockerfile(buildId), "read");
       patch({
         buildDockerfilesById: { ...state.buildDockerfilesById, [buildId]: df },
         busy: false,
@@ -1133,6 +1223,7 @@ export function createKernelResourcesStore(
           quota: client.getWorkspaceQuota,
           pricing: client.getWhiteBoxPricing,
         }),
+        "read",
       );
       patch({ quota, pricing, busy: false });
     } catch (err) {
@@ -1221,7 +1312,7 @@ export function createKernelResourcesStore(
     if (!client) return;
     patch({ busy: true, error: null });
     try {
-      const workflowRuns = await runApi(client.listWorkflowRuns(query));
+      const workflowRuns = await runApi(client.listWorkflowRuns(query), "read");
       patch({ workflowRuns, busy: false });
     } catch (err) {
       patch({ busy: false, error: formatError(err) });
@@ -1406,8 +1497,13 @@ export function createKernelResourcesStore(
       };
     },
     getState: () => state,
-    clearNotice: () => patch({ notice: null, error: null }),
+    clearNotice: () => {
+      sync.clearError();
+      patch({ notice: null, error: null });
+    },
     refreshAll,
+    reconcile,
+    purge,
     createVault,
     loadCredentials,
     upsertCredential,
