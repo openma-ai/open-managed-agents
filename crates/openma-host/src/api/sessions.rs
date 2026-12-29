@@ -8,8 +8,8 @@ use openma_core::env_layers::{normalize_mount_path, sanitize_repo_url};
 use openma_core::llm::{get_compiled_model, query_compiled_models};
 use openma_core::pomdp::{TrajectoryFormat, project_session_trajectory};
 use openma_core::protocol::{
-    AgentRecord, CreateAgentRequest, CreateSessionRequest, CreateSessionResourceRequest,
-    SessionRecord, SessionResourceRecord, UpdateAgentRequest, UpdateSessionRequest,
+    AgentRecord, CreateSessionResourceRequest, SessionRecord, SessionResourceRecord,
+    UpdateAgentRequest, UpdateSessionRequest,
 };
 use openma_storage::ThreadKey;
 use serde::Deserialize;
@@ -19,7 +19,7 @@ use super::{AppState, json_error, map_storage_err, require_auth};
 pub(super) async fn create_agent(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<CreateAgentRequest>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Response {
     let principal = match require_auth(&state, &headers) {
         Ok(p) => p,
@@ -27,25 +27,81 @@ pub(super) async fn create_agent(
     };
     let now = state.now_ms();
     let preset = crate::model_port::resolve_default_llm_preset();
-    let provider = if req.provider.trim().is_empty() {
+    let name = raw
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Agent")
+        .to_string();
+    let agent_id = raw
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.next_id("agt"));
+    let req_provider = raw
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let provider = if req_provider.is_empty() {
         preset.provider
     } else {
-        req.provider
+        req_provider.to_string()
     };
-    let model = if req.model.trim().is_empty() {
+    // Official Anthropic Managed Agents accepts `model` as string OR `{ id, speed, ... }`
+    let (req_model, model_obj_extra) = match raw.get("model") {
+        Some(serde_json::Value::String(s)) => (s.trim().to_string(), None),
+        Some(serde_json::Value::Object(obj)) => {
+            let id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            (id, Some(serde_json::Value::Object(obj.clone())))
+        }
+        _ => (String::new(), None),
+    };
+    let model = if req_model.is_empty() {
         preset.model
     } else {
-        req.model
+        req_model
     };
+    let harness = raw
+        .get("harness")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+    let mut spec = raw.get("spec").cloned().unwrap_or_else(|| serde_json::json!({}));
+    if !spec.is_object() {
+        spec = serde_json::json!({});
+    }
+    if let Some(spec_map) = spec.as_object_mut() {
+        if let Some(mcfg) = model_obj_extra {
+            spec_map.entry("model_config".to_string()).or_insert(mcfg);
+        }
+        for field in ["system", "description", "tools", "mcp_servers", "skills", "metadata"] {
+            if let Some(val) = raw.get(field)
+                && !val.is_null()
+            {
+                spec_map.entry(field.to_string()).or_insert_with(|| val.clone());
+            }
+        }
+    }
     let agent = AgentRecord {
         workspace_id: principal.workspace_id,
-        agent_id: req.agent_id.unwrap_or_else(|| state.next_id("agt")),
-        name: req.name,
+        agent_id,
+        name,
         version: 1,
         provider,
         model,
-        harness: req.harness,
-        spec: req.spec,
+        harness,
+        spec,
         archived_at_ms: None,
         created_at_ms: now,
         updated_at_ms: now,
@@ -184,15 +240,52 @@ pub(super) async fn archive_agent(
 pub(super) async fn create_session(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<CreateSessionRequest>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Response {
     let principal = match require_auth(&state, &headers) {
         Ok(p) => p,
         Err(r) => return r,
     };
+    // Accept both canonical `agent_id` and official Anthropic CMA `agent` (string or `{ id, version }`).
+    let (agent_id, agent_obj_ver) = if let Some(aid) = raw
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        (aid.to_string(), None)
+    } else {
+        match raw.get("agent") {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                (s.trim().to_string(), None)
+            }
+            Some(serde_json::Value::Object(obj)) => {
+                let id = obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let ver = obj.get("version").and_then(|v| v.as_u64());
+                (id, ver)
+            }
+            _ => (String::new(), None),
+        }
+    };
+    if agent_id.is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "agent_id (or official CMA agent) is required",
+        );
+    }
+    let req_agent_version = raw
+        .get("agent_version")
+        .and_then(|v| v.as_u64())
+        .or(agent_obj_ver);
     let agent = match state
         .storage
-        .get_agent(&principal.workspace_id, &req.agent_id)
+        .get_agent(&principal.workspace_id, &agent_id)
         .await
     {
         Ok(Some(a)) => a,
@@ -200,23 +293,44 @@ pub(super) async fn create_session(
             return json_error(
                 StatusCode::NOT_FOUND,
                 "agent_not_found",
-                format!("agent `{}` not found", req.agent_id),
+                format!("agent `{agent_id}` not found"),
             );
         }
         Err(e) => return map_storage_err(e),
     };
     let now = state.now_ms();
-    let session_id = req.session_id.unwrap_or_else(|| state.next_id("sess"));
+    let session_id = raw
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.next_id("sess"));
+    let mut frozen_config = raw.get("config").cloned().unwrap_or_else(|| serde_json::json!({}));
+    if !frozen_config.is_object() {
+        frozen_config = serde_json::json!({});
+    }
+    if let Some(obj) = frozen_config.as_object_mut() {
+        for field in [
+            "environment_id",
+            "environment_build_id",
+            "vault_ids",
+            "title",
+            "metadata",
+            "resources",
+        ] {
+            if let Some(val) = raw.get(field)
+                && !val.is_null()
+            {
+                obj.entry(field.to_string()).or_insert_with(|| val.clone());
+            }
+        }
+    }
     // Freeze merged `agent.spec.mcp_servers` + `session.config.mcp_servers` (session overrides same name).
     let merged_mcp_servers = merge_mcp_server_configs(
         agent.spec.get("mcp_servers").and_then(|v| v.as_array()),
-        req.config.get("mcp_servers").and_then(|v| v.as_array()),
+        frozen_config.get("mcp_servers").and_then(|v| v.as_array()),
     );
-    let mut frozen_config = if req.config.is_null() {
-        serde_json::json!({})
-    } else {
-        req.config
-    };
     if !merged_mcp_servers.is_empty()
         && let Some(obj) = frozen_config.as_object_mut()
     {
@@ -255,7 +369,7 @@ pub(super) async fn create_session(
         workspace_id: principal.workspace_id.clone(),
         session_id: session_id.clone(),
         agent_id: agent.agent_id,
-        agent_version: req.agent_version.unwrap_or(agent.version),
+        agent_version: req_agent_version.unwrap_or(agent.version),
         config: frozen_config,
         status: "idle".to_string(),
         created_at_ms: now,

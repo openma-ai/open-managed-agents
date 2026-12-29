@@ -812,6 +812,51 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
                     </dl>
                   </section>
 
+                  <section className="console-property-group">
+                    <h3 className="console-property-group-title">Auth &amp; OIDC/JWKS Diagnostics</h3>
+                    <dl className="console-property-list">
+                      <div className="console-property-row">
+                        <dt>Plugin</dt>
+                        <dd className="font-mono text-xs">{authPlugin.label}</dd>
+                      </div>
+                      <div className="console-property-row">
+                        <dt>Principal</dt>
+                        <dd className="truncate font-mono text-xs">
+                          {resourcesState.authDiagnostics?.subject_id ?? "—"}
+                        </dd>
+                      </div>
+                      <div className="console-property-row">
+                        <dt>Auth Kind</dt>
+                        <dd className="font-mono text-xs">
+                          {resourcesState.authDiagnostics?.auth_kind ?? state.auth}
+                        </dd>
+                      </div>
+                      <div className="console-property-row">
+                        <dt>OIDC JWKS</dt>
+                        <dd>
+                          <StatusPill
+                            status={
+                              resourcesState.authDiagnostics?.diagnostics?.oidc_jwks_configured
+                                ? "completed"
+                                : "idle"
+                            }
+                            label={
+                              resourcesState.authDiagnostics?.diagnostics?.oidc_jwks_configured
+                                ? "RS256/ES256 Ready"
+                                : "Not Configured"
+                            }
+                          />
+                        </dd>
+                      </div>
+                      <div className="console-property-row">
+                        <dt>JWKS FSM</dt>
+                        <dd className="font-mono text-xs">
+                          {resourcesState.authDiagnostics?.diagnostics?.jwks_fsm ?? "jwks_key_cache_v1"}
+                        </dd>
+                      </div>
+                    </dl>
+                  </section>
+
                   <section className="console-property-group space-y-2">
                     <h3 className="console-property-group-title">Thread Lifecycle Actions</h3>
                     <div className="flex flex-wrap gap-1.5">
@@ -871,7 +916,15 @@ export function App({ authPlugin, bondPlugins, apiBaseUrl }: AppProps) {
           ) : (
             <main className="console-route-main">
               {activeBond ? (
-                activeBond.renderPage()
+                activeBond.renderPage({
+                  resourcesState,
+                  resourcesStore,
+                  onOpenSession: (sessionId) => {
+                    setActiveSessionId(sessionId);
+                    setActiveRoute("/sessions");
+                    setShowInspector(true);
+                  },
+                })
               ) : activeRoute === "/environments" ? (
                 <EnvironmentsPage state={resourcesState} store={resourcesStore} />
               ) : activeRoute === "/workflows" ? (

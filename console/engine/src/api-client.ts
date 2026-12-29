@@ -43,6 +43,59 @@ export interface BondRecordView {
   readonly updated_at_ms: number;
 }
 
+export interface HarborEvalRunView {
+  readonly bond_id: string;
+  readonly task_id: string;
+  readonly task_digest: string | null;
+  readonly mode: string;
+  readonly status: string;
+  readonly reward: number | null;
+  readonly rewards: Readonly<Record<string, unknown>>;
+  readonly session_id: string | null;
+  readonly trajectory_schema_version: string | null;
+  readonly elapsed_ms: number;
+  readonly created_at_ms: number;
+  readonly updated_at_ms: number;
+}
+
+export function parseHarborEvalRuns(
+  bonds: ReadonlyArray<BondRecordView>,
+): ReadonlyArray<HarborEvalRunView> {
+  return bonds
+    .filter((b) => b.kind === "eval_run")
+    .map((b) => {
+      const cfg =
+        b.config && typeof b.config === "object"
+          ? (b.config as Record<string, unknown>)
+          : {};
+      const rewards =
+        cfg.rewards && typeof cfg.rewards === "object"
+          ? (cfg.rewards as Record<string, unknown>)
+          : {};
+      const rawReward = rewards.reward;
+      const reward = typeof rawReward === "number" && Number.isFinite(rawReward) ? rawReward : null;
+      return {
+        bond_id: b.bond_id,
+        task_id:
+          typeof cfg.task_id === "string" && cfg.task_id.trim()
+            ? cfg.task_id
+            : b.endpoint.replace(/^harbor:\/\//, ""),
+        task_digest: typeof cfg.task_digest === "string" ? cfg.task_digest : null,
+        mode: typeof cfg.mode === "string" ? cfg.mode : "agent",
+        status: b.status,
+        reward,
+        rewards,
+        session_id: typeof cfg.session_id === "string" && cfg.session_id.trim() ? cfg.session_id : null,
+        trajectory_schema_version:
+          typeof cfg.trajectory_schema_version === "string" ? cfg.trajectory_schema_version : null,
+        elapsed_ms: typeof cfg.elapsed_ms === "number" && Number.isFinite(cfg.elapsed_ms) ? cfg.elapsed_ms : 0,
+        created_at_ms: b.created_at_ms,
+        updated_at_ms: b.updated_at_ms,
+      };
+    })
+    .sort((a, b) => b.created_at_ms - a.created_at_ms || a.bond_id.localeCompare(b.bond_id));
+}
+
 export interface VaultRecordView {
   readonly workspace_id: string;
   readonly vault_id: string;
@@ -493,11 +546,20 @@ export interface ConsoleApiClientConfig {
   readonly fetchImpl?: typeof fetch;
 }
 
+export interface AuthDiagnosticsView {
+  readonly oidc_jwks_configured?: boolean;
+  readonly jwt_hs256_configured?: boolean;
+  readonly trusted_proxy_configured?: boolean;
+  readonly jwks_fsm?: string;
+}
+
 export interface AuthSessionIntrospectionView {
   readonly authenticated: boolean;
   readonly workspace_id: string;
   readonly subject_id: string;
   readonly scopes: ReadonlyArray<string>;
+  readonly auth_kind?: string;
+  readonly diagnostics?: AuthDiagnosticsView;
 }
 
 export interface ConsoleApiClient {

@@ -410,6 +410,54 @@ pub struct IncomingEventDto {
     pub dedupe_key: Option<String>,
     #[serde(default)]
     pub payload: serde_json::Value,
+    /// Official Anthropic Managed Agents top-level `content` field (`[{type:"text", text:"..."}]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<serde_json::Value>,
+}
+
+impl IncomingEventDto {
+    /// Normalizes both OpenMA `payload` and official Anthropic CMA top-level `content` blocks
+    /// into a single canonical event payload (extracting concatenated text for POMDP history).
+    pub fn effective_payload(&self) -> serde_json::Value {
+        let Some(content) = self.content.as_ref() else {
+            return self.payload.clone();
+        };
+        let mut obj = match &self.payload {
+            serde_json::Value::Object(map) => map.clone(),
+            serde_json::Value::Null => serde_json::Map::new(),
+            other => {
+                let mut m = serde_json::Map::new();
+                m.insert("value".to_string(), other.clone());
+                m
+            }
+        };
+        obj.entry("content".to_string())
+            .or_insert_with(|| content.clone());
+        if !obj.contains_key("text") {
+            let extracted = match content {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Array(items) => {
+                    let parts: Vec<&str> = items
+                        .iter()
+                        .filter_map(|item| {
+                            item.as_str()
+                                .or_else(|| item.get("text").and_then(|v| v.as_str()))
+                        })
+                        .collect();
+                    if parts.is_empty() {
+                        None
+                    } else {
+                        Some(parts.join("\n"))
+                    }
+                }
+                _ => None,
+            };
+            if let Some(text) = extracted {
+                obj.insert("text".to_string(), serde_json::Value::String(text));
+            }
+        }
+        serde_json::Value::Object(obj)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

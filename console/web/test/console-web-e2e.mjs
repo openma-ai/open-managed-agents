@@ -28,6 +28,7 @@ async function main() {
       builtin.McpBondPluginUi,
       builtin.CodeModeBondPluginUi,
       builtin.ServerToolBondPluginUi,
+      builtin.HarborEvalsBondPluginUi,
     ];
 
     const scenarios = [
@@ -82,6 +83,7 @@ async function main() {
         "MCP Discovery",
         "Code Mode (Durable)",
         "Server Tools",
+        "Harbor Evals",
         sc.expectedTestId,
         sc.expectedButton,
       ]) {
@@ -103,7 +105,7 @@ async function main() {
     }
 
     console.log(
-      `OK Console Web E2E SSR verified | auth_plugins=3 (apikey,oidc_pkce,bff_cookie) | bond_plugins=${bondPlugins.length} | routes=9`,
+      `OK Console Web E2E SSR verified | auth_plugins=3 (apikey,oidc_pkce,bff_cookie) | bond_plugins=${bondPlugins.length} | routes=10`,
     );
   } finally {
     await vite.close();

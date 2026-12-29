@@ -536,6 +536,38 @@ async fn get_auth_session(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    let oidc_jwks_configured = std::env::var("OPENMA_AUTH_JWKS_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .is_some()
+        || std::env::var("OPENMA_AUTH_JWKS_JSON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_some();
+    let jwt_hs256_configured = std::env::var("OPENMA_AUTH_JWT_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .is_some();
+    let trusted_proxy_configured = std::env::var("OPENMA_AUTH_PROXY_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .is_some();
+    let auth_kind = if headers.contains_key("x-openma-proxy-signature") {
+        "trusted_proxy"
+    } else if headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim_start_matches("Bearer ").split('.').count() == 3)
+        .unwrap_or(false)
+    {
+        if oidc_jwks_configured {
+            "oidc_jwks"
+        } else {
+            "jwt_hs256"
+        }
+    } else {
+        "api_key"
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -543,6 +575,13 @@ async fn get_auth_session(
             "workspace_id": principal.workspace_id,
             "subject_id": principal.subject_id,
             "scopes": principal.scopes,
+            "auth_kind": auth_kind,
+            "diagnostics": {
+                "oidc_jwks_configured": oidc_jwks_configured,
+                "jwt_hs256_configured": jwt_hs256_configured,
+                "trusted_proxy_configured": trusted_proxy_configured,
+                "jwks_fsm": "jwks_key_cache_v1",
+            },
         })),
     )
         .into_response()

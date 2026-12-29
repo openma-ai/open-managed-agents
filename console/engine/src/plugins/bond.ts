@@ -1,6 +1,12 @@
 import { Context, Effect, Layer } from "effect";
 
-export type BondPluginKind = "channel" | "environment" | "mcp" | "code_mode" | "server_tool";
+export type BondPluginKind =
+  | "channel"
+  | "environment"
+  | "mcp"
+  | "code_mode"
+  | "server_tool"
+  | "harbor_eval";
 
 export interface BondNavContribution {
   readonly id: string;
@@ -93,4 +99,12 @@ export const ServerToolBondPluginDescriptor: BondPluginDescriptor = {
   displayName: "Server Tools (SSRF Shield)",
   navItems: [{ id: "server-tools", label: "Server Tools", route: "/bonds/server-tools" }],
   sessionPanels: [{ id: "server-tool-policy", title: "Server Tool SSRF & Allowlist" }],
+};
+
+export const HarborEvalsBondPluginDescriptor: BondPluginDescriptor = {
+  id: "bond-harbor-evals",
+  kind: "harbor_eval",
+  displayName: "Harbor Evals",
+  navItems: [{ id: "harbor-evals", label: "Harbor Evals", route: "/bonds/harbor" }],
+  sessionPanels: [{ id: "harbor-eval-status", title: "Harbor Benchmark Trial" }],
 };

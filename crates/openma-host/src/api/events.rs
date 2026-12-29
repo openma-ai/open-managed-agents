@@ -134,11 +134,12 @@ pub(super) async fn append_events(
         .into_iter()
         .map(|ev| {
             let is_user_input = ev.event_type.starts_with("user.");
+            let payload = ev.effective_payload();
             NewEventInput {
                 event_id: ev.event_id.unwrap_or_else(|| state.next_id("sevt")),
                 event_type: ev.event_type,
                 dedupe_key: ev.dedupe_key,
-                payload: ev.payload,
+                payload,
                 is_user_input,
                 created_at_ms: now,
             }
