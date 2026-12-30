@@ -232,6 +232,15 @@ obligation INV-S25 {
   anti_vacuity: "http_idempotency_ilvm_blocks_concurrent_toctou_and_seals_ambiguous_fail_closed",
 }
 
+obligation INV-S26 {
+  category: Safety,
+  description: "Unified server-side SSE Backlog-to-Live stream protocol enforces subscribe-before-backlog ordering in LiveTail mode, lag-safe authoritative tiered storage resync with monotonic watermark & epoch fencing, serverless OneShotDrain isolation, and absorbing single-teardown Closed across Rust Host, Cloudflare Workers, and Vercel",
+  formal: "`(mode == LiveTail && (phase == ReadingBacklog | DrainingBacklog | LiveTailing | LaggedResyncing)) => (subscribed && subscription != None)`; `(mode == OneShotDrain) => (!subscribed && phase != Subscribing && phase != LiveTailing && phase != LaggedResyncing && !lag_pending)`; `lag_pending == (phase == LaggedResyncing)`; `closed_rank <= 1 && ((phase == Closed) <=> (closed_rank == 1))`; `PROVED_UNBOUNDED` via Z3 k-induction + untruncated Server x Client SSE compose (`4,290` states)",
+  modules: ["crates/openma-host/src/generated/sse_stream_server_v1.rs", "crates/openma-host/src/generated/sse_stream_server_v1_tokio.rs", "crates/openma-host/src/api/stream.rs", "deploy/shared/generated/sse_stream_server_v1.ts", "deploy/shared/sse-server-port.mjs"],
+  gate: "Slot 2 (ILVM BFS 33 states, 92 edges, 4/4 checkpoints + Mutate 7/7 100% + Z3 k-Induction PROVED_UNBOUNDED + Cross-Protocol Compose SseStreamServer x ConsoleSessionStream 4,290 states) + Rust Lagged Tiered Resync & Cloud SSE E2E",
+  anti_vacuity: "sse_stream_server_ilvm_enforces_subscribe_before_backlog_tiered_lag_resync_and_epoch_fence",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -455,6 +464,15 @@ obligation INV-L25 {
   modules: ["crates/openma-host/src/generated/http_idempotency_v1.rs", "crates/openma-host/src/generated/http_idempotency_v1_tokio.rs", "deploy/shared/generated/http_idempotency_v1.ts"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 21 states, 50 edges, untruncated)",
   anti_vacuity: "http_idempotency_ilvm_blocks_concurrent_toctou_and_seals_ambiguous_fail_closed",
+}
+
+obligation INV-L26 {
+  category: Liveness,
+  description: "Every transitional server-side SSE subscribe, backlog read, backlog drain, or lag resync phase eventually settles to LiveTailing or Closed",
+  formal: "Weak fairness: `(phase == Subscribing || phase == ReadingBacklog || phase == DrainingBacklog || phase == LaggedResyncing) ~> (phase == LiveTailing || phase == Closed)`",
+  modules: ["crates/openma-host/src/generated/sse_stream_server_v1.rs", "crates/openma-host/src/generated/sse_stream_server_v1_tokio.rs", "deploy/shared/generated/sse_stream_server_v1.ts"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 33 states, 92 edges, untruncated)",
+  anti_vacuity: "sse_stream_server_ilvm_enforces_subscribe_before_backlog_tiered_lag_resync_and_epoch_fence",
 }
 
 obligation INV-SEC1 {

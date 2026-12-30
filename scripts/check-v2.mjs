@@ -319,6 +319,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/sse_stream_server.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "crate::generated::sse_stream_server_v1"],
+    files: [
+      {
+        committed: "crates/openma-host/src/generated/sse_stream_server_v1.rs",
+        generatedFile: "sse_stream_server_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/sse_stream_server_v1_tokio.rs",
+        generatedFile: "sse_stream_server_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/sse_stream_server_v1.ts",
+        generatedFile: "sse_stream_server_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/speculative_cow_exec.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -449,6 +467,7 @@ function checkSharedHostPortsZeroDrift() {
   for (const filename of [
     "http-port.mjs",
     "idempotency-port.mjs",
+    "sse-server-port.mjs",
     "wakeup-port.mjs",
     "seekable-zstd.mjs",
     "blob-port.mjs",
@@ -460,6 +479,7 @@ function checkSharedHostPortsZeroDrift() {
     "cold-offload-fsm.mjs",
     "idempotency-fsm.mjs",
     "jwks-cache-fsm.mjs",
+    "sse-server-fsm.mjs",
     "wakeup-scheduler-fsm.mjs",
     "controller-loop.mjs",
   ]) {
@@ -501,6 +521,10 @@ function checkSharedHostPortsZeroDrift() {
     [
       "deploy/shared/generated/http_idempotency_v1.ts",
       "deploy/shared/idempotency-fsm.mjs",
+    ],
+    [
+      "deploy/shared/generated/sse_stream_server_v1.ts",
+      "deploy/shared/sse-server-fsm.mjs",
     ],
   ]) {
     const tsSrc = readFileSync(join(ROOT, tsRel), "utf8");
@@ -760,6 +784,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/thread_event_log.ilvm",
       200000,
       "(a.side_effect_runs <= 1 && ((a.phase == AmbiguousSealed) => (a.ambiguous_recorded && !a.lock_held && !a.response_cached))) && ((b.phase == Terminated) => (b.lease == Free && b.open_calls == 0))",
+    );
+    runComposeProof(
+      "Transport: SseStreamServer x ConsoleSessionStream",
+      "spec/protocols/bonds/sse_stream_server.ilvm",
+      "spec/protocols/console/console_session_stream.ilvm",
+      50000,
+      "(((a.phase == LiveTailing) => (a.mode == LiveTail && a.subscribed && a.backlog_loaded && !a.lag_pending)) && ((a.phase == Closed) => (a.closed_rank == 1 && !a.subscribed))) && (((b.stream == Live) => (b.auth == Authenticated && b.reconnect_epoch >= 1)) && ((b.stream == Closed) => (b.closed_rank == 1)))",
     );
     runStrictAgNegativeProof();
 

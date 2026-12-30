@@ -13,6 +13,8 @@ pub mod jwks_key_cache_v1_tokio;
 pub mod memory_version_audit_v1_tokio;
 pub mod outcome_evaluation_v1_tokio;
 pub mod sandbox_egress_gateway_v1_tokio;
+pub mod sse_stream_server_v1;
+pub mod sse_stream_server_v1_tokio;
 pub mod subagent_delegation_v1_tokio;
 pub mod thread_compaction_v1_tokio;
 pub mod thread_wakeup_scheduler_v1_tokio;

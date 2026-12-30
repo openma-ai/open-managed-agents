@@ -52,6 +52,7 @@ import {
   createInMemoryIdempotencyStore,
   executeCloudIdempotent,
 } from "./idempotency-port.mjs";
+import { executeCloudSseOneShotDrain } from "./sse-server-port.mjs";
 import { registerControlPlaneRoutes } from "./routes-control-plane.mjs";
 import { registerResourceRoutes } from "./routes-resources.mjs";
 
@@ -940,7 +941,7 @@ export function createKernelApp(adapter) {
     return jsonResp(body, 200, { "server-timing": timingHeader });
   });
 
-  // 7. CMA SSE Events Stream Drain (`GET /v1/sessions/:id/events/stream` & `/stream`, zero WebSocket)
+  // 7. CMA SSE Events Stream Drain (`GET /v1/sessions/:id/events/stream` & `/stream`, zero WebSocket, ILVM `sse_stream_server_v1`)
   const sseStreamHandler = async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
@@ -957,31 +958,29 @@ export function createKernelApp(adapter) {
       }
       watermarks = decoded.result?.threads || {};
     }
+    const replayParam = url.searchParams.get("replay");
+    const drainBacklog = Boolean(rawPage) || replayParam !== "0";
     const hotStore = storage.forSession(principal.workspaceId, sessionId);
     const blobPort = getBlobPort(c);
-    let events = await readSessionEventsViaHotStore(hotStore, watermarks, 1000, {
-      blobPort,
-      dispatchWasm,
-    });
-    if (blobPort) {
-      events = (await hydrateEventPayloads({ blobPort, events, dispatchWasm })).events;
-    }
-    const sseBody = events
-      .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
-      .join("");
-    return new Response(sseBody, {
-      status: 200,
-      headers: {
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-cache",
-        ...CORS_HEADERS,
+
+    return executeCloudSseOneShotDrain({
+      drainBacklog,
+      readBacklog: async () => {
+        let events = await readSessionEventsViaHotStore(hotStore, watermarks, 1000, {
+          blobPort,
+          dispatchWasm,
+        });
+        if (blobPort) {
+          events = (await hydrateEventPayloads({ blobPort, events, dispatchWasm })).events;
+        }
+        return events;
       },
     });
   };
   app.get("/v1/sessions/:sessionId/events/stream", sseStreamHandler);
   app.get("/v1/sessions/:sessionId/stream", sseStreamHandler);
 
-  // 7b. Per-thread AMA SSE stream (`GET /v1/sessions/:id/threads/:tid/events/stream` & `/stream`)
+  // 7b. Per-thread AMA SSE stream (`GET /v1/sessions/:id/threads/:tid/events/stream` & `/stream`, ILVM `sse_stream_server_v1`)
   const threadSseStreamHandler = async (c) => {
     const principal = c.get("principal");
     const storage = getStorage(c);
@@ -1000,34 +999,32 @@ export function createKernelApp(adapter) {
       const wm = decoded.result?.threads || {};
       afterSeq = Math.max(afterSeq, Number(wm[threadId] ?? 0));
     }
+    const replayParam = url.searchParams.get("replay");
+    const drainBacklog = Boolean(rawPage) || afterSeq > 0 || replayParam !== "0";
     const hotStore = storage.forSession(principal.workspaceId, sessionId);
     const blobPort = getBlobPort(c);
-    const head = await hotStore.readThreadHead(threadId);
-    const bySeq = new Map();
-    let hotAfterSeq = afterSeq;
-    if (blobPort && head && Number(head.archived_seq ?? 0) > afterSeq && head.archive_manifest_key) {
-      const cold = await readColdThreadEvents({ blobPort, head, afterSeq, dispatchWasm });
-      for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
-      hotAfterSeq = Math.max(afterSeq, Number(head.archived_seq));
-    }
-    if (!head || hotAfterSeq < Number(head.applied_seq ?? 0)) {
-      for (const ev of await hotStore.listThreadEvents(threadId, hotAfterSeq, 1000)) {
-        bySeq.set(Number(ev.thread_seq), ev);
-      }
-    }
-    let events = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
-    if (blobPort) {
-      events = (await hydrateEventPayloads({ blobPort, events, dispatchWasm })).events;
-    }
-    const sseBody = events
-      .map((ev) => `id: ${ev.event_id}\nevent: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
-      .join("");
-    return new Response(sseBody, {
-      status: 200,
-      headers: {
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-cache",
-        ...CORS_HEADERS,
+
+    return executeCloudSseOneShotDrain({
+      drainBacklog,
+      readBacklog: async () => {
+        const head = await hotStore.readThreadHead(threadId);
+        const bySeq = new Map();
+        let hotAfterSeq = afterSeq;
+        if (blobPort && head && Number(head.archived_seq ?? 0) > afterSeq && head.archive_manifest_key) {
+          const cold = await readColdThreadEvents({ blobPort, head, afterSeq, dispatchWasm });
+          for (const ev of cold.events) bySeq.set(Number(ev.thread_seq), ev);
+          hotAfterSeq = Math.max(afterSeq, Number(head.archived_seq));
+        }
+        if (!head || hotAfterSeq < Number(head.applied_seq ?? 0)) {
+          for (const ev of await hotStore.listThreadEvents(threadId, hotAfterSeq, 1000)) {
+            bySeq.set(Number(ev.thread_seq), ev);
+          }
+        }
+        let events = [...bySeq.values()].sort((a, b) => a.thread_seq - b.thread_seq);
+        if (blobPort) {
+          events = (await hydrateEventPayloads({ blobPort, events, dispatchWasm })).events;
+        }
+        return events;
       },
     });
   };
