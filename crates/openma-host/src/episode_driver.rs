@@ -941,6 +941,21 @@ impl EpisodeStepAsyncPort<HostEpisodeOpaques> for HostEpisodeStepPort {
                     Err(_) => EffectOutcome::Ambiguous,
                 }
             }
+
+            Effect::ReleaseFencedLease { ctx } => {
+                let Some(c) = ctx else {
+                    return EffectOutcome::ReleaseFencedLeaseOk(false);
+                };
+                match self
+                    .storage
+                    .release_lease(&self.cfg.key, c.lease_epoch, &c.owner_id, now_ms())
+                    .await
+                {
+                    Ok(released) => EffectOutcome::ReleaseFencedLeaseOk(released),
+                    Err(StorageError::CasConflict { .. }) => EffectOutcome::Rejected,
+                    Err(_) => EffectOutcome::Ambiguous,
+                }
+            }
         }
     }
 }
@@ -952,16 +967,31 @@ pub async fn execute_ilvm_episode_step(
     interrupt_rx: &mut tokio::sync::mpsc::Receiver<InterruptSignal>,
 ) -> Result<EpisodeStepExecution, &'static str> {
     let mut machine = Machine::<HostEpisodeOpaques>::with_opaques();
-    let drive_outcome = drive_tokio_interruptible(
+    let mut drive_outcome = drive_tokio_interruptible(
         &mut machine,
         Input::StartExecuteStep,
         port,
         interrupt_rx,
         |_m, _effs| async { Ok(()) },
-        16,
+        24,
         OnViolation::FailFast,
     )
     .await?;
+
+    // If any pre-commit abort or `user_interrupt` transitioned into `ReleasingLease`, ILVM
+    // enforces explicit `release_fenced_lease` before entering `Interrupted` / `NeedsReconcile` (`INV-S17`).
+    if machine.state.phase == StepPhase::ReleasingLease {
+        drive_outcome = drive_tokio_interruptible(
+            &mut machine,
+            Input::StartReleaseAbortedLease,
+            port,
+            interrupt_rx,
+            |_m, _effs| async { Ok(()) },
+            8,
+            OnViolation::FailFast,
+        )
+        .await?;
+    }
 
     Ok(EpisodeStepExecution {
         phase: machine.state.phase,

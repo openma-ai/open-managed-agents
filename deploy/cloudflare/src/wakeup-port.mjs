@@ -16,6 +16,145 @@
  *    external Rust controller / QStash / Vercel Queues), Cloudflare SessionDO+Queue, or polling-only.
  */
 
+import { driveAsync, initialMachine } from "./wakeup-scheduler-fsm.mjs";
+
+/**
+ * Projects a durable `(head, lease)` snapshot from SQLite/D1/PostgreSQL into the unified
+ * Ring 0 ILVM `thread_wakeup_scheduler_v1` machine state so Cloudflare Workers (`SessionDO`),
+ * Vercel Serverless (`controller.mjs`), and Rust Host execute identical verified scheduling rules.
+ */
+export function projectWakeupSchedulerMachine({
+  head,
+  lease = null,
+  nowMs = Date.now(),
+  timer = "Disarmed",
+  dispatchInFlight = false,
+} = {}) {
+  const m = initialMachine();
+  const hasOwner = Boolean(lease?.owner_id);
+  const leaseView = hasOwner
+    ? Number(lease?.lease_expires_at_ms ?? 0) > nowMs
+      ? "Active"
+      : "Expired"
+    : "Free";
+
+  const phase = String(head?.phase || "idle");
+  const readyKind = String(head?.ready_kind || "none");
+
+  if (phase === "archived") {
+    m.state = {
+      work: "Archived",
+      lease: "Free",
+      timer: "Disarmed",
+      dispatch_in_flight: false,
+      dormant_frozen: false,
+      duplicate_dispatch_while_leased: false,
+      archived_rank: 1,
+    };
+    return m;
+  }
+  if (phase === "requires_action") {
+    m.state = {
+      work: "ParkedCalls",
+      lease: "Free",
+      timer: "Disarmed",
+      dispatch_in_flight: false,
+      dormant_frozen: false,
+      duplicate_dispatch_while_leased: false,
+      archived_rank: 0,
+    };
+    return m;
+  }
+  if (phase === "running") {
+    const effLease = leaseView === "Free" ? "Expired" : leaseView;
+    m.state = {
+      work: "RunningCommit",
+      lease: effLease,
+      timer: "ArmedLiveness",
+      dispatch_in_flight: Boolean(dispatchInFlight) && effLease === "Active",
+      dormant_frozen: false,
+      duplicate_dispatch_while_leased: false,
+      archived_rank: 0,
+    };
+    return m;
+  }
+  if (phase === "frozen") {
+    m.state = {
+      work: "Quiescent",
+      lease: "Free",
+      timer: "Disarmed",
+      dispatch_in_flight: false,
+      dormant_frozen: true,
+      duplicate_dispatch_while_leased: false,
+      archived_rank: 0,
+    };
+    return m;
+  }
+  if (readyKind === "immediate" || readyKind === "delayed") {
+    m.state = {
+      work: readyKind === "immediate" ? "ReadyImmediate" : "ReadyDelayed",
+      lease: leaseView,
+      timer: "ArmedLiveness",
+      dispatch_in_flight: Boolean(dispatchInFlight) || leaseView === "Active",
+      dormant_frozen: false,
+      duplicate_dispatch_while_leased: false,
+      archived_rank: 0,
+    };
+    return m;
+  }
+  m.state = {
+    work: "Quiescent",
+    lease: "Free",
+    timer: timer === "ArmedDormantFreeze" ? "ArmedDormantFreeze" : "Disarmed",
+    dispatch_in_flight: false,
+    dormant_frozen: false,
+    duplicate_dispatch_while_leased: false,
+    archived_rank: 0,
+  };
+  return m;
+}
+
+/**
+ * Drives the unified Ring 0 ILVM `thread_wakeup_scheduler_v1` state machine against any platform
+ * adapter Port (`enqueueDispatch`, `armLivenessTimer`, `armDormantFreezeTimer`,
+ * `recoverStrandedRunning`, `freezeDormantThread`).
+ */
+export async function driveIlvmWakeupScheduler({ machine, input, port = {} }) {
+  const ilvmPort = {
+    async execute(effect, state) {
+      try {
+        switch (effect.kind) {
+          case "EnqueueDispatch": {
+            const ok = port.enqueueDispatch ? await port.enqueueDispatch(state) : true;
+            return { kind: "EnqueueDispatchOk", value: Boolean(ok) };
+          }
+          case "ArmLivenessTimer": {
+            const ok = port.armLivenessTimer ? await port.armLivenessTimer(state) : true;
+            return { kind: "ArmLivenessTimerOk", value: Boolean(ok) };
+          }
+          case "ArmDormantFreezeTimer": {
+            const ok = port.armDormantFreezeTimer ? await port.armDormantFreezeTimer(state) : true;
+            return { kind: "ArmDormantFreezeTimerOk", value: Boolean(ok) };
+          }
+          case "RecoverStrandedRunning": {
+            const ok = port.recoverStrandedRunning ? await port.recoverStrandedRunning(state) : true;
+            return { kind: "RecoverStrandedRunningOk", value: Boolean(ok) };
+          }
+          case "FreezeDormantThread": {
+            const ok = port.freezeDormantThread ? await port.freezeDormantThread(state) : true;
+            return { kind: "FreezeDormantThreadOk", value: Boolean(ok) };
+          }
+          default:
+            return { kind: "Ambiguous" };
+        }
+      } catch {
+        return { kind: "Ambiguous" };
+      }
+    },
+  };
+  return driveAsync(machine, input, ilvmPort, { policy: "FailFast", maxSteps: 16 });
+}
+
 /**
  * In-Process WakeupPort (0ms extra network hop).
  * Used for single-function Vercel deployments, local tests, and `?sync=1` deterministic execution.

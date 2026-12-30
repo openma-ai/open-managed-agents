@@ -296,6 +296,7 @@ async fn ilvm_episode_step_tokio_skips_quiescent_and_fail_closes_ambiguous_commi
                     self.finalize_calls.fetch_add(1, Ordering::SeqCst);
                     EffectOutcome::Rejected
                 }
+                Effect::ReleaseFencedLease { .. } => EffectOutcome::ReleaseFencedLeaseOk(true),
             }
         }
     }
@@ -311,6 +312,58 @@ async fn ilvm_episode_step_tokio_skips_quiescent_and_fail_closes_ambiguous_commi
     assert_eq!(m.state.phase, StepPhase::NeedsReconcile);
     assert_eq!(m.state.outcome, StepOutcome::NeedsReconcile);
     assert_eq!(amb_port.finalize_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Anti-vacuity (`INV_ES_PRECOMMIT_ABORT_RELEASES_LEASE`): pre-commit LLM failure MUST
+    //    enter `ReleasingLease` and execute explicit `ReleaseFencedLease` before settling to `NeedsReconcile`!
+    struct PrecommitFailPort {
+        release_calls: AtomicUsize,
+    }
+    impl EpisodeStepAsyncPort for PrecommitFailPort {
+        async fn execute<'a>(
+            &'a self,
+            effect: Effect,
+            _state: &'a EpisodeStep,
+        ) -> EffectOutcome {
+            match effect {
+                Effect::AcquireFencedLease => {
+                    EffectOutcome::AcquireFencedLeaseOk(openma_core::generated::episode_step_v1::ThreadContext)
+                }
+                Effect::LoadBeliefWindow { .. } => {
+                    EffectOutcome::LoadBeliefWindowOk(openma_core::generated::episode_step_v1::BeliefWindow)
+                }
+                Effect::ProposeLlmTurn { .. } => EffectOutcome::Ambiguous,
+                Effect::ReleaseFencedLease { .. } => {
+                    self.release_calls.fetch_add(1, Ordering::SeqCst);
+                    EffectOutcome::ReleaseFencedLeaseOk(true)
+                }
+                _ => EffectOutcome::Rejected,
+            }
+        }
+    }
+    let fail_port = PrecommitFailPort {
+        release_calls: AtomicUsize::new(0),
+    };
+    let mut m2: Machine = Machine::new();
+    let out1 = drive_tokio(&mut m2, Input::StartExecuteStep, &fail_port, 16, OnViolation::FailFast)
+        .await
+        .unwrap();
+    assert_eq!(out1.finished, Some(Err("propose_llm_failed")));
+    assert_eq!(m2.state.phase, StepPhase::ReleasingLease);
+    assert_eq!(fail_port.release_calls.load(Ordering::SeqCst), 0);
+    let out2 = drive_tokio(
+        &mut m2,
+        Input::StartReleaseAbortedLease,
+        &fail_port,
+        8,
+        OnViolation::FailFast,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out2.finished, Some(Ok(())));
+    assert_eq!(m2.state.phase, StepPhase::NeedsReconcile);
+    assert_eq!(m2.state.lease, openma_core::generated::episode_step_v1::LeaseStatus::Free);
+    assert!(m2.state.lease_cleanup_attempted);
+    assert_eq!(fail_port.release_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

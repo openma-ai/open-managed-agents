@@ -327,6 +327,19 @@ export async function casAcquireLease(pool, key, expectedEpoch, ownerId, nowMs, 
   };
 }
 
+export async function casReleaseLease(pool, key, ownerId, epoch, nowMs) {
+  const res = await pool.query(SQL_RELEASE_LEASE_ON_SETTLE, [
+    nowMs,
+    nowMs,
+    key.workspaceId,
+    key.sessionId,
+    key.threadId,
+    epoch,
+    ownerId,
+  ]);
+  return Boolean(res.rowCount);
+}
+
 export async function casCommitRunnerEvents(pool, key, ownerId, epoch, events, patch) {
   const committed = [];
 

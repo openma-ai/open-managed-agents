@@ -675,8 +675,6 @@ export async function executeIlvmEpisodeStep({
   let skipPhase = null;
   let hardError = null;
   let activeSessionConfig = null;
-  let acquiredLease = null;
-  let didCommit = false;
 
   const port = {
     async execute(effect) {
@@ -714,7 +712,6 @@ export async function executeIlvmEpisodeStep({
             skipReason = "lease_busy";
             return { kind: "AcquireFencedLeaseRejected", error: "LeaseBusy" };
           }
-          acquiredLease = { ownerId, epoch: Number(acquired.epoch) };
           const metaRow = await backend.readSessionMeta();
           const agentProvider = metaRow?.provider || "local-demo";
           const agentModel = metaRow?.model || "local-demo-v2";
@@ -1071,7 +1068,6 @@ export async function executeIlvmEpisodeStep({
             runnerEvents = ext.events;
           }
 
-          didCommit = true;
           const { head: afterCommit, events: committedEvents } = await backend.commitRunnerEvents(
             ctx.ownerId,
             ctx.acquired.epoch,
@@ -1278,7 +1274,6 @@ export async function executeIlvmEpisodeStep({
             }
           }
 
-          didCommit = true;
           const { head: afterCommit, events: committedEvents } = await backend.commitRunnerEvents(
             ctx.ownerId,
             ctx.acquired.epoch,
@@ -1379,6 +1374,23 @@ export async function executeIlvmEpisodeStep({
           };
         }
 
+        case "ReleaseFencedLease": {
+          const ctx = effect.ctx;
+          if (!ctx || typeof backend.releaseLease !== "function") {
+            return { kind: "ReleaseFencedLeaseOk", value: false };
+          }
+          try {
+            const released = await backend.releaseLease(
+              ctx.ownerId,
+              ctx.acquired.epoch,
+              Date.now(),
+            );
+            return { kind: "ReleaseFencedLeaseOk", value: Boolean(released) };
+          } catch {
+            return { kind: "Ambiguous" };
+          }
+        }
+
         default:
           return { kind: "Ambiguous" };
         }
@@ -1389,23 +1401,24 @@ export async function executeIlvmEpisodeStep({
     },
   };
 
-  const { machine, finished } = await driveAsync(
+  let { machine, finished } = await driveAsync(
     initialMachine(),
     { kind: "StartExecuteStep" },
     port,
-    { policy: "FailFast", maxSteps: 16, signal, onTransition },
+    { policy: "FailFast", maxSteps: 24, signal, onTransition },
   );
 
-  // If this step failed or aborted BEFORE committing runner events, immediately release the
-  // fenced lease (preserving monotonic epoch) so queue retries can recover in <1s instead of
-  // waiting out the full lease TTL.
-  if (
-    acquiredLease &&
-    !didCommit &&
-    (hardError || !machine.state.receipt) &&
-    typeof backend.releaseLease === "function"
-  ) {
-    await backend.releaseLease(acquiredLease.ownerId, acquiredLease.epoch, Date.now()).catch(() => {});
+  // If any pre-commit error or `user_interrupt` transitioned into `ReleasingLease`, ILVM
+  // enforces explicit `ReleaseFencedLease` before entering `Interrupted` / `NeedsReconcile` (`INV-S17`).
+  if (machine.state.phase === "ReleasingLease") {
+    const finRel = await driveAsync(
+      machine,
+      { kind: "StartReleaseAbortedLease" },
+      port,
+      { policy: "FailFast", maxSteps: 8, onTransition },
+    );
+    machine = finRel.machine;
+    finished = finRel.finished;
   }
 
   if (hardError) {

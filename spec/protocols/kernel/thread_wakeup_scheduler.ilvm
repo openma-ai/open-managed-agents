@@ -1,0 +1,303 @@
+// Open Managed Agents v2 — Unified Cross-Platform Thread Wakeup & Lease-Aware Scheduler Protocol (Ring 0 SSoT)
+//
+// Single ILVM specification compiled simultaneously to:
+//   1. Ring 1 Rust pure core (`crates/openma-core/src/generated/thread_wakeup_scheduler_v1.rs`)
+//   2. Ring 3 Rust Tokio driver (`crates/openma-host/src/generated/thread_wakeup_scheduler_v1_tokio.rs`)
+//   3. Cloud TS -> zero-dep ESM (`deploy/shared/generated/thread_wakeup_scheduler_v1.ts` -> `wakeup-scheduler-fsm.mjs`)
+//      driving Cloudflare Workers (`SessionDO.alarm()` + `COMPUTE_OFFLOAD` Queue),
+//      Vercel Serverless (`waitUntil` / cron liveness), and native Rust Host (`EpisodeController`).
+//
+// Eliminates the Ring 3 scheduling refinement gap (`INV-S25`, `INV-L24`):
+//   - Zero lost wakeups (`INV_TWS_NO_LOST_WAKEUP`): whenever a thread has ready work or is in
+//     `RunningCommit`, `timer == ArmedLiveness` MUST already be armed BEFORE releasing lease or
+//     clearing `dispatch_in_flight`. Specifically prevents `SessionDO.alarm()` from disarming
+//     during the `RunningCommit` window.
+//   - Zero duplicate queue storms (`INV_TWS_NO_DUPLICATE_WHILE_ACTIVE_LEASE`): alarm ticks NEVER
+//     dispatch a duplicate worker while an unexpired lease (`lease == Active`) is held; they only
+//     re-arm `ArmedLiveness`.
+//   - Stranded commit recovery: if a worker crashes between commit and settle and its lease
+//     expires (`work == RunningCommit && lease == Expired`), the alarm recovers the thread back
+//     to `ReadyImmediate` and dispatches cleanly.
+//   - Zero idle cost (`INV_TWS_DORMANT_ONLY_QUIESCENT`): dormant cold-freeze alarm and zero-alarm
+//     hibernation are permitted ONLY when `work == Quiescent && lease == Free && !dispatch_in_flight`.
+//   - Zero artificial step caps: exact finite state space supports unlimited live turns per thread!
+
+module thread_wakeup_scheduler version 1
+
+type WorkState  = enum { Quiescent, ReadyImmediate, ReadyDelayed, RunningCommit, ParkedCalls, Archived }
+type LeaseView  = enum { Free, Active, Expired }
+type TimerState = enum { Disarmed, ArmedLiveness, ArmedDormantFreeze }
+
+state ThreadWakeupScheduler {
+  work: WorkState = Quiescent,
+  lease: LeaseView = Free,
+  timer: TimerState = Disarmed,
+  dispatch_in_flight: bool = false,
+  dormant_frozen: bool = false,
+  duplicate_dispatch_while_leased: bool = false,
+  monotonic archived_rank: u64 = 0,
+}
+
+effects {
+  mutating enqueue_dispatch() -> bool;
+  mutating arm_liveness_timer() -> bool;
+  mutating arm_dormant_freeze_timer() -> bool;
+  mutating recover_stranded_running() -> bool;
+  mutating freeze_dormant_thread() -> bool;
+}
+
+invariant INV_TWS_NO_LOST_WAKEUP
+  "Ready or committing threads always keep liveness timer armed or an active dispatch in flight" {
+  (work == ReadyImmediate || work == ReadyDelayed || work == RunningCommit)
+    => (timer == ArmedLiveness || dispatch_in_flight)
+}
+
+invariant INV_TWS_NO_DUPLICATE_WHILE_ACTIVE_LEASE
+  "Scheduler never enqueues a duplicate dispatch while an unexpired lease is held" {
+  !duplicate_dispatch_while_leased
+}
+
+invariant INV_TWS_ACTIVE_LEASE_NOT_ARCHIVED_OR_FROZEN
+  "An active or expired lease never coexists with Archived or dormant_frozen state" {
+  (lease != Free) => (work != Archived && !dormant_frozen)
+}
+
+invariant INV_TWS_DORMANT_ONLY_QUIESCENT
+  "Dormant freeze timer and frozen state are only allowed when thread is Quiescent, Free, and idle" {
+  (timer == ArmedDormantFreeze || dormant_frozen)
+    => (work == Quiescent && lease == Free && !dispatch_in_flight)
+}
+
+invariant INV_TWS_ARCHIVED_ABSORBING
+  "Archived matches CALM archived_rank == 1 with no timer, no lease, and no in-flight dispatch" {
+  archived_rank <= 1
+    && ((work == Archived) => (archived_rank == 1 && timer == Disarmed && lease == Free && !dispatch_in_flight))
+    && ((archived_rank == 1) => (work == Archived))
+}
+
+invariant INV_TWS_RUNNING_COMMIT_HAS_LEASE_VIEW
+  "RunningCommit always has non-Free lease and liveness timer; Quiescent/ParkedCalls hold no lease or dispatch" {
+  ((work == RunningCommit) => (lease != Free && timer == ArmedLiveness))
+    && ((work == ParkedCalls) => (lease == Free && !dispatch_in_flight && timer == Disarmed))
+    && ((work == Quiescent) => (lease == Free && !dispatch_in_flight && timer != ArmedLiveness))
+    && ((work == ReadyImmediate || work == ReadyDelayed) => (timer == ArmedLiveness))
+}
+
+eventually strong_fair INV_TWS_L_READY_DISPATCHES
+  "Under strong fairness (non-permanently-broken queue/alarm), every unleased ReadyImmediate or expired RunningCommit thread eventually dispatches or settles" {
+  ((work == ReadyImmediate && lease != Active) || (work == RunningCommit && lease == Expired))
+    ~> (dispatch_in_flight || lease == Active || work == Quiescent || work == ParkedCalls || work == Archived)
+}
+
+// Crash-safe ordering proved by ILVM: ALWAYS arm liveness timer BEFORE marking work ReadyImmediate!
+flow on_user_input() requires work != Archived {
+  @arm_on_input
+  let _armed = perform arm_liveness_timer() on {
+    Rejected | Ambiguous => {
+      return Err("arm_timer_failed");
+    }
+  };
+  dormant_frozen = false;
+  timer = ArmedLiveness;
+  if work == Quiescent || work == ParkedCalls || work == ReadyDelayed {
+    work = ReadyImmediate;
+  }
+  if lease != Active && !dispatch_in_flight {
+    @dispatch_on_input
+    let _enq = perform enqueue_dispatch() on {
+      Rejected | Ambiguous => {
+        // Timer is already ArmedLiveness -> zero lost wakeup!
+        return Err("enqueue_failed");
+      }
+    };
+    dispatch_in_flight = true;
+  }
+  return Ok();
+}
+
+flow on_lease_acquired() requires (work == ReadyImmediate || work == ReadyDelayed) && lease != Active {
+  lease = Active;
+  dispatch_in_flight = true;
+  return Ok();
+}
+
+flow on_begin_commit() requires (work == ReadyImmediate || work == ReadyDelayed) && lease == Active {
+  work = RunningCommit;
+  return Ok();
+}
+
+// Arm liveness timer BEFORE releasing Active lease so even if chaining fails, alarm guarantees progress!
+flow on_settle_ready_immediate() requires (work == RunningCommit || work == ReadyImmediate) && lease == Active {
+  @arm_on_settle_ready
+  let _armed = perform arm_liveness_timer() on {
+    Rejected | Ambiguous => {
+      return Err("arm_timer_failed");
+    }
+  };
+  timer = ArmedLiveness;
+  work = ReadyImmediate;
+  lease = Free;
+  dispatch_in_flight = false;
+  @chain_dispatch
+  let _enq = perform enqueue_dispatch() on {
+    Rejected | Ambiguous => {
+      // Timer is already ArmedLiveness -> alarm recovers cleanly!
+      return Err("chain_enqueue_failed");
+    }
+  };
+  dispatch_in_flight = true;
+  return Ok();
+}
+
+flow on_settle_quiescent(want_dormant_freeze: bool) requires (work == RunningCommit || work == ReadyImmediate) && lease == Active {
+  work = Quiescent;
+  lease = Free;
+  dispatch_in_flight = false;
+  timer = Disarmed;
+  if want_dormant_freeze {
+    @arm_dormant
+    let _armed = perform arm_dormant_freeze_timer() on {
+      Rejected | Ambiguous => {
+        return Err("arm_dormant_failed");
+      }
+    };
+    timer = ArmedDormantFreeze;
+  }
+  return Ok();
+}
+
+flow on_park_for_calls() requires (work == RunningCommit || work == ReadyImmediate) && lease == Active {
+  work = ParkedCalls;
+  lease = Free;
+  dispatch_in_flight = false;
+  timer = Disarmed;
+  return Ok();
+}
+
+flow on_precommit_abort() requires (work == ReadyImmediate || work == ReadyDelayed) && lease == Active {
+  @arm_on_abort
+  let _armed = perform arm_liveness_timer() on {
+    Rejected | Ambiguous => {
+      return Err("arm_timer_failed");
+    }
+  };
+  timer = ArmedLiveness;
+  lease = Free;
+  dispatch_in_flight = false;
+  return Ok();
+}
+
+flow on_lease_expired() requires lease == Active {
+  if work == ReadyImmediate || work == ReadyDelayed || work == RunningCommit {
+    @arm_on_expire
+    let _armed = perform arm_liveness_timer() on {
+      Rejected | Ambiguous => {
+        return Err("arm_timer_failed");
+      }
+    };
+    timer = ArmedLiveness;
+  }
+  lease = Expired;
+  dispatch_in_flight = false;
+  return Ok();
+}
+
+flow on_alarm_tick() requires timer != Disarmed && work != Archived {
+  if work == RunningCommit && lease == Expired {
+    @recover_running
+    let _rec = perform recover_stranded_running() on {
+      Rejected | Ambiguous => {
+        timer = ArmedLiveness;
+        return Err("recover_failed");
+      }
+    };
+    work = ReadyImmediate;
+    lease = Free;
+    dispatch_in_flight = false;
+    @arm_after_recover
+    let _a = perform arm_liveness_timer() on {
+      Rejected | Ambiguous => {
+        timer = ArmedLiveness;
+        return Err("arm_failed");
+      }
+    };
+    timer = ArmedLiveness;
+    @dispatch_after_recover
+    let _e = perform enqueue_dispatch() on {
+      Rejected | Ambiguous => {
+        return Err("dispatch_failed");
+      }
+    };
+    dispatch_in_flight = true;
+    return Ok();
+  }
+
+  if work == RunningCommit && lease == Active {
+    // Active commit in progress: NEVER disarm liveness alarm!
+    @rearm_running
+    let _a = perform arm_liveness_timer() on {
+      Rejected | Ambiguous => {
+        timer = ArmedLiveness;
+        return Err("arm_failed");
+      }
+    };
+    timer = ArmedLiveness;
+    return Ok();
+  }
+
+  if work == ReadyImmediate || work == ReadyDelayed {
+    work = ReadyImmediate;
+    if lease == Active {
+      // Active lease held: re-arm only, zero duplicate queue spam!
+      @rearm_leased
+      let _a = perform arm_liveness_timer() on {
+        Rejected | Ambiguous => {
+          timer = ArmedLiveness;
+          return Err("arm_failed");
+        }
+      };
+      timer = ArmedLiveness;
+      return Ok();
+    }
+    lease = Free;
+    @rearm_ready
+    let _a = perform arm_liveness_timer() on {
+      Rejected | Ambiguous => {
+        timer = ArmedLiveness;
+        return Err("arm_failed");
+      }
+    };
+    timer = ArmedLiveness;
+    if lease == Active {
+      duplicate_dispatch_while_leased = true;
+    }
+    @dispatch_from_alarm
+    let _e = perform enqueue_dispatch() on {
+      Rejected | Ambiguous => {
+        return Err("dispatch_failed");
+      }
+    };
+    dispatch_in_flight = true;
+    return Ok();
+  }
+
+  @freeze_dormant
+  let _f = perform freeze_dormant_thread() on {
+    Rejected | Ambiguous => {
+      // Stay hot safely and keep freeze timer armed
+      timer = ArmedDormantFreeze;
+      return Err("freeze_failed");
+    }
+  };
+  dormant_frozen = true;
+  timer = Disarmed;
+  return Ok();
+}
+
+flow on_archive() requires work == Quiescent && lease == Free && !dispatch_in_flight && archived_rank == 0 {
+  work = Archived;
+  timer = Disarmed;
+  dormant_frozen = false;
+  archived_rank = 1;
+  return Ok();
+}

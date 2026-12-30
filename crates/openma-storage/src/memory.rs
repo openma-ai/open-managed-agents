@@ -218,6 +218,26 @@ impl StoragePort for InMemoryStorage {
         Ok(lease.clone())
     }
 
+    async fn release_lease(
+        &self,
+        key: &ThreadKey,
+        epoch: u64,
+        owner_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(lease) = guard.leases.get_mut(&scope(key)) else {
+            return Ok(false);
+        };
+        if lease.epoch != epoch || lease.owner_id.as_deref() != Some(owner_id) {
+            return Ok(false);
+        }
+        lease.owner_id = None;
+        lease.lease_expires_at_ms = now_ms;
+        lease.last_heartbeat_ms = now_ms;
+        Ok(true)
+    }
+
     async fn append_user_events(
         &self,
         key: &ThreadKey,

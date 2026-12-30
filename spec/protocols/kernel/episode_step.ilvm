@@ -35,6 +35,7 @@ type StepPhase = enum {
   ExecutingInlineTools,
   CommittingTurn,
   Finalizing,
+  ReleasingLease,
   Settled,
   ParkedForCalls,
   SuspendedForAuth,
@@ -71,6 +72,9 @@ state EpisodeStep {
   proposal_ready: bool = false,
   inline_tools_executed: bool = false,
   events_committed: bool = false,
+  lease_cleanup_attempted: bool = false,
+  interrupt_pending: bool = false,
+  abort_ambiguous: bool = false,
   ambiguous_pending: bool = false,
   context: option<ThreadContext> = None,
   window: option<BeliefWindow> = None,
@@ -92,11 +96,12 @@ effects {
   mutating commit_runner_turn(ctx: ThreadContext, win: BeliefWindow, turn: LlmTurn, verdict: ShieldVerdict, route: ShieldRoute) -> CommitBundle;
   mutating finalize_settle(ctx: ThreadContext, bundle: CommitBundle) -> StepReceipt;
   mutating finalize_park(ctx: ThreadContext, bundle: CommitBundle) -> StepReceipt;
+  mutating release_fenced_lease(ctx: option<ThreadContext>) -> bool;
 }
 
 invariant INV_ES_LEASE_BEFORE_WORK
   "Active execution stages always hold a fenced lease with bound ThreadContext" {
-  (phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == ExecutingInlineTools || phase == CommittingTurn || phase == Finalizing)
+  (phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == ExecutingInlineTools || phase == CommittingTurn || phase == Finalizing || phase == ReleasingLease)
     => (lease == Held && lease_epoch >= 1 && context != None && !ambiguous_pending)
 }
 
@@ -104,6 +109,11 @@ invariant INV_ES_TERMINAL_RELEASES_LEASE
   "Idle, AcquiringLease, and all terminal phases never retain an active lease" {
   (phase == Idle || phase == AcquiringLease || phase == Settled || phase == ParkedForCalls || phase == SuspendedForAuth || phase == Interrupted || phase == Skipped || phase == NeedsReconcile)
     => (lease == Free)
+}
+
+invariant INV_ES_PRECOMMIT_ABORT_RELEASES_LEASE
+  "Every pre-commit abort or interrupt after acquiring a lease must invoke release_fenced_lease before terminating" {
+  ((phase == Interrupted || (phase == NeedsReconcile && !events_committed && context != None)) => lease_cleanup_attempted)
 }
 
 invariant INV_ES_STAGE_MONOTONIC_PREREQS
@@ -134,8 +144,8 @@ invariant INV_ES_AMBIGUOUS_FAIL_CLOSED
 
 invariant INV_ES_OUTCOME_PHASE_BIJECTION
   "StepOutcome strictly matches StepPhase and ShieldRoute" {
-  ((outcome == Pending) => (phase == Idle || phase == AcquiringLease || phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == ExecutingInlineTools || phase == CommittingTurn || phase == Finalizing))
-    && ((phase == Idle || phase == AcquiringLease || phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == ExecutingInlineTools || phase == CommittingTurn || phase == Finalizing) => (outcome == Pending))
+  ((outcome == Pending) => (phase == Idle || phase == AcquiringLease || phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == ExecutingInlineTools || phase == CommittingTurn || phase == Finalizing || phase == ReleasingLease))
+    && ((phase == Idle || phase == AcquiringLease || phase == LoadingWindow || phase == ProposingLlm || phase == EvaluatingShield || phase == ExecutingInlineTools || phase == CommittingTurn || phase == Finalizing || phase == ReleasingLease) => (outcome == Pending))
     && ((outcome == SkippedQuiescent || outcome == SkippedLeaseBusy) => (phase == Skipped))
     && ((phase == Skipped) => (outcome == SkippedQuiescent || outcome == SkippedLeaseBusy))
     && ((outcome == SettledIdle) => (phase == Settled && route == Complete))
@@ -197,9 +207,7 @@ flow execute_step() requires phase == Idle && lease == Free && !ambiguous_pendin
   @load_window
   let win = perform load_belief_window(ctx) on {
     Rejected | Ambiguous => {
-      lease = Free;
-      phase = NeedsReconcile;
-      outcome = NeedsReconcile;
+      phase = ReleasingLease;
       return Err("load_window_failed");
     }
   };
@@ -210,9 +218,7 @@ flow execute_step() requires phase == Idle && lease == Free && !ambiguous_pendin
   @propose_llm
   let turn = perform propose_llm_turn(ctx, win) on {
     Rejected | Ambiguous => {
-      lease = Free;
-      phase = NeedsReconcile;
-      outcome = NeedsReconcile;
+      phase = ReleasingLease;
       return Err("propose_llm_failed");
     }
   };
@@ -223,9 +229,7 @@ flow execute_step() requires phase == Idle && lease == Free && !ambiguous_pendin
   @eval_shield
   let v = perform evaluate_shield(ctx, win, turn) on {
     Rejected | Ambiguous => {
-      lease = Free;
-      phase = NeedsReconcile;
-      outcome = NeedsReconcile;
+      phase = ReleasingLease;
       return Err("evaluate_shield_failed");
     }
   };
@@ -234,16 +238,12 @@ flow execute_step() requires phase == Idle && lease == Free && !ambiguous_pendin
   @classify_route
   let chosen = perform classify_shield_route(v) on {
     Rejected | Ambiguous => {
-      lease = Free;
-      phase = NeedsReconcile;
-      outcome = NeedsReconcile;
+      phase = ReleasingLease;
       return Err("classify_route_failed");
     }
   };
   if chosen == Unrouted {
-    lease = Free;
-    phase = NeedsReconcile;
-    outcome = NeedsReconcile;
+    phase = ReleasingLease;
     return Err("invalid_shield_route");
   }
   route = chosen;
@@ -254,16 +254,12 @@ flow execute_step() requires phase == Idle && lease == Free && !ambiguous_pendin
     @exec_inline_tools
     let results = perform execute_inline_tools(ctx, win, v) on {
       Rejected => {
-        lease = Free;
-        phase = NeedsReconcile;
-        outcome = NeedsReconcile;
+        phase = ReleasingLease;
         return Err("inline_tools_failed");
       }
       Ambiguous => {
-        ambiguous_pending = true;
-        lease = Free;
-        phase = NeedsReconcile;
-        outcome = NeedsReconcile;
+        abort_ambiguous = true;
+        phase = ReleasingLease;
         return Err("ambiguous_inline_tools");
       }
     };
@@ -274,12 +270,11 @@ flow execute_step() requires phase == Idle && lease == Free && !ambiguous_pendin
     @commit_inline_turn
     let inline_bundle = perform commit_inline_tool_turn(ctx, win, turn, v, results) on {
       Rejected => {
-        lease = Free;
-        phase = NeedsReconcile;
-        outcome = NeedsReconcile;
+        phase = ReleasingLease;
         return Err("commit_inline_fence_lost");
       }
       Ambiguous => {
+        lease_cleanup_attempted = true;
         ambiguous_pending = true;
         lease = Free;
         phase = NeedsReconcile;
@@ -320,12 +315,11 @@ flow execute_step() requires phase == Idle && lease == Free && !ambiguous_pendin
   @commit_turn
   let bundle = perform commit_runner_turn(ctx, win, turn, v, chosen) on {
     Rejected => {
-      lease = Free;
-      phase = NeedsReconcile;
-      outcome = NeedsReconcile;
+      phase = ReleasingLease;
       return Err("commit_fence_lost");
     }
     Ambiguous => {
+      lease_cleanup_attempted = true;
       ambiguous_pending = true;
       lease = Free;
       phase = NeedsReconcile;
@@ -395,8 +389,57 @@ flow execute_step() requires phase == Idle && lease == Free && !ambiguous_pendin
 }
 
 on user_interrupt while @propose_llm {
+  interrupt_pending = true;
+  phase = ReleasingLease;
+  return Ok();
+}
+
+flow release_aborted_lease() requires phase == ReleasingLease && lease == Held && context != None {
+  @release_lease
+  let _rel = perform release_fenced_lease(context) on {
+    Rejected => {
+      lease_cleanup_attempted = true;
+      lease = Free;
+      if interrupt_pending {
+        interrupt_pending = false;
+        phase = Interrupted;
+        outcome = InterruptedByUser;
+        return Err("interrupted_by_user");
+      }
+      if abort_ambiguous {
+        ambiguous_pending = true;
+      }
+      phase = NeedsReconcile;
+      outcome = NeedsReconcile;
+      return Err("release_lease_rejected");
+    }
+    Ambiguous => {
+      lease_cleanup_attempted = true;
+      lease = Free;
+      if interrupt_pending {
+        interrupt_pending = false;
+        phase = Interrupted;
+        outcome = InterruptedByUser;
+        return Err("interrupted_by_user");
+      }
+      ambiguous_pending = true;
+      phase = NeedsReconcile;
+      outcome = NeedsReconcile;
+      return Err("release_lease_ambiguous");
+    }
+  };
+  lease_cleanup_attempted = true;
   lease = Free;
-  phase = Interrupted;
-  outcome = InterruptedByUser;
-  return Err("interrupted_by_user");
+  if interrupt_pending {
+    interrupt_pending = false;
+    phase = Interrupted;
+    outcome = InterruptedByUser;
+    return Err("interrupted_by_user");
+  }
+  if abort_ambiguous {
+    ambiguous_pending = true;
+  }
+  phase = NeedsReconcile;
+  outcome = NeedsReconcile;
+  return Ok();
 }

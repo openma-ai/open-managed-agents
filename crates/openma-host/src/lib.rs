@@ -21,3 +21,4 @@ pub mod idempotency;
 pub mod model_port;
 pub mod ports;
 pub mod vault;
+pub mod wakeup_scheduler;
