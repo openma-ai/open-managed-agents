@@ -9,6 +9,7 @@
 //! - `resources`: `/v1/skills`, `/v1/files`, `/v1/memory_stores`, `/v1/usage`
 
 mod bonds;
+mod dreams;
 mod environments;
 mod events;
 mod governance;
@@ -54,6 +55,7 @@ use bonds::{
     run_code_mode_step, run_matter_deployment, tick_matter_deployments, unpause_matter_deployment,
     update_matter_deployment, upsert_bond,
 };
+use dreams::{archive_dream, cancel_dream, create_dream, get_dream, list_dreams, run_dream};
 use environments::{
     archive_environment, archive_environment_build, complete_environment_build, create_environment,
     create_environment_build, create_environment_build_for_env, delete_environment,
@@ -425,6 +427,11 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/tunnels/{tunnel_id}/certificates/{certificate_id}/archive",
             post(archive_tunnel_certificate),
         )
+        .route("/v1/dreams", post(create_dream).get(list_dreams))
+        .route("/v1/dreams/{dream_id}", get(get_dream))
+        .route("/v1/dreams/{dream_id}/run", post(run_dream))
+        .route("/v1/dreams/{dream_id}/cancel", post(cancel_dream))
+        .route("/v1/dreams/{dream_id}/archive", post(archive_dream))
         .route("/v1/vaults", post(create_vault).get(list_vaults))
         .route(
             "/v1/vaults/{vault_id}",

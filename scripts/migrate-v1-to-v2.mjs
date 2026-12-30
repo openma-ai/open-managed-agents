@@ -41,7 +41,6 @@ const CANONICAL_V2_DDL_PATH = resolve(REPO_ROOT, "deploy/cloudflare/migrations/0
 const LEGACY_SKIPPED_TABLES = [
   "managed_environment_work",
   "managed_environment_work_workers",
-  "managed_dreams",
   "managed_user_profiles",
   "managed_custom_invocations",
   "managed_session_resource_secrets",
@@ -138,6 +137,7 @@ function inspectV1Database(src) {
     managed_tunnels: countRows(src, tables, "managed_tunnels"),
     managed_deployments: countRows(src, tables, "managed_deployments"),
     managed_deployment_runs: countRows(src, tables, "managed_deployment_runs"),
+    managed_dreams: countRows(src, tables, "managed_dreams"),
     usage_events: countRows(src, tables, "usage_events"),
   };
   const legacySkipped = {};
@@ -211,6 +211,7 @@ export function migrateV1SqliteToV2({ fromPath, toPath, dryRun = false, verify =
       bonds_tunnels: 0,
       bonds_matter_deployments: 0,
       bonds_matter_deployment_runs: 0,
+      bonds_dreams: 0,
       usage_events: 0,
     };
 
@@ -845,6 +846,118 @@ export function migrateV1SqliteToV2({ fromPath, toPath, dryRun = false, verify =
             created,
           );
           migrated.bonds_matter_deployment_runs += 1;
+        }
+      }
+
+      // 8d. Dreams -> v2 `bonds` (`kind = 'dream'`, `INV-S32`)
+      if (audit.tables.has("managed_dreams")) {
+        const insDream = dst.prepare(
+          `INSERT INTO bonds (workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms)
+           VALUES (?, ?, 'dream', ?, ?, ?, ?, ?)`,
+        );
+        const rows = src
+          .prepare("SELECT * FROM managed_dreams ORDER BY created_at ASC, id ASC")
+          .all();
+        for (const r of rows) {
+          const doc = parseJsonSafe(r.document);
+          const created = toMs(r.created_at);
+          const archivedAt = toMsOrNull(r.archived_at);
+          const rawStatus = String(r.status || doc.status || "pending").toLowerCase();
+          const status = ["pending", "running", "completed", "failed", "canceled"].includes(rawStatus)
+            ? rawStatus
+            : rawStatus === "cancelled"
+              ? "canceled"
+              : "completed";
+          const rawInputs = Array.isArray(doc.inputs) ? doc.inputs : [];
+          const inputs = rawInputs
+            .map((inp) => {
+              if (inp?.type === "memory_store") {
+                return {
+                  type: "memory_store",
+                  memory_store_id: String(inp.memory_store_id || inp.memoryStoreId || ""),
+                };
+              }
+              if (inp?.type === "sessions") {
+                return {
+                  type: "sessions",
+                  session_ids: Array.isArray(inp.session_ids)
+                    ? inp.session_ids.map(String)
+                    : Array.isArray(inp.sessionIds)
+                      ? inp.sessionIds.map(String)
+                      : [],
+                };
+              }
+              return null;
+            })
+            .filter(Boolean);
+          const modelObj =
+            typeof doc.model === "string"
+              ? { id: doc.model }
+              : doc.model && typeof doc.model === "object"
+                ? {
+                    id: String(doc.model.id || "claude-sonnet-4-6"),
+                    ...(doc.model.speed ? { speed: String(doc.model.speed) } : {}),
+                  }
+                : { id: "claude-sonnet-4-6" };
+          const rawOb = doc.output_behavior || doc.outputBehavior;
+          const outputBehavior =
+            rawOb?.type === "update_existing"
+              ? {
+                  type: "update_existing",
+                  memory_store_id: String(rawOb.memory_store_id || rawOb.memoryStoreId || ""),
+                }
+              : { type: "create_new" };
+          const rawOutputs = Array.isArray(doc.outputs) ? doc.outputs : [];
+          const outputs = rawOutputs
+            .filter((o) => o && (o.memory_store_id || o.memoryStoreId))
+            .map((o) => ({
+              type: "memory_store",
+              memory_store_id: String(o.memory_store_id || o.memoryStoreId),
+            }));
+          const endedAtMs =
+            doc.ended_at || doc.endedAt
+              ? Date.parse(String(doc.ended_at || doc.endedAt)) || created
+              : ["completed", "failed", "canceled"].includes(status)
+                ? created
+                : null;
+          const updatedAtMs = archivedAt ?? endedAtMs ?? created;
+          const payload = {
+            id: String(r.id),
+            workspace_id: String(r.workspace_id || "default"),
+            status,
+            inputs,
+            instructions: doc.instructions ?? null,
+            model: modelObj,
+            output_behavior: outputBehavior,
+            outputs,
+            session_id: doc.session_id ?? doc.sessionId ?? null,
+            error: doc.error ?? null,
+            usage: {
+              cache_creation_input_tokens: Number(
+                doc.usage?.cache_creation_input_tokens ?? doc.usage?.cacheCreationInputTokens ?? 0,
+              ),
+              cache_read_input_tokens: Number(
+                doc.usage?.cache_read_input_tokens ?? doc.usage?.cacheReadInputTokens ?? 0,
+              ),
+              input_tokens: Number(doc.usage?.input_tokens ?? doc.usage?.inputTokens ?? 0),
+              output_tokens: Number(doc.usage?.output_tokens ?? doc.usage?.outputTokens ?? 0),
+            },
+            revision: Math.max(1, Number(r.revision ?? 1)),
+            created_at_ms: created,
+            updated_at_ms: updatedAtMs,
+            ...(endedAtMs !== null ? { ended_at_ms: endedAtMs } : {}),
+            ...(archivedAt !== null ? { archived_at_ms: archivedAt } : {}),
+          };
+          insDream.run(
+            payload.workspace_id,
+            payload.id,
+            modelObj.id,
+            JSON.stringify(payload),
+            archivedAt !== null ? "archived" : status,
+            created,
+            updatedAtMs,
+          );
+          migrated.bonds_dreams += 1;
         }
       }
 

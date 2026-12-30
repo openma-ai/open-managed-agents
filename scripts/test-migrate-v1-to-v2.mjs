@@ -44,6 +44,7 @@ function seedV1Database(v1Path) {
     CREATE TABLE managed_deployment_runs (workspace_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL);
     CREATE TABLE usage_events (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, agent_id TEXT, kind TEXT NOT NULL, value INTEGER NOT NULL, created_at INTEGER NOT NULL, billed_at INTEGER);
     CREATE TABLE managed_dreams (workspace_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, archived_at INTEGER);
+    CREATE TABLE managed_user_profiles (workspace_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, created_at INTEGER NOT NULL);
   `);
 
   const now = 1766500000000;
@@ -253,15 +254,29 @@ function seedV1Database(v1Path) {
     now + 1000,
   );
 
-  // Legacy skipped table
   db.prepare("INSERT INTO managed_dreams VALUES (?, ?, ?, ?, ?, ?, ?)").run(
     "default",
-    "drm_1",
-    JSON.stringify({}),
-    1,
-    "idle",
+    "drm_v1_1",
+    JSON.stringify({
+      inputs: [{ type: "memory_store", memoryStoreId: "ms_v1_1" }],
+      model: { id: "claude-sonnet-4-6" },
+      instructions: "Keep operational runbooks",
+      outputBehavior: { type: "create_new" },
+      outputs: [{ type: "memory_store", memoryStoreId: "ms_v1_1" }],
+      endedAt: new Date(now + 2000).toISOString(),
+    }),
+    2,
+    "completed",
     now,
     null,
+  );
+
+  // Legacy skipped table
+  db.prepare("INSERT INTO managed_user_profiles VALUES (?, ?, ?, ?)").run(
+    "default",
+    "uprof_1",
+    JSON.stringify({ role: "legacy" }),
+    now,
   );
 
   db.close();
@@ -327,7 +342,8 @@ async function main() {
     assert.equal(existsSync(v2Db), false, "dry-run must NOT create target file");
     assert.equal(dry.v1_counts.managed_agents, 1);
     assert.equal(dry.v1_counts.managed_session_events, 4);
-    assert.equal(dry.legacy_skipped.managed_dreams, 1);
+    assert.equal(dry.v1_counts.managed_dreams, 1);
+    assert.equal(dry.legacy_skipped.managed_user_profiles, 1);
     assert.ok(dry.advisories.length >= 2);
 
     // 2. Live migration + post-migration invariant verification
@@ -350,6 +366,7 @@ async function main() {
     assert.equal(res.migrated_counts.bonds_tunnels, 1);
     assert.equal(res.migrated_counts.bonds_matter_deployments, 1);
     assert.equal(res.migrated_counts.bonds_matter_deployment_runs, 1);
+    assert.equal(res.migrated_counts.bonds_dreams, 1);
     assert.equal(res.migrated_counts.usage_events, 1);
     assert.equal(res.verification.ok, true);
     assert.equal(res.verification.gap_free_events_checked, 4);
@@ -440,6 +457,12 @@ async function main() {
       }).then((r) => r.json());
       assert.equal(depRuns.data.length, 1);
       assert.equal(depRuns.data[0].id, "drun_v1_1");
+
+      const dreams = await fetch(`${base}/v1/dreams`, { headers: hdrs }).then((r) => r.json());
+      assert.equal(dreams.data.length, 1);
+      assert.equal(dreams.data[0].id, "drm_v1_1");
+      assert.equal(dreams.data[0].status, "completed");
+      assert.equal(dreams.data[0].outputs[0].memory_store_id, "ms_v1_1");
 
       const skills = await fetch(`${base}/v1/skills`, { headers: hdrs }).then((r) => r.json());
       assert.equal(skills.data[0].name, "Runbook Skill");

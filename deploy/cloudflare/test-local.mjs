@@ -2142,8 +2142,173 @@ async function main() {
     assert.equal(runs.data.length, 2);
   }
 
+  // 22. Verify Cloud Dreams Memory Consolidation & INV-S12 Redaction Exclusion (`INV-S32`, `INV-L32`)
+  {
+    const msRes = await worker.fetch(
+      new Request("https://cf.test/v1/memory-stores", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ name: "CF Dream Source" }),
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(msRes.status, 201);
+    const ms = await msRes.json();
+
+    await worker.fetch(
+      new Request(`https://cf.test/v1/memory-stores/${ms.store_id}/memories`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ path: "ops/cf-runbook.md", content: "Use SessionDO sharding" }),
+      }),
+      env,
+      execCtx,
+    );
+    const piiWr = await (
+      await worker.fetch(
+        new Request(`https://cf.test/v1/memory-stores/${ms.store_id}/memories`, {
+          method: "POST",
+          headers: { ...auth, "content-type": "application/json" },
+          body: JSON.stringify({ path: "secrets/cf-pii.md", content: "CF_REDACTED_TOKEN_999" }),
+        }),
+        env,
+        execCtx,
+      )
+    ).json();
+    const redRes = await worker.fetch(
+      new Request(
+        `https://cf.test/v1/memory-stores/${ms.store_id}/versions/${piiWr.version.version_id}/redact`,
+        { method: "POST", headers: auth },
+      ),
+      env,
+      execCtx,
+    );
+    assert.equal(redRes.status, 200);
+
+    const drmCreate = await worker.fetch(
+      new Request("https://cf.test/v1/dreams", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({
+          inputs: [{ type: "memory_store", memory_store_id: ms.store_id }],
+          model: "local-demo",
+          instructions: "Keep sharding decisions",
+        }),
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(drmCreate.status, 201);
+    const drm = await drmCreate.json();
+    assert.equal(drm.status, "pending");
+
+    // Archiving while pending MUST fail 409 (`INV-S32`)
+    assert.equal(
+      (
+        await worker.fetch(
+          new Request(`https://cf.test/v1/dreams/${drm.id}/archive`, {
+            method: "POST",
+            headers: auth,
+          }),
+          env,
+          execCtx,
+        )
+      ).status,
+      409,
+    );
+
+    const drmRun = await (
+      await worker.fetch(
+        new Request(`https://cf.test/v1/dreams/${drm.id}/run`, { method: "POST", headers: auth }),
+        env,
+        execCtx,
+      )
+    ).json();
+    assert.equal(drmRun.status, "completed");
+    const outStoreId = drmRun.outputs[0].memory_store_id;
+    const outMems = await (
+      await worker.fetch(
+        new Request(`https://cf.test/v1/memory-stores/${outStoreId}/memories`, { headers: auth }),
+        env,
+        execCtx,
+      )
+    ).json();
+    assert.deepEqual(
+      outMems.data.map((m) => m.path),
+      ["ops/cf-runbook.md"],
+      "INV-S12/INV-S32: Cloud Dreams must include live memory and exclude redacted tombstone",
+    );
+
+    // Canceling completed dream -> 409; archiving completed dream -> 200
+    assert.equal(
+      (
+        await worker.fetch(
+          new Request(`https://cf.test/v1/dreams/${drm.id}/cancel`, {
+            method: "POST",
+            headers: auth,
+          }),
+          env,
+          execCtx,
+        )
+      ).status,
+      409,
+    );
+    const drmArch = await (
+      await worker.fetch(
+        new Request(`https://cf.test/v1/dreams/${drm.id}/archive`, {
+          method: "POST",
+          headers: auth,
+        }),
+        env,
+        execCtx,
+      )
+    ).json();
+    assert.ok(drmArch.archived_at);
+
+    // Pending -> cancel -> archive
+    const drm2 = await (
+      await worker.fetch(
+        new Request("https://cf.test/v1/dreams", {
+          method: "POST",
+          headers: { ...auth, "content-type": "application/json" },
+          body: JSON.stringify({
+            inputs: [{ type: "memory_store", memory_store_id: ms.store_id }],
+            model: "local-demo",
+          }),
+        }),
+        env,
+        execCtx,
+      )
+    ).json();
+    const drm2Can = await (
+      await worker.fetch(
+        new Request(`https://cf.test/v1/dreams/${drm2.id}/cancel`, {
+          method: "POST",
+          headers: auth,
+        }),
+        env,
+        execCtx,
+      )
+    ).json();
+    assert.equal(drm2Can.status, "canceled");
+    assert.equal(
+      (
+        await worker.fetch(
+          new Request(`https://cf.test/v1/dreams/${drm2.id}/archive`, {
+            method: "POST",
+            headers: auth,
+          }),
+          env,
+          execCtx,
+        )
+      ).status,
+      200,
+    );
+  }
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok | http_idempotency_ilvm=ok | sse_stream_server_ilvm=ok | outbound_http_retry_ilvm=ok | tunnels_ilvm=ok | matter_deployments_ilvm=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok | http_idempotency_ilvm=ok | sse_stream_server_ilvm=ok | outbound_http_retry_ilvm=ok | tunnels_ilvm=ok | matter_deployments_ilvm=ok | dreams_ilvm=ok`,
   );
 }
 

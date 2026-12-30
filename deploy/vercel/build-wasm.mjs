@@ -54,6 +54,7 @@ for (const [tsRel, mjsName] of [
   ["deploy/shared/generated/thread_wakeup_scheduler_v1.ts", "wakeup-scheduler-fsm.mjs"],
   ["deploy/shared/generated/tunnel_lifecycle_v1.ts", "tunnel-lifecycle-fsm.mjs"],
   ["deploy/shared/generated/matter_deployment_v1.ts", "matter-deployment-fsm.mjs"],
+  ["deploy/shared/generated/dream_consolidation_v1.ts", "dream-consolidation-fsm.mjs"],
 ]) {
   const tsSrc = readFileSync(resolve(ROOT, tsRel), "utf8");
   const mjsSrc =
@@ -86,6 +87,7 @@ for (const filename of [
   "wakeup-scheduler-fsm.mjs",
   "tunnel-lifecycle-fsm.mjs",
   "matter-deployment-fsm.mjs",
+  "dream-consolidation-fsm.mjs",
   "controller-loop.mjs",
 ]) {
   const sharedSrc = readFileSync(resolve(ROOT, "deploy/shared", filename), "utf8");

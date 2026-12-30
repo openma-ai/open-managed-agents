@@ -71,6 +71,7 @@ Commands:
   oma evals harbor --task <dir> --mode <oracle|agent> --env-bond-url <url> [--persist]
   oma tunnels list | create [--name <name>] | get <id> | archive <id> | reveal-token <id> | rotate-token <id>
   oma deployments list | create --name <n> --agent <id> --env <id> --prompt <text> [--cron <expr>] | run <id> | pause <id> | unpause <id> | archive <id> | runs [--deployment <id>]
+  oma dreams list | create --memory-store <id> [--model local-demo] [--auto] | get <id> | run <id> | cancel <id> | archive <id>
   oma migrate --from <v1.sqlite> [--to <v2.sqlite>] [--emit-sql <file.sql> --dialect postgres|mysql] [--dry-run] [--verify]`);
 }
 
@@ -246,6 +247,60 @@ async function main() {
     if (sub === "runs") {
       const query = flags.deployment ? { deployment_id: String(flags.deployment) } : {};
       console.log(JSON.stringify(await client.deploymentRuns.list(query), null, 2));
+      return;
+    }
+  }
+  if (cmd === "dreams") {
+    const client = makeClient(flags);
+    if (sub === "list") {
+      console.log(
+        JSON.stringify(
+          await client.dreams.list({ include_archived: Boolean(flags["include-archived"]) }),
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    if (sub === "create") {
+      const inputs = [];
+      if (flags["memory-store"]) {
+        inputs.push({ type: "memory_store", memory_store_id: String(flags["memory-store"]) });
+      }
+      if (flags.session) {
+        inputs.push({ type: "sessions", session_ids: [String(flags.session)] });
+      }
+      const body = {
+        inputs,
+        model: String(flags.model || "local-demo"),
+        ...(flags.instructions ? { instructions: String(flags.instructions) } : {}),
+        ...(flags["update-store"]
+          ? {
+              output_behavior: {
+                type: "update_existing",
+                memory_store_id: String(flags["update-store"]),
+              },
+            }
+          : { output_behavior: { type: "create_new" } }),
+        auto_execute: Boolean(flags.auto),
+      };
+      console.log(JSON.stringify(await client.dreams.create(body), null, 2));
+      return;
+    }
+    if (sub === "get" && rest[0]) {
+      console.log(JSON.stringify(await client.dreams.get(rest[0]), null, 2));
+      return;
+    }
+    if (sub === "run" && rest[0]) {
+      console.log(JSON.stringify(await client.dreams.run(rest[0]), null, 2));
+      return;
+    }
+    if (sub === "cancel" && rest[0]) {
+      console.log(JSON.stringify(await client.dreams.cancel(rest[0]), null, 2));
+      return;
+    }
+    if (sub === "archive" && rest[0]) {
+      console.log(JSON.stringify(await client.dreams.archive(rest[0]), null, 2));
       return;
     }
   }

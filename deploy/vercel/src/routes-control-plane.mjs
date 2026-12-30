@@ -6,7 +6,7 @@
  * `deploy/vercel/src/routes-control-plane.mjs` and `deploy/cloudflare/src/routes-control-plane.mjs`).
  */
 
-import { CORS_HEADERS, errorResp, jsonResp, nextId } from "./auth-shell.mjs";
+import { CORS_HEADERS, errorResp, jsonResp, nextId, normalizeMemoryPath } from "./auth-shell.mjs";
 import {
   initialMachine as initialTunnelMachine,
   tryStep as tryStepTunnel,
@@ -16,6 +16,11 @@ import {
   tryStep as tryStepMatterDeploy,
   checkInvariants as checkMatterDeployInvariants,
 } from "./matter-deployment-fsm.mjs";
+import {
+  initialMachine as initialDreamMachine,
+  tryStep as tryStepDream,
+  checkInvariants as checkDreamInvariants,
+} from "./dream-consolidation-fsm.mjs";
 
 export function registerControlPlaneRoutes(app, ctx) {
   const { env = {}, dispatchWasm, getStorage, afterUserEventsAppend = null } = ctx;
@@ -1911,6 +1916,410 @@ export function registerControlPlaneRoutes(app, ctx) {
     app.get(prefix, listMatterDeploymentRunsHandler);
     app.get(`${prefix}/:runId`, getMatterDeploymentRunHandler);
   }
+
+  // 3h. Dreams Memory Consolidation (`/v1/dreams*`, `INV-S32`, `INV-L32`, `INV-S12` redaction safe)
+  const DREAM_BOND_KIND = "dream";
+  const bondToDream = (b) =>
+    b && b.kind === DREAM_BOND_KIND && b.config && typeof b.config === "object" ? b.config : null;
+  const dreamToBond = (rec) => ({
+    workspace_id: rec.workspace_id,
+    bond_id: rec.id,
+    kind: DREAM_BOND_KIND,
+    endpoint: rec.model?.id || "local-demo",
+    config: rec,
+    status: rec.archived_at_ms != null ? "archived" : rec.status,
+    created_at_ms: rec.created_at_ms,
+    updated_at_ms: rec.updated_at_ms,
+  });
+  const formatDreamJson = (rec) => ({
+    id: rec.id,
+    type: "dream",
+    workspace_id: rec.workspace_id,
+    status: rec.status,
+    inputs: rec.inputs ?? [],
+    instructions: rec.instructions ?? null,
+    model: rec.model,
+    output_behavior: rec.output_behavior,
+    outputs: rec.outputs ?? [],
+    session_id: rec.session_id ?? null,
+    error: rec.error ?? null,
+    usage: rec.usage ?? {
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+    },
+    created_at: new Date(rec.created_at_ms).toISOString(),
+    ended_at: rec.ended_at_ms != null ? new Date(rec.ended_at_ms).toISOString() : null,
+    archived_at: rec.archived_at_ms != null ? new Date(rec.archived_at_ms).toISOString() : null,
+  });
+  const normalizeDreamMemPath = (raw) => {
+    try {
+      return normalizeMemoryPath(raw);
+    } catch {
+      return String(raw || "").trim().replace(/^\/+/u, "").replace(/\/+/gu, "/");
+    }
+  };
+  const sha256HexStr = async (str) => {
+    const bytes = new TextEncoder().encode(str);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  };
+  const deduplicateDreamMemories = (docs, sessions, instructions) => {
+    const byPath = new Map();
+    for (const d of docs) {
+      const p = normalizeDreamMemPath(d.path);
+      const c = String(d.content || "").trim();
+      if (!p || !c) continue;
+      if (!byPath.has(p)) byPath.set(p, c);
+      else if (byPath.get(p) !== c && !byPath.get(p).includes(c)) {
+        byPath.set(p, `${byPath.get(p)}\n\n${c}`);
+      }
+    }
+    for (const s of sessions) {
+      if (s.excerpts.length === 0 && !s.title) continue;
+      const safeId = String(s.session_id).replace(/[^A-Za-z0-9_-]/gu, "_");
+      const lines = [s.title ? `# ${s.title}` : `# Session ${s.session_id}`];
+      if (instructions) lines.push(`Focus: ${String(instructions).trim()}`);
+      for (const ex of s.excerpts) lines.push(`- ${ex}`);
+      byPath.set(`sessions/${safeId}.md`, lines.join("\n"));
+    }
+    return Array.from(byPath.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([path, content]) => ({ path, content }));
+  };
+  const driveDreamMachine = (machine, input, outcomes) => {
+    let cur = tryStepDream(machine, input);
+    if (!cur.ok) return { ok: false, error: cur.message, machine };
+    let idx = 0;
+    while (cur.effects.length > 0 && cur.machine.activeFrame !== null) {
+      const outcome = outcomes[idx] ?? { kind: "Rejected" };
+      idx += 1;
+      cur = tryStepDream(cur.machine, { kind: "Resume", outcome });
+      if (!cur.ok) return { ok: false, error: cur.message, machine: cur.machine };
+    }
+    const viol = checkDreamInvariants(cur.machine.state);
+    if (viol) return { ok: false, error: `${viol.id}: ${viol.message}`, machine: cur.machine };
+    return { ...(cur.finished || { ok: true }), machine: cur.machine };
+  };
+
+  const executeCloudDream = async (storage, rec) => {
+    if (rec.status !== "pending") return rec;
+    const nowStart = Date.now();
+    let working = { ...rec, status: "running", revision: (rec.revision ?? 1) + 1, updated_at_ms: nowStart };
+    await storage.upsertBond(dreamToBond(working));
+
+    const docs = [];
+    const sessions = [];
+    let loadOk = true;
+    let errMsg = null;
+    for (const inp of working.inputs || []) {
+      if (inp.type === "memory_store") {
+        const st = await storage.getMemoryStore(working.workspace_id, inp.memory_store_id);
+        if (!st) {
+          loadOk = false;
+          errMsg = `Input memory store ${inp.memory_store_id} was not found`;
+          break;
+        }
+        const mems = await storage.listMemories(working.workspace_id, inp.memory_store_id);
+        for (const m of mems) {
+          const found = await storage.getMemoryById(
+            working.workspace_id,
+            inp.memory_store_id,
+            m.memory_id,
+          );
+          const hv = found?.head_version;
+          // INV-S12 + INV-S32: strictly exclude redacted tombstones!
+          if (!hv || hv.redacted_at_ms != null || !hv.inline_content) continue;
+          docs.push({ path: found.memory.path, content: hv.inline_content });
+        }
+      } else if (inp.type === "sessions") {
+        for (const sid of inp.session_ids || []) {
+          const exists = await storage.sessionExists(working.workspace_id, sid);
+          if (!exists) {
+            loadOk = false;
+            errMsg = `Input session ${sid} was not found`;
+            break;
+          }
+          sessions.push({ session_id: sid, title: null, excerpts: [] });
+        }
+        if (!loadOk) break;
+      }
+    }
+
+    const m = initialDreamMachine();
+    if (!loadOk) {
+      driveDreamMachine(m, { kind: "StartExecuteDream" }, [
+        { kind: "LoadNonRedactedInputsOk", value: false },
+      ]);
+      const nowEnd = Date.now();
+      const failed = {
+        ...working,
+        status: "failed",
+        error: { type: "execution_error", message: errMsg || "input missing" },
+        ended_at_ms: nowEnd,
+        revision: working.revision + 1,
+        updated_at_ms: nowEnd,
+      };
+      await storage.upsertBond(dreamToBond(failed));
+      return failed;
+    }
+
+    const curated = deduplicateDreamMemories(docs, sessions, working.instructions);
+    // Cancel fence: re-read authoritative status before writing output!
+    const latest = bondToDream(await storage.getBond(working.workspace_id, working.id));
+    const stillRunning = latest && latest.status === "running";
+    if (!stillRunning) {
+      driveDreamMachine(m, { kind: "StartExecuteDream" }, [
+        { kind: "LoadNonRedactedInputsOk", value: true },
+        { kind: "CurateMemoryDocumentsOk", value: curated },
+        { kind: "CheckNotCanceledOk", value: false },
+      ]);
+      return latest || working;
+    }
+
+    const nowWrite = Date.now();
+    let targetStoreId;
+    if (working.output_behavior?.type === "update_existing") {
+      targetStoreId = working.output_behavior.memory_store_id;
+    } else {
+      targetStoreId = nextId("ms");
+      await storage.createMemoryStore({
+        workspace_id: working.workspace_id,
+        store_id: targetStoreId,
+        name: `Dream Output ${working.id}`,
+        description: `Curated memories generated by dream ${working.id}`,
+        created_at_ms: nowWrite,
+        updated_at_ms: nowWrite,
+      });
+    }
+    for (const doc of curated) {
+      const existing = await storage.getMemoryByPath(working.workspace_id, targetStoreId, doc.path);
+      const expectedVersion = existing?.memory?.version ?? null;
+      const bytes = new TextEncoder().encode(doc.content);
+      const sha = await sha256HexStr(doc.content);
+      await storage.writeMemoryCas({
+        workspace_id: working.workspace_id,
+        store_id: targetStoreId,
+        candidate_memory_id: nextId("mem"),
+        version_id: nextId("mver"),
+        path: doc.path,
+        content: doc.content,
+        content_sha256: sha,
+        size_bytes: bytes.byteLength,
+        expected_version: expectedVersion,
+        now_ms: nowWrite,
+      });
+    }
+
+    const fin = driveDreamMachine(m, { kind: "StartExecuteDream" }, [
+      { kind: "LoadNonRedactedInputsOk", value: true },
+      { kind: "CurateMemoryDocumentsOk", value: curated },
+      { kind: "CheckNotCanceledOk", value: true },
+      { kind: "WriteCuratedMemoryStoreOk", value: targetStoreId },
+      { kind: "PersistDreamCompletedOk", value: true },
+    ]);
+    if (!fin.ok) throw new Error(fin.error || "dream consolidation FSM rejected");
+
+    const nowDone = Date.now();
+    const completed = {
+      ...working,
+      status: "completed",
+      outputs: [{ type: "memory_store", memory_store_id: targetStoreId }],
+      error: null,
+      ended_at_ms: nowDone,
+      revision: working.revision + 1,
+      updated_at_ms: nowDone,
+    };
+    await storage.upsertBond(dreamToBond(completed));
+    return completed;
+  };
+
+  app.post("/v1/dreams", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const req = await c.req.json().catch(() => ({}));
+    const inputs = Array.isArray(req?.inputs) ? req.inputs : [];
+    if (inputs.length === 0) {
+      return errorResp(400, "invalid_request", "Dream inputs must be non-empty");
+    }
+    const model =
+      typeof req?.model === "string"
+        ? { id: req.model }
+        : req?.model && typeof req.model === "object"
+          ? { id: String(req.model.id || ""), ...(req.model.speed ? { speed: req.model.speed } : {}) }
+          : { id: "" };
+    if (!model.id || model.id.length > 256) {
+      return errorResp(400, "invalid_request", "Dream model id must be 1..256 chars");
+    }
+    const outputBehavior = req?.output_behavior || { type: "create_new" };
+    for (const inp of inputs) {
+      if (inp?.type === "memory_store") {
+        if (!(await storage.getMemoryStore(principal.workspaceId, inp.memory_store_id))) {
+          return errorResp(404, "not_found", `Memory store ${inp.memory_store_id} was not found`);
+        }
+      } else if (inp?.type === "sessions") {
+        for (const sid of inp.session_ids || []) {
+          if (!(await storage.sessionExists(principal.workspaceId, sid))) {
+            return errorResp(404, "not_found", `Session ${sid} was not found`);
+          }
+        }
+      } else {
+        return errorResp(400, "invalid_request", "Invalid dream input entry");
+      }
+    }
+    if (outputBehavior.type === "update_existing") {
+      if (!(await storage.getMemoryStore(principal.workspaceId, outputBehavior.memory_store_id))) {
+        return errorResp(
+          404,
+          "not_found",
+          `Output memory store ${outputBehavior.memory_store_id} was not found`,
+        );
+      }
+    }
+    const now = Date.now();
+    const rec = {
+      id: typeof req?.dream_id === "string" && req.dream_id.trim() ? req.dream_id.trim() : nextId("drm"),
+      workspace_id: principal.workspaceId,
+      status: "pending",
+      inputs,
+      instructions: req?.instructions ?? null,
+      model,
+      output_behavior: outputBehavior,
+      outputs: [],
+      session_id: null,
+      error: null,
+      usage: {
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+      },
+      revision: 1,
+      created_at_ms: now,
+      updated_at_ms: now,
+      ended_at_ms: null,
+      archived_at_ms: null,
+    };
+    await storage.upsertBond(dreamToBond(rec));
+    if (req?.auto_execute === true) {
+      const done = await executeCloudDream(storage, rec);
+      return jsonResp(formatDreamJson(done), 201);
+    }
+    return jsonResp(formatDreamJson(rec), 201);
+  });
+
+  app.get("/v1/dreams", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const qp = new URL(c.req.url).searchParams;
+    const includeArchived = ["true", "1"].includes((qp.get("include_archived") || "").toLowerCase());
+    const statusFilter = qp.get("status");
+    const bonds = await storage.listBonds(principal.workspaceId);
+    const dreams = bonds
+      .map(bondToDream)
+      .filter(Boolean)
+      .filter((d) => includeArchived || d.archived_at_ms == null)
+      .filter((d) => !statusFilter || d.status === statusFilter)
+      .sort((a, b) => (b.created_at_ms - a.created_at_ms) || b.id.localeCompare(a.id));
+    return jsonResp({ data: dreams.map(formatDreamJson), next_page: null });
+  });
+
+  app.get("/v1/dreams/:dreamId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToDream(await storage.getBond(principal.workspaceId, c.req.param("dreamId")));
+    if (!rec) return errorResp(404, "not_found", "Dream not found");
+    return jsonResp(formatDreamJson(rec));
+  });
+
+  app.post("/v1/dreams/:dreamId/run", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToDream(await storage.getBond(principal.workspaceId, c.req.param("dreamId")));
+    if (!rec) return errorResp(404, "not_found", "Dream not found");
+    if (rec.status !== "pending") {
+      return errorResp(409, "dream_not_pending", `Dream cannot run from status ${rec.status}`);
+    }
+    const done = await executeCloudDream(storage, rec);
+    return jsonResp(formatDreamJson(done));
+  });
+
+  app.post("/v1/dreams/:dreamId/cancel", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToDream(await storage.getBond(principal.workspaceId, c.req.param("dreamId")));
+    if (!rec) return errorResp(404, "not_found", "Dream not found");
+    if (rec.status === "canceled") return jsonResp(formatDreamJson(rec));
+    if (rec.status === "completed" || rec.status === "failed") {
+      return errorResp(409, "dream_terminal", `Dream cannot be canceled from ${rec.status}`);
+    }
+    if (rec.status === "pending") {
+      const m = initialDreamMachine();
+      const fin = driveDreamMachine(m, { kind: "StartCancelPending" }, []);
+      if (!fin.ok) return errorResp(409, "cancel_failed", fin.error || "cancel rejected");
+    }
+    const now = Date.now();
+    const updated = {
+      ...rec,
+      status: "canceled",
+      ended_at_ms: now,
+      revision: (rec.revision ?? 1) + 1,
+      updated_at_ms: now,
+    };
+    await storage.upsertBond(dreamToBond(updated));
+    return jsonResp(formatDreamJson(updated));
+  });
+
+  app.post("/v1/dreams/:dreamId/archive", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToDream(await storage.getBond(principal.workspaceId, c.req.param("dreamId")));
+    if (!rec) return errorResp(404, "not_found", "Dream not found");
+    if (rec.archived_at_ms != null) return jsonResp(formatDreamJson(rec));
+    if (rec.status === "pending" || rec.status === "running") {
+      return errorResp(409, "dream_not_terminal", "Dream must be terminal before archiving");
+    }
+    const outRef = rec.outputs?.[0]?.memory_store_id ?? null;
+    const outputWritten = rec.status === "completed" && outRef != null;
+    const m = {
+      state: {
+        status:
+          rec.status === "completed"
+            ? "Completed"
+            : rec.status === "failed"
+              ? "Failed"
+              : "Canceled",
+        exec_phase: "Settled",
+        archived: false,
+        cancel_requested: rec.status === "canceled",
+        redacted_leaked: false,
+        inputs_loaded: outputWritten,
+        curation_ready: outputWritten,
+        output_written: outputWritten,
+        ambiguous_write: false,
+        terminal_rank: 1,
+        archived_rank: 0,
+        output_writes: outputWritten ? 1 : 0,
+        curated_batch: outputWritten ? [] : null,
+        output_store: outputWritten ? outRef : null,
+      },
+      activeFrame: null,
+    };
+    const fin = driveDreamMachine(m, { kind: "StartArchiveDream" }, [
+      { kind: "PersistDreamArchivedOk", value: true },
+    ]);
+    if (!fin.ok) return errorResp(409, "archive_failed", fin.error || "archive rejected");
+    const now = Date.now();
+    const updated = {
+      ...rec,
+      archived_at_ms: now,
+      revision: (rec.revision ?? 1) + 1,
+      updated_at_ms: now,
+    };
+    await storage.upsertBond(dreamToBond(updated));
+    return jsonResp(formatDreamJson(updated));
+  });
 
   return { evaluateCloudAdmission };
 }

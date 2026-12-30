@@ -1,0 +1,298 @@
+// Open Managed Agents v2 — Dreams Memory Consolidation Protocol (Ring 0 SSoT)
+//
+// Outer Memory Consolidation protocol (`bonds` kind="dream", strictly outside the 16+2 Pure Kernel).
+// Compiled zero-drift to:
+//   - `crates/openma-core/src/generated/dream_consolidation_v1.rs`
+//   - `crates/openma-host/src/generated/dream_consolidation_v1_tokio.rs`
+//   - `deploy/shared/generated/dream_consolidation_v1.ts`
+//
+// Guarantees (`INV-S32`, `INV-L32`):
+//   - Zero Redacted Memory Resurrection (`INV_DRM_ZERO_REDACTED_LEAK`): redacted `memory_versions`
+//     (INV-S12) are strictly excluded when loading dream inputs and can never re-enter curation.
+//   - Terminal Absorption (`INV_DRM_TERMINAL_ABSORBING`): `Completed`, `Failed`, and `Canceled`
+//     are strictly absorbing (`terminal_rank == 1`).
+//   - Terminal-Before-Archive (`INV_DRM_ARCHIVE_REQUIRES_TERMINAL`): pending or running dreams
+//     can never be archived; archival is strictly absorbing once terminal (`archived_rank == 1`).
+//   - Cancellation Fence Before Output Write (`INV_DRM_CANCEL_FENCE_BEFORE_WRITE`): a canceled
+//     dream never mutates the target `memory_store`.
+//   - At-Most-Once Output Write & Fail-Closed Ambiguity (`INV_DRM_AT_MOST_ONE_OUTPUT_WRITE`,
+//     `INV_DRM_AMBIGUOUS_FAIL_CLOSED`): uncertain output writes halt in `NeedsReconcile` until
+//     reconciled against storage without blindly double-writing memories.
+
+module dream_consolidation version 1
+
+type CuratedBatch   = opaque
+type OutputStoreRef = opaque
+
+type DreamStatus = enum {
+  Pending,
+  Running,
+  Completed,
+  Failed,
+  Canceled,
+}
+
+type ExecPhase = enum {
+  Queued,
+  LoadingInputs,
+  Curating,
+  CheckingCancelFence,
+  WritingOutput,
+  CommittingComplete,
+  NeedsReconcile,
+  Settled,
+}
+
+state DreamConsolidation {
+  status: DreamStatus = Pending,
+  exec_phase: ExecPhase = Queued,
+  archived: bool = false,
+  cancel_requested: bool = false,
+  redacted_leaked: bool = false,
+  inputs_loaded: bool = false,
+  curation_ready: bool = false,
+  output_written: bool = false,
+  ambiguous_write: bool = false,
+  monotonic terminal_rank: u64 = 0,
+  monotonic archived_rank: u64 = 0,
+  monotonic output_writes: u64 = 0,
+  curated_batch: option<CuratedBatch> = None,
+  output_store: option<OutputStoreRef> = None,
+}
+
+effects {
+  readonly load_non_redacted_inputs() -> bool;
+  readonly curate_memory_documents() -> CuratedBatch;
+  readonly check_not_canceled() -> bool;
+  mutating write_curated_memory_store(batch: CuratedBatch) -> OutputStoreRef;
+  mutating persist_dream_completed(out_ref: OutputStoreRef) -> bool;
+  readonly probe_output_committed() -> bool;
+  mutating persist_dream_archived() -> bool;
+}
+
+invariant INV_DRM_ZERO_REDACTED_LEAK
+  "Redacted memory versions (INV-S12) never leak into dream curation or curated outputs" {
+  !redacted_leaked
+}
+
+invariant INV_DRM_TERMINAL_ABSORBING
+  "Completed, Failed, and Canceled are strictly absorbing terminal statuses" {
+  terminal_rank <= 1
+    && ((status == Completed || status == Failed || status == Canceled) => (terminal_rank == 1 && exec_phase == Settled && !ambiguous_write))
+    && ((terminal_rank == 1) => (status == Completed || status == Failed || status == Canceled))
+}
+
+invariant INV_DRM_ARCHIVE_REQUIRES_TERMINAL
+  "Only terminal settled dreams may be archived, and archival is strictly absorbing" {
+  archived_rank <= 1
+    && (archived == (archived_rank == 1))
+    && (archived => (terminal_rank == 1 && exec_phase == Settled && !ambiguous_write))
+}
+
+invariant INV_DRM_CANCEL_FENCE_BEFORE_WRITE
+  "Writing curated memories strictly requires an active uncanceled running dream with loaded curated inputs" {
+  (exec_phase == WritingOutput)
+    => (status == Running
+        && !cancel_requested
+        && inputs_loaded
+        && curation_ready
+        && curated_batch != None
+        && output_writes == 0
+        && !output_written
+        && terminal_rank == 0
+        && !archived
+        && !ambiguous_write)
+}
+
+invariant INV_DRM_AT_MOST_ONE_OUTPUT_WRITE
+  "Curated output memory store is written at most once and Completed strictly requires confirmed output" {
+  output_writes <= 1
+    && (output_written => (output_writes == 1 && output_store != None))
+    && ((status == Completed) => (output_written && output_writes == 1 && output_store != None && !cancel_requested && !ambiguous_write))
+}
+
+invariant INV_DRM_AMBIGUOUS_FAIL_CLOSED
+  "Ambiguous output writes halt fail-closed in NeedsReconcile until reconciled without blind replay" {
+  (ambiguous_write == (exec_phase == NeedsReconcile))
+    && ((exec_phase == NeedsReconcile) => (status == Running && inputs_loaded && curation_ready && curated_batch != None && output_writes == 0 && !output_written && terminal_rank == 0 && !archived && !cancel_requested))
+}
+
+invariant INV_DRM_PHASE_STRUCTURE
+  "Every execution phase preserves exact status, inputs, curation, output, and terminal invariants" {
+  ((exec_phase == Queued) => (status == Pending && !inputs_loaded && !curation_ready && curated_batch == None && !output_written && output_writes == 0 && output_store == None && terminal_rank == 0 && !archived && !cancel_requested && !ambiguous_write))
+    && ((exec_phase == LoadingInputs) => (status == Running && !inputs_loaded && !curation_ready && curated_batch == None && !output_written && output_writes == 0 && output_store == None && terminal_rank == 0 && !archived && !cancel_requested && !ambiguous_write))
+    && ((exec_phase == Curating) => (status == Running && inputs_loaded && !curation_ready && curated_batch == None && !output_written && output_writes == 0 && output_store == None && terminal_rank == 0 && !archived && !cancel_requested && !ambiguous_write))
+    && ((exec_phase == CheckingCancelFence) => (status == Running && inputs_loaded && curation_ready && curated_batch != None && !output_written && output_writes == 0 && output_store == None && terminal_rank == 0 && !archived && !cancel_requested && !ambiguous_write))
+    && ((exec_phase == CommittingComplete) => (status == Running && inputs_loaded && curation_ready && curated_batch != None && output_written && output_writes == 1 && output_store != None && terminal_rank == 0 && !archived && !cancel_requested && !ambiguous_write))
+    && ((exec_phase == Settled) => (terminal_rank == 1 && !ambiguous_write))
+}
+
+eventually weak_fair INV_DRM_L_CONSOLIDATION_SETTLES
+  "Every started or NeedsReconcile dream consolidation eventually settles to a terminal status" {
+  (exec_phase == LoadingInputs || exec_phase == Curating || exec_phase == CheckingCancelFence || exec_phase == WritingOutput || exec_phase == CommittingComplete || exec_phase == NeedsReconcile)
+    ~> (exec_phase == Settled && terminal_rank == 1)
+}
+
+// Cancel a queued dream before execution starts (zero output written).
+flow cancel_pending()
+  requires status == Pending && exec_phase == Queued && terminal_rank == 0 && !archived && !cancel_requested {
+  cancel_requested = true;
+  status = Canceled;
+  terminal_rank = terminal_rank + 1;
+  exec_phase = Settled;
+  return Ok();
+}
+
+// Execute a queued dream end-to-end: load non-redacted inputs -> curate -> cancel fence -> write output -> commit.
+flow execute_dream()
+  requires status == Pending && exec_phase == Queued && terminal_rank == 0 && !archived && !cancel_requested {
+  status = Running;
+  exec_phase = LoadingInputs;
+
+  @load_inputs
+  let loaded_ok = perform load_non_redacted_inputs() on {
+    Rejected => {
+      status = Failed;
+      terminal_rank = terminal_rank + 1;
+      exec_phase = Settled;
+      return Err("load_inputs_rejected");
+    }
+    Ambiguous => {
+      status = Failed;
+      terminal_rank = terminal_rank + 1;
+      exec_phase = Settled;
+      return Err("load_inputs_ambiguous");
+    }
+  };
+  if !loaded_ok {
+    status = Failed;
+    terminal_rank = terminal_rank + 1;
+    exec_phase = Settled;
+    return Err("input_dependency_missing");
+  }
+  inputs_loaded = true;
+  exec_phase = Curating;
+
+  @curate
+  let batch = perform curate_memory_documents() on {
+    Rejected => {
+      status = Failed;
+      terminal_rank = terminal_rank + 1;
+      exec_phase = Settled;
+      return Err("curation_rejected");
+    }
+    Ambiguous => {
+      status = Failed;
+      terminal_rank = terminal_rank + 1;
+      exec_phase = Settled;
+      return Err("curation_ambiguous");
+    }
+  };
+  curated_batch = Some(batch);
+  curation_ready = true;
+  exec_phase = CheckingCancelFence;
+
+  @check_cancel_fence
+  let still_running = perform check_not_canceled() on {
+    Rejected => {
+      status = Failed;
+      terminal_rank = terminal_rank + 1;
+      exec_phase = Settled;
+      return Err("cancel_fence_read_failed");
+    }
+    Ambiguous => {
+      status = Failed;
+      terminal_rank = terminal_rank + 1;
+      exec_phase = Settled;
+      return Err("cancel_fence_read_ambiguous");
+    }
+  };
+  if !still_running {
+    cancel_requested = true;
+    status = Canceled;
+    terminal_rank = terminal_rank + 1;
+    exec_phase = Settled;
+    return Ok();
+  }
+  exec_phase = WritingOutput;
+
+  @write_output
+  let out_ref = perform write_curated_memory_store(batch) on {
+    Rejected => {
+      status = Failed;
+      terminal_rank = terminal_rank + 1;
+      exec_phase = Settled;
+      return Err("write_output_rejected");
+    }
+    Ambiguous => {
+      ambiguous_write = true;
+      exec_phase = NeedsReconcile;
+      return Err("write_output_ambiguous");
+    }
+  };
+  output_store = Some(out_ref);
+  output_written = true;
+  output_writes = output_writes + 1;
+  exec_phase = CommittingComplete;
+
+  @commit_complete
+  let _ok = perform persist_dream_completed(out_ref) on {
+    Rejected => {
+      status = Completed;
+      terminal_rank = terminal_rank + 1;
+      exec_phase = Settled;
+      return Err("commit_complete_rejected_but_written");
+    }
+    Ambiguous => {
+      status = Completed;
+      terminal_rank = terminal_rank + 1;
+      exec_phase = Settled;
+      return Err("commit_complete_ambiguous_but_written");
+    }
+  };
+  status = Completed;
+  terminal_rank = terminal_rank + 1;
+  exec_phase = Settled;
+  return Ok();
+}
+
+// Reconcile an ambiguous memory-store output write fail-closed without blind double-writing.
+flow reconcile_ambiguous_write()
+  requires exec_phase == NeedsReconcile && ambiguous_write && terminal_rank == 0 && !archived {
+  @probe_output
+  let _committed = perform probe_output_committed() on {
+    Rejected => {
+      ambiguous_write = false;
+      status = Failed;
+      terminal_rank = terminal_rank + 1;
+      exec_phase = Settled;
+      return Err("probe_output_failed_closed");
+    }
+    Ambiguous => {
+      ambiguous_write = false;
+      status = Failed;
+      terminal_rank = terminal_rank + 1;
+      exec_phase = Settled;
+      return Err("probe_output_ambiguous_closed");
+    }
+  };
+  // Fail-closed unless caller explicitly re-verifies output store ref outside the abstract probe.
+  ambiguous_write = false;
+  status = Failed;
+  terminal_rank = terminal_rank + 1;
+  exec_phase = Settled;
+  return Ok();
+}
+
+// Archive a terminal dream permanently (forbidden while Pending or Running).
+flow archive_dream()
+  requires terminal_rank == 1 && exec_phase == Settled && !archived && !ambiguous_write {
+  @persist_archive
+  let _ok = perform persist_dream_archived() on {
+    Rejected => { return Err("archive_rejected"); }
+    Ambiguous => { return Err("archive_ambiguous"); }
+  };
+  archived = true;
+  archived_rank = archived_rank + 1;
+  return Ok();
+}
