@@ -23,6 +23,7 @@ all-bonds = [
     "bond-matter",
     "bond-server-tool",
     "bond-acp",
+    "bond-acp-harness",
 ]
 bond-env-local = ["dep:openma-bond-env-local"]
 bond-mcp = ["dep:openma-bond-mcp"]
@@ -30,6 +31,7 @@ bond-code-mode = ["dep:openma-bond-code-mode"]
 bond-matter = ["dep:openma-bond-matter"]
 bond-server-tool = ["dep:openma-bond-server-tool"]
 bond-acp = ["dep:openma-bond-acp"]
+bond-acp-harness = ["dep:openma-bond-acp-harness"]
 
 [dependencies]
 aes-gcm.workspace = true
@@ -39,6 +41,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 openma-bond-acp = { workspace = true, optional = true }
+openma-bond-acp-harness = { workspace = true, optional = true }
 openma-bond-code-mode = { workspace = true, optional = true }
 openma-bond-env-local = { workspace = true, optional = true }
 openma-bond-matter = { workspace = true, optional = true }

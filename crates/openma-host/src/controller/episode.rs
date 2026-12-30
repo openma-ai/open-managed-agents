@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use openma_core::acp_harness::parse_acp_harness_spec;
 use openma_core::bonds::ModelDescriptor;
 use openma_core::pomdp::{
     Budget, CompactionPolicy, DelegationConfig, ShieldLevel, extract_active_outcome_from_events,
@@ -16,6 +17,7 @@ use openma_storage::{NewEventInput, StorageError, ThreadHeadPatch, ThreadKey};
 use tokio::sync::watch;
 
 use super::EpisodeController;
+use super::acp_harness::AcpTurnExecArgs;
 use super::helpers::{AbortOnDrop, is_external_result_event, now_ms_raw};
 use super::outcome::OutcomeEvalFlow;
 use super::step_driver::{
@@ -60,8 +62,8 @@ impl EpisodeController {
             }
         }));
 
-        // Resolve Session, per-session CompactionPolicy, & Agent `(provider, model)` descriptor
-        let (descriptor, agent_spec, session_config) = match self
+        // Resolve Session, per-session CompactionPolicy, & Agent `(provider, model, harness)` descriptor
+        let (descriptor, agent_harness, agent_spec, session_config) = match self
             .storage
             .get_session(&key.workspace_id, &key.session_id)
             .await
@@ -69,7 +71,7 @@ impl EpisodeController {
             .flatten()
         {
             Some(sess) => {
-                let (desc, spec) = match self
+                let (desc, harness, spec) = match self
                     .storage
                     .get_agent(&key.workspace_id, &sess.agent_id)
                     .await
@@ -82,6 +84,7 @@ impl EpisodeController {
                             model: agent.model,
                             provider_config_id: None,
                         },
+                        agent.harness,
                         agent.spec,
                     ),
                     None => (
@@ -90,10 +93,11 @@ impl EpisodeController {
                             model: "local-demo-v2".to_string(),
                             provider_config_id: None,
                         },
+                        "default".to_string(),
                         serde_json::json!({}),
                     ),
                 };
-                (desc, spec, sess.config)
+                (desc, harness, spec, sess.config)
             }
             None => return,
         };
@@ -285,7 +289,7 @@ impl EpisodeController {
 
         // 3. Provision & Claim Environment Bond session + Host Egress Proxy (`INV-SEC4`)
         let env_bond: Arc<dyn EnvironmentSession> = match self
-            .provision_session_environment(key, &session_config)
+            .provision_session_environment(key, &session_config, &agent_spec)
             .await
         {
             Ok(b) => b,
@@ -296,7 +300,8 @@ impl EpisodeController {
             }
         };
 
-        // 4. Drive 100% Stateless POMDP Loop directly via ILVM `episode_step_v1_tokio::drive_tokio_interruptible`
+        // 4. Drive either External ACP Sandbox Harness (`OpaquePolicy`, `INV-S33`) OR
+        //    100% Stateless White-Box POMDP Loop (`episode_step_v1_tokio`)
         let max_session_steps = session_config
             .get("max_session_steps")
             .and_then(|v| v.as_u64());
@@ -315,6 +320,53 @@ impl EpisodeController {
         };
 
         if !resumed_ambiguous && !is_compact_only_turn && !is_interrupt_only_turn {
+            let parsed_acp_spec = match parse_acp_harness_spec(&agent_harness, &agent_spec, &session_config) {
+                Ok(spec_opt) => spec_opt,
+                Err(err) => {
+                    let _ = env_bond.release_and_tombstone();
+                    self.emit_terminal_error(key, &mut applied_seq, consumed_input_seq, epoch, &err)
+                        .await;
+                    return;
+                }
+            };
+
+            if let Some(acp_spec) = parsed_acp_spec {
+                let outcome = self
+                    .run_acp_harness_turn(
+                        AcpTurnExecArgs {
+                            key,
+                            epoch,
+                            turn_id: &turn_id,
+                            descriptor: &descriptor,
+                            acp_spec,
+                            parent_shield,
+                            env_bond: &env_bond,
+                            mcp_ctx: &mcp_ctx,
+                            session_config: &session_config,
+                            initial_budget,
+                            turn_interrupt_floor,
+                        },
+                        &mut applied_seq,
+                        &mut consumed_input_seq,
+                        &mut cached_events,
+                        &mut interrupt_rx,
+                        &mut lease_lost_rx,
+                    )
+                    .await;
+                match outcome {
+                    HostStepResult::Interrupted(int_seq) => {
+                        consumed_input_seq = consumed_input_seq.max(int_seq);
+                        interrupted_by_seq = Some(int_seq);
+                    }
+                    HostStepResult::EarlyReturn => {
+                        let _ = env_bond.release_and_tombstone();
+                        return;
+                    }
+                    HostStepResult::CompleteForOutcomeCheck { .. }
+                    | HostStepResult::Continue
+                    | HostStepResult::BreakToSettle => {}
+                }
+            } else {
             let step_env = HostStepEnv {
                 controller: self,
                 key,
@@ -402,6 +454,7 @@ impl EpisodeController {
                     }
                     HostStepResult::EarlyReturn => return,
                 }
+            }
             }
         }
 

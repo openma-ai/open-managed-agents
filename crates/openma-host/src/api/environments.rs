@@ -16,6 +16,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use openma_core::acp_harness::resolve_environment_acp_install;
 use openma_core::env_layers::{
     EnvLayerPlanRequest, EnvLayerStackPlan, EnvPackagesSpec, EnvPrepBackend, EnvPrepStrategy,
     EnvironmentBuildRecord, EnvironmentBuildStatus, GithubRepoLayerInput, SanitizedGithubRepoRef,
@@ -329,6 +330,10 @@ pub(super) struct PlanEnvironmentLayersRequest {
     arch: Option<String>,
     #[serde(default)]
     github_repos: Vec<GithubRepoLayerInput>,
+    #[serde(default)]
+    acp_install: Option<serde_json::Value>,
+    #[serde(default)]
+    acp: Option<serde_json::Value>,
 }
 
 /// Computes the deterministic BuildKit-first / Snapshot-fallback Single-Flight layer DAG
@@ -369,6 +374,18 @@ pub(super) async fn plan_environment_layers(
         .and_then(|o| o.get("sandbox_image"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    let req_acp_cfg = serde_json::json!({
+        "acp_install": req.acp_install,
+        "acp": req.acp,
+    });
+    let acp_install = match resolve_environment_acp_install(&req_acp_cfg)
+        .and_then(|opt| match opt {
+            Some(v) => Ok(Some(v)),
+            None => resolve_environment_acp_install(&bond.config),
+        }) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_acp_install", msg),
+    };
     let plan_req = EnvLayerPlanRequest {
         workspace_id: principal.workspace_id,
         provider: req.provider.unwrap_or_else(|| bond.endpoint.clone()),
@@ -383,7 +400,7 @@ pub(super) async fn plan_environment_layers(
         buildkit_available: req.buildkit_available.unwrap_or(true),
         packages,
         pip_index_url: None,
-        acp_install: None,
+        acp_install,
         github_repos: req.github_repos,
         setup_version: None,
     };
@@ -475,6 +492,10 @@ pub(super) struct CreateEnvironmentBuildRequest {
     arch: Option<String>,
     #[serde(default)]
     github_repos: Vec<GithubRepoLayerInput>,
+    #[serde(default)]
+    acp_install: Option<serde_json::Value>,
+    #[serde(default)]
+    acp: Option<serde_json::Value>,
     #[serde(default)]
     artifact_ref: Option<String>,
     #[serde(default)]
@@ -579,6 +600,18 @@ async fn create_environment_build_inner(
             .as_ref()
             .is_some_and(|f| f.sandbox_native_available())
     });
+    let req_acp_cfg = serde_json::json!({
+        "acp_install": req.acp_install,
+        "acp": req.acp,
+    });
+    let acp_install = match resolve_environment_acp_install(&req_acp_cfg)
+        .and_then(|opt| match opt {
+            Some(v) => Ok(Some(v)),
+            None => resolve_environment_acp_install(&env_bond.config),
+        }) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_acp_install", msg),
+    };
     let plan_req = EnvLayerPlanRequest {
         workspace_id: workspace_id.clone(),
         provider: req.provider.unwrap_or_else(|| env_bond.endpoint.clone()),
@@ -593,7 +626,7 @@ async fn create_environment_build_inner(
         buildkit_available: req.buildkit_available.unwrap_or(true),
         packages,
         pip_index_url: None,
-        acp_install: None,
+        acp_install,
         github_repos: req.github_repos,
         setup_version: None,
     };

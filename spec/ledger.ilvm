@@ -295,6 +295,15 @@ obligation INV-S32 {
   anti_vacuity: "dream_consolidation_ilvm_anti_vacuity_catches_non_terminal_archive_and_redacted_leak",
 }
 
+obligation INV-S33 {
+  category: Safety,
+  description: "Decoupled ACP Sandbox Harness Runner (OpaquePolicy Meta-Harness) enforces zero provider-secret launcher baking, pinned-registry/verified launch only, compaction-window recovery before first prompt when native resume is unavailable, fail-closed Meta-Shield permission mediation (ReadOnly blocks all mutations), single active prompt turn, and absorbing zero-zombie child reaping",
+  formal: "`!secret_baked_in_launcher`; `(child_alive || session_bound || prompt_active) => harness_pinned`; `(prompt_active || prompts_sent >= 1) => (!needs_context_recovery || recovery_injected)`; `!(shield_denied && permission_allowed)`; `active_turns <= 1 && prompts_sent <= 1`; `reaped_rank <= 1 && ((phase == Settled || phase == Failed) <=> (reaped_rank == 1 && !child_alive))`; `PROVED_UNBOUNDED` via Z3 k-induction + untruncated composes (`5,427` & `4,288` states)",
+  modules: ["crates/openma-core/src/generated/acp_harness_runner_v1.rs", "crates/openma-core/src/acp_harness.rs", "bonds/acp-harness/src/generated/acp_harness_runner_v1_tokio.rs", "bonds/acp-harness/src/runner.rs", "bonds/acp-harness/src/spawner.rs", "bonds/acp-harness/src/workspace.rs", "crates/openma-host/src/controller/acp_harness.rs"],
+  gate: "Slot 2 (ILVM BFS 67 states, 145 edges, 10/10 checkpoints + Mutate 8/8 100% + Z3 k-Induction PROVED_UNBOUNDED + Compose AcpHarnessRunner x EpisodeStep 5,427 & AcpHarnessRunner x EnvironmentBondLease 4,288 states) + Live Rust ACP Sandbox Harness E2E",
+  anti_vacuity: "acp_harness_runner_ilvm_anti_vacuity_catches_zombie_secret_and_unrecovered_prompt",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -581,6 +590,15 @@ obligation INV-L32 {
   modules: ["crates/openma-core/src/generated/dream_consolidation_v1.rs", "crates/openma-host/src/generated/dream_consolidation_v1_tokio.rs", "deploy/shared/generated/dream_consolidation_v1.ts"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 26 states, 55 edges, untruncated)",
   anti_vacuity: "dreams_ilvm_consolidation_excludes_redacted_memories_and_enforces_fences_e2e",
+}
+
+obligation INV-L33 {
+  category: Liveness,
+  description: "Every ACP Sandbox Harness child cancellation, reaping, or transitional lifecycle phase settles cleanly to Settled/Failed with zero zombie processes remaining",
+  formal: "Weak fairness: `cancel_requested ~> (phase == Settled || phase == Failed)` and `(phase == ReapingChild) ~> ((phase == Settled || phase == Failed) && !child_alive && reaped_rank == 1)`",
+  modules: ["crates/openma-core/src/generated/acp_harness_runner_v1.rs", "bonds/acp-harness/src/generated/acp_harness_runner_v1_tokio.rs", "bonds/acp-harness/src/runner.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 67 states, 145 edges, untruncated)",
+  anti_vacuity: "acp_harness_user_interrupt_sends_session_cancel_and_reaps_child_e2e",
 }
 
 obligation INV-SEC1 {

@@ -18,6 +18,7 @@
 //! - `outcome`: Independent Goal-Conditioned Outcome Evaluator (`INV-S16`, `INV-L14`)
 //! - `helpers`: steering CAS commit, interrupt/lease watches, belief projection & terminal error helpers
 
+mod acp_harness;
 mod compaction;
 mod delegation;
 mod dispatch;
@@ -47,7 +48,8 @@ use crate::admission::CompositeAdmissionHook;
 use crate::doorbell::SessionDoorbell;
 use crate::model_port::ModelPort;
 use crate::ports::{
-    AdmissionHookPort, CodeModeBondPort, EnvironmentBondFactory, McpBondPort, ServerToolBondPort,
+    AcpHarnessPort, AdmissionHookPort, CodeModeBondPort, EnvironmentBondFactory, McpBondPort,
+    ServerToolBondPort,
 };
 use crate::vault::VaultService;
 use helpers::now_ms_raw;
@@ -175,6 +177,7 @@ pub struct EpisodeController {
     mcp_port: Option<Arc<dyn McpBondPort>>,
     server_tool_port: Option<Arc<dyn ServerToolBondPort>>,
     code_mode_port: Option<Arc<dyn CodeModeBondPort>>,
+    acp_harness_port: Option<Arc<dyn AcpHarnessPort>>,
     mcp_wake: Arc<Notify>,
     mcp_ready_notify: Arc<Notify>,
     prefetch: Arc<dyn PrefetchStagingPort>,
@@ -210,6 +213,7 @@ impl EpisodeController {
             mcp_port: None,
             server_tool_port: None,
             code_mode_port: None,
+            acp_harness_port: None,
             mcp_wake: Arc::new(Notify::new()),
             mcp_ready_notify: Arc::new(Notify::new()),
             prefetch: Arc::new(InMemoryPrefetchStore::new()),
@@ -325,6 +329,14 @@ impl EpisodeController {
     /// `EpisodeController` executes EventLog-replayed durable code-mode steps inline.
     pub fn with_code_mode_port(mut self, port: Arc<dyn CodeModeBondPort>) -> Self {
         self.code_mode_port = Some(port);
+        self
+    }
+
+    /// Attaches a decoupled Ring 3 `AcpHarnessPort` (`bonds/acp-harness`) so `EpisodeController`
+    /// can run external ACP Sandbox Harnesses (`claude-acp`, `codex-acp`, `pi-acp`, custom commands)
+    /// as Shielded POMDP `OpaquePolicy` instances (`INV-S33`, `INV-L33`).
+    pub fn with_acp_harness_port(mut self, port: Arc<dyn AcpHarnessPort>) -> Self {
+        self.acp_harness_port = Some(port);
         self
     }
 

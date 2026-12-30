@@ -60,6 +60,11 @@ use crate::ports::{MatterBondPort, MatterPortError};
 use crate::ports::{McpBondPort, McpCatalogSnapshot};
 #[cfg(feature = "bond-server-tool")]
 use crate::ports::ServerToolBondPort;
+#[cfg(feature = "bond-acp-harness")]
+use crate::ports::{
+    AcpHarnessPort, AcpHarnessPortOutput, AcpHarnessPortRequest, AcpHarnessPortShieldDenial,
+    AcpHarnessPortStreamEvent, AcpHarnessPortToolCall, AcpHarnessPortUsage,
+};
 #[cfg(feature = "bond-mcp")]
 use crate::vault::VaultService;
 
@@ -2172,6 +2177,153 @@ impl ServerToolBondPort for ServerToolBondPortAdapter {
 }
 #[cfg(feature = "bond-server-tool")]
 pub use server_tool_adapter::ServerToolBondPortAdapter;
+
+#[cfg(feature = "bond-acp-harness")]
+mod acp_harness_adapter {
+    use super::*;
+    use std::path::PathBuf;
+    use openma_bond_acp_harness::{
+        AcpHarnessRunnerService, AcpHarnessStreamEvent, AcpHarnessTurnRequest, AcpProcessSpawner,
+    };
+    use tokio::sync::{mpsc, watch};
+
+    /// Composition-root adapter bridging decoupled `bonds/acp-harness` (`AcpHarnessRunnerService`)
+    /// to Ring 3's narrow `AcpHarnessPort` (`AX-6` intact).
+    #[derive(Default)]
+    pub struct AcpHarnessPortAdapter {
+        service: AcpHarnessRunnerService,
+    }
+
+    impl AcpHarnessPortAdapter {
+        pub fn with_spawner(spawner: Arc<dyn AcpProcessSpawner>) -> Self {
+            Self {
+                service: AcpHarnessRunnerService::new(spawner),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AcpHarnessPort for AcpHarnessPortAdapter {
+        async fn run_turn(
+            &self,
+            req: AcpHarnessPortRequest,
+            cancel_rx: watch::Receiver<bool>,
+            stream_tx: Option<mpsc::UnboundedSender<AcpHarnessPortStreamEvent>>,
+        ) -> Result<AcpHarnessPortOutput, String> {
+            let (inner_tx, forward_handle) = if let Some(outer_tx) = stream_tx {
+                let (tx, mut rx) = mpsc::unbounded_channel::<AcpHarnessStreamEvent>();
+                let handle = tokio::spawn(async move {
+                    while let Some(ev) = rx.recv().await {
+                        let mapped = match ev {
+                            AcpHarnessStreamEvent::AgentMessageDelta(t) => {
+                                AcpHarnessPortStreamEvent::AgentMessageDelta(t)
+                            }
+                            AcpHarnessStreamEvent::AgentThoughtDelta(t) => {
+                                AcpHarnessPortStreamEvent::AgentThoughtDelta(t)
+                            }
+                            AcpHarnessStreamEvent::ToolCall {
+                                call_id,
+                                name,
+                                kind,
+                                raw_input,
+                            } => AcpHarnessPortStreamEvent::ToolCall {
+                                call_id,
+                                name,
+                                kind,
+                                raw_input,
+                            },
+                            AcpHarnessStreamEvent::ToolCallUpdate {
+                                call_id,
+                                status,
+                                raw_output,
+                                text,
+                            } => AcpHarnessPortStreamEvent::ToolCallUpdate {
+                                call_id,
+                                status,
+                                raw_output,
+                                text,
+                            },
+                            AcpHarnessStreamEvent::ShieldDecision {
+                                call_id,
+                                tool_name,
+                                allowed,
+                                reason,
+                            } => AcpHarnessPortStreamEvent::ShieldDecision {
+                                call_id,
+                                tool_name,
+                                allowed,
+                                reason,
+                            },
+                        };
+                        let _ = outer_tx.send(mapped);
+                    }
+                });
+                (Some(tx), Some(handle))
+            } else {
+                (None, None)
+            };
+
+            let workspace_root = PathBuf::from(&req.workspace_root);
+            let inner_req = AcpHarnessTurnRequest {
+                session_id: req.session_id,
+                spec: req.spec,
+                shield_level: req.shield_level,
+                prompt_text: req.prompt_text,
+                recovery_context: req.recovery_context,
+                mcp_servers: req.mcp_servers,
+                mcp_receipt: req.mcp_receipt,
+                runtime_env: req.runtime_env,
+                turn_timeout: req.turn_timeout,
+            };
+            let res = self
+                .service
+                .run_turn_in_dir(workspace_root, inner_req, cancel_rx, inner_tx)
+                .await;
+            if let Some(h) = forward_handle {
+                let _ = h.await;
+            }
+            res.map(|out| AcpHarnessPortOutput {
+                assistant_text: out.assistant_text,
+                thinking_text: out.thinking_text,
+                tool_calls: out
+                    .tool_calls
+                    .into_iter()
+                    .map(|tc| AcpHarnessPortToolCall {
+                        call_id: tc.call_id,
+                        name: tc.name,
+                        kind: tc.kind,
+                        raw_input: tc.raw_input,
+                        status: tc.status,
+                        raw_output: tc.raw_output,
+                        output_text: tc.output_text,
+                    })
+                    .collect(),
+                shield_denials: out
+                    .shield_denials
+                    .into_iter()
+                    .map(|d| AcpHarnessPortShieldDenial {
+                        call_id: d.call_id,
+                        tool_name: d.tool_name,
+                        reason: d.reason,
+                    })
+                    .collect(),
+                stop_reason: out.stop_reason,
+                acp_session_id: out.acp_session_id,
+                resumed_native_session: out.resumed_native_session,
+                recovery_context_injected: out.recovery_context_injected,
+                usage: AcpHarnessPortUsage {
+                    input_tokens: out.usage.input_tokens,
+                    output_tokens: out.usage.output_tokens,
+                    cache_read_input_tokens: out.usage.cache_read_input_tokens,
+                    cache_creation_input_tokens: out.usage.cache_creation_input_tokens,
+                },
+                child_reaped: out.child_reaped,
+            })
+        }
+    }
+}
+#[cfg(feature = "bond-acp-harness")]
+pub use acp_harness_adapter::AcpHarnessPortAdapter;
 
 fn shell_single_quote(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);

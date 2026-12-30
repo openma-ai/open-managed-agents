@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod acp_harness;
 pub mod bonds;
 pub mod dreams;
 pub mod egress;

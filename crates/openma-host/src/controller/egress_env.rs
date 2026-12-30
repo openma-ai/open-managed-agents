@@ -1,9 +1,11 @@
 //! Per-session Environment Bond provisioning, Single-Flight `environment_build` layer stack
 //! materialization, and host-side `HostEgressProxy` RAII binding (`INV-SEC4`).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use openma_core::acp_harness::resolve_environment_acp_install;
 use openma_core::egress::{EnvironmentNetworkPolicy, extract_vault_forward_rules};
 use openma_core::env_layers::{
     EnvLayerPlanRequest, EnvLayerStackPlan, EnvPackagesSpec, EnvPrepStrategy,
@@ -47,6 +49,9 @@ impl EnvironmentSession for EgressBoundEnvironmentSession {
     fn release_and_tombstone(&self) -> Result<(), String> {
         self.inner.release_and_tombstone()
     }
+    fn runtime_egress_env(&self) -> BTreeMap<String, String> {
+        self._egress_proxy.sandbox_env_vars()
+    }
     async fn try_execute_speculative_bash_batch(
         &self,
         actions: &[openma_core::pomdp::Action],
@@ -75,6 +80,7 @@ impl EpisodeController {
         &self,
         key: &ThreadKey,
         session_config: &serde_json::Value,
+        agent_spec: &serde_json::Value,
     ) -> Result<Arc<dyn EnvironmentSession>, String> {
         const ENV_TEMPLATE_KIND: &str = "environment_template";
         const ENV_BUILD_KIND: &str = "environment_build";
@@ -234,6 +240,10 @@ impl EpisodeController {
             });
         }
 
+        let acp_install = resolve_environment_acp_install(&env_bond.config)?
+            .or(resolve_environment_acp_install(session_config)?)
+            .or(resolve_environment_acp_install(agent_spec)?);
+
         let plan = plan_environment_layer_stack(&EnvLayerPlanRequest {
             workspace_id: key.workspace_id.clone(),
             provider: env_bond.endpoint.clone(),
@@ -247,7 +257,7 @@ impl EpisodeController {
             buildkit_available: buildkit_avail,
             packages,
             pip_index_url: None,
-            acp_install: None,
+            acp_install,
             github_repos,
             setup_version: None,
         })?;
