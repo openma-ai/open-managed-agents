@@ -1344,11 +1344,10 @@ fn extract_jsonrpc_from_sse(raw: &str, expected_id: Option<u64>) -> Option<serde
             continue;
         }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(d) {
-            if let Some(id) = expected_id {
-                if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
+            if let Some(id) = expected_id
+                && v.get("id").and_then(|x| x.as_u64()) == Some(id) {
                     return Some(v);
                 }
-            }
             last_json = Some(v);
         }
     }

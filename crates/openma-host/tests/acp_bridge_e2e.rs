@@ -48,10 +48,12 @@ impl TestAcpHarness {
         let state = AppState::new(storage.clone(), auth);
 
         let (shutdown_tx, controller_task) = if with_controller {
-            let mut cfg = ControllerConfig::default();
-            cfg.owner_id = "acp_test_ctrl".to_string();
-            cfg.poll_interval = Duration::from_millis(15);
-            cfg.hot_wait_window = Duration::from_millis(50);
+            let cfg = ControllerConfig {
+                owner_id: "acp_test_ctrl".to_string(),
+                poll_interval: Duration::from_millis(15),
+                hot_wait_window: Duration::from_millis(50),
+                ..ControllerConfig::default()
+            };
             let port = model_port.unwrap_or_else(|| Arc::new(DefaultModelPort::new()));
             let env_factory = Arc::new(NoopEnvironmentBondFactory);
             let ctrl = Arc::new(EpisodeController::new(
@@ -515,16 +517,15 @@ async fn acp_cold_hibernation_permission_and_client_fs_execution() {
                 }))
                 .await;
             }
-            Some("session/update") => {
+            Some("session/update")
                 if msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
                     && msg["params"]["update"]["content"]["text"]
                         .as_str()
                         .unwrap_or("")
                         .contains("[workspace]")
-                {
+                => {
                     saw_final_chunk = true;
                 }
-            }
             _ => {}
         }
     }

@@ -553,15 +553,14 @@ async fn handle_env_op(
             let Some(inst) = map.get_mut(&instance_id) else {
                 return rejected(StatusCode::NOT_FOUND, "NOT_FOUND", "instance not found");
             };
-            if inst.fsm.state.instance_state == InstanceState::Hibernated {
-                if let Err(err) = drive_sync_ok(
+            if inst.fsm.state.instance_state == InstanceState::Hibernated
+                && let Err(err) = drive_sync_ok(
                     &mut inst.fsm,
                     Input::StartHydrateFromSnapshot,
                     EffectOutcome::HydrateWorkspaceOk(true),
                 ) {
                     return rejected(StatusCode::CONFLICT, "HYDRATE_REJECTED", err);
                 }
-            }
             ok_resp(
                 inst.instance_id.clone(),
                 inst.fsm.state.epoch,

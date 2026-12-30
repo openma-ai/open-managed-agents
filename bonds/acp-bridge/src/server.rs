@@ -135,10 +135,15 @@ impl SessionSlot {
     }
 }
 
+type PendingOutboundMap = Arc<StdMutex<BTreeMap<String, oneshot::Sender<Result<Value, Value>>>>>;
+type NewSessionBindResult = Result<(String, String, String), ClientError>;
+type LoadSessionBindResult =
+    Result<(String, SessionWatermarkVector, Vec<SessionEventRecord>), ClientError>;
+
 /// Cancel-safe synchronous RAII guard ensuring aborted outbound Agent->Client requests
 /// (`session/request_permission`, `fs/*`, `terminal/*`) never leak entries in `pending_outbound`.
 struct PendingOutboundGuard {
-    pending: Arc<StdMutex<BTreeMap<String, oneshot::Sender<Result<Value, Value>>>>>,
+    pending: PendingOutboundMap,
     id_key: String,
     armed: bool,
 }
@@ -151,11 +156,10 @@ impl PendingOutboundGuard {
 
 impl Drop for PendingOutboundGuard {
     fn drop(&mut self) {
-        if self.armed {
-            if let Ok(mut map) = self.pending.lock() {
+        if self.armed
+            && let Ok(mut map) = self.pending.lock() {
                 map.remove(&self.id_key);
             }
-        }
     }
 }
 
@@ -206,7 +210,7 @@ struct BridgeState {
     available_models: RwLock<Vec<(String, String)>>,
     sessions: Mutex<BTreeMap<String, Arc<SessionSlot>>>,
     out_tx: mpsc::UnboundedSender<Value>,
-    pending_outbound: Arc<StdMutex<BTreeMap<String, oneshot::Sender<Result<Value, Value>>>>>,
+    pending_outbound: PendingOutboundMap,
     next_outbound_id: AtomicU64,
     next_idem_seq: AtomicU64,
 }
@@ -475,7 +479,7 @@ struct NewSessionBindPort<'a> {
     state: &'a BridgeState,
     cwd: String,
     mcp_servers: Vec<Value>,
-    result: Mutex<Option<Result<(String, String, String), ClientError>>>,
+    result: Mutex<Option<NewSessionBindResult>>,
 }
 
 impl AcpSessionBridgeAsyncPort<AcpOpaques> for NewSessionBindPort<'_> {
@@ -525,7 +529,7 @@ struct LoadSessionBindPort<'a> {
     state: &'a BridgeState,
     session_id: String,
     cwd_override: Option<String>,
-    result: Mutex<Option<Result<(String, SessionWatermarkVector, Vec<SessionEventRecord>), ClientError>>>,
+    result: Mutex<Option<LoadSessionBindResult>>,
 }
 
 impl AcpSessionBridgeAsyncPort<AcpOpaques> for LoadSessionBindPort<'_> {

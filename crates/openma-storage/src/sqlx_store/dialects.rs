@@ -129,12 +129,11 @@ pub(super) fn ensure_thread_sql(dialect: SqlDialect) -> (String, String) {
 
 pub(super) fn upsert_bond_sql(dialect: SqlDialect) -> String {
     match dialect {
-        SqlDialect::Mysql => format!(
-            "INSERT INTO bonds (workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms) \
+        SqlDialect::Mysql => "INSERT INTO bonds (workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
              ON DUPLICATE KEY UPDATE kind = VALUES(kind), endpoint = VALUES(endpoint), \
                config_json = VALUES(config_json), status = VALUES(status), updated_at_ms = VALUES(updated_at_ms)"
-        ),
+            .to_string(),
         SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::D1 => format!(
             "INSERT INTO bonds (workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms) \
              VALUES ({p1}, {p2}, {p3}, {p4}, {p5}, {p6}, {p7}, {p8}) \
@@ -221,17 +220,17 @@ impl SqlxSqliteStorage {
                 .or_else(|| url.strip_prefix("sqlite:"))
                 .unwrap_or(url);
             let path_only = raw_path.split('?').next().unwrap_or(raw_path);
-            if !path_only.is_empty() && path_only != ":memory:" {
-                if let Some(parent) = std::path::Path::new(path_only).parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        StorageError::Backend(format!(
-                            "failed to create sqlite parent directory '{}': {e}",
-                            parent.display()
-                        ))
-                    })?;
-                }
+            if !path_only.is_empty()
+                && path_only != ":memory:"
+                && let Some(parent) = std::path::Path::new(path_only).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    StorageError::Backend(format!(
+                        "failed to create sqlite parent directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
             }
             opts = opts
                 .journal_mode(SqliteJournalMode::Wal)

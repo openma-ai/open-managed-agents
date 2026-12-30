@@ -36,14 +36,13 @@ pub enum StepCallChannel {
 
 impl StepCallChannel {
     pub fn parse(target: &str) -> Self {
-        if let Some(rest) = target.strip_prefix("mcp::") {
-            if let Some((server, tool)) = rest.split_once("::") {
+        if let Some(rest) = target.strip_prefix("mcp::")
+            && let Some((server, tool)) = rest.split_once("::") {
                 return Self::Mcp {
                     server: server.to_string(),
                     tool: tool.to_string(),
                 };
             }
-        }
         if let Some(tool) = target.strip_prefix("custom::") {
             return Self::Custom {
                 tool: tool.to_string(),

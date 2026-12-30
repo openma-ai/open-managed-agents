@@ -261,7 +261,7 @@ fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
         return Err("invalid base64 length".to_string());
     }
     let mut out = Vec::with_capacity((vals.len() / 4) * 3);
-    for (idx, chunk) in vals.chunks_exact(4).enumerate() {
+    for (idx, chunk) in vals.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (idx + 1) * 4 == vals.len();
         let n = ((chunk[0] as u32) << 18)
             | ((chunk[1] as u32) << 12)
@@ -702,8 +702,11 @@ pub extern "C" fn openma_alloc(len: usize) -> *mut u8 {
 }
 
 /// Frees a buffer previously allocated by `openma_alloc` or returned by `openma_dispatch`.
+///
+/// # Safety
+/// `ptr` must be either null or a pointer previously allocated by `openma_alloc(len)` and not yet freed.
 #[unsafe(no_mangle)]
-pub extern "C" fn openma_dealloc(ptr: *mut u8, len: usize) {
+pub unsafe extern "C" fn openma_dealloc(ptr: *mut u8, len: usize) {
     if ptr.is_null() {
         return;
     }
@@ -714,8 +717,11 @@ pub extern "C" fn openma_dealloc(ptr: *mut u8, len: usize) {
 
 /// Dispatches a UTF-8 JSON request at `(ptr, len)` and returns a packed `u64`:
 /// high 32 bits = response pointer, low 32 bits = response byte length.
+///
+/// # Safety
+/// `(ptr, len)` must point to `len` valid initialized bytes in linear WASM memory.
 #[unsafe(no_mangle)]
-pub extern "C" fn openma_dispatch(ptr: *const u8, len: usize) -> u64 {
+pub unsafe extern "C" fn openma_dispatch(ptr: *const u8, len: usize) -> u64 {
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     let input = std::str::from_utf8(slice).unwrap_or("");
     let resp = handle_json_request(input);

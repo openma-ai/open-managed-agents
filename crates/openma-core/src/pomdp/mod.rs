@@ -564,6 +564,7 @@ impl DeterministicShield {
 }
 
 /// Pure deterministic Shielded POMDP Episode Loop.
+#[allow(clippy::too_many_arguments)]
 pub fn run_episode<E, P, W, G>(
     episode: &mut Episode,
     history: &mut History,

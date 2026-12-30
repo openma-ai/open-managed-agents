@@ -346,8 +346,8 @@ impl VaultService {
             .map_err(|e| format!("corrupt vault credential JSON: {e}"))?;
 
         let now = now_ms_raw();
-        if secret.needs_oauth_refresh(now, DEFAULT_OAUTH_REFRESH_SKEW_MS) {
-            if let Ok(refreshed) = self.refresh_oauth2_secret(&secret, now).await {
+        if secret.needs_oauth_refresh(now, DEFAULT_OAUTH_REFRESH_SKEW_MS)
+            && let Ok(refreshed) = self.refresh_oauth2_secret(&secret, now).await {
                 // Re-seal refreshed token under a brand-new DEK and persist atomically!
                 if let Ok(new_pt) = serde_json::to_vec(&refreshed)
                     && let Ok(new_ct) = self.keyring.seal_bytes(&aad, &new_pt)
@@ -361,7 +361,6 @@ impl VaultService {
                 }
                 secret = refreshed;
             }
-        }
 
         Ok(secret.to_http_headers())
     }

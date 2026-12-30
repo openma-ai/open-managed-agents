@@ -173,15 +173,14 @@ impl DelegationConfig {
         if action_kind == GENERAL_SUBAGENT_TOOL_NAME && self.enable_general_subagent {
             return Some(DelegationTarget::General);
         }
-        if action_kind.starts_with(CALL_AGENT_TOOL_PREFIX) {
-            if let Some(found) = self
+        if action_kind.starts_with(CALL_AGENT_TOOL_PREFIX)
+            && let Some(found) = self
                 .callable_agents
                 .iter()
                 .find(|c| c.tool_name == action_kind)
             {
                 return Some(DelegationTarget::Callable(found.clone()));
             }
-        }
         None
     }
 
@@ -291,7 +290,7 @@ pub fn admit_subagent_delegation(
     }
 
     let child_steps = match requested_max_steps {
-        Some(req) if req == 0 => {
+        Some(0) => {
             return Err("INV-S4: child max_steps must be >= 1".to_string());
         }
         Some(req) if req > rem_steps => {
@@ -304,7 +303,7 @@ pub fn admit_subagent_delegation(
     };
 
     let child_cost = match requested_max_cost_picodollars {
-        Some(req) if req == 0 => {
+        Some(0) => {
             return Err("INV-S4: child max_cost_picodollars must be >= 1".to_string());
         }
         Some(req) if req > rem_cost => {

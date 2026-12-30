@@ -861,8 +861,8 @@ impl LocalLayerCache {
         let decision = {
             let mut entry = entry_arc.lock().unwrap_or_else(|e| e.into_inner());
             // Check if Ready artifact was externally removed on disk (`gone`) -> invalidate first!
-            if entry.machine.state.state == ebc::LayerState::Ready {
-                if let Some(ref art) = entry.machine.state.artifact
+            if entry.machine.state.state == ebc::LayerState::Ready
+                && let Some(ref art) = entry.machine.state.artifact
                     && !art.layer_dir.exists()
                 {
                     let _ = entry.machine.observe(
@@ -872,7 +872,6 @@ impl LocalLayerCache {
                         |_| {},
                     );
                 }
-            }
 
             match entry.machine.state.state {
                 ebc::LayerState::Ready => {

@@ -37,8 +37,10 @@ pub const PACKAGE_MANAGER_HOSTS: &[&str] = &[
 /// CMA `environment.config.networking` policy compiled into a deterministic firewall rule set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Default)]
 pub enum EnvironmentNetworkPolicy {
     /// All public internet destinations allowed (private/metadata SSRF still blocked by default!).
+    #[default]
     Unrestricted,
     /// Zero outbound network access allowed.
     Offline,
@@ -53,11 +55,6 @@ pub enum EnvironmentNetworkPolicy {
     },
 }
 
-impl Default for EnvironmentNetworkPolicy {
-    fn default() -> Self {
-        Self::Unrestricted
-    }
-}
 
 impl EnvironmentNetworkPolicy {
     /// Extracts `EnvironmentNetworkPolicy` from an Environment's `config` JSON (`config.networking`).

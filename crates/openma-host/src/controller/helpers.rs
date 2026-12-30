@@ -283,8 +283,8 @@ pub(super) fn build_turn_history(thread_id: &str, events: &[SessionEventRecord])
 
     let mut effect_classes: BTreeMap<String, ActionEffectClass> = BTreeMap::new();
     for ev in turn_slice {
-        if ev.event_type == "agent.tool_use" || ev.event_type == "agent.mcp_tool_use" {
-            if let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
+        if (ev.event_type == "agent.tool_use" || ev.event_type == "agent.mcp_tool_use")
+            && let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
                 let cls = ev
                     .payload
                     .get("effect_class")
@@ -292,7 +292,6 @@ pub(super) fn build_turn_history(thread_id: &str, events: &[SessionEventRecord])
                     .unwrap_or(ActionEffectClass::Pragmatic);
                 effect_classes.insert(cid.to_string(), cls);
             }
-        }
     }
 
     for ev in turn_slice {
@@ -393,6 +392,7 @@ pub(super) async fn wait_for_user_interrupt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn project_belief(
     thread_id: &str,
     base_seq: u64,

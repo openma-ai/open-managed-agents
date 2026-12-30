@@ -265,7 +265,7 @@ impl EpisodeStepAsyncPort<HostEpisodeOpaques> for HostEpisodeStepPort {
 
                 let mut descriptor = self.cfg.default_descriptor.clone();
                 let mut shield_level = self.cfg.default_shield_level;
-                let mut budget = self.cfg.default_budget.clone();
+                let mut budget = self.cfg.default_budget;
 
                 if let Ok(Some(sess)) = self
                     .storage
@@ -373,7 +373,7 @@ impl EpisodeStepAsyncPort<HostEpisodeOpaques> for HostEpisodeStepPort {
                         "last_user_prompt": prompt_text,
                         "events": projected_events,
                     }),
-                    remaining_budget: ctx.budget.clone(),
+                    remaining_budget: ctx.budget,
                 };
                 let history = History {
                     thread_id: self.cfg.key.thread_id.clone(),
@@ -442,7 +442,7 @@ impl EpisodeStepAsyncPort<HostEpisodeOpaques> for HostEpisodeStepPort {
                     episode_id,
                     ctx.lease_epoch,
                     ctx.shield_level,
-                    ctx.budget.clone(),
+                    ctx.budget,
                     &win.history,
                     &win.priors,
                     turn.proposal,

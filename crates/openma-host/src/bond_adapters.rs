@@ -745,21 +745,13 @@ impl remote_ebl::OpaqueTypes for RemoteLeaseOpaques {
 
 /// Remote HTTP/CRI Environment Bond session speaking OpenMA v2's language-agnostic
 /// `POST /v1/env-bond` protocol, formally driven by ILVM `environment_bond_lease_v1_tokio`.
+#[derive(Default)]
 struct RemoteLeaseState {
     machine: remote_ebl::Machine<RemoteLeaseOpaques>,
     instance_id: Option<String>,
     runtime_epoch: u64,
 }
 
-impl Default for RemoteLeaseState {
-    fn default() -> Self {
-        Self {
-            machine: remote_ebl::Machine::<RemoteLeaseOpaques>::with_opaques(),
-            instance_id: None,
-            runtime_epoch: 0,
-        }
-    }
-}
 
 pub struct RemoteEnvironmentSession {
     http: reqwest::Client,
@@ -785,14 +777,12 @@ struct RemoteLeaseAsyncPort<'a> {
 impl<'a> remote_ebl_tokio::EnvironmentBondLeaseAsyncPort<RemoteLeaseOpaques>
     for RemoteLeaseAsyncPort<'a>
 {
-    fn execute<'b>(
+    async fn execute<'b>(
         &'b self,
         effect: remote_ebl::Effect<RemoteLeaseOpaques>,
         _state: &'b remote_ebl::EnvironmentBondLease<RemoteLeaseOpaques>,
-    ) -> impl core::future::Future<Output = remote_ebl::EffectOutcome<RemoteLeaseOpaques>> + Send + 'b
-    {
-        async move {
-            match effect {
+    ) -> remote_ebl::EffectOutcome<RemoteLeaseOpaques> {
+        match effect {
                 remote_ebl::Effect::ResolveLayerStack => {
                     let Some(ref plan) = self.session.layer_plan else {
                         return remote_ebl::EffectOutcome::Rejected;
@@ -918,7 +908,6 @@ impl<'a> remote_ebl_tokio::EnvironmentBondLeaseAsyncPort<RemoteLeaseOpaques>
                 remote_ebl::Effect::ProbeInstanceHealth => {
                     remote_ebl::EffectOutcome::ProbeInstanceHealthOk(true)
                 }
-            }
         }
     }
 }

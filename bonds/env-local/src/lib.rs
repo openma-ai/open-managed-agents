@@ -89,13 +89,12 @@ struct AsyncLocalLeasePort<'a> {
 }
 
 impl<'a> ebl_tokio::EnvironmentBondLeaseAsyncPort<LocalLeaseOpaques> for AsyncLocalLeasePort<'a> {
-    fn execute<'b>(
+    async fn execute<'b>(
         &'b self,
         effect: ebl::Effect<LocalLeaseOpaques>,
         _state: &'b ebl::EnvironmentBondLease<LocalLeaseOpaques>,
-    ) -> impl core::future::Future<Output = ebl::EffectOutcome<LocalLeaseOpaques>> + Send + 'b {
-        async move {
-            match effect {
+    ) -> ebl::EffectOutcome<LocalLeaseOpaques> {
+        match effect {
                 ebl::Effect::ResolveLayerStack => {
                     let (Some(cache), Some(plan)) = (self.cache, self.plan) else {
                         return ebl::EffectOutcome::Rejected;
@@ -149,7 +148,6 @@ impl<'a> ebl_tokio::EnvironmentBondLeaseAsyncPort<LocalLeaseOpaques> for AsyncLo
                 ebl::Effect::HydrateWorkspace => ebl::EffectOutcome::HydrateWorkspaceOk(true),
                 ebl::Effect::DestroyInstance => ebl::EffectOutcome::DestroyInstanceOk(true),
                 ebl::Effect::ProbeInstanceHealth => ebl::EffectOutcome::ProbeInstanceHealthOk(true),
-            }
         }
     }
 }
@@ -766,9 +764,10 @@ impl LocalEnvironmentBond {
                             if hit_lines.len() < max_results {
                                 let lo = idx.saturating_sub(context_lines);
                                 let hi = (idx + context_lines).min(lines.len().saturating_sub(1));
-                                for j in lo..=hi {
+                                for (offset, ctx_line) in lines[lo..=hi].iter().enumerate() {
+                                    let j = lo + offset;
                                     let sep = if j == idx { ':' } else { '-' };
-                                    hit_lines.push(format!("{rel}:{}{sep}{}", j + 1, lines[j]));
+                                    hit_lines.push(format!("{rel}:{}{sep}{ctx_line}", j + 1));
                                 }
                             }
                         }
@@ -1469,6 +1468,46 @@ impl Environment for LocalEnvironmentBond {
     }
 }
 
+/// Zero-dependency glob matcher supporting `**`, `*`, and `?` over POSIX-style relative paths.
+fn glob_pattern_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+        if pi == p.len() {
+            return ti == t.len();
+        }
+        if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
+            // `**/` matches zero or more directory prefixes
+            let mut next_pi = pi + 2;
+            if next_pi < p.len() && p[next_pi] == '/' {
+                next_pi += 1;
+            }
+            for k in ti..=t.len() {
+                if rec(p, t, next_pi, k) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        match p[pi] {
+            '*' => {
+                for k in ti..=t.len() {
+                    if k > ti && t[k - 1] == '/' {
+                        break;
+                    }
+                    if rec(p, t, pi + 1, k) {
+                        return true;
+                    }
+                }
+                false
+            }
+            '?' => ti < t.len() && t[ti] != '/' && rec(p, t, pi + 1, ti + 1),
+            c => ti < t.len() && t[ti] == c && rec(p, t, pi + 1, ti + 1),
+        }
+    }
+    rec(&p, &t, 0, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1779,44 +1818,4 @@ mod tests {
         let _ = bond.release_and_tombstone();
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// Zero-dependency glob matcher supporting `**`, `*`, and `?` over POSIX-style relative paths.
-fn glob_pattern_matches(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    fn rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
-        if pi == p.len() {
-            return ti == t.len();
-        }
-        if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
-            // `**/` matches zero or more directory prefixes
-            let mut next_pi = pi + 2;
-            if next_pi < p.len() && p[next_pi] == '/' {
-                next_pi += 1;
-            }
-            for k in ti..=t.len() {
-                if rec(p, t, next_pi, k) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        match p[pi] {
-            '*' => {
-                for k in ti..=t.len() {
-                    if k > ti && t[k - 1] == '/' {
-                        break;
-                    }
-                    if rec(p, t, pi + 1, k) {
-                        return true;
-                    }
-                }
-                false
-            }
-            '?' => ti < t.len() && t[ti] != '/' && rec(p, t, pi + 1, ti + 1),
-            c => ti < t.len() && t[ti] == c && rec(p, t, pi + 1, ti + 1),
-        }
-    }
-    rec(&p, &t, 0, 0)
 }

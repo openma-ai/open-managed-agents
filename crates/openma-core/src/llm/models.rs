@@ -72,6 +72,7 @@ fn default_capabilities(supports_thinking: bool, supports_vision: bool) -> serde
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_card(
     id: &str,
     display_name: &str,

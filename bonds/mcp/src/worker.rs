@@ -402,11 +402,10 @@ impl McpBondWorker {
                 if let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
                     delivered_calls.insert(cid.to_string());
                 }
-            } else if ev.event_type == "user.mcp_tool_result" {
-                if let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
+            } else if ev.event_type == "user.mcp_tool_result"
+                && let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
                     completed_calls.insert(cid.to_string());
                 }
-            }
         }
 
         #[derive(Clone)]
