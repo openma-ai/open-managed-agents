@@ -1,0 +1,114 @@
+name: OpenMA v2 CI on Mabox
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode: live (Production Mabox Firecracker microVMs) or self-test (offline mock)"
+        required: true
+        default: live
+        type: choice
+        options:
+          - live
+          - self-test
+      lanes:
+        description: "Comma-separated CI lanes (airgapped-integrity,airgapped-ddl-guard,ilvm-formal,z3-airgapped,rust-clippy,rust-test,wasm-cloud,console)"
+        required: true
+        default: "ilvm-formal,rust-clippy,rust-test,console"
+        type: string
+      concurrency:
+        description: "Max parallel Mabox Firecracker microVMs"
+        required: true
+        default: "2"
+        type: string
+      pool:
+        description: "Mabox worker pool"
+        required: true
+        default: "default"
+        type: string
+      run_dogfood_e2e:
+        description: "Also run OpenMA v2 x Mabox full-stack env-bond-ts dogfood E2E"
+        required: true
+        default: true
+        type: boolean
+  schedule:
+    # Nightly Mabox Firecracker CI + Dogfood canary at 04:00 UTC
+    - cron: "0 4 * * *"
+  pull_request:
+    branches: [v2]
+    types: [labeled]
+
+concurrency:
+  group: v2-mabox-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  mabox-ci-self-test:
+    name: Mabox CI Orchestrator & Dogfood Self-Test
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.label.name == 'run-mabox-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run offline CI-on-Mabox orchestrator self-test
+        run: node scripts/ci-on-mabox.mjs --self-test
+      - name: Run offline OpenMA v2 x Mabox sidecar dogfood self-test
+        run: node scripts/test-mabox-live-e2e.mjs --self-test --no-host
+
+  mabox-live-ci:
+    name: Live CI on Mabox Firecracker MicroVMs
+    needs: [mabox-ci-self-test]
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.mode == 'live') &&
+      (github.event_name != 'pull_request' || github.event.label.name == 'run-mabox-ci')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MABOX_API_URL: ${{ secrets.MABOX_API_URL }}
+      MABOX_API_KEY: ${{ secrets.MABOX_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check Mabox production credentials
+        id: creds
+        run: |
+          if [ -n "${MABOX_API_URL:-}" ] && [ -n "${MABOX_API_KEY:-}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "MABOX_API_URL / MABOX_API_KEY secrets not configured; skipping live Firecracker run." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Run OpenMA v2 CI lanes inside isolated Mabox Firecracker microVMs
+        if: steps.creds.outputs.configured == 'true'
+        run: |
+          LANES="${{ inputs.lanes || 'ilvm-formal,z3-airgapped,console' }}"
+          CONCURRENCY="${{ inputs.concurrency || '2' }}"
+          POOL="${{ inputs.pool || 'default' }}"
+          node scripts/ci-on-mabox.mjs \
+            --lanes "$LANES" \
+            --concurrency "$CONCURRENCY" \
+            --pool "$POOL" \
+            --source archive \
+            --json-out mabox-ci-report.json
+      - name: Run live OpenMA v2 x Mabox Environment Bond Dogfood E2E
+        if: steps.creds.outputs.configured == 'true' && (github.event_name != 'workflow_dispatch' || inputs.run_dogfood_e2e == true)
+        run: |
+          POOL="${{ inputs.pool || 'default' }}"
+          MABOX_POOL="$POOL" node scripts/test-mabox-live-e2e.mjs --no-host
+      - name: Upload Mabox CI JSON report
+        if: always() && steps.creds.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mabox-ci-report
+          path: mabox-ci-report.json
+          if-no-files-found: ignore
+          retention-days: 14
