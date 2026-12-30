@@ -1710,19 +1710,31 @@ export class MaboxHttpClient {
     const absPath = filePath.startsWith("/") ? filePath : `/${filePath}`;
     const params = new URLSearchParams({ tenant: opts.tenant || this.tenant, path: absPath });
     if (opts.maxBytes !== undefined) params.set("max_bytes", String(opts.maxBytes));
-    try {
-      return await this.#reqBytes(
-        "GET",
-        `/v1/sandboxes/${encodeURIComponent(sandboxId)}/fs?${params.toString()}`,
-        { accept: "application/octet-stream" },
-      );
-    } catch (err) {
-      if (err?.status === 404 || err?.status === 405 || err?.status === 501) {
-        const res = await this.exec(sandboxId, `base64 -- ${JSON.stringify(absPath)} | tr -d '\\n'`, 30_000);
-        if (res.exitCode !== 0) throw new Error(`readFileBytes '${absPath}' failed: ${res.stderr}`);
-        return new Uint8Array(Buffer.from(res.stdout.trim(), "base64"));
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        return await this.#reqBytes(
+          "GET",
+          `/v1/sandboxes/${encodeURIComponent(sandboxId)}/fs?${params.toString()}`,
+          { accept: "application/octet-stream" },
+        );
+      } catch (err) {
+        const msg = String(err?.message || "");
+        if (
+          attempt < 4 &&
+          /vsock handshake failed|Connection refused|os error 11|Resource temporarily unavailable|timed out resolving control endpoint|connection reset|broken pipe/i.test(
+            msg,
+          )
+        ) {
+          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+          continue;
+        }
+        if (err?.status === 404 || err?.status === 405 || err?.status === 501) {
+          const res = await this.exec(sandboxId, `base64 -- ${JSON.stringify(absPath)} | tr -d '\\n'`, 30_000);
+          if (res.exitCode !== 0) throw new Error(`readFileBytes '${absPath}' failed: ${res.stderr}`);
+          return new Uint8Array(Buffer.from(res.stdout.trim(), "base64"));
+        }
+        throw err;
       }
-      throw err;
     }
   }
 
@@ -1740,7 +1752,7 @@ export class MaboxHttpClient {
       create_parents: opts.createParents === false ? "false" : "true",
     });
     if (opts.mode !== undefined) params.set("mode", String(opts.mode));
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
         await this.#reqBytes(
           "PUT",
@@ -1751,12 +1763,12 @@ export class MaboxHttpClient {
       } catch (err) {
         const msg = String(err?.message || "");
         if (
-          attempt < 2 &&
-          /os error 11|Resource temporarily unavailable|timed out resolving control endpoint|connection reset|broken pipe/i.test(
+          attempt < 4 &&
+          /vsock handshake failed|Connection refused|os error 11|Resource temporarily unavailable|timed out resolving control endpoint|connection reset|broken pipe/i.test(
             msg,
           )
         ) {
-          await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
           continue;
         }
         if (
