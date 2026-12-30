@@ -19,7 +19,7 @@ export type AcquireErr = "Quiescent" | "LeaseBusy";
 export type LeaseStatus = "Free" | "Held";
 export type ShieldRoute = "Unrouted" | "Complete" | "DispatchInlineTools" | "DispatchActions" | "Suspend" | "Halt";
 export type StepOutcome = "Pending" | "SkippedQuiescent" | "SkippedLeaseBusy" | "SettledIdle" | "SettledInlineTools" | "HaltedByShield" | "ParkedTools" | "SuspendedAuth" | "InterruptedByUser" | "NeedsReconcile";
-export type StepPhase = "Idle" | "AcquiringLease" | "LoadingWindow" | "ProposingLlm" | "EvaluatingShield" | "ExecutingInlineTools" | "CommittingTurn" | "Finalizing" | "Settled" | "ParkedForCalls" | "SuspendedForAuth" | "Interrupted" | "Skipped" | "NeedsReconcile";
+export type StepPhase = "Idle" | "AcquiringLease" | "LoadingWindow" | "ProposingLlm" | "EvaluatingShield" | "ExecutingInlineTools" | "CommittingTurn" | "Finalizing" | "ReleasingLease" | "Settled" | "ParkedForCalls" | "SuspendedForAuth" | "Interrupted" | "Skipped" | "NeedsReconcile";
 
 export interface EpisodeStep<O extends OpaqueTypes = OpaqueTypes> {
   phase: StepPhase;
@@ -32,6 +32,9 @@ export interface EpisodeStep<O extends OpaqueTypes = OpaqueTypes> {
   proposal_ready: boolean;
   inline_tools_executed: boolean;
   events_committed: boolean;
+  lease_cleanup_attempted: boolean;
+  interrupt_pending: boolean;
+  abort_ambiguous: boolean;
   ambiguous_pending: boolean;
   context: O["ThreadContext"] | null;
   window: O["BeliefWindow"] | null;
@@ -54,6 +57,9 @@ export function initialState<O extends OpaqueTypes = OpaqueTypes>(): EpisodeStep
     proposal_ready: false,
     inline_tools_executed: false,
     events_committed: false,
+    lease_cleanup_attempted: false,
+    interrupt_pending: false,
+    abort_ambiguous: false,
     ambiguous_pending: false,
     context: null,
     window: null,
@@ -71,11 +77,14 @@ export interface InvariantViolation {
 }
 
 export function checkInvariants<O extends OpaqueTypes = OpaqueTypes>(state: EpisodeStep<O>): InvariantViolation | null {
-  if (!((!(((((((state.phase === "LoadingWindow") || (state.phase === "ProposingLlm")) || (state.phase === "EvaluatingShield")) || (state.phase === "ExecutingInlineTools")) || (state.phase === "CommittingTurn")) || (state.phase === "Finalizing"))) || (((((state.lease === "Held") && (state.lease_epoch >= 1)) && (state.context !== null)) && !(state.ambiguous_pending)))))) {
+  if (!((!((((((((state.phase === "LoadingWindow") || (state.phase === "ProposingLlm")) || (state.phase === "EvaluatingShield")) || (state.phase === "ExecutingInlineTools")) || (state.phase === "CommittingTurn")) || (state.phase === "Finalizing")) || (state.phase === "ReleasingLease"))) || (((((state.lease === "Held") && (state.lease_epoch >= 1)) && (state.context !== null)) && !(state.ambiguous_pending)))))) {
     return { id: "INV_ES_LEASE_BEFORE_WORK", description: "Active execution stages always hold a fenced lease with bound ThreadContext" };
   }
   if (!((!(((((((((state.phase === "Idle") || (state.phase === "AcquiringLease")) || (state.phase === "Settled")) || (state.phase === "ParkedForCalls")) || (state.phase === "SuspendedForAuth")) || (state.phase === "Interrupted")) || (state.phase === "Skipped")) || (state.phase === "NeedsReconcile"))) || ((state.lease === "Free"))))) {
     return { id: "INV_ES_TERMINAL_RELEASES_LEASE", description: "Idle, AcquiringLease, and all terminal phases never retain an active lease" };
+  }
+  if (!((!(((state.phase === "Interrupted") || (((state.phase === "NeedsReconcile") && !(state.events_committed)) && (state.context !== null)))) || (state.lease_cleanup_attempted)))) {
+    return { id: "INV_ES_PRECOMMIT_ABORT_RELEASES_LEASE", description: "Every pre-commit abort or interrupt after acquiring a lease must invoke release_fenced_lease before terminating" };
   }
   if (!(((((((((((!(state.window_loaded) || (((state.context !== null) && (state.window !== null)))) && (!(state.proposal_ready) || ((state.window_loaded && (state.llm_turn !== null))))) && (!((state.route !== "Unrouted")) || ((state.proposal_ready && (state.verdict !== null))))) && (!(state.inline_tools_executed) || (((state.route === "DispatchInlineTools") && (state.tool_results !== null))))) && (!(state.events_committed) || (((((state.route !== "Unrouted") && (state.committed !== null)) && (state.steps_committed >= 1)) && (!((state.route === "DispatchInlineTools")) || (state.inline_tools_executed)))))) && (!((state.phase === "ProposingLlm")) || (state.window_loaded))) && (!((state.phase === "EvaluatingShield")) || (state.proposal_ready))) && (!((state.phase === "ExecutingInlineTools")) || ((state.route === "DispatchInlineTools")))) && (!((state.phase === "CommittingTurn")) || (((state.route !== "Unrouted") && (!((state.route === "DispatchInlineTools")) || (state.inline_tools_executed)))))) && (!((state.phase === "Finalizing")) || (state.events_committed))))) {
     return { id: "INV_ES_STAGE_MONOTONIC_PREREQS", description: "Each execution stage requires all prior data-plane artifacts (window, proposal, shield route, inline tools, commit plan)" };
@@ -86,7 +95,7 @@ export function checkInvariants<O extends OpaqueTypes = OpaqueTypes>(state: Epis
   if (!((!(state.ambiguous_pending) || (((((state.phase === "NeedsReconcile") && (state.outcome === "NeedsReconcile")) && (state.lease === "Free")) && (state.receipt === null)))))) {
     return { id: "INV_ES_AMBIGUOUS_FAIL_CLOSED", description: "Ambiguous mutating CAS or inline-tool outcomes always drop the lease and converge to NeedsReconcile" };
   }
-  if (!(((((((((((((((((((!((state.outcome === "Pending")) || (((((((((state.phase === "Idle") || (state.phase === "AcquiringLease")) || (state.phase === "LoadingWindow")) || (state.phase === "ProposingLlm")) || (state.phase === "EvaluatingShield")) || (state.phase === "ExecutingInlineTools")) || (state.phase === "CommittingTurn")) || (state.phase === "Finalizing")))) && (!(((((((((state.phase === "Idle") || (state.phase === "AcquiringLease")) || (state.phase === "LoadingWindow")) || (state.phase === "ProposingLlm")) || (state.phase === "EvaluatingShield")) || (state.phase === "ExecutingInlineTools")) || (state.phase === "CommittingTurn")) || (state.phase === "Finalizing"))) || ((state.outcome === "Pending")))) && (!(((state.outcome === "SkippedQuiescent") || (state.outcome === "SkippedLeaseBusy"))) || ((state.phase === "Skipped")))) && (!((state.phase === "Skipped")) || (((state.outcome === "SkippedQuiescent") || (state.outcome === "SkippedLeaseBusy"))))) && (!((state.outcome === "SettledIdle")) || (((state.phase === "Settled") && (state.route === "Complete"))))) && (!(((state.phase === "Settled") && (state.route === "Complete"))) || ((state.outcome === "SettledIdle")))) && (!((state.outcome === "SettledInlineTools")) || ((((state.phase === "Settled") && (state.route === "DispatchInlineTools")) && state.inline_tools_executed)))) && (!(((state.phase === "Settled") && (state.route === "DispatchInlineTools"))) || ((state.outcome === "SettledInlineTools")))) && (!((state.outcome === "HaltedByShield")) || (((state.phase === "Settled") && (state.route === "Halt"))))) && (!(((state.phase === "Settled") && (state.route === "Halt"))) || ((state.outcome === "HaltedByShield")))) && (!((state.outcome === "ParkedTools")) || (((state.phase === "ParkedForCalls") && (state.route === "DispatchActions"))))) && (!((state.phase === "ParkedForCalls")) || (((state.outcome === "ParkedTools") && (state.route === "DispatchActions"))))) && (!((state.outcome === "SuspendedAuth")) || (((state.phase === "SuspendedForAuth") && (state.route === "Suspend"))))) && (!((state.phase === "SuspendedForAuth")) || (((state.outcome === "SuspendedAuth") && (state.route === "Suspend"))))) && (!((state.outcome === "InterruptedByUser")) || ((state.phase === "Interrupted")))) && (!((state.phase === "Interrupted")) || ((state.outcome === "InterruptedByUser")))) && (!((state.outcome === "NeedsReconcile")) || ((state.phase === "NeedsReconcile")))) && (!((state.phase === "NeedsReconcile")) || ((state.outcome === "NeedsReconcile")))))) {
+  if (!(((((((((((((((((((!((state.outcome === "Pending")) || ((((((((((state.phase === "Idle") || (state.phase === "AcquiringLease")) || (state.phase === "LoadingWindow")) || (state.phase === "ProposingLlm")) || (state.phase === "EvaluatingShield")) || (state.phase === "ExecutingInlineTools")) || (state.phase === "CommittingTurn")) || (state.phase === "Finalizing")) || (state.phase === "ReleasingLease")))) && (!((((((((((state.phase === "Idle") || (state.phase === "AcquiringLease")) || (state.phase === "LoadingWindow")) || (state.phase === "ProposingLlm")) || (state.phase === "EvaluatingShield")) || (state.phase === "ExecutingInlineTools")) || (state.phase === "CommittingTurn")) || (state.phase === "Finalizing")) || (state.phase === "ReleasingLease"))) || ((state.outcome === "Pending")))) && (!(((state.outcome === "SkippedQuiescent") || (state.outcome === "SkippedLeaseBusy"))) || ((state.phase === "Skipped")))) && (!((state.phase === "Skipped")) || (((state.outcome === "SkippedQuiescent") || (state.outcome === "SkippedLeaseBusy"))))) && (!((state.outcome === "SettledIdle")) || (((state.phase === "Settled") && (state.route === "Complete"))))) && (!(((state.phase === "Settled") && (state.route === "Complete"))) || ((state.outcome === "SettledIdle")))) && (!((state.outcome === "SettledInlineTools")) || ((((state.phase === "Settled") && (state.route === "DispatchInlineTools")) && state.inline_tools_executed)))) && (!(((state.phase === "Settled") && (state.route === "DispatchInlineTools"))) || ((state.outcome === "SettledInlineTools")))) && (!((state.outcome === "HaltedByShield")) || (((state.phase === "Settled") && (state.route === "Halt"))))) && (!(((state.phase === "Settled") && (state.route === "Halt"))) || ((state.outcome === "HaltedByShield")))) && (!((state.outcome === "ParkedTools")) || (((state.phase === "ParkedForCalls") && (state.route === "DispatchActions"))))) && (!((state.phase === "ParkedForCalls")) || (((state.outcome === "ParkedTools") && (state.route === "DispatchActions"))))) && (!((state.outcome === "SuspendedAuth")) || (((state.phase === "SuspendedForAuth") && (state.route === "Suspend"))))) && (!((state.phase === "SuspendedForAuth")) || (((state.outcome === "SuspendedAuth") && (state.route === "Suspend"))))) && (!((state.outcome === "InterruptedByUser")) || ((state.phase === "Interrupted")))) && (!((state.phase === "Interrupted")) || ((state.outcome === "InterruptedByUser")))) && (!((state.outcome === "NeedsReconcile")) || ((state.phase === "NeedsReconcile")))) && (!((state.phase === "NeedsReconcile")) || ((state.outcome === "NeedsReconcile")))))) {
     return { id: "INV_ES_OUTCOME_PHASE_BIJECTION", description: "StepOutcome strictly matches StepPhase and ShieldRoute" };
   }
   return null;
@@ -103,6 +112,7 @@ export type Effect<O extends OpaqueTypes = OpaqueTypes> =
   | { kind: "FinalizeSettle"; ctx: O["ThreadContext"]; bundle: O["CommitBundle"] }
   | { kind: "LoadBeliefWindow"; ctx: O["ThreadContext"] }
   | { kind: "ProposeLlmTurn"; ctx: O["ThreadContext"]; win: O["BeliefWindow"] }
+  | { kind: "ReleaseFencedLease"; ctx: O["ThreadContext"] | null }
 ;
 
 export type EffectOutcome<O extends OpaqueTypes = OpaqueTypes> =
@@ -117,6 +127,7 @@ export type EffectOutcome<O extends OpaqueTypes = OpaqueTypes> =
   | { kind: "FinalizeSettleOk"; value: O["StepReceipt"] }
   | { kind: "LoadBeliefWindowOk"; value: O["BeliefWindow"] }
   | { kind: "ProposeLlmTurnOk"; value: O["LlmTurn"] }
+  | { kind: "ReleaseFencedLeaseOk"; value: boolean }
   | { kind: "Rejected" }
   | { kind: "Ambiguous" };
 
@@ -132,6 +143,7 @@ export type CheckpointFrame<O extends OpaqueTypes = OpaqueTypes> =
   | { step: "v1_commit_turn"; chosen: ShieldRoute; ctx: O["ThreadContext"]; turn: O["LlmTurn"]; v: O["ShieldVerdict"]; win: O["BeliefWindow"] }
   | { step: "v1_park_calls"; bundle: O["CommitBundle"]; chosen: ShieldRoute; ctx: O["ThreadContext"]; turn: O["LlmTurn"]; v: O["ShieldVerdict"]; win: O["BeliefWindow"] }
   | { step: "v1_settle_turn"; bundle: O["CommitBundle"]; chosen: ShieldRoute; ctx: O["ThreadContext"]; turn: O["LlmTurn"]; v: O["ShieldVerdict"]; win: O["BeliefWindow"] }
+  | { step: "v1_release_lease" }
 ;
 
 export interface Machine<O extends OpaqueTypes = OpaqueTypes> {
@@ -145,6 +157,7 @@ export function initialMachine<O extends OpaqueTypes = OpaqueTypes>(): Machine<O
 
 export type Input<O extends OpaqueTypes = OpaqueTypes> =
   | { kind: "StartExecuteStep" }
+  | { kind: "StartReleaseAbortedLease" }
   | { kind: "Resume"; outcome: EffectOutcome<O> }
   | { kind: "InterruptUserInterrupt" }
 ;
@@ -180,6 +193,9 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
     proposal_ready: machine.state.proposal_ready,
     inline_tools_executed: machine.state.inline_tools_executed,
     events_committed: machine.state.events_committed,
+    lease_cleanup_attempted: machine.state.lease_cleanup_attempted,
+    interrupt_pending: machine.state.interrupt_pending,
+    abort_ambiguous: machine.state.abort_ambiguous,
     ambiguous_pending: machine.state.ambiguous_pending,
     context: machine.state.context,
     window: machine.state.window,
@@ -199,6 +215,13 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
       state.phase = "AcquiringLease";
       effects.push({ kind: "AcquireFencedLease" });
       activeFrame = { step: "v1_acquire_lease" };
+      break;
+    }
+    case "StartReleaseAbortedLease": {
+      if (activeFrame !== null) return { ok: false, code: "FLOW_IN_PROGRESS", message: "flow already in progress" };
+      if (!((((state.phase === "ReleasingLease") && (state.lease === "Held")) && (state.context !== null)))) return { ok: false, code: "PRECONDITION_FAILED", message: "precondition not satisfied" };
+      effects.push({ kind: "ReleaseFencedLease", ctx: state.context });
+      activeFrame = { step: "v1_release_lease" };
       break;
     }
     case "Resume": {
@@ -267,16 +290,12 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
               break;
             }
             case "Rejected": {
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "load_window_failed" };
               break;
             }
             case "Ambiguous": {
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "load_window_failed" };
               break;
             }
@@ -298,16 +317,12 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
               break;
             }
             case "Rejected": {
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "propose_llm_failed" };
               break;
             }
             case "Ambiguous": {
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "propose_llm_failed" };
               break;
             }
@@ -328,16 +343,12 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
               break;
             }
             case "Rejected": {
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "evaluate_shield_failed" };
               break;
             }
             case "Ambiguous": {
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "evaluate_shield_failed" };
               break;
             }
@@ -354,9 +365,7 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
             case "ClassifyShieldRouteOk": {
               const chosen = input.outcome.value;
               if ((chosen === "Unrouted")) {
-                state.lease = "Free";
-                state.phase = "NeedsReconcile";
-                state.outcome = "NeedsReconcile";
+                state.phase = "ReleasingLease";
                 finished = { ok: false, error: "invalid_shield_route" };
               } else {
                 state.route = chosen;
@@ -373,16 +382,12 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
               break;
             }
             case "Rejected": {
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "classify_route_failed" };
               break;
             }
             case "Ambiguous": {
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "classify_route_failed" };
               break;
             }
@@ -407,17 +412,13 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
               break;
             }
             case "Rejected": {
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "inline_tools_failed" };
               break;
             }
             case "Ambiguous": {
-              state.ambiguous_pending = true;
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.abort_ambiguous = true;
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "ambiguous_inline_tools" };
               break;
             }
@@ -444,13 +445,12 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
               break;
             }
             case "Rejected": {
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "commit_inline_fence_lost" };
               break;
             }
             case "Ambiguous": {
+              state.lease_cleanup_attempted = true;
               state.ambiguous_pending = true;
               state.lease = "Free";
               state.phase = "NeedsReconcile";
@@ -522,13 +522,12 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
               break;
             }
             case "Rejected": {
-              state.lease = "Free";
-              state.phase = "NeedsReconcile";
-              state.outcome = "NeedsReconcile";
+              state.phase = "ReleasingLease";
               finished = { ok: false, error: "commit_fence_lost" };
               break;
             }
             case "Ambiguous": {
+              state.lease_cleanup_attempted = true;
               state.ambiguous_pending = true;
               state.lease = "Free";
               state.phase = "NeedsReconcile";
@@ -621,6 +620,65 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
           }
           break;
         }
+        case "v1_release_lease": {
+          switch (input.outcome.kind) {
+            case "ReleaseFencedLeaseOk": {
+              const _rel = input.outcome.value;
+              state.lease_cleanup_attempted = true;
+              state.lease = "Free";
+              if (state.interrupt_pending) {
+                state.interrupt_pending = false;
+                state.phase = "Interrupted";
+                state.outcome = "InterruptedByUser";
+                finished = { ok: false, error: "interrupted_by_user" };
+              } else {
+                if (state.abort_ambiguous) {
+                  state.ambiguous_pending = true;
+                }
+                state.phase = "NeedsReconcile";
+                state.outcome = "NeedsReconcile";
+                finished = { ok: true };
+              }
+              break;
+            }
+            case "Rejected": {
+              state.lease_cleanup_attempted = true;
+              state.lease = "Free";
+              if (state.interrupt_pending) {
+                state.interrupt_pending = false;
+                state.phase = "Interrupted";
+                state.outcome = "InterruptedByUser";
+                finished = { ok: false, error: "interrupted_by_user" };
+              } else {
+                if (state.abort_ambiguous) {
+                  state.ambiguous_pending = true;
+                }
+                state.phase = "NeedsReconcile";
+                state.outcome = "NeedsReconcile";
+                finished = { ok: false, error: "release_lease_rejected" };
+              }
+              break;
+            }
+            case "Ambiguous": {
+              state.lease_cleanup_attempted = true;
+              state.lease = "Free";
+              if (state.interrupt_pending) {
+                state.interrupt_pending = false;
+                state.phase = "Interrupted";
+                state.outcome = "InterruptedByUser";
+                finished = { ok: false, error: "interrupted_by_user" };
+              } else {
+                state.ambiguous_pending = true;
+                state.phase = "NeedsReconcile";
+                state.outcome = "NeedsReconcile";
+                finished = { ok: false, error: "release_lease_ambiguous" };
+              }
+              break;
+            }
+            default: return { ok: false, code: "MISMATCHED_OUTCOME", message: "mismatched effect outcome" };
+          }
+          break;
+        }
       }
       break;
     }
@@ -632,10 +690,9 @@ export function tryStep<O extends OpaqueTypes = OpaqueTypes>(machine: Machine<O>
         case "v1_propose_llm": {
           const ctx = frame.ctx;
           const win = frame.win;
-          state.lease = "Free";
-          state.phase = "Interrupted";
-          state.outcome = "InterruptedByUser";
-          finished = { ok: false, error: "interrupted_by_user" };
+          state.interrupt_pending = true;
+          state.phase = "ReleasingLease";
+          finished = { ok: true };
           break;
         }
         default: return { ok: false, code: "INTERRUPT_NOT_ENABLED", message: "interrupt not enabled at current checkpoint" };
@@ -746,6 +803,10 @@ export class InMemoryPort<O extends OpaqueTypes = OpaqueTypes> implements Episod
       }
       case "ProposeLlmTurn": {
         if (outcome === undefined) outcome = { kind: "ProposeLlmTurnOk", value: ({ __opaque: "LlmTurn" } as unknown as O["LlmTurn"]) };
+        return outcome;
+      }
+      case "ReleaseFencedLease": {
+        if (outcome === undefined) outcome = { kind: "ReleaseFencedLeaseOk", value: true };
         return outcome;
       }
     }

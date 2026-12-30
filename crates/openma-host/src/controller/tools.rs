@@ -125,9 +125,9 @@ impl EpisodeController {
         cached_events: &mut Vec<SessionEventRecord>,
     ) -> Result<bool, StorageError> {
         let mut produced_agent_results = BTreeSet::new();
-        let mut pending_uses: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut pending_uses: BTreeMap<String, (String, String, bool)> = BTreeMap::new();
         for ev in cached_events.iter() {
-            if ev.event_type == "agent.mcp_tool_result" {
+            if ev.event_type == "agent.mcp_tool_result" || ev.event_type == "agent.tool_result" {
                 if let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
                     produced_agent_results.insert(cid.to_string());
                 }
@@ -145,7 +145,18 @@ impl EpisodeController {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    pending_uses.insert(cid.to_string(), (srv, tool));
+                    pending_uses.insert(cid.to_string(), (srv, tool, true));
+                }
+            } else if ev.event_type == "agent.custom_tool_use" {
+                if let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
+                    let tool = ev
+                        .payload
+                        .get("name")
+                        .or_else(|| ev.payload.get("tool_name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("custom_tool")
+                        .to_string();
+                    pending_uses.insert(cid.to_string(), (String::new(), tool, false));
                 }
             }
         }
@@ -180,10 +191,10 @@ impl EpisodeController {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let (server_name, tool_name) = pending_uses
+            let (server_name, tool_name, is_mcp) = pending_uses
                 .get(&call_id)
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_else(|| (String::new(), "tool".to_string(), true));
             *consumed_input_seq = (*consumed_input_seq).max(res_ev.thread_seq);
 
             let obs = external_result_to_observation(&call_id, &res_ev.payload);
@@ -191,19 +202,34 @@ impl EpisodeController {
                 saw_ambiguous = true;
             }
             let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
-            agent_res_evs.push(NewEventInput {
-                event_id: self.next_ev_id("mcp_res"),
-                event_type: "agent.mcp_tool_result".to_string(),
-                dedupe_key: Some(format!("agent_mcp_res:{call_id}")),
-                payload: serde_json::json!({
-                    "call_id": call_id,
-                    "server_name": server_name,
-                    "tool_name": tool_name,
-                    "observation": obs_json
-                }),
-                is_user_input: false,
-                created_at_ms: t_res,
-            });
+            if is_mcp {
+                agent_res_evs.push(NewEventInput {
+                    event_id: self.next_ev_id("mcp_res"),
+                    event_type: "agent.mcp_tool_result".to_string(),
+                    dedupe_key: Some(format!("agent_mcp_res:{call_id}")),
+                    payload: serde_json::json!({
+                        "call_id": call_id,
+                        "server_name": server_name,
+                        "tool_name": tool_name,
+                        "observation": obs_json
+                    }),
+                    is_user_input: false,
+                    created_at_ms: t_res,
+                });
+            } else {
+                agent_res_evs.push(NewEventInput {
+                    event_id: self.next_ev_id("tr"),
+                    event_type: "agent.tool_result".to_string(),
+                    dedupe_key: Some(format!("res:{call_id}")),
+                    payload: serde_json::json!({
+                        "call_id": call_id,
+                        "name": tool_name,
+                        "observation": obs_json
+                    }),
+                    is_user_input: false,
+                    created_at_ms: t_res,
+                });
+            }
         }
         let batch_len = agent_res_evs.len() as u64;
         self.commit_with_steering_refresh(
@@ -756,7 +782,10 @@ pub(super) async fn execute_env_action_with_prefetch_shared(
     let scope = infer_action_scope(action);
     let is_pure_epistemic = action.effect_class == ActionEffectClass::Epistemic
         && !scope.is_mutating()
-        && matches!(action.kind.as_str(), "read_file" | "list_dir" | "bash");
+        && matches!(
+            action.kind.as_str(),
+            "read_file" | "list_dir" | "grep_search" | "glob_files" | "bash"
+        );
 
     if enable_prefetch && is_pure_epistemic {
         let epoch = prefetch

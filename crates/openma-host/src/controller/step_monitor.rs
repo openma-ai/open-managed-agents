@@ -23,14 +23,18 @@ pub(super) fn classify_transition_route(transition: &StatelessTransition) -> Shi
         StatelessTransition::Halt { .. } => ShieldRoute::Halt,
         StatelessTransition::Suspend { .. } => ShieldRoute::Suspend,
         StatelessTransition::DispatchAction { action, .. } => {
-            if action.kind == "mcp_call" {
+            if matches!(action.kind.as_str(), "mcp_call" | "ask_user") {
                 ShieldRoute::DispatchActions
             } else {
                 ShieldRoute::DispatchInlineTools
             }
         }
         StatelessTransition::DispatchBundle { actions, .. } => {
-            if !actions.is_empty() && actions.iter().all(|a| a.kind == "mcp_call") {
+            if !actions.is_empty()
+                && actions
+                    .iter()
+                    .all(|a| matches!(a.kind.as_str(), "mcp_call" | "ask_user"))
+            {
                 ShieldRoute::DispatchActions
             } else {
                 ShieldRoute::DispatchInlineTools
@@ -94,17 +98,33 @@ impl StepMonitor {
         Ok(())
     }
 
-    /// `ProposingLlm -> Interrupted` when `user.interrupt` preempts streaming LLM inference.
+    /// Drives the mandatory ILVM `ReleasingLease -> ReleaseFencedLease -> Interrupted | NeedsReconcile`
+    /// cleanup phase whenever any pre-commit abort or interrupt occurred (`INV-S17`).
+    fn finish_aborted_lease_release(&mut self) -> Result<(), &'static str> {
+        if self.machine.state.phase != StepPhase::ReleasingLease {
+            return Ok(());
+        }
+        let eff = self.observe_single(Input::StartReleaseAbortedLease)?;
+        if !matches!(eff, Some(Effect::ReleaseFencedLease { .. })) {
+            return Err("ilvm_expected_release_fenced_lease");
+        }
+        let _ = self.observe_single(Input::Resume(EffectOutcome::ReleaseFencedLeaseOk(true)))?;
+        Ok(())
+    }
+
+    /// `ProposingLlm -> ReleasingLease -> Interrupted` when `user.interrupt` preempts streaming LLM inference.
     pub(super) fn on_user_interrupt(&mut self) -> Result<(), &'static str> {
         let _ = self.observe_single(Input::InterruptUserInterrupt)?;
+        self.finish_aborted_lease_release()?;
         debug_assert_eq!(self.machine.state.phase, StepPhase::Interrupted);
         debug_assert_eq!(self.machine.state.outcome, StepOutcome::InterruptedByUser);
         Ok(())
     }
 
-    /// `ProposingLlm -> NeedsReconcile` on admission denial, lease loss, or model error.
+    /// `ProposingLlm -> ReleasingLease -> NeedsReconcile` on admission denial, lease loss, or model error.
     pub(super) fn on_llm_failed(&mut self) -> Result<(), &'static str> {
         let _ = self.observe_single(Input::Resume(EffectOutcome::Rejected))?;
+        self.finish_aborted_lease_release()?;
         debug_assert_eq!(self.machine.state.phase, StepPhase::NeedsReconcile);
         Ok(())
     }
@@ -158,7 +178,7 @@ impl StepMonitor {
         Ok(())
     }
 
-    /// `ExecutingInlineTools -> NeedsReconcile` on lease loss, interrupt, or ambiguous tool outcome.
+    /// `ExecutingInlineTools -> ReleasingLease -> NeedsReconcile` on lease loss, interrupt, or ambiguous tool outcome.
     pub(super) fn on_inline_tools_failed(&mut self, ambiguous: bool) -> Result<(), &'static str> {
         let outcome = if ambiguous {
             EffectOutcome::Ambiguous
@@ -166,6 +186,7 @@ impl StepMonitor {
             EffectOutcome::Rejected
         };
         let _ = self.observe_single(Input::Resume(outcome))?;
+        self.finish_aborted_lease_release()?;
         debug_assert_eq!(self.machine.state.phase, StepPhase::NeedsReconcile);
         Ok(())
     }
@@ -195,7 +216,7 @@ impl StepMonitor {
         Ok(())
     }
 
-    /// `CommittingTurn -> NeedsReconcile` when a fenced CAS commit fails or is ambiguous.
+    /// `CommittingTurn -> (ReleasingLease ->) NeedsReconcile` when a fenced CAS commit fails or is ambiguous.
     pub(super) fn on_commit_failed(&mut self, ambiguous: bool) -> Result<(), &'static str> {
         let outcome = if ambiguous {
             EffectOutcome::Ambiguous
@@ -203,6 +224,7 @@ impl StepMonitor {
             EffectOutcome::Rejected
         };
         let _ = self.observe_single(Input::Resume(outcome))?;
+        self.finish_aborted_lease_release()?;
         debug_assert_eq!(self.machine.state.phase, StepPhase::NeedsReconcile);
         Ok(())
     }

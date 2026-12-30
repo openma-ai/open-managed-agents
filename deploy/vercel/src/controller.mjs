@@ -23,6 +23,7 @@ import {
   casAcquireLease,
   casCommitRunnerEvents,
   casParkThreadForCalls,
+  casReleaseLease,
   casSettleThread,
   ensureSchema,
   ensureThread,
@@ -30,6 +31,10 @@ import {
   readThreadHead,
   readThreadLease,
 } from "./pg-cas.mjs";
+import {
+  driveIlvmWakeupScheduler,
+  projectWakeupSchedulerMachine,
+} from "./wakeup-port.mjs";
 import { dispatchWasm } from "./wasm-bridge.mjs";
 
 registerDefaultWasmDispatcher(dispatchWasm);
@@ -66,6 +71,8 @@ export async function executeStatelessControllerStep(pool, target, runtimeOpts =
     },
     acquireLease: (expectedEpoch, ownerId, nowMs, ttlMs) =>
       casAcquireLease(pool, key, expectedEpoch, ownerId, nowMs, ttlMs),
+    releaseLease: (ownerId, epoch, nowMs) =>
+      casReleaseLease(pool, key, ownerId, epoch, nowMs),
     readSessionMeta: async () => {
       const metaRes = await pool.query(
         "SELECT s.config_json, v.provider, v.model, v.spec_json FROM sessions s JOIN agent_versions v ON s.workspace_id = v.workspace_id AND s.agent_id = v.agent_id AND s.agent_version = v.version WHERE s.workspace_id = $1 AND s.session_id = $2",
@@ -135,25 +142,79 @@ export async function drainStatelessControllerSteps(pool, target, runtimeOpts = 
 }
 
 /**
- * Scans ready threads in PostgreSQL (`phase = 'idle'` and immediate or due delayed wake)
- * and drains each one. Used by `/internal/controller/tick` & `/internal/vercel/cron-tick`.
+ * Scans ready or stranded threads in PostgreSQL and drives each through the unified Ring 0
+ * ILVM `thread_wakeup_scheduler_v1` state machine (plugging in Vercel's PostgreSQL Port).
+ * Used by `/internal/controller/tick` & `/internal/vercel/cron-tick`.
  */
 export async function tickReadyThreads(pool, runtimeOpts = {}) {
   const nowMs = Date.now();
   const limit = Math.max(1, Math.min(32, Number(runtimeOpts.limit || 16)));
   const readyRes = await pool.query(
-    "SELECT workspace_id, session_id, thread_id FROM session_threads WHERE phase = 'idle' AND ready_kind IN ('immediate', 'delayed') AND wake_at_ms <= $1 ORDER BY wake_at_ms ASC, thread_id ASC LIMIT $2",
+    `SELECT
+       t.workspace_id, t.session_id, t.thread_id, t.phase, t.ready_kind, t.wake_at_ms,
+       t.last_input_seq, t.consumed_input_seq, t.open_calls_count,
+       l.owner_id AS lease_owner_id, l.lease_expires_at_ms AS lease_expires_at_ms
+     FROM session_threads t
+     LEFT JOIN session_thread_leases l
+       ON t.workspace_id = l.workspace_id
+      AND t.session_id = l.session_id
+      AND t.thread_id = l.thread_id
+     WHERE (t.phase = 'idle' AND t.ready_kind IN ('immediate', 'delayed') AND t.wake_at_ms <= $1)
+        OR t.phase = 'running'
+     ORDER BY t.wake_at_ms ASC NULLS FIRST, t.thread_id ASC
+     LIMIT $2`,
     [nowMs, limit],
   );
   const processed = [];
   for (const row of readyRes.rows ?? []) {
-    const outcome = await drainStatelessControllerSteps(pool, row, runtimeOpts);
-    processed.push({
-      workspace_id: row.workspace_id,
-      session_id: row.session_id,
-      thread_id: row.thread_id,
-      outcome,
+    const leaseObj = row.lease_owner_id
+      ? { owner_id: row.lease_owner_id, lease_expires_at_ms: Number(row.lease_expires_at_ms ?? 0) }
+      : null;
+    const schedMachine = projectWakeupSchedulerMachine({
+      head: row,
+      lease: leaseObj,
+      nowMs,
     });
+    if (schedMachine.state.work === "Archived" || schedMachine.state.timer === "Disarmed") {
+      continue;
+    }
+    let outcome = null;
+    await driveIlvmWakeupScheduler({
+      machine: schedMachine,
+      input: { kind: "StartOnAlarmTick" },
+      port: {
+        recoverStrandedRunning: async () => {
+          const openCalls = Number(row.open_calls_count ?? 0);
+          const unconsumed = Number(row.last_input_seq ?? 0) > Number(row.consumed_input_seq ?? 0);
+          const nextReady = openCalls === 0 && unconsumed ? "immediate" : "none";
+          await pool.query(
+            "UPDATE session_threads SET phase = 'idle', ready_kind = $1, wake_at_ms = $2, active_turn_id = NULL, updated_at_ms = $3 WHERE workspace_id = $4 AND session_id = $5 AND thread_id = $6 AND phase = 'running'",
+            [
+              nextReady,
+              nextReady === "immediate" ? nowMs : null,
+              nowMs,
+              row.workspace_id,
+              row.session_id,
+              row.thread_id,
+            ],
+          );
+          return true;
+        },
+        armLivenessTimer: async () => true,
+        enqueueDispatch: async () => {
+          outcome = await drainStatelessControllerSteps(pool, row, runtimeOpts);
+          return true;
+        },
+      },
+    });
+    if (outcome) {
+      processed.push({
+        workspace_id: row.workspace_id,
+        session_id: row.session_id,
+        thread_id: row.thread_id,
+        outcome,
+      });
+    }
   }
   return {
     ok: true,

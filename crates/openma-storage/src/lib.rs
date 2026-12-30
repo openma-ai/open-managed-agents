@@ -150,6 +150,15 @@ pub trait StoragePort: Send + Sync {
         ttl_ms: i64,
     ) -> Result<SessionThreadLease, StorageError>;
 
+    /// Pre-commit fenced lease release gated strictly on `(owner_id, epoch)` (preserves monotonic `epoch`).
+    async fn release_lease(
+        &self,
+        key: &ThreadKey,
+        epoch: u64,
+        owner_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StorageError>;
+
     /// CAS #3: User event append + atomic `applied_seq` / `last_input_seq` / wakeup update.
     async fn append_user_events(
         &self,

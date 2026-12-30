@@ -86,6 +86,16 @@ macro_rules! impl_sqlx_storage {
                 self.cas_renew_lease(key, epoch, owner_id, now_ms, ttl_ms).await
             }
 
+            async fn release_lease(
+                &self,
+                key: &ThreadKey,
+                epoch: u64,
+                owner_id: &str,
+                now_ms: i64,
+            ) -> Result<bool, StorageError> {
+                self.cas_release_lease(key, epoch, owner_id, now_ms).await
+            }
+
             async fn append_user_events(
                 &self,
                 key: &ThreadKey,

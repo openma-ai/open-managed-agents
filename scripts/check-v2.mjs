@@ -153,6 +153,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/kernel/thread_wakeup_scheduler.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::thread_wakeup_scheduler_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/thread_wakeup_scheduler_v1.rs",
+        generatedFile: "thread_wakeup_scheduler_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/thread_wakeup_scheduler_v1_tokio.rs",
+        generatedFile: "thread_wakeup_scheduler_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/thread_wakeup_scheduler_v1.ts",
+        generatedFile: "thread_wakeup_scheduler_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/kernel/cold_offload_pipeline.ilvm",
     emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::cold_offload_pipeline_v1"],
     files: [
@@ -422,6 +440,7 @@ function checkSharedHostPortsZeroDrift() {
     "episode-step-fsm.mjs",
     "cold-offload-fsm.mjs",
     "jwks-cache-fsm.mjs",
+    "wakeup-scheduler-fsm.mjs",
     "controller-loop.mjs",
   ]) {
     const expected = readFileSync(join(ROOT, "deploy/shared", filename), "utf8");
@@ -454,6 +473,10 @@ function checkSharedHostPortsZeroDrift() {
     [
       "deploy/shared/generated/jwks_key_cache_v1.ts",
       "deploy/shared/jwks-cache-fsm.mjs",
+    ],
+    [
+      "deploy/shared/generated/thread_wakeup_scheduler_v1.ts",
+      "deploy/shared/wakeup-scheduler-fsm.mjs",
     ],
   ]) {
     const tsSrc = readFileSync(join(ROOT, tsRel), "utf8");
@@ -666,10 +689,17 @@ function checkIlvmZeroDrift() {
       "(a.grader_shield == 0 && !a.workspace_mutated_by_grader && !a.double_billed && a.grader_depth <= 1 && a.ends_emitted + a.stale_aborts <= a.starts_emitted) && (b.child_shield <= b.parent_shield && b.child_depth <= 1 && !b.primary_archived)",
     );
     runComposeProof(
+      "Cross-Module: Kernel EpisodeStep x ThreadWakeupScheduler",
+      "spec/protocols/kernel/episode_step.ilvm",
+      "spec/protocols/kernel/thread_wakeup_scheduler.ilvm",
+      50000,
+      "((a.phase == Settled || a.phase == Interrupted) => (a.lease == Free)) && ((b.work == ReadyImmediate || b.work == ReadyDelayed || b.work == RunningCommit) => (b.timer == ArmedLiveness || b.dispatch_in_flight)) && ((b.work == Archived) => (b.timer == Disarmed && !b.dispatch_in_flight))",
+    );
+    runComposeProof(
       "Cross-Module: Kernel EpisodeStep x ThreadEventLog",
       "spec/protocols/kernel/episode_step.ilvm",
       "spec/protocols/kernel/thread_event_log.ilvm",
-      400000,
+      500000,
       "(!(a.ambiguous_pending && a.lease == Held)) && ((a.phase == Settled || a.phase == ParkedForCalls || a.phase == SuspendedForAuth || a.phase == Interrupted) => (a.lease == Free)) && ((b.phase == Terminated) => (b.lease == Free && b.open_calls == 0))",
     );
     runComposeProof(

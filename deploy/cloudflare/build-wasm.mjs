@@ -45,10 +45,11 @@ if (!existsSync(dstWasm) || !readFileSync(dstWasm).equals(wasmBytes)) {
 for (const [tsRel, mjsName] of [
   ["deploy/shared/generated/episode_step_v1.ts", "episode-step-fsm.mjs"],
   ["deploy/shared/generated/cold_offload_pipeline_v1.ts", "cold-offload-fsm.mjs"],
+  ["deploy/shared/generated/thread_wakeup_scheduler_v1.ts", "wakeup-scheduler-fsm.mjs"],
 ]) {
   const tsSrc = readFileSync(resolve(ROOT, tsRel), "utf8");
   const mjsSrc =
-    `// @generated via Node \`stripTypeScriptTypes\` from \`${tsRel}\` (ILVM zero-drift).\n` +
+    `// @generated via Node stripTypeScriptTypes from ${tsRel} (ILVM zero-drift).\n` +
     stripTypeScriptTypes(tsSrc, { mode: "strip" });
   const sharedPath = resolve(ROOT, "deploy/shared", mjsName);
   if (!existsSync(sharedPath) || readFileSync(sharedPath, "utf8") !== mjsSrc) {
@@ -69,6 +70,7 @@ for (const filename of [
   "episode-step-fsm.mjs",
   "cold-offload-fsm.mjs",
   "jwks-cache-fsm.mjs",
+  "wakeup-scheduler-fsm.mjs",
   "controller-loop.mjs",
 ]) {
   const sharedSrc = readFileSync(resolve(ROOT, "deploy/shared", filename), "utf8");

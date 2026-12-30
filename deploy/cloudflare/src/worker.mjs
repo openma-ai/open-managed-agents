@@ -47,7 +47,11 @@ import {
 } from "./hot-store.mjs";
 import { createHttpPort } from "./http-port.mjs";
 import { createKernelApp, errorResp, jsonResp, nextId } from "./kernel-app.mjs";
-import { createCloudflareWakeupPort } from "./wakeup-port.mjs";
+import {
+  createCloudflareWakeupPort,
+  driveIlvmWakeupScheduler,
+  projectWakeupSchedulerMachine,
+} from "./wakeup-port.mjs";
 import { dispatchWasm, getWasmStats } from "./wasm-bridge.mjs";
 
 registerDefaultWasmDispatcher(dispatchWasm);
@@ -322,18 +326,39 @@ export class SessionDO {
             nowMs,
           );
 
+          const curLease = await readThreadLease(this.doDb, wsId, sessId, threadId);
           let queueEnqueued = false;
-          if (this.env.COMPUTE_OFFLOAD) {
-            await this.env.COMPUTE_OFFLOAD.send({
-              workspace_id: wsId,
-              session_id: sessId,
-              thread_id: threadId,
-              reason: body.reason || "user_events_ingress",
-              enqueued_at_ms: nowMs,
+          let armedAtMs = null;
+          const wakeMachine = projectWakeupSchedulerMachine({
+            head: preHead || { phase: "idle", ready_kind: "none" },
+            lease: curLease,
+            nowMs,
+          });
+          if (wakeMachine.state.work !== "Archived") {
+            await driveIlvmWakeupScheduler({
+              machine: wakeMachine,
+              input: { kind: "StartOnUserInput" },
+              port: {
+                armLivenessTimer: async () => {
+                  armedAtMs = nowMs + 5_000;
+                  await this.ctx.storage.setAlarm(armedAtMs);
+                  return true;
+                },
+                enqueueDispatch: async () => {
+                  if (!this.env.COMPUTE_OFFLOAD) return false;
+                  await this.env.COMPUTE_OFFLOAD.send({
+                    workspace_id: wsId,
+                    session_id: sessId,
+                    thread_id: threadId,
+                    reason: body.reason || "user_events_ingress",
+                    enqueued_at_ms: nowMs,
+                  });
+                  queueEnqueued = true;
+                  return true;
+                },
+              },
             });
-            queueEnqueued = true;
           }
-          await this.ctx.storage.setAlarm(nowMs + 5_000);
 
           return jsonResp({
             head: appended.head,
@@ -342,7 +367,8 @@ export class SessionDO {
               shard: "session_do_sqlite",
               queue_enqueued: queueEnqueued,
               do_burst_ms: Number((performance.now() - t0).toFixed(3)),
-              alarm_armed_ms: 5_000,
+              alarm_armed_ms: armedAtMs ? armedAtMs - nowMs : 0,
+              ilvm_scheduler: "thread_wakeup_scheduler_v1",
             },
           });
         }
@@ -392,14 +418,39 @@ export class SessionDO {
             Number(body.consumed_input_seq),
             nowMs,
           );
+          const settleMachine = projectWakeupSchedulerMachine({
+            head: { phase: "running", ready_kind: "none" },
+            lease: { owner_id: String(body.owner_id), lease_expires_at_ms: nowMs + 60_000 },
+            nowMs,
+            dispatchInFlight: true,
+          });
           if (head?.ready_kind === "immediate") {
-            await this.ctx.storage.setAlarm(nowMs + 10_000);
+            await driveIlvmWakeupScheduler({
+              machine: settleMachine,
+              input: { kind: "StartOnSettleReadyImmediate" },
+              port: {
+                armLivenessTimer: async () => {
+                  await this.ctx.storage.setAlarm(nowMs + 10_000);
+                  return true;
+                },
+                // Queue self-chaining runs in the `queue()` consumer with chain_depth tracking.
+                enqueueDispatch: async () => true,
+              },
+            });
           } else if (head?.ready_kind === "delayed") {
             await this.ctx.storage.setAlarm(
               Math.max(nowMs + 1_000, Number(head.wake_at_ms ?? nowMs + 10_000)),
             );
           } else if (head?.ready_kind === "none") {
-            await this.scheduleDormantFreezeAlarmIfConfigured(nowMs);
+            const wantDormantFreeze =
+              resolveDormantFreezeAfterMs(this.env) !== null && Boolean(resolveBlobPort(this.env));
+            await driveIlvmWakeupScheduler({
+              machine: settleMachine,
+              input: { kind: "StartOnSettleQuiescent", want_dormant_freeze: wantDormantFreeze },
+              port: {
+                armDormantFreezeTimer: async () => this.scheduleDormantFreezeAlarmIfConfigured(nowMs),
+              },
+            });
           }
           return jsonResp({ head });
         }
@@ -659,51 +710,91 @@ export class SessionDO {
         const clamped = Math.max(nowMs + 1_000, ts);
         nextAlarmAt = nextAlarmAt === null ? clamped : Math.min(nextAlarmAt, clamped);
       };
+      const idleAfterMs = resolveDormantFreezeAfterMs(this.env);
+      const blobPort = resolveBlobPort(this.env);
 
+      // Drive every local thread uniformly through the Ring 0 ILVM `thread_wakeup_scheduler_v1`
+      // state machine by plugging in this SessionDO's thin SQLite + Queue + Alarm Port.
       for (const t of localThreads) {
-        const leaseActive =
-          Boolean(t.lease_owner_id) && Number(t.lease_expires_at_ms ?? 0) > nowMs;
-
-        // Recover any thread stranded in `phase = 'running'` after a worker crashed
-        // between `CommitRunnerTurn` and `FinalizeSettle` once its lease has expired.
-        if (t.phase === "running" && !leaseActive) {
-          const hasUnconsumed = Number(t.last_input_seq ?? 0) > Number(t.consumed_input_seq ?? 0);
-          const nextReady =
-            Number(t.open_calls_count ?? 0) === 0 && hasUnconsumed ? "immediate" : "none";
-          await this.doDb
-            .prepare(
-              "UPDATE session_threads SET phase = 'idle', ready_kind = ?, wake_at_ms = ?, active_turn_id = NULL, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND phase = 'running'",
-            )
-            .bind(
-              nextReady,
-              nextReady === "immediate" ? nowMs : null,
-              nowMs,
-              String(t.workspace_id),
-              String(t.session_id),
-              String(t.thread_id),
-            )
-            .run();
-          t.phase = "idle";
-          t.ready_kind = nextReady;
-          t.wake_at_ms = nextReady === "immediate" ? nowMs : null;
-        }
-
-        if (t.phase === "running") {
-          // Worker actively committing; keep alarm alive until lease expiry or next check.
-          bumpAlarm(Math.min(Number(t.lease_expires_at_ms ?? nowMs + 10_000) + 1_000, nowMs + 10_000));
-          continue;
-        }
+        const leaseObj = t.lease_owner_id
+          ? { owner_id: t.lease_owner_id, lease_expires_at_ms: Number(t.lease_expires_at_ms ?? 0) }
+          : null;
 
         if (
           t.phase === "idle" &&
-          (t.ready_kind === "immediate" ||
-            (t.ready_kind === "delayed" && Number(t.wake_at_ms ?? Infinity) <= nowMs))
+          t.ready_kind === "delayed" &&
+          Number(t.wake_at_ms ?? Infinity) > nowMs
         ) {
-          if (leaseActive) {
-            // An active queue worker already holds the lease — don't spam duplicate queue jobs.
-            bumpAlarm(Math.min(Number(t.lease_expires_at_ms) + 1_000, nowMs + 15_000));
-          } else {
-            if (this.env.COMPUTE_OFFLOAD) {
+          bumpAlarm(Number(t.wake_at_ms));
+          continue;
+        }
+
+        const appliedSeq = Number(t.applied_seq ?? 0);
+        const archivedSeq = Number(t.archived_seq ?? 0);
+        const settledSeq = Number(t.settled_seq ?? 0);
+        const callsSettledSeq = Number(t.calls_settled_seq ?? 0);
+        const openCalls = Number(t.open_calls_count ?? 0);
+        const unconsumed = Number(t.last_input_seq ?? 0) > Number(t.consumed_input_seq ?? 0);
+        const eligibleDormantFreeze =
+          idleAfterMs !== null &&
+          Boolean(blobPort) &&
+          t.phase === "idle" &&
+          t.ready_kind === "none" &&
+          openCalls === 0 &&
+          !unconsumed &&
+          appliedSeq > archivedSeq &&
+          settledSeq === appliedSeq &&
+          callsSettledSeq === appliedSeq;
+
+        if (eligibleDormantFreeze) {
+          const freezeAt = Number(t.updated_at_ms ?? 0) + idleAfterMs;
+          if (nowMs < freezeAt) {
+            bumpAlarm(freezeAt);
+            continue;
+          }
+        }
+
+        const schedMachine = projectWakeupSchedulerMachine({
+          head: t,
+          lease: leaseObj,
+          nowMs,
+          timer: eligibleDormantFreeze ? "ArmedDormantFreeze" : "Disarmed",
+        });
+        if (schedMachine.state.work === "Archived" || schedMachine.state.timer === "Disarmed") {
+          continue;
+        }
+
+        await driveIlvmWakeupScheduler({
+          machine: schedMachine,
+          input: { kind: "StartOnAlarmTick" },
+          port: {
+            recoverStrandedRunning: async () => {
+              const nextReady = openCalls === 0 && unconsumed ? "immediate" : "none";
+              await this.doDb
+                .prepare(
+                  "UPDATE session_threads SET phase = 'idle', ready_kind = ?, wake_at_ms = ?, active_turn_id = NULL, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND phase = 'running'",
+                )
+                .bind(
+                  nextReady,
+                  nextReady === "immediate" ? nowMs : null,
+                  nowMs,
+                  String(t.workspace_id),
+                  String(t.session_id),
+                  String(t.thread_id),
+                )
+                .run();
+              return true;
+            },
+            armLivenessTimer: async (state) => {
+              const targetTs =
+                state.lease === "Active" && leaseObj
+                  ? Math.min(leaseObj.lease_expires_at_ms + 1_000, nowMs + 15_000)
+                  : nowMs + 10_000;
+              bumpAlarm(targetTs);
+              return true;
+            },
+            enqueueDispatch: async () => {
+              if (!this.env.COMPUTE_OFFLOAD) return false;
               await this.env.COMPUTE_OFFLOAD.send({
                 workspace_id: String(t.workspace_id),
                 session_id: String(t.session_id),
@@ -711,82 +802,47 @@ export class SessionDO {
                 reason: "do_alarm_liveness_recovery",
                 enqueued_at_ms: nowMs,
               });
-            }
-            bumpAlarm(nowMs + 10_000);
-          }
-          continue;
-        }
-
-        if (t.phase === "idle" && t.ready_kind === "delayed") {
-          bumpAlarm(Number(t.wake_at_ms ?? nowMs + 10_000));
-        }
+              return true;
+            },
+            freezeDormantThread: async () => {
+              if (!blobPort) return false;
+              const key = {
+                workspaceId: String(t.workspace_id),
+                sessionId: String(t.session_id),
+                threadId: String(t.thread_id),
+              };
+              try {
+                await offloadThreadEvents({
+                  blobPort,
+                  head: t,
+                  mode: "freeze",
+                  nowMs,
+                  dispatchWasm,
+                  loadHotEvents: async (afterSeq) => {
+                    const { results } = await this.doDb
+                      .prepare(
+                        "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
+                      )
+                      .bind(key.workspaceId, key.sessionId, key.threadId, afterSeq)
+                      .all();
+                    return (results ?? []).map(parseEventRow);
+                  },
+                  commitArchiveWatermark: (exp, next, manifestKey, isFreeze, ts) =>
+                    casCommitArchiveWatermark(this.doDb, key, exp, next, manifestKey, isFreeze, ts),
+                  gcArchivedEvents: () => gcArchivedEvents(this.doDb, key),
+                });
+                return true;
+              } catch (err) {
+                console.error("SessionDO dormant freeze failed (will stay hot safely):", err);
+                return false;
+              }
+            },
+          },
+        });
       }
 
       if (nextAlarmAt !== null) {
         await this.ctx.storage.setAlarm(nextAlarmAt);
-        return;
-      }
-
-      // 2. All local threads are quiescent! If R2/S3 BlobPort & dormant freeze threshold are configured,
-      //    freeze idle threads down to 0 hot SQL rows and disarm the DO alarm completely ($0 idle cost!).
-      const idleAfterMs = resolveDormantFreezeAfterMs(this.env);
-      const blobPort = resolveBlobPort(this.env);
-      if (idleAfterMs !== null && blobPort) {
-        let nextFreezeAt = null;
-        for (const t of localThreads) {
-          const appliedSeq = Number(t.applied_seq ?? 0);
-          const archivedSeq = Number(t.archived_seq ?? 0);
-          const settledSeq = Number(t.settled_seq ?? 0);
-          const callsSettledSeq = Number(t.calls_settled_seq ?? 0);
-          const openCalls = Number(t.open_calls_count ?? 0);
-          const unconsumed = Number(t.last_input_seq ?? 0) > Number(t.consumed_input_seq ?? 0);
-          if (
-            t.phase !== "idle" ||
-            openCalls > 0 ||
-            unconsumed ||
-            appliedSeq <= archivedSeq ||
-            settledSeq !== appliedSeq ||
-            callsSettledSeq !== appliedSeq
-          ) {
-            continue;
-          }
-          const freezeAt = Number(t.updated_at_ms ?? 0) + idleAfterMs;
-          if (nowMs >= freezeAt) {
-            const key = {
-              workspaceId: String(t.workspace_id),
-              sessionId: String(t.session_id),
-              threadId: String(t.thread_id),
-            };
-            try {
-              await offloadThreadEvents({
-                blobPort,
-                head: t,
-                mode: "freeze",
-                nowMs,
-                dispatchWasm,
-                loadHotEvents: async (afterSeq) => {
-                  const { results } = await this.doDb
-                    .prepare(
-                      "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
-                    )
-                    .bind(key.workspaceId, key.sessionId, key.threadId, afterSeq)
-                    .all();
-                  return (results ?? []).map(parseEventRow);
-                },
-                commitArchiveWatermark: (exp, next, manifestKey, isFreeze, ts) =>
-                  casCommitArchiveWatermark(this.doDb, key, exp, next, manifestKey, isFreeze, ts),
-                gcArchivedEvents: () => gcArchivedEvents(this.doDb, key),
-              });
-            } catch (err) {
-              console.error("SessionDO dormant freeze failed (will stay hot safely):", err);
-            }
-          } else {
-            nextFreezeAt = nextFreezeAt === null ? freezeAt : Math.min(nextFreezeAt, freezeAt);
-          }
-        }
-        if (nextFreezeAt !== null) {
-          await this.ctx.storage.setAlarm(nextFreezeAt);
-        }
       }
       return;
     }

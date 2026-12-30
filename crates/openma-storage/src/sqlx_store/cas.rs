@@ -183,6 +183,28 @@ macro_rules! impl_sqlx_cas_methods {
                 Ok(lease)
             }
 
+            pub(super) async fn cas_release_lease(
+                &self,
+                key: &ThreadKey,
+                epoch: u64,
+                owner_id: &str,
+                now_ms: i64,
+            ) -> Result<bool, StorageError> {
+                let sql = render_cas_sql($dialect, CasStatementKind::ReleaseLeaseOnSettle);
+                let res = sqlx::query(&sql)
+                    .bind(now_ms)
+                    .bind(now_ms)
+                    .bind(&key.workspace_id)
+                    .bind(&key.session_id)
+                    .bind(&key.thread_id)
+                    .bind(epoch as i64)
+                    .bind(owner_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_db_err)?;
+                Ok(res.rows_affected() == 1)
+            }
+
             pub(super) async fn cas_append_user_events(
                 &self,
                 key: &ThreadKey,

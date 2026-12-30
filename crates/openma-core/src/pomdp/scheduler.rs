@@ -1256,7 +1256,7 @@ pub fn classify_action_effect_and_scope(
                 .unwrap_or(".");
             (ActionEffectClass::Epistemic, ActionScope::read_path(p))
         }
-        "grep" | "glob" | "search_files" => {
+        "grep" | "grep_search" | "glob" | "glob_files" | "search_files" => {
             let scope = params
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -1273,6 +1273,10 @@ pub fn classify_action_effect_and_scope(
             (ActionEffectClass::Pragmatic, scope)
         }
         "tool_search" => (ActionEffectClass::Epistemic, ActionScope::exclusive_epoch()),
+        "ask_user" => (
+            ActionEffectClass::ExternalMutating,
+            ActionScope::exclusive_epoch(),
+        ),
         "verify_command" | "submit_outcome_verdict" => {
             (ActionEffectClass::Epistemic, ActionScope::pure_read_all())
         }

@@ -1310,7 +1310,9 @@ async function main() {
   assert.equal(cfProxyBody.workspace_id, "ws_cf_bff");
 
   // 15. Verify Cloud ILVM `episode_step_v1` Multi-Turn Inline Tool Execution (live env-bond-ts + SSRF web_fetch!)
-  const { drainIlvmControllerSteps, executeIlvmEpisodeStep } = await import("./src/controller-loop.mjs");
+  const { buildProjectedBelief, drainIlvmControllerSteps, executeIlvmEpisodeStep } = await import(
+    "./src/controller-loop.mjs"
+  );
   const { createHttpPort } = await import("./src/http-port.mjs");
   const { dispatchWasm } = await import("./src/wasm-bridge.mjs");
   const { InMemorySandboxAdapter, startNodeEnvBondServer } = await import(
@@ -1463,8 +1465,262 @@ async function main() {
     await sidecar.close();
   }
 
+  // 16. Verify Cloud L0 Micro-Compaction, Lossless Mabox Spill-to-File, SOTA Tools & Opt-In `ask_user`
+  {
+    const bigStdout = Array.from({ length: 260 }, (_, i) => `row-${String(i + 1).padStart(3, "0")}: payload-line`).join(
+      "\n",
+    );
+    const sampleEvents = [
+      { thread_seq: 1, event_id: "e1", event_type: "user.message", payload: { text: "inspect" } },
+      {
+        thread_seq: 2,
+        event_id: "e2",
+        event_type: "agent.tool_result",
+        payload: {
+          call_id: "old_big",
+          name: "bash",
+          observation: {
+            Deterministic: {
+              action_id: "old_big",
+              payload: { exit_code: 0, stdout: bigStdout, output_file: "/tmp/oma-tool-outputs/old_big.txt" },
+              cost_picodollars: 0,
+            },
+          },
+        },
+      },
+      ...Array.from({ length: 8 }, (_, i) => ({
+        thread_seq: 3 + i,
+        event_id: `e${3 + i}`,
+        event_type: "agent.tool_result",
+        payload: {
+          call_id: `recent_${i}`,
+          name: "bash",
+          observation: {
+            Deterministic: {
+              action_id: `recent_${i}`,
+              payload: { exit_code: 0, stdout: i === 7 ? bigStdout : "ok" },
+              cost_picodollars: 0,
+            },
+          },
+        },
+      })),
+    ];
+    const defaultBelief = buildProjectedBelief("main", sampleEvents, "inspect", {
+      max_steps: 10,
+      spent_steps: 1,
+      max_cost_picodollars: 1_000_000,
+      spent_cost_picodollars: 0,
+    });
+    assert.equal(defaultBelief.projected_context.enable_ask_user, undefined, "ask_user must NOT be default");
+    const oldObs = defaultBelief.projected_context.events[1].payload.observation.Deterministic.payload;
+    assert.equal(oldObs._micro_compacted, true, "older >4KB tool_result must be L0 micro-compacted");
+    assert.equal(oldObs.output_file, "/tmp/oma-tool-outputs/old_big.txt");
+    const recentObs = defaultBelief.projected_context.events[9].payload.observation.Deterministic.payload;
+    assert.equal(recentObs._micro_compacted, undefined, "newest 8 events must stay verbatim");
+    assert.equal(recentObs.stdout, bigStdout);
+
+    const optInBelief = buildProjectedBelief(
+      "main",
+      sampleEvents,
+      "inspect",
+      defaultBelief.remaining_budget,
+      { enable_ask_user: true },
+    );
+    assert.equal(optInBelief.projected_context.enable_ask_user, true);
+
+    // Full Mabox spill + read_file slice + apply_patch + opt-in ask_user park cycle
+    const mbxDb = env.DB;
+    const mbxKey = { workspaceId: "default", sessionId: "sess_cf_mabox_sota", threadId: "main" };
+    await ensureThread(mbxDb, mbxKey.workspaceId, mbxKey.sessionId, mbxKey.threadId, Date.now());
+    await casAppendUserEvents(
+      mbxDb,
+      mbxKey,
+      0,
+      [
+        {
+          event_id: "ev_mbx_u1",
+          event_type: "user.message",
+          is_user_input: true,
+          payload: { text: "Run big cmd, slice output, patch app.py, then ask user" },
+          created_at_ms: Date.now(),
+        },
+      ],
+      Date.now(),
+    );
+
+    const virtualFs = new Map([["/app/app.py", "x = 1\ny = 2\n"]]);
+    let mbxLlmCalls = 0;
+    const mbxFetch = async (url, init) => {
+      const u = new URL(String(url));
+      if (u.origin === "https://mabox.stub") {
+        if (u.pathname === "/v1/command") {
+          return new Response(JSON.stringify({ revision: 1 }), { status: 200 });
+        }
+        if (u.pathname === "/v1/exec") {
+          return new Response(
+            JSON.stringify({
+              phase: "Succeeded",
+              result: {
+                exit_code: 0,
+                stdout: Array.from(new TextEncoder().encode(bigStdout)),
+                stderr: [],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.pathname.endsWith("/fs")) {
+          const p = u.searchParams.get("path");
+          if (init?.method === "PUT") {
+            const bytes = init.body instanceof Uint8Array ? init.body : new TextEncoder().encode(String(init.body || ""));
+            virtualFs.set(p, new TextDecoder().decode(bytes));
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
+          if (!virtualFs.has(p)) return new Response("not found", { status: 404 });
+          return new Response(virtualFs.get(p), { status: 200 });
+        }
+      }
+      mbxLlmCalls += 1;
+      const reqJson = JSON.parse(String(init?.body || "{}"));
+      const toolNames = (reqJson.tools || []).map((t) => t.name);
+      assert.ok(toolNames.includes("edit_file") && toolNames.includes("apply_patch"));
+      assert.ok(toolNames.includes("grep_search") && toolNames.includes("glob_files"));
+      assert.ok(toolNames.includes("ask_user"), "opt-in enable_ask_user must expose ask_user");
+
+      if (mbxLlmCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            id: "msg_mbx_1",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            stop_reason: "tool_use",
+            usage: { input_tokens: 10, output_tokens: 10 },
+            content: [{ type: "tool_use", id: "tu_big", name: "bash", input: { command: "seq 1 260" } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (mbxLlmCalls === 2) {
+        const lastMsgText = JSON.stringify(reqJson.messages.at(-1));
+        assert.ok(lastMsgText.includes("/tmp/oma-tool-outputs/tu_big.txt"), "must report spilled output_file");
+        assert.equal(virtualFs.get("/tmp/oma-tool-outputs/tu_big.txt"), bigStdout, "must spill lossless full output");
+        return new Response(
+          JSON.stringify({
+            id: "msg_mbx_2",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            stop_reason: "tool_use",
+            usage: { input_tokens: 20, output_tokens: 20 },
+            content: [
+              {
+                type: "tool_use",
+                id: "tu_slice",
+                name: "read_file",
+                input: { path: "/tmp/oma-tool-outputs/tu_big.txt", start_line: 100, end_line: 101 },
+              },
+              {
+                type: "tool_use",
+                id: "tu_patch",
+                name: "apply_patch",
+                input: {
+                  patch: "*** Begin Patch\n*** Update File: app.py\n@@\n x = 1\n-y = 2\n+y = 99\n*** End Patch",
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      const lastMsgText = JSON.stringify(reqJson.messages.at(-1));
+      assert.ok(lastMsgText.includes(" 100| row-100: payload-line"));
+      assert.equal(virtualFs.get("/app/app.py"), "x = 1\ny = 99\n");
+      return new Response(
+        JSON.stringify({
+          id: "msg_mbx_3",
+          type: "message",
+          role: "assistant",
+          model: "claude-sonnet-4-6",
+          stop_reason: "tool_use",
+          usage: { input_tokens: 15, output_tokens: 10 },
+          content: [
+            {
+              type: "tool_use",
+              id: "tu_ask",
+              name: "ask_user",
+              input: { question: "Deploy patched app.py?", options: ["yes", "no"] },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const mbxBackend = {
+      ensureThread: (ts) => ensureThread(mbxDb, mbxKey.workspaceId, mbxKey.sessionId, mbxKey.threadId, ts),
+      readThreadHeadAndLease: async () => ({
+        head: await readThreadHead(mbxDb, mbxKey.workspaceId, mbxKey.sessionId, mbxKey.threadId),
+        lease: await readThreadLease(mbxDb, mbxKey.workspaceId, mbxKey.sessionId, mbxKey.threadId),
+      }),
+      acquireLease: (exp, owner, ts, ttl) => casAcquireLease(mbxDb, mbxKey, exp, owner, ts, ttl),
+      readSessionMeta: async () => ({
+        config_json: JSON.stringify({
+          shield_level: "Standard",
+          mabox_sandbox_id: "sbx_test",
+          workdir: "/app",
+          enable_ask_user: true,
+        }),
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        spec_json: JSON.stringify({ stream: false }),
+      }),
+      listHotEvents: async (afterSeq) => {
+        const { results } = await mbxDb
+          .prepare(
+            "SELECT workspace_id, session_id, thread_id, thread_seq, event_id, event_type, dedupe_key, payload_json, created_at_ms FROM session_events WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND thread_seq > ? ORDER BY thread_seq ASC",
+          )
+          .bind(mbxKey.workspaceId, mbxKey.sessionId, mbxKey.threadId, afterSeq)
+          .all();
+        return (results ?? []).map((r) => ({
+          ...r,
+          thread_seq: Number(r.thread_seq),
+          payload: decodeStoredEventPayload(r.payload_json),
+        }));
+      },
+      insertUsageEvent: async () => {},
+      commitRunnerEvents: (owner, epoch, evs, opts) =>
+        casCommitRunnerEvents(mbxDb, mbxKey, owner, epoch, evs, opts),
+      parkThreadForCalls: (owner, epoch, app, cons, open, ts) =>
+        casParkThreadForCalls(mbxDb, mbxKey, owner, epoch, app, cons, open, ts),
+      settleThread: (owner, epoch, app, cons, ts) =>
+        casSettleThread(mbxDb, mbxKey, owner, epoch, app, cons, ts),
+    };
+
+    const mbxHttpPort = createHttpPort({ maxAttempts: 1, defaultTimeoutMs: 5000, maxInFlight: 4 });
+    const mbxDrain = await drainIlvmControllerSteps(
+      () =>
+        executeIlvmEpisodeStep({
+          key: mbxKey,
+          backend: mbxBackend,
+          dispatchWasm,
+          httpPort: mbxHttpPort,
+          fetchImpl: mbxFetch,
+          env: {
+            ANTHROPIC_API_KEY: "sk-ant-test-mabox",
+            OPENMA_MABOX_ENDPOINT: "https://mabox.stub",
+          },
+          runtimeLabel: "cf-mabox-sota-test",
+        }),
+      4,
+    );
+    assert.equal(mbxLlmCalls, 3);
+    assert.equal(mbxDrain.phase, "requires_action", "opt-in ask_user must park cleanly in requires_action");
+    assert.equal(mbxDrain.parked_for_calls, 1);
+  }
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok`,
   );
 }
 

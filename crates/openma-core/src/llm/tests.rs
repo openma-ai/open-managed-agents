@@ -336,3 +336,71 @@ fn preserves_anthropic_inline_tool_input_and_openai_responses_output_item_done()
         other => panic!("expected InvokeAction, got {other:?}"),
     }
 }
+
+#[test]
+fn sota_tool_registry_exposes_coding_tools_and_keeps_ask_user_opt_in() {
+    let base_belief = sample_belief("inspect workspace");
+    let default_reg = DynamicToolRegistry::from_belief(&base_belief);
+    let default_names: Vec<String> = default_reg
+        .to_openai_tools()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    for expected in [
+        "list_dir",
+        "read_file",
+        "grep_search",
+        "glob_files",
+        "edit_file",
+        "apply_patch",
+        "write_file",
+        "bash",
+    ] {
+        assert!(
+            default_names.iter().any(|n| n == expected),
+            "missing default SOTA tool `{expected}` in {default_names:?}"
+        );
+    }
+    assert!(
+        !default_names.iter().any(|n| n == "ask_user"),
+        "ask_user must NOT be exposed by default"
+    );
+
+    // Explicit opt-in exposes ask_user as ExternalMutating
+    let mut ask_belief = sample_belief("clarify requirements");
+    ask_belief.projected_context["enable_ask_user"] = serde_json::json!(true);
+    let ask_reg = DynamicToolRegistry::from_belief(&ask_belief);
+    let ask_names: Vec<String> = ask_reg
+        .to_openai_tools()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(ask_names.iter().any(|n| n == "ask_user"));
+    let act = ask_reg.resolve_wire_action(
+        "call_ask_1".into(),
+        "ask_user",
+        serde_json::json!({ "question": "Proceed?" }),
+    );
+    assert_eq!(act.effect_class, ActionEffectClass::ExternalMutating);
+
+    // Outcome grader stays strictly read-only even if enable_ask_user is set
+    let mut grader_belief = sample_belief("grade outcome");
+    grader_belief.projected_context["outcome_grader_mode"] = serde_json::json!(true);
+    grader_belief.projected_context["enable_ask_user"] = serde_json::json!(true);
+    let grader_reg = DynamicToolRegistry::from_belief(&grader_belief);
+    let grader_names: Vec<String> = grader_reg
+        .to_openai_tools()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        grader_names,
+        vec!["list_dir", "read_file", "grep_search", "glob_files"]
+    );
+}

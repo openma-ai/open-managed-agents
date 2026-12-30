@@ -76,6 +76,9 @@ impl EpisodeController {
         if action.kind == "tool_search" {
             return self.dispatch_tool_search_action(ctx, action).await;
         }
+        if action.kind == "ask_user" {
+            return self.dispatch_custom_tool_action(ctx, action).await;
+        }
         if action.kind == "mcp_call" {
             return self.dispatch_mcp_single_action(ctx, action).await;
         }
@@ -295,7 +298,54 @@ impl EpisodeController {
         ctx: &mut StepDispatchCtx<'_>,
         action: Action,
     ) -> StepDispatchOutcome {
-        let obs = self.execute_server_tool_action(ctx.key, &action).await;
+        let mut obs = self.execute_server_tool_action(ctx.key, &action).await;
+        // Losslessly offload oversized web_fetch/web_search responses to `.openma/tool-outputs/`.
+        if let Observation::Deterministic {
+            ref mut payload, ..
+        } = obs
+            && let Some(raw_text) = payload
+                .get("output")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        {
+            let decision = openma_core::tools::evaluate_tool_output_spill(
+                &raw_text,
+                &action.id,
+                ".openma/tool-outputs",
+                &openma_core::tools::ToolOutputSpillPolicy::default(),
+            );
+            if let openma_core::tools::ToolOutputSpillDecision::SpillToFile {
+                output_file,
+                full_content,
+                preview,
+                total_bytes,
+                total_lines,
+                ..
+            } = decision
+            {
+                let write_act = Action {
+                    id: format!("spill_{}", action.id),
+                    kind: "write_file".to_string(),
+                    effect_class: ActionEffectClass::Pragmatic,
+                    estimated_cost_picodollars: 0,
+                    params: serde_json::json!({
+                        "path": output_file,
+                        "content": full_content,
+                    }),
+                };
+                let write_obs = ctx
+                    .env_bond
+                    .step_async(&write_act, self.config.command_timeout)
+                    .await;
+                if matches!(write_obs, Observation::Deterministic { .. }) {
+                    payload["output"] = serde_json::Value::String(preview);
+                    payload["offloaded_to_file"] = serde_json::Value::Bool(true);
+                    payload["output_file"] = serde_json::Value::String(output_file);
+                    payload["total_bytes"] = serde_json::json!(total_bytes);
+                    payload["total_lines"] = serde_json::json!(total_lines);
+                }
+            }
+        }
         let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
         if ctx.step_monitor.on_inline_tools_executed().is_err() {
             let _ = ctx.env_bond.release_and_tombstone();
@@ -574,6 +624,207 @@ impl EpisodeController {
             return StepDispatchOutcome::EarlyReturn;
         }
         StepDispatchOutcome::Continue
+    }
+
+    /// Parks interactive opt-in tools (such as `ask_user`) via `agent.custom_tool_use` +
+    /// Cold Hibernation (`RequiresAction` / `park_thread_for_calls`), waking cleanly when the
+    /// client posts `user.custom_tool_result`.
+    async fn dispatch_custom_tool_action(
+        &self,
+        ctx: &mut StepDispatchCtx<'_>,
+        action: Action,
+    ) -> StepDispatchOutcome {
+        let doorbell_rx = self
+            .doorbell
+            .subscribe(&ctx.key.workspace_id, &ctx.key.session_id)
+            .await;
+        let t_call = self.now_ms();
+        let use_ev = NewEventInput {
+            event_id: self.next_ev_id("ctu"),
+            event_type: "agent.custom_tool_use".to_string(),
+            dedupe_key: None,
+            payload: serde_json::json!({
+                "call_id": action.id,
+                "name": action.kind,
+                "tool_name": action.kind,
+                "input": action.params,
+                "effect_class": action.effect_class,
+            }),
+            is_user_input: false,
+            created_at_ms: t_call,
+        };
+        if self
+            .commit_with_steering_refresh(
+                ctx.key,
+                ctx.epoch,
+                ctx.applied_seq,
+                ctx.cached_events,
+                &[use_ev],
+                |seq| ThreadHeadPatch {
+                    expected_applied_seq: seq,
+                    next_settled_seq: None,
+                    next_calls_settled_seq: None,
+                    next_consumed_input_seq: Some(*ctx.consumed_input_seq),
+                    next_phase: "waiting_tools".to_string(),
+                    next_ready_kind: "none".to_string(),
+                    next_wake_at_ms: None,
+                    next_open_calls_count: 1,
+                    next_active_turn_id: Some(ctx.turn_id.to_string()),
+                    now_ms: t_call,
+                },
+            )
+            .await
+            .is_err()
+        {
+            let _ = ctx.step_monitor.on_commit_failed(false);
+            let _ = ctx.env_bond.release_and_tombstone();
+            return StepDispatchOutcome::EarlyReturn;
+        }
+        if ctx.step_monitor.on_runner_turn_committed().is_err() {
+            let _ = ctx.env_bond.release_and_tombstone();
+            return StepDispatchOutcome::EarlyReturn;
+        }
+        let wait_after_seq = *ctx.applied_seq;
+
+        let wait_res = self
+            .hot_wait_for_external_result(
+                ctx.key,
+                &action.id,
+                wait_after_seq,
+                doorbell_rx,
+                ctx.lease_lost_rx,
+            )
+            .await;
+        let Ok(mut opt_result_ev) = wait_res else {
+            let _ = ctx.step_monitor.on_finalize_failed(false);
+            let _ = ctx.env_bond.release_and_tombstone();
+            return StepDispatchOutcome::EarlyReturn;
+        };
+
+        if opt_result_ev.is_none() {
+            for _ in 0..3 {
+                match self
+                    .storage
+                    .park_thread_for_calls(
+                        ctx.key,
+                        &self.config.owner_id,
+                        ctx.epoch,
+                        *ctx.applied_seq,
+                        *ctx.consumed_input_seq,
+                        1,
+                        self.now_ms(),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        let _ = ctx.step_monitor.on_finalized_park();
+                        let _ = ctx.env_bond.release_and_tombstone();
+                        return StepDispatchOutcome::EarlyReturn;
+                    }
+                    Err(StorageError::CasConflict { .. }) => {
+                        if let Ok(delta) = self
+                            .storage
+                            .list_thread_events(ctx.key, wait_after_seq)
+                            .await
+                            && let Some(found) = delta.iter().find(|e| {
+                                is_external_result_event(&e.event_type)
+                                    && e.payload.get("call_id").and_then(|v| v.as_str())
+                                        == Some(action.id.as_str())
+                            })
+                        {
+                            opt_result_ev = Some(found.clone());
+                            break;
+                        }
+                        if let Ok(fresh) = self.storage.read_head(ctx.key).await {
+                            *ctx.applied_seq = fresh.applied_seq;
+                        } else {
+                            let _ = ctx.step_monitor.on_finalize_failed(false);
+                            let _ = ctx.env_bond.release_and_tombstone();
+                            return StepDispatchOutcome::EarlyReturn;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = ctx.step_monitor.on_finalize_failed(false);
+                        let _ = ctx.env_bond.release_and_tombstone();
+                        return StepDispatchOutcome::EarlyReturn;
+                    }
+                }
+            }
+        }
+
+        let Some(res_ev) = opt_result_ev else {
+            let _ = ctx.step_monitor.on_finalize_failed(false);
+            let _ = ctx.env_bond.release_and_tombstone();
+            return StepDispatchOutcome::EarlyReturn;
+        };
+        if let Ok(fresh) = self.storage.read_head(ctx.key).await {
+            if let Ok(delta) = self
+                .storage
+                .list_thread_events(ctx.key, *ctx.applied_seq)
+                .await
+            {
+                for ev in delta {
+                    if ev.thread_seq > ctx.cached_events.last().map_or(0, |e| e.thread_seq) {
+                        ctx.cached_events.push(ev);
+                    }
+                }
+            }
+            *ctx.applied_seq = fresh.applied_seq;
+        }
+        *ctx.consumed_input_seq = (*ctx.consumed_input_seq).max(res_ev.thread_seq);
+
+        let obs = external_result_to_observation(&action.id, &res_ev.payload);
+        let is_ambiguous = matches!(obs, Observation::Ambiguous { .. });
+        let obs_json = serde_json::to_value(&obs).unwrap_or(serde_json::Value::Null);
+        let t_res = self.now_ms();
+        let agent_res_ev = NewEventInput {
+            event_id: self.next_ev_id("tr"),
+            event_type: "agent.tool_result".to_string(),
+            dedupe_key: Some(format!("res:{}", action.id)),
+            payload: serde_json::json!({
+                "call_id": action.id,
+                "name": action.kind,
+                "observation": obs_json,
+            }),
+            is_user_input: false,
+            created_at_ms: t_res,
+        };
+        if self
+            .commit_with_steering_refresh(
+                ctx.key,
+                ctx.epoch,
+                ctx.applied_seq,
+                ctx.cached_events,
+                &[agent_res_ev],
+                |seq| ThreadHeadPatch {
+                    expected_applied_seq: seq,
+                    next_settled_seq: None,
+                    next_calls_settled_seq: Some(seq + 1),
+                    next_consumed_input_seq: Some(*ctx.consumed_input_seq),
+                    next_phase: "running".to_string(),
+                    next_ready_kind: "none".to_string(),
+                    next_wake_at_ms: None,
+                    next_open_calls_count: 0,
+                    next_active_turn_id: Some(ctx.turn_id.to_string()),
+                    now_ms: t_res,
+                },
+            )
+            .await
+            .is_err()
+        {
+            let _ = ctx.step_monitor.on_finalize_failed(false);
+            let _ = ctx.env_bond.release_and_tombstone();
+            return StepDispatchOutcome::EarlyReturn;
+        }
+        if ctx.step_monitor.on_finalized_park().is_err() {
+            let _ = ctx.env_bond.release_and_tombstone();
+            return StepDispatchOutcome::EarlyReturn;
+        }
+        if is_ambiguous {
+            StepDispatchOutcome::BreakLoop
+        } else {
+            StepDispatchOutcome::Continue
+        }
     }
 
     async fn dispatch_mcp_single_action(

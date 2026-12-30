@@ -153,10 +153,10 @@ obligation INV-S16 {
 
 obligation INV-S17 {
   category: Safety,
-  description: "Unified ILVM stateless EpisodeStep protocol enforces lease-before-work, zero leaked leases across all terminals, fail-closed Ambiguous reconciliation, and zero-commit mid-LLM user.interrupt across Rust Tokio, Vercel, and Cloudflare",
-  formal: "Active phases imply `lease == Held && lease_epoch >= 1 && context != None`; every terminal (`Settled | ParkedForCalls | SuspendedForAuth | Interrupted | Skipped | NeedsReconcile`) implies `lease == Free`; `ambiguous_pending => (phase == NeedsReconcile && lease == Free && receipt == None)`; `(phase == Interrupted) => !events_committed`",
+  description: "Unified ILVM stateless EpisodeStep protocol enforces lease-before-work, explicit pre-commit `release_fenced_lease` cleanup, zero leaked leases across all terminals, fail-closed Ambiguous reconciliation, and zero-commit mid-LLM user.interrupt across Rust Tokio, Vercel, and Cloudflare",
+  formal: "Active phases imply `lease == Held && lease_epoch >= 1 && context != None`; every terminal (`Settled | ParkedForCalls | SuspendedForAuth | Interrupted | Skipped | NeedsReconcile`) implies `lease == Free`; every pre-commit abort or interrupt after acquiring a lease executes `release_fenced_lease` (`lease_cleanup_attempted == true`); `ambiguous_pending => (phase == NeedsReconcile && lease == Free && receipt == None)`; `(phase == Interrupted) => !events_committed`",
   modules: ["crates/openma-core/src/generated/episode_step_v1.rs", "crates/openma-host/src/generated/episode_step_v1_tokio.rs", "crates/openma-host/src/episode_driver.rs", "deploy/shared/generated/episode_step_v1.ts", "deploy/shared/controller-loop.mjs"],
-  gate: "Slot 2 (ILVM BFS 42 states, 8/8 checkpoints + Mutate 100% + Cross-Module Compose EpisodeStep x ThreadEventLog) + Rust Tokio E2E + Dual-Cloud Vercel/Cloudflare E2E",
+  gate: "Slot 2 (ILVM BFS 81 states, 116 edges, 12/12 checkpoints + Mutate 2/2 100% + Cross-Module Compose EpisodeStep x ThreadEventLog & ThreadWakeupScheduler) + Rust Tokio E2E + Dual-Cloud Vercel/Cloudflare E2E",
   anti_vacuity: "ilvm_episode_step_tokio_skips_quiescent_and_fail_closes_ambiguous_commit",
 }
 
@@ -212,6 +212,15 @@ obligation INV-S23 {
   modules: ["crates/openma-core/src/generated/harbor_eval_trial_v1.rs", "crates/openma-host/src/generated/harbor_eval_trial_v1_tokio.rs", "bonds/harbor/src/generated/harbor_eval_trial_v1.ts", "bonds/harbor/src/runner.mjs"],
   gate: "Slot 2 (ILVM BFS 89 states, 154 edges + Mutate 9/9 + Z3 PROVED_UNBOUNDED + Cross-Ring Compose 5,696 states) + Live Rust & Docker Harbor Oracle/Agent E2E",
   anti_vacuity: "testIlvmHarborFsmInvariants_and_live_host_docker_harbor_anti_cheat_e2e",
+}
+
+obligation INV-S24 {
+  category: Safety,
+  description: "Unified cross-platform ThreadWakeupScheduler FSM guarantees zero lost wakeups across Ready/RunningCommit windows, zero duplicate alarm dispatches while a lease is active, stranded RunningCommit recovery, and dormant-only zero-alarm hibernation across Rust Tokio, Cloudflare SessionDO, and Vercel",
+  formal: "`(work == ReadyImmediate || work == ReadyDelayed || work == RunningCommit) => (timer == ArmedLiveness || dispatch_in_flight)`; `!duplicate_dispatch_while_leased`; `(timer == ArmedDormantFreeze || dormant_frozen) => (work == Quiescent && lease == Free && !dispatch_in_flight)`; `(work == Archived) <=> (archived_rank == 1 && timer == Disarmed && lease == Free && !dispatch_in_flight)`",
+  modules: ["crates/openma-core/src/generated/thread_wakeup_scheduler_v1.rs", "crates/openma-host/src/generated/thread_wakeup_scheduler_v1_tokio.rs", "crates/openma-host/src/wakeup_scheduler.rs", "deploy/shared/generated/thread_wakeup_scheduler_v1.ts", "deploy/shared/wakeup-port.mjs"],
+  gate: "Slot 2 (Exhaustive Finite ILVM BFS 56 states, 212 edges, 15/15 checkpoints + Mutate 10/10 100% + Cross-Module Compose EpisodeStep x ThreadWakeupScheduler 3,920 states) + Rust Tokio & Cloud CF/Vercel Port E2E",
+  anti_vacuity: "host_wakeup_scheduler_ilvm_enforces_no_duplicate_dispatch_and_recovers_stranded_running",
 }
 
 obligation INV-L1 {
@@ -419,6 +428,15 @@ obligation INV-L23 {
   modules: ["crates/openma-core/src/generated/jwks_key_cache_v1.rs", "crates/openma-host/src/generated/jwks_key_cache_v1_tokio.rs", "deploy/shared/generated/jwks_key_cache_v1.ts"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 28 states, 39 edges, untruncated)",
   anti_vacuity: "sdk_cli_jwks_rs256_es256_and_live_key_rotation_e2e",
+}
+
+obligation INV-L24 {
+  category: Liveness,
+  description: "Every unleased ReadyImmediate thread or lease-expired stranded RunningCommit thread eventually dispatches or settles under strong fairness across Rust Tokio, Cloudflare SessionDO, and Vercel",
+  formal: "Strong fairness: `((work == ReadyImmediate && lease != Active) || (work == RunningCommit && lease == Expired)) ~> (dispatch_in_flight || lease == Active || work == Quiescent || work == ParkedCalls || work == Archived)`",
+  modules: ["crates/openma-core/src/generated/thread_wakeup_scheduler_v1.rs", "crates/openma-host/src/generated/thread_wakeup_scheduler_v1_tokio.rs", "deploy/shared/generated/thread_wakeup_scheduler_v1.ts"],
+  gate: "Slot 2 (Exhaustive Finite ILVM Tarjan SCC Liveness: 56 states, 212 edges, untruncated)",
+  anti_vacuity: "host_wakeup_scheduler_ilvm_enforces_no_duplicate_dispatch_and_recovers_stranded_running",
 }
 
 obligation INV-SEC1 {
