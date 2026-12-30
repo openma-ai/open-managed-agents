@@ -11,6 +11,8 @@ pub mod http_idempotency_v1;
 pub mod http_idempotency_v1_tokio;
 pub mod jwks_key_cache_v1_tokio;
 pub mod memory_version_audit_v1_tokio;
+pub mod outbound_http_retry_v1;
+pub mod outbound_http_retry_v1_tokio;
 pub mod outcome_evaluation_v1_tokio;
 pub mod sandbox_egress_gateway_v1_tokio;
 pub mod sse_stream_server_v1;

@@ -50,6 +50,7 @@ for (const [tsRel, mjsName] of [
   ["deploy/shared/generated/cold_offload_pipeline_v1.ts", "cold-offload-fsm.mjs"],
   ["deploy/shared/generated/http_idempotency_v1.ts", "idempotency-fsm.mjs"],
   ["deploy/shared/generated/sse_stream_server_v1.ts", "sse-server-fsm.mjs"],
+  ["deploy/shared/generated/outbound_http_retry_v1.ts", "outbound-http-fsm.mjs"],
   ["deploy/shared/generated/thread_wakeup_scheduler_v1.ts", "wakeup-scheduler-fsm.mjs"],
 ]) {
   const tsSrc = readFileSync(resolve(ROOT, tsRel), "utf8");
@@ -78,6 +79,7 @@ for (const filename of [
   "cold-offload-fsm.mjs",
   "idempotency-fsm.mjs",
   "jwks-cache-fsm.mjs",
+  "outbound-http-fsm.mjs",
   "sse-server-fsm.mjs",
   "wakeup-scheduler-fsm.mjs",
   "controller-loop.mjs",

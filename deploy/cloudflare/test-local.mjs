@@ -1876,8 +1876,53 @@ async function main() {
     assert.equal((await errSse.json()).error.code, "cold_unavailable");
   }
 
+  // 19. Verify Cloud ILVM `outbound_http_retry_v1` (INV-S29 / INV-L29): NonIdempotent fail-closed Ambiguous + permit release + SafeIdempotent retry
+  {
+    const { createHttpPort } = await import("./src/http-port.mjs");
+    const port = createHttpPort({ maxAttempts: 3, defaultTimeoutMs: 500, maxInFlight: 1 });
+    let nonIdemCalls = 0;
+    const seenPhases = [];
+    await assert.rejects(
+      () =>
+        port.executeHttpRequest(
+          { url: "https://mcp.test/tools/call", method: "POST", body: { name: "transfer" } },
+          {
+            onTransition: (m) => seenPhases.push(m.state.phase),
+            fetchImpl: async () => {
+              nonIdemCalls += 1;
+              throw new Error("socket hang up");
+            },
+          },
+        ),
+      (err) => err && err.ambiguous === true && err.code === "outbound_http_ambiguous" && err.attempts === 1,
+    );
+    assert.equal(nonIdemCalls, 1, "NonIdempotent POST must execute at most once on transport ambiguity");
+    assert.equal(seenPhases.at(-1), "FailedAmbiguous");
+    assert.ok(!seenPhases.includes("BackingOff"), "NonIdempotent POST must NEVER enter BackingOff");
+
+    // Verify semaphore permit (maxInFlight=1) was released and Idempotency-Key POST retries 503 cleanly
+    let safeCalls = 0;
+    const retryOk = await port.executeHttpRequest(
+      {
+        url: "https://mcp.test/tools/call",
+        method: "POST",
+        headers: { "idempotency-key": "cf-idem-1" },
+        body: { name: "transfer" },
+      },
+      {
+        fetchImpl: async () => {
+          safeCalls += 1;
+          if (safeCalls === 1) return new Response("503", { status: 503 });
+          return new Response('{"ok":true}', { status: 200 });
+        },
+      },
+    );
+    assert.equal(safeCalls, 2);
+    assert.equal(retryOk.attempts, 2);
+  }
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok | http_idempotency_ilvm=ok | sse_stream_server_ilvm=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok | http_idempotency_ilvm=ok | sse_stream_server_ilvm=ok | outbound_http_retry_ilvm=ok`,
   );
 }
 

@@ -337,6 +337,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/outbound_http_retry.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "crate::generated::outbound_http_retry_v1"],
+    files: [
+      {
+        committed: "crates/openma-host/src/generated/outbound_http_retry_v1.rs",
+        generatedFile: "outbound_http_retry_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/outbound_http_retry_v1_tokio.rs",
+        generatedFile: "outbound_http_retry_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/outbound_http_retry_v1.ts",
+        generatedFile: "outbound_http_retry_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/speculative_cow_exec.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -507,6 +525,7 @@ function checkSharedHostPortsZeroDrift() {
     "cold-offload-fsm.mjs",
     "idempotency-fsm.mjs",
     "jwks-cache-fsm.mjs",
+    "outbound-http-fsm.mjs",
     "sse-server-fsm.mjs",
     "wakeup-scheduler-fsm.mjs",
     "controller-loop.mjs",
@@ -553,6 +572,10 @@ function checkSharedHostPortsZeroDrift() {
     [
       "deploy/shared/generated/sse_stream_server_v1.ts",
       "deploy/shared/sse-server-fsm.mjs",
+    ],
+    [
+      "deploy/shared/generated/outbound_http_retry_v1.ts",
+      "deploy/shared/outbound-http-fsm.mjs",
     ],
   ]) {
     const tsSrc = readFileSync(join(ROOT, tsRel), "utf8");
@@ -840,6 +863,20 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/episode_step.ilvm",
       50000,
       "(a.active_prompts <= 1 && (a.tool_executed => a.permission_granted) && ((a.phase == Closed) => a.closed_rank == 1)) && ((b.phase == Settled || b.phase == ParkedForCalls || b.phase == Interrupted) => (b.lease == Free))",
+    );
+    runComposeProof(
+      "Transport: OutboundHttpRetry x HttpIdempotency",
+      "spec/protocols/bonds/outbound_http_retry.ilvm",
+      "spec/protocols/bonds/http_idempotency.ilvm",
+      50000,
+      "(((a.idempotency == NonIdempotent) => (a.attempts_made <= 1 && a.phase != BackingOff)) && (a.terminal_rank == 1 => !a.permit_held)) && (b.side_effect_runs <= 1 && ((b.phase == AmbiguousSealed) => (b.ambiguous_recorded && !b.lock_held && !b.response_cached)))",
+    );
+    runComposeProof(
+      "Cross-Ring: OutboundHttpRetry x ColdOffloadPipeline",
+      "spec/protocols/bonds/outbound_http_retry.ilvm",
+      "spec/protocols/kernel/cold_offload_pipeline.ilvm",
+      50000,
+      "(((a.idempotency == NonIdempotent) => (a.attempts_made <= 1 && a.phase != BackingOff)) && (a.terminal_rank == 1 => !a.permit_held)) && (((b.phase == CommittingCasAndGc || b.phase == Completed || b.watermark_advanced || b.cas_commits >= 1) => (b.uploaded_artifacts.contains(ColdSegment) && b.uploaded_artifacts.contains(ArchiveManifest))) && (b.ambiguous_pending => b.phase == NeedsHeal))",
     );
     runStrictAgNegativeProof();
 
