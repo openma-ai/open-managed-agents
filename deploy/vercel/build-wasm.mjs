@@ -49,6 +49,7 @@ for (const [tsRel, mjsName] of [
   ["deploy/shared/generated/episode_step_v1.ts", "episode-step-fsm.mjs"],
   ["deploy/shared/generated/cold_offload_pipeline_v1.ts", "cold-offload-fsm.mjs"],
   ["deploy/shared/generated/http_idempotency_v1.ts", "idempotency-fsm.mjs"],
+  ["deploy/shared/generated/sse_stream_server_v1.ts", "sse-server-fsm.mjs"],
   ["deploy/shared/generated/thread_wakeup_scheduler_v1.ts", "wakeup-scheduler-fsm.mjs"],
 ]) {
   const tsSrc = readFileSync(resolve(ROOT, tsRel), "utf8");
@@ -65,6 +66,7 @@ for (const [tsRel, mjsName] of [
 for (const filename of [
   "http-port.mjs",
   "idempotency-port.mjs",
+  "sse-server-port.mjs",
   "wakeup-port.mjs",
   "seekable-zstd.mjs",
   "blob-port.mjs",
@@ -76,6 +78,7 @@ for (const filename of [
   "cold-offload-fsm.mjs",
   "idempotency-fsm.mjs",
   "jwks-cache-fsm.mjs",
+  "sse-server-fsm.mjs",
   "wakeup-scheduler-fsm.mjs",
   "controller-loop.mjs",
 ]) {

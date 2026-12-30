@@ -1847,8 +1847,37 @@ async function main() {
     assert.equal(ambRuns, 1, "AmbiguousSealed must forbid blind replay");
   }
 
+  // 18. Verify Cloud ILVM `sse_stream_server_v1` (INV-S26 / INV-L26): OneShotDrain, replay=0, and fail-closed read error
+  {
+    const { executeCloudSseOneShotDrain } = await import("./src/sse-server-port.mjs");
+    const phases = [];
+    const okSse = await executeCloudSseOneShotDrain({
+      readBacklog: async () => [{ event_id: "ev_s1", event_type: "user.message", payload: { text: "hi" } }],
+      onTransition: (_input, m) => phases.push(m.state.phase),
+    });
+    assert.equal(okSse.status, 200);
+    assert.ok((await okSse.text()).includes("id: ev_s1"));
+    assert.ok(phases.includes("DrainingBacklog") && phases.at(-1) === "Closed");
+
+    const noReplayRes = await worker.fetch(
+      new Request("https://cf.test/v1/sessions/sess_a/events/stream?replay=0", { headers: auth }),
+      env,
+      execCtx,
+    );
+    assert.equal(noReplayRes.status, 200);
+    assert.equal(await noReplayRes.text(), "", "replay=0 without cursor must emit empty backlog");
+
+    const errSse = await executeCloudSseOneShotDrain({
+      readBacklog: async () => {
+        throw Object.assign(new Error("r2 unavailable"), { status: 503, code: "cold_unavailable" });
+      },
+    });
+    assert.equal(errSse.status, 503);
+    assert.equal((await errSse.json()).error.code, "cold_unavailable");
+  }
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok | http_idempotency_ilvm=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok | http_idempotency_ilvm=ok | sse_stream_server_ilvm=ok`,
   );
 }
 

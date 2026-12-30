@@ -1,0 +1,278 @@
+// Open Managed Agents v2 — Unified Server-Side SSE Backlog-to-Live Stream Protocol (Ring 0 SSoT)
+//
+// Outer HTTP/SSE streaming protocol compiled zero-drift to:
+//   1. Ring 3 Rust pure core + Tokio async driver
+//      (`crates/openma-host/src/generated/sse_stream_server_v1{,_tokio}.rs`)
+//   2. Cloud TS -> zero-dep ESM (`deploy/shared/generated/sse_stream_server_v1.ts` -> `sse-server-fsm.mjs`)
+//      shared byte-for-byte across Cloudflare Workers and Vercel Serverless.
+//
+// Guarantees (`INV-S26`, `INV-L26`):
+//   - Subscribe-Before-Backlog (`INV_SSE_SUBSCRIBE_BEFORE_READ`): in `LiveTail` mode, volatile pub/sub
+//     subscription MUST be armed before reading tiered storage backlog so zero concurrent events are lost.
+//   - Lag-Safe Tiered Resync (`INV_SSE_LAGGED_BLOCKS_LIVE`): slow-consumer `RecvError::Lagged` pauses
+//     live emission and forces authoritative tiered storage resync (`read_tiered_backlog`) before draining
+//     missed events and resuming `LiveTailing` (updating both watermark and execution epoch fences).
+//   - Mode Isolation (`INV_SSE_ONESHOT_NEVER_SUBSCRIBES_OR_TAILS`): serverless `OneShotDrain` never holds
+//     volatile subscriptions or enters `LiveTailing`, settling cleanly to `Closed` after draining backlog.
+//   - Absorbing Close (`INV_SSE_CLOSED_ABSORBING`): `Closed` matches CALM `closed_rank == 1` and releases
+//     all subscriptions and pending buffers cleanly.
+
+module sse_stream_server version 1
+
+type SubscriptionHandle = opaque
+type EventBatch         = opaque
+
+type ServerStreamPhase = enum {
+  Init,
+  Subscribing,
+  ReadingBacklog,
+  DrainingBacklog,
+  LiveTailing,
+  LaggedResyncing,
+  Closed,
+}
+
+type DeliveryMode = enum {
+  Unset,
+  OneShotDrain,
+  LiveTail,
+}
+
+type FrameVerdict = enum {
+  Idle,
+  EmitCanonical,
+  DropDuplicateCanonical,
+  EmitEphemeral,
+  DropStaleEpochEphemeral,
+  DropUnrequestedEphemeral,
+}
+
+state SseStreamServer {
+  phase: ServerStreamPhase = Init,
+  mode: DeliveryMode = Unset,
+  subscribed: bool = false,
+  backlog_loaded: bool = false,
+  pending_backlog: bool = false,
+  lag_pending: bool = false,
+  last_verdict: FrameVerdict = Idle,
+  monotonic closed_rank: u64 = 0,
+  subscription: option<SubscriptionHandle> = None,
+  backlog_batch: option<EventBatch> = None,
+}
+
+effects {
+  readonly subscribe_doorbell() -> SubscriptionHandle;
+  readonly read_tiered_backlog() -> EventBatch;
+}
+
+invariant INV_SSE_SUBSCRIBE_BEFORE_READ
+  "LiveTail mode strictly holds an active doorbell subscription before reading backlog, draining, tailing, or resyncing" {
+  (mode == LiveTail && (phase == ReadingBacklog || phase == DrainingBacklog || phase == LiveTailing || phase == LaggedResyncing))
+    => (subscribed && subscription != None)
+}
+
+invariant INV_SSE_ONESHOT_NEVER_SUBSCRIBES_OR_TAILS
+  "Serverless OneShotDrain never subscribes to volatile live channels or enters LiveTailing or LaggedResyncing" {
+  (mode == OneShotDrain)
+    => (!subscribed && subscription == None && phase != Subscribing && phase != LiveTailing && phase != LaggedResyncing && !lag_pending)
+}
+
+invariant INV_SSE_LIVE_REQUIRES_BACKLOG_DRAINED
+  "LiveTailing is strictly reachable in LiveTail mode after initial backlog load with zero pending backlog or lag" {
+  (phase == LiveTailing) => (mode == LiveTail && subscribed && backlog_loaded && !pending_backlog && !lag_pending)
+}
+
+invariant INV_SSE_DRAINING_HAS_BATCH
+  "DrainingBacklog strictly holds a loaded EventBatch with pending_backlog and no unresolved lag" {
+  (phase == DrainingBacklog) => (backlog_loaded && pending_backlog && backlog_batch != None && !lag_pending && mode != Unset)
+}
+
+invariant INV_SSE_LAGGED_BLOCKS_LIVE
+  "lag_pending holds if and only if the stream is executing an authoritative LaggedResyncing read" {
+  lag_pending == (phase == LaggedResyncing)
+}
+
+invariant INV_SSE_CLOSED_ABSORBING
+  "Closed matches CALM closed_rank == 1 (at most one teardown) and releases all subscriptions, pending batches, and lag flags" {
+  closed_rank <= 1
+    && ((phase == Closed) => (
+      closed_rank == 1
+        && !subscribed
+        && subscription == None
+        && !pending_backlog
+        && backlog_batch == None
+        && !lag_pending
+    ))
+    && ((closed_rank == 1) => (phase == Closed))
+}
+
+invariant INV_SSE_PHASE_STRUCTURE
+  "Init, Subscribing, and ReadingBacklog strictly preserve pre-backlog cleanliness and mode discipline" {
+  ((phase == Init) => (mode == Unset && !subscribed && subscription == None && !backlog_loaded && !pending_backlog && backlog_batch == None && !lag_pending && last_verdict == Idle))
+    && ((phase == Subscribing) => (mode == LiveTail && !subscribed && subscription == None && !backlog_loaded && !pending_backlog && backlog_batch == None && !lag_pending && last_verdict == Idle))
+    && ((phase == ReadingBacklog) => (mode != Unset && !backlog_loaded && !pending_backlog && backlog_batch == None && !lag_pending && last_verdict == Idle))
+    && ((phase == LaggedResyncing) => (mode == LiveTail && subscribed && subscription != None && backlog_loaded && !pending_backlog && backlog_batch == None))
+    && (pending_backlog == (backlog_batch != None))
+}
+
+invariant INV_SSE_VERDICT_REQUIRES_LIVE_HISTORY
+  "Live frame routing verdicts are strictly produced in LiveTail mode after backlog loading" {
+  (last_verdict != Idle) => (mode == LiveTail && backlog_loaded)
+}
+
+eventually weak_fair INV_SSE_L_SETTLES_OR_TAILS
+  "Every transitional subscribe, backlog read, backlog drain, or lag resync phase eventually reaches LiveTailing or Closed" {
+  (phase == Subscribing || phase == ReadingBacklog || phase == DrainingBacklog || phase == LaggedResyncing)
+    ~> (phase == LiveTailing || phase == Closed)
+}
+
+// Live SSE stream startup: arm volatile Doorbell subscription BEFORE querying tiered storage.
+flow start_live_stream() requires phase == Init && mode == Unset && closed_rank == 0 {
+  mode = LiveTail;
+  phase = Subscribing;
+
+  @subscribe_live
+  let sub = perform subscribe_doorbell() on {
+    Rejected => {
+      phase = Closed;
+      closed_rank = 1;
+      return Err("doorbell_subscribe_rejected");
+    }
+    Ambiguous => {
+      phase = Closed;
+      closed_rank = 1;
+      return Err("doorbell_subscribe_ambiguous");
+    }
+  };
+  subscription = Some(sub);
+  subscribed = true;
+  phase = ReadingBacklog;
+
+  @read_initial_live
+  let batch = perform read_tiered_backlog() on {
+    Rejected => {
+      subscription = None;
+      subscribed = false;
+      phase = Closed;
+      closed_rank = 1;
+      return Err("backlog_read_rejected");
+    }
+    Ambiguous => {
+      subscription = None;
+      subscribed = false;
+      phase = Closed;
+      closed_rank = 1;
+      return Err("backlog_read_ambiguous");
+    }
+  };
+  backlog_batch = Some(batch);
+  backlog_loaded = true;
+  pending_backlog = true;
+  phase = DrainingBacklog;
+  return Ok();
+}
+
+// Serverless one-shot SSE backlog drain (Cloudflare Workers / Vercel): read tiered backlog -> drain -> Closed.
+flow start_oneshot_drain() requires phase == Init && mode == Unset && closed_rank == 0 {
+  mode = OneShotDrain;
+  phase = ReadingBacklog;
+
+  @read_initial_oneshot
+  let batch = perform read_tiered_backlog() on {
+    Rejected => {
+      phase = Closed;
+      closed_rank = 1;
+      return Err("oneshot_backlog_rejected");
+    }
+    Ambiguous => {
+      phase = Closed;
+      closed_rank = 1;
+      return Err("oneshot_backlog_ambiguous");
+    }
+  };
+  backlog_batch = Some(batch);
+  backlog_loaded = true;
+  pending_backlog = true;
+  phase = DrainingBacklog;
+  return Ok();
+}
+
+// Completes draining the current authoritative batch: OneShotDrain closes; LiveTail enters LiveTailing.
+flow finish_backlog_drain() requires phase == DrainingBacklog && backlog_loaded && pending_backlog && closed_rank == 0 {
+  pending_backlog = false;
+  backlog_batch = None;
+  if mode == OneShotDrain {
+    phase = Closed;
+    closed_rank = 1;
+  } else {
+    phase = LiveTailing;
+  }
+  return Ok();
+}
+
+// Routes a canonical live Doorbell event with strict monotonic watermark deduplication.
+flow receive_live_canonical(is_strictly_newer: bool) requires phase == LiveTailing && mode == LiveTail && subscribed && backlog_loaded && !pending_backlog && !lag_pending && closed_rank == 0 {
+  if is_strictly_newer {
+    last_verdict = EmitCanonical;
+  } else {
+    last_verdict = DropDuplicateCanonical;
+  }
+  return Ok();
+}
+
+// Routes an ephemeral live Doorbell preview frame with opt-in delta check & monotonic epoch fence.
+flow receive_live_ephemeral(deltas_enabled: bool, epoch_not_stale: bool) requires phase == LiveTailing && mode == LiveTail && subscribed && backlog_loaded && !pending_backlog && !lag_pending && closed_rank == 0 {
+  if !deltas_enabled {
+    last_verdict = DropUnrequestedEphemeral;
+  } else {
+    if !epoch_not_stale {
+      last_verdict = DropStaleEpochEphemeral;
+    } else {
+      last_verdict = EmitEphemeral;
+    }
+  }
+  return Ok();
+}
+
+// Handles slow-consumer `RecvError::Lagged`: forces authoritative tiered storage resync before resuming live tail.
+flow on_doorbell_lagged() requires phase == LiveTailing && mode == LiveTail && subscribed && backlog_loaded && !pending_backlog && !lag_pending && closed_rank == 0 {
+  lag_pending = true;
+  phase = LaggedResyncing;
+
+  @resync_tiered
+  let batch = perform read_tiered_backlog() on {
+    Rejected => {
+      lag_pending = false;
+      subscription = None;
+      subscribed = false;
+      phase = Closed;
+      closed_rank = 1;
+      return Err("lag_resync_rejected");
+    }
+    Ambiguous => {
+      lag_pending = false;
+      subscription = None;
+      subscribed = false;
+      phase = Closed;
+      closed_rank = 1;
+      return Err("lag_resync_ambiguous");
+    }
+  };
+  lag_pending = false;
+  backlog_batch = Some(batch);
+  pending_backlog = true;
+  phase = DrainingBacklog;
+  return Ok();
+}
+
+// Clean stream teardown on client disconnect or channel close.
+flow close_stream() requires closed_rank == 0 && (phase == Init || phase == DrainingBacklog || phase == LiveTailing) {
+  subscribed = false;
+  subscription = None;
+  pending_backlog = false;
+  backlog_batch = None;
+  lag_pending = false;
+  phase = Closed;
+  closed_rank = closed_rank + 1;
+  return Ok();
+}
