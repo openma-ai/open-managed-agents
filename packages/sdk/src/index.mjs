@@ -296,6 +296,17 @@ export class OpenMAClient {
       get: (runId) => this.request("GET", `/v1/deployment_runs/${encodeURIComponent(runId)}`),
     };
 
+    this.dreams = {
+      list: (query = {}) => this.request("GET", this.#withQuery("/v1/dreams", query)),
+      get: (dreamId) => this.request("GET", `/v1/dreams/${encodeURIComponent(dreamId)}`),
+      create: (body) => this.request("POST", "/v1/dreams", body),
+      run: (dreamId) => this.request("POST", `/v1/dreams/${encodeURIComponent(dreamId)}/run`),
+      cancel: (dreamId) =>
+        this.request("POST", `/v1/dreams/${encodeURIComponent(dreamId)}/cancel`),
+      archive: (dreamId) =>
+        this.request("POST", `/v1/dreams/${encodeURIComponent(dreamId)}/archive`),
+    };
+
     this.evals = {
       listRuns: async () => {
         const res = await this.request("GET", "/v1/bonds");

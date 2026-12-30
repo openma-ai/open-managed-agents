@@ -130,6 +130,14 @@ export class OpenMAClient {
     list(query?: Record<string, unknown>): Promise<{ data: Record<string, unknown>[]; next_page?: string | null }>;
     get(runId: string): Promise<Record<string, unknown>>;
   };
+  readonly dreams: {
+    list(query?: Record<string, unknown>): Promise<{ data: Record<string, unknown>[]; next_page?: string | null }>;
+    get(dreamId: string): Promise<Record<string, unknown>>;
+    create(body: Record<string, unknown>): Promise<Record<string, unknown>>;
+    run(dreamId: string): Promise<Record<string, unknown>>;
+    cancel(dreamId: string): Promise<Record<string, unknown>>;
+    archive(dreamId: string): Promise<Record<string, unknown>>;
+  };
   readonly evals: {
     listRuns(): Promise<{ data: Record<string, unknown>[] }>;
     getRun(trialId: string): Promise<Record<string, unknown> | null>;

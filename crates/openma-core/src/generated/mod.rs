@@ -2,6 +2,7 @@
 //! Do NOT edit files in this directory manually; regenerate via `ilvm build`.
 
 pub mod cold_offload_pipeline_v1;
+pub mod dream_consolidation_v1;
 pub mod episode_step_v1;
 pub mod event_log_tiering_v1;
 pub mod harbor_eval_trial_v1;

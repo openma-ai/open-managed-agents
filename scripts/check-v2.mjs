@@ -373,6 +373,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/dream_consolidation.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::dream_consolidation_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/dream_consolidation_v1.rs",
+        generatedFile: "dream_consolidation_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/dream_consolidation_v1_tokio.rs",
+        generatedFile: "dream_consolidation_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/dream_consolidation_v1.ts",
+        generatedFile: "dream_consolidation_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/speculative_cow_exec.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -568,6 +586,7 @@ function checkSharedHostPortsZeroDrift() {
     "wakeup-scheduler-fsm.mjs",
     "tunnel-lifecycle-fsm.mjs",
     "matter-deployment-fsm.mjs",
+    "dream-consolidation-fsm.mjs",
     "controller-loop.mjs",
   ]) {
     const expected = readFileSync(join(ROOT, "deploy/shared", filename), "utf8");
@@ -624,6 +643,10 @@ function checkSharedHostPortsZeroDrift() {
     [
       "deploy/shared/generated/matter_deployment_v1.ts",
       "deploy/shared/matter-deployment-fsm.mjs",
+    ],
+    [
+      "deploy/shared/generated/dream_consolidation_v1.ts",
+      "deploy/shared/dream-consolidation-fsm.mjs",
     ],
   ]) {
     const tsSrc = readFileSync(join(ROOT, tsRel), "utf8");
@@ -946,6 +969,20 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/episode_step.ilvm",
       25000,
       "(a.runs_launched <= a.runs_admitted && ((a.run_phase == NeedsReconcile) => a.ambiguous_launch)) && ((b.phase == Settled || b.phase == ParkedForCalls || b.phase == Interrupted) => (b.lease == Free))",
+    );
+    runComposeProof(
+      "Cross-Ring: DreamConsolidation x MemoryVersionAudit",
+      "spec/protocols/bonds/dream_consolidation.ilvm",
+      "spec/protocols/kernel/memory_version_audit.ilvm",
+      20000,
+      "(!a.redacted_leaked && a.output_writes <= 1 && (a.archived => (a.terminal_rank == 1))) && (b.head_version == b.version_rows && b.redacted_rows <= b.version_rows)",
+    );
+    runComposeProof(
+      "Cross-Ring: DreamConsolidation x EpisodeStep",
+      "spec/protocols/bonds/dream_consolidation.ilvm",
+      "spec/protocols/kernel/episode_step.ilvm",
+      10000,
+      "(!a.redacted_leaked && a.output_writes <= 1 && ((a.exec_phase == NeedsReconcile) => a.ambiguous_write)) && ((b.phase == Settled || b.phase == ParkedForCalls || b.phase == Interrupted) => (b.lease == Free))",
     );
     runStrictAgNegativeProof();
 

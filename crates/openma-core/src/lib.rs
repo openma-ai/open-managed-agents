@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bonds;
+pub mod dreams;
 pub mod egress;
 pub mod env_layers;
 pub mod generated;
