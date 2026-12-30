@@ -1,0 +1,133 @@
+name: OpenMA v2 FVDD Nightly Deep Verification
+
+on:
+  schedule:
+    # Daily deep FVDD sweep at 03:17 UTC
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ilvm-smt-deep:
+    name: ILVM Full Model Checking, 30x Compose & Z3 SMT Matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Setup pinned ILVM & Z3 SMT solver
+        uses: ./.github/actions/setup-ilvm
+        with:
+          with-z3: "true"
+      - name: Run full 29-spec ILVM BFS/WF/mutate/zero-drift/compose/purity/ledger/dep gate
+        run: node scripts/check-v2.mjs --boundaries-only
+      - name: Run Z3 SMT unbounded k-induction & BMC verification (JSON report)
+        run: |
+          node scripts/check-z3.mjs --json > z3-report.json
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync("z3-report.json", "utf8"));
+            const lines = [
+              "## OpenMA v2 Nightly Z3 SMT Report",
+              "",
+              `- **ILVM**: \`${r.ilvmVersion}\` | **Z3**: \`${r.z3Version}\``,
+              `- **Result**: ${r.provedUnbounded} \`PROVED_UNBOUNDED\` + ${r.safeBounded} \`SAFE_BOUNDED\` = **${r.provedUnbounded + r.safeBounded}/${r.totalSpecs}** (${r.totalMs}ms)`,
+              "",
+              "| Spec | Mode | Status | Time |",
+              "| --- | --- | --- | --- |",
+              ...r.results.map((x) => `| \`${x.spec}\` | \`${x.mode}${x.depth ? "@" + x.depth : ""}\` | \`${x.status}\` | ${x.elapsedMs}ms |`),
+            ];
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+      - name: Upload Z3 SMT verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fvdd-z3-report
+          path: z3-report.json
+          retention-days: 14
+
+  core-miri-ub:
+    name: Ring 1 openma-core Miri UB & Determinism Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri-core
+      - name: Run Miri undefined-behavior check on pure Ring 1 openma-core
+        run: cargo +nightly miri test -p openma-core --lib
+
+  rust-coverage:
+    name: Workspace Rust Coverage (cargo-llvm-cov)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: llvm-cov
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Generate workspace LCOV coverage across all features
+        run: |
+          cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
+          {
+            echo "## OpenMA v2 Workspace Rust Coverage"
+            echo '```'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload LCOV coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openma-v2-lcov
+          path: lcov.info
+          retention-days: 14
+
+  mabox-canary:
+    name: Mabox Firecracker CI & Dogfood Canary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      MABOX_API_URL: ${{ secrets.MABOX_API_URL }}
+      MABOX_API_KEY: ${{ secrets.MABOX_API_KEY }}
+      MABOX_CANARY_TEMPLATE: ${{ secrets.MABOX_CANARY_TEMPLATE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Always run offline Mabox CI & dogfood self-tests
+        run: |
+          node scripts/ci-on-mabox.mjs --self-test
+          node scripts/test-mabox-live-e2e.mjs --self-test --no-host
+      - name: Run live Production Mabox airgapped Firecracker canary when secrets are configured
+        run: |
+          if [ -z "${MABOX_API_URL:-}" ] || [ -z "${MABOX_API_KEY:-}" ]; then
+            echo "MABOX_API_URL / MABOX_API_KEY not configured; offline self-tests passed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          EXTRA_ARGS=()
+          if [ -n "${MABOX_CANARY_TEMPLATE:-}" ]; then
+            EXTRA_ARGS+=(--template "$MABOX_CANARY_TEMPLATE" --vcpu 2 --memory-mib 4096 --disk-mib 6144)
+          fi
+          node scripts/ci-on-mabox.mjs \
+            --lanes airgapped-integrity,airgapped-ddl-guard \
+            --concurrency 2 \
+            --source archive \
+            "${EXTRA_ARGS[@]}"

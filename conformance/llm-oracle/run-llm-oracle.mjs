@@ -1401,7 +1401,10 @@ async function main() {
   });
 
   // --- Suite G: Property-Based Fuzzing (`fast-check`, deterministic seed) across ALL 4 protocols ---
-  console.log("==> [4/5] Property-Based Differential Fuzzing (fast-check, 120 streams across 4 protocols)");
+  const FUZZ_RUNS = Math.max(1, Number(process.env.LLM_ORACLE_FUZZ_RUNS || 30));
+  console.log(
+    `==> [4/5] Property-Based Differential Fuzzing (fast-check, ${FUZZ_RUNS * 4} streams across 4 protocols)`,
+  );
 
   const safeStringArb = fc.string({ minLength: 1, maxLength: 28 }).filter((s) => s.trim().length > 0);
   const toolSpecArb = fc.record({
@@ -1414,7 +1417,7 @@ async function main() {
     }),
   });
 
-  await runCase("fuzz:anthropic-vs-official-sdk-and-ai-sdk (30 runs)", async () => {
+  await runCase(`fuzz:anthropic-vs-official-sdk-and-ai-sdk (${FUZZ_RUNS} runs)`, async () => {
     let idx = 0;
     await fc.assert(
       fc.asyncProperty(
@@ -1466,11 +1469,11 @@ async function main() {
           recordShadowPair({ label: `fuzz:anthropic#${idx}`, provider: "anthropic", model, wasm, oracle: sdk });
         },
       ),
-      { seed: 20261225, numRuns: 30 },
+      { seed: 20261225, numRuns: FUZZ_RUNS },
     );
   });
 
-  await runCase("fuzz:openai-chat-vs-ai-sdk (30 runs)", async () => {
+  await runCase(`fuzz:openai-chat-vs-ai-sdk (${FUZZ_RUNS} runs)`, async () => {
     let idx = 0;
     await fc.assert(
       fc.asyncProperty(
@@ -1505,11 +1508,11 @@ async function main() {
           recordShadowPair({ label: `fuzz:openai-chat#${idx}`, provider: "openai", model: "gpt-4o", wasm, oracle: sdk });
         },
       ),
-      { seed: 20261226, numRuns: 30 },
+      { seed: 20261226, numRuns: FUZZ_RUNS },
     );
   });
 
-  await runCase("fuzz:openai-responses-vs-ai-sdk (30 runs)", async () => {
+  await runCase(`fuzz:openai-responses-vs-ai-sdk (${FUZZ_RUNS} runs)`, async () => {
     let idx = 0;
     await fc.assert(
       fc.asyncProperty(
@@ -1543,11 +1546,11 @@ async function main() {
           recordShadowPair({ label: `fuzz:openai-responses#${idx}`, provider: "openai-responses", model: "gpt-5", wasm, oracle: sdk });
         },
       ),
-      { seed: 20261227, numRuns: 30 },
+      { seed: 20261227, numRuns: FUZZ_RUNS },
     );
   });
 
-  await runCase("fuzz:gemini-vs-ai-sdk (30 runs)", async () => {
+  await runCase(`fuzz:gemini-vs-ai-sdk (${FUZZ_RUNS} runs)`, async () => {
     let idx = 0;
     await fc.assert(
       fc.asyncProperty(
@@ -1579,7 +1582,7 @@ async function main() {
           recordShadowPair({ label: `fuzz:gemini#${idx}`, provider: "gemini", model: "gemini-2.5-pro", wasm, oracle: sdk, compareToolIds: false });
         },
       ),
-      { seed: 20261228, numRuns: 30 },
+      { seed: 20261228, numRuns: FUZZ_RUNS },
     );
   });
 
