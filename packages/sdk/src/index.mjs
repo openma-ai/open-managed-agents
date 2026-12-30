@@ -272,6 +272,30 @@ export class OpenMAClient {
         ),
     };
 
+    this.deployments = {
+      list: (query = {}) => this.request("GET", this.#withQuery("/v1/deployments", query)),
+      get: (deploymentId) =>
+        this.request("GET", `/v1/deployments/${encodeURIComponent(deploymentId)}`),
+      create: (body) => this.request("POST", "/v1/deployments", body),
+      update: (deploymentId, body) =>
+        this.request("PATCH", `/v1/deployments/${encodeURIComponent(deploymentId)}`, body),
+      pause: (deploymentId) =>
+        this.request("POST", `/v1/deployments/${encodeURIComponent(deploymentId)}/pause`),
+      unpause: (deploymentId) =>
+        this.request("POST", `/v1/deployments/${encodeURIComponent(deploymentId)}/unpause`),
+      archive: (deploymentId) =>
+        this.request("POST", `/v1/deployments/${encodeURIComponent(deploymentId)}/archive`),
+      run: (deploymentId) =>
+        this.request("POST", `/v1/deployments/${encodeURIComponent(deploymentId)}/run`),
+      tick: (body = {}) =>
+        this.request("POST", "/v1/bonds/matter/deployments/tick", body),
+    };
+
+    this.deploymentRuns = {
+      list: (query = {}) => this.request("GET", this.#withQuery("/v1/deployment_runs", query)),
+      get: (runId) => this.request("GET", `/v1/deployment_runs/${encodeURIComponent(runId)}`),
+    };
+
     this.evals = {
       listRuns: async () => {
         const res = await this.request("GET", "/v1/bonds");

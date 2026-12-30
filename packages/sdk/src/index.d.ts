@@ -115,6 +115,21 @@ export class OpenMAClient {
     createCertificate(tunnelId: string, caCertificatePem: string): Promise<Record<string, unknown>>;
     archiveCertificate(tunnelId: string, certificateId: string): Promise<Record<string, unknown>>;
   };
+  readonly deployments: {
+    list(query?: Record<string, unknown>): Promise<{ data: Record<string, unknown>[]; next_page?: string | null }>;
+    get(deploymentId: string): Promise<Record<string, unknown>>;
+    create(body: Record<string, unknown>): Promise<Record<string, unknown>>;
+    update(deploymentId: string, body: Record<string, unknown>): Promise<Record<string, unknown>>;
+    pause(deploymentId: string): Promise<Record<string, unknown>>;
+    unpause(deploymentId: string): Promise<Record<string, unknown>>;
+    archive(deploymentId: string): Promise<Record<string, unknown>>;
+    run(deploymentId: string): Promise<Record<string, unknown>>;
+    tick(body?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  };
+  readonly deploymentRuns: {
+    list(query?: Record<string, unknown>): Promise<{ data: Record<string, unknown>[]; next_page?: string | null }>;
+    get(runId: string): Promise<Record<string, unknown>>;
+  };
   readonly evals: {
     listRuns(): Promise<{ data: Record<string, unknown>[] }>;
     getRun(trialId: string): Promise<Record<string, unknown> | null>;

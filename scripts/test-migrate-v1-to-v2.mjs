@@ -40,6 +40,8 @@ function seedV1Database(v1Path) {
     CREATE TABLE managed_memory_versions (workspace_id TEXT NOT NULL, memory_store_id TEXT NOT NULL, id TEXT NOT NULL, memory_id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, operation TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_id TEXT NOT NULL, created_at INTEGER NOT NULL, redacted_at INTEGER);
     CREATE TABLE managed_environments (workspace_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER);
     CREATE TABLE managed_tunnels (workspace_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, archived_at INTEGER);
+    CREATE TABLE managed_deployments (workspace_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, sealed_resource_secrets TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER);
+    CREATE TABLE managed_deployment_runs (workspace_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL);
     CREATE TABLE usage_events (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, agent_id TEXT, kind TEXT NOT NULL, value INTEGER NOT NULL, created_at INTEGER NOT NULL, billed_at INTEGER);
     CREATE TABLE managed_dreams (workspace_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, archived_at INTEGER);
   `);
@@ -220,6 +222,37 @@ function seedV1Database(v1Path) {
     null,
   );
 
+  db.prepare("INSERT INTO managed_deployments VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+    "default",
+    "dep_v1_1",
+    JSON.stringify({
+      name: "Legacy Nightly Sweep",
+      agent: { id: "agt_v1_1", type: "agent", version: 2 },
+      environmentId: "env_v1_1",
+      status: "active",
+      initialEvents: [{ type: "user.message", content: [{ type: "text", text: "Sweep logs" }] }],
+    }),
+    "[]",
+    1,
+    now,
+    now,
+    null,
+  );
+  db.prepare("INSERT INTO managed_deployment_runs VALUES (?, ?, ?, ?, ?)").run(
+    "default",
+    "drun_v1_1",
+    JSON.stringify({
+      id: "drun_v1_1",
+      deploymentId: "dep_v1_1",
+      agent: { id: "agt_v1_1", type: "agent", version: 2 },
+      triggerContext: { kind: "manual" },
+      sessionId: "sess_v1_1",
+      error: null,
+    }),
+    1,
+    now + 1000,
+  );
+
   // Legacy skipped table
   db.prepare("INSERT INTO managed_dreams VALUES (?, ?, ?, ?, ?, ?, ?)").run(
     "default",
@@ -315,6 +348,8 @@ async function main() {
     assert.equal(res.migrated_counts.memory_versions, 2);
     assert.equal(res.migrated_counts.bonds_environments, 1);
     assert.equal(res.migrated_counts.bonds_tunnels, 1);
+    assert.equal(res.migrated_counts.bonds_matter_deployments, 1);
+    assert.equal(res.migrated_counts.bonds_matter_deployment_runs, 1);
     assert.equal(res.migrated_counts.usage_events, 1);
     assert.equal(res.verification.ok, true);
     assert.equal(res.verification.gap_free_events_checked, 4);
@@ -395,6 +430,16 @@ async function main() {
       }).then((r) => r.json());
       assert.equal(tnlCerts.data.length, 1);
       assert.equal(tnlCerts.data[0].id, "tcert_v1_1");
+
+      const deps = await fetch(`${base}/v1/deployments`, { headers: hdrs }).then((r) => r.json());
+      assert.equal(deps.data.length, 1);
+      assert.equal(deps.data[0].id, "dep_v1_1");
+      assert.equal(deps.data[0].bond, "openmatter");
+      const depRuns = await fetch(`${base}/v1/deployment_runs?deployment_id=dep_v1_1`, {
+        headers: hdrs,
+      }).then((r) => r.json());
+      assert.equal(depRuns.data.length, 1);
+      assert.equal(depRuns.data[0].id, "drun_v1_1");
 
       const skills = await fetch(`${base}/v1/skills`, { headers: hdrs }).then((r) => r.json());
       assert.equal(skills.data[0].name, "Runbook Skill");

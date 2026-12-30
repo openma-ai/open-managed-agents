@@ -678,14 +678,14 @@ export const OpenMatterBondPluginUi: BondPluginUi = {
   descriptor: OpenMatterBondPluginDescriptor,
   renderPage: () => (
     <BondPageShell
-      title="OpenMatter Channel Bond"
-      badge="1-Table Private Store"
-      subtitle="Pluggable channel bridge (Feishu / Slack / GitHub / GitLab) communicating with the core POMDP loop strictly via CMA Session Events and RequiresAction cold hibernation."
+      title="OpenMatter Bond (Channels & Deployments)"
+      badge="3-Table Private Store"
+      subtitle="Unified reactive channel bridge (Feishu / Slack / GitHub / GitLab) and proactive autonomous deployments (cron / manual / channel-bound runs), decoupled from Ring 1 Core via CMA Session Events and Z3-proved ILVM protocols (INV-S27, INV-S31)."
       properties={[
-        ["Private Table", "matter_bindings (outside 16+2 Pure Kernel)"],
-        ["Inbound API", "POST /v1/bonds/matter/inbound"],
-        ["Deduplication", "dedupe_key idempotent append on (workspace_id, session_id, thread_id)"],
-        ["Coupling", "Zero lateral Bond imports (AX-5 proved)"],
+        ["Private Tables", "matter_channel_bindings / matter_deployments / matter_deployment_runs"],
+        ["Channel Ingress", "POST /v1/bonds/matter/inbound"],
+        ["Deployments API", "POST/GET /v1/deployments · /v1/bonds/matter/deployments/{id}/{run,pause,unpause,archive}"],
+        ["Formal Proofs", "matter_channel_bridge.ilvm + matter_deployment.ilvm (Z3 PROVED_UNBOUNDED, AX-5 proved)"],
       ]}
     />
   ),

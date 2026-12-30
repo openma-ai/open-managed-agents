@@ -2041,8 +2041,109 @@ async function main() {
     );
   }
 
+  // 21. Verify Cloud OpenMatter Proactive Deployments & Runs (`INV-S31`, `INV-L31`)
+  {
+    const createDep = await worker.fetch(
+      new Request("https://cf.test/v1/deployments", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "CF Nightly Matter Patrol",
+          agent: agt.agent_id,
+          environment_id: "env_cf_default",
+          schedule: { type: "cron", expression: "*/30 * * * *", timezone: "UTC" },
+          channel_binding: { platform: "slack", external_thread_id: "C_OPS_1" },
+          initial_events: [
+            { type: "user.message", payload: { text: "Check Cloudflare Workers status" } },
+          ],
+        }),
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(createDep.status, 201);
+    const dep = await createDep.json();
+    assert.equal(dep.type, "deployment");
+    assert.equal(dep.bond, "openmatter");
+
+    const runRes = await worker.fetch(
+      new Request(`https://cf.test/v1/bonds/matter/deployments/${dep.id}/run`, {
+        method: "POST",
+        headers: auth,
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(runRes.status, 200);
+    const run = await runRes.json();
+    assert.equal(run.type, "deployment_run");
+    assert.equal(run.status, "launched");
+    assert.ok(run.session_id.startsWith("sess_"));
+
+    const pauseRes = await worker.fetch(
+      new Request(`https://cf.test/v1/deployments/${dep.id}/pause`, { method: "POST", headers: auth }),
+      env,
+      execCtx,
+    );
+    assert.equal((await pauseRes.json()).status, "paused");
+    assert.equal(
+      (
+        await worker.fetch(
+          new Request(`https://cf.test/v1/deployments/${dep.id}/run`, { method: "POST", headers: auth }),
+          env,
+          execCtx,
+        )
+      ).status,
+      409,
+    );
+    const unpauseRes = await worker.fetch(
+      new Request(`https://cf.test/v1/deployments/${dep.id}/unpause`, { method: "POST", headers: auth }),
+      env,
+      execCtx,
+    );
+    assert.equal((await unpauseRes.json()).status, "active");
+
+    const tickRes = await worker.fetch(
+      new Request("https://cf.test/v1/bonds/matter/deployments/tick", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ now_ms: Date.now() + 3_600_000 }),
+      }),
+      env,
+      execCtx,
+    );
+    const tick = await tickRes.json();
+    assert.equal(tick.triggered_runs.length, 1);
+
+    const archDep = await worker.fetch(
+      new Request(`https://cf.test/v1/deployments/${dep.id}/archive`, { method: "POST", headers: auth }),
+      env,
+      execCtx,
+    );
+    assert.ok((await archDep.json()).archived_at);
+    assert.equal(
+      (
+        await worker.fetch(
+          new Request(`https://cf.test/v1/deployments/${dep.id}/unpause`, { method: "POST", headers: auth }),
+          env,
+          execCtx,
+        )
+      ).status,
+      409,
+    );
+
+    const runs = await (
+      await worker.fetch(
+        new Request(`https://cf.test/v1/deployment_runs?deployment_id=${dep.id}`, { headers: auth }),
+        env,
+        execCtx,
+      )
+    ).json();
+    assert.equal(runs.data.length, 2);
+  }
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok | http_idempotency_ilvm=ok | sse_stream_server_ilvm=ok | outbound_http_retry_ilvm=ok | tunnels_ilvm=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok | http_idempotency_ilvm=ok | sse_stream_server_ilvm=ok | outbound_http_retry_ilvm=ok | tunnels_ilvm=ok | matter_deployments_ilvm=ok`,
   );
 }
 

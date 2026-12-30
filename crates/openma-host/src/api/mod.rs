@@ -47,7 +47,13 @@ use crate::ports::{
 };
 use crate::vault::{VaultKeyring, VaultService};
 
-use bonds::{ingest_matter_inbound, invoke_server_tool, list_bonds, run_code_mode_step, upsert_bond};
+use bonds::{
+    archive_matter_deployment, create_matter_deployment, get_matter_deployment,
+    get_matter_deployment_run, ingest_matter_inbound, invoke_server_tool, list_bonds,
+    list_matter_deployment_runs, list_matter_deployments, pause_matter_deployment,
+    run_code_mode_step, run_matter_deployment, tick_matter_deployments, unpause_matter_deployment,
+    update_matter_deployment, upsert_bond,
+};
 use environments::{
     archive_environment, archive_environment_build, complete_environment_build, create_environment,
     create_environment_build, create_environment_build_for_env, delete_environment,
@@ -520,6 +526,76 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/usage", get(get_usage))
         .route("/v1/bonds/code-mode/runs", post(run_code_mode_step))
         .route("/v1/bonds/matter/inbound", post(ingest_matter_inbound))
+        .route(
+            "/v1/bonds/matter/deployments",
+            post(create_matter_deployment).get(list_matter_deployments),
+        )
+        .route(
+            "/v1/bonds/matter/deployments/tick",
+            post(tick_matter_deployments),
+        )
+        .route(
+            "/v1/bonds/matter/deployments/{deployment_id}",
+            get(get_matter_deployment)
+                .post(update_matter_deployment)
+                .patch(update_matter_deployment),
+        )
+        .route(
+            "/v1/bonds/matter/deployments/{deployment_id}/pause",
+            post(pause_matter_deployment),
+        )
+        .route(
+            "/v1/bonds/matter/deployments/{deployment_id}/unpause",
+            post(unpause_matter_deployment),
+        )
+        .route(
+            "/v1/bonds/matter/deployments/{deployment_id}/archive",
+            post(archive_matter_deployment),
+        )
+        .route(
+            "/v1/bonds/matter/deployments/{deployment_id}/run",
+            post(run_matter_deployment),
+        )
+        .route(
+            "/v1/bonds/matter/deployment_runs",
+            get(list_matter_deployment_runs),
+        )
+        .route(
+            "/v1/bonds/matter/deployment_runs/{run_id}",
+            get(get_matter_deployment_run),
+        )
+        // Standard CMA Beta Deployments routes backed directly by OpenMatter (`bonds/matter`)
+        .route(
+            "/v1/deployments",
+            post(create_matter_deployment).get(list_matter_deployments),
+        )
+        .route(
+            "/v1/deployments/{deployment_id}",
+            get(get_matter_deployment)
+                .post(update_matter_deployment)
+                .patch(update_matter_deployment),
+        )
+        .route(
+            "/v1/deployments/{deployment_id}/pause",
+            post(pause_matter_deployment),
+        )
+        .route(
+            "/v1/deployments/{deployment_id}/unpause",
+            post(unpause_matter_deployment),
+        )
+        .route(
+            "/v1/deployments/{deployment_id}/archive",
+            post(archive_matter_deployment),
+        )
+        .route(
+            "/v1/deployments/{deployment_id}/run",
+            post(run_matter_deployment),
+        )
+        .route("/v1/deployment_runs", get(list_matter_deployment_runs))
+        .route(
+            "/v1/deployment_runs/{run_id}",
+            get(get_matter_deployment_run),
+        )
         .route("/v1/bonds/server-tools/invoke", post(invoke_server_tool))
         .layer(CorsLayer::permissive())
         .with_state(state)

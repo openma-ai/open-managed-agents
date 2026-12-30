@@ -1,0 +1,277 @@
+// Open Managed Agents v2 — OpenMatter Autonomous Deployment & Run Admission Protocol (Ring 0 SSoT)
+//
+// Folds CMA Deployments (`v1 /v1/deployments` & `/v1/deployment_runs`) cleanly into the
+// Outer OpenMatter Bond (`bonds/matter`, strictly outside the 16+2 Pure Kernel schema).
+// Compiled zero-drift to:
+//   - `bonds/matter/src/generated/matter_deployment_v1.rs`
+//   - `bonds/matter/src/generated/matter_deployment_v1_tokio.rs`
+//   - `deploy/shared/generated/matter_deployment_v1.ts`
+//
+// Guarantees (`INV-S31`, `INV-L31`):
+//   - Absorbing Archive (`INV_MDEP_ARCHIVED_ABSORBING`): archived deployments can never be
+//     unpaused or triggered (`archived_rank == 1 <=> deploy_status == Archived`).
+//   - Active-Only Admission (`INV_MDEP_RUN_REQUIRES_ACTIVE`): admitting a manual, scheduled, or
+//     channel-triggered run strictly requires `deploy_status == Active && !ambiguous_launch`.
+//   - At-Most-Once Session Launch (`INV_MDEP_AT_MOST_ONE_LAUNCH_PER_ADMISSION`): each admitted
+//     run launches at most one CMA session (`runs_launched <= runs_admitted <= 1`); finalizing
+//     or retrying receipt persistence can never spawn duplicate sessions.
+//   - Fail-Closed Ambiguous Launch (`INV_MDEP_AMBIGUOUS_FAIL_CLOSED`): uncertain session creation
+//     halts in `NeedsReconcile` until reconciled against kernel storage by idempotent run key.
+//   - Fatal Dependency Auto-Pause (`INV_MDEP_PAUSE_REASON_COHERENCE`): missing/archived agent or
+//     environment atomically pauses the deployment with `FatalDependencyError` and records a
+//     structured error run.
+
+module matter_deployment version 1
+
+type LaunchedSession = opaque
+
+type DeployStatus = enum {
+  Active,
+  Paused,
+  Archived,
+}
+
+type PauseReason = enum {
+  NoneReason,
+  ManualPause,
+  FatalDependencyError,
+}
+
+type RunPhase = enum {
+  Idle,
+  AdmittingRun,
+  LaunchingSession,
+  FinalizingRun,
+  NeedsReconcile,
+  Settled,
+}
+
+type TriggerKind = enum {
+  Manual,
+  Schedule,
+  Channel,
+}
+
+state MatterDeployment {
+  deploy_status: DeployStatus = Active,
+  pause_reason: PauseReason = NoneReason,
+  run_phase: RunPhase = Idle,
+  trigger_kind: TriggerKind = Manual,
+  monotonic deploy_revision: u64 = 1,
+  monotonic archived_rank: u64 = 0,
+  monotonic runs_admitted: u64 = 0,
+  monotonic runs_launched: u64 = 0,
+  monotonic runs_finalized: u64 = 0,
+  launched_session: option<LaunchedSession> = None,
+  ambiguous_launch: bool = false,
+  fatal_dep_error: bool = false,
+}
+
+effects {
+  mutating persist_deployment_state() -> bool;
+  mutating admit_run_record(trigger: TriggerKind) -> bool;
+  mutating launch_kernel_session() -> LaunchedSession;
+  mutating finalize_run_record(succeeded: bool) -> bool;
+  readonly probe_launched_session() -> bool;
+}
+
+invariant INV_MDEP_ARCHIVED_ABSORBING
+  "Archived deployments are absorbing and never have active runs or ambiguity" {
+  archived_rank <= 1
+    && ((deploy_status == Archived) => (archived_rank == 1 && run_phase == Idle && !ambiguous_launch && pause_reason == NoneReason))
+    && ((archived_rank == 1) => (deploy_status == Archived))
+}
+
+invariant INV_MDEP_RUN_REQUIRES_ACTIVE
+  "Admitting or launching a run strictly requires an Active, non-archived, non-ambiguous deployment" {
+  (run_phase == AdmittingRun || run_phase == LaunchingSession)
+    => (deploy_status == Active && archived_rank == 0 && !ambiguous_launch && !fatal_dep_error)
+}
+
+invariant INV_MDEP_AT_MOST_ONE_LAUNCH_PER_ADMISSION
+  "Each run lifecycle admits and launches at most one CMA session and finalizes at most once" {
+  runs_admitted <= 1
+    && runs_launched <= runs_admitted
+    && runs_finalized <= runs_admitted
+    && (launched_session != None => runs_launched == 1)
+}
+
+invariant INV_MDEP_AMBIGUOUS_FAIL_CLOSED
+  "Ambiguous session launch halts fail-closed in NeedsReconcile until reconciled against kernel storage" {
+  (ambiguous_launch == (run_phase == NeedsReconcile))
+    && ((run_phase == NeedsReconcile) => (runs_admitted == 1 && runs_launched == 0 && runs_finalized == 0 && launched_session == None && archived_rank == 0 && !fatal_dep_error))
+}
+
+invariant INV_MDEP_PAUSE_REASON_COHERENCE
+  "Paused deployments always carry a concrete PauseReason; Active/Archived carry NoneReason" {
+  ((deploy_status == Paused) => (pause_reason != NoneReason && archived_rank == 0))
+    && ((deploy_status != Paused) => (pause_reason == NoneReason))
+    && (fatal_dep_error => (deploy_status == Paused && pause_reason == FatalDependencyError && runs_admitted == 1 && runs_launched == 0))
+}
+
+invariant INV_MDEP_PHASE_STRUCTURE
+  "Every run phase preserves strict admission, launch, session, and finalization invariants" {
+  ((run_phase == Idle) => (runs_admitted == 0 && runs_launched == 0 && runs_finalized == 0 && launched_session == None && !ambiguous_launch && !fatal_dep_error))
+    && ((run_phase == AdmittingRun) => (runs_admitted == 0 && runs_launched == 0 && runs_finalized == 0 && launched_session == None && !ambiguous_launch))
+    && ((run_phase == LaunchingSession) => (runs_admitted == 1 && runs_launched == 0 && runs_finalized == 0 && launched_session == None && !ambiguous_launch))
+    && ((run_phase == FinalizingRun) => (runs_admitted == 1 && runs_finalized == 0 && !ambiguous_launch && archived_rank == 0 && (runs_launched == 1 || fatal_dep_error)))
+    && ((run_phase == Settled) => (runs_admitted == 1 && runs_finalized == 1 && !ambiguous_launch && archived_rank == 0))
+}
+
+eventually weak_fair INV_MDEP_L_RUN_SETTLES
+  "Every admitted run or NeedsReconcile launch eventually settles cleanly to Idle or Settled" {
+  (run_phase == AdmittingRun || run_phase == LaunchingSession || run_phase == FinalizingRun || run_phase == NeedsReconcile)
+    ~> (run_phase == Idle || run_phase == Settled)
+}
+
+// Manually pause an active idle deployment.
+flow pause_manual()
+  requires deploy_status == Active && run_phase == Idle && archived_rank == 0 && !ambiguous_launch && deploy_revision < 3 {
+  @persist_pause
+  let _ok = perform persist_deployment_state() on {
+    Rejected => { return Err("pause_rejected"); }
+    Ambiguous => { return Err("pause_ambiguous"); }
+  };
+  deploy_status = Paused;
+  pause_reason = ManualPause;
+  deploy_revision = deploy_revision + 1;
+  return Ok();
+}
+
+// Unpause a paused idle deployment back to Active.
+flow unpause()
+  requires deploy_status == Paused && run_phase == Idle && archived_rank == 0 && !ambiguous_launch && deploy_revision < 3 {
+  @persist_unpause
+  let _ok = perform persist_deployment_state() on {
+    Rejected => { return Err("unpause_rejected"); }
+    Ambiguous => { return Err("unpause_ambiguous"); }
+  };
+  deploy_status = Active;
+  pause_reason = NoneReason;
+  fatal_dep_error = false;
+  deploy_revision = deploy_revision + 1;
+  return Ok();
+}
+
+// Archive an active or paused idle deployment permanently.
+flow archive_deployment()
+  requires (deploy_status == Active || deploy_status == Paused) && run_phase == Idle && archived_rank == 0 && !ambiguous_launch {
+  @persist_archive
+  let _ok = perform persist_deployment_state() on {
+    Rejected => { return Err("archive_rejected"); }
+    Ambiguous => { return Err("archive_ambiguous"); }
+  };
+  deploy_status = Archived;
+  pause_reason = NoneReason;
+  fatal_dep_error = false;
+  archived_rank = archived_rank + 1;
+  deploy_revision = deploy_revision + 1;
+  return Ok();
+}
+
+// Trigger a manual, scheduled, or channel-bound Matter Deployment run.
+flow trigger_run(trigger: TriggerKind)
+  requires deploy_status == Active && run_phase == Idle && archived_rank == 0 && runs_admitted == 0 && !ambiguous_launch {
+  trigger_kind = trigger;
+  run_phase = AdmittingRun;
+
+  @admit_run
+  let _admitted = perform admit_run_record(trigger) on {
+    Rejected => {
+      run_phase = Idle;
+      return Err("run_admission_rejected");
+    }
+    Ambiguous => {
+      run_phase = Idle;
+      return Err("run_admission_ambiguous");
+    }
+  };
+  runs_admitted = runs_admitted + 1;
+  run_phase = LaunchingSession;
+
+  @launch_session
+  let sess = perform launch_kernel_session() on {
+    Rejected => {
+      // Fatal dependency error (e.g. agent/environment archived or missing): auto-pause deployment.
+      deploy_status = Paused;
+      pause_reason = FatalDependencyError;
+      fatal_dep_error = true;
+      deploy_revision = deploy_revision + 1;
+      run_phase = FinalizingRun;
+      return Err("fatal_dependency_auto_paused");
+    }
+    Ambiguous => {
+      ambiguous_launch = true;
+      run_phase = NeedsReconcile;
+      return Err("launch_session_ambiguous");
+    }
+  };
+  launched_session = Some(sess);
+  runs_launched = runs_launched + 1;
+  run_phase = FinalizingRun;
+
+  @finalize_run
+  let _fin = perform finalize_run_record(true) on {
+    Rejected => {
+      runs_finalized = runs_finalized + 1;
+      run_phase = Settled;
+      return Err("finalize_rejected_but_launched");
+    }
+    Ambiguous => {
+      runs_finalized = runs_finalized + 1;
+      run_phase = Settled;
+      return Err("finalize_ambiguous_but_launched");
+    }
+  };
+  runs_finalized = runs_finalized + 1;
+  run_phase = Settled;
+  return Ok();
+}
+
+// Finalize a failed run after a fatal dependency auto-paused the deployment (zero duplicate launch).
+flow finalize_failed_run()
+  requires run_phase == FinalizingRun && fatal_dep_error && runs_admitted == 1 && runs_launched == 0 && runs_finalized == 0 && !ambiguous_launch {
+  @finalize_error_run
+  let _fin = perform finalize_run_record(false) on {
+    Rejected => {
+      runs_finalized = runs_finalized + 1;
+      run_phase = Settled;
+      return Err("finalize_error_rejected");
+    }
+    Ambiguous => {
+      runs_finalized = runs_finalized + 1;
+      run_phase = Settled;
+      return Err("finalize_error_ambiguous");
+    }
+  };
+  runs_finalized = runs_finalized + 1;
+  run_phase = Settled;
+  return Ok();
+}
+
+// Reconcile an ambiguous session launch against kernel storage without ever double-launching.
+flow reconcile_ambiguous_launch()
+  requires run_phase == NeedsReconcile && ambiguous_launch && runs_admitted == 1 && runs_launched == 0 && runs_finalized == 0 && archived_rank == 0 {
+  @probe_session
+  let found = perform probe_launched_session() on {
+    Rejected => {
+      ambiguous_launch = false;
+      runs_finalized = runs_finalized + 1;
+      run_phase = Settled;
+      return Err("probe_failed_closed");
+    }
+    Ambiguous => {
+      ambiguous_launch = false;
+      runs_finalized = runs_finalized + 1;
+      run_phase = Settled;
+      return Err("probe_ambiguous_closed");
+    }
+  };
+  ambiguous_launch = false;
+  if found {
+    runs_launched = runs_launched + 1;
+  }
+  runs_finalized = runs_finalized + 1;
+  run_phase = Settled;
+  return Ok();
+}

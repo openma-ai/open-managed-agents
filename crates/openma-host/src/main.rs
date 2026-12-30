@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 #[cfg(feature = "bond-acp")]
 use openma_bond_acp::{AcpBridgeConfig, run_stdio_acp_bridge};
 #[cfg(feature = "bond-matter")]
-use openma_bond_matter::MatterChannelStore;
+use openma_bond_matter::{BondsTableMatterStore, MatterStore};
 #[cfg(all(feature = "bond-matter", feature = "db-sqlite"))]
 use openma_bond_matter::SqlxSqliteMatterStore;
 #[cfg(feature = "bond-mcp")]
@@ -62,7 +62,7 @@ struct ConnectedStores {
     #[cfg(feature = "bond-mcp")]
     mcp_store: Option<Arc<dyn McpBondStore>>,
     #[cfg(feature = "bond-matter")]
-    matter_store: Option<Arc<dyn MatterChannelStore>>,
+    matter_store: Option<Arc<dyn MatterStore>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,12 +105,16 @@ fn parse_dialect(raw: &str) -> Result<SqlDialect, String> {
 
 async fn connect_storage(db_url: &str) -> Result<ConnectedStores, String> {
     if db_url == "inmemory://" || db_url == "memory" {
+        let storage: Arc<dyn StoragePort> = Arc::new(InMemoryStorage::new());
+        #[cfg(feature = "bond-matter")]
+        let matter_store: Option<Arc<dyn MatterStore>> =
+            Some(Arc::new(BondsTableMatterStore::new(storage.clone())));
         return Ok(ConnectedStores {
-            storage: Arc::new(InMemoryStorage::new()),
+            storage,
             #[cfg(feature = "bond-mcp")]
             mcp_store: None,
             #[cfg(feature = "bond-matter")]
-            matter_store: None,
+            matter_store,
         });
     }
     if db_url.starts_with("postgres://") || db_url.starts_with("postgresql://") {
@@ -127,12 +131,16 @@ async fn connect_storage(db_url: &str) -> Result<ConnectedStores, String> {
                         .map_err(|e| e.to_string())?,
                 ) as Arc<dyn McpBondStore>,
             );
+            let storage: Arc<dyn StoragePort> = Arc::new(s);
+            #[cfg(feature = "bond-matter")]
+            let matter_store: Option<Arc<dyn MatterStore>> =
+                Some(Arc::new(BondsTableMatterStore::new(storage.clone())));
             Ok(ConnectedStores {
-                storage: Arc::new(s),
+                storage,
                 #[cfg(feature = "bond-mcp")]
                 mcp_store,
                 #[cfg(feature = "bond-matter")]
-                matter_store: None,
+                matter_store,
             })
         }
         #[cfg(not(feature = "db-postgres"))]
@@ -154,12 +162,16 @@ async fn connect_storage(db_url: &str) -> Result<ConnectedStores, String> {
                         .map_err(|e| e.to_string())?,
                 ) as Arc<dyn McpBondStore>,
             );
+            let storage: Arc<dyn StoragePort> = Arc::new(s);
+            #[cfg(feature = "bond-matter")]
+            let matter_store: Option<Arc<dyn MatterStore>> =
+                Some(Arc::new(BondsTableMatterStore::new(storage.clone())));
             Ok(ConnectedStores {
-                storage: Arc::new(s),
+                storage,
                 #[cfg(feature = "bond-mcp")]
                 mcp_store,
                 #[cfg(feature = "bond-matter")]
-                matter_store: None,
+                matter_store,
             })
         }
         #[cfg(not(feature = "db-mysql"))]
@@ -187,7 +199,7 @@ async fn connect_storage(db_url: &str) -> Result<ConnectedStores, String> {
                     SqlxSqliteMatterStore::from_pool(s.pool().clone())
                         .await
                         .map_err(|e| e.to_string())?,
-                ) as Arc<dyn MatterChannelStore>,
+                ) as Arc<dyn MatterStore>,
             );
             Ok(ConnectedStores {
                 storage: Arc::new(s),

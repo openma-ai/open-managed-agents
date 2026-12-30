@@ -277,6 +277,15 @@ obligation INV-S30 {
   anti_vacuity: "tunnel_lifecycle_ilvm_anti_vacuity_catches_archived_active_token_and_plaintext_leak",
 }
 
+obligation INV-S31 {
+  category: Safety,
+  description: "OpenMatter Autonomous Deployment & Run Admission FSM enforces active-only run admission, at-most-once CMA session launch per admitted run, absorbing archive, fatal-dependency auto-pause, and fail-closed NeedsReconcile across Rust OpenMatter Bond, Cloudflare Workers, and Vercel",
+  formal: "`archived_rank <= 1 && ((deploy_status == Archived) <=> (archived_rank == 1))`; `(run_phase == AdmittingRun || run_phase == LaunchingSession) => (deploy_status == Active && archived_rank == 0 && !ambiguous_launch)`; `runs_launched <= runs_admitted && runs_finalized <= runs_admitted && runs_admitted <= 1`; `(ambiguous_launch == (run_phase == NeedsReconcile))`; `fatal_dep_error => (deploy_status == Paused && pause_reason == FatalDependencyError)`; `PROVED_UNBOUNDED` via Z3 k-induction + untruncated composes (`2,280` & `9,720` states)",
+  modules: ["bonds/matter/src/generated/matter_deployment_v1.rs", "bonds/matter/src/generated/matter_deployment_v1_tokio.rs", "bonds/matter/src/deployment.rs", "bonds/matter/src/cron.rs", "deploy/shared/generated/matter_deployment_v1.ts", "deploy/shared/routes-control-plane.mjs"],
+  gate: "Slot 2 (ILVM BFS 111 states, 243 edges, 8/8 checkpoints + Mutate 6/6 100% + Z3 k-Induction PROVED_UNBOUNDED + Compose MatterDeployment x MatterChannelBridge 2,280 & MatterDeployment x EpisodeStep 9,720 states) + OpenMatter 3-Table DDL, Cron Tick, Channel-Link & Auto-Pause E2E",
+  anti_vacuity: "matter_deployments_ilvm_cron_channel_binding_auto_pause_and_archive_e2e",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -545,6 +554,15 @@ obligation INV-L30 {
   modules: ["crates/openma-core/src/generated/tunnel_lifecycle_v1.rs", "crates/openma-host/src/generated/tunnel_lifecycle_v1_tokio.rs", "deploy/shared/generated/tunnel_lifecycle_v1.ts"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 141 states, 424 edges, untruncated)",
   anti_vacuity: "tunnels_http_lifecycle_token_rotation_ca_validation_and_archive_fencing_e2e",
+}
+
+obligation INV-L31 {
+  category: Liveness,
+  description: "Every admitted OpenMatter deployment run or NeedsReconcile launch eventually settles cleanly to Idle or Settled with zero stranded admissions",
+  formal: "Weak fairness: `(run_phase == AdmittingRun || run_phase == LaunchingSession || run_phase == FinalizingRun || run_phase == NeedsReconcile) ~> (run_phase == Idle || run_phase == Settled)`",
+  modules: ["bonds/matter/src/generated/matter_deployment_v1.rs", "bonds/matter/src/generated/matter_deployment_v1_tokio.rs", "deploy/shared/generated/matter_deployment_v1.ts"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 111 states, 243 edges, untruncated)",
+  anti_vacuity: "matter_deployments_ilvm_cron_channel_binding_auto_pause_and_archive_e2e",
 }
 
 obligation INV-SEC1 {

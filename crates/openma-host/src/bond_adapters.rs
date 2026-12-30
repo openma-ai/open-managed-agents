@@ -21,7 +21,10 @@ use openma_bond_env_local::{
 };
 #[cfg(feature = "bond-matter")]
 use openma_bond_matter::{
-    InboundMatterMessage, MatterChannelBridge, MatterChannelStore, MatterPlatformClient,
+    CreateMatterDeploymentInput, InboundMatterMessage, ListDeploymentRunsFilter,
+    ListDeploymentsFilter, MatterChannelBridge, MatterChannelStore, MatterDeploymentError,
+    MatterDeploymentService, MatterDeploymentTriggerContext, MatterPlatformClient, MatterStore,
+    UpdateMatterDeploymentInput, deployment_to_wire_json, run_to_wire_json,
 };
 #[cfg(feature = "bond-mcp")]
 use openma_bond_mcp::{
@@ -52,7 +55,7 @@ use crate::ports::{
 #[cfg(feature = "bond-code-mode")]
 use crate::ports::CodeModeBondPort;
 #[cfg(feature = "bond-matter")]
-use crate::ports::MatterBondPort;
+use crate::ports::{MatterBondPort, MatterPortError};
 #[cfg(feature = "bond-mcp")]
 use crate::ports::{McpBondPort, McpCatalogSnapshot};
 #[cfg(feature = "bond-server-tool")]
@@ -1892,19 +1895,32 @@ impl MatterPlatformClient for LocalLogMatterClient {
     }
 }
 
-/// Composition-root adapter bridging `bonds/matter` (`MatterChannelBridge`) to `MatterBondPort`.
+fn map_matter_deploy_err(err: MatterDeploymentError) -> MatterPortError {
+    match err {
+        MatterDeploymentError::InvalidRequest(m) => MatterPortError::InvalidRequest(m),
+        MatterDeploymentError::NotFound(m) => MatterPortError::NotFound(m),
+        MatterDeploymentError::Conflict(m) => MatterPortError::Conflict(m),
+        other => MatterPortError::Backend(other.to_string()),
+    }
+}
+
+/// Composition-root adapter bridging `bonds/matter` (`MatterChannelBridge` +
+/// `MatterDeploymentService`) to `MatterBondPort`.
 pub struct MatterBondPortAdapter {
     bridge: MatterChannelBridge<dyn StoragePort, dyn MatterChannelStore, dyn MatterPlatformClient>,
+    deployments: MatterDeploymentService<dyn StoragePort, dyn MatterStore>,
 }
 
 impl MatterBondPortAdapter {
     pub fn new(
         storage: Arc<dyn StoragePort>,
-        matter_store: Arc<dyn MatterChannelStore>,
+        matter_store: Arc<dyn MatterStore>,
         client: Arc<dyn MatterPlatformClient>,
     ) -> Self {
+        let channel_store: Arc<dyn MatterChannelStore> = matter_store.clone();
         Self {
-            bridge: MatterChannelBridge::new(storage, matter_store, client),
+            bridge: MatterChannelBridge::new(storage.clone(), channel_store, client),
+            deployments: MatterDeploymentService::new(storage, matter_store),
         }
     }
 }
@@ -1961,6 +1977,169 @@ impl MatterBondPort for MatterBondPortAdapter {
             .await
             .map_err(|e| e.to_string())?;
         serde_json::to_value(delivered).map_err(|e| e.to_string())
+    }
+
+    async fn create_deployment(
+        &self,
+        workspace_id: &str,
+        payload: serde_json::Value,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        let input: CreateMatterDeploymentInput = serde_json::from_value(payload)
+            .map_err(|e| MatterPortError::InvalidRequest(e.to_string()))?;
+        let rec = self
+            .deployments
+            .create_deployment(workspace_id, input, now_ms)
+            .await
+            .map_err(map_matter_deploy_err)?;
+        Ok(deployment_to_wire_json(&rec))
+    }
+
+    async fn list_deployments(
+        &self,
+        workspace_id: &str,
+        query: serde_json::Value,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        let filter: ListDeploymentsFilter = serde_json::from_value(query).unwrap_or_default();
+        let (items, next_page) = self
+            .deployments
+            .list_deployments(workspace_id, filter)
+            .await
+            .map_err(map_matter_deploy_err)?;
+        let data: Vec<serde_json::Value> = items.iter().map(deployment_to_wire_json).collect();
+        Ok(serde_json::json!({ "data": data, "next_page": next_page }))
+    }
+
+    async fn get_deployment(
+        &self,
+        workspace_id: &str,
+        deployment_id: &str,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        let rec = self
+            .deployments
+            .get_deployment(workspace_id, deployment_id)
+            .await
+            .map_err(map_matter_deploy_err)?;
+        Ok(deployment_to_wire_json(&rec))
+    }
+
+    async fn update_deployment(
+        &self,
+        workspace_id: &str,
+        deployment_id: &str,
+        payload: serde_json::Value,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        let patch: UpdateMatterDeploymentInput = serde_json::from_value(payload)
+            .map_err(|e| MatterPortError::InvalidRequest(e.to_string()))?;
+        let rec = self
+            .deployments
+            .update_deployment(workspace_id, deployment_id, patch, now_ms)
+            .await
+            .map_err(map_matter_deploy_err)?;
+        Ok(deployment_to_wire_json(&rec))
+    }
+
+    async fn pause_deployment(
+        &self,
+        workspace_id: &str,
+        deployment_id: &str,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        let rec = self
+            .deployments
+            .pause_deployment(workspace_id, deployment_id, now_ms)
+            .await
+            .map_err(map_matter_deploy_err)?;
+        Ok(deployment_to_wire_json(&rec))
+    }
+
+    async fn unpause_deployment(
+        &self,
+        workspace_id: &str,
+        deployment_id: &str,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        let rec = self
+            .deployments
+            .unpause_deployment(workspace_id, deployment_id, now_ms)
+            .await
+            .map_err(map_matter_deploy_err)?;
+        Ok(deployment_to_wire_json(&rec))
+    }
+
+    async fn archive_deployment(
+        &self,
+        workspace_id: &str,
+        deployment_id: &str,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        let rec = self
+            .deployments
+            .archive_deployment(workspace_id, deployment_id, now_ms)
+            .await
+            .map_err(map_matter_deploy_err)?;
+        Ok(deployment_to_wire_json(&rec))
+    }
+
+    async fn run_deployment(
+        &self,
+        workspace_id: &str,
+        deployment_id: &str,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        let run = self
+            .deployments
+            .trigger_run(
+                workspace_id,
+                deployment_id,
+                MatterDeploymentTriggerContext::Manual,
+                now_ms,
+            )
+            .await
+            .map_err(map_matter_deploy_err)?;
+        Ok(run_to_wire_json(&run))
+    }
+
+    async fn tick_deployments(
+        &self,
+        workspace_id: &str,
+        now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        let out = self
+            .deployments
+            .tick_due_deployments(workspace_id, now_ms)
+            .await
+            .map_err(map_matter_deploy_err)?;
+        serde_json::to_value(out).map_err(|e| MatterPortError::Backend(e.to_string()))
+    }
+
+    async fn list_deployment_runs(
+        &self,
+        workspace_id: &str,
+        query: serde_json::Value,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        let filter: ListDeploymentRunsFilter = serde_json::from_value(query).unwrap_or_default();
+        let (items, next_page) = self
+            .deployments
+            .list_runs(workspace_id, filter)
+            .await
+            .map_err(map_matter_deploy_err)?;
+        let data: Vec<serde_json::Value> = items.iter().map(run_to_wire_json).collect();
+        Ok(serde_json::json!({ "data": data, "next_page": next_page }))
+    }
+
+    async fn get_deployment_run(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        let run = self
+            .deployments
+            .get_run(workspace_id, run_id)
+            .await
+            .map_err(map_matter_deploy_err)?;
+        Ok(run_to_wire_json(&run))
     }
 }
 }
