@@ -1,0 +1,295 @@
+// Open Managed Agents v2 — Reverse Tunnel & mTLS CA Lifecycle Protocol (Ring 0 SSoT)
+//
+// Outer Tunnel protocol (`bonds` kind="tunnel", strictly outside the 16+2 Pure Kernel schema).
+// Compiled zero-drift to:
+//   - `crates/openma-core/src/generated/tunnel_lifecycle_v1.rs`
+//   - `crates/openma-host/src/generated/tunnel_lifecycle_v1_tokio.rs`
+//   - `deploy/shared/generated/tunnel_lifecycle_v1.ts`
+//
+// Guarantees (`INV-S30`, `INV-L30`, `INV-SEC6`):
+//   - Zero Plaintext Token Persistence (`INV_TNL_ZERO_PLAINTEXT_TOKEN`): connector tokens are
+//     derived on-the-fly via HMAC-SHA256 from `(root_secret, workspace_id, tunnel_id, token_id)`;
+//     raw bearer tokens are never persisted in storage.
+//   - Zero Private Key Acceptance (`INV_TNL_NO_PRIVATE_KEY_CA`): CA certificate registration
+//     rejects any private-key PEM or malformed DER before touching state or persistence.
+//   - Monotonic Token Generation Fencing (`INV_TNL_ACTIVE_TOKEN_FENCE`): rotating a tunnel token
+//     strictly increments `token_generation`, immediately invalidating prior connector tokens.
+//   - Absorbing Archive (`INV_TNL_ARCHIVED_ABSORBING`): archiving a tunnel revokes its connector
+//     token permanently (`archived_rank == 1 <=> phase == Archived`) and forbids reveal/rotate/cert ops.
+//   - Fail-Closed Ambiguity Reconciliation (`INV_TNL_AMBIGUOUS_FAIL_CLOSED`): uncertain persistence
+//     outcomes enter `NeedsReconcile` (`ambiguous_op == true`), blocking token reveal/rotation and
+//     certificate mutations until reconciled against authoritative storage.
+
+module tunnel_lifecycle version 1
+
+type TunnelDomain   = opaque
+type ConnectorToken = opaque
+
+type TunnelPhase = enum {
+  Unprovisioned,
+  Provisioning,
+  Active,
+  RevealingToken,
+  RotatingToken,
+  RegisteringCert,
+  Archiving,
+  NeedsReconcile,
+  Archived,
+  Failed,
+}
+
+type TokenState = enum {
+  Unissued,
+  ActiveToken,
+  Revoked,
+}
+
+type CertInput = enum {
+  ValidPublicCert,
+  PrivateKeyPem,
+  InvalidDer,
+}
+
+state TunnelLifecycle {
+  phase: TunnelPhase = Unprovisioned,
+  token_state: TokenState = Unissued,
+  monotonic token_generation: u64 = 0,
+  monotonic archived_rank: u64 = 0,
+  monotonic certs_registered: u64 = 0,
+  monotonic certs_archived: u64 = 0,
+  domain: option<TunnelDomain> = None,
+  plaintext_token_persisted: bool = false,
+  private_key_accepted: bool = false,
+  ambiguous_op: bool = false,
+}
+
+effects {
+  mutating provision_endpoint() -> TunnelDomain;
+  readonly derive_connector_token(token_gen: u64) -> ConnectorToken;
+  mutating persist_token_rotation(next_gen: u64) -> bool;
+  mutating register_ca_cert(cert_kind: CertInput) -> bool;
+  mutating archive_ca_cert() -> bool;
+  mutating archive_tunnel_record() -> bool;
+  readonly reconcile_tunnel_state() -> bool;
+}
+
+invariant INV_TNL_ZERO_PLAINTEXT_TOKEN
+  "Connector tokens are HMAC-derived and never persisted in plaintext" {
+  !plaintext_token_persisted
+}
+
+invariant INV_TNL_NO_PRIVATE_KEY_CA
+  "CA certificate registration never accepts a private key PEM block" {
+  !private_key_accepted
+}
+
+invariant INV_TNL_ARCHIVED_ABSORBING
+  "Archived is strictly absorbing and permanently revokes the connector token" {
+  archived_rank <= 1
+    && ((phase == Archived) => (archived_rank == 1 && token_state == Revoked && !ambiguous_op && domain != None && token_generation >= 1))
+    && ((archived_rank == 1) => (phase == Archived))
+}
+
+invariant INV_TNL_ACTIVE_TOKEN_FENCE
+  "Active connector tokens strictly require a provisioned, non-archived tunnel with monotonic generation >= 1" {
+  (token_state == ActiveToken)
+    => ((phase == Active || phase == RevealingToken || phase == RotatingToken || phase == RegisteringCert || phase == Archiving)
+        && token_generation >= 1
+        && archived_rank == 0
+        && domain != None
+        && !ambiguous_op)
+}
+
+invariant INV_TNL_AMBIGUOUS_FAIL_CLOSED
+  "Ambiguous mutations strictly enter NeedsReconcile with token fenced until authoritative reconciliation" {
+  (ambiguous_op == (phase == NeedsReconcile))
+    && ((phase == NeedsReconcile) => (token_state == Revoked && archived_rank == 0 && domain != None && token_generation >= 1))
+}
+
+invariant INV_TNL_CERT_BOUNDS
+  "Archived certificates never exceed registered certificates and certs require a provisioned tunnel" {
+  certs_archived <= certs_registered
+    && ((certs_registered >= 1) => (domain != None && token_generation >= 1))
+}
+
+invariant INV_TNL_PHASE_STRUCTURE
+  "Every lifecycle phase preserves exact domain, token, generation, and ambiguity invariants" {
+  ((phase == Unprovisioned) => (token_state == Unissued && token_generation == 0 && archived_rank == 0 && certs_registered == 0 && certs_archived == 0 && domain == None && !ambiguous_op))
+    && ((phase == Provisioning) => (token_state == Unissued && token_generation == 0 && archived_rank == 0 && certs_registered == 0 && certs_archived == 0 && domain == None && !ambiguous_op))
+    && ((phase == Failed) => (token_state == Unissued && token_generation == 0 && archived_rank == 0 && certs_registered == 0 && certs_archived == 0 && domain == None && !ambiguous_op))
+    && ((phase == Active) => (token_state == ActiveToken && token_generation >= 1 && archived_rank == 0 && domain != None && !ambiguous_op))
+    && ((phase == RevealingToken) => (token_state == ActiveToken && token_generation >= 1 && archived_rank == 0 && domain != None && !ambiguous_op))
+    && ((phase == RotatingToken) => (token_state == ActiveToken && token_generation >= 1 && archived_rank == 0 && domain != None && !ambiguous_op))
+    && ((phase == RegisteringCert) => (token_state == ActiveToken && token_generation >= 1 && archived_rank == 0 && domain != None && !ambiguous_op))
+    && ((phase == Archiving) => (token_state == ActiveToken && token_generation >= 1 && archived_rank == 0 && domain != None && !ambiguous_op))
+}
+
+eventually weak_fair INV_TNL_L_SETTLES
+  "Every transitional tunnel operation or NeedsReconcile fault settles cleanly to Active, Archived, or Failed" {
+  (phase == Provisioning || phase == RevealingToken || phase == RotatingToken || phase == RegisteringCert || phase == Archiving || phase == NeedsReconcile)
+    ~> (phase == Active || phase == Archived || phase == Failed)
+}
+
+// Provision a new tunnel endpoint and mint generation-1 connector token identifier.
+flow provision() requires phase == Unprovisioned && archived_rank == 0 && !ambiguous_op {
+  phase = Provisioning;
+
+  @provision_endpoint
+  let d = perform provision_endpoint() on {
+    Rejected => {
+      phase = Failed;
+      return Err("provision_rejected");
+    }
+    Ambiguous => {
+      phase = Failed;
+      return Err("provision_ambiguous");
+    }
+  };
+  domain = Some(d);
+  token_generation = token_generation + 1;
+  token_state = ActiveToken;
+  phase = Active;
+  return Ok();
+}
+
+// Derive the current active connector token on-the-fly (strictly forbidden when archived or ambiguous).
+flow reveal_token() requires phase == Active && token_state == ActiveToken && archived_rank == 0 && !ambiguous_op {
+  phase = RevealingToken;
+
+  @derive_token
+  let _tok = perform derive_connector_token(token_generation) on {
+    Rejected => {
+      phase = Active;
+      return Err("root_secret_unavailable");
+    }
+    Ambiguous => {
+      phase = Active;
+      return Err("derive_token_ambiguous");
+    }
+  };
+  phase = Active;
+  return Ok();
+}
+
+// Rotate connector token: persists new token_id and increments monotonic token_generation.
+flow rotate_token() requires phase == Active && token_state == ActiveToken && archived_rank == 0 && !ambiguous_op && token_generation < 3 {
+  phase = RotatingToken;
+  let next_gen = token_generation + 1;
+
+  @persist_rotation
+  let _ok = perform persist_token_rotation(next_gen) on {
+    Rejected => {
+      phase = Active;
+      return Err("rotate_rejected");
+    }
+    Ambiguous => {
+      token_state = Revoked;
+      ambiguous_op = true;
+      phase = NeedsReconcile;
+      return Err("rotate_ambiguous");
+    }
+  };
+  token_generation = next_gen;
+  phase = Active;
+  return Ok();
+}
+
+// Register a public X.509 CA certificate PEM on an active tunnel; fail-closed on private key or bad DER.
+flow register_certificate(cert_kind: CertInput) requires phase == Active && token_state == ActiveToken && archived_rank == 0 && !ambiguous_op && certs_registered < 2 {
+  if cert_kind == PrivateKeyPem {
+    return Err("private_key_forbidden");
+  }
+  if cert_kind == InvalidDer {
+    return Err("invalid_der_certificate");
+  }
+  phase = RegisteringCert;
+
+  @persist_cert
+  let _ok = perform register_ca_cert(cert_kind) on {
+    Rejected => {
+      phase = Active;
+      return Err("cert_rejected");
+    }
+    Ambiguous => {
+      token_state = Revoked;
+      ambiguous_op = true;
+      phase = NeedsReconcile;
+      return Err("cert_ambiguous");
+    }
+  };
+  certs_registered = certs_registered + 1;
+  phase = Active;
+  return Ok();
+}
+
+// Archive an active CA certificate on a non-archived tunnel.
+flow archive_certificate() requires phase == Active && token_state == ActiveToken && archived_rank == 0 && !ambiguous_op && certs_archived < certs_registered {
+  @persist_cert_archive
+  let _ok = perform archive_ca_cert() on {
+    Rejected => {
+      return Err("cert_archive_rejected");
+    }
+    Ambiguous => {
+      token_state = Revoked;
+      ambiguous_op = true;
+      phase = NeedsReconcile;
+      return Err("cert_archive_ambiguous");
+    }
+  };
+  certs_archived = certs_archived + 1;
+  return Ok();
+}
+
+// Archive the tunnel permanently, revoking connector token derivation & rotation forever.
+flow archive_tunnel() requires phase == Active && token_state == ActiveToken && archived_rank == 0 && !ambiguous_op {
+  phase = Archiving;
+
+  @persist_tunnel_archive
+  let _ok = perform archive_tunnel_record() on {
+    Rejected => {
+      phase = Active;
+      return Err("archive_rejected");
+    }
+    Ambiguous => {
+      token_state = Revoked;
+      ambiguous_op = true;
+      phase = NeedsReconcile;
+      return Err("archive_ambiguous");
+    }
+  };
+  token_state = Revoked;
+  archived_rank = archived_rank + 1;
+  phase = Archived;
+  return Ok();
+}
+
+// Reconcile an ambiguous mutation against authoritative storage (fail-closed to Archived if unreadable).
+flow reconcile_ambiguous() requires phase == NeedsReconcile && ambiguous_op && archived_rank == 0 {
+  @reconcile_read
+  let archived_in_store = perform reconcile_tunnel_state() on {
+    Rejected => {
+      ambiguous_op = false;
+      token_state = Revoked;
+      archived_rank = archived_rank + 1;
+      phase = Archived;
+      return Err("reconcile_failed_closed");
+    }
+    Ambiguous => {
+      ambiguous_op = false;
+      token_state = Revoked;
+      archived_rank = archived_rank + 1;
+      phase = Archived;
+      return Err("reconcile_ambiguous_closed");
+    }
+  };
+  ambiguous_op = false;
+  if archived_in_store {
+    token_state = Revoked;
+    archived_rank = archived_rank + 1;
+    phase = Archived;
+  } else {
+    token_state = ActiveToken;
+    phase = Active;
+  }
+  return Ok();
+}

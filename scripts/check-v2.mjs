@@ -355,6 +355,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/tunnel_lifecycle.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::tunnel_lifecycle_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/tunnel_lifecycle_v1.rs",
+        generatedFile: "tunnel_lifecycle_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/tunnel_lifecycle_v1_tokio.rs",
+        generatedFile: "tunnel_lifecycle_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/tunnel_lifecycle_v1.ts",
+        generatedFile: "tunnel_lifecycle_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/speculative_cow_exec.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -528,6 +546,7 @@ function checkSharedHostPortsZeroDrift() {
     "outbound-http-fsm.mjs",
     "sse-server-fsm.mjs",
     "wakeup-scheduler-fsm.mjs",
+    "tunnel-lifecycle-fsm.mjs",
     "controller-loop.mjs",
   ]) {
     const expected = readFileSync(join(ROOT, "deploy/shared", filename), "utf8");
@@ -576,6 +595,10 @@ function checkSharedHostPortsZeroDrift() {
     [
       "deploy/shared/generated/outbound_http_retry_v1.ts",
       "deploy/shared/outbound-http-fsm.mjs",
+    ],
+    [
+      "deploy/shared/generated/tunnel_lifecycle_v1.ts",
+      "deploy/shared/tunnel-lifecycle-fsm.mjs",
     ],
   ]) {
     const tsSrc = readFileSync(join(ROOT, tsRel), "utf8");
@@ -877,6 +900,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/cold_offload_pipeline.ilvm",
       50000,
       "(((a.idempotency == NonIdempotent) => (a.attempts_made <= 1 && a.phase != BackingOff)) && (a.terminal_rank == 1 => !a.permit_held)) && (((b.phase == CommittingCasAndGc || b.phase == Completed || b.watermark_advanced || b.cas_commits >= 1) => (b.uploaded_artifacts.contains(ColdSegment) && b.uploaded_artifacts.contains(ArchiveManifest))) && (b.ambiguous_pending => b.phase == NeedsHeal))",
+    );
+    runComposeProof(
+      "OuterBond: TunnelLifecycle x SandboxEgressGateway",
+      "spec/protocols/bonds/tunnel_lifecycle.ilvm",
+      "spec/protocols/bonds/sandbox_egress_gateway.ilvm",
+      80000,
+      "(!a.plaintext_token_persisted && !a.private_key_accepted && ((a.phase == Archived) => (a.token_state == Revoked))) && (!b.sandbox_saw_raw_secret && !b.connected_private_ip)",
     );
     runStrictAgNegativeProof();
 

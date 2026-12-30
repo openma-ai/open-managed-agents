@@ -15,6 +15,7 @@ mod governance;
 mod resources;
 mod sessions;
 mod stream;
+mod tunnels;
 mod vault;
 mod workflows;
 
@@ -79,6 +80,11 @@ use sessions::{
     list_session_resources, list_sessions, update_agent, update_session,
 };
 use stream::{stream_session, stream_thread_events};
+use tunnels::{
+    archive_tunnel, archive_tunnel_certificate, create_tunnel, create_tunnel_certificate,
+    get_tunnel, get_tunnel_certificate, list_tunnel_certificates, list_tunnels,
+    reveal_tunnel_token, rotate_tunnel_token, verify_tunnel_token,
+};
 use vault::{
     archive_credential, archive_vault, create_vault, delete_credential, delete_vault,
     get_credential, get_vault, list_credentials, list_vaults, update_credential, update_vault,
@@ -386,6 +392,33 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/internal/tiering/sweep", post(sweep_dormant_threads_route))
         .route("/v1/bonds", post(upsert_bond).get(list_bonds))
+        .route("/v1/tunnels", post(create_tunnel).get(list_tunnels))
+        .route("/v1/tunnels/{tunnel_id}", get(get_tunnel))
+        .route("/v1/tunnels/{tunnel_id}/archive", post(archive_tunnel))
+        .route(
+            "/v1/tunnels/{tunnel_id}/reveal_token",
+            post(reveal_tunnel_token),
+        )
+        .route(
+            "/v1/tunnels/{tunnel_id}/rotate_token",
+            post(rotate_tunnel_token),
+        )
+        .route(
+            "/v1/tunnels/{tunnel_id}/verify_token",
+            post(verify_tunnel_token),
+        )
+        .route(
+            "/v1/tunnels/{tunnel_id}/certificates",
+            post(create_tunnel_certificate).get(list_tunnel_certificates),
+        )
+        .route(
+            "/v1/tunnels/{tunnel_id}/certificates/{certificate_id}",
+            get(get_tunnel_certificate),
+        )
+        .route(
+            "/v1/tunnels/{tunnel_id}/certificates/{certificate_id}/archive",
+            post(archive_tunnel_certificate),
+        )
         .route("/v1/vaults", post(create_vault).get(list_vaults))
         .route(
             "/v1/vaults/{vault_id}",
