@@ -131,3 +131,4 @@ jobs:
             --concurrency 2 \
             --source archive \
             "${EXTRA_ARGS[@]}"
+          MABOX_TEMPLATE="${MABOX_CANARY_TEMPLATE:-}" node scripts/test-mabox-live-e2e.mjs --no-host

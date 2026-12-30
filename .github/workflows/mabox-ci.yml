@@ -14,7 +14,12 @@ on:
       lanes:
         description: "Comma-separated CI lanes (airgapped-integrity,airgapped-ddl-guard,ilvm-formal,z3-airgapped,rust-clippy,rust-test,wasm-cloud,console)"
         required: true
-        default: "ilvm-formal,rust-clippy,rust-test,console"
+        default: "airgapped-integrity,airgapped-ddl-guard"
+        type: string
+      template:
+        description: "Optional Mabox template ID override (defaults to MABOX_CANARY_TEMPLATE secret, or 'auto' to bake Golden CI Template)"
+        required: false
+        default: ""
         type: string
       concurrency:
         description: "Max parallel Mabox Firecracker microVMs"
@@ -71,6 +76,7 @@ jobs:
     env:
       MABOX_API_URL: ${{ secrets.MABOX_API_URL }}
       MABOX_API_KEY: ${{ secrets.MABOX_API_KEY }}
+      MABOX_CANARY_TEMPLATE: ${{ secrets.MABOX_CANARY_TEMPLATE }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -90,20 +96,32 @@ jobs:
       - name: Run OpenMA v2 CI lanes inside isolated Mabox Firecracker microVMs
         if: steps.creds.outputs.configured == 'true'
         run: |
-          LANES="${{ inputs.lanes || 'ilvm-formal,z3-airgapped,console' }}"
+          LANES="${{ inputs.lanes || 'airgapped-integrity,airgapped-ddl-guard' }}"
           CONCURRENCY="${{ inputs.concurrency || '2' }}"
           POOL="${{ inputs.pool || 'default' }}"
+          RAW_TPL="${{ inputs.template }}"
+          TEMPLATE="${RAW_TPL:-${MABOX_CANARY_TEMPLATE:-}}"
+          EXTRA_ARGS=()
+          if [ -n "$TEMPLATE" ] && [ "$TEMPLATE" != "auto" ]; then
+            EXTRA_ARGS+=(--template "$TEMPLATE" --vcpu 2 --memory-mib 4096 --disk-mib 6144)
+          fi
           node scripts/ci-on-mabox.mjs \
             --lanes "$LANES" \
             --concurrency "$CONCURRENCY" \
             --pool "$POOL" \
             --source archive \
-            --json-out mabox-ci-report.json
+            --json-out mabox-ci-report.json \
+            "${EXTRA_ARGS[@]}"
       - name: Run live OpenMA v2 x Mabox Environment Bond Dogfood E2E
         if: steps.creds.outputs.configured == 'true' && (github.event_name != 'workflow_dispatch' || inputs.run_dogfood_e2e == true)
         run: |
           POOL="${{ inputs.pool || 'default' }}"
-          MABOX_POOL="$POOL" node scripts/test-mabox-live-e2e.mjs --no-host
+          RAW_TPL="${{ inputs.template }}"
+          TEMPLATE="${RAW_TPL:-${MABOX_CANARY_TEMPLATE:-}}"
+          if [ "$TEMPLATE" = "auto" ]; then
+            TEMPLATE=""
+          fi
+          MABOX_POOL="$POOL" MABOX_TEMPLATE="$TEMPLATE" node scripts/test-mabox-live-e2e.mjs --no-host
       - name: Upload Mabox CI JSON report
         if: always() && steps.creds.outputs.configured == 'true'
         uses: actions/upload-artifact@v4
