@@ -421,11 +421,11 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
             .collect()
     };
 
-    // Turn 1: 6 base tools ([list_dir, read_file, write_file, bash, tool_search, mcp_call]), NO bloated MCP schemas!
+    // Turn 1: 10 base tools ([list_dir, read_file, grep_search, glob_files, edit_file, apply_patch, write_file, bash, tool_search, mcp_call]), NO bloated MCP schemas!
     let t1 = strip_cache_control(&reqs[0]["tools"]);
-    assert_eq!(t1.len(), 6);
-    assert_eq!(t1[4]["name"], "tool_search");
-    assert_eq!(t1[5]["name"], "mcp_call");
+    assert_eq!(t1.len(), 10);
+    assert_eq!(t1[8]["name"], "tool_search");
+    assert_eq!(t1[9]["name"], "mcp_call");
     assert_eq!(reqs[0]["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"], "ephemeral");
     assert!(
         reqs[0]["system"][0]["text"]
@@ -434,11 +434,11 @@ async fn real_http_mcp_and_anthropic_prompt_cache_prefix_survive_tool_search_res
             .contains("real-docs::search_architecture_docs [read-only]")
     );
 
-    // Turn 2 (after tool_search): strictly append-only! Prefix [0..6] byte-identical + typed wire tool appended at [6]!
+    // Turn 2 (after tool_search): strictly append-only! Prefix [0..10] byte-identical + typed wire tool appended at [10]!
     let t2 = strip_cache_control(&reqs[1]["tools"]);
-    assert_eq!(t2.len(), 7);
-    assert_eq!(&t2[0..6], &t1[0..6], "Turn 2 MUST preserve Turn 1 tools[] prefix byte-for-byte");
-    assert_eq!(t2[6]["name"], wire_tool);
+    assert_eq!(t2.len(), 11);
+    assert_eq!(&t2[0..10], &t1[0..10], "Turn 2 MUST preserve Turn 1 tools[] prefix byte-for-byte");
+    assert_eq!(t2[10]["name"], wire_tool);
     assert_eq!(reqs[1]["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"], "ephemeral");
 
     // Turn 3 (brand-new EpisodeController #2 after Cold Hibernation): statelessly reconstructed exact same 7 tools!

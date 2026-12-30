@@ -21,6 +21,10 @@ use std::time::Duration;
 
 use openma_core::env_layers::{EnvLayerStackPlan, EnvPrepBackend};
 use openma_core::pomdp::{Action, ActionEffectClass, Environment, Observation};
+use openma_core::tools::{
+    PatchFileOp, ToolOutputSpillDecision, ToolOutputSpillPolicy, apply_exact_edit,
+    apply_patch_to_files, evaluate_tool_output_spill, parse_patch, slice_file_lines,
+};
 
 pub use build_cache::{
     BuildKitAndSnapshotExecutor, BuildKitCliConfig, BuildKitImageStore, BuildKitMode, CacheOpaques,
@@ -34,7 +38,10 @@ pub use speculative_hs::{
     execute_bash_batch_speculative, execute_readonly_staging_command,
 };
 
+#[cfg(test)]
 const MAX_OUTPUT_CHARS: usize = 4096;
+const SPILL_OUTPUT_REL_DIR: &str = ".openma/tool-outputs";
+const IGNORED_SEARCH_DIRS: &[&str] = &[".git", ".openma", "node_modules", "target", "__pycache__"];
 
 #[derive(Debug, Clone, Default)]
 pub struct LocalLeaseOpaques;
@@ -423,21 +430,486 @@ impl LocalEnvironmentBond {
         (out, truncated, had_nul)
     }
 
-    fn format_cmd_output(action_id: String, out: std::process::Output) -> Observation {
+    fn spill_output_sync(&self, spill_id: &str, raw: &str) -> (String, bool, Option<String>, usize, usize, bool) {
+        let policy = ToolOutputSpillPolicy::default();
+        match evaluate_tool_output_spill(raw, spill_id, SPILL_OUTPUT_REL_DIR, &policy) {
+            ToolOutputSpillDecision::Inline {
+                text,
+                nul_sanitized,
+                total_bytes,
+                total_lines,
+                ..
+            } => (text, false, None, total_bytes, total_lines, nul_sanitized),
+            ToolOutputSpillDecision::SpillToFile {
+                output_file,
+                full_content,
+                preview,
+                nul_sanitized,
+                total_bytes,
+                total_lines,
+                ..
+            } => {
+                let abs = self.root.join(&output_file);
+                if let Some(parent) = abs.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::write(&abs, &full_content).is_ok() {
+                    (
+                        preview,
+                        true,
+                        Some(output_file),
+                        total_bytes,
+                        total_lines,
+                        nul_sanitized,
+                    )
+                } else {
+                    (preview, true, None, total_bytes, total_lines, nul_sanitized)
+                }
+            }
+        }
+    }
+
+    fn format_cmd_output_with_spill(&self, action_id: String, out: std::process::Output) -> Observation {
         let stdout_raw = String::from_utf8_lossy(&out.stdout);
         let stderr_raw = String::from_utf8_lossy(&out.stderr);
-        let (out_s, out_trunc, out_nul) =
-            Self::sanitize_event_text(&stdout_raw, Some(MAX_OUTPUT_CHARS));
-        let (err_s, err_trunc, err_nul) =
-            Self::sanitize_event_text(&stderr_raw, Some(MAX_OUTPUT_CHARS));
+        let (out_s, out_spilled, out_file, out_bytes, out_lines, out_nul) =
+            self.spill_output_sync(&action_id, &stdout_raw);
+        let (err_s, err_spilled, err_file, err_bytes, err_lines, err_nul) =
+            self.spill_output_sync(&format!("{action_id}_stderr"), &stderr_raw);
+
+        let mut payload = serde_json::json!({
+            "exit_code": out.status.code().unwrap_or(-1),
+            "stdout": out_s,
+            "stderr": err_s,
+            "truncated": out_spilled || err_spilled,
+            "offloaded_to_file": out_spilled || err_spilled,
+            "nul_sanitized": out_nul || err_nul,
+            "total_bytes": out_bytes + err_bytes,
+            "total_lines": out_lines + err_lines,
+        });
+        if let Some(ref f) = out_file {
+            payload["output_file"] = serde_json::Value::String(f.clone());
+        } else if let Some(ref f) = err_file {
+            payload["output_file"] = serde_json::Value::String(f.clone());
+        }
+        if let Some(ref f) = err_file {
+            payload["stderr_output_file"] = serde_json::Value::String(f.clone());
+        }
         Observation::Deterministic {
             action_id,
+            payload,
+            cost_picodollars: 0,
+        }
+    }
+
+    fn collect_confined_files_sync(&self, base_rel: &str) -> Result<Vec<String>, String> {
+        let start = self.resolve_confined(base_rel)?;
+        let mut results = Vec::new();
+        if start.is_file() {
+            let rel = start
+                .strip_prefix(&self.root)
+                .unwrap_or(&start)
+                .to_string_lossy()
+                .replace('\\', "/");
+            results.push(rel);
+            return Ok(results);
+        }
+        if !start.is_dir() {
+            return Err(format!("path `{base_rel}` does not exist"));
+        }
+        let mut stack = vec![start];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+            entries.sort();
+            for p in entries {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if p.is_dir() {
+                    if IGNORED_SEARCH_DIRS.contains(&name) {
+                        continue;
+                    }
+                    stack.push(p);
+                } else if p.is_file() {
+                    let rel = p
+                        .strip_prefix(&self.root)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    results.push(rel);
+                }
+            }
+        }
+        results.sort();
+        Ok(results)
+    }
+
+    fn execute_glob_files_sync(&self, action: &Action) -> Observation {
+        let pattern = action
+            .params
+            .get("pattern")
+            .and_then(|v| v.as_str())
+            .unwrap_or("*")
+            .trim();
+        let base_rel = action
+            .params
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or(".");
+        let max_results = action
+            .params
+            .get("max_results")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(200)
+            .clamp(1, 2000) as usize;
+        let all_files = match self.collect_confined_files_sync(base_rel) {
+            Ok(f) => f,
+            Err(e) => {
+                return Observation::Deterministic {
+                    action_id: action.id.clone(),
+                    payload: serde_json::json!({ "ok": false, "error": e }),
+                    cost_picodollars: 0,
+                };
+            }
+        };
+        let matched: Vec<String> = all_files
+            .into_iter()
+            .filter(|rel| {
+                glob_pattern_matches(pattern, rel)
+                    || rel
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|fname| !pattern.contains('/') && glob_pattern_matches(pattern, fname))
+            })
+            .collect();
+        let total_matches = matched.len();
+        let truncated_count = total_matches > max_results;
+        let shown: Vec<String> = matched.iter().take(max_results).cloned().collect();
+        let joined = matched.join("\n");
+        let (preview, spilled, out_file, total_bytes, total_lines, _) =
+            self.spill_output_sync(&action.id, &joined);
+
+        let mut payload = serde_json::json!({
+            "ok": true,
+            "pattern": pattern,
+            "path": base_rel,
+            "total_matches": total_matches,
+            "truncated": truncated_count || spilled,
+            "offloaded_to_file": spilled,
+        });
+        if spilled {
+            payload["preview"] = serde_json::Value::String(preview);
+            payload["total_bytes"] = serde_json::json!(total_bytes);
+            payload["total_lines"] = serde_json::json!(total_lines);
+            if let Some(f) = out_file {
+                payload["output_file"] = serde_json::Value::String(f);
+            }
+        } else {
+            payload["files"] = serde_json::json!(shown);
+        }
+        Observation::Deterministic {
+            action_id: action.id.clone(),
+            payload,
+            cost_picodollars: 0,
+        }
+    }
+
+    fn execute_grep_search_sync(&self, action: &Action) -> Observation {
+        let pattern = action
+            .params
+            .get("pattern")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if pattern.is_empty() {
+            return Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({ "ok": false, "error": "pattern must not be empty" }),
+                cost_picodollars: 0,
+            };
+        }
+        let base_rel = action
+            .params
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or(".");
+        let glob_filter = action
+            .params
+            .get("glob")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let case_insensitive = action
+            .params
+            .get("case_insensitive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let context_lines = action
+            .params
+            .get("context_lines")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(5) as usize;
+        let max_results = action
+            .params
+            .get("max_results")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(100)
+            .clamp(1, 2000) as usize;
+
+        let target = match self.resolve_confined(base_rel) {
+            Ok(p) => p,
+            Err(e) => {
+                return Observation::Deterministic {
+                    action_id: action.id.clone(),
+                    payload: serde_json::json!({ "ok": false, "error": e }),
+                    cost_picodollars: 0,
+                };
+            }
+        };
+        let rel_target = target
+            .strip_prefix(&self.root)
+            .map(|p| {
+                let s = p.to_string_lossy().replace('\\', "/");
+                if s.is_empty() { ".".to_string() } else { s }
+            })
+            .unwrap_or_else(|_| ".".to_string());
+
+        // Fast path: ripgrep (`rg`) when installed on PATH for full regex fidelity.
+        let mut rg_cmd = Command::new("rg");
+        rg_cmd
+            .current_dir(&self.root)
+            .args([
+                "--no-heading",
+                "--line-number",
+                "--color=never",
+                "--glob",
+                "!.git/**",
+                "--glob",
+                "!.openma/**",
+                "--glob",
+                "!node_modules/**",
+                "--glob",
+                "!target/**",
+            ]);
+        if case_insensitive {
+            rg_cmd.arg("-i");
+        }
+        if context_lines > 0 {
+            rg_cmd.arg("-C").arg(context_lines.to_string());
+        }
+        if let Some(g) = glob_filter {
+            rg_cmd.arg("--glob").arg(g);
+        }
+        rg_cmd.arg("-e").arg(pattern).arg("--").arg(&rel_target);
+
+        let raw_output = match rg_cmd.output() {
+            Ok(out) if matches!(out.status.code(), Some(0) | Some(1)) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                let lines: Vec<&str> = stdout.lines().collect();
+                let total_matches = lines.len();
+                let capped = lines
+                    .iter()
+                    .take(max_results)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (capped, total_matches, total_matches > max_results)
+            }
+            _ => {
+                // Portable zero-dependency pure-Rust fallback (literal / case-insensitive).
+                let files = match self.collect_confined_files_sync(base_rel) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({ "ok": false, "error": e }),
+                            cost_picodollars: 0,
+                        };
+                    }
+                };
+                let needle = if case_insensitive {
+                    pattern.to_ascii_lowercase()
+                } else {
+                    pattern.to_string()
+                };
+                let mut hit_lines = Vec::new();
+                let mut total_matches = 0usize;
+                for rel in files {
+                    if let Some(g) = glob_filter {
+                        let fname = rel.rsplit('/').next().unwrap_or(&rel);
+                        if !glob_pattern_matches(g, &rel) && !glob_pattern_matches(g, fname) {
+                            continue;
+                        }
+                    }
+                    let Ok(bytes) = std::fs::read(self.root.join(&rel)) else {
+                        continue;
+                    };
+                    if bytes.contains(&0) {
+                        continue;
+                    }
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        continue;
+                    };
+                    let lines: Vec<&str> = text.split('\n').collect();
+                    for (idx, line) in lines.iter().enumerate() {
+                        let matched = if case_insensitive {
+                            line.to_ascii_lowercase().contains(&needle)
+                        } else {
+                            line.contains(&needle)
+                        };
+                        if matched {
+                            total_matches += 1;
+                            if hit_lines.len() < max_results {
+                                let lo = idx.saturating_sub(context_lines);
+                                let hi = (idx + context_lines).min(lines.len().saturating_sub(1));
+                                for j in lo..=hi {
+                                    let sep = if j == idx { ':' } else { '-' };
+                                    hit_lines.push(format!("{rel}:{}{sep}{}", j + 1, lines[j]));
+                                }
+                            }
+                        }
+                    }
+                }
+                (hit_lines.join("\n"), total_matches, total_matches > max_results)
+            }
+        };
+
+        let (text, total_matches, result_capped) = raw_output;
+        let (rendered, spilled, out_file, total_bytes, total_lines, nul_sanitized) =
+            self.spill_output_sync(&action.id, &text);
+        let mut payload = serde_json::json!({
+            "ok": true,
+            "pattern": pattern,
+            "path": base_rel,
+            "matches": rendered,
+            "total_matches": total_matches,
+            "truncated": result_capped || spilled,
+            "offloaded_to_file": spilled,
+            "nul_sanitized": nul_sanitized,
+            "total_bytes": total_bytes,
+            "total_lines": total_lines,
+        });
+        if let Some(f) = out_file {
+            payload["output_file"] = serde_json::Value::String(f);
+        }
+        Observation::Deterministic {
+            action_id: action.id.clone(),
+            payload,
+            cost_picodollars: 0,
+        }
+    }
+
+    fn execute_apply_patch_sync(&self, action: &Action) -> Observation {
+        let patch_text = action
+            .params
+            .get("patch")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let ops = match parse_patch(patch_text) {
+            Ok(o) => o,
+            Err(e) => {
+                return Observation::Deterministic {
+                    action_id: action.id.clone(),
+                    payload: serde_json::json!({ "ok": false, "error": e }),
+                    cost_picodollars: 0,
+                };
+            }
+        };
+
+        // Validate confinement of ALL paths before reading/writing any file.
+        let mut resolved_targets: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut existing_files: BTreeMap<String, String> = BTreeMap::new();
+        for op in &ops {
+            let paths_to_check: Vec<&str> = match op {
+                PatchFileOp::AddFile { path, .. } | PatchFileOp::DeleteFile { path } => vec![path],
+                PatchFileOp::UpdateFile { path, move_to, .. } => {
+                    let mut v = vec![path.as_str()];
+                    if let Some(dst) = move_to {
+                        v.push(dst.as_str());
+                    }
+                    v
+                }
+            };
+            for p in paths_to_check {
+                match self.resolve_confined(p) {
+                    Ok(abs) => {
+                        resolved_targets.insert(p.to_string(), abs);
+                    }
+                    Err(e) => {
+                        return Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({ "ok": false, "error": e }),
+                            cost_picodollars: 0,
+                        };
+                    }
+                }
+            }
+            match op {
+                PatchFileOp::UpdateFile { path, .. } | PatchFileOp::DeleteFile { path } => {
+                    if !existing_files.contains_key(path)
+                        && let Some(abs) = resolved_targets.get(path)
+                        && let Ok(content) = std::fs::read_to_string(abs)
+                    {
+                        existing_files.insert(path.clone(), content);
+                    }
+                }
+                PatchFileOp::AddFile { .. } => {}
+            }
+        }
+
+        let plan = match apply_patch_to_files(patch_text, &existing_files) {
+            Ok(p) => p,
+            Err(e) => {
+                return Observation::Deterministic {
+                    action_id: action.id.clone(),
+                    payload: serde_json::json!({ "ok": false, "error": e }),
+                    cost_picodollars: 0,
+                };
+            }
+        };
+
+        let mut files_written = Vec::new();
+        for (rel, content) in &plan.writes {
+            let Some(abs) = resolved_targets.get(rel) else {
+                continue;
+            };
+            if let Some(parent) = abs.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = std::fs::write(abs, content) {
+                return Observation::Ambiguous {
+                    action_id: action.id.clone(),
+                    reason: format!("apply_patch write `{rel}` failed: {e}"),
+                };
+            }
+            files_written.push(rel.clone());
+        }
+        let mut files_deleted = Vec::new();
+        for rel in &plan.deletes {
+            if let Some(abs) = resolved_targets.get(rel)
+                && abs.exists()
+            {
+                if let Err(e) = std::fs::remove_file(abs) {
+                    return Observation::Ambiguous {
+                        action_id: action.id.clone(),
+                        reason: format!("apply_patch delete `{rel}` failed: {e}"),
+                    };
+                }
+                files_deleted.push(rel.clone());
+            }
+        }
+
+        Observation::Deterministic {
+            action_id: action.id.clone(),
             payload: serde_json::json!({
-                "exit_code": out.status.code().unwrap_or(-1),
-                "stdout": out_s,
-                "stderr": err_s,
-                "truncated": out_trunc || err_trunc,
-                "nul_sanitized": out_nul || err_nul
+                "ok": true,
+                "files_written": files_written,
+                "files_deleted": files_deleted,
+                "summary": plan.summary,
             }),
             cost_picodollars: 0,
         }
@@ -497,6 +969,16 @@ impl LocalEnvironmentBond {
                     .get("path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let start_line = action
+                    .params
+                    .get("start_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let end_line = action
+                    .params
+                    .get("end_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
                 let target = match self.resolve_confined(rel) {
                     Ok(p) => p,
                     Err(e) => {
@@ -509,10 +991,29 @@ impl LocalEnvironmentBond {
                 };
                 match tokio::fs::read_to_string(&target).await {
                     Ok(content) => {
-                        let (clean, _, _) = Self::sanitize_event_text(&content, None);
+                        let slice = slice_file_lines(
+                            &content,
+                            rel,
+                            start_line,
+                            end_line,
+                            &ToolOutputSpillPolicy::default(),
+                        );
+                        let mut payload = serde_json::json!({
+                            "path": rel,
+                            "content": slice.content,
+                            "total_lines": slice.total_lines,
+                            "total_bytes": slice.total_bytes,
+                            "start_line": slice.start_line,
+                            "end_line": slice.end_line,
+                            "truncated": slice.truncated,
+                            "nul_sanitized": slice.nul_sanitized,
+                        });
+                        if let Some(hint) = slice.hint {
+                            payload["hint"] = serde_json::Value::String(hint);
+                        }
                         Observation::Deterministic {
                             action_id: action.id.clone(),
-                            payload: serde_json::json!({ "path": rel, "content": clean }),
+                            payload,
                             cost_picodollars: 0,
                         }
                     }
@@ -523,6 +1024,9 @@ impl LocalEnvironmentBond {
                     },
                 }
             }
+            "grep_search" => self.execute_grep_search_sync(action),
+            "glob_files" => self.execute_glob_files_sync(action),
+            "apply_patch" => self.execute_apply_patch_sync(action),
             "write_file" => {
                 let rel = action
                     .params
@@ -579,6 +1083,11 @@ impl LocalEnvironmentBond {
                     .get("new_string")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let replace_all = action
+                    .params
+                    .get("replace_all")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let target = match self.resolve_confined(rel) {
                     Ok(p) => p,
                     Err(e) => {
@@ -590,23 +1099,16 @@ impl LocalEnvironmentBond {
                     }
                 };
                 match tokio::fs::read_to_string(&target).await {
-                    Ok(content) => {
-                        if !content.contains(old_str) {
-                            return Observation::Deterministic {
-                                action_id: action.id.clone(),
-                                payload: serde_json::json!({
-                                    "error": format!("old_string not found in `{rel}`")
-                                }),
-                                cost_picodollars: 0,
-                            };
-                        }
-                        let updated = content.replacen(old_str, new_str, 1);
-                        match tokio::fs::write(&target, &updated).await {
+                    Ok(content) => match apply_exact_edit(&content, old_str, new_str, replace_all) {
+                        Ok(outcome) => match tokio::fs::write(&target, &outcome.updated_content).await
+                        {
                             Ok(()) => Observation::Deterministic {
                                 action_id: action.id.clone(),
                                 payload: serde_json::json!({
                                     "path": rel,
-                                    "bytes_written": updated.len(),
+                                    "replacements": outcome.replacements,
+                                    "match_lines": outcome.match_lines,
+                                    "bytes_written": outcome.bytes_after,
                                     "ok": true
                                 }),
                                 cost_picodollars: 0,
@@ -615,8 +1117,18 @@ impl LocalEnvironmentBond {
                                 action_id: action.id.clone(),
                                 reason: format!("edit_file write error: {e}"),
                             },
-                        }
-                    }
+                        },
+                        Err(err) => Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({
+                                "ok": false,
+                                "path": rel,
+                                "error": err.to_string(),
+                                "detail": err,
+                            }),
+                            cost_picodollars: 0,
+                        },
+                    },
                     Err(e) => Observation::Deterministic {
                         action_id: action.id.clone(),
                         payload: serde_json::json!({ "error": e.to_string() }),
@@ -630,6 +1142,19 @@ impl LocalEnvironmentBond {
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let cwd = match action.params.get("cwd").and_then(|v| v.as_str()) {
+                    Some(rel) if !rel.trim().is_empty() => match self.resolve_confined(rel) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Observation::Deterministic {
+                                action_id: action.id.clone(),
+                                payload: serde_json::json!({ "error": e }),
+                                cost_picodollars: 0,
+                            };
+                        }
+                    },
+                    _ => self.root.clone(),
+                };
                 let effective_timeout = action
                     .params
                     .get("timeout_ms")
@@ -641,7 +1166,7 @@ impl LocalEnvironmentBond {
                 command
                     .arg("-c")
                     .arg(cmd)
-                    .current_dir(&self.root)
+                    .current_dir(&cwd)
                     .envs(&self.egress_env)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -661,7 +1186,7 @@ impl LocalEnvironmentBond {
                 };
 
                 match tokio::time::timeout(effective_timeout, child.wait_with_output()).await {
-                    Ok(Ok(out)) => Self::format_cmd_output(action.id.clone(), out),
+                    Ok(Ok(out)) => self.format_cmd_output_with_spill(action.id.clone(), out),
                     Ok(Err(e)) => Observation::Ambiguous {
                         action_id: action.id.clone(),
                         reason: format!("bash wait failed: {e}"),
@@ -736,6 +1261,16 @@ impl Environment for LocalEnvironmentBond {
                     .get("path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let start_line = action
+                    .params
+                    .get("start_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let end_line = action
+                    .params
+                    .get("end_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
                 let target = match self.resolve_confined(rel) {
                     Ok(p) => p,
                     Err(e) => {
@@ -748,13 +1283,103 @@ impl Environment for LocalEnvironmentBond {
                 };
                 match std::fs::read_to_string(&target) {
                     Ok(content) => {
-                        let (clean, _, _) = Self::sanitize_event_text(&content, None);
+                        let slice = slice_file_lines(
+                            &content,
+                            rel,
+                            start_line,
+                            end_line,
+                            &ToolOutputSpillPolicy::default(),
+                        );
+                        let mut payload = serde_json::json!({
+                            "path": rel,
+                            "content": slice.content,
+                            "total_lines": slice.total_lines,
+                            "total_bytes": slice.total_bytes,
+                            "start_line": slice.start_line,
+                            "end_line": slice.end_line,
+                            "truncated": slice.truncated,
+                            "nul_sanitized": slice.nul_sanitized,
+                        });
+                        if let Some(hint) = slice.hint {
+                            payload["hint"] = serde_json::Value::String(hint);
+                        }
                         Observation::Deterministic {
                             action_id: action.id.clone(),
-                            payload: serde_json::json!({ "path": rel, "content": clean }),
+                            payload,
                             cost_picodollars: 0,
                         }
                     }
+                    Err(e) => Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({ "error": e.to_string() }),
+                        cost_picodollars: 0,
+                    },
+                }
+            }
+            "grep_search" => self.execute_grep_search_sync(action),
+            "glob_files" => self.execute_glob_files_sync(action),
+            "apply_patch" => self.execute_apply_patch_sync(action),
+            "edit_file" => {
+                let rel = action
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let old_str = action
+                    .params
+                    .get("old_string")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let new_str = action
+                    .params
+                    .get("new_string")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let replace_all = action
+                    .params
+                    .get("replace_all")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let target = match self.resolve_confined(rel) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({ "error": e }),
+                            cost_picodollars: 0,
+                        };
+                    }
+                };
+                match std::fs::read_to_string(&target) {
+                    Ok(content) => match apply_exact_edit(&content, old_str, new_str, replace_all) {
+                        Ok(outcome) => match std::fs::write(&target, &outcome.updated_content) {
+                            Ok(()) => Observation::Deterministic {
+                                action_id: action.id.clone(),
+                                payload: serde_json::json!({
+                                    "path": rel,
+                                    "replacements": outcome.replacements,
+                                    "match_lines": outcome.match_lines,
+                                    "bytes_written": outcome.bytes_after,
+                                    "ok": true
+                                }),
+                                cost_picodollars: 0,
+                            },
+                            Err(e) => Observation::Ambiguous {
+                                action_id: action.id.clone(),
+                                reason: format!("edit_file write error: {e}"),
+                            },
+                        },
+                        Err(err) => Observation::Deterministic {
+                            action_id: action.id.clone(),
+                            payload: serde_json::json!({
+                                "ok": false,
+                                "path": rel,
+                                "error": err.to_string(),
+                                "detail": err,
+                            }),
+                            cost_picodollars: 0,
+                        },
+                    },
                     Err(e) => Observation::Deterministic {
                         action_id: action.id.clone(),
                         payload: serde_json::json!({ "error": e.to_string() }),
@@ -808,14 +1433,27 @@ impl Environment for LocalEnvironmentBond {
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let cwd = match action.params.get("cwd").and_then(|v| v.as_str()) {
+                    Some(rel) if !rel.trim().is_empty() => match self.resolve_confined(rel) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return Observation::Deterministic {
+                                action_id: action.id.clone(),
+                                payload: serde_json::json!({ "error": e }),
+                                cost_picodollars: 0,
+                            };
+                        }
+                    },
+                    _ => self.root.clone(),
+                };
                 match Command::new("/bin/sh")
                     .arg("-c")
                     .arg(cmd)
-                    .current_dir(&self.root)
+                    .current_dir(&cwd)
                     .envs(&self.egress_env)
                     .output()
                 {
-                    Ok(out) => Self::format_cmd_output(action.id.clone(), out),
+                    Ok(out) => self.format_cmd_output_with_spill(action.id.clone(), out),
                     Err(e) => Observation::Ambiguous {
                         action_id: action.id.clone(),
                         reason: format!("bash spawn failed: {e}"),
@@ -923,4 +1561,262 @@ mod tests {
         let _ = bond.release_and_tombstone();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn sota_tools_spill_read_slice_edit_patch_grep_and_glob() {
+        let dir = std::env::temp_dir().join(format!(
+            "openma_sota_tools_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bond = LocalEnvironmentBond::provision_and_claim(dir.clone()).expect("provision");
+        let timeout = Duration::from_secs(5);
+
+        // 1. Short bash stays inline and NEVER creates `.openma/`
+        let short_obs = bond
+            .step_async(
+                &Action {
+                    id: "call_short".into(),
+                    kind: "bash".into(),
+                    effect_class: ActionEffectClass::Epistemic,
+                    estimated_cost_picodollars: 0,
+                    params: serde_json::json!({ "command": "echo quick_ok" }),
+                },
+                timeout,
+            )
+            .await;
+        match short_obs {
+            Observation::Deterministic { payload, .. } => {
+                assert_eq!(payload["offloaded_to_file"].as_bool(), Some(false));
+                assert!(payload["stdout"].as_str().unwrap().contains("quick_ok"));
+            }
+            other => panic!("expected deterministic, got {other:?}"),
+        }
+        assert!(!bond.root().join(".openma").exists());
+
+        // 2. Oversized bash output spills losslessly to `.openma/tool-outputs/call_long.txt`
+        //    and can be inspected with `read_file(start_line, end_line)`
+        let long_obs = bond
+            .step_async(
+                &Action {
+                    id: "call_long".into(),
+                    kind: "bash".into(),
+                    effect_class: ActionEffectClass::Epistemic,
+                    estimated_cost_picodollars: 0,
+                    params: serde_json::json!({ "command": "seq 1 350 | awk '{printf \"row-%03d: payload-data-block\\n\", $1}'" }),
+                },
+                timeout,
+            )
+            .await;
+        let output_file = match long_obs {
+            Observation::Deterministic { payload, .. } => {
+                assert_eq!(payload["offloaded_to_file"].as_bool(), Some(true));
+                assert_eq!(payload["truncated"].as_bool(), Some(true));
+                let f = payload["output_file"].as_str().unwrap().to_string();
+                assert_eq!(f, ".openma/tool-outputs/call_long.txt");
+                assert!(payload["stdout"].as_str().unwrap().contains("row-001"));
+                assert!(payload["stdout"].as_str().unwrap().contains("row-350"));
+                f
+            }
+            other => panic!("expected deterministic spill, got {other:?}"),
+        };
+
+        let slice_obs = bond
+            .step_async(
+                &Action {
+                    id: "call_slice".into(),
+                    kind: "read_file".into(),
+                    effect_class: ActionEffectClass::Epistemic,
+                    estimated_cost_picodollars: 0,
+                    params: serde_json::json!({
+                        "path": output_file,
+                        "start_line": 150,
+                        "end_line": 152
+                    }),
+                },
+                timeout,
+            )
+            .await;
+        match slice_obs {
+            Observation::Deterministic { payload, .. } => {
+                let text = payload["content"].as_str().unwrap();
+                assert!(text.contains(" 150| row-150: payload-data-block"));
+                assert!(text.contains(" 152| row-152: payload-data-block"));
+                assert!(!text.contains("row-153"));
+            }
+            other => panic!("expected slice read, got {other:?}"),
+        }
+
+        // 3. `edit_file` ambiguity guard + `replace_all`
+        std::fs::create_dir_all(bond.root().join("src")).unwrap();
+        std::fs::write(bond.root().join("src/app.py"), "x = 1\ny = 2\nx = 1\n").unwrap();
+        let ambig_obs = bond
+            .step_async(
+                &Action {
+                    id: "call_edit_ambig".into(),
+                    kind: "edit_file".into(),
+                    effect_class: ActionEffectClass::Pragmatic,
+                    estimated_cost_picodollars: 0,
+                    params: serde_json::json!({
+                        "path": "src/app.py",
+                        "old_string": "x = 1",
+                        "new_string": "x = 9"
+                    }),
+                },
+                timeout,
+            )
+            .await;
+        match ambig_obs {
+            Observation::Deterministic { payload, .. } => {
+                assert_eq!(payload["ok"].as_bool(), Some(false));
+                assert_eq!(payload["detail"]["code"].as_str(), Some("ambiguous"));
+                assert_eq!(payload["detail"]["match_lines"], serde_json::json!([1, 3]));
+            }
+            other => panic!("expected ambiguous edit rejection, got {other:?}"),
+        }
+
+        let replace_all_obs = bond
+            .step_async(
+                &Action {
+                    id: "call_edit_all".into(),
+                    kind: "edit_file".into(),
+                    effect_class: ActionEffectClass::Pragmatic,
+                    estimated_cost_picodollars: 0,
+                    params: serde_json::json!({
+                        "path": "src/app.py",
+                        "old_string": "x = 1",
+                        "new_string": "x = 9",
+                        "replace_all": true
+                    }),
+                },
+                timeout,
+            )
+            .await;
+        match replace_all_obs {
+            Observation::Deterministic { payload, .. } => {
+                assert_eq!(payload["ok"].as_bool(), Some(true));
+                assert_eq!(payload["replacements"].as_u64(), Some(2));
+            }
+            other => panic!("expected replace_all ok, got {other:?}"),
+        }
+
+        // 4. `apply_patch` multi-file atomic update + add
+        let patch_obs = bond
+            .step_async(
+                &Action {
+                    id: "call_patch".into(),
+                    kind: "apply_patch".into(),
+                    effect_class: ActionEffectClass::Pragmatic,
+                    estimated_cost_picodollars: 0,
+                    params: serde_json::json!({
+                        "patch": "*** Begin Patch\n*** Update File: src/app.py\n@@\n x = 9\n-y = 2\n+y = 42\n x = 9\n*** Add File: src/helper.py\n+def answer():\n+    return 42\n*** End Patch"
+                    }),
+                },
+                timeout,
+            )
+            .await;
+        match patch_obs {
+            Observation::Deterministic { payload, .. } => {
+                assert_eq!(payload["ok"].as_bool(), Some(true));
+            }
+            other => panic!("expected patch ok, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(bond.root().join("src/app.py")).unwrap(),
+            "x = 9\ny = 42\nx = 9\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bond.root().join("src/helper.py")).unwrap(),
+            "def answer():\n    return 42\n"
+        );
+
+        // 5. `glob_files` + `grep_search` skip `.openma/` and locate `src/*.py`
+        let glob_obs = bond
+            .step_async(
+                &Action {
+                    id: "call_glob".into(),
+                    kind: "glob_files".into(),
+                    effect_class: ActionEffectClass::Epistemic,
+                    estimated_cost_picodollars: 0,
+                    params: serde_json::json!({ "pattern": "**/*.py" }),
+                },
+                timeout,
+            )
+            .await;
+        match glob_obs {
+            Observation::Deterministic { payload, .. } => {
+                assert_eq!(
+                    payload["files"],
+                    serde_json::json!(["src/app.py", "src/helper.py"])
+                );
+            }
+            other => panic!("expected glob ok, got {other:?}"),
+        }
+
+        let grep_obs = bond
+            .step_async(
+                &Action {
+                    id: "call_grep".into(),
+                    kind: "grep_search".into(),
+                    effect_class: ActionEffectClass::Epistemic,
+                    estimated_cost_picodollars: 0,
+                    params: serde_json::json!({ "pattern": "return 42", "glob": "*.py" }),
+                },
+                timeout,
+            )
+            .await;
+        match grep_obs {
+            Observation::Deterministic { payload, .. } => {
+                assert_eq!(payload["ok"].as_bool(), Some(true));
+                assert!(payload["matches"].as_str().unwrap().contains("src/helper.py:2:"));
+            }
+            other => panic!("expected grep ok, got {other:?}"),
+        }
+
+        let _ = bond.release_and_tombstone();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Zero-dependency glob matcher supporting `**`, `*`, and `?` over POSIX-style relative paths.
+fn glob_pattern_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+        if pi == p.len() {
+            return ti == t.len();
+        }
+        if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
+            // `**/` matches zero or more directory prefixes
+            let mut next_pi = pi + 2;
+            if next_pi < p.len() && p[next_pi] == '/' {
+                next_pi += 1;
+            }
+            for k in ti..=t.len() {
+                if rec(p, t, next_pi, k) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        match p[pi] {
+            '*' => {
+                for k in ti..=t.len() {
+                    if k > ti && t[k - 1] == '/' {
+                        break;
+                    }
+                    if rec(p, t, pi + 1, k) {
+                        return true;
+                    }
+                }
+                false
+            }
+            '?' => ti < t.len() && t[ti] != '/' && rec(p, t, pi + 1, ti + 1),
+            c => ti < t.len() && t[ti] == c && rec(p, t, pi + 1, ti + 1),
+        }
+    }
+    rec(&p, &t, 0, 0)
 }

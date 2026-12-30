@@ -102,7 +102,75 @@ export function resolveProviderCredentials(provider, env = {}, spec = {}) {
     : null;
 }
 
-export function buildProjectedBelief(threadId, events, promptText, budget, spec = {}) {
+function microCompactEventPayload(ev) {
+  if (ev.event_type !== "agent.tool_result" && ev.event_type !== "agent.mcp_tool_result") {
+    return ev.payload;
+  }
+  const p = ev.payload;
+  if (!p || typeof p !== "object") return p;
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(p);
+  } catch {
+    return p;
+  }
+  if (serialized.length <= 4000) return p;
+
+  const obs = p.observation?.Deterministic?.payload ?? p.observation ?? p;
+  const compactObs = {
+    _micro_compacted: true,
+    original_chars: serialized.length,
+  };
+  for (const field of [
+    "ok",
+    "exit_code",
+    "path",
+    "output_file",
+    "stderr_output_file",
+    "offloaded_to_file",
+    "total_bytes",
+    "total_lines",
+    "truncated",
+    "replacements",
+    "total_matches",
+    "error",
+  ]) {
+    if (obs && obs[field] !== undefined) compactObs[field] = obs[field];
+  }
+  const previewSource =
+    (typeof obs?.stdout === "string" && obs.stdout) ||
+    (typeof obs?.content === "string" && obs.content) ||
+    (typeof obs?.matches === "string" && obs.matches) ||
+    (typeof obs?.output === "string" && obs.output) ||
+    (typeof obs?.stderr === "string" && obs.stderr) ||
+    "";
+  if (previewSource) {
+    compactObs.preview =
+      previewSource.length > 320 ? `${previewSource.slice(0, 320)}...` : previewSource;
+  }
+  return {
+    call_id: p.call_id,
+    name: p.name ?? p.tool_name,
+    ...(p.server_name ? { server_name: p.server_name } : {}),
+    ...(p.tool_name ? { tool_name: p.tool_name } : {}),
+    observation: {
+      Deterministic: {
+        action_id: p.call_id || ev.event_id,
+        payload: compactObs,
+        cost_picodollars: 0,
+      },
+    },
+  };
+}
+
+export function buildProjectedBelief(
+  threadId,
+  events,
+  promptText,
+  budget,
+  spec = {},
+  sessionConfig = {},
+) {
   const latestCompaction = [...events].reverse().find((e) => e.event_type === "session.compaction");
   const activeEvents = events.filter((e) => e.event_type !== "session.compaction");
   let windowEvents = activeEvents;
@@ -123,9 +191,14 @@ export function buildProjectedBelief(threadId, events, promptText, budget, spec 
         ? [firstUser, ...tail]
         : tail;
   }
+  // L0 Micro-Compaction: keep the newest 8 events verbatim and fold oversized older tool results.
+  const keepRecentBoundary = Math.max(0, windowEvents.length - 8);
   const projectedContext = {
     last_user_prompt: promptText,
-    events: windowEvents.map((e) => ({ type: e.event_type, payload: e.payload })),
+    events: windowEvents.map((e, idx) => ({
+      type: e.event_type,
+      payload: idx < keepRecentBoundary ? microCompactEventPayload(e) : e.payload,
+    })),
   };
   if (typeof latestCompaction?.payload?.summary === "string" && latestCompaction.payload.summary) {
     projectedContext.compaction_summary = latestCompaction.payload.summary;
@@ -139,6 +212,9 @@ export function buildProjectedBelief(threadId, events, promptText, budget, spec 
     "";
   if (sysPrompt) {
     projectedContext.system_prompt = sysPrompt;
+  }
+  if (Boolean(spec?.enable_ask_user) || Boolean(sessionConfig?.enable_ask_user)) {
+    projectedContext.enable_ask_user = true;
   }
   return {
     thread_id: threadId,
@@ -221,12 +297,8 @@ function resolveMaboxTarget(env = {}, runtimeOpts = {}, sessionConfig = {}) {
   return { baseUrl, token, sandboxId, tenant, workdir };
 }
 
-function truncateToolText(text, maxChars = 24_000) {
-  const s = String(text ?? "");
-  if (s.length <= maxChars) return s;
-  const head = Math.floor(maxChars * 0.6);
-  const tail = maxChars - head;
-  return `${s.slice(0, head)}\n... [truncated ${s.length - maxChars} chars] ...\n${s.slice(-tail)}`;
+function shellSingleQuote(raw) {
+  return `'${String(raw ?? "").replace(/'/g, "'\\''")}'`;
 }
 
 function decodeByteArrayUtf8(val) {
@@ -268,7 +340,7 @@ async function maboxJsonFetch(fetchImpl, target, method, path, body, signal) {
   return parsed;
 }
 
-async function execMaboxCommand(fetchImpl, target, command, timeoutMs, signal) {
+async function execMaboxCommand(fetchImpl, target, command, timeoutMs, signal, cwdOverride = null) {
   const cappedTimeout = Math.max(1_000, Math.min(Number(timeoutMs || 60_000), 120_000));
   const latest = await maboxJsonFetch(
     fetchImpl,
@@ -291,7 +363,7 @@ async function execMaboxCommand(fetchImpl, target, command, timeoutMs, signal) {
       request_id: Math.floor(Date.now() % 2_000_000_000),
       program: "/bin/sh",
       args: ["-lc", String(command)],
-      cwd: target.workdir,
+      cwd: cwdOverride ? resolveMaboxPath(target.workdir, cwdOverride) : target.workdir,
       timeout_ms: cappedTimeout,
       wait_ms: Math.min(cappedTimeout, 20_000),
     },
@@ -316,81 +388,397 @@ async function execMaboxCommand(fetchImpl, target, command, timeoutMs, signal) {
   if (settled.phase === "Failed") {
     return {
       exit_code: 1,
-      stdout: truncateToolText(decodeByteArrayUtf8(settled.result?.stdout)),
-      stderr: truncateToolText(decodeByteArrayUtf8(settled.result?.stderr) || settled.error || "exec failed"),
+      stdout: decodeByteArrayUtf8(settled.result?.stdout),
+      stderr: decodeByteArrayUtf8(settled.result?.stderr) || settled.error || "exec failed",
       timed_out: /timed out/i.test(String(settled.error || "")),
     };
   }
   return {
     exit_code: Number(settled.result?.exit_code ?? 0),
-    stdout: truncateToolText(decodeByteArrayUtf8(settled.result?.stdout)),
-    stderr: truncateToolText(decodeByteArrayUtf8(settled.result?.stderr)),
+    stdout: decodeByteArrayUtf8(settled.result?.stdout),
+    stderr: decodeByteArrayUtf8(settled.result?.stderr),
     timed_out: false,
   };
 }
 
-async function execMaboxInlineTool(fetchImpl, target, action, signal) {
+async function readMaboxFile(fetchImpl, target, absPath, signal) {
+  const headers = { accept: "application/octet-stream" };
+  if (target.token) headers.authorization = `Bearer ${target.token}`;
+  const qs = new URLSearchParams({ tenant: target.tenant, path: absPath });
+  const resp = await fetchImpl(
+    `${target.baseUrl}/v1/sandboxes/${encodeURIComponent(target.sandboxId)}/fs?${qs.toString()}`,
+    { method: "GET", headers, signal },
+  );
+  if (resp.ok) {
+    return { ok: true, content: new TextDecoder().decode(new Uint8Array(await resp.arrayBuffer())) };
+  }
+  if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+    const sh = await execMaboxCommand(
+      fetchImpl,
+      target,
+      `cat -- ${shellSingleQuote(absPath)}`,
+      15_000,
+      signal,
+    );
+    if (sh.exit_code === 0) return { ok: true, content: sh.stdout };
+    return { ok: false, error: sh.stderr || `exit ${sh.exit_code}` };
+  }
+  return { ok: false, error: `HTTP ${resp.status}: ${(await resp.text()).slice(0, 256)}` };
+}
+
+async function writeMaboxFile(fetchImpl, target, absPath, contentStr, signal) {
+  const bytes = new TextEncoder().encode(String(contentStr ?? ""));
+  const headers = { "content-type": "application/octet-stream", accept: "application/json" };
+  if (target.token) headers.authorization = `Bearer ${target.token}`;
+  const qs = new URLSearchParams({ tenant: target.tenant, path: absPath, create_parents: "true" });
+  const resp = await fetchImpl(
+    `${target.baseUrl}/v1/sandboxes/${encodeURIComponent(target.sandboxId)}/fs?${qs.toString()}`,
+    { method: "PUT", headers, body: bytes, signal },
+  );
+  if (resp.ok) {
+    return { ok: true, bytes_written: bytes.byteLength };
+  }
+  if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+    const b64 = utf8ToBase64(contentStr);
+    const qPath = shellSingleQuote(absPath);
+    const sh = await execMaboxCommand(
+      fetchImpl,
+      target,
+      `mkdir -p "$(dirname ${qPath})" && printf '%s' ${shellSingleQuote(b64)} | base64 -d > ${qPath}`,
+      15_000,
+      signal,
+    );
+    if (sh.exit_code === 0) return { ok: true, bytes_written: bytes.byteLength };
+    return { ok: false, error: sh.stderr || `exit ${sh.exit_code}` };
+  }
+  return { ok: false, error: `HTTP ${resp.status}: ${(await resp.text()).slice(0, 256)}` };
+}
+
+async function offloadLongMaboxOutput(fetchImpl, target, callId, rawText, dispatchWasm, signal) {
+  const text = String(rawText ?? "");
+  const { parsed } = dispatchWasm({
+    op: "evaluate_tool_spill",
+    raw: text,
+    call_id: String(callId || "tool"),
+    spill_dir: "/tmp/oma-tool-outputs",
+  });
+  const dec = parsed?.ok ? parsed.result : null;
+  if (!dec || dec.kind === "inline") {
+    return {
+      text: dec?.text ?? text,
+      spilled: false,
+      outputFile: null,
+      totalBytes: dec?.total_bytes ?? text.length,
+      totalLines: dec?.total_lines ?? (text ? text.split("\n").length : 0),
+      nulSanitized: Boolean(dec?.nul_sanitized),
+    };
+  }
+  const written = await writeMaboxFile(fetchImpl, target, dec.output_file, dec.full_content, signal);
+  return {
+    text: dec.preview,
+    spilled: true,
+    outputFile: written.ok ? dec.output_file : null,
+    totalBytes: dec.total_bytes,
+    totalLines: dec.total_lines,
+    nulSanitized: Boolean(dec.nul_sanitized),
+  };
+}
+
+async function execMaboxInlineTool(fetchImpl, target, action, dispatchWasm, signal) {
   const k = action.kind;
   if (k === "bash") {
-    return execMaboxCommand(
+    const raw = await execMaboxCommand(
       fetchImpl,
       target,
       String(action.params?.command || ""),
       Number(action.params?.timeout_ms || 60_000),
       signal,
+      action.params?.cwd || null,
     );
+    const outSpill = await offloadLongMaboxOutput(
+      fetchImpl,
+      target,
+      action.id,
+      raw.stdout,
+      dispatchWasm,
+      signal,
+    );
+    const errSpill = await offloadLongMaboxOutput(
+      fetchImpl,
+      target,
+      `${action.id}_stderr`,
+      raw.stderr,
+      dispatchWasm,
+      signal,
+    );
+    const spilled = outSpill.spilled || errSpill.spilled;
+    return {
+      exit_code: raw.exit_code,
+      stdout: outSpill.text,
+      stderr: errSpill.text,
+      timed_out: Boolean(raw.timed_out),
+      truncated: spilled,
+      offloaded_to_file: spilled,
+      nul_sanitized: outSpill.nulSanitized || errSpill.nulSanitized,
+      total_bytes: outSpill.totalBytes + errSpill.totalBytes,
+      total_lines: outSpill.totalLines + errSpill.totalLines,
+      ...(outSpill.outputFile
+        ? { output_file: outSpill.outputFile }
+        : errSpill.outputFile
+          ? { output_file: errSpill.outputFile }
+          : {}),
+      ...(errSpill.outputFile ? { stderr_output_file: errSpill.outputFile } : {}),
+    };
   }
   if (k === "list_dir") {
     const absDir = resolveMaboxPath(target.workdir, action.params?.path || ".");
-    return execMaboxCommand(fetchImpl, target, `ls -la -- ${JSON.stringify(absDir)}`, 15_000, signal);
+    const raw = await execMaboxCommand(
+      fetchImpl,
+      target,
+      `ls -la -- ${shellSingleQuote(absDir)}`,
+      15_000,
+      signal,
+    );
+    const outSpill = await offloadLongMaboxOutput(
+      fetchImpl,
+      target,
+      action.id,
+      raw.stdout,
+      dispatchWasm,
+      signal,
+    );
+    return {
+      exit_code: raw.exit_code,
+      path: absDir,
+      stdout: outSpill.text,
+      stderr: raw.stderr,
+      truncated: outSpill.spilled,
+      offloaded_to_file: outSpill.spilled,
+      ...(outSpill.outputFile ? { output_file: outSpill.outputFile } : {}),
+    };
   }
   if (k === "read_file") {
     const absPath = resolveMaboxPath(target.workdir, action.params?.path || "");
-    const headers = { accept: "application/octet-stream" };
-    if (target.token) headers.authorization = `Bearer ${target.token}`;
-    const qs = new URLSearchParams({ tenant: target.tenant, path: absPath });
-    const resp = await fetchImpl(
-      `${target.baseUrl}/v1/sandboxes/${encodeURIComponent(target.sandboxId)}/fs?${qs.toString()}`,
-      { method: "GET", headers, signal },
-    );
-    if (resp.ok) {
-      const content = new TextDecoder().decode(new Uint8Array(await resp.arrayBuffer()));
-      return { ok: true, path: absPath, content: truncateToolText(content, 48_000) };
+    const readRes = await readMaboxFile(fetchImpl, target, absPath, signal);
+    if (!readRes.ok) {
+      return { ok: false, path: absPath, error: readRes.error };
     }
-    if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
-      const sh = await execMaboxCommand(fetchImpl, target, `cat -- ${JSON.stringify(absPath)}`, 15_000, signal);
-      if (sh.exit_code === 0) return { ok: true, path: absPath, content: sh.stdout };
-      return { ok: false, path: absPath, error: sh.stderr || `exit ${sh.exit_code}` };
+    const startLine = Number.isInteger(action.params?.start_line)
+      ? Number(action.params.start_line)
+      : null;
+    const endLine = Number.isInteger(action.params?.end_line)
+      ? Number(action.params.end_line)
+      : null;
+    const { parsed } = dispatchWasm({
+      op: "slice_file_lines",
+      content: readRes.content,
+      path: absPath,
+      start_line: startLine,
+      end_line: endLine,
+    });
+    if (!parsed?.ok) {
+      return { ok: true, path: absPath, content: readRes.content.slice(0, 16_384) };
     }
-    return { ok: false, path: absPath, error: `HTTP ${resp.status}: ${(await resp.text()).slice(0, 256)}` };
+    const s = parsed.result;
+    return {
+      ok: true,
+      path: absPath,
+      content: s.content,
+      total_lines: s.total_lines,
+      total_bytes: s.total_bytes,
+      start_line: s.start_line,
+      end_line: s.end_line,
+      truncated: s.truncated,
+      nul_sanitized: s.nul_sanitized,
+      ...(s.hint ? { hint: s.hint } : {}),
+    };
   }
   if (k === "write_file") {
     const absPath = resolveMaboxPath(target.workdir, action.params?.path || "");
-    const contentStr = String(action.params?.content ?? "");
-    const bytes = new TextEncoder().encode(contentStr);
-    const headers = { "content-type": "application/octet-stream", accept: "application/json" };
-    if (target.token) headers.authorization = `Bearer ${target.token}`;
-    const qs = new URLSearchParams({ tenant: target.tenant, path: absPath, create_parents: "true" });
-    const resp = await fetchImpl(
-      `${target.baseUrl}/v1/sandboxes/${encodeURIComponent(target.sandboxId)}/fs?${qs.toString()}`,
-      { method: "PUT", headers, body: bytes, signal },
+    const writeRes = await writeMaboxFile(
+      fetchImpl,
+      target,
+      absPath,
+      String(action.params?.content ?? ""),
+      signal,
     );
-    if (resp.ok) {
-      return { ok: true, path: absPath, bytes_written: bytes.byteLength };
+    if (!writeRes.ok) return { ok: false, path: absPath, error: writeRes.error };
+    return { ok: true, path: absPath, bytes_written: writeRes.bytes_written };
+  }
+  if (k === "edit_file") {
+    const absPath = resolveMaboxPath(target.workdir, action.params?.path || "");
+    const readRes = await readMaboxFile(fetchImpl, target, absPath, signal);
+    if (!readRes.ok) return { ok: false, path: absPath, error: readRes.error };
+    const { parsed } = dispatchWasm({
+      op: "apply_exact_edit",
+      content: readRes.content,
+      old_string: String(action.params?.old_string ?? ""),
+      new_string: String(action.params?.new_string ?? ""),
+      replace_all: Boolean(action.params?.replace_all),
+    });
+    if (!parsed?.ok) {
+      return {
+        ok: false,
+        path: absPath,
+        error: parsed?.error || "edit_file failed",
+        ...(parsed?.detail ? { detail: parsed.detail } : {}),
+      };
     }
-    if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
-      const b64 = utf8ToBase64(contentStr);
-      const sh = await execMaboxCommand(
-        fetchImpl,
-        target,
-        `mkdir -p "$(dirname ${JSON.stringify(absPath)})" && printf '%s' ${JSON.stringify(b64)} | base64 -d > ${JSON.stringify(absPath)}`,
-        15_000,
-        signal,
-      );
-      if (sh.exit_code === 0) return { ok: true, path: absPath, bytes_written: bytes.byteLength };
-      return { ok: false, path: absPath, error: sh.stderr || `exit ${sh.exit_code}` };
+    const writeRes = await writeMaboxFile(
+      fetchImpl,
+      target,
+      absPath,
+      parsed.result.updated_content,
+      signal,
+    );
+    if (!writeRes.ok) return { ok: false, path: absPath, error: writeRes.error };
+    return {
+      ok: true,
+      path: absPath,
+      replacements: parsed.result.replacements,
+      match_lines: parsed.result.match_lines,
+      bytes_written: writeRes.bytes_written,
+    };
+  }
+  if (k === "apply_patch") {
+    const patchText = String(action.params?.patch ?? "");
+    const { parsed: parseRes } = dispatchWasm({ op: "parse_patch", patch: patchText });
+    if (!parseRes?.ok) {
+      return { ok: false, error: parseRes?.error || "invalid patch" };
     }
-    return { ok: false, path: absPath, error: `HTTP ${resp.status}: ${(await resp.text()).slice(0, 256)}` };
+    const ops = parseRes.result?.ops || [];
+    const existingFiles = {};
+    for (const op of ops) {
+      if ((op.op === "update_file" || op.op === "delete_file") && !(op.path in existingFiles)) {
+        const absPath = resolveMaboxPath(target.workdir, op.path);
+        const r = await readMaboxFile(fetchImpl, target, absPath, signal);
+        if (r.ok) existingFiles[op.path] = r.content;
+      }
+    }
+    const { parsed: applyRes } = dispatchWasm({
+      op: "apply_patch_to_files",
+      patch: patchText,
+      existing_files: existingFiles,
+    });
+    if (!applyRes?.ok) {
+      return { ok: false, error: applyRes?.error || "apply_patch failed" };
+    }
+    const plan = applyRes.result;
+    const filesWritten = [];
+    for (const [relPath, newContent] of Object.entries(plan.writes || {})) {
+      const absPath = resolveMaboxPath(target.workdir, relPath);
+      const w = await writeMaboxFile(fetchImpl, target, absPath, newContent, signal);
+      if (!w.ok) return { ok: false, error: `write ${relPath} failed: ${w.error}` };
+      filesWritten.push(relPath);
+    }
+    const filesDeleted = [];
+    for (const delPath of plan.deletes || []) {
+      const absPath = resolveMaboxPath(target.workdir, delPath);
+      await execMaboxCommand(fetchImpl, target, `rm -f -- ${shellSingleQuote(absPath)}`, 10_000, signal);
+      filesDeleted.push(delPath);
+    }
+    return {
+      ok: true,
+      files_written: filesWritten,
+      files_deleted: filesDeleted,
+      summary: plan.summary || [],
+    };
+  }
+  if (k === "grep_search") {
+    const pattern = String(action.params?.pattern || "");
+    if (!pattern) return { ok: false, error: "pattern must not be empty" };
+    const absPath = resolveMaboxPath(target.workdir, action.params?.path || ".");
+    const glob = typeof action.params?.glob === "string" ? action.params.glob.trim() : "";
+    const ci = Boolean(action.params?.case_insensitive);
+    const ctx = Math.max(0, Math.min(5, Number(action.params?.context_lines || 0)));
+    const maxResults = Math.max(1, Math.min(2000, Number(action.params?.max_results || 100)));
+    const qPat = shellSingleQuote(pattern);
+    const qPath = shellSingleQuote(absPath);
+    const rgArgs = [
+      "--no-heading",
+      "--line-number",
+      "--color=never",
+      "--glob",
+      "'!.git/**'",
+      "--glob",
+      "'!node_modules/**'",
+      "--glob",
+      "'!target/**'",
+    ];
+    if (ci) rgArgs.push("-i");
+    if (ctx > 0) rgArgs.push("-C", String(ctx));
+    if (glob) rgArgs.push("--glob", shellSingleQuote(glob));
+    const grepArgs = ["--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude-dir=target"];
+    if (ci) grepArgs.push("-i");
+    if (ctx > 0) grepArgs.push("-C", String(ctx));
+    if (glob) grepArgs.push(`--include=${shellSingleQuote(glob)}`);
+    const cmd = `if command -v rg >/dev/null 2>&1; then rg ${rgArgs.join(" ")} -e ${qPat} -- ${qPath}; else grep -rnE ${grepArgs.join(" ")} -e ${qPat} -- ${qPath}; fi | head -n ${maxResults}`;
+    const raw = await execMaboxCommand(fetchImpl, target, cmd, 30_000, signal);
+    const sp = await offloadLongMaboxOutput(
+      fetchImpl,
+      target,
+      action.id,
+      raw.stdout,
+      dispatchWasm,
+      signal,
+    );
+    return {
+      ok: true,
+      pattern,
+      path: absPath,
+      matches: sp.text,
+      truncated: sp.spilled,
+      offloaded_to_file: sp.spilled,
+      total_bytes: sp.totalBytes,
+      total_lines: sp.totalLines,
+      ...(sp.outputFile ? { output_file: sp.outputFile } : {}),
+    };
+  }
+  if (k === "glob_files") {
+    const pattern = String(action.params?.pattern || "*").trim() || "*";
+    const absPath = resolveMaboxPath(target.workdir, action.params?.path || ".");
+    const maxResults = Math.max(1, Math.min(2000, Number(action.params?.max_results || 200)));
+    const pyScript = [
+      "import fnmatch,os,sys",
+      "base,pat,lim=sys.argv[1],sys.argv[2],int(sys.argv[3])",
+      'skip={".git",".openma","node_modules","target","__pycache__"}',
+      "out=[]",
+      "for r,ds,fs in os.walk(base):",
+      " ds[:]=[d for d in sorted(ds) if d not in skip]",
+      " for f in sorted(fs):",
+      '  p=os.path.relpath(os.path.join(r,f),base).replace(os.sep,"/")',
+      '  if fnmatch.fnmatch(p,pat) or ("/" not in pat and fnmatch.fnmatch(f,pat)) or (pat.startswith("**/") and fnmatch.fnmatch(p,pat[3:])):',
+      "   out.append(p)",
+      'print("\\n".join(out[:lim]))',
+    ].join("\n");
+    const cmd = `if command -v python3 >/dev/null 2>&1; then python3 -c ${shellSingleQuote(pyScript)} ${shellSingleQuote(absPath)} ${shellSingleQuote(pattern)} ${maxResults}; else find ${shellSingleQuote(absPath)} \\( -name .git -o -name node_modules -o -name target \\) -prune -o -type f -print | sort | head -n ${maxResults}; fi`;
+    const raw = await execMaboxCommand(fetchImpl, target, cmd, 30_000, signal);
+    const sp = await offloadLongMaboxOutput(
+      fetchImpl,
+      target,
+      action.id,
+      raw.stdout,
+      dispatchWasm,
+      signal,
+    );
+    const files = raw.stdout
+      ? raw.stdout
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+    return {
+      ok: true,
+      pattern,
+      path: absPath,
+      total_matches: files.length,
+      truncated: sp.spilled,
+      offloaded_to_file: sp.spilled,
+      ...(sp.spilled
+        ? { preview: sp.text, total_bytes: sp.totalBytes, total_lines: sp.totalLines }
+        : { files }),
+      ...(sp.outputFile ? { output_file: sp.outputFile } : {}),
+    };
   }
   throw new Error(`unsupported mabox tool: ${k}`);
 }
@@ -404,10 +792,21 @@ function extractTransitionActions(transition) {
   return [];
 }
 
+const SANDBOX_INLINE_TOOL_KINDS = new Set([
+  "bash",
+  "read_file",
+  "write_file",
+  "edit_file",
+  "apply_patch",
+  "grep_search",
+  "glob_files",
+  "list_dir",
+]);
+
 function canExecuteActionInline(action, env, runtimeOpts, backend, sessionConfig) {
   if (!action || typeof action.kind !== "string") return false;
   const k = action.kind;
-  if (k === "bash" || k === "read_file" || k === "write_file" || k === "list_dir") {
+  if (SANDBOX_INLINE_TOOL_KINDS.has(k)) {
     return Boolean(
       resolveMaboxTarget(env, runtimeOpts, sessionConfig) ||
         resolveEnvBondOpUrl(env, runtimeOpts),
@@ -461,6 +860,7 @@ async function executeCloudInlineTools({
   ctx,
   actions,
   backend,
+  dispatchWasm,
   fetchImpl,
   env,
   runtimeOpts,
@@ -546,7 +946,31 @@ async function executeCloudInlineTools({
             headers: { accept: "text/markdown, text/plain, text/html, application/json;q=0.9" },
             signal,
           });
-          const bodyText = (await resp.text()).slice(0, 65536);
+          const fullText = await resp.text();
+          let bodyText = fullText;
+          let extraSpill = {};
+          if (maboxTarget && dispatchWasm) {
+            const sp = await offloadLongMaboxOutput(
+              fetchImpl,
+              maboxTarget,
+              action.id,
+              fullText,
+              dispatchWasm,
+              signal,
+            );
+            bodyText = sp.text;
+            if (sp.spilled) {
+              extraSpill = {
+                truncated: true,
+                offloaded_to_file: true,
+                total_bytes: sp.totalBytes,
+                total_lines: sp.totalLines,
+                ...(sp.outputFile ? { output_file: sp.outputFile } : {}),
+              };
+            }
+          } else {
+            bodyText = fullText.slice(0, 65536);
+          }
           observation = {
             Deterministic: {
               action_id: action.id,
@@ -555,14 +979,21 @@ async function executeCloudInlineTools({
                 status: resp.status,
                 url: targetUrl,
                 content: bodyText,
+                ...extraSpill,
               },
               cost_picodollars: 0,
             },
           };
         }
-      } else if (k === "bash" || k === "read_file" || k === "write_file" || k === "list_dir") {
+      } else if (SANDBOX_INLINE_TOOL_KINDS.has(k)) {
         if (maboxTarget) {
-          const payload = await execMaboxInlineTool(fetchImpl, maboxTarget, action, signal);
+          const payload = await execMaboxInlineTool(
+            fetchImpl,
+            maboxTarget,
+            action,
+            dispatchWasm,
+            signal,
+          );
           observation = {
             Deterministic: {
               action_id: action.id,
@@ -572,64 +1003,261 @@ async function executeCloudInlineTools({
           };
         } else {
           const { instanceId, epoch } = await ensureEnv();
-          let reqBody;
-          if (k === "bash") {
-            reqBody = {
-              op: "exec_command",
-              instance_id: instanceId,
-              lease_epoch: epoch,
-              command: String(action.params?.command || ""),
-              timeout_ms: Number(action.params?.timeout_ms || 30_000),
-            };
-          } else if (k === "list_dir") {
-            const dir = String(action.params?.path || ".");
-            reqBody = {
-              op: "exec_command",
-              instance_id: instanceId,
-              lease_epoch: epoch,
-              command: `ls -la -- ${JSON.stringify(dir)}`,
-              timeout_ms: 10_000,
-            };
-          } else if (k === "read_file") {
-            reqBody = {
-              op: "read_file",
-              instance_id: instanceId,
-              lease_epoch: epoch,
-              path: String(action.params?.path || ""),
-            };
-          } else {
-            reqBody = {
-              op: "write_file",
-              instance_id: instanceId,
-              lease_epoch: epoch,
-              path: String(action.params?.path || ""),
-              content_base64: utf8ToBase64(action.params?.content ?? ""),
-            };
-          }
-          const opRes = await postCloudEnvOp(fetchImpl, opUrl, reqBody, signal);
-          if (opRes.body?.status === "ambiguous") {
-            return { ambiguous: true, reason: opRes.body.reason || "env_bond_ambiguous" };
-          }
-          if (opRes.body?.status !== "ok") {
-            observation = {
-              Deterministic: {
-                action_id: action.id,
-                payload: {
-                  ok: false,
-                  code: opRes.body?.code || "env_error",
-                  error: opRes.body?.message || "env bond error",
+          if (k === "edit_file") {
+            const path = String(action.params?.path || "");
+            const readRes = await postCloudEnvOp(
+              fetchImpl,
+              opUrl,
+              { op: "read_file", instance_id: instanceId, lease_epoch: epoch, path },
+              signal,
+            );
+            if (readRes.body?.status === "ambiguous") {
+              return { ambiguous: true, reason: readRes.body.reason || "env_bond_ambiguous" };
+            }
+            if (readRes.body?.status !== "ok") {
+              observation = {
+                Deterministic: {
+                  action_id: action.id,
+                  payload: { ok: false, path, error: readRes.body?.message || "read_file failed" },
+                  cost_picodollars: 0,
                 },
-                cost_picodollars: 0,
-              },
-            };
+              };
+            } else {
+              const { parsed } = dispatchWasm({
+                op: "apply_exact_edit",
+                content: String(readRes.body?.payload?.content ?? ""),
+                old_string: String(action.params?.old_string ?? ""),
+                new_string: String(action.params?.new_string ?? ""),
+                replace_all: Boolean(action.params?.replace_all),
+              });
+              if (!parsed?.ok) {
+                observation = {
+                  Deterministic: {
+                    action_id: action.id,
+                    payload: { ok: false, path, error: parsed?.error, detail: parsed?.detail },
+                    cost_picodollars: 0,
+                  },
+                };
+              } else {
+                const writeRes = await postCloudEnvOp(
+                  fetchImpl,
+                  opUrl,
+                  {
+                    op: "write_file",
+                    instance_id: instanceId,
+                    lease_epoch: epoch,
+                    path,
+                    content_base64: utf8ToBase64(parsed.result.updated_content),
+                  },
+                  signal,
+                );
+                if (writeRes.body?.status === "ambiguous") {
+                  return { ambiguous: true, reason: writeRes.body.reason || "env_bond_ambiguous" };
+                }
+                observation = {
+                  Deterministic: {
+                    action_id: action.id,
+                    payload:
+                      writeRes.body?.status === "ok"
+                        ? {
+                            ok: true,
+                            path,
+                            replacements: parsed.result.replacements,
+                            match_lines: parsed.result.match_lines,
+                            bytes_written: parsed.result.bytes_after,
+                          }
+                        : { ok: false, path, error: writeRes.body?.message || "write_file failed" },
+                    cost_picodollars: 0,
+                  },
+                };
+              }
+            }
+          } else if (k === "apply_patch") {
+            const patchText = String(action.params?.patch ?? "");
+            const { parsed: parseRes } = dispatchWasm({ op: "parse_patch", patch: patchText });
+            if (!parseRes?.ok) {
+              observation = {
+                Deterministic: {
+                  action_id: action.id,
+                  payload: { ok: false, error: parseRes?.error || "invalid patch" },
+                  cost_picodollars: 0,
+                },
+              };
+            } else {
+              const existingFiles = {};
+              for (const op of parseRes.result?.ops || []) {
+                if ((op.op === "update_file" || op.op === "delete_file") && !(op.path in existingFiles)) {
+                  const r = await postCloudEnvOp(
+                    fetchImpl,
+                    opUrl,
+                    { op: "read_file", instance_id: instanceId, lease_epoch: epoch, path: op.path },
+                    signal,
+                  );
+                  if (r.body?.status === "ok" && typeof r.body?.payload?.content === "string") {
+                    existingFiles[op.path] = r.body.payload.content;
+                  }
+                }
+              }
+              const { parsed: applyRes } = dispatchWasm({
+                op: "apply_patch_to_files",
+                patch: patchText,
+                existing_files: existingFiles,
+              });
+              if (!applyRes?.ok) {
+                observation = {
+                  Deterministic: {
+                    action_id: action.id,
+                    payload: { ok: false, error: applyRes?.error || "apply_patch failed" },
+                    cost_picodollars: 0,
+                  },
+                };
+              } else {
+                const plan = applyRes.result;
+                const filesWritten = [];
+                for (const [relPath, newContent] of Object.entries(plan.writes || {})) {
+                  await postCloudEnvOp(
+                    fetchImpl,
+                    opUrl,
+                    {
+                      op: "write_file",
+                      instance_id: instanceId,
+                      lease_epoch: epoch,
+                      path: relPath,
+                      content_base64: utf8ToBase64(newContent),
+                    },
+                    signal,
+                  );
+                  filesWritten.push(relPath);
+                }
+                for (const delPath of plan.deletes || []) {
+                  await postCloudEnvOp(
+                    fetchImpl,
+                    opUrl,
+                    {
+                      op: "exec_command",
+                      instance_id: instanceId,
+                      lease_epoch: epoch,
+                      command: `rm -f -- ${shellSingleQuote(delPath)}`,
+                      timeout_ms: 10_000,
+                    },
+                    signal,
+                  );
+                }
+                observation = {
+                  Deterministic: {
+                    action_id: action.id,
+                    payload: {
+                      ok: true,
+                      files_written: filesWritten,
+                      files_deleted: plan.deletes || [],
+                      summary: plan.summary || [],
+                    },
+                    cost_picodollars: 0,
+                  },
+                };
+              }
+            }
           } else {
-            observation = {
-              Deterministic: {
-                action_id: action.id,
-                payload: opRes.body.payload ?? { ok: true },
-                cost_picodollars: 0,
-              },
-            };
+            let reqBody;
+            if (k === "bash") {
+              const rawCmd = String(action.params?.command || "");
+              const cwd = typeof action.params?.cwd === "string" ? action.params.cwd.trim() : "";
+              reqBody = {
+                op: "exec_command",
+                instance_id: instanceId,
+                lease_epoch: epoch,
+                command: cwd ? `cd -- ${shellSingleQuote(cwd)} && ${rawCmd}` : rawCmd,
+                timeout_ms: Number(action.params?.timeout_ms || 30_000),
+              };
+            } else if (k === "list_dir") {
+              const dir = String(action.params?.path || ".");
+              reqBody = {
+                op: "exec_command",
+                instance_id: instanceId,
+                lease_epoch: epoch,
+                command: `ls -la -- ${shellSingleQuote(dir)}`,
+                timeout_ms: 10_000,
+              };
+            } else if (k === "grep_search") {
+              const pat = shellSingleQuote(action.params?.pattern || "");
+              const dir = shellSingleQuote(action.params?.path || ".");
+              const ciFlag = action.params?.case_insensitive ? "-i " : "";
+              const maxRes = Math.max(1, Math.min(2000, Number(action.params?.max_results || 100)));
+              reqBody = {
+                op: "exec_command",
+                instance_id: instanceId,
+                lease_epoch: epoch,
+                command: `if command -v rg >/dev/null 2>&1; then rg --no-heading --line-number --color=never --glob '!.git/**' ${ciFlag}-e ${pat} -- ${dir}; else grep -rnE --exclude-dir=.git ${ciFlag}-e ${pat} -- ${dir}; fi | head -n ${maxRes}`,
+                timeout_ms: 20_000,
+              };
+            } else if (k === "glob_files") {
+              const dir = shellSingleQuote(action.params?.path || ".");
+              const maxRes = Math.max(1, Math.min(2000, Number(action.params?.max_results || 200)));
+              reqBody = {
+                op: "exec_command",
+                instance_id: instanceId,
+                lease_epoch: epoch,
+                command: `find ${dir} \\( -name .git -o -name node_modules -o -name target \\) -prune -o -type f -print | sort | head -n ${maxRes}`,
+                timeout_ms: 20_000,
+              };
+            } else if (k === "read_file") {
+              reqBody = {
+                op: "read_file",
+                instance_id: instanceId,
+                lease_epoch: epoch,
+                path: String(action.params?.path || ""),
+              };
+            } else {
+              reqBody = {
+                op: "write_file",
+                instance_id: instanceId,
+                lease_epoch: epoch,
+                path: String(action.params?.path || ""),
+                content_base64: utf8ToBase64(action.params?.content ?? ""),
+              };
+            }
+            const opRes = await postCloudEnvOp(fetchImpl, opUrl, reqBody, signal);
+            if (opRes.body?.status === "ambiguous") {
+              return { ambiguous: true, reason: opRes.body.reason || "env_bond_ambiguous" };
+            }
+            if (opRes.body?.status !== "ok") {
+              observation = {
+                Deterministic: {
+                  action_id: action.id,
+                  payload: {
+                    ok: false,
+                    code: opRes.body?.code || "env_error",
+                    error: opRes.body?.message || "env bond error",
+                  },
+                  cost_picodollars: 0,
+                },
+              };
+            } else {
+              let outPayload = opRes.body.payload ?? { ok: true };
+              if (k === "read_file" && typeof outPayload?.content === "string" && dispatchWasm) {
+                const { parsed: sl } = dispatchWasm({
+                  op: "slice_file_lines",
+                  content: outPayload.content,
+                  path: String(action.params?.path || ""),
+                  start_line: Number.isInteger(action.params?.start_line)
+                    ? Number(action.params.start_line)
+                    : null,
+                  end_line: Number.isInteger(action.params?.end_line)
+                    ? Number(action.params.end_line)
+                    : null,
+                });
+                if (sl?.ok) {
+                  outPayload = { ...outPayload, ...sl.result };
+                }
+              }
+              observation = {
+                Deterministic: {
+                  action_id: action.id,
+                  payload: outPayload,
+                  cost_picodollars: 0,
+                },
+              };
+            }
           }
         }
       } else {
@@ -798,6 +1426,7 @@ export async function executeIlvmEpisodeStep({
             promptText,
             budget,
             ctx.agentSpec,
+            ctx.sessionConfig,
           );
           return {
             kind: "LoadBeliefWindowOk",
@@ -955,6 +1584,7 @@ export async function executeIlvmEpisodeStep({
             ctx,
             actions,
             backend,
+            dispatchWasm,
             fetchImpl,
             env,
             runtimeOpts,
@@ -1154,7 +1784,12 @@ export async function executeIlvmEpisodeStep({
               },
               ...actions.map((act, idx) => ({
                 event_id: nextId("sevt"),
-                event_type: act.kind === "mcp_call" ? "agent.mcp_tool_use" : "agent.tool_use",
+                event_type:
+                  act.kind === "mcp_call"
+                    ? "agent.mcp_tool_use"
+                    : act.kind === "ask_user"
+                      ? "agent.custom_tool_use"
+                      : "agent.tool_use",
                 payload: {
                   call_id: act.id,
                   name: act.kind,

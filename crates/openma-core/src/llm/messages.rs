@@ -120,7 +120,7 @@ fn build_turn_messages(belief: &Belief, registry: &DynamicToolRegistry) -> Vec<T
                         }
                     }
                 }
-                "agent.tool_use" => {
+                "agent.tool_use" | "agent.custom_tool_use" => {
                     let call_id = payload["call_id"].as_str().unwrap_or("call_0").to_string();
                     let name = payload["name"]
                         .as_str()

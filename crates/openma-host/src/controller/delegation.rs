@@ -828,6 +828,8 @@ pub(super) async fn run_isolated_child_thread_episode(
                     action.kind.as_str(),
                     "list_dir"
                         | "read_file"
+                        | "grep_search"
+                        | "glob_files"
                         | VERIFY_COMMAND_TOOL_NAME
                         | SUBMIT_OUTCOME_VERDICT_TOOL_NAME
                 )
@@ -963,7 +965,10 @@ pub(super) async fn run_isolated_child_thread_episode(
                     ) => obs,
                 };
                 if role == ChildThreadRole::OutcomeGrader
-                    && matches!(action.kind.as_str(), "read_file" | "list_dir")
+                    && matches!(
+                        action.kind.as_str(),
+                        "read_file" | "list_dir" | "grep_search" | "glob_files"
+                    )
                     && evidence.len() < 32
                 {
                     let target = action

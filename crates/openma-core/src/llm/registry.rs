@@ -39,29 +39,85 @@ impl DynamicToolRegistry {
         let mut specs = vec![
             DynamicToolSpec {
                 wire_name: "list_dir".to_string(),
-                description: "List files inside a sandbox directory (epistemic read)".to_string(),
+                description: "List files and directories inside a sandbox directory (epistemic read)".to_string(),
                 parameters: serde_json::json!({
                     "type": "object",
-                    "properties": { "path": { "type": "string" } }
+                    "properties": { "path": { "type": "string", "description": "Directory path (defaults to workspace root)" } }
                 }),
             },
             DynamicToolSpec {
                 wire_name: "read_file".to_string(),
-                description: "Read a UTF-8 text file inside the sandbox (epistemic read)"
-                    .to_string(),
+                description: "Read a UTF-8 text file inside the sandbox (epistemic read). Supports optional 1-indexed inclusive start_line/end_line windowing for large files and offloaded tool outputs.".to_string(),
                 parameters: serde_json::json!({
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": {
+                        "path": { "type": "string", "description": "File path to read" },
+                        "start_line": { "type": "integer", "description": "Optional 1-indexed inclusive start line" },
+                        "end_line": { "type": "integer", "description": "Optional 1-indexed inclusive end line" }
+                    },
                     "required": ["path"]
+                }),
+            },
+            DynamicToolSpec {
+                wire_name: "grep_search".to_string(),
+                description: "Search file contents in the sandbox using regex or literal pattern matching (epistemic read; skips .git/node_modules/target).".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Search regex or literal pattern" },
+                        "path": { "type": "string", "description": "Optional file or directory to search (defaults to workspace root)" },
+                        "glob": { "type": "string", "description": "Optional filename glob filter (e.g. '*.rs', '*.py')" },
+                        "case_insensitive": { "type": "boolean", "description": "Case-insensitive match (default false)" },
+                        "context_lines": { "type": "integer", "description": "Optional surrounding context lines per match (0-5)" },
+                        "max_results": { "type": "integer", "description": "Maximum matching lines to return (default 100)" }
+                    },
+                    "required": ["pattern"]
+                }),
+            },
+            DynamicToolSpec {
+                wire_name: "glob_files".to_string(),
+                description: "Find files matching a glob pattern inside the sandbox (epistemic read; e.g. '**/*.py', 'src/*.rs').".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Glob pattern such as '**/*.rs' or '*.json'" },
+                        "path": { "type": "string", "description": "Optional base directory (defaults to workspace root)" },
+                        "max_results": { "type": "integer", "description": "Maximum matching file paths (default 200)" }
+                    },
+                    "required": ["pattern"]
                 }),
             },
         ];
 
         if !is_outcome_grader {
             specs.push(DynamicToolSpec {
+                wire_name: "edit_file".to_string(),
+                description: "Surgically replace exact text inside an existing UTF-8 file. Fails with line numbers if old_string is ambiguous unless replace_all=true.".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Target file path" },
+                        "old_string": { "type": "string", "description": "Exact text to replace (include surrounding lines if needed for uniqueness)" },
+                        "new_string": { "type": "string", "description": "Replacement text" },
+                        "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of requiring a unique match (default false)" }
+                    },
+                    "required": ["path", "old_string", "new_string"]
+                }),
+            });
+            specs.push(DynamicToolSpec {
+                wire_name: "apply_patch".to_string(),
+                description: "Atomically apply a multi-file patch (supports Codex '*** Begin Patch' or standard Unified Diff '---'/'+++'/'@@'). Validates all hunks before writing.".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "patch": { "type": "string", "description": "Patch text in '*** Begin Patch' or standard unified diff format" }
+                    },
+                    "required": ["patch"]
+                }),
+            });
+            specs.push(DynamicToolSpec {
                 wire_name: "write_file".to_string(),
-                description: "Write a UTF-8 text file inside the sandbox (pragmatic mutation)"
-                    .to_string(),
+                description: "Create or overwrite a UTF-8 text file inside the sandbox (pragmatic mutation)".to_string(),
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -73,13 +129,44 @@ impl DynamicToolRegistry {
             });
             specs.push(DynamicToolSpec {
                 wire_name: "bash".to_string(),
-                description: "Run a shell command inside the sandbox workspace".to_string(),
+                description: "Run a shell command inside the sandbox workspace. Oversized outputs are losslessly offloaded to a file whose path is returned for targeted read_file/grep_search inspection.".to_string(),
                 parameters: serde_json::json!({
                     "type": "object",
-                    "properties": { "command": { "type": "string" } },
+                    "properties": {
+                        "command": { "type": "string", "description": "Shell command executed via /bin/sh -lc" },
+                        "timeout_ms": { "type": "integer", "description": "Optional timeout in milliseconds" },
+                        "cwd": { "type": "string", "description": "Optional working directory inside the sandbox" }
+                    },
                     "required": ["command"]
                 }),
             });
+            if belief
+                .projected_context
+                .get("enable_ask_user")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                specs.push(DynamicToolSpec {
+                    wire_name: "ask_user".to_string(),
+                    description: "Pause execution and ask the human user a clarifying question (opt-in interactive tool; parks the session until the user replies).".to_string(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string", "description": "Concise question for the user" },
+                            "options": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optional suggested answer choices"
+                            },
+                            "allow_freeform": {
+                                "type": "boolean",
+                                "description": "Whether free-form text replies are allowed (default true)"
+                            }
+                        },
+                        "required": ["question"]
+                    }),
+                });
+            }
         }
 
         if let Some(grader_tools) = belief

@@ -23,14 +23,18 @@ pub(super) fn classify_transition_route(transition: &StatelessTransition) -> Shi
         StatelessTransition::Halt { .. } => ShieldRoute::Halt,
         StatelessTransition::Suspend { .. } => ShieldRoute::Suspend,
         StatelessTransition::DispatchAction { action, .. } => {
-            if action.kind == "mcp_call" {
+            if matches!(action.kind.as_str(), "mcp_call" | "ask_user") {
                 ShieldRoute::DispatchActions
             } else {
                 ShieldRoute::DispatchInlineTools
             }
         }
         StatelessTransition::DispatchBundle { actions, .. } => {
-            if !actions.is_empty() && actions.iter().all(|a| a.kind == "mcp_call") {
+            if !actions.is_empty()
+                && actions
+                    .iter()
+                    .all(|a| matches!(a.kind.as_str(), "mcp_call" | "ask_user"))
+            {
                 ShieldRoute::DispatchActions
             } else {
                 ShieldRoute::DispatchInlineTools

@@ -175,7 +175,8 @@ impl HostEpisodeStepPort {
     fn is_action_executable_inline(&self, action: &Action) -> bool {
         match action.kind.as_str() {
             "web_fetch" | "web_search" => self.server_tool_port.is_some(),
-            "bash" | "read_file" | "write_file" | "list_dir" => self.env_factory.is_some(),
+            "bash" | "read_file" | "write_file" | "edit_file" | "apply_patch" | "grep_search"
+            | "glob_files" | "list_dir" => self.env_factory.is_some(),
             _ => false,
         }
     }

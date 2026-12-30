@@ -31,6 +31,10 @@ use openma_core::protocol::{
     AgentRecord, SessionEventRecord, SessionRecord, SessionWatermarkVector, UsageEventRecord,
 };
 use openma_core::schema::{SqlDialect, try_render_v2_kernel_ddl};
+use openma_core::tools::{
+    ToolOutputSpillPolicy, apply_exact_edit, apply_patch_to_files, evaluate_tool_output_spill,
+    parse_patch, slice_file_lines,
+};
 use openma_core::workflows::{
     WorkflowRunRecord, WorkflowRunTransition, apply_workflow_run_transition,
 };
@@ -167,6 +171,38 @@ enum WasmRequest {
         usage_events: Vec<UsageEventRecord>,
         #[serde(default)]
         format: Option<String>,
+    },
+    EvaluateToolSpill {
+        raw: String,
+        call_id: String,
+        spill_dir: String,
+        #[serde(default)]
+        policy: ToolOutputSpillPolicy,
+    },
+    SliceFileLines {
+        content: String,
+        path: String,
+        #[serde(default)]
+        start_line: Option<usize>,
+        #[serde(default)]
+        end_line: Option<usize>,
+        #[serde(default)]
+        policy: ToolOutputSpillPolicy,
+    },
+    ApplyExactEdit {
+        content: String,
+        old_string: String,
+        new_string: String,
+        #[serde(default)]
+        replace_all: bool,
+    },
+    ParsePatch {
+        patch: String,
+    },
+    ApplyPatchToFiles {
+        patch: String,
+        #[serde(default)]
+        existing_files: std::collections::BTreeMap<String, String>,
     },
     BuildCapabilities,
     RunKernelIlvmParitySuite,
@@ -596,6 +632,49 @@ pub fn handle_json_request(input: &str) -> String {
             }
             Err(err) => serde_json::json!({ "ok": false, "error": err }),
         },
+        WasmRequest::EvaluateToolSpill {
+            raw,
+            call_id,
+            spill_dir,
+            policy,
+        } => {
+            let decision = evaluate_tool_output_spill(&raw, &call_id, &spill_dir, &policy);
+            serde_json::json!({ "ok": true, "result": decision })
+        }
+        WasmRequest::SliceFileLines {
+            content,
+            path,
+            start_line,
+            end_line,
+            policy,
+        } => {
+            let sliced = slice_file_lines(&content, &path, start_line, end_line, &policy);
+            serde_json::json!({ "ok": true, "result": sliced })
+        }
+        WasmRequest::ApplyExactEdit {
+            content,
+            old_string,
+            new_string,
+            replace_all,
+        } => match apply_exact_edit(&content, &old_string, &new_string, replace_all) {
+            Ok(outcome) => serde_json::json!({ "ok": true, "result": outcome }),
+            Err(err) => serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+                "detail": err,
+            }),
+        },
+        WasmRequest::ParsePatch { patch } => match parse_patch(&patch) {
+            Ok(ops) => serde_json::json!({ "ok": true, "result": { "ops": ops } }),
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        },
+        WasmRequest::ApplyPatchToFiles {
+            patch,
+            existing_files,
+        } => match apply_patch_to_files(&patch, &existing_files) {
+            Ok(plan) => serde_json::json!({ "ok": true, "result": plan }),
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        },
         WasmRequest::BuildCapabilities => serde_json::json!({
             "ok": true,
             "result": {
@@ -860,5 +939,49 @@ mod tests {
         assert_eq!(z_decomp["ok"], true);
         let decoded_bytes = super::b64_decode(z_decomp["result"]["data_b64"].as_str().unwrap()).unwrap();
         assert_eq!(decoded_bytes, sample.as_bytes());
+
+        // 7. Ring 1 SOTA tools + lossless spill-to-file over WASM ABI
+        let spill_res: serde_json::Value = serde_json::from_str(&handle_json_request(
+            &serde_json::json!({
+                "op": "evaluate_tool_spill",
+                "raw": "X".repeat(9000),
+                "call_id": "call_big_1",
+                "spill_dir": "/tmp/oma-tool-outputs"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(spill_res["ok"], true);
+        assert_eq!(spill_res["result"]["kind"], "spill_to_file");
+        assert_eq!(
+            spill_res["result"]["output_file"],
+            "/tmp/oma-tool-outputs/call_big_1.txt"
+        );
+
+        let edit_err: serde_json::Value = serde_json::from_str(&handle_json_request(
+            &serde_json::json!({
+                "op": "apply_exact_edit",
+                "content": "foo\nbar\nfoo\n",
+                "old_string": "foo",
+                "new_string": "baz",
+                "replace_all": false
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(edit_err["ok"], false);
+        assert_eq!(edit_err["detail"]["code"], "ambiguous");
+
+        let patch_res: serde_json::Value = serde_json::from_str(&handle_json_request(
+            &serde_json::json!({
+                "op": "apply_patch_to_files",
+                "patch": "*** Begin Patch\n*** Update File: app.py\n@@\n a = 1\n-b = 2\n+b = 3\n*** End Patch",
+                "existing_files": { "app.py": "a = 1\nb = 2\n" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(patch_res["ok"], true);
+        assert_eq!(patch_res["result"]["writes"]["app.py"], "a = 1\nb = 3\n");
     }
 }

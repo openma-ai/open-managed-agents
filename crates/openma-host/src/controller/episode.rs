@@ -131,6 +131,14 @@ impl EpisodeController {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let enable_ask_user = agent_spec
+            .get("enable_ask_user")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || session_config
+                .get("enable_ask_user")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
         // Refresh head under our newly acquired lease
         if let Ok(fresh) = self.storage.read_head(key).await {
@@ -391,7 +399,7 @@ impl EpisodeController {
                     return;
                 }
 
-                let belief = project_belief(
+                let mut belief = project_belief(
                     &key.thread_id,
                     base_seq,
                     &cached_events,
@@ -401,6 +409,9 @@ impl EpisodeController {
                     session_memory_store_id.as_deref(),
                     &delegation_tool_schemas,
                 );
+                if enable_ask_user {
+                    belief.projected_context["enable_ask_user"] = serde_json::Value::Bool(true);
+                }
                 if step_monitor.on_window_loaded().is_err() {
                     let _ = env_bond.release_and_tombstone();
                     return;
@@ -559,7 +570,7 @@ impl EpisodeController {
                                 && !scope.is_mutating()
                                 && matches!(
                                     action.kind.as_str(),
-                                    "read_file" | "list_dir" | "bash"
+                                    "read_file" | "list_dir" | "grep_search" | "glob_files" | "bash"
                                 );
                             if !is_pure_env_read {
                                 saw_non_epistemic = true;

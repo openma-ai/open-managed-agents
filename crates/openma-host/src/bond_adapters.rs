@@ -1108,6 +1108,258 @@ impl EnvironmentSession for RemoteEnvironmentSession {
             }
         };
 
+        if action.kind == "read_file" {
+            let path = action
+                .params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let start_line = action
+                .params
+                .get("start_line")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let end_line = action
+                .params
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let req = EnvironmentBondRequest::ReadFile {
+                instance_id,
+                lease_epoch,
+                path: path.clone(),
+            };
+            return match self.post_op(&req).await {
+                Ok(EnvironmentBondResponse::Ok { mut payload, .. }) => {
+                    if let Some(raw_text) = payload
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                    {
+                        let slice = openma_core::tools::slice_file_lines(
+                            &raw_text,
+                            &path,
+                            start_line,
+                            end_line,
+                            &openma_core::tools::ToolOutputSpillPolicy::default(),
+                        );
+                        payload["content"] = serde_json::Value::String(slice.content);
+                        payload["total_lines"] = serde_json::json!(slice.total_lines);
+                        payload["total_bytes"] = serde_json::json!(slice.total_bytes);
+                        payload["start_line"] = serde_json::json!(slice.start_line);
+                        payload["end_line"] = serde_json::json!(slice.end_line);
+                        payload["truncated"] = serde_json::json!(slice.truncated);
+                        if let Some(h) = slice.hint {
+                            payload["hint"] = serde_json::Value::String(h);
+                        }
+                    }
+                    Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload,
+                        cost_picodollars: 0,
+                    }
+                }
+                Ok(EnvironmentBondResponse::Rejected { code, message }) => {
+                    Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({ "error": message, "code": code }),
+                        cost_picodollars: 0,
+                    }
+                }
+                Ok(EnvironmentBondResponse::Ambiguous { reason }) | Err(reason) => {
+                    Observation::Ambiguous {
+                        action_id: action.id.clone(),
+                        reason,
+                    }
+                }
+            };
+        }
+
+        if action.kind == "edit_file" {
+            let path = action
+                .params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let old_string = action
+                .params
+                .get("old_string")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let new_string = action
+                .params
+                .get("new_string")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let replace_all = action
+                .params
+                .get("replace_all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let read_req = EnvironmentBondRequest::ReadFile {
+                instance_id: instance_id.clone(),
+                lease_epoch,
+                path: path.clone(),
+            };
+            let current = match self.post_op(&read_req).await {
+                Ok(EnvironmentBondResponse::Ok { payload, .. }) => payload
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                Ok(EnvironmentBondResponse::Rejected { code, message }) => {
+                    return Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({ "ok": false, "error": message, "code": code }),
+                        cost_picodollars: 0,
+                    };
+                }
+                Ok(EnvironmentBondResponse::Ambiguous { reason }) | Err(reason) => {
+                    return Observation::Ambiguous {
+                        action_id: action.id.clone(),
+                        reason,
+                    };
+                }
+            };
+            let outcome = match openma_core::tools::apply_exact_edit(
+                &current,
+                old_string,
+                new_string,
+                replace_all,
+            ) {
+                Ok(o) => o,
+                Err(err) => {
+                    return Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({
+                            "ok": false,
+                            "path": path,
+                            "error": err.to_string(),
+                            "detail": err,
+                        }),
+                        cost_picodollars: 0,
+                    };
+                }
+            };
+            let write_req = EnvironmentBondRequest::WriteFile {
+                instance_id,
+                lease_epoch,
+                path: path.clone(),
+                content_base64: encode_base64(outcome.updated_content.as_bytes()),
+            };
+            return match self.post_op(&write_req).await {
+                Ok(EnvironmentBondResponse::Ok { .. }) => Observation::Deterministic {
+                    action_id: action.id.clone(),
+                    payload: serde_json::json!({
+                        "ok": true,
+                        "path": path,
+                        "replacements": outcome.replacements,
+                        "match_lines": outcome.match_lines,
+                        "bytes_written": outcome.bytes_after,
+                    }),
+                    cost_picodollars: 0,
+                },
+                Ok(EnvironmentBondResponse::Rejected { code, message }) => {
+                    Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({ "ok": false, "error": message, "code": code }),
+                        cost_picodollars: 0,
+                    }
+                }
+                Ok(EnvironmentBondResponse::Ambiguous { reason }) | Err(reason) => {
+                    Observation::Ambiguous {
+                        action_id: action.id.clone(),
+                        reason,
+                    }
+                }
+            };
+        }
+
+        if action.kind == "apply_patch" {
+            let patch_text = action
+                .params
+                .get("patch")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let ops = match openma_core::tools::parse_patch(patch_text) {
+                Ok(o) => o,
+                Err(e) => {
+                    return Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({ "ok": false, "error": e }),
+                        cost_picodollars: 0,
+                    };
+                }
+            };
+            let mut existing = std::collections::BTreeMap::new();
+            for op in &ops {
+                if let openma_core::tools::PatchFileOp::UpdateFile { path, .. }
+                | openma_core::tools::PatchFileOp::DeleteFile { path } = op
+                    && !existing.contains_key(path)
+                {
+                    let req = EnvironmentBondRequest::ReadFile {
+                        instance_id: instance_id.clone(),
+                        lease_epoch,
+                        path: path.clone(),
+                    };
+                    if let Ok(EnvironmentBondResponse::Ok { payload, .. }) =
+                        self.post_op(&req).await
+                        && let Some(c) = payload.get("content").and_then(|v| v.as_str())
+                    {
+                        existing.insert(path.clone(), c.to_string());
+                    }
+                }
+            }
+            let plan = match openma_core::tools::apply_patch_to_files(patch_text, &existing) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Observation::Deterministic {
+                        action_id: action.id.clone(),
+                        payload: serde_json::json!({ "ok": false, "error": e }),
+                        cost_picodollars: 0,
+                    };
+                }
+            };
+            let mut written = Vec::new();
+            for (path, content) in &plan.writes {
+                let req = EnvironmentBondRequest::WriteFile {
+                    instance_id: instance_id.clone(),
+                    lease_epoch,
+                    path: path.clone(),
+                    content_base64: encode_base64(content.as_bytes()),
+                };
+                if let Err(reason) = self.post_op(&req).await {
+                    return Observation::Ambiguous {
+                        action_id: action.id.clone(),
+                        reason,
+                    };
+                }
+                written.push(path.clone());
+            }
+            for del_path in &plan.deletes {
+                let quoted = shell_single_quote(del_path);
+                let req = EnvironmentBondRequest::ExecCommand {
+                    instance_id: instance_id.clone(),
+                    lease_epoch,
+                    command: format!("rm -f -- {quoted}"),
+                    timeout_ms: 10_000,
+                };
+                let _ = self.post_op(&req).await;
+            }
+            return Observation::Deterministic {
+                action_id: action.id.clone(),
+                payload: serde_json::json!({
+                    "ok": true,
+                    "files_written": written,
+                    "files_deleted": plan.deletes,
+                    "summary": plan.summary,
+                }),
+                cost_picodollars: 0,
+            };
+        }
+
         let req = match action.kind.as_str() {
             "list_dir" => {
                 let rel = action
@@ -1115,27 +1367,82 @@ impl EnvironmentSession for RemoteEnvironmentSession {
                     .get("path")
                     .and_then(|v| v.as_str())
                     .unwrap_or(".");
+                let q = shell_single_quote(rel);
                 EnvironmentBondRequest::ExecCommand {
                     instance_id,
                     lease_epoch,
                     command: if rel == "." {
                         "ls".to_string()
                     } else {
-                        format!("ls {rel}")
+                        format!("ls -- {q}")
                     },
                     timeout_ms: default_timeout.as_millis() as u64,
                 }
             }
-            "read_file" => EnvironmentBondRequest::ReadFile {
-                instance_id,
-                lease_epoch,
-                path: action
+            "grep_search" => {
+                let pattern = action
+                    .params
+                    .get("pattern")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let rel = action
                     .params
                     .get("path")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            },
+                    .unwrap_or(".");
+                let ci = action
+                    .params
+                    .get("case_insensitive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let max_res = action
+                    .params
+                    .get("max_results")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(100)
+                    .clamp(1, 2000);
+                let q_pat = shell_single_quote(pattern);
+                let q_rel = shell_single_quote(rel);
+                let ci_flag = if ci { "-i " } else { "" };
+                let cmd = format!(
+                    "if command -v rg >/dev/null 2>&1; then rg --no-heading --line-number --color=never --glob '!.git/**' --glob '!node_modules/**' --glob '!target/**' {ci_flag}-e {q_pat} -- {q_rel}; else grep -rnE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target {ci_flag}-e {q_pat} -- {q_rel}; fi | head -n {max_res}"
+                );
+                EnvironmentBondRequest::ExecCommand {
+                    instance_id,
+                    lease_epoch,
+                    command: cmd,
+                    timeout_ms: default_timeout.as_millis() as u64,
+                }
+            }
+            "glob_files" => {
+                let pattern = action
+                    .params
+                    .get("pattern")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("*");
+                let rel = action
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(".");
+                let max_res = action
+                    .params
+                    .get("max_results")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(200)
+                    .clamp(1, 2000);
+                let q_pat = shell_single_quote(pattern);
+                let q_rel = shell_single_quote(rel);
+                let cmd = format!(
+                    "if command -v python3 >/dev/null 2>&1; then python3 -c 'import fnmatch,os,sys; base,pat,lim=sys.argv[1],sys.argv[2],int(sys.argv[3]); skip={{\".git\",\".openma\",\"node_modules\",\"target\",\"__pycache__\"}}; out=[]\nfor r,ds,fs in os.walk(base):\n ds[:]=[d for d in sorted(ds) if d not in skip]\n for f in sorted(fs):\n  p=os.path.relpath(os.path.join(r,f), base).replace(os.sep, \"/\")\n  if fnmatch.fnmatch(p, pat) or (\"/\" not in pat and fnmatch.fnmatch(f, pat)) or (pat.startswith(\"**/\") and fnmatch.fnmatch(p, pat[3:])):\n   out.append(p)\nprint(\"\\n\".join(out[:lim]))' {q_rel} {q_pat} {max_res}; else find {q_rel} \\( -name .git -o -name node_modules -o -name target \\) -prune -o -type f -print | sort | head -n {max_res}; fi"
+                );
+                EnvironmentBondRequest::ExecCommand {
+                    instance_id,
+                    lease_epoch,
+                    command: cmd,
+                    timeout_ms: default_timeout.as_millis() as u64,
+                }
+            }
             "write_file" => {
                 let content = action
                     .params
@@ -1161,15 +1468,22 @@ impl EnvironmentSession for RemoteEnvironmentSession {
                     .and_then(|v| v.as_u64())
                     .map(|ms| ms.max(1).min(default_timeout.as_millis() as u64))
                     .unwrap_or(default_timeout.as_millis() as u64);
+                let raw_cmd = action
+                    .params
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let command = match action.params.get("cwd").and_then(|v| v.as_str()) {
+                    Some(cwd) if !cwd.trim().is_empty() => {
+                        let q_cwd = shell_single_quote(cwd);
+                        format!("cd -- {q_cwd} && {raw_cmd}")
+                    }
+                    _ => raw_cmd.to_string(),
+                };
                 EnvironmentBondRequest::ExecCommand {
                     instance_id,
                     lease_epoch,
-                    command: action
-                        .params
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
+                    command,
                     timeout_ms,
                 }
             }
@@ -1690,3 +2004,17 @@ impl ServerToolBondPort for ServerToolBondPortAdapter {
 }
 #[cfg(feature = "bond-server-tool")]
 pub use server_tool_adapter::ServerToolBondPortAdapter;
+
+fn shell_single_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
