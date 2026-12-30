@@ -1,0 +1,79 @@
+name: OpenMA v2 LLM Traffic Replay & Transport Chaos Matrix
+
+on:
+  schedule:
+    # Daily offline LLM wire replay + differential fuzzing at 04:23 UTC
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_runs_per_protocol:
+        description: "fast-check differential fuzz streams per wire protocol (4 protocols total)"
+        required: true
+        default: "150"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  llm-traffic-replay:
+    name: Offline Multi-Protocol LLM Replay, Fuzzing & ILVM Trace Diff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      # Explicitly enforce 100% offline deterministic execution (zero live LLM API keys)
+      ANTHROPIC_API_KEY: ""
+      OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+      MINIMAX_API_KEY: ""
+      LLM_ORACLE_FUZZ_RUNS: ${{ inputs.fuzz_runs_per_protocol || '150' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: conformance/llm-oracle/pnpm-lock.yaml
+      - name: Setup pinned ILVM for trace check/diff/cov
+        uses: ./.github/actions/setup-ilvm
+      - name: Build Ring 1 openma-wasm binary
+        run: |
+          cargo build -p openma-wasm --target wasm32-unknown-unknown
+          cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/vercel/src/openma_wasm.wasm
+          cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/cloudflare/src/openma_wasm.wasm
+      - name: Install Mature SDK Differential Oracle dependencies
+        run: pnpm --dir conformance/llm-oracle install --frozen-lockfile
+      - name: Run high-volume offline LLM Differential Oracle + ILVM trace conformance (600+ fuzz streams)
+        run: node conformance/llm-oracle/run-llm-oracle.mjs
+      - name: Run Black-box CMA & Anthropic SDK Conformance Replay Suites
+        run: |
+          node conformance/run-conformance.mjs
+          npm --prefix deploy/cloudflare ci
+          node conformance/anthropic-sdk-blackbox.mjs
+
+  rust-transport-chaos:
+    name: Rust Streaming, Retry, Interrupt & Failover Chaos E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      ANTHROPIC_API_KEY: ""
+      OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run deterministic streaming, interrupt, HTTP/SSE, ILVM adapter & WAL failover E2E suites
+        run: |
+          cargo test -p openma-host --all-features --test model_port_streaming_e2e -- --nocapture
+          cargo test -p openma-host --all-features --test cma_streaming_interrupt_e2e -- --nocapture
+          cargo test -p openma-host --all-features --test http_sse_e2e -- --nocapture
+          cargo test -p openma-host --all-features --test ilvm_tokio_adapters_e2e -- --nocapture
+          cargo test -p openma-host --all-features --test pragmatic_wal_failover_e2e -- --nocapture
