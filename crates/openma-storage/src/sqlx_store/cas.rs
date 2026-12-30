@@ -381,7 +381,18 @@ macro_rules! impl_sqlx_cas_methods {
                         .await
                     {
                         let _ = tx.rollback().await;
-                        return Err(map_db_err(err));
+                        let mapped = map_db_err(err);
+                        // Concurrent user steering / `user.interrupt` advancing `thread_seq` is a
+                        // retriable CAS conflict across SQLite, PostgreSQL, and MySQL (`uk_se_thread_seq`).
+                        if let StorageError::Duplicate(ref msg) = mapped
+                            && (msg.contains("thread_seq") || msg.contains("uk_se_thread_seq"))
+                        {
+                            return Err(StorageError::CasConflict {
+                                entity: "session_events",
+                                detail: msg.clone(),
+                            });
+                        }
+                        return Err(mapped);
                     }
                     out_events.push(SessionEventRecord {
                         workspace_id: key.workspace_id.clone(),

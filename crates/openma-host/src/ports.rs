@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use openma_core::pomdp::{Action, Observation};
+use openma_core::acp_harness::AcpHarnessSpec;
+use openma_core::pomdp::{Action, Observation, ShieldLevel};
 use openma_core::protocol::SessionEventRecord;
 use openma_storage::ThreadKey;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, watch};
 
 /// Active leased sandbox session abstraction used by `EpisodeController`.
 /// `Send + Sync` with `&self` `step_async` so Scoreboard DAG ready actions execute concurrently!
@@ -22,6 +23,12 @@ pub trait EnvironmentSession: Send + Sync {
     fn lease_state_label(&self) -> String;
     async fn step_async(&self, action: &Action, default_timeout: Duration) -> Observation;
     fn release_and_tombstone(&self) -> Result<(), String>;
+
+    /// Runtime-only host egress proxy environment variables (`HTTP_PROXY`/`HTTPS_PROXY`/
+    /// `OPENMA_EGRESS_GATEWAY_URL`) attached to this leased sandbox session (`INV-SEC4`).
+    fn runtime_egress_env(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
 
     /// Optional Outer-Ring (Ring 4) opt-in `hS` speculative CoW execution for an ordered
     /// sequence of opaque `bash` commands. Returns `None` when disabled or unsupported,
@@ -497,4 +504,95 @@ pub trait AdmissionHookPort: Send + Sync {
         &self,
         ctx: &AdmissionCheckContext,
     ) -> openma_core::metering::AdmissionDecision;
+}
+
+/// Request passed across the narrow Ring 3 `AcpHarnessPort` boundary (`INV-S33`, `INV-SEC2`).
+#[derive(Debug, Clone)]
+pub struct AcpHarnessPortRequest {
+    pub workspace_root: String,
+    pub session_id: String,
+    pub spec: AcpHarnessSpec,
+    pub shield_level: ShieldLevel,
+    pub prompt_text: String,
+    pub recovery_context: Option<String>,
+    pub mcp_servers: Vec<serde_json::Value>,
+    pub mcp_receipt: Option<serde_json::Value>,
+    pub runtime_env: BTreeMap<String, String>,
+    pub turn_timeout: Duration,
+}
+
+/// Live stream item pushed by an external ACP Sandbox Harness child during a turn.
+#[derive(Debug, Clone)]
+pub enum AcpHarnessPortStreamEvent {
+    AgentMessageDelta(String),
+    AgentThoughtDelta(String),
+    ToolCall {
+        call_id: String,
+        name: String,
+        kind: String,
+        raw_input: serde_json::Value,
+    },
+    ToolCallUpdate {
+        call_id: String,
+        status: String,
+        raw_output: serde_json::Value,
+        text: Option<String>,
+    },
+    ShieldDecision {
+        call_id: String,
+        tool_name: String,
+        allowed: bool,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AcpHarnessPortUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcpHarnessPortToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub kind: String,
+    pub raw_input: serde_json::Value,
+    pub status: Option<String>,
+    pub raw_output: Option<serde_json::Value>,
+    pub output_text: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcpHarnessPortShieldDenial {
+    pub call_id: String,
+    pub tool_name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcpHarnessPortOutput {
+    pub assistant_text: String,
+    pub thinking_text: String,
+    pub tool_calls: Vec<AcpHarnessPortToolCall>,
+    pub shield_denials: Vec<AcpHarnessPortShieldDenial>,
+    pub stop_reason: String,
+    pub acp_session_id: Option<String>,
+    pub resumed_native_session: bool,
+    pub recovery_context_injected: bool,
+    pub usage: AcpHarnessPortUsage,
+    pub child_reaped: bool,
+}
+
+/// Narrow Ring 3 port decoupling `EpisodeController` from the concrete `bonds/acp-harness` Outer Bond.
+#[async_trait]
+pub trait AcpHarnessPort: Send + Sync {
+    async fn run_turn(
+        &self,
+        req: AcpHarnessPortRequest,
+        cancel_rx: watch::Receiver<bool>,
+        stream_tx: Option<mpsc::UnboundedSender<AcpHarnessPortStreamEvent>>,
+    ) -> Result<AcpHarnessPortOutput, String>;
 }

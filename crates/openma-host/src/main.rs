@@ -31,6 +31,8 @@ use openma_core::schema::{SqlDialect, try_render_v2_kernel_ddl};
 use openma_host::api::{AppState, build_router};
 use openma_host::auth::{ApiKeyAuthShell, CompositeAuthShell};
 use openma_host::blob_s3::resolve_blob_store_from_env;
+#[cfg(feature = "bond-acp-harness")]
+use openma_host::bond_adapters::AcpHarnessPortAdapter;
 #[cfg(feature = "bond-code-mode")]
 use openma_host::bond_adapters::CodeModeBondPortAdapter;
 #[cfg(feature = "bond-env-local")]
@@ -792,6 +794,11 @@ async fn main() {
         #[cfg(feature = "bond-code-mode")]
         {
             controller = controller.with_code_mode_port(code_mode_port);
+        }
+        #[cfg(feature = "bond-acp-harness")]
+        {
+            controller =
+                controller.with_acp_harness_port(Arc::new(AcpHarnessPortAdapter::default()));
         }
         #[cfg(feature = "bond-mcp")]
         if let Some(ref mp) = mcp_port {

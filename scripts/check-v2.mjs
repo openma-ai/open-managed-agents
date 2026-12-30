@@ -467,6 +467,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/acp_harness_runner.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::acp_harness_runner_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/acp_harness_runner_v1.rs",
+        generatedFile: "acp_harness_runner_v1.rs",
+      },
+      {
+        committed: "bonds/acp-harness/src/generated/acp_harness_runner_v1_tokio.rs",
+        generatedFile: "acp_harness_runner_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/acp_harness_runner_v1.ts",
+        generatedFile: "acp_harness_runner_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/console/console_session_stream.ilvm",
     emitArgs: ["--emit", "ts", "--adapter", "effect"],
     files: [
@@ -984,6 +1002,20 @@ function checkIlvmZeroDrift() {
       10000,
       "(!a.redacted_leaked && a.output_writes <= 1 && ((a.exec_phase == NeedsReconcile) => a.ambiguous_write)) && ((b.phase == Settled || b.phase == ParkedForCalls || b.phase == Interrupted) => (b.lease == Free))",
     );
+    runComposeProof(
+      "Cross-Ring: AcpHarnessRunner x EpisodeStep",
+      "spec/protocols/bonds/acp_harness_runner.ilvm",
+      "spec/protocols/kernel/episode_step.ilvm",
+      25000,
+      "(!a.secret_baked_in_launcher && ((a.phase == Settled || a.phase == Failed) => (!a.child_alive && a.reaped_rank == 1)) && !(a.shield_denied && a.permission_allowed)) && ((b.phase == Settled || b.phase == ParkedForCalls || b.phase == Interrupted) => (b.lease == Free))",
+    );
+    runComposeProof(
+      "OuterBond: AcpHarnessRunner x EnvironmentBondLease",
+      "spec/protocols/bonds/acp_harness_runner.ilvm",
+      "spec/protocols/bonds/environment_bond_lease.ilvm",
+      25000,
+      "(!a.secret_baked_in_launcher && ((a.phase == Settled || a.phase == Failed) => (!a.child_alive && a.reaped_rank == 1))) && ((b.instance_state == Tombstoned) => (b.token_state == Revoked))",
+    );
     runStrictAgNegativeProof();
 
     run("ilvm", [
@@ -1039,6 +1071,14 @@ if (!process.argv.includes("--boundaries-only")) {
     "--no-default-features",
     "--features",
     "db-sqlite,llm-anthropic,bond-acp",
+  ]);
+  run("cargo", [
+    "check",
+    "-p",
+    "openma-host",
+    "--no-default-features",
+    "--features",
+    "db-sqlite,llm-anthropic,bond-acp-harness",
   ]);
   run("cargo", [
     "check",

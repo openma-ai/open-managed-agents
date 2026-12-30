@@ -603,6 +603,7 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/deployment_runs/{run_id}",
             get(get_matter_deployment_run),
         )
+        .route("/v1/acp/registry", get(list_acp_registry))
         .route("/v1/bonds/server-tools/invoke", post(invoke_server_tool))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -728,6 +729,8 @@ async fn healthz() -> impl IntoResponse {
     bonds.push("server-tool");
     #[cfg(feature = "bond-acp")]
     bonds.push("acp");
+    #[cfg(feature = "bond-acp-harness")]
+    bonds.push("acp-harness");
 
     Json(serde_json::json!({
         "status": "ok",
@@ -739,5 +742,19 @@ async fn healthz() -> impl IntoResponse {
             "default_llm": preset,
         }
     }))
+}
+
+async fn list_acp_registry(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    Json(serde_json::json!({
+        "data": openma_core::acp_harness::pinned_acp_registry_catalog(),
+        "pinned_refs": openma_core::acp_harness::pinned_acp_registry_refs(),
+    }))
+    .into_response()
 }
 

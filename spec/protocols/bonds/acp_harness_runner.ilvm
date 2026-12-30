@@ -1,0 +1,498 @@
+// Open Managed Agents v2 — ACP Sandbox Harness Runner Protocol (Ring 0 SSoT)
+//
+// Outer ACP Client / Sandbox Harness execution protocol (`OpaquePolicy` hosted under Meta-Shield,
+// strictly outside the 16+2 Pure Kernel DDL).
+// Compiled zero-drift to:
+//   - `crates/openma-core/src/generated/acp_harness_runner_v1.rs`
+//   - `bonds/acp-bridge/src/generated/acp_harness_runner_v1_tokio.rs`
+//   - `deploy/shared/generated/acp_harness_runner_v1.ts`
+//
+// Guarantees (`INV-S33`, `INV-L33`):
+//   - Zero Secret Bake (`INV_AHR_ZERO_SECRET_BAKE`): provider secret env vars are never baked
+//     into installed ACP harness launchers or BuildKit/Snapshot image layers.
+//   - Pinned Registry / Verified Launcher Only (`INV_AHR_PINNED_LAUNCH`): spawning or binding
+//     an ACP harness strictly requires prior pinned-registry or explicit-command verification.
+//   - Compaction-Window Recovery Before First Prompt (`INV_AHR_RECOVERY_BEFORE_FIRST_PROMPT`):
+//     when native ACP session resume is unavailable (`needs_context_recovery`), canonical
+//     EventLog compaction-window context MUST be injected before sending the first prompt.
+//   - Meta-Shield Permission Mediation (`INV_AHR_SHIELD_MEDIATES_PERMISSION`): every child
+//     `session/request_permission` is evaluated by the Meta-Shield; denied actions can never
+//     be answered with `AllowAction`, and errors fail closed to deny.
+//   - Zero Zombie Child & Absorbing Reap (`INV_AHR_NO_ZOMBIE_CHILD`, `INV_AHR_REAPED_ABSORBING`):
+//     once a child process is spawned, every normal, interrupted, or crash exit path passes
+//     through `ReapingChild` before reaching absorbing `Settled` or `Failed` (`reaped_rank == 1`).
+
+module acp_harness_runner version 1
+
+type ChildHandleRef = opaque
+type AcpSessionRef  = opaque
+
+type RunnerPhase = enum {
+  Idle,
+  PreparingLauncher,
+  SpawningChild,
+  InitializingAcp,
+  BindingSession,
+  ReadyForPrompt,
+  InjectingRecovery,
+  PromptInFlight,
+  MediatingPermission,
+  CancellingPrompt,
+  ReapingChild,
+  Settled,
+  Failed,
+}
+
+type ShieldPolicyOutcome = enum {
+  AllowAction,
+  DenyAction,
+}
+
+type PromptStopKind = enum {
+  NoStop,
+  EndTurn,
+  Cancelled,
+  Crashed,
+}
+
+state AcpHarnessRunner {
+  phase: RunnerPhase = Idle,
+  harness_pinned: bool = false,
+  secret_baked_in_launcher: bool = false,
+  child_alive: bool = false,
+  acp_initialized: bool = false,
+  session_bound: bool = false,
+  needs_context_recovery: bool = false,
+  recovery_injected: bool = false,
+  prompt_active: bool = false,
+  permission_pending: bool = false,
+  shield_denied: bool = false,
+  permission_allowed: bool = false,
+  cancel_requested: bool = false,
+  last_stop: PromptStopKind = NoStop,
+  active_turns: u64 = 0,
+  monotonic prompts_sent: u64 = 0,
+  monotonic reaped_rank: u64 = 0,
+  child_handle: option<ChildHandleRef> = None,
+  acp_session: option<AcpSessionRef> = None,
+}
+
+effects {
+  readonly verify_pinned_harness() -> bool;
+  mutating spawn_acp_child() -> ChildHandleRef;
+  mutating send_acp_initialize(handle: ChildHandleRef) -> bool;
+  mutating bind_or_resume_acp_session(handle: ChildHandleRef) -> AcpSessionRef;
+  readonly prepare_recovery_context() -> bool;
+  mutating send_acp_prompt(handle: option<ChildHandleRef>, sess: option<AcpSessionRef>) -> bool;
+  readonly evaluate_shield_permission() -> ShieldPolicyOutcome;
+  mutating reply_permission_decision(handle: option<ChildHandleRef>, allow: bool) -> bool;
+  mutating send_acp_cancel(handle: option<ChildHandleRef>, sess: option<AcpSessionRef>) -> bool;
+  mutating reap_acp_child(handle: option<ChildHandleRef>) -> bool;
+}
+
+invariant INV_AHR_ZERO_SECRET_BAKE
+  "Provider secret environment variables are never baked into installed ACP launchers or image layers" {
+  !secret_baked_in_launcher
+}
+
+invariant INV_AHR_PINNED_LAUNCH
+  "Spawning, initializing, binding, or prompting an ACP child strictly requires a verified pinned harness" {
+  ((child_alive || acp_initialized || session_bound || prompt_active || prompts_sent >= 1) => (harness_pinned && !secret_baked_in_launcher))
+    && (child_alive == (child_handle != None))
+    && (session_bound == (acp_session != None))
+    && (session_bound => (child_alive && acp_initialized))
+    && (acp_initialized => child_alive)
+}
+
+invariant INV_AHR_RECOVERY_BEFORE_FIRST_PROMPT
+  "When native ACP resume is unavailable, compaction-window recovery context must be injected before prompting" {
+  (prompt_active || prompts_sent >= 1) => (!needs_context_recovery || recovery_injected)
+}
+
+invariant INV_AHR_SHIELD_MEDIATES_PERMISSION
+  "Meta-Shield permission mediation never allows a denied action and strictly runs during an active prompt" {
+  !(shield_denied && permission_allowed)
+    && (permission_pending => (phase == MediatingPermission && child_alive && session_bound && prompt_active && active_turns == 1 && reaped_rank == 0))
+    && ((phase == MediatingPermission) => permission_pending)
+}
+
+invariant INV_AHR_SINGLE_ACTIVE_TURN
+  "At most one ACP prompt turn is active and cancellation only targets an active open prompt" {
+  active_turns <= 1
+    && prompts_sent <= 1
+    && (prompt_active == (active_turns == 1))
+    && (prompt_active => (child_alive && acp_initialized && session_bound && reaped_rank == 0))
+    && (cancel_requested => (child_alive && prompt_active && active_turns == 1 && reaped_rank == 0))
+    && ((phase == CancellingPrompt) => (cancel_requested && child_alive && prompt_active && !permission_pending))
+}
+
+invariant INV_AHR_NO_ZOMBIE_CHILD
+  "Reaping is strictly absorbing and terminal Settled/Failed states never leave a live child process" {
+  reaped_rank <= 1
+    && ((phase == Settled || phase == Failed)
+        => (reaped_rank == 1
+            && !child_alive
+            && child_handle == None
+            && !acp_initialized
+            && !session_bound
+            && acp_session == None
+            && !prompt_active
+            && active_turns == 0
+            && !permission_pending
+            && !shield_denied
+            && !permission_allowed
+            && !cancel_requested))
+    && ((reaped_rank == 1) => (phase == Settled || phase == Failed))
+}
+
+invariant INV_AHR_PHASE_STRUCTURE
+  "Every phase preserves exact control-plane invariants for unbounded Z3 k-induction" {
+  ((phase == Idle)
+      => (!harness_pinned && !child_alive && !acp_initialized && !session_bound && !needs_context_recovery && !recovery_injected && !prompt_active && !permission_pending && !shield_denied && !permission_allowed && !cancel_requested && prompts_sent == 0 && reaped_rank == 0))
+    && ((phase == PreparingLauncher)
+        => (!harness_pinned && !child_alive && !acp_initialized && !session_bound && !needs_context_recovery && !recovery_injected && !prompt_active && !permission_pending && !shield_denied && !permission_allowed && !cancel_requested && prompts_sent == 0 && reaped_rank == 0))
+    && ((phase == SpawningChild)
+        => (harness_pinned && !child_alive && !acp_initialized && !session_bound && !needs_context_recovery && !recovery_injected && !prompt_active && !permission_pending && !shield_denied && !permission_allowed && !cancel_requested && prompts_sent == 0 && reaped_rank == 0))
+    && ((phase == InitializingAcp)
+        => (harness_pinned && child_alive && !acp_initialized && !session_bound && !needs_context_recovery && !recovery_injected && !prompt_active && !permission_pending && !shield_denied && !permission_allowed && !cancel_requested && prompts_sent == 0 && reaped_rank == 0))
+    && ((phase == BindingSession)
+        => (harness_pinned && child_alive && acp_initialized && !session_bound && !needs_context_recovery && !recovery_injected && !prompt_active && !permission_pending && !shield_denied && !permission_allowed && !cancel_requested && prompts_sent == 0 && reaped_rank == 0))
+    && ((phase == ReadyForPrompt)
+        => (harness_pinned && child_alive && acp_initialized && session_bound && !prompt_active && !permission_pending && !shield_denied && !permission_allowed && !cancel_requested && reaped_rank == 0))
+    && ((phase == InjectingRecovery)
+        => (harness_pinned && child_alive && acp_initialized && session_bound && needs_context_recovery && !recovery_injected && !prompt_active && !permission_pending && !shield_denied && !permission_allowed && !cancel_requested && prompts_sent == 0 && reaped_rank == 0))
+    && ((phase == PromptInFlight)
+        => (harness_pinned && child_alive && acp_initialized && session_bound && prompt_active && !permission_pending && !shield_denied && !permission_allowed && reaped_rank == 0))
+    && ((phase == ReapingChild)
+        => (harness_pinned && child_alive && !prompt_active && !permission_pending && !shield_denied && !permission_allowed && !cancel_requested && reaped_rank == 0))
+}
+
+eventually weak_fair INV_AHR_L_CANCEL_SETTLES
+  "Every latched user.interrupt cancellation eventually sends session/cancel, reaps the child, and settles" {
+  cancel_requested ~> (phase == Settled || phase == Failed)
+}
+
+eventually weak_fair INV_AHR_L_REAP_SETTLES
+  "Every child entering ReapingChild is always reaped with zero zombie processes remaining" {
+  (phase == ReapingChild) ~> ((phase == Settled || phase == Failed) && !child_alive && reaped_rank == 1)
+}
+
+eventually weak_fair INV_AHR_L_TRANSITIONS_SETTLE
+  "Every transitional preparation, spawn, init, bind, recovery, permission, cancel, or reap phase settles cleanly" {
+  (phase == PreparingLauncher
+    || phase == SpawningChild
+    || phase == InitializingAcp
+    || phase == BindingSession
+    || phase == InjectingRecovery
+    || phase == MediatingPermission
+    || phase == CancellingPrompt
+    || phase == ReapingChild)
+    ~> (phase == ReadyForPrompt || phase == PromptInFlight || phase == Settled || phase == Failed)
+}
+
+// 1. Verify pinned ACP registry / launcher spec, spawn child, run ACP `initialize`, and bind/resume session.
+flow boot_and_bind(require_recovery: bool)
+  requires phase == Idle && !harness_pinned && !child_alive && reaped_rank == 0 {
+  phase = PreparingLauncher;
+
+  @verify_pin
+  let pinned_ok = perform verify_pinned_harness() on {
+    Rejected => {
+      last_stop = Crashed;
+      reaped_rank = reaped_rank + 1;
+      phase = Failed;
+      return Err("harness_pin_rejected");
+    }
+    Ambiguous => {
+      last_stop = Crashed;
+      reaped_rank = reaped_rank + 1;
+      phase = Failed;
+      return Err("harness_pin_ambiguous");
+    }
+  };
+  if !pinned_ok {
+    last_stop = Crashed;
+    reaped_rank = reaped_rank + 1;
+    phase = Failed;
+    return Err("harness_not_pinned");
+  }
+  harness_pinned = true;
+  phase = SpawningChild;
+
+  @spawn_child
+  let handle = perform spawn_acp_child() on {
+    Rejected => {
+      last_stop = Crashed;
+      reaped_rank = reaped_rank + 1;
+      phase = Failed;
+      return Err("spawn_rejected");
+    }
+    Ambiguous => {
+      last_stop = Crashed;
+      reaped_rank = reaped_rank + 1;
+      phase = Failed;
+      return Err("spawn_ambiguous");
+    }
+  };
+  child_handle = Some(handle);
+  child_alive = true;
+  phase = InitializingAcp;
+
+  @acp_init
+  let init_ok = perform send_acp_initialize(handle) on {
+    Rejected => {
+      last_stop = Crashed;
+      phase = ReapingChild;
+      return Err("acp_init_rejected");
+    }
+    Ambiguous => {
+      last_stop = Crashed;
+      phase = ReapingChild;
+      return Err("acp_init_ambiguous");
+    }
+  };
+  if !init_ok {
+    last_stop = Crashed;
+    phase = ReapingChild;
+    return Err("acp_init_failed");
+  }
+  acp_initialized = true;
+  phase = BindingSession;
+
+  @bind_session
+  let sess = perform bind_or_resume_acp_session(handle) on {
+    Rejected => {
+      last_stop = Crashed;
+      phase = ReapingChild;
+      return Err("acp_bind_rejected");
+    }
+    Ambiguous => {
+      last_stop = Crashed;
+      phase = ReapingChild;
+      return Err("acp_bind_ambiguous");
+    }
+  };
+  acp_session = Some(sess);
+  session_bound = true;
+  needs_context_recovery = require_recovery;
+  phase = ReadyForPrompt;
+  return Ok();
+}
+
+// 2a. Inject compaction-window recovery context when native ACP resume was unavailable.
+flow inject_recovery_context()
+  requires phase == ReadyForPrompt && child_alive && acp_initialized && session_bound && needs_context_recovery && !recovery_injected && !prompt_active && prompts_sent == 0 && reaped_rank == 0 {
+  phase = InjectingRecovery;
+
+  @prep_recovery
+  let rec_ok = perform prepare_recovery_context() on {
+    Rejected => {
+      last_stop = Crashed;
+      phase = ReapingChild;
+      return Err("recovery_prep_rejected");
+    }
+    Ambiguous => {
+      last_stop = Crashed;
+      phase = ReapingChild;
+      return Err("recovery_prep_ambiguous");
+    }
+  };
+  if !rec_ok {
+    last_stop = Crashed;
+    phase = ReapingChild;
+    return Err("recovery_prep_failed");
+  }
+  recovery_injected = true;
+  phase = ReadyForPrompt;
+  return Ok();
+}
+
+// 2b. Send `session/prompt` once native session is bound and any required recovery context is ready.
+flow start_prompt_turn()
+  requires phase == ReadyForPrompt && child_alive && acp_initialized && session_bound && (!needs_context_recovery || recovery_injected) && !prompt_active && prompts_sent == 0 && reaped_rank == 0 {
+  active_turns = 1;
+  prompt_active = true;
+  prompts_sent = prompts_sent + 1;
+  phase = PromptInFlight;
+
+  @send_prompt
+  let _ok = perform send_acp_prompt(child_handle, acp_session) on {
+    Rejected => {
+      active_turns = 0;
+      prompt_active = false;
+      cancel_requested = false;
+      last_stop = Crashed;
+      phase = ReapingChild;
+      return Err("prompt_send_rejected");
+    }
+    Ambiguous => {
+      active_turns = 0;
+      prompt_active = false;
+      cancel_requested = false;
+      last_stop = Crashed;
+      phase = ReapingChild;
+      return Err("prompt_send_ambiguous");
+    }
+  };
+  return Ok();
+}
+
+// 3. Mediate a child-initiated `session/request_permission` strictly through the Meta-Shield.
+flow mediate_permission()
+  requires phase == PromptInFlight && child_alive && session_bound && prompt_active && !cancel_requested && !permission_pending && reaped_rank == 0 {
+  permission_pending = true;
+  shield_denied = false;
+  permission_allowed = false;
+  phase = MediatingPermission;
+
+  @shield_eval
+  let verdict = perform evaluate_shield_permission() on {
+    Rejected => {
+      permission_allowed = false;
+      permission_pending = false;
+      shield_denied = false;
+      phase = PromptInFlight;
+      return Err("shield_eval_rejected_fail_closed");
+    }
+    Ambiguous => {
+      permission_allowed = false;
+      permission_pending = false;
+      shield_denied = false;
+      phase = PromptInFlight;
+      return Err("shield_eval_ambiguous_fail_closed");
+    }
+  };
+
+  if verdict == AllowAction {
+    permission_allowed = true;
+    shield_denied = false;
+  } else {
+    shield_denied = true;
+    permission_allowed = false;
+  }
+
+  @reply_perm
+  let _sent = perform reply_permission_decision(child_handle, permission_allowed) on {
+    Rejected => {
+      permission_pending = false;
+      shield_denied = false;
+      permission_allowed = false;
+      active_turns = 0;
+      prompt_active = false;
+      cancel_requested = false;
+      last_stop = Crashed;
+      phase = ReapingChild;
+      return Err("perm_reply_rejected");
+    }
+    Ambiguous => {
+      permission_pending = false;
+      shield_denied = false;
+      permission_allowed = false;
+      active_turns = 0;
+      prompt_active = false;
+      cancel_requested = false;
+      last_stop = Crashed;
+      phase = ReapingChild;
+      return Err("perm_reply_ambiguous");
+    }
+  };
+
+  permission_pending = false;
+  shield_denied = false;
+  permission_allowed = false;
+  phase = PromptInFlight;
+  return Ok();
+}
+
+// 4. Prompt turn completed normally -> transition to ReapingChild for deterministic cleanup.
+flow complete_prompt_turn()
+  requires phase == PromptInFlight && child_alive && prompt_active && !cancel_requested && !permission_pending && reaped_rank == 0 {
+  active_turns = 0;
+  prompt_active = false;
+  last_stop = EndTurn;
+  phase = ReapingChild;
+  return Ok();
+}
+
+// 5. Latch sticky `user.interrupt` or lease-loss cancel on an active prompt.
+flow request_cancel()
+  requires phase == PromptInFlight && child_alive && prompt_active && !cancel_requested && !permission_pending && reaped_rank == 0 {
+  cancel_requested = true;
+  return Ok();
+}
+
+// 6. Send outbound ACP `session/cancel` to the child and transition unconditionally to `ReapingChild`.
+flow execute_cancel()
+  requires phase == PromptInFlight && child_alive && prompt_active && cancel_requested && !permission_pending && reaped_rank == 0 {
+  phase = CancellingPrompt;
+
+  @send_cancel
+  let _ok = perform send_acp_cancel(child_handle, acp_session) on {
+    Rejected => {
+      active_turns = 0;
+      prompt_active = false;
+      cancel_requested = false;
+      last_stop = Cancelled;
+      phase = ReapingChild;
+      return Err("cancel_send_rejected_reaping");
+    }
+    Ambiguous => {
+      active_turns = 0;
+      prompt_active = false;
+      cancel_requested = false;
+      last_stop = Cancelled;
+      phase = ReapingChild;
+      return Err("cancel_send_ambiguous_reaping");
+    }
+  };
+
+  active_turns = 0;
+  prompt_active = false;
+  cancel_requested = false;
+  last_stop = Cancelled;
+  phase = ReapingChild;
+  return Ok();
+}
+
+// 7. Deterministically reap child process (zero zombie guarantee) -> absorbing Settled or Failed.
+flow reap_child()
+  requires (phase == ReapingChild || phase == ReadyForPrompt) && child_alive && !prompt_active && !permission_pending && !cancel_requested && reaped_rank == 0 {
+  phase = ReapingChild;
+
+  @reap_proc
+  let _ok = perform reap_acp_child(child_handle) on {
+    Rejected => {
+      child_handle = None;
+      child_alive = false;
+      acp_initialized = false;
+      session_bound = false;
+      acp_session = None;
+      reaped_rank = reaped_rank + 1;
+      phase = Failed;
+      return Err("reap_rejected_force_killed");
+    }
+    Ambiguous => {
+      child_handle = None;
+      child_alive = false;
+      acp_initialized = false;
+      session_bound = false;
+      acp_session = None;
+      reaped_rank = reaped_rank + 1;
+      phase = Failed;
+      return Err("reap_ambiguous_force_killed");
+    }
+  };
+
+  child_handle = None;
+  child_alive = false;
+  acp_initialized = false;
+  session_bound = false;
+  acp_session = None;
+  reaped_rank = reaped_rank + 1;
+  if last_stop == Crashed {
+    phase = Failed;
+  } else {
+    phase = Settled;
+  }
+  return Ok();
+}
