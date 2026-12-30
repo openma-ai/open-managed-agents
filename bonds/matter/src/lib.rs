@@ -7,6 +7,7 @@
 
 pub mod bridge;
 pub mod contract;
+pub mod generated;
 pub mod store;
 
 pub use bridge::{InboundOutcome, MatterBridgeError, MatterChannelBridge, MatterPlatformClient};

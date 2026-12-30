@@ -241,6 +241,15 @@ obligation INV-S26 {
   anti_vacuity: "sse_stream_server_ilvm_enforces_subscribe_before_backlog_tiered_lag_resync_and_epoch_fence",
 }
 
+obligation INV-S27 {
+  category: Safety,
+  description: "OpenMatter Bidirectional Channel Bridge FSM guarantees binding-before-ingress webhook deduplication, at-most-once external IM post execution across receipt CAS retries, and fail-closed Ambiguous receipt persistence waking Cold Hibernation instead of deadlocking or spamming duplicates",
+  formal: "`external_calls <= 1`; `(phase == EnsuringSession || phase == AppendingInbound) => (direction == Inbound && binding_ready && binding != None && external_calls == 0)`; `(phase == WritingOkReceipt || phase == ReceiptNeedsRetry) => (direction == Outbound && external_calls == 1 && external_receipt != None && !outbound_ambiguous && !receipt_committed)`; `(phase == WritingAmbiguousReceipt) => (direction == Outbound && outbound_ambiguous && external_calls == 1 && external_receipt == None && !receipt_committed)`; `settled_rank <= 1 && ((phase == Settled) <=> (settled_rank == 1))`; `PROVED_UNBOUNDED` via Z3 k-induction + untruncated cross-ring compose (`104,367` states)",
+  modules: ["bonds/matter/src/generated/matter_channel_bridge_v1.rs", "bonds/matter/src/generated/matter_channel_bridge_v1_tokio.rs", "bonds/matter/src/bridge.rs"],
+  gate: "Slot 2 (ILVM BFS 19 states, 34 edges, 7/7 checkpoints + Mutate 4/4 100% + Z3 k-Induction PROVED_UNBOUNDED + Cross-Ring Compose MatterChannelBridge x ThreadEventLog 104,367 states) + Matter Inbound/Outbound Ambiguous & Receipt-Retry E2E",
+  anti_vacuity: "matter_bridge_ilvm_anti_vacuity_and_ambiguous_post_wakes_cold_hibernation_without_duplicate_spam",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -473,6 +482,15 @@ obligation INV-L26 {
   modules: ["crates/openma-host/src/generated/sse_stream_server_v1.rs", "crates/openma-host/src/generated/sse_stream_server_v1_tokio.rs", "deploy/shared/generated/sse_stream_server_v1.ts"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 33 states, 92 edges, untruncated)",
   anti_vacuity: "sse_stream_server_ilvm_enforces_subscribe_before_backlog_tiered_lag_resync_and_epoch_fence",
+}
+
+obligation INV-L27 {
+  category: Liveness,
+  description: "Every active OpenMatter inbound webhook ingress or outbound custom tool delivery eventually settles cleanly or yields a retryable receipt/transient state",
+  formal: "Weak fairness: `(phase == BindingChannel || phase == EnsuringSession || phase == AppendingInbound || phase == PostingExternal || phase == WritingOkReceipt || phase == WritingAmbiguousReceipt) ~> (phase == Settled || phase == ReceiptNeedsRetry || phase == FailedRetryable)`",
+  modules: ["bonds/matter/src/generated/matter_channel_bridge_v1.rs", "bonds/matter/src/generated/matter_channel_bridge_v1_tokio.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 19 states, 34 edges, untruncated)",
+  anti_vacuity: "matter_bridge_ilvm_anti_vacuity_and_ambiguous_post_wakes_cold_hibernation_without_duplicate_spam",
 }
 
 obligation INV-SEC1 {
