@@ -7,7 +7,7 @@
 //! Provides:
 //! - **Lossless Spill-to-File (`evaluate_tool_output_spill`)**: oversized tool outputs (>8 KiB or
 //!   >200 lines) are never destructively middle-truncated; the full UTF-8 content is spilled to a
-//!   sandbox file while the LLM receives a compact head+tail preview + actionable file pointer.
+//!   > sandbox file while the LLM receives a compact head+tail preview + actionable file pointer.
 //! - **Line-Range File Reader (`slice_file_lines`)**: 1-indexed inclusive `start_line`/`end_line`
 //!   slicing and automatic bounded previews for huge files.
 //! - **Surgical Exact Edit (`apply_exact_edit`)**: uniqueness-checked `old_string -> new_string`

@@ -34,13 +34,15 @@ use crate::{BlobStorePort, NewEventInput, StorageError, StoragePort, ThreadKey};
 
 const MAX_PARALLEL_OSS_OPS: usize = 8;
 
+type ManifestCacheInner = (BTreeMap<String, Arc<ThreadArchiveManifest>>, VecDeque<String>);
+
 /// Bounded in-memory LRU cache for immutable `manifest-{archived_seq}.json` objects.
 /// Because archive manifests are content-pinned to a monotonic `archived_seq` and never mutated,
 /// caching them eliminates the `GET manifest.json` OSS RTT completely (2 hops -> 1 Range hop).
 #[derive(Debug)]
 pub struct ImmutableManifestCache {
     capacity: usize,
-    inner: RwLock<(BTreeMap<String, Arc<ThreadArchiveManifest>>, VecDeque<String>)>,
+    inner: RwLock<ManifestCacheInner>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -73,8 +75,8 @@ impl ImmutableManifestCache {
 
     pub fn insert(&self, key: String, manifest: Arc<ThreadArchiveManifest>) {
         if let Ok(mut guard) = self.inner.write() {
-            if guard.0.contains_key(&key) {
-                guard.0.insert(key, manifest);
+            if let Some(existing) = guard.0.get_mut(&key) {
+                *existing = manifest;
                 return;
             }
             while guard.0.len() >= self.capacity {
@@ -224,7 +226,7 @@ impl EventLogTieringService {
 
         if !unique_uploads.is_empty() {
             let blobs = Arc::clone(&self.blobs);
-            stream::iter(unique_uploads.into_iter())
+            stream::iter(unique_uploads)
                 .map(|(blob_key, (blob_bytes, sha))| {
                     let blobs = Arc::clone(&blobs);
                     async move {
@@ -258,7 +260,7 @@ impl EventLogTieringService {
         }
 
         let blobs = Arc::clone(&self.blobs);
-        let decoded_pairs: Vec<(String, serde_json::Value)> = stream::iter(unique_refs.into_iter())
+        let decoded_pairs: Vec<(String, serde_json::Value)> = stream::iter(unique_refs)
             .map(|(blob_key, br)| {
                 let blobs = Arc::clone(&blobs);
                 async move {
@@ -460,7 +462,7 @@ impl EventLogTieringService {
                 // Execute all planned Range GETs / segment GETs concurrently (eliminates multi-segment RTT waterfall)
                 let blobs = Arc::clone(&self.blobs);
                 let job_results: Vec<(Vec<SessionEventRecord>, usize, u64)> =
-                    stream::iter(jobs.into_iter())
+                    stream::iter(jobs)
                         .map(|job| {
                             let blobs = Arc::clone(&blobs);
                             async move {

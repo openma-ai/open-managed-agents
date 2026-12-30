@@ -905,7 +905,8 @@ verifyAllDependencyAxioms();
 checkPureCoreSourceBoundary();
 checkSharedHostPortsZeroDrift();
 if (!process.argv.includes("--boundaries-only")) {
-  run("cargo", ["test", "--workspace"]);
+  run("cargo", ["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]);
+  run("cargo", ["test", "--workspace", "--all-features"]);
   run("cargo", ["check", "-p", "openma-core", "--target", "wasm32-unknown-unknown"]);
   run("cargo", [
     "check",

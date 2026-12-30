@@ -196,17 +196,12 @@ pub struct BlobRef {
 /// Returns `true` iff `event_type` is eligible for Northbound OSS-First Claim-Check externalization.
 /// Control-plane, checkpoint, status, and outcome-verdict events ALWAYS stay inline in Southbound DB.
 pub fn is_claim_check_eligible_event_type(event_type: &str) -> bool {
-    if event_type == "session.compaction"
+    !(event_type == "session.compaction"
         || event_type.starts_with("session.status_")
         || event_type.starts_with("session.thread_")
         || event_type == "user.compact"
         || event_type == "user.interrupt"
-        || event_type == "user.define_outcome"
-        || event_type.starts_with("span.")
-    {
-        return false;
-    }
-    true
+        || event_type == "user.define_outcome" || event_type.starts_with("span."))
 }
 
 /// Deterministic content-addressed object key for an externalized Claim-Check payload under the
@@ -284,6 +279,9 @@ pub fn build_claim_check_preview(payload: &serde_json::Value, max_chars: usize) 
     out
 }
 
+/// Encoded claim-check artifact `(blob_key, blob_bytes, blob_ref, compact_southbound_payload)`.
+pub type EncodedClaimCheck = (String, Vec<u8>, BlobRef, serde_json::Value);
+
 /// Pure Ring 1 Northbound OSS-First Claim-Check encoder:
 /// Returns `Ok(None)` if the event is control-plane, already externalized, or `<= threshold_bytes`.
 /// Otherwise encodes the lossless JSON payload (Zstd-compressed when `cold-zstd` is enabled) and
@@ -295,7 +293,7 @@ pub fn encode_claim_check_payload(
     event_type: &str,
     payload: &serde_json::Value,
     threshold_bytes: usize,
-) -> Result<Option<(String, Vec<u8>, BlobRef, serde_json::Value)>, &'static str> {
+) -> Result<Option<EncodedClaimCheck>, &'static str> {
     use crate::pomdp::tiering::{cold_zstd_enabled, fnv128_hex, zstd_compress_frame};
 
     if threshold_bytes == 0
@@ -494,7 +492,7 @@ pub fn find_safe_compaction_cut_seq(
             }
             _ => {}
         }
-        if idx + 1 <= max_cut_index && open_call_ids.is_empty() {
+        if idx < max_cut_index && open_call_ids.is_empty() {
             safe_cuts.push(ev.thread_seq);
         }
     }

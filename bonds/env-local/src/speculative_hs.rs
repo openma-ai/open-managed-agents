@@ -769,7 +769,7 @@ pub async fn execute_bash_batch_speculative(
                     } else {
                         let after = snapshot_tree_meta(root);
                         let (mods, dels) = diff_tree_changes(&before, &after);
-                        for w in mods.into_iter().chain(dels.into_iter()) {
+                        for w in mods.into_iter().chain(dels) {
                             cumulative_prev_writes.insert(w);
                         }
                     }
@@ -785,7 +785,7 @@ pub async fn execute_bash_batch_speculative(
                 } else {
                     let after = snapshot_tree_meta(root);
                     let (mods, dels) = diff_tree_changes(&before, &after);
-                    for w in mods.into_iter().chain(dels.into_iter()) {
+                    for w in mods.into_iter().chain(dels) {
                         cumulative_prev_writes.insert(w);
                     }
                 }

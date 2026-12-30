@@ -259,7 +259,7 @@ async fn read_incoming_http_request(
     if n == 0 {
         return Err("connection closed".to_string());
     }
-    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return Err(format!("malformed HTTP request line: `{}`", request_line.trim()));
     }
@@ -335,6 +335,8 @@ async fn write_error_response(
     let _ = writer.flush().await;
 }
 
+type UpstreamHttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
 struct EgressForwardPort<'a> {
     rt: &'a ProxyRuntime,
     host: String,
@@ -346,18 +348,17 @@ struct EgressForwardPort<'a> {
     vault_rule: Option<VaultForwardRule>,
     resolved_addrs: Mutex<Vec<SocketAddr>>,
     injected_headers: Mutex<BTreeMap<String, String>>,
-    upstream_response: Mutex<Option<(u16, Vec<(String, String)>, Vec<u8>)>>,
+    upstream_response: Mutex<Option<UpstreamHttpResponse>>,
     deny_reason: Mutex<Option<(&'static str, String)>>,
 }
 
 impl<'a> egr_tokio::SandboxEgressGatewayAsyncPort for EgressForwardPort<'a> {
-    fn execute<'b>(
+    async fn execute<'b>(
         &'b self,
         effect: egr::Effect,
         _state: &'b egr::SandboxEgressGateway,
-    ) -> impl core::future::Future<Output = egr::EffectOutcome> + Send + 'b {
-        async move {
-            match effect {
+    ) -> egr::EffectOutcome {
+        match effect {
                 egr::Effect::ResolveAndClassifyHost => {
                     match resolve_verified_socket_addrs(
                         &self.host,
@@ -540,7 +541,6 @@ impl<'a> egr_tokio::SandboxEgressGatewayAsyncPort for EgressForwardPort<'a> {
                 egr::Effect::ReconcileUpstreamProbe => {
                     egr::EffectOutcome::ReconcileUpstreamProbeOk(true)
                 }
-            }
         }
     }
 }

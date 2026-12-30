@@ -516,16 +516,24 @@ async function benchLiveDockerEngine(opts) {
     return { skipped: true, reason: "--skip-docker specified" };
   }
   let serverVersion = "";
-  try {
-    serverVersion = execFileSync("docker", ["info", "--format", "{{.ServerVersion}}"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 3000,
-    }).trim();
-  } catch (err) {
+  let lastDockerErr = null;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      serverVersion = execFileSync("docker", ["info", "--format", "{{.ServerVersion}}"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 15_000,
+      }).trim();
+      lastDockerErr = null;
+      break;
+    } catch (err) {
+      lastDockerErr = err;
+    }
+  }
+  if (lastDockerErr) {
     return {
       skipped: true,
-      reason: `Docker daemon not reachable (${err.message.split("\n")[0]}). Start Colima/Docker and re-run to include live container benchmarks.`,
+      reason: `Docker daemon not reachable (${lastDockerErr.message.split("\n")[0]}). Start Colima/Docker and re-run to include live container benchmarks.`,
     };
   }
 
@@ -533,7 +541,7 @@ async function benchLiveDockerEngine(opts) {
   try {
     execFileSync("docker", ["image", "inspect", opts.dockerImage], {
       stdio: "ignore",
-      timeout: 5000,
+      timeout: 15_000,
     });
   } catch {
     return {

@@ -525,7 +525,7 @@ mod tests {
                 3 => ChannelObservation::AuthRejected,
                 4 => ChannelObservation::ActionSucceeded,
                 5 => ChannelObservation::ActionRejected {
-                    schema_drift_suspected: (rng.next() % 2) == 0,
+                    schema_drift_suspected: rng.next().is_multiple_of(2),
                 },
                 6 => ChannelObservation::ActionAmbiguous {
                     action_id: format!("act_{step}"),

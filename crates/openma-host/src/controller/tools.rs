@@ -147,8 +147,8 @@ impl EpisodeController {
                         .to_string();
                     pending_uses.insert(cid.to_string(), (srv, tool, true));
                 }
-            } else if ev.event_type == "agent.custom_tool_use" {
-                if let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
+            } else if ev.event_type == "agent.custom_tool_use"
+                && let Some(cid) = ev.payload.get("call_id").and_then(|v| v.as_str()) {
                     let tool = ev
                         .payload
                         .get("name")
@@ -158,7 +158,6 @@ impl EpisodeController {
                         .to_string();
                     pending_uses.insert(cid.to_string(), (String::new(), tool, false));
                 }
-            }
         }
 
         let arrived: Vec<SessionEventRecord> = cached_events

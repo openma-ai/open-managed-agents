@@ -401,7 +401,7 @@ fn speculative_prefetch_ilvm_anti_vacuity_catches_stale_epoch_promotion() {
     assert_eq!(m.state.canonical_commits, 1);
 
     // Anti-vacuity: promoting a draft whose `draft_epoch < env_write_epoch` MUST fail INV_SP_PROMOTION_REQUIRES_MATCHING_EPOCH.
-    let mut broken = m.state.clone();
+    let mut broken = m.state;
     broken.env_write_epoch = 2;
     broken.draft_epoch = 1;
     let err = sp::check_state_invariants(&broken).expect_err("stale epoch promotion must violate");

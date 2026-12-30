@@ -181,8 +181,10 @@ async fn session_autobuilds_single_flight_environment_build_and_reads_real_git_o
     let auth = Arc::new(ApiKeyAuthShell::new().with_key("key_auto", "ws_auto", "op"));
     let state = AppState::new(storage.clone(), auth).with_env_factory(env_factory.clone());
 
-    let mut cfg = ControllerConfig::default();
-    cfg.poll_interval = Duration::from_millis(15);
+    let cfg = ControllerConfig {
+        poll_interval: Duration::from_millis(15),
+        ..ControllerConfig::default()
+    };
     let controller = Arc::new(EpisodeController::new(
         storage.clone(),
         state.doorbell.clone(),

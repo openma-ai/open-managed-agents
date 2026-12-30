@@ -521,6 +521,7 @@ macro_rules! impl_sqlx_cas_methods {
                 Ok(head)
             }
 
+            #[allow(clippy::too_many_arguments)]
             pub(super) async fn cas_park_thread_for_calls(
                 &self,
                 key: &ThreadKey,
@@ -608,6 +609,7 @@ macro_rules! impl_sqlx_cas_methods {
             }
 
 
+            #[allow(clippy::too_many_arguments)]
             pub(super) async fn cas_commit_compaction_cutover(
                 &self,
                 key: &ThreadKey,

@@ -620,8 +620,8 @@ async fn create_environment_build_inner(
 
     // Single-Flight content-addressed deduplication: reuse active `ready` or `building` build
     // for `(environment_id, top_layer_key, effective_backend)` when layer cache is enabled!
-    if !plan.skip_layer_cache && !req.force_rebuild {
-        if let Some(mut hit) = existing_builds.iter().find(|b| {
+    if !plan.skip_layer_cache && !req.force_rebuild
+        && let Some(mut hit) = existing_builds.iter().find(|b| {
             b.environment_id == env_id
                 && b.top_layer_key == plan.top_layer_key
                 && b.backend == plan.effective_backend
@@ -634,7 +634,6 @@ async fn create_environment_build_inner(
                 Err(e) => map_storage_err(e),
             };
         }
-    }
 
     // Auto-resolve parent_build_id when stacking (e.g., GitHub overlay on top of EnvPackages build).
     let resolved_parent_build_id = req.parent_build_id.or_else(|| {
@@ -681,8 +680,8 @@ async fn create_environment_build_inner(
         archived_at_ms: None,
     };
 
-    if req.artifact_ref.is_some() {
-        if let Err(msg) = apply_environment_build_transition(
+    if req.artifact_ref.is_some()
+        && let Err(msg) = apply_environment_build_transition(
             &mut rec,
             EnvironmentBuildStatus::Ready,
             req.artifact_ref,
@@ -692,7 +691,6 @@ async fn create_environment_build_inner(
         ) {
             return json_error(StatusCode::BAD_REQUEST, "invalid_build_transition", msg);
         }
-    }
 
     match state.storage.upsert_bond(env_build_to_bond(&rec)).await {
         Ok(_) => (
@@ -1105,8 +1103,8 @@ pub(super) async fn materialize_environment_build(
         EnvironmentBuildStatus::Pending
             | EnvironmentBuildStatus::Failed
             | EnvironmentBuildStatus::Gone
-    ) {
-        if let Err(msg) = apply_environment_build_transition(
+    )
+        && let Err(msg) = apply_environment_build_transition(
             &mut rec,
             EnvironmentBuildStatus::Building,
             None,
@@ -1116,7 +1114,6 @@ pub(super) async fn materialize_environment_build(
         ) {
             return json_error(StatusCode::BAD_REQUEST, "invalid_build_transition", msg);
         }
-    }
     let sandbox_native_avail = factory.sandbox_native_available();
     let buildkit_avail = factory.buildkit_available();
     let effective_backend = rec

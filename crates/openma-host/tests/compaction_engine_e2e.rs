@@ -398,32 +398,34 @@ async fn sync_only_mode_spawns_zero_background_drafts_compacts_at_hard_limit_and
     assert_eq!(cmp_ev.payload["mode"], "sync_compaction");
 
     // Verify Turn 2 Belief saw compaction_summary, only seq > base_seq events, AND newly unfrozen v2 MCP tool!
-    let recorded = model_port.beliefs.lock().unwrap();
-    let b2 = &recorded[1];
-    assert!(
-        b2.projected_context["compaction_summary"]
-            .as_str()
-            .unwrap_or("")
-            .contains("[sync:call#1]"),
-        "Turn 2 Belief must inject sync compaction summary"
-    );
-    for ev in b2.projected_context["events"].as_array().unwrap() {
-        let seq = ev["seq"].as_u64().unwrap();
+    {
+        let recorded = model_port.beliefs.lock().unwrap();
+        let b2 = &recorded[1];
         assert!(
-            seq > head.base_seq,
-            "Belief MUST NOT re-inject compacted event seq {seq} <= base_seq {}",
-            head.base_seq
+            b2.projected_context["compaction_summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[sync:call#1]"),
+            "Turn 2 Belief must inject sync compaction summary"
+        );
+        for ev in b2.projected_context["events"].as_array().unwrap() {
+            let seq = ev["seq"].as_u64().unwrap();
+            assert!(
+                seq > head.base_seq,
+                "Belief MUST NOT re-inject compacted event seq {seq} <= base_seq {}",
+                head.base_seq
+            );
+        }
+        let mcp_index = b2.projected_context["mcp_catalog"]["index"]
+            .as_array()
+            .expect("mcp_catalog.index present");
+        assert!(
+            mcp_index
+                .iter()
+                .any(|e| e["tool_name"].as_str() == Some("tool_v2_new")),
+            "Compaction MUST atomically advance MCP window_generation and unfreeze tool_v2_new!"
         );
     }
-    let mcp_index = b2.projected_context["mcp_catalog"]["index"]
-        .as_array()
-        .expect("mcp_catalog.index present");
-    assert!(
-        mcp_index
-            .iter()
-            .any(|e| e["tool_name"].as_str() == Some("tool_v2_new")),
-        "Compaction MUST atomically advance MCP window_generation and unfreeze tool_v2_new!"
-    );
 
     let st_after = &mcp_store.list_thread_mcp_states(&key).await.unwrap()[0];
     assert_eq!(st_after.window_generation, 2);

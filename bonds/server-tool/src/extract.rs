@@ -27,11 +27,10 @@ pub fn extract_html_to_markdown(html: &str, max_bytes: usize) -> (String, bool) 
                 "h2" => push_newline_prefix(&mut out, "## "),
                 "h3" => push_newline_prefix(&mut out, "### "),
                 "li" => push_newline_prefix(&mut out, "- "),
-                "p" | "div" | "br" | "/p" | "/div" | "/h1" | "/h2" | "/h3" | "/li" | "tr" => {
-                    if !out.ends_with('\n') && !out.is_empty() {
+                "p" | "div" | "br" | "/p" | "/div" | "/h1" | "/h2" | "/h3" | "/li" | "tr"
+                    if !out.ends_with('\n') && !out.is_empty() => {
                         out.push('\n');
                     }
-                }
                 _ => {}
             }
             continue;

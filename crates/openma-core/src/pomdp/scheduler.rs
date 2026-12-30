@@ -411,7 +411,6 @@ pub fn classify_mcp_hints(
 ) -> (ActionEffectClass, ActionScope) {
     let read_only = trust_readonly_hint && hints.and_then(|h| h.read_only_hint) == Some(true);
     let destructive = hints.and_then(|h| h.destructive_hint).unwrap_or(!read_only);
-    let idempotent = hints.and_then(|h| h.idempotent_hint).unwrap_or(false);
 
     if read_only {
         (
@@ -427,12 +426,8 @@ pub fn classify_mcp_hints(
             },
         )
     } else {
-        // Non-readonly MCP defaults to ExternalMutating serialized per server (or globally if destructive & non-idempotent).
-        let server_lock = if idempotent && !destructive {
-            Some(server_name.to_string())
-        } else {
-            Some(server_name.to_string())
-        };
+        // Non-readonly MCP defaults to ExternalMutating serialized per server.
+        let server_lock = Some(server_name.to_string());
         (
             ActionEffectClass::ExternalMutating,
             ActionScope {

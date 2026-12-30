@@ -338,6 +338,7 @@ pub fn extract_active_outcome_from_events(events: &[SessionEventRecord]) -> Opti
 
 /// Normalizes a raw Grader verdict (from `submit_outcome_verdict` tool params or JSON/text
 /// response) into a valid AMA `OutcomeVerdict`, enforcing `max_iterations_reached` on exhaustion.
+#[allow(clippy::too_many_arguments)]
 pub fn finalize_grader_verdict(
     outcome_id: &str,
     iteration: u64,
@@ -388,7 +389,7 @@ pub fn finalize_grader_verdict(
         let comp = obj
             .get("completeness")
             .and_then(|v| serde_json::from_value::<OutcomeEvidenceCompleteness>(v.clone()).ok())
-            .unwrap_or_else(|| {
+            .unwrap_or({
                 if evidence.is_empty() {
                     OutcomeEvidenceCompleteness::Partial
                 } else {

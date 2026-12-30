@@ -406,6 +406,7 @@ impl HttpIdempotencyStore {
             F: FnOnce() -> Fut + Send,
             Fut: Future<Output = IdemSideEffectOutcome> + Send,
         {
+            #[allow(clippy::manual_async_fn)]
             fn execute<'a>(
                 &'a self,
                 effect: Effect<HostIdemOpaques>,

@@ -594,6 +594,7 @@ macro_rules! impl_sqlx_resource_methods {
                 Ok(res.rows_affected() > 0)
             }
 
+            #[allow(clippy::too_many_arguments)]
             pub(super) async fn r_write_memory_cas(
                 &self,
                 workspace_id: &str,

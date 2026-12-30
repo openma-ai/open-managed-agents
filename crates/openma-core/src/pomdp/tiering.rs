@@ -974,7 +974,7 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
         return Err("invalid base64 length");
     }
     let mut out = Vec::with_capacity((vals.len() / 4) * 3);
-    for (idx, chunk) in vals.chunks_exact(4).enumerate() {
+    for (idx, chunk) in vals.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (idx + 1) * 4 == vals.len();
         let n = ((chunk[0] as u32) << 18)
             | ((chunk[1] as u32) << 12)

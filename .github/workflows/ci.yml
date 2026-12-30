@@ -5,35 +5,69 @@ on:
     branches: [v2]
   pull_request:
     branches: [v2]
+  merge_group:
+    branches: [v2]
 
 concurrency:
-  group: v2-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: v2-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rust-core-and-storage:
-    name: Rust Core, Storage & wasm32
+  ilvm-formal:
+    name: ILVM Formal Verification, Zero-Drift & Z3 SMT
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Setup pinned ILVM & Z3 SMT solver
+        uses: ./.github/actions/setup-ilvm
+        with:
+          with-z3: "true"
+      - name: Run full ILVM model checks (BFS, WF liveness, 100% mutate, 30x compose, zero-drift codegen, purity, ledger, dep axioms)
+        run: node scripts/check-v2.mjs --boundaries-only
+      - name: Run Z3 SMT unbounded k-induction & BMC verification across all .ilvm specs
+        run: node scripts/check-z3.mjs
+
+  rust-lint-and-test:
+    name: Rust Clippy, Workspace Tests & wasm32
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Enforce zero-warning Clippy across workspace (all targets & all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Run Cargo workspace tests (all features, including bond-acp)
+        run: cargo test --workspace --all-features
+      - name: Check pure openma-core for wasm32-unknown-unknown
+        run: cargo check -p openma-core --target wasm32-unknown-unknown
+      - name: Check Cloudflare Workers Ring 3 shell for wasm32-unknown-unknown
+        run: cargo check -p openma-worker-cf --target wasm32-unknown-unknown
+      - name: Check minimal composable feature profiles (edge-cf, slim-sqlite, slim-sqlite+acp, slim-postgres)
+        run: |
+          cargo check -p openma-wasm --target wasm32-unknown-unknown --no-default-features --features ddl-d1,llm-anthropic
+          cargo check -p openma-host --no-default-features --features db-sqlite,llm-anthropic
+          cargo check -p openma-host --no-default-features --features db-sqlite,llm-anthropic,bond-acp
+          cargo check -p openma-host --no-default-features --features db-postgres,llm-openai
+
+  wasm-cloud-conformance:
+    name: WASM, Cloud Shells, SDK & LLM Oracle (ILVM Trace)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - name: Run Cargo workspace tests
-        run: cargo test --workspace
-      - name: Check pure openma-core for wasm32-unknown-unknown
-        run: cargo check -p openma-core --target wasm32-unknown-unknown
-      - name: Check minimal composable feature profiles (edge-cf, slim-sqlite, slim-postgres)
-        run: |
-          cargo check -p openma-wasm --target wasm32-unknown-unknown --no-default-features --features ddl-d1,llm-anthropic
-          cargo check -p openma-host --no-default-features --features db-sqlite,llm-anthropic
-          cargo check -p openma-host --no-default-features --features db-sqlite,llm-anthropic,bond-acp
-          cargo check -p openma-host --no-default-features --features db-postgres,llm-openai
-      - name: Build universal openma-wasm binary for wasm32-unknown-unknown
-        run: cargo build -p openma-wasm --target wasm32-unknown-unknown
-      - name: Check Cloudflare Workers Ring 3 shell for wasm32-unknown-unknown
-        run: cargo check -p openma-worker-cf --target wasm32-unknown-unknown
       - uses: pnpm/action-setup@v4
         with:
           version: 11
@@ -42,37 +76,55 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: conformance/llm-oracle/pnpm-lock.yaml
+      - name: Setup pinned ILVM for live LLM trace conformance
+        uses: ./.github/actions/setup-ilvm
+      - name: Build universal openma-wasm binary for wasm32-unknown-unknown
+        run: |
+          cargo build -p openma-wasm --target wasm32-unknown-unknown
+          cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/vercel/src/openma_wasm.wasm
+          cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/cloudflare/src/openma_wasm.wasm
       - name: Install dev-only Mature SDK Differential Oracle dependencies
         run: pnpm --dir conformance/llm-oracle install --frozen-lockfile
-      - name: Run TS Environment Bond bridge, black-box Conformance & Mature SDK Differential Oracle
+      - name: Run TS Environment Bond bridge, black-box Conformance & Mature SDK Differential Oracle (with ILVM trace checks)
         run: |
           node --test bonds/env-bond-ts/test/env-bond-ts.test.mjs
           node conformance/run-conformance.mjs
-          node conformance/llm-oracle/run-llm-oracle.mjs --no-ilvm
-      - name: Run v1 -> v2 SQLite migration E2E, live Docker/Host stress bench & live Docker Harbor evals
+          node conformance/llm-oracle/run-llm-oracle.mjs
+      - name: Install cloud shell Hono dependencies & run Vercel + Cloudflare + SDK/CLI/JWKS + Anthropic Blackbox E2E
         run: |
-          cargo build -p openma-host
-          node scripts/test-migrate-v1-to-v2.mjs
-          docker pull alpine:3.20
-          node scripts/bench-sandbox-and-host.mjs --require-docker
-          node bonds/harbor/test/harbor-e2e.test.mjs --require-docker
-          node scripts/run-harbor-real-llm.mjs --self-test
-      - name: Install cloud shell Hono dependencies & run Vercel + Cloudflare + SDK/CLI/JWKS E2E suites
-        run: |
-          cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/vercel/src/openma_wasm.wasm
-          cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/cloudflare/src/openma_wasm.wasm
           npm --prefix deploy/vercel ci
           npm --prefix deploy/cloudflare ci
           node deploy/vercel/test-local.mjs
           node deploy/cloudflare/test-local.mjs
           node packages/sdk/test/sdk-cli-jwks-e2e.test.mjs
           node conformance/anthropic-sdk-blackbox.mjs
-      - name: Run v2 architecture boundary checks
-        run: node scripts/check-v2.mjs --no-ilvm --boundaries-only
+
+  docker-and-harbor:
+    name: Live Docker, v1->v2 Migration & Harbor Evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build openma-host binary
+        run: cargo build -p openma-host
+      - name: Run v1 -> v2 SQLite migration E2E
+        run: node scripts/test-migrate-v1-to-v2.mjs
+      - name: Pull alpine:3.20 & run live Docker/Host stress bench and Harbor E2E
+        run: |
+          docker pull alpine:3.20
+          node scripts/bench-sandbox-and-host.mjs --require-docker
+          node bonds/harbor/test/harbor-e2e.test.mjs --require-docker
+          node scripts/run-harbor-real-llm.mjs --self-test
 
   console-v2:
     name: Console v2 (ILVM + Effect-TS + React 19)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -85,7 +137,7 @@ jobs:
           cache-dependency-path: console/pnpm-lock.yaml
       - name: Install Console dependencies
         run: pnpm --dir console install --frozen-lockfile
-      - name: Test Console engine
+      - name: Test Console engine & web SSR E2E
         run: pnpm --dir console test
       - name: Typecheck Console workspace
         run: pnpm --dir console typecheck
@@ -95,6 +147,7 @@ jobs:
   postgres-and-mysql-oracle:
     name: Real PostgreSQL 16 & MySQL 8.0 Differential Oracle TCK
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16-alpine
@@ -135,3 +188,58 @@ jobs:
         run: |
           cargo test -p openma-storage --test storage_oracle -- --nocapture
           cargo test -p openma-bond-mcp --test mcp_store_oracle -- --nocapture
+
+  macos-arm64:
+    name: macOS ARM64 Workspace Parity
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Enforce Clippy on macOS ARM64
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Run core, storage & local/ACP bond tests on macOS ARM64
+        run: cargo test -p openma-core -p openma-storage -p openma-bond-env-local -p openma-bond-acp
+
+  verify:
+    name: Verify (All CI Gates)
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - ilvm-formal
+      - rust-lint-and-test
+      - wasm-cloud-conformance
+      - docker-and-harbor
+      - console-v2
+      - postgres-and-mysql-oracle
+      - macos-arm64
+    steps:
+      - name: Enforce all required CI lanes passed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const needs = JSON.parse(process.env.NEEDS_JSON);
+            const lines = ["## OpenMA v2 CI Gate Summary", "", "| Lane | Result |", "| --- | --- |"];
+            const failed = [];
+            for (const [name, info] of Object.entries(needs)) {
+              const icon = info.result === "success" ? "PASS" : "FAIL";
+              lines.push(`| \`${name}\` | ${icon} (\`${info.result}\`) |`);
+              if (info.result !== "success") {
+                failed.push(`${name}=${info.result}`);
+              }
+            }
+            const summary = lines.join("\n") + "\n";
+            console.log(summary);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+            }
+            if (failed.length > 0) {
+              console.error("Required CI gates failed:", failed.join(", "));
+              process.exit(1);
+            }
+          '

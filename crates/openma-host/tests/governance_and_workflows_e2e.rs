@@ -119,8 +119,10 @@ async fn governance_quota_pricing_admission_webhook_and_workflow_run_auto_wake_e
     let auth = Arc::new(ApiKeyAuthShell::new().with_key("key_gov", "ws_gov", "op"));
     let state = AppState::new(storage.clone(), auth).with_admission_hook(admission.clone());
 
-    let mut cfg = ControllerConfig::default();
-    cfg.poll_interval = Duration::from_millis(15);
+    let cfg = ControllerConfig {
+        poll_interval: Duration::from_millis(15),
+        ..ControllerConfig::default()
+    };
     let controller = Arc::new(
         EpisodeController::new(
             storage.clone(),

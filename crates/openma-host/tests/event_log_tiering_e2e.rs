@@ -508,10 +508,12 @@ async fn full_stack_s3_sigv4_auto_offload_dormant_freeze_and_lazy_hydrate_contro
     let workdir = std::env::temp_dir().join(format!("openma-s3-e2e-wd-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&workdir);
 
-    let mut cfg = ControllerConfig::default();
-    cfg.owner_id = "ctrl_s3_e2e".to_string();
-    cfg.poll_interval = Duration::from_millis(15);
-    cfg.auto_offload_on_compaction = true;
+    let cfg = ControllerConfig {
+        owner_id: "ctrl_s3_e2e".to_string(),
+        poll_interval: Duration::from_millis(15),
+        auto_offload_on_compaction: true,
+        ..ControllerConfig::default()
+    };
 
     let controller = Arc::new(
         EpisodeController::new(
@@ -688,11 +690,9 @@ async fn full_stack_s3_sigv4_auto_offload_dormant_freeze_and_lazy_hydrate_contro
     assert_eq!(wake_resp.status(), 201);
 
     for _ in 0..80 {
-        let beliefs = model_port.beliefs.lock().unwrap();
-        if beliefs.len() >= 2 {
+        if model_port.beliefs.lock().unwrap().len() >= 2 {
             break;
         }
-        drop(beliefs);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 

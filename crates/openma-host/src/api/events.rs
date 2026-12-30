@@ -75,8 +75,8 @@ pub(super) async fn append_events(
             .events
             .iter()
             .any(|ev| ev.event_type.starts_with("user.") && ev.event_type != "user.interrupt");
-        if has_billable_input {
-            if let openma_core::metering::AdmissionDecision::Deny {
+        if has_billable_input
+            && let openma_core::metering::AdmissionDecision::Deny {
                 code,
                 reason,
                 retry_after_ms,
@@ -99,7 +99,6 @@ pub(super) async fn append_events(
                 };
                 return IdemSideEffectOutcome::RejectPreEffect(status, err_body(&code, reason));
             }
-        }
 
         let key = ThreadKey::new(&principal.workspace_id, &session_id, &req.thread_id);
         let now = state.now_ms();
@@ -293,7 +292,7 @@ pub(super) async fn compact_session(
         };
         match state
             .storage
-            .append_user_events(&key, head.applied_seq, &[input.clone()], now)
+            .append_user_events(&key, head.applied_seq, std::slice::from_ref(&input), now)
             .await
         {
             Ok((next_head, committed)) => {

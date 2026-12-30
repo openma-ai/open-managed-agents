@@ -232,7 +232,7 @@ impl AdmissionHookPort for HttpWebhookAdmissionHook {
             Ok(resp) if resp.status().is_success() => resp
                 .json::<AdmissionDecision>()
                 .await
-                .unwrap_or_else(|_| AdmissionDecision::Allow {
+                .unwrap_or(AdmissionDecision::Allow {
                     remaining_cost_picodollars: None,
                     warning: None,
                 }),

@@ -67,9 +67,7 @@ async fn streaming_model_port_verifies_anthropic_openai_and_gemini_sse_and_promp
         .route(
             "/v1beta/models/{model_action}",
             post(|| async {
-                let sse = concat!(
-                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"list_dir\",\"args\":{\"path\":\".\"}}}]}}],\"usageMetadata\":{\"promptTokenCount\":210,\"candidatesTokenCount\":19,\"cachedContentTokenCount\":180}}\n\n",
-                );
+                let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"list_dir\",\"args\":{\"path\":\".\"}}}]}}],\"usageMetadata\":{\"promptTokenCount\":210,\"candidatesTokenCount\":19,\"cachedContentTokenCount\":180}}\n\n";
                 ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
             }),
         )

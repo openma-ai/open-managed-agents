@@ -127,13 +127,13 @@ async fn connect_storage(db_url: &str) -> Result<ConnectedStores, String> {
                         .map_err(|e| e.to_string())?,
                 ) as Arc<dyn McpBondStore>,
             );
-            return Ok(ConnectedStores {
+            Ok(ConnectedStores {
                 storage: Arc::new(s),
                 #[cfg(feature = "bond-mcp")]
                 mcp_store,
                 #[cfg(feature = "bond-matter")]
                 matter_store: None,
-            });
+            })
         }
         #[cfg(not(feature = "db-postgres"))]
         return Err(
@@ -154,13 +154,13 @@ async fn connect_storage(db_url: &str) -> Result<ConnectedStores, String> {
                         .map_err(|e| e.to_string())?,
                 ) as Arc<dyn McpBondStore>,
             );
-            return Ok(ConnectedStores {
+            Ok(ConnectedStores {
                 storage: Arc::new(s),
                 #[cfg(feature = "bond-mcp")]
                 mcp_store,
                 #[cfg(feature = "bond-matter")]
                 matter_store: None,
-            });
+            })
         }
         #[cfg(not(feature = "db-mysql"))]
         return Err(
@@ -189,13 +189,13 @@ async fn connect_storage(db_url: &str) -> Result<ConnectedStores, String> {
                         .map_err(|e| e.to_string())?,
                 ) as Arc<dyn MatterChannelStore>,
             );
-            return Ok(ConnectedStores {
+            Ok(ConnectedStores {
                 storage: Arc::new(s),
                 #[cfg(feature = "bond-mcp")]
                 mcp_store,
                 #[cfg(feature = "bond-matter")]
                 matter_store,
-            });
+            })
         }
         #[cfg(not(feature = "db-sqlite"))]
         return Err(
@@ -415,8 +415,8 @@ async fn run_local_trial(
             let block = buf[..pos].to_string();
             buf = buf[pos + 2..].to_string();
             for line in block.lines() {
-                if let Some(data) = line.strip_prefix("data:") {
-                    if let Ok(ev) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                if let Some(data) = line.strip_prefix("data:")
+                    && let Ok(ev) = serde_json::from_str::<serde_json::Value>(data.trim()) {
                         let seq = ev["thread_seq"].as_u64().unwrap_or(0);
                         let etype = ev["event_type"].as_str().unwrap_or("unknown");
                         println!("  [seq={seq:02}] {etype:22} => {}", ev["payload"]);
@@ -424,7 +424,6 @@ async fn run_local_trial(
                             done = true;
                         }
                     }
-                }
             }
         }
     }
@@ -794,8 +793,8 @@ async fn main() {
     }
 
     #[cfg(feature = "bond-mcp")]
-    if matches!(role, HostRole::All | HostRole::McpBond | HostRole::Acp) {
-        if let Some(ms) = stores.mcp_store {
+    if matches!(role, HostRole::All | HostRole::McpBond | HostRole::Acp)
+        && let Some(ms) = stores.mcp_store {
             let transport = Arc::new(CompositeMcpTransport::new(
                 McpTransportPolicy::from_env(),
                 Arc::new(VaultMcpCredentialProvider::new(state.vault.clone())),
@@ -821,7 +820,6 @@ async fn main() {
             }
             tokio::spawn(worker.run_until(std::future::pending()));
         }
-    }
     #[cfg(not(feature = "bond-mcp"))]
     if role == HostRole::McpBond {
         eprintln!("error: --role=mcp-bond requires feature `bond-mcp`");
