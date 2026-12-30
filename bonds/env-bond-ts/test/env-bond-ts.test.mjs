@@ -8,6 +8,7 @@ import {
   MaboxHttpClient,
   MaboxSandboxAdapter,
   startNodeEnvBondServer,
+  transpileDockerfileToMaboxTemplate,
 } from "../src/index.mjs";
 
 async function postOp(baseUrl, op) {
@@ -635,59 +636,167 @@ test("DockerSandboxAdapter enforces --network none for offline, host.docker.inte
   }
 });
 
-test("MaboxHttpClient speaks native /v1/sandboxes, /fork, /checkpoints, /exec, /files REST wire protocol", async () => {
+test("MaboxHttpClient speaks real Mabox Control Plane API (/v1/command, /v1/templates, /v1/exec, /v1/sandboxes/:id/fs)", async () => {
   const requests = [];
+  const sandboxes = new Map();
+  const templates = new Map();
   const client = new MaboxHttpClient({
     baseUrl: "https://mabox.internal/",
     apiKey: "mb_live_key",
     tenant: "t_prod",
+    pool: "default",
     fetchImpl: async (url, init) => {
+      const parsedUrl = new URL(url);
+      const isJson = (init.headers?.["content-type"] || "").includes("application/json");
+      const body = init.body && isJson ? JSON.parse(init.body) : undefined;
       requests.push({
-        url,
+        path: parsedUrl.pathname + parsedUrl.search,
         method: init.method,
         auth: init.headers.authorization,
-        body: init.body ? JSON.parse(init.body) : undefined,
+        body,
       });
-      if (url.endsWith("/v1/sandboxes")) {
-        return new Response(JSON.stringify({ sandboxId: "sb_1" }), { status: 200 });
+
+      if (parsedUrl.pathname === "/v1/nodes") {
+        return new Response(
+          JSON.stringify({
+            nodes: [{ id: "node-1", pool: "default", schedulable: true, last_heartbeat_unix_ms: Date.now() }],
+          }),
+          { status: 200 },
+        );
       }
-      if (url.endsWith("/checkpoints")) {
-        return new Response(JSON.stringify({ checkpointId: "cp_1" }), { status: 200 });
+      if (parsedUrl.pathname === "/v1/templates" && init.method === "POST") {
+        templates.set(body.template_id, { template_id: body.template_id, status: "ready", spec: body.spec });
+        return new Response(JSON.stringify(templates.get(body.template_id)), { status: 200 });
       }
-      if (url.endsWith("/v1/sandboxes/fork")) {
-        return new Response(JSON.stringify({ sandboxId: "sb_2" }), { status: 200 });
+      if (parsedUrl.pathname.startsWith("/v1/templates/") && init.method === "GET") {
+        const tid = decodeURIComponent(parsedUrl.pathname.slice("/v1/templates/".length));
+        const rec = templates.get(tid);
+        return rec
+          ? new Response(JSON.stringify(rec), { status: 200 })
+          : new Response(JSON.stringify({ error: "not found" }), { status: 404 });
       }
-      if (url.endsWith("/exec")) {
-        return new Response(JSON.stringify({ exitCode: 0, stdout: "ok", stderr: "" }), { status: 200 });
+      if (parsedUrl.pathname === "/v1/command") {
+        const id = body.sandbox;
+        if (body.op === "create" || body.op === "fork") {
+          const rec = { tenant: body.tenant, sandbox: id, revision: 1, observed: "Creating" };
+          sandboxes.set(id, rec);
+          return new Response(JSON.stringify({ operation_id: `op_${body.op}`, sandbox: rec }), { status: 200 });
+        }
+        if (body.op === "assign") {
+          const rec = sandboxes.get(id);
+          rec.revision += 1;
+          rec.observed = "Running";
+          return new Response(JSON.stringify({ operation_id: "op_assign", sandbox: rec }), { status: 200 });
+        }
+        if (body.op === "pause") {
+          const rec = sandboxes.get(id);
+          rec.revision += 1;
+          rec.observed = "Paused";
+          return new Response(JSON.stringify({ operation_id: "op_pause", sandbox: rec }), { status: 200 });
+        }
+        if (body.op === "resume") {
+          const rec = sandboxes.get(id);
+          rec.revision += 1;
+          rec.observed = "Running";
+          return new Response(JSON.stringify({ operation_id: "op_resume", sandbox: rec }), { status: 200 });
+        }
+        if (body.op === "destroy") {
+          const rec = sandboxes.get(id);
+          rec.revision += 1;
+          rec.observed = "Stopped";
+          return new Response(JSON.stringify({ operation_id: "op_destroy", sandbox: rec }), { status: 200 });
+        }
+        if (body.op === "get") {
+          const rec = sandboxes.get(id);
+          return rec
+            ? new Response(JSON.stringify(rec), { status: 200 })
+            : new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+        }
       }
-      if (url.includes("/files?path=")) {
-        return new Response(JSON.stringify({ content: "file-body" }), { status: 200 });
+      if (parsedUrl.pathname.startsWith("/v1/operation/")) {
+        return new Response(JSON.stringify({ operation: { phase: "Succeeded" } }), { status: 200 });
+      }
+      if (parsedUrl.pathname === "/v1/exec") {
+        const rec = sandboxes.get(body.sandbox);
+        return new Response(
+          JSON.stringify({
+            operation_id: "op_exec_1",
+            phase: "Succeeded",
+            sandbox: rec,
+            result: {
+              exit_code: 0,
+              stdout: [...Buffer.from("ok")],
+              stderr: [],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (parsedUrl.pathname.endsWith("/fs") && init.method === "PUT") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (parsedUrl.pathname.endsWith("/fs") && init.method === "GET") {
+        return new Response(Buffer.from("file-body"), { status: 200 });
       }
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     },
   });
 
-  const sb = await client.create({ image: "openma-base:latest" });
+  const tpl = await client.buildTemplate({
+    templateId: "tpl-py",
+    baseImage: "python:3.12-slim",
+    steps: [{ kind: "workdir", path: "/app" }],
+  });
+  assert.equal(tpl.status, "ready");
+
+  const sb = await client.create({ sandboxId: "sb_1", template: "tpl-py" });
   assert.equal(sb.sandboxId, "sb_1");
-  const cp = await client.checkpoint("sb_1", { name: "base" });
+  const cp = await client.checkpoint("sb_1", { name: "cp_1" });
   assert.equal(cp.checkpointId, "cp_1");
-  const forked = await client.fork({ sourceSandboxId: "sb_1", checkpointId: "cp_1", restore_mode: "disk" });
+  const forked = await client.fork({
+    sandboxId: "sb_2",
+    sourceSandboxId: "sb_1",
+    checkpointId: "cp_1",
+    restore_mode: "disk",
+  });
   assert.equal(forked.sandboxId, "sb_2");
   const execRes = await client.exec("sb_2", "echo hi", 5000);
   assert.equal(execRes.stdout, "ok");
-  await client.writeFile("sb_2", "hello.txt", "world");
-  const content = await client.readFile("sb_2", "hello.txt");
+  assert.equal(execRes.exitCode, 0);
+  await client.writeFile("sb_2", "/app/hello.txt", "world");
+  const content = await client.readFile("sb_2", "/app/hello.txt");
   assert.equal(content, "file-body");
   await client.destroy("sb_2");
 
-  assert.equal(requests.length, 7);
   for (const r of requests) {
     assert.equal(r.auth, "Bearer mb_live_key");
   }
-  assert.equal(requests[0].url, "https://mabox.internal/v1/sandboxes");
-  assert.equal(requests[0].body.tenant, "t_prod");
-  assert.equal(requests[2].url, "https://mabox.internal/v1/sandboxes/fork");
-  assert.equal(requests[2].body.restore_mode, "disk");
-  assert.equal(requests[6].method, "DELETE");
-  assert.equal(requests[6].url, "https://mabox.internal/v1/sandboxes/sb_2");
+  assert.ok(requests.some((r) => r.path.startsWith("/v1/templates") && r.method === "POST"));
+  assert.ok(requests.some((r) => r.path === "/v1/command" && r.body?.op === "create" && r.body?.tenant === "t_prod"));
+  assert.ok(requests.some((r) => r.path === "/v1/command" && r.body?.op === "fork" && r.body?.restore_mode === "disk"));
+  assert.ok(requests.some((r) => r.path === "/v1/exec" && r.body?.program === "/bin/sh"));
+  assert.ok(requests.some((r) => r.path.startsWith("/v1/sandboxes/sb_2/fs") && r.method === "PUT"));
+  assert.ok(requests.some((r) => r.path === "/v1/command" && r.body?.op === "destroy"));
+});
+
+test("transpileDockerfileToMaboxTemplate parses FROM/ENV/WORKDIR/RUN/COPY deterministically", () => {
+  const df = [
+    "FROM python:3.12-slim",
+    "ARG APP_VER=1.0",
+    "ENV DEBIAN_FRONTEND=noninteractive VER=${APP_VER}",
+    "WORKDIR /app",
+    "RUN apt-get update && \\",
+    "    apt-get install -y curl",
+  ].join("\n");
+  const t1 = transpileDockerfileToMaboxTemplate(df, null, { taskId: "demo-task" });
+  const t2 = transpileDockerfileToMaboxTemplate(df, null, { taskId: "demo-task" });
+  assert.equal(t1.templateId, t2.templateId);
+  assert.equal(t1.baseImage, "python:3.12-slim");
+  assert.equal(t1.workdir, "/app");
+  assert.equal(t1.env.VER, "1.0");
+  assert.equal(t1.steps.length, 3);
+  assert.equal(t1.steps[0].kind, "env");
+  assert.equal(t1.steps[1].kind, "workdir");
+  assert.equal(t1.steps[2].kind, "run");
+  assert.match(t1.steps[2].cmd, /apt-get install -y curl/);
 });

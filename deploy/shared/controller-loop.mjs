@@ -105,9 +105,27 @@ export function resolveProviderCredentials(provider, env = {}, spec = {}) {
 export function buildProjectedBelief(threadId, events, promptText, budget, spec = {}) {
   const latestCompaction = [...events].reverse().find((e) => e.event_type === "session.compaction");
   const activeEvents = events.filter((e) => e.event_type !== "session.compaction");
+  let windowEvents = activeEvents;
+  if (activeEvents.length > 180) {
+    const firstUser = activeEvents.find((e) => e.event_type === "user.message");
+    let startIdx = activeEvents.length - 178;
+    // Never slice in the middle of an agent.tool_use -> agent.tool_result pair.
+    while (
+      startIdx < activeEvents.length &&
+      (activeEvents[startIdx].event_type === "agent.tool_result" ||
+        activeEvents[startIdx].event_type === "agent.mcp_tool_result")
+    ) {
+      startIdx += 1;
+    }
+    const tail = activeEvents.slice(startIdx);
+    windowEvents =
+      firstUser && !tail.some((e) => e.event_id === firstUser.event_id)
+        ? [firstUser, ...tail]
+        : tail;
+  }
   const projectedContext = {
     last_user_prompt: promptText,
-    events: activeEvents.slice(-64).map((e) => ({ type: e.event_type, payload: e.payload })),
+    events: windowEvents.map((e) => ({ type: e.event_type, payload: e.payload })),
   };
   if (typeof latestCompaction?.payload?.summary === "string" && latestCompaction.payload.summary) {
     projectedContext.compaction_summary = latestCompaction.payload.summary;
@@ -115,8 +133,12 @@ export function buildProjectedBelief(threadId, events, promptText, budget, spec 
   if (latestCompaction?.payload?.checkpoint) {
     projectedContext.compaction_checkpoint = latestCompaction.payload.checkpoint;
   }
-  if (typeof spec?.system_prompt === "string" && spec.system_prompt.trim()) {
-    projectedContext.system_prompt = spec.system_prompt;
+  const sysPrompt =
+    (typeof spec?.system_prompt === "string" && spec.system_prompt.trim()) ||
+    (typeof spec?.system === "string" && spec.system.trim()) ||
+    "";
+  if (sysPrompt) {
+    projectedContext.system_prompt = sysPrompt;
   }
   return {
     thread_id: threadId,
@@ -176,6 +198,203 @@ function resolveEnvBondOpUrl(env = {}, runtimeOpts = {}) {
   return `${raw.replace(/\/+$/, "")}/v1/env-bond`;
 }
 
+function resolveMaboxTarget(env = {}, runtimeOpts = {}, sessionConfig = {}) {
+  const sandboxId = String(sessionConfig?.mabox_sandbox_id || "").trim();
+  if (!sandboxId) return null;
+  const baseUrl = String(
+    runtimeOpts.maboxEndpoint ||
+      env.OPENMA_MABOX_ENDPOINT ||
+      env.MABOX_ENDPOINT ||
+      "",
+  )
+    .trim()
+    .replace(/\/+$/, "");
+  if (!baseUrl) return null;
+  const token = String(
+    runtimeOpts.maboxToken ||
+      env.OPENMA_MABOX_TOKEN ||
+      env.MABOX_CONTROL_API_TOKEN ||
+      "",
+  ).trim();
+  const tenant = String(sessionConfig?.mabox_tenant || env.OPENMA_MABOX_TENANT || "default").trim();
+  const workdir = String(sessionConfig?.workdir || "/app").trim() || "/app";
+  return { baseUrl, token, sandboxId, tenant, workdir };
+}
+
+function truncateToolText(text, maxChars = 24_000) {
+  const s = String(text ?? "");
+  if (s.length <= maxChars) return s;
+  const head = Math.floor(maxChars * 0.6);
+  const tail = maxChars - head;
+  return `${s.slice(0, head)}\n... [truncated ${s.length - maxChars} chars] ...\n${s.slice(-tail)}`;
+}
+
+function decodeByteArrayUtf8(val) {
+  if (typeof val === "string") return val;
+  if (Array.isArray(val)) return new TextDecoder().decode(Uint8Array.from(val));
+  return "";
+}
+
+function resolveMaboxPath(workdir, rawPath) {
+  const p = String(rawPath || ".").trim();
+  if (!p || p === ".") return workdir;
+  if (p.startsWith("/")) return p;
+  const base = workdir.endsWith("/") ? workdir.slice(0, -1) : workdir;
+  return `${base}/${p}`;
+}
+
+async function maboxJsonFetch(fetchImpl, target, method, path, body, signal) {
+  const headers = {};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (target.token) headers.authorization = `Bearer ${target.token}`;
+  const resp = await fetchImpl(`${target.baseUrl}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
+  });
+  const text = await resp.text();
+  let parsed = {};
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    parsed = { error: text };
+  }
+  if (!resp.ok) {
+    const err = new Error(`mabox ${method} ${path} HTTP ${resp.status}: ${parsed?.error || text.slice(0, 256)}`);
+    err.status = resp.status;
+    throw err;
+  }
+  return parsed;
+}
+
+async function execMaboxCommand(fetchImpl, target, command, timeoutMs, signal) {
+  const cappedTimeout = Math.max(1_000, Math.min(Number(timeoutMs || 60_000), 120_000));
+  const latest = await maboxJsonFetch(
+    fetchImpl,
+    target,
+    "POST",
+    "/v1/command",
+    { op: "get", tenant: target.tenant, sandbox: target.sandboxId },
+    signal,
+  );
+  const res = await maboxJsonFetch(
+    fetchImpl,
+    target,
+    "POST",
+    "/v1/exec",
+    {
+      tenant: target.tenant,
+      sandbox: target.sandboxId,
+      expected_revision: Number(latest.revision ?? 0),
+      idempotency_key: nextId("mbx"),
+      request_id: Math.floor(Date.now() % 2_000_000_000),
+      program: "/bin/sh",
+      args: ["-lc", String(command)],
+      cwd: target.workdir,
+      timeout_ms: cappedTimeout,
+      wait_ms: Math.min(cappedTimeout, 20_000),
+    },
+    signal,
+  );
+  let settled = res;
+  const deadline = Date.now() + cappedTimeout + 10_000;
+  while (settled.phase !== "Succeeded" && settled.phase !== "Failed") {
+    if (Date.now() >= deadline) {
+      return { exit_code: -1, stdout: "", stderr: `command timed out after ${cappedTimeout}ms`, timed_out: true };
+    }
+    const pollWait = Math.min(15_000, Math.max(1_000, deadline - Date.now()));
+    settled = await maboxJsonFetch(
+      fetchImpl,
+      target,
+      "GET",
+      `/v1/exec/${encodeURIComponent(settled.operation_id)}?wait_ms=${pollWait}`,
+      undefined,
+      signal,
+    );
+  }
+  if (settled.phase === "Failed") {
+    return {
+      exit_code: 1,
+      stdout: truncateToolText(decodeByteArrayUtf8(settled.result?.stdout)),
+      stderr: truncateToolText(decodeByteArrayUtf8(settled.result?.stderr) || settled.error || "exec failed"),
+      timed_out: /timed out/i.test(String(settled.error || "")),
+    };
+  }
+  return {
+    exit_code: Number(settled.result?.exit_code ?? 0),
+    stdout: truncateToolText(decodeByteArrayUtf8(settled.result?.stdout)),
+    stderr: truncateToolText(decodeByteArrayUtf8(settled.result?.stderr)),
+    timed_out: false,
+  };
+}
+
+async function execMaboxInlineTool(fetchImpl, target, action, signal) {
+  const k = action.kind;
+  if (k === "bash") {
+    return execMaboxCommand(
+      fetchImpl,
+      target,
+      String(action.params?.command || ""),
+      Number(action.params?.timeout_ms || 60_000),
+      signal,
+    );
+  }
+  if (k === "list_dir") {
+    const absDir = resolveMaboxPath(target.workdir, action.params?.path || ".");
+    return execMaboxCommand(fetchImpl, target, `ls -la -- ${JSON.stringify(absDir)}`, 15_000, signal);
+  }
+  if (k === "read_file") {
+    const absPath = resolveMaboxPath(target.workdir, action.params?.path || "");
+    const headers = { accept: "application/octet-stream" };
+    if (target.token) headers.authorization = `Bearer ${target.token}`;
+    const qs = new URLSearchParams({ tenant: target.tenant, path: absPath });
+    const resp = await fetchImpl(
+      `${target.baseUrl}/v1/sandboxes/${encodeURIComponent(target.sandboxId)}/fs?${qs.toString()}`,
+      { method: "GET", headers, signal },
+    );
+    if (resp.ok) {
+      const content = new TextDecoder().decode(new Uint8Array(await resp.arrayBuffer()));
+      return { ok: true, path: absPath, content: truncateToolText(content, 48_000) };
+    }
+    if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+      const sh = await execMaboxCommand(fetchImpl, target, `cat -- ${JSON.stringify(absPath)}`, 15_000, signal);
+      if (sh.exit_code === 0) return { ok: true, path: absPath, content: sh.stdout };
+      return { ok: false, path: absPath, error: sh.stderr || `exit ${sh.exit_code}` };
+    }
+    return { ok: false, path: absPath, error: `HTTP ${resp.status}: ${(await resp.text()).slice(0, 256)}` };
+  }
+  if (k === "write_file") {
+    const absPath = resolveMaboxPath(target.workdir, action.params?.path || "");
+    const contentStr = String(action.params?.content ?? "");
+    const bytes = new TextEncoder().encode(contentStr);
+    const headers = { "content-type": "application/octet-stream", accept: "application/json" };
+    if (target.token) headers.authorization = `Bearer ${target.token}`;
+    const qs = new URLSearchParams({ tenant: target.tenant, path: absPath, create_parents: "true" });
+    const resp = await fetchImpl(
+      `${target.baseUrl}/v1/sandboxes/${encodeURIComponent(target.sandboxId)}/fs?${qs.toString()}`,
+      { method: "PUT", headers, body: bytes, signal },
+    );
+    if (resp.ok) {
+      return { ok: true, path: absPath, bytes_written: bytes.byteLength };
+    }
+    if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+      const b64 = utf8ToBase64(contentStr);
+      const sh = await execMaboxCommand(
+        fetchImpl,
+        target,
+        `mkdir -p "$(dirname ${JSON.stringify(absPath)})" && printf '%s' ${JSON.stringify(b64)} | base64 -d > ${JSON.stringify(absPath)}`,
+        15_000,
+        signal,
+      );
+      if (sh.exit_code === 0) return { ok: true, path: absPath, bytes_written: bytes.byteLength };
+      return { ok: false, path: absPath, error: sh.stderr || `exit ${sh.exit_code}` };
+    }
+    return { ok: false, path: absPath, error: `HTTP ${resp.status}: ${(await resp.text()).slice(0, 256)}` };
+  }
+  throw new Error(`unsupported mabox tool: ${k}`);
+}
+
 function extractTransitionActions(transition) {
   if (!transition || typeof transition !== "object") return [];
   if (transition.kind === "dispatch_action" && transition.action) return [transition.action];
@@ -185,11 +404,14 @@ function extractTransitionActions(transition) {
   return [];
 }
 
-function canExecuteActionInline(action, env, runtimeOpts, backend) {
+function canExecuteActionInline(action, env, runtimeOpts, backend, sessionConfig) {
   if (!action || typeof action.kind !== "string") return false;
   const k = action.kind;
   if (k === "bash" || k === "read_file" || k === "write_file" || k === "list_dir") {
-    return Boolean(resolveEnvBondOpUrl(env, runtimeOpts));
+    return Boolean(
+      resolveMaboxTarget(env, runtimeOpts, sessionConfig) ||
+        resolveEnvBondOpUrl(env, runtimeOpts),
+    );
   }
   if (k === "web_fetch") {
     return env.OPENMA_CLOUD_SERVER_TOOLS !== "0" && runtimeOpts.enableCloudServerTools !== false;
@@ -200,13 +422,13 @@ function canExecuteActionInline(action, env, runtimeOpts, backend) {
   return false;
 }
 
-function classifyTransitionRoute(transition, env, runtimeOpts, backend) {
+function classifyTransitionRoute(transition, env, runtimeOpts, backend, sessionConfig) {
   if (!transition || typeof transition !== "object") return "Complete";
   if (transition.kind === "dispatch_action" || transition.kind === "dispatch_bundle") {
     const actions = extractTransitionActions(transition);
     if (
       actions.length > 0 &&
-      actions.every((a) => canExecuteActionInline(a, env, runtimeOpts, backend))
+      actions.every((a) => canExecuteActionInline(a, env, runtimeOpts, backend, sessionConfig))
     ) {
       return "DispatchInlineTools";
     }
@@ -244,6 +466,7 @@ async function executeCloudInlineTools({
   runtimeOpts,
   signal,
 }) {
+  const maboxTarget = resolveMaboxTarget(env, runtimeOpts, ctx.sessionConfig);
   const opUrl = resolveEnvBondOpUrl(env, runtimeOpts);
   let envInstanceId = null;
   let envLeaseEpoch = 0;
@@ -338,65 +561,76 @@ async function executeCloudInlineTools({
           };
         }
       } else if (k === "bash" || k === "read_file" || k === "write_file" || k === "list_dir") {
-        const { instanceId, epoch } = await ensureEnv();
-        let reqBody;
-        if (k === "bash") {
-          reqBody = {
-            op: "exec_command",
-            instance_id: instanceId,
-            lease_epoch: epoch,
-            command: String(action.params?.command || ""),
-            timeout_ms: Number(action.params?.timeout_ms || 30_000),
-          };
-        } else if (k === "list_dir") {
-          const dir = String(action.params?.path || ".");
-          reqBody = {
-            op: "exec_command",
-            instance_id: instanceId,
-            lease_epoch: epoch,
-            command: `ls -la -- ${JSON.stringify(dir)}`,
-            timeout_ms: 10_000,
-          };
-        } else if (k === "read_file") {
-          reqBody = {
-            op: "read_file",
-            instance_id: instanceId,
-            lease_epoch: epoch,
-            path: String(action.params?.path || ""),
-          };
-        } else {
-          reqBody = {
-            op: "write_file",
-            instance_id: instanceId,
-            lease_epoch: epoch,
-            path: String(action.params?.path || ""),
-            content_base64: utf8ToBase64(action.params?.content ?? ""),
-          };
-        }
-        const opRes = await postCloudEnvOp(fetchImpl, opUrl, reqBody, signal);
-        if (opRes.body?.status === "ambiguous") {
-          return { ambiguous: true, reason: opRes.body.reason || "env_bond_ambiguous" };
-        }
-        if (opRes.body?.status !== "ok") {
+        if (maboxTarget) {
+          const payload = await execMaboxInlineTool(fetchImpl, maboxTarget, action, signal);
           observation = {
             Deterministic: {
               action_id: action.id,
-              payload: {
-                ok: false,
-                code: opRes.body?.code || "env_error",
-                error: opRes.body?.message || "env bond error",
+              payload,
+              cost_picodollars: 0,
+            },
+          };
+        } else {
+          const { instanceId, epoch } = await ensureEnv();
+          let reqBody;
+          if (k === "bash") {
+            reqBody = {
+              op: "exec_command",
+              instance_id: instanceId,
+              lease_epoch: epoch,
+              command: String(action.params?.command || ""),
+              timeout_ms: Number(action.params?.timeout_ms || 30_000),
+            };
+          } else if (k === "list_dir") {
+            const dir = String(action.params?.path || ".");
+            reqBody = {
+              op: "exec_command",
+              instance_id: instanceId,
+              lease_epoch: epoch,
+              command: `ls -la -- ${JSON.stringify(dir)}`,
+              timeout_ms: 10_000,
+            };
+          } else if (k === "read_file") {
+            reqBody = {
+              op: "read_file",
+              instance_id: instanceId,
+              lease_epoch: epoch,
+              path: String(action.params?.path || ""),
+            };
+          } else {
+            reqBody = {
+              op: "write_file",
+              instance_id: instanceId,
+              lease_epoch: epoch,
+              path: String(action.params?.path || ""),
+              content_base64: utf8ToBase64(action.params?.content ?? ""),
+            };
+          }
+          const opRes = await postCloudEnvOp(fetchImpl, opUrl, reqBody, signal);
+          if (opRes.body?.status === "ambiguous") {
+            return { ambiguous: true, reason: opRes.body.reason || "env_bond_ambiguous" };
+          }
+          if (opRes.body?.status !== "ok") {
+            observation = {
+              Deterministic: {
+                action_id: action.id,
+                payload: {
+                  ok: false,
+                  code: opRes.body?.code || "env_error",
+                  error: opRes.body?.message || "env bond error",
+                },
+                cost_picodollars: 0,
               },
-              cost_picodollars: 0,
-            },
-          };
-        } else {
-          observation = {
-            Deterministic: {
-              action_id: action.id,
-              payload: opRes.body.payload ?? { ok: true },
-              cost_picodollars: 0,
-            },
-          };
+            };
+          } else {
+            observation = {
+              Deterministic: {
+                action_id: action.id,
+                payload: opRes.body.payload ?? { ok: true },
+                cost_picodollars: 0,
+              },
+            };
+          }
         }
       } else {
         throw new Error(`unsupported inline cloud tool: ${k}`);
@@ -440,6 +674,9 @@ export async function executeIlvmEpisodeStep({
   let skipReason = null;
   let skipPhase = null;
   let hardError = null;
+  let activeSessionConfig = null;
+  let acquiredLease = null;
+  let didCommit = false;
 
   const port = {
     async execute(effect) {
@@ -463,11 +700,21 @@ export async function executeIlvmEpisodeStep({
             return { kind: "AcquireFencedLeaseRejected", error: "Quiescent" };
           }
           const ownerId = `${ownerPrefix}_${crypto.randomUUID().slice(0, 8)}`;
-          const acquired = await backend.acquireLease(Number(lease.epoch), ownerId, nowMs, 30_000);
+          const leaseTtlMs = Math.max(
+            30_000,
+            Number(runtimeOpts.leaseTtlMs || env.OPENMA_LEASE_TTL_MS || 180_000),
+          );
+          const acquired = await backend.acquireLease(
+            Number(lease.epoch),
+            ownerId,
+            nowMs,
+            leaseTtlMs,
+          );
           if (!acquired) {
             skipReason = "lease_busy";
             return { kind: "AcquireFencedLeaseRejected", error: "LeaseBusy" };
           }
+          acquiredLease = { ownerId, epoch: Number(acquired.epoch) };
           const metaRow = await backend.readSessionMeta();
           const agentProvider = metaRow?.provider || "local-demo";
           const agentModel = metaRow?.model || "local-demo-v2";
@@ -483,6 +730,7 @@ export async function executeIlvmEpisodeStep({
           } catch {
             sessionConfig = {};
           }
+          activeSessionConfig = sessionConfig;
           const shieldLevel = ["ReadOnly", "AskBeforeMutate", "Standard"].includes(
             sessionConfig.shield_level,
           )
@@ -530,11 +778,22 @@ export async function executeIlvmEpisodeStep({
             typeof lastUserMsg?.payload?.text === "string"
               ? lastUserMsg.payload.text
               : JSON.stringify(lastUserMsg?.payload ?? {});
+          const spentSteps = events.filter((e) => e.event_type === "session.status_running").length;
+          const seenUsageTurns = new Set();
+          let spentCost = 0;
+          for (const e of events) {
+            const cost = Number(e.payload?.usage?.cost_picodollars || 0);
+            if (cost <= 0) continue;
+            const tid = e.payload?.turn_id || e.event_id;
+            if (seenUsageTurns.has(tid)) continue;
+            seenUsageTurns.add(tid);
+            spentCost += cost;
+          }
           const budget = {
-            max_steps: Number(ctx.sessionConfig.max_steps || 16),
-            spent_steps: 0,
-            max_cost_picodollars: Number(ctx.sessionConfig.max_cost_picodollars || 5_000_000_000),
-            spent_cost_picodollars: 0,
+            max_steps: Number(ctx.sessionConfig.max_steps || ctx.sessionConfig.max_session_steps || 32),
+            spent_steps: spentSteps,
+            max_cost_picodollars: Number(ctx.sessionConfig.max_cost_picodollars || 5_000_000_000_000),
+            spent_cost_picodollars: spentCost,
           };
           const belief = buildProjectedBelief(
             key.threadId,
@@ -582,7 +841,10 @@ export async function executeIlvmEpisodeStep({
                   api_key: creds.apiKey,
                   base_url: creds.baseUrl,
                   stream: ctx.agentSpec.stream !== false,
-                  max_tokens: Number(ctx.agentSpec.max_tokens || 2048),
+                  max_tokens: Number(ctx.agentSpec.max_tokens || 16384),
+                  ...(Number(ctx.agentSpec.thinking_budget_tokens) >= 1024
+                    ? { thinking_budget_tokens: Number(ctx.agentSpec.thinking_budget_tokens) }
+                    : {}),
                 },
                 belief: win.belief,
               },
@@ -677,7 +939,13 @@ export async function executeIlvmEpisodeStep({
         case "ClassifyShieldRoute": {
           return {
             kind: "ClassifyShieldRouteOk",
-            value: classifyTransitionRoute(effect.verdict?.transition, env, runtimeOpts, backend),
+            value: classifyTransitionRoute(
+              effect.verdict?.transition,
+              env,
+              runtimeOpts,
+              backend,
+              activeSessionConfig,
+            ),
           };
         }
 
@@ -746,7 +1014,9 @@ export async function executeIlvmEpisodeStep({
             },
           ];
 
-          for (const { action, observation } of results.executed || []) {
+          const executedList = results.executed || [];
+          for (let idx = 0; idx < executedList.length; idx += 1) {
+            const { action } = executedList[idx];
             runnerEvents.push({
               event_id: nextId("tu"),
               event_type: "agent.tool_use",
@@ -760,13 +1030,15 @@ export async function executeIlvmEpisodeStep({
                 llm_mode: turn.llmMode,
                 provider: turn.usageProvider,
                 model: turn.usageModel,
-                usage: usageBlock,
+                ...(idx === 0 ? { usage: usageBlock } : {}),
                 turn_id: turnId,
                 lease_epoch: ctx.acquired.epoch,
                 owner_id: ctx.ownerId,
               },
               created_at_ms: commitNow,
             });
+          }
+          for (const { action, observation } of executedList) {
             runnerEvents.push({
               event_id: nextId("tr"),
               event_type: "agent.tool_result",
@@ -799,6 +1071,7 @@ export async function executeIlvmEpisodeStep({
             runnerEvents = ext.events;
           }
 
+          didCommit = true;
           const { head: afterCommit, events: committedEvents } = await backend.commitRunnerEvents(
             ctx.ownerId,
             ctx.acquired.epoch,
@@ -1005,6 +1278,7 @@ export async function executeIlvmEpisodeStep({
             }
           }
 
+          didCommit = true;
           const { head: afterCommit, events: committedEvents } = await backend.commitRunnerEvents(
             ctx.ownerId,
             ctx.acquired.epoch,
@@ -1121,6 +1395,18 @@ export async function executeIlvmEpisodeStep({
     port,
     { policy: "FailFast", maxSteps: 16, signal, onTransition },
   );
+
+  // If this step failed or aborted BEFORE committing runner events, immediately release the
+  // fenced lease (preserving monotonic epoch) so queue retries can recover in <1s instead of
+  // waiting out the full lease TTL.
+  if (
+    acquiredLease &&
+    !didCommit &&
+    (hardError || !machine.state.receipt) &&
+    typeof backend.releaseLease === "function"
+  ) {
+    await backend.releaseLease(acquiredLease.ownerId, acquiredLease.epoch, Date.now()).catch(() => {});
+  }
 
   if (hardError) {
     throw hardError;

@@ -241,15 +241,52 @@ export class GenericSandboxAdapter implements SandboxAdapter {
 }
 
 export class MaboxHttpClient {
-  constructor(opts: { baseUrl: string; apiKey?: string; tenant?: string; fetchImpl?: typeof fetch });
-  create(opts: Record<string, unknown>): Promise<Record<string, unknown>>;
+  constructor(opts: {
+    baseUrl: string;
+    apiKey?: string;
+    edgeEndpoint?: string;
+    edgeToken?: string;
+    tenant?: string;
+    pool?: string;
+    defaultWaitMs?: number;
+    fetchImpl?: typeof fetch;
+  });
+  version(): Promise<Record<string, unknown>>;
+  listNodes(): Promise<Array<Record<string, unknown>>>;
+  reconcileAutoscaler(opts?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  ensureWorkerAwake(opts?: { pool?: string; staleMs?: number; timeoutMs?: number }): Promise<Record<string, unknown>>;
+  getTemplate(templateId: string, tenant?: string): Promise<Record<string, unknown> | null>;
+  buildTemplate(opts: Record<string, unknown>): Promise<Record<string, unknown>>;
+  create(opts?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  pause(sandboxId: string, checkpointId?: string, timeoutMs?: number): Promise<{ checkpointId: string }>;
+  resume(sandboxId: string, timeoutMs?: number): Promise<void>;
   fork(opts: Record<string, unknown>): Promise<Record<string, unknown>>;
   checkpoint(sandboxId: string, opts?: Record<string, unknown>): Promise<{ checkpointId: string }>;
-  exec(sandboxId: string, command: string, timeoutMs?: number): Promise<SandboxExecResult>;
-  readFile(sandboxId: string, path: string): Promise<string>;
-  writeFile(sandboxId: string, path: string, content: string): Promise<void>;
-  destroy(sandboxId: string): Promise<void>;
+  exec(
+    sandboxId: string,
+    command: string,
+    optsOrTimeoutMs?: number | Record<string, unknown>,
+  ): Promise<SandboxExecResult>;
+  readFile(sandboxId: string, path: string, opts?: Record<string, unknown>): Promise<string>;
+  writeFile(sandboxId: string, path: string, content: string | Uint8Array, opts?: Record<string, unknown>): Promise<void>;
+  uploadArchive(sandboxId: string, destDir: string, tarBytes: Uint8Array, opts?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  destroy(sandboxId: string, tenant?: string): Promise<void>;
 }
+
+export const DEFAULT_MABOX_BUILD_ALLOWED_HOSTS: readonly string[];
+
+export function transpileDockerfileToMaboxTemplate(
+  dockerfileText: string,
+  contextDir?: string | null,
+  opts?: Record<string, unknown>,
+): {
+  templateId: string;
+  baseImage: string;
+  workdir: string;
+  env: Record<string, string>;
+  steps: Array<Record<string, unknown>>;
+  buildNetworkAllowedHosts: string[];
+};
 
 export class DockerSandboxAdapter implements SandboxAdapter {
   readonly providerName: string;

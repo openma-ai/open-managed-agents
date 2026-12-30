@@ -42,6 +42,7 @@ fn builds_requests_for_all_four_wire_protocols_with_prompt_cache() {
             base_url: None,
             stream: true,
             max_tokens: Some(512),
+            thinking_budget_tokens: None,
         };
         let (req, _reg) = build_llm_http_request(&cfg, &belief).unwrap();
         assert_eq!(req.url, expected_url);
@@ -259,6 +260,7 @@ fn anthropic_sse_captures_message_delta_input_and_cache_tokens_and_multiturn_cus
         base_url: Some("https://api.minimaxi.com/anthropic".to_string()),
         stream: true,
         max_tokens: Some(512),
+        thinking_budget_tokens: None,
     };
     let (req, _reg) = build_llm_http_request(&cfg, &multi_belief).unwrap();
     assert_eq!(req.url, "https://api.minimaxi.com/anthropic/v1/messages");

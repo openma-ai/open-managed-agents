@@ -199,6 +199,7 @@ impl DefaultModelPort {
             base_url,
             stream: true,
             max_tokens: Some(1024),
+            thinking_budget_tokens: None,
         })
     }
 

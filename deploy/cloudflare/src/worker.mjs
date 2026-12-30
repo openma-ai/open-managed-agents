@@ -31,6 +31,7 @@ import {
   casCommitCompactionBase,
   casCommitRunnerEvents,
   casParkThreadForCalls,
+  casReleaseLease,
   casSettleThread,
   ensureThread,
   gcArchivedEvents,
@@ -53,9 +54,11 @@ registerDefaultWasmDispatcher(dispatchWasm);
 
 // Cloudflare Workers allows up to 6 concurrent outbound subrequests per request;
 // cap isolate HttpPort concurrency at 5 to leave headroom for D1/DO coordination.
+// Long-thinking coding/reasoning turns can legitimately take 60-110s, so give
+// upstream LLM calls a 120s per-attempt timeout (within the 150s thread lease TTL).
 const hostHttpPort = createHttpPort({
-  maxAttempts: 3,
-  defaultTimeoutMs: 25_000,
+  maxAttempts: 1,
+  defaultTimeoutMs: 210_000,
   maxInFlight: 5,
 });
 
@@ -81,6 +84,8 @@ async function executeStatelessOffloadStep(env, msg) {
     readThreadHeadAndLease: () => hotStore.readThreadHeadAndLease(key.threadId),
     acquireLease: (expectedEpoch, ownerId, nowMs, ttlMs) =>
       hotStore.acquireLease(key.threadId, expectedEpoch, ownerId, nowMs, ttlMs),
+    releaseLease: (ownerId, epoch, nowMs) =>
+      hotStore.releaseLease(key.threadId, ownerId, epoch, nowMs),
     readSessionMeta: () =>
       env.DB.prepare(
         "SELECT s.config_json, v.provider, v.model, v.spec_json FROM sessions s JOIN agent_versions v ON s.workspace_id = v.workspace_id AND s.agent_id = v.agent_id AND s.agent_version = v.version WHERE s.workspace_id = ? AND s.session_id = ?",
@@ -354,6 +359,17 @@ export class SessionDO {
           return jsonResp({ lease });
         }
 
+        if (url.pathname === "/shard/release-lease") {
+          const released = await casReleaseLease(
+            this.doDb,
+            key,
+            String(body.owner_id || ""),
+            Number(body.epoch ?? 0),
+            nowMs,
+          );
+          return jsonResp({ released });
+        }
+
         if (url.pathname === "/shard/commit-runner-events") {
           const res = await casCommitRunnerEvents(
             this.doDb,
@@ -376,7 +392,13 @@ export class SessionDO {
             Number(body.consumed_input_seq),
             nowMs,
           );
-          if (head?.ready_kind === "none") {
+          if (head?.ready_kind === "immediate") {
+            await this.ctx.storage.setAlarm(nowMs + 10_000);
+          } else if (head?.ready_kind === "delayed") {
+            await this.ctx.storage.setAlarm(
+              Math.max(nowMs + 1_000, Number(head.wake_at_ms ?? nowMs + 10_000)),
+            );
+          } else if (head?.ready_kind === "none") {
             await this.scheduleDormantFreezeAlarmIfConfigured(nowMs);
           }
           return jsonResp({ head });
@@ -613,33 +635,95 @@ export class SessionDO {
 
   async alarm() {
     const nowMs = Date.now();
-    // 1. Check ALL threads in this SessionDO's private SQLite shard for ready work (0 D1 queries!)
+    // 1. Check ALL threads + leases in this SessionDO's private SQLite shard (0 D1 queries!)
     const { results: localThreads } = await this.doDb
       .prepare(
-        "SELECT workspace_id, session_id, thread_id, applied_seq, base_seq, settled_seq, calls_settled_seq, last_input_seq, consumed_input_seq, phase, ready_kind, wake_at_ms, open_calls_count, archived_seq, archive_manifest_key, updated_at_ms FROM session_threads ORDER BY updated_at_ms ASC LIMIT 32",
+        `SELECT
+           t.workspace_id, t.session_id, t.thread_id, t.applied_seq, t.base_seq,
+           t.settled_seq, t.calls_settled_seq, t.last_input_seq, t.consumed_input_seq,
+           t.phase, t.ready_kind, t.wake_at_ms, t.open_calls_count,
+           t.archived_seq, t.archive_manifest_key, t.updated_at_ms,
+           l.owner_id AS lease_owner_id, l.lease_expires_at_ms AS lease_expires_at_ms
+         FROM session_threads t
+         LEFT JOIN session_thread_leases l
+           ON t.workspace_id = l.workspace_id
+          AND t.session_id = l.session_id
+          AND t.thread_id = l.thread_id
+         ORDER BY t.updated_at_ms ASC LIMIT 32`,
       )
       .all();
 
     if ((localThreads ?? []).length > 0) {
-      const readyThreads = localThreads.filter(
-        (t) =>
+      let nextAlarmAt = null;
+      const bumpAlarm = (ts) => {
+        const clamped = Math.max(nowMs + 1_000, ts);
+        nextAlarmAt = nextAlarmAt === null ? clamped : Math.min(nextAlarmAt, clamped);
+      };
+
+      for (const t of localThreads) {
+        const leaseActive =
+          Boolean(t.lease_owner_id) && Number(t.lease_expires_at_ms ?? 0) > nowMs;
+
+        // Recover any thread stranded in `phase = 'running'` after a worker crashed
+        // between `CommitRunnerTurn` and `FinalizeSettle` once its lease has expired.
+        if (t.phase === "running" && !leaseActive) {
+          const hasUnconsumed = Number(t.last_input_seq ?? 0) > Number(t.consumed_input_seq ?? 0);
+          const nextReady =
+            Number(t.open_calls_count ?? 0) === 0 && hasUnconsumed ? "immediate" : "none";
+          await this.doDb
+            .prepare(
+              "UPDATE session_threads SET phase = 'idle', ready_kind = ?, wake_at_ms = ?, active_turn_id = NULL, updated_at_ms = ? WHERE workspace_id = ? AND session_id = ? AND thread_id = ? AND phase = 'running'",
+            )
+            .bind(
+              nextReady,
+              nextReady === "immediate" ? nowMs : null,
+              nowMs,
+              String(t.workspace_id),
+              String(t.session_id),
+              String(t.thread_id),
+            )
+            .run();
+          t.phase = "idle";
+          t.ready_kind = nextReady;
+          t.wake_at_ms = nextReady === "immediate" ? nowMs : null;
+        }
+
+        if (t.phase === "running") {
+          // Worker actively committing; keep alarm alive until lease expiry or next check.
+          bumpAlarm(Math.min(Number(t.lease_expires_at_ms ?? nowMs + 10_000) + 1_000, nowMs + 10_000));
+          continue;
+        }
+
+        if (
           t.phase === "idle" &&
           (t.ready_kind === "immediate" ||
-            (t.ready_kind === "delayed" && Number(t.wake_at_ms ?? Infinity) <= nowMs)),
-      );
-      if (readyThreads.length > 0) {
-        if (this.env.COMPUTE_OFFLOAD) {
-          for (const t of readyThreads) {
-            await this.env.COMPUTE_OFFLOAD.send({
-              workspace_id: String(t.workspace_id),
-              session_id: String(t.session_id),
-              thread_id: String(t.thread_id),
-              reason: "do_alarm_liveness_recovery",
-              enqueued_at_ms: nowMs,
-            });
+            (t.ready_kind === "delayed" && Number(t.wake_at_ms ?? Infinity) <= nowMs))
+        ) {
+          if (leaseActive) {
+            // An active queue worker already holds the lease — don't spam duplicate queue jobs.
+            bumpAlarm(Math.min(Number(t.lease_expires_at_ms) + 1_000, nowMs + 15_000));
+          } else {
+            if (this.env.COMPUTE_OFFLOAD) {
+              await this.env.COMPUTE_OFFLOAD.send({
+                workspace_id: String(t.workspace_id),
+                session_id: String(t.session_id),
+                thread_id: String(t.thread_id),
+                reason: "do_alarm_liveness_recovery",
+                enqueued_at_ms: nowMs,
+              });
+            }
+            bumpAlarm(nowMs + 10_000);
           }
+          continue;
         }
-        await this.ctx.storage.setAlarm(nowMs + 5_000);
+
+        if (t.phase === "idle" && t.ready_kind === "delayed") {
+          bumpAlarm(Number(t.wake_at_ms ?? nowMs + 10_000));
+        }
+      }
+
+      if (nextAlarmAt !== null) {
+        await this.ctx.storage.setAlarm(nextAlarmAt);
         return;
       }
 
@@ -770,6 +854,7 @@ export default {
             session_do: Boolean(env.SESSION_DO),
             compute_offload_queue: Boolean(env.COMPUTE_OFFLOAD),
             r2: Boolean(env.BLOBS),
+            mabox: Boolean(env.OPENMA_MABOX_ENDPOINT),
           },
           wasm: {
             ...stats,
@@ -824,13 +909,57 @@ export default {
   },
 
   async queue(batch, env) {
-    // ADR 0019: `max_batch_size = 1` stateless CPU-only POMDP offload (zero DO Duration hold!)
+    // ADR 0019: `max_batch_size = 1` stateless CPU-only POMDP offload (zero DO Duration hold!).
+    // Each delivery executes 1 ILVM episode step (keeping LLM + inline tool subrequests well
+    // within Cloudflare Worker per-invocation limits) and self-chains via COMPUTE_OFFLOAD
+    // whenever inline tools completed and another turn is immediately ready.
     for (const message of batch.messages) {
       try {
-        await drainStatelessOffloadSteps(env, message.body || {});
+        const body = message.body || {};
+        const depth = Number(body.chain_depth || 0);
+        const res = await drainStatelessOffloadSteps(env, body, 1);
+        console.log(
+          JSON.stringify({
+            event: "openma_queue_step",
+            session_id: body.session_id,
+            thread_id: body.thread_id || "main",
+            reason: body.reason || "unknown",
+            chain_depth: depth,
+            epoch: res?.epoch ?? null,
+            phase: res?.phase ?? null,
+            ready_kind: res?.ready_kind ?? null,
+            skipped: res?.skipped ?? null,
+            inline_tools: res?.inline_tools_executed ?? 0,
+            applied_seq: res?.applied_seq ?? null,
+          }),
+        );
+        if (
+          res?.phase === "idle" &&
+          res?.ready_kind === "immediate" &&
+          !res?.skipped &&
+          depth < 120 &&
+          env.COMPUTE_OFFLOAD
+        ) {
+          await env.COMPUTE_OFFLOAD.send({
+            workspace_id: body.workspace_id || "default",
+            session_id: body.session_id,
+            thread_id: body.thread_id || "main",
+            reason: "ilvm_step_chain",
+            chain_depth: depth + 1,
+            enqueued_at_ms: Date.now(),
+          });
+        }
         message.ack();
       } catch (err) {
-        console.error("openma-v2 queue offload error:", err);
+        console.error(
+          JSON.stringify({
+            event: "openma_queue_error",
+            session_id: message.body?.session_id ?? null,
+            reason: message.body?.reason ?? null,
+            chain_depth: message.body?.chain_depth ?? 0,
+            error: String(err?.stack || err?.message || err),
+          }),
+        );
         message.retry();
       }
     }

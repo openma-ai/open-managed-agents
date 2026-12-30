@@ -395,9 +395,12 @@ export async function runHarborTrial({
                 name: `Harbor Eval Agent (${task.id})`,
                 provider: agentProvider,
                 model: agentModel,
-                system_prompt:
+                system:
                   agentSystemPrompt ||
-                  "You are solving a Harbor benchmark task inside the /workspace directory. Use bash/read_file/write_file tools to inspect files, implement the solution, and verify your changes.",
+                  "You are solving a Harbor benchmark task inside the workspace directory. Use read_file, write_file, list_dir, and bash tools to inspect files, implement the solution, verify your changes, and then reply concisely.",
+                spec: {
+                  shield_level: "Standard",
+                },
               }),
             });
             if (!agtRes.ok) {
@@ -415,6 +418,7 @@ export async function runHarborTrial({
                 config: {
                   shield_level: "Standard",
                   max_steps: 24,
+                  max_session_steps: 24,
                   harbor_trial_id: trialId,
                   harbor_task_id: task.id,
                 },
@@ -451,11 +455,19 @@ export async function runHarborTrial({
                 const page = await evsRes.json();
                 const list = Array.isArray(page.data) ? page.data : [];
                 const hasIdle = list.some((e) => e.event_type === "session.status_idle");
-                const hasTermErr = list.some((e) => e.event_type === "session.status_terminated");
+                const termErrEv = list.find(
+                  (e) =>
+                    e.event_type === "session.status_terminated" ||
+                    (e.event_type === "session.error" &&
+                      e.payload?.retry_status?.type === "terminal"),
+                );
                 if (hasIdle) {
                   return { kind: "StartAndWaitAgentOk", value: "Settled" };
                 }
-                if (hasTermErr) {
+                if (termErrEv) {
+                  lastError =
+                    termErrEv.payload?.message ||
+                    `Session terminated with ${termErrEv.event_type}`;
                   return { kind: "StartAndWaitAgentOk", value: "Failed" };
                 }
               }
