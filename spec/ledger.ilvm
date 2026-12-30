@@ -250,6 +250,15 @@ obligation INV-S27 {
   anti_vacuity: "matter_bridge_ilvm_anti_vacuity_and_ambiguous_post_wakes_cold_hibernation_without_duplicate_spam",
 }
 
+obligation INV-S28 {
+  category: Safety,
+  description: "ACP Bidirectional Session Bridge FSM enforces strict initialize-before-session ordering, single active session/prompt per session, permission-gated at-most-once client fs/terminal execution across Cold Hibernation wake retries, sticky cancel race safety, and absorbing Closed teardown",
+  formal: "`active_prompts <= 1`; `(phase != Uninitialized && phase != Closed) => initialized`; `session_bound => initialized`; `((phase == ExecutingClientTool) => (active_prompts == 1 && permission_granted && !tool_executed && !tool_ambiguous && !wake_pending && closed_rank == 0)) && (tool_executed => permission_granted)`; `closed_rank <= 1 && ((phase == Closed) <=> (closed_rank == 1))`; `PROVED_UNBOUNDED` via Z3 k-induction + untruncated cross-ring composes (`4,290` & `10,530` states)",
+  modules: ["bonds/acp-bridge/src/generated/acp_session_bridge_v1.rs", "bonds/acp-bridge/src/generated/acp_session_bridge_v1_tokio.rs", "bonds/acp-bridge/src/server.rs"],
+  gate: "Slot 2 (ILVM BFS 130 states, 384 edges, 7/7 checkpoints + Mutate 10/10 100% + Z3 k-Induction PROVED_UNBOUNDED + Compose AcpSessionBridge x SseStreamServer 4,290 & AcpSessionBridge x EpisodeStep 10,530 states) + ACP Concurrent Prompt, Cancel-vs-Permission Race & Wake-Retry E2E",
+  anti_vacuity: "acp_bridge_ilvm_enforces_init_order_single_prompt_cancel_vs_permission_race_and_wake_retry",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -491,6 +500,15 @@ obligation INV-L27 {
   modules: ["bonds/matter/src/generated/matter_channel_bridge_v1.rs", "bonds/matter/src/generated/matter_channel_bridge_v1_tokio.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 19 states, 34 edges, untruncated)",
   anti_vacuity: "matter_bridge_ilvm_anti_vacuity_and_ambiguous_post_wakes_cold_hibernation_without_duplicate_spam",
+}
+
+obligation INV-L28 {
+  category: Liveness,
+  description: "Every sticky ACP session/cancel request eventually terminates the active prompt cleanly to SessionBound or Closed, and every transitional prompt, permission, client-tool, wake, or cancel phase settles cleanly",
+  formal: "Weak fairness: `cancel_requested ~> (phase == SessionBound || phase == Closed)` and `(phase == StartingPrompt || phase == AwaitingPermission || phase == ExecutingClientTool || phase == WakingSession || phase == Cancelling) ~> (phase == PromptActive || phase == WakeNeedsRetry || phase == SessionBound || phase == Closed)`",
+  modules: ["bonds/acp-bridge/src/generated/acp_session_bridge_v1.rs", "bonds/acp-bridge/src/generated/acp_session_bridge_v1_tokio.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 130 states, 384 edges, untruncated)",
+  anti_vacuity: "acp_bridge_ilvm_enforces_init_order_single_prompt_cancel_vs_permission_race_and_wake_retry",
 }
 
 obligation INV-SEC1 {

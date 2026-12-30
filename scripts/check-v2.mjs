@@ -381,6 +381,20 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/acp_session_bridge.ilvm",
+    emitArgs: ["--emit", "rust", "--adapter", "tokio", "--core-import", "crate::generated::acp_session_bridge_v1"],
+    files: [
+      {
+        committed: "bonds/acp-bridge/src/generated/acp_session_bridge_v1.rs",
+        generatedFile: "acp_session_bridge_v1.rs",
+      },
+      {
+        committed: "bonds/acp-bridge/src/generated/acp_session_bridge_v1_tokio.rs",
+        generatedFile: "acp_session_bridge_v1_tokio.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/console/console_session_stream.ilvm",
     emitArgs: ["--emit", "ts", "--adapter", "effect"],
     files: [
@@ -812,6 +826,20 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/thread_event_log.ilvm",
       200000,
       "(a.external_calls <= 1 && ((a.phase == Settled) => (a.settled_rank == 1))) && ((b.phase == Terminated) => (b.lease == Free && b.open_calls == 0))",
+    );
+    runComposeProof(
+      "OuterBond: AcpSessionBridge x SseStreamServer",
+      "spec/protocols/bonds/acp_session_bridge.ilvm",
+      "spec/protocols/bonds/sse_stream_server.ilvm",
+      20000,
+      "(a.active_prompts <= 1 && (a.tool_executed => a.permission_granted) && ((a.phase == Closed) => a.closed_rank == 1)) && (((b.mode == LiveTail && (b.phase == DrainingBacklog || b.phase == LiveTailing)) => b.subscribed) && (b.closed_rank <= 1))",
+    );
+    runComposeProof(
+      "Cross-Ring: AcpSessionBridge x EpisodeStep",
+      "spec/protocols/bonds/acp_session_bridge.ilvm",
+      "spec/protocols/kernel/episode_step.ilvm",
+      50000,
+      "(a.active_prompts <= 1 && (a.tool_executed => a.permission_granted) && ((a.phase == Closed) => a.closed_rank == 1)) && ((b.phase == Settled || b.phase == ParkedForCalls || b.phase == Interrupted) => (b.lease == Free))",
     );
     runStrictAgNegativeProof();
 

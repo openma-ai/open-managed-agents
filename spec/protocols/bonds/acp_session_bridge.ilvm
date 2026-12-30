@@ -1,0 +1,389 @@
+// Open Managed Agents v2 — ACP Bidirectional Session Bridge Protocol (Ring 0 SSoT)
+//
+// Outer ACP Bond protocol (`bonds/acp-bridge`, strictly outside the 16+2 Pure Kernel schema).
+// Compiled zero-drift to `bonds/acp-bridge/src/generated/acp_session_bridge_v1{,_tokio}.rs`.
+//
+// Guarantees (`INV-S28`, `INV-L28`):
+//   - Strict Lifecycle Ordering (`INV_ACP_INIT_ORDER`): session binding and prompts require
+//     completed `initialize`; stdin EOF / shutdown (`Closed`, `closed_rank == 1`) is absorbing.
+//   - Single Active Prompt Per Session (`INV_ACP_SINGLE_ACTIVE_PROMPT`): at most one `session/prompt`
+//     is in flight per session (`active_prompts <= 1`), eliminating concurrent prompt/cancel clobber.
+//   - Permission-Gated At-Most-Once Client Tool Execution (`INV_ACP_EXEC_NEEDS_PERMISSION`,
+//     `INV_ACP_WAKE_CONSISTENCY`): `fs/*` and `terminal/*` client tools can NEVER run after
+//     permission denial or `session/cancel`; wake-append retries (`WakeNeedsRetry`) only retry
+//     the idempotent `user.custom_tool_result` append without re-prompting or re-executing tools.
+//   - Race-Free Cancellation Liveness (`INV_ACP_CANCEL_CONSERVATION`, `INV_ACP_L_CANCEL_SETTLES`):
+//     sticky `cancel_requested` is never dropped across async gaps and always settles cleanly to
+//     `SessionBound` or `Closed` even when `append_cancel_interrupt` fails transiently/ambiguously.
+
+module acp_session_bridge version 1
+
+type PromptReceipt = opaque
+type ToolOutcome   = opaque
+
+type BridgePhase = enum {
+  Uninitialized,
+  Initialized,
+  SessionBound,
+  StartingPrompt,
+  PromptActive,
+  AwaitingPermission,
+  ExecutingClientTool,
+  WakingSession,
+  WakeNeedsRetry,
+  Cancelling,
+  Closed,
+}
+
+type PermissionVerdict = enum {
+  Allow,
+  Deny,
+  Cancelled,
+}
+
+type TurnOutcome = enum {
+  IdleOutcome,
+  EndTurn,
+  CancelledTurn,
+  FailedTurn,
+}
+
+state AcpSessionBridge {
+  phase: BridgePhase = Uninitialized,
+  initialized: bool = false,
+  session_bound: bool = false,
+  active_prompts: u64 = 0,
+  cancel_requested: bool = false,
+  permission_granted: bool = false,
+  tool_executed: bool = false,
+  tool_ambiguous: bool = false,
+  wake_pending: bool = false,
+  last_outcome: TurnOutcome = IdleOutcome,
+  monotonic closed_rank: u64 = 0,
+  prompt_receipt: option<PromptReceipt> = None,
+  pending_tool_outcome: option<ToolOutcome> = None,
+}
+
+effects {
+  mutating init_handshake() -> bool;
+  mutating bind_session() -> bool;
+  mutating submit_prompt_event() -> PromptReceipt;
+  mutating request_client_permission() -> PermissionVerdict;
+  mutating execute_client_tool() -> ToolOutcome;
+  mutating append_tool_result_wake(outcome: option<ToolOutcome>, is_ambiguous: bool) -> bool;
+  mutating append_cancel_interrupt() -> bool;
+}
+
+invariant INV_ACP_SINGLE_ACTIVE_PROMPT
+  "At most one session/prompt turn is active per ACP session at any instant" {
+  active_prompts <= 1
+}
+
+invariant INV_ACP_INIT_ORDER
+  "Session binding and active prompts strictly require completed initialize and open transport" {
+  ((phase != Uninitialized && phase != Closed) => initialized)
+    && (session_bound => initialized)
+    && ((active_prompts == 1) => (initialized && session_bound && closed_rank == 0))
+}
+
+invariant INV_ACP_EXEC_NEEDS_PERMISSION
+  "Client tool execution strictly requires prior permission grant, open transport, and no prior execution" {
+  ((phase == ExecutingClientTool)
+      => (active_prompts == 1 && permission_granted && !tool_executed && !tool_ambiguous && !wake_pending && closed_rank == 0))
+    && (tool_executed => permission_granted)
+}
+
+invariant INV_ACP_WAKE_CONSISTENCY
+  "Cold-hibernation wake and receipt-only retry preserve exact tool outcome and ambiguity causality" {
+  ((phase == WakingSession || phase == WakeNeedsRetry)
+      => (active_prompts == 1
+          && wake_pending
+          && closed_rank == 0
+          && (tool_executed == permission_granted)
+          && (tool_ambiguous => (tool_executed && pending_tool_outcome == None))
+          && ((tool_executed && !tool_ambiguous) => pending_tool_outcome != None)
+          && (!tool_executed => (!tool_ambiguous && pending_tool_outcome == None))))
+    && (wake_pending => (phase == WakingSession || phase == WakeNeedsRetry || phase == Cancelling))
+}
+
+invariant INV_ACP_CANCEL_CONSERVATION
+  "Sticky cancel_requested only exists on an active open prompt and strictly guards Cancelling" {
+  (cancel_requested
+      => (active_prompts == 1
+          && closed_rank == 0
+          && (phase == PromptActive
+              || phase == AwaitingPermission
+              || phase == ExecutingClientTool
+              || phase == WakingSession
+              || phase == WakeNeedsRetry
+              || phase == Cancelling)))
+    && ((phase == Cancelling) => (cancel_requested && active_prompts == 1 && closed_rank == 0))
+}
+
+invariant INV_ACP_CLOSED_ABSORBING
+  "Closed matches monotonic closed_rank == 1 and permanently clears all active turn and tool state" {
+  closed_rank <= 1
+    && ((phase == Closed)
+        => (closed_rank == 1
+            && active_prompts == 0
+            && !cancel_requested
+            && !permission_granted
+            && !tool_executed
+            && !tool_ambiguous
+            && !wake_pending
+            && prompt_receipt == None
+            && pending_tool_outcome == None))
+    && ((closed_rank == 1) => (phase == Closed))
+}
+
+invariant INV_ACP_PHASE_STRUCTURE
+  "Every phase preserves strict flag, receipt, and option consistency for unbounded k-induction" {
+  ((phase == Uninitialized)
+      => (!initialized && !session_bound && active_prompts == 0 && !cancel_requested && !permission_granted && !tool_executed && !tool_ambiguous && !wake_pending && prompt_receipt == None && pending_tool_outcome == None && closed_rank == 0))
+    && ((phase == Initialized)
+        => (initialized && !session_bound && active_prompts == 0 && !cancel_requested && !permission_granted && !tool_executed && !tool_ambiguous && !wake_pending && prompt_receipt == None && pending_tool_outcome == None && closed_rank == 0))
+    && ((phase == SessionBound)
+        => (initialized && session_bound && active_prompts == 0 && !cancel_requested && !permission_granted && !tool_executed && !tool_ambiguous && !wake_pending && prompt_receipt == None && pending_tool_outcome == None && closed_rank == 0))
+    && ((phase == StartingPrompt)
+        => (initialized && session_bound && active_prompts == 1 && !cancel_requested && !permission_granted && !tool_executed && !tool_ambiguous && !wake_pending && prompt_receipt == None && pending_tool_outcome == None && closed_rank == 0))
+    && ((phase == PromptActive)
+        => (initialized && session_bound && active_prompts == 1 && !permission_granted && !tool_executed && !tool_ambiguous && !wake_pending && prompt_receipt != None && pending_tool_outcome == None && closed_rank == 0))
+    && ((phase == AwaitingPermission)
+        => (initialized && session_bound && active_prompts == 1 && !permission_granted && !tool_executed && !tool_ambiguous && !wake_pending && prompt_receipt != None && pending_tool_outcome == None && closed_rank == 0))
+    && ((phase == ExecutingClientTool) => (prompt_receipt != None && pending_tool_outcome == None))
+    && ((phase == WakingSession || phase == WakeNeedsRetry) => (prompt_receipt != None))
+    && ((phase == Cancelling) => (prompt_receipt != None))
+}
+
+eventually weak_fair INV_ACP_L_CANCEL_SETTLES
+  "Every session/cancel request eventually terminates the active prompt cleanly to SessionBound or Closed" {
+  cancel_requested ~> (phase == SessionBound || phase == Closed)
+}
+
+eventually weak_fair INV_ACP_L_TRANSITIONS_SETTLE
+  "Every transitional prompt, permission, client-tool, wake, or cancel phase eventually settles cleanly" {
+  (phase == StartingPrompt
+    || phase == AwaitingPermission
+    || phase == ExecutingClientTool
+    || phase == WakingSession
+    || phase == Cancelling)
+    ~> (phase == PromptActive || phase == WakeNeedsRetry || phase == SessionBound || phase == Closed)
+}
+
+// 1. ACP `initialize` handshake (strictly once before session operations).
+flow initialize_bridge() requires phase == Uninitialized && !initialized && closed_rank == 0 {
+  @init_handshake
+  let _ok = perform init_handshake() on {
+    Rejected => {
+      return Err("initialize_rejected");
+    }
+    Ambiguous => {
+      return Err("initialize_ambiguous");
+    }
+  };
+  initialized = true;
+  phase = Initialized;
+  return Ok();
+}
+
+// 2. Bind or rebind a session via `session/new`, `session/load`, or `session/resume` while idle.
+flow bind_session_slot() requires (phase == Initialized || phase == SessionBound) && initialized && active_prompts == 0 && closed_rank == 0 {
+  @bind_session
+  let _ok = perform bind_session() on {
+    Rejected => {
+      return Err("bind_session_rejected");
+    }
+    Ambiguous => {
+      return Err("bind_session_ambiguous");
+    }
+  };
+  session_bound = true;
+  phase = SessionBound;
+  return Ok();
+}
+
+// 3. Begin a single `session/prompt` turn (`active_prompts` 0 -> 1) and append `user.message`.
+flow start_prompt() requires phase == SessionBound && initialized && session_bound && active_prompts == 0 && !cancel_requested && !permission_granted && !tool_executed && !tool_ambiguous && !wake_pending && closed_rank == 0 {
+  active_prompts = active_prompts + 1;
+  phase = StartingPrompt;
+
+  @submit_prompt
+  let receipt = perform submit_prompt_event() on {
+    Rejected => {
+      active_prompts = 0;
+      last_outcome = FailedTurn;
+      phase = SessionBound;
+      return Err("prompt_append_rejected");
+    }
+    Ambiguous => {
+      active_prompts = 0;
+      last_outcome = FailedTurn;
+      phase = SessionBound;
+      return Err("prompt_append_ambiguous");
+    }
+  };
+  prompt_receipt = Some(receipt);
+  phase = PromptActive;
+  return Ok();
+}
+
+// 4. Cold Hibernation step 1: request client permission via `session/request_permission` (or cached rule).
+flow request_permission() requires phase == PromptActive && active_prompts == 1 && !cancel_requested && !permission_granted && !tool_executed && !tool_ambiguous && !wake_pending && closed_rank == 0 {
+  phase = AwaitingPermission;
+
+  @req_perm
+  let verdict = perform request_client_permission() on {
+    Rejected => {
+      wake_pending = true;
+      phase = WakingSession;
+      return Err("permission_request_rejected_deny");
+    }
+    Ambiguous => {
+      wake_pending = true;
+      phase = WakingSession;
+      return Err("permission_request_ambiguous_deny");
+    }
+  };
+
+  if verdict == Allow {
+    permission_granted = true;
+    phase = ExecutingClientTool;
+    return Ok();
+  } else {
+    if verdict == Cancelled {
+      cancel_requested = true;
+      phase = Cancelling;
+      return Ok();
+    } else {
+      wake_pending = true;
+      phase = WakingSession;
+      return Ok();
+    }
+  }
+}
+
+// 5. Cold Hibernation step 2: execute approved client tool (`fs/*` or `terminal/*`) AT MOST ONCE.
+flow execute_approved_tool() requires phase == ExecutingClientTool && active_prompts == 1 && permission_granted && !cancel_requested && !tool_executed && !tool_ambiguous && !wake_pending && closed_rank == 0 {
+  @exec_tool
+  let out = perform execute_client_tool() on {
+    Rejected => {
+      tool_executed = true;
+      tool_ambiguous = true;
+      wake_pending = true;
+      phase = WakingSession;
+      return Err("client_tool_rejected_record_ambiguous");
+    }
+    Ambiguous => {
+      tool_executed = true;
+      tool_ambiguous = true;
+      wake_pending = true;
+      phase = WakingSession;
+      return Err("client_tool_ambiguous_record_ambiguous");
+    }
+  };
+  tool_executed = true;
+  pending_tool_outcome = Some(out);
+  wake_pending = true;
+  phase = WakingSession;
+  return Ok();
+}
+
+// 6. Cold Hibernation step 3: append `user.custom_tool_result` wake (or retry wake ONLY without re-executing tool).
+flow wake_hibernated_session() requires (phase == WakingSession || phase == WakeNeedsRetry) && active_prompts == 1 && wake_pending && !cancel_requested && closed_rank == 0 {
+  phase = WakingSession;
+
+  @wake_session
+  let _ok = perform append_tool_result_wake(pending_tool_outcome, tool_ambiguous) on {
+    Rejected => {
+      phase = WakeNeedsRetry;
+      return Err("wake_append_rejected_retry_only");
+    }
+    Ambiguous => {
+      phase = WakeNeedsRetry;
+      return Err("wake_append_ambiguous_retry_only");
+    }
+  };
+  permission_granted = false;
+  tool_executed = false;
+  tool_ambiguous = false;
+  wake_pending = false;
+  pending_tool_outcome = None;
+  phase = PromptActive;
+  return Ok();
+}
+
+// 7. Settle active prompt cleanly on `session.status_idle` or `session.error`.
+flow complete_prompt_turn() requires phase == PromptActive && active_prompts == 1 && !cancel_requested && !permission_granted && !tool_executed && !tool_ambiguous && !wake_pending && closed_rank == 0 {
+  active_prompts = 0;
+  prompt_receipt = None;
+  last_outcome = EndTurn;
+  phase = SessionBound;
+  return Ok();
+}
+
+// 8. Latch sticky `session/cancel` notification on any open active prompt state.
+flow request_cancel() requires (phase == PromptActive || phase == AwaitingPermission || phase == ExecutingClientTool || phase == WakingSession || phase == WakeNeedsRetry) && active_prompts == 1 && !cancel_requested && closed_rank == 0 {
+  cancel_requested = true;
+  return Ok();
+}
+
+// 9. Execute cancellation: emit `user.interrupt` and deterministically return to `SessionBound`.
+flow execute_cancel() requires (phase == Cancelling || (cancel_requested && (phase == PromptActive || phase == AwaitingPermission || phase == ExecutingClientTool || phase == WakingSession || phase == WakeNeedsRetry))) && active_prompts == 1 && cancel_requested && closed_rank == 0 {
+  phase = Cancelling;
+
+  @cancel_interrupt
+  let _ok = perform append_cancel_interrupt() on {
+    Rejected => {
+      active_prompts = 0;
+      cancel_requested = false;
+      permission_granted = false;
+      tool_executed = false;
+      tool_ambiguous = false;
+      wake_pending = false;
+      prompt_receipt = None;
+      pending_tool_outcome = None;
+      last_outcome = CancelledTurn;
+      phase = SessionBound;
+      return Err("cancel_interrupt_rejected_local_abort");
+    }
+    Ambiguous => {
+      active_prompts = 0;
+      cancel_requested = false;
+      permission_granted = false;
+      tool_executed = false;
+      tool_ambiguous = false;
+      wake_pending = false;
+      prompt_receipt = None;
+      pending_tool_outcome = None;
+      last_outcome = CancelledTurn;
+      phase = SessionBound;
+      return Err("cancel_interrupt_ambiguous_local_abort");
+    }
+  };
+  active_prompts = 0;
+  cancel_requested = false;
+  permission_granted = false;
+  tool_executed = false;
+  tool_ambiguous = false;
+  wake_pending = false;
+  prompt_receipt = None;
+  pending_tool_outcome = None;
+  last_outcome = CancelledTurn;
+  phase = SessionBound;
+  return Ok();
+}
+
+// 10. Absorbing transport close (stdin EOF / bridge shutdown).
+flow close_bridge() requires closed_rank == 0 && phase != Closed {
+  active_prompts = 0;
+  cancel_requested = false;
+  permission_granted = false;
+  tool_executed = false;
+  tool_ambiguous = false;
+  wake_pending = false;
+  prompt_receipt = None;
+  pending_tool_outcome = None;
+  phase = Closed;
+  closed_rank = closed_rank + 1;
+  return Ok();
+}
