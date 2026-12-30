@@ -101,7 +101,7 @@ jobs:
 
   docker-and-harbor:
     name: Live Docker, v1->v2 Migration & Harbor Evals
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -112,6 +112,12 @@ jobs:
           node-version: 22
       - name: Build openma-host binary
         run: cargo build -p openma-host
+      - name: Upload openma-host binary for Console Browser E2E
+        uses: actions/upload-artifact@v4
+        with:
+          name: openma-host-linux-x86_64
+          path: target/debug/openma-host
+          retention-days: 1
       - name: Run v1 -> v2 SQLite migration E2E
         run: node scripts/test-migrate-v1-to-v2.mjs
       - name: Pull alpine:3.20 & run live Docker/Host stress bench and Harbor E2E
@@ -143,6 +149,47 @@ jobs:
         run: pnpm --dir console typecheck
       - name: Build Console web shell
         run: pnpm --dir console build
+
+  console-browser-e2e:
+    name: Console v2 Real Browser E2E (Playwright Chromium)
+    needs: [docker-and-harbor]
+    runs-on: ubuntu-24.04
+    container: mcr.microsoft.com/playwright:v1.59.1-noble
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            console/pnpm-lock.yaml
+            console/e2e/pnpm-lock.yaml
+      - name: Download openma-host binary
+        uses: actions/download-artifact@v4
+        with:
+          name: openma-host-linux-x86_64
+          path: .ci-bin
+      - name: Build Console web bundle & install Playwright E2E dependencies
+        run: |
+          chmod +x .ci-bin/openma-host
+          pnpm --dir console install --frozen-lockfile
+          pnpm --dir console build
+          pnpm --dir console/e2e install --frozen-lockfile
+      - name: Run Playwright Chromium E2E against live SQLite openma-host
+        env:
+          OPENMA_HOST_BIN: ${{ github.workspace }}/.ci-bin/openma-host
+        run: pnpm --dir console/e2e test
+      - name: Upload Playwright failure report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: console/e2e/playwright-report
+          retention-days: 7
 
   postgres-and-mysql-oracle:
     name: Real PostgreSQL 16 & MySQL 8.0 Differential Oracle TCK
@@ -214,6 +261,7 @@ jobs:
       - wasm-cloud-conformance
       - docker-and-harbor
       - console-v2
+      - console-browser-e2e
       - postgres-and-mysql-oracle
       - macos-arm64
     steps:
