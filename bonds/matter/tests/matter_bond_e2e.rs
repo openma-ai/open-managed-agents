@@ -207,3 +207,146 @@ async fn matter_bridge_dedups_inbound_webhooks_and_wakes_cold_hibernation_on_rep
     assert!(second.is_empty());
     assert_eq!(client.replies.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn matter_bridge_ilvm_anti_vacuity_and_ambiguous_post_wakes_cold_hibernation_without_duplicate_spam() {
+    use openma_bond_matter::generated::matter_channel_bridge_v1 as mcb;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Anti-vacuity: generated ILVM invariants reject double external posts and receipt without post
+    let mut bad_double = mcb::MatterChannelBridge::<mcb::UnitOpaques>::initial();
+    bad_double.external_calls = 2;
+    assert_eq!(
+        mcb::check_state_invariants(&bad_double).unwrap_err().0,
+        "INV_MCB_AT_MOST_ONE_EXTERNAL_POST"
+    );
+
+    let mut bad_receipt = mcb::MatterChannelBridge::<mcb::UnitOpaques>::initial();
+    bad_receipt.direction = mcb::Direction::Outbound;
+    bad_receipt.phase = mcb::BridgePhase::WritingOkReceipt;
+    bad_receipt.external_calls = 1;
+    bad_receipt.external_receipt = None;
+    assert_eq!(
+        mcb::check_state_invariants(&bad_receipt).unwrap_err().0,
+        "INV_MCB_OUTBOUND_RECEIPT_NEEDS_POST"
+    );
+
+    // 2. Live E2E: external IM post times out ambiguously -> writes durable `status="ambiguous"`
+    //    `user.custom_tool_result`, wakes Cold Hibernation, and NEVER blindly re-posts on sweep!
+    struct TimeoutPlatformClient {
+        attempts: AtomicUsize,
+    }
+    #[async_trait]
+    impl MatterPlatformClient for TimeoutPlatformClient {
+        async fn post_reply(
+            &self,
+            _platform: &str,
+            _external_thread_id: &str,
+            _text: &str,
+        ) -> Result<String, String> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err("504 gateway timeout after HTTP POST".to_string())
+        }
+        async fn add_reaction(
+            &self,
+            _platform: &str,
+            _external_thread_id: &str,
+            _message_id: &str,
+            _emoji: &str,
+        ) -> Result<String, String> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err("504 gateway timeout".to_string())
+        }
+    }
+
+    let kernel_store = Arc::new(SqlxSqliteStorage::connect("sqlite::memory:").await.unwrap());
+    let matter_store = Arc::new(SqlxSqliteMatterStore::connect_in_memory().await.unwrap());
+    let client = Arc::new(TimeoutPlatformClient {
+        attempts: AtomicUsize::new(0),
+    });
+    let bridge = MatterChannelBridge::new(kernel_store.clone(), matter_store, client.clone());
+
+    let inbound = InboundMatterMessage {
+        workspace_id: "ws_amb".to_string(),
+        platform: "slack".to_string(),
+        external_thread_id: "C_OPS_99".to_string(),
+        external_msg_id: "ts_100".to_string(),
+        sender_id: "U_BOB".to_string(),
+        text: "Post release note".to_string(),
+        default_agent_id: "agt_ops".to_string(),
+        received_at_ms: 1_000,
+    };
+    let binding = match bridge.ingest_inbound_message(&inbound).await.unwrap() {
+        InboundOutcome::Appended { binding, .. } => binding,
+        other => panic!("expected Appended, got {other:?}"),
+    };
+    let key = ThreadKey::new(&binding.workspace_id, &binding.session_id, &binding.thread_id);
+    let lease = kernel_store
+        .acquire_lease(&key, 0, "ctrl-1", 1_100, 30_000)
+        .await
+        .unwrap();
+    let call_ev = NewEventInput {
+        event_id: "ev_call_amb".to_string(),
+        event_type: "agent.custom_tool_use".to_string(),
+        dedupe_key: Some("call_amb_1".to_string()),
+        payload: serde_json::json!({
+            "call_id": "call_amb_1",
+            "tool_name": "matter_reply",
+            "arguments": { "text": "Release v2 deployed" }
+        }),
+        is_user_input: false,
+        created_at_ms: 1_200,
+    };
+    let (h2, _) = kernel_store
+        .commit_runner_events(
+            &key,
+            "ctrl-1",
+            lease.epoch,
+            &[call_ev],
+            &ThreadHeadPatch {
+                expected_applied_seq: 1,
+                next_settled_seq: None,
+                next_calls_settled_seq: None,
+                next_consumed_input_seq: Some(1),
+                next_phase: "waiting_tools".to_string(),
+                next_ready_kind: "none".to_string(),
+                next_wake_at_ms: None,
+                next_open_calls_count: 1,
+                next_active_turn_id: Some("turn_amb".to_string()),
+                now_ms: 1_200,
+            },
+        )
+        .await
+        .unwrap();
+    kernel_store
+        .park_thread_for_calls(&key, "ctrl-1", lease.epoch, h2.applied_seq, 1, 1, 1_300)
+        .await
+        .unwrap();
+
+    // First sweep: external IM call times out -> records fail-closed `status="ambiguous"` receipt & wakes thread!
+    let first = bridge.dispatch_outbound_custom_tools(&key, 1_500).await.unwrap();
+    assert!(first.is_empty(), "ambiguous delivery must not report confirmed OK delivery");
+    assert_eq!(client.attempts.load(Ordering::SeqCst), 1);
+
+    let woke = kernel_store.read_head(&key).await.unwrap();
+    assert_eq!(woke.phase, "idle", "Cold Hibernation must wake on ambiguous receipt");
+    assert_eq!(woke.open_calls_count, 0);
+    assert_eq!(woke.ready_kind, "immediate");
+
+    let evs = kernel_store.list_thread_events(&key, 0).await.unwrap();
+    let amb_ev = evs
+        .iter()
+        .find(|e| e.event_type == "user.custom_tool_result")
+        .expect("must persist fail-closed ambiguous user.custom_tool_result");
+    assert_eq!(amb_ev.payload["call_id"], "call_amb_1");
+    assert_eq!(amb_ev.payload["status"], "ambiguous");
+
+    // Second sweep: MUST NOT blindly re-post duplicate Slack message (`external_calls == 1`)!
+    let second = bridge.dispatch_outbound_custom_tools(&key, 1_600).await.unwrap();
+    assert!(second.is_empty());
+    assert_eq!(
+        client.attempts.load(Ordering::SeqCst),
+        1,
+        "Ambiguous outbound call must never blindly replay external IM post"
+    );
+}

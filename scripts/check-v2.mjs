@@ -367,6 +367,20 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/matter_channel_bridge.ilvm",
+    emitArgs: ["--emit", "rust", "--adapter", "tokio", "--core-import", "crate::generated::matter_channel_bridge_v1"],
+    files: [
+      {
+        committed: "bonds/matter/src/generated/matter_channel_bridge_v1.rs",
+        generatedFile: "matter_channel_bridge_v1.rs",
+      },
+      {
+        committed: "bonds/matter/src/generated/matter_channel_bridge_v1_tokio.rs",
+        generatedFile: "matter_channel_bridge_v1_tokio.rs",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/console/console_session_stream.ilvm",
     emitArgs: ["--emit", "ts", "--adapter", "effect"],
     files: [
@@ -791,6 +805,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/console/console_session_stream.ilvm",
       50000,
       "(((a.phase == LiveTailing) => (a.mode == LiveTail && a.subscribed && a.backlog_loaded && !a.lag_pending)) && ((a.phase == Closed) => (a.closed_rank == 1 && !a.subscribed))) && (((b.stream == Live) => (b.auth == Authenticated && b.reconnect_epoch >= 1)) && ((b.stream == Closed) => (b.closed_rank == 1)))",
+    );
+    runComposeProof(
+      "OuterBond: MatterChannelBridge x ThreadEventLog",
+      "spec/protocols/bonds/matter_channel_bridge.ilvm",
+      "spec/protocols/kernel/thread_event_log.ilvm",
+      200000,
+      "(a.external_calls <= 1 && ((a.phase == Settled) => (a.settled_rank == 1))) && ((b.phase == Terminated) => (b.lease == Free && b.open_calls == 0))",
     );
     runStrictAgNegativeProof();
 

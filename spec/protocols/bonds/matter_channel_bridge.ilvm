@@ -1,0 +1,269 @@
+// Open Managed Agents v2 — OpenMatter Bidirectional Channel Bridge Protocol (Ring 0 SSoT)
+//
+// Outer Channel Bond protocol (`bonds/matter`, strictly outside the 16+2 Pure Kernel schema).
+// Compiled zero-drift to `bonds/matter/src/generated/matter_channel_bridge_v1{,_tokio}.rs`.
+//
+// Guarantees (`INV-S27`, `INV-L27`):
+//   - Binding-Before-Ingress (`INV_MCB_INBOUND_NEEDS_BINDING`): inbound webhook messages resolve
+//     the idempotent `matter_channel_bindings` row and CMA session before appending `user.message`.
+//   - At-Most-Once External IM Delivery (`INV_MCB_AT_MOST_ONE_EXTERNAL_POST`): each outbound
+//     `agent.custom_tool_use` (`matter_reply` / `matter_react`) invokes the external IM API at most
+//     once (`external_calls <= 1`); EventLog receipt retries never re-post duplicate IM messages.
+//   - Fail-Closed Ambiguity Wakes Cold Hibernation (`INV_MCB_AMBIGUOUS_RECEIPT_CAUSALITY`):
+//     uncertain or failed external IM posts record a durable `status="ambiguous"` `user.custom_tool_result`
+//     so the POMDP Shield forbids blind replay and the parked session wakes instead of deadlocking.
+
+module matter_channel_bridge version 1
+
+type ChannelBinding  = opaque
+type ExternalReceipt = opaque
+
+type BridgePhase = enum {
+  Idle,
+  BindingChannel,
+  EnsuringSession,
+  AppendingInbound,
+  PostingExternal,
+  WritingOkReceipt,
+  ReceiptNeedsRetry,
+  WritingAmbiguousReceipt,
+  Settled,
+  FailedRetryable,
+}
+
+type Direction = enum {
+  Unset,
+  Inbound,
+  Outbound,
+}
+
+type AppendStatus = enum {
+  Appended,
+  Deduplicated,
+}
+
+type BridgeOutcome = enum {
+  Pending,
+  InboundAppended,
+  InboundDeduplicated,
+  OutboundDelivered,
+  OutboundRecordedAmbiguous,
+  FailedTransient,
+}
+
+state MatterChannelBridge {
+  phase: BridgePhase = Idle,
+  direction: Direction = Unset,
+  outcome: BridgeOutcome = Pending,
+  binding_ready: bool = false,
+  session_ready: bool = false,
+  outbound_ambiguous: bool = false,
+  receipt_committed: bool = false,
+  monotonic external_calls: u64 = 0,
+  monotonic settled_rank: u64 = 0,
+  binding: option<ChannelBinding> = None,
+  external_receipt: option<ExternalReceipt> = None,
+}
+
+effects {
+  mutating resolve_channel_binding() -> ChannelBinding;
+  mutating ensure_kernel_session(b: ChannelBinding) -> bool;
+  mutating append_inbound_event(b: ChannelBinding) -> AppendStatus;
+  mutating post_external_message() -> ExternalReceipt;
+  mutating append_outbound_ok_receipt(ext: option<ExternalReceipt>) -> bool;
+  mutating append_outbound_ambiguous_receipt() -> bool;
+}
+
+invariant INV_MCB_AT_MOST_ONE_EXTERNAL_POST
+  "Each outbound custom tool lifecycle invokes the external IM platform API at most once" {
+  external_calls <= 1
+}
+
+invariant INV_MCB_INBOUND_NEEDS_BINDING
+  "Inbound session ensure and event append strictly require a resolved channel binding" {
+  (phase == EnsuringSession || phase == AppendingInbound)
+    => (direction == Inbound && binding_ready && binding != None && external_calls == 0)
+}
+
+invariant INV_MCB_OUTBOUND_RECEIPT_NEEDS_POST
+  "Writing or retrying an OK outbound receipt strictly requires an external post receipt with zero ambiguity" {
+  (phase == WritingOkReceipt || phase == ReceiptNeedsRetry)
+    => (direction == Outbound && external_calls == 1 && external_receipt != None && !outbound_ambiguous && !receipt_committed)
+}
+
+invariant INV_MCB_AMBIGUOUS_RECEIPT_CAUSALITY
+  "WritingAmbiguousReceipt strictly follows an uncertain or failed external outbound post" {
+  (phase == WritingAmbiguousReceipt)
+    => (direction == Outbound && outbound_ambiguous && external_calls == 1 && external_receipt == None && !receipt_committed)
+}
+
+invariant INV_MCB_SETTLED_ABSORBING
+  "Settled matches monotonic settled_rank == 1 and always records a concrete terminal outcome" {
+  settled_rank <= 1
+    && ((phase == Settled) => (settled_rank == 1 && outcome != Pending && outcome != FailedTransient))
+    && ((settled_rank == 1) => (phase == Settled))
+}
+
+invariant INV_MCB_PHASE_STRUCTURE
+  "Idle, BindingChannel, PostingExternal, and FailedRetryable preserve strict direction and flag invariants" {
+  ((phase == Idle) => (direction == Unset && outcome == Pending && !binding_ready && binding == None && !session_ready && !outbound_ambiguous && !receipt_committed && external_calls == 0 && external_receipt == None && settled_rank == 0))
+    && ((phase == BindingChannel) => (direction == Inbound && !binding_ready && binding == None && !session_ready && external_calls == 0 && settled_rank == 0))
+    && ((phase == PostingExternal) => (direction == Outbound && external_calls == 0 && external_receipt == None && !outbound_ambiguous && !receipt_committed && settled_rank == 0))
+    && ((phase == FailedRetryable) => (outcome == FailedTransient && settled_rank == 0 && !receipt_committed))
+    && (binding_ready == (binding != None))
+    && ((direction == Inbound) => (external_calls == 0 && external_receipt == None && !outbound_ambiguous))
+    && ((direction == Outbound) => (!binding_ready && binding == None && !session_ready))
+}
+
+eventually weak_fair INV_MCB_L_SETTLES
+  "Every active inbound or outbound bridge flow eventually settles cleanly or yields FailedRetryable" {
+  (phase == BindingChannel || phase == EnsuringSession || phase == AppendingInbound || phase == PostingExternal || phase == WritingOkReceipt || phase == WritingAmbiguousReceipt)
+    ~> (phase == Settled || phase == ReceiptNeedsRetry || phase == FailedRetryable)
+}
+
+// Inbound webhook flow: resolve binding -> ensure kernel session/thread -> idempotent user.message append.
+flow ingest_inbound() requires phase == Idle && direction == Unset && settled_rank == 0 {
+  direction = Inbound;
+  phase = BindingChannel;
+
+  @resolve_binding
+  let b = perform resolve_channel_binding() on {
+    Rejected => {
+      phase = FailedRetryable;
+      outcome = FailedTransient;
+      return Err("binding_rejected");
+    }
+    Ambiguous => {
+      phase = FailedRetryable;
+      outcome = FailedTransient;
+      return Err("binding_ambiguous");
+    }
+  };
+  binding = Some(b);
+  binding_ready = true;
+  phase = EnsuringSession;
+
+  @ensure_session
+  let _s = perform ensure_kernel_session(b) on {
+    Rejected => {
+      phase = FailedRetryable;
+      outcome = FailedTransient;
+      return Err("session_ensure_rejected");
+    }
+    Ambiguous => {
+      phase = FailedRetryable;
+      outcome = FailedTransient;
+      return Err("session_ensure_ambiguous");
+    }
+  };
+  session_ready = true;
+  phase = AppendingInbound;
+
+  @append_inbound
+  let st = perform append_inbound_event(b) on {
+    Rejected => {
+      phase = FailedRetryable;
+      outcome = FailedTransient;
+      return Err("inbound_append_rejected");
+    }
+    Ambiguous => {
+      phase = FailedRetryable;
+      outcome = FailedTransient;
+      return Err("inbound_append_ambiguous");
+    }
+  };
+  receipt_committed = true;
+  if st == Deduplicated {
+    outcome = InboundDeduplicated;
+  } else {
+    outcome = InboundAppended;
+  }
+  phase = Settled;
+  settled_rank = settled_rank + 1;
+  return Ok();
+}
+
+// Outbound custom tool flow: post to external IM ONCE -> write OK receipt (or route to fail-closed ambiguous receipt).
+flow dispatch_outbound() requires phase == Idle && direction == Unset && external_calls == 0 && settled_rank == 0 {
+  direction = Outbound;
+  phase = PostingExternal;
+
+  @post_external
+  let ext = perform post_external_message() on {
+    Rejected => {
+      external_calls = external_calls + 1;
+      outbound_ambiguous = true;
+      phase = WritingAmbiguousReceipt;
+      return Err("external_post_failed_record_ambiguous");
+    }
+    Ambiguous => {
+      external_calls = external_calls + 1;
+      outbound_ambiguous = true;
+      phase = WritingAmbiguousReceipt;
+      return Err("external_post_ambiguous_record_ambiguous");
+    }
+  };
+  external_calls = external_calls + 1;
+  external_receipt = Some(ext);
+  phase = WritingOkReceipt;
+
+  @write_ok_receipt
+  let _ok = perform append_outbound_ok_receipt(external_receipt) on {
+    Rejected => {
+      phase = ReceiptNeedsRetry;
+      return Err("ok_receipt_rejected_retry_receipt_only");
+    }
+    Ambiguous => {
+      phase = ReceiptNeedsRetry;
+      return Err("ok_receipt_ambiguous_retry_receipt_only");
+    }
+  };
+  receipt_committed = true;
+  outcome = OutboundDelivered;
+  phase = Settled;
+  settled_rank = settled_rank + 1;
+  return Ok();
+}
+
+// Retries writing the OK EventLog receipt ONLY — structurally impossible to re-invoke `post_external_message`!
+flow retry_ok_receipt() requires phase == ReceiptNeedsRetry && direction == Outbound && external_calls == 1 && external_receipt != None && !outbound_ambiguous && !receipt_committed && settled_rank == 0 {
+  phase = WritingOkReceipt;
+  @retry_write_ok
+  let _ok = perform append_outbound_ok_receipt(external_receipt) on {
+    Rejected => {
+      phase = ReceiptNeedsRetry;
+      return Err("retry_ok_receipt_rejected");
+    }
+    Ambiguous => {
+      phase = ReceiptNeedsRetry;
+      return Err("retry_ok_receipt_ambiguous");
+    }
+  };
+  receipt_committed = true;
+  outcome = OutboundDelivered;
+  phase = Settled;
+  settled_rank = settled_rank + 1;
+  return Ok();
+}
+
+// Mandatory fail-closed receipt writer when `post_external_message` failed or ended ambiguously.
+flow record_ambiguous_receipt() requires phase == WritingAmbiguousReceipt && direction == Outbound && outbound_ambiguous && external_calls == 1 && !receipt_committed && settled_rank == 0 {
+  @write_ambig_receipt
+  let _ok = perform append_outbound_ambiguous_receipt() on {
+    Rejected => {
+      phase = FailedRetryable;
+      outcome = FailedTransient;
+      return Err("ambiguous_receipt_rejected");
+    }
+    Ambiguous => {
+      phase = FailedRetryable;
+      outcome = FailedTransient;
+      return Err("ambiguous_receipt_ambiguous");
+    }
+  };
+  receipt_committed = true;
+  outcome = OutboundRecordedAmbiguous;
+  phase = Settled;
+  settled_rank = settled_rank + 1;
+  return Ok();
+}
