@@ -290,8 +290,8 @@ async function runDogfoodE2E({
     tenant,
     pool,
     defaultImage: templateRef,
-    vcpuCount: 2,
-    memoryMib: 2048,
+    vcpuCount: Number(process.env.MABOX_VCPU || 2),
+    memoryMib: Number(process.env.MABOX_MEMORY_MIB || 4096),
   });
 
   // Override createInstance default to use baked templateRef whenever caller passes a generic template name
