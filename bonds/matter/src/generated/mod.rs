@@ -4,3 +4,5 @@
 
 pub mod matter_channel_bridge_v1;
 pub mod matter_channel_bridge_v1_tokio;
+pub mod matter_deployment_v1;
+pub mod matter_deployment_v1_tokio;

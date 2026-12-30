@@ -70,6 +70,7 @@ Commands:
   oma evals list
   oma evals harbor --task <dir> --mode <oracle|agent> --env-bond-url <url> [--persist]
   oma tunnels list | create [--name <name>] | get <id> | archive <id> | reveal-token <id> | rotate-token <id>
+  oma deployments list | create --name <n> --agent <id> --env <id> --prompt <text> [--cron <expr>] | run <id> | pause <id> | unpause <id> | archive <id> | runs [--deployment <id>]
   oma migrate --from <v1.sqlite> [--to <v2.sqlite>] [--emit-sql <file.sql> --dialect postgres|mysql] [--dry-run] [--verify]`);
 }
 
@@ -183,6 +184,68 @@ async function main() {
     if (sub === "rotate-token" && rest[0]) {
       const body = flags.reason ? { reason: String(flags.reason) } : {};
       console.log(JSON.stringify(await client.tunnels.rotateToken(rest[0], body), null, 2));
+      return;
+    }
+  }
+  if (cmd === "deployments") {
+    const client = makeClient(flags);
+    if (sub === "list") {
+      console.log(
+        JSON.stringify(
+          await client.deployments.list({ include_archived: Boolean(flags["include-archived"]) }),
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    if (sub === "create") {
+      const body = {
+        name: String(flags.name || "Matter Deployment"),
+        agent: String(flags.agent || ""),
+        environment_id: String(flags.env || "env_default"),
+        initial_events: [
+          {
+            type: "user.message",
+            content: [{ type: "text", text: String(flags.prompt || "Run scheduled check") }],
+          },
+        ],
+        ...(flags.cron
+          ? {
+              schedule: {
+                type: "cron",
+                expression: String(flags.cron),
+                timezone: String(flags.timezone || "UTC"),
+              },
+            }
+          : {}),
+      };
+      console.log(JSON.stringify(await client.deployments.create(body), null, 2));
+      return;
+    }
+    if (sub === "get" && rest[0]) {
+      console.log(JSON.stringify(await client.deployments.get(rest[0]), null, 2));
+      return;
+    }
+    if (sub === "run" && rest[0]) {
+      console.log(JSON.stringify(await client.deployments.run(rest[0]), null, 2));
+      return;
+    }
+    if (sub === "pause" && rest[0]) {
+      console.log(JSON.stringify(await client.deployments.pause(rest[0]), null, 2));
+      return;
+    }
+    if (sub === "unpause" && rest[0]) {
+      console.log(JSON.stringify(await client.deployments.unpause(rest[0]), null, 2));
+      return;
+    }
+    if (sub === "archive" && rest[0]) {
+      console.log(JSON.stringify(await client.deployments.archive(rest[0]), null, 2));
+      return;
+    }
+    if (sub === "runs") {
+      const query = flags.deployment ? { deployment_id: String(flags.deployment) } : {};
+      console.log(JSON.stringify(await client.deploymentRuns.list(query), null, 2));
       return;
     }
   }

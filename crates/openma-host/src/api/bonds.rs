@@ -1,12 +1,14 @@
 //! Outer Bond registration & thin HTTP ingress routes (`/v1/bonds/*`).
 
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use openma_core::protocol::{BondRecord, CreateBondRequest};
 use openma_storage::ThreadKey;
 use serde::Deserialize;
+
+use crate::ports::MatterPortError;
 
 use super::{AppState, json_error, map_storage_err, require_auth};
 
@@ -128,6 +130,364 @@ pub(super) async fn ingest_matter_inbound(
             (StatusCode::OK, Json(outcome)).into_response()
         }
         Err(msg) => json_error(StatusCode::BAD_REQUEST, "matter_inbound_error", msg),
+    }
+}
+
+fn map_matter_port_err(err: MatterPortError) -> Response {
+    match err {
+        MatterPortError::InvalidRequest(m) => json_error(StatusCode::BAD_REQUEST, "invalid_request", m),
+        MatterPortError::NotFound(m) => json_error(StatusCode::NOT_FOUND, "not_found", m),
+        MatterPortError::Conflict(m) => json_error(StatusCode::CONFLICT, "conflict", m),
+        MatterPortError::Backend(m) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "matter_error", m)
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ListMatterDeploymentsQuery {
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    include_archived: Option<bool>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    page: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ListMatterDeploymentRunsQuery {
+    #[serde(default)]
+    deployment_id: Option<String>,
+    #[serde(default)]
+    has_error: Option<bool>,
+    #[serde(default)]
+    trigger_type: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    page: Option<String>,
+}
+
+pub(super) async fn create_matter_deployment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    match port
+        .create_deployment(&principal.workspace_id, payload, state.now_ms())
+        .await
+    {
+        Ok(rec) => (StatusCode::CREATED, Json(rec)).into_response(),
+        Err(e) => map_matter_port_err(e),
+    }
+}
+
+pub(super) async fn list_matter_deployments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListMatterDeploymentsQuery>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    let offset = match q.page.as_deref() {
+        None => 0usize,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => {
+                return json_error(StatusCode::BAD_REQUEST, "invalid_request", "invalid page cursor");
+            }
+        },
+    };
+    let query = serde_json::json!({
+        "agent_id": q.agent_id,
+        "status": q.status,
+        "include_archived": q.include_archived.unwrap_or(false),
+        "limit": q.limit,
+        "offset": offset,
+    });
+    match port.list_deployments(&principal.workspace_id, query).await {
+        Ok(page) => Json(page).into_response(),
+        Err(e) => map_matter_port_err(e),
+    }
+}
+
+pub(super) async fn get_matter_deployment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(deployment_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    match port
+        .get_deployment(&principal.workspace_id, &deployment_id)
+        .await
+    {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => map_matter_port_err(e),
+    }
+}
+
+pub(super) async fn update_matter_deployment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(deployment_id): Path<String>,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    match port
+        .update_deployment(&principal.workspace_id, &deployment_id, payload, state.now_ms())
+        .await
+    {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => map_matter_port_err(e),
+    }
+}
+
+pub(super) async fn pause_matter_deployment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(deployment_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    match port
+        .pause_deployment(&principal.workspace_id, &deployment_id, state.now_ms())
+        .await
+    {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => map_matter_port_err(e),
+    }
+}
+
+pub(super) async fn unpause_matter_deployment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(deployment_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    match port
+        .unpause_deployment(&principal.workspace_id, &deployment_id, state.now_ms())
+        .await
+    {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => map_matter_port_err(e),
+    }
+}
+
+pub(super) async fn archive_matter_deployment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(deployment_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    match port
+        .archive_deployment(&principal.workspace_id, &deployment_id, state.now_ms())
+        .await
+    {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => map_matter_port_err(e),
+    }
+}
+
+pub(super) async fn run_matter_deployment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(deployment_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    match port
+        .run_deployment(&principal.workspace_id, &deployment_id, state.now_ms())
+        .await
+    {
+        Ok(run) => {
+            if run.get("session_id").and_then(|v| v.as_str()).is_some() {
+                state.controller_wake.notify_one();
+            }
+            Json(run).into_response()
+        }
+        Err(e) => map_matter_port_err(e),
+    }
+}
+
+pub(super) async fn tick_matter_deployments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<serde_json::Value>>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    let now_ms = body
+        .and_then(|b| b.0.get("now_ms").and_then(|v| v.as_i64()))
+        .unwrap_or_else(|| state.now_ms());
+    match port.tick_deployments(&principal.workspace_id, now_ms).await {
+        Ok(out) => {
+            if out
+                .get("triggered_runs")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            {
+                state.controller_wake.notify_one();
+            }
+            Json(out).into_response()
+        }
+        Err(e) => map_matter_port_err(e),
+    }
+}
+
+pub(super) async fn list_matter_deployment_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListMatterDeploymentRunsQuery>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    let offset = match q.page.as_deref() {
+        None => 0usize,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => {
+                return json_error(StatusCode::BAD_REQUEST, "invalid_request", "invalid page cursor");
+            }
+        },
+    };
+    let query = serde_json::json!({
+        "deployment_id": q.deployment_id,
+        "has_error": q.has_error,
+        "trigger_type": q.trigger_type,
+        "limit": q.limit,
+        "offset": offset,
+    });
+    match port
+        .list_deployment_runs(&principal.workspace_id, query)
+        .await
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(e) => map_matter_port_err(e),
+    }
+}
+
+pub(super) async fn get_matter_deployment_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Response {
+    let principal = match require_auth(&state, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Some(port) = &state.matter_port else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "matter_bond_unavailable",
+            "MatterBondPort is not mounted on this host",
+        );
+    };
+    match port
+        .get_deployment_run(&principal.workspace_id, &run_id)
+        .await
+    {
+        Ok(run) => Json(run).into_response(),
+        Err(e) => map_matter_port_err(e),
     }
 }
 

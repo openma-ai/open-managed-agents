@@ -12,6 +12,10 @@ import {
   tryStep as tryStepTunnel,
   checkInvariants as checkTunnelLifecycleInvariants,
 } from "./tunnel-lifecycle-fsm.mjs";
+import {
+  tryStep as tryStepMatterDeploy,
+  checkInvariants as checkMatterDeployInvariants,
+} from "./matter-deployment-fsm.mjs";
 
 export function registerControlPlaneRoutes(app, ctx) {
   const { env = {}, dispatchWasm, getStorage, afterUserEventsAppend = null } = ctx;
@@ -1377,6 +1381,536 @@ export function registerControlPlaneRoutes(app, ctx) {
     await storage.upsertBond(tunnelToBond(updated));
     return jsonResp(formatTunnelCertJson(certs[idx]));
   });
+
+  // 3g. OpenMatter Proactive Autonomous Deployments & Runs (`/v1/deployments*`, `/v1/bonds/matter/deployments*`, `INV-S31`, `INV-L31`)
+  const MATTER_DEP_BOND_KIND = "matter_deployment";
+  const MATTER_DEP_RUN_BOND_KIND = "matter_deployment_run";
+
+  const bondToMatterDep = (b) =>
+    b && b.kind === MATTER_DEP_BOND_KIND && b.config && typeof b.config === "object"
+      ? b.config
+      : null;
+  const bondToMatterDepRun = (b) =>
+    b && b.kind === MATTER_DEP_RUN_BOND_KIND && b.config && typeof b.config === "object"
+      ? b.config
+      : null;
+  const matterDepToBond = (rec) => ({
+    workspace_id: rec.workspace_id,
+    bond_id: rec.id,
+    kind: MATTER_DEP_BOND_KIND,
+    endpoint: rec.agent_id,
+    config: rec,
+    status: rec.archived_at_ms != null ? "archived" : rec.status,
+    created_at_ms: rec.created_at_ms,
+    updated_at_ms: rec.updated_at_ms,
+  });
+  const matterDepRunToBond = (run) => ({
+    workspace_id: run.workspace_id,
+    bond_id: run.id,
+    kind: MATTER_DEP_RUN_BOND_KIND,
+    endpoint: run.deployment_id,
+    config: run,
+    status: run.status,
+    created_at_ms: run.created_at_ms,
+    updated_at_ms: run.updated_at_ms,
+  });
+  const formatMatterDepJson = (rec) => ({
+    id: rec.id,
+    type: "deployment",
+    bond: "openmatter",
+    workspace_id: rec.workspace_id,
+    revision: rec.revision ?? 1,
+    name: rec.name,
+    description: rec.description ?? null,
+    agent: { id: rec.agent_id, type: "agent", version: rec.agent_version ?? 1 },
+    environment_id: rec.environment_id,
+    status: rec.status,
+    paused_reason: rec.paused_reason ?? null,
+    schedule: rec.schedule ?? null,
+    channel_binding: rec.channel_binding ?? null,
+    initial_events: rec.initial_events ?? [],
+    resources: rec.resources ?? [],
+    vault_ids: rec.vault_ids ?? [],
+    budget: rec.budget ?? null,
+    metadata: rec.metadata ?? {},
+    next_run_at: rec.next_run_at_ms != null ? new Date(rec.next_run_at_ms).toISOString() : null,
+    last_run_at: rec.last_run_at_ms != null ? new Date(rec.last_run_at_ms).toISOString() : null,
+    created_at: new Date(rec.created_at_ms).toISOString(),
+    updated_at: new Date(rec.updated_at_ms).toISOString(),
+    archived_at: rec.archived_at_ms != null ? new Date(rec.archived_at_ms).toISOString() : null,
+  });
+  const formatMatterDepRunJson = (run) => ({
+    id: run.id,
+    type: "deployment_run",
+    bond: "openmatter",
+    deployment_id: run.deployment_id,
+    deployment_revision: run.deployment_revision ?? 1,
+    agent: { id: run.agent_id, type: "agent", version: run.agent_version ?? 1 },
+    trigger_context: run.trigger_context,
+    session_id: run.session_id ?? null,
+    error: run.error ?? null,
+    status: run.status,
+    created_at: new Date(run.created_at_ms).toISOString(),
+    updated_at: new Date(run.updated_at_ms).toISOString(),
+  });
+  const matterDepMachineFromRec = (rec) => {
+    const archived = rec.archived_at_ms != null;
+    const deployStatus = archived ? "Archived" : rec.status === "paused" ? "Paused" : "Active";
+    const pauseReason =
+      deployStatus === "Paused"
+        ? rec.paused_reason?.type === "error"
+          ? "FatalDependencyError"
+          : "ManualPause"
+        : "NoneReason";
+    return {
+      state: {
+        deploy_status: deployStatus,
+        pause_reason: pauseReason,
+        run_phase: "Idle",
+        trigger_kind: "Manual",
+        deploy_revision: 1,
+        archived_rank: archived ? 1 : 0,
+        runs_admitted: 0,
+        runs_launched: 0,
+        runs_finalized: 0,
+        launched_session: null,
+        ambiguous_launch: false,
+        fatal_dep_error: false,
+      },
+      activeFrame: null,
+    };
+  };
+  const driveMatterDepStep = (machine, input, outcomes) => {
+    let cur = tryStepMatterDeploy(machine, input);
+    if (!cur.ok) return { ok: false, error: cur.message, machine };
+    let idx = 0;
+    while (cur.effects.length > 0 && cur.machine.activeFrame !== null) {
+      const outcome = outcomes[idx] ?? { kind: "Rejected" };
+      idx += 1;
+      cur = tryStepMatterDeploy(cur.machine, { kind: "Resume", outcome });
+      if (!cur.ok) return { ok: false, error: cur.message, machine: cur.machine };
+    }
+    const viol = checkMatterDeployInvariants(cur.machine.state);
+    if (viol) return { ok: false, error: `${viol.id}: ${viol.message}`, machine: cur.machine };
+    return { ...(cur.finished || { ok: true }), machine: cur.machine };
+  };
+
+  const createMatterDeploymentHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const req = await c.req.json().catch(() => ({}));
+    const name = String(req?.name ?? "").trim();
+    if (!name || name.length > 255) {
+      return errorResp(400, "invalid_request", "Deployment name must be 1..255 characters");
+    }
+    const initialEvents = Array.isArray(req?.initial_events) ? req.initial_events : [];
+    if (initialEvents.length < 1 || initialEvents.length > 50) {
+      return errorResp(400, "invalid_request", "Deployment initial_events must have 1..50 events");
+    }
+    const envId = String(req?.environment_id ?? "").trim();
+    if (!envId) return errorResp(400, "invalid_request", "environment_id cannot be empty");
+    const agentId = typeof req?.agent === "string" ? req.agent : String(req?.agent?.id ?? "");
+    if (!agentId) return errorResp(400, "invalid_request", "agent id cannot be empty");
+    const agent = await storage.getAgent(principal.workspaceId, agentId);
+    if (!agent || agent.archived_at_ms != null) {
+      return errorResp(404, "not_found", `Agent ${agentId} was not found or is archived`);
+    }
+    const agentVersion = Number(req?.agent?.version ?? agent.version ?? 1);
+    const now = Date.now();
+    let schedule = null;
+    let nextRunAtMs = null;
+    if (req?.schedule) {
+      const expr = String(req.schedule.expression || "").trim();
+      const tz = String(req.schedule.timezone || "UTC").trim();
+      if (!expr || expr.split(/\s+/u).length !== 5) {
+        return errorResp(400, "invalid_request", "Cron schedule expression must have 5 fields");
+      }
+      nextRunAtMs = now + 60_000;
+      schedule = {
+        type: "cron",
+        expression: expr,
+        timezone: tz,
+        last_run_at: null,
+        upcoming_runs_at: [new Date(nextRunAtMs).toISOString()],
+      };
+    }
+    const rec = {
+      workspace_id: principal.workspaceId,
+      id:
+        typeof req?.deployment_id === "string" && req.deployment_id.trim()
+          ? req.deployment_id.trim()
+          : nextId("mdep"),
+      revision: 1,
+      name,
+      description: req?.description ?? null,
+      agent_id: agentId,
+      agent_version: agentVersion,
+      environment_id: envId,
+      status: "active",
+      paused_reason: null,
+      schedule,
+      channel_binding: req?.channel_binding ?? null,
+      initial_events: initialEvents,
+      resources: Array.isArray(req?.resources) ? req.resources : [],
+      vault_ids: Array.isArray(req?.vault_ids) ? req.vault_ids : [],
+      budget: req?.budget ?? null,
+      metadata: req?.metadata && typeof req.metadata === "object" ? req.metadata : {},
+      next_run_at_ms: nextRunAtMs,
+      last_run_at_ms: null,
+      archived_at_ms: null,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    await storage.upsertBond(matterDepToBond(rec));
+    return jsonResp(formatMatterDepJson(rec), 201);
+  };
+
+  const listMatterDeploymentsHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const qp = new URL(c.req.url).searchParams;
+    const includeArchived = ["true", "1"].includes((qp.get("include_archived") || "").toLowerCase());
+    const agentFilter = qp.get("agent_id");
+    const statusFilter = qp.get("status");
+    const bonds = await storage.listBonds(principal.workspaceId);
+    const items = bonds
+      .map(bondToMatterDep)
+      .filter(Boolean)
+      .filter((d) => includeArchived || d.archived_at_ms == null)
+      .filter((d) => !agentFilter || d.agent_id === agentFilter)
+      .filter((d) => !statusFilter || d.status === statusFilter)
+      .sort((a, b) => (b.created_at_ms - a.created_at_ms) || b.id.localeCompare(a.id));
+    return jsonResp({ data: items.map(formatMatterDepJson), next_page: null });
+  };
+
+  const getMatterDeploymentHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToMatterDep(
+      await storage.getBond(principal.workspaceId, c.req.param("deploymentId")),
+    );
+    if (!rec) return errorResp(404, "not_found", "Deployment not found");
+    return jsonResp(formatMatterDepJson(rec));
+  };
+
+  const updateMatterDeploymentHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToMatterDep(
+      await storage.getBond(principal.workspaceId, c.req.param("deploymentId")),
+    );
+    if (!rec) return errorResp(404, "not_found", "Deployment not found");
+    if (rec.archived_at_ms != null) {
+      return errorResp(409, "conflict", "Archived deployment cannot be updated");
+    }
+    const patch = await c.req.json().catch(() => ({}));
+    const updated = {
+      ...rec,
+      ...(patch.name !== undefined ? { name: String(patch.name) } : {}),
+      ...(patch.description !== undefined ? { description: patch.description } : {}),
+      ...(patch.environment_id !== undefined ? { environment_id: String(patch.environment_id) } : {}),
+      ...(patch.initial_events !== undefined ? { initial_events: patch.initial_events } : {}),
+      ...(patch.channel_binding !== undefined ? { channel_binding: patch.channel_binding } : {}),
+      revision: Number(rec.revision ?? 1) + 1,
+      updated_at_ms: Date.now(),
+    };
+    await storage.upsertBond(matterDepToBond(updated));
+    return jsonResp(formatMatterDepJson(updated));
+  };
+
+  const pauseMatterDeploymentHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToMatterDep(
+      await storage.getBond(principal.workspaceId, c.req.param("deploymentId")),
+    );
+    if (!rec) return errorResp(404, "not_found", "Deployment not found");
+    if (rec.archived_at_ms != null) return errorResp(409, "conflict", "Deployment is archived");
+    if (rec.status === "paused") return jsonResp(formatMatterDepJson(rec));
+    const m = matterDepMachineFromRec(rec);
+    const res = driveMatterDepStep(m, { kind: "StartPauseManual" }, [
+      { kind: "PersistDeploymentStateOk", value: true },
+    ]);
+    if (!res.ok) return errorResp(409, "conflict", res.error || "pause rejected");
+    const updated = {
+      ...rec,
+      status: "paused",
+      paused_reason: { type: "manual" },
+      revision: Number(rec.revision ?? 1) + 1,
+      updated_at_ms: Date.now(),
+    };
+    await storage.upsertBond(matterDepToBond(updated));
+    return jsonResp(formatMatterDepJson(updated));
+  };
+
+  const unpauseMatterDeploymentHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToMatterDep(
+      await storage.getBond(principal.workspaceId, c.req.param("deploymentId")),
+    );
+    if (!rec) return errorResp(404, "not_found", "Deployment not found");
+    if (rec.archived_at_ms != null) return errorResp(409, "conflict", "Deployment is archived");
+    if (rec.status === "active") return jsonResp(formatMatterDepJson(rec));
+    const m = matterDepMachineFromRec(rec);
+    const res = driveMatterDepStep(m, { kind: "StartUnpause" }, [
+      { kind: "PersistDeploymentStateOk", value: true },
+    ]);
+    if (!res.ok) return errorResp(409, "conflict", res.error || "unpause rejected");
+    const updated = {
+      ...rec,
+      status: "active",
+      paused_reason: null,
+      revision: Number(rec.revision ?? 1) + 1,
+      updated_at_ms: Date.now(),
+    };
+    await storage.upsertBond(matterDepToBond(updated));
+    return jsonResp(formatMatterDepJson(updated));
+  };
+
+  const archiveMatterDeploymentHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToMatterDep(
+      await storage.getBond(principal.workspaceId, c.req.param("deploymentId")),
+    );
+    if (!rec) return errorResp(404, "not_found", "Deployment not found");
+    if (rec.archived_at_ms != null) return jsonResp(formatMatterDepJson(rec));
+    const m = matterDepMachineFromRec(rec);
+    const res = driveMatterDepStep(m, { kind: "StartArchiveDeployment" }, [
+      { kind: "PersistDeploymentStateOk", value: true },
+    ]);
+    if (!res.ok) return errorResp(409, "conflict", res.error || "archive rejected");
+    const now = Date.now();
+    const updated = {
+      ...rec,
+      archived_at_ms: now,
+      paused_reason: null,
+      next_run_at_ms: null,
+      revision: Number(rec.revision ?? 1) + 1,
+      updated_at_ms: now,
+    };
+    await storage.upsertBond(matterDepToBond(updated));
+    return jsonResp(formatMatterDepJson(updated));
+  };
+
+  const executeMatterDeploymentRun = async (c, storage, rec, triggerContext, now) => {
+    const runId = nextId("mrun");
+    const triggerKind =
+      triggerContext.type === "schedule"
+        ? "Schedule"
+        : triggerContext.type === "channel"
+          ? "Channel"
+          : "Manual";
+    const m = matterDepMachineFromRec(rec);
+    const agent = await storage.getAgent(rec.workspace_id, rec.agent_id);
+    if (!agent || agent.archived_at_ms != null) {
+      const r1 = driveMatterDepStep(
+        m,
+        { kind: "StartTriggerRun", trigger: triggerKind },
+        [{ kind: "AdmitRunRecordOk", value: true }, { kind: "Rejected" }],
+      );
+      if (r1.machine.state.run_phase === "FinalizingRun") {
+        driveMatterDepStep(r1.machine, { kind: "StartFinalizeFailedRun" }, [
+          { kind: "FinalizeRunRecordOk", value: true },
+        ]);
+      }
+      const errObj = {
+        type: "agent_archived_error",
+        message: `Agent ${rec.agent_id} was not found or is archived`,
+      };
+      const pausedDep = {
+        ...rec,
+        status: "paused",
+        paused_reason: { type: "error", error: { type: errObj.type } },
+        revision: Number(rec.revision ?? 1) + 1,
+        updated_at_ms: now,
+      };
+      await storage.upsertBond(matterDepToBond(pausedDep));
+      const failedRun = {
+        workspace_id: rec.workspace_id,
+        id: runId,
+        deployment_id: rec.id,
+        deployment_revision: rec.revision ?? 1,
+        agent_id: rec.agent_id,
+        agent_version: rec.agent_version ?? 1,
+        trigger_context: triggerContext,
+        session_id: null,
+        error: errObj,
+        status: "failed",
+        created_at_ms: now,
+        updated_at_ms: now,
+      };
+      await storage.upsertBond(matterDepRunToBond(failedRun));
+      return failedRun;
+    }
+
+    const sessionId = `sess_${runId}`;
+    const res = driveMatterDepStep(
+      m,
+      { kind: "StartTriggerRun", trigger: triggerKind },
+      [
+        { kind: "AdmitRunRecordOk", value: true },
+        { kind: "LaunchKernelSessionOk", value: sessionId },
+        { kind: "FinalizeRunRecordOk", value: true },
+      ],
+    );
+    if (!res.ok) throw new Error(res.error || "deployment run FSM rejected");
+
+    await storage.createSession({
+      workspace_id: rec.workspace_id,
+      session_id: sessionId,
+      agent_id: rec.agent_id,
+      agent_version: rec.agent_version ?? 1,
+      config: {
+        environment_id: rec.environment_id,
+        deployment_id: rec.id,
+        deployment_run_id: runId,
+        vault_ids: rec.vault_ids ?? [],
+        resources: rec.resources ?? [],
+        ...(rec.budget ? { budget: rec.budget } : {}),
+        ...(rec.channel_binding ? { matter_channel: rec.channel_binding } : {}),
+      },
+      now_ms: now,
+    });
+    const hotStore = storage.forSession(rec.workspace_id, sessionId);
+    await hotStore.ensureThread("main", now);
+    const events = (rec.initial_events || []).map((ev, idx) => ({
+      event_id: `ev_${runId}_${idx}`,
+      event_type: typeof ev?.type === "string" ? ev.type : "user.message",
+      dedupe_key: `mdep:${runId}:init:${idx}`,
+      payload: ev,
+      is_user_input: true,
+      created_at_ms: now,
+    }));
+    if (events.length > 0) {
+      const appendResult = await hotStore.appendUserEvents("main", events, now, "matter_deployment_run");
+      if (afterUserEventsAppend) {
+        await afterUserEventsAppend({
+          c,
+          url: new URL(c.req.url),
+          workspaceId: rec.workspace_id,
+          sessionId,
+          threadId: "main",
+          hotStore,
+          appendResult,
+        }).catch(() => {});
+      }
+    }
+    const updatedDep = {
+      ...rec,
+      last_run_at_ms: now,
+      revision: Number(rec.revision ?? 1) + 1,
+      updated_at_ms: now,
+      ...(rec.schedule ? { next_run_at_ms: now + 60_000 } : {}),
+    };
+    await storage.upsertBond(matterDepToBond(updatedDep));
+    const launchedRun = {
+      workspace_id: rec.workspace_id,
+      id: runId,
+      deployment_id: rec.id,
+      deployment_revision: rec.revision ?? 1,
+      agent_id: rec.agent_id,
+      agent_version: rec.agent_version ?? 1,
+      trigger_context: triggerContext,
+      session_id: sessionId,
+      error: null,
+      status: "launched",
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    await storage.upsertBond(matterDepRunToBond(launchedRun));
+    return launchedRun;
+  };
+
+  const runMatterDeploymentHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToMatterDep(
+      await storage.getBond(principal.workspaceId, c.req.param("deploymentId")),
+    );
+    if (!rec) return errorResp(404, "not_found", "Deployment not found");
+    if (rec.archived_at_ms != null || rec.status !== "active") {
+      return errorResp(409, "conflict", `Deployment ${rec.id} is not active`);
+    }
+    const run = await executeMatterDeploymentRun(c, storage, rec, { type: "manual" }, Date.now());
+    return jsonResp(formatMatterDepRunJson(run));
+  };
+
+  const tickMatterDeploymentsHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const req = await c.req.json().catch(() => ({}));
+    const now = Number.isFinite(Number(req?.now_ms)) ? Number(req.now_ms) : Date.now();
+    const bonds = await storage.listBonds(principal.workspaceId);
+    const due = bonds
+      .map(bondToMatterDep)
+      .filter(Boolean)
+      .filter((d) => d.archived_at_ms == null && d.status === "active" && d.next_run_at_ms != null && d.next_run_at_ms <= now);
+    const triggered = [];
+    for (const dep of due) {
+      const run = await executeMatterDeploymentRun(
+        c,
+        storage,
+        dep,
+        { type: "schedule", scheduled_at: new Date(dep.next_run_at_ms).toISOString() },
+        now,
+      );
+      triggered.push(formatMatterDepRunJson(run));
+    }
+    return jsonResp({
+      workspace_id: principal.workspaceId,
+      checked_at_ms: now,
+      triggered_runs: triggered,
+    });
+  };
+
+  const listMatterDeploymentRunsHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const qp = new URL(c.req.url).searchParams;
+    const depFilter = qp.get("deployment_id");
+    const trigFilter = qp.get("trigger_type");
+    const hasErrRaw = qp.get("has_error");
+    const hasErrFilter =
+      hasErrRaw === "true" ? true : hasErrRaw === "false" ? false : null;
+    const bonds = await storage.listBonds(principal.workspaceId);
+    const runs = bonds
+      .map(bondToMatterDepRun)
+      .filter(Boolean)
+      .filter((r) => !depFilter || r.deployment_id === depFilter)
+      .filter((r) => !trigFilter || r.trigger_context?.type === trigFilter)
+      .filter((r) => hasErrFilter === null || (r.error != null) === hasErrFilter)
+      .sort((a, b) => (b.created_at_ms - a.created_at_ms) || b.id.localeCompare(a.id));
+    return jsonResp({ data: runs.map(formatMatterDepRunJson), next_page: null });
+  };
+
+  const getMatterDeploymentRunHandler = async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const run = bondToMatterDepRun(
+      await storage.getBond(principal.workspaceId, c.req.param("runId")),
+    );
+    if (!run) return errorResp(404, "not_found", "Deployment run not found");
+    return jsonResp(formatMatterDepRunJson(run));
+  };
+
+  app.post("/v1/bonds/matter/deployments/tick", tickMatterDeploymentsHandler);
+  for (const prefix of ["/v1/deployments", "/v1/bonds/matter/deployments"]) {
+    app.post(prefix, createMatterDeploymentHandler);
+    app.get(prefix, listMatterDeploymentsHandler);
+    app.get(`${prefix}/:deploymentId`, getMatterDeploymentHandler);
+    app.post(`${prefix}/:deploymentId`, updateMatterDeploymentHandler);
+    app.patch(`${prefix}/:deploymentId`, updateMatterDeploymentHandler);
+    app.post(`${prefix}/:deploymentId/pause`, pauseMatterDeploymentHandler);
+    app.post(`${prefix}/:deploymentId/unpause`, unpauseMatterDeploymentHandler);
+    app.post(`${prefix}/:deploymentId/archive`, archiveMatterDeploymentHandler);
+    app.post(`${prefix}/:deploymentId/run`, runMatterDeploymentHandler);
+  }
+  for (const prefix of ["/v1/deployment_runs", "/v1/bonds/matter/deployment_runs"]) {
+    app.get(prefix, listMatterDeploymentRunsHandler);
+    app.get(`${prefix}/:runId`, getMatterDeploymentRunHandler);
+  }
 
   return { evaluateCloudAdmission };
 }

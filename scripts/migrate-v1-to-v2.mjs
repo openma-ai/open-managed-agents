@@ -39,8 +39,6 @@ const REPO_ROOT = resolve(__dirname, "..");
 const CANONICAL_V2_DDL_PATH = resolve(REPO_ROOT, "deploy/cloudflare/migrations/0001_v2_kernel.sql");
 
 const LEGACY_SKIPPED_TABLES = [
-  "managed_deployments",
-  "managed_deployment_runs",
   "managed_environment_work",
   "managed_environment_work_workers",
   "managed_dreams",
@@ -138,6 +136,8 @@ function inspectV1Database(src) {
     managed_memory_versions: countRows(src, tables, "managed_memory_versions"),
     managed_environments: countRows(src, tables, "managed_environments"),
     managed_tunnels: countRows(src, tables, "managed_tunnels"),
+    managed_deployments: countRows(src, tables, "managed_deployments"),
+    managed_deployment_runs: countRows(src, tables, "managed_deployment_runs"),
     usage_events: countRows(src, tables, "usage_events"),
   };
   const legacySkipped = {};
@@ -209,6 +209,8 @@ export function migrateV1SqliteToV2({ fromPath, toPath, dryRun = false, verify =
       memory_versions: 0,
       bonds_environments: 0,
       bonds_tunnels: 0,
+      bonds_matter_deployments: 0,
+      bonds_matter_deployment_runs: 0,
       usage_events: 0,
     };
 
@@ -734,6 +736,115 @@ export function migrateV1SqliteToV2({ fromPath, toPath, dryRun = false, verify =
             archivedAt ?? created,
           );
           migrated.bonds_tunnels += 1;
+        }
+      }
+
+      // 8c. Deployments & Runs -> OpenMatter (`bonds` kind='matter_deployment' / 'matter_deployment_run')
+      if (audit.tables.has("managed_deployments")) {
+        const insDep = dst.prepare(
+          `INSERT INTO bonds (workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms)
+           VALUES (?, ?, 'matter_deployment', ?, ?, ?, ?, ?)`,
+        );
+        const rows = src
+          .prepare("SELECT * FROM managed_deployments ORDER BY created_at ASC, id ASC")
+          .all();
+        for (const r of rows) {
+          const doc = parseJsonSafe(r.document);
+          const created = toMs(r.created_at);
+          const updated = toMs(r.updated_at, created);
+          const archivedAt = toMsOrNull(r.archived_at);
+          const agentId = String(doc.agent?.id || doc.agentId || r.agent_id || "agt_default");
+          const agentVer = Math.max(1, Number(doc.agent?.version ?? doc.agentVersion ?? 1));
+          const status = doc.status === "paused" ? "paused" : "active";
+          const payload = {
+            workspace_id: String(r.workspace_id || "default"),
+            id: String(r.id),
+            revision: Math.max(1, Number(r.revision ?? 1)),
+            name: String(doc.name || r.id),
+            description: doc.description ?? null,
+            agent_id: agentId,
+            agent_version: agentVer,
+            environment_id: String(doc.environmentId || doc.environment_id || "env_default"),
+            status,
+            paused_reason: doc.pausedReason ?? doc.paused_reason ?? null,
+            schedule: doc.schedule ?? null,
+            channel_binding: null,
+            initial_events: Array.isArray(doc.initialEvents)
+              ? doc.initialEvents
+              : Array.isArray(doc.initial_events)
+                ? doc.initial_events
+                : [{ type: "user.message", content: [{ type: "text", text: "Migrated deployment" }] }],
+            resources: Array.isArray(doc.resources) ? doc.resources : [],
+            vault_ids: Array.isArray(doc.vaultIds)
+              ? doc.vaultIds
+              : Array.isArray(doc.vault_ids)
+                ? doc.vault_ids
+                : [],
+            budget: doc.budget ?? null,
+            metadata: doc.metadata && typeof doc.metadata === "object" ? doc.metadata : {},
+            next_run_at_ms: null,
+            last_run_at_ms: null,
+            ...(archivedAt !== null ? { archived_at_ms: archivedAt } : {}),
+            created_at_ms: created,
+            updated_at_ms: updated,
+          };
+          insDep.run(
+            payload.workspace_id,
+            payload.id,
+            agentId,
+            JSON.stringify(payload),
+            archivedAt !== null ? "archived" : status,
+            created,
+            updated,
+          );
+          migrated.bonds_matter_deployments += 1;
+        }
+      }
+
+      if (audit.tables.has("managed_deployment_runs")) {
+        const insRun = dst.prepare(
+          `INSERT INTO bonds (workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms)
+           VALUES (?, ?, 'matter_deployment_run', ?, ?, ?, ?, ?)`,
+        );
+        const rows = src
+          .prepare("SELECT * FROM managed_deployment_runs ORDER BY created_at ASC, id ASC")
+          .all();
+        for (const r of rows) {
+          const doc = parseJsonSafe(r.document);
+          const created = toMs(r.created_at);
+          const depId = String(doc.deploymentId || doc.deployment_id || r.deployment_id || "mdep_unknown");
+          const trig = doc.triggerContext || doc.trigger_context || { type: "manual" };
+          const triggerContext =
+            trig.kind === "schedule" || trig.type === "schedule"
+              ? { type: "schedule", scheduled_at: String(trig.scheduledAt || trig.scheduled_at || new Date(created).toISOString()) }
+              : { type: "manual" };
+          const errObj = doc.error
+            ? { type: String(doc.error.type || "unknown_error"), message: String(doc.error.message || "") }
+            : null;
+          const payload = {
+            workspace_id: String(r.workspace_id || "default"),
+            id: String(r.id),
+            deployment_id: depId,
+            deployment_revision: Math.max(1, Number(r.revision ?? 1)),
+            agent_id: String(doc.agent?.id || "agt_default"),
+            agent_version: Math.max(1, Number(doc.agent?.version ?? 1)),
+            trigger_context: triggerContext,
+            session_id: doc.sessionId ?? doc.session_id ?? null,
+            error: errObj,
+            status: errObj ? "failed" : "launched",
+            created_at_ms: created,
+            updated_at_ms: created,
+          };
+          insRun.run(
+            payload.workspace_id,
+            payload.id,
+            depId,
+            JSON.stringify(payload),
+            payload.status,
+            created,
+            created,
+          );
+          migrated.bonds_matter_deployment_runs += 1;
         }
       }
 

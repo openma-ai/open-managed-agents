@@ -316,8 +316,18 @@ pub trait CodeModeBondPort: Send + Sync {
     ) -> Result<serde_json::Value, String>;
 }
 
-/// Narrow Ring 3 port for ingesting inbound OpenMatter channel messages and dispatching
-/// outbound `matter_reply` / `matter_react` custom tools without coupling `api.rs` to `bonds/matter`.
+/// Structured error category returned by `MatterBondPort` so Ring 3 HTTP routes map cleanly
+/// to 400/404/409/500 without depending on concrete `bonds/matter` types (`INV-SEC2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatterPortError {
+    InvalidRequest(String),
+    NotFound(String),
+    Conflict(String),
+    Backend(String),
+}
+
+/// Narrow Ring 3 port for OpenMatter (Reactive IM Channels + Proactive Autonomous Deployments)
+/// without coupling `api.rs` or `controller.rs` to concrete `bonds/matter` internals (`INV-SEC2`).
 #[async_trait]
 pub trait MatterBondPort: Send + Sync {
     async fn ingest_inbound(
@@ -332,6 +342,123 @@ pub trait MatterBondPort: Send + Sync {
         key: &ThreadKey,
         now_ms: i64,
     ) -> Result<serde_json::Value, String>;
+
+    async fn create_deployment(
+        &self,
+        _workspace_id: &str,
+        _payload: serde_json::Value,
+        _now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        Err(MatterPortError::Backend(
+            "matter deployments unsupported on this port".to_string(),
+        ))
+    }
+
+    async fn list_deployments(
+        &self,
+        _workspace_id: &str,
+        _query: serde_json::Value,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        Err(MatterPortError::Backend(
+            "matter deployments unsupported on this port".to_string(),
+        ))
+    }
+
+    async fn get_deployment(
+        &self,
+        _workspace_id: &str,
+        _deployment_id: &str,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        Err(MatterPortError::Backend(
+            "matter deployments unsupported on this port".to_string(),
+        ))
+    }
+
+    async fn update_deployment(
+        &self,
+        _workspace_id: &str,
+        _deployment_id: &str,
+        _payload: serde_json::Value,
+        _now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        Err(MatterPortError::Backend(
+            "matter deployments unsupported on this port".to_string(),
+        ))
+    }
+
+    async fn pause_deployment(
+        &self,
+        _workspace_id: &str,
+        _deployment_id: &str,
+        _now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        Err(MatterPortError::Backend(
+            "matter deployments unsupported on this port".to_string(),
+        ))
+    }
+
+    async fn unpause_deployment(
+        &self,
+        _workspace_id: &str,
+        _deployment_id: &str,
+        _now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        Err(MatterPortError::Backend(
+            "matter deployments unsupported on this port".to_string(),
+        ))
+    }
+
+    async fn archive_deployment(
+        &self,
+        _workspace_id: &str,
+        _deployment_id: &str,
+        _now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        Err(MatterPortError::Backend(
+            "matter deployments unsupported on this port".to_string(),
+        ))
+    }
+
+    async fn run_deployment(
+        &self,
+        _workspace_id: &str,
+        _deployment_id: &str,
+        _now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        Err(MatterPortError::Backend(
+            "matter deployments unsupported on this port".to_string(),
+        ))
+    }
+
+    async fn tick_deployments(
+        &self,
+        _workspace_id: &str,
+        _now_ms: i64,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        Err(MatterPortError::Backend(
+            "matter deployments unsupported on this port".to_string(),
+        ))
+    }
+
+    async fn list_deployment_runs(
+        &self,
+        _workspace_id: &str,
+        _query: serde_json::Value,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        Err(MatterPortError::Backend(
+            "matter deployments unsupported on this port".to_string(),
+        ))
+    }
+
+    async fn get_deployment_run(
+        &self,
+        _workspace_id: &str,
+        _run_id: &str,
+    ) -> Result<serde_json::Value, MatterPortError> {
+        Err(MatterPortError::Backend(
+            "matter deployments unsupported on this port".to_string(),
+        ))
+    }
 }
 
 /// Narrow Ring 3 port for shielded Server Tools (`web_fetch`, `web_search`) without coupling

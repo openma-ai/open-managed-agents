@@ -69,6 +69,12 @@ fn matter_bond_ddl_is_4_dialect_compliant_and_outside_pure_kernel() {
         let stmts = render_matter_bond_ddl(dialect);
         let joined = stmts.join("\n").to_ascii_uppercase();
         assert!(joined.contains("CREATE TABLE IF NOT EXISTS MATTER_CHANNEL_BINDINGS"));
+        assert!(joined.contains("CREATE TABLE IF NOT EXISTS MATTER_DEPLOYMENTS"));
+        assert!(joined.contains("CREATE TABLE IF NOT EXISTS MATTER_DEPLOYMENT_RUNS"));
+        assert!(
+            !kernel.contains("matter_deployments") && !kernel.contains("matter_deployment_runs"),
+            "Pure kernel must not contain Matter Deployment tables for {dialect:?}"
+        );
         assert!(!joined.contains("FOREIGN KEY"), "zero FKs in {dialect:?}");
         assert!(!joined.contains("REFERENCES"), "zero REFERENCES in {dialect:?}");
         assert!(!joined.contains(" JSON"), "zero native JSON in {dialect:?}");
@@ -349,4 +355,114 @@ async fn matter_bridge_ilvm_anti_vacuity_and_ambiguous_post_wakes_cold_hibernati
         1,
         "Ambiguous outbound call must never blindly replay external IM post"
     );
+}
+
+#[tokio::test]
+async fn matter_deployments_ilvm_cron_channel_binding_auto_pause_and_archive_e2e() {
+    use openma_bond_matter::generated::matter_deployment_v1 as mdep;
+    use openma_bond_matter::{
+        AgentRefInput, CreateMatterDeploymentInput, MatterChannelStore,
+        MatterDeploymentChannelBinding, MatterDeploymentService, MatterDeploymentStatus,
+        MatterDeploymentTriggerContext, ScheduleInput, check_deployment_invariants,
+    };
+    use openma_core::protocol::AgentRecord;
+
+    // 1. Anti-vacuity on compiled ILVM `matter_deployment_v1`: archived deployment with active run MUST fail!
+    let mut bad_state = mdep::MatterDeployment::<mdep::UnitOpaques>::initial();
+    bad_state.deploy_status = mdep::DeployStatus::Archived;
+    bad_state.archived_rank = 1;
+    bad_state.run_phase = mdep::RunPhase::LaunchingSession;
+    assert!(bad_state.check_invariants().is_err());
+
+    let kernel = Arc::new(SqlxSqliteStorage::connect("sqlite::memory:").await.unwrap());
+    kernel.migrate().await.unwrap();
+    let matter_store = Arc::new(SqlxSqliteMatterStore::from_pool(kernel.pool().clone()).await.unwrap());
+
+    kernel
+        .create_agent(AgentRecord {
+            workspace_id: "ws_1".to_string(),
+            agent_id: "agt_patrol".to_string(),
+            name: "Patrol Agent".to_string(),
+            version: 1,
+            provider: "local-demo".to_string(),
+            model: "local-demo-v2".to_string(),
+            harness: "pomdp".to_string(),
+            spec: serde_json::json!({}),
+            archived_at_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        })
+        .await
+        .unwrap();
+
+    let svc = MatterDeploymentService::new(kernel.clone(), matter_store.clone());
+    let base_ms = 1_767_225_600_000i64;
+    let dep = svc
+        .create_deployment(
+            "ws_1",
+            CreateMatterDeploymentInput {
+                deployment_id: None,
+                name: "Nightly Cron Patrol".to_string(),
+                description: Some("Runs every 15m and binds Slack thread".to_string()),
+                agent: AgentRefInput::Id("agt_patrol".to_string()),
+                environment_id: "env_1".to_string(),
+                initial_events: vec![serde_json::json!({
+                    "type": "user.message",
+                    "content": [{ "type": "text", "text": "Check nightly status" }]
+                })],
+                resources: vec![],
+                vault_ids: vec![],
+                budget: None,
+                metadata: None,
+                schedule: Some(ScheduleInput {
+                    schedule_type: "cron".to_string(),
+                    expression: "*/15 * * * *".to_string(),
+                    timezone: "UTC".to_string(),
+                }),
+                channel_binding: Some(MatterDeploymentChannelBinding {
+                    platform: "slack".to_string(),
+                    external_thread_id: "C_PATROL".to_string(),
+                }),
+            },
+            base_ms,
+        )
+        .await
+        .unwrap();
+    check_deployment_invariants(&dep).expect("created deployment obeys INV-S31");
+    assert_eq!(dep.next_run_at_ms, Some(base_ms + 15 * 60 * 1000));
+
+    // Tick at +15m -> launches scheduled run + binds channel!
+    let tick = svc
+        .tick_due_deployments("ws_1", base_ms + 15 * 60 * 1000)
+        .await
+        .unwrap();
+    assert_eq!(tick.triggered_runs.len(), 1);
+    let sid = tick.triggered_runs[0]["session_id"].as_str().unwrap();
+    let binding = matter_store
+        .get_binding("ws_1", "slack", "C_PATROL")
+        .await
+        .unwrap()
+        .expect("channel binding created");
+    assert_eq!(binding.session_id, sid);
+
+    // Archive agent -> next manual run auto-pauses deployment with FatalDependencyError!
+    kernel.archive_agent("ws_1", "agt_patrol", base_ms + 20 * 60 * 1000).await.unwrap();
+    let fail_run = svc
+        .trigger_run(
+            "ws_1",
+            &dep.id,
+            MatterDeploymentTriggerContext::Manual,
+            base_ms + 21 * 60 * 1000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_run.status, "failed");
+    assert_eq!(
+        fail_run.error.as_ref().unwrap().error_type,
+        "agent_archived_error"
+    );
+
+    let after = svc.get_deployment("ws_1", &dep.id).await.unwrap();
+    assert_eq!(after.status, MatterDeploymentStatus::Paused);
+    check_deployment_invariants(&after).expect("auto-paused deployment obeys INV-S31");
 }

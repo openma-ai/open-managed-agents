@@ -417,6 +417,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/matter_deployment.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "crate::generated::matter_deployment_v1"],
+    files: [
+      {
+        committed: "bonds/matter/src/generated/matter_deployment_v1.rs",
+        generatedFile: "matter_deployment_v1.rs",
+      },
+      {
+        committed: "bonds/matter/src/generated/matter_deployment_v1_tokio.rs",
+        generatedFile: "matter_deployment_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/matter_deployment_v1.ts",
+        generatedFile: "matter_deployment_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/acp_session_bridge.ilvm",
     emitArgs: ["--emit", "rust", "--adapter", "tokio", "--core-import", "crate::generated::acp_session_bridge_v1"],
     files: [
@@ -511,6 +529,8 @@ function checkPureCoreSourceBoundary() {
     /\bmcp_leases\b/,
     /\benv_leases\b/,
     /\bmatter_channel_bindings\b/,
+    /\bmatter_deployments\b/,
+    /\bmatter_deployment_runs\b/,
   ];
   const files = walkFiles(join(ROOT, "crates/openma-core/src"), ".rs");
   for (const file of files) {
@@ -547,6 +567,7 @@ function checkSharedHostPortsZeroDrift() {
     "sse-server-fsm.mjs",
     "wakeup-scheduler-fsm.mjs",
     "tunnel-lifecycle-fsm.mjs",
+    "matter-deployment-fsm.mjs",
     "controller-loop.mjs",
   ]) {
     const expected = readFileSync(join(ROOT, "deploy/shared", filename), "utf8");
@@ -599,6 +620,10 @@ function checkSharedHostPortsZeroDrift() {
     [
       "deploy/shared/generated/tunnel_lifecycle_v1.ts",
       "deploy/shared/tunnel-lifecycle-fsm.mjs",
+    ],
+    [
+      "deploy/shared/generated/matter_deployment_v1.ts",
+      "deploy/shared/matter-deployment-fsm.mjs",
     ],
   ]) {
     const tsSrc = readFileSync(join(ROOT, tsRel), "utf8");
@@ -907,6 +932,20 @@ function checkIlvmZeroDrift() {
       "spec/protocols/bonds/sandbox_egress_gateway.ilvm",
       80000,
       "(!a.plaintext_token_persisted && !a.private_key_accepted && ((a.phase == Archived) => (a.token_state == Revoked))) && (!b.sandbox_saw_raw_secret && !b.connected_private_ip)",
+    );
+    runComposeProof(
+      "OuterBond: MatterDeployment x MatterChannelBridge",
+      "spec/protocols/bonds/matter_deployment.ilvm",
+      "spec/protocols/bonds/matter_channel_bridge.ilvm",
+      20000,
+      "(a.runs_launched <= a.runs_admitted && ((a.deploy_status == Archived) => a.archived_rank == 1)) && (b.external_calls <= 1 && ((b.phase == Settled) => b.settled_rank == 1))",
+    );
+    runComposeProof(
+      "Cross-Ring: MatterDeployment x EpisodeStep",
+      "spec/protocols/bonds/matter_deployment.ilvm",
+      "spec/protocols/kernel/episode_step.ilvm",
+      25000,
+      "(a.runs_launched <= a.runs_admitted && ((a.run_phase == NeedsReconcile) => a.ambiguous_launch)) && ((b.phase == Settled || b.phase == ParkedForCalls || b.phase == Interrupted) => (b.lease == Free))",
     );
     runStrictAgNegativeProof();
 
