@@ -155,7 +155,7 @@ obligation INV-S17 {
   category: Safety,
   description: "Unified ILVM stateless EpisodeStep protocol enforces lease-before-work, explicit pre-commit `release_fenced_lease` cleanup, zero leaked leases across all terminals, fail-closed Ambiguous reconciliation, and zero-commit mid-LLM user.interrupt across Rust Tokio, Vercel, and Cloudflare",
   formal: "Active phases imply `lease == Held && lease_epoch >= 1 && context != None`; every terminal (`Settled | ParkedForCalls | SuspendedForAuth | Interrupted | Skipped | NeedsReconcile`) implies `lease == Free`; every pre-commit abort or interrupt after acquiring a lease executes `release_fenced_lease` (`lease_cleanup_attempted == true`); `ambiguous_pending => (phase == NeedsReconcile && lease == Free && receipt == None)`; `(phase == Interrupted) => !events_committed`",
-  modules: ["crates/openma-core/src/generated/episode_step_v1.rs", "crates/openma-host/src/generated/episode_step_v1_tokio.rs", "crates/openma-host/src/episode_driver.rs", "deploy/shared/generated/episode_step_v1.ts", "deploy/shared/controller-loop.mjs"],
+  modules: ["crates/openma-core/src/generated/episode_step_v1.rs", "crates/openma-host/src/generated/episode_step_v1_tokio.rs", "crates/openma-host/src/episode_driver.rs", "crates/openma-host/src/controller/step_driver.rs", "deploy/shared/generated/episode_step_v1.ts", "deploy/shared/controller-loop.mjs"],
   gate: "Slot 2 (ILVM BFS 81 states, 116 edges, 12/12 checkpoints + Mutate 2/2 100% + Cross-Module Compose EpisodeStep x ThreadEventLog & ThreadWakeupScheduler) + Rust Tokio E2E + Dual-Cloud Vercel/Cloudflare E2E",
   anti_vacuity: "ilvm_episode_step_tokio_skips_quiescent_and_fail_closes_ambiguous_commit",
 }

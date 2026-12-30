@@ -8,7 +8,7 @@
 //!
 //! Modularized cleanly across focused sub-modules:
 //! - `episode`: main leased episode execution loop (`execute_claimed_episode`)
-//! - `step_monitor`: online ILVM `episode_step_v1::Machine` RV guard (`OnViolation::FailFast`)
+//! - `step_driver`: direct ILVM `episode_step_v1_tokio::drive_tokio_interruptible` host driver (`OnViolation::FailFast`)
 //! - `dispatch`: single-action & `ScoreboardDag` bundle dispatch arms
 //! - `egress_env`: Single-Flight `environment_build` provisioning & `HostEgressProxy` RAII binding
 //! - `settle`: pre-inference compaction cutover (`INV-S11`) & post-loop CAS #5 settlement
@@ -26,7 +26,7 @@ mod episode;
 mod helpers;
 mod outcome;
 mod settle;
-mod step_monitor;
+mod step_driver;
 mod tools;
 
 pub use compaction::{CompactionSummarizer, DeterministicCompactionSummarizer};
