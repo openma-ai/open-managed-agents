@@ -32,7 +32,8 @@ runs:
           --git https://github.com/hrhrng/ilvm.git \
           --rev "$ILVM_REV" \
           --bin ilvm \
-          --root "$HOME/.ilvm-ci"
+          --root "$HOME/.ilvm-ci" \
+          ilvm-cli
 
     - name: Install Z3 SMT solver
       if: inputs.with-z3 == 'true'
