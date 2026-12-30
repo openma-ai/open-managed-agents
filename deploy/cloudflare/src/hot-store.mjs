@@ -17,6 +17,7 @@ import {
   casCommitCompactionBase,
   casCommitRunnerEvents,
   casParkThreadForCalls,
+  casReleaseLease,
   casSettleThread,
   ensureThread,
   gcArchivedEvents,
@@ -268,6 +269,15 @@ export function createSessionHotStore(env, workspaceId, sessionId) {
             ttl_ms: ttlMs,
           })
         ).lease,
+      releaseLease: async (threadId, ownerId, epoch, nowMs) =>
+        (
+          await rpc("/shard/release-lease", {
+            thread_id: threadId,
+            owner_id: ownerId,
+            epoch,
+            now_ms: nowMs,
+          })
+        ).released,
       commitRunnerEvents: (threadId, ownerId, epoch, events, patch) =>
         rpc("/shard/commit-runner-events", {
           thread_id: threadId,
@@ -467,6 +477,8 @@ export function createSessionHotStore(env, workspaceId, sessionId) {
     },
     acquireLease: (threadId, expectedEpoch, ownerId, nowMs, ttlMs) =>
       casAcquireLease(db, { workspaceId, sessionId, threadId }, expectedEpoch, ownerId, nowMs, ttlMs),
+    releaseLease: (threadId, ownerId, epoch, nowMs) =>
+      casReleaseLease(db, { workspaceId, sessionId, threadId }, ownerId, epoch, nowMs),
     commitRunnerEvents: (threadId, ownerId, epoch, events, patch) =>
       casCommitRunnerEvents(db, { workspaceId, sessionId, threadId }, ownerId, epoch, events, patch),
     settleThread: (threadId, ownerId, epoch, expectedAppliedSeq, consumedInputSeq, nowMs) =>

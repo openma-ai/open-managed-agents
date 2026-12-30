@@ -871,11 +871,11 @@ impl LlmStreamSession {
             || !self.openai_tools.is_empty()
             || !self.active_blocks.is_empty();
 
-        if truncated && has_any_tool {
+        if truncated && (has_any_tool || self.text_acc.trim().is_empty()) {
             self.drive_ilvm(msp::Input::StartFinishTruncatedLength)?;
             self.clear_attempt_buffers();
             return Err(format!(
-                "{} output reached token limit (`finish_reason={}`); truncated tool calls rejected by ILVM Machine (INV-S13)",
+                "{} output reached token limit (`finish_reason={}`) before emitting a complete response; rejected by ILVM Machine (INV-S13)",
                 self.provider.canonical_name(),
                 self.finish_reason.as_deref().unwrap_or("truncated")
             ));

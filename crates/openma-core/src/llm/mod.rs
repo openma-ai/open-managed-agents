@@ -172,6 +172,8 @@ pub struct LlmRequestConfig {
     pub stream: bool,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub thinking_budget_tokens: Option<u32>,
 }
 
 fn default_stream_true() -> bool {

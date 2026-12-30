@@ -1,8 +1,10 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix, relative, resolve } from "node:path";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 
 const execFileAsync = promisify(execFile);
 
@@ -426,27 +428,464 @@ export class DaytonaSandboxAdapter {
   }
 }
 
+export const DEFAULT_MABOX_BUILD_ALLOWED_HOSTS = Object.freeze([
+  "deb.debian.org",
+  "security.debian.org",
+  "snapshot.debian.org",
+  "*.debian.org",
+  "debian.map.fastly.net",
+  "*.fastly.net",
+  "*.fastlylb.net",
+  "archive.ubuntu.com",
+  "security.ubuntu.com",
+  "ports.ubuntu.com",
+  "*.ubuntu.com",
+  "dl-cdn.alpinelinux.org",
+  "pypi.org",
+  "*.pypi.org",
+  "files.pythonhosted.org",
+  "*.pythonhosted.org",
+  "astral.sh",
+  "*.astral.sh",
+  "registry.npmjs.org",
+  "*.npmjs.org",
+  "bun.sh",
+  "*.bun.sh",
+  "github.com",
+  "api.github.com",
+  "*.github.com",
+  "raw.githubusercontent.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "*.githubusercontent.com",
+  "*.cloudfront.net",
+  "*.cloudflarestorage.com",
+  "*.googleapis.com",
+  "crates.io",
+  "static.crates.io",
+  "index.crates.io",
+  "static.rust-lang.org",
+  "sh.rustup.rs",
+  "proxy.golang.org",
+  "sum.golang.org",
+  "go.dev",
+  "repo.maven.apache.org",
+  "rubygems.org",
+  "cloud.r-project.org",
+  "conda.anaconda.org",
+  "opam.ocaml.org",
+  "dl.yarnpkg.com",
+  "nodejs.org",
+]);
+
+function joinDockerfileLogicalLines(content) {
+  let escapeChar = "\\";
+  const rawLines = String(content || "").split(/\r?\n/);
+  for (const raw of rawLines) {
+    const t = raw.trim();
+    if (!t) continue;
+    if (t.startsWith("#")) {
+      const m = t.match(/^#\s*escape\s*=\s*([\\`])\s*$/i);
+      if (m) escapeChar = m[1];
+      continue;
+    }
+    break;
+  }
+  const out = [];
+  let buf = [];
+  for (const raw of rawLines) {
+    const trimmedEnd = raw.replace(/[ \t\r]+$/, "");
+    const trimmedStart = trimmedEnd.replace(/^[ \t]+/, "");
+    if (buf.length === 0) {
+      if (!trimmedStart || trimmedStart.startsWith("#")) continue;
+    } else if (trimmedStart.startsWith("#")) {
+      continue;
+    }
+    if (trimmedEnd.endsWith(escapeChar)) {
+      buf.push(trimmedEnd.slice(0, -1));
+    } else {
+      buf.push(trimmedEnd);
+      out.push(buf.join(""));
+      buf = [];
+    }
+  }
+  if (buf.length > 0) out.push(buf.join(""));
+  return out;
+}
+
+function unquoteDockerVal(val) {
+  const s = String(val || "").trim();
+  if (s.length >= 2 && s[0] === s[s.length - 1] && (s[0] === '"' || s[0] === "'")) {
+    const inner = s.slice(1, -1);
+    return s[0] === '"' ? inner.replace(/\\"/g, '"').replace(/\\\\/g, "\\") : inner;
+  }
+  return s;
+}
+
+function expandDockerVars(str, scope) {
+  return String(str).replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, k1, def1, k2) => {
+    const key = k1 || k2;
+    if (scope[key] !== undefined && scope[key] !== "") return scope[key];
+    return def1 !== undefined ? def1 : "";
+  });
+}
+
+function parseDockerKvPairs(rest) {
+  const s = rest.trim();
+  if (!s) return {};
+  const firstSpace = s.search(/\s/);
+  const firstTok = firstSpace === -1 ? s : s.slice(0, firstSpace);
+  if (!firstTok.includes("=")) {
+    return firstSpace === -1 ? { [firstTok]: "" } : { [firstTok]: unquoteDockerVal(s.slice(firstSpace + 1)) };
+  }
+  const res = {};
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i += 1;
+    if (i >= s.length) break;
+    const eq = s.indexOf("=", i);
+    if (eq === -1) break;
+    const key = s.slice(i, eq).trim();
+    i = eq + 1;
+    let val = "";
+    if (s[i] === '"' || s[i] === "'") {
+      const q = s[i++];
+      while (i < s.length && s[i] !== q) {
+        if (s[i] === "\\" && q === '"' && i + 1 < s.length) {
+          val += s[i + 1];
+          i += 2;
+        } else {
+          val += s[i++];
+        }
+      }
+      if (s[i] === q) i += 1;
+    } else {
+      while (i < s.length && !/\s/.test(s[i])) {
+        if (s[i] === "\\" && i + 1 < s.length) {
+          val += s[i + 1];
+          i += 2;
+        } else {
+          val += s[i++];
+        }
+      }
+    }
+    if (key) res[key] = val;
+  }
+  return res;
+}
+
+function tokenizeDockerArgs(rest) {
+  const trimmed = rest.trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    try {
+      const arr = JSON.parse(trimmed);
+      if (Array.isArray(arr)) return arr.map(String);
+    } catch {
+      // fall through
+    }
+  }
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < trimmed.length) {
+        cur += trimmed[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function walkContextFiles(absDir, acc = []) {
+  const entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  for (const ent of entries) {
+    const full = join(absDir, ent.name);
+    if (ent.isDirectory()) {
+      walkContextFiles(full, acc);
+    } else if (ent.isFile()) {
+      acc.push(full);
+    }
+  }
+  return acc;
+}
+
 /**
- * Mabox MicroVM Sandbox Adapter using Native Disk Checkpoints + Instant CoW Fork
- * (`op: "checkpoint"` -> `op: "fork", restore_mode: "disk"`).
+ * Zero-dependency Dockerfile -> Mabox `TemplateSpec` transpiler (matching `mabox`'s native
+ * `sdk/python/mabox/dockerfile.py` & `POST /v1/templates` schema).
+ *
+ * Supports `FROM`, `ARG`, `ENV`, `WORKDIR`, `COPY` (files + directories), and `RUN`
+ * (shell & JSON exec array forms). Emits deterministic content-addressed `templateId`.
+ */
+export function transpileDockerfileToMaboxTemplate(dockerfileText, contextDir = null, opts = {}) {
+  const logicalLines = joinDockerfileLogicalLines(dockerfileText);
+  const defaultPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+  const args = { ...(opts.buildArgs || {}) };
+  const env = { PATH: defaultPath };
+  let baseImage = opts.fallbackImage || "ubuntu:24.04";
+  let workdir = "/";
+  let stageCount = 0;
+  const steps = [];
+  const maxCopyFileBytes = Number(opts.maxCopyFileBytes ?? 4 * 1024 * 1024);
+
+  const ensureGuestReady =
+    `(ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true); ` +
+    `(python3 -c "import os,time,hashlib,socket,fcntl,struct;f=os.open('/dev/urandom',os.O_RDWR);b=hashlib.sha512((str(time.time_ns())+'-'+str(os.getpid())).encode()).digest()*4;fcntl.ioctl(f,0x40085203,struct.pack('ii256s',2048,256,b));os.close(f);s=socket.socket(2,2);fcntl.ioctl(s,0x8916,struct.pack('16sH2s4s8s',b'lo',2,bytes(2),socket.inet_aton('127.0.0.1'),bytes(8)));fcntl.ioctl(s,0x891c,struct.pack('16sH2s4s8s',b'lo',2,bytes(2),socket.inet_aton('255.0.0.0'),bytes(8)));fcntl.ioctl(s,0x8914,struct.pack('16sH',b'lo',73))" 2>/dev/null || perl -e "use Socket;if(open(my \$r,'+<','/dev/urandom')){ioctl(\$r,0x40085203,pack('iia256',2048,256,join('',map{chr(int(rand(256)))}1..256)));close(\$r)}socket(S,PF_INET,SOCK_DGRAM,0);ioctl(S,0x8916,pack('a16Sna4x8','lo',AF_INET,0,inet_aton('127.0.0.1')));ioctl(S,0x891c,pack('a16Sna4x8','lo',AF_INET,0,inet_aton('255.0.0.0')));ioctl(S,0x8914,pack('a16S','lo',73))" 2>/dev/null || true); `;
+  const wrapBuildRunCmd = (rawCmd) => {
+    const customPath = env.PATH ? `${env.PATH}:` : "";
+    const aptFix = /\bapt-get\b/.test(rawCmd)
+      ? `export DEBIAN_FRONTEND=noninteractive; if [ -d /etc/apt/apt.conf.d ]; then printf 'Acquire::http::Pipeline-Depth "0";\\nAcquire::http::No-Cache "true";\\nAcquire::BrokenProxy "true";\\n' > /etc/apt/apt.conf.d/99mabox-proxy; fi; `
+      : "";
+    return `export HOME=/root PATH="${customPath}${defaultPath}:\${PATH:-}"; ${ensureGuestReady}${aptFix}${rawCmd}`;
+  };
+
+  const pushCopyFileSteps = (destPath, bytes, fileMode) => {
+    const mode = fileMode || 0o644;
+    // Linux MAX_ARG_STRLEN is 128 KiB; legacy Mabox copy steps pass base64 via argv.
+    // Keep small files (<= 64 KiB raw -> <= 86 KiB b64) as native `copy` steps, and
+    // gzip + chunk larger files safely under 64 KiB per shell arg.
+    if (bytes.length <= 65_536) {
+      steps.push({
+        kind: "copy",
+        dest: destPath,
+        content_base64: bytes.toString("base64"),
+        mode,
+      });
+      return;
+    }
+    const gzB64 = gzipSync(bytes).toString("base64");
+    const CHUNK = 64_000;
+    const tmpB64 = `/tmp/.oma_cp_${steps.length}.gz.b64`;
+    const modeOctal = mode.toString(8);
+    if (gzB64.length <= CHUNK) {
+      steps.push({
+        kind: "run",
+        cmd: wrapBuildRunCmd(
+          `mkdir -p ${JSON.stringify(posix.dirname(destPath))} && printf '%s' '${gzB64}' | base64 -d | gzip -dc > ${JSON.stringify(destPath)} && chmod ${modeOctal} ${JSON.stringify(destPath)}`,
+        ),
+      });
+      return;
+    }
+    steps.push({
+      kind: "run",
+      cmd: wrapBuildRunCmd(`rm -f ${tmpB64} && mkdir -p ${JSON.stringify(posix.dirname(destPath))}`),
+    });
+    for (let off = 0; off < gzB64.length; off += CHUNK) {
+      const part = gzB64.slice(off, off + CHUNK);
+      steps.push({
+        kind: "run",
+        cmd: wrapBuildRunCmd(`printf '%s' '${part}' >> ${tmpB64}`),
+      });
+    }
+    steps.push({
+      kind: "run",
+      cmd: wrapBuildRunCmd(
+        `base64 -d ${tmpB64} | gzip -dc > ${JSON.stringify(destPath)} && chmod ${modeOctal} ${JSON.stringify(destPath)} && rm -f ${tmpB64}`,
+      ),
+    });
+  };
+
+  for (const line of logicalLines) {
+    const m = line.match(/^([A-Za-z]+)\s*(.*)$/);
+    if (!m) continue;
+    const kw = m[1].toUpperCase();
+    const rest = m[2].trim();
+    const scope = { ...args, ...env };
+
+    if (kw === "FROM") {
+      stageCount += 1;
+      const toks = rest.split(/\s+/).filter((t) => !t.startsWith("--platform="));
+      if (toks[0]) baseImage = expandDockerVars(toks[0], args);
+      if (stageCount > 1) {
+        // Multi-stage Dockerfiles: reset per-stage steps if earlier stage wasn't copied from
+        steps.length = 0;
+        workdir = "/";
+      }
+      continue;
+    }
+    if (kw === "ARG") {
+      const eq = rest.indexOf("=");
+      if (eq === -1) {
+        if (!(rest in args)) args[rest] = "";
+      } else {
+        const k = rest.slice(0, eq).trim();
+        const v = unquoteDockerVal(rest.slice(eq + 1));
+        if (!(k in args)) args[k] = expandDockerVars(v, args);
+      }
+      continue;
+    }
+    if (kw === "ENV") {
+      const pairs = parseDockerKvPairs(rest);
+      const expanded = {};
+      for (const [k, v] of Object.entries(pairs)) {
+        const ev = expandDockerVars(v, { ...args, ...env, ...expanded });
+        env[k] = ev;
+        expanded[k] = ev;
+      }
+      if (Object.keys(expanded).length > 0) {
+        steps.push({ kind: "env", vars: expanded });
+      }
+      continue;
+    }
+    if (kw === "WORKDIR") {
+      const target = expandDockerVars(unquoteDockerVal(rest), scope);
+      workdir = target.startsWith("/") ? posix.normalize(target) : posix.normalize(posix.join(workdir, target));
+      steps.push({ kind: "workdir", path: workdir });
+      continue;
+    }
+    if (kw === "RUN") {
+      // Strip optional BuildKit `--mount=...` prefixes for native build VM execution
+      let cmdRest = rest;
+      while (cmdRest.startsWith("--mount=") || cmdRest.startsWith("--network=") || cmdRest.startsWith("--security=")) {
+        const sp = cmdRest.search(/\s/);
+        if (sp === -1) break;
+        cmdRest = cmdRest.slice(sp + 1).trim();
+      }
+      let cmd = cmdRest;
+      if (cmdRest.startsWith("[") && cmdRest.endsWith("]")) {
+        try {
+          const argv = JSON.parse(cmdRest);
+          if (Array.isArray(argv)) {
+            cmd = argv.map((a) => `'${String(a).replaceAll("'", `'\\''`)}'`).join(" ");
+          }
+        } catch {
+          // keep shell form
+        }
+      }
+      if (cmd) {
+        steps.push({ kind: "run", cmd: wrapBuildRunCmd(cmd) });
+      }
+      continue;
+    }
+    if (kw === "COPY" || kw === "ADD") {
+      const rawToks = tokenizeDockerArgs(rest);
+      const flags = [];
+      const paths = [];
+      for (const t of rawToks) {
+        if (t.startsWith("--")) flags.push(t);
+        else paths.push(expandDockerVars(t, scope));
+      }
+      const fromFlag = flags.find((f) => f.startsWith("--from="));
+      if (fromFlag) {
+        const fromImg = fromFlag.slice("--from=".length);
+        // Support the canonical TB4/Harbor `COPY --from=ghcr.io/astral-sh/uv... /uv [/uvx] <dest>`
+        // pattern natively without requiring BuildKit.
+        if (/^ghcr\.io\/astral-sh\/uv(?:[:@]|$)/i.test(fromImg) && paths.length >= 2) {
+          const rawDest = paths[paths.length - 1];
+          const srcs = paths.slice(0, -1).map((s) => posix.basename(s));
+          const resolvedDest = rawDest.startsWith("/")
+            ? posix.normalize(rawDest)
+            : posix.normalize(posix.join(workdir, rawDest));
+          const destIsDir = rawDest.endsWith("/") || srcs.length > 1;
+          const copyCmds = srcs.map((binName) => {
+            const target = destIsDir ? posix.join(resolvedDest, binName) : resolvedDest;
+            return `mkdir -p ${JSON.stringify(posix.dirname(target))} && cp -f "$(command -v ${binName} || echo /root/.local/bin/${binName})" ${JSON.stringify(target)} && chmod +x ${JSON.stringify(target)}`;
+          });
+          steps.push({
+            kind: "run",
+            cmd: wrapBuildRunCmd(
+              `(command -v uv >/dev/null 2>&1 || python3 -m pip install --no-cache-dir --break-system-packages uv 2>/dev/null || python3 -m pip install --no-cache-dir uv 2>/dev/null || (command -v curl >/dev/null 2>&1 && curl -LsSf https://astral.sh/uv/install.sh | sh) || (apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && curl -LsSf https://astral.sh/uv/install.sh | sh)) && export PATH="/root/.local/bin:/usr/local/bin:$PATH" && ${copyCmds.join(" && ")}`,
+            ),
+          });
+          continue;
+        }
+        throw new Error(`Dockerfile uses multi-stage COPY --from (${rest}) which requires BuildKit`);
+      }
+      if (paths.length < 2 || !contextDir) continue;
+      const rawDest = paths[paths.length - 1];
+      const sources = paths.slice(0, -1);
+      const destIsDir = rawDest.endsWith("/") || rawDest === "." || rawDest === "./" || sources.length > 1;
+      const resolvedDest = rawDest.startsWith("/")
+        ? posix.normalize(rawDest)
+        : posix.normalize(posix.join(workdir, rawDest));
+      const absContext = resolve(contextDir);
+
+      for (const srcPattern of sources) {
+        const cleanSrc = srcPattern.replace(/^\/+/, "");
+        const absSrc = resolve(absContext, cleanSrc);
+        if (!absSrc.startsWith(absContext) || !existsSync(absSrc)) {
+          continue;
+        }
+        const st = statSync(absSrc);
+        if (st.isDirectory()) {
+          const files = walkContextFiles(absSrc);
+          for (const absFile of files) {
+            const relInside = relative(absSrc, absFile).replaceAll("\\", "/");
+            if (relInside === "Dockerfile" && cleanSrc === ".") continue;
+            const bytes = readFileSync(absFile);
+            if (bytes.length > maxCopyFileBytes) {
+              throw new Error(`COPY file exceeds maxCopyFileBytes (${bytes.length} > ${maxCopyFileBytes}): ${relInside}`);
+            }
+            const fileMode = statSync(absFile).mode & 0o777;
+            const destPath = posix.join(resolvedDest, relInside);
+            pushCopyFileSteps(destPath, bytes, fileMode);
+          }
+        } else if (st.isFile()) {
+          const bytes = readFileSync(absSrc);
+          if (bytes.length > maxCopyFileBytes) {
+            throw new Error(`COPY file exceeds maxCopyFileBytes (${bytes.length} > ${maxCopyFileBytes}): ${cleanSrc}`);
+          }
+          const fileMode = st.mode & 0o777;
+          const destPath = destIsDir
+            ? posix.join(resolvedDest, posix.basename(cleanSrc))
+            : resolvedDest;
+          pushCopyFileSteps(destPath, bytes, fileMode);
+        }
+      }
+      continue;
+    }
+  }
+
+  const hash = createHash("sha256")
+    .update(JSON.stringify({ baseImage, steps, vcpuCount: opts.vcpuCount ?? 2, memoryMib: opts.memoryMib ?? 2048 }))
+    .digest("hex")
+    .slice(0, 12);
+  const slug = sanitizeAlias(opts.prefix || "tb4", opts.taskId || "task").slice(0, 32);
+
+  return {
+    templateId: `${slug}-${hash}`,
+    baseImage,
+    workdir,
+    env,
+    steps,
+    buildNetworkAllowedHosts: opts.buildNetworkAllowedHosts ?? [...DEFAULT_MABOX_BUILD_ALLOWED_HOSTS],
+  };
+}
+
+/**
+ * Mabox MicroVM Sandbox Adapter using Native Templates (`POST /v1/templates`) &
+ * CoW Disk Checkpoints + Instant Fork (`op: "checkpoint"` -> `op: "fork", restore_mode: "disk"`).
  *
  * No external BuildKit or OCI registry required: each layer is materialized as a native Mabox
- * disk checkpoint and child layers/sessions instant-fork directly from their parent checkpoint!
+ * template / disk checkpoint and child layers/sessions instant-fork directly from their parent!
  */
 export class MaboxSandboxAdapter {
   /**
    * @param {{
-   *   client: {
-   *     create: (opts: any) => Promise<any>,
-   *     fork: (opts: any) => Promise<any>,
-   *     checkpoint: (sandboxId: string, opts?: any) => Promise<{ checkpointId: string }>,
-   *     exec: (sandboxId: string, command: string, timeoutMs?: number) => Promise<any>,
-   *     readFile: (sandboxId: string, path: string) => Promise<string>,
-   *     writeFile: (sandboxId: string, path: string, content: string) => Promise<void>,
-   *     destroy: (sandboxId: string) => Promise<void>,
-   *   },
+   *   client: any,
    *   tenant?: string,
+   *   pool?: string,
    *   defaultImage?: string,
+   *   isolation?: { min_class?: string, preferred_class?: string },
+   *   vcpuCount?: number,
+   *   memoryMib?: number,
    * }} opts
    */
   constructor(opts) {
@@ -456,19 +895,23 @@ export class MaboxSandboxAdapter {
     this.providerName = "mabox";
     this.client = opts.client;
     this.tenant = opts.tenant || "default";
+    this.pool = opts.pool || "default";
     this.defaultImage = opts.defaultImage || "openma-base:latest";
+    this.isolation = opts.isolation;
+    this.vcpuCount = opts.vcpuCount ?? 2;
+    this.memoryMib = opts.memoryMib ?? 2048;
     this.capabilities = {
-      sandboxNativeBake: false,
+      sandboxNativeBake: typeof this.client.buildTemplate === "function",
       buildkit: false,
       nativeSnapshot: true,
     };
-    this.sandboxNativeAvailable = false;
+    this.sandboxNativeAvailable = this.capabilities.sandboxNativeBake;
     this.buildkitAvailable = false;
     /** @type {Map<string, string>} */
     this.instances = new Map();
   }
 
-  async #spawnFromRef(ref, fallbackImage) {
+  async #spawnFromRef(ref, fallbackImage, extra = {}) {
     if (ref?.startsWith("mabox-checkpoint://")) {
       const [tenant, sourceSandboxId, checkpointId] = ref
         .slice("mabox-checkpoint://".length)
@@ -480,11 +923,62 @@ export class MaboxSandboxAdapter {
         restore_mode: "disk",
       });
     }
+    if (ref?.startsWith("mabox-template://")) {
+      const template = ref.slice("mabox-template://".length);
+      return this.client.create({
+        tenant: this.tenant,
+        pool: this.pool,
+        template,
+        vcpuCount: this.vcpuCount,
+        memoryMib: this.memoryMib,
+        ...(this.isolation ? { isolation: this.isolation } : {}),
+        ...extra,
+      });
+    }
     const image = ref?.startsWith("oci://") ? ref.slice("oci://".length) : fallbackImage || this.defaultImage;
-    return this.client.create({ tenant: this.tenant, image });
+    return this.client.create({
+      tenant: this.tenant,
+      pool: this.pool,
+      image,
+      vcpuCount: this.vcpuCount,
+      memoryMib: this.memoryMib,
+      ...(this.isolation ? { isolation: this.isolation } : {}),
+      ...extra,
+    });
   }
 
-  async buildLayer({ layer, parentArtifactRef }) {
+  async bakeNativeLayer({ layer, plan, dockerfile, contextDir }) {
+    if (typeof this.client.buildTemplate !== "function") {
+      throw new Error("Mabox client does not expose buildTemplate");
+    }
+    const df = dockerfile || renderDockerfileFromPlan(plan || { layers: [layer], top_layer_key: layer.layer_key });
+    const transpiled = transpileDockerfileToMaboxTemplate(df, contextDir || null, {
+      taskId: layer?.layer_key || "layer",
+      prefix: "oma",
+      vcpuCount: this.vcpuCount,
+      memoryMib: this.memoryMib,
+    });
+    const rec = await this.client.buildTemplate({
+      templateId: transpiled.templateId,
+      baseImage: transpiled.baseImage,
+      steps: transpiled.steps,
+      vcpuCount: this.vcpuCount,
+      memoryMib: this.memoryMib,
+      pool: this.pool,
+      buildNetworkAllowedHosts: transpiled.buildNetworkAllowedHosts,
+      bakeSnapshot: true,
+    });
+    return {
+      artifactRef: `mabox-template://${rec.template_id || transpiled.templateId}`,
+      backend: "sandbox_native",
+      secretsScrubbed: true,
+    };
+  }
+
+  async buildLayer({ layer, plan, dockerfile, contextDir, parentArtifactRef, backend }) {
+    if (backend === "sandbox_native" && this.capabilities.sandboxNativeBake) {
+      return this.bakeNativeLayer({ layer, plan, dockerfile, contextDir });
+    }
     const baseImage = layer.descriptor?.image || layer.descriptor?.base_image || this.defaultImage;
     const vm = await this.#spawnFromRef(parentArtifactRef, baseImage);
     const vmId = vm.sandboxId || vm.id;
@@ -513,8 +1007,12 @@ export class MaboxSandboxAdapter {
     }
   }
 
-  async createInstance({ instanceId, templateId, resolvedArtifactRef }) {
-    const vm = await this.#spawnFromRef(resolvedArtifactRef, templateId);
+  async createInstance({ instanceId, templateId, resolvedArtifactRef, networkPolicy }) {
+    const netWire =
+      networkPolicy?.type === "unrestricted"
+        ? { default_ingress: "Deny", default_egress: "Allow", rules: [] }
+        : { default_ingress: "Deny", default_egress: "Deny", rules: [], mode: "airgapped" };
+    const vm = await this.#spawnFromRef(resolvedArtifactRef, templateId, { network: netWire });
     const vmId = vm.sandboxId || vm.id;
     this.instances.set(instanceId, vmId);
     return { metadata: { provider: "mabox", sandboxId: vmId, resolvedArtifactRef } };
@@ -633,65 +1131,678 @@ export class GenericSandboxAdapter {
   }
 }
 
+function maboxRandomId(prefix) {
+  return `${prefix}-${randomBytes(6).toString("hex")}`;
+}
+
+function decodeMaboxBytes(val) {
+  if (typeof val === "string") return val;
+  if (Array.isArray(val)) return Buffer.from(val).toString("utf8");
+  if (val instanceof Uint8Array) return Buffer.from(val).toString("utf8");
+  return "";
+}
+
 /**
- * Zero-dependency HTTP client speaking Mabox's native REST API (`/v1/sandboxes`, `/fork`,
- * `/checkpoints`, `/exec`, `/files`) so `ENV_BOND_PROVIDER=mabox` runs with zero npm packages.
+ * Zero-dependency HTTP client speaking Mabox's real Control Plane REST API:
+ *   - `GET /v1/version`, `GET /v1/nodes`, `POST /v1/autoscaler/reconcile`
+ *   - `POST /v1/templates`, `GET /v1/templates/{id}` (native OCI/Dockerfile builds + Golden Snapshots)
+ *   - `POST /v1/command` (`create`, `assign` with `queue_if_unavailable`, `get`, `pause`, `resume`, `fork`, `destroy`)
+ *   - `GET /v1/operation/{id}?wait_ms=...`
+ *   - `POST /v1/exec`, `GET /v1/exec/{id}?wait_ms=...`
+ *   - `GET/PUT /v1/sandboxes/{id}/fs`, `PUT /v1/sandboxes/{id}/archive` (with shell base64 fallback on 404/405/501)
  */
 export class MaboxHttpClient {
-  constructor({ baseUrl, apiKey, tenant = "default", fetchImpl = globalThis.fetch }) {
+  constructor({
+    baseUrl,
+    apiKey,
+    edgeEndpoint = "",
+    edgeToken = "",
+    tenant = "default",
+    pool = "default",
+    defaultWaitMs = 15_000,
+    fetchImpl = globalThis.fetch,
+  }) {
     if (!baseUrl) throw new TypeError("MaboxHttpClient requires baseUrl");
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.apiKey = apiKey || "";
+    this.edgeEndpoint = edgeEndpoint ? edgeEndpoint.replace(/\/+$/, "") : "";
+    this.edgeToken = edgeToken || this.apiKey;
     this.tenant = tenant;
+    this.pool = pool;
+    this.defaultWaitMs = defaultWaitMs;
     this.fetchImpl = fetchImpl;
+    this.#nextReqId = 1;
   }
 
-  async #req(method, path, body) {
-    const headers = { "content-type": "application/json" };
-    if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
-    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+  #nextReqId;
+
+  #authHeaders(extra = {}, useEdge = false) {
+    const headers = { ...extra };
+    const tok = useEdge ? this.edgeToken : this.apiKey;
+    if (tok) headers.authorization = `Bearer ${tok}`;
+    return headers;
+  }
+
+  async #fetchWithRetry(url, init) {
+    let lastErr;
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      try {
+        const res = await this.fetchImpl(url, init);
+        if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < 4) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastErr = err;
+        if (attempt >= 4) throw err;
+        await new Promise((r) => setTimeout(r, 400 * attempt));
+      }
+    }
+    throw lastErr;
+  }
+
+  async #reqJson(method, path, body, { allow404 = false } = {}) {
+    const headers = this.#authHeaders(
+      body !== undefined ? { "content-type": "application/json" } : {},
+    );
+    const res = await this.#fetchWithRetry(`${this.baseUrl}${path}`, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const text = await res.text();
-    const parsed = text ? JSON.parse(text) : {};
+    let parsed = {};
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = { error: text };
+      }
+    }
+    if (allow404 && res.status === 404) return null;
     if (!res.ok) {
-      throw new Error(`mabox ${method} ${path} HTTP ${res.status}: ${parsed?.message || text}`);
+      const err = new Error(
+        `mabox ${method} ${path} HTTP ${res.status}: ${parsed?.error || parsed?.message || text}`,
+      );
+      err.status = res.status;
+      throw err;
     }
     return parsed;
   }
 
-  create(opts) {
-    return this.#req("POST", "/v1/sandboxes", { tenant: this.tenant, ...opts });
-  }
-  fork(opts) {
-    return this.#req("POST", "/v1/sandboxes/fork", { tenant: this.tenant, ...opts });
-  }
-  checkpoint(sandboxId, opts = {}) {
-    return this.#req("POST", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints`, opts);
-  }
-  exec(sandboxId, command, timeoutMs = 30_000) {
-    return this.#req("POST", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/exec`, {
-      command,
-      timeout_ms: timeoutMs,
+  async #reqBytes(method, path, { body, contentType, accept } = {}) {
+    const extra = {};
+    if (contentType) extra["content-type"] = contentType;
+    if (accept) extra.accept = accept;
+    const res = await this.#fetchWithRetry(`${this.baseUrl}${path}`, {
+      method,
+      headers: this.#authHeaders(extra),
+      body,
     });
+    if (!res.ok) {
+      const text = await res.text();
+      const err = new Error(`mabox ${method} ${path} HTTP ${res.status}: ${text}`);
+      err.status = res.status;
+      throw err;
+    }
+    return new Uint8Array(await res.arrayBuffer());
   }
-  async readFile(sandboxId, path) {
-    const res = await this.#req(
+
+  version() {
+    return this.#reqJson("GET", "/v1/version");
+  }
+
+  async listNodes() {
+    const res = await this.#reqJson("GET", "/v1/nodes");
+    return Array.isArray(res?.nodes) ? res.nodes : [];
+  }
+
+  reconcileAutoscaler(opts = {}) {
+    return this.#reqJson("POST", "/v1/autoscaler/reconcile", opts);
+  }
+
+  command(payload) {
+    return this.#reqJson("POST", "/v1/command", payload);
+  }
+
+  async waitForOperation(operationId, timeoutMs = 60_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const remaining = Math.max(0, deadline - Date.now());
+      const waitMs = Math.min(remaining, this.defaultWaitMs);
+      const res = await this.#reqJson(
+        "GET",
+        `/v1/operation/${encodeURIComponent(operationId)}${waitMs > 0 ? `?wait_ms=${waitMs}` : ""}`,
+      );
+      const op = res?.operation || res;
+      if (op?.phase && op.phase !== "Pending") return op;
+      if (Date.now() >= deadline) {
+        throw new Error(`mabox timed out waiting for operation ${operationId}`);
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
+  async waitForObservedState(sandboxId, expected = "Running", timeoutMs = 180_000, tenant = this.tenant) {
+    const deadline = Date.now() + timeoutMs;
+    let lastObserved = "unknown";
+    while (true) {
+      const record = await this.command({ op: "get", tenant, sandbox: sandboxId });
+      lastObserved = record?.observed || "unknown";
+      if (lastObserved === expected) return record;
+      if (lastObserved === "Failed") {
+        throw new Error(`mabox sandbox ${sandboxId} entered Failed while waiting for ${expected}`);
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `mabox timed out waiting for sandbox ${sandboxId} -> ${expected} (observed=${lastObserved})`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+
+  /**
+   * Ensures at least one fresh, schedulable worker node in `pool` is online (handles `MIN_NODES=0`
+   * Cloud Run autoscaler cold starts by queuing a tiny probe sandbox & reconciling if needed).
+   * When `keepProbeAlive: true`, returns `{ node, release }` so callers (like `buildTemplate`)
+   * keep the worker inside the autoscaler's `protected_nodes` set until the build completes.
+   */
+  async ensureWorkerAwake({
+    pool = this.pool,
+    staleMs = 25_000,
+    timeoutMs = 240_000,
+    forceProbe = false,
+    keepProbeAlive = false,
+    excludeNodeIds = new Set(),
+  } = {}) {
+    const hasFreshNode = (nodes) => {
+      const now = Date.now();
+      return nodes.find(
+        (n) =>
+          (n.pool || "default") === pool &&
+          n.schedulable !== false &&
+          !excludeNodeIds.has(n.id) &&
+          now - Number(n.last_heartbeat_unix_ms || 0) < staleMs,
+      );
+    };
+    const beforeNodes = await this.listNodes();
+    if (!forceProbe && !keepProbeAlive) {
+      const initial = hasFreshNode(beforeNodes);
+      if (initial) return initial;
+    }
+
+    const probeId = maboxRandomId("wake");
+    const created = await this.command({
+      op: "create",
+      tenant: this.tenant,
+      sandbox: probeId,
+      pool,
+      spec: {
+        image_ref: "/rootfs.ext4",
+        vcpu_count: 1,
+        memory_mib: 256,
+        hard_ttl_ms: 900_000,
+        lease_ttl_ms: 600_000,
+        renewal_window_ms: 30_000,
+      },
+      policy: { pool, ephemeral: true },
+      idempotency_key: maboxRandomId("wake-create"),
+      now_unix_ms: Date.now(),
+    });
+    await this.command({
+      op: "assign",
+      tenant: this.tenant,
+      sandbox: probeId,
+      node_id: "auto",
+      expected_revision: created.sandbox.revision,
+      idempotency_key: maboxRandomId("wake-assign"),
+      queue_if_unavailable: true,
+    });
+
+    const release = async () => {
+      await this.destroy(probeId).catch(() => {});
+    };
+
+    const deadline = Date.now() + timeoutMs;
+    try {
+      while (Date.now() < deadline) {
+        await this.reconcileAutoscaler({}).catch(() => {});
+        const live = hasFreshNode(await this.listNodes());
+        if (live) {
+          if (keepProbeAlive) {
+            return { node: live, probeId, release };
+          }
+          await release();
+          return live;
+        }
+        await new Promise((r) => setTimeout(r, 3_000));
+      }
+      await release();
+      throw new Error(`mabox pool '${pool}' did not bring up a healthy worker within ${timeoutMs}ms`);
+    } catch (err) {
+      await release();
+      throw err;
+    }
+  }
+
+  getTemplate(templateId, tenant = this.tenant) {
+    return this.#reqJson(
       "GET",
-      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/files?path=${encodeURIComponent(path)}`,
+      `/v1/templates/${encodeURIComponent(templateId)}?tenant=${encodeURIComponent(tenant)}`,
+      undefined,
+      { allow404: true },
     );
-    return String(res.content ?? "");
   }
-  async writeFile(sandboxId, path, content) {
-    await this.#req("PUT", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`, {
-      path,
-      content,
+
+  deleteTemplate(templateId, tenant = this.tenant) {
+    return this.#reqJson(
+      "DELETE",
+      `/v1/templates/${encodeURIComponent(templateId)}?tenant=${encodeURIComponent(tenant)}`,
+      undefined,
+      { allow404: true },
+    );
+  }
+
+  async buildTemplate({
+    templateId,
+    baseImage,
+    steps = [],
+    vcpuCount = 2,
+    memoryMib = 2048,
+    diskSizeMib,
+    pool = this.pool,
+    isolationClass,
+    buildNetworkAllowedHosts = [],
+    bakeSnapshot = true,
+    timeoutMs = 600_000,
+    tenant = this.tenant,
+  }) {
+    let existing = await this.getTemplate(templateId, tenant);
+    if (existing?.status === "ready") return existing;
+
+    // Keep a tiny keepalive sandbox on the worker throughout template build so
+    // `MABOX_AUTOSCALER_BURST_IDLE_COOLDOWN_SECS` never scales down the builder mid-build!
+    const wakeHandle = await this.ensureWorkerAwake({ pool, keepProbeAlive: true });
+    try {
+      // If an earlier attempt left this template stuck in `building` on a dead/preempted node, reset it.
+      if (existing?.status === "building" && existing.assigned_builder_node) {
+        const nodes = await this.listNodes();
+        const builder = nodes.find((n) => n.id === existing.assigned_builder_node);
+        const builderAlive =
+          builder && Date.now() - Number(builder.last_heartbeat_unix_ms || 0) < 45_000;
+        if (!builderAlive) {
+          await this.deleteTemplate(templateId, tenant).catch(() => {});
+          existing = null;
+        }
+      }
+
+      const spec = {
+        base_image: baseImage,
+        steps,
+        vcpu_count: vcpuCount,
+        memory_mib: memoryMib,
+        pool,
+        build_network_allowed_hosts: buildNetworkAllowedHosts,
+        bake_snapshot: bakeSnapshot,
+        ...(diskSizeMib !== undefined ? { disk_size_mib: diskSizeMib } : {}),
+        ...(isolationClass ? { isolation_class: isolationClass } : {}),
+      };
+      if (!existing || existing.status === "failed") {
+        if (existing?.status === "failed") {
+          await this.deleteTemplate(templateId, tenant).catch(() => {});
+        }
+        await this.#reqJson("POST", "/v1/templates?wait_ms=15000", {
+          tenant,
+          template_id: templateId,
+          build: true,
+          spec,
+        });
+      }
+
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const rec = await this.getTemplate(templateId, tenant);
+        if (rec?.status === "ready") return rec;
+        if (rec?.status === "failed") {
+          const tail = Array.isArray(rec.build_logs) ? rec.build_logs.slice(-20).join("\n") : "";
+          throw new Error(
+            `mabox template '${templateId}' failed: ${rec.error || "unknown"}${tail ? `\n${tail}` : ""}`,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 2_000));
+      }
+      throw new Error(`mabox template '${templateId}' build timed out after ${timeoutMs}ms`);
+    } finally {
+      if (wakeHandle?.release) await wakeHandle.release();
+    }
+  }
+
+  async create(opts = {}) {
+    const tenant = opts.tenant || this.tenant;
+    const pool = opts.pool || this.pool;
+    const sandboxId = opts.sandboxId || opts.sandbox || maboxRandomId("sb");
+    const timeoutMs = Number(opts.readyTimeoutMs ?? 180_000);
+    const queueIfUnavailable = opts.queueIfUnavailable !== false;
+    const policy = {
+      pool,
+      ephemeral: opts.ephemeral !== false,
+      ...(opts.template ? { template: opts.template } : {}),
+      ...(opts.isolation ? { isolation: opts.isolation } : {}),
+      ...(opts.network ? { network: opts.network } : {}),
+      ...(opts.labels ? { labels: opts.labels } : {}),
+    };
+    const created = await this.command({
+      op: "create",
+      tenant,
+      sandbox: sandboxId,
+      ...(opts.template ? { template: opts.template } : {}),
+      pool,
+      spec: {
+        image_ref: opts.imageRef || opts.image || "/rootfs.ext4",
+        vcpu_count: Number(opts.vcpuCount ?? 2),
+        memory_mib: Number(opts.memoryMib ?? 2048),
+        ...(opts.diskSizeMib !== undefined ? { disk_size_mib: Number(opts.diskSizeMib) } : {}),
+        hard_ttl_ms: Number(opts.hardTtlMs ?? 1_800_000),
+        lease_ttl_ms: Number(opts.leaseTtlMs ?? 600_000),
+        renewal_window_ms: Number(opts.renewalWindowMs ?? 30_000),
+      },
+      policy,
+      idempotency_key: maboxRandomId("create"),
+      now_unix_ms: Date.now(),
     });
+    const assigned = await this.command({
+      op: "assign",
+      tenant,
+      sandbox: sandboxId,
+      node_id: opts.nodeId || "auto",
+      expected_revision: created.sandbox.revision,
+      idempotency_key: maboxRandomId("assign"),
+      ...(queueIfUnavailable ? { queue_if_unavailable: true } : {}),
+    });
+    if (assigned?.queued) {
+      await this.reconcileAutoscaler({}).catch(() => {});
+    } else if (assigned?.operation_id) {
+      const op = await this.waitForOperation(assigned.operation_id, timeoutMs);
+      if (op.phase === "Failed") {
+        throw new Error(op.error || `mabox assign failed for ${sandboxId}`);
+      }
+    }
+    const record = await this.waitForObservedState(sandboxId, "Running", timeoutMs, tenant);
+    return { sandboxId, id: sandboxId, record };
   }
-  async destroy(sandboxId) {
-    await this.#req("DELETE", `/v1/sandboxes/${encodeURIComponent(sandboxId)}`);
+
+  async pause(sandboxId, checkpointId = maboxRandomId("cp"), timeoutMs = 60_000) {
+    const latest = await this.command({ op: "get", tenant: this.tenant, sandbox: sandboxId });
+    const paused = await this.command({
+      op: "pause",
+      tenant: this.tenant,
+      sandbox: sandboxId,
+      expected_revision: latest.revision,
+      idempotency_key: maboxRandomId("pause"),
+      checkpoint_id: checkpointId,
+    });
+    if (paused?.operation_id) {
+      const op = await this.waitForOperation(paused.operation_id, timeoutMs);
+      if (op.phase === "Failed") throw new Error(op.error || `mabox pause failed for ${sandboxId}`);
+    }
+    await this.waitForObservedState(sandboxId, "Paused", timeoutMs, this.tenant);
+    return { checkpointId };
+  }
+
+  async resume(sandboxId, timeoutMs = 60_000) {
+    const latest = await this.command({ op: "get", tenant: this.tenant, sandbox: sandboxId });
+    const resumed = await this.command({
+      op: "resume",
+      tenant: this.tenant,
+      sandbox: sandboxId,
+      expected_revision: latest.revision,
+      idempotency_key: maboxRandomId("resume"),
+    });
+    if (resumed?.operation_id) {
+      const op = await this.waitForOperation(resumed.operation_id, timeoutMs);
+      if (op.phase === "Failed") throw new Error(op.error || `mabox resume failed for ${sandboxId}`);
+    }
+    await this.waitForObservedState(sandboxId, "Running", timeoutMs, this.tenant);
+  }
+
+  async checkpoint(sandboxId, opts = {}) {
+    const cpId = opts.checkpointId || opts.name || maboxRandomId("cp");
+    await this.pause(sandboxId, cpId, opts.timeoutMs ?? 60_000);
+    await this.resume(sandboxId, opts.timeoutMs ?? 60_000);
+    return { checkpointId: cpId };
+  }
+
+  async fork(opts = {}) {
+    const childTenant = opts.tenant || this.tenant;
+    const childId = opts.sandboxId || maboxRandomId("sb");
+    const timeoutMs = Number(opts.readyTimeoutMs ?? 60_000);
+    const forked = await this.command({
+      op: "fork",
+      tenant: childTenant,
+      sandbox: childId,
+      source_tenant: opts.sourceTenant || this.tenant,
+      source_sandbox: opts.sourceSandboxId || opts.source_sandbox,
+      checkpoint_id: opts.checkpointId || opts.checkpoint_id,
+      restore_mode: opts.restore_mode || opts.restoreMode || "disk",
+      idempotency_key: maboxRandomId("fork"),
+      now_unix_ms: Date.now(),
+    });
+    const assigned = await this.command({
+      op: "assign",
+      tenant: childTenant,
+      sandbox: childId,
+      node_id: opts.nodeId || "auto",
+      expected_revision: forked.sandbox.revision,
+      idempotency_key: maboxRandomId("assign"),
+      queue_if_unavailable: true,
+    });
+    if (assigned?.operation_id) {
+      const op = await this.waitForOperation(assigned.operation_id, timeoutMs);
+      if (op.phase === "Failed") throw new Error(op.error || `mabox fork assign failed for ${childId}`);
+    }
+    const record = await this.waitForObservedState(childId, "Running", timeoutMs, childTenant);
+    return { sandboxId: childId, id: childId, record };
+  }
+
+  async exec(sandboxId, command, optsOrTimeoutMs = 60_000) {
+    const opts =
+      typeof optsOrTimeoutMs === "number"
+        ? { timeoutMs: optsOrTimeoutMs }
+        : optsOrTimeoutMs || {};
+    const tenant = opts.tenant || this.tenant;
+    const timeoutMs = Number(opts.timeoutMs ?? 60_000);
+    const waitMs = Number(opts.waitMs ?? Math.min(timeoutMs, this.defaultWaitMs));
+    const latest = await this.command({ op: "get", tenant, sandbox: sandboxId });
+    const program = opts.program || "/bin/sh";
+    const args = Array.isArray(opts.args) ? opts.args : ["-lc", String(command)];
+    const response = await this.#reqJson("POST", "/v1/exec", {
+      tenant,
+      sandbox: sandboxId,
+      expected_revision: latest.revision,
+      idempotency_key: opts.idempotencyKey || maboxRandomId("exec"),
+      request_id: this.#nextReqId++,
+      program,
+      args,
+      cwd: opts.cwd ?? null,
+      ...(opts.env && Object.keys(opts.env).length > 0 ? { env: opts.env } : {}),
+      timeout_ms: timeoutMs,
+      wait_ms: waitMs,
+    });
+
+    const toExecResult = (opId, result) => ({
+      operationId: opId,
+      exitCode: Number(result?.exit_code ?? 0),
+      stdout: decodeMaboxBytes(result?.stdout),
+      stderr: decodeMaboxBytes(result?.stderr),
+      timedOut: Boolean(result?.timed_out),
+    });
+
+    if (response.phase === "Failed") {
+      return {
+        operationId: response.operation_id,
+        exitCode: 1,
+        stdout: "",
+        stderr: String(response.error || "mabox exec failed"),
+        timedOut: /timed out/i.test(String(response.error || "")),
+      };
+    }
+    if (response.phase === "Succeeded" && response.result) {
+      return toExecResult(response.operation_id, response.result);
+    }
+
+    const deadline = Date.now() + Math.max(timeoutMs + 15_000, 30_000);
+    while (true) {
+      const remaining = Math.max(0, deadline - Date.now());
+      const pollWait = Math.min(remaining, this.defaultWaitMs);
+      const status = await this.#reqJson(
+        "GET",
+        `/v1/exec/${encodeURIComponent(response.operation_id)}?wait_ms=${pollWait}`,
+      );
+      if (status.phase === "Failed") {
+        const msg = String(status.error || status.result?.error || "mabox exec failed");
+        return {
+          operationId: response.operation_id,
+          exitCode: 1,
+          stdout: decodeMaboxBytes(status.result?.stdout),
+          stderr: decodeMaboxBytes(status.result?.stderr) || msg,
+          timedOut: /timed out/i.test(msg),
+        };
+      }
+      if (status.phase === "Succeeded" && status.result) {
+        return toExecResult(response.operation_id, status.result);
+      }
+      if (Date.now() >= deadline) {
+        return {
+          operationId: response.operation_id,
+          exitCode: -1,
+          stdout: "",
+          stderr: `mabox exec timed out waiting for ${response.operation_id}`,
+          timedOut: true,
+        };
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+
+  async readFileBytes(sandboxId, filePath, opts = {}) {
+    const absPath = filePath.startsWith("/") ? filePath : `/${filePath}`;
+    const params = new URLSearchParams({ tenant: opts.tenant || this.tenant, path: absPath });
+    if (opts.maxBytes !== undefined) params.set("max_bytes", String(opts.maxBytes));
+    try {
+      return await this.#reqBytes(
+        "GET",
+        `/v1/sandboxes/${encodeURIComponent(sandboxId)}/fs?${params.toString()}`,
+        { accept: "application/octet-stream" },
+      );
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 405 || err?.status === 501) {
+        const res = await this.exec(sandboxId, `base64 -- ${JSON.stringify(absPath)} | tr -d '\\n'`, 30_000);
+        if (res.exitCode !== 0) throw new Error(`readFileBytes '${absPath}' failed: ${res.stderr}`);
+        return new Uint8Array(Buffer.from(res.stdout.trim(), "base64"));
+      }
+      throw err;
+    }
+  }
+
+  async readFile(sandboxId, filePath, opts = {}) {
+    const bytes = await this.readFileBytes(sandboxId, filePath, opts);
+    return Buffer.from(bytes).toString("utf8");
+  }
+
+  async writeFile(sandboxId, filePath, content, opts = {}) {
+    const absPath = filePath.startsWith("/") ? filePath : `/${filePath}`;
+    const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : Buffer.from(content);
+    const params = new URLSearchParams({
+      tenant: opts.tenant || this.tenant,
+      path: absPath,
+      create_parents: opts.createParents === false ? "false" : "true",
+    });
+    if (opts.mode !== undefined) params.set("mode", String(opts.mode));
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await this.#reqBytes(
+          "PUT",
+          `/v1/sandboxes/${encodeURIComponent(sandboxId)}/fs?${params.toString()}`,
+          { body: bytes, contentType: "application/octet-stream", accept: "application/json" },
+        );
+        return;
+      } catch (err) {
+        const msg = String(err?.message || "");
+        if (
+          attempt < 2 &&
+          /os error 11|Resource temporarily unavailable|timed out resolving control endpoint|connection reset|broken pipe/i.test(
+            msg,
+          )
+        ) {
+          await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+          continue;
+        }
+        if (
+          err?.status === 404 ||
+          err?.status === 405 ||
+          err?.status === 501 ||
+          (bytes.length <= 96_000 && /timed out resolving control endpoint/i.test(msg))
+        ) {
+          const b64 = bytes.toString("base64");
+          const res = await this.exec(
+            sandboxId,
+            `mkdir -p "$(dirname ${JSON.stringify(absPath)})" && printf '%s' ${JSON.stringify(b64)} | base64 -d > ${JSON.stringify(absPath)}`,
+            15_000,
+          );
+          if (res.exitCode !== 0) throw new Error(`writeFile '${absPath}' failed: ${res.stderr}`);
+          return;
+        }
+        throw err;
+      }
+    }
+  }
+
+  async uploadArchive(sandboxId, destDir, tarBytes, opts = {}) {
+    const params = new URLSearchParams({
+      tenant: opts.tenant || this.tenant,
+      path: destDir,
+      create_parents: opts.createParents === false ? "false" : "true",
+    });
+    const raw = await this.#reqBytes(
+      "PUT",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/archive?${params.toString()}`,
+      { body: tarBytes, contentType: "application/x-tar", accept: "application/json" },
+    );
+    const text = Buffer.from(raw).toString("utf8");
+    return text ? JSON.parse(text) : {};
+  }
+
+  async downloadArchive(sandboxId, remotePath, opts = {}) {
+    const params = new URLSearchParams({
+      tenant: opts.tenant || this.tenant,
+      path: remotePath,
+    });
+    if (opts.maxBytes !== undefined) params.set("max_bytes", String(opts.maxBytes));
+    return this.#reqBytes(
+      "GET",
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/archive?${params.toString()}`,
+      { accept: "application/x-tar" },
+    );
+  }
+
+  async destroy(sandboxId, tenant = this.tenant) {
+    let latest;
+    try {
+      latest = await this.command({ op: "get", tenant, sandbox: sandboxId });
+    } catch (err) {
+      if (err?.status === 404) return;
+      throw err;
+    }
+    if (!latest || latest.observed === "Stopped") return;
+    await this.command({
+      op: "destroy",
+      tenant,
+      sandbox: sandboxId,
+      expected_revision: latest.revision,
+      idempotency_key: maboxRandomId("destroy"),
+    });
   }
 }
 

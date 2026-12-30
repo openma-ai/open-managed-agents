@@ -16,14 +16,48 @@ import { basename, join, relative, resolve } from "node:path";
 
 /**
  * Minimal deterministic TOML subset parser for Harbor `task.toml`
- * (supports `[section]` headers, string/number/boolean/array values, and `#` comments).
+ * (supports `[section]` headers, single/multi-line arrays, string/number/boolean values, and `#` comments).
  */
 export function parseHarborTaskToml(raw) {
   const out = {};
   let section = out;
-  for (const rawLine of String(raw || "").split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, "").trim();
+  const rawLines = String(raw || "").split(/\r?\n/);
+
+  const stripTomlComment = (line) => {
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (ch === "\\" && inDouble) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"' && !inSingle) inDouble = !inDouble;
+      else if (ch === "'" && !inDouble) inSingle = !inSingle;
+      else if (ch === "#" && !inSingle && !inDouble) return line.slice(0, i);
+    }
+    return line;
+  };
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const line = stripTomlComment(rawLines[idx]).trim();
     if (!line) continue;
+    const arrSecMatch = line.match(/^\[\[([A-Za-z0-9_.-]+)\]\]$/);
+    if (arrSecMatch) {
+      const parts = arrSecMatch[1].split(".");
+      let cur = out;
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        const p = parts[i];
+        if (!cur[p] || typeof cur[p] !== "object") cur[p] = {};
+        cur = cur[p];
+      }
+      const last = parts[parts.length - 1];
+      if (!Array.isArray(cur[last])) cur[last] = [];
+      const item = {};
+      cur[last].push(item);
+      section = item;
+      continue;
+    }
     const secMatch = line.match(/^\[([A-Za-z0-9_.-]+)\]$/);
     if (secMatch) {
       const parts = secMatch[1].split(".");
@@ -38,15 +72,27 @@ export function parseHarborTaskToml(raw) {
     const kv = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
     if (!kv) continue;
     const key = kv[1];
-    const valRaw = kv[2].trim();
+    let valRaw = kv[2].trim();
+    if (valRaw.startsWith("[") && !valRaw.endsWith("]")) {
+      const parts = [valRaw];
+      while (idx + 1 < rawLines.length) {
+        idx += 1;
+        const nextLine = stripTomlComment(rawLines[idx]).trim();
+        if (!nextLine) continue;
+        parts.push(nextLine);
+        if (nextLine.endsWith("]")) break;
+      }
+      valRaw = parts.join(" ");
+    }
     if (valRaw === "true") section[key] = true;
     else if (valRaw === "false") section[key] = false;
     else if (/^-?\d+(\.\d+)?$/.test(valRaw)) section[key] = Number(valRaw);
     else if (valRaw.startsWith("[") && valRaw.endsWith("]")) {
+      const cleanedJson = valRaw.replace(/,\s*\]/g, "]");
       try {
-        section[key] = JSON.parse(valRaw);
+        section[key] = JSON.parse(cleanedJson);
       } catch {
-        section[key] = valRaw
+        section[key] = cleanedJson
           .slice(1, -1)
           .split(",")
           .map((s) => s.trim().replace(/^["']|["']$/g, ""))
@@ -158,9 +204,15 @@ export function loadHarborTask(taskDir) {
   }
   const digest = `sha256:${hasher.digest("hex")}`;
 
-  const id = String(config.metadata?.name || config.name || basename(absDir));
+  const id = String(config.task?.name || config.metadata?.name || config.name || basename(absDir));
   const agentTimeoutSec = Number(config.agent?.timeout_sec ?? 120);
   const verifierTimeoutSec = Number(config.verifier?.timeout_sec ?? 60);
+  const verifierMode = String(config.verifier?.environment_mode || "same");
+  const verifierDockerfileEntry = testFiles.find((f) => f.path === "Dockerfile");
+  const verifierDockerfile = verifierDockerfileEntry
+    ? verifierDockerfileEntry.bytes.toString("utf8")
+    : null;
+  const artifacts = Array.isArray(config.artifacts) ? config.artifacts.map(String) : [];
   const dockerImage = String(
     config.environment?.docker_image || config.environment?.image || hints.baseImage,
   );
@@ -172,6 +224,13 @@ export function loadHarborTask(taskDir) {
     config,
     instruction,
     dockerfile,
+    verifierDockerfile,
+    verifierMode,
+    artifacts,
+    cpus: Number(config.environment?.cpus ?? 2),
+    memoryMb: Number(config.environment?.memory_mb ?? 2048),
+    storageMb: Number(config.environment?.storage_mb ?? 10240),
+    allowInternet: config.environment?.allow_internet !== false,
     dockerImage,
     workdir: hints.workdir,
     env: hints.env,

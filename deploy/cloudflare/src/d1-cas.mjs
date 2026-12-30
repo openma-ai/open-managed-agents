@@ -194,6 +194,14 @@ export async function casAcquireLease(db, key, expectedEpoch, ownerId, nowMs, tt
   };
 }
 
+export async function casReleaseLease(db, key, ownerId, epoch, nowMs) {
+  const res = await db
+    .prepare(SQL_RELEASE_LEASE_ON_SETTLE)
+    .bind(nowMs, nowMs, key.workspaceId, key.sessionId, key.threadId, epoch, ownerId)
+    .run();
+  return Boolean(res?.meta?.changes);
+}
+
 export async function casCommitRunnerEvents(db, key, ownerId, epoch, events, patch) {
   const stmts = [
     db
