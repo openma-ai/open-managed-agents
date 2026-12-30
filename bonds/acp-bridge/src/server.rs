@@ -1,24 +1,31 @@
 //! Bidirectional JSON-RPC 2.0 NDJSON stdio server implementing Agent Client Protocol (ACP v1).
 //!
-//! Deadlock-free architecture:
-//! - A dedicated outbound writer task flushes newline-delimited JSON frames atomically.
-//! - The inbound reader loop demultiplexes client requests, client notifications (`session/cancel`),
-//!   and client responses to our outbound requests (`session/request_permission`, `fs/*`, `terminal/*`).
-//! - `session/prompt` runs concurrently per session so `session/cancel` and permission/tool callbacks
-//!   never stall the stdio transport.
+//! Formally driven by `spec/protocols/bonds/acp_session_bridge.ilvm` (`INV-S28` / `INV-L28`) via
+//! `crate::generated::acp_session_bridge_v1_tokio::drive_tokio`:
+//! - Strict `Uninitialized -> Initialized -> SessionBound -> Closed` protocol ordering.
+//! - Single active `session/prompt` per session (`active_prompts <= 1`) preventing cancel/watermark clobber.
+//! - Sticky `watch::Sender<bool>` cancellation latch + synchronous RAII `PendingOutboundGuard` eliminating
+//!   lost `session/cancel` notifications and `pending_outbound` / `terminal/*` leaks across `tokio::select!`.
+//! - Permission-gated at-most-once client `fs/*` / `terminal/*` execution + receipt-only `WakeNeedsRetry`
+//!   loop reusing a stable per-call `idempotency-key` so transient wake errors never re-prompt or re-run tools.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use openma_core::protocol::{SessionEventRecord, SessionWatermarkVector};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 
-use crate::client::{ClientError, OpenMaHttpClient, SseWireItem, UsageTotals};
+use crate::client::{AppendEventsOut, ClientError, OpenMaHttpClient, SseWireItem, UsageTotals};
+use crate::generated::acp_session_bridge_v1::{
+    self as asb, AcpSessionBridge, BridgePhase, Effect, EffectOutcome, Input, OnViolation,
+    OpaqueTypes, PermissionVerdict,
+};
+use crate::generated::acp_session_bridge_v1_tokio::{AcpSessionBridgeAsyncPort, drive_tokio};
 use crate::protocol::{
     ClientCapabilitiesState, ERR_AUTH_REQUIRED, ERR_INTERNAL, ERR_INVALID_PARAMS,
     ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, PermissionDecision,
@@ -64,6 +71,27 @@ impl Default for AcpBridgeConfig {
 }
 
 #[derive(Debug, Clone)]
+struct AcpOpaques;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromptReceiptData {
+    prompt_seq: u64,
+    turn_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolOutcomeData {
+    call_id: String,
+    event_type: &'static str,
+    output: Value,
+}
+
+impl OpaqueTypes for AcpOpaques {
+    type PromptReceipt = PromptReceiptData;
+    type ToolOutcome = ToolOutcomeData;
+}
+
+#[derive(Debug, Clone)]
 struct OpenToolCall {
     call_id: String,
     tool_name: String,
@@ -86,17 +114,99 @@ struct SessionMeta {
     tool_rules: BTreeMap<String, CachedToolRule>,
 }
 
+struct SessionSlot {
+    fsm: Mutex<asb::Machine<AcpOpaques>>,
+    meta: Mutex<SessionMeta>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl SessionSlot {
+    fn new(meta: SessionMeta) -> Self {
+        let (cancel_tx, _) = watch::channel(false);
+        Self {
+            fsm: Mutex::new(asb::Machine::with_opaques()),
+            meta: Mutex::new(meta),
+            cancel_tx,
+        }
+    }
+
+    fn trigger_cancel(&self) {
+        self.cancel_tx.send_replace(true);
+    }
+}
+
+/// Cancel-safe synchronous RAII guard ensuring aborted outbound Agent->Client requests
+/// (`session/request_permission`, `fs/*`, `terminal/*`) never leak entries in `pending_outbound`.
+struct PendingOutboundGuard {
+    pending: Arc<StdMutex<BTreeMap<String, oneshot::Sender<Result<Value, Value>>>>>,
+    id_key: String,
+    armed: bool,
+}
+
+impl PendingOutboundGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingOutboundGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&self.id_key);
+            }
+        }
+    }
+}
+
+/// Cancel-safe RAII guard that best-effort releases a client terminal if a prompt is
+/// cancelled mid-`terminal/wait_for_exit` or mid-`terminal/output`.
+struct TerminalReleaseGuard {
+    state: Arc<BridgeState>,
+    session_id: String,
+    term_id: String,
+    released: bool,
+}
+
+impl TerminalReleaseGuard {
+    fn mark_released(&mut self) {
+        self.released = true;
+    }
+}
+
+impl Drop for TerminalReleaseGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let state = Arc::clone(&self.state);
+            let session_id = self.session_id.clone();
+            let term_id = self.term_id.clone();
+            tokio::spawn(async move {
+                let _ = state
+                    .send_client_request(
+                        "terminal/release",
+                        json!({
+                            "sessionId": session_id,
+                            "terminalId": term_id,
+                        }),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+            });
+        }
+    }
+}
+
 struct BridgeState {
     config: AcpBridgeConfig,
+    conn_fsm: Mutex<asb::Machine<AcpOpaques>>,
     client: RwLock<OpenMaHttpClient>,
     client_caps: RwLock<ClientCapabilitiesState>,
     default_provider: RwLock<String>,
     default_model: RwLock<String>,
     available_models: RwLock<Vec<(String, String)>>,
-    sessions: Mutex<BTreeMap<String, SessionMeta>>,
-    active_cancels: Mutex<BTreeMap<String, Arc<Notify>>>,
+    sessions: Mutex<BTreeMap<String, Arc<SessionSlot>>>,
     out_tx: mpsc::UnboundedSender<Value>,
-    pending_outbound: Mutex<BTreeMap<String, oneshot::Sender<Result<Value, Value>>>>,
+    pending_outbound: Arc<StdMutex<BTreeMap<String, oneshot::Sender<Result<Value, Value>>>>>,
     next_outbound_id: AtomicU64,
     next_idem_seq: AtomicU64,
 }
@@ -114,15 +224,15 @@ impl BridgeState {
             .unwrap_or_else(|| default_model_for_provider(&init_provider).to_string());
         Self {
             config,
+            conn_fsm: Mutex::new(asb::Machine::with_opaques()),
             client: RwLock::new(client),
             client_caps: RwLock::new(ClientCapabilitiesState::default()),
             default_provider: RwLock::new(init_provider),
             default_model: RwLock::new(init_model),
             available_models: RwLock::new(Vec::new()),
             sessions: Mutex::new(BTreeMap::new()),
-            active_cancels: Mutex::new(BTreeMap::new()),
             out_tx,
-            pending_outbound: Mutex::new(BTreeMap::new()),
+            pending_outbound: Arc::new(StdMutex::new(BTreeMap::new())),
             next_outbound_id: AtomicU64::new(1),
             next_idem_seq: AtomicU64::new(1),
         }
@@ -140,6 +250,17 @@ impl BridgeState {
         self.send_frame(jsonrpc_notification(method, params));
     }
 
+    async fn require_initialized(&self) -> Result<(), &'static str> {
+        let conn = self.conn_fsm.lock().await;
+        if conn.state.phase == BridgePhase::Closed {
+            return Err("ACP bridge is closed");
+        }
+        if !conn.state.initialized {
+            return Err("ACP bridge not initialized; call `initialize` first");
+        }
+        Ok(())
+    }
+
     async fn send_client_request(
         &self,
         method: &str,
@@ -150,23 +271,39 @@ impl BridgeState {
         let id_key = format!("srv-{id_num}");
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = self.pending_outbound.lock().await;
+            let mut pending = self
+                .pending_outbound
+                .lock()
+                .expect("pending_outbound mutex poisoned");
             pending.insert(id_key.clone(), tx);
         }
+        let mut guard = PendingOutboundGuard {
+            pending: Arc::clone(&self.pending_outbound),
+            id_key: id_key.clone(),
+            armed: true,
+        };
         self.send_frame(jsonrpc_request(json!(id_key.clone()), method, params));
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(result))) => Ok(result),
-            Ok(Ok(Err(err))) => Err(err
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| err.to_string())),
-            Ok(Err(_)) => Err(format!("client disconnected before answering `{method}`")),
-            Err(_) => {
-                self.pending_outbound.lock().await.remove(&id_key);
-                Err(format!("client request `{method}` timed out"))
+        let res = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(result))) => {
+                guard.disarm();
+                Ok(result)
             }
-        }
+            Ok(Ok(Err(err))) => {
+                guard.disarm();
+                Err(err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| err.to_string()))
+            }
+            Ok(Err(_)) => {
+                guard.disarm();
+                Err(format!("client disconnected before answering `{method}`"))
+            }
+            Err(_) => Err(format!("client request `{method}` timed out")),
+        };
+        drop(guard);
+        res
     }
 
     async fn discover_backend_defaults(&self) {
@@ -241,6 +378,494 @@ impl BridgeState {
     async fn config_options_for(&self, provider: &str, model: &str) -> Value {
         let avail = self.available_models.read().await;
         build_model_config_options(provider, model, &avail)
+    }
+
+    async fn default_session_meta(&self) -> SessionMeta {
+        SessionMeta {
+            cwd: self.config.default_cwd.clone(),
+            provider: self.default_provider.read().await.clone(),
+            model: self.default_model.read().await.clone(),
+            wm: SessionWatermarkVector::default(),
+            tool_rules: BTreeMap::new(),
+        }
+    }
+
+    /// Ensures a `SessionSlot` exists and has transitioned through `Uninitialized -> Initialized -> SessionBound`.
+    async fn get_or_bind_session_slot(&self, session_id: &str) -> Result<Arc<SessionSlot>, &'static str> {
+        self.require_initialized().await?;
+        {
+            let sessions = self.sessions.lock().await;
+            if let Some(existing) = sessions.get(session_id) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let meta = self.default_session_meta().await;
+        let slot = Arc::new(SessionSlot::new(meta));
+        {
+            let mut fsm = slot.fsm.lock().await;
+            let noop = NoopInitBindPort;
+            let _ = drive_tokio(
+                &mut fsm,
+                Input::StartInitializeBridge,
+                &noop,
+                4,
+                OnViolation::FailFast,
+            )
+            .await?;
+            let _ = drive_tokio(
+                &mut fsm,
+                Input::StartBindSessionSlot,
+                &noop,
+                4,
+                OnViolation::FailFast,
+            )
+            .await?;
+        }
+        let mut sessions = self.sessions.lock().await;
+        Ok(Arc::clone(
+            sessions
+                .entry(session_id.to_string())
+                .or_insert_with(|| slot),
+        ))
+    }
+}
+
+/// Thin ILVM port for connection `initialize` handshake.
+struct InitHandshakePort<'a> {
+    state: &'a BridgeState,
+    caps: ClientCapabilitiesState,
+}
+
+impl AcpSessionBridgeAsyncPort<AcpOpaques> for InitHandshakePort<'_> {
+    async fn execute<'a>(
+        &'a self,
+        effect: Effect<AcpOpaques>,
+        _state: &'a AcpSessionBridge<AcpOpaques>,
+    ) -> EffectOutcome<AcpOpaques> {
+        match effect {
+            Effect::InitHandshake => {
+                *self.state.client_caps.write().await = self.caps.clone();
+                self.state.discover_backend_defaults().await;
+                EffectOutcome::InitHandshakeOk(true)
+            }
+            _ => EffectOutcome::Rejected,
+        }
+    }
+}
+
+/// Thin ILVM port for already-initialized session slots binding without extra I/O.
+struct NoopInitBindPort;
+
+impl AcpSessionBridgeAsyncPort<AcpOpaques> for NoopInitBindPort {
+    async fn execute<'a>(
+        &'a self,
+        effect: Effect<AcpOpaques>,
+        _state: &'a AcpSessionBridge<AcpOpaques>,
+    ) -> EffectOutcome<AcpOpaques> {
+        match effect {
+            Effect::InitHandshake => EffectOutcome::InitHandshakeOk(true),
+            Effect::BindSession => EffectOutcome::BindSessionOk(true),
+            _ => EffectOutcome::Rejected,
+        }
+    }
+}
+
+/// Thin ILVM port for `session/new` (`BindSession` creates the kernel session).
+struct NewSessionBindPort<'a> {
+    state: &'a BridgeState,
+    cwd: String,
+    mcp_servers: Vec<Value>,
+    result: Mutex<Option<Result<(String, String, String), ClientError>>>,
+}
+
+impl AcpSessionBridgeAsyncPort<AcpOpaques> for NewSessionBindPort<'_> {
+    async fn execute<'a>(
+        &'a self,
+        effect: Effect<AcpOpaques>,
+        _state: &'a AcpSessionBridge<AcpOpaques>,
+    ) -> EffectOutcome<AcpOpaques> {
+        match effect {
+            Effect::InitHandshake => EffectOutcome::InitHandshakeOk(true),
+            Effect::BindSession => {
+                let (agent_id, provider, model) =
+                    match self.state.resolve_or_create_agent(None, None).await {
+                        Ok(v) => v,
+                        Err(err) => {
+                            *self.result.lock().await = Some(Err(err));
+                            return EffectOutcome::Rejected;
+                        }
+                    };
+                let mut cfg = serde_json::Map::new();
+                cfg.insert("cwd".to_string(), json!(self.cwd.clone()));
+                if !self.mcp_servers.is_empty() {
+                    cfg.insert(
+                        "mcp_servers".to_string(),
+                        Value::Array(self.mcp_servers.clone()),
+                    );
+                }
+                let client = self.state.http_client().await;
+                match client.create_session(&agent_id, Value::Object(cfg)).await {
+                    Ok(session) => {
+                        *self.result.lock().await = Some(Ok((session.session_id, provider, model)));
+                        EffectOutcome::BindSessionOk(true)
+                    }
+                    Err(err) => {
+                        *self.result.lock().await = Some(Err(err));
+                        EffectOutcome::Rejected
+                    }
+                }
+            }
+            _ => EffectOutcome::Rejected,
+        }
+    }
+}
+
+/// Thin ILVM port for `session/load` and `session/resume`.
+struct LoadSessionBindPort<'a> {
+    state: &'a BridgeState,
+    session_id: String,
+    cwd_override: Option<String>,
+    result: Mutex<Option<Result<(String, SessionWatermarkVector, Vec<SessionEventRecord>), ClientError>>>,
+}
+
+impl AcpSessionBridgeAsyncPort<AcpOpaques> for LoadSessionBindPort<'_> {
+    async fn execute<'a>(
+        &'a self,
+        effect: Effect<AcpOpaques>,
+        _state: &'a AcpSessionBridge<AcpOpaques>,
+    ) -> EffectOutcome<AcpOpaques> {
+        match effect {
+            Effect::InitHandshake => EffectOutcome::InitHandshakeOk(true),
+            Effect::BindSession => {
+                let client = self.state.http_client().await;
+                let rec = match client.get_session(&self.session_id).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        *self.result.lock().await = Some(Err(err));
+                        return EffectOutcome::Rejected;
+                    }
+                };
+                let cwd = self
+                    .cwd_override
+                    .as_deref()
+                    .or_else(|| rec.config.get("cwd").and_then(Value::as_str))
+                    .unwrap_or(&self.state.config.default_cwd)
+                    .to_string();
+
+                let mut wm = SessionWatermarkVector::default();
+                let mut page_token: Option<String> = None;
+                let mut seen_events: Vec<SessionEventRecord> = Vec::new();
+                for _ in 0..100 {
+                    let page = match client
+                        .list_events_page(&self.session_id, page_token.as_deref(), 500)
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(err) => {
+                            *self.result.lock().await = Some(Err(err));
+                            return EffectOutcome::Rejected;
+                        }
+                    };
+                    for ev in page.data {
+                        let _ = wm.advance(&ev.thread_id, ev.thread_seq);
+                        seen_events.push(ev);
+                    }
+                    if page.has_more {
+                        page_token = page.next_page.or(page.cursor);
+                        if page_token.is_none() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                *self.result.lock().await = Some(Ok((cwd, wm, seen_events)));
+                EffectOutcome::BindSessionOk(true)
+            }
+            _ => EffectOutcome::Rejected,
+        }
+    }
+}
+
+/// Thin ILVM port driving an active `session/prompt` turn's side effects:
+/// - `SubmitPromptEvent`: opens SSE before posting `user.message` with an idempotency key.
+/// - `RequestClientPermission`: races sticky cancel against `session/request_permission` (or cached rules).
+/// - `ExecuteClientTool`: races sticky cancel against client `fs/*` / `terminal/*` AT MOST ONCE.
+/// - `AppendToolResultWake`: posts `user.{custom,mcp}_tool_result` with a FIXED per-call `wake_idem_key`.
+/// - `AppendCancelInterrupt`: posts `user.interrupt` with a deterministic per-turn `cancel_idem_key`.
+struct AcpTurnPort {
+    state: Arc<BridgeState>,
+    slot: Arc<SessionSlot>,
+    client: OpenMaHttpClient,
+    session_id: String,
+    prompt_text: String,
+    turn_seq: u64,
+    pre_page: String,
+    cancel_rx: Mutex<watch::Receiver<bool>>,
+    // Outputs captured for caller orchestration
+    opened_sse: Mutex<Option<mpsc::Receiver<SseWireItem>>>,
+    last_client_error: Mutex<Option<ClientError>>,
+    // Current hibernated tool context (fixed across WakeNeedsRetry)
+    active_call: Mutex<Option<OpenToolCall>>,
+    active_wake_idem: Mutex<Option<String>>,
+    last_wake_output: Mutex<Option<AppendEventsOut>>,
+}
+
+impl AcpTurnPort {
+    async fn set_hibernated_call(&self, call: OpenToolCall, wake_idem: String) {
+        *self.active_call.lock().await = Some(call);
+        *self.active_wake_idem.lock().await = Some(wake_idem);
+        *self.last_wake_output.lock().await = None;
+    }
+
+    async fn is_cancelled(&self) -> bool {
+        *self.cancel_rx.lock().await.borrow()
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+impl AcpSessionBridgeAsyncPort<AcpOpaques> for AcpTurnPort {
+    async fn execute<'a>(
+        &'a self,
+        effect: Effect<AcpOpaques>,
+        _state: &'a AcpSessionBridge<AcpOpaques>,
+    ) -> EffectOutcome<AcpOpaques> {
+        match effect {
+            Effect::SubmitPromptEvent => {
+                // Open SSE stream BEFORE posting user.message on long-lived hosts so zero live events are missed.
+                let sse_rx = self
+                    .client
+                    .open_events_sse(&self.session_id, Some(&self.pre_page), true)
+                    .await
+                    .ok();
+                *self.opened_sse.lock().await = sse_rx;
+
+                let idem_key = format!("acp-{}-{}", self.session_id, self.turn_seq);
+                match self
+                    .client
+                    .append_events(
+                        &self.session_id,
+                        "main",
+                        vec![json!({
+                            "type": "user.message",
+                            "payload": { "text": self.prompt_text }
+                        })],
+                        Some(&idem_key),
+                    )
+                    .await
+                {
+                    Ok(appended) => {
+                        let prompt_seq = appended
+                            .events
+                            .iter()
+                            .map(|e| e.thread_seq)
+                            .max()
+                            .unwrap_or(appended.head.applied_seq);
+                        EffectOutcome::SubmitPromptEventOk(PromptReceiptData {
+                            prompt_seq,
+                            turn_seq: self.turn_seq,
+                        })
+                    }
+                    Err(err) => {
+                        *self.last_client_error.lock().await = Some(err);
+                        EffectOutcome::Rejected
+                    }
+                }
+            }
+            Effect::RequestClientPermission => {
+                let Some(call) = self.active_call.lock().await.clone() else {
+                    return EffectOutcome::Rejected;
+                };
+                if self.is_cancelled().await {
+                    return EffectOutcome::RequestClientPermissionOk(PermissionVerdict::Cancelled);
+                }
+                if self.state.config.auto_approve {
+                    return EffectOutcome::RequestClientPermissionOk(PermissionVerdict::Allow);
+                }
+                let cached = self
+                    .slot
+                    .meta
+                    .lock()
+                    .await
+                    .tool_rules
+                    .get(&call.tool_name)
+                    .copied();
+                match cached {
+                    Some(CachedToolRule::AllowAlways) => {
+                        return EffectOutcome::RequestClientPermissionOk(PermissionVerdict::Allow);
+                    }
+                    Some(CachedToolRule::RejectAlways) => {
+                        return EffectOutcome::RequestClientPermissionOk(PermissionVerdict::Deny);
+                    }
+                    None => {}
+                }
+
+                let req_params = build_permission_request_params(
+                    &self.session_id,
+                    &call.call_id,
+                    &call.tool_name,
+                    &call.raw_input,
+                );
+                let mut rx = self.cancel_rx.lock().await.clone();
+                let verdict_res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut rx) => None,
+                    res = self.state.send_client_request(
+                        "session/request_permission",
+                        req_params,
+                        Duration::from_secs(300),
+                    ) => Some(res),
+                };
+                match verdict_res {
+                    None => EffectOutcome::RequestClientPermissionOk(PermissionVerdict::Cancelled),
+                    Some(Ok(resp)) => {
+                        let decision = PermissionDecision::from_response(&resp);
+                        match decision {
+                            PermissionDecision::AllowAlways => {
+                                self.slot
+                                    .meta
+                                    .lock()
+                                    .await
+                                    .tool_rules
+                                    .insert(call.tool_name.clone(), CachedToolRule::AllowAlways);
+                            }
+                            PermissionDecision::RejectAlways => {
+                                self.slot
+                                    .meta
+                                    .lock()
+                                    .await
+                                    .tool_rules
+                                    .insert(call.tool_name.clone(), CachedToolRule::RejectAlways);
+                            }
+                            _ => {}
+                        }
+                        if decision.is_allowed() {
+                            EffectOutcome::RequestClientPermissionOk(PermissionVerdict::Allow)
+                        } else {
+                            EffectOutcome::RequestClientPermissionOk(PermissionVerdict::Deny)
+                        }
+                    }
+                    Some(Err(_)) => EffectOutcome::Rejected,
+                }
+            }
+            Effect::ExecuteClientTool => {
+                let Some(call) = self.active_call.lock().await.clone() else {
+                    return EffectOutcome::Rejected;
+                };
+                let mut rx = self.cancel_rx.lock().await.clone();
+                let exec_res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut rx) => None,
+                    out = execute_approved_client_tool(&self.state, &self.slot, &self.session_id, &call) => Some(out),
+                };
+                match exec_res {
+                    None => EffectOutcome::Ambiguous,
+                    Some(Ok(outcome)) => EffectOutcome::ExecuteClientToolOk(outcome),
+                    Some(Err(_)) => EffectOutcome::Ambiguous,
+                }
+            }
+            Effect::AppendToolResultWake {
+                outcome,
+                is_ambiguous,
+            } => {
+                let Some(call) = self.active_call.lock().await.clone() else {
+                    return EffectOutcome::Rejected;
+                };
+                let wake_idem = self
+                    .active_wake_idem
+                    .lock()
+                    .await
+                    .clone()
+                    .unwrap_or_else(|| format!("acp-wake-{}-{}-{}", self.session_id, self.turn_seq, call.call_id));
+                let event_type = if call.is_mcp {
+                    "user.mcp_tool_result"
+                } else {
+                    "user.custom_tool_result"
+                };
+                let event_val = match outcome {
+                    Some(out) => json!({
+                        "type": out.event_type,
+                        "payload": {
+                            "call_id": out.call_id,
+                            "output": out.output,
+                        }
+                    }),
+                    None if is_ambiguous => json!({
+                        "type": event_type,
+                        "payload": {
+                            "call_id": call.call_id,
+                            "status": "ambiguous",
+                            "output": {
+                                "error": "client_tool_execution_ambiguous",
+                                "ambiguous": true,
+                            }
+                        }
+                    }),
+                    None => json!({
+                        "type": event_type,
+                        "payload": {
+                            "call_id": call.call_id,
+                            "output": {
+                                "error": "permission_denied",
+                                "denied_by_user": true,
+                            }
+                        }
+                    }),
+                };
+
+                let mut rx = self.cancel_rx.lock().await.clone();
+                let res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut rx) => None,
+                    out = self.client.append_events(
+                        &self.session_id,
+                        "main",
+                        vec![event_val],
+                        Some(&wake_idem),
+                    ) => Some(out),
+                };
+                match res {
+                    None => EffectOutcome::Ambiguous,
+                    Some(Ok(wake_out)) => {
+                        *self.last_wake_output.lock().await = Some(wake_out);
+                        EffectOutcome::AppendToolResultWakeOk(true)
+                    }
+                    Some(Err(ClientError::Transport(_))) => EffectOutcome::Ambiguous,
+                    Some(Err(_)) => EffectOutcome::Rejected,
+                }
+            }
+            Effect::AppendCancelInterrupt => {
+                let cancel_idem = format!("acp-cancel-{}-{}", self.session_id, self.turn_seq);
+                match self
+                    .client
+                    .append_events(
+                        &self.session_id,
+                        "main",
+                        vec![json!({
+                            "type": "user.interrupt",
+                            "payload": { "reason": "acp_session_cancel" }
+                        })],
+                        Some(&cancel_idem),
+                    )
+                    .await
+                {
+                    Ok(_) => EffectOutcome::AppendCancelInterruptOk(true),
+                    Err(ClientError::Transport(_)) => EffectOutcome::Ambiguous,
+                    Err(_) => EffectOutcome::Rejected,
+                }
+            }
+            _ => EffectOutcome::Rejected,
+        }
     }
 }
 
@@ -327,7 +952,11 @@ where
             // Inbound response to one of our outbound Agent->Client requests
             (None, Some(resp_id)) => {
                 let key = id_map_key(&resp_id);
-                let waiter = state.pending_outbound.lock().await.remove(&key);
+                let waiter = state
+                    .pending_outbound
+                    .lock()
+                    .expect("pending_outbound mutex poisoned")
+                    .remove(&key);
                 if let Some(tx) = waiter {
                     if let Some(err) = msg.get("error") {
                         let _ = tx.send(Err(err.clone()));
@@ -361,11 +990,35 @@ where
         }
     }
 
-    // Cancel any active turns cleanly before closing outbound channel
+    // Absorbing close (`INV_ACP_CLOSED_ABSORBING`): trigger sticky cancel on every active session
+    // and transition `conn_fsm` cleanly to `Closed` (`closed_rank = 1`).
     {
-        let cancels = state.active_cancels.lock().await;
-        for notify in cancels.values() {
-            notify.notify_waiters();
+        let sessions: Vec<Arc<SessionSlot>> = state.sessions.lock().await.values().cloned().collect();
+        for slot in sessions {
+            slot.trigger_cancel();
+            if let Ok(mut fsm) = slot.fsm.try_lock()
+                && fsm.state.phase != BridgePhase::Closed
+            {
+                let _ = drive_tokio(
+                    &mut fsm,
+                    Input::StartCloseBridge,
+                    &NoopInitBindPort,
+                    2,
+                    OnViolation::FailFast,
+                )
+                .await;
+            }
+        }
+        let mut conn = state.conn_fsm.lock().await;
+        if conn.state.phase != BridgePhase::Closed {
+            let _ = drive_tokio(
+                &mut conn,
+                Input::StartCloseBridge,
+                &NoopInitBindPort,
+                2,
+                OnViolation::FailFast,
+            )
+            .await;
         }
     }
     drop(state);
@@ -388,17 +1041,17 @@ async fn handle_notification(state: Arc<BridgeState>, method: &str, params: Valu
                 .or_else(|| params.get("session_id"))
                 .and_then(Value::as_str)
             {
-                let maybe_notify = state.active_cancels.lock().await.get(sid).cloned();
-                if let Some(n) = maybe_notify {
-                    n.notify_waiters();
+                let maybe_slot = state.sessions.lock().await.get(sid).cloned();
+                if let Some(slot) = maybe_slot {
+                    // Non-blocking sticky cancel latch: never stalls the reader task and never drops!
+                    slot.trigger_cancel();
                 }
             }
         }
         "$/cancel_request" => {
-            // Best-effort: cancel all active turns if no sessionId is attached
-            let cancels = state.active_cancels.lock().await;
-            for n in cancels.values() {
-                n.notify_waiters();
+            let slots: Vec<Arc<SessionSlot>> = state.sessions.lock().await.values().cloned().collect();
+            for slot in slots {
+                slot.trigger_cancel();
             }
         }
         _ => {}
@@ -407,23 +1060,20 @@ async fn handle_notification(state: Arc<BridgeState>, method: &str, params: Valu
 
 async fn handle_request(state: Arc<BridgeState>, id: Value, method: &str, params: Value) {
     match method {
-        "initialize" => {
-            let caps = ClientCapabilitiesState::from_initialize_params(&params);
-            *state.client_caps.write().await = caps;
-            state.discover_backend_defaults().await;
-            let requested = params
-                .get("protocolVersion")
-                .or_else(|| params.get("protocol_version"))
-                .and_then(Value::as_u64);
-            let res = build_initialize_result(
-                &state.config.agent_name,
-                &state.config.agent_title,
-                &state.config.agent_version,
-                requested,
-            );
-            state.send_frame(jsonrpc_result(id, res));
-        }
+        "initialize" => handle_initialize(state, id, params).await,
         "authenticate" => {
+            {
+                let conn = state.conn_fsm.lock().await;
+                if conn.state.phase == BridgePhase::Closed {
+                    state.send_frame(jsonrpc_error(
+                        id,
+                        ERR_INVALID_REQUEST,
+                        "ACP bridge is closed",
+                        None,
+                    ));
+                    return;
+                }
+            }
             if let Some(key) = params
                 .pointer("/_meta/apiKey")
                 .or_else(|| params.pointer("/_meta/api_key"))
@@ -452,7 +1102,73 @@ async fn handle_request(state: Arc<BridgeState>, id: Value, method: &str, params
     }
 }
 
+async fn handle_initialize(state: Arc<BridgeState>, id: Value, params: Value) {
+    let caps = ClientCapabilitiesState::from_initialize_params(&params);
+    let mut conn = state.conn_fsm.lock().await;
+    if conn.state.phase == BridgePhase::Closed {
+        state.send_frame(jsonrpc_error(
+            id,
+            ERR_INVALID_REQUEST,
+            "ACP bridge is closed",
+            None,
+        ));
+        return;
+    }
+    if conn.state.initialized {
+        state.send_frame(jsonrpc_error(
+            id,
+            ERR_INVALID_REQUEST,
+            "ACP bridge is already initialized",
+            None,
+        ));
+        return;
+    }
+    let port = InitHandshakePort {
+        state: &state,
+        caps,
+    };
+    match drive_tokio(
+        &mut conn,
+        Input::StartInitializeBridge,
+        &port,
+        4,
+        OnViolation::FailFast,
+    )
+    .await
+    {
+        Ok(out) if matches!(out.finished, Some(Ok(()))) => {
+            drop(conn);
+            let requested = params
+                .get("protocolVersion")
+                .or_else(|| params.get("protocol_version"))
+                .and_then(Value::as_u64);
+            let res = build_initialize_result(
+                &state.config.agent_name,
+                &state.config.agent_title,
+                &state.config.agent_version,
+                requested,
+            );
+            state.send_frame(jsonrpc_result(id, res));
+        }
+        Ok(out) => {
+            let reason = match out.finished {
+                Some(Err(e)) => e,
+                _ => "initialize did not settle",
+            };
+            state.send_frame(jsonrpc_error(id, ERR_INTERNAL, reason, None));
+        }
+        Err(err) => {
+            state.send_frame(jsonrpc_error(id, ERR_INVALID_REQUEST, err, None));
+        }
+    }
+}
+
 async fn handle_session_new(state: Arc<BridgeState>, id: Value, params: Value) {
+    if let Err(msg) = state.require_initialized().await {
+        state.send_frame(jsonrpc_error(id, ERR_INVALID_REQUEST, msg, None));
+        return;
+    }
+
     let cwd = params
         .get("cwd")
         .and_then(Value::as_str)
@@ -466,54 +1182,88 @@ async fn handle_session_new(state: Arc<BridgeState>, id: Value, params: Value) {
         .map(|arr| convert_acp_mcp_servers(arr))
         .unwrap_or_default();
 
-    let (agent_id, provider, model) = match state.resolve_or_create_agent(None, None).await {
-        Ok(v) => v,
-        Err(err) => {
-            state.send_frame(map_client_err(id, err));
-            return;
-        }
+    let bind_port = NewSessionBindPort {
+        state: &state,
+        cwd: cwd.clone(),
+        mcp_servers,
+        result: Mutex::new(None),
     };
-
-    let mut cfg = serde_json::Map::new();
-    cfg.insert("cwd".to_string(), json!(cwd.clone()));
-    if !mcp_servers.is_empty() {
-        cfg.insert("mcp_servers".to_string(), Value::Array(mcp_servers));
-    }
-
-    let client = state.http_client().await;
-    let session = match client.create_session(&agent_id, Value::Object(cfg)).await {
-        Ok(s) => s,
-        Err(err) => {
-            state.send_frame(map_client_err(id, err));
-            return;
-        }
-    };
-
+    let mut slot_fsm = asb::Machine::<AcpOpaques>::with_opaques();
+    if let Err(err) = drive_tokio(
+        &mut slot_fsm,
+        Input::StartInitializeBridge,
+        &bind_port,
+        4,
+        OnViolation::FailFast,
+    )
+    .await
     {
-        let mut sessions = state.sessions.lock().await;
-        sessions.insert(
-            session.session_id.clone(),
-            SessionMeta {
-                cwd,
-                provider: provider.clone(),
-                model: model.clone(),
-                wm: SessionWatermarkVector::default(),
-                tool_rules: BTreeMap::new(),
-            },
-        );
+        state.send_frame(jsonrpc_error(id, ERR_INTERNAL, err, None));
+        return;
     }
+    let bind_drive = drive_tokio(
+        &mut slot_fsm,
+        Input::StartBindSessionSlot,
+        &bind_port,
+        4,
+        OnViolation::FailFast,
+    )
+    .await;
+    let outcome = bind_port.result.lock().await.take();
+    let (session_id, provider, model) = match (bind_drive, outcome) {
+        (Ok(out), Some(Ok(triple))) if matches!(out.finished, Some(Ok(()))) => triple,
+        (_, Some(Err(err))) => {
+            state.send_frame(map_client_err(id, err));
+            return;
+        }
+        (Err(err), _) => {
+            state.send_frame(jsonrpc_error(id, ERR_INTERNAL, err, None));
+            return;
+        }
+        _ => {
+            state.send_frame(jsonrpc_error(
+                id,
+                ERR_INTERNAL,
+                "session/new failed to bind session slot",
+                None,
+            ));
+            return;
+        }
+    };
+
+    let (cancel_tx, _) = watch::channel(false);
+    let slot = Arc::new(SessionSlot {
+        fsm: Mutex::new(slot_fsm),
+        meta: Mutex::new(SessionMeta {
+            cwd,
+            provider: provider.clone(),
+            model: model.clone(),
+            wm: SessionWatermarkVector::default(),
+            tool_rules: BTreeMap::new(),
+        }),
+        cancel_tx,
+    });
+    state
+        .sessions
+        .lock()
+        .await
+        .insert(session_id.clone(), slot);
 
     let config_options = state.config_options_for(&provider, &model).await;
     state.send_frame(jsonrpc_result(
         id,
         json!({
-            "sessionId": session.session_id,
+            "sessionId": session_id,
             "configOptions": config_options,
         }),
     ));
 }
 
 async fn handle_session_list(state: Arc<BridgeState>, id: Value, params: Value) {
+    if let Err(msg) = state.require_initialized().await {
+        state.send_frame(jsonrpc_error(id, ERR_INVALID_REQUEST, msg, None));
+        return;
+    }
     let cwd_filter = params
         .get("cwd")
         .and_then(Value::as_str)
@@ -543,6 +1293,10 @@ async fn handle_session_load(
     params: Value,
     replay_history: bool,
 ) {
+    if let Err(msg) = state.require_initialized().await {
+        state.send_frame(jsonrpc_error(id, ERR_INVALID_REQUEST, msg, None));
+        return;
+    }
     let Some(session_id) = params
         .get("sessionId")
         .or_else(|| params.get("session_id"))
@@ -558,51 +1312,97 @@ async fn handle_session_load(
         return;
     };
 
-    let client = state.http_client().await;
-    let rec = match client.get_session(session_id).await {
-        Ok(r) => r,
-        Err(err) => {
-            state.send_frame(map_client_err(id, err));
-            return;
-        }
-    };
-
-    let cwd = params
+    let cwd_override = params
         .get("cwd")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| rec.config.get("cwd").and_then(Value::as_str))
-        .unwrap_or(&state.config.default_cwd)
-        .to_string();
+        .map(str::to_string);
 
-    // Drain full authoritative event log via CMA opaque `page` / `next_page`
-    let mut wm = SessionWatermarkVector::default();
-    let mut page_token: Option<String> = None;
-    let mut seen_events: Vec<SessionEventRecord> = Vec::new();
-    for _ in 0..100 {
-        let page = match client
-            .list_events_page(session_id, page_token.as_deref(), 500)
-            .await
-        {
-            Ok(p) => p,
-            Err(err) => {
-                state.send_frame(map_client_err(id, err));
-                return;
-            }
+    let existing_slot = state.sessions.lock().await.get(session_id).cloned();
+    let bind_port = LoadSessionBindPort {
+        state: &state,
+        session_id: session_id.to_string(),
+        cwd_override,
+        result: Mutex::new(None),
+    };
+
+    let new_slot_fsm = if let Some(ref slot) = existing_slot {
+        let Ok(mut fsm) = slot.fsm.try_lock() else {
+            state.send_frame(jsonrpc_error(
+                id,
+                ERR_INVALID_REQUEST,
+                "cannot load session while a prompt is active",
+                None,
+            ));
+            return;
         };
-        for ev in page.data {
-            let _ = wm.advance(&ev.thread_id, ev.thread_seq);
-            seen_events.push(ev);
+        if fsm.state.active_prompts != 0 || fsm.state.phase == BridgePhase::Closed {
+            state.send_frame(jsonrpc_error(
+                id,
+                ERR_INVALID_REQUEST,
+                "cannot load session while a prompt is active or bridge is closed",
+                None,
+            ));
+            return;
         }
-        if page.has_more {
-            page_token = page.next_page.or(page.cursor);
-            if page_token.is_none() {
-                break;
-            }
-        } else {
-            break;
+        let res = drive_tokio(
+            &mut fsm,
+            Input::StartBindSessionSlot,
+            &bind_port,
+            4,
+            OnViolation::FailFast,
+        )
+        .await;
+        if let Err(err) = res {
+            state.send_frame(jsonrpc_error(id, ERR_INVALID_REQUEST, err, None));
+            return;
         }
-    }
+        None
+    } else {
+        let mut slot_fsm = asb::Machine::<AcpOpaques>::with_opaques();
+        if let Err(err) = drive_tokio(
+            &mut slot_fsm,
+            Input::StartInitializeBridge,
+            &bind_port,
+            4,
+            OnViolation::FailFast,
+        )
+        .await
+        {
+            state.send_frame(jsonrpc_error(id, ERR_INTERNAL, err, None));
+            return;
+        }
+        if let Err(err) = drive_tokio(
+            &mut slot_fsm,
+            Input::StartBindSessionSlot,
+            &bind_port,
+            4,
+            OnViolation::FailFast,
+        )
+        .await
+        {
+            state.send_frame(jsonrpc_error(id, ERR_INTERNAL, err, None));
+            return;
+        }
+        Some(slot_fsm)
+    };
+
+    let (cwd, wm, seen_events) = match bind_port.result.lock().await.take() {
+        Some(Ok(v)) => v,
+        Some(Err(err)) => {
+            state.send_frame(map_client_err(id, err));
+            return;
+        }
+        None => {
+            state.send_frame(jsonrpc_error(
+                id,
+                ERR_INTERNAL,
+                "session/load failed to bind session",
+                None,
+            ));
+            return;
+        }
+    };
 
     if replay_history {
         let mut completed_calls = BTreeSet::new();
@@ -632,18 +1432,31 @@ async fn handle_session_load(
 
     let provider = state.default_provider.read().await.clone();
     let model = state.default_model.read().await.clone();
-    {
-        let mut sessions = state.sessions.lock().await;
-        sessions.insert(
-            session_id.to_string(),
-            SessionMeta {
+    if let Some(slot) = existing_slot {
+        let mut meta = slot.meta.lock().await;
+        meta.cwd = cwd;
+        meta.provider = provider.clone();
+        meta.model = model.clone();
+        meta.wm = wm;
+        meta.tool_rules.clear();
+    } else if let Some(slot_fsm) = new_slot_fsm {
+        let (cancel_tx, _) = watch::channel(false);
+        let slot = Arc::new(SessionSlot {
+            fsm: Mutex::new(slot_fsm),
+            meta: Mutex::new(SessionMeta {
                 cwd,
                 provider: provider.clone(),
                 model: model.clone(),
                 wm,
                 tool_rules: BTreeMap::new(),
-            },
-        );
+            }),
+            cancel_tx,
+        });
+        state
+            .sessions
+            .lock()
+            .await
+            .insert(session_id.to_string(), slot);
     }
 
     let config_options = state.config_options_for(&provider, &model).await;
@@ -656,6 +1469,10 @@ async fn handle_session_load(
 }
 
 async fn handle_set_config_option(state: Arc<BridgeState>, id: Value, params: Value) {
+    if let Err(msg) = state.require_initialized().await {
+        state.send_frame(jsonrpc_error(id, ERR_INVALID_REQUEST, msg, None));
+        return;
+    }
     let session_id = params
         .get("sessionId")
         .or_else(|| params.get("session_id"))
@@ -690,7 +1507,9 @@ async fn handle_set_config_option(state: Arc<BridgeState>, id: Value, params: Va
         let (provider, model) = parse_provider_model_value(val, &fallback_provider);
         *state.default_provider.write().await = provider.clone();
         *state.default_model.write().await = model.clone();
-        if let Some(meta) = state.sessions.lock().await.get_mut(session_id) {
+        let maybe_slot = state.sessions.lock().await.get(session_id).cloned();
+        if let Some(slot) = maybe_slot {
+            let mut meta = slot.meta.lock().await;
             meta.provider = provider.clone();
             meta.model = model.clone();
         }
@@ -702,16 +1521,15 @@ async fn handle_set_config_option(state: Arc<BridgeState>, id: Value, params: Va
         return;
     }
 
-    let (provider, model) = {
-        let sessions = state.sessions.lock().await;
-        if let Some(meta) = sessions.get(session_id) {
-            (meta.provider.clone(), meta.model.clone())
-        } else {
-            (
-                state.default_provider.read().await.clone(),
-                state.default_model.read().await.clone(),
-            )
-        }
+    let maybe_slot = state.sessions.lock().await.get(session_id).cloned();
+    let (provider, model) = if let Some(slot) = maybe_slot {
+        let meta = slot.meta.lock().await;
+        (meta.provider.clone(), meta.model.clone())
+    } else {
+        (
+            state.default_provider.read().await.clone(),
+            state.default_model.read().await.clone(),
+        )
     };
     let config_options = state.config_options_for(&provider, &model).await;
     state.send_frame(jsonrpc_result(
@@ -737,6 +1555,14 @@ async fn handle_session_prompt(state: Arc<BridgeState>, id: Value, params: Value
         return;
     };
 
+    let slot = match state.get_or_bind_session_slot(&session_id).await {
+        Ok(s) => s,
+        Err(msg) => {
+            state.send_frame(jsonrpc_error(id, ERR_INVALID_REQUEST, msg, None));
+            return;
+        }
+    };
+
     let prompt_blocks = params
         .get("prompt")
         .and_then(Value::as_array)
@@ -744,101 +1570,163 @@ async fn handle_session_prompt(state: Arc<BridgeState>, id: Value, params: Value
         .unwrap_or_default();
     let prompt_text = extract_acp_prompt_text(&prompt_blocks);
     if prompt_text.trim().is_empty() {
+        // Still respect single-active-prompt exclusion before answering empty prompt.
+        let Ok(fsm) = slot.fsm.try_lock() else {
+            state.send_frame(jsonrpc_error(
+                id,
+                ERR_INVALID_REQUEST,
+                "session already has an active prompt",
+                None,
+            ));
+            return;
+        };
+        if fsm.state.phase != BridgePhase::SessionBound || fsm.state.active_prompts != 0 {
+            state.send_frame(jsonrpc_error(
+                id,
+                ERR_INVALID_REQUEST,
+                "session already has an active prompt",
+                None,
+            ));
+            return;
+        }
         state.send_frame(jsonrpc_result(id, json!({ "stopReason": "end_turn" })));
         return;
     }
 
-    let cancel = Arc::new(Notify::new());
-    {
-        state
-            .active_cancels
-            .lock()
-            .await
-            .insert(session_id.clone(), Arc::clone(&cancel));
-    }
-
-    let result = drive_prompt_turn(&state, &session_id, &prompt_text, Arc::clone(&cancel)).await;
-
-    {
-        state.active_cancels.lock().await.remove(&session_id);
-    }
-
-    match result {
+    match drive_prompt_turn(&state, &slot, &session_id, &prompt_text).await {
         Ok(resp) => state.send_frame(jsonrpc_result(id, resp)),
-        Err(err) => state.send_frame(map_client_err(id, err)),
+        Err(PromptTurnError::InvalidRequest(msg)) => {
+            state.send_frame(jsonrpc_error(id, ERR_INVALID_REQUEST, msg, None))
+        }
+        Err(PromptTurnError::Client(err)) => state.send_frame(map_client_err(id, err)),
+    }
+}
+
+enum PromptTurnError {
+    InvalidRequest(&'static str),
+    Client(ClientError),
+}
+
+async fn cancel_via_ilvm(fsm: &mut asb::Machine<AcpOpaques>, port: &AcpTurnPort) {
+    if fsm.state.phase == BridgePhase::Closed || fsm.state.active_prompts == 0 {
+        return;
+    }
+    if !fsm.state.cancel_requested {
+        let _ = drive_tokio(
+            fsm,
+            Input::StartRequestCancel,
+            port,
+            4,
+            OnViolation::FailFast,
+        )
+        .await;
+    }
+    if fsm.state.cancel_requested && fsm.state.active_prompts == 1 {
+        let _ = drive_tokio(
+            fsm,
+            Input::StartExecuteCancel,
+            port,
+            4,
+            OnViolation::FailFast,
+        )
+        .await;
     }
 }
 
 async fn drive_prompt_turn(
     state: &Arc<BridgeState>,
+    slot: &Arc<SessionSlot>,
     session_id: &str,
     prompt_text: &str,
-    cancel: Arc<Notify>,
-) -> Result<Value, ClientError> {
+) -> Result<Value, PromptTurnError> {
     let client = state.http_client().await;
     let usage_before = client
         .get_session_usage(session_id)
         .await
         .unwrap_or_default();
 
-    // Ensure watermark starts at or beyond the latest already-committed seq before this turn.
+    // 1. Atomic single-active-prompt gate (`INV_ACP_SINGLE_ACTIVE_PROMPT`):
+    //    `try_lock` fails immediately if another prompt is inside a blocking FSM step (e.g. permission wait);
+    //    checking `phase == SessionBound && active_prompts == 0` fails immediately if another prompt is tailing SSE.
     let mut wm = {
-        let mut sessions = state.sessions.lock().await;
-        sessions
-            .entry(session_id.to_string())
-            .or_insert_with(|| SessionMeta {
-                cwd: state.config.default_cwd.clone(),
-                provider: state
-                    .config
-                    .provider
-                    .clone()
-                    .unwrap_or_else(|| "local-demo".to_string()),
-                model: state
-                    .config
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| "local-demo-v2".to_string()),
-                wm: SessionWatermarkVector::default(),
-                tool_rules: BTreeMap::new(),
-            })
-            .wm
-            .clone()
+        let mut meta = slot.meta.lock().await;
+        if meta.wm.seq_for("main") == 0
+            && let Ok(head) = client.read_thread_head(session_id, "main").await
+            && head.applied_seq > 0
+        {
+            let _ = meta.wm.advance("main", head.applied_seq);
+        }
+        meta.wm.clone()
     };
 
-    if wm.seq_for("main") == 0
-        && let Ok(head) = client.read_thread_head(session_id, "main").await
-        && head.applied_seq > 0
-    {
-        let _ = wm.advance("main", head.applied_seq);
-    }
-
-    // Open SSE stream BEFORE posting user.message on long-lived hosts so zero live events are missed.
+    let turn_seq = state.next_idem_seq.fetch_add(1, Ordering::Relaxed);
     let pre_page = wm.encode_opaque_page();
-    let mut sse_rx = client
-        .open_events_sse(session_id, Some(&pre_page), true)
-        .await
-        .ok();
 
-    let idem_num = state.next_idem_seq.fetch_add(1, Ordering::Relaxed);
-    let idem_key = format!("acp-{session_id}-{idem_num}");
-    let appended = client
-        .append_events(
-            session_id,
-            "main",
-            vec![json!({
-                "type": "user.message",
-                "payload": { "text": prompt_text }
-            })],
-            Some(&idem_key),
+    let (prompt_seq, mut sse_rx, port, mut cancel_rx) = {
+        let Ok(mut fsm) = slot.fsm.try_lock() else {
+            return Err(PromptTurnError::InvalidRequest(
+                "session already has an active prompt",
+            ));
+        };
+        if fsm.state.phase == BridgePhase::Closed {
+            return Err(PromptTurnError::InvalidRequest("ACP bridge is closed"));
+        }
+        if fsm.state.phase != BridgePhase::SessionBound || fsm.state.active_prompts != 0 {
+            return Err(PromptTurnError::InvalidRequest(
+                "session already has an active prompt",
+            ));
+        }
+
+        // Reset sticky cancel latch strictly inside the single-prompt critical section before StartStartPrompt.
+        // MUST use `send_replace` (not `send`) so reset takes effect even when 0 receivers are attached between turns!
+        slot.cancel_tx.send_replace(false);
+        let cancel_rx = slot.cancel_tx.subscribe();
+        let port = AcpTurnPort {
+            state: Arc::clone(state),
+            slot: Arc::clone(slot),
+            client: client.clone(),
+            session_id: session_id.to_string(),
+            prompt_text: prompt_text.to_string(),
+            turn_seq,
+            pre_page,
+            cancel_rx: Mutex::new(cancel_rx.clone()),
+            opened_sse: Mutex::new(None),
+            last_client_error: Mutex::new(None),
+            active_call: Mutex::new(None),
+            active_wake_idem: Mutex::new(None),
+            last_wake_output: Mutex::new(None),
+        };
+
+        let start_res = drive_tokio(
+            &mut fsm,
+            Input::StartStartPrompt,
+            &port,
+            4,
+            OnViolation::FailFast,
         )
-        .await?;
+        .await;
+        match start_res {
+            Ok(out) if matches!(out.finished, Some(Ok(()))) => {
+                let prompt_seq = fsm
+                    .state
+                    .prompt_receipt
+                    .as_ref()
+                    .map(|r| r.prompt_seq)
+                    .unwrap_or(0);
+                let sse_rx = port.opened_sse.lock().await.take();
+                (prompt_seq, sse_rx, port, cancel_rx)
+            }
+            _ => {
+                if let Some(err) = port.last_client_error.lock().await.take() {
+                    return Err(PromptTurnError::Client(err));
+                }
+                return Err(PromptTurnError::InvalidRequest(
+                    "failed to start ACP prompt turn",
+                ));
+            }
+        }
+    };
 
-    let prompt_seq = appended
-        .events
-        .iter()
-        .map(|e| e.thread_seq)
-        .max()
-        .unwrap_or(appended.head.applied_seq);
     let _ = wm.advance("main", prompt_seq);
 
     let mut open_calls: BTreeMap<String, OpenToolCall> = BTreeMap::new();
@@ -847,12 +1735,20 @@ async fn drive_prompt_turn(
     let mut backoff_ms: u64 = 150;
 
     let stop_reason: &'static str = 'turn: loop {
-        // 1. Drain any available live SSE events (or await next frame / cancellation)
+        // 0. Check sticky cancel latch at top of every iteration (never lost across async gaps!)
+        if *cancel_rx.borrow() {
+            let mut fsm = slot.fsm.lock().await;
+            cancel_via_ilvm(&mut fsm, &port).await;
+            break 'turn "cancelled";
+        }
+
+        // 1. Drain any available live SSE events (or await next frame / sticky cancel)
         if let Some(rx) = sse_rx.as_mut() {
             let recv_outcome = tokio::select! {
                 biased;
-                _ = cancel.notified() => {
-                    let _ = send_cancel_interrupt(&client, session_id).await;
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    let mut fsm = slot.fsm.lock().await;
+                    cancel_via_ilvm(&mut fsm, &port).await;
                     break 'turn "cancelled";
                 }
                 maybe_ev = tokio::time::timeout(Duration::from_millis(500), rx.recv()) => {
@@ -877,6 +1773,19 @@ async fn drive_prompt_turn(
                         &mut completed_calls,
                         &mut preview_tracker,
                     ) {
+                        let mut fsm = slot.fsm.lock().await;
+                        if *cancel_rx.borrow() || reason == "cancelled" {
+                            cancel_via_ilvm(&mut fsm, &port).await;
+                            break 'turn "cancelled";
+                        }
+                        let _ = drive_tokio(
+                            &mut fsm,
+                            Input::StartCompletePromptTurn,
+                            &port,
+                            4,
+                            OnViolation::FailFast,
+                        )
+                        .await;
                         break 'turn reason;
                     }
                     continue;
@@ -892,9 +1801,14 @@ async fn drive_prompt_turn(
             }
         }
 
+        if *cancel_rx.borrow() {
+            let mut fsm = slot.fsm.lock().await;
+            cancel_via_ilvm(&mut fsm, &port).await;
+            break 'turn "cancelled";
+        }
+
         // 2. Check authoritative thread head (handles Serverless EOF AND Cold Hibernation!)
         if let Ok(head) = client.read_thread_head(session_id, "main").await {
-            // Pull any missed events from authoritative page endpoint
             if head.applied_seq > wm.seq_for("main") {
                 let page_tok = wm.encode_opaque_page();
                 if let Ok(page) = client
@@ -916,59 +1830,135 @@ async fn drive_prompt_turn(
                         }
                     }
                     if let Some(reason) = settled_reason {
+                        let mut fsm = slot.fsm.lock().await;
+                        if *cancel_rx.borrow() || reason == "cancelled" {
+                            cancel_via_ilvm(&mut fsm, &port).await;
+                            break 'turn "cancelled";
+                        }
+                        let _ = drive_tokio(
+                            &mut fsm,
+                            Input::StartCompletePromptTurn,
+                            &port,
+                            4,
+                            OnViolation::FailFast,
+                        )
+                        .await;
                         break 'turn reason;
                     }
                 }
             }
 
-            // Cold Hibernation (`requires_action`): ask client permission & execute client tool!
+            // Cold Hibernation (`requires_action`): drive per-call ILVM permission -> exec -> wake cycle!
             if head.phase == "requires_action" && !open_calls.is_empty() {
                 let pending_calls: Vec<OpenToolCall> = open_calls.values().cloned().collect();
-                let mut results_events = Vec::new();
                 for call in pending_calls {
-                    let cancelled_mid_tool = tokio::select! {
-                        biased;
-                        _ = cancel.notified() => true,
-                        ev = execute_hibernated_tool_via_client(state, session_id, &call) => {
-                            results_events.push(ev);
-                            false
-                        }
-                    };
-                    if cancelled_mid_tool {
-                        let _ = send_cancel_interrupt(&client, session_id).await;
+                    let wake_idem = format!("acp-wake-{session_id}-{turn_seq}-{}", call.call_id);
+                    port.set_hibernated_call(call.clone(), wake_idem).await;
+
+                    let mut fsm = slot.fsm.lock().await;
+                    if *cancel_rx.borrow() {
+                        cancel_via_ilvm(&mut fsm, &port).await;
                         break 'turn "cancelled";
                     }
-                }
-                if !results_events.is_empty() {
-                    let wake_idem = format!(
-                        "acp-tool-{session_id}-{}",
-                        state.next_idem_seq.fetch_add(1, Ordering::Relaxed)
-                    );
-                    if let Ok(wake_out) = client
-                        .append_events(session_id, "main", results_events, Some(&wake_idem))
-                        .await
-                    {
-                        for ev in &wake_out.events {
-                            let _ = process_turn_event(
-                                state,
-                                ev,
-                                prompt_seq,
-                                &mut wm,
-                                &mut open_calls,
-                                &mut completed_calls,
-                                &mut preview_tracker,
-                            );
-                        }
+
+                    // Step A: Request permission (`PromptActive -> AwaitingPermission -> ExecutingClientTool | WakingSession | Cancelling`)
+                    let _ = drive_tokio(
+                        &mut fsm,
+                        Input::StartRequestPermission,
+                        &port,
+                        4,
+                        OnViolation::FailFast,
+                    )
+                    .await;
+
+                    if fsm.state.phase == BridgePhase::Cancelling || *cancel_rx.borrow() {
+                        cancel_via_ilvm(&mut fsm, &port).await;
+                        break 'turn "cancelled";
                     }
-                    // Re-open SSE stream from updated watermark to tail resumed controller
-                    let next_page = wm.encode_opaque_page();
-                    sse_rx = client
-                        .open_events_sse(session_id, Some(&next_page), true)
-                        .await
-                        .ok();
-                    backoff_ms = 150;
-                    continue;
+
+                    // Step B: Execute approved client tool AT MOST ONCE (`ExecutingClientTool -> WakingSession`)
+                    if fsm.state.phase == BridgePhase::ExecutingClientTool {
+                        let _ = drive_tokio(
+                            &mut fsm,
+                            Input::StartExecuteApprovedTool,
+                            &port,
+                            4,
+                            OnViolation::FailFast,
+                        )
+                        .await;
+                    }
+
+                    if *cancel_rx.borrow() {
+                        cancel_via_ilvm(&mut fsm, &port).await;
+                        break 'turn "cancelled";
+                    }
+
+                    // Step C: Append `user.{custom,mcp}_tool_result` wake; retry ONLY the idempotent wake append
+                    // on transient error (`WakeNeedsRetry`), NEVER re-prompting or re-executing the client tool!
+                    let mut wake_retry_ms = 50u64;
+                    let mut wake_attempts = 0usize;
+                    while matches!(
+                        fsm.state.phase,
+                        BridgePhase::WakingSession | BridgePhase::WakeNeedsRetry
+                    ) {
+                        if *cancel_rx.borrow() {
+                            cancel_via_ilvm(&mut fsm, &port).await;
+                            break 'turn "cancelled";
+                        }
+                        let _ = drive_tokio(
+                            &mut fsm,
+                            Input::StartWakeHibernatedSession,
+                            &port,
+                            4,
+                            OnViolation::FailFast,
+                        )
+                        .await;
+
+                        if fsm.state.phase == BridgePhase::PromptActive {
+                            if let Some(wake_out) = port.last_wake_output.lock().await.take() {
+                                for ev in &wake_out.events {
+                                    let _ = process_turn_event(
+                                        state,
+                                        ev,
+                                        prompt_seq,
+                                        &mut wm,
+                                        &mut open_calls,
+                                        &mut completed_calls,
+                                        &mut preview_tracker,
+                                    );
+                                }
+                            }
+                            open_calls.remove(&call.call_id);
+                            break;
+                        }
+
+                        wake_attempts += 1;
+                        if wake_attempts >= 8 {
+                            // Exhausted wake retries: abort turn cleanly via ILVM cancel so session never wedges.
+                            cancel_via_ilvm(&mut fsm, &port).await;
+                            break 'turn "cancelled";
+                        }
+                        let cancelled_during_backoff = tokio::select! {
+                            biased;
+                            _ = wait_cancelled(&mut cancel_rx) => true,
+                            _ = tokio::time::sleep(Duration::from_millis(wake_retry_ms)) => false,
+                        };
+                        if cancelled_during_backoff {
+                            cancel_via_ilvm(&mut fsm, &port).await;
+                            break 'turn "cancelled";
+                        }
+                        wake_retry_ms = (wake_retry_ms * 2).min(400);
+                    }
                 }
+
+                // Re-open SSE stream from updated watermark to tail resumed controller
+                let next_page = wm.encode_opaque_page();
+                sse_rx = client
+                    .open_events_sse(session_id, Some(&next_page), true)
+                    .await
+                    .ok();
+                backoff_ms = 150;
+                continue;
             }
 
             // Turn settled while SSE was disconnected (e.g. serverless completed synchronously)
@@ -993,6 +1983,19 @@ async fn drive_prompt_turn(
                         );
                     }
                 }
+                let mut fsm = slot.fsm.lock().await;
+                if *cancel_rx.borrow() {
+                    cancel_via_ilvm(&mut fsm, &port).await;
+                    break 'turn "cancelled";
+                }
+                let _ = drive_tokio(
+                    &mut fsm,
+                    Input::StartCompletePromptTurn,
+                    &port,
+                    4,
+                    OnViolation::FailFast,
+                )
+                .await;
                 break 'turn "end_turn";
             }
         }
@@ -1001,11 +2004,12 @@ async fn drive_prompt_turn(
         if sse_rx.is_none() {
             let cancelled = tokio::select! {
                 biased;
-                _ = cancel.notified() => true,
+                _ = wait_cancelled(&mut cancel_rx) => true,
                 _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => false,
             };
             if cancelled {
-                let _ = send_cancel_interrupt(&client, session_id).await;
+                let mut fsm = slot.fsm.lock().await;
+                cancel_via_ilvm(&mut fsm, &port).await;
                 break 'turn "cancelled";
             }
             backoff_ms = (backoff_ms + 100).min(500);
@@ -1018,8 +2022,8 @@ async fn drive_prompt_turn(
     };
 
     // Persist updated session watermark
-    if let Some(meta) = state.sessions.lock().await.get_mut(session_id) {
-        meta.wm = wm;
+    {
+        slot.meta.lock().await.wm = wm;
     }
 
     let usage_after = client
@@ -1225,21 +2229,6 @@ fn process_turn_event(
     }
 }
 
-async fn send_cancel_interrupt(client: &OpenMaHttpClient, session_id: &str) -> Result<(), ClientError> {
-    let _ = client
-        .append_events(
-            session_id,
-            "main",
-            vec![json!({
-                "type": "user.interrupt",
-                "payload": { "reason": "acp_session_cancel" }
-            })],
-            None,
-        )
-        .await?;
-    Ok(())
-}
-
 fn compute_usage_delta(before: &UsageTotals, after: &UsageTotals) -> Option<Value> {
     let input = after.input_tokens.saturating_sub(before.input_tokens);
     let output = after.output_tokens.saturating_sub(before.output_tokens);
@@ -1254,96 +2243,22 @@ fn compute_usage_delta(before: &UsageTotals, after: &UsageTotals) -> Option<Valu
     }))
 }
 
-async fn execute_hibernated_tool_via_client(
-    state: &BridgeState,
+/// Dispatches an ALREADY permission-approved client tool (`fs/*`, `terminal/*`).
+/// Only reachable from ILVM `Effect::ExecuteClientTool` (`INV_ACP_EXEC_NEEDS_PERMISSION`).
+async fn execute_approved_client_tool(
+    state: &Arc<BridgeState>,
+    slot: &Arc<SessionSlot>,
     session_id: &str,
     call: &OpenToolCall,
-) -> Value {
+) -> Result<ToolOutcomeData, String> {
     let event_type = if call.is_mcp {
         "user.mcp_tool_result"
     } else {
         "user.custom_tool_result"
     };
 
-    // 1. Check session permission cache or ask ACP client via `session/request_permission`
-    let allowed = if state.config.auto_approve {
-        true
-    } else {
-        let cached = state
-            .sessions
-            .lock()
-            .await
-            .get(session_id)
-            .and_then(|m| m.tool_rules.get(&call.tool_name).copied());
-        match cached {
-            Some(CachedToolRule::AllowAlways) => true,
-            Some(CachedToolRule::RejectAlways) => false,
-            None => {
-                let req_params = build_permission_request_params(
-                    session_id,
-                    &call.call_id,
-                    &call.tool_name,
-                    &call.raw_input,
-                );
-                match state
-                    .send_client_request(
-                        "session/request_permission",
-                        req_params,
-                        Duration::from_secs(300),
-                    )
-                    .await
-                {
-                    Ok(resp) => {
-                        let decision = PermissionDecision::from_response(&resp);
-                        match decision {
-                            PermissionDecision::AllowAlways => {
-                                if let Some(meta) = state.sessions.lock().await.get_mut(session_id)
-                                {
-                                    meta.tool_rules
-                                        .insert(call.tool_name.clone(), CachedToolRule::AllowAlways);
-                                }
-                            }
-                            PermissionDecision::RejectAlways => {
-                                if let Some(meta) = state.sessions.lock().await.get_mut(session_id)
-                                {
-                                    meta.tool_rules.insert(
-                                        call.tool_name.clone(),
-                                        CachedToolRule::RejectAlways,
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
-                        decision.is_allowed()
-                    }
-                    Err(_) => false,
-                }
-            }
-        }
-    };
-
-    if !allowed {
-        return json!({
-            "type": event_type,
-            "payload": {
-                "call_id": call.call_id,
-                "output": {
-                    "error": "permission_denied",
-                    "denied_by_user": true,
-                }
-            }
-        });
-    }
-
-    // 2. Dispatch tool via ACP Client capabilities (`fs/read_text_file`, `fs/write_text_file`, `terminal/*`)
     let caps = state.client_caps.read().await.clone();
-    let cwd = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|m| m.cwd.clone())
-        .unwrap_or_else(|| state.config.default_cwd.clone());
+    let cwd = slot.meta.lock().await.cwd.clone();
 
     let output = match call.tool_name.as_str() {
         "read_file" if caps.fs_read_text_file => {
@@ -1399,7 +2314,7 @@ async fn execute_hibernated_tool_via_client(
                 .await
             {
                 Ok(_) => json!({ "path": raw_path, "written_bytes": content.len() }),
-                Err(err) => json!({ "error": err }),
+                Err(err) => return Err(err),
             }
         }
         "bash" | "shell" | "list_dir" if caps.terminal => {
@@ -1418,7 +2333,7 @@ async fn execute_hibernated_tool_via_client(
                     .unwrap_or("")
                     .to_string()
             };
-            run_client_terminal(state, session_id, &cwd, &cmd_str).await
+            run_client_terminal(state, session_id, &cwd, &cmd_str).await?
         }
         other => json!({
             "error": format!(
@@ -1428,22 +2343,20 @@ async fn execute_hibernated_tool_via_client(
         }),
     };
 
-    json!({
-        "type": event_type,
-        "payload": {
-            "call_id": call.call_id,
-            "output": output,
-        }
+    Ok(ToolOutcomeData {
+        call_id: call.call_id.clone(),
+        event_type,
+        output,
     })
 }
 
 async fn run_client_terminal(
-    state: &BridgeState,
+    state: &Arc<BridgeState>,
     session_id: &str,
     cwd: &str,
     command: &str,
-) -> Value {
-    let created = match state
+) -> Result<Value, String> {
+    let created = state
         .send_client_request(
             "terminal/create",
             json!({
@@ -1454,11 +2367,7 @@ async fn run_client_terminal(
             }),
             Duration::from_secs(60),
         )
-        .await
-    {
-        Ok(v) => v,
-        Err(err) => return json!({ "error": err }),
-    };
+        .await?;
 
     let Some(term_id) = created
         .get("terminalId")
@@ -1466,7 +2375,14 @@ async fn run_client_terminal(
         .and_then(Value::as_str)
         .map(str::to_string)
     else {
-        return json!({ "error": "client terminal/create did not return terminalId" });
+        return Ok(json!({ "error": "client terminal/create did not return terminalId" }));
+    };
+
+    let mut release_guard = TerminalReleaseGuard {
+        state: Arc::clone(state),
+        session_id: session_id.to_string(),
+        term_id: term_id.clone(),
+        released: false,
     };
 
     let exit_res = state
@@ -1501,6 +2417,7 @@ async fn run_client_terminal(
             Duration::from_secs(10),
         )
         .await;
+    release_guard.mark_released();
 
     let exit_code = exit_res
         .ok()
@@ -1511,10 +2428,10 @@ async fn run_client_terminal(
         .and_then(|v| v.get("output").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default();
 
-    json!({
+    Ok(json!({
         "exit_code": exit_code,
         "stdout": stdout,
-    })
+    }))
 }
 
 fn resolve_path_against_cwd(cwd: &str, raw_path: &str) -> PathBuf {
@@ -1528,4 +2445,147 @@ fn resolve_path_against_cwd(cwd: &str, raw_path: &str) -> PathBuf {
 
 fn shell_escape_posix(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct ScriptedAcpPort {
+        perm_verdict: PermissionVerdict,
+        tool_exec_count: AtomicUsize,
+        wake_attempts: AtomicUsize,
+        fail_first_wake: bool,
+    }
+
+    impl AcpSessionBridgeAsyncPort<AcpOpaques> for ScriptedAcpPort {
+        async fn execute<'a>(
+            &'a self,
+            effect: Effect<AcpOpaques>,
+            _state: &'a AcpSessionBridge<AcpOpaques>,
+        ) -> EffectOutcome<AcpOpaques> {
+            match effect {
+                Effect::InitHandshake => EffectOutcome::InitHandshakeOk(true),
+                Effect::BindSession => EffectOutcome::BindSessionOk(true),
+                Effect::SubmitPromptEvent => {
+                    EffectOutcome::SubmitPromptEventOk(PromptReceiptData {
+                        prompt_seq: 1,
+                        turn_seq: 1,
+                    })
+                }
+                Effect::RequestClientPermission => {
+                    EffectOutcome::RequestClientPermissionOk(self.perm_verdict)
+                }
+                Effect::ExecuteClientTool => {
+                    self.tool_exec_count.fetch_add(1, Ordering::SeqCst);
+                    EffectOutcome::ExecuteClientToolOk(ToolOutcomeData {
+                        call_id: "c1".into(),
+                        event_type: "user.custom_tool_result",
+                        output: json!({ "ok": true }),
+                    })
+                }
+                Effect::AppendToolResultWake { .. } => {
+                    let n = self.wake_attempts.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_first_wake && n == 0 {
+                        EffectOutcome::Ambiguous
+                    } else {
+                        EffectOutcome::AppendToolResultWakeOk(true)
+                    }
+                }
+                Effect::AppendCancelInterrupt => EffectOutcome::AppendCancelInterruptOk(true),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_session_bridge_fsm_anti_vacuity_permission_wake_retry_and_absorbing_close() {
+        let port = ScriptedAcpPort {
+            perm_verdict: PermissionVerdict::Allow,
+            tool_exec_count: AtomicUsize::new(0),
+            wake_attempts: AtomicUsize::new(0),
+            fail_first_wake: true,
+        };
+        let mut m = asb::Machine::<AcpOpaques>::with_opaques();
+
+        // Reject bind before initialize (`INV_ACP_INIT_ORDER`)
+        assert!(
+            drive_tokio(&mut m, Input::StartBindSessionSlot, &port, 4, OnViolation::FailFast)
+                .await
+                .is_err()
+        );
+
+        // Initialize -> Bind -> StartPrompt
+        drive_tokio(&mut m, Input::StartInitializeBridge, &port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        drive_tokio(&mut m, Input::StartBindSessionSlot, &port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        drive_tokio(&mut m, Input::StartStartPrompt, &port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        assert_eq!(m.state.phase, BridgePhase::PromptActive);
+        assert_eq!(m.state.active_prompts, 1);
+
+        // Second concurrent prompt MUST be rejected (`INV_ACP_SINGLE_ACTIVE_PROMPT`)
+        assert!(
+            drive_tokio(&mut m, Input::StartStartPrompt, &port, 4, OnViolation::FailFast)
+                .await
+                .is_err()
+        );
+
+        // Permission Allow -> ExecuteClientTool (once) -> Wake ambiguous -> WakeNeedsRetry -> Retry wake ONLY
+        drive_tokio(&mut m, Input::StartRequestPermission, &port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        assert_eq!(m.state.phase, BridgePhase::ExecutingClientTool);
+        drive_tokio(&mut m, Input::StartExecuteApprovedTool, &port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        assert_eq!(m.state.phase, BridgePhase::WakingSession);
+        assert_eq!(port.tool_exec_count.load(Ordering::SeqCst), 1);
+
+        // First wake returns Ambiguous -> lands in WakeNeedsRetry holding pending_tool_outcome
+        let first_wake = drive_tokio(&mut m, Input::StartWakeHibernatedSession, &port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        assert!(matches!(first_wake.finished, Some(Err(_))));
+        assert_eq!(m.state.phase, BridgePhase::WakeNeedsRetry);
+        assert!(m.state.tool_executed);
+        assert!(m.state.pending_tool_outcome.is_some());
+
+        // Cannot re-execute tool from WakeNeedsRetry!
+        assert!(
+            drive_tokio(&mut m, Input::StartExecuteApprovedTool, &port, 4, OnViolation::FailFast)
+                .await
+                .is_err()
+        );
+
+        // Second wake succeeds -> back to PromptActive with tool_exec_count STILL == 1!
+        let second_wake = drive_tokio(&mut m, Input::StartWakeHibernatedSession, &port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        assert!(matches!(second_wake.finished, Some(Ok(()))));
+        assert_eq!(m.state.phase, BridgePhase::PromptActive);
+        assert_eq!(port.tool_exec_count.load(Ordering::SeqCst), 1);
+        assert_eq!(port.wake_attempts.load(Ordering::SeqCst), 2);
+
+        // Close is absorbing (`INV_ACP_CLOSED_ABSORBING`)
+        drive_tokio(&mut m, Input::StartCloseBridge, &port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        assert_eq!(m.state.phase, BridgePhase::Closed);
+        assert_eq!(m.state.closed_rank, 1);
+        assert!(
+            drive_tokio(&mut m, Input::StartStartPrompt, &port, 4, OnViolation::FailFast)
+                .await
+                .is_err()
+        );
+        assert!(
+            drive_tokio(&mut m, Input::StartCloseBridge, &port, 4, OnViolation::FailFast)
+                .await
+                .is_err()
+        );
+    }
 }
