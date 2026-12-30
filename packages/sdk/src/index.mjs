@@ -237,6 +237,41 @@ export class OpenMAClient {
       upsert: (body) => this.request("POST", "/v1/bonds", body),
     };
 
+    this.tunnels = {
+      list: (query = {}) => this.request("GET", this.#withQuery("/v1/tunnels", query)),
+      get: (tunnelId) => this.request("GET", `/v1/tunnels/${encodeURIComponent(tunnelId)}`),
+      create: (body = {}) => this.request("POST", "/v1/tunnels", body),
+      archive: (tunnelId) =>
+        this.request("POST", `/v1/tunnels/${encodeURIComponent(tunnelId)}/archive`),
+      revealToken: (tunnelId) =>
+        this.request("POST", `/v1/tunnels/${encodeURIComponent(tunnelId)}/reveal_token`),
+      rotateToken: (tunnelId, body = {}) =>
+        this.request("POST", `/v1/tunnels/${encodeURIComponent(tunnelId)}/rotate_token`, body),
+      verifyToken: (tunnelId, tunnelToken) =>
+        this.request("POST", `/v1/tunnels/${encodeURIComponent(tunnelId)}/verify_token`, {
+          tunnel_token: tunnelToken,
+        }),
+      listCertificates: (tunnelId, query = {}) =>
+        this.request(
+          "GET",
+          this.#withQuery(`/v1/tunnels/${encodeURIComponent(tunnelId)}/certificates`, query),
+        ),
+      getCertificate: (tunnelId, certificateId) =>
+        this.request(
+          "GET",
+          `/v1/tunnels/${encodeURIComponent(tunnelId)}/certificates/${encodeURIComponent(certificateId)}`,
+        ),
+      createCertificate: (tunnelId, caCertificatePem) =>
+        this.request("POST", `/v1/tunnels/${encodeURIComponent(tunnelId)}/certificates`, {
+          ca_certificate_pem: caCertificatePem,
+        }),
+      archiveCertificate: (tunnelId, certificateId) =>
+        this.request(
+          "POST",
+          `/v1/tunnels/${encodeURIComponent(tunnelId)}/certificates/${encodeURIComponent(certificateId)}/archive`,
+        ),
+    };
+
     this.evals = {
       listRuns: async () => {
         const res = await this.request("GET", "/v1/bonds");

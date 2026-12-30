@@ -7,6 +7,11 @@
  */
 
 import { CORS_HEADERS, errorResp, jsonResp, nextId } from "./auth-shell.mjs";
+import {
+  initialMachine as initialTunnelMachine,
+  tryStep as tryStepTunnel,
+  checkInvariants as checkTunnelLifecycleInvariants,
+} from "./tunnel-lifecycle-fsm.mjs";
 
 export function registerControlPlaneRoutes(app, ctx) {
   const { env = {}, dispatchWasm, getStorage, afterUserEventsAppend = null } = ctx;
@@ -927,6 +932,450 @@ export function registerControlPlaneRoutes(app, ctx) {
     }
     await storage.deleteBond(principal.workspaceId, runId);
     return jsonResp({ id: runId, type: "workflow_run_deleted", deleted: true });
+  });
+
+  // 3f. Reverse Tunnels & mTLS CA Certificates (`/v1/tunnels/*`, `INV-S30`, `INV-L30`, `INV-SEC6`)
+  const TUNNEL_BOND_KIND = "tunnel";
+  const PEM_BEGIN = "-----BEGIN CERTIFICATE-----";
+  const PEM_END = "-----END CERTIFICATE-----";
+  const tunnelRootSecret = () =>
+    String(
+      env.OPENMA_TUNNEL_SECRET ||
+        env.OPENMA_VAULT_MASTER_KEY ||
+        globalThis.process?.env?.OPENMA_TUNNEL_SECRET ||
+        globalThis.process?.env?.OPENMA_VAULT_MASTER_KEY ||
+        "openma-v2-local-dev-tunnel-secret",
+    );
+  const tunnelDomainSuffix = () =>
+    String(
+      env.OPENMA_TUNNEL_DOMAIN_SUFFIX ||
+        globalThis.process?.env?.OPENMA_TUNNEL_DOMAIN_SUFFIX ||
+        "tunnels.openma.local",
+    )
+      .trim()
+      .replace(/^\.+|\.+$/gu, "");
+
+  const b64UrlBytes = (bytes) => {
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
+  };
+  const hexBytes = (bytes) =>
+    Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+
+  const deriveTunnelToken = async (workspaceId, tunnelId, tokenId) => {
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      "raw",
+      enc.encode(tunnelRootSecret()),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const sig = await crypto.subtle.sign(
+      "HMAC",
+      key,
+      enc.encode(`${workspaceId}\u0000${tunnelId}\u0000${tokenId}`),
+    );
+    return `tnl_tok_${b64UrlBytes(new Uint8Array(sig))}`;
+  };
+
+  const constantTimeEqStr = (a, b) => {
+    if (a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    return diff === 0;
+  };
+
+  const validateTunnelCaPem = async (pem) => {
+    if (typeof pem !== "string" || /-----BEGIN [^-]*PRIVATE KEY-----/u.test(pem)) {
+      return {
+        ok: false,
+        kind: "PrivateKeyPem",
+        message: "CA certificate must contain one public certificate and no private key",
+      };
+    }
+    if (
+      pem.length === 0 ||
+      pem.length > 8192 ||
+      pem.split(PEM_BEGIN).length - 1 !== 1 ||
+      pem.split(PEM_END).length - 1 !== 1
+    ) {
+      return {
+        ok: false,
+        kind: "InvalidDer",
+        message: "CA certificate must contain exactly one public CERTIFICATE PEM block",
+      };
+    }
+    const begin = pem.indexOf(PEM_BEGIN) + PEM_BEGIN.length;
+    const end = pem.indexOf(PEM_END, begin);
+    if (end < 0) {
+      return { ok: false, kind: "InvalidDer", message: "CA certificate PEM markers out of order" };
+    }
+    const b64 = pem.slice(begin, end).replace(/\s+/gu, "");
+    let der;
+    try {
+      const bin = atob(b64);
+      der = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+    } catch {
+      return { ok: false, kind: "InvalidDer", message: "CA certificate PEM is not valid base64" };
+    }
+    if (der.length < 2 || der[0] !== 0x30) {
+      return { ok: false, kind: "InvalidDer", message: "CA certificate DER must start with 0x30" };
+    }
+    const digest = await crypto.subtle.digest("SHA-256", der);
+    return { ok: true, fingerprint: hexBytes(new Uint8Array(digest)), expires_at: null };
+  };
+
+  const bondToTunnel = (b) => {
+    if (!b || b.kind !== TUNNEL_BOND_KIND || !b.config || typeof b.config !== "object") return null;
+    return b.config;
+  };
+  const tunnelToBond = (rec) => ({
+    workspace_id: rec.workspace_id,
+    bond_id: rec.id,
+    kind: TUNNEL_BOND_KIND,
+    endpoint: rec.domain,
+    config: rec,
+    status: rec.archived_at_ms != null ? "archived" : "active",
+    created_at_ms: rec.created_at_ms,
+    updated_at_ms: rec.updated_at_ms,
+  });
+  const formatTunnelJson = (rec) => ({
+    id: rec.id,
+    type: "tunnel",
+    display_name: rec.display_name ?? null,
+    domain: rec.domain,
+    token_generation: rec.token_generation ?? 1,
+    created_at: new Date(rec.created_at_ms).toISOString(),
+    archived_at: rec.archived_at_ms != null ? new Date(rec.archived_at_ms).toISOString() : null,
+  });
+  const formatTunnelCertJson = (cert) => ({
+    id: cert.id,
+    type: "tunnel_certificate",
+    tunnel_id: cert.tunnel_id,
+    fingerprint: cert.fingerprint,
+    expires_at: cert.expires_at ?? null,
+    created_at: new Date(cert.created_at_ms).toISOString(),
+    archived_at: cert.archived_at_ms != null ? new Date(cert.archived_at_ms).toISOString() : null,
+  });
+  const verifyTunnelRecordIlvm = (rec) => {
+    const archived = rec.archived_at_ms != null;
+    const certs = Array.isArray(rec.certificates) ? rec.certificates : [];
+    const viol = checkTunnelLifecycleInvariants({
+      phase: archived ? "Archived" : "Active",
+      token_state: archived ? "Revoked" : "ActiveToken",
+      token_generation: rec.token_generation ?? 1,
+      archived_rank: archived ? 1 : 0,
+      certs_registered: certs.length,
+      certs_archived: certs.filter((x) => x.archived_at_ms != null).length,
+      domain: rec.domain || null,
+      plaintext_token_persisted: false,
+      private_key_accepted: false,
+      ambiguous_op: false,
+    });
+    if (viol) throw new Error(`ILVM TunnelLifecycle violation (${viol.id}): ${viol.message}`);
+  };
+  const tunnelMachineFromRecord = (rec) => {
+    const archived = rec.archived_at_ms != null;
+    const certs = Array.isArray(rec.certificates) ? rec.certificates : [];
+    return {
+      state: {
+        phase: archived ? "Archived" : "Active",
+        token_state: archived ? "Revoked" : "ActiveToken",
+        token_generation: Math.max(1, Math.min(2, Number(rec.token_generation ?? 1))),
+        archived_rank: archived ? 1 : 0,
+        certs_registered: certs.length > 0 ? 1 : 0,
+        certs_archived: 0,
+        domain: rec.domain,
+        plaintext_token_persisted: false,
+        private_key_accepted: false,
+        ambiguous_op: false,
+      },
+      activeFrame: null,
+    };
+  };
+  const driveTunnelFlow = (machine, input, outcome) => {
+    const r1 = tryStepTunnel(machine, input);
+    if (!r1.ok) return { ok: false, error: r1.message };
+    if (r1.effects.length > 0 && r1.machine.activeFrame !== null) {
+      const r2 = tryStepTunnel(r1.machine, { kind: "Resume", outcome });
+      if (!r2.ok) return { ok: false, error: r2.message };
+      const viol = checkTunnelLifecycleInvariants(r2.machine.state);
+      if (viol) return { ok: false, error: `${viol.id}: ${viol.message}` };
+      return r2.finished || { ok: true };
+    }
+    const viol = checkTunnelLifecycleInvariants(r1.machine.state);
+    if (viol) return { ok: false, error: `${viol.id}: ${viol.message}` };
+    return r1.finished || { ok: true };
+  };
+
+  app.post("/v1/tunnels", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const req = await c.req.json().catch(() => ({}));
+    let displayName = null;
+    if (req?.display_name !== undefined && req?.display_name !== null) {
+      const s = String(req.display_name);
+      if (s.length < 1 || s.length > 255 || /[\u0000-\u001f\u007f]/u.test(s)) {
+        return errorResp(400, "invalid_request", "display_name must be 1..255 non-control chars");
+      }
+      displayName = s;
+    }
+    const tunnelId =
+      typeof req?.tunnel_id === "string" && req.tunnel_id.trim()
+        ? req.tunnel_id.trim()
+        : nextId("tnl");
+    const suffix = tunnelDomainSuffix();
+    if (!suffix) return errorResp(500, "tunnel_config_error", "empty tunnel domain suffix");
+    const domain = `${tunnelId}.${suffix}`;
+    const now = Date.now();
+    const rec = {
+      id: tunnelId,
+      workspace_id: principal.workspaceId,
+      display_name: displayName,
+      domain,
+      connector_token_id: nextId("ttok"),
+      token_generation: 1,
+      certificates: [],
+      created_at_ms: now,
+      updated_at_ms: now,
+      archived_at_ms: null,
+    };
+    const m = initialTunnelMachine();
+    const fin = driveTunnelFlow(
+      m,
+      { kind: "StartProvision" },
+      { kind: "ProvisionEndpointOk", value: domain },
+    );
+    if (!fin?.ok) return errorResp(500, "tunnel_provision_failed", fin?.error || "provision failed");
+    verifyTunnelRecordIlvm(rec);
+    await storage.upsertBond(tunnelToBond(rec));
+    return jsonResp(formatTunnelJson(rec), 201);
+  });
+
+  app.get("/v1/tunnels", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const qp = new URL(c.req.url).searchParams;
+    const includeArchived = ["true", "1"].includes((qp.get("include_archived") || "").toLowerCase());
+    const limit = Math.max(1, Math.min(100, Number(qp.get("limit") || 20) || 20));
+    const offset = qp.get("page") ? Number.parseInt(qp.get("page"), 10) : 0;
+    if (!Number.isFinite(offset) || offset < 0) {
+      return errorResp(400, "invalid_request", "invalid page cursor");
+    }
+    const bonds = await storage.listBonds(principal.workspaceId);
+    const tunnels = bonds
+      .map(bondToTunnel)
+      .filter(Boolean)
+      .filter((t) => includeArchived || t.archived_at_ms == null)
+      .sort((a, b) => (b.created_at_ms - a.created_at_ms) || b.id.localeCompare(a.id));
+    const slice = tunnels.slice(offset, offset + limit);
+    return jsonResp({
+      data: slice.map(formatTunnelJson),
+      next_page: offset + slice.length < tunnels.length ? String(offset + slice.length) : null,
+    });
+  });
+
+  app.get("/v1/tunnels/:tunnelId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToTunnel(await storage.getBond(principal.workspaceId, c.req.param("tunnelId")));
+    if (!rec) return errorResp(404, "not_found", `Tunnel ${c.req.param("tunnelId")} was not found`);
+    return jsonResp(formatTunnelJson(rec));
+  });
+
+  app.post("/v1/tunnels/:tunnelId/archive", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToTunnel(await storage.getBond(principal.workspaceId, c.req.param("tunnelId")));
+    if (!rec) return errorResp(404, "not_found", `Tunnel ${c.req.param("tunnelId")} was not found`);
+    if (rec.archived_at_ms != null) return jsonResp(formatTunnelJson(rec));
+    const m = tunnelMachineFromRecord(rec);
+    const fin = driveTunnelFlow(
+      m,
+      { kind: "StartArchiveTunnel" },
+      { kind: "ArchiveTunnelRecordOk", value: true },
+    );
+    if (!fin?.ok) return errorResp(409, "tunnel_archive_failed", fin?.error || "archive failed");
+    const now = Date.now();
+    const updated = { ...rec, archived_at_ms: now, updated_at_ms: now };
+    verifyTunnelRecordIlvm(updated);
+    await storage.upsertBond(tunnelToBond(updated));
+    return jsonResp(formatTunnelJson(updated));
+  });
+
+  app.post("/v1/tunnels/:tunnelId/reveal_token", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToTunnel(await storage.getBond(principal.workspaceId, c.req.param("tunnelId")));
+    if (!rec) return errorResp(404, "not_found", `Tunnel ${c.req.param("tunnelId")} was not found`);
+    if (rec.archived_at_ms != null) {
+      return errorResp(409, "tunnel_archived", `Tunnel ${rec.id} is archived`);
+    }
+    const token = await deriveTunnelToken(rec.workspace_id, rec.id, rec.connector_token_id);
+    const m = tunnelMachineFromRecord(rec);
+    const fin = driveTunnelFlow(
+      m,
+      { kind: "StartRevealToken" },
+      { kind: "DeriveConnectorTokenOk", value: token },
+    );
+    if (!fin?.ok) return errorResp(409, "token_reveal_failed", fin?.error || "reveal failed");
+    return jsonResp({
+      id: rec.connector_token_id,
+      type: "tunnel_token",
+      tunnel_token: token,
+      token_generation: rec.token_generation ?? 1,
+    });
+  });
+
+  app.post("/v1/tunnels/:tunnelId/rotate_token", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToTunnel(await storage.getBond(principal.workspaceId, c.req.param("tunnelId")));
+    if (!rec) return errorResp(404, "not_found", `Tunnel ${c.req.param("tunnelId")} was not found`);
+    if (rec.archived_at_ms != null) {
+      return errorResp(409, "tunnel_archived", `Tunnel ${rec.id} is archived`);
+    }
+    const m = tunnelMachineFromRecord(rec);
+    const fin = driveTunnelFlow(
+      m,
+      { kind: "StartRotateToken" },
+      { kind: "PersistTokenRotationOk", value: true },
+    );
+    if (!fin?.ok) return errorResp(409, "token_rotate_failed", fin?.error || "rotate failed");
+    const nextTokenId = nextId("ttok");
+    const nextGen = Number(rec.token_generation ?? 1) + 1;
+    const token = await deriveTunnelToken(rec.workspace_id, rec.id, nextTokenId);
+    const updated = {
+      ...rec,
+      connector_token_id: nextTokenId,
+      token_generation: nextGen,
+      updated_at_ms: Date.now(),
+    };
+    verifyTunnelRecordIlvm(updated);
+    await storage.upsertBond(tunnelToBond(updated));
+    return jsonResp({
+      id: nextTokenId,
+      type: "tunnel_token",
+      tunnel_token: token,
+      token_generation: nextGen,
+    });
+  });
+
+  app.post("/v1/tunnels/:tunnelId/verify_token", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToTunnel(await storage.getBond(principal.workspaceId, c.req.param("tunnelId")));
+    if (!rec) return errorResp(404, "not_found", `Tunnel ${c.req.param("tunnelId")} was not found`);
+    const req = await c.req.json().catch(() => ({}));
+    const presented = typeof req?.tunnel_token === "string" ? req.tunnel_token : "";
+    let valid = false;
+    if (rec.archived_at_ms == null && presented.length > 0) {
+      const expected = await deriveTunnelToken(rec.workspace_id, rec.id, rec.connector_token_id);
+      valid = constantTimeEqStr(expected, presented);
+    }
+    return jsonResp({
+      valid,
+      tunnel_id: rec.id,
+      domain: rec.domain,
+      archived: rec.archived_at_ms != null,
+      token_generation: rec.token_generation ?? 1,
+    });
+  });
+
+  app.post("/v1/tunnels/:tunnelId/certificates", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToTunnel(await storage.getBond(principal.workspaceId, c.req.param("tunnelId")));
+    if (!rec) return errorResp(404, "not_found", `Tunnel ${c.req.param("tunnelId")} was not found`);
+    if (rec.archived_at_ms != null) {
+      return errorResp(409, "tunnel_archived", `Tunnel ${rec.id} is archived`);
+    }
+    const req = await c.req.json().catch(() => ({}));
+    const check = await validateTunnelCaPem(req?.ca_certificate_pem);
+    const m = tunnelMachineFromRecord(rec);
+    if (!check.ok) {
+      driveTunnelFlow(
+        m,
+        { kind: "StartRegisterCertificate", cert_kind: check.kind },
+        { kind: "Rejected" },
+      );
+      return errorResp(400, "invalid_request", check.message);
+    }
+    const fin = driveTunnelFlow(
+      m,
+      { kind: "StartRegisterCertificate", cert_kind: "ValidPublicCert" },
+      { kind: "RegisterCaCertOk", value: true },
+    );
+    if (!fin?.ok) return errorResp(409, "cert_register_failed", fin?.error || "register failed");
+    const now = Date.now();
+    const cert = {
+      id: nextId("tcert"),
+      tunnel_id: rec.id,
+      fingerprint: check.fingerprint,
+      expires_at: check.expires_at,
+      created_at_ms: now,
+      archived_at_ms: null,
+    };
+    const updated = {
+      ...rec,
+      certificates: [...(Array.isArray(rec.certificates) ? rec.certificates : []), cert],
+      updated_at_ms: now,
+    };
+    verifyTunnelRecordIlvm(updated);
+    await storage.upsertBond(tunnelToBond(updated));
+    return jsonResp(formatTunnelCertJson(cert), 201);
+  });
+
+  app.get("/v1/tunnels/:tunnelId/certificates", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToTunnel(await storage.getBond(principal.workspaceId, c.req.param("tunnelId")));
+    if (!rec) return errorResp(404, "not_found", `Tunnel ${c.req.param("tunnelId")} was not found`);
+    const qp = new URL(c.req.url).searchParams;
+    const includeArchived = ["true", "1"].includes((qp.get("include_archived") || "").toLowerCase());
+    const certs = (Array.isArray(rec.certificates) ? rec.certificates : [])
+      .filter((x) => includeArchived || x.archived_at_ms == null)
+      .sort((a, b) => (b.created_at_ms - a.created_at_ms) || b.id.localeCompare(a.id));
+    return jsonResp({ data: certs.map(formatTunnelCertJson), next_page: null });
+  });
+
+  app.get("/v1/tunnels/:tunnelId/certificates/:certificateId", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToTunnel(await storage.getBond(principal.workspaceId, c.req.param("tunnelId")));
+    if (!rec) return errorResp(404, "not_found", `Tunnel ${c.req.param("tunnelId")} was not found`);
+    const cert = (rec.certificates || []).find((x) => x.id === c.req.param("certificateId"));
+    if (!cert) return errorResp(404, "not_found", "Tunnel certificate not found");
+    return jsonResp(formatTunnelCertJson(cert));
+  });
+
+  app.post("/v1/tunnels/:tunnelId/certificates/:certificateId/archive", async (c) => {
+    const principal = c.get("principal");
+    const storage = getStorage(c);
+    const rec = bondToTunnel(await storage.getBond(principal.workspaceId, c.req.param("tunnelId")));
+    if (!rec) return errorResp(404, "not_found", `Tunnel ${c.req.param("tunnelId")} was not found`);
+    const certs = Array.isArray(rec.certificates) ? [...rec.certificates] : [];
+    const idx = certs.findIndex((x) => x.id === c.req.param("certificateId"));
+    if (idx < 0) return errorResp(404, "not_found", "Tunnel certificate not found");
+    if (certs[idx].archived_at_ms != null) return jsonResp(formatTunnelCertJson(certs[idx]));
+    if (rec.archived_at_ms != null) {
+      return errorResp(409, "tunnel_archived", `Tunnel ${rec.id} is archived`);
+    }
+    const m = tunnelMachineFromRecord(rec);
+    const fin = driveTunnelFlow(
+      m,
+      { kind: "StartArchiveCertificate" },
+      { kind: "ArchiveCaCertOk", value: true },
+    );
+    if (!fin?.ok) return errorResp(409, "cert_archive_failed", fin?.error || "archive failed");
+    const now = Date.now();
+    certs[idx] = { ...certs[idx], archived_at_ms: now };
+    const updated = { ...rec, certificates: certs, updated_at_ms: now };
+    verifyTunnelRecordIlvm(updated);
+    await storage.upsertBond(tunnelToBond(updated));
+    return jsonResp(formatTunnelCertJson(certs[idx]));
   });
 
   return { evaluateCloudAdmission };

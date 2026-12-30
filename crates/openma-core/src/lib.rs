@@ -17,5 +17,6 @@ pub mod pomdp;
 pub mod protocol;
 pub mod schema;
 pub mod tools;
+pub mod tunnels;
 pub mod vault;
 pub mod workflows;

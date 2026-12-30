@@ -102,6 +102,19 @@ export class OpenMAClient {
     list(): Promise<{ data: Record<string, unknown>[] }>;
     upsert(body: Record<string, unknown>): Promise<Record<string, unknown>>;
   };
+  readonly tunnels: {
+    list(query?: Record<string, unknown>): Promise<{ data: Record<string, unknown>[]; next_page?: string | null }>;
+    get(tunnelId: string): Promise<Record<string, unknown>>;
+    create(body?: Record<string, unknown>): Promise<Record<string, unknown>>;
+    archive(tunnelId: string): Promise<Record<string, unknown>>;
+    revealToken(tunnelId: string): Promise<Record<string, unknown>>;
+    rotateToken(tunnelId: string, body?: Record<string, unknown>): Promise<Record<string, unknown>>;
+    verifyToken(tunnelId: string, tunnelToken: string): Promise<Record<string, unknown>>;
+    listCertificates(tunnelId: string, query?: Record<string, unknown>): Promise<{ data: Record<string, unknown>[]; next_page?: string | null }>;
+    getCertificate(tunnelId: string, certificateId: string): Promise<Record<string, unknown>>;
+    createCertificate(tunnelId: string, caCertificatePem: string): Promise<Record<string, unknown>>;
+    archiveCertificate(tunnelId: string, certificateId: string): Promise<Record<string, unknown>>;
+  };
   readonly evals: {
     listRuns(): Promise<{ data: Record<string, unknown>[] }>;
     getRun(trialId: string): Promise<Record<string, unknown> | null>;

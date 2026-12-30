@@ -44,7 +44,6 @@ const LEGACY_SKIPPED_TABLES = [
   "managed_environment_work",
   "managed_environment_work_workers",
   "managed_dreams",
-  "managed_tunnels",
   "managed_user_profiles",
   "managed_custom_invocations",
   "managed_session_resource_secrets",
@@ -138,6 +137,7 @@ function inspectV1Database(src) {
     managed_memories: countRows(src, tables, "managed_memories"),
     managed_memory_versions: countRows(src, tables, "managed_memory_versions"),
     managed_environments: countRows(src, tables, "managed_environments"),
+    managed_tunnels: countRows(src, tables, "managed_tunnels"),
     usage_events: countRows(src, tables, "usage_events"),
   };
   const legacySkipped = {};
@@ -208,6 +208,7 @@ export function migrateV1SqliteToV2({ fromPath, toPath, dryRun = false, verify =
       memories: 0,
       memory_versions: 0,
       bonds_environments: 0,
+      bonds_tunnels: 0,
       usage_events: 0,
     };
 
@@ -684,6 +685,55 @@ export function migrateV1SqliteToV2({ fromPath, toPath, dryRun = false, verify =
             updated,
           );
           migrated.bonds_environments += 1;
+        }
+      }
+
+      // 8b. Tunnels -> v2 `bonds` (`kind = 'tunnel'`, zero plaintext tokens persisted, INV-SEC6)
+      if (audit.tables.has("managed_tunnels")) {
+        const insTunnelBond = dst.prepare(
+          `INSERT INTO bonds (workspace_id, bond_id, kind, endpoint, config_json, status, created_at_ms, updated_at_ms)
+           VALUES (?, ?, 'tunnel', ?, ?, ?, ?, ?)`,
+        );
+        const rows = src
+          .prepare("SELECT * FROM managed_tunnels ORDER BY created_at ASC, id ASC")
+          .all();
+        for (const r of rows) {
+          const agg = parseJsonSafe(r.document);
+          const t = agg.tunnel && typeof agg.tunnel === "object" ? agg.tunnel : agg;
+          const created = toMs(r.created_at);
+          const archivedAt = toMsOrNull(r.archived_at);
+          const certsRaw = Array.isArray(agg.certificates) ? agg.certificates : [];
+          const certs = certsRaw.map((c) => ({
+            id: String(c.id || "tcert_migrated"),
+            tunnel_id: String(c.tunnelId || c.tunnel_id || r.id),
+            fingerprint: String(c.fingerprint || ""),
+            expires_at: c.expiresAt ?? c.expires_at ?? null,
+            created_at_ms: c.createdAt ? Date.parse(c.createdAt) || created : created,
+            archived_at_ms: c.archivedAt ? Date.parse(c.archivedAt) || null : null,
+          }));
+          const domain = String(t.domain || `${r.id}.tunnels.openma.local`);
+          const recPayload = {
+            id: String(r.id),
+            workspace_id: String(r.workspace_id || "default"),
+            display_name: t.displayName ?? t.display_name ?? null,
+            domain,
+            connector_token_id: String(t.connectorTokenId || t.connector_token_id || `ttok_${r.id}`),
+            token_generation: Math.max(1, Number(r.revision ?? 1)),
+            certificates: certs,
+            created_at_ms: created,
+            updated_at_ms: archivedAt ?? created,
+            ...(archivedAt !== null ? { archived_at_ms: archivedAt } : {}),
+          };
+          insTunnelBond.run(
+            recPayload.workspace_id,
+            recPayload.id,
+            domain,
+            JSON.stringify(recPayload),
+            archivedAt !== null ? "archived" : "active",
+            created,
+            archivedAt ?? created,
+          );
+          migrated.bonds_tunnels += 1;
         }
       }
 

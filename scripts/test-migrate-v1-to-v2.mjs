@@ -39,6 +39,7 @@ function seedV1Database(v1Path) {
     CREATE TABLE managed_memories (workspace_id TEXT NOT NULL, memory_store_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE managed_memory_versions (workspace_id TEXT NOT NULL, memory_store_id TEXT NOT NULL, id TEXT NOT NULL, memory_id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, operation TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_id TEXT NOT NULL, created_at INTEGER NOT NULL, redacted_at INTEGER);
     CREATE TABLE managed_environments (workspace_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER);
+    CREATE TABLE managed_tunnels (workspace_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, archived_at INTEGER);
     CREATE TABLE usage_events (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, agent_id TEXT, kind TEXT NOT NULL, value INTEGER NOT NULL, created_at INTEGER NOT NULL, billed_at INTEGER);
     CREATE TABLE managed_dreams (workspace_id TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL, revision INTEGER NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, archived_at INTEGER);
   `);
@@ -191,6 +192,34 @@ function seedV1Database(v1Path) {
     now + 400,
   );
 
+  db.prepare("INSERT INTO managed_tunnels VALUES (?, ?, ?, ?, ?, ?)").run(
+    "default",
+    "tnl_v1_1",
+    JSON.stringify({
+      tunnel: {
+        id: "tnl_v1_1",
+        displayName: "Legacy VPC Tunnel",
+        domain: "tnl_v1_1.tunnels.openma.local",
+        connectorTokenId: "ttok_v1_1",
+        createdAt: new Date(now).toISOString(),
+        archivedAt: null,
+      },
+      certificates: [
+        {
+          id: "tcert_v1_1",
+          tunnelId: "tnl_v1_1",
+          fingerprint: "a".repeat(64),
+          expiresAt: "2030-01-01T00:00:00Z",
+          createdAt: new Date(now).toISOString(),
+          archivedAt: null,
+        },
+      ],
+    }),
+    2,
+    now,
+    null,
+  );
+
   // Legacy skipped table
   db.prepare("INSERT INTO managed_dreams VALUES (?, ?, ?, ?, ?, ?, ?)").run(
     "default",
@@ -285,6 +314,7 @@ async function main() {
     assert.equal(res.migrated_counts.memories, 1);
     assert.equal(res.migrated_counts.memory_versions, 2);
     assert.equal(res.migrated_counts.bonds_environments, 1);
+    assert.equal(res.migrated_counts.bonds_tunnels, 1);
     assert.equal(res.migrated_counts.usage_events, 1);
     assert.equal(res.verification.ok, true);
     assert.equal(res.verification.gap_free_events_checked, 4);
@@ -350,6 +380,21 @@ async function main() {
       const envs = await fetch(`${base}/v1/environments`, { headers: hdrs }).then((r) => r.json());
       assert.equal(envs.data.length, 1);
       assert.equal(envs.data[0].name, "V1 Cloud Sandbox");
+
+      const tunnels = await fetch(`${base}/v1/tunnels`, { headers: hdrs }).then((r) => r.json());
+      assert.equal(tunnels.data.length, 1);
+      assert.equal(tunnels.data[0].id, "tnl_v1_1");
+      assert.equal(tunnels.data[0].display_name, "Legacy VPC Tunnel");
+      const tnlTok = await fetch(`${base}/v1/tunnels/tnl_v1_1/reveal_token`, {
+        method: "POST",
+        headers: hdrs,
+      }).then((r) => r.json());
+      assert.ok(tnlTok.tunnel_token.startsWith("tnl_tok_"));
+      const tnlCerts = await fetch(`${base}/v1/tunnels/tnl_v1_1/certificates`, {
+        headers: hdrs,
+      }).then((r) => r.json());
+      assert.equal(tnlCerts.data.length, 1);
+      assert.equal(tnlCerts.data[0].id, "tcert_v1_1");
 
       const skills = await fetch(`${base}/v1/skills`, { headers: hdrs }).then((r) => r.json());
       assert.equal(skills.data[0].name, "Runbook Skill");

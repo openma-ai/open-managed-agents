@@ -1921,8 +1921,128 @@ async function main() {
     assert.equal(retryOk.attempts, 2);
   }
 
+  // 20. Verify Cloud Reverse Tunnels & mTLS CA Lifecycle (`INV-S30`, `INV-L30`, `INV-SEC6`)
+  {
+    const createTnl = await worker.fetch(
+      new Request("https://cf.test/v1/tunnels", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ display_name: "CF Edge Tunnel" }),
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(createTnl.status, 201);
+    const tnl = await createTnl.json();
+    assert.equal(tnl.type, "tunnel");
+    assert.equal(tnl.display_name, "CF Edge Tunnel");
+
+    const rev1 = await (
+      await worker.fetch(
+        new Request(`https://cf.test/v1/tunnels/${tnl.id}/reveal_token`, {
+          method: "POST",
+          headers: auth,
+        }),
+        env,
+        execCtx,
+      )
+    ).json();
+    assert.ok(rev1.tunnel_token.startsWith("tnl_tok_"));
+
+    const rot1 = await (
+      await worker.fetch(
+        new Request(`https://cf.test/v1/tunnels/${tnl.id}/rotate_token`, {
+          method: "POST",
+          headers: { ...auth, "content-type": "application/json" },
+          body: JSON.stringify({ reason: "cf-rotation" }),
+        }),
+        env,
+        execCtx,
+      )
+    ).json();
+    assert.notEqual(rot1.tunnel_token, rev1.tunnel_token);
+    assert.equal(rot1.token_generation, 2);
+
+    const vOld = await (
+      await worker.fetch(
+        new Request(`https://cf.test/v1/tunnels/${tnl.id}/verify_token`, {
+          method: "POST",
+          headers: { ...auth, "content-type": "application/json" },
+          body: JSON.stringify({ tunnel_token: rev1.tunnel_token }),
+        }),
+        env,
+        execCtx,
+      )
+    ).json();
+    assert.equal(vOld.valid, false);
+
+    const vNew = await (
+      await worker.fetch(
+        new Request(`https://cf.test/v1/tunnels/${tnl.id}/verify_token`, {
+          method: "POST",
+          headers: { ...auth, "content-type": "application/json" },
+          body: JSON.stringify({ tunnel_token: rot1.tunnel_token }),
+        }),
+        env,
+        execCtx,
+      )
+    ).json();
+    assert.equal(vNew.valid, true);
+
+    const badPrivCert = await worker.fetch(
+      new Request(`https://cf.test/v1/tunnels/${tnl.id}/certificates`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({
+          ca_certificate_pem: "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----",
+        }),
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(badPrivCert.status, 400);
+
+    const goodCertRes = await worker.fetch(
+      new Request(`https://cf.test/v1/tunnels/${tnl.id}/certificates`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({
+          ca_certificate_pem: "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n",
+        }),
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(goodCertRes.status, 201);
+    const goodCert = await goodCertRes.json();
+    assert.equal(goodCert.fingerprint.length, 64);
+
+    const archTnl = await worker.fetch(
+      new Request(`https://cf.test/v1/tunnels/${tnl.id}/archive`, {
+        method: "POST",
+        headers: auth,
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(archTnl.status, 200);
+    assert.equal(
+      (
+        await worker.fetch(
+          new Request(`https://cf.test/v1/tunnels/${tnl.id}/reveal_token`, {
+            method: "POST",
+            headers: auth,
+          }),
+          env,
+          execCtx,
+        )
+      ).status,
+      409,
+    );
+  }
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok | http_idempotency_ilvm=ok | sse_stream_server_ilvm=ok | outbound_http_retry_ilvm=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok | http_idempotency_ilvm=ok | sse_stream_server_ilvm=ok | outbound_http_retry_ilvm=ok | tunnels_ilvm=ok`,
   );
 }
 

@@ -52,6 +52,7 @@ for (const [tsRel, mjsName] of [
   ["deploy/shared/generated/sse_stream_server_v1.ts", "sse-server-fsm.mjs"],
   ["deploy/shared/generated/outbound_http_retry_v1.ts", "outbound-http-fsm.mjs"],
   ["deploy/shared/generated/thread_wakeup_scheduler_v1.ts", "wakeup-scheduler-fsm.mjs"],
+  ["deploy/shared/generated/tunnel_lifecycle_v1.ts", "tunnel-lifecycle-fsm.mjs"],
 ]) {
   const tsSrc = readFileSync(resolve(ROOT, tsRel), "utf8");
   const mjsSrc =
@@ -82,6 +83,7 @@ for (const filename of [
   "outbound-http-fsm.mjs",
   "sse-server-fsm.mjs",
   "wakeup-scheduler-fsm.mjs",
+  "tunnel-lifecycle-fsm.mjs",
   "controller-loop.mjs",
 ]) {
   const sharedSrc = readFileSync(resolve(ROOT, "deploy/shared", filename), "utf8");

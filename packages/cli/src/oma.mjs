@@ -69,6 +69,7 @@ Commands:
   oma sessions trajectory <session_id> [--format atif|oma]
   oma evals list
   oma evals harbor --task <dir> --mode <oracle|agent> --env-bond-url <url> [--persist]
+  oma tunnels list | create [--name <name>] | get <id> | archive <id> | reveal-token <id> | rotate-token <id>
   oma migrate --from <v1.sqlite> [--to <v2.sqlite>] [--emit-sql <file.sql> --dialect postgres|mysql] [--dry-run] [--verify]`);
 }
 
@@ -148,6 +149,41 @@ async function main() {
       });
       console.log(JSON.stringify(res, null, 2));
       process.exit(res.ok ? 0 : 1);
+    }
+  }
+  if (cmd === "tunnels") {
+    const client = makeClient(flags);
+    if (sub === "list") {
+      console.log(
+        JSON.stringify(
+          await client.tunnels.list({ include_archived: Boolean(flags["include-archived"]) }),
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    if (sub === "create") {
+      const body = flags.name ? { display_name: String(flags.name) } : {};
+      console.log(JSON.stringify(await client.tunnels.create(body), null, 2));
+      return;
+    }
+    if (sub === "get" && rest[0]) {
+      console.log(JSON.stringify(await client.tunnels.get(rest[0]), null, 2));
+      return;
+    }
+    if (sub === "archive" && rest[0]) {
+      console.log(JSON.stringify(await client.tunnels.archive(rest[0]), null, 2));
+      return;
+    }
+    if (sub === "reveal-token" && rest[0]) {
+      console.log(JSON.stringify(await client.tunnels.revealToken(rest[0]), null, 2));
+      return;
+    }
+    if (sub === "rotate-token" && rest[0]) {
+      const body = flags.reason ? { reason: String(flags.reason) } : {};
+      console.log(JSON.stringify(await client.tunnels.rotateToken(rest[0], body), null, 2));
+      return;
     }
   }
   if (cmd === "migrate") {
