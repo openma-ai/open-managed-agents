@@ -1008,10 +1008,29 @@ export class MaboxSandboxAdapter {
   }
 
   async createInstance({ instanceId, templateId, resolvedArtifactRef, networkPolicy }) {
+    // Mabox Firecracker workers without MABOX_TAP_NETWORKING enforce airgapped isolation via
+    // `NetworkPolicy::default()` (`mode: "airgapped"`, zero virtio-net NIC) and host-allowlisted
+    // egress via built-in vsock proxy (`allowed_hosts` non-empty).
+    const allowedHosts = Array.isArray(networkPolicy?.allowed_hosts)
+      ? networkPolicy.allowed_hosts.filter(Boolean)
+      : [];
     const netWire =
       networkPolicy?.type === "unrestricted"
-        ? { default_ingress: "Deny", default_egress: "Allow", rules: [] }
-        : { default_ingress: "Deny", default_egress: "Deny", rules: [], mode: "airgapped" };
+        ? {
+            default_ingress: "Deny",
+            default_egress: "Deny",
+            rules: [],
+            allowed_hosts:
+              allowedHosts.length > 0 ? allowedHosts : [...DEFAULT_MABOX_BUILD_ALLOWED_HOSTS],
+          }
+        : allowedHosts.length > 0
+          ? {
+              default_ingress: "Deny",
+              default_egress: "Deny",
+              rules: [],
+              allowed_hosts: allowedHosts,
+            }
+          : { default_ingress: "Deny", default_egress: "Allow", rules: [], mode: "airgapped" };
     const vm = await this.#spawnFromRef(resolvedArtifactRef, templateId, { network: netWire });
     const vmId = vm.sandboxId || vm.id;
     this.instances.set(instanceId, vmId);
@@ -1347,7 +1366,7 @@ export class MaboxHttpClient {
         lease_ttl_ms: 600_000,
         renewal_window_ms: 30_000,
       },
-      policy: { pool, ephemeral: true },
+      policy: { pool, ephemeral: true, disruption: "wait_until_expiry" },
       idempotency_key: maboxRandomId("wake-create"),
       now_unix_ms: Date.now(),
     });
@@ -1488,6 +1507,7 @@ export class MaboxHttpClient {
     const policy = {
       pool,
       ephemeral: opts.ephemeral !== false,
+      disruption: opts.disruption ?? "wait_until_expiry",
       ...(opts.template ? { template: opts.template } : {}),
       ...(opts.isolation ? { isolation: opts.isolation } : {}),
       ...(opts.network ? { network: opts.network } : {}),
@@ -1625,7 +1645,7 @@ export class MaboxHttpClient {
       request_id: this.#nextReqId++,
       program,
       args,
-      cwd: opts.cwd ?? null,
+      cwd: opts.cwd ?? "/",
       ...(opts.env && Object.keys(opts.env).length > 0 ? { env: opts.env } : {}),
       timeout_ms: timeoutMs,
       wait_ms: waitMs,

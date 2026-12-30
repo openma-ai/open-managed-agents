@@ -85,9 +85,11 @@ jobs:
           cp target/wasm32-unknown-unknown/debug/openma_wasm.wasm deploy/cloudflare/src/openma_wasm.wasm
       - name: Install dev-only Mature SDK Differential Oracle dependencies
         run: pnpm --dir conformance/llm-oracle install --frozen-lockfile
-      - name: Run TS Environment Bond bridge, black-box Conformance & Mature SDK Differential Oracle (with ILVM trace checks)
+      - name: Run TS Environment Bond bridge, Mabox CI/Dogfood self-tests, black-box Conformance & Mature SDK Differential Oracle (with ILVM trace checks)
         run: |
           node --test bonds/env-bond-ts/test/env-bond-ts.test.mjs
+          node scripts/ci-on-mabox.mjs --self-test
+          node scripts/test-mabox-live-e2e.mjs --self-test --no-host
           node conformance/run-conformance.mjs
           node conformance/llm-oracle/run-llm-oracle.mjs
       - name: Install cloud shell Hono dependencies & run Vercel + Cloudflare + SDK/CLI/JWKS + Anthropic Blackbox E2E
