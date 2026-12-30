@@ -6,6 +6,8 @@
 node_modules/
 dist/
 coverage/
+playwright-report/
+test-results/
 .pnpm-store/
 pnpm-debug.log*
 **/tsconfig.tsbuildinfo
