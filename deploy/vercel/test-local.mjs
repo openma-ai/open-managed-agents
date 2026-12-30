@@ -409,6 +409,49 @@ async function main() {
     /timeout|abort/i,
   );
 
+  //    (d2) INV-S29 / INV-L29: NonIdempotent POST fails closed Ambiguous after 1 attempt & releases permit;
+  //         POST with Idempotency-Key retries 503 cleanly up to maxAttempts!
+  {
+    const singleSlotPort = createHttpPort({ maxInFlight: 1, defaultTimeoutMs: 500, maxAttempts: 3 });
+    let nonIdemAttempts = 0;
+    await assert.rejects(
+      () =>
+        singleSlotPort.executeHttpRequest(
+          { url: "https://webhook.test/charge", method: "POST", body: { amount: 100 } },
+          {
+            fetchImpl: async () => {
+              nonIdemAttempts += 1;
+              return new Response("upstream gateway 503", { status: 503 });
+            },
+          },
+        ),
+      (err) => err && err.ambiguous === true && err.code === "outbound_http_ambiguous" && err.attempts === 1,
+    );
+    assert.equal(nonIdemAttempts, 1, "NonIdempotent POST must NEVER retry on 503");
+
+    let idemKeyAttempts = 0;
+    const okResp = await singleSlotPort.executeHttpRequest(
+      {
+        url: "https://webhook.test/charge",
+        method: "POST",
+        headers: { "Idempotency-Key": "idem_v2_retry_ok" },
+        body: { amount: 100 },
+      },
+      {
+        fetchImpl: async () => {
+          idemKeyAttempts += 1;
+          if (idemKeyAttempts === 1) {
+            return new Response("transient 503", { status: 503 });
+          }
+          return new Response('{"charged":true}', { status: 200 });
+        },
+      },
+    );
+    assert.equal(idemKeyAttempts, 2, "POST with Idempotency-Key must retry transient 503");
+    assert.equal(okResp.attempts, 2);
+    assert.equal(okResp.idempotency, "SafeIdempotent");
+  }
+
   //    (e) Verify Ring 3 WakeupPort abstraction: InProcess vs HttpRpc (-> isolated api/controller) vs Noop
   let inProcTarget = null;
   const inProcPort = createInProcessWakeupPort({

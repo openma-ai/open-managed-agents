@@ -259,6 +259,15 @@ obligation INV-S28 {
   anti_vacuity: "acp_bridge_ilvm_enforces_init_order_single_prompt_cancel_vs_permission_race_and_wake_retry",
 }
 
+obligation INV-S29 {
+  category: Safety,
+  description: "Unified Outbound HTTP Retry & Non-Idempotent Ambiguity FSM enforces at-most-once send with fail-closed FailedAmbiguous on NonIdempotent POST/PATCH without Idempotency-Key, bounded SafeIdempotent retries (<= 3), and zero leaked concurrency semaphore permits across Cloudflare Workers, Vercel Serverless, and Rust S3/R2/OSS transport",
+  formal: "`(idempotency == NonIdempotent) => (attempts_made <= 1 && phase != BackingOff)`; `attempts_made <= 3`; `((phase == PermitHeld || phase == Sending || phase == BackingOff || phase == ReleasingPermit) == permit_held) && ((terminal_rank == 1) => !permit_held)`; `ambiguous_outcome => (idempotency == NonIdempotent && attempts_made == 1 && !response_received && !aborted)`; `terminal_rank <= 1`; `PROVED_UNBOUNDED` via Z3 k-induction + untruncated cross-ring composes (`1,176` & `1,232` states)",
+  modules: ["crates/openma-host/src/generated/outbound_http_retry_v1.rs", "crates/openma-host/src/generated/outbound_http_retry_v1_tokio.rs", "crates/openma-host/src/blob_s3.rs", "deploy/shared/generated/outbound_http_retry_v1.ts", "deploy/shared/http-port.mjs"],
+  gate: "Slot 2 (ILVM BFS 56 states, 115 edges, 5/5 checkpoints + Mutate 5/5 100% + Z3 k-Induction PROVED_UNBOUNDED + Compose OutboundHttpRetry x HttpIdempotency 1,176 & OutboundHttpRetry x ColdOffloadPipeline 1,232 states) + Cloud HttpPort & Rust S3 Retry E2E",
+  anti_vacuity: "outbound_http_retry_ilvm_blocks_non_idempotent_replay_and_releases_semaphore_permits",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -509,6 +518,15 @@ obligation INV-L28 {
   modules: ["bonds/acp-bridge/src/generated/acp_session_bridge_v1.rs", "bonds/acp-bridge/src/generated/acp_session_bridge_v1_tokio.rs"],
   gate: "Slot 2 (ILVM Tarjan SCC Liveness: 130 states, 384 edges, untruncated)",
   anti_vacuity: "acp_bridge_ilvm_enforces_init_order_single_prompt_cancel_vs_permission_race_and_wake_retry",
+}
+
+obligation INV-L29 {
+  category: Liveness,
+  description: "Every started outbound HTTP request terminates in bounded attempts (<= 1 for NonIdempotent, <= 3 for SafeIdempotent) with its concurrency semaphore permit released",
+  formal: "Weak fairness: `(phase != Idle) ~> ((phase == Succeeded || phase == FailedTerminal || phase == FailedAmbiguous || phase == Aborted) && !permit_held && terminal_rank == 1)`",
+  modules: ["crates/openma-host/src/generated/outbound_http_retry_v1.rs", "crates/openma-host/src/generated/outbound_http_retry_v1_tokio.rs", "deploy/shared/generated/outbound_http_retry_v1.ts"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 56 states, 115 edges, untruncated)",
+  anti_vacuity: "outbound_http_retry_ilvm_blocks_non_idempotent_replay_and_releases_semaphore_permits",
 }
 
 obligation INV-SEC1 {

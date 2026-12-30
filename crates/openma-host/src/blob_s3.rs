@@ -16,6 +16,13 @@ use openma_storage::{
 };
 use reqwest::Method;
 use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+
+use crate::generated::outbound_http_retry_v1::{
+    self as ohr, AttemptVerdict, BackoffVerdict, Effect, EffectOutcome, Input, OnViolation,
+    OutboundHttpRetry, RetryPhase,
+};
+use crate::generated::outbound_http_retry_v1_tokio::{OutboundHttpRetryAsyncPort, drive_tokio};
 
 const EMPTY_PAYLOAD_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -118,6 +125,7 @@ pub fn resolve_blob_store_from_env(fallback_local_dir: Option<&Path>) -> Arc<dyn
 pub struct S3CompatibleBlobStore {
     cfg: S3BlobStoreConfig,
     client: reqwest::Client,
+    semaphore: Arc<Semaphore>,
     scheme: String,
     base_host: String,
     base_path: String,
@@ -157,6 +165,7 @@ impl S3CompatibleBlobStore {
         Ok(Self {
             cfg,
             client,
+            semaphore: Arc::new(Semaphore::new(16)),
             scheme,
             base_host,
             base_path,
@@ -206,63 +215,166 @@ impl S3CompatibleBlobStore {
             Some(bytes) if !bytes.is_empty() => sha256_hex(bytes),
             _ => EMPTY_PAYLOAD_SHA256.to_string(),
         };
-        let attempts = self.cfg.max_attempts.max(1);
-        let mut last_err = String::new();
+        let attempts_cap = self.cfg.max_attempts.clamp(1, 3) as u64;
+        let extra_vec: Vec<(String, String)> = extra_headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), (*v).to_string()))
+            .collect();
 
-        for attempt in 1..=attempts {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let (amz_date, date_stamp) = format_amz_datetime(now_secs);
-            let mut extra = BTreeMap::new();
-            for &(k, v) in extra_headers {
-                extra.insert(k.to_ascii_lowercase(), v.to_string());
-            }
-            let signed = sign_aws_sigv4(
-                method.as_str(),
-                &host,
-                &canonical_uri,
-                "",
-                &extra,
-                &payload_sha256,
-                &self.cfg.region,
-                "s3",
-                &self.cfg.access_key_id,
-                &self.cfg.secret_access_key,
-                self.cfg.session_token.as_deref(),
-                &amz_date,
-                &date_stamp,
-            );
+        struct S3RetryPort<'a> {
+            store: &'a S3CompatibleBlobStore,
+            method: Method,
+            url: String,
+            host: String,
+            canonical_uri: String,
+            payload_sha256: String,
+            body: Option<&'a [u8]>,
+            extra_headers: Vec<(String, String)>,
+            attempts_cap: u64,
+            permit: AsyncMutex<Option<OwnedSemaphorePermit>>,
+            response: AsyncMutex<Option<reqwest::Response>>,
+            last_err: AsyncMutex<String>,
+        }
 
-            let mut req = self.client.request(method.clone(), &url);
-            for (k, v) in &signed {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            if let Some(bytes) = body {
-                req = req.body(bytes.to_vec());
-            }
-
-            match req.send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if (status.as_u16() == 429 || status.is_server_error()) && attempt < attempts {
-                        last_err = format!("S3 HTTP {status} on attempt {attempt}");
-                        tokio::time::sleep(Duration::from_millis((50 * attempt) as u64)).await;
-                        continue;
+        impl OutboundHttpRetryAsyncPort for S3RetryPort<'_> {
+            async fn execute<'a>(
+                &'a self,
+                effect: Effect,
+                state: &'a OutboundHttpRetry,
+            ) -> EffectOutcome {
+                match effect {
+                    Effect::AcquirePermit => {
+                        match Arc::clone(&self.store.semaphore).acquire_owned().await {
+                            Ok(permit) => {
+                                *self.permit.lock().await = Some(permit);
+                                EffectOutcome::AcquirePermitOk(true)
+                            }
+                            Err(_) => EffectOutcome::Rejected,
+                        }
                     }
-                    return Ok(resp);
-                }
-                Err(err) => {
-                    last_err = format!("S3 transport error on attempt {attempt}: {err}");
-                    if attempt < attempts {
-                        tokio::time::sleep(Duration::from_millis((50 * attempt) as u64)).await;
-                        continue;
+                    Effect::SendHttpAttempt => {
+                        let attempt_num = state.attempts_made + 1;
+                        let now_secs = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let (amz_date, date_stamp) = format_amz_datetime(now_secs);
+                        let mut extra = BTreeMap::new();
+                        for (k, v) in &self.extra_headers {
+                            extra.insert(k.clone(), v.clone());
+                        }
+                        let signed = sign_aws_sigv4(
+                            self.method.as_str(),
+                            &self.host,
+                            &self.canonical_uri,
+                            "",
+                            &extra,
+                            &self.payload_sha256,
+                            &self.store.cfg.region,
+                            "s3",
+                            &self.store.cfg.access_key_id,
+                            &self.store.cfg.secret_access_key,
+                            self.store.cfg.session_token.as_deref(),
+                            &amz_date,
+                            &date_stamp,
+                        );
+
+                        let mut req = self.store.client.request(self.method.clone(), &self.url);
+                        for (k, v) in &signed {
+                            req = req.header(k.as_str(), v.as_str());
+                        }
+                        if let Some(bytes) = self.body {
+                            req = req.body(bytes.to_vec());
+                        }
+
+                        match req.send().await {
+                            Ok(resp) => {
+                                let status = resp.status();
+                                if (status.as_u16() == 429 || status.is_server_error())
+                                    && attempt_num < self.attempts_cap
+                                {
+                                    *self.last_err.lock().await =
+                                        format!("S3 HTTP {status} on attempt {attempt_num}");
+                                    EffectOutcome::SendHttpAttemptOk(AttemptVerdict::RespRetryable)
+                                } else {
+                                    *self.response.lock().await = Some(resp);
+                                    EffectOutcome::SendHttpAttemptOk(AttemptVerdict::RespOk)
+                                }
+                            }
+                            Err(err) => {
+                                *self.last_err.lock().await =
+                                    format!("S3 transport error on attempt {attempt_num}: {err}");
+                                EffectOutcome::Ambiguous
+                            }
+                        }
+                    }
+                    Effect::WaitRetryBackoff => {
+                        if state.attempts_made >= self.attempts_cap {
+                            return EffectOutcome::WaitRetryBackoffOk(
+                                BackoffVerdict::BudgetExhausted,
+                            );
+                        }
+                        tokio::time::sleep(Duration::from_millis(50 * state.attempts_made)).await;
+                        EffectOutcome::WaitRetryBackoffOk(BackoffVerdict::RetryNow)
+                    }
+                    Effect::ReleasePermit => {
+                        *self.permit.lock().await = None;
+                        EffectOutcome::ReleasePermitOk(true)
                     }
                 }
             }
         }
-        Err(StorageError::Backend(last_err))
+
+        let port = S3RetryPort {
+            store: self,
+            method,
+            url,
+            host,
+            canonical_uri,
+            payload_sha256,
+            body,
+            extra_headers: extra_vec,
+            attempts_cap,
+            permit: AsyncMutex::new(None),
+            response: AsyncMutex::new(None),
+            last_err: AsyncMutex::new(String::new()),
+        };
+
+        let mut machine = ohr::Machine::new();
+        let _ = drive_tokio(
+            &mut machine,
+            Input::StartStartIdempotent,
+            &port,
+            4,
+            OnViolation::FailFast,
+        )
+        .await;
+
+        while machine.state.terminal_rank == 0 {
+            let next_input = match machine.state.phase {
+                RetryPhase::PermitHeld => Input::StartSendAttempt,
+                RetryPhase::BackingOff => Input::StartBackoffForRetry,
+                RetryPhase::ReleasingPermit => Input::StartFinishReleasePermit,
+                _ => break,
+            };
+            let _ = drive_tokio(&mut machine, next_input, &port, 4, OnViolation::FailFast).await;
+        }
+
+        // Defense-in-depth: permit is guaranteed released by INV_OHR_PERMIT_CONSERVATION
+        debug_assert!(!machine.state.permit_held);
+        *port.permit.lock().await = None;
+
+        if machine.state.phase == RetryPhase::Succeeded
+            && let Some(resp) = port.response.lock().await.take()
+        {
+            return Ok(resp);
+        }
+        let err_msg = port.last_err.lock().await.clone();
+        Err(StorageError::Backend(if err_msg.is_empty() {
+            format!("S3 request failed in phase {:?}", machine.state.phase)
+        } else {
+            err_msg
+        }))
     }
 }
 
@@ -755,7 +867,123 @@ mod tests {
         // DELETE returns true then false
         assert!(store.delete_blob("events/ws/s/main/seg-1-4.jsonl").await.unwrap());
         assert!(!store.delete_blob("events/ws/s/main/seg-1-4.jsonl").await.unwrap());
+        assert_eq!(
+            store.semaphore.available_permits(),
+            16,
+            "INV_OHR_PERMIT_CONSERVATION: all S3 concurrency permits must be released"
+        );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn outbound_http_retry_ilvm_blocks_non_idempotent_replay_and_releases_semaphore_permits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ScriptedRetryPort {
+            ambiguous_send: bool,
+            sends: AtomicUsize,
+            permits_acquired: AtomicUsize,
+            permits_released: AtomicUsize,
+        }
+
+        impl OutboundHttpRetryAsyncPort for ScriptedRetryPort {
+            async fn execute<'a>(
+                &'a self,
+                effect: Effect,
+                _state: &'a OutboundHttpRetry,
+            ) -> EffectOutcome {
+                match effect {
+                    Effect::AcquirePermit => {
+                        self.permits_acquired.fetch_add(1, Ordering::SeqCst);
+                        EffectOutcome::AcquirePermitOk(true)
+                    }
+                    Effect::SendHttpAttempt => {
+                        let n = self.sends.fetch_add(1, Ordering::SeqCst);
+                        if self.ambiguous_send {
+                            EffectOutcome::Ambiguous
+                        } else if n < 2 {
+                            EffectOutcome::SendHttpAttemptOk(AttemptVerdict::RespRetryable)
+                        } else {
+                            EffectOutcome::SendHttpAttemptOk(AttemptVerdict::RespOk)
+                        }
+                    }
+                    Effect::WaitRetryBackoff => {
+                        EffectOutcome::WaitRetryBackoffOk(BackoffVerdict::RetryNow)
+                    }
+                    Effect::ReleasePermit => {
+                        self.permits_released.fetch_add(1, Ordering::SeqCst);
+                        EffectOutcome::ReleasePermitOk(true)
+                    }
+                }
+            }
+        }
+
+        // 1. NonIdempotent Ambiguous fails closed after EXACTLY 1 send, never BackingOff, permit released!
+        let non_idem_port = ScriptedRetryPort {
+            ambiguous_send: true,
+            sends: AtomicUsize::new(0),
+            permits_acquired: AtomicUsize::new(0),
+            permits_released: AtomicUsize::new(0),
+        };
+        let mut m = ohr::Machine::new();
+        drive_tokio(&mut m, Input::StartStartNonIdempotent, &non_idem_port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        let _ = drive_tokio(&mut m, Input::StartSendAttempt, &non_idem_port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        assert_eq!(m.state.phase, RetryPhase::ReleasingPermit);
+        assert!(m.state.ambiguous_outcome);
+        assert_eq!(m.state.attempts_made, 1);
+        // Structurally impossible to retry or send a 2nd attempt on NonIdempotent!
+        assert!(
+            drive_tokio(&mut m, Input::StartBackoffForRetry, &non_idem_port, 4, OnViolation::FailFast)
+                .await
+                .is_err()
+        );
+        assert!(
+            drive_tokio(&mut m, Input::StartSendAttempt, &non_idem_port, 4, OnViolation::FailFast)
+                .await
+                .is_err()
+        );
+        drive_tokio(&mut m, Input::StartFinishReleasePermit, &non_idem_port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        assert_eq!(m.state.phase, RetryPhase::FailedAmbiguous);
+        assert!(!m.state.permit_held);
+        assert_eq!(m.state.terminal_rank, 1);
+        assert_eq!(non_idem_port.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(non_idem_port.permits_acquired.load(Ordering::SeqCst), 1);
+        assert_eq!(non_idem_port.permits_released.load(Ordering::SeqCst), 1);
+
+        // 2. SafeIdempotent retries transient 5xx cleanly up to 3 attempts and releases permit!
+        let idem_port = ScriptedRetryPort {
+            ambiguous_send: false,
+            sends: AtomicUsize::new(0),
+            permits_acquired: AtomicUsize::new(0),
+            permits_released: AtomicUsize::new(0),
+        };
+        let mut m2 = ohr::Machine::new();
+        drive_tokio(&mut m2, Input::StartStartIdempotent, &idem_port, 4, OnViolation::FailFast)
+            .await
+            .unwrap();
+        while m2.state.terminal_rank == 0 {
+            let inp = match m2.state.phase {
+                RetryPhase::PermitHeld => Input::StartSendAttempt,
+                RetryPhase::BackingOff => Input::StartBackoffForRetry,
+                RetryPhase::ReleasingPermit => Input::StartFinishReleasePermit,
+                _ => break,
+            };
+            drive_tokio(&mut m2, inp, &idem_port, 4, OnViolation::FailFast)
+                .await
+                .unwrap();
+        }
+        assert_eq!(m2.state.phase, RetryPhase::Succeeded);
+        assert_eq!(m2.state.attempts_made, 3);
+        assert!(!m2.state.permit_held);
+        assert_eq!(idem_port.sends.load(Ordering::SeqCst), 3);
+        assert_eq!(idem_port.permits_acquired.load(Ordering::SeqCst), 1);
+        assert_eq!(idem_port.permits_released.load(Ordering::SeqCst), 1);
     }
 }

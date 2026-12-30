@@ -1,0 +1,370 @@
+// Open Managed Agents v2 — Unified Outbound HTTP Retry & Non-Idempotent Ambiguity Protocol (Ring 0 SSoT)
+//
+// Single ILVM specification compiled simultaneously to:
+//   1. Ring 3 Rust core + Tokio driver (`crates/openma-host/src/generated/outbound_http_retry_v1{,_tokio}.rs`)
+//      driving `crates/openma-host/src/blob_s3.rs` (S3/R2/OSS SigV4 transport).
+//   2. Cloud TS -> zero-dep ESM (`deploy/shared/generated/outbound_http_retry_v1.ts` -> `outbound-http-fsm.mjs`)
+//      driving `deploy/shared/http-port.mjs` (Cloudflare Workers + Vercel Serverless).
+//
+// Guarantees (`INV-S29`, `INV-L29`):
+//   - Non-Idempotent At-Most-Once (`INV_OHR_NON_IDEMPOTENT_NEVER_RETRIES`): any `NonIdempotent`
+//     request (e.g. `POST`/`PATCH` without `Idempotency-Key` or explicit safe-idempotent opt-in)
+//     sends AT MOST ONE attempt (`attempts_made <= 1`), NEVER enters `BackingOff`, and fails closed
+//     to `FailedAmbiguous` on timeout/network-reset/5xx instead of blindly replaying side effects.
+//   - Bounded Safe-Idempotent Retries (`INV_OHR_ATTEMPTS_BOUNDED`): `SafeIdempotent` requests
+//     (`GET`/`HEAD`/`PUT`/`DELETE`, `Idempotency-Key`, or stateless LLM inference) bound total
+//     attempts strictly (`attempts_made <= 3`).
+//   - Concurrency Semaphore Permit Conservation (`INV_OHR_PERMIT_CONSERVATION`): `Sending`,
+//     `BackingOff`, `PermitHeld`, and `ReleasingPermit` strictly hold a permit; EVERY terminal
+//     outcome (`Succeeded`, `FailedTerminal`, `FailedAmbiguous`, `Aborted`) releases its permit
+//     (`!permit_held`) and is permanently absorbing (`terminal_rank == 1`).
+
+module outbound_http_retry version 1
+
+type IdempotencyClass = enum {
+  Unclassified,
+  SafeIdempotent,
+  NonIdempotent,
+}
+
+type RetryPhase = enum {
+  Idle,
+  AcquiringPermit,
+  PermitHeld,
+  Sending,
+  BackingOff,
+  ReleasingPermit,
+  Succeeded,
+  FailedTerminal,
+  FailedAmbiguous,
+  Aborted,
+}
+
+type AttemptVerdict = enum {
+  RespOk,
+  RespRetryable,
+  RespPermanentError,
+  RespAborted,
+}
+
+type BackoffVerdict = enum {
+  RetryNow,
+  BudgetExhausted,
+  BackoffAborted,
+}
+
+type TerminalTarget = enum {
+  TargetNone,
+  TargetSucceeded,
+  TargetFailedTerminal,
+  TargetFailedAmbiguous,
+  TargetAborted,
+}
+
+state OutboundHttpRetry {
+  phase: RetryPhase = Idle,
+  idempotency: IdempotencyClass = Unclassified,
+  permit_held: bool = false,
+  response_received: bool = false,
+  ambiguous_outcome: bool = false,
+  aborted: bool = false,
+  terminal_target: TerminalTarget = TargetNone,
+  monotonic attempts_made: u64 = 0,
+  monotonic terminal_rank: u64 = 0,
+}
+
+effects {
+  mutating acquire_permit() -> bool;
+  mutating send_http_attempt() -> AttemptVerdict;
+  mutating wait_retry_backoff() -> BackoffVerdict;
+  mutating release_permit() -> bool;
+}
+
+invariant INV_OHR_NON_IDEMPOTENT_NEVER_RETRIES
+  "NonIdempotent requests execute at most one HTTP attempt and never enter BackingOff" {
+  (idempotency == NonIdempotent) => (attempts_made <= 1 && phase != BackingOff)
+}
+
+invariant INV_OHR_ATTEMPTS_BOUNDED
+  "Total outbound HTTP attempts are strictly bounded (<= 3)" {
+  attempts_made <= 3
+}
+
+invariant INV_OHR_PERMIT_CONSERVATION
+  "Semaphore permit is strictly held across PermitHeld/Sending/BackingOff/ReleasingPermit and released on all terminal phases" {
+  ((phase == PermitHeld || phase == Sending || phase == BackingOff || phase == ReleasingPermit) == permit_held)
+    && ((terminal_rank == 1) => !permit_held)
+}
+
+invariant INV_OHR_AMBIGUOUS_FAIL_CLOSED
+  "Ambiguous outcome strictly marks NonIdempotent first-attempt failure with zero cached response" {
+  (ambiguous_outcome
+      => (idempotency == NonIdempotent
+          && attempts_made == 1
+          && !response_received
+          && !aborted
+          && ((phase == ReleasingPermit && terminal_target == TargetFailedAmbiguous && terminal_rank == 0)
+              || (phase == FailedAmbiguous && terminal_target == TargetNone && terminal_rank == 1))))
+    && ((phase == FailedAmbiguous) => ambiguous_outcome)
+}
+
+invariant INV_OHR_TERMINAL_ABSORBING
+  "Terminal phases match monotonic terminal_rank == 1 and preserve mutually exclusive outcome flags" {
+  terminal_rank <= 1
+    && ((phase == Succeeded || phase == FailedTerminal || phase == FailedAmbiguous || phase == Aborted)
+        => (terminal_rank == 1 && !permit_held && terminal_target == TargetNone && idempotency != Unclassified))
+    && ((terminal_rank == 1)
+        => (phase == Succeeded || phase == FailedTerminal || phase == FailedAmbiguous || phase == Aborted))
+    && ((phase == Succeeded) => (response_received && !ambiguous_outcome && !aborted && attempts_made >= 1))
+    && ((phase == FailedTerminal) => (!response_received && !ambiguous_outcome && !aborted && attempts_made >= 1))
+    && ((phase == Aborted) => (aborted && !response_received && !ambiguous_outcome))
+}
+
+invariant INV_OHR_PHASE_STRUCTURE
+  "Transitional and Idle phases preserve exact flags and target consistency for unbounded k-induction" {
+  ((phase == Idle)
+      => (idempotency == Unclassified && !permit_held && !response_received && !ambiguous_outcome && !aborted && terminal_target == TargetNone && attempts_made == 0 && terminal_rank == 0))
+    && ((phase == AcquiringPermit)
+        => (idempotency != Unclassified && !permit_held && !response_received && !ambiguous_outcome && !aborted && terminal_target == TargetNone && attempts_made == 0 && terminal_rank == 0))
+    && ((phase == PermitHeld)
+        => (idempotency != Unclassified && permit_held && !response_received && !ambiguous_outcome && !aborted && terminal_target == TargetNone && terminal_rank == 0 && ((idempotency == SafeIdempotent && attempts_made < 3) || (idempotency == NonIdempotent && attempts_made == 0))))
+    && ((phase == Sending)
+        => (idempotency != Unclassified && permit_held && !response_received && !ambiguous_outcome && !aborted && terminal_target == TargetNone && terminal_rank == 0 && ((idempotency == SafeIdempotent && attempts_made < 3) || (idempotency == NonIdempotent && attempts_made == 0))))
+    && ((phase == BackingOff)
+        => (idempotency == SafeIdempotent && permit_held && !response_received && !ambiguous_outcome && !aborted && terminal_target == TargetNone && attempts_made >= 1 && attempts_made < 3 && terminal_rank == 0))
+    && ((phase == ReleasingPermit)
+        => (idempotency != Unclassified
+            && permit_held
+            && terminal_rank == 0
+            && terminal_target != TargetNone
+            && attempts_made >= 1
+            && ((terminal_target == TargetSucceeded) => (response_received && !ambiguous_outcome && !aborted))
+            && ((terminal_target == TargetFailedTerminal) => (!response_received && !ambiguous_outcome && !aborted))
+            && ((terminal_target == TargetFailedAmbiguous) => (ambiguous_outcome && !response_received && !aborted && idempotency == NonIdempotent && attempts_made == 1))
+            && ((terminal_target == TargetAborted) => (aborted && !response_received && !ambiguous_outcome))))
+}
+
+eventually weak_fair INV_OHR_L_SETTLES_NO_PERMIT_LEAK
+  "Every started outbound HTTP request terminates in bounded attempts with its concurrency permit released" {
+  (phase != Idle)
+    ~> ((phase == Succeeded || phase == FailedTerminal || phase == FailedAmbiguous || phase == Aborted)
+        && !permit_held
+        && terminal_rank == 1)
+}
+
+// 1a. Start a SafeIdempotent outbound HTTP request (GET/HEAD/PUT/DELETE, Idempotency-Key, or stateless LLM).
+flow start_idempotent() requires phase == Idle && idempotency == Unclassified && !permit_held && attempts_made == 0 && terminal_rank == 0 {
+  idempotency = SafeIdempotent;
+  phase = AcquiringPermit;
+
+  @acquire_idem
+  let _p = perform acquire_permit() on {
+    Rejected => {
+      aborted = true;
+      phase = Aborted;
+      terminal_rank = terminal_rank + 1;
+      return Err("permit_acquire_rejected");
+    }
+    Ambiguous => {
+      aborted = true;
+      phase = Aborted;
+      terminal_rank = terminal_rank + 1;
+      return Err("permit_acquire_ambiguous");
+    }
+  };
+  permit_held = true;
+  phase = PermitHeld;
+  return Ok();
+}
+
+// 1b. Start a NonIdempotent outbound HTTP request (POST/PATCH without Idempotency-Key): at most 1 attempt.
+flow start_non_idempotent() requires phase == Idle && idempotency == Unclassified && !permit_held && attempts_made == 0 && terminal_rank == 0 {
+  idempotency = NonIdempotent;
+  phase = AcquiringPermit;
+
+  @acquire_non_idem
+  let _p = perform acquire_permit() on {
+    Rejected => {
+      aborted = true;
+      phase = Aborted;
+      terminal_rank = terminal_rank + 1;
+      return Err("permit_acquire_rejected");
+    }
+    Ambiguous => {
+      aborted = true;
+      phase = Aborted;
+      terminal_rank = terminal_rank + 1;
+      return Err("permit_acquire_ambiguous");
+    }
+  };
+  permit_held = true;
+  phase = PermitHeld;
+  return Ok();
+}
+
+// 2. Execute ONE outbound HTTP attempt under the held concurrency permit.
+flow send_attempt() requires phase == PermitHeld && permit_held && idempotency != Unclassified && terminal_rank == 0 && ((idempotency == SafeIdempotent && attempts_made < 3) || (idempotency == NonIdempotent && attempts_made == 0)) {
+  phase = Sending;
+
+  @send_http
+  let verdict = perform send_http_attempt() on {
+    Rejected => {
+      attempts_made = attempts_made + 1;
+      terminal_target = TargetFailedTerminal;
+      phase = ReleasingPermit;
+      return Err("http_attempt_rejected");
+    }
+    Ambiguous => {
+      attempts_made = attempts_made + 1;
+      if idempotency == NonIdempotent {
+        ambiguous_outcome = true;
+        terminal_target = TargetFailedAmbiguous;
+        phase = ReleasingPermit;
+        return Err("non_idempotent_http_ambiguous");
+      } else {
+        if attempts_made < 3 {
+          phase = BackingOff;
+          return Err("idempotent_http_ambiguous_retry");
+        } else {
+          terminal_target = TargetFailedTerminal;
+          phase = ReleasingPermit;
+          return Err("idempotent_http_attempts_exhausted");
+        }
+      }
+    }
+  };
+
+  attempts_made = attempts_made + 1;
+  if verdict == RespOk {
+    response_received = true;
+    terminal_target = TargetSucceeded;
+    phase = ReleasingPermit;
+    return Ok();
+  } else {
+    if verdict == RespAborted {
+      aborted = true;
+      terminal_target = TargetAborted;
+      phase = ReleasingPermit;
+      return Ok();
+    } else {
+      if verdict == RespPermanentError {
+        terminal_target = TargetFailedTerminal;
+        phase = ReleasingPermit;
+        return Ok();
+      } else {
+        if idempotency == NonIdempotent {
+          ambiguous_outcome = true;
+          terminal_target = TargetFailedAmbiguous;
+          phase = ReleasingPermit;
+          return Ok();
+        } else {
+          if attempts_made < 3 {
+            phase = BackingOff;
+            return Ok();
+          } else {
+            terminal_target = TargetFailedTerminal;
+            phase = ReleasingPermit;
+            return Ok();
+          }
+        }
+      }
+    }
+  }
+}
+
+// 3. SafeIdempotent retry backoff (structurally unreachable for NonIdempotent!).
+flow backoff_for_retry() requires phase == BackingOff && idempotency == SafeIdempotent && permit_held && attempts_made >= 1 && attempts_made < 3 && !ambiguous_outcome && !aborted && !response_received && terminal_rank == 0 {
+  @wait_backoff
+  let b = perform wait_retry_backoff() on {
+    Rejected => {
+      aborted = true;
+      terminal_target = TargetAborted;
+      phase = ReleasingPermit;
+      return Err("backoff_rejected");
+    }
+    Ambiguous => {
+      aborted = true;
+      terminal_target = TargetAborted;
+      phase = ReleasingPermit;
+      return Err("backoff_ambiguous");
+    }
+  };
+  if b == RetryNow {
+    phase = PermitHeld;
+    return Ok();
+  } else {
+    if b == BackoffAborted {
+      aborted = true;
+      terminal_target = TargetAborted;
+      phase = ReleasingPermit;
+      return Ok();
+    } else {
+      terminal_target = TargetFailedTerminal;
+      phase = ReleasingPermit;
+      return Ok();
+    }
+  }
+}
+
+// 4. Mandatory concurrency permit release before settling into the absorbing terminal phase.
+flow finish_release_permit() requires phase == ReleasingPermit && permit_held && terminal_target != TargetNone && terminal_rank == 0 {
+  @release_permit
+  let _r = perform release_permit() on {
+    Rejected => {
+      permit_held = false;
+      if terminal_target == TargetSucceeded {
+        phase = Succeeded;
+      } else {
+        if terminal_target == TargetFailedTerminal {
+          phase = FailedTerminal;
+        } else {
+          if terminal_target == TargetFailedAmbiguous {
+            phase = FailedAmbiguous;
+          } else {
+            phase = Aborted;
+          }
+        }
+      }
+      terminal_target = TargetNone;
+      terminal_rank = terminal_rank + 1;
+      return Err("permit_release_rejected_forced_settle");
+    }
+    Ambiguous => {
+      permit_held = false;
+      if terminal_target == TargetSucceeded {
+        phase = Succeeded;
+      } else {
+        if terminal_target == TargetFailedTerminal {
+          phase = FailedTerminal;
+        } else {
+          if terminal_target == TargetFailedAmbiguous {
+            phase = FailedAmbiguous;
+          } else {
+            phase = Aborted;
+          }
+        }
+      }
+      terminal_target = TargetNone;
+      terminal_rank = terminal_rank + 1;
+      return Err("permit_release_ambiguous_forced_settle");
+    }
+  };
+
+  permit_held = false;
+  if terminal_target == TargetSucceeded {
+    phase = Succeeded;
+  } else {
+    if terminal_target == TargetFailedTerminal {
+      phase = FailedTerminal;
+    } else {
+      if terminal_target == TargetFailedAmbiguous {
+        phase = FailedAmbiguous;
+      } else {
+        phase = Aborted;
+      }
+    }
+  }
+  terminal_target = TargetNone;
+  terminal_rank = terminal_rank + 1;
+  return Ok();
+}

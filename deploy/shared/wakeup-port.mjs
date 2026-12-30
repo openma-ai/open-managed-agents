@@ -208,6 +208,7 @@ export function createHttpRpcWakeupPort({
             fetchImpl,
             timeoutMs,
             maxAttempts: 2,
+            idempotent: true,
           },
         );
 
