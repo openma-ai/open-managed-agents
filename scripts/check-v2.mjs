@@ -301,6 +301,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/http_idempotency.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "crate::generated::http_idempotency_v1"],
+    files: [
+      {
+        committed: "crates/openma-host/src/generated/http_idempotency_v1.rs",
+        generatedFile: "http_idempotency_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/http_idempotency_v1_tokio.rs",
+        generatedFile: "http_idempotency_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/http_idempotency_v1.ts",
+        generatedFile: "http_idempotency_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/speculative_cow_exec.ilvm",
     emitArgs: ["--emit", "rust"],
     files: [
@@ -430,6 +448,7 @@ function checkSharedHostPortsZeroDrift() {
   );
   for (const filename of [
     "http-port.mjs",
+    "idempotency-port.mjs",
     "wakeup-port.mjs",
     "seekable-zstd.mjs",
     "blob-port.mjs",
@@ -439,6 +458,7 @@ function checkSharedHostPortsZeroDrift() {
     "kernel-app.mjs",
     "episode-step-fsm.mjs",
     "cold-offload-fsm.mjs",
+    "idempotency-fsm.mjs",
     "jwks-cache-fsm.mjs",
     "wakeup-scheduler-fsm.mjs",
     "controller-loop.mjs",
@@ -477,6 +497,10 @@ function checkSharedHostPortsZeroDrift() {
     [
       "deploy/shared/generated/thread_wakeup_scheduler_v1.ts",
       "deploy/shared/wakeup-scheduler-fsm.mjs",
+    ],
+    [
+      "deploy/shared/generated/http_idempotency_v1.ts",
+      "deploy/shared/idempotency-fsm.mjs",
     ],
   ]) {
     const tsSrc = readFileSync(join(ROOT, tsRel), "utf8");
@@ -729,6 +753,13 @@ function checkIlvmZeroDrift() {
       "spec/protocols/console/console_auth_session.ilvm",
       50000,
       "(((a.phase == Ready || a.phase == Refreshing) => (a.has_keys && a.cache_epoch >= 1)) && ((a.phase == Fetching || a.phase == Refreshing) == a.fetch_in_flight)) && ((b.phase == SignedOut || b.phase == Expired) => (!b.has_credentials && !b.refresh_inflight))",
+    );
+    runComposeProof(
+      "OuterBond: HttpIdempotency x ThreadEventLog",
+      "spec/protocols/bonds/http_idempotency.ilvm",
+      "spec/protocols/kernel/thread_event_log.ilvm",
+      200000,
+      "(a.side_effect_runs <= 1 && ((a.phase == AmbiguousSealed) => (a.ambiguous_recorded && !a.lock_held && !a.response_cached))) && ((b.phase == Terminated) => (b.lease == Free && b.open_calls == 0))",
     );
     runStrictAgNegativeProof();
 

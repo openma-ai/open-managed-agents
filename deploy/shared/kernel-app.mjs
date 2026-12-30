@@ -48,6 +48,10 @@ import {
   verifyJwksJwt,
   verifyTrustedProxyHeaders,
 } from "./auth-shell.mjs";
+import {
+  createInMemoryIdempotencyStore,
+  executeCloudIdempotent,
+} from "./idempotency-port.mjs";
 import { registerControlPlaneRoutes } from "./routes-control-plane.mjs";
 import { registerResourceRoutes } from "./routes-resources.mjs";
 
@@ -210,6 +214,7 @@ export function createKernelApp(adapter) {
   } = adapter;
 
   const app = new Hono();
+  const fallbackIdempotencyStore = createInMemoryIdempotencyStore();
 
   // Global CORS preflight
   app.options("*", () => new Response(null, { status: 204, headers: CORS_HEADERS }));
@@ -673,132 +678,178 @@ export function createKernelApp(adapter) {
     if (rawEvents.length === 0) {
       return errorResp(400, "invalid_request", "events array cannot be empty");
     }
-    const hasBillableInput = rawEvents.some((ev) => {
-      const et = String(ev?.type || ev?.event_type || "");
-      return et.startsWith("user.") && et !== "user.interrupt";
-    });
-    if (hasBillableInput) {
-      const adm = await evaluateCloudAdmission(
-        storage,
-        principal.workspaceId,
-        sessionId,
-        "submit_user_input",
-      );
-      if (adm.decision === "deny") {
-        const status = adm.code === "budget_reached" ? 402 : adm.retry_after_ms ? 429 : 403;
-        return errorResp(status, adm.code || "admission_denied", adm.reason || "quota exceeded");
-      }
-    }
 
-    const now = Date.now();
-    const inputs = rawEvents.map((ev) => {
-      const eventType = ev.type || ev.event_type || "user.message";
-      let payload = ev.payload && typeof ev.payload === "object" ? { ...ev.payload } : {};
-      if (ev.content !== undefined) {
-        if (payload.content === undefined) payload.content = ev.content;
-        if (payload.text === undefined) {
-          if (typeof ev.content === "string") {
-            payload.text = ev.content;
-          } else if (Array.isArray(ev.content)) {
-            const parts = ev.content
-              .map((b) => (typeof b === "string" ? b : typeof b?.text === "string" ? b.text : null))
-              .filter(Boolean);
-            if (parts.length > 0) payload.text = parts.join("\n");
-          }
+    const idemKey = String(c.req.header("idempotency-key") || "").trim();
+    const reqPath = `/v1/sessions/${sessionId}/events`;
+
+    const runAppendEffect = async () => {
+      const hasBillableInput = rawEvents.some((ev) => {
+        const et = String(ev?.type || ev?.event_type || "");
+        return et.startsWith("user.") && et !== "user.interrupt";
+      });
+      if (hasBillableInput) {
+        const adm = await evaluateCloudAdmission(
+          storage,
+          principal.workspaceId,
+          sessionId,
+          "submit_user_input",
+        );
+        if (adm.decision === "deny") {
+          const status = adm.code === "budget_reached" ? 402 : adm.retry_after_ms ? 429 : 403;
+          return {
+            outcome: "reject_pre_effect",
+            status,
+            body: {
+              error: {
+                code: adm.code || "admission_denied",
+                message: adm.reason || "quota exceeded",
+              },
+            },
+          };
         }
       }
+
+      const now = Date.now();
+      const inputs = rawEvents.map((ev) => {
+        const eventType = ev.type || ev.event_type || "user.message";
+        let payload = ev.payload && typeof ev.payload === "object" ? { ...ev.payload } : {};
+        if (ev.content !== undefined) {
+          if (payload.content === undefined) payload.content = ev.content;
+          if (payload.text === undefined) {
+            if (typeof ev.content === "string") {
+              payload.text = ev.content;
+            } else if (Array.isArray(ev.content)) {
+              const parts = ev.content
+                .map((b) => (typeof b === "string" ? b : typeof b?.text === "string" ? b.text : null))
+                .filter(Boolean);
+              if (parts.length > 0) payload.text = parts.join("\n");
+            }
+          }
+        }
+        return {
+          event_id: ev.event_id || nextId("sevt"),
+          event_type: eventType,
+          dedupe_key: ev.dedupe_key ?? null,
+          payload,
+          is_user_input: eventType.startsWith("user."),
+          created_at_ms: now,
+        };
+      });
+
+      // Overlap session existence check (D1/PG) with optional Northbound OSS-First Zstd Claim-Check
+      // upload (R2/Blob) in parallel — eliminates 1 full RTT on oversized payloads, and archived-thread
+      // validation runs directly inside `appendUserEvents` (eliminating a separate `readThreadHead` hop!).
+      const blobPort = getBlobPort(c);
+      const claimCheckBytes = blobPort ? getClaimCheckThreshold(c) : null;
+      let dbMs = 0;
+      let ossMs = 0;
+
+      const [exists, extResult] = await Promise.all([
+        (async () => {
+          const t0 = performance.now();
+          const ok = await storage.sessionExists(principal.workspaceId, sessionId);
+          dbMs += performance.now() - t0;
+          return ok;
+        })(),
+        blobPort && claimCheckBytes
+          ? (async () => {
+              const t0 = performance.now();
+              const r = await externalizeEventPayloads({
+                blobPort,
+                workspaceId: principal.workspaceId,
+                sessionId,
+                threadId,
+                events: inputs,
+                thresholdBytes: claimCheckBytes,
+                dispatchWasm,
+              });
+              ossMs += performance.now() - t0;
+              return r;
+            })()
+          : Promise.resolve({ events: inputs, externalizedCount: 0 }),
+      ]);
+      if (!exists) {
+        return {
+          outcome: "reject_pre_effect",
+          status: 404,
+          body: { error: { code: "not_found", message: "session not found" } },
+        };
+      }
+
+      const hotStore = storage.forSession(principal.workspaceId, sessionId);
+      const southboundInputs = extResult.events;
+
+      let appendResult;
+      try {
+        const tApp0 = performance.now();
+        appendResult = await hotStore.appendUserEvents(
+          threadId,
+          southboundInputs,
+          now,
+          "user_events_ingress",
+        );
+        dbMs += performance.now() - tApp0;
+      } catch (err) {
+        const status = Number(err?.status) || 409;
+        const code = err?.code || "conflict";
+        const outcome =
+          err instanceof KernelHttpError || code === "thread_archived" || status === 404 || status === 400
+            ? "reject_pre_effect"
+            : "ambiguous";
+        return {
+          outcome,
+          status,
+          body: { error: { code, message: String(err?.message || err) } },
+        };
+      }
+
+      const wakeupMeta = afterUserEventsAppend
+        ? await afterUserEventsAppend({
+            c,
+            url: new URL(c.req.url),
+            workspaceId: principal.workspaceId,
+            sessionId,
+            threadId,
+            hotStore,
+            appendResult,
+          })
+        : {};
+
+      const modeMeta = hotStore.mode ? { hot_store_mode: hotStore.mode } : {};
+      const timingHeader = formatServerTiming({
+        db: dbMs,
+        oss: ossMs,
+        total: performance.now() - tTotal0,
+      });
       return {
-        event_id: ev.event_id || nextId("sevt"),
-        event_type: eventType,
-        dedupe_key: ev.dedupe_key ?? null,
-        payload,
-        is_user_input: eventType.startsWith("user."),
-        created_at_ms: now,
+        outcome: "commit",
+        status: 201,
+        headers: { "server-timing": timingHeader },
+        body: {
+          head: appendResult.head,
+          events: appendResult.events,
+          ...modeMeta,
+          ...wakeupMeta,
+        },
       };
-    });
+    };
 
-    // Overlap session existence check (D1/PG) with optional Northbound OSS-First Zstd Claim-Check
-    // upload (R2/Blob) in parallel — eliminates 1 full RTT on oversized payloads, and archived-thread
-    // validation runs directly inside `appendUserEvents` (eliminating a separate `readThreadHead` hop!).
-    const blobPort = getBlobPort(c);
-    const claimCheckBytes = blobPort ? getClaimCheckThreshold(c) : null;
-    let dbMs = 0;
-    let ossMs = 0;
-
-    const [exists, extResult] = await Promise.all([
-      (async () => {
-        const t0 = performance.now();
-        const ok = await storage.sessionExists(principal.workspaceId, sessionId);
-        dbMs += performance.now() - t0;
-        return ok;
-      })(),
-      blobPort && claimCheckBytes
-        ? (async () => {
-            const t0 = performance.now();
-            const r = await externalizeEventPayloads({
-              blobPort,
-              workspaceId: principal.workspaceId,
-              sessionId,
-              threadId,
-              events: inputs,
-              thresholdBytes: claimCheckBytes,
-              dispatchWasm,
-            });
-            ossMs += performance.now() - t0;
-            return r;
-          })()
-        : Promise.resolve({ events: inputs, externalizedCount: 0 }),
-    ]);
-    if (!exists) return errorResp(404, "not_found", "session not found");
-
-    const hotStore = storage.forSession(principal.workspaceId, sessionId);
-    const southboundInputs = extResult.events;
-
-    let appendResult;
-    try {
-      const tApp0 = performance.now();
-      appendResult = await hotStore.appendUserEvents(
-        threadId,
-        southboundInputs,
-        now,
-        "user_events_ingress",
-      );
-      dbMs += performance.now() - tApp0;
-    } catch (err) {
-      if (err instanceof KernelHttpError) throw err;
-      const status = Number(err?.status) || 409;
-      const code = err?.code || "conflict";
-      return errorResp(status, code, String(err?.message || err));
+    if (idemKey) {
+      const requestHash = await sha256Hex(JSON.stringify(req));
+      const idemStore = storage.idempotency || fallbackIdempotencyStore;
+      return executeCloudIdempotent({
+        store: idemStore,
+        workspaceId: principal.workspaceId,
+        method: "POST",
+        path: reqPath,
+        idemKey,
+        requestHash,
+        executeEffect: runAppendEffect,
+      });
     }
 
-    const wakeupMeta = afterUserEventsAppend
-      ? await afterUserEventsAppend({
-          c,
-          url: new URL(c.req.url),
-          workspaceId: principal.workspaceId,
-          sessionId,
-          threadId,
-          hotStore,
-          appendResult,
-        })
-      : {};
-
-    const modeMeta = hotStore.mode ? { hot_store_mode: hotStore.mode } : {};
-    const timingHeader = formatServerTiming({
-      db: dbMs,
-      oss: ossMs,
-      total: performance.now() - tTotal0,
-    });
-    return jsonResp(
-      {
-        head: appendResult.head,
-        events: appendResult.events,
-        ...modeMeta,
-        ...wakeupMeta,
-      },
-      201,
-      { "server-timing": timingHeader },
-    );
+    const res = await runAppendEffect();
+    return jsonResp(res.body, res.status, res.headers || {});
   });
 
   app.get("/v1/sessions/:sessionId/events", async (c) => {

@@ -912,7 +912,8 @@ async function main() {
   assert.equal(cmpRes.status, 200);
   const cmpTiming = cmpRes.headers.get("server-timing") || "";
   assert.ok(cmpTiming.includes("db;dur=") && cmpTiming.includes("oss;dur=") && cmpTiming.includes("total;dur="), "POST /compact must emit Server-Timing");
-  assert.equal(cmpRes.headers.get("access-control-expose-headers"), "server-timing");
+  const exposeHdr = cmpRes.headers.get("access-control-expose-headers") || "";
+  assert.ok(exposeHdr.includes("server-timing") && exposeHdr.includes("idempotency-replayed"));
   const cmpJson = await cmpRes.json();
   assert.equal(cmpJson.compacted, true);
   assert.equal(cmpJson.offload?.offloaded, true);
@@ -1719,8 +1720,135 @@ async function main() {
     assert.equal(mbxDrain.parked_for_calls, 1);
   }
 
+  // 17. Verify Cloud ILVM `http_idempotency_v1` (INV-S25 / INV-L25): D1 replay, 409 mismatch, concurrent InFlight 409, & Ambiguous fail-closed
+  {
+    const idemBody = {
+      thread_id: "main",
+      events: [{ type: "user.message", payload: { text: "Cloud idempotent payload" } }],
+    };
+    const i1 = await worker.fetch(
+      new Request("https://cf.test/v1/sessions/sess_a/events", {
+        method: "POST",
+        headers: { ...jsonAuth, "idempotency-key": "cf_idem_k1" },
+        body: JSON.stringify(idemBody),
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(i1.status, 201);
+    const i1Json = await i1.json();
+
+    const i1Replay = await worker.fetch(
+      new Request("https://cf.test/v1/sessions/sess_a/events", {
+        method: "POST",
+        headers: { ...jsonAuth, "idempotency-key": "cf_idem_k1" },
+        body: JSON.stringify(idemBody),
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(i1Replay.status, 201);
+    assert.equal(i1Replay.headers.get("idempotency-replayed"), "true");
+    const i1ReplayJson = await i1Replay.json();
+    assert.equal(i1ReplayJson.events[0].event_id, i1Json.events[0].event_id);
+
+    const i1Mismatch = await worker.fetch(
+      new Request("https://cf.test/v1/sessions/sess_a/events", {
+        method: "POST",
+        headers: { ...jsonAuth, "idempotency-key": "cf_idem_k1" },
+        body: JSON.stringify({
+          thread_id: "main",
+          events: [{ type: "user.message", payload: { text: "DIFFERENT BODY" } }],
+        }),
+      }),
+      env,
+      execCtx,
+    );
+    assert.equal(i1Mismatch.status, 409);
+    assert.equal((await i1Mismatch.json()).error.code, "idempotency_key_conflict");
+
+    // Concurrent InFlight TOCTOU guard + Ambiguous fail-closed seal over D1 outer table
+    const { executeCloudIdempotent } = await import("./src/idempotency-port.mjs");
+    const { createD1StoragePort } = await import("./src/d1-storage-port.mjs");
+    const d1Port = createD1StoragePort(env);
+    let releaseFirst;
+    const firstEntered = new Promise((res) => {
+      releaseFirst = res;
+    });
+    let allowFirstFinish;
+    const firstFinishGate = new Promise((res) => {
+      allowFirstFinish = res;
+    });
+    let raceSideEffects = 0;
+    const pFirst = executeCloudIdempotent({
+      store: d1Port.idempotency,
+      workspaceId: "default",
+      method: "POST",
+      path: "/v1/sessions/sess_a/events",
+      idemKey: "cf_idem_race",
+      requestHash: "hash_race_1",
+      executeEffect: async () => {
+        raceSideEffects += 1;
+        releaseFirst();
+        await firstFinishGate;
+        return { outcome: "commit", status: 201, body: { committed: true } };
+      },
+    });
+    await firstEntered;
+    const rConcurrent = await executeCloudIdempotent({
+      store: d1Port.idempotency,
+      workspaceId: "default",
+      method: "POST",
+      path: "/v1/sessions/sess_a/events",
+      idemKey: "cf_idem_race",
+      requestHash: "hash_race_1",
+      executeEffect: async () => {
+        raceSideEffects += 1;
+        return { outcome: "commit", status: 201, body: { dup: true } };
+      },
+    });
+    assert.equal(rConcurrent.status, 409);
+    assert.equal(rConcurrent.headers.get("retry-after"), "1");
+    assert.equal((await rConcurrent.json()).error.code, "idempotency_key_in_flight");
+    allowFirstFinish();
+    const rFirst = await pFirst;
+    assert.equal(rFirst.status, 201);
+    assert.equal(raceSideEffects, 1, "side effect must execute strictly once under concurrent race");
+
+    // Ambiguous mutation seals `ambiguous` and blocks blind retry
+    let ambRuns = 0;
+    const rAmb = await executeCloudIdempotent({
+      store: d1Port.idempotency,
+      workspaceId: "default",
+      method: "POST",
+      path: "/v1/sessions/sess_a/events",
+      idemKey: "cf_idem_ambig",
+      requestHash: "hash_amb_1",
+      executeEffect: async () => {
+        ambRuns += 1;
+        return { outcome: "ambiguous", status: 503, body: { error: { code: "db_timeout" } } };
+      },
+    });
+    assert.equal(rAmb.status, 503);
+    const rAmbRetry = await executeCloudIdempotent({
+      store: d1Port.idempotency,
+      workspaceId: "default",
+      method: "POST",
+      path: "/v1/sessions/sess_a/events",
+      idemKey: "cf_idem_ambig",
+      requestHash: "hash_amb_1",
+      executeEffect: async () => {
+        ambRuns += 1;
+        return { outcome: "commit", status: 201, body: { bad: true } };
+      },
+    });
+    assert.equal(rAmbRetry.status, 409);
+    assert.equal((await rAmbRetry.json()).error.code, "idempotency_key_ambiguous");
+    assert.equal(ambRuns, 1, "AmbiguousSealed must forbid blind replay");
+  }
+
   console.log(
-    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok`,
+    `OK Cloudflare ADR 0019 SessionDO SQLite sharding verified | shards=${env.SESSION_DO.shards.size} | d1_hot_rows=0 | r2_objects=${r2.map.size} | cas_ms=${cas.elapsed_ms}ms | wake_stitch=[1..8] | d1_fallback=ok | kernel_crud=ok | threads_crud=ok | outcomes=ok | oss_first_compact_window=ok | cma_v1_parity=ok | gov_and_workflows=ok | auth_shells=ok | cloud_inline_tools=ok | mabox_spill_sota_tools=ok | http_idempotency_ilvm=ok`,
   );
 }
 

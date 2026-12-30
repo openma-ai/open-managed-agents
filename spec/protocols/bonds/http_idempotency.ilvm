@@ -1,0 +1,304 @@
+// Open Managed Agents v2 — Cross-Platform HTTP Idempotency Lock Protocol (Ring 0 SSoT)
+//
+// Outer HTTP control-plane protocol (strictly outside the 16+2 Pure Kernel schema per AGENTS.md §2.1).
+// Compiled zero-drift to:
+//   1. Ring 1 Rust pure core (`crates/openma-core/src/generated/http_idempotency_v1.rs`)
+//   2. Ring 3 Rust Tokio async driver (`crates/openma-host/src/generated/http_idempotency_v1_tokio.rs`)
+//   3. Cloud TS -> zero-dep ESM (`deploy/shared/generated/http_idempotency_v1.ts` -> `idempotency-fsm.mjs`)
+//      shared byte-for-byte across Cloudflare Workers (D1/SessionDO) and Vercel Serverless (PG).
+//
+// Guarantees (`INV-S25`, `INV-L25`):
+//   - At-Most-Once Execution (`INV_IDEM_AT_MOST_ONCE`): within a non-expired key epoch, the mutating
+//     HTTP side effect executes at most once (`side_effect_runs <= 1`), eliminating concurrent retry TOCTOU.
+//   - Strict Lock Discipline (`INV_IDEM_LOCK_ACTIVE_IFF_BUSY`): `lock_held` is true if and only if
+//     a request owns the slot in an active non-terminal execution or cleanup stage.
+//   - Safe Pre-Effect Rollback (`INV_IDEM_RELEASE_ONLY_BEFORE_EFFECT`): releasing an `InFlight` slot back
+//     to `Empty` is strictly forbidden once a side effect executed or became `Ambiguous`.
+//   - Fail-Closed Ambiguity (`INV_IDEM_AMBIGUOUS_FORBIDS_REPLAY`): unknown mutation or commit outcomes
+//     seal the slot as `Ambiguous` and forbid blind replay until explicit TTL expiration.
+
+module http_idempotency version 1
+
+type CachedResponse = opaque
+
+type SlotPhase = enum {
+  Empty,
+  Claiming,
+  InFlight,
+  Committing,
+  Committed,
+  Releasing,
+  MarkingAmbiguous,
+  AmbiguousSealed,
+}
+
+type ClaimDecision = enum {
+  ClaimedNew,
+  ReplayCached,
+  ConflictFingerprint,
+  ConflictInFlight,
+  ConflictAmbiguous,
+}
+
+type IdemOutcome = enum {
+  Pending,
+  ExecutedAndCommitted,
+  ReplayedCached,
+  RejectedInFlight,
+  RejectedFingerprintConflict,
+  RejectedAmbiguous,
+  AbortedPreEffect,
+  FailedAmbiguous,
+  EvictedExpired,
+}
+
+state HttpIdempotency {
+  phase: SlotPhase = Empty,
+  outcome: IdemOutcome = Pending,
+  lock_held: bool = false,
+  response_cached: bool = false,
+  side_effect_uncertain: bool = false,
+  ambiguous_recorded: bool = false,
+  side_effect_runs: u64 = 0,
+  cached_response: option<CachedResponse> = None,
+}
+
+effects {
+  mutating claim_idempotency_slot() -> ClaimDecision;
+  readonly load_cached_response() -> CachedResponse;
+  mutating execute_side_effect() -> CachedResponse;
+  mutating commit_cached_response(resp: CachedResponse) -> bool;
+  mutating release_in_flight_slot() -> bool;
+  mutating mark_slot_ambiguous() -> bool;
+}
+
+invariant INV_IDEM_AT_MOST_ONCE
+  "Within a non-expired idempotency slot epoch, the mutating side effect executes at most once" {
+  side_effect_runs <= 1
+}
+
+invariant INV_IDEM_LOCK_ACTIVE_IFF_BUSY
+  "In-flight slot ownership is held strictly during InFlight, Committing, Releasing, or MarkingAmbiguous" {
+  lock_held == (phase == InFlight || phase == Committing || phase == Releasing || phase == MarkingAmbiguous)
+}
+
+invariant INV_IDEM_COMMITTED_HAS_RESPONSE
+  "Committed slots always hold a cached response with no active lock or recorded ambiguity" {
+  (phase == Committed) => (response_cached && !lock_held && !ambiguous_recorded && !side_effect_uncertain)
+}
+
+invariant INV_IDEM_AMBIGUOUS_FORBIDS_REPLAY
+  "AmbiguousSealed slots never hold an active lock or committed cached response and never serve ReplayedCached or ExecutedAndCommitted" {
+  (phase == AmbiguousSealed) => (ambiguous_recorded && !lock_held && !response_cached && cached_response == None && outcome != ReplayedCached && outcome != ExecutedAndCommitted)
+}
+
+invariant INV_IDEM_RELEASE_ONLY_BEFORE_EFFECT
+  "Pre-effect lock release is strictly unreachable once the side effect succeeded or became ambiguous" {
+  (phase == Releasing) => (lock_held && side_effect_runs == 0 && !side_effect_uncertain)
+}
+
+invariant INV_IDEM_MARK_AMBIGUOUS_REQUIRES_UNCERTAIN
+  "MarkingAmbiguous strictly follows an uncertain side effect under an active in-flight lock" {
+  (phase == MarkingAmbiguous) => (lock_held && side_effect_uncertain)
+}
+
+invariant INV_IDEM_EMPTY_CLEAN
+  "Empty slots hold no lock, no cached response, no uncertainty, and zero side-effect executions" {
+  (phase == Empty) => (!lock_held && !response_cached && !side_effect_uncertain && !ambiguous_recorded && side_effect_runs == 0 && cached_response == None)
+}
+
+eventually weak_fair INV_IDEM_L_SETTLES
+  "Every active idempotency request or cleanup flow eventually settles to Empty, Committed, or AmbiguousSealed" {
+  (phase == Claiming || phase == InFlight || phase == Committing || phase == Releasing || phase == MarkingAmbiguous)
+    ~> (phase == Empty || phase == Committed || phase == AmbiguousSealed)
+}
+
+// Primary request flow: atomically claim slot -> execute side effect at most once -> commit response.
+// Pre-effect rejection routes to `Releasing` (caller runs `release_aborted_slot()`);
+// side-effect ambiguity routes to `MarkingAmbiguous` (caller runs `finalize_ambiguous_slot()`).
+flow handle_request() requires phase == Empty && !lock_held && !response_cached && !ambiguous_recorded && side_effect_runs == 0 {
+  phase = Claiming;
+  outcome = Pending;
+
+  @claim_slot
+  let decision = perform claim_idempotency_slot() on {
+    Rejected => {
+      phase = Empty;
+      outcome = AbortedPreEffect;
+      return Err("claim_rejected");
+    }
+    Ambiguous => {
+      ambiguous_recorded = true;
+      phase = AmbiguousSealed;
+      outcome = FailedAmbiguous;
+      return Err("claim_ambiguous");
+    }
+  };
+
+  if decision == ReplayCached {
+    @load_cached
+    let cached = perform load_cached_response() on {
+      Rejected => {
+        ambiguous_recorded = true;
+        phase = AmbiguousSealed;
+        outcome = FailedAmbiguous;
+        return Err("load_cached_rejected");
+      }
+      Ambiguous => {
+        ambiguous_recorded = true;
+        phase = AmbiguousSealed;
+        outcome = FailedAmbiguous;
+        return Err("load_cached_ambiguous");
+      }
+    };
+    cached_response = Some(cached);
+    response_cached = true;
+    phase = Committed;
+    outcome = ReplayedCached;
+    return Ok();
+  }
+
+  if decision == ConflictFingerprint {
+    phase = Empty;
+    outcome = RejectedFingerprintConflict;
+    return Err("idempotency_key_conflict");
+  }
+
+  if decision == ConflictInFlight {
+    phase = Empty;
+    outcome = RejectedInFlight;
+    return Err("idempotency_key_in_flight");
+  }
+
+  if decision == ConflictAmbiguous {
+    ambiguous_recorded = true;
+    phase = AmbiguousSealed;
+    outcome = RejectedAmbiguous;
+    return Err("idempotency_key_ambiguous");
+  }
+
+  // ClaimedNew: this request exclusively owns the in-flight slot.
+  lock_held = true;
+  phase = InFlight;
+
+  @exec_effect
+  let resp = perform execute_side_effect() on {
+    Rejected => {
+      phase = Releasing;
+      return Err("side_effect_rejected_release_required");
+    }
+    Ambiguous => {
+      side_effect_uncertain = true;
+      phase = MarkingAmbiguous;
+      return Err("side_effect_ambiguous_seal_required");
+    }
+  };
+
+  side_effect_runs = side_effect_runs + 1;
+  cached_response = Some(resp);
+  phase = Committing;
+
+  @commit_resp
+  let committed = perform commit_cached_response(resp) on {
+    Rejected => {
+      lock_held = false;
+      ambiguous_recorded = true;
+      cached_response = None;
+      phase = AmbiguousSealed;
+      outcome = FailedAmbiguous;
+      return Err("commit_response_rejected");
+    }
+    Ambiguous => {
+      lock_held = false;
+      ambiguous_recorded = true;
+      cached_response = None;
+      phase = AmbiguousSealed;
+      outcome = FailedAmbiguous;
+      return Err("commit_response_ambiguous");
+    }
+  };
+
+  lock_held = false;
+  response_cached = true;
+  phase = Committed;
+  outcome = ExecutedAndCommitted;
+  return Ok();
+}
+
+// Mandatory cleanup when `execute_side_effect` cleanly rejected BEFORE mutating durable state.
+flow release_aborted_slot() requires phase == Releasing && lock_held && side_effect_runs == 0 && !side_effect_uncertain {
+  @release_slot
+  let released = perform release_in_flight_slot() on {
+    Rejected => {
+      lock_held = false;
+      ambiguous_recorded = true;
+      phase = AmbiguousSealed;
+      outcome = FailedAmbiguous;
+      return Err("release_slot_rejected");
+    }
+    Ambiguous => {
+      lock_held = false;
+      ambiguous_recorded = true;
+      phase = AmbiguousSealed;
+      outcome = FailedAmbiguous;
+      return Err("release_slot_ambiguous");
+    }
+  };
+
+  lock_held = false;
+  phase = Empty;
+  outcome = AbortedPreEffect;
+  return Ok();
+}
+
+// Mandatory fail-closed seal when `execute_side_effect` outcome is unknown (`Ambiguous`).
+flow finalize_ambiguous_slot() requires phase == MarkingAmbiguous && lock_held && side_effect_uncertain {
+  @mark_ambig
+  let sealed = perform mark_slot_ambiguous() on {
+    Rejected => {
+      lock_held = false;
+      ambiguous_recorded = true;
+      side_effect_uncertain = false;
+      phase = AmbiguousSealed;
+      outcome = FailedAmbiguous;
+      return Err("mark_ambiguous_rejected");
+    }
+    Ambiguous => {
+      lock_held = false;
+      ambiguous_recorded = true;
+      side_effect_uncertain = false;
+      phase = AmbiguousSealed;
+      outcome = FailedAmbiguous;
+      return Err("mark_ambiguous_ambiguous");
+    }
+  };
+
+  lock_held = false;
+  side_effect_uncertain = false;
+  ambiguous_recorded = true;
+  phase = AmbiguousSealed;
+  outcome = FailedAmbiguous;
+  return Ok();
+}
+
+// Subsequent duplicate hitting an already-Committed slot before TTL expiry.
+flow replay_committed(fingerprint_matches: bool) requires phase == Committed && !lock_held && response_cached {
+  if fingerprint_matches {
+    outcome = ReplayedCached;
+    return Ok();
+  }
+  outcome = RejectedFingerprintConflict;
+  return Err("idempotency_key_conflict");
+}
+
+// TTL expiration cleanly evicts either a Committed or Ambiguous slot back to Empty.
+flow evict_expired() requires (phase == Committed || phase == AmbiguousSealed) && !lock_held {
+  cached_response = None;
+  response_cached = false;
+  ambiguous_recorded = false;
+  side_effect_uncertain = false;
+  side_effect_runs = 0;
+  phase = Empty;
+  outcome = EvictedExpired;
+  return Ok();
+}

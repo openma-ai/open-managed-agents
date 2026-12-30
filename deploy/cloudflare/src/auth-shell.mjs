@@ -19,7 +19,7 @@ export const CORS_HEADERS = {
   "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
   "access-control-allow-headers":
     "content-type,x-api-key,authorization,idempotency-key,x-openma-workspace,x-openma-proxy-subject,x-openma-proxy-workspace,x-openma-proxy-exp,x-openma-proxy-scopes,x-openma-proxy-signature,anthropic-beta,anthropic-version",
-  "access-control-expose-headers": "server-timing",
+  "access-control-expose-headers": "server-timing,idempotency-replayed,retry-after",
 };
 
 export function formatServerTiming(metrics) {

@@ -2,7 +2,7 @@
 //! dormant freeze sweep, multi-thread CRUD, and outcome projection routes.
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use openma_core::pomdp::DEFAULT_OSS_FIRST_CLAIM_CHECK_BYTES;
@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use super::{AppState, json_error, map_storage_err, require_auth};
 use crate::cold_offload_driver::{offload_thread_via_ilvm, sweep_dormant_threads_via_ilvm};
-use crate::idempotency::{HttpIdempotencyStore, IdemLookup};
+use crate::idempotency::{HttpIdempotencyStore, IdemSideEffectOutcome};
 
 fn default_thread_id() -> String {
     "main".to_string()
@@ -47,172 +47,186 @@ pub(super) async fn append_events(
         .map(str::to_string);
     let req_json = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
     let req_hash = HttpIdempotencyStore::fingerprint(&req_json);
+    let idem_store = state.idempotency.clone();
+    let ws = principal.workspace_id.clone();
 
-    if let Some(ref key) = idem_key {
-        match state
-            .idempotency
-            .lookup(&principal.workspace_id, "POST", &path, key, &req_hash)
+    let run_append = || async move {
+        let err_body = |code: &str, msg: String| {
+            serde_json::json!({ "error": { "code": code, "message": msg } })
+        };
+
+        if state
+            .storage
+            .get_session(&principal.workspace_id, &session_id)
             .await
+            .ok()
+            .flatten()
+            .is_none()
         {
-            IdemLookup::Replay(cached) => {
-                let mut res = (cached.status, Json(cached.body)).into_response();
-                res.headers_mut()
-                    .insert("idempotency-replayed", HeaderValue::from_static("true"));
-                return res;
-            }
-            IdemLookup::Conflict => {
-                return json_error(
-                    StatusCode::CONFLICT,
-                    "idempotency_key_conflict",
-                    "Idempotency-Key was previously used with a different request payload",
-                );
-            }
-            IdemLookup::Miss => {}
+            return IdemSideEffectOutcome::RejectPreEffect(
+                StatusCode::NOT_FOUND,
+                err_body("not_found", "session not found".to_string()),
+            );
         }
-    }
 
-    if state
-        .storage
-        .get_session(&principal.workspace_id, &session_id)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return json_error(StatusCode::NOT_FOUND, "not_found", "session not found");
-    }
+        // Check pluggable Governance / Billing Admission Hook on billable user inputs
+        // (never block `user.interrupt` so operators can always stop running turns!).
+        let has_billable_input = req
+            .events
+            .iter()
+            .any(|ev| ev.event_type.starts_with("user.") && ev.event_type != "user.interrupt");
+        if has_billable_input {
+            if let openma_core::metering::AdmissionDecision::Deny {
+                code,
+                reason,
+                retry_after_ms,
+            } = state
+                .admission
+                .check_admission(&crate::ports::AdmissionCheckContext {
+                    workspace_id: principal.workspace_id.clone(),
+                    session_id: Some(session_id.clone()),
+                    action: crate::ports::AdmissionAction::SubmitUserInput,
+                    projected_cost_picodollars: 0,
+                })
+                .await
+            {
+                let status = if code == "budget_reached" {
+                    StatusCode::PAYMENT_REQUIRED
+                } else if retry_after_ms.is_some() {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                return IdemSideEffectOutcome::RejectPreEffect(status, err_body(&code, reason));
+            }
+        }
 
-    // Check pluggable Governance / Billing Admission Hook on billable user inputs
-    // (never block `user.interrupt` so operators can always stop running turns!).
-    let has_billable_input = req
-        .events
-        .iter()
-        .any(|ev| ev.event_type.starts_with("user.") && ev.event_type != "user.interrupt");
-    if has_billable_input {
-        if let openma_core::metering::AdmissionDecision::Deny {
-            code,
-            reason,
-            retry_after_ms,
-        } = state
-            .admission
-            .check_admission(&crate::ports::AdmissionCheckContext {
-                workspace_id: principal.workspace_id.clone(),
-                session_id: Some(session_id.clone()),
-                action: crate::ports::AdmissionAction::SubmitUserInput,
-                projected_cost_picodollars: 0,
+        let key = ThreadKey::new(&principal.workspace_id, &session_id, &req.thread_id);
+        let now = state.now_ms();
+        if let Ok(existing_head) = state.storage.read_head(&key).await
+            && existing_head.phase == "archived"
+        {
+            return IdemSideEffectOutcome::RejectPreEffect(
+                StatusCode::CONFLICT,
+                err_body(
+                    "thread_archived",
+                    format!("cannot append events to archived thread `{}`", req.thread_id),
+                ),
+            );
+        }
+        if let Err(e) = state.storage.ensure_thread(&key, now).await {
+            return IdemSideEffectOutcome::Ambiguous(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                err_body("storage_error", e.to_string()),
+            );
+        }
+
+        let raw_inputs: Vec<NewEventInput> = req
+            .events
+            .into_iter()
+            .map(|ev| {
+                let is_user_input = ev.event_type.starts_with("user.");
+                let payload = ev.effective_payload();
+                NewEventInput {
+                    event_id: ev.event_id.unwrap_or_else(|| state.next_id("sevt")),
+                    event_type: ev.event_type,
+                    dedupe_key: ev.dedupe_key,
+                    payload,
+                    is_user_input,
+                    created_at_ms: now,
+                }
             })
-            .await
-        {
-            let status = if code == "budget_reached" {
-                StatusCode::PAYMENT_REQUIRED
-            } else if retry_after_ms.is_some() {
-                StatusCode::TOO_MANY_REQUESTS
-            } else {
-                StatusCode::FORBIDDEN
-            };
-            return json_error(status, &code, reason);
-        }
-    }
+            .collect();
 
-    let key = ThreadKey::new(&principal.workspace_id, &session_id, &req.thread_id);
-    let now = state.now_ms();
-    if let Ok(existing_head) = state.storage.read_head(&key).await
-        && existing_head.phase == "archived"
-    {
-        return json_error(
-            StatusCode::CONFLICT,
-            "thread_archived",
-            format!("cannot append events to archived thread `{}`", req.thread_id),
-        );
-    }
-    if let Err(e) = state.storage.ensure_thread(&key, now).await {
-        return map_storage_err(e);
-    }
-
-    let raw_inputs: Vec<NewEventInput> = req
-        .events
-        .into_iter()
-        .map(|ev| {
-            let is_user_input = ev.event_type.starts_with("user.");
-            let payload = ev.effective_payload();
-            NewEventInput {
-                event_id: ev.event_id.unwrap_or_else(|| state.next_id("sevt")),
-                event_type: ev.event_type,
-                dedupe_key: ev.dedupe_key,
-                payload,
-                is_user_input,
-                created_at_ms: now,
+        // Optional Northbound OSS-First Claim-Check: offload oversized payloads to OSS (Zstd) BEFORE
+        // Southbound DB CAS so hot SQL strictly stores compact envelopes + `blob_ref` pointers.
+        let inputs = if state.claim_check_threshold_bytes.is_some() {
+            match state
+                .tiering_service()
+                .externalize_new_events(&key, &raw_inputs)
+                .await
+            {
+                Ok((compact, _)) => compact,
+                Err(e) => {
+                    return IdemSideEffectOutcome::RejectPreEffect(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        err_body("storage_error", e.to_string()),
+                    );
+                }
             }
-        })
-        .collect();
+        } else {
+            raw_inputs.clone()
+        };
 
-    // Optional Northbound OSS-First Claim-Check: offload oversized payloads to OSS (Zstd) BEFORE
-    // Southbound DB CAS so hot SQL strictly stores compact envelopes + `blob_ref` pointers.
-    let inputs = if state.claim_check_threshold_bytes.is_some() {
-        match state
-            .tiering_service()
-            .externalize_new_events(&key, &raw_inputs)
-            .await
-        {
-            Ok((compact, _)) => compact,
-            Err(e) => return map_storage_err(e),
+        // CAS retry loop (up to 4 attempts on concurrent thread_seq race)
+        for _ in 0..4 {
+            let head = match state.storage.read_head(&key).await {
+                Ok(h) => h,
+                Err(e) => {
+                    return IdemSideEffectOutcome::Ambiguous(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        err_body("storage_error", e.to_string()),
+                    );
+                }
+            };
+            match state
+                .storage
+                .append_user_events(&key, head.applied_seq, &inputs, now)
+                .await
+            {
+                Ok((next_head, committed)) => {
+                    // Live SSE doorbell receives lossless payloads straight from RAM (0 extra OSS GETs).
+                    let mut live_events = committed.clone();
+                    for ev in &mut live_events {
+                        if let Some(orig) = raw_inputs.iter().find(|r| r.event_id == ev.event_id) {
+                            ev.payload = orig.payload.clone();
+                        }
+                    }
+                    state.doorbell.publish(&live_events).await;
+                    state.controller_wake.notify_one();
+                    let resp = AppendEventsResponse {
+                        head: next_head,
+                        events: committed,
+                    };
+                    let resp_json = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
+                    return IdemSideEffectOutcome::Commit(StatusCode::CREATED, resp_json);
+                }
+                Err(StorageError::CasConflict { .. }) => continue,
+                Err(StorageError::NotFound(msg)) => {
+                    return IdemSideEffectOutcome::RejectPreEffect(
+                        StatusCode::NOT_FOUND,
+                        err_body("not_found", msg),
+                    );
+                }
+                Err(e) => {
+                    return IdemSideEffectOutcome::Ambiguous(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        err_body("storage_error", e.to_string()),
+                    );
+                }
+            }
         }
-    } else {
-        raw_inputs.clone()
+
+        IdemSideEffectOutcome::RejectPreEffect(
+            StatusCode::CONFLICT,
+            err_body(
+                "cas_conflict",
+                "concurrent writes exhausted CAS retries".to_string(),
+            ),
+        )
     };
 
-    // CAS retry loop (up to 4 attempts on concurrent thread_seq race)
-    for _ in 0..4 {
-        let head = match state.storage.read_head(&key).await {
-            Ok(h) => h,
-            Err(e) => return map_storage_err(e),
-        };
-        match state
-            .storage
-            .append_user_events(&key, head.applied_seq, &inputs, now)
-            .await
-        {
-            Ok((next_head, committed)) => {
-                // Live SSE doorbell receives lossless payloads straight from RAM (0 extra OSS GETs).
-                let mut live_events = committed.clone();
-                for ev in &mut live_events {
-                    if let Some(orig) = raw_inputs.iter().find(|r| r.event_id == ev.event_id) {
-                        ev.payload = orig.payload.clone();
-                    }
-                }
-                state.doorbell.publish(&live_events).await;
-                state.controller_wake.notify_one();
-                let resp = AppendEventsResponse {
-                    head: next_head,
-                    events: committed,
-                };
-                let resp_json = serde_json::to_value(&resp).unwrap_or(serde_json::Value::Null);
-                if let Some(ref ik) = idem_key {
-                    state
-                        .idempotency
-                        .store(
-                            &principal.workspace_id,
-                            "POST",
-                            &path,
-                            ik,
-                            req_hash,
-                            StatusCode::CREATED,
-                            resp_json.clone(),
-                        )
-                        .await;
-                }
-                return (StatusCode::CREATED, Json(resp_json)).into_response();
-            }
-            Err(StorageError::CasConflict { .. }) => continue,
-            Err(e) => return map_storage_err(e),
-        }
+    if let Some(ref ik) = idem_key {
+        return idem_store
+            .execute_idempotent(&ws, "POST", &path, ik, &req_hash, run_append)
+            .await;
     }
 
-    json_error(
-        StatusCode::CONFLICT,
-        "cas_conflict",
-        "concurrent writes exhausted CAS retries",
-    )
+    match run_append().await {
+        IdemSideEffectOutcome::Commit(status, body)
+        | IdemSideEffectOutcome::RejectPreEffect(status, body)
+        | IdemSideEffectOutcome::Ambiguous(status, body) => (status, Json(body)).into_response(),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
