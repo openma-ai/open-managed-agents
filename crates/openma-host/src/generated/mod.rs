@@ -7,6 +7,8 @@ pub mod environment_bond_lease_v1;
 pub mod environment_bond_lease_v1_tokio;
 pub mod episode_step_v1_tokio;
 pub mod harbor_eval_trial_v1_tokio;
+pub mod http_idempotency_v1;
+pub mod http_idempotency_v1_tokio;
 pub mod jwks_key_cache_v1_tokio;
 pub mod memory_version_audit_v1_tokio;
 pub mod outcome_evaluation_v1_tokio;

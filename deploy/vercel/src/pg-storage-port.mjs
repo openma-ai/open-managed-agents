@@ -1396,5 +1396,112 @@ export function createPgStoragePort(pool) {
         },
       };
     },
+
+    // Outer HTTP Idempotency store (`http_idempotency`, strictly outside 16+2 Pure Kernel, `INV-S25`).
+    idempotency: (() => {
+      let ensured = false;
+      const IDEM_TTL_MS = 86_400_000;
+      const ensureTable = async () => {
+        if (ensured) return;
+        await pool.query(
+          `CREATE TABLE IF NOT EXISTS http_idempotency (
+            pk BIGSERIAL PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            method TEXT NOT NULL,
+            path TEXT NOT NULL,
+            idem_key TEXT NOT NULL,
+            request_hash TEXT NOT NULL,
+            state TEXT NOT NULL,
+            status_code INTEGER,
+            body_json TEXT,
+            expires_at_ms BIGINT NOT NULL,
+            created_at_ms BIGINT NOT NULL,
+            updated_at_ms BIGINT NOT NULL,
+            UNIQUE (workspace_id, method, path, idem_key)
+          )`,
+        );
+        ensured = true;
+      };
+      return {
+        async claimSlot(workspaceId, method, path, idemKey, requestHash, nowMs = Date.now()) {
+          await ensureTable();
+          await pool.query(
+            "DELETE FROM http_idempotency WHERE workspace_id = $1 AND method = $2 AND path = $3 AND idem_key = $4 AND expires_at_ms <= $5",
+            [workspaceId, method, path, idemKey, nowMs],
+          );
+          const ins = await pool.query(
+            `INSERT INTO http_idempotency (workspace_id, method, path, idem_key, request_hash, state, status_code, body_json, expires_at_ms, created_at_ms, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5, 'in_flight', NULL, NULL, $6, $7, $8)
+             ON CONFLICT (workspace_id, method, path, idem_key) DO NOTHING
+             RETURNING pk`,
+            [workspaceId, method, path, idemKey, requestHash, nowMs + IDEM_TTL_MS, nowMs, nowMs],
+          );
+          if ((ins.rows?.length ?? 0) === 1 || Number(ins.rowCount ?? 0) === 1) {
+            return { decision: "ClaimedNew", cached: null };
+          }
+          const res = await pool.query(
+            "SELECT request_hash, state, status_code, body_json FROM http_idempotency WHERE workspace_id = $1 AND method = $2 AND path = $3 AND idem_key = $4",
+            [workspaceId, method, path, idemKey],
+          );
+          const existing = res.rows?.[0];
+          if (!existing) {
+            return { decision: "ConflictInFlight", cached: null };
+          }
+          if (existing.request_hash !== requestHash) {
+            return { decision: "ConflictFingerprint", cached: null };
+          }
+          if (existing.state === "in_flight") {
+            return { decision: "ConflictInFlight", cached: null };
+          }
+          if (existing.state === "committed") {
+            return {
+              decision: "ReplayCached",
+              cached: {
+                status: Number(existing.status_code ?? 200),
+                body: JSON.parse(existing.body_json || "{}"),
+              },
+            };
+          }
+          return { decision: "ConflictAmbiguous", cached: null };
+        },
+        async commitSlot(workspaceId, method, path, idemKey, cached, nowMs = Date.now()) {
+          await ensureTable();
+          const res = await pool.query(
+            `UPDATE http_idempotency
+             SET state = 'committed', status_code = $1, body_json = $2, expires_at_ms = $3, updated_at_ms = $4
+             WHERE workspace_id = $5 AND method = $6 AND path = $7 AND idem_key = $8 AND state = 'in_flight'`,
+            [
+              Number(cached?.status ?? 200),
+              JSON.stringify(cached?.body ?? {}),
+              nowMs + IDEM_TTL_MS,
+              nowMs,
+              workspaceId,
+              method,
+              path,
+              idemKey,
+            ],
+          );
+          return Number(res.rowCount ?? 0) === 1;
+        },
+        async releaseSlot(workspaceId, method, path, idemKey) {
+          await ensureTable();
+          const res = await pool.query(
+            "DELETE FROM http_idempotency WHERE workspace_id = $1 AND method = $2 AND path = $3 AND idem_key = $4 AND state = 'in_flight'",
+            [workspaceId, method, path, idemKey],
+          );
+          return Number(res.rowCount ?? 0) === 1;
+        },
+        async markAmbiguous(workspaceId, method, path, idemKey, nowMs = Date.now()) {
+          await ensureTable();
+          const res = await pool.query(
+            `UPDATE http_idempotency
+             SET state = 'ambiguous', status_code = NULL, body_json = NULL, expires_at_ms = $1, updated_at_ms = $2
+             WHERE workspace_id = $3 AND method = $4 AND path = $5 AND idem_key = $6 AND state = 'in_flight'`,
+            [nowMs + IDEM_TTL_MS, nowMs, workspaceId, method, path, idemKey],
+          );
+          return Number(res.rowCount ?? 0) === 1;
+        },
+      };
+    })(),
   };
 }

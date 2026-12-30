@@ -48,6 +48,7 @@ if (!existsSync(dstWasm) || !readFileSync(dstWasm).equals(wasmBytes)) {
 for (const [tsRel, mjsName] of [
   ["deploy/shared/generated/episode_step_v1.ts", "episode-step-fsm.mjs"],
   ["deploy/shared/generated/cold_offload_pipeline_v1.ts", "cold-offload-fsm.mjs"],
+  ["deploy/shared/generated/http_idempotency_v1.ts", "idempotency-fsm.mjs"],
   ["deploy/shared/generated/thread_wakeup_scheduler_v1.ts", "wakeup-scheduler-fsm.mjs"],
 ]) {
   const tsSrc = readFileSync(resolve(ROOT, tsRel), "utf8");
@@ -63,6 +64,7 @@ for (const [tsRel, mjsName] of [
 // Sync generic Ring 3 Host Ports + Hono HTTP Server Port + ILVM Controller & Offload FSMs from `deploy/shared/*.mjs`
 for (const filename of [
   "http-port.mjs",
+  "idempotency-port.mjs",
   "wakeup-port.mjs",
   "seekable-zstd.mjs",
   "blob-port.mjs",
@@ -72,6 +74,7 @@ for (const filename of [
   "kernel-app.mjs",
   "episode-step-fsm.mjs",
   "cold-offload-fsm.mjs",
+  "idempotency-fsm.mjs",
   "jwks-cache-fsm.mjs",
   "wakeup-scheduler-fsm.mjs",
   "controller-loop.mjs",
