@@ -11,6 +11,7 @@ pub mod acp_harness;
 pub mod bonds;
 pub mod dreams;
 pub mod egress;
+pub mod egress_gateway;
 pub mod env_layers;
 pub mod generated;
 pub mod llm;

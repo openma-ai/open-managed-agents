@@ -1,0 +1,240 @@
+// Open Managed Agents v2 — Per-Attempt Vault-Sealed Egress CA, Execution-Fenced Sandbox Token &
+// Selective MITM Gateway Leaf Signing Protocol (`INV-S35`, `INV-L35`, `INV-SEC8`, v1 PR #732/#738)
+//
+// Formally models universal cross-sandbox zero-secret HTTPS credential substitution:
+//   1. Zero CA Private Key in Sandbox (`INV_ECL_ZERO_CA_KEY_IN_SANDBOX`): Each execution attempt
+//      generates an ECDSA P-256 CA (`pathlen:0`) whose private key stays strictly Vault-sealed
+//      (`sealed_egress_ca`) on the Control Plane; the sandbox receives ONLY the public CA cert.
+//   2. Execution-Fenced Token & Same-Attempt Rotation (`INV_ECL_TOKEN_GENERATION_BOUND`):
+//      `oma_sbx_` tokens store only their SHA-256 hash; rotating the token during the same attempt
+//      advances `token_generation` while preserving the attempt's sealed CA.
+//   3. Selective MITM Only (`INV_ECL_SELECTIVE_MITM_ONLY`): `/v1/oma/egress/sign` signs a short-lived
+//      single-SAN `serverAuth` leaf cert ONLY when `host == InjectAllowed`, `phase == Active`,
+//      `token_hash_active == true`, and within per-attempt rate limits; non-inject hosts tunnel
+//      directly without MITM.
+//   4. Atomic Absorbing Settle & Purge (`INV_ECL_SETTLED_ABSORBING`): Settling/interrupting an
+//      attempt atomically purges BOTH `token_hash_active` AND `ca_sealed_in_vault` with zero grace.
+
+module egress_ca_leaf_signing version 1
+
+type AttemptPhase = enum { Absent, Active, RotatingToken, Settled, FailedAmbiguous }
+type TokenScope = enum { NoneScope, EgressOnly, All }
+type HostPolicy = enum { DeniedOrSsrf, NonInjectHttps, InjectAllowed }
+type SignVerdict = enum { Idle, SignedLeaf, Denied }
+
+state EgressCaLeafSigning {
+  phase: AttemptPhase = Absent,
+  token_scope: TokenScope = NoneScope,
+  last_verdict: SignVerdict = Idle,
+  ca_sealed_in_vault: bool = false,
+  ca_key_leaked_to_sandbox: bool = false,
+  non_inject_leaf_signed: bool = false,
+  token_hash_active: bool = false,
+  ambiguous_op: bool = false,
+  monotonic attempt_epoch: u64 = 0,
+  monotonic token_generation: u64 = 0,
+  monotonic leaves_signed: u64 = 0,
+  monotonic settled_rank: u64 = 0,
+  monotonic ambiguous_seen: u64 = 0,
+  monotonic ambiguous_reconciled: u64 = 0,
+}
+
+effects {
+  mutating mint_attempt_ca_and_token() -> bool;
+  mutating rotate_attempt_token_cas() -> bool;
+  readonly sign_leaf_with_vault_ca(host: HostPolicy) -> bool;
+  mutating purge_attempt_ca_and_token() -> bool;
+  readonly reconcile_attempt_fence() -> bool;
+}
+
+invariant INV_ECL_ZERO_CA_KEY_IN_SANDBOX
+  "CA private key NEVER enters the sandbox; Active/RotatingToken attempts hold a Vault-sealed CA and active token hash, while Absent/Settled hold neither" {
+  !ca_key_leaked_to_sandbox
+    && ((phase == Active || phase == RotatingToken) => (
+      ca_sealed_in_vault
+        && token_hash_active
+        && token_scope != NoneScope
+        && attempt_epoch >= 1
+        && token_generation >= 1
+    ))
+    && ((phase == Absent || phase == Settled) => (
+      !ca_sealed_in_vault
+        && !token_hash_active
+        && token_scope == NoneScope
+    ))
+}
+
+invariant INV_ECL_SELECTIVE_MITM_ONLY
+  "Leaf certificates are NEVER signed for non-inject or denied hosts; SignedLeaf strictly requires an Active fenced attempt with Vault-sealed CA" {
+  !non_inject_leaf_signed
+    && leaves_signed <= 2
+    && ((last_verdict == SignedLeaf) => (
+      phase == Active
+        && ca_sealed_in_vault
+        && token_hash_active
+        && leaves_signed >= 1
+        && !ambiguous_op
+    ))
+}
+
+invariant INV_ECL_SETTLED_ABSORBING
+  "Attempt settlement atomically purges both token hash and sealed CA and is strictly absorbing" {
+  settled_rank <= 1
+    && attempt_epoch <= 1
+    && token_generation <= 2
+    && ((phase == Settled) => (
+      settled_rank == 1
+        && !ca_sealed_in_vault
+        && !token_hash_active
+        && attempt_epoch >= 1
+        && !ambiguous_op
+        && last_verdict != SignedLeaf
+    ))
+    && ((settled_rank == 1) => (phase == Settled))
+    && ((phase == Absent) => (
+      attempt_epoch == 0
+        && token_generation == 0
+        && leaves_signed == 0
+        && settled_rank == 0
+        && !ambiguous_op
+        && last_verdict == Idle
+    ))
+}
+
+invariant INV_ECL_AMBIGUOUS_CONSERVATION
+  "Ambiguous token rotation halts fail-closed in FailedAmbiguous and conserves reconciliation counters" {
+  (ambiguous_op => (
+    phase == FailedAmbiguous
+      && ambiguous_seen == ambiguous_reconciled + 1
+      && attempt_epoch >= 1
+      && last_verdict != SignedLeaf
+  ))
+    && (!ambiguous_op => (
+      phase != FailedAmbiguous
+        && ambiguous_seen == ambiguous_reconciled
+    ))
+}
+
+eventually weak_fair INV_ECL_L_AMBIGUOUS_RECONCILES
+  "Every Ambiguous attempt token rotation eventually reconciles cleanly" {
+  ambiguous_op ~> !ambiguous_op
+}
+
+eventually weak_fair INV_ECL_L_ROTATION_SETTLES
+  "Every in-progress same-attempt token rotation eventually settles to Active, FailedAmbiguous, or Settled" {
+  (phase == RotatingToken) ~> (phase == Active || phase == FailedAmbiguous || phase == Settled)
+}
+
+flow mint_attempt_fence(scope: TokenScope)
+  requires phase == Absent && settled_rank == 0 && !ambiguous_op && scope != NoneScope {
+  @mint_ca let ok = perform mint_attempt_ca_and_token() on {
+    Rejected => { return Err("mint_fence_rejected"); }
+    Ambiguous => { return Err("mint_fence_ambiguous"); }
+  };
+  if !ok {
+    return Err("mint_fence_failed");
+  }
+  token_scope = scope;
+  ca_sealed_in_vault = true;
+  token_hash_active = true;
+  attempt_epoch = 1;
+  token_generation = 1;
+  phase = Active;
+  last_verdict = Idle;
+  return Ok();
+}
+
+flow rotate_sandbox_token()
+  requires phase == Active && ca_sealed_in_vault && token_hash_active && !ambiguous_op && token_generation < 2 && ambiguous_seen < 1 {
+  phase = RotatingToken;
+  last_verdict = Idle;
+  @rotate_tok let ok = perform rotate_attempt_token_cas() on {
+    Rejected => {
+      phase = Active;
+      return Err("token_rotate_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      ambiguous_seen = ambiguous_seen + 1;
+      phase = FailedAmbiguous;
+      return Err("token_rotate_ambiguous");
+    }
+  };
+  if ok {
+    token_generation = token_generation + 1;
+  }
+  phase = Active;
+  return Ok();
+}
+
+flow sign_leaf_certificate(host: HostPolicy)
+  requires phase == Active && ca_sealed_in_vault && token_hash_active && !ambiguous_op {
+  if host != InjectAllowed {
+    last_verdict = Denied;
+    return Err("sign_non_inject_forbidden");
+  }
+  if leaves_signed >= 2 {
+    last_verdict = Denied;
+    return Err("sign_rate_limited");
+  }
+  @sign_leaf let ok = perform sign_leaf_with_vault_ca(host) on {
+    Rejected => {
+      last_verdict = Denied;
+      return Err("sign_leaf_rejected");
+    }
+    Ambiguous => {
+      last_verdict = Denied;
+      return Err("sign_leaf_ambiguous");
+    }
+  };
+  if !ok {
+    last_verdict = Denied;
+    return Err("sign_leaf_failed");
+  }
+  leaves_signed = leaves_signed + 1;
+  last_verdict = SignedLeaf;
+  return Ok();
+}
+
+flow settle_and_purge_attempt()
+  requires phase == Active && !ambiguous_op && settled_rank == 0 {
+  @purge_ca let ok = perform purge_attempt_ca_and_token() on {
+    Rejected => { return Err("purge_rejected"); }
+    Ambiguous => { return Err("purge_ambiguous"); }
+  };
+  if !ok {
+    return Err("purge_failed");
+  }
+  phase = Settled;
+  settled_rank = 1;
+  token_scope = NoneScope;
+  ca_sealed_in_vault = false;
+  token_hash_active = false;
+  last_verdict = Idle;
+  return Ok();
+}
+
+flow reconcile_ambiguous()
+  requires ambiguous_op && phase == FailedAmbiguous {
+  @reconcile_fence let rotated = perform reconcile_attempt_fence() on {
+    Rejected => {
+      ambiguous_op = false;
+      ambiguous_reconciled = ambiguous_reconciled + 1;
+      phase = Active;
+      return Err("reconcile_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = false;
+      ambiguous_reconciled = ambiguous_reconciled + 1;
+      phase = Active;
+      return Err("reconcile_ambiguous");
+    }
+  };
+  if rotated && token_generation < 2 {
+    token_generation = token_generation + 1;
+  }
+  ambiguous_op = false;
+  ambiguous_reconciled = ambiguous_reconciled + 1;
+  phase = Active;
+  return Ok();
+}

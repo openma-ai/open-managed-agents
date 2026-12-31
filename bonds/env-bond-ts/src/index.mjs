@@ -1,5 +1,6 @@
 export { InMemorySandboxAdapter } from "./adapter.mjs";
 export { EnvironmentBondBridge, startNodeEnvBondServer } from "./bridge.mjs";
+export { startSandboxEgressRelay } from "./egress-relay.mjs";
 export {
   DEFAULT_MABOX_BUILD_ALLOWED_HOSTS,
   DaytonaSandboxAdapter,

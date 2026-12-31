@@ -96,6 +96,22 @@ impl VaultKeyring {
         &self.active_kek_id
     }
 
+    /// Derives a domain-separated 32-byte HMAC root secret from the active KEK for deterministic
+    /// session-scoped Vault placeholder derivation (`oma_vault_<43>`) without exposing the KEK itself.
+    pub fn derive_placeholder_root_secret(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"openma:v2:placeholder_root:v1:");
+        if let Some(kek) = self.keys.get(&self.active_kek_id) {
+            hasher.update(kek);
+        } else {
+            hasher.update(self.active_kek_id.as_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
     /// Seals plaintext bytes using a fresh CSPRNG 256-bit DEK and two fresh 96-bit GCM nonces.
     pub fn seal_bytes(
         &self,
@@ -364,6 +380,69 @@ impl VaultService {
             }
 
         Ok(secret.to_http_headers())
+    }
+
+    /// Decrypts a credential just-in-time in worker RAM for Vault placeholder substitution
+    /// (`INV-SEC8`), refreshing OAuth2 tokens if near expiry and returning the raw secret string.
+    /// Explicitly forbids `WorkerHmac` credentials so Control-Plane signing keys can never be
+    /// injected into sandbox egress traffic.
+    pub async fn resolve_raw_secret_value(
+        &self,
+        workspace_id: &str,
+        vault_id: &str,
+        credential_id: &str,
+    ) -> Result<String, String> {
+        let Some(rec) = self
+            .storage
+            .get_credential(workspace_id, vault_id, credential_id)
+            .await
+            .map_err(|e| format!("vault storage lookup failed: {e}"))?
+        else {
+            return Err(format!(
+                "vault credential `{vault_id}/{credential_id}` not found or revoked"
+            ));
+        };
+
+        let aad = CredentialAad::new(workspace_id, vault_id, credential_id);
+        let plaintext = self
+            .keyring
+            .open_bytes(&aad, &rec.ciphertext)
+            .map_err(|e| format!("vault decryption failed: {e}"))?;
+        let mut secret: CredentialSecret = serde_json::from_slice(&plaintext)
+            .map_err(|e| format!("corrupt vault credential JSON: {e}"))?;
+
+        let now = now_ms_raw();
+        if secret.needs_oauth_refresh(now, DEFAULT_OAUTH_REFRESH_SKEW_MS)
+            && let Ok(refreshed) = self.refresh_oauth2_secret(&secret, now).await
+        {
+            if let Ok(new_pt) = serde_json::to_vec(&refreshed)
+                && let Ok(new_ct) = self.keyring.seal_bytes(&aad, &new_pt)
+            {
+                let updated = CredentialRecord {
+                    ciphertext: new_ct,
+                    updated_at_ms: now,
+                    ..rec
+                };
+                let _ = self.storage.upsert_credential(updated).await;
+            }
+            secret = refreshed;
+        }
+
+        match secret {
+            CredentialSecret::Bearer { token } => Ok(token),
+            CredentialSecret::Oauth2 { access_token, .. } => Ok(access_token),
+            CredentialSecret::StaticHeaders { headers } => headers
+                .into_values()
+                .find(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "vault static_headers credential `{vault_id}/{credential_id}` has no non-empty values"
+                    )
+                }),
+            CredentialSecret::WorkerHmac { .. } => Err(format!(
+                "vault credential `{vault_id}/{credential_id}` is a worker_hmac key and cannot be injected into sandbox egress"
+            )),
+        }
     }
 
     /// Resolves a Vault-sealed `WorkerHmac` (or `Bearer` fallback) signing key just-in-time in

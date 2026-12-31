@@ -313,6 +313,15 @@ obligation INV-S34 {
   anti_vacuity: "worker_control_plane_vault_hmac_auth_rotation_replay_and_revocation_e2e",
 }
 
+obligation INV-S35 {
+  category: Safety,
+  description: "General Cross-Sandbox Vault-Sealed Per-Attempt CA & Selective MITM Leaf Signing enforces zero CA private key exposure to sandboxes, execution-fenced oma_sbx_ SHA-256-only authentication, selective leaf signing strictly for inject-enabled hosts (403 on non-inject, 429 rate-limited), same-attempt token rotation preserving CA, and atomic absorbing settlement purge",
+  formal: "`!ca_key_leaked_to_sandbox && !non_inject_leaf_signed`; `((phase == Active || phase == RotatingToken) => (ca_sealed_in_vault && token_hash_active && token_scope != NoneScope && attempt_epoch >= 1 && token_generation >= 1))`; `((phase == Absent || phase == Settled) => (!ca_sealed_in_vault && !token_hash_active && token_scope == NoneScope))`; `(last_verdict == SignedLeaf) => (phase == Active && ca_sealed_in_vault && token_hash_active && leaves_signed >= 1 && !ambiguous_op)`; `settled_rank <= 1 && ((phase == Settled) <=> (settled_rank == 1))`; `PROVED_UNBOUNDED` via Z3 k-induction + untruncated composes (`66,330` & `42,813` states)",
+  modules: ["crates/openma-core/src/generated/egress_ca_leaf_signing_v1.rs", "crates/openma-host/src/generated/egress_ca_leaf_signing_v1_tokio.rs", "crates/openma-core/src/egress_gateway.rs", "crates/openma-host/src/egress_gateway.rs", "crates/openma-host/src/api/egress.rs", "deploy/shared/generated/egress_ca_leaf_signing_v1.ts", "bonds/env-bond-ts/src/egress-relay.mjs"],
+  gate: "Slot 2 (ILVM BFS 201 states, 752 edges, 5/5 checkpoints + Mutate 5/5 100% + Z3 k-Induction PROVED_UNBOUNDED + Compose EgressCaLeafSigning x SandboxEgressGateway 66,330 & EgressCaLeafSigning x VaultCredentialRotation 42,813 states) + Live Rust ring X.509 & OpenSSL/Node Loopback Relay E2E",
+  anti_vacuity: "general_egress_gateway_vault_ca_selective_mitm_rotation_and_purge_e2e",
+}
+
 obligation INV-L1 {
   category: Liveness,
   description: "ThreadEventLog ambiguous commits reconcile and unconsumed idle inputs eventually progress",
@@ -619,6 +628,15 @@ obligation INV-L34 {
   anti_vacuity: "worker_control_plane_vault_hmac_auth_rotation_replay_and_revocation_e2e",
 }
 
+obligation INV-L35 {
+  category: Liveness,
+  description: "Every in-progress sandbox token rotation or Ambiguous execution-fence rotation fault eventually reconciles and settles cleanly to Active, FailedAmbiguous, or Settled with zero stranded CA material",
+  formal: "Weak fairness: `ambiguous_op ~> !ambiguous_op` and `(phase == RotatingToken) ~> (phase == Active || phase == FailedAmbiguous || phase == Settled)`",
+  modules: ["crates/openma-core/src/generated/egress_ca_leaf_signing_v1.rs", "crates/openma-host/src/generated/egress_ca_leaf_signing_v1_tokio.rs", "crates/openma-host/src/egress_gateway.rs"],
+  gate: "Slot 2 (ILVM Tarjan SCC Liveness: 201 states, 752 edges, untruncated)",
+  anti_vacuity: "general_egress_gateway_vault_ca_selective_mitm_rotation_and_purge_e2e",
+}
+
 obligation INV-SEC1 {
   category: Security,
   description: "Pure kernel Sans-I/O isolation and pluggable outer Auth/Bond boundaries",
@@ -680,4 +698,13 @@ obligation INV-SEC7 {
   modules: ["crates/openma-core/src/egress.rs", "crates/openma-core/src/vault.rs", "crates/openma-host/src/egress_proxy.rs", "crates/openma-host/src/controller/egress_env.rs", "crates/openma-host/src/env_bond_server.rs", "crates/openma-host/src/bond_adapters.rs", "bonds/env-bond-ts/src/bridge.mjs", "bonds/env-bond-ts/src/providers.mjs"],
   gate: "Slot 2 (ILVM BFS + Mutate 5/5 + Z3 PROVED_UNBOUNDED + Composes 233,970 & 151,017 states) + Hardened Proxy, IP Whitelist & Vault Worker Auth E2E",
   anti_vacuity: "egress_proxy_enforces_limited_allowlist_blocks_ssrf_and_injects_vault_secret_host_side_e2e",
+}
+
+obligation INV-SEC8 {
+  category: Security,
+  description: "Cross-Sandbox Zero-Secret Egress Gateway seals per-attempt ECDSA P-256 CA private keys in Vault KMS (never entering any sandbox), issues short-lived single-SAN serverAuth leaf certs strictly for inject-enabled hosts, substitutes HMAC-derived oma_vault_* placeholders fail-closed over HTTPS with response echo scrubbing, and blocks WorkerHmac credentials from sandbox egress",
+  formal: "`oma_sbx_` 57-char CRC32 pre-DB check + SHA-256-only zero-cache auth; `oma_vault_` HMAC-SHA256 placeholders fail-closed on unknown/host-mismatch/plaintext/SigV4/OAuth1; `ca.key` sealed under `CredentialAad(workspace_id, \"managed.egress.ca\", \"{session_id}:{attempt_id}\")` and purged atomically on settle; `egress_ca_leaf_signing_v1` proved `PROVED_UNBOUNDED` via Z3 k-induction + untruncated composes (`66,330` & `42,813` states)",
+  modules: ["crates/openma-core/src/egress_gateway.rs", "crates/openma-core/src/generated/egress_ca_leaf_signing_v1.rs", "crates/openma-host/src/egress_gateway.rs", "crates/openma-host/src/api/egress.rs", "crates/openma-host/src/vault.rs", "bonds/env-bond-ts/src/egress-relay.mjs"],
+  gate: "Slot 2 (ILVM BFS 201 states + Mutate 5/5 + Z3 PROVED_UNBOUNDED + Composes 66,330 & 42,813 states) + Live Rust ring X.509, OpenSSL/Node TLS & Loopback Relay E2E",
+  anti_vacuity: "general_egress_gateway_real_openssl_node_tls_handshake_via_sandbox_relay_e2e",
 }
