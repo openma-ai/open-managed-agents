@@ -19,4 +19,5 @@ pub mod thread_event_log_v1;
 pub mod thread_wakeup_scheduler_v1;
 pub mod tunnel_lifecycle_v1;
 pub mod vault_credential_rotation_v1;
+pub mod worker_vault_channel_v1;
 pub mod workflow_run_v1;

@@ -1,3 +1,4 @@
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import { InMemorySandboxAdapter } from "./adapter.mjs";
 import { renderDockerfileFromPlan } from "./providers.mjs";
@@ -17,14 +18,80 @@ import * as ebl from "./generated/environment-bond-lease-fsm.mjs";
  *  - Fail-closed `status: "ambiguous"` on command timeout or uncertain I/O failure
  */
 export class EnvironmentBondBridge {
-  constructor(adapter = new InMemorySandboxAdapter(), { nowMs = () => Date.now() } = {}) {
+  constructor(
+    adapter = new InMemorySandboxAdapter(),
+    { nowMs = () => Date.now(), workerAuth = null } = {},
+  ) {
     this.adapter = adapter;
     this.nowMs = nowMs;
+    this.workerAuth = workerAuth;
     this.seq = 0;
+    /** @type {Map<string, number>} */
+    this.replayNonces = new Map();
     /** @type {Map<string, { machine: any, epoch: number, ownerId: string | null, leaseExpiresAtMs: number, prepBackend: string, resolvedArtifactRef: string | null }>} */
     this.leases = new Map();
     /** @type {Map<string, { machine: any, inflight: Promise<any> | null, artifact: any | null }>} */
     this.layerCache = new Map();
+  }
+
+  async #verifyWorkerAuth(request, rawBodyText, pathname) {
+    if (!this.workerAuth) return null;
+    const keyObj =
+      typeof this.workerAuth.resolveKey === "function"
+        ? await this.workerAuth.resolveKey()
+        : this.workerAuth;
+    if (!keyObj?.signingKey) {
+      return { status: 401, code: "WORKER_VAULT_REVOKED", message: "worker Vault HMAC key unavailable" };
+    }
+    const proto = (request.headers.get("x-openma-worker-auth") || "").trim();
+    if (proto !== "v1") {
+      return { status: 401, code: "WORKER_AUTH_INVALID", message: "missing or unsupported X-OpenMA-Worker-Auth" };
+    }
+    const tsRaw = (request.headers.get("x-openma-worker-timestamp") || "").trim();
+    const ts = Number(tsRaw);
+    if (!tsRaw || !Number.isFinite(ts)) {
+      return { status: 401, code: "WORKER_AUTH_INVALID", message: "malformed X-OpenMA-Worker-Timestamp" };
+    }
+    const maxSkewMs = Number(keyObj.maxSkewMs ?? 60_000);
+    const now = this.nowMs();
+    if (Math.abs(now - ts) > maxSkewMs) {
+      return { status: 401, code: "WORKER_AUTH_EXPIRED", message: "worker auth timestamp skew exceeded" };
+    }
+    const nonce = (request.headers.get("x-openma-worker-nonce") || "").trim();
+    if (nonce.length < 16 || nonce.length > 128) {
+      return { status: 401, code: "WORKER_AUTH_INVALID", message: "invalid X-OpenMA-Worker-Nonce" };
+    }
+    const sigHex = (request.headers.get("x-openma-worker-signature") || "").trim().toLowerCase();
+    if (sigHex.length !== 64 || !/^[0-9a-f]{64}$/.test(sigHex)) {
+      return { status: 401, code: "WORKER_AUTH_INVALID", message: "malformed X-OpenMA-Worker-Signature" };
+    }
+    const bodyHash = createHash("sha256").update(Buffer.from(rawBodyText, "utf8")).digest("hex");
+    const payload = `${Math.trunc(ts)}\n${nonce}\n${request.method.toUpperCase()}\n${pathname}\n${bodyHash}`;
+    const checkKey = (secret) => {
+      if (!secret) return false;
+      const expected = createHmac("sha256", Buffer.from(secret, "utf8"))
+        .update(Buffer.from(payload, "utf8"))
+        .digest("hex");
+      return timingSafeEqual(Buffer.from(expected, "utf8"), Buffer.from(sigHex, "utf8"));
+    };
+    const valid = checkKey(keyObj.signingKey) || checkKey(keyObj.previousSigningKey);
+    if (!valid) {
+      return { status: 401, code: "WORKER_AUTH_INVALID", message: "worker HMAC-SHA256 signature mismatch" };
+    }
+    // Bounded replay nonce guard (`INV-SEC7`)
+    const cutoff = now - maxSkewMs * 2;
+    for (const [k, seenAt] of this.replayNonces.entries()) {
+      if (seenAt < cutoff) this.replayNonces.delete(k);
+    }
+    if (this.replayNonces.has(nonce)) {
+      return { status: 401, code: "WORKER_AUTH_REPLAY", message: "replayed worker auth nonce rejected" };
+    }
+    if (this.replayNonces.size >= 4096) {
+      const oldest = this.replayNonces.keys().next().value;
+      if (oldest !== undefined) this.replayNonces.delete(oldest);
+    }
+    this.replayNonces.set(nonce, now);
+    return null;
   }
 
   #resolveLayerStrategy(rawStrategy, reqHasSandboxNative, reqHasBuildkit) {
@@ -355,6 +422,7 @@ export class EnvironmentBondBridge {
             mountMemoryStores: Array.isArray(req.mount_memory_stores) ? req.mount_memory_stores : [],
             resolvedArtifactRef: art ?? resolvedArtifactRef,
             networkPolicy: req.network_policy ?? null,
+            compiledFirewall: req.compiled_firewall ?? null,
             egressEnv: req.egress_env && typeof req.egress_env === "object" ? req.egress_env : {},
           });
           createdMeta = created?.metadata ?? {};
@@ -702,13 +770,21 @@ export class EnvironmentBondBridge {
         this.adapter.capabilities?.buildkit ?? this.adapter.buildkitAvailable ?? false,
       );
       const nativeSnapshot = Boolean(this.adapter.capabilities?.nativeSnapshot ?? true);
+      const egressCapabilities = this.adapter.egressCapabilities ?? {
+        enforcement: "unsupported",
+        supports_host_allowlist: false,
+        supports_ip_whitelist: false,
+        supports_airgapped: false,
+      };
       return new Response(
         JSON.stringify({
           status: "ok",
           bond: "env-bond-ts",
           provider: this.adapter.providerName,
+          worker_vault_auth: Boolean(this.workerAuth),
           sandbox_native_available: sandboxNativeBake,
           buildkit_available: buildkit,
+          egress_capabilities: egressCapabilities,
           capabilities: {
             sandbox_native_bake: sandboxNativeBake,
             buildkit,
@@ -719,9 +795,17 @@ export class EnvironmentBondBridge {
       );
     }
     if (request.method === "POST" && url.pathname === "/v1/env-bond") {
+      const rawBodyText = await request.text();
+      const authErr = await this.#verifyWorkerAuth(request, rawBodyText, url.pathname);
+      if (authErr) {
+        return new Response(
+          JSON.stringify({ status: "rejected", code: authErr.code, message: authErr.message }),
+          { status: authErr.status, headers: { "content-type": "application/json" } },
+        );
+      }
       let body;
       try {
-        body = await request.json();
+        body = JSON.parse(rawBodyText);
       } catch {
         return new Response(
           JSON.stringify({ status: "rejected", code: "INVALID_JSON", message: "malformed JSON body" }),
@@ -748,10 +832,11 @@ export class EnvironmentBondBridge {
 export async function startNodeEnvBondServer({
   adapter = new InMemorySandboxAdapter(),
   nowMs = () => Date.now(),
+  workerAuth = null,
   host = "127.0.0.1",
   port = 0,
 } = {}) {
-  const bridge = new EnvironmentBondBridge(adapter, { nowMs });
+  const bridge = new EnvironmentBondBridge(adapter, { nowMs, workerAuth });
   const server = http.createServer(async (req, res) => {
     try {
       const chunks = [];

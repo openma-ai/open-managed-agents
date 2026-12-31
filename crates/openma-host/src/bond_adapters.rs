@@ -38,6 +38,10 @@ use openma_bond_server_tool::{
 use openma_core::bonds::{EnvironmentBondRequest, EnvironmentBondResponse};
 #[cfg(feature = "bond-server-tool")]
 use openma_core::bonds::{ServerToolRequest, ServerToolResponse};
+use openma_core::egress::{
+    CompiledSandboxFirewall, SandboxEgressCapabilities, WorkerChannelVaultRef,
+    sign_worker_rpc_headers,
+};
 use openma_core::pomdp::{Action, Observation};
 #[cfg(feature = "bond-mcp")]
 use openma_core::protocol::SessionEventRecord;
@@ -65,7 +69,6 @@ use crate::ports::{
     AcpHarnessPort, AcpHarnessPortOutput, AcpHarnessPortRequest, AcpHarnessPortShieldDenial,
     AcpHarnessPortStreamEvent, AcpHarnessPortToolCall, AcpHarnessPortUsage,
 };
-#[cfg(feature = "bond-mcp")]
 use crate::vault::VaultService;
 
 #[cfg(feature = "bond-env-local")]
@@ -196,6 +199,11 @@ impl EnvironmentBondFactory for LocalEnvironmentBondFactory {
 
     fn buildkit_available(&self) -> bool {
         self.layer_cache.buildkit_available()
+    }
+
+    fn egress_capabilities(&self) -> openma_core::egress::SandboxEgressCapabilities {
+        // Local subprocess has no OS network namespace firewall; honestly report Unsupported!
+        openma_core::egress::SandboxEgressCapabilities::default()
     }
 
     async fn provision_and_claim_with_plan(
@@ -770,7 +778,9 @@ pub struct RemoteEnvironmentSession {
     owner_id: String,
     layer_plan: Option<openma_core::env_layers::EnvLayerStackPlan>,
     network_policy: Option<openma_core::egress::EnvironmentNetworkPolicy>,
+    compiled_firewall: Option<CompiledSandboxFirewall>,
     egress_env: BTreeMap<String, String>,
+    worker_vault: Option<(Arc<VaultService>, WorkerChannelVaultRef)>,
     lease_state: Mutex<RemoteLeaseState>,
     provision_gate: tokio::sync::Mutex<()>,
 }
@@ -837,6 +847,7 @@ impl<'a> remote_ebl_tokio::EnvironmentBondLeaseAsyncPort<RemoteLeaseOpaques>
                         layer_plan: None,
                         resolved_artifact_ref: artifact,
                         network_policy: self.session.network_policy.clone(),
+                        compiled_firewall: self.session.compiled_firewall.clone().map(Box::new),
                         egress_env: self.session.egress_env.clone(),
                     };
                     match self.session.post_op(&req).await {
@@ -920,21 +931,83 @@ impl<'a> remote_ebl_tokio::EnvironmentBondLeaseAsyncPort<RemoteLeaseOpaques>
     }
 }
 
+fn extract_url_path_for_signing(endpoint_url: &str) -> String {
+    if let Some(pos) = endpoint_url.find("://") {
+        let rest = &endpoint_url[pos + 3..];
+        if let Some(slash) = rest.find('/') {
+            let tail = &rest[slash..];
+            return tail.split(['?', '#']).next().unwrap_or("/").to_string();
+        }
+        return "/".to_string();
+    }
+    endpoint_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/")
+        .to_string()
+}
+
+async fn send_signed_env_bond_post(
+    http: &reqwest::Client,
+    endpoint_url: &str,
+    req: &EnvironmentBondRequest,
+    worker_vault: Option<&(Arc<VaultService>, WorkerChannelVaultRef)>,
+) -> Result<EnvironmentBondResponse, String> {
+    let body_bytes =
+        serde_json::to_vec(req).map_err(|e| format!("remote env-bond JSON encode error: {e}"))?;
+    let mut builder = http
+        .post(endpoint_url)
+        .header("content-type", "application/json");
+    if let Some((vault, vault_ref)) = worker_vault {
+        let key = vault.resolve_worker_hmac_key(vault_ref).await?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut nonce_raw = [0u8; 16];
+        getrandom::getrandom(&mut nonce_raw)
+            .map_err(|e| format!("worker nonce entropy failed: {e}"))?;
+        let nonce = hex::encode(nonce_raw);
+        let path = extract_url_path_for_signing(endpoint_url);
+        let sig_headers =
+            sign_worker_rpc_headers(&key, now_ms, &nonce, "POST", &path, &body_bytes);
+        for (k, v) in sig_headers {
+            builder = builder.header(k, v);
+        }
+    }
+    let resp = builder
+        .body(body_bytes)
+        .send()
+        .await
+        .map_err(|e| format!("remote env-bond HTTP error: {e}"))?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        let text = resp.text().await.unwrap_or_default();
+        return Ok(EnvironmentBondResponse::Rejected {
+            code: "WORKER_AUTH_UNAUTHORIZED".to_string(),
+            message: if text.is_empty() {
+                "worker rejected Control Plane Vault HMAC signature".to_string()
+            } else {
+                text
+            },
+        });
+    }
+    resp.json::<EnvironmentBondResponse>()
+        .await
+        .map_err(|e| format!("remote env-bond JSON decode error: {e}"))
+}
+
 impl RemoteEnvironmentSession {
     async fn post_op(
         &self,
         req: &EnvironmentBondRequest,
     ) -> Result<EnvironmentBondResponse, String> {
-        let resp = self
-            .http
-            .post(&self.endpoint_url)
-            .json(req)
-            .send()
-            .await
-            .map_err(|e| format!("remote env-bond HTTP error: {e}"))?;
-        resp.json::<EnvironmentBondResponse>()
-            .await
-            .map_err(|e| format!("remote env-bond JSON decode error: {e}"))
+        send_signed_env_bond_post(
+            &self.http,
+            &self.endpoint_url,
+            req,
+            self.worker_vault.as_ref(),
+        )
+        .await
     }
 
     async fn ensure_leased(&self) -> Result<(String, u64), String> {
@@ -1554,13 +1627,11 @@ impl EnvironmentSession for RemoteEnvironmentSession {
         if let Some(instance_id) = taken {
             let http = self.http.clone();
             let url = self.endpoint_url.clone();
+            let worker_vault = self.worker_vault.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    let _ = http
-                        .post(&url)
-                        .json(&EnvironmentBondRequest::Tombstone { instance_id })
-                        .send()
-                        .await;
+                    let req = EnvironmentBondRequest::Tombstone { instance_id };
+                    let _ = send_signed_env_bond_post(&http, &url, &req, worker_vault.as_ref()).await;
                 });
             }
         }
@@ -1569,8 +1640,10 @@ impl EnvironmentSession for RemoteEnvironmentSession {
 }
 
 /// Factory wiring a remote HTTP Environment Bond (e.g., `bonds/env-bond-ts` for E2B / Daytona /
-/// Mabox / Docker) into `EpisodeController` and `POST /v1/environment_builds/:id/materialize`.
-#[derive(Debug, Clone)]
+/// Mabox / Docker or Rust `--role=env-bond`) into `EpisodeController` and
+/// `POST /v1/environment_builds/:id/materialize`, with optional Vault-backed HMAC-SHA256
+/// channel authentication (`INV-S34`, `INV-SEC7`).
+#[derive(Clone)]
 pub struct RemoteEnvironmentBondFactory {
     endpoint_url: String,
     health_url: String,
@@ -1579,6 +1652,27 @@ pub struct RemoteEnvironmentBondFactory {
     layer_plan: Option<openma_core::env_layers::EnvLayerStackPlan>,
     sandbox_native_available: Arc<AtomicBool>,
     buildkit_available: Arc<AtomicBool>,
+    egress_caps: Arc<Mutex<SandboxEgressCapabilities>>,
+    worker_vault: Option<(Arc<VaultService>, WorkerChannelVaultRef)>,
+}
+
+impl std::fmt::Debug for RemoteEnvironmentBondFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteEnvironmentBondFactory")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("template_id", &self.template_id)
+            .field("workspace_id", &self.workspace_id)
+            .field(
+                "sandbox_native_available",
+                &self.sandbox_native_available.load(Ordering::Relaxed),
+            )
+            .field(
+                "buildkit_available",
+                &self.buildkit_available.load(Ordering::Relaxed),
+            )
+            .field("vault_channel_bound", &self.worker_vault.is_some())
+            .finish()
+    }
 }
 
 impl RemoteEnvironmentBondFactory {
@@ -1598,7 +1692,27 @@ impl RemoteEnvironmentBondFactory {
             layer_plan: None,
             sandbox_native_available: Arc::new(AtomicBool::new(false)),
             buildkit_available: Arc::new(AtomicBool::new(true)),
+            egress_caps: Arc::new(Mutex::new(SandboxEgressCapabilities::default())),
+            worker_vault: None,
         }
+    }
+
+    /// Attaches a Vault-sealed `worker_hmac` credential (`INV-S34`, `INV-SEC7`) so every
+    /// Control Plane -> Worker RPC is signed just-in-time with zero plaintext keys in config.
+    pub fn with_vault_channel(
+        mut self,
+        vault: Arc<VaultService>,
+        vault_ref: WorkerChannelVaultRef,
+    ) -> Self {
+        self.worker_vault = Some((vault, vault_ref));
+        self
+    }
+
+    /// Explicitly configures the remote worker's `SandboxEgressCapabilities` (overridden when
+    /// `probe_capabilities()` fetches live `egress_capabilities` from `/healthz`).
+    pub fn with_egress_capabilities(self, caps: SandboxEgressCapabilities) -> Self {
+        *self.egress_caps.lock().unwrap_or_else(|e| e.into_inner()) = caps;
+        self
     }
 
     pub fn with_capabilities(self, sandbox_native: bool, buildkit: bool) -> Self {
@@ -1617,7 +1731,7 @@ impl RemoteEnvironmentBondFactory {
     }
 
     /// Probes the remote Environment Bond's `GET /healthz` endpoint to discover its live
-    /// `(sandbox_native_bake, buildkit)` capabilities instead of relying on static guesses.
+    /// `(sandbox_native_bake, buildkit)` AND `egress_capabilities` (`enforced`/`ip_whitelist`/etc.).
     pub async fn probe_capabilities(&self) -> Result<(bool, bool), String> {
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -1645,6 +1759,12 @@ impl RemoteEnvironmentBondFactory {
             .and_then(|v| v.as_bool())
             .or_else(|| body.get("buildkit_available").and_then(|v| v.as_bool()))
             .unwrap_or(false);
+        if let Some(ec_val) = body.get("egress_capabilities")
+            && let Ok(parsed_caps) =
+                serde_json::from_value::<SandboxEgressCapabilities>(ec_val.clone())
+        {
+            *self.egress_caps.lock().unwrap_or_else(|e| e.into_inner()) = parsed_caps;
+        }
         self.sandbox_native_available.store(native, Ordering::Relaxed);
         self.buildkit_available.store(bk, Ordering::Relaxed);
         Ok((native, bk))
@@ -1667,7 +1787,9 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
             owner_id: format!("host_{session_id}_{thread_id}"),
             layer_plan: self.layer_plan.clone(),
             network_policy: None,
+            compiled_firewall: None,
             egress_env: BTreeMap::new(),
+            worker_vault: self.worker_vault.clone(),
             lease_state: Mutex::new(RemoteLeaseState::default()),
             provision_gate: tokio::sync::Mutex::new(()),
         }))
@@ -1679,6 +1801,13 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
 
     fn buildkit_available(&self) -> bool {
         self.buildkit_available.load(Ordering::Relaxed)
+    }
+
+    fn egress_capabilities(&self) -> SandboxEgressCapabilities {
+        self.egress_caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     async fn provision_and_claim_with_plan(
@@ -1706,9 +1835,9 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
         let artifact_ref = effective_plan
             .as_ref()
             .map(|p| format!("remote://layer/{}", p.top_layer_key));
-        let (network_policy, egress_env) = match egress {
-            Some(att) => (att.network_policy, att.egress_env),
-            None => (None, BTreeMap::new()),
+        let (network_policy, compiled_firewall, egress_env) = match egress {
+            Some(att) => (att.network_policy, att.compiled_firewall, att.egress_env),
+            None => (None, None, BTreeMap::new()),
         };
         let session: Arc<dyn EnvironmentSession> = Arc::new(RemoteEnvironmentSession {
             http: reqwest::Client::builder().no_proxy().build().unwrap_or_default(),
@@ -1719,7 +1848,9 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
             owner_id: format!("host_{session_id}_{thread_id}"),
             layer_plan: effective_plan,
             network_policy,
+            compiled_firewall,
             egress_env,
+            worker_vault: self.worker_vault.clone(),
             lease_state: Mutex::new(RemoteLeaseState::default()),
             provision_gate: tokio::sync::Mutex::new(()),
         });
@@ -1758,16 +1889,13 @@ impl EnvironmentBondFactory for RemoteEnvironmentBondFactory {
             buildkit_available: Some(self.buildkit_available()),
             plan: plan.clone(),
         };
-        let resp = client
-            .post(&self.endpoint_url)
-            .json(&req)
-            .send()
-            .await
-            .map_err(|e| format!("remote resolve_layer_stack request failed: {e}"))?;
-        let parsed: EnvironmentBondResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("remote resolve_layer_stack decode failed: {e}"))?;
+        let parsed = send_signed_env_bond_post(
+            &client,
+            &self.endpoint_url,
+            &req,
+            self.worker_vault.as_ref(),
+        )
+        .await?;
         match parsed {
             EnvironmentBondResponse::Ok { payload, .. } => {
                 let backend = match payload

@@ -22,6 +22,12 @@ export class InMemorySandboxAdapter {
       buildkit: this.buildkitAvailable,
       nativeSnapshot: true,
     };
+    this.egressCapabilities = {
+      enforcement: "unsupported",
+      supports_host_allowlist: false,
+      supports_ip_whitelist: false,
+      supports_airgapped: false,
+    };
     this.layerBuilds = 0;
     /** @type {Map<string, { files: Map<string, string>, meta: Record<string, unknown>, snapshots: number, hibernatedSnapshotId: string | null }>} */
     this.instances = new Map();

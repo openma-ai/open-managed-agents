@@ -1,12 +1,17 @@
 //! Per-session Environment Bond provisioning, Single-Flight `environment_build` layer stack
-//! materialization, and host-side `HostEgressProxy` RAII binding (`INV-SEC4`).
+//! materialization, Fail-Closed Egress Admission (`INV-SEC7`), IP/CIDR Firewall Compilation,
+//! and host-side `HostEgressProxy` RAII binding (`INV-SEC4`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use openma_core::acp_harness::resolve_environment_acp_install;
-use openma_core::egress::{EnvironmentNetworkPolicy, extract_vault_forward_rules};
+use openma_core::egress::{
+    CompiledSandboxFirewall, EnvironmentNetworkPolicy, SandboxEgressAdmission,
+    UnsupportedLimitedNetworkingMode, check_sandbox_egress_admission, extract_mcp_server_hosts,
+    extract_vault_forward_rules,
+};
 use openma_core::env_layers::{
     EnvLayerPlanRequest, EnvLayerStackPlan, EnvPackagesSpec, EnvPrepStrategy,
     EnvironmentBuildRecord, EnvironmentBuildStatus, SanitizedGithubRepoRef,
@@ -18,7 +23,7 @@ use openma_core::protocol::BondRecord;
 use openma_storage::ThreadKey;
 
 use super::EpisodeController;
-use crate::egress_proxy::{EgressProxyConfig, HostEgressProxy};
+use crate::egress_proxy::{EgressProxyConfig, HostEgressProxy, resolve_allowlist_public_cidrs};
 use crate::ports::{EnvironmentSession, SandboxEgressAttachment};
 
 /// Wraps an `EnvironmentSession` with a per-session host-side `HostEgressProxy` (`INV-SEC4`)
@@ -72,10 +77,111 @@ impl EnvironmentSession for EgressBoundEnvironmentSession {
     }
 }
 
+fn resolve_unsupported_limited_mode(
+    env_bond_cfg: Option<&serde_json::Value>,
+    session_config: &serde_json::Value,
+) -> UnsupportedLimitedNetworkingMode {
+    let from_json = session_config
+        .get("_oma")
+        .and_then(|o| o.get("unsupported_limited_networking"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            env_bond_cfg
+                .and_then(|c| c.get("_oma"))
+                .and_then(|o| o.get("unsupported_limited_networking"))
+                .and_then(|v| v.as_str())
+        });
+    if let Some(raw) = from_json
+        && raw.eq_ignore_ascii_case("warn_advisory")
+    {
+        return UnsupportedLimitedNetworkingMode::WarnAdvisory;
+    }
+    if let Ok(raw) = std::env::var("OPENMA_UNSUPPORTED_LIMITED_NETWORKING")
+        && raw.trim().eq_ignore_ascii_case("warn_advisory")
+    {
+        return UnsupportedLimitedNetworkingMode::WarnAdvisory;
+    }
+    UnsupportedLimitedNetworkingMode::FailClosed
+}
+
 impl EpisodeController {
+    /// Evaluates fail-closed egress admission (`INV-SEC7`), compiles host + public IP/CIDR
+    /// firewall payloads (when supported by the sandbox), and starts a per-session host-side
+    /// `HostEgressProxy` (`INV-SEC4`) covering `Unrestricted` (SSRF defense), `Limited`, and `Offline`.
+    async fn prepare_session_egress(
+        &self,
+        key: &ThreadKey,
+        env_bond_cfg: Option<&serde_json::Value>,
+        session_config: &serde_json::Value,
+        agent_spec: &serde_json::Value,
+        always_start_proxy: bool,
+    ) -> Result<(Option<Arc<HostEgressProxy>>, Option<SandboxEgressAttachment>), String> {
+        let net_policy = if let Some(cfg) = env_bond_cfg.and_then(|b| b.get("config")) {
+            EnvironmentNetworkPolicy::try_from_environment_config(cfg)?
+        } else if session_config.get("networking").is_some() {
+            EnvironmentNetworkPolicy::try_from_environment_config(session_config)?
+        } else {
+            EnvironmentNetworkPolicy::Unrestricted
+        };
+
+        let mut vault_rules = env_bond_cfg
+            .map(extract_vault_forward_rules)
+            .unwrap_or_default();
+        vault_rules.extend(extract_vault_forward_rules(session_config));
+
+        let mut mcp_hosts = extract_mcp_server_hosts(session_config);
+        for h in extract_mcp_server_hosts(agent_spec) {
+            if !mcp_hosts.contains(&h) {
+                mcp_hosts.push(h);
+            }
+        }
+
+        let caps = self.env_factory.egress_capabilities();
+        let unsupported_mode = resolve_unsupported_limited_mode(env_bond_cfg, session_config);
+        match check_sandbox_egress_admission(&net_policy, &caps, unsupported_mode)? {
+            SandboxEgressAdmission::Enforced | SandboxEgressAdmission::AllowedUnrestricted => {}
+            SandboxEgressAdmission::AdvisoryWithWarning(warn) => {
+                eprintln!(
+                    "[openma-egress-advisory] session={} thread={}: {warn}",
+                    key.session_id, key.thread_id
+                );
+            }
+        }
+
+        let needs_proxy = always_start_proxy
+            || !matches!(net_policy, EnvironmentNetworkPolicy::Unrestricted)
+            || !vault_rules.is_empty();
+        if !needs_proxy {
+            return Ok((None, None));
+        }
+
+        let resolved_cidrs = if caps.supports_ip_whitelist {
+            resolve_allowlist_public_cidrs(&net_policy, &mcp_hosts).await
+        } else {
+            Vec::new()
+        };
+        let compiled_firewall =
+            CompiledSandboxFirewall::compile(&net_policy, &mcp_hosts, &resolved_cidrs, &caps);
+
+        let mut proxy_cfg = EgressProxyConfig::new(&key.workspace_id, net_policy.clone())
+            .with_mcp_hosts(mcp_hosts)
+            .with_vault_forward_rules(vault_rules);
+        if let Some(ref vault) = self.vault {
+            proxy_cfg = proxy_cfg.with_vault(Arc::clone(vault));
+        }
+        let proxy = Arc::new(HostEgressProxy::start(proxy_cfg).await?);
+        let attachment = SandboxEgressAttachment {
+            network_policy: Some(net_policy),
+            compiled_firewall: Some(compiled_firewall),
+            egress_env: proxy.sandbox_env_vars(),
+        };
+        Ok((Some(proxy), Some(attachment)))
+    }
+
     /// Resolves `environment_build_id` / `environment_id` + `github_repository` resources from
     /// `session.config`, performs Single-Flight `environment_build` (`envb_*`) tracking in storage,
-    /// materializes the BuildKit/Snapshot layer stack, and claims the leased sandbox session.
+    /// enforces fail-closed Egress Admission (`INV-SEC7`), materializes the BuildKit/Snapshot layer
+    /// stack, and claims the leased sandbox session.
     pub(super) async fn provision_session_environment(
         &self,
         key: &ThreadKey,
@@ -99,18 +205,34 @@ impl EpisodeController {
             .map(str::to_string);
 
         // Fast path: plain sessions with no environment template or build binding
+        // Still enforces session-level `networking` / `vault_forward_rules` when present!
         if pinned_build_id.is_none() && env_id.is_none() {
-            return self
+            let (egress_proxy, egress_attachment) = self
+                .prepare_session_egress(key, None, session_config, agent_spec, false)
+                .await?;
+            let provisioned = self
                 .env_factory
-                .provision_and_claim_with_plan(&key.session_id, &key.thread_id, None)
-                .await
-                .map(|p| p.session);
+                .provision_and_claim_with_egress(
+                    &key.session_id,
+                    &key.thread_id,
+                    None,
+                    egress_attachment,
+                )
+                .await?;
+            return Ok(match egress_proxy {
+                Some(proxy) => Arc::new(EgressBoundEnvironmentSession {
+                    inner: provisioned.session,
+                    _egress_proxy: proxy,
+                }),
+                None => provisioned.session,
+            });
         }
 
         let sandbox_native_avail = self.env_factory.sandbox_native_available();
         let buildkit_avail = self.env_factory.buildkit_available();
 
         // Case A: Session explicitly pins a specific `environment_build_id` (`envb_*`)
+        // Loads the parent `environment_id` so Egress Policy, IP Whitelist, and Vault Rules apply!
         if let Some(build_id) = pinned_build_id {
             let bond = self
                 .storage
@@ -124,6 +246,23 @@ impl EpisodeController {
             if rec.status == EnvironmentBuildStatus::Archived {
                 return Err(format!("environment_build `{build_id}` is archived"));
             }
+            let parent_env_bond = self
+                .storage
+                .get_bond(&key.workspace_id, &rec.environment_id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|b| b.kind == ENV_TEMPLATE_KIND);
+            let (egress_proxy, egress_attachment) = self
+                .prepare_session_egress(
+                    key,
+                    parent_env_bond.as_ref().map(|b| &b.config),
+                    session_config,
+                    agent_spec,
+                    true,
+                )
+                .await?;
+
             let effective_backend = rec
                 .strategy
                 .resolve_backend_with_caps(sandbox_native_avail, buildkit_avail);
@@ -138,7 +277,12 @@ impl EpisodeController {
             };
             let provisioned = self
                 .env_factory
-                .provision_and_claim_with_plan(&key.session_id, &key.thread_id, Some(&plan))
+                .provision_and_claim_with_egress(
+                    &key.session_id,
+                    &key.thread_id,
+                    Some(&plan),
+                    egress_attachment,
+                )
                 .await?;
             let now = self.now_ms();
             if rec.status == EnvironmentBuildStatus::Ready {
@@ -171,7 +315,13 @@ impl EpisodeController {
                     updated_at_ms: rec.updated_at_ms,
                 })
                 .await;
-            return Ok(provisioned.session);
+            return Ok(match egress_proxy {
+                Some(proxy) => Arc::new(EgressBoundEnvironmentSession {
+                    inner: provisioned.session,
+                    _egress_proxy: proxy,
+                }),
+                None => provisioned.session,
+            });
         }
 
         // Case B: Session binds an `environment_id` (`env_*`) + optional `resources[github_repository]`
@@ -198,30 +348,13 @@ impl EpisodeController {
             .and_then(|c| c.get("packages"))
             .and_then(|p| serde_json::from_value(p.clone()).ok())
             .unwrap_or_default();
-        let net_policy = env_bond
-            .config
-            .get("config")
-            .map(EnvironmentNetworkPolicy::from_environment_config)
-            .unwrap_or_default();
-        let mut vault_rules = extract_vault_forward_rules(&env_bond.config);
-        vault_rules.extend(extract_vault_forward_rules(session_config));
-        let needs_egress_proxy =
-            !matches!(net_policy, EnvironmentNetworkPolicy::Unrestricted) || !vault_rules.is_empty();
-        let (egress_proxy, egress_attachment) = if needs_egress_proxy {
-            let mut proxy_cfg = EgressProxyConfig::new(&key.workspace_id, net_policy.clone())
-                .with_vault_forward_rules(vault_rules);
-            if let Some(ref vault) = self.vault {
-                proxy_cfg = proxy_cfg.with_vault(Arc::clone(vault));
-            }
-            let proxy = Arc::new(HostEgressProxy::start(proxy_cfg).await?);
-            let attachment = SandboxEgressAttachment {
-                network_policy: Some(net_policy),
-                egress_env: proxy.sandbox_env_vars(),
-            };
-            (Some(proxy), Some(attachment))
-        } else {
-            (None, None)
-        };
+
+        // Always start HostEgressProxy for environment-bound sessions (including Unrestricted
+        // for SSRF defense!) and run Fail-Closed Sandbox Egress Admission (`INV-SEC7`).
+        let (egress_proxy, egress_attachment) = self
+            .prepare_session_egress(key, Some(&env_bond.config), session_config, agent_spec, true)
+            .await?;
+
         let image_alias = env_bond
             .config
             .get("_oma")

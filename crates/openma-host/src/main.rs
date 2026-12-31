@@ -26,6 +26,7 @@ use openma_bond_mcp::SqlxPostgresMcpBondStore;
 use openma_bond_mcp::SqlxSqliteMcpBondStore;
 #[cfg(feature = "bond-server-tool")]
 use openma_bond_server_tool::ServerToolPolicy;
+use openma_core::egress::{WorkerChannelKeyMaterial, WorkerChannelVaultRef};
 use openma_core::llm::LlmWireProvider;
 use openma_core::schema::{SqlDialect, try_render_v2_kernel_ddl};
 use openma_host::api::{AppState, build_router};
@@ -669,7 +670,30 @@ async fn main() {
         } else {
             "noop"
         };
-        let app = build_env_bond_router(EnvBondServerState::new(provider_name, env_factory));
+        let mut srv_state = EnvBondServerState::new(provider_name, env_factory);
+        if let Some(vault_ref) = parse_worker_vault_ref_from_env() {
+            let stores = connect_storage(&db_url).await.unwrap_or_else(|e| {
+                eprintln!("failed to connect Vault storage for --role=env-bond: {e}");
+                std::process::exit(1);
+            });
+            let vault = Arc::new(openma_host::vault::VaultService::new(
+                stores.storage,
+                Arc::new(openma_host::vault::VaultKeyring::from_env()),
+            ));
+            srv_state = srv_state.with_vault_worker_auth(vault, vault_ref);
+        } else if let Ok(raw_key) = std::env::var("OPENMA_WORKER_HMAC_KEY")
+            && raw_key.trim().len() >= 16
+        {
+            srv_state = srv_state.with_static_worker_hmac_key(WorkerChannelKeyMaterial {
+                key_id: "env/worker_hmac@v1".to_string(),
+                signing_key: raw_key.trim().to_string(),
+                previous_signing_key: std::env::var("OPENMA_WORKER_HMAC_PREV_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty()),
+                key_version: 1,
+            });
+        }
+        let app = build_env_bond_router(srv_state);
         let addr: SocketAddr = bind_addr.parse().unwrap_or_else(|e| {
             eprintln!("invalid --bind '{bind_addr}': {e}");
             std::process::exit(2);
@@ -762,7 +786,10 @@ async fn main() {
 
     let env_factory: Arc<dyn EnvironmentBondFactory> = match env_bond_url {
         Some(url) => {
-            let remote = RemoteEnvironmentBondFactory::new(url);
+            let mut remote = RemoteEnvironmentBondFactory::new(url);
+            if let Some(vault_ref) = parse_worker_vault_ref_from_env() {
+                remote = remote.with_vault_channel(state.vault.clone(), vault_ref);
+            }
             let _ = remote.probe_capabilities().await;
             Arc::new(remote)
         }
@@ -898,6 +925,30 @@ async fn main() {
         })
         .await
         .expect("axum serve");
+}
+
+/// Parses `OPENMA_WORKER_VAULT_REF` (`workspace_id/vault_id/credential_id` or `vault_id/credential_id`,
+/// defaulting workspace to `"default"`) for Vault-backed Worker <-> Control Plane HMAC auth (`INV-SEC7`).
+fn parse_worker_vault_ref_from_env() -> Option<WorkerChannelVaultRef> {
+    let raw = std::env::var("OPENMA_WORKER_VAULT_REF").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        [ws, vlt, cred] => Some(WorkerChannelVaultRef {
+            workspace_id: (*ws).to_string(),
+            vault_id: (*vlt).to_string(),
+            credential_id: (*cred).to_string(),
+        }),
+        [vlt, cred] => Some(WorkerChannelVaultRef {
+            workspace_id: "default".to_string(),
+            vault_id: (*vlt).to_string(),
+            credential_id: (*cred).to_string(),
+        }),
+        _ => None,
+    }
 }
 
 /// Parses `--mcp-server` CLI specs into normalized session `mcp_servers` JSON entries:

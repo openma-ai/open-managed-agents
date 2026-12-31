@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
+use openma_core::egress::{WorkerChannelKeyMaterial, WorkerChannelVaultRef};
 use openma_core::protocol::{CredentialRecord, CredentialSummary};
 use openma_core::vault::{
     CredentialAad, CredentialSecret, VAULT_ENVELOPE_ALG, VAULT_ENVELOPE_VERSION, VaultCryptoError,
@@ -363,6 +364,115 @@ impl VaultService {
             }
 
         Ok(secret.to_http_headers())
+    }
+
+    /// Resolves a Vault-sealed `WorkerHmac` (or `Bearer` fallback) signing key just-in-time in
+    /// RAM for authenticating Worker <-> Control Plane RPCs (`INV-S34`, `INV-SEC7`).
+    /// Fails closed if the credential is deleted/revoked or tenant AAD fails authentication.
+    pub async fn resolve_worker_hmac_key(
+        &self,
+        vault_ref: &WorkerChannelVaultRef,
+    ) -> Result<WorkerChannelKeyMaterial, String> {
+        vault_ref.validate()?;
+        let Some(rec) = self
+            .storage
+            .get_credential(
+                &vault_ref.workspace_id,
+                &vault_ref.vault_id,
+                &vault_ref.credential_id,
+            )
+            .await
+            .map_err(|e| format!("worker vault lookup failed: {e}"))?
+        else {
+            return Err(format!(
+                "worker vault credential `{}/{}` not found or revoked",
+                vault_ref.vault_id, vault_ref.credential_id
+            ));
+        };
+
+        let aad = CredentialAad::new(
+            &vault_ref.workspace_id,
+            &vault_ref.vault_id,
+            &vault_ref.credential_id,
+        );
+        let plaintext = self
+            .keyring
+            .open_bytes(&aad, &rec.ciphertext)
+            .map_err(|e| format!("worker vault decryption failed: {e}"))?;
+        let secret: CredentialSecret = serde_json::from_slice(&plaintext)
+            .map_err(|e| format!("corrupt worker vault credential JSON: {e}"))?;
+
+        match secret {
+            CredentialSecret::WorkerHmac {
+                signing_key,
+                previous_signing_key,
+                key_version,
+            } => Ok(WorkerChannelKeyMaterial {
+                key_id: vault_ref.key_id(key_version),
+                signing_key,
+                previous_signing_key,
+                key_version,
+            }),
+            CredentialSecret::Bearer { token } if token.len() >= 16 => {
+                Ok(WorkerChannelKeyMaterial {
+                    key_id: vault_ref.key_id(1),
+                    signing_key: token,
+                    previous_signing_key: None,
+                    key_version: 1,
+                })
+            }
+            other => Err(format!(
+                "vault credential `{}/{}` is incompatible with worker HMAC auth ({other:?})",
+                vault_ref.vault_id, vault_ref.credential_id
+            )),
+        }
+    }
+
+    /// Atomically rotates a Vault-sealed `worker_hmac` credential, retaining the outgoing key as
+    /// `previous_signing_key` for zero-downtime dual-key verification while bumping `key_version`.
+    pub async fn rotate_worker_hmac_key(
+        &self,
+        vault_ref: &WorkerChannelVaultRef,
+        new_signing_key: &str,
+        now_ms: i64,
+    ) -> Result<(CredentialSummary, WorkerChannelKeyMaterial), VaultServiceError> {
+        vault_ref
+            .validate()
+            .map_err(VaultServiceError::InvalidInput)?;
+        if new_signing_key.len() < 16 {
+            return Err(VaultServiceError::InvalidInput(
+                "new worker signing_key must be at least 16 characters".to_string(),
+            ));
+        }
+        let existing = self.resolve_worker_hmac_key(vault_ref).await.ok();
+        let (prev_key, next_ver) = match existing {
+            Some(prev) => (Some(prev.signing_key), prev.key_version.saturating_add(1)),
+            None => (None, 1),
+        };
+        let payload = serde_json::json!({
+            "type": "worker_hmac",
+            "signing_key": new_signing_key,
+            "previous_signing_key": prev_key,
+            "key_version": next_ver,
+        });
+        let (summary, _) = self
+            .seal_and_upsert_credential(
+                &vault_ref.workspace_id,
+                &vault_ref.vault_id,
+                &vault_ref.credential_id,
+                "worker_hmac",
+                "Worker Control-Plane HMAC Channel Key",
+                &payload,
+                now_ms,
+            )
+            .await?;
+        let mat = WorkerChannelKeyMaterial {
+            key_id: vault_ref.key_id(next_ver),
+            signing_key: new_signing_key.to_string(),
+            previous_signing_key: prev_key,
+            key_version: next_ver,
+        };
+        Ok((summary, mat))
     }
 
     async fn refresh_oauth2_secret(
