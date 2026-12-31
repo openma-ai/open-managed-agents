@@ -4,6 +4,7 @@
 pub mod acp_harness_runner_v1;
 pub mod cold_offload_pipeline_v1;
 pub mod dream_consolidation_v1;
+pub mod egress_ca_leaf_signing_v1;
 pub mod episode_step_v1;
 pub mod event_log_tiering_v1;
 pub mod harbor_eval_trial_v1;

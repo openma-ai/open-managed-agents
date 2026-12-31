@@ -4,6 +4,7 @@
 
 pub mod cold_offload_pipeline_v1_tokio;
 pub mod dream_consolidation_v1_tokio;
+pub mod egress_ca_leaf_signing_v1_tokio;
 pub mod environment_bond_lease_v1;
 pub mod environment_bond_lease_v1_tokio;
 pub mod episode_step_v1_tokio;

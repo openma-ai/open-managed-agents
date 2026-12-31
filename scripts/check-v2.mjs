@@ -283,6 +283,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/egress_ca_leaf_signing.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::egress_ca_leaf_signing_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/egress_ca_leaf_signing_v1.rs",
+        generatedFile: "egress_ca_leaf_signing_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/egress_ca_leaf_signing_v1_tokio.rs",
+        generatedFile: "egress_ca_leaf_signing_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/egress_ca_leaf_signing_v1.ts",
+        generatedFile: "egress_ca_leaf_signing_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/harbor_eval_trial.ilvm",
     emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::harbor_eval_trial_v1"],
     files: [
@@ -809,6 +827,20 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/vault_credential_rotation.ilvm",
       200000,
       "(!a.plaintext_in_config && ((a.phase == Revoked) => !a.vault_sealed)) && (!b.plaintext_exposed && ((b.status == Revoked) => !b.dek_sealed))",
+    );
+    runComposeProof(
+      "OuterBond: EgressCaLeafSigning x SandboxEgressGateway",
+      "spec/protocols/bonds/egress_ca_leaf_signing.ilvm",
+      "spec/protocols/bonds/sandbox_egress_gateway.ilvm",
+      120000,
+      "(!a.ca_key_leaked_to_sandbox && !a.non_inject_leaf_signed && ((a.phase == Settled) => (!a.ca_sealed_in_vault && !a.token_hash_active))) && (!b.sandbox_saw_raw_secret && !b.connected_private_ip)",
+    );
+    runComposeProof(
+      "OuterBond: EgressCaLeafSigning x VaultCredentialRotation",
+      "spec/protocols/bonds/egress_ca_leaf_signing.ilvm",
+      "spec/protocols/kernel/vault_credential_rotation.ilvm",
+      100000,
+      "(!a.ca_key_leaked_to_sandbox && ((a.phase == Settled) => !a.ca_sealed_in_vault)) && (!b.plaintext_exposed && ((b.status == Revoked) => !b.dek_sealed))",
     );
     runComposeProof(
       "OuterBond: SandboxEgressGateway x EnvironmentBondLease",

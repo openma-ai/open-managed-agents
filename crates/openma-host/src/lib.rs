@@ -13,6 +13,7 @@ pub mod bond_adapters;
 pub mod cold_offload_driver;
 pub mod controller;
 pub mod doorbell;
+pub mod egress_gateway;
 pub mod egress_proxy;
 pub mod env_bond_server;
 pub mod episode_driver;

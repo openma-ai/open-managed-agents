@@ -12,6 +12,7 @@ use openma_core::egress::{
     UnsupportedLimitedNetworkingMode, check_sandbox_egress_admission, extract_mcp_server_hosts,
     extract_vault_forward_rules,
 };
+use openma_core::egress_gateway::SandboxTokenScope;
 use openma_core::env_layers::{
     EnvLayerPlanRequest, EnvLayerStackPlan, EnvPackagesSpec, EnvPrepStrategy,
     EnvironmentBuildRecord, EnvironmentBuildStatus, SanitizedGithubRepoRef,
@@ -23,14 +24,49 @@ use openma_core::protocol::BondRecord;
 use openma_storage::ThreadKey;
 
 use super::EpisodeController;
+use crate::egress_gateway::{
+    EgressGatewayService, MintAttemptFenceRequest, VaultEnvPlaceholderSpec,
+};
 use crate::egress_proxy::{EgressProxyConfig, HostEgressProxy, resolve_allowlist_public_cidrs};
 use crate::ports::{EnvironmentSession, SandboxEgressAttachment};
 
+struct AttemptFenceCleanupGuard {
+    gateway: Arc<EgressGatewayService>,
+    workspace_id: String,
+    session_id: String,
+    gateway_env: BTreeMap<String, String>,
+}
+
+impl AttemptFenceCleanupGuard {
+    fn schedule_purge(&self) {
+        let gw = Arc::clone(&self.gateway);
+        let ws = self.workspace_id.clone();
+        let sid = self.session_id.clone();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = gw.settle_and_purge_attempt(&ws, &sid, now_ms).await;
+            });
+        }
+    }
+}
+
+impl Drop for AttemptFenceCleanupGuard {
+    fn drop(&mut self) {
+        self.schedule_purge();
+    }
+}
+
 /// Wraps an `EnvironmentSession` with a per-session host-side `HostEgressProxy` (`INV-SEC4`)
-/// so the proxy shuts down automatically when the sandbox session is released/dropped.
+/// and optional Control-Plane Vault-sealed CA Attempt Fence (`INV-S35`/`INV-SEC8`) so both shut
+/// down and purge automatically when the sandbox session is released/dropped.
 struct EgressBoundEnvironmentSession {
     inner: Arc<dyn EnvironmentSession>,
     _egress_proxy: Arc<HostEgressProxy>,
+    fence_guard: Option<AttemptFenceCleanupGuard>,
 }
 
 #[async_trait::async_trait]
@@ -52,10 +88,17 @@ impl EnvironmentSession for EgressBoundEnvironmentSession {
         self.inner.step_async(action, default_timeout).await
     }
     fn release_and_tombstone(&self) -> Result<(), String> {
+        if let Some(ref guard) = self.fence_guard {
+            guard.schedule_purge();
+        }
         self.inner.release_and_tombstone()
     }
     fn runtime_egress_env(&self) -> BTreeMap<String, String> {
-        self._egress_proxy.sandbox_env_vars()
+        let mut env = self._egress_proxy.sandbox_env_vars();
+        if let Some(ref guard) = self.fence_guard {
+            env.extend(guard.gateway_env.clone());
+        }
+        env
     }
     async fn try_execute_speculative_bash_batch(
         &self,
@@ -104,10 +147,84 @@ fn resolve_unsupported_limited_mode(
     UnsupportedLimitedNetworkingMode::FailClosed
 }
 
+fn resolve_egress_gateway_base_url(
+    env_bond_cfg: Option<&serde_json::Value>,
+    session_config: &serde_json::Value,
+) -> Option<String> {
+    let from_json = session_config
+        .get("_oma")
+        .and_then(|o| o.get("egress_gateway_base_url"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            env_bond_cfg
+                .and_then(|c| c.get("_oma"))
+                .and_then(|o| o.get("egress_gateway_base_url"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    from_json.or_else(|| {
+        std::env::var("OPENMA_PUBLIC_BASE_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn extract_vault_env_placeholder_specs(
+    env_bond_cfg: Option<&serde_json::Value>,
+    session_config: &serde_json::Value,
+) -> Vec<VaultEnvPlaceholderSpec> {
+    let mut specs = Vec::new();
+    for root in [env_bond_cfg, Some(session_config)].into_iter().flatten() {
+        if let Some(arr) = root
+            .get("_oma")
+            .and_then(|o| o.get("vault_env"))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Ok(spec) = serde_json::from_value::<VaultEnvPlaceholderSpec>(item.clone()) {
+                    specs.push(spec);
+                }
+            }
+        }
+    }
+    specs
+}
+
+fn extract_plain_env(
+    env_bond_cfg: Option<&serde_json::Value>,
+    session_config: &serde_json::Value,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for root in [env_bond_cfg, Some(session_config)].into_iter().flatten() {
+        if let Some(obj) = root
+            .get("_oma")
+            .and_then(|o| o.get("env"))
+            .and_then(|v| v.as_object())
+        {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    out.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+struct PreparedSessionEgress {
+    proxy: Arc<HostEgressProxy>,
+    attachment: SandboxEgressAttachment,
+    fence_guard: Option<AttemptFenceCleanupGuard>,
+}
+
 impl EpisodeController {
     /// Evaluates fail-closed egress admission (`INV-SEC7`), compiles host + public IP/CIDR
-    /// firewall payloads (when supported by the sandbox), and starts a per-session host-side
-    /// `HostEgressProxy` (`INV-SEC4`) covering `Unrestricted` (SSRF defense), `Limited`, and `Offline`.
+    /// firewall payloads (when supported by the sandbox), starts a per-session host-side
+    /// `HostEgressProxy` (`INV-SEC4`), and optionally mints a Vault-sealed CA Attempt Fence
+    /// (`INV-S35`/`INV-SEC8`) when a public Control-Plane egress gateway URL is configured.
     async fn prepare_session_egress(
         &self,
         key: &ThreadKey,
@@ -115,7 +232,7 @@ impl EpisodeController {
         session_config: &serde_json::Value,
         agent_spec: &serde_json::Value,
         always_start_proxy: bool,
-    ) -> Result<(Option<Arc<HostEgressProxy>>, Option<SandboxEgressAttachment>), String> {
+    ) -> Result<Option<PreparedSessionEgress>, String> {
         let net_policy = if let Some(cfg) = env_bond_cfg.and_then(|b| b.get("config")) {
             EnvironmentNetworkPolicy::try_from_environment_config(cfg)?
         } else if session_config.get("networking").is_some() {
@@ -128,6 +245,10 @@ impl EpisodeController {
             .map(extract_vault_forward_rules)
             .unwrap_or_default();
         vault_rules.extend(extract_vault_forward_rules(session_config));
+
+        let placeholder_specs = extract_vault_env_placeholder_specs(env_bond_cfg, session_config);
+        let plain_env = extract_plain_env(env_bond_cfg, session_config);
+        let gateway_base_url = resolve_egress_gateway_base_url(env_bond_cfg, session_config);
 
         let mut mcp_hosts = extract_mcp_server_hosts(session_config);
         for h in extract_mcp_server_hosts(agent_spec) {
@@ -150,9 +271,10 @@ impl EpisodeController {
 
         let needs_proxy = always_start_proxy
             || !matches!(net_policy, EnvironmentNetworkPolicy::Unrestricted)
-            || !vault_rules.is_empty();
+            || !vault_rules.is_empty()
+            || !placeholder_specs.is_empty();
         if !needs_proxy {
-            return Ok((None, None));
+            return Ok(None);
         }
 
         let resolved_cidrs = if caps.supports_ip_whitelist {
@@ -164,18 +286,63 @@ impl EpisodeController {
             CompiledSandboxFirewall::compile(&net_policy, &mcp_hosts, &resolved_cidrs, &caps);
 
         let mut proxy_cfg = EgressProxyConfig::new(&key.workspace_id, net_policy.clone())
-            .with_mcp_hosts(mcp_hosts)
-            .with_vault_forward_rules(vault_rules);
+            .with_mcp_hosts(mcp_hosts.clone())
+            .with_vault_forward_rules(vault_rules.clone());
         if let Some(ref vault) = self.vault {
             proxy_cfg = proxy_cfg.with_vault(Arc::clone(vault));
         }
         let proxy = Arc::new(HostEgressProxy::start(proxy_cfg).await?);
+        let mut egress_env = proxy.sandbox_env_vars();
+
+        // When a Control-Plane public gateway URL and Vault are present, mint a per-attempt
+        // Vault-sealed ECDSA P-256 CA + execution-fenced `oma_sbx_` token + `oma_vault_*` env.
+        let mut fence_guard = None;
+        if let (Some(base_url), Some(vault)) = (gateway_base_url, self.vault.as_ref()) {
+            let gw = Arc::new(EgressGatewayService::new(
+                Arc::clone(&self.storage),
+                Arc::clone(vault),
+            ));
+            let now = self.now_ms();
+            let attempt_id = format!(
+                "att_{}_{}",
+                now,
+                self.ev_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let mut req = MintAttemptFenceRequest::new(
+                &key.workspace_id,
+                &key.session_id,
+                &attempt_id,
+                SandboxTokenScope::Egress,
+                net_policy.clone(),
+            );
+            req.mcp_hosts = mcp_hosts;
+            req.vault_forward_rules = vault_rules;
+            req.placeholder_specs = placeholder_specs;
+            req.plain_env = plain_env;
+            let minted = gw
+                .mint_attempt_fence(req, now)
+                .await
+                .map_err(|e| e.to_string())?;
+            let gw_env = minted.sandbox_gateway_env(&base_url);
+            egress_env.extend(gw_env.clone());
+            fence_guard = Some(AttemptFenceCleanupGuard {
+                gateway: gw,
+                workspace_id: key.workspace_id.clone(),
+                session_id: key.session_id.clone(),
+                gateway_env: gw_env,
+            });
+        }
+
         let attachment = SandboxEgressAttachment {
             network_policy: Some(net_policy),
             compiled_firewall: Some(compiled_firewall),
-            egress_env: proxy.sandbox_env_vars(),
+            egress_env,
         };
-        Ok((Some(proxy), Some(attachment)))
+        Ok(Some(PreparedSessionEgress {
+            proxy,
+            attachment,
+            fence_guard,
+        }))
     }
 
     /// Resolves `environment_build_id` / `environment_id` + `github_repository` resources from
@@ -207,9 +374,13 @@ impl EpisodeController {
         // Fast path: plain sessions with no environment template or build binding
         // Still enforces session-level `networking` / `vault_forward_rules` when present!
         if pinned_build_id.is_none() && env_id.is_none() {
-            let (egress_proxy, egress_attachment) = self
+            let prepared = self
                 .prepare_session_egress(key, None, session_config, agent_spec, false)
                 .await?;
+            let (egress_proxy, egress_attachment, fence_guard) = match prepared {
+                Some(p) => (Some(p.proxy), Some(p.attachment), p.fence_guard),
+                None => (None, None, None),
+            };
             let provisioned = self
                 .env_factory
                 .provision_and_claim_with_egress(
@@ -223,6 +394,7 @@ impl EpisodeController {
                 Some(proxy) => Arc::new(EgressBoundEnvironmentSession {
                     inner: provisioned.session,
                     _egress_proxy: proxy,
+                    fence_guard,
                 }),
                 None => provisioned.session,
             });
@@ -253,7 +425,7 @@ impl EpisodeController {
                 .ok()
                 .flatten()
                 .filter(|b| b.kind == ENV_TEMPLATE_KIND);
-            let (egress_proxy, egress_attachment) = self
+            let prepared = self
                 .prepare_session_egress(
                     key,
                     parent_env_bond.as_ref().map(|b| &b.config),
@@ -262,6 +434,10 @@ impl EpisodeController {
                     true,
                 )
                 .await?;
+            let (egress_proxy, egress_attachment, fence_guard) = match prepared {
+                Some(p) => (Some(p.proxy), Some(p.attachment), p.fence_guard),
+                None => (None, None, None),
+            };
 
             let effective_backend = rec
                 .strategy
@@ -319,6 +495,7 @@ impl EpisodeController {
                 Some(proxy) => Arc::new(EgressBoundEnvironmentSession {
                     inner: provisioned.session,
                     _egress_proxy: proxy,
+                    fence_guard,
                 }),
                 None => provisioned.session,
             });
@@ -351,9 +528,13 @@ impl EpisodeController {
 
         // Always start HostEgressProxy for environment-bound sessions (including Unrestricted
         // for SSRF defense!) and run Fail-Closed Sandbox Egress Admission (`INV-SEC7`).
-        let (egress_proxy, egress_attachment) = self
+        let prepared = self
             .prepare_session_egress(key, Some(&env_bond.config), session_config, agent_spec, true)
             .await?;
+        let (egress_proxy, egress_attachment, fence_guard) = match prepared {
+            Some(p) => (Some(p.proxy), Some(p.attachment), p.fence_guard),
+            None => (None, None, None),
+        };
 
         let image_alias = env_bond
             .config
@@ -492,6 +673,7 @@ impl EpisodeController {
                 Some(proxy) => Arc::new(EgressBoundEnvironmentSession {
                     inner: provisioned.session,
                     _egress_proxy: proxy,
+                    fence_guard,
                 }),
                 None => provisioned.session,
             });
@@ -548,6 +730,7 @@ impl EpisodeController {
                     Some(proxy) => Arc::new(EgressBoundEnvironmentSession {
                         inner: provisioned.session,
                         _egress_proxy: proxy,
+                        fence_guard,
                     }),
                     None => provisioned.session,
                 })

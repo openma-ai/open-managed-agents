@@ -10,6 +10,7 @@
 
 mod bonds;
 mod dreams;
+mod egress;
 mod environments;
 mod events;
 mod governance;
@@ -41,6 +42,7 @@ use tower_http::cors::CorsLayer;
 use crate::admission::CompositeAdmissionHook;
 use crate::auth::{AuthError, AuthShell};
 use crate::doorbell::SessionDoorbell;
+use crate::egress_gateway::EgressGatewayService;
 use crate::idempotency::HttpIdempotencyStore;
 use crate::ports::{
     AdmissionHookPort, CodeModeBondPort, EnvironmentBondFactory, MatterBondPort, McpBondPort,
@@ -115,6 +117,7 @@ pub struct AppState {
     pub claim_check_threshold_bytes: Option<usize>,
     pub auth: Arc<dyn AuthShell>,
     pub vault: Arc<VaultService>,
+    pub egress_gateway: Arc<EgressGatewayService>,
     pub idempotency: Arc<HttpIdempotencyStore>,
     pub doorbell: Arc<SessionDoorbell>,
     pub controller_wake: Arc<Notify>,
@@ -135,6 +138,7 @@ impl AppState {
             storage.clone(),
             Arc::new(VaultKeyring::from_env()),
         ));
+        let egress_gateway = Arc::new(EgressGatewayService::new(storage.clone(), vault.clone()));
         let admission: Arc<dyn AdmissionHookPort> =
             Arc::new(CompositeAdmissionHook::from_env(storage.clone()));
         Self {
@@ -144,6 +148,7 @@ impl AppState {
             claim_check_threshold_bytes: None,
             auth,
             vault,
+            egress_gateway,
             idempotency: Arc::new(HttpIdempotencyStore::new()),
             doorbell: Arc::new(SessionDoorbell::new()),
             controller_wake: Arc::new(Notify::new()),
@@ -161,6 +166,10 @@ impl AppState {
 
     pub fn with_vault_keyring(mut self, keyring: Arc<VaultKeyring>) -> Self {
         self.vault = Arc::new(VaultService::new(self.storage.clone(), keyring));
+        self.egress_gateway = Arc::new(EgressGatewayService::new(
+            self.storage.clone(),
+            self.vault.clone(),
+        ));
         self
     }
 
@@ -185,6 +194,15 @@ impl AppState {
 
     pub fn with_vault_service(mut self, vault: Arc<VaultService>) -> Self {
         self.vault = vault;
+        self.egress_gateway = Arc::new(EgressGatewayService::new(
+            self.storage.clone(),
+            self.vault.clone(),
+        ));
+        self
+    }
+
+    pub fn with_egress_gateway(mut self, egress_gateway: Arc<EgressGatewayService>) -> Self {
+        self.egress_gateway = egress_gateway;
         self
     }
 
@@ -605,6 +623,12 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/acp/registry", get(list_acp_registry))
         .route("/v1/bonds/server-tools/invoke", post(invoke_server_tool))
+        .route("/v1/oma/egress/resolve", post(egress::resolve_egress_host))
+        .route("/v1/oma/egress/sign", post(egress::sign_egress_leaf))
+        .route(
+            "/v1/oma/egress/forward",
+            post(egress::forward_egress_request),
+        )
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
