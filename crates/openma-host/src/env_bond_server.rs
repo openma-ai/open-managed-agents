@@ -12,23 +12,69 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use openma_core::bonds::{EnvironmentBondRequest, EnvironmentBondResponse};
+use openma_core::egress::{
+    DEFAULT_WORKER_AUTH_MAX_SKEW_MS, UnsupportedLimitedNetworkingMode, WorkerChannelKeyMaterial,
+    WorkerChannelVaultRef, WorkerRpcAuthVerdict, verify_worker_rpc_headers,
+};
+use openma_core::generated::worker_vault_channel_v1 as wvc;
 use openma_core::pomdp::{Action, ActionEffectClass, Observation};
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::auth::base64url_decode;
 use crate::generated::environment_bond_lease_v1::{
     EffectOutcome, Input, InstanceState, Machine, OpaqueTypes,
 };
+use crate::generated::worker_vault_channel_v1_tokio as wvc_tokio;
 use crate::ports::{EnvironmentBondFactory, EnvironmentSession, SandboxEgressAttachment};
+use crate::vault::VaultService;
+
+const MAX_REPLAY_NONCES: usize = 4096;
+
+/// Pluggable Vault-backed Worker <-> Control Plane HMAC-SHA256 authentication verifier (`INV-S34`, `INV-SEC7`).
+#[derive(Clone)]
+pub enum WorkerAuthVerifier {
+    /// Unauthenticated local unit-test mode (never use on exposed networks!).
+    Disabled,
+    /// Live Vault DEK-envelope lookup on every request: instant revocation & zero-downtime rotation!
+    VaultBacked {
+        vault: Arc<VaultService>,
+        vault_ref: WorkerChannelVaultRef,
+    },
+    /// Standalone remote worker key provisioned from Vault (updatable in-memory on rotation).
+    StaticKey(Arc<RwLock<WorkerChannelKeyMaterial>>),
+}
+
+struct WorkerChannelAuthPort {
+    verdict_ok: bool,
+}
+
+impl wvc_tokio::WorkerVaultChannelAsyncPort for WorkerChannelAuthPort {
+    async fn execute<'a>(
+        &'a self,
+        effect: wvc::Effect,
+        _state: &'a wvc::WorkerVaultChannel,
+    ) -> wvc::EffectOutcome {
+        match effect {
+            wvc::Effect::BindVaultWorkerKey => wvc::EffectOutcome::BindVaultWorkerKeyOk(true),
+            wvc::Effect::RotateVaultWorkerKey => wvc::EffectOutcome::RotateVaultWorkerKeyOk(true),
+            wvc::Effect::VerifySignedRpc { .. } => {
+                wvc::EffectOutcome::VerifySignedRpcOk(self.verdict_ok)
+            }
+            wvc::Effect::RevokeVaultWorkerKey => wvc::EffectOutcome::RevokeVaultWorkerKeyOk(true),
+            wvc::Effect::ReconcileChannelState => wvc::EffectOutcome::ReconcileChannelStateOk(true),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct ServerLeaseOpaques;
@@ -52,6 +98,9 @@ pub struct EnvBondServerState {
     factory: Arc<dyn EnvironmentBondFactory>,
     instances: Arc<Mutex<BTreeMap<String, ManagedEnvInstance>>>,
     seq: Arc<AtomicU64>,
+    worker_auth: WorkerAuthVerifier,
+    max_skew_ms: i64,
+    replay_nonces: Arc<Mutex<BTreeMap<String, i64>>>,
 }
 
 impl EnvBondServerState {
@@ -61,12 +110,161 @@ impl EnvBondServerState {
             factory,
             instances: Arc::new(Mutex::new(BTreeMap::new())),
             seq: Arc::new(AtomicU64::new(1)),
+            worker_auth: WorkerAuthVerifier::Disabled,
+            max_skew_ms: DEFAULT_WORKER_AUTH_MAX_SKEW_MS,
+            replay_nonces: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// Binds live Vault-sealed `worker_hmac` authentication on every `POST /v1/env-bond` RPC (`INV-S34`, `INV-SEC7`).
+    pub fn with_vault_worker_auth(
+        mut self,
+        vault: Arc<VaultService>,
+        vault_ref: WorkerChannelVaultRef,
+    ) -> Self {
+        self.worker_auth = WorkerAuthVerifier::VaultBacked { vault, vault_ref };
+        self
+    }
+
+    /// Binds a Vault-provisioned HMAC key for standalone remote workers without direct DB access.
+    pub fn with_static_worker_hmac_key(mut self, key: WorkerChannelKeyMaterial) -> Self {
+        self.worker_auth = WorkerAuthVerifier::StaticKey(Arc::new(RwLock::new(key)));
+        self
     }
 
     fn next_instance_id(&self) -> String {
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         format!("env_rust_{n}")
+    }
+
+    async fn verify_incoming_worker_auth(
+        &self,
+        headers: &HeaderMap,
+        raw_body: &[u8],
+    ) -> Result<(), (StatusCode, &'static str, String)> {
+        let key = match &self.worker_auth {
+            WorkerAuthVerifier::Disabled => return Ok(()),
+            WorkerAuthVerifier::VaultBacked { vault, vault_ref } => vault
+                .resolve_worker_hmac_key(vault_ref)
+                .await
+                .map_err(|e| (StatusCode::UNAUTHORIZED, "WORKER_VAULT_REVOKED", e))?,
+            WorkerAuthVerifier::StaticKey(lock) => lock.read().await.clone(),
+        };
+
+        let mut hdr_map = BTreeMap::new();
+        for (k, v) in headers {
+            if let Ok(s) = v.to_str() {
+                hdr_map.insert(k.as_str().to_string(), s.to_string());
+            }
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let verdict = verify_worker_rpc_headers(
+            &key,
+            &hdr_map,
+            "POST",
+            "/v1/env-bond",
+            raw_body,
+            now_ms,
+            self.max_skew_ms,
+        );
+
+        let (auth_check, nonce_opt, err_detail) = match &verdict {
+            WorkerRpcAuthVerdict::ValidActive { nonce, .. }
+            | WorkerRpcAuthVerdict::ValidGrace { nonce, .. } => {
+                // Bounded replay-nonce check (fail-closed on duplicate nonce within window!)
+                let mut seen = self.replay_nonces.lock().await;
+                let cutoff = now_ms.saturating_sub(self.max_skew_ms.saturating_mul(2));
+                seen.retain(|_, ts| *ts >= cutoff);
+                if seen.contains_key(nonce) {
+                    (
+                        wvc::AuthCheck::ReplayedNonce,
+                        None,
+                        Some((
+                            StatusCode::UNAUTHORIZED,
+                            "WORKER_AUTH_REPLAY",
+                            "replayed worker auth nonce rejected".to_string(),
+                        )),
+                    )
+                } else {
+                    if seen.len() >= MAX_REPLAY_NONCES
+                        && let Some(oldest) = seen.keys().next().cloned()
+                    {
+                        seen.remove(&oldest);
+                    }
+                    seen.insert(nonce.clone(), now_ms);
+                    (verdict.to_ilvm_auth_check(), Some(nonce.clone()), None)
+                }
+            }
+            WorkerRpcAuthVerdict::ExpiredOrSkew(msg) => (
+                wvc::AuthCheck::ExpiredOrSkew,
+                None,
+                Some((StatusCode::UNAUTHORIZED, "WORKER_AUTH_EXPIRED", msg.clone())),
+            ),
+            WorkerRpcAuthVerdict::BadSignature(msg) => (
+                wvc::AuthCheck::BadSignature,
+                None,
+                Some((StatusCode::UNAUTHORIZED, "WORKER_AUTH_INVALID", msg.clone())),
+            ),
+        };
+
+        // Drive Ring 0 ILVM `worker_vault_channel_v1_tokio` (`FailFast`) on every authenticated hop!
+        let mut fsm = wvc::Machine::new();
+        let port = WorkerChannelAuthPort {
+            verdict_ok: nonce_opt.is_some(),
+        };
+        let tier = self
+            .factory
+            .egress_capabilities()
+            .to_ilvm_tier(UnsupportedLimitedNetworkingMode::FailClosed);
+        let _ = wvc_tokio::drive_tokio(
+            &mut fsm,
+            wvc::Input::StartBindChannel { tier },
+            &port,
+            8,
+            wvc::OnViolation::FailFast,
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ILVM_WORKER_CHANNEL_ERROR",
+                e.to_string(),
+            )
+        })?;
+        let dispatch = wvc_tokio::drive_tokio(
+            &mut fsm,
+            wvc::Input::StartDispatchSignedRpc {
+                policy: wvc::RequestedPolicy::Unrestricted,
+                check: auth_check,
+            },
+            &port,
+            8,
+            wvc::OnViolation::FailFast,
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ILVM_WORKER_CHANNEL_ERROR",
+                e.to_string(),
+            )
+        })?;
+
+        if let Some(err) = err_detail {
+            return Err(err);
+        }
+        if !matches!(dispatch.finished, Some(Ok(()))) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "WORKER_AUTH_REJECTED",
+                "ILVM worker channel rejected unauthenticated RPC".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -80,13 +278,16 @@ pub fn build_env_bond_router(state: EnvBondServerState) -> Router {
 async fn healthz(State(state): State<EnvBondServerState>) -> impl IntoResponse {
     let native = state.factory.sandbox_native_available();
     let bk = state.factory.buildkit_available();
+    let egress_caps = state.factory.egress_capabilities();
     Json(json!({
         "status": "ok",
         "runtime": "openma-host-env-bond",
         "provider": state.provider_name,
         "ilvm_protocol": "environment_bond_lease_v1",
+        "worker_vault_auth": !matches!(state.worker_auth, WorkerAuthVerifier::Disabled),
         "sandbox_native_available": native,
         "buildkit_available": bk,
+        "egress_capabilities": egress_caps,
         "capabilities": {
             "sandbox_native_bake": native,
             "buildkit": bk,
@@ -139,8 +340,22 @@ fn drive_sync_ok(
 
 async fn handle_env_op(
     State(state): State<EnvBondServerState>,
-    Json(req): Json<EnvironmentBondRequest>,
+    headers: HeaderMap,
+    raw_body: Bytes,
 ) -> Response {
+    if let Err((status, code, msg)) = state.verify_incoming_worker_auth(&headers, &raw_body).await {
+        return rejected(status, code, msg);
+    }
+    let req: EnvironmentBondRequest = match serde_json::from_slice(&raw_body) {
+        Ok(r) => r,
+        Err(err) => {
+            return rejected(
+                StatusCode::BAD_REQUEST,
+                "INVALID_JSON",
+                format!("malformed EnvironmentBondRequest JSON: {err}"),
+            );
+        }
+    };
     match req {
         EnvironmentBondRequest::ResolveLayerStack { plan, .. } => {
             match state.factory.materialize_layer_plan(&plan).await {
@@ -164,15 +379,20 @@ async fn handle_env_op(
             session_id,
             layer_plan,
             network_policy,
+            compiled_firewall,
             egress_env,
             ..
         } => {
             let instance_id = state.next_instance_id();
             let mut fsm = Machine::<ServerLeaseOpaques>::with_opaques();
 
-            let egress_att = if network_policy.is_some() || !egress_env.is_empty() {
+            let egress_att = if network_policy.is_some()
+                || compiled_firewall.is_some()
+                || !egress_env.is_empty()
+            {
                 Some(SandboxEgressAttachment {
                     network_policy,
+                    compiled_firewall: compiled_firewall.map(|b| *b),
                     egress_env,
                 })
             } else {

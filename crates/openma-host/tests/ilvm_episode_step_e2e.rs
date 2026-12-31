@@ -516,6 +516,7 @@ async fn native_rust_env_bond_http_server_enforces_ilvm_cri_csi_and_epoch_fencin
             layer_plan: None,
             resolved_artifact_ref: None,
             network_policy: None,
+            compiled_firewall: None,
             egress_env: Default::default(),
         })
         .send()

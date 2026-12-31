@@ -29,6 +29,9 @@ async function resolveAdapter() {
       return new DockerSandboxAdapter({
         defaultImage: process.env.ENV_BOND_DOCKER_IMAGE || "ubuntu:24.04",
         useBuildx: process.env.ENV_BOND_DOCKER_BUILDX === "1",
+        isolatedNetwork: process.env.ENV_BOND_DOCKER_ISOLATED_NETWORK || "",
+        unsupportedLimitedNetworking:
+          process.env.OPENMA_UNSUPPORTED_LIMITED_NETWORKING || "fail_closed",
       });
     case "mabox": {
       const baseUrl = process.env.MABOX_API_URL;
@@ -72,12 +75,20 @@ async function resolveAdapter() {
 }
 
 const adapter = await resolveAdapter();
-const srv = await startNodeEnvBondServer({ adapter, host, port });
+const workerAuth = process.env.OPENMA_WORKER_HMAC_KEY
+  ? {
+      signingKey: process.env.OPENMA_WORKER_HMAC_KEY.trim(),
+      previousSigningKey: process.env.OPENMA_WORKER_HMAC_PREV_KEY?.trim() || undefined,
+    }
+  : null;
+const srv = await startNodeEnvBondServer({ adapter, workerAuth, host, port });
 console.log(
   JSON.stringify({
     event: "env_bond_ts_ready",
     url: srv.url,
     provider: adapter.providerName,
+    worker_vault_auth: Boolean(workerAuth),
+    egress_capabilities: adapter.egressCapabilities ?? {},
     capabilities: adapter.capabilities ?? {},
   }),
 );

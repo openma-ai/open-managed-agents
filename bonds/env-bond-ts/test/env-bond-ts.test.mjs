@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import test from "node:test";
 import {
   DaytonaSandboxAdapter,
@@ -484,13 +485,34 @@ test("Sandbox-Native Image Baking (E2B Template.build + Daytona snapshot.create 
   }
 });
 
-test("DockerSandboxAdapter enforces --network none for offline, host.docker.internal proxy rewrite for limited, native bake, and docker commit snapshots", async () => {
+test("DockerSandboxAdapter enforces --network none for offline, isolated --internal network for limited (fail-closed on bare bridge), native bake, and docker commit snapshots", async () => {
+  // Rejects insecure bridge/host as isolatedNetwork loudly!
+  assert.throws(() => new DockerSandboxAdapter({ isolatedNetwork: "bridge" }));
+  assert.throws(() => new DockerSandboxAdapter({ isolatedNetwork: "host" }));
+
+  // Without isolatedNetwork, DockerSandboxAdapter MUST fail closed on limited networking!
+  const bareAdapter = new DockerSandboxAdapter({
+    runner: async () => ({ stdout: "cid_never", stderr: "" }),
+  });
+  assert.equal(bareAdapter.egressCapabilities.enforcement, "unsupported");
+  assert.equal(bareAdapter.egressCapabilities.supports_airgapped, true);
+  assert.throws(
+    () =>
+      bareAdapter.buildRunArgs({
+        containerName: "oma-sb-fail",
+        image: "ubuntu:24.04",
+        networkPolicy: { type: "limited", allowed_hosts: ["api.github.com"] },
+      }),
+    /limited_egress_unsupported/,
+  );
+
   const calls = [];
   const adapter = new DockerSandboxAdapter({
     dockerBin: "docker",
     defaultImage: "ubuntu:24.04",
     repoPrefix: "openma-test",
     useBuildx: true,
+    isolatedNetwork: "openma-isolated",
     runner: async (bin, args) => {
       calls.push([bin, args]);
       if (args[0] === "run") return { stdout: "cid_abc123\n", stderr: "" };
@@ -530,6 +552,8 @@ test("DockerSandboxAdapter enforces --network none for offline, host.docker.inte
     assert.equal(limitedProv.status, 200);
     const runLimited = calls.find(([, a]) => a[0] === "run");
     assert.ok(runLimited, "docker run must be invoked");
+    const limNetIdx = runLimited[1].indexOf("--network");
+    assert.ok(limNetIdx >= 0 && runLimited[1][limNetIdx + 1] === "openma-isolated");
     assert.ok(runLimited[1].includes("--add-host"));
     assert.ok(runLimited[1].includes("host.docker.internal:host-gateway"));
     assert.ok(runLimited[1].includes("HTTP_PROXY=http://host.docker.internal:49999"));
@@ -538,7 +562,6 @@ test("DockerSandboxAdapter enforces --network none for offline, host.docker.inte
         "OPENMA_EGRESS_GATEWAY_URL=http://host.docker.internal:49999/_openma_egress/forward",
       ),
     );
-    assert.ok(!runLimited[1].includes("--network"));
 
     // Claim + writeFile + readFile + exec + snapshot + destroy
     const instId = limitedProv.body.instance_id;
@@ -799,4 +822,154 @@ test("transpileDockerfileToMaboxTemplate parses FROM/ENV/WORKDIR/RUN/COPY determ
   assert.equal(t1.steps[1].kind, "workdir");
   assert.equal(t1.steps[2].kind, "run");
   assert.match(t1.steps[2].cmd, /apt-get install -y curl/);
+});
+
+test("env-bond-ts enforces Vault-backed HMAC-SHA256 worker auth, dual-key rotation, replay guard, and native IP whitelist across Mabox/E2B/Daytona", async () => {
+  // 1. Vault HMAC-SHA256 worker auth + replay + dual-key rotation
+  const keyV1 = "ts_worker_vault_hmac_secret_v1_0001";
+  const keyV2 = "ts_worker_vault_hmac_secret_v2_0002";
+  let activeKey = { signingKey: keyV1, previousSigningKey: undefined };
+  const srv = await startNodeEnvBondServer({
+    adapter: new InMemorySandboxAdapter("vault-auth-sim"),
+    workerAuth: { resolveKey: async () => activeKey },
+  });
+  const signPost = (bodyObj, secret, nonce, ts = Date.now()) => {
+    const raw = JSON.stringify(bodyObj);
+    const bodyHash = createHash("sha256").update(Buffer.from(raw, "utf8")).digest("hex");
+    const payload = `${ts}\n${nonce}\nPOST\n/v1/env-bond\n${bodyHash}`;
+    const sig = createHmac("sha256", Buffer.from(secret, "utf8"))
+      .update(Buffer.from(payload, "utf8"))
+      .digest("hex");
+    return {
+      raw,
+      headers: {
+        "content-type": "application/json",
+        "x-openma-worker-auth": "v1",
+        "x-openma-worker-timestamp": String(ts),
+        "x-openma-worker-nonce": nonce,
+        "x-openma-worker-signature": sig,
+      },
+    };
+  };
+  try {
+    const health = await fetch(`${srv.url}/healthz`).then((r) => r.json());
+    assert.equal(health.worker_vault_auth, true);
+    assert.equal(health.egress_capabilities.enforcement, "unsupported");
+
+    const op = { op: "provision", template_id: "default", workspace_id: "ws_1", session_id: "s_1", mount_memory_stores: [] };
+    // Unauthenticated rejected 401
+    const unauth = await postOp(srv.url, op);
+    assert.equal(unauth.status, 401);
+    assert.equal(unauth.body.code, "WORKER_AUTH_INVALID");
+
+    // Signed v1 succeeds
+    const signed1 = signPost(op, keyV1, "ts_nonce_0123456789abcdef");
+    const ok1 = await fetch(`${srv.url}/v1/env-bond`, {
+      method: "POST",
+      headers: signed1.headers,
+      body: signed1.raw,
+    });
+    assert.equal(ok1.status, 200);
+
+    // Exact replay rejected 401 WORKER_AUTH_REPLAY
+    const replay = await fetch(`${srv.url}/v1/env-bond`, {
+      method: "POST",
+      headers: signed1.headers,
+      body: signed1.raw,
+    });
+    assert.equal(replay.status, 401);
+    assert.equal((await replay.json()).code, "WORKER_AUTH_REPLAY");
+
+    // Dual-key rotation accepts both grace v1 and active v2
+    activeKey = { signingKey: keyV2, previousSigningKey: keyV1 };
+    const grace = signPost(op, keyV1, "ts_nonce_grace_0123456789");
+    assert.equal(
+      (await fetch(`${srv.url}/v1/env-bond`, { method: "POST", headers: grace.headers, body: grace.raw })).status,
+      200,
+    );
+    const active = signPost(op, keyV2, "ts_nonce_active_012345678");
+    assert.equal(
+      (await fetch(`${srv.url}/v1/env-bond`, { method: "POST", headers: active.headers, body: active.raw })).status,
+      200,
+    );
+  } finally {
+    await srv.close();
+  }
+
+  // 2. Native IP whitelist & fail-closed offline on Mabox, E2B, Daytona
+  const maboxNetCalls = [];
+  const maboxAdapter = new MaboxSandboxAdapter({
+    client: {
+      create: async (opts) => { maboxNetCalls.push(opts.network); return { sandboxId: "mb_ip_1" }; },
+      fork: async () => ({ sandboxId: "mb_f" }),
+      checkpoint: async () => ({ checkpointId: "cp" }),
+      exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      destroy: async () => {},
+    },
+  });
+  assert.equal(maboxAdapter.egressCapabilities.supports_ip_whitelist, true);
+  await maboxAdapter.createInstance({
+    instanceId: "i_off",
+    networkPolicy: { type: "offline" },
+  });
+  assert.equal(maboxNetCalls[0].default_egress, "Deny", "Mabox offline MUST send default_egress=Deny");
+  assert.equal(maboxNetCalls[0].mode, "airgapped");
+
+  await maboxAdapter.createInstance({
+    instanceId: "i_ip",
+    compiledFirewall: {
+      policy_type: "limited",
+      airgapped: false,
+      allowed_hosts: ["api.github.com"],
+      allowed_cidrs: ["203.0.113.0/24"],
+      use_ip_whitelist: true,
+    },
+  });
+  assert.equal(maboxNetCalls[1].default_egress, "Deny");
+  assert.deepEqual(maboxNetCalls[1].allowed_hosts, ["api.github.com"]);
+  assert.deepEqual(maboxNetCalls[1].rules, [
+    { direction: "Egress", action: "Allow", cidr: "203.0.113.0/24" },
+  ]);
+
+  const e2bCalls = [];
+  const e2bAdapter = new E2BSandboxAdapter({
+    sdk: {
+      Sandbox: {
+        create: async (_tpl, opts) => { e2bCalls.push(opts); return { sandboxId: "e2b_ip_1", kill: async () => {} }; },
+      },
+    },
+  });
+  assert.equal(e2bAdapter.egressCapabilities.supports_ip_whitelist, true);
+  await e2bAdapter.createInstance({
+    instanceId: "e_ip",
+    compiledFirewall: {
+      policy_type: "limited",
+      airgapped: false,
+      allowed_hosts: [],
+      allowed_cidrs: ["203.0.113.0/24"],
+      use_ip_whitelist: true,
+    },
+    egressEnv: { HTTP_PROXY: "http://openma:tok@127.0.0.1:9999" },
+  });
+  assert.deepEqual(e2bCalls[0].network, { allowOut: ["203.0.113.0/24"], denyOut: ["0.0.0.0/0"] });
+  assert.equal(e2bCalls[0].envs.HTTP_PROXY, "http://openma:tok@127.0.0.1:9999");
+
+  const daytonaCalls = [];
+  const daytonaAdapter = new DaytonaSandboxAdapter({
+    client: {
+      create: async (opts) => { daytonaCalls.push(opts); return { id: "dt_ip_1", delete: async () => {} }; },
+    },
+  });
+  assert.equal(daytonaAdapter.egressCapabilities.supports_ip_whitelist, true);
+  await daytonaAdapter.createInstance({
+    instanceId: "d_ip",
+    compiledFirewall: {
+      policy_type: "limited",
+      airgapped: false,
+      allowed_hosts: [],
+      allowed_cidrs: ["203.0.113.10/32", "198.51.100.0/24"],
+      use_ip_whitelist: true,
+    },
+  });
+  assert.equal(daytonaCalls[0].networkAllowList, "203.0.113.10/32,198.51.100.0/24");
 });

@@ -79,10 +79,12 @@ pub struct MaterializedLayerSummary {
     pub single_flight_joins: usize,
 }
 
-/// Optional zero-secret Egress networking & proxy environment attached to a provisioned sandbox (`INV-SEC4`).
+/// Optional zero-secret Egress networking, compiled IP/host firewall, & proxy environment attached
+/// to a provisioned sandbox (`INV-SEC4`, `INV-SEC7`).
 #[derive(Debug, Clone, Default)]
 pub struct SandboxEgressAttachment {
     pub network_policy: Option<openma_core::egress::EnvironmentNetworkPolicy>,
+    pub compiled_firewall: Option<openma_core::egress::CompiledSandboxFirewall>,
     pub egress_env: BTreeMap<String, String>,
 }
 
@@ -105,6 +107,13 @@ pub trait EnvironmentBondFactory: Send + Sync {
     /// (`BuildKitFirst` falls back transparently to `SandboxNative` / `Snapshot` when `false`).
     fn buildkit_available(&self) -> bool {
         false
+    }
+
+    /// Reports honest sandbox-layer network egress enforcement capabilities (`INV-SEC7`):
+    /// whether the underlying sandbox enforces a non-bypassable firewall, host allowlist,
+    /// IP/CIDR whitelist, or airgapped mode. Defaults strictly to `Unsupported` (fail-closed!).
+    fn egress_capabilities(&self) -> openma_core::egress::SandboxEgressCapabilities {
+        openma_core::egress::SandboxEgressCapabilities::default()
     }
 
     /// Provisions & claims a sandbox session using an optional strategy-driven BuildKit/Snapshot

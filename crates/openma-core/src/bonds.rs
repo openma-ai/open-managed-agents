@@ -95,6 +95,8 @@ pub enum EnvironmentBondRequest {
         #[serde(default)]
         network_policy: Option<crate::egress::EnvironmentNetworkPolicy>,
         #[serde(default)]
+        compiled_firewall: Option<Box<crate::egress::CompiledSandboxFirewall>>,
+        #[serde(default)]
         egress_env: BTreeMap<String, String>,
     },
     ClaimLease {

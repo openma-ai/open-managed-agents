@@ -23,4 +23,5 @@ pub mod thread_compaction_v1_tokio;
 pub mod thread_wakeup_scheduler_v1_tokio;
 pub mod tunnel_lifecycle_v1_tokio;
 pub mod vault_credential_rotation_v1_tokio;
+pub mod worker_vault_channel_v1_tokio;
 pub mod workflow_run_v1_tokio;

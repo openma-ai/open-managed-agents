@@ -125,6 +125,19 @@ pub enum CredentialSecret {
         #[serde(default)]
         scope: Option<String>,
     },
+    /// Vault-sealed HMAC-SHA256 signing keypair for zero-plaintext Worker <-> Control Plane
+    /// authenticated RPC channels (`INV-S34`, `INV-SEC7`), supporting dual-key zero-downtime rotation.
+    WorkerHmac {
+        signing_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_signing_key: Option<String>,
+        #[serde(default = "default_worker_key_version")]
+        key_version: u64,
+    },
+}
+
+const fn default_worker_key_version() -> u64 {
+    1
 }
 
 impl fmt::Debug for CredentialSecret {
@@ -146,6 +159,16 @@ impl fmt::Debug for CredentialSecret {
                 .field("expires_at_ms", expires_at_ms)
                 .field("scope", scope)
                 .field("tokens", &"[REDACTED]")
+                .finish(),
+            Self::WorkerHmac {
+                key_version,
+                previous_signing_key,
+                ..
+            } => f
+                .debug_struct("CredentialSecret::WorkerHmac")
+                .field("key_version", key_version)
+                .field("has_previous_key", &previous_signing_key.is_some())
+                .field("signing_key", &"[REDACTED]")
                 .finish(),
         }
     }
@@ -232,8 +255,37 @@ impl CredentialSecret {
                     scope: raw.get("scope").and_then(|v| v.as_str()).map(str::to_string),
                 })
             }
+            "worker_hmac" | "worker_auth" => {
+                let signing_key = raw
+                    .get("signing_key")
+                    .or_else(|| raw.get("secret"))
+                    .or_else(|| raw.get("token"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.len() >= 16)
+                    .ok_or_else(|| {
+                        VaultCryptoError::InvalidSecret(
+                            "worker_hmac requires `signing_key` (at least 16 chars)".into(),
+                        )
+                    })?
+                    .to_string();
+                let previous_signing_key = raw
+                    .get("previous_signing_key")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let key_version = raw
+                    .get("key_version")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .max(1);
+                Ok(Self::WorkerHmac {
+                    signing_key,
+                    previous_signing_key,
+                    key_version,
+                })
+            }
             other => Err(VaultCryptoError::InvalidSecret(format!(
-                "unsupported credential kind `{other}` (expected bearer, static_headers, or oauth2)"
+                "unsupported credential kind `{other}` (expected bearer, static_headers, oauth2, or worker_hmac)"
             ))),
         }
     }
@@ -254,6 +306,10 @@ impl CredentialSecret {
                 if !access_token.is_empty() {
                     out.insert("Authorization".to_string(), format!("Bearer {access_token}"));
                 }
+            }
+            Self::WorkerHmac { .. } => {
+                // Worker HMAC keys are strictly used for per-request HMAC-SHA256 signing,
+                // never exported as static raw Authorization headers.
             }
         }
         out

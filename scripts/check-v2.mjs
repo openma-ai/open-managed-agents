@@ -265,6 +265,24 @@ const PROTOCOLS = [
     ],
   },
   {
+    spec: "spec/protocols/bonds/worker_vault_channel.ilvm",
+    emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::worker_vault_channel_v1"],
+    files: [
+      {
+        committed: "crates/openma-core/src/generated/worker_vault_channel_v1.rs",
+        generatedFile: "worker_vault_channel_v1.rs",
+      },
+      {
+        committed: "crates/openma-host/src/generated/worker_vault_channel_v1_tokio.rs",
+        generatedFile: "worker_vault_channel_v1_tokio.rs",
+      },
+      {
+        committed: "deploy/shared/generated/worker_vault_channel_v1.ts",
+        generatedFile: "worker_vault_channel_v1.ts",
+      },
+    ],
+  },
+  {
     spec: "spec/protocols/bonds/harbor_eval_trial.ilvm",
     emitArgs: ["--emit", "rust,ts", "--adapter", "tokio", "--core-import", "openma_core::generated::harbor_eval_trial_v1"],
     files: [
@@ -777,6 +795,20 @@ function checkIlvmZeroDrift() {
       "spec/protocols/kernel/vault_credential_rotation.ilvm",
       120000,
       "(!a.sandbox_saw_raw_secret && !a.forwarded_to_wrong_host && !a.connected_private_ip) && (!b.plaintext_exposed && ((b.status == Revoked) => !b.dek_sealed))",
+    );
+    runComposeProof(
+      "OuterBond: WorkerVaultChannel x SandboxEgressGateway",
+      "spec/protocols/bonds/worker_vault_channel.ilvm",
+      "spec/protocols/bonds/sandbox_egress_gateway.ilvm",
+      260000,
+      "(!a.plaintext_in_config && !a.unauth_rpc_accepted && !a.replay_accepted && !a.unsupported_limited_bypassed) && (!b.sandbox_saw_raw_secret && !b.connected_private_ip)",
+    );
+    runComposeProof(
+      "OuterBond: WorkerVaultChannel x VaultCredentialRotation",
+      "spec/protocols/bonds/worker_vault_channel.ilvm",
+      "spec/protocols/kernel/vault_credential_rotation.ilvm",
+      200000,
+      "(!a.plaintext_in_config && ((a.phase == Revoked) => !a.vault_sealed)) && (!b.plaintext_exposed && ((b.status == Revoked) => !b.dek_sealed))",
     );
     runComposeProof(
       "OuterBond: SandboxEgressGateway x EnvironmentBondLease",

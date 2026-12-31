@@ -17,6 +17,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use openma_core::acp_harness::resolve_environment_acp_install;
+use openma_core::egress::EnvironmentNetworkPolicy;
 use openma_core::env_layers::{
     EnvLayerPlanRequest, EnvLayerStackPlan, EnvPackagesSpec, EnvPrepBackend, EnvPrepStrategy,
     EnvironmentBuildRecord, EnvironmentBuildStatus, GithubRepoLayerInput, SanitizedGithubRepoRef,
@@ -98,6 +99,9 @@ pub(super) async fn create_environment(
     } else {
         req.config
     };
+    if let Err(err) = EnvironmentNetworkPolicy::try_from_environment_config(&env_config) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_request", &err);
+    }
     let metadata = if req.metadata.is_object() {
         req.metadata
     } else {
@@ -223,6 +227,9 @@ pub(super) async fn update_environment(
             obj.insert("description".to_string(), serde_json::json!(desc));
         }
         if let Some(cfg) = req.config {
+            if let Err(err) = EnvironmentNetworkPolicy::try_from_environment_config(&cfg) {
+                return json_error(StatusCode::BAD_REQUEST, "invalid_request", &err);
+            }
             if let Some(ep) = cfg.get("type").and_then(|v| v.as_str()) {
                 bond.endpoint = ep.to_string();
             }

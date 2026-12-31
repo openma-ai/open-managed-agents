@@ -131,6 +131,12 @@ export class E2BSandboxAdapter {
       buildkit: false,
       nativeSnapshot: true,
     };
+    this.egressCapabilities = {
+      enforcement: "enforced",
+      supports_host_allowlist: false,
+      supports_ip_whitelist: true,
+      supports_airgapped: true,
+    };
     this.sandboxNativeAvailable = this.capabilities.sandboxNativeBake;
     this.buildkitAvailable = false;
     /** @type {Map<string, any>} */
@@ -245,25 +251,60 @@ export class E2BSandboxAdapter {
     }
   }
 
-  async #bootFromArtifact(resolvedArtifactRef, fallbackTemplate) {
+  async #bootFromArtifact(resolvedArtifactRef, fallbackTemplate, extraOpts = {}) {
+    const createOpts = { apiKey: this.apiKey, ...extraOpts };
     if (resolvedArtifactRef?.startsWith("e2b-snapshot://")) {
       const snapshotId = resolvedArtifactRef.slice("e2b-snapshot://".length);
       if (typeof this.sdk.Sandbox.createFromSnapshot === "function") {
-        return this.sdk.Sandbox.createFromSnapshot(snapshotId, { apiKey: this.apiKey });
+        return this.sdk.Sandbox.createFromSnapshot(snapshotId, createOpts);
       }
-      return this.sdk.Sandbox.create(snapshotId, { apiKey: this.apiKey });
+      return this.sdk.Sandbox.create(snapshotId, createOpts);
     }
     if (resolvedArtifactRef?.startsWith("e2b-template://")) {
       const tplId = resolvedArtifactRef.slice("e2b-template://".length);
-      return this.sdk.Sandbox.create(tplId, { apiKey: this.apiKey });
+      return this.sdk.Sandbox.create(tplId, createOpts);
     }
-    return this.sdk.Sandbox.create(fallbackTemplate || this.defaultTemplate, { apiKey: this.apiKey });
+    return this.sdk.Sandbox.create(fallbackTemplate || this.defaultTemplate, createOpts);
   }
 
-  async createInstance({ instanceId, templateId, resolvedArtifactRef }) {
-    const sb = await this.#bootFromArtifact(resolvedArtifactRef, templateId);
+  async createInstance({
+    instanceId,
+    templateId,
+    resolvedArtifactRef,
+    networkPolicy,
+    compiledFirewall,
+    egressEnv,
+  }) {
+    const extraOpts = {};
+    const netType = String(compiledFirewall?.policy_type ?? networkPolicy?.type ?? "unrestricted").toLowerCase();
+    const cidrs = Array.isArray(compiledFirewall?.allowed_cidrs)
+      ? compiledFirewall.allowed_cidrs.filter(Boolean)
+      : Array.isArray(networkPolicy?.allowed_ips)
+        ? networkPolicy.allowed_ips.filter(Boolean)
+        : [];
+    if (netType === "offline" || compiledFirewall?.airgapped) {
+      extraOpts.allowInternetAccess = false;
+      extraOpts.network = { denyOut: ["0.0.0.0/0"] };
+    } else if (netType === "limited") {
+      // E2B native non-bypassable firewall enforces CIDR/IP whitelists (`allowOut` + `denyOut: 0.0.0.0/0`)
+      extraOpts.network = {
+        allowOut: cidrs,
+        denyOut: ["0.0.0.0/0"],
+      };
+    }
+    if (egressEnv && typeof egressEnv === "object" && Object.keys(egressEnv).length > 0 && netType !== "offline") {
+      extraOpts.envs = { ...egressEnv };
+    }
+    const sb = await this.#bootFromArtifact(resolvedArtifactRef, templateId, extraOpts);
     this.instances.set(instanceId, sb);
-    return { metadata: { provider: "e2b", sandboxId: sb.sandboxId ?? sb.id, resolvedArtifactRef } };
+    return {
+      metadata: {
+        provider: "e2b",
+        sandboxId: sb.sandboxId ?? sb.id,
+        resolvedArtifactRef,
+        network: extraOpts.network ?? null,
+      },
+    };
   }
 
   async execCommand(instanceId, command, timeoutMs) {
@@ -336,6 +377,12 @@ export class DaytonaSandboxAdapter {
       buildkit: false,
       nativeSnapshot: typeof this.client.snapshot?.create === "function",
     };
+    this.egressCapabilities = {
+      enforcement: "enforced",
+      supports_host_allowlist: false,
+      supports_ip_whitelist: true,
+      supports_airgapped: true,
+    };
     this.sandboxNativeAvailable = this.capabilities.sandboxNativeBake;
     this.buildkitAvailable = false;
     /** @type {Map<string, any>} */
@@ -373,7 +420,16 @@ export class DaytonaSandboxAdapter {
     return this.bakeNativeLayer(args);
   }
 
-  async createInstance({ instanceId, templateId, workspaceId, sessionId, resolvedArtifactRef }) {
+  async createInstance({
+    instanceId,
+    templateId,
+    workspaceId,
+    sessionId,
+    resolvedArtifactRef,
+    networkPolicy,
+    compiledFirewall,
+    egressEnv,
+  }) {
     const createOpts = {
       labels: { workspaceId, sessionId },
     };
@@ -383,6 +439,24 @@ export class DaytonaSandboxAdapter {
       createOpts.image = resolvedArtifactRef.slice("oci://".length);
     } else if (templateId) {
       createOpts.image = templateId;
+    }
+    const netType = String(compiledFirewall?.policy_type ?? networkPolicy?.type ?? "unrestricted").toLowerCase();
+    const cidrs = Array.isArray(compiledFirewall?.allowed_cidrs)
+      ? compiledFirewall.allowed_cidrs.filter(Boolean)
+      : Array.isArray(networkPolicy?.allowed_ips)
+        ? networkPolicy.allowed_ips.filter(Boolean)
+        : [];
+    if (netType === "offline" || compiledFirewall?.airgapped) {
+      createOpts.networkBlockAll = true;
+    } else if (netType === "limited") {
+      if (cidrs.length > 0) {
+        createOpts.networkAllowList = cidrs.join(",");
+      } else {
+        createOpts.networkBlockAll = true;
+      }
+    }
+    if (egressEnv && typeof egressEnv === "object" && Object.keys(egressEnv).length > 0 && netType !== "offline") {
+      createOpts.envVars = { ...egressEnv };
     }
     const sb = await this.client.create(createOpts);
     this.instances.set(instanceId, sb);
@@ -905,6 +979,12 @@ export class MaboxSandboxAdapter {
       buildkit: false,
       nativeSnapshot: true,
     };
+    this.egressCapabilities = {
+      enforcement: "enforced",
+      supports_host_allowlist: true,
+      supports_ip_whitelist: true,
+      supports_airgapped: true,
+    };
     this.sandboxNativeAvailable = this.capabilities.sandboxNativeBake;
     this.buildkitAvailable = false;
     /** @type {Map<string, string>} */
@@ -1007,34 +1087,71 @@ export class MaboxSandboxAdapter {
     }
   }
 
-  async createInstance({ instanceId, templateId, resolvedArtifactRef, networkPolicy }) {
-    // Mabox Firecracker workers without MABOX_TAP_NETWORKING enforce airgapped isolation via
-    // `NetworkPolicy::default()` (`mode: "airgapped"`, zero virtio-net NIC) and host-allowlisted
-    // egress via built-in vsock proxy (`allowed_hosts` non-empty).
-    const allowedHosts = Array.isArray(networkPolicy?.allowed_hosts)
+  async createInstance({ instanceId, templateId, resolvedArtifactRef, networkPolicy, compiledFirewall }) {
+    // Mabox Firecracker enforces hardware-level airgapped isolation (`default_egress: "Deny"`,
+    // `mode: "airgapped"`, zero virtio-net NIC) and vsock host/IP-CIDR allowlisting (`INV-SEC7`).
+    const netType = String(compiledFirewall?.policy_type ?? networkPolicy?.type ?? "unrestricted").toLowerCase();
+    const compiledHosts = Array.isArray(compiledFirewall?.allowed_hosts)
+      ? compiledFirewall.allowed_hosts.filter(Boolean)
+      : [];
+    const rawHosts = Array.isArray(networkPolicy?.allowed_hosts)
       ? networkPolicy.allowed_hosts.filter(Boolean)
       : [];
-    const netWire =
-      networkPolicy?.type === "unrestricted"
-        ? {
-            default_ingress: "Deny",
-            default_egress: "Deny",
-            rules: [],
-            allowed_hosts:
-              allowedHosts.length > 0 ? allowedHosts : [...DEFAULT_MABOX_BUILD_ALLOWED_HOSTS],
-          }
-        : allowedHosts.length > 0
-          ? {
-              default_ingress: "Deny",
-              default_egress: "Deny",
-              rules: [],
-              allowed_hosts: allowedHosts,
-            }
-          : { default_ingress: "Deny", default_egress: "Allow", rules: [], mode: "airgapped" };
+    const allowedHosts =
+      compiledHosts.length > 0
+        ? compiledHosts
+        : networkPolicy?.allow_package_managers
+          ? [...new Set([...rawHosts, ...DEFAULT_MABOX_BUILD_ALLOWED_HOSTS])]
+          : rawHosts;
+    const allowedCidrs = Array.isArray(compiledFirewall?.allowed_cidrs)
+      ? compiledFirewall.allowed_cidrs.filter(Boolean)
+      : Array.isArray(networkPolicy?.allowed_ips)
+        ? networkPolicy.allowed_ips.filter(Boolean)
+        : [];
+    const cidrRules = allowedCidrs.map((cidr) => ({
+      direction: "Egress",
+      action: "Allow",
+      cidr,
+    }));
+
+    let netWire;
+    if (netType === "offline" || compiledFirewall?.airgapped) {
+      // Fail-closed: NEVER set default_egress="Allow" on offline/airgapped sandboxes!
+      netWire = {
+        default_ingress: "Deny",
+        default_egress: "Deny",
+        rules: [],
+        allowed_hosts: [],
+        mode: "airgapped",
+      };
+    } else if (netType === "unrestricted") {
+      netWire = {
+        default_ingress: "Deny",
+        default_egress: "Deny",
+        rules: cidrRules,
+        allowed_hosts:
+          allowedHosts.length > 0 ? allowedHosts : [...DEFAULT_MABOX_BUILD_ALLOWED_HOSTS],
+      };
+    } else if (allowedHosts.length > 0 || cidrRules.length > 0) {
+      netWire = {
+        default_ingress: "Deny",
+        default_egress: "Deny",
+        rules: cidrRules,
+        allowed_hosts: allowedHosts,
+      };
+    } else {
+      netWire = {
+        default_ingress: "Deny",
+        default_egress: "Deny",
+        rules: [],
+        allowed_hosts: [],
+        mode: "airgapped",
+      };
+    }
     const vm = await this.#spawnFromRef(resolvedArtifactRef, templateId, { network: netWire });
     const vmId = vm.sandboxId || vm.id;
     this.instances.set(instanceId, vmId);
-    return { metadata: { provider: "mabox", sandboxId: vmId, resolvedArtifactRef } };
+    return { metadata: { provider: "mabox", sandboxId: vmId, resolvedArtifactRef, network: netWire } };
   }
 
   async execCommand(instanceId, command, timeoutMs) {
@@ -1865,6 +1982,15 @@ export class DockerSandboxAdapter {
     this.defaultImage = opts.defaultImage || "ubuntu:24.04";
     this.repoPrefix = opts.repoPrefix || "openma-sandbox";
     this.useBuildx = Boolean(opts.useBuildx);
+    const rawIsolatedNet = String(opts.isolatedNetwork || "").trim();
+    if (rawIsolatedNet === "bridge" || rawIsolatedNet === "host" || rawIsolatedNet === "default") {
+      throw new Error(
+        `DockerSandboxAdapter isolatedNetwork cannot be "${rawIsolatedNet}"; pass a dedicated --internal Docker network`,
+      );
+    }
+    this.isolatedNetwork = rawIsolatedNet || null;
+    this.unsupportedLimitedNetworking =
+      opts.unsupportedLimitedNetworking === "warn_advisory" ? "warn_advisory" : "fail_closed";
     this.runner =
       opts.runner ||
       ((bin, args, execOpts) => execFileAsync(bin, args, { maxBuffer: 8 * 1024 * 1024, ...execOpts }));
@@ -1873,6 +1999,19 @@ export class DockerSandboxAdapter {
       buildkit: this.useBuildx,
       nativeSnapshot: true,
     };
+    this.egressCapabilities = this.isolatedNetwork
+      ? {
+          enforcement: "enforced",
+          supports_host_allowlist: true,
+          supports_ip_whitelist: false,
+          supports_airgapped: true,
+        }
+      : {
+          enforcement: "unsupported",
+          supports_host_allowlist: false,
+          supports_ip_whitelist: false,
+          supports_airgapped: true,
+        };
     this.sandboxNativeAvailable = true;
     this.buildkitAvailable = this.useBuildx;
     /** @type {Map<string, string>} */
@@ -1880,14 +2019,32 @@ export class DockerSandboxAdapter {
   }
 
   /**
-   * Pure deterministic `docker run` argv builder (re-maps host loopback proxy URLs to
-   * `host.docker.internal` and applies `--network none` when `networkPolicy.type === "offline"`).
+   * Pure deterministic `docker run` argv builder:
+   * - `offline` / airgapped -> `--network none` (zero egress env)
+   * - `limited` -> requires a dedicated `--internal` `isolatedNetwork` (fails closed on bare
+   *   `bridge` unless `unsupportedLimitedNetworking === "warn_advisory"`)
+   * - Re-maps `127.0.0.1` in egress proxy URLs to `host.docker.internal` while keeping auth intact
    */
-  buildRunArgs({ containerName, image, networkPolicy, egressEnv = {} }) {
+  buildRunArgs({ containerName, image, networkPolicy, compiledFirewall, egressEnv = {} }) {
     const args = ["run", "-d", "--init", "--name", containerName, "-w", "/workspace"];
-    const netType = String(networkPolicy?.type ?? "unrestricted").toLowerCase();
-    if (netType === "offline") {
+    const netType = String(compiledFirewall?.policy_type ?? networkPolicy?.type ?? "unrestricted").toLowerCase();
+    if (netType === "offline" || compiledFirewall?.airgapped) {
       args.push("--network", "none");
+    } else if (netType === "limited") {
+      if (this.isolatedNetwork) {
+        args.push("--network", this.isolatedNetwork);
+      } else if (this.unsupportedLimitedNetworking !== "warn_advisory") {
+        throw new Error(
+          "limited_egress_unsupported: Docker limited networking requires a dedicated isolated --internal network (refusing bypassable default bridge)",
+        );
+      }
+      if (Object.keys(egressEnv).length > 0) {
+        args.push("--add-host", "host.docker.internal:host-gateway");
+        for (const [k, rawVal] of Object.entries(egressEnv)) {
+          const val = String(rawVal).replaceAll("127.0.0.1", "host.docker.internal");
+          args.push("-e", `${k}=${val}`);
+        }
+      }
     } else if (Object.keys(egressEnv).length > 0) {
       args.push("--add-host", "host.docker.internal:host-gateway");
       for (const [k, rawVal] of Object.entries(egressEnv)) {
@@ -1961,7 +2118,7 @@ export class DockerSandboxAdapter {
     }
   }
 
-  async createInstance({ instanceId, templateId, resolvedArtifactRef, networkPolicy, egressEnv }) {
+  async createInstance({ instanceId, templateId, resolvedArtifactRef, networkPolicy, compiledFirewall, egressEnv }) {
     const image = resolvedArtifactRef?.startsWith("docker://")
       ? resolvedArtifactRef.slice("docker://".length)
       : resolvedArtifactRef?.startsWith("oci://")
@@ -1970,7 +2127,7 @@ export class DockerSandboxAdapter {
           ? templateId
           : this.defaultImage;
     const containerName = sanitizeAlias("oma-sb", instanceId);
-    const args = this.buildRunArgs({ containerName, image, networkPolicy, egressEnv });
+    const args = this.buildRunArgs({ containerName, image, networkPolicy, compiledFirewall, egressEnv });
     const out = await this.runner(this.dockerBin, args);
     const containerId = String(out.stdout ?? "").trim() || containerName;
     this.instances.set(instanceId, containerName);

@@ -1,0 +1,241 @@
+// Open Managed Agents v2 — Vault-Backed Worker <-> Control Plane Channel & Egress Enforcement Protocol
+//
+// Formally models zero-plaintext Worker <-> Control Plane authentication via Vault DEK envelopes
+// combined with fail-closed Sandbox Egress enforcement tiers & IP/CIDR whitelist admission
+// (`INV-S34`, `INV-L34`, `INV-SEC7`):
+//   1. Vault-Sealed Worker Keys Only: Active/Rotating worker channels strictly hold a Vault-sealed
+//      HMAC signing key (`vault_sealed == true`, `key_epoch >= 1`); zero plaintext keys in config.
+//   2. Zero Unauthenticated / Replayed RPCs: An RPC reaches `Admitted` ONLY while `phase == Active`,
+//      `vault_sealed == true`, and HMAC signature + timestamp skew + replay nonce checks pass.
+//   3. Fail-Closed Egress & IP Whitelist Enforcement:
+//      - `LimitedHost` / `Offline` policies require `EnforcedHost`, `EnforcedIpWhitelist`, or explicit `AdvisoryOverride`.
+//      - `LimitedIpWhitelist` policies require `EnforcedIpWhitelist` or explicit `AdvisoryOverride`.
+//      - `Unsupported` fails closed on every restricted policy.
+//   4. Absorbing Revocation: Revoking the Vault worker key permanently fences the channel
+//      (`revoked_rank == 1`, `!vault_sealed`, zero resurrection).
+//   5. Fail-Closed Ambiguous Reconciliation: Ambiguous Vault rotation outcomes fence in
+//      `FailedAmbiguous` until reconciled cleanly back to `Active`.
+
+module worker_vault_channel version 1
+
+type ChannelPhase = enum { Unbound, Active, Rotating, Revoked, FailedAmbiguous }
+type EnforcementTier = enum { Unsupported, AdvisoryOverride, EnforcedHost, EnforcedIpWhitelist }
+type RequestedPolicy = enum { Unrestricted, LimitedHost, LimitedIpWhitelist, Offline }
+type RequestVerdict = enum { Idle, Admitted, Denied }
+type AuthCheck = enum { ValidActive, ValidGrace, ExpiredOrSkew, ReplayedNonce, BadSignature }
+
+state WorkerVaultChannel {
+  phase: ChannelPhase = Unbound,
+  enforcement: EnforcementTier = Unsupported,
+  admitted_policy: RequestedPolicy = Unrestricted,
+  last_verdict: RequestVerdict = Idle,
+  vault_sealed: bool = false,
+  plaintext_in_config: bool = false,
+  unauth_rpc_accepted: bool = false,
+  replay_accepted: bool = false,
+  unsupported_limited_bypassed: bool = false,
+  ambiguous_op: bool = false,
+  monotonic key_epoch: u64 = 0,
+  monotonic revoked_rank: u64 = 0,
+  monotonic ambiguous_seen: u64 = 0,
+  monotonic ambiguous_reconciled: u64 = 0,
+}
+
+effects {
+  mutating bind_vault_worker_key() -> bool;
+  mutating rotate_vault_worker_key() -> bool;
+  readonly verify_signed_rpc(check: AuthCheck) -> bool;
+  mutating revoke_vault_worker_key() -> bool;
+  readonly reconcile_channel_state() -> bool;
+}
+
+invariant INV_WVC_VAULT_SEALED_NO_PLAINTEXT
+  "Active/Rotating worker channels strictly hold a Vault-sealed key (key_epoch >= 1) with zero plaintext in config" {
+  !plaintext_in_config
+    && key_epoch <= 2
+    && ((phase == Active || phase == Rotating) => (vault_sealed && key_epoch >= 1))
+    && ((phase == Unbound || phase == Revoked) => !vault_sealed)
+}
+
+invariant INV_WVC_ZERO_UNAUTH_OR_REPLAY
+  "Unauthenticated or replayed Worker <-> Control Plane RPCs are never admitted; Admitted requires Active Vault-sealed channel" {
+  !unauth_rpc_accepted
+    && !replay_accepted
+    && ((last_verdict == Admitted) => (phase == Active && vault_sealed && key_epoch >= 1 && !ambiguous_op))
+    && ((last_verdict != Admitted) => (admitted_policy == Unrestricted))
+}
+
+invariant INV_WVC_FAIL_CLOSED_ENFORCEMENT
+  "Restricted egress & IP-whitelist policies fail closed unless sandbox provides required enforcement tier or explicit AdvisoryOverride" {
+  !unsupported_limited_bypassed
+    && ((last_verdict == Admitted && (admitted_policy == LimitedHost || admitted_policy == Offline)) => (
+      enforcement == EnforcedHost || enforcement == EnforcedIpWhitelist || enforcement == AdvisoryOverride
+    ))
+    && ((last_verdict == Admitted && admitted_policy == LimitedIpWhitelist) => (
+      enforcement == EnforcedIpWhitelist || enforcement == AdvisoryOverride
+    ))
+}
+
+invariant INV_WVC_REVOKED_ABSORBING
+  "Worker channel revocation is strictly absorbing and Unbound holds zero key epoch or verdict state" {
+  revoked_rank <= 1
+    && ((phase == Revoked) => (revoked_rank == 1 && !vault_sealed && key_epoch >= 1 && !ambiguous_op && last_verdict != Admitted))
+    && ((revoked_rank == 1) => (phase == Revoked))
+    && ((phase == Unbound) => (
+      key_epoch == 0
+        && revoked_rank == 0
+        && !ambiguous_op
+        && last_verdict == Idle
+        && admitted_policy == Unrestricted
+    ))
+}
+
+invariant INV_WVC_AMBIGUOUS_CONSERVATION
+  "Ambiguous Vault worker key rotation halts fail-closed in FailedAmbiguous and conserves reconciliation counters" {
+  (ambiguous_op => (phase == FailedAmbiguous && ambiguous_seen == ambiguous_reconciled + 1 && key_epoch >= 1 && last_verdict != Admitted))
+    && (!ambiguous_op => (phase != FailedAmbiguous && ambiguous_seen == ambiguous_reconciled))
+}
+
+eventually weak_fair INV_WVC_L_AMBIGUOUS_RECONCILES
+  "Every Ambiguous worker channel rotation eventually reconciles cleanly back to Active" {
+  ambiguous_op ~> !ambiguous_op
+}
+
+eventually weak_fair INV_WVC_L_ROTATION_SETTLES
+  "Every in-progress worker Vault key rotation eventually settles to Active, FailedAmbiguous, or Revoked" {
+  (phase == Rotating) ~> (phase == Active || phase == FailedAmbiguous || phase == Revoked)
+}
+
+flow bind_channel(tier: EnforcementTier)
+  requires phase == Unbound && !ambiguous_op && revoked_rank == 0 {
+  @bind_key let ok = perform bind_vault_worker_key() on {
+    Rejected => { return Err("vault_worker_key_rejected"); }
+    Ambiguous => { return Err("vault_worker_key_ambiguous"); }
+  };
+  if !ok {
+    return Err("vault_worker_key_unavailable");
+  }
+  enforcement = tier;
+  vault_sealed = true;
+  key_epoch = 1;
+  phase = Active;
+  last_verdict = Idle;
+  admitted_policy = Unrestricted;
+  return Ok();
+}
+
+flow dispatch_signed_rpc(policy: RequestedPolicy, check: AuthCheck)
+  requires phase == Active && vault_sealed && !ambiguous_op {
+  if (policy == LimitedHost || policy == Offline)
+    && enforcement == Unsupported
+  {
+    last_verdict = Denied;
+    admitted_policy = Unrestricted;
+    return Err("limited_egress_unsupported");
+  }
+  if policy == LimitedIpWhitelist
+    && enforcement != EnforcedIpWhitelist
+    && enforcement != AdvisoryOverride
+  {
+    last_verdict = Denied;
+    admitted_policy = Unrestricted;
+    return Err("ip_whitelist_unsupported");
+  }
+  if check == ReplayedNonce {
+    last_verdict = Denied;
+    admitted_policy = Unrestricted;
+    return Err("worker_auth_replay");
+  }
+  if check == ExpiredOrSkew || check == BadSignature {
+    last_verdict = Denied;
+    admitted_policy = Unrestricted;
+    return Err("worker_auth_invalid");
+  }
+  @verify_rpc let verified = perform verify_signed_rpc(check) on {
+    Rejected => {
+      last_verdict = Denied;
+      admitted_policy = Unrestricted;
+      return Err("worker_auth_rejected");
+    }
+    Ambiguous => {
+      last_verdict = Denied;
+      admitted_policy = Unrestricted;
+      return Err("worker_auth_ambiguous");
+    }
+  };
+  if !verified {
+    last_verdict = Denied;
+    admitted_policy = Unrestricted;
+    return Err("worker_auth_failed");
+  }
+  last_verdict = Admitted;
+  admitted_policy = policy;
+  return Ok();
+}
+
+flow rotate_worker_key()
+  requires phase == Active && vault_sealed && !ambiguous_op && key_epoch < 2 && ambiguous_seen < 1 {
+  phase = Rotating;
+  last_verdict = Idle;
+  admitted_policy = Unrestricted;
+  @rotate_key let ok = perform rotate_vault_worker_key() on {
+    Rejected => {
+      phase = Active;
+      return Err("worker_key_rotate_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = true;
+      ambiguous_seen = ambiguous_seen + 1;
+      phase = FailedAmbiguous;
+      return Err("worker_key_rotate_ambiguous");
+    }
+  };
+  if ok {
+    key_epoch = key_epoch + 1;
+  }
+  phase = Active;
+  return Ok();
+}
+
+flow revoke_channel()
+  requires phase == Active && !ambiguous_op && revoked_rank == 0 {
+  @revoke_key let ok = perform revoke_vault_worker_key() on {
+    Rejected => { return Err("worker_key_revoke_rejected"); }
+    Ambiguous => { return Err("worker_key_revoke_ambiguous"); }
+  };
+  if !ok {
+    return Err("worker_key_revoke_failed");
+  }
+  phase = Revoked;
+  enforcement = Unsupported;
+  vault_sealed = false;
+  revoked_rank = 1;
+  last_verdict = Idle;
+  admitted_policy = Unrestricted;
+  return Ok();
+}
+
+flow reconcile_ambiguous()
+  requires ambiguous_op && phase == FailedAmbiguous {
+  @reconcile_channel let rotated = perform reconcile_channel_state() on {
+    Rejected => {
+      ambiguous_op = false;
+      ambiguous_reconciled = ambiguous_reconciled + 1;
+      phase = Active;
+      return Err("reconcile_rejected");
+    }
+    Ambiguous => {
+      ambiguous_op = false;
+      ambiguous_reconciled = ambiguous_reconciled + 1;
+      phase = Active;
+      return Err("reconcile_ambiguous");
+    }
+  };
+  if rotated && key_epoch < 2 {
+    key_epoch = key_epoch + 1;
+  }
+  ambiguous_op = false;
+  ambiguous_reconciled = ambiguous_reconciled + 1;
+  phase = Active;
+  return Ok();
+}
